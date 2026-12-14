@@ -166,6 +166,7 @@ async fn health_ready_and_metrics_report_the_options_raft_state() {
     assert!(summary.contains("200 OK"), "{summary}");
     assert!(summary.contains("\"product\":\"options\""), "{summary}");
     assert!(summary.contains("\"contracts\""), "{summary}");
+    assert!(summary.contains("\"settlements\""), "{summary}");
     let account = fetch(status.addr, "/console/api/lookup?key=account:7:2").await;
     assert!(
         account.contains("200 OK") && account.contains("\"available\""),

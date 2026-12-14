@@ -14,6 +14,8 @@ pub struct ErrorBody {
     pub message: String,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub issues: Vec<Issue>,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub request_id: String,
 }
 
 #[derive(Debug, Clone)]
@@ -68,6 +70,7 @@ impl IntoResponse for ApiError {
             error: self.code,
             message: self.message,
             issues: self.issues,
+            request_id: crate::request_id::current().unwrap_or_default(),
         };
         (self.status, Json(body)).into_response()
     }

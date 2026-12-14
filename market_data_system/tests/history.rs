@@ -15,6 +15,7 @@ use std::time::Duration;
 use std::time::SystemTime;
 use std::time::UNIX_EPOCH;
 
+use futures_util::StreamExt;
 use futures_util::future::BoxFuture;
 use matchengine_marketdata::BoxedSource;
 use matchengine_marketdata::Config;
@@ -46,10 +47,12 @@ use matchengine_marketdata::history::tdengine::HistoryStore;
 use matchengine_marketdata::source::Item;
 use matchengine_marketdata::start;
 use matchengine_marketdata::task::TaskHealth;
+use matchengine_raft::market_data::DepthSnapshotRecord;
 use matchengine_raft::market_data::GAP_SUB_SEQ;
 use matchengine_raft::market_data::HEARTBEAT_SUB_SEQ;
 use matchengine_raft::market_data::MarketMessage;
 use matchengine_raft::market_data::MessageBody;
+use matchengine_raft::market_data::STREAM_DEPTH_SNAPSHOT;
 use matchengine_raft::market_data::STREAM_STATUS;
 use matchengine_raft::market_data::STREAM_TRADE;
 use matchengine_raft::market_data::StatusRecord;
@@ -185,7 +188,7 @@ async fn stores_and_serves_exact_klines_from_tdengine() {
 
     let store = HistoryStore::new(&config.history).unwrap();
     let _ = store.drop_database().await;
-    let (source_tx, source) = channel_source(32);
+    let (source_tx, source) = ready_source(32);
     let service = start(config.clone(), vec![(spec, source)]).await.unwrap();
     let addr = service.addr.clone();
 
@@ -279,6 +282,38 @@ async fn stores_and_serves_exact_klines_from_tdengine() {
     service.shutdown().await;
     store.drop_database().await.expect("drop test database");
     let _ = std::fs::remove_dir_all(dir);
+}
+
+fn history_snapshot(symbol_id: u32) -> MarketMessage {
+    MarketMessage {
+        stream: STREAM_DEPTH_SNAPSHOT,
+        flags: flags::RESET,
+        market_seq: 0,
+        sub_seq: 0,
+        log_index: 0,
+        ordinal: 0,
+        epoch: 1,
+        leader_id: 1,
+        ts_ms: 1,
+        symbol_id,
+        body: MessageBody::DepthSnapshot(DepthSnapshotRecord {
+            bids: Vec::new(),
+            asks: Vec::new(),
+        }),
+    }
+}
+
+fn ready_source_for(
+    symbol_id: u32,
+    capacity: usize,
+) -> (tokio::sync::mpsc::Sender<Item>, BoxedSource) {
+    let (tx, source) = channel_source(capacity);
+    let snapshot = futures_util::stream::iter([Ok(history_snapshot(symbol_id))]);
+    (tx, Box::new(snapshot.chain(source)))
+}
+
+fn ready_source(capacity: usize) -> (tokio::sync::mpsc::Sender<Item>, BoxedSource) {
+    ready_source_for(0, capacity)
 }
 
 fn history_trade(seq: u64, ts_ms: u64, price: &str, volume: &str) -> HistoryTrade {
@@ -1045,7 +1080,8 @@ impl DiscoverySourceFactory for DiscoveryFactory {
         &self,
         doc: RegistrationDoc,
     ) -> BoxFuture<'static, std::io::Result<DiscoveredSource>> {
-        let (tx, frames): (tokio::sync::mpsc::Sender<Item>, BoxedSource) = channel_source(32);
+        let (tx, frames): (tokio::sync::mpsc::Sender<Item>, BoxedSource) =
+            ready_source_for(doc.symbol_id, 32);
         self.senders
             .lock()
             .expect("factory lock")
@@ -1126,7 +1162,7 @@ async fn late_trade_redrives_exact_windows_and_audits_revisions() {
     let dir = spool_dir();
     let config = mock_config(&mock, dir.clone());
     let spec = mock_spec();
-    let (source_tx, source) = channel_source(32);
+    let (source_tx, source) = ready_source(32);
     let service: RunningService = start(config, vec![(spec, source)]).await.unwrap();
     let base = 1_735_689_600_000;
 
@@ -1272,7 +1308,7 @@ async fn unavailable_late_inputs_leave_the_stored_row_unchanged() {
     .await;
     let dir = spool_dir();
     let config = mock_config(&mock, dir.clone());
-    let (source_tx, source) = channel_source(8);
+    let (source_tx, source) = ready_source(8);
     let service = start(config, vec![(mock_spec(), source)]).await.unwrap();
 
     source_tx
@@ -1337,7 +1373,7 @@ async fn startup_rewinds_state_cursor_to_actual_interval_rows() {
     });
     let dir = spool_dir();
     let config = mock_config(&mock, dir.clone());
-    let (source_tx, source) = channel_source(8);
+    let (source_tx, source) = ready_source(8);
     let service = start(config, vec![(mock_spec(), source)]).await.unwrap();
 
     // The 1m/5m tables are empty, so the conservative replay frontier is zero
@@ -1392,7 +1428,7 @@ async fn failed_interval_does_not_advance_state_and_empty_spool_restart_replays(
     mock.fail_minute.store(true, Ordering::SeqCst);
     let dir = spool_dir();
     let config = mock_config(&mock, dir.clone());
-    let (source_tx, source) = channel_source(8);
+    let (source_tx, source) = ready_source(8);
     let service = start(config, vec![(mock_spec(), source)]).await.unwrap();
     let base = 1_735_689_600_000;
     let message = trade_message(history_trade(
@@ -1448,7 +1484,7 @@ async fn failed_interval_does_not_advance_state_and_empty_spool_restart_replays(
     let _ = std::fs::remove_dir_all(&dir);
     mock.fail_minute.store(false, Ordering::SeqCst);
     let config = mock_config(&mock, dir.clone());
-    let (source_tx, source) = channel_source(8);
+    let (source_tx, source) = ready_source(8);
     let service = start(config, vec![(mock_spec(), source)]).await.unwrap();
     source_tx.send(Ok(message)).await.unwrap();
     let snapshot = mock
@@ -1479,7 +1515,7 @@ async fn heartbeat_and_wall_time_do_not_advance_event_time_finality() {
     let mut config = mock_config(&mock, dir.clone());
     config.history.seal_lag_ms = 500;
     config.heartbeat_timeout = Duration::from_millis(200);
-    let (source_tx, source) = channel_source(8);
+    let (source_tx, source) = ready_source(8);
     let service = start(config, vec![(mock_spec(), source)]).await.unwrap();
     let addr = service.addr.clone();
     let base = 1_735_689_600_000;
@@ -1596,7 +1632,7 @@ async fn substituted_middle_input_cannot_overwrite_a_sealed_window() {
         spool.sync().unwrap();
     }
     let config = mock_config(&mock, dir.clone());
-    let (source_tx, source) = channel_source(8);
+    let (source_tx, source) = ready_source(8);
     let service = start(config, vec![(mock_spec(), source)]).await.unwrap();
     source_tx
         .send(Ok(trade_message(history_trade(6, base + 400, "4", "1"))))
@@ -1661,7 +1697,7 @@ async fn all_independent_blocked_windows_remain_protected() {
     });
     let dir = spool_dir();
     let config = mock_config(&mock, dir.clone());
-    let (source_tx, source) = channel_source(8);
+    let (source_tx, source) = ready_source(8);
     let service = start(config, vec![(mock_spec(), source)]).await.unwrap();
     for trade in [
         history_trade(3, base + 200, "3", "1"),
@@ -1709,7 +1745,7 @@ async fn poison_decimal_row_is_quarantined_and_later_valid_rows_persist() {
     let dir = spool_dir();
     let mut config = mock_config(&mock, dir.clone());
     config.history.batch_rows = 10;
-    let (source_tx, source) = channel_source(8);
+    let (source_tx, source) = ready_source(8);
     let service = start(config, vec![(mock_spec(), source)]).await.unwrap();
     let base = 1_735_689_600_000;
     let mut poison = history_trade(1, base, "1", "1");
@@ -1772,7 +1808,7 @@ async fn auto_create_false_verifies_without_ddl_or_metadata_writes() {
     let mut config = mock_config(&mock, dir.clone());
     config.history.auto_create = false;
     config.history.read_only = true;
-    let (_source_tx, source) = channel_source(8);
+    let (_source_tx, source) = ready_source(8);
     let service = start(config, vec![(mock_spec(), source)]).await.unwrap();
 
     let statements = mock.snapshot().statements;
@@ -1821,7 +1857,7 @@ async fn open_gap_notices_are_periodically_refreshed() {
     let dir = spool_dir();
     let mut config = mock_config(&mock, dir.clone());
     config.history.gap_refresh_secs = 1;
-    let (_source_tx, source) = channel_source(8);
+    let (_source_tx, source) = ready_source(8);
     let service = start(config, vec![(mock_spec(), source)]).await.unwrap();
     mock.wait_for(|state| {
         state
@@ -1853,7 +1889,7 @@ async fn verified_retention_separates_expired_and_pre_listing_ranges() {
     let dir = spool_dir();
     let mut config = mock_config(&mock, dir.clone());
     config.history.read_only = true;
-    let (_source_tx, source) = channel_source(8);
+    let (_source_tx, source) = ready_source(8);
     let service = start(config, vec![(mock_spec(), source)]).await.unwrap();
     let addr = service.addr.clone();
 
@@ -1913,7 +1949,7 @@ async fn repair_cursor_at_or_below_the_published_floor_fails_closed() {
     let dir = spool_dir();
     let mut config = mock_config(&mock, dir.clone());
     config.history.read_only = true;
-    let (_source_tx, source) = channel_source(8);
+    let (_source_tx, source) = ready_source(8);
     let service = start(config, vec![(mock_spec(), source)]).await.unwrap();
     let addr = service.addr.clone();
 
@@ -1945,7 +1981,7 @@ async fn writer_publishes_a_repair_floor_for_windows_outside_the_slice() {
     let dir = spool_dir();
     let mut config = mock_config(&mock, dir.clone());
     config.history.repair_window_secs = 60;
-    let (source_tx, source) = channel_source(8);
+    let (source_tx, source) = ready_source(8);
     let service = start(config, vec![(mock_spec(), source)]).await.unwrap();
     source_tx.send(Ok(trade(1, base, "1", "1"))).await.unwrap();
     // A trade two minutes later advances the repair slice past the first
@@ -2002,7 +2038,7 @@ async fn binance_klines_surface_gaps_while_native_bars_fail_closed() {
     let dir = spool_dir();
     let mut config = mock_config(&mock, dir.clone());
     config.history.read_only = true;
-    let (_source_tx, source) = channel_source(8);
+    let (_source_tx, source) = ready_source(8);
     let service = start(config, vec![(mock_spec(), source)]).await.unwrap();
     let addr = service.addr.clone();
     let expected_gap = format!("{gap_start_us}:{gap_end_us}");
@@ -2074,7 +2110,7 @@ async fn interval_scoped_gaps_only_block_their_own_series() {
     let dir = spool_dir();
     let mut config = mock_config(&mock, dir.clone());
     config.history.read_only = true;
-    let (_source_tx, source) = channel_source(8);
+    let (_source_tx, source) = ready_source(8);
     let service = start(config, vec![(mock_spec(), source)]).await.unwrap();
     let addr = service.addr.clone();
     let expected_gap = format!("{gap_start_us}:{gap_end_us}");
@@ -2163,7 +2199,7 @@ async fn native_ranges_align_to_windows_and_honour_include_open() {
     let dir = spool_dir();
     let mut config = mock_config(&mock, dir.clone());
     config.history.read_only = true;
-    let (_source_tx, source) = channel_source(8);
+    let (_source_tx, source) = ready_source(8);
     let service = start(config, vec![(mock_spec(), source)]).await.unwrap();
     let addr = service.addr.clone();
 
@@ -2267,7 +2303,7 @@ async fn read_only_status_reports_durable_open_gaps() {
     let dir = spool_dir();
     let mut config = mock_config(&mock, dir.clone());
     config.history.read_only = true;
-    let (_source_tx, source) = channel_source(8);
+    let (_source_tx, source) = ready_source(8);
     let service = start(config, vec![(mock_spec(), source)]).await.unwrap();
 
     // No writer runs here, so only the durable gap table can hold finality.
@@ -2300,7 +2336,7 @@ async fn empty_spool_restart_holds_finality_until_missing_intervals_replay() {
     });
     let dir = spool_dir();
     let config = mock_config(&mock, dir.clone());
-    let (source_tx, source) = channel_source(8);
+    let (source_tx, source) = ready_source(8);
     let service = start(config, vec![(mock_spec(), source)]).await.unwrap();
     let addr = service.addr.clone();
 
@@ -2436,7 +2472,7 @@ async fn default_range_last_ts_is_fresh_after_the_source_cache_is_warm() {
     let dir = spool_dir();
     let mut config = mock_config(&mock, dir.clone());
     config.history.read_only = true;
-    let (_source_tx, source) = channel_source(8);
+    let (_source_tx, source) = ready_source(8);
     let service = start(config, vec![(mock_spec(), source)]).await.unwrap();
     let addr = service.addr.clone();
 
@@ -2502,7 +2538,7 @@ async fn catalog_coalesces_latest_bar_probes_and_reuses_retention() {
     let dir = spool_dir();
     let mut config = mock_config(&mock, dir.clone());
     config.history.read_only = true;
-    let (_source_tx, source) = channel_source(8);
+    let (_source_tx, source) = ready_source(8);
     let service = start(config, vec![(mock_spec(), source)]).await.unwrap();
     let path = "/klines?symbol=eurusd&interval=30m&limit=1";
 
@@ -2606,7 +2642,7 @@ async fn rollup_range_probe_errors_return_503_instead_of_falling_back() {
     let dir = spool_dir();
     let mut config = mock_config(&mock, dir.clone());
     config.history.read_only = true;
-    let (_source_tx, source) = channel_source(8);
+    let (_source_tx, source) = ready_source(8);
     let service = start(config, vec![(mock_spec(), source)]).await.unwrap();
     mock.fail_range_probe.store(true, Ordering::SeqCst);
 
@@ -2635,7 +2671,7 @@ async fn source_gap_holds_finality_even_when_later_event_time_arrives() {
     let mock = MockHistory::start(&[]).await;
     let dir = spool_dir();
     let config = mock_config(&mock, dir.clone());
-    let (source_tx, source) = channel_source(8);
+    let (source_tx, source) = ready_source(8);
     let service = start(config, vec![(mock_spec(), source)]).await.unwrap();
     let addr = service.addr.clone();
     let base = 1_735_689_600_000;
@@ -2697,7 +2733,7 @@ async fn non_trade_log_entries_do_not_create_history_gaps() {
     let mock = MockHistory::start(&[]).await;
     let dir = spool_dir();
     let config = mock_config(&mock, dir.clone());
-    let (source_tx, source) = channel_source(8);
+    let (source_tx, source) = ready_source(8);
     let service = start(config, vec![(mock_spec(), source)]).await.unwrap();
     let base = 1_735_689_600_000;
 
@@ -2778,7 +2814,7 @@ async fn startup_single_window_gap_closes_after_exact_rewrite() {
     mock.state.lock().unwrap().gap_intervals.push(Some(SEC_MS));
     let dir = spool_dir();
     let config = mock_config(&mock, dir.clone());
-    let (source_tx, source) = channel_source(8);
+    let (source_tx, source) = ready_source(8);
     let service = start(config, vec![(mock_spec(), source)]).await.unwrap();
 
     // The durable cursor is behind the blocked window, so the exact trade is
@@ -2834,7 +2870,7 @@ async fn unrelated_durable_gap_holds_finality_after_full_replay() {
         .push((start_us, end_us, true));
     let dir = spool_dir();
     let config = mock_config(&mock, dir.clone());
-    let (source_tx, source) = channel_source(8);
+    let (source_tx, source) = ready_source(8);
     let service = start(config, vec![(mock_spec(), source)]).await.unwrap();
     for trade in [
         history_trade(1, base, "1", "1"),
@@ -2881,7 +2917,7 @@ async fn benign_reconnect_does_not_hold_history_finality() {
     let mock = MockHistory::start(&[]).await;
     let dir = spool_dir();
     let config = mock_config(&mock, dir.clone());
-    let (source_tx, source) = channel_source(8);
+    let (source_tx, source) = ready_source(8);
     let service = start(config, vec![(mock_spec(), source)]).await.unwrap();
     let base = 1_735_689_600_000;
     source_tx
@@ -2938,7 +2974,7 @@ async fn a_second_loss_gets_its_own_durable_gap() {
     let mock = MockHistory::start(&[]).await;
     let dir = spool_dir();
     let config = mock_config(&mock, dir.clone());
-    let (source_tx, source) = channel_source(8);
+    let (source_tx, source) = ready_source(8);
     let service = start(config, vec![(mock_spec(), source)]).await.unwrap();
     let base = 1_735_689_600_000;
     source_tx
@@ -3036,7 +3072,7 @@ async fn serves_exact_mark_and_index_klines_from_tdengine() {
 
     let store = HistoryStore::new(&config.history).unwrap();
     let _ = store.drop_database().await;
-    let (_source_tx, source) = channel_source(32);
+    let (_source_tx, source) = ready_source(32);
     let service = start(config.clone(), vec![(spec, source)]).await.unwrap();
     let addr = service.addr.clone();
 

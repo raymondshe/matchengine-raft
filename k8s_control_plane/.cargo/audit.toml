@@ -1,0 +1,6 @@
+[advisories]
+# kube 5.0's optional openssl-tls backend is not enabled (the crate builds
+# rustls-only). The patched kube 5.2 release requires Rust 1.95, above this
+# project's Rust 1.89 MSRV, so keep the exception local and documented until
+# the MSRV moves. Re-check on every kube upgrade.
+ignore = ["RUSTSEC-2026-0600"]

@@ -125,8 +125,8 @@ counters, indexed history pages and follower-preferred postcard reads; the 1M-po
 rerun remains. The `OptionLedgerService` control-plane cell renders the ledger, workers, discovery
 registration and listing lifecycle. Pricing, IV/Greeks and marks stay off-ledger; expiry,
 auto-exercise and cash settlement are deterministic ledger operations. Daily dates are materialized
-as `<prefix>-<underlying>-<YYMMDD>` supervisor shards (`quick-options-qqq-261225` for the static
-12-25 chain plus `quick-options-qqq-<YYMMDD>` for generated dates); `placement.templateShard`
+as `<target>-<YYMMDD>` supervisor shards (`quick-options-261225` for the static 12-25 chain
+plus `quick-options-<YYMMDD>` for generated dates); `placement.templateShard`
 separates the clone template from the generated prefix, and `SymbolShard.spec.workloadName` pins a
 previous Kubernetes workload so a catalog rename adopts the existing StatefulSet, Services and PVCs
 instead of recreating per-contract engine state. After a date is delisted and its retention window
@@ -505,16 +505,20 @@ exposes `data-live-tab` and `data-private-sockets` for diagnostics.
 
 ### Kubernetes control plane
 
-- Sixteen `matching.io/v1` CRDs: fifteen desired-state kinds including `LedgerService`,
-  `PerpLedgerService`, the options catalog (`OptionUnderlying`, `OptionExpiry`, `OptionSeries`,
-  `OptionsRiskPolicy`, `OptionLedgerService`), `MarketDataService`, `OrderSystem` and
-  `TradingTerminal`, plus the operator-written `LiveContract` read model. Desired state lives in
-  the Kubernetes API server, never in etcd directly.
+- Seventeen `matching.io/v1` CRDs: sixteen control-plane kinds — fifteen desired-state kinds
+  including `LedgerService`, `PerpLedgerService`, the options catalog (`OptionUnderlying`,
+  `OptionExpiry`, `OptionSeries`, `OptionsRiskPolicy`, `OptionLedgerService`),
+  `MarketDataService`, `OrderSystem` and `TradingTerminal`, plus the operator-written
+  `LiveContract` read model — and the auxiliary `MarketDataRegistration` CRD read by market data.
+  Desired state lives in the Kubernetes API server, never in etcd directly.
 - A Lease-elected operator applies/prunes workloads, bootstraps Raft, applies symbol config, rolls
   one pod at a time behind quorum/release/capacity gates, retains expired PVCs for a bounded
   window, and performs cross-shard cutover/rollback. It also projects a `LiveContract` read model
   per spot, perpetual and option contract (terms, engine/feed/ledger references, grouping, phase,
-  readiness and a monotonic revision), writing only changed documents.
+  readiness and a monotonic revision), writing only changed documents. Option contracts also carry
+  a per-family `group` block (phase, close-only flag and chain revision) that the terminal, market
+  data and workers use to refresh only the affected family, plus an immutable settlement block and
+  a delisting tombstone that is pruned after retention.
 - Perp cells get a dedicated engine shard, a `PerpLedgerService` StatefulSet, dispatcher/ingestor/
   bridge Deployments, an instrument bootstrap ConfigMap, HTTP status probes, a scraped `/metrics`
   listener and a read-only `/console/`; options cells get an `OptionLedgerService` with the same
@@ -525,14 +529,17 @@ exposes `data-live-tab` and `data-private-sockets` for diagnostics.
   guarded admin actions.
 - Signed backup/drill bundles, a manager GUI, the observability stack (metrics-server, Prometheus
   bridge, Grafana, Loki) and the reference acceptance matrix are in place.
-- Per-expiry options shards are named `<prefix>-<underlying>-<YYMMDD>` and may pin
-  `spec.workloadName`, so a catalog rename such as `quick-options` → `quick-options-qqq-261225`
+- Per-expiry options shards are named `<target>-<YYMMDD>` and may pin
+  `spec.workloadName`, so a catalog rename such as `quick-options` → `quick-options-261225`
   keeps the live StatefulSet, Services and PVCs and does not reset per-contract engine state;
   expired dates are retired with their symbols and date shard after the ledger reports `Delisted`
   and the retention window elapses.
 - The manager maps internal lowercase CR/engine names to canonical display labels through
   `symbolLabels` on `/api/v1/catalog`: spot `GBP-USD`, perpetual `BTC-USDT-PERP`, and options
   `QQQ-261225-500-C` (`BASE-YYMMDD-STRIKE-C|P`).
+- Every manager request carries an `X-Request-ID`: it is accepted or generated at the edge, echoed
+  on the response, logged with method/path/status/latency, stored on audit rows (and in error
+  bodies), and forwarded through the engine/ledger console proxies.
 
 ![Kubernetes control plane manager GUI](./docs/kubernetes-control-plane.png)
 
@@ -857,6 +864,7 @@ are in [`docs/OBSERVABILITY.md`](./docs/OBSERVABILITY.md).
 - [Backup and restore](./docs/RAFT_BACKUP_RESTORE.md) — the shared drill contract and per-service state digests.
 
 **Shared platform**
+- [Supply chain](./.github/workflows/security.yml) — SHA-pinned Actions, digest-pinned base images, `scripts/check-pins.py`, RustSec `cargo audit` and SPDX SBOM artifacts.
 - [Engine README](./match_engine/README.md) — build/run, engine configuration and internals.
 - [API](./docs/API.md) — HTTP application/admin routes, the gRPC Raft service and `MatchEngineApi`.
 - [Product API reference](./docs/API_REFERENCE.md) — Spot, Perpetual and Options BFF REST, the shared public market-data WebSocket, the unified desk private stream and the options listen-key stream.

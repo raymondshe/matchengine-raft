@@ -106,8 +106,8 @@ call/put 链、合约/标的图表、WebSocket 盘口/成交（BFF 回退）、�
 执行。公开期权 `/market`/`/public` 别名和私有 `/private/stream` user-data WS 已实现订单、成交、
 账户和持仓推送，以及 `optionMarkPrice`/`!index@arr`/`!optionSymbol`/`optionTicker`/`optionOpenInterest`
 和私有 `GREEK_UPDATE`/`RISK_LEVEL_CHANGE`（#49c 完成）。组合单/RFQ、美式行权、实物交割和组合保证金明确放在后续阶段。
-每日日期会物化为 `<prefix>-<underlying>-<YYMMDD>` supervisor shard（静态 12-25 链为
-`quick-options-qqq-261225`，后续日期为 `quick-options-qqq-<YYMMDD>`）。`placement.templateShard`
+每日日期会物化为 `<target>-<YYMMDD>` supervisor shard（静态 12-25 链为
+`quick-options-261225`，后续日期为 `quick-options-<YYMMDD>`）。`placement.templateShard`
 把克隆模板与生成前缀分开；`SymbolShard.spec.workloadName` 可固定原来的 Kubernetes workload 名，
 因此仅重命名 catalog 时会原地接管现有 StatefulSet、Service 和 PVC，不会重建每个合约的引擎状态。
 日期在 ledger 报告 `Delisted` 并超过保留期后，operator 会删除该日期的
@@ -445,14 +445,17 @@ WebSocket 读取订单簿和成交。React 终端是同一个 SPA 的 **Spots / 
 
 ### Kubernetes 控制平面
 
-- 十六个 `matching.io/v1` CRD：十五个期望状态类型（包括 `LedgerService`、`PerpLedgerService`、
-  期权目录 `OptionUnderlying`/`OptionExpiry`/`OptionSeries`/`OptionsRiskPolicy`/
-  `OptionLedgerService`、`MarketDataService`、`OrderSystem` 和 `TradingTerminal`），以及
-  operator 写入的 `LiveContract` 只读模型；期望状态保存在 Kubernetes API server，绝不直接写 etcd。
+- 十七个 `matching.io/v1` CRD：十六个控制平面类型（十五个期望状态类型，包括
+  `LedgerService`、`PerpLedgerService`、期权目录 `OptionUnderlying`/`OptionExpiry`/
+  `OptionSeries`/`OptionsRiskPolicy`/`OptionLedgerService`、`MarketDataService`、`OrderSystem`
+  和 `TradingTerminal`，加上 operator 写入的 `LiveContract` 只读模型），以及行情服务读取的
+  辅助 `MarketDataRegistration` CRD；期望状态保存在 Kubernetes API server，绝不直接写 etcd。
 - Lease 选举 operator 应用/清理 workload、引导 Raft、应用 symbol 配置、在 quorum/release/capacity
   门禁后逐 Pod 滚动、在有限窗口内保留过期 PVC 后清理，并执行跨 shard cutover/rollback；同时为每个
   现货、永续和期权合约投影一个 `LiveContract` 只读对象（terms、engine/feed/ledger 引用、
-  grouping、phase、ready 和单调 revision），仅在内容变化时写入。
+  grouping、phase、ready 和单调 revision），仅在内容变化时写入；期权合约还带有按 family 的
+  `group` 块（phase、close-only 标志和 chain revision），终端、行情和 worker 只刷新受影响的
+  family；另带不可变结算块和退市 tombstone，在保留期后清理。
 - 永续 cell 获得专用引擎 shard、`PerpLedgerService` StatefulSet、dispatcher/ingestor/bridge
   Deployment、instrument bootstrap ConfigMap、HTTP 状态探针、可抓取的 `/metrics` 监听器和只读
   `/console/`；期权 cell 使用 `OptionLedgerService`，同样带探针/console、按合约的 worker 和
@@ -462,13 +465,15 @@ WebSocket 读取订单簿和成交。React 终端是同一个 SPA 的 **Spots / 
   从管理器链接；只有现货控制台保留受保护的管理动作。
 - 签名备份/演练 bundle、管理 GUI、可观测栈（metrics-server、Prometheus bridge、Grafana、Loki）和
   参考验收矩阵均已就位。
-- 期权按日期 shard 命名为 `<prefix>-<underlying>-<YYMMDD>`，并可用 `spec.workloadName`
-  固定原 workload 名，使 `quick-options` → `quick-options-qqq-261225` 这类 catalog 重命名原地接管
+- 期权按日期 shard 命名为 `<target>-<YYMMDD>`，并可用 `spec.workloadName`
+  固定原 workload 名，使 `quick-options` → `quick-options-261225` 这类 catalog 重命名原地接管
   StatefulSet/Service/PVC，不重置每个合约的引擎状态；已退市日期在 ledger 报告 `Delisted`
   并超过保留期后，连同 symbol、CR 和 date shard 一起清理，模板 shard 只暂停。
 - 管理器通过 `/api/v1/catalog` 的 `symbolLabels` 把内部小写 CR/引擎名映射为统一的展示标签：
   现货 `GBP-USD`、永续 `BTC-USDT-PERP`、期权 `QQQ-261225-500-C`
   （`BASE-YYMMDD-STRIKE-C|P`）。
+- 每个 manager 请求都带 `X-Request-ID`：边缘接受或生成，响应回显，日志记录
+  method/path/status/latency，写入 audit 行和错误体，并通过 engine/ledger console 代理继续传递。
 
 ![Kubernetes 控制平面管理 GUI](./docs/kubernetes-control-plane.png)
 
@@ -551,9 +556,9 @@ clearing worker 使用 gRPC；`MATCHENGINE_HTTP_WRITES=0` 可在客户端迁移�
 完整实验室使用更宽的 400-800 行权价链。quickstart 的 `OptionLedgerService` 启用了
 `spec.listing`，operator 会为每个日期创建独立的 supervisor shard，并按实时指数中心生成 21 个
 行权价；内置 profile 从三个日期（每个日期 42 合约）开始，加上 20 个静态合约共
-146 合约/4 个到期日，子进程上限为 64。静态 12-25 链的 shard 为 `quick-options-qqq-261225`，
+146 合约/4 个到期日，子进程上限为 64。静态 12-25 链的 shard 为 `quick-options-261225`，
 通过 `workloadName: quick-options` 保持原 pods/PVC；新物化日期使用
-`quick-options-qqq-<YYMMDD>`，已有的 `quick-options-261214/15/16` 保留旧名以避免重建。控制平面可以
+`quick-options-<YYMMDD>`；生成日期沿用同一 `<target>-<YYMMDD>` 约定。控制平面可以
 只读预览该计划：
 
 ```shell
@@ -759,6 +764,7 @@ fsync 模式、1 ms batch linger、1,024-entry payload/purge 设置、async WAL 
 - [备份与恢复](./docs/RAFT_BACKUP_RESTORE.md) — 共享演练契约和按服务的状态 digest。
 
 **共享平台**
+- [供应链](./.github/workflows/security.yml) — SHA 固定的 Actions、digest 固定的基础镜像、`scripts/check-pins.py`、RustSec `cargo audit` 和 SPDX SBOM 产物。
 - [引擎 README](./match_engine/README_CN.md) — 构建/运行、引擎配置和内部结构。
 - [API](./docs/API.md) — HTTP 应用/管理路由、gRPC Raft 服务和 `MatchEngineApi`。
 - [产品 API 参考](./docs/API_REFERENCE.md) — Spot、Perpetual、Options 的 BFF REST、共享公共行情 WebSocket、统一 desk 私有流和 options listen-key 私有流。

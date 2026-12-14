@@ -39,7 +39,7 @@ use crate::types::TargetId;
 
 const RPC_TIMEOUT: Duration = Duration::from_secs(5);
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct EngineTarget {
     pub http_addr: String,
     pub engine_id: u64,
@@ -287,6 +287,15 @@ impl OptionDispatcher {
 
     pub fn targets(&self) -> impl Iterator<Item = TargetId> + '_ {
         self.targets.keys().copied()
+    }
+
+    /// Current `target -> engine` mapping, used by the reload loop to skip a
+    /// phase/revision-only file change (#53c).
+    pub fn target_configs(&self) -> std::collections::BTreeMap<TargetId, EngineTarget> {
+        self.targets
+            .iter()
+            .map(|(target, client)| (*target, client.target.clone()))
+            .collect()
     }
 
     pub fn await_pending(&self) -> Duration {

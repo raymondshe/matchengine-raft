@@ -8,6 +8,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, OnceLock};
+use std::time::Instant;
 
 use axum::body::{Body, Bytes};
 use axum::extract::{Path, Query, Request, State};
@@ -42,6 +43,7 @@ use crate::render::{
     render_option_ledger_service, render_order_system, render_perp_ledger_service, render_shard,
     render_trading_terminal,
 };
+use crate::request_id;
 use crate::store::{AuditEntry, Catalog, Store, now_epoch};
 use crate::validate::{Report, per_pod_totals, validate_bundle, validate_catalog, validate_symbol};
 
@@ -268,7 +270,7 @@ pub fn router_with_options(store: Arc<Store>, console: ConsoleOptions) -> Router
         .route("/api/v1/validate", get(validate))
         .route("/api/v1/bundles", post(upsert_bundle))
         .route("/api/v1/audit", get(audit))
-        .layer(axum::middleware::from_fn(security_headers))
+        .layer(axum::middleware::from_fn(request_context))
         .layer(Extension(console))
         .with_state(store)
 }
@@ -319,25 +321,80 @@ fn origin_allowed(request: &Request) -> bool {
     origin_host.eq_ignore_ascii_case(host)
 }
 
-/// Adds baseline browser security headers and refuses cross-origin mutations.
-async fn security_headers(request: Request, next: axum::middleware::Next) -> Response {
+/// Adds the request correlation ID, baseline browser headers, request logging
+/// and the cross-origin mutation guard.
+///
+/// The ID is accepted from `X-Request-ID` (or `X-Correlation-ID`) when it is
+/// bounded and header-safe, otherwise generated. It is inserted into the
+/// inbound headers so console proxies forward it, echoed on the response, put
+/// in error bodies and audit entries, and included in the request log.
+async fn request_context(mut request: Request, next: axum::middleware::Next) -> Response {
+    let incoming = request
+        .headers()
+        .get("x-request-id")
+        .or_else(|| request.headers().get("x-correlation-id"))
+        .and_then(|value| value.to_str().ok())
+        .filter(|value| request_id::valid(value))
+        .map(str::to_owned);
+    let id = incoming.unwrap_or_else(request_id::generate);
+    let header_value = HeaderValue::from_str(&id)
+        .unwrap_or_else(|_| HeaderValue::from_static("invalid-request-id"));
+    let header_name = HeaderName::from_static("x-request-id");
+    request
+        .headers_mut()
+        .insert(header_name.clone(), header_value.clone());
+
+    let method = request.method().clone();
+    let path = request.uri().path().to_string();
     let mutation = matches!(
-        *request.method(),
+        method,
         Method::POST | Method::PUT | Method::PATCH | Method::DELETE
     );
-    if mutation && request.uri().path().starts_with("/api/") && !origin_allowed(&request) {
-        return (
+    let started = Instant::now();
+
+    let mut response = if mutation && path.starts_with("/api/") && !origin_allowed(&request) {
+        (
             StatusCode::FORBIDDEN,
             Json(json!({
                 "error": {
                     "code": "cross_origin_mutation",
                     "message": "cross-origin mutation refused",
+                    "requestId": id,
                 }
             })),
         )
-            .into_response();
+            .into_response()
+    } else {
+        request_id::scope(id.clone(), next.run(request)).await
+    };
+
+    apply_security_headers(&mut response);
+    response.headers_mut().insert(header_name, header_value);
+    let status = response.status();
+    let latency_ms = started.elapsed().as_millis() as u64;
+    if path == "/api/v1/health" && status.is_success() {
+        tracing::debug!(
+            request_id = %id,
+            method = %method,
+            path = %path,
+            status = status.as_u16(),
+            latency_ms,
+            "manager request"
+        );
+    } else {
+        tracing::info!(
+            request_id = %id,
+            method = %method,
+            path = %path,
+            status = status.as_u16(),
+            latency_ms,
+            "manager request"
+        );
     }
-    let mut response = next.run(request).await;
+    response
+}
+
+fn apply_security_headers(response: &mut Response) {
     let headers = response.headers_mut();
     headers.insert(
         header::X_CONTENT_TYPE_OPTIONS,
@@ -352,7 +409,6 @@ async fn security_headers(request: Request, next: axum::middleware::Next) -> Res
         HeaderName::from_static("permissions-policy"),
         HeaderValue::from_static("geolocation=(), microphone=(), camera=()"),
     );
-    response
 }
 
 async fn health(State(store): State<Arc<Store>>) -> Json<Value> {
@@ -5721,6 +5777,113 @@ mod tests {
                 .unwrap()
                 .iter()
                 .any(|entry| entry["action"] == "upsert-bundle")
+        );
+    }
+
+    #[tokio::test]
+    async fn request_ids_are_echoed_in_errors_and_audit() {
+        let store = Arc::new(Store::in_memory(true));
+        let app = || router(store.clone());
+
+        let response = app()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/v1/health")
+                    .header("x-request-id", "trace-health-1")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(
+            response.headers().get("x-request-id").unwrap(),
+            "trace-health-1"
+        );
+
+        let response = app()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/v1/health")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let generated = response
+            .headers()
+            .get("x-request-id")
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .to_string();
+        assert!(generated.starts_with("req-"));
+        assert!(request_id::valid(&generated));
+
+        // An invalid inbound ID is replaced rather than reflected.
+        let response = app()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/v1/health")
+                    .header("x-request-id", "bad id with spaces")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let replacement = response
+            .headers()
+            .get("x-request-id")
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .to_string();
+        assert_ne!(replacement, "bad id with spaces");
+        assert!(replacement.starts_with("req-"));
+
+        // Error envelopes carry the same ID as the response header.
+        let response = app()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/v1/backup-status")
+                    .header("x-request-id", "trace-error-1")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+        assert_eq!(
+            response.headers().get("x-request-id").unwrap(),
+            "trace-error-1"
+        );
+        let bytes = response.into_body().collect().await.unwrap().to_bytes();
+        let body: Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(body["requestId"], "trace-error-1");
+
+        // A mutation records the active request ID in the audit entry.
+        let bundle = crate::bundle::demo_bundles().remove(0);
+        let response = app()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/v1/bundles")
+                    .header("content-type", "application/json")
+                    .header("x-request-id", "trace-audit-1")
+                    .body(Body::from(serde_json::to_vec(&bundle).unwrap()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let (_, audit) = get_json_from(app(), "/api/v1/audit?limit=10").await;
+        assert!(
+            audit["items"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|entry| entry["action"] == "upsert-bundle"
+                    && entry["requestId"] == "trace-audit-1")
         );
     }
 

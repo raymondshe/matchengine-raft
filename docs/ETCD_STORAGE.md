@@ -323,9 +323,10 @@ Short version:
   projected change.
 - The operator loads existing `LiveContract` objects during its normal catalog load; the manager's
   CRD catalog store ignores the derived kind. The API server still owns watch/RBAC/status.
-- **Remaining slices:** spot/perp feed registration and the `LiveContract` feed block (#53b),
-  group/chain revision and reader refresh (#53c), risk/settlement/tombstone gates (#53d), and the
-  optional direct-etcd service for non-Kubernetes deployments (#53e).
+- **Landed slices:** spot/perp feed registration and the `LiveContract` feed block (#53b), the
+  per-family group/chain revision and reader refresh (#53c), and the settlement/tombstone and
+  revision-recovery gates (#53d, 2026-12-14). **Remaining:** the optional direct-etcd service for
+  non-Kubernetes deployments (#53e).
 - Keep the ledger authoritative for balances/positions and settlement; the billboard references,
   never duplicates, the immutable ledger record.
 

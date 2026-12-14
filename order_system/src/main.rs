@@ -231,6 +231,9 @@ async fn main() -> anyhow::Result<()> {
             engine: opt.engine.clone(),
             engine_id: opt.engine_id,
             product: Product::Spot,
+            phase: String::new(),
+            chain_revision: 0,
+            group: String::new(),
             engine_members: Vec::new(),
             ledger_addr: opt.ledger_addr.clone(),
             ledger_target: opt.ledger_target,
@@ -257,6 +260,9 @@ async fn main() -> anyhow::Result<()> {
                 engine,
                 engine_id: opt.perp_engine_id,
                 product: Product::Perpetual,
+                phase: String::new(),
+                chain_revision: 0,
+                group: String::new(),
                 engine_members: Vec::new(),
                 ledger_addr: None,
                 ledger_target: None,
@@ -284,6 +290,9 @@ async fn main() -> anyhow::Result<()> {
                 engine,
                 engine_id: opt.options_engine_id,
                 product: Product::Options,
+                phase: String::new(),
+                chain_revision: 0,
+                group: String::new(),
                 engine_members: Vec::new(),
                 ledger_addr: None,
                 ledger_target: None,
@@ -451,7 +460,7 @@ async fn main() -> anyhow::Result<()> {
                             );
                             continue;
                         }
-                        match app.reload_targets(merged) {
+                        match app.reload_targets_at(merged, file.catalog_revision) {
                             Ok(()) => {
                                 observed = Some(hash);
                                 println!(
@@ -460,14 +469,18 @@ async fn main() -> anyhow::Result<()> {
                                 );
                             }
                             Err(error) => {
-                                eprintln!("order system: target reload rejected: {error}")
+                                observed = Some(hash);
+                                eprintln!("order system: target reload rejected: {error}");
                             }
                         }
                     }
-                    Err(error) => eprintln!(
-                        "order system: target file {} rejected: {error}",
-                        path.display()
-                    ),
+                    Err(error) => {
+                        observed = Some(hash);
+                        eprintln!(
+                            "order system: target file {} rejected: {error}",
+                            path.display()
+                        );
+                    }
                 }
             }
         });

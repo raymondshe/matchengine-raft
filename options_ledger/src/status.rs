@@ -414,6 +414,7 @@ async fn console_summary(State(state): State<Arc<StatusState>>) -> Json<Value> {
     let positions = state.state_machine.positions_page(None, 200).await;
     let orders = state.state_machine.orders_page(100).await;
     let contracts = state.state_machine.contracts_view().await;
+    let settlements = state.state_machine.settlements_view().await;
     let outbox = state.state_machine.pending_outbox(100).await;
     let bridge = state.state_machine.bridge_stats().await;
     let bridge_pending: Vec<crate::types::BridgeTransferView> = state
@@ -458,6 +459,7 @@ async fn console_summary(State(state): State<Arc<StatusState>>) -> Json<Value> {
         "positions": positions,
         "orders": orders,
         "contracts": contracts,
+        "settlements": settlements,
         "outbox": outbox,
         "bridge": { "stats": bridge, "pending": bridge_pending },
         "ts_ms": now_ms(),

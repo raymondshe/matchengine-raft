@@ -1,13 +1,15 @@
 # Live contract billboard (etcd-backed)
 
 **Status:** B1 (`#53a`) implemented 2026-12-12; B2 (`#53b`) implemented
-2026-12-13. The operator projects one `LiveContract` CRD object per spot,
-perpetual and option contract and writes one `MarketDataRegistration` per
-option contract and per active spot/perpetual engine deployment. A
-discovery-enabled market-data service no longer bakes the static symbol list,
-so a new spot/perp contract appears without a feed rollout. The B3–B5 slices
-(group/chain revision, settlement/tombstone gates and the optional direct-etcd
-service) remain design. The Kubernetes control plane stores its desired state
+2026-12-13; B3 (`#53c`) and B4 (`#53d`) implemented 2026-12-14. The operator projects one
+`LiveContract` CRD object per spot, perpetual and option contract and writes
+one `MarketDataRegistration` per option contract and per active spot/perpetual
+engine deployment. A discovery-enabled market-data service no longer bakes the
+static symbol list, so a new spot/perp contract appears without a feed rollout.
+B3 adds the compact family `group` projection, per-family chain revisions and
+mutable phase/revision re-announcements. B4 adds the immutable settlement block,
+close-only/settling gates, tombstones/pruning and revision recovery; the
+optional B5 direct-etcd service remains design. The Kubernetes control plane stores its desired state
 in etcd and exposes it through the API server. The billboard is the normalized,
 watchable **live-contract** read model shared by spot, perpetual and options
 components.
@@ -259,14 +261,24 @@ omitted; options fill the derivation/expiry blocks.
   "grouping": {
     "group": "QQQ-261225",
     "underlying": "QQQ",
-    "expiry_ts": 1798156800000,
-    "chain_revision": 7
+    "expiry_ts": 1798156800000
   },
   "status": {
     "phase": "trading",
     "ready": true,
     "close_only": false,
     "message": "trading until 1798070100000",
+    "chain_revision": 43,
+    "group": {
+      "name": "QQQ-261225",
+      "underlying": "QQQ",
+      "expiry_ts": 1798156800000,
+      "phase": "trading",
+      "close_only": false,
+      "chain_revision": 7,
+      "contracts": 21,
+      "ready_contracts": 21
+    },
     "observed_revision": 42,
     "updated_at_ms": 1796815672000
   },
@@ -301,7 +313,7 @@ omitted; options fill the derivation/expiry blocks.
 | `grouping` | Chain/family key and the revision of the strike/expiry set |
 | `status.phase` | See the lifecycle below |
 | `settlement` | Null until settled; then an immutable record (price, timestamp, sources/quorum, evidence, ledger seq) |
-| `revision` | Monotonic per contract; B1 increments it only when the projected spec/status changes (unchanged reconciles are not written). Group/chain revision is #53c. |
+| `revision` | Monotonic per contract; B1 increments it only when the projected spec/status changes (unchanged reconciles are not written). `status.group.chainRevision` is the per-family revision (B3). |
 | `source` | Audit trail: owner, observed generation and the objects projected into this record |
 
 ### 5.2 Lifecycle
@@ -412,22 +424,28 @@ catalog plus engine/market-data/ledger observations once per reconcile.
   identity/readiness, the options ledger reference, grouping and phase for
   spot, perpetual and options. Options phase follows the replicated ledger
   status when available and the listing calendar otherwise. `risk`,
-  `settlement` and the spot/perp ledger status are schema-ready but remain
-  `null` until #53d/#53b wire the checkpoints/settlement facts. S3 populates
+  `settlement` is populated by B4 from the immutable options-ledger record;
+  `risk` and the spot/perp ledger status remain schema-ready/null. S3 populates
   `status.chain_revision` from `OptionLedgerService.status.chain.revision` and
   adds `status.family_shard` (name/phase/ready/replicas/children, where
-  `children` is engine processes per pod); a per-family group object remains
-  #53c.
+  `children` is engine processes per pod). B3 adds `status.group` with the
+  per-family phase/revision counts.
 - S3 (2026-12-12) annotates the reloadable `<cell>-targets` and
   `<system>-options-targets` files with a root `catalogRevision` and per-target
-  `phase`, `chainRevision` and `liveRevision`. The BFF, options-dispatcher and
+  `phase`, `chainRevision` and `liveRevision`. B3 (2026-12-14) adds a `groups`
+  array and a per-target `group`; `chainRevision` is the family revision from
+  `OptionChainExpiry.revision`. The BFF, options-dispatcher and
   options-ingestor log the revision and keep reloading by content hash, so a
-  new contract hot-adds without a rollout. Live: 146/146 targets annotated at
-  revision 364, one reload per process, four family shards (3 replicas,
-  20/42 per-pod children); idle reconciles produce no file change.
-- Retirement/tombstones and stale-object pruning remain #53d. B1 only creates
-  and updates current contracts; a deleted source contract leaves its last
-  read model until the tombstone slice lands.
+  new contract hot-adds without a rollout; the dispatcher skips a reload when
+  only the phase/revision annotation changed. Live S3 evidence: 146/146 targets
+  annotated at revision 364, one reload per process, four family shards (3
+  replicas, 20/42 per-pod children); idle reconciles produce no file change.
+- B4 (2026-12-14) projects the immutable options-ledger settlement record into
+  `status.settlement` and adds `status.tombstone` for delisted contracts. An
+  unchanged/conflicting settlement replay keeps the first record. A read model
+  whose source contract disappeared is tombstoned (or kept if already
+  tombstoned) and deleted after `retentionUntilMs`; the ledger settlement
+  history is never deleted.
 - Deployment order: apply `deploy/crds.yaml` (which adds `livecontracts.matching.io`)
   before rolling the operator image, because the operator lists every
   control-plane CRD during `load_view`.
@@ -514,12 +532,16 @@ changes. A new strike/expiry increments `chain_revision`; a phase change (`close
 is also a group revision so all consumers see it in one place. Do not put hundreds of full contract
 documents in one group object; store IDs or a strike window.
 
-**Current S3 shape:** the operator reuses the existing
-`OptionLedgerService.status.chain.revision` as the cell-wide options chain
-revision and copies it into every option `LiveContract.status.chain_revision`.
-The live target files carry that revision and each target's phase. A dedicated
-per-family group object and a consumer watch (instead of the reloadable file)
-remain #53c.
+**B3 shape (2026-12-14):** the operator keeps the
+`OptionLedgerService.status.chain.revision` cell counter for `catalogRevision`
+and adds a monotonic `OptionChainExpiry.revision` that increments only when
+that expiry's contract set, readiness or phase changes. Each option
+`LiveContract.status.group` carries the family revision, phase and close-only
+flag; the reloadable target files carry the same projection. The terminal
+re-seeds its chain only when the family revision or the structural target set
+changes; market data consumes the mutable phase on the registration. A
+standalone per-family object and a Kubernetes watch remain optional only if a
+consumer needs a dedicated watch.
 
 ### 7.7 Settlement and expiry
 
@@ -539,12 +561,20 @@ stays `expired`/`settling` with a failure reason and an alert; the ledger has no
 - **Contract hash:** the BFF/dispatcher compare `contract_hash` with the ledger contract before
   enabling a target.
 - **Revision gate:** a consumer that sees revision N waits until its cache has applied N before
-  serving reads or enabling writes. On reconnect, re-list and compare.
+  serving reads or enabling writes. On reconnect, re-list and compare. B4 makes the reloaded
+  target catalog monotonic: the BFF/dispatcher/ingestor ignore a lower `catalogRevision`, and
+  market-data discovery ignores a lower family chain revision or a phase regression at the same
+  revision.
 - **Readiness:** `ready` requires engine leader/quorum, feed ready, ledger contract applied and (for
-  risk products) a fresh checkpoint. A missing feed or ledger blocks new risk but not cancels or
-  expiry.
+  risk products) a fresh checkpoint. B4 also clears `ready` once the phase is close-only or later.
+  A missing feed or ledger blocks new risk but not cancels or expiry.
+- **Close-only/settling:** the options ledger refuses new-risk placements and risk-increasing
+  amends after close-only/settling or the last-trade cutoff; the BFF also rejects a non-reduce-only
+  placement from a close-only target before the ledger call. Reduce-only cancels/amends remain
+  available.
 - **Tombstones:** retirement is a status change plus a deletion timestamp/finalizer; history and
-  settlement are retained for the configured window.
+  settlement are retained for the configured window. B4's `status.tombstone` is immutable once
+  written.
 
 ---
 
@@ -615,8 +645,8 @@ already does) or a small billboard service, not direct clients in every process.
 | **B0** | Publish this design, fix the `ETCD_STORAGE.md` inventory and document current spot/perp/options registration | docs reviewed; key map matches live CRDs |
 | **B1** | Add `LiveContract` CRD as a read-only projection (operator writes) | spot/perp/option contracts appear with terms/engine/feed/ledger/phase; no consumer changes |
 | **B2** | Market data and BFF read the projection; add spot/perp `MarketDataRegistration` (**done #53b, 2026-12-13**) | new spot/perp contract appears without a feed/BFF rollout; feed-ready gate holds |
-| **B3** | Group/chain revision and phase in the projection; terminal/workers consume it | 500-strike chain refresh only on group revision; close-only/settling visible everywhere |
-| **B4** | Settlement/expiry block, tombstones and revision gates | restart at every phase; no new risk after close-only; settlement immutable |
+| **B3** (done #53c, 2026-12-14) | Group/chain revision and phase in the projection; terminal/workers consume it | 500-strike chain refresh only on group revision; close-only/settling visible everywhere |
+| **B4** (done #53d, 2026-12-14) | Settlement/expiry block, tombstones and revision gates | restart at every phase; no new risk after close-only; settlement immutable |
 | **B5** | Optional direct-etcd billboard service for non-Kubernetes | same JSON contract; no component has an etcd client |
 
 Regression tests: duplicate contract/registration, conflicting metadata, revision rollback,

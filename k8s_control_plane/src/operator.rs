@@ -33,13 +33,13 @@ use crate::crd::{self, CrdKind, DEFAULT_NAMESPACE, ObjectKey};
 use crate::metrics::Metrics;
 use crate::model::{
     CapacityBlock, Condition, DeploymentState, DeploymentStatus, LedgerServiceStatus, LiveContract,
-    MarketDataService, MarketDataSymbolStatus, OptionChainExpiry, OptionChainStatus,
-    OptionLedgerServiceStatus, OptionListingStatus, OrderSystemProduct, OrderSystemShardStatus,
-    OrderSystemStatus, PackingMode, PerpLedgerServiceStatus, Phase, PhaseStatus, Release,
-    ReleaseBlock, RouteState, RouteStatus, ShardClass, ShardNodeStatus, ShardRolloutStatus,
-    ShardStatus, ShardSymbolStatus, SymbolDeployment, SymbolRoute, SymbolShard, TradingSymbol,
-    TradingSymbolStatus, TradingTerminal, TradingTerminalStatus, desired_config_hash, dns_label,
-    option_expiry_phase,
+    LiveContractSettlement, LiveContractTombstone, MarketDataService, MarketDataSymbolStatus,
+    OptionChainExpiry, OptionChainStatus, OptionLedgerServiceStatus, OptionListingStatus,
+    OrderSystemProduct, OrderSystemShardStatus, OrderSystemStatus, PackingMode,
+    PerpLedgerServiceStatus, Phase, PhaseStatus, Release, ReleaseBlock, RouteState, RouteStatus,
+    ShardClass, ShardNodeStatus, ShardRolloutStatus, ShardStatus, ShardSymbolStatus,
+    SymbolDeployment, SymbolRoute, SymbolShard, TradingSymbol, TradingSymbolStatus,
+    TradingTerminal, TradingTerminalStatus, desired_config_hash, dns_label, option_expiry_phase,
 };
 use crate::options_chain;
 use crate::reconcile::MarketDataObservation;
@@ -1268,8 +1268,12 @@ async fn materialize_option_chains(
         let anchor = match resolve_chain_anchor(catalog, service).await {
             Ok(anchor) => anchor,
             Err(error) => {
-                warn!(service = %service.name, %error, "cannot resolve options chain anchor");
-                failed.insert(service.name.clone());
+                // The pricer that serves a live-index anchor is created by the
+                // same OptionLedgerService render. On a clean namespace it is
+                // not running yet, so this must be a retryable warning rather
+                // than a render failure: render the base service and retry the
+                // chain materialization on the next reconcile.
+                warn!(service = %service.name, %error, "cannot resolve options chain anchor; deferring chain materialization");
                 continue;
             }
         };
@@ -1810,7 +1814,7 @@ async fn project_live_contracts(
     option_ledger: &BTreeMap<String, OptionLedgerObservation>,
 ) -> Result<usize> {
     let now_ms = crate::store::now_epoch().saturating_mul(1_000);
-    let updates = crate::billboard::project(
+    let projection = crate::billboard::project_with_current(
         &view.catalog,
         observations,
         market_data,
@@ -1819,7 +1823,7 @@ async fn project_live_contracts(
         now_ms,
     );
     let mut writes = 0;
-    for update in updates {
+    for update in projection.updates {
         let namespace = namespace_or_default(&update.contract.namespace);
         let api = Api::<DynamicObject>::namespaced_with(
             client.clone(),
@@ -1850,6 +1854,88 @@ async fn project_live_contracts(
         )
         .await
         .with_context(|| format!("patch LiveContract {} status", update.contract.name))?;
+        writes += 1;
+    }
+    writes += prune_live_contracts(client, view, &projection.current, now_ms).await?;
+    Ok(writes)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TombstoneAction {
+    Delete,
+    Keep,
+    Mark,
+}
+
+/// Pure prune decision for an orphaned read model. A missing tombstone is
+/// added first, an active tombstone is kept, and an elapsed one is deleted.
+fn tombstone_action(status: &crate::model::LiveContractStatus, now_ms: u64) -> TombstoneAction {
+    match &status.tombstone {
+        Some(tombstone)
+            if tombstone.retention_until_ms != 0 && tombstone.retention_until_ms <= now_ms =>
+        {
+            TombstoneAction::Delete
+        }
+        Some(_) => TombstoneAction::Keep,
+        None => TombstoneAction::Mark,
+    }
+}
+
+/// Tombstone and later delete read models whose source contract is gone.
+/// Settlement/tombstone facts are preserved in the object until retention
+/// elapses; the ledger history is never touched (#53d).
+async fn prune_live_contracts(
+    client: &Client,
+    view: &CrdView,
+    current: &std::collections::BTreeSet<String>,
+    now_ms: u64,
+) -> Result<usize> {
+    let mut writes = 0;
+    for (name, contract) in &view.live_contracts {
+        if current.contains(name) {
+            continue;
+        }
+        let namespace = namespace_or_default(&contract.namespace);
+        let api = Api::<DynamicObject>::namespaced_with(
+            client.clone(),
+            namespace,
+            &CrdKind::LiveContract.api_resource(),
+        );
+        match tombstone_action(&contract.status, now_ms) {
+            TombstoneAction::Delete => {
+                match api.delete(name, &DeleteParams::default()).await {
+                    Ok(_) => writes += 1,
+                    Err(kube::Error::Api(error)) if error.code == 404 => {}
+                    Err(error) => {
+                        return Err(error)
+                            .with_context(|| format!("delete LiveContract {namespace}/{name}"));
+                    }
+                }
+                continue;
+            }
+            TombstoneAction::Keep => continue,
+            TombstoneAction::Mark => {}
+        }
+        // A source contract can disappear without ever reaching `Delisted`
+        // (manual deletion or an adoption bug). Keep a tombstone for the
+        // fallback retention window instead of silently losing the record.
+        let mut status = contract.status.clone();
+        status.tombstone = Some(LiveContractTombstone {
+            retired_at_ms: now_ms,
+            retention_until_ms: now_ms
+                .saturating_add(crate::billboard::DEFAULT_TOMBSTONE_RETENTION_MS),
+            reason: "source contract removed".to_string(),
+        });
+        status.revision = status.revision.saturating_add(1);
+        status.observed_revision = status.revision;
+        status.updated_at_ms = now_ms;
+        api.patch_status(
+            name,
+            &PatchParams::default(),
+            &Patch::Merge(json!({ "status": status })),
+        )
+        .await
+        .with_context(|| format!("tombstone LiveContract {namespace}/{name}"))?;
         writes += 1;
     }
     Ok(writes)
@@ -5453,11 +5539,26 @@ async fn rollout_option_ledger_services(client: &Client, catalog: &Catalog) -> R
 
 /// One console summary request per ledger cell. Returns `None` when the
 /// status listener is unreachable or the payload is malformed.
+struct OptionLedgerSummary {
+    contracts: std::collections::BTreeMap<u32, String>,
+    settlements: std::collections::BTreeMap<u32, LiveContractSettlement>,
+}
+
 async fn fetch_option_ledger_statuses(
     http: &reqwest::Client,
     service: &crate::model::OptionLedgerService,
     namespace: &str,
 ) -> Option<std::collections::BTreeMap<u32, String>> {
+    fetch_option_ledger_summary(http, service, namespace)
+        .await
+        .map(|summary| summary.contracts)
+}
+
+async fn fetch_option_ledger_summary(
+    http: &reqwest::Client,
+    service: &crate::model::OptionLedgerService,
+    namespace: &str,
+) -> Option<OptionLedgerSummary> {
     let console_url = format!(
         "http://{}-console.{namespace}.svc.cluster.local:{}/console/api/summary",
         dns_label(&service.name),
@@ -5468,6 +5569,10 @@ async fn fetch_option_ledger_statuses(
         return None;
     }
     let value: Value = response.json().await.ok()?;
+    parse_option_ledger_summary(&value)
+}
+
+fn parse_option_ledger_summary(value: &Value) -> Option<OptionLedgerSummary> {
     let contracts = value.get("contracts")?.as_array()?;
     let mut statuses = std::collections::BTreeMap::new();
     for contract in contracts {
@@ -5482,7 +5587,86 @@ async fn fetch_option_ledger_statuses(
             statuses.insert(id, status.to_string());
         }
     }
-    Some(statuses)
+    let mut settlements = std::collections::BTreeMap::new();
+    for record in value
+        .get("settlements")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+    {
+        let Some(contract) = record
+            .get("contract")
+            .or_else(|| record.get("contract_id"))
+            .and_then(Value::as_u64)
+            .and_then(|id| u32::try_from(id).ok())
+        else {
+            continue;
+        };
+        let price = json_decimal(
+            record
+                .get("settlement_price")
+                .or_else(|| record.get("price")),
+        );
+        if price.is_empty() {
+            continue;
+        }
+        let evidence = record
+            .get("evidence")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_string();
+        let (sources, quorum_bps) = parse_settlement_evidence(&evidence);
+        settlements.insert(
+            contract,
+            LiveContractSettlement {
+                price,
+                ts_ms: record
+                    .get("settlement_ts")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(0),
+                epoch: record.get("epoch").and_then(Value::as_u64).unwrap_or(0),
+                sources,
+                quorum_bps,
+                evidence,
+                ledger_seq: record
+                    .get("created_seq")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(0),
+            },
+        );
+    }
+    Some(OptionLedgerSummary {
+        contracts: statuses,
+        settlements,
+    })
+}
+
+fn json_decimal(value: Option<&Value>) -> String {
+    match value {
+        Some(Value::String(text)) => text.clone(),
+        Some(Value::Number(number)) => number.to_string(),
+        _ => String::new(),
+    }
+}
+
+/// The expiry worker encodes the accepted-source count/quorum and source
+/// labels in `evidence`; the ledger record itself stays compact.
+fn parse_settlement_evidence(evidence: &str) -> (Vec<String>, u32) {
+    let mut sources = Vec::new();
+    let mut quorum_bps = 0;
+    for part in evidence.split(';') {
+        if let Some(value) = part.strip_prefix("sources=") {
+            sources = value
+                .split('|')
+                .map(str::trim)
+                .filter(|source| !source.is_empty())
+                .map(str::to_string)
+                .collect();
+        } else if let Some(value) = part.strip_prefix("quorum_bps=") {
+            quorum_bps = value.trim().parse::<u32>().unwrap_or(0);
+        }
+    }
+    (sources, quorum_bps)
 }
 
 #[derive(Debug, Clone, Default)]
@@ -5497,6 +5681,8 @@ pub struct OptionLedgerObservation {
     pub symbol_ready: std::collections::BTreeMap<String, bool>,
     /// Replicated contract status from the ledger console summary.
     pub ledger_contracts: std::collections::BTreeMap<u32, String>,
+    /// Immutable expiry settlement records keyed by contract (#53d).
+    pub settlements: std::collections::BTreeMap<u32, LiveContractSettlement>,
     /// Running worker supervisor process names (`expiry-<shard>-<revision>`,
     /// `risk-<shard>`, dispatcher/ingestor/bridge).
     pub worker_processes: std::collections::BTreeSet<String>,
@@ -5564,8 +5750,9 @@ async fn observe_option_ledger_services(
         // One summary request per ledger cell gives the replicated contract
         // statuses; the compact chain projection uses them to gate `Settled`
         // and readiness (#56/D1b).
-        if let Some(statuses) = fetch_option_ledger_statuses(&http, service, namespace).await {
-            observation.ledger_contracts = statuses;
+        if let Some(summary) = fetch_option_ledger_summary(&http, service, namespace).await {
+            observation.ledger_contracts = summary.contracts;
+            observation.settlements = summary.settlements;
         }
         // Worker supervisors expose `/processes` on :9090 from their pod IPs.
         // The operator reaches them over the pod network; no Service is added.
@@ -5942,9 +6129,9 @@ fn option_contract_ready(
     engine_ready && feed_ready && ledger_ready && workers_ready
 }
 
-/// Compact `status.chain` projection. Revision increments only when the
-/// generated set or the ready/phase state changes, so consumers can poll it as
-/// a cheap "chain changed" signal.
+/// Compact `status.chain` projection. The cell `revision` increments only
+/// when the generated set or the ready/phase state changes, and each expiry
+/// carries its own revision (#53c) so a terminal can refresh one family.
 fn option_chain_status(
     catalog: &Catalog,
     service: &crate::model::OptionLedgerService,
@@ -5975,6 +6162,7 @@ fn option_chain_status(
                 contracts: 0,
                 ready: 0,
                 phase,
+                revision: 0,
             });
         entry.contracts += 1;
         if ready {
@@ -5984,7 +6172,27 @@ fn option_chain_status(
     if expiries.is_empty() {
         return None;
     }
+    let previous = service.status.chain.as_ref();
     let mut expiries: Vec<OptionChainExpiry> = expiries.into_values().collect();
+    for entry in &mut expiries {
+        let prior = previous.and_then(|chain| {
+            chain
+                .expiries
+                .iter()
+                .find(|candidate| candidate.expiry == entry.expiry)
+        });
+        let changed = prior.is_none_or(|prior| {
+            prior.expiry_ts != entry.expiry_ts
+                || prior.contracts != entry.contracts
+                || prior.ready != entry.ready
+                || prior.phase != entry.phase
+        });
+        entry.revision = if changed {
+            prior.map_or(1, |prior| prior.revision.saturating_add(1))
+        } else {
+            prior.map_or(0, |prior| prior.revision)
+        };
+    }
     expiries.sort_by_key(|expiry| expiry.expiry_ts);
     let next_listing_at_ms = service
         .spec
@@ -8863,6 +9071,7 @@ mod tests {
         assert_eq!(chain.total_contracts, 1);
         assert_eq!(chain.ready_contracts, 1);
         assert_eq!(chain.expiries.len(), 1);
+        assert_eq!(chain.expiries[0].revision, 1);
         assert!(chain.next_listing_at_ms > now);
         // The status must be byte-identical across reconciles while the phase
         // is unchanged; otherwise the operator's own status write re-triggers
@@ -8878,6 +9087,16 @@ mod tests {
                 .iter()
                 .any(|condition| condition.kind == "ChainReady" && condition.status == "True")
         );
+
+        // An unchanged family keeps both the cell and per-family revisions.
+        let mut stable = service.clone();
+        stable.status.chain = status.chain.clone();
+        let stable =
+            option_ledger_service_status(&catalog, &stable, &observation, &deployments, false)
+                .chain
+                .expect("stable chain");
+        assert_eq!(stable.revision, 1);
+        assert_eq!(stable.expiries[0].revision, 1);
 
         // A missing feed symbol keeps the date partial and bumps the revision.
         let mut partial = observation.clone();
@@ -8897,6 +9116,7 @@ mod tests {
         let chain = status.chain.unwrap();
         assert_eq!(chain.ready_contracts, 0);
         assert_eq!(chain.revision, 2);
+        assert_eq!(chain.expiries[0].revision, 2);
     }
 
     #[test]
@@ -8947,6 +9167,60 @@ mod tests {
         ));
         // A reachable ledger that no longer has the contract is the terminal
         // ring archive path; only a calendar Delisted qualifies.
+    }
+
+    #[test]
+    fn option_ledger_summary_projects_the_immutable_settlement_block() {
+        let value = json!({
+            "contracts": [{"contract_id": 1, "status": "Settled"}],
+            "settlements": [{
+                "contract": 1,
+                "epoch": 2,
+                "settlement_price": "600.5",
+                "settlement_ts": 1_798_243_200_000u64,
+                "evidence": "accepted=2;quorum_bps=50;ts=1798243200000;sources=venue-a|venue-b",
+                "created_seq": 77
+            }]
+        });
+        let summary = parse_option_ledger_summary(&value).expect("summary");
+        assert_eq!(
+            Some("Settled"),
+            summary.contracts.get(&1).map(String::as_str)
+        );
+        let settlement = summary.settlements.get(&1).expect("settlement");
+        assert_eq!("600.5", settlement.price);
+        assert_eq!(2, settlement.epoch);
+        assert_eq!(1_798_243_200_000, settlement.ts_ms);
+        assert_eq!(50, settlement.quorum_bps);
+        assert_eq!(77, settlement.ledger_seq);
+        assert_eq!(
+            vec!["venue-a".to_string(), "venue-b".to_string()],
+            settlement.sources
+        );
+    }
+
+    #[test]
+    fn orphaned_live_contract_tombstones_are_kept_then_deleted() {
+        use crate::model::LiveContractStatus;
+        use crate::model::LiveContractTombstone;
+
+        assert_eq!(
+            TombstoneAction::Mark,
+            tombstone_action(&LiveContractStatus::default(), 1_000)
+        );
+        let mut status = LiveContractStatus {
+            tombstone: Some(LiveContractTombstone {
+                retired_at_ms: 500,
+                retention_until_ms: 2_000,
+                reason: "delisted".to_string(),
+            }),
+            ..LiveContractStatus::default()
+        };
+        assert_eq!(TombstoneAction::Keep, tombstone_action(&status, 1_999));
+        assert_eq!(TombstoneAction::Delete, tombstone_action(&status, 2_000));
+        // A zero retention means the caller has not set a window; keep it.
+        status.tombstone.as_mut().unwrap().retention_until_ms = 0;
+        assert_eq!(TombstoneAction::Keep, tombstone_action(&status, u64::MAX));
     }
 
     #[test]

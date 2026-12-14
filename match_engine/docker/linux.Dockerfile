@@ -6,7 +6,7 @@
 
 # syntax=docker/dockerfile:1
 
-FROM rust:1.93-bookworm AS toolchain
+FROM rust:1.93-bookworm@sha256:7c4ae649a84014c467d79319bbf17ce2632ae8b8be123ac2fb2ea5be46823f31 AS toolchain
 
 RUN apt-get update \
     && apt-get install -y --no-install-recommends \
@@ -33,7 +33,7 @@ COPY . .
 
 RUN cargo build --manifest-path Cargo.toml --release --bin matchengine-raft
 
-FROM debian:bookworm-slim AS runtime
+FROM debian:bookworm-slim@sha256:e67eeead736ff7bbe258ef088bff683635c561b1fcfefad0806c1df4ab49ce0e AS runtime
 
 RUN apt-get update \
     && apt-get install -y --no-install-recommends \

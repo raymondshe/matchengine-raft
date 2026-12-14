@@ -7,7 +7,10 @@ publish = false
 [workspace]
 
 [dependencies]
-actix-web = "4.22.0"
+# No Actix HTTP/2 or cookie support: the JSON edge is HTTP/1.1 and WebSockets
+# use the separate actix-ws crate. Actix defaults would pull in h2 0.3 and
+# cookie 0.16, which carry open RustSec advisories.
+actix-web = { version = "4.22.0", default-features = false, features = ["macros", "unicode"] }
 actix-ws = "0.4.1"
 anyhow = "1.0.105"
 async-nats = { version = "0.53.0", default-features = false, features = ["jetstream", "kv"] }

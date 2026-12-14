@@ -1032,9 +1032,12 @@ async function api(path, options) {
   const body = await response.json().catch(() => ({}));
   if (!response.ok) {
     const issues = (body.issues || []).map((i) => i.code + ": " + i.message).join("; ");
-    const error = new Error(body.message || body.error || ("HTTP " + response.status) + (issues ? " — " + issues : ""));
+    const requestId = body.requestId || response.headers.get("x-request-id") || "";
+    const suffix = requestId ? " [request " + requestId + "]" : "";
+    const error = new Error((body.message || body.error || ("HTTP " + response.status) + (issues ? " — " + issues : "")) + suffix);
     error.code = body.error || ("http_" + response.status);
     error.status = response.status;
+    error.requestId = requestId;
     throw error;
   }
   return body;
@@ -3232,9 +3235,12 @@ async function submitDrop(event) {
 async function loadAudit() {
   try {
     const body = await api("/api/v1/audit?limit=8");
-    $("auditList").innerHTML = (body.items || []).map((entry) =>
-      `<li>${esc(new Date(entry.at * 1000).toLocaleTimeString())} ${esc(entry.action)} ${esc(entry.target)}</li>`).join("")
-      || `<li>no entries</li>`;
+    $("auditList").innerHTML = (body.items || []).map((entry) => {
+      const request = entry.requestId
+        ? ` <span title="${esc(entry.requestId)}">#${esc(entry.requestId.slice(0, 8))}</span>`
+        : "";
+      return `<li>${esc(new Date(entry.at * 1000).toLocaleTimeString())} ${esc(entry.action)} ${esc(entry.target)}${request}</li>`;
+    }).join("") || `<li>no entries</li>`;
   } catch (_) { /* audit is optional */ }
 }
 

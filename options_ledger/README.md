@@ -342,8 +342,11 @@ options-ingestor --ledger-addr 127.0.0.1:7200 \
 The control plane renders a reloadable `targets.json` and passes `--targets
 /etc/options/targets.json` to both workers. They reconcile it on a content hash, so a new daily
 date adds a lane without rolling either Deployment; a removed target stops its lane. The operator
-annotates the file with a root `catalogRevision` and per-target `phase`, `chainRevision` and
-`liveRevision` from its `LiveContract` projection; the reload log prints the catalog revision. The
+annotates the file with a root `catalogRevision`, a `groups` array and per-target `group`, `phase`,
+`chainRevision` and `liveRevision` from its `LiveContract` projection; `chainRevision` is the
+family revision from `OptionChainExpiry.revision`, and the reload log prints the catalog revision.
+The dispatcher skips a reload when only the phase/revision annotation changed; the ingestor
+re-keys only a lane whose engine/contract mapping changed. The
 ingestor also retries a target whose contract has not been bootstrapped yet on every reload tick,
 so a slow ledger bootstrap does not strand the date. Generated entries use `engineId: 0`; the
 cursor is keyed by `(target, engineId)`, so every target still has an independent cursor.

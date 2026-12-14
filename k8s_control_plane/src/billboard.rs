@@ -13,10 +13,11 @@ use std::collections::BTreeMap;
 
 use crate::model::{
     DeploymentState, LiveContract, LiveContractEngine, LiveContractEngineMember, LiveContractFeed,
-    LiveContractGrouping, LiveContractLedger, LiveContractPhase, LiveContractSource,
-    LiveContractSpec, LiveContractStatus, LiveContractTerms, LiveProduct, MarketDataService,
-    OptionExpirySpec, OptionLedgerService, Phase, RouteState, SymbolDeployment, SymbolShard,
-    TradingSymbol, dns_label, option_expiry_phase,
+    LiveContractGroup, LiveContractGrouping, LiveContractLedger, LiveContractPhase,
+    LiveContractSource, LiveContractSpec, LiveContractStatus, LiveContractTerms,
+    LiveContractTombstone, LiveProduct, MarketDataService, OptionExpirySpec, OptionLedgerService,
+    Phase, RouteState, SymbolDeployment, SymbolShard, TradingSymbol, dns_label,
+    option_expiry_phase,
 };
 use crate::operator::{Observations, OptionLedgerObservation};
 use crate::reconcile::MarketDataObservation;
@@ -31,6 +32,14 @@ pub struct LiveContractUpdate {
     pub spec_changed: bool,
 }
 
+/// One projection pass: changed documents plus the current contract names.
+pub struct Projection {
+    pub updates: Vec<LiveContractUpdate>,
+    /// Names of every contract the catalog still projects. Existing read
+    /// models outside this set are tombstoned/pruned (#53d).
+    pub current: std::collections::BTreeSet<String>,
+}
+
 /// Project every live contract, returning only new or changed documents.
 pub fn project(
     catalog: &Catalog,
@@ -40,8 +49,30 @@ pub fn project(
     existing: &BTreeMap<String, LiveContract>,
     now_ms: u64,
 ) -> Vec<LiveContractUpdate> {
+    project_with_current(
+        catalog,
+        observations,
+        market_data,
+        option_ledger,
+        existing,
+        now_ms,
+    )
+    .updates
+}
+
+/// Project every live contract and return the current catalog name set.
+pub fn project_with_current(
+    catalog: &Catalog,
+    observations: &Observations,
+    market_data: &BTreeMap<String, MarketDataObservation>,
+    option_ledger: &BTreeMap<String, OptionLedgerObservation>,
+    existing: &BTreeMap<String, LiveContract>,
+    now_ms: u64,
+) -> Projection {
     let mut updates = Vec::new();
+    let mut current = std::collections::BTreeSet::new();
     let mut push = |next: LiveContract| {
+        current.insert(next.name.clone());
         if let Some(update) = diff_against(next, existing, now_ms) {
             updates.push(update);
         }
@@ -128,7 +159,7 @@ pub fn project(
                     contract: binding.contract,
                 }),
                 grouping: LiveContractGrouping {
-                    group: family,
+                    group: family.clone(),
                     underlying: underlying.spec.code.clone(),
                     expiry_ts: Some(expiry.spec.expiry_ts),
                 },
@@ -155,9 +186,43 @@ pub fn project(
                 },
                 created_at_ms: 0,
             };
+            let chain_revision = service
+                .status
+                .chain
+                .as_ref()
+                .map_or(0, |chain| chain.revision);
+            let chain_entry = service.status.chain.as_ref().and_then(|chain| {
+                chain
+                    .expiries
+                    .iter()
+                    .find(|entry| entry.expiry == expiry.name)
+            });
+            let chain_phase = chain_entry.map(|entry| phase_from_chain(entry.phase));
+            let group_phase = if phase_is_closed(phase) || chain_phase.is_some_and(phase_is_closed)
+            {
+                latest_phase(phase, chain_phase.unwrap_or(phase))
+            } else {
+                phase
+            };
+            let group = LiveContractGroup {
+                name: family.clone(),
+                underlying: underlying.spec.code.clone(),
+                expiry_ts: Some(expiry.spec.expiry_ts),
+                phase: group_phase,
+                close_only: phase_is_closed(group_phase),
+                chain_revision: chain_entry
+                    .map(|entry| entry.revision)
+                    .filter(|revision| *revision > 0)
+                    .unwrap_or(chain_revision),
+                contracts: chain_entry.map_or(1, |entry| entry.contracts),
+                ready_contracts: chain_entry.map_or(
+                    u32::from(engine_ready && feed_ready && contract_applied),
+                    |entry| entry.ready,
+                ),
+            };
             let status = LiveContractStatus {
                 phase,
-                ready: engine_ready && feed_ready && contract_applied,
+                ready: engine_ready && feed_ready && contract_applied && !phase_is_closed(phase),
                 close_only: phase == LiveContractPhase::CloseOnly,
                 message: reason,
                 engine_ready,
@@ -167,14 +232,19 @@ pub fn project(
                 feed_observed_at_ms: now_ms,
                 ledger_applied_seq: None,
                 contract_applied,
-                chain_revision: service
-                    .status
-                    .chain
-                    .as_ref()
-                    .map_or(0, |chain| chain.revision),
+                chain_revision,
+                group: Some(group),
                 family_shard: family_shard_status(catalog, shard),
                 risk: None,
-                settlement: None,
+                settlement: option_ledger
+                    .get(&service.name)
+                    .and_then(|observation| observation.settlements.get(&binding.contract))
+                    .cloned(),
+                tombstone: (phase == LiveContractPhase::Delisted).then(|| LiveContractTombstone {
+                    retired_at_ms: now_ms,
+                    retention_until_ms: option_retention_until(service, &expiry.spec, now_ms),
+                    reason: "delisted".to_string(),
+                }),
                 ..LiveContractStatus::default()
             };
             push(LiveContract {
@@ -261,6 +331,11 @@ pub fn project(
             feed_ready,
             history_ready: false,
             feed_observed_at_ms: now_ms,
+            tombstone: (phase == LiveContractPhase::Delisted).then(|| LiveContractTombstone {
+                retired_at_ms: now_ms,
+                retention_until_ms: now_ms.saturating_add(DEFAULT_TOMBSTONE_RETENTION_MS),
+                reason: "deployment or route disabled".to_string(),
+            }),
             ..LiveContractStatus::default()
         };
         push(LiveContract {
@@ -340,6 +415,11 @@ pub fn project(
                 feed_ready,
                 history_ready: false,
                 feed_observed_at_ms: now_ms,
+                tombstone: (phase == LiveContractPhase::Delisted).then(|| LiveContractTombstone {
+                    retired_at_ms: now_ms,
+                    retention_until_ms: now_ms.saturating_add(DEFAULT_TOMBSTONE_RETENTION_MS),
+                    reason: "deployment disabled".to_string(),
+                }),
                 ..LiveContractStatus::default()
             };
             push(LiveContract {
@@ -351,7 +431,7 @@ pub fn project(
         }
     }
     updates.sort_by(|left, right| left.contract.name.cmp(&right.contract.name));
-    updates
+    Projection { updates, current }
 }
 
 fn diff_against(
@@ -367,6 +447,31 @@ fn diff_against(
         status.observed_revision = previous.status.observed_revision;
         status.updated_at_ms = previous.status.updated_at_ms;
         status.feed_observed_at_ms = previous.status.feed_observed_at_ms;
+        // Settlement and retirement facts are immutable once written. A
+        // delayed/replayed projection cannot replace them; a mismatch keeps the
+        // first record and leaves a visible message (#53d).
+        let settlement_conflict = match (&previous.status.settlement, &status.settlement) {
+            (Some(previous), Some(next)) => previous != next,
+            _ => false,
+        };
+        status.settlement = previous
+            .status
+            .settlement
+            .clone()
+            .or(status.settlement.take());
+        status.tombstone = previous
+            .status
+            .tombstone
+            .clone()
+            .or(status.tombstone.take());
+        if settlement_conflict {
+            let seq = status
+                .settlement
+                .as_ref()
+                .map(|settlement| settlement.ledger_seq)
+                .unwrap_or(0);
+            status.message = format!("settlement mismatch; keeping immutable ledger_seq {seq}");
+        }
         let feed_changed = status.feed_ready != previous.status.feed_ready
             || status.history_ready != previous.status.history_ready;
         let status_changed = status != previous.status;
@@ -694,6 +799,57 @@ fn option_phase_message(spec: &OptionExpirySpec, phase: &Phase, now_ms: u64) -> 
     }
 }
 
+fn phase_from_chain(phase: Phase) -> LiveContractPhase {
+    match phase {
+        Phase::Listed => LiveContractPhase::Ready,
+        Phase::Trading => LiveContractPhase::Trading,
+        Phase::CloseOnly => LiveContractPhase::CloseOnly,
+        Phase::Expired => LiveContractPhase::Expired,
+        Phase::Settling => LiveContractPhase::Settling,
+        Phase::Settled => LiveContractPhase::Settled,
+        Phase::Delisted => LiveContractPhase::Delisted,
+        _ => LiveContractPhase::Ready,
+    }
+}
+
+/// The more restrictive of two lifecycle phases. A family stays close-only or
+/// settling until every contract leaves that phase.
+fn latest_phase(left: LiveContractPhase, right: LiveContractPhase) -> LiveContractPhase {
+    fn rank(phase: LiveContractPhase) -> u8 {
+        match phase {
+            LiveContractPhase::Announced => 0,
+            LiveContractPhase::Initializing => 1,
+            LiveContractPhase::FeedPending => 2,
+            LiveContractPhase::Ready => 3,
+            LiveContractPhase::Trading => 4,
+            LiveContractPhase::CloseOnly => 5,
+            LiveContractPhase::Expired => 6,
+            LiveContractPhase::Settling => 7,
+            LiveContractPhase::Settled => 8,
+            LiveContractPhase::Delisted => 9,
+            LiveContractPhase::Failed => 10,
+        }
+    }
+    if rank(left) >= rank(right) {
+        left
+    } else {
+        right
+    }
+}
+
+/// Phases in which new risk must be refused.
+fn phase_is_closed(phase: LiveContractPhase) -> bool {
+    matches!(
+        phase,
+        LiveContractPhase::CloseOnly
+            | LiveContractPhase::Expired
+            | LiveContractPhase::Settling
+            | LiveContractPhase::Settled
+            | LiveContractPhase::Delisted
+            | LiveContractPhase::Failed
+    )
+}
+
 fn phase_from_ledger(status: &str) -> Option<Phase> {
     match status.trim().to_ascii_lowercase().as_str() {
         "listed" => Some(Phase::Listed),
@@ -806,6 +962,26 @@ fn perp_terms(symbol: &TradingSymbol, market: &crate::model::PerpMarket) -> Live
         stp: Some(symbol.spec.stp.as_str().to_string()),
         volume_unit: Some("base".to_string()),
     }
+}
+
+/// Fallback tombstone retention for products without a listing calendar.
+pub const DEFAULT_TOMBSTONE_RETENTION_MS: u64 = 7 * 86_400_000;
+
+fn option_retention_until(
+    service: &OptionLedgerService,
+    expiry: &OptionExpirySpec,
+    now_ms: u64,
+) -> u64 {
+    let keep_days = service
+        .spec
+        .listing
+        .as_ref()
+        .map_or(7, |listing| listing.retention.keep_expired_days);
+    expiry
+        .settlement_ts
+        .saturating_add(expiry.settlement_delay_ms)
+        .saturating_add(u64::from(keep_days).saturating_mul(86_400_000))
+        .max(now_ms)
 }
 
 fn option_family(code: &str, expiry: &str) -> String {

@@ -412,6 +412,7 @@ spec:
             - --storage.tsdb.path=/prometheus
             - --storage.tsdb.retention.time=7d
             - --web.external-url=http://prometheus.match-eu-1.example
+            - --web.enable-lifecycle
           ports:
             - name: http
               containerPort: 9090

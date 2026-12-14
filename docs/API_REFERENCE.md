@@ -18,7 +18,7 @@ Deep dives:
 
 The engine's internal Actix/gRPC API is documented separately in [`API.md`](./API.md). The product APIs below are the browser/partner-facing surface and never require direct access to an engine or ledger port.
 
-Status: current implementation, 2026-12-13. Spot/perp publish balances and match events over one `/demo/api/private/stream` desk socket (`/demo/api/private/assets` remains the wallet-only balance socket); options has the complete private `/private/stream` user-data stream. A page keeps one public `/md/ws` (or the `/mdopt/ws` options-cell fallback) and one private socket; only the live browser tab holds them. The demo BFF trusts `user_id` for spot/perp, so a production gateway must supply authentication and authorization. Binance compatibility is subset/projection-based, not drop-in; read [§9](#9-compatibility-summary-and-gaps) before pointing a Binance SDK at these endpoints.
+Status: current implementation, 2026-12-14. Spot/perp publish balances and match events over one `/demo/api/private/stream` desk socket (`/demo/api/private/assets` remains the wallet-only balance socket); options has the complete private `/private/stream` user-data stream. A page keeps one public `/md/ws` (or the `/mdopt/ws` options-cell fallback) and one private socket; only the live browser tab holds them. The demo BFF trusts `user_id` for spot/perp, so a production gateway must supply authentication and authorization. Binance compatibility is subset/projection-based, not drop-in; read [§9](#9-compatibility-summary-and-gaps) before pointing a Binance SDK at these endpoints.
 
 Contents: [Topology](#1-topology-and-target-selection) · [Conventions](#2-common-conventions) · [Spot](#3-spot-bff) · [Perpetual](#4-perpetual-bff) · [Options](#5-options-bff) · [Public WS](#6-public-market-data-websocket) · [Private WS](#7-private-user-data-websocket-options-and-assets) · [Limits](#8-limits-and-failure-behavior) · [Compatibility](#9-compatibility-summary-and-gaps)
 
@@ -64,6 +64,32 @@ order-entry BFF  ──gRPC──►  spot ledger / perp ledger / options ledger
 
 The BFF and market data are the only services a browser or external client should call. Engine and
 ledger ports are internal trusted-service endpoints.
+
+### 1.2 Live target metadata
+
+`/demo/api/backends` and the `backends` block of `/demo/api/state` carry the operator's
+`LiveContract` projection on every target. Spot/perp targets use the same fields; options targets
+add the family projection used to gate a chain refresh:
+
+| Field | Product | Meaning |
+|---|---|---|
+| `phase` | all | `trading`, `close_only`, `settling`, `expired`, `settled`, `delisted`, … |
+| `chain_revision` | options | Monotonic per-family chain revision; the terminal re-seeds the chain only when it changes |
+| `group` | options | LiveContract family name (`QQQ-261225`) |
+
+Every field is omitted when empty/zero, so a target file that predates the `LiveContract`
+projection serializes without them and the consumer keeps the legacy behaviour. The options target
+catalog also carries a root `catalogRevision` (monotonic across reloads) and per-family
+`chainRevision`; the BFF, dispatcher and ingestor reject a reverted catalog revision.
+
+An options target in `close_only`, `settling`, `expired`, `settled` or `delisted` is close-only for
+new risk: the BFF returns `400 options_contract_not_trading` for a non-reduce-only placement before
+it reserves collateral or writes an intent. Cancels and reduce-only orders remain available. The
+`feed_pending` (market data not ready) is also allowed: the engine and ledger are live, and the
+ledger's replicated close-only/last-trade gate remains authoritative (a short still needs a fresh
+mark). `announced`/`initializing` (no active deployment, engine not ready or ledger contract not
+applied) remain non-tradeable. Spot/perp targets carry `phase` as metadata only; their risk gates
+are the ledger/perp-ledger checks.
 
 ---
 
@@ -408,7 +434,9 @@ Place ticket:
 ```
 
 A buy holds `price × multiplier × volume` premium plus fee; a sell holds stress IM plus fee and
-requires a fresh risk epoch/checkpoint. Response `202`:
+requires a fresh risk epoch/checkpoint. A non-reduce-only placement is rejected with
+`400 options_contract_not_trading` when the target's projected `phase` is close-only/settling or
+the ledger contract is not accepting new risk; reduce-only cancels/orders continue. Response `202`:
 
 ```json
 {
@@ -749,7 +777,10 @@ Failure rules:
 - A durable intent (`202`) survives a BFF or dispatcher restart; poll `status_url` and retry with the
   **same** client key.
 - A `400` before a ledger reservation consumes no sequence and creates no order.
-- A stale options mark disables new risk but keeps cancels/ reduce-only paths available.
+- A close-only/settling options target rejects a non-reduce-only placement with
+  `400 options_contract_not_trading` before reserving premium/IM; cancels and reduce-only orders
+  remain.
+- A stale options mark disables new risk but keeps cancels/reduce-only paths available.
 - A perp risk-increasing order on a stale/unhealthy mark or an out-of-band price is rejected before
   the ledger reservation; reduce-only orders skip the mark gate.
 - A rejected amend releases its delta; a cancel stays pending until a terminal event.

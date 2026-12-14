@@ -25,7 +25,7 @@ per underlying/capacity bucket runs one single-symbol engine child per contract 
 contract group has one voter per pod. Adding/removing a daily-expiry contract updates
 `processes.json` and starts/stops one child per pod, with no pod restart and no multi-book engine
 change. Dedicated shards remain for hot/single contracts. S1/S2, the risk/expiry worker
-supervisors and the S3 LiveContract-driven target catalog are implemented and live; S4/S5 remain
+supervisors, the S3 LiveContract-driven target catalog, the S4 readiness/add/remove/roll drills and the S5 rotation/failure/rollback drills are implemented and live
 (§2.2 and `TODO.md`). The live QQQ chain runs
 82 contracts in one 3-pod family shard. The full comparison is in
 [`OPTIONS_ENGINE_GROUPING.md`](./OPTIONS_ENGINE_GROUPING.md).
@@ -264,18 +264,34 @@ per pod. The remaining slices are:
 
 - **S3 (implemented 2026-12-12)** — `LiveContract`-driven dynamic target catalog. The operator
   annotates the reloadable `<cell>-targets` and `<system>-options-targets` files with a root
-  `catalogRevision` and per-target `phase`, `chainRevision` and `liveRevision` from the
-  LiveContract projection. The BFF/dispatcher/ingestor parse the revision and keep reloading by
-  content hash, so a new strike hot-adds without a rollout. `LiveContract.status.chain_revision`
-  is sourced from `OptionLedgerService.status.chain.revision`, and `status.family_shard` carries
-  the supervisor shard name, phase, readiness, replica count and per-pod child count.
+  `catalogRevision`, a `groups` array and per-target `group`, `phase`, `chainRevision` and
+  `liveRevision` from the LiveContract projection. The BFF/dispatcher/ingestor parse the revision
+  and keep reloading by content hash, so a new strike hot-adds without a rollout. #53c (2026-12-14)
+  adds the per-family `OptionChainExpiry.revision` and `LiveContract.status.group`; the terminal
+  re-seeds a chain only on that family revision, and the dispatcher skips an annotation-only file
+  change. `LiveContract.status.chain_revision` remains the cell revision from
+  `OptionLedgerService.status.chain.revision`, and `status.family_shard` carries the supervisor
+  shard name, phase, readiness, replica count and per-pod child count.
   Live evidence (2026-12-12): 146/146 targets annotated at `catalogRevision` 364 across four
   family shards; the BFF, dispatcher and ingestor each logged exactly one revision-364 reload and
   no reload on idle reconciles, so an unchanged projection costs nothing and a new contract only
-  changes the file. The add/remove/drain drill remains S4.
-- **S4** family-shard readiness, add/remove/drain and upgrade drills (the operator's supervisor
-  rollout gate must continue while a new child group is still unformed).
-- **S5** live multi-expiry QQQ rotation and failure/rollback evidence.
+  changes the file.
+- **S4 (done 2026-12-14)** family-shard readiness, add/remove/drain and one-pod roll drills. The
+  live quickstart `quick-options-261214` shard passed all four phases via
+  `scripts/options-supervisor-drills.sh`: sample contracts were 3/3 with a leader and ready
+  `LiveContract`; a temporary contract started on all pods while existing contracts kept quorum;
+  removal drained the child and restored the process set; pods 2/1/0 were replaced one at a time
+  while every sample kept a leader and >=2 voters and returned to 3/3 before the next pod. The
+  drill also fixed a discovered-symbol stop bug: `TaskGuard::disarm` makes a per-symbol feed stop a
+  controlled drain instead of a critical market-data failure, so add/remove no longer restarts the
+  market-data process.
+- **S5 (done 2026-12-14)** live multi-expiry QQQ rotation and failure/rollback evidence. The
+  quickstart cell rotated `liveExpiries` 3 -> 4, materialized `qqq-261217` with 42/42 contracts,
+  grew the BFF catalog 4 -> 5 expiries and kept every pre-existing pod un-restarted; rollback
+  removed the date's bindings/CRs/shard, returned the chain and BFF to 4 expiries and kept the
+  existing dates ready. An invalid strike spacing raised the plan conflict
+  `invalid_strike_spacing`, left the chain at 4 expiries and was restored without a partial date.
+  Drill: `scripts/options-expiry-rotation-drills.sh failure|add|rollback|status`.
 
 `deploy/options-qqq.yaml` is the supervisor full-chain reference.
 
@@ -629,7 +645,7 @@ order, not the current working ranks.
    (`Trading → CloseOnly → Expired → Settling → Settled → Delisted`) and the cell status mirrors
    each contract phase. Gate: create/load/settle a contract; invalid terms rejected; replay
    identical.
-2. **Contract-family supervisor (S1/S2 implemented and live; S3 implemented; S4/S5 open)** — the control plane
+2. **Contract-family supervisor (S1–S5 implemented and live)** — the control plane
    resolves each `OptionSeries` to a single-symbol `TradingSymbol`/`SymbolShard` and supports both
    dedicated shards and the packed family shard; it rejects duplicate contract/target/series and
    renders the options cell/workers and bootstraps the contract/risk policy. The family shard keeps
@@ -645,7 +661,7 @@ order, not the current working ranks.
    Gate: add/remove a strike without restarting other children; all contracts survive one pod
    loss with 2/3 quorum; registration + ready ack; graceful child SIGTERM; matching smoke tests
    pass with no engine state-machine change. **S1/S2 and the risk/expiry worker supervisors are
-   live; S3 is implemented; S4/S5 remain** and are tracked in §2.2 and `TODO.md`.
+   live; S1–S5 are implemented** and tracked in §2.2 and `TODO.md`.
 3. **Market-data discovery** — register/retire protocol, dynamic symbol runtime, feed/WS catalogue,
    history child tables and writer Lease, ready ack and quarantine. Gate: add a contract without a
    restart; first trade/depth/bar captured; service restart rediscovers; retire keeps history.

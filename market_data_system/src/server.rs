@@ -746,11 +746,6 @@ pub async fn start_with_snapshot_requesters(
             config.mark_nats_url.clone(),
             stop_rx.clone(),
         ));
-        tokio::spawn(crate::options_lifecycle::run(
-            symbols.clone(),
-            registry.clone(),
-            stop_rx.clone(),
-        ));
     }
 
     let dynamic_admin = Arc::new(DynamicSymbolAdmin {
@@ -784,6 +779,15 @@ pub async fn start_with_snapshot_requesters(
         None
     };
     let discovery_state = discovery.as_ref().map(discovery::DiscoveryRuntime::state);
+    let lifecycle_discovery = discovery_state.clone();
+    if config.options_mark.is_some() {
+        tokio::spawn(crate::options_lifecycle::run(
+            symbols.clone(),
+            lifecycle_discovery,
+            registry.clone(),
+            stop_rx.clone(),
+        ));
+    }
 
     let state = AppState {
         config: config.clone(),
@@ -914,27 +918,28 @@ async fn info(state: Data<AppState>) -> HttpResponse {
             .into_iter()
             .filter_map(|name| {
                 let runtime = map.get(name)?;
-                let (discovery_state, history_ready) = state
+                let (discovery_state, history_ready, registration) = state
                     .discovery
                     .as_ref()
                     .map(|discovery| {
+                        let symbol_state = discovery.symbol_state(&runtime.spec.symbol);
                         (
-                            discovery
-                                .symbol_state(&runtime.spec.symbol)
-                                .map(|(state, _)| state),
+                            symbol_state.as_ref().map(|(state, _)| *state),
                             discovery.history_ready(&runtime.spec.symbol),
+                            symbol_state.map(|(_, meta)| meta),
                         )
                     })
-                    .unwrap_or((None, None));
+                    .unwrap_or((None, None, None));
+                let registration = registration.or_else(|| runtime.registration.clone());
                 Some(json!({
                     "symbol": runtime.spec.symbol,
                     "symbol_id": runtime.spec.symbol_id,
                     "base_asset": runtime.spec.base_asset,
                     "quote_asset": runtime.spec.quote_asset,
-                    "discovered": runtime.registration.is_some(),
+                    "discovered": registration.is_some(),
                     "state": discovery_state,
                     "history_ready": history_ready,
-                    "registration": runtime.registration,
+                    "registration": registration,
                 }))
             })
             .collect()
@@ -1033,6 +1038,8 @@ async fn ready(state: Data<AppState>) -> HttpResponse {
                     "state": discovery_state,
                     "history_ready": history_ready,
                     "snapshot_seen": shared.snapshot_seen,
+                    "source_generation": shared.source_generation,
+                    "source_ready": shared.source_ready,
                     "depth_stale": shared.depth_stale,
                     "semantic_error": shared.semantic_error.as_deref(),
                     "heartbeat_fresh": shared
@@ -1268,6 +1275,8 @@ async fn metrics(state: Data<AppState>) -> HttpResponse {
                 "state": discovery_state,
                 "registration_id": runtime.registration.as_ref().map(|meta| &meta.registration_id),
                 "snapshot_seen": shared.snapshot_seen,
+                "source_generation": shared.source_generation,
+                "source_ready": shared.source_ready,
                 "depth_stale": shared.depth_stale,
                 "last_ts_ms": shared.last_ts_ms,
                 "event_watermark_ms": shared.event_watermark_ms,

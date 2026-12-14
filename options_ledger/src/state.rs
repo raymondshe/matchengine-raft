@@ -422,6 +422,14 @@ impl OptionState {
         self.settlements.get(&contract).cloned()
     }
 
+    /// Immutable expiry settlement records for the read-only console/operator
+    /// projection (#53d). The map already keeps one record per contract.
+    pub fn settlements_view(&self) -> Vec<ExpirySettlement> {
+        let mut rows: Vec<ExpirySettlement> = self.settlements.values().cloned().collect();
+        rows.sort_by_key(|record| record.contract);
+        rows
+    }
+
     pub fn settlement_record(
         &self,
         contract: ContractId,
@@ -2413,7 +2421,7 @@ impl OptionState {
         order_id: OrderId,
         new_price: Fixed,
         new_volume: Fixed,
-        _now_ms: u64,
+        now_ms: u64,
         seq: u64,
     ) -> Result<OptionOutcome, OptionErrorCode> {
         let order = self
@@ -2432,6 +2440,17 @@ impl OptionState {
             .get(&order.contract)
             .ok_or(OptionErrorCode::UnknownContract)?
             .clone();
+        // An amend can increase price/volume and therefore risk. Apply the
+        // same close-only/settling and last-trade gate as a new placement;
+        // reduce-only orders may still amend during close-only.
+        if !(spec.status.accepts_new_risk()
+            || (order.reduce_only && spec.status.accepts_reduction()))
+        {
+            return Err(OptionErrorCode::ContractNotTrading);
+        }
+        if now_ms >= spec.last_trade_ts && !order.reduce_only {
+            return Err(OptionErrorCode::ContractNotTrading);
+        }
         if !order.reduce_only && !self.bridge_backed(spec.settlement_asset) {
             return Err(OptionErrorCode::BridgeNotBacked);
         }
@@ -4845,6 +4864,101 @@ mod tests {
         assert_eq!(1, overview.orders.len());
         assert_eq!(99, overview.orders[0].order.id);
         assert!(overview.account.held > Fixed::ZERO);
+    }
+
+    #[test]
+    fn close_only_blocks_risk_increasing_amends() {
+        let usd = asset_id("USD");
+        let qqq = asset_id("QQQ");
+        let mut state = OptionState::default();
+        state.contracts.insert(1, fee_spec(usd, qqq));
+        state.apply(&OptionCommand::CreditCollateral {
+            transfer_id: 1,
+            user: 8,
+            asset: usd,
+            amount: Fixed::from_units(10_000),
+        });
+        let price = Fixed::from_units(10);
+        let volume = Fixed::from_units(1);
+        let placed = state.apply(&OptionCommand::PlaceOptionIntent {
+            order_id: 99,
+            client_key: 99,
+            user: 8,
+            contract: 1,
+            side: OrderSide::Buy,
+            price,
+            volume,
+            margin_mode: MarginMode::Standard,
+            requested_leverage: 0,
+            expected_risk_epoch: 0,
+            max_initial_margin: Fixed::ZERO,
+            reduce_only: false,
+            hold_id: 99,
+            now_ms: 1_000,
+            engine_order: {
+                let mut order = Order::new(
+                    matchengine_raft::order_book::OrderSide::Buy,
+                    price,
+                    volume,
+                    0,
+                );
+                order.symbol_id = 1;
+                order
+            },
+        });
+        assert!(matches!(placed.outcome, OptionOutcome::Intent { .. }));
+
+        state.contracts.get_mut(&1).unwrap().status = ContractStatus::CloseOnly;
+        let rejected = state.apply(&OptionCommand::AmendOptionIntent {
+            order_id: 99,
+            new_price: Fixed::from_units(11),
+            new_volume: volume,
+            now_ms: 1_000,
+        });
+        assert!(matches!(
+            rejected.outcome,
+            OptionOutcome::Rejected {
+                code: OptionErrorCode::ContractNotTrading
+            }
+        ));
+        assert!(
+            state
+                .orders
+                .get(&99)
+                .is_some_and(|order| order.pending_amend.is_none())
+        );
+
+        // A reduce-only amend remains allowed during close-only.
+        state.orders.get_mut(&99).unwrap().reduce_only = true;
+        let allowed = state.apply(&OptionCommand::AmendOptionIntent {
+            order_id: 99,
+            new_price: Fixed::from_units(11),
+            new_volume: volume,
+            now_ms: 1_000,
+        });
+        assert!(
+            matches!(allowed.outcome, OptionOutcome::Intent { .. }),
+            "{:?}",
+            allowed.outcome
+        );
+
+        // The last-trade cutoff blocks a new-risk amend even if the ledger
+        // status still says Trading.
+        state.contracts.get_mut(&1).unwrap().status = ContractStatus::Trading;
+        state.orders.get_mut(&99).unwrap().reduce_only = false;
+        state.orders.get_mut(&99).unwrap().pending_amend = None;
+        let late = state.apply(&OptionCommand::AmendOptionIntent {
+            order_id: 99,
+            new_price: Fixed::from_units(12),
+            new_volume: volume,
+            now_ms: 2_000,
+        });
+        assert!(matches!(
+            late.outcome,
+            OptionOutcome::Rejected {
+                code: OptionErrorCode::ContractNotTrading
+            }
+        ));
     }
 
     #[test]

@@ -9,6 +9,7 @@ use matchengine_options_ledger::client::OptionLedgerClient;
 use matchengine_options_ledger::dispatch::EngineTarget;
 use matchengine_options_ledger::dispatch::OptionDispatcher;
 use matchengine_options_ledger::targets::OptionTargetsFile;
+use matchengine_options_ledger::targets::revision_is_stale;
 
 #[derive(Parser, Debug)]
 #[command(about = "Dispatch pending options-ledger intents to the match engine")]
@@ -136,6 +137,7 @@ async fn main() -> anyhow::Result<()> {
     ));
     reload.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     let mut observed_hash: Option<u64> = None;
+    let mut observed_revision = 0u64;
     loop {
         tokio::select! {
             _ = &mut shutdown => break,
@@ -160,11 +162,32 @@ async fn main() -> anyhow::Result<()> {
                 match OptionTargetsFile::load(path) {
                     Ok(file) => {
                         let revision = file.catalog_revision;
-                        match dispatcher.set_targets(file.engines().into_iter().collect()) {
+                        if revision_is_stale(observed_revision, revision) {
+                            observed_hash = Some(hash);
+                            eprintln!(
+                                "option dispatcher: ignoring stale catalog revision {revision} (applied {observed_revision})"
+                            );
+                            continue;
+                        }
+                        let groups = file.groups.len();
+                        let desired: std::collections::BTreeMap<_, _> = file
+                            .engines()
+                            .into_iter()
+                            .collect();
+                        if dispatcher.target_configs() == desired {
+                            // A phase/readiness annotation changed but the
+                            // engine mapping did not: no lane to re-key, and
+                            // the ledger cursor stays valid (#53c).
+                            observed_hash = Some(hash);
+                            observed_revision = revision;
+                            continue;
+                        }
+                        match dispatcher.set_targets(desired.into_iter().collect()) {
                         Ok(()) => {
                             observed_hash = Some(hash);
+                            observed_revision = revision;
                             println!(
-                                "option dispatcher: reloaded {} targets (catalog revision {revision})",
+                                "option dispatcher: reloaded {} targets in {groups} groups (catalog revision {revision})",
                                 dispatcher.targets().count()
                             );
                         }

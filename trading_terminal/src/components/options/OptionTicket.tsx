@@ -104,6 +104,13 @@ export function OptionTicket({
   const risk = state?.margin ?? null;
   const available = Number(account?.available ?? 0);
   const closeOnly = risk?.close_only === true;
+  // The BFF target carries the family/lifecycle phase from the LiveContract
+  // projection. Treat expired/settling/delisted like close-only so a stale
+  // per-contract read cannot enable new risk.
+  const lifecycleClosed =
+    target?.phase !== undefined &&
+    target.phase.trim() !== "" &&
+    !["trading", "listed", "ready"].includes(target.phase.trim().toLowerCase());
   const maxLeverage = Math.max(1, contract?.maxLeverage ?? 5);
   const minOrder = Number(contract?.minOrder ?? 1);
   const maxOrder = Number(contract?.maxOrder ?? 1_000_000);
@@ -260,6 +267,9 @@ export function OptionTicket({
     if (!validShape) return "enter a valid price and contract quantity";
     if (!allowedRisk(status) && !reduceOnly) return "contract is not trading";
     if (closeOnly && !reduceOnly) return "account is close-only; reduce-only is allowed";
+    if (lifecycleClosed && !reduceOnly) {
+      return `contract is ${target?.phase?.replaceAll("_", " ")}; reduce-only is allowed`;
+    }
     if (quoting) return "quoting margin…";
     if (quoteError) return quoteError;
     if (!quote) return "margin quote unavailable";
@@ -277,6 +287,8 @@ export function OptionTicket({
     validShape,
     status,
     closeOnly,
+    lifecycleClosed,
+    target?.phase,
     quoting,
     quoteError,
     quote,

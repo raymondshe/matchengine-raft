@@ -246,14 +246,16 @@ Flow:
 3. Dial the leader directly for writes. `ForwardToLeader` responses still update the cached leader
    as today; the forwarding path covers the brief election/lag window.
 4. On a transport failure, **retry the read-only discovery call** on the next bootstrap address,
-   then re-dial the newly reported leader. Never retry a write blindly across members —
-   discovery is idempotent, writes are not necessarily.
+   then re-dial the newly reported leader. Never retry an unkeyed write blindly across members —
+   discovery is idempotent, unkeyed writes are not; a write carrying `client_order_id`/
+   `client_request_id` may be retried against the discovered leader.
 5. Treat the cached leader as a hint, not a pin; re-discover after a reboot of that pod.
 
 This is strictly better than plain C: normally one read-only discovery call plus a direct write, no
 write hop through a follower, and no per-member write retries. It keeps existing delivery semantics
-(at-least-once; `Place` safe with `client_order_id`; `Cancel`/`Amend` no-blind-retry, TODO P2 item 8),
-works identically for packed and dedicated shards, and introduces no new Kubernetes objects.
+(at-least-once; `Place` safe with `client_order_id` and `Cancel`/`Amend` safe with
+`client_request_id`; unkeyed writes are not retried), works identically for packed and dedicated
+shards, and introduces no new Kubernetes objects.
 
 `/console/api/cluster` is the nicer payload (`leader_id` + `nodes[].addr` + reachability,
 `schema_version: 1`), but `/metrics` is the canonical documented API and already has a typed client
@@ -270,9 +272,9 @@ method — use it in the client, keep the console API for debugging/gateways.
 - **E** is disproportionate operational cost until the gateway work lands.
 - **G** does not solve the problem.
 
-**Follow-up (F):** return a typed `503` + leader hint so non-Rust clients/gateways can refresh
-deterministically. Not required for the order system, which already parses `ForwardToLeader`; it
-also serves TODO P2 item 8.
+**Follow-up (F): implemented.** A follower `/write` now returns a typed `503` with
+`leader_addr`/`leader_id`, so non-Rust clients and gateways can refresh deterministically. The
+order system also parses `ForwardToLeader`. This also serves TODO P2 item 8.
 
 **Required config change:** render a member-address list in `targets.json` (the shard's engine pod
 FQDNs, derived from the existing deployment/slot layout). No new Kubernetes objects.
@@ -356,4 +358,4 @@ Deployed `matchengine-k8s-control-plane:operator-v89` (renderer) and
   the fixed image terminated each pod in ~6 s and completed in ~1 minute, with orders continuing
   to succeed throughout.
 
-Still outstanding: the optional F typed `503` + leader hint for non-Rust clients/gateways.
+The F typed `503` + leader hint is implemented; there is no outstanding leader-redirect item.

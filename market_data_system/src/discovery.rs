@@ -146,6 +146,14 @@ pub struct ContractRegistration {
     /// `delisted`. Additive; older registrations omit it.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub phase: String,
+    /// Per-family LiveContract chain revision (#53c). Additive; older
+    /// registrations omit it and default to 0.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub chain_revision: u64,
+}
+
+fn is_zero(value: &u64) -> bool {
+    *value == 0
 }
 
 /// The immutable registration document. The same shape is used by the NATS
@@ -637,6 +645,52 @@ impl DiscoveryState {
                 }),
             );
         }
+        let mut groups = serde_json::Map::new();
+        for live in inner.live.values() {
+            let Some(contract) = live.doc.contract.as_ref() else {
+                continue;
+            };
+            let entry = groups.entry(live.doc.family.clone()).or_insert_with(|| {
+                json!({
+                    "family": live.doc.family.clone(),
+                    "underlying": contract.underlying.clone(),
+                    "expiry_ts": contract.expiry_ts,
+                    "phase": contract.phase.clone(),
+                    "chain_revision": contract.chain_revision,
+                    "contracts": 0,
+                    "ready": 0,
+                })
+            });
+            if let Some(entry) = entry.as_object_mut() {
+                let contracts = entry
+                    .get("contracts")
+                    .and_then(serde_json::Value::as_u64)
+                    .unwrap_or(0)
+                    + 1;
+                entry.insert("contracts".to_string(), json!(contracts));
+                let ready = entry
+                    .get("ready")
+                    .and_then(serde_json::Value::as_u64)
+                    .unwrap_or(0)
+                    + u64::from(live.state == SymbolState::Ready);
+                entry.insert("ready".to_string(), json!(ready));
+                if contract.chain_revision
+                    > entry
+                        .get("chain_revision")
+                        .and_then(serde_json::Value::as_u64)
+                        .unwrap_or(0)
+                {
+                    entry.insert("chain_revision".to_string(), json!(contract.chain_revision));
+                }
+                let current = entry
+                    .get("phase")
+                    .and_then(serde_json::Value::as_str)
+                    .unwrap_or("");
+                if phase_severity(&contract.phase) > phase_severity(current) {
+                    entry.insert("phase".to_string(), json!(contract.phase.clone()));
+                }
+            }
+        }
         let mut retired = serde_json::Map::new();
         for (symbol, value) in &inner.retired {
             retired.insert(symbol.clone(), json!(value));
@@ -662,6 +716,7 @@ impl DiscoveryState {
             },
             "live": inner.live.len(),
             "symbols": symbols,
+            "groups": groups,
             "retired": retired,
             "quarantined": inner.quarantined.iter().rev().take(32).collect::<Vec<_>>(),
             "counters": inner.counters,
@@ -769,12 +824,26 @@ impl DiscoveryState {
         );
     }
 
+    /// Refreshes liveness and mutable lifecycle status. A delayed/stale
+    /// registration (lower chain revision, or a phase regression at the same
+    /// revision) cannot move the live document backwards; a newer family
+    /// revision is authoritative (#53d).
     fn refresh(&self, doc: &RegistrationDoc, heartbeat: bool) {
         let mut inner = self.inner.write().expect("discovery lock");
         if let Some(live) = inner.live.get_mut(&doc.symbol) {
+            let stale = match (&live.doc.contract, &doc.contract) {
+                (Some(current), Some(incoming)) => {
+                    incoming.chain_revision < current.chain_revision
+                        || (incoming.chain_revision <= current.chain_revision
+                            && phase_severity(&incoming.phase) < phase_severity(&current.phase))
+                }
+                _ => false,
+            };
             live.last_seen = Instant::now();
             live.last_seen_ms = now_ms();
-            live.doc = doc.clone();
+            if !stale {
+                live.doc = doc.clone();
+            }
             if heartbeat {
                 inner.counters.heartbeat_total += 1;
             }
@@ -1006,7 +1075,41 @@ fn same_registration_identity(left: &RegistrationDoc, right: &RegistrationDoc) -
         && left.base_asset == right.base_asset
         && left.quote_asset == right.quote_asset
         && left.feed == right.feed
-        && left.contract == right.contract
+        && match (&left.contract, &right.contract) {
+            (None, None) => true,
+            (Some(left), Some(right)) => same_contract_terms(left, right),
+            _ => false,
+        }
+}
+
+/// Contract *terms* are immutable for one registration generation. `phase`
+/// and `chain_revision` are mutable lifecycle status: the operator re-announces
+/// them on a ledger transition without a retire/re-register or a feed restart
+/// (#53c).
+fn same_contract_terms(left: &ContractRegistration, right: &ContractRegistration) -> bool {
+    left.underlying == right.underlying
+        && left.expiry_ts == right.expiry_ts
+        && left.strike == right.strike
+        && left.right == right.right
+        && left.multiplier == right.multiplier
+        && left.settlement_style == right.settlement_style
+}
+
+fn phase_severity(phase: &str) -> u8 {
+    match phase.trim().to_ascii_lowercase().as_str() {
+        "announced" => 0,
+        "initializing" => 1,
+        "feed_pending" => 2,
+        "listed" | "ready" => 3,
+        "trading" => 4,
+        "close_only" => 5,
+        "expired" => 6,
+        "settling" => 7,
+        "settled" => 8,
+        "delisted" => 9,
+        "failed" => 10,
+        _ => 0,
+    }
 }
 
 fn valid_symbol_name(symbol: &str) -> bool {
@@ -1749,6 +1852,7 @@ mod tests {
                 multiplier: Some("1".to_string()),
                 settlement_style: Some("cash".to_string()),
                 phase: "trading".to_string(),
+                chain_revision: 7,
             }),
             heartbeat_ms: 1_000,
             started_at_ms: 0,
@@ -1779,6 +1883,18 @@ mod tests {
         assert!(same_registration_identity(&first, &second));
         second.feed.stream_base += 1;
         assert!(!same_registration_identity(&first, &second));
+
+        // Phase/revision are mutable lifecycle status on the same generation;
+        // a ledger close-only/settling transition re-announces them without a
+        // retire or feed restart.
+        let mut lifecycle = doc();
+        lifecycle.contract.as_mut().unwrap().phase = "close_only".to_string();
+        lifecycle.contract.as_mut().unwrap().chain_revision = 12;
+        assert!(same_registration_identity(&first, &lifecycle));
+
+        let mut terms = doc();
+        terms.contract.as_mut().unwrap().strike = Some("101000".to_string());
+        assert!(!same_registration_identity(&first, &terms));
     }
 
     #[test]
@@ -1977,6 +2093,125 @@ mod tests {
                 .and_then(|retired| retired.get("btcusdt-261225-100000-c"))
                 .is_some()
         );
+    }
+
+    #[tokio::test]
+    async fn a_same_generation_phase_change_updates_the_live_document() {
+        let state = Arc::new(DiscoveryState::new(config(), "test".to_string()));
+        state.insert(doc(), false);
+        let mock = Arc::new(MockAdmin::default());
+        let admin: Arc<dyn SymbolAdmin> = mock;
+        let (status_tx, _status_rx) = mpsc::channel(16);
+        let mut update = doc();
+        update.contract.as_mut().unwrap().phase = "close_only".to_string();
+        update.contract.as_mut().unwrap().chain_revision = 12;
+        let mut persistent = HashSet::new();
+        handle_document(
+            &config(),
+            &state,
+            &admin,
+            update,
+            Ingress::File,
+            &mut persistent,
+            &status_tx,
+        )
+        .await;
+
+        let (_, meta) = state
+            .symbol_state("btcusdt-261225-100000-c")
+            .expect("live registration");
+        let contract = meta.contract.expect("contract metadata");
+        assert_eq!("close_only", contract.phase);
+        assert_eq!(12, contract.chain_revision);
+        let status = state.status_json();
+        assert_eq!(
+            "close_only",
+            status["symbols"]["btcusdt-261225-100000-c"]["contract"]["phase"]
+        );
+        assert_eq!(
+            12,
+            status["symbols"]["btcusdt-261225-100000-c"]["contract"]["chain_revision"]
+        );
+        assert_eq!(1, status["groups"]["btcusdt-261225"]["contracts"]);
+        assert_eq!(12, status["groups"]["btcusdt-261225"]["chain_revision"]);
+    }
+
+    #[tokio::test]
+    async fn stale_revisions_cannot_regress_the_live_phase() {
+        let state = Arc::new(DiscoveryState::new(config(), "test".to_string()));
+        state.insert(doc(), false);
+        let mock = Arc::new(MockAdmin::default());
+        let admin: Arc<dyn SymbolAdmin> = mock;
+        let (status_tx, _status_rx) = mpsc::channel(16);
+        let mut persistent = HashSet::new();
+        fn send(phase: &str, revision: u64) -> RegistrationDoc {
+            let mut update = doc();
+            update.contract.as_mut().unwrap().phase = phase.to_string();
+            update.contract.as_mut().unwrap().chain_revision = revision;
+            update
+        }
+
+        let update = send("close_only", 12);
+        handle_document(
+            &config(),
+            &state,
+            &admin,
+            update,
+            Ingress::File,
+            &mut persistent,
+            &status_tx,
+        )
+        .await;
+        let current = state.symbol_state("btcusdt-261225-100000-c").unwrap().1;
+        assert_eq!("close_only", current.contract.as_ref().unwrap().phase);
+
+        // Same revision: a phase regression is ignored.
+        let update = send("trading", 12);
+        handle_document(
+            &config(),
+            &state,
+            &admin,
+            update,
+            Ingress::File,
+            &mut persistent,
+            &status_tx,
+        )
+        .await;
+        let current = state.symbol_state("btcusdt-261225-100000-c").unwrap().1;
+        assert_eq!("close_only", current.contract.as_ref().unwrap().phase);
+
+        // A lower revision cannot move it either.
+        let update = send("trading", 11);
+        handle_document(
+            &config(),
+            &state,
+            &admin,
+            update,
+            Ingress::File,
+            &mut persistent,
+            &status_tx,
+        )
+        .await;
+        let current = state.symbol_state("btcusdt-261225-100000-c").unwrap().1;
+        assert_eq!("close_only", current.contract.as_ref().unwrap().phase);
+        assert_eq!(12, current.contract.unwrap().chain_revision);
+
+        // A newer family revision is authoritative even with a less severe
+        // phase (a fresh projection after re-list/recovery).
+        let update = send("trading", 13);
+        handle_document(
+            &config(),
+            &state,
+            &admin,
+            update,
+            Ingress::File,
+            &mut persistent,
+            &status_tx,
+        )
+        .await;
+        let current = state.symbol_state("btcusdt-261225-100000-c").unwrap().1;
+        assert_eq!("trading", current.contract.as_ref().unwrap().phase);
+        assert_eq!(13, current.contract.unwrap().chain_revision);
     }
 
     #[tokio::test]

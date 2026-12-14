@@ -109,7 +109,7 @@ the binary rejects fewer than four voters when WAL fsync is unset). Direct shard
 | No mixed-version rolling upgrade (older peers return `Unimplemented` for PreVote) | A rolling update that changes the wire/snapshot version is unsafe. Same-version restarts (same wire v7 / snapshot v11, including digest-only rebuilds) may roll one pod at a time with leader transfer. The operator uses `strategy: auto`: rolling when the target release is wire/snapshot-compatible, stop-the-world otherwise. Packing increases the blast radius, so shards are kept small. |
 | Snapshot v11 / wire v7; older snapshots are rejected | Store snapshot/wire versions per process and block image changes that cross an incompatible boundary. |
 | `/metrics` returns JSON, not Prometheus text; logs are text via `env_logger` | Scrape through a small JSON→Prometheus bridge or add a text endpoint before using `ServiceMonitor`/`PodMonitor`; ship logs through a parser or add JSON logging. |
-| A follower `/write` returns `500` today; `client_order_id` dedupes `Place` only | The gateway routes writes through its per-symbol leader map and retries on 5xx; retries of `Cancel`/`Amend` are at-least-once. A typed `503` plus leader hint is an engine change (§13). |
+| A follower `/write` returns a typed `503` with `leader_addr`/`leader_id`; `client_order_id` (`Place`) and `client_request_id` (`Cancel`/`Amend`) share one replicated dedupe map | The gateway routes writes through its per-symbol leader map and retries the typed 503 after refreshing it; a retry with the same key returns the original sequence/events, not a duplicate mutation. |
 | HTTP/gRPC are plaintext and unauthenticated by design | NetworkPolicy, private services and a gateway that owns TLS/client authentication. Never expose engine ports with `LoadBalancer`/`NodePort`. |
 | Readiness waits for state-machine recovery; `/ready` requires a known leader | Use a generous `startupProbe` per container; expose per-symbol readiness and do not use `/ready` as the liveness probe. |
 | `local_lease` reads assume bounded clock drift | Run NTP/chrony on nodes; otherwise set `--read-policy read_index` for that cell. Pack processes with the same read policy. |
@@ -199,16 +199,15 @@ shard's status for the per-symbol `leaderAddr`. Routing rules:
 
 - `/write`, `/write_batch` and `/linearizable_read` go to the leader for that symbol;
   `/read` is local and may go to any replica.
-- A follower `/write` returns `500` today, not a typed redirect. The gateway must consult its
-  leader map first and retry 5xx responses after refreshing the map; it must not blindly retry
-  non-idempotent requests.
-- Only `Place` carries `client_order_id` dedupe. A retried `Cancel`/`Amend` is at-least-once and
-  the order system must reconcile it.
+- A follower `/write` returns `503` with `leader_addr`/`leader_id`. The gateway consults its
+  leader map and refreshes it on that typed response before retrying.
+- `Place` carries `client_order_id`; `Cancel`/`Amend` carry `client_request_id`. All three keys
+  share one replicated submission map, so a retry after a failover returns the original
+  sequence/events instead of applying the mutation twice.
 - The gateway routes only symbols present in `SymbolRoute` (an allowlist) and never proxies
   `/init`, `/console`, `/metrics` or other admin paths.
 
-On `NotLeader`/`503` (once the engine returns a typed redirect) it refreshes the leader and
-retries; writes that must not duplicate carry `client_order_id` so retries are safe.
+On the typed `503` it refreshes the leader and retries; keyed writes are safe to retry.
 
 **Market-data service.** The existing standalone market-data system, deployed per cell or per
 symbol set. It consumes the engine's Aeron feed and serves the Binance-compatible WebSocket.
@@ -390,7 +389,7 @@ A catalog name can be changed without recreating the workload by pinning
 (`data-<workloadName>-<ordinal>`), labels and retention selectors keep the pinned name; only
 catalog references (`SymbolDeployment.spec.shardRef`, `OptionListingPlacement.templateShard` and
 manager/API lookups) use the new catalog name. This is how a static options chain can be renamed to
-`<base>-<underlying>-<YYMMDD>` without discarding its engine logs. The pinned name must be a DNS
+`<target>-<YYMMDD>` without discarding its engine logs. The pinned name must be a DNS
 label of at most 45 characters, must be unique across shards, and must not equal another catalog
 shard's name; generated per-expiry shards never inherit it.
 
@@ -1007,18 +1006,23 @@ The global manager's cluster holds the catalog CRDs (`TradingSymbol`, `Cell`, `C
 Each cell holds the runtime CRDs (`SymbolDeployment`, `SymbolRoute`, `SymbolShard`, `Backup`,
 `Operation`) plus a namespaced projection of the `TradingSymbol` it is allowed to run. The manager
 projects a symbol into a cell and a shard; the cell operator never reaches back into the
-management cluster. The reference implementation currently installs sixteen kinds
+management cluster. The reference implementation currently installs sixteen control-plane kinds
 (`Cell`, `TradingSymbol`, `SymbolShard`, `SymbolDeployment`, `SymbolRoute`,
 `MarketDataService`, `OrderSystem`, `LedgerService`, `PerpLedgerService`,
 `OptionUnderlying`, `OptionExpiry`, `OptionSeries`, `OptionsRiskPolicy`,
 `OptionLedgerService`, `TradingTerminal` and the operator-written
-`LiveContract` read model); `ClusterTemplate`, `Backup` and `Operation` remain
-design-level contracts.
+`LiveContract` read model) plus the auxiliary `MarketDataRegistration` CRD read
+by market data — seventeen CRD manifests in `deploy/crds.yaml`.
+`ClusterTemplate`, `Backup` and `Operation` remain design-level contracts.
 
-`LiveContract` (B1/#53a) is one operator-written object per spot, perpetual and
-option contract. It projects immutable terms and the engine/feed/ledger/grouping
-references into `spec`, and the phase, readiness, leader, contract-applied flag
-and a monotonic per-contract revision into `status`. Object names are
+`LiveContract` (B1/#53a, group projection B3/#53c, settlement/tombstone B4/#53d) is one operator-written
+object per spot, perpetual and option contract. It projects immutable terms and
+the engine/feed/ledger/grouping references into `spec`, and the phase,
+readiness, leader, contract-applied flag, a monotonic per-contract revision and
+(for options) a per-family `group` block (phase, close-only flag, chain revision
+and contract/ready counts) into `status`, plus the immutable settlement block and
+retirement tombstone. A read model whose source contract is gone is tombstoned and
+deleted after retention. Object names are
 `<product>-<contract_id>`; labels carry the product, cell and option family.
 Unchanged reconciles are not written, so a stable revision means the projection
 has not changed. Readers can watch the product/cell slice instead of joining
@@ -1703,7 +1707,7 @@ Details:
 | Duplicate init | Prevented per process by status and membership checks; an `Init` operation is single-flight per process. |
 | Bad symbol config | Validation + dry-run + canary; config is immutable after lock; roll back by routing to the previous process/generation. |
 | Incompatible image | Release compatibility gate blocks the shard operation before pods are touched. |
-| Leader routing stale | Gateway refreshes `SymbolRoute` → `SymbolDeployment.status.leaderAddr` on 5xx/`NotLeader`; `/write` on a follower returns `500` today. `client_order_id` makes `Place` retries safe; `Cancel`/`Amend` retries are at-least-once. |
+| Leader routing stale | Gateway refreshes `SymbolRoute` → `SymbolDeployment.status.leaderAddr` on the typed `503`/`NotLeader`; `client_order_id` and `client_request_id` make keyed `Place`/`Cancel`/`Amend` retries safe. |
 | Metrics bridge down | Prometheus loses that pod's series; matching is unaffected. Alert on target-down and keep a direct `/metrics` JSON check in the smoke test. |
 
 ### 7.7 Add, remove, migrate and promote symbols
@@ -2026,6 +2030,15 @@ Argo CD/Flux applies the CRs; the operator reconciles. The GUI reads status back
 changes, the manager can write CRs directly with an audit reason and an approval. In both modes
 the CR is the single desired-state contract.
 
+Every manager request carries a correlation ID. The edge accepts a bounded `X-Request-ID` (or
+`X-Correlation-ID`) from a trusted proxy, generates `req-<32 hex>` when it is absent or malformed,
+and echoes the canonical ID on the response, including 4xx/5xx and the cross-origin 403. The ID is
+in the structured `manager request` log (with method, path, status and latency), in the
+`requestId` field of error bodies and audit rows, and in the inbound headers forwarded to engine and
+ledger console proxies. Audit rows written outside an HTTP request (`seed`, operator-side catalog
+updates) use `system`. The GUI prints a short ID beside each audit row and includes the ID in error
+toasts.
+
 ## 9. Scaling to thousands of symbols
 
 ### 9.1 Cell sharding
@@ -2174,12 +2187,12 @@ At fleet scale:
 
 ### 9.5 Order systems
 
-Order entry is a separate stateless workload managed by the seventh CRD, `OrderSystem`. One
-`OrderSystem` owns a fixed set of user-ID shards (`spec.shards`, each an explicit
-`userIdMin..userIdMax`) and one target list (`spec.targets`). Every shard receives the complete
-target list, so any shard can place orders on every engine shard and symbol; the order system itself
-rejects a user outside its range with `409 user_shard` and carries `owner_id` on orders so cancel
-and amend cannot cross owners. The process symbol is traded by exactly one engine shard, so a target
+Order entry is a separate stateless workload managed by the `OrderSystem` CRD. One `OrderSystem`
+owns one target list (`spec.targets`) and records its intended user-ID shards in `spec.shards`
+(inclusive `userIdMin..userIdMax`). The BFF serves every user and every target; the shard ranges are
+capacity/deployment metadata used to render per-shard alias Ingresses, not a per-replica range
+check, and a user is never rejected with `409 user_shard`. Orders carry `owner_id` so cancel and
+amend cannot cross owners. The process symbol is traded by exactly one engine shard, so a target
 selects the engine, not a book.
 
 A target may also carry `ledgerAddr`/`ledgerTarget` to enable spot ledger enforcement. Both must be
@@ -2401,8 +2414,8 @@ status. Bootstrap, membership and `ConfigureSymbol` execution remain the next op
     `/write`, instead of today's `500`; the gateway can then refresh and retry deterministically.
 14. **JSON log format** — a `--log-format json` (or equivalent) option so the collector does not
     have to parse `env_logger` text.
-15. **Idempotency for `Cancel`/`Amend`** — today `client_order_id` dedupes only `Place`; extend it
-    (or document a request key) so retries after a failover cannot duplicate a cancel/amend.
+15. **Idempotency for `Cancel`/`Amend`** — implemented: `client_request_id` shares the replicated
+    `client_order_id` submission map, so a failover retry returns the original sequence/events.
 
 ### Open questions
 

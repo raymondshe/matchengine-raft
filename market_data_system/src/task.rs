@@ -70,6 +70,7 @@ impl TaskHealth {
         TaskGuard {
             health: self.clone(),
             name,
+            armed: true,
         }
     }
 
@@ -153,11 +154,21 @@ impl TaskHealth {
 pub struct TaskGuard {
     health: Arc<TaskHealth>,
     name: String,
+    armed: bool,
+}
+
+impl TaskGuard {
+    /// Marks a controlled stop so dropping the guard is not a failure. A
+    /// discovered symbol removed from the registry must stop its feed without
+    /// failing the whole market-data process.
+    pub fn disarm(&mut self) {
+        self.armed = false;
+    }
 }
 
 impl Drop for TaskGuard {
     fn drop(&mut self) {
-        if !self.health.shutting_down.load(Ordering::Acquire) {
+        if self.armed && !self.health.shutting_down.load(Ordering::Acquire) {
             self.health.fail(&self.name, "task ended unexpectedly");
         }
     }
@@ -189,6 +200,24 @@ mod tests {
             snapshot["feed:eurusd"].error.as_deref()
         );
         assert!(!health.healthy());
+    }
+
+    #[test]
+    fn a_disarmed_guard_is_not_a_failure() {
+        let health = Arc::new(TaskHealth::new());
+        let mut guard = health.guard("discovered-feed");
+        guard.disarm();
+        drop(guard);
+        assert!(health.healthy());
+    }
+
+    #[test]
+    fn an_armed_guard_still_fails() {
+        let health = Arc::new(TaskHealth::new());
+        let guard = health.guard("feed");
+        drop(guard);
+        assert!(!health.healthy());
+        assert!(health.failure_reason().contains("task ended unexpectedly"));
     }
 
     #[test]

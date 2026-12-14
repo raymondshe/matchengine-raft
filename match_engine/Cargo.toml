@@ -68,7 +68,17 @@ name = "raft-backup"
 path = "src/bin/raft_backup.rs"
 
 [dependencies]
-actix-web = "4.22.0"
+# No Actix HTTP/2 or cookie support: the JSON edge is HTTP/1.1 behind the
+# gateway, gRPC uses tonic's h2 0.4, and the engine serves no cookies. Keeping
+# actix-web's defaults would pull in h2 0.3 and cookie 0.16, which carry open
+# RustSec advisories (RUSTSEC-2026-0258 / RUSTSEC-2026-0594).
+actix-web = { version = "4.22.0", default-features = false, features = [
+    "compress-brotli",
+    "compress-gzip",
+    "compress-zstd",
+    "macros",
+    "unicode",
+] }
 async-stream = "0.3.6"
 clap = { version = "4.6.10", features = ["derive", "env"] }
 crc32fast = "1.5.6"

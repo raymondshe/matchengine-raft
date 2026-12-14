@@ -110,7 +110,9 @@ reinvented:
   public and private feeds, with a 6 s stale-claim takeover.
 - `src/hooks/` — the desk state poll (1 s, orders/positions only), debounced freeze preview
   (250 ms), options catalog chain with one bounded fallback snapshot, selected-contract market
-  feed (shared `/md/ws` or REST fallback), options orders (1.2 s) and mark (1.5 s) hooks.
+  feed (shared `/md/ws` or REST fallback), options orders (1.2 s) and mark (1.5 s) hooks. The
+  options chain re-seeds only when the target structure or the BFF `chain_revision` (LiveContract
+  family revision) changes; a `close_only`/`settling` target shows a banner and blocks new risk.
 
 The terminal uses the Binance trade-page layout (book+tape left, chart over
 order tabs center, ticket right), cumulative depth bars on a ladder anchored

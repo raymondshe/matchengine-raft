@@ -33,6 +33,7 @@ pub mod options_plan;
 pub mod provision;
 pub mod reconcile;
 pub mod render;
+pub mod request_id;
 pub mod store;
 pub mod validate;
 

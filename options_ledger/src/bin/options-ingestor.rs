@@ -15,6 +15,7 @@ use matchengine_options_ledger::ingest::OptionIngestor;
 use matchengine_options_ledger::ingest::OptionIngestorSet;
 use matchengine_options_ledger::targets::OptionTargetEntry;
 use matchengine_options_ledger::targets::OptionTargetsFile;
+use matchengine_options_ledger::targets::revision_is_stale;
 use matchengine_options_ledger::types::TargetId;
 
 #[derive(Parser, Debug)]
@@ -179,6 +180,7 @@ async fn main() -> anyhow::Result<()> {
         let mut tick = tokio::time::interval(Duration::from_millis(50));
         tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         let mut observed_hash: Option<u64> = None;
+        let mut observed_revision: Option<u64> = None;
         loop {
             tokio::select! {
                 _ = &mut shutdown => break,
@@ -203,6 +205,14 @@ async fn main() -> anyhow::Result<()> {
                         match OptionTargetsFile::load(path) {
                             Ok(file) => {
                                 let revision = file.catalog_revision;
+                                if revision_is_stale(observed_revision.unwrap_or(0), revision) {
+                                    observed_hash = Some(hash);
+                                    eprintln!(
+                                        "option ingestor: ignoring stale catalog revision {revision} (applied {})",
+                                        observed_revision.unwrap_or(0)
+                                    );
+                                    continue;
+                                }
                                 let desired: std::collections::BTreeMap<TargetId, (String, u64, u32)> = file
                                     .targets
                                     .iter()
@@ -222,6 +232,7 @@ async fn main() -> anyhow::Result<()> {
                                     }
                                 }
                                 pending.retain(|target, _| desired.contains_key(target));
+                                let mut changed_any = false;
                                 for entry in &file.targets {
                                     let changed = current.get(&entry.target)
                                         != Some(&(
@@ -230,15 +241,21 @@ async fn main() -> anyhow::Result<()> {
                                             entry.contract,
                                         ));
                                     if changed {
+                                        changed_any = true;
                                         set.remove(entry.target);
                                         pending.insert(entry.target, entry.clone());
                                     }
                                 }
                                 observed_hash = Some(hash);
-                                println!(
-                                    "option ingestor: reloaded {} targets (catalog revision {revision})",
-                                    desired.len()
-                                );
+                                let revision_changed = observed_revision != Some(revision);
+                                observed_revision = Some(revision);
+                                if changed_any || revision_changed {
+                                    println!(
+                                        "option ingestor: reloaded {} targets in {} groups (catalog revision {revision})",
+                                        desired.len(),
+                                        file.groups.len()
+                                    );
+                                }
                             }
                             Err(error) => {
                                 eprintln!("option ingestor: target file rejected: {error}");

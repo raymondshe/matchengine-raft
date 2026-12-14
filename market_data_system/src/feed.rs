@@ -173,6 +173,11 @@ pub struct SharedState {
     pub heartbeat_deadline: Option<std::time::Instant>,
     pub epoch: u64,
     pub leader_id: u64,
+    /// Service-side source generation. It increments whenever continuity is
+    /// lost or the engine starts a new reset/epoch generation.
+    pub source_generation: u64,
+    /// False until a snapshot for `source_generation` has been accepted.
+    pub source_ready: bool,
 }
 
 impl SharedState {
@@ -221,6 +226,7 @@ impl SharedState {
 
     pub fn ready(&self) -> bool {
         self.snapshot_seen
+            && self.source_ready
             && !self.depth_stale
             && self.semantic_error.is_none()
             && self
@@ -389,6 +395,14 @@ pub struct Stats {
     pub source_loss_coalesced: AtomicU64,
     /// Fresh snapshots accepted after a loss/gap.
     pub source_recoveries: AtomicU64,
+    /// Source/engine generations started.
+    pub source_generations: AtomicU64,
+    /// Frames held because no snapshot has established the current generation.
+    pub source_gated_frames: AtomicU64,
+    /// Frames discarded because they belong to an older engine epoch.
+    pub source_stale_frames: AtomicU64,
+    /// Source watchdog stall episodes that requested one restart.
+    pub source_watchdog_trips: AtomicU64,
     pub snapshot_requests: AtomicU64,
     pub slow_closes: AtomicU64,
     /// Subscription attempts rejected by the process-wide receiver budget.
@@ -483,6 +497,10 @@ impl Stats {
             "feed_foreign_frames": self.foreign_frames.load(Ordering::Relaxed),
             "source_loss_coalesced": self.source_loss_coalesced.load(Ordering::Relaxed),
             "source_recoveries": self.source_recoveries.load(Ordering::Relaxed),
+            "source_generations": self.source_generations.load(Ordering::Relaxed),
+            "source_gated_frames": self.source_gated_frames.load(Ordering::Relaxed),
+            "source_stale_frames": self.source_stale_frames.load(Ordering::Relaxed),
+            "source_watchdog_trips": self.source_watchdog_trips.load(Ordering::Relaxed),
             "snapshot_requests": self.snapshot_requests.load(Ordering::Relaxed),
             "slow_closes": self.slow_closes.load(Ordering::Relaxed),
             "subscription_rejections": self.subscription_rejections.load(Ordering::Relaxed),
@@ -608,6 +626,9 @@ pub struct Feed {
     recovered_boundary: Option<u64>,
     /// Per-symbol debounce for automatic loss/reconnect snapshot requests.
     last_resync_request: Option<Instant>,
+    /// True when the next accepted snapshot closes a loss/gap (not merely a
+    /// startup/leader RESET snapshot). Drives the recovery metric.
+    loss_recovery_pending: bool,
     /// Typed tap into the historical writer, enabled by `--history`.
     history_tx: Option<mpsc::Sender<HistoryEvent>>,
     /// Supervises this feed's task.
@@ -619,6 +640,9 @@ pub struct Feed {
     configured_symbol_ids: Option<Arc<RwLock<HashSet<u32>>>>,
     fast: DepthWindow,
     slow: DepthWindow,
+    /// Service-side source generation; starts at 1 and increments on a
+    /// reconnect/loss or an engine reset/epoch change.
+    source_generation: u64,
 }
 
 impl Feed {
@@ -635,6 +659,11 @@ impl Feed {
         stats: Arc<Stats>,
         snapshot_requester: Option<SnapshotRequester>,
     ) -> Self {
+        {
+            let mut state = shared.lock().expect("state lock");
+            state.source_generation = 1;
+            state.source_ready = false;
+        }
         Self {
             symbol,
             bar_intervals_ms,
@@ -652,11 +681,13 @@ impl Feed {
             recovery_min_seq: None,
             recovered_boundary: None,
             last_resync_request: None,
+            loss_recovery_pending: false,
             history_tx: None,
             task_health: None,
             configured_symbol_ids: None,
             fast: DepthWindow::default(),
             slow: DepthWindow::default(),
+            source_generation: 1,
         }
     }
 
@@ -808,15 +839,32 @@ impl Feed {
             self.quarantine(error.to_string());
             return;
         }
+        if matches!(kind, SourceErrorKind::Reconnected) {
+            // A successful reconnect is a liveness event, not a new
+            // generation. The preceding `Reconnect` owns the invalidation and
+            // already requested the snapshot; marking again here would hold
+            // finality on a benign reconnect notification.
+            self.stats
+                .source_reconnect_successes
+                .fetch_add(1, Ordering::Relaxed);
+            let needs_snapshot = !self.shared.lock().expect("state lock").source_ready;
+            tracing::info!(
+                source = signal.map_or("unknown", SourceError::source),
+                stream_id = signal.and_then(SourceError::stream_id),
+                needs_snapshot,
+                "market-data source reconnected; continuity retained"
+            );
+            if needs_snapshot {
+                // The reconnect gate opened at the preceding Reconnect; its
+                // request may have raced the disconnected transport. Retry
+                // through the debounce so immediate signal pairs coalesce.
+                self.request_resync_snapshot("source_reconnected", false);
+            }
+            return;
+        }
 
         self.stats.source_losses.fetch_add(1, Ordering::Relaxed);
-        // A successful reconnect is a liveness event. The preceding
-        // `Reconnect` already marked the history incomplete if frames could
-        // have been missed; marking again here would permanently poison
-        // finality on a benign reconnect notification.
-        if !matches!(kind, SourceErrorKind::Reconnected) {
-            self.mark_history_incomplete();
-        }
+        self.mark_history_incomplete();
         match kind {
             SourceErrorKind::Decode => {
                 self.stats.decode_errors.fetch_add(1, Ordering::Relaxed);
@@ -824,13 +872,13 @@ impl Feed {
             SourceErrorKind::Reconnect => {
                 self.stats.source_reconnects.fetch_add(1, Ordering::Relaxed);
             }
-            SourceErrorKind::Reconnected => {
+            SourceErrorKind::Stalled => {
                 self.stats
-                    .source_reconnect_successes
+                    .source_watchdog_trips
                     .fetch_add(1, Ordering::Relaxed);
             }
             SourceErrorKind::Loss => {}
-            SourceErrorKind::Semantic => {}
+            SourceErrorKind::Reconnected | SourceErrorKind::Semantic => {}
         }
         tracing::warn!(
             source = signal.map_or("unknown", SourceError::source),
@@ -838,16 +886,102 @@ impl Feed {
             %error,
             "market-data source continuity is uncertain; resync required"
         );
-        if !self.mark_depth_stale(kind.reason(), 0) {
+        let first_loss = self.mark_depth_stale(kind.reason(), 0);
+        if !first_loss {
             self.stats
                 .source_loss_coalesced
                 .fetch_add(1, Ordering::Relaxed);
         }
+        // A transport loss/restart starts a new readiness gate: frames from
+        // the source must not become publishable until a snapshot for this
+        // generation arrives.
+        if first_loss {
+            self.begin_source_generation(kind.reason());
+        }
+    }
+
+    /// Tracks the highest depth position observed for this generation,
+    /// including deltas held by the readiness gate. A recovery snapshot must
+    /// include every observed depth mutation; trades/BBO can be applied after
+    /// the snapshot and do not raise this boundary.
+    fn note_depth_position(&mut self, message: &MarketMessage, recovering: bool) {
+        if !matches!(&message.body, MessageBody::DepthDelta(_)) {
+            return;
+        }
+        self.last_observed_seq = Some(
+            self.last_observed_seq
+                .map_or(message.market_seq, |seq| seq.max(message.market_seq)),
+        );
+        if recovering {
+            let required = message.market_seq.saturating_add(1);
+            self.recovery_min_seq = Some(
+                self.recovery_min_seq
+                    .map_or(required, |seq| seq.max(required)),
+            );
+        }
+    }
+
+    /// Invalidates the current source generation without assuming the engine's
+    /// sequence space restarted. Old snapshots below the loss frontier remain
+    /// unusable; every non-snapshot frame is held until a fresh snapshot for
+    /// this generation is accepted.
+    fn begin_source_generation(&mut self, reason: &str) {
+        self.source_generation = self.source_generation.saturating_add(1);
+        self.stats
+            .source_generations
+            .fetch_add(1, Ordering::Relaxed);
+        {
+            let mut state = self.shared.lock().expect("state lock");
+            state.source_generation = self.source_generation;
+            state.source_ready = false;
+            state.snapshot_seen = false;
+        }
+        tracing::warn!(
+            generation = self.source_generation,
+            reason,
+            "market-data source generation invalidated; holding frames for a fresh snapshot"
+        );
+    }
+
+    /// Starts an engine reset/epoch generation. A RESET snapshot (or a frame
+    /// with a newer Raft term) may restart the sequence space, so the old
+    /// sequence comparisons are cleared before the snapshot is accepted.
+    fn begin_engine_generation(&mut self, epoch: u64, reason: &str, request_snapshot: bool) {
+        self.source_generation = self.source_generation.saturating_add(1);
+        self.stats
+            .source_generations
+            .fetch_add(1, Ordering::Relaxed);
+        self.seen.clear();
+        self.depth_frontier = 0;
+        self.last_observed_seq = None;
+        self.recovery_min_seq = None;
+        self.recovered_boundary = None;
+        self.last_resync_request = None;
+        self.fast.reset();
+        self.slow.reset();
+        {
+            let mut state = self.shared.lock().expect("state lock");
+            state.epoch = epoch;
+            state.source_generation = self.source_generation;
+            state.source_ready = false;
+            state.snapshot_seen = false;
+            state.depth_stale = true;
+        }
+        if request_snapshot {
+            self.request_snapshot(reason);
+        }
+        tracing::warn!(
+            generation = self.source_generation,
+            epoch,
+            reason,
+            "market-data engine generation changed; holding frames for a fresh snapshot"
+        );
     }
 
     /// Marks the symbol incomplete and starts one coalesced resync. Returns true
     /// only for the first stale transition, which owns the client notification.
     fn mark_depth_stale(&mut self, reason: &str, dropped: u32) -> bool {
+        self.loss_recovery_pending = true;
         // Snapshot boundaries are next-sequence values. If we observed frame N,
         // only a snapshot with boundary >= N + 1 includes that frame.
         let frontier = self.last_observed_seq.map_or(self.depth_frontier, |seq| {
@@ -875,7 +1009,7 @@ impl Feed {
 
     /// Runs until the source ends or the service stops.
     pub async fn run(mut self, mut source: BoxedSource, mut stop: watch::Receiver<bool>) {
-        let _guard = self
+        let mut guard = self
             .task_health
             .as_ref()
             .map(|health| health.guard(format!("feed:{}", self.symbol.symbol)));
@@ -918,6 +1052,13 @@ impl Feed {
                 },
             }
         }
+        // A per-symbol stop (dynamic discovery removal or rotation) is a
+        // controlled drain, not a critical task failure.
+        if *stop.borrow()
+            && let Some(guard) = guard.as_mut()
+        {
+            guard.disarm();
+        }
     }
 
     fn apply(&mut self, message: MarketMessage) {
@@ -958,6 +1099,48 @@ impl Feed {
         // deterministic tape entries, so let every one through.
         let heartbeat = message.stream == STREAM_STATUS && message.sub_seq == HEARTBEAT_SUB_SEQ;
         let is_snapshot = matches!(&message.body, MessageBody::DepthSnapshot(_));
+        let reset = message.flags & flags::RESET != 0;
+        let current_epoch = self.shared.lock().expect("state lock").epoch;
+        if reset && is_snapshot && (current_epoch == 0 || message.epoch > current_epoch) {
+            // A RESET snapshot from a new engine generation is authoritative
+            // even when the book was healthy: the engine may have restarted
+            // its sequence space. A same-epoch RESET can be a delayed
+            // pre-loss image and remains subject to the loss frontier below.
+            self.begin_engine_generation(message.epoch, "reset_snapshot", false);
+        } else if message.epoch != 0 && current_epoch != 0 && message.epoch < current_epoch {
+            self.stats
+                .source_stale_frames
+                .fetch_add(1, Ordering::Relaxed);
+            return;
+        } else if message.epoch != 0 && message.epoch > current_epoch {
+            // A newer Raft term is a new engine generation. Do not publish any
+            // payload from it until its snapshot establishes the book.
+            self.begin_engine_generation(message.epoch, "epoch_change", !is_snapshot);
+            if !is_snapshot {
+                // The generation-opening frame is current, so the recovery
+                // snapshot must cover it even though it is not published.
+                self.note_depth_position(&message, true);
+                return;
+            }
+        } else if message.epoch == 0 && current_epoch != 0 {
+            // A pre-generation/unknown epoch frame cannot be ordered after the
+            // current engine generation.
+            self.stats
+                .source_stale_frames
+                .fetch_add(1, Ordering::Relaxed);
+            return;
+        }
+        let source_ready = self.shared.lock().expect("state lock").source_ready;
+        if !is_snapshot && !source_ready {
+            // Readiness-gated startup/reconnect: heartbeats and market data
+            // from this source are held until a fresh snapshot is accepted.
+            // Still track the position so the snapshot must cover it.
+            self.note_depth_position(&message, true);
+            self.stats
+                .source_gated_frames
+                .fetch_add(1, Ordering::Relaxed);
+            return;
+        }
         if is_snapshot
             && self
                 .recovery_min_seq
@@ -986,29 +1169,7 @@ impl Feed {
                 self.seen.insert(message.stream, position);
             }
         }
-        let tracks_source_position = match &message.body {
-            MessageBody::DepthSnapshot(_) => false,
-            // The engine's snapshot BBO carries sub_seq 1 at the snapshot
-            // boundary; ordinary BBO updates use sub_seq 0 for their mutation.
-            MessageBody::Bbo(_) => message.sub_seq == 0,
-            _ => true,
-        };
-        if tracks_source_position {
-            self.last_observed_seq = Some(
-                self.last_observed_seq
-                    .map_or(message.market_seq, |seq| seq.max(message.market_seq)),
-            );
-            if stale {
-                // A post-loss frame is evidence that the engine advanced. A
-                // recovery snapshot must include it even though the delta itself
-                // is not applied to the stale book.
-                let required = message.market_seq.saturating_add(1);
-                self.recovery_min_seq = Some(
-                    self.recovery_min_seq
-                        .map_or(required, |seq| seq.max(required)),
-                );
-            }
-        }
+        self.note_depth_position(&message, stale);
         if stale && matches!(&message.body, MessageBody::DepthDelta(_)) {
             // Do not apply a delta until a fresh snapshot establishes the book
             // boundary. It was not inserted into `seen`, so a valid retransmit
@@ -1168,7 +1329,9 @@ impl Feed {
             MessageBody::Gap(gap) => {
                 self.stats.gaps.fetch_add(1, Ordering::Relaxed);
                 self.mark_history_incomplete();
-                self.mark_depth_stale("gap", gap.dropped);
+                if self.mark_depth_stale("gap", gap.dropped) {
+                    self.begin_source_generation("gap");
+                }
             }
         }
         if deterministic_event
@@ -1197,8 +1360,20 @@ impl Feed {
             let state = self.shared.lock().expect("state lock");
             (state.snapshot_seen, state.depth_stale)
         };
+        tracing::debug!(
+            symbol = %self.symbol.symbol,
+            seen,
+            stale,
+            market_seq = message.market_seq,
+            epoch = message.epoch,
+            flags = message.flags,
+            "depth snapshot candidate"
+        );
         if seen && !stale {
-            return;
+            let reset = message.flags & flags::RESET != 0;
+            if !reset || message.market_seq < self.depth_frontier {
+                return;
+            }
         }
         if self
             .recovery_min_seq
@@ -1206,7 +1381,7 @@ impl Feed {
         {
             return;
         }
-        let recovering = stale || self.recovery_min_seq.is_some();
+        let recovering = self.loss_recovery_pending || self.recovery_min_seq.is_some();
 
         let mut state = self.shared.lock().expect("state lock");
         state.depth.clear();
@@ -1224,6 +1399,7 @@ impl Feed {
         // included update id is therefore `market_seq` itself in 1-based form.
         state.last_update_id = message.market_seq;
         state.snapshot_seen = true;
+        state.source_ready = true;
         state.depth_stale = false;
         drop(state);
 
@@ -1232,6 +1408,7 @@ impl Feed {
         self.recovery_min_seq = None;
         self.recovered_boundary = Some(message.market_seq);
         self.last_resync_request = None;
+        self.loss_recovery_pending = false;
         // Positions at/below the old frontier may have been observed while the
         // symbol was stale. The snapshot is now authoritative for everything
         // below its next-sequence boundary.
@@ -1522,10 +1699,13 @@ mod tests {
     use super::Stats;
     use super::update_range;
     use crate::config::SymbolSpec;
+    use crate::source::SourceError;
+    use matchengine_raft::market_data::BboRecord;
     use matchengine_raft::market_data::DepthSnapshotRecord;
     use matchengine_raft::market_data::LevelUpdate;
     use matchengine_raft::market_data::MarketMessage;
     use matchengine_raft::market_data::MessageBody;
+    use matchengine_raft::market_data::STREAM_BBO;
     use matchengine_raft::market_data::STREAM_DEPTH_DELTA;
     use matchengine_raft::market_data::STREAM_DEPTH_SNAPSHOT;
     use matchengine_raft::market_data::flags;
@@ -1557,21 +1737,49 @@ mod tests {
         )
     }
 
-    fn reset_snapshot(symbol_id: u32) -> MarketMessage {
+    fn snapshot_message(symbol_id: u32, epoch: u64, flags: u16, market_seq: u64) -> MarketMessage {
         MarketMessage {
             stream: STREAM_DEPTH_SNAPSHOT,
-            flags: flags::RESET,
-            market_seq: 0,
+            flags,
+            market_seq,
             sub_seq: 0,
-            log_index: 0,
+            log_index: market_seq + 1,
             ordinal: 0,
-            epoch: 0,
-            leader_id: 0,
+            epoch,
+            leader_id: 1,
             ts_ms: 1_100,
             symbol_id,
             body: MessageBody::DepthSnapshot(DepthSnapshotRecord {
                 bids: Vec::new(),
                 asks: Vec::new(),
+            }),
+        }
+    }
+
+    fn reset_snapshot(symbol_id: u32) -> MarketMessage {
+        snapshot_message(symbol_id, 0, flags::RESET, 0)
+    }
+
+    fn bbo_message(epoch: u64, market_seq: u64, ts_ms: u64) -> MarketMessage {
+        MarketMessage {
+            stream: STREAM_BBO,
+            flags: 0,
+            market_seq,
+            sub_seq: 0,
+            log_index: market_seq + 1,
+            ordinal: 0,
+            epoch,
+            leader_id: 1,
+            ts_ms,
+            symbol_id: 1,
+            body: MessageBody::Bbo(BboRecord {
+                last_trade: None,
+                bid: Fixed::ZERO,
+                bid_volume: Fixed::ZERO,
+                ask: Fixed::ZERO,
+                ask_volume: Fixed::ZERO,
+                mid: None,
+                spread: None,
             }),
         }
     }
@@ -1623,6 +1831,133 @@ mod tests {
         feed.apply(message);
         assert!(feed.shared.lock().unwrap().semantic_error.is_some());
         assert_eq!(1, feed.stats.identity_rejections.load(Ordering::Relaxed));
+    }
+
+    #[test]
+    fn startup_holds_frames_until_a_snapshot() {
+        let mut feed = test_feed(1);
+        feed.apply(bbo_message(1, 1, 1_200));
+        {
+            let state = feed.shared.lock().unwrap();
+            assert!(state.bbo.is_none(), "no market data before readiness");
+            assert_eq!(0, state.last_ts_ms);
+            assert!(!state.ready());
+        }
+
+        feed.apply(snapshot_message(1, 1, flags::RESET, 0));
+        {
+            let state = feed.shared.lock().unwrap();
+            assert!(state.ready(), "reset snapshot opens the gate");
+            assert!(state.source_generation > 1);
+        }
+
+        feed.apply(bbo_message(1, 2, 1_200));
+        let state = feed.shared.lock().unwrap();
+        assert!(
+            state.bbo.is_some(),
+            "pending frame is publishable after the snapshot"
+        );
+        assert_eq!(1_200, state.last_ts_ms);
+    }
+
+    #[test]
+    fn reconnect_holds_frames_until_a_new_snapshot() {
+        let mut feed = test_feed(1);
+        feed.apply(snapshot_message(1, 1, flags::RESET, 0));
+        feed.apply(bbo_message(1, 1, 1_100));
+        assert!(feed.shared.lock().unwrap().ready());
+
+        let error = SourceError::reconnect("test", "transport restarted")
+            .with_symbol_id(1)
+            .into_io_error();
+        feed.handle_source_error(&error);
+        {
+            let state = feed.shared.lock().unwrap();
+            assert!(!state.source_ready);
+            assert!(!state.ready());
+            assert!(state.source_generation > 2);
+        }
+
+        feed.apply(bbo_message(1, 2, 1_300));
+        assert_eq!(
+            1_100,
+            feed.shared.lock().unwrap().last_ts_ms,
+            "a frame after reconnect must not publish before the snapshot"
+        );
+
+        feed.apply(snapshot_message(1, 1, 0, 3));
+        assert!(feed.shared.lock().unwrap().source_ready);
+        feed.apply(bbo_message(1, 4, 1_400));
+        let state = feed.shared.lock().unwrap();
+        assert_eq!(1_400, state.last_ts_ms);
+        assert_eq!(1, state.epoch);
+    }
+
+    #[test]
+    fn watchdog_stall_gates_frames_and_trips_once() {
+        let mut feed = test_feed(1);
+        feed.apply(snapshot_message(1, 1, flags::RESET, 0));
+        feed.apply(bbo_message(1, 1, 1_100));
+        let error = SourceError::stalled("aeron", "no frames within the watchdog window")
+            .with_symbol_id(1)
+            .into_io_error();
+        feed.handle_source_error(&error);
+        {
+            let state = feed.shared.lock().unwrap();
+            assert!(!state.source_ready);
+            assert!(!state.ready());
+        }
+        assert_eq!(
+            1,
+            feed.stats
+                .source_watchdog_trips
+                .load(std::sync::atomic::Ordering::Relaxed)
+        );
+
+        feed.apply(bbo_message(1, 2, 1_300));
+        assert_eq!(
+            1_100,
+            feed.shared.lock().unwrap().last_ts_ms,
+            "a stalled generation must not publish"
+        );
+        feed.apply(snapshot_message(1, 1, 0, 3));
+        assert!(feed.shared.lock().unwrap().ready());
+    }
+
+    #[test]
+    fn reset_epoch_drops_old_generation_frames() {
+        let mut feed = test_feed(1);
+        feed.apply(snapshot_message(1, 1, flags::RESET, 0));
+        feed.apply(bbo_message(1, 1, 1_100));
+        assert_eq!(1_100, feed.shared.lock().unwrap().last_ts_ms);
+
+        // A lower sequence is valid after an engine reset; the RESET snapshot
+        // must clear the old sequence boundary before accepting it.
+        feed.apply(snapshot_message(1, 2, flags::RESET, 0));
+        {
+            let state = feed.shared.lock().unwrap();
+            assert_eq!(2, state.epoch);
+            assert!(state.source_ready);
+            assert_eq!(1_100, state.last_ts_ms);
+        }
+
+        feed.apply(bbo_message(1, 5, 1_500));
+        assert_eq!(
+            1_100,
+            feed.shared.lock().unwrap().last_ts_ms,
+            "old-epoch frames are discarded"
+        );
+        assert_eq!(
+            1,
+            feed.stats
+                .source_stale_frames
+                .load(std::sync::atomic::Ordering::Relaxed)
+        );
+
+        feed.apply(bbo_message(2, 1, 1_600));
+        let state = feed.shared.lock().unwrap();
+        assert_eq!(2, state.epoch);
+        assert_eq!(1_600, state.last_ts_ms);
     }
 
     #[test]

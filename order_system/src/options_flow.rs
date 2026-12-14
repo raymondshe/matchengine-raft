@@ -70,6 +70,9 @@ pub struct OptionsEnforcement {
     pricer: Option<PricerClient>,
     target: u64,
     contract_id: u32,
+    /// LiveContract phase from the reloadable target file. Empty means
+    /// unprojected; the ledger remains authoritative in that case.
+    phase: String,
     next_id: AtomicU64,
     contract_cache: tokio::sync::Mutex<Option<(Instant, OptionContractSpec)>>,
 }
@@ -81,6 +84,7 @@ impl OptionsEnforcement {
         pricer_addr: Option<&str>,
         target: u64,
         contract: u32,
+        phase: String,
     ) -> Result<Self, ApiError> {
         if contract == 0 {
             return Err(ApiError::not_configured(
@@ -95,6 +99,7 @@ impl OptionsEnforcement {
             pricer,
             target,
             contract_id: contract,
+            phase,
             next_id: AtomicU64::new(1),
             contract_cache: tokio::sync::Mutex::new(None),
         })
@@ -118,6 +123,19 @@ impl OptionsEnforcement {
 
     pub fn pricer_client(&self) -> Option<PricerClient> {
         self.pricer.clone()
+    }
+
+    fn target_accepts_new_risk(&self) -> bool {
+        let phase = self.phase.trim().to_ascii_lowercase();
+        // `feed_pending` is a market-data readiness phase, not a risk phase:
+        // the ledger's close-only/last-trade gate remains authoritative, and
+        // a missing feed must not silently turn the whole option chain
+        // close-only. The ledger still rejects a short without a fresh mark.
+        phase.is_empty()
+            || matches!(
+                phase.as_str(),
+                "trading" | "listed" | "ready" | "feed_pending"
+            )
     }
 
     pub async fn contract(&self) -> Result<OptionContractSpec, ApiError> {
@@ -176,6 +194,13 @@ impl OptionsEnforcement {
         let spec = self.contract().await?;
         if spec.status == ContractStatus::Draft {
             return Err(ApiError::bad_request("option contract is not listed"));
+        }
+        // Defense in depth: the LiveContract projection may say close-only or
+        // settling before the ledger contract cache catches up. The ledger's
+        // own `accepts_new_risk` gate remains authoritative; this only blocks a
+        // new non-reduce-only order earlier (#53d).
+        if !reduce_only && !self.target_accepts_new_risk() {
+            return Err(option_error(OptionErrorCode::ContractNotTrading));
         }
         if price <= Fixed::ZERO || volume <= Fixed::ZERO {
             return Err(ApiError::bad_request(
@@ -1125,6 +1150,26 @@ mod tests {
             parse_option_error_code("InsufficientCollateral")
         );
         assert_eq!(None, parse_option_error_code("not_an_error"));
+    }
+
+    #[tokio::test]
+    async fn target_phase_gate_blocks_new_risk_after_close_only() {
+        for (phase, allowed) in [
+            ("", true),
+            ("trading", true),
+            ("listed", true),
+            ("ready", true),
+            ("feed_pending", true),
+            ("close_only", false),
+            ("expired", false),
+            ("settling", false),
+            ("settled", false),
+            ("delisted", false),
+        ] {
+            let enforcement =
+                OptionsEnforcement::new("127.0.0.1:1", None, 1, 1, phase.to_string()).unwrap();
+            assert_eq!(allowed, enforcement.target_accepts_new_risk(), "{phase}");
+        }
     }
 
     #[test]

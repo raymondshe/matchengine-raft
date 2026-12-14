@@ -3,14 +3,19 @@ name: Linux benchmark
 on:
   workflow_dispatch:
 
+permissions:
+  contents: read
+
 jobs:
   pinned-e2e:
     runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:
-      - uses: actions/checkout@v5
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@v2
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+        with:
+          toolchain: stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
       - name: Select a valid CPU
         run: echo "BENCH_CPU=$(( $(nproc) - 1 ))" >> "$GITHUB_ENV"
       - name: Pinned short e2e

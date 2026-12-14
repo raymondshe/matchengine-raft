@@ -20,7 +20,8 @@ Two data-path gaps remain after the control plane and the four order-system shar
    only links to each shard's WebUI; there is no host that accepts a user ID and routes to the
    owning shard, so every client has to know the range map. **This half may disappear entirely**
    if the order system becomes stateless with per-user state in a sharded database (§4-F) — that
-   is the key alternative this document now weighs.
+   is the key alternative this document now weighs. **Resolved by G:** the shards were collapsed
+   into one stateless Deployment, so the base host serves every user; see §2.
 
 The engine now has request keys and a typed leader redirect (P2 item 7): `Place.client_order_id`
 and `Cancel`/`Amend.client_request_id` share one idempotency namespace, and a follower `/write`
@@ -43,11 +44,11 @@ of those keys**; unkeyed `Cancel`/`Amend` retries must still be refused.
   `RouteStatus.leader_addr` is `None` unless the active deployment is Ready.
 - Manager API already exposes `GET /api/v1/routes` and `GET /api/v1/order-systems/{name}`; the
   latter returns each shard's `userIdMin`, `userIdMax`, `service` and `url`.
-- Order-system renderer emits one Deployment/Service/Ingress/PDB/HPA per user shard and a selector
-  Ingress at `orders.<ingress>` (`render.rs:2348–2382`); the GUI lists WebUI links per shard
-  (`static/index.html`, `api.rs::order_system_detail`). Each instance enforces its range in-process
-  (`DemoApp::require_user`, `state.rs:604–614`) via `--user-id-min/--user-id-max`
-  (`main.rs:50, 112`) and rejects a foreign user with `409 user_shard`.
+- The current order-system renderer emits one Deployment/Service/PDB/HPA for the whole
+  `OrderSystem`, a base-host Ingress at `orders.<ingress>` and per-shard alias Ingresses; the GUI
+  lists the aliases (`static/index.html`, `api.rs::order_system_detail`). The process is stateless
+  and serves any user; `spec.shards` is capacity/deployment metadata, not a per-workload range
+  enforcement. Historical `409 user_shard` rejection was removed when the shards were collapsed.
 - **The order system is nearly stateless today.** Real order state (book, sequence, events) lives in
   the engine; the only process-local state in the BFF is the demo-only
   `leverages: Mutex<HashMap<u64, u32>>` keyed by engine sequence (`state.rs:115, 578`). There is no
@@ -77,14 +78,14 @@ of those keys**; unkeyed `Cancel`/`Amend` retries must still be refused.
   worse. `deploy/web-ingress.yaml:80–105` defines `orders.<base>` as a selector that redirects to
   the manager GUI's order-systems view — it does not route orders.
 
-**Implementation gaps (verified):** no gateway workload/Service/Ingress is rendered from any CRD;
-no user-ID→shard lookup component exists (clients pick `<shard>.<ingress>` manually and the order
-system enforces the range with `409 user_shard` at `state.rs:597–614`); no API reads or sets a
-gateway traffic disposition beyond raw route CR patches; the renderer emits `<shard>.<ingress>`
-Ingresses (`render.rs:2348–2382`) but no test asserts the host string (only the count). The
-acceptance harness already has a `migration` phase with `wait_route_cutover()` /
-`wait_route_rollback()` (`scripts/operator-acceptance.sh:1606–1716`) that the gateway phase can
-reuse.
+**Current state (2026-11-20, G landed):** no gateway workload/Service/Ingress is rendered from any
+CRD; that remains deferred. The order tier no longer needs a user-ID→shard lookup: the BFF is one
+stateless Deployment that serves every user, the renderer emits the base host
+`orders.<ingress>` plus one alias Ingress per `spec.shards` entry, and `render.rs` tests assert every
+host string (`orders.match-eu-1.example`, `users-0.orders…`, `users-1.orders…`). `DemoApp` no longer
+rejects a foreign user, so there is no `409 user_shard` path. The acceptance harness asserts the
+single Deployment/HPA and the alias count, and its `migration` phase
+(`wait_route_cutover()`/`wait_route_rollback()`) can be reused by a future gateway phase.
 
 ## 3. Requirements and constraints
 

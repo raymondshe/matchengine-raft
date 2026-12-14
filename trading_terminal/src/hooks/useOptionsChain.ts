@@ -37,10 +37,31 @@ export function useOptionsChain(
   const generation = useRef(0);
   const busy = useRef(false);
 
-  const targetKey = useMemo(
-    () => targets.map((target) => target.id).sort().join(","),
+  // Structure and the LiveContract family revision decide when to re-seed.
+  // A phase/readiness poll that leaves the chain unchanged must not tear down
+  // the snapshot or issue a new chain read (#53c).
+  const structureKey = useMemo(
+    () =>
+      targets
+        .map((target) =>
+          [
+            target.id,
+            target.options_contract,
+            target.options_expiry_ts,
+            target.options_strike,
+            target.options_right,
+            target.options_symbol,
+          ].join(":"),
+        )
+        .sort()
+        .join("|"),
     [targets],
   );
+  const chainRevision = useMemo(
+    () => Math.max(0, ...targets.map((target) => target.chain_revision ?? 0)),
+    [targets],
+  );
+  const sourceId = source?.id ?? null;
 
   // The catalog already carries every tradeable contract's terms. Build the
   // static chain from it instead of reading the pricer chain: last/volume and
@@ -196,7 +217,10 @@ export function useOptionsChain(
     return () => {
       cancelled = true;
     };
-  }, [catalogRows, source, targetKey, underlying, revision, targets]);
+    // The catalog rows are derived from `structureKey`; the source id and
+    // family revision are the only external refresh triggers.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [structureKey, sourceId, underlying, revision, chainRevision]);
 
   // Patch the live public mark/IV/Greeks/stress/BBO into the snapshot rows.
   const rows = useMemo(() => {

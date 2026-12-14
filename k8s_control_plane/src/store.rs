@@ -34,6 +34,9 @@ pub struct AuditEntry {
     pub target: String,
     #[serde(default)]
     pub detail: String,
+    /// Manager request that produced this entry; `system` for seed/background work.
+    #[serde(default)]
+    pub request_id: String,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -218,6 +221,7 @@ impl Catalog {
             action: action.to_string(),
             target: target.to_string(),
             detail: detail.into(),
+            request_id: crate::request_id::current_or_system(),
         });
     }
 
@@ -944,13 +948,13 @@ mod tests {
             })
             .await
             .unwrap();
-        assert!(
-            store
-                .snapshot()
-                .audit
-                .iter()
-                .any(|entry| entry.action == "check")
-        );
+        let snapshot = store.snapshot();
+        let entry = snapshot
+            .audit
+            .iter()
+            .find(|entry| entry.action == "check")
+            .expect("check audit entry");
+        assert_eq!(entry.request_id, "system");
     }
 
     #[tokio::test]

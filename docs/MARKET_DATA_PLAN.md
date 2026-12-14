@@ -4,7 +4,12 @@
 > `--manifest-path match_engine/Cargo.toml`; market-data-system commands use
 > `market_data_system/Cargo.toml` from the repository root.
 
-Status: **implemented for U1–U6 and U8 plus the U11–U13 reference service; U7 deferred; U9, U10, U14 and U15 partial; U16 (dynamic symbol discovery) is design-only.** Design rationale lives in
+Status: **U1–U6, U8 and U11–U13 implemented; U16 implemented for D0–D3; U7, U9, U10, U14 and U15 partial.** U7's
+archive recording/replay and stream-2010 snapshot request are implemented (multi-symbol is
+deployment-level); U9 is missing only bar quote volume (deferred to wire v8, TODO #34); U10/U14/U15
+have recorded partials; U16 dynamic discovery is implemented for the file, NATS and Kubernetes
+registration transports, with D4 (durable/HA registry, large-symbol soak) and the supervisor `ready`
+gate still open. Design rationale lives in
 [`AERON_SOLUTION.md`](./AERON_SOLUTION.md) Part II (§11–26). This file turns that design into
 ordered, testable units of work. The consumer side of U7 — a **separate market-data system** that
 subscribes to the Aeron multicast feed and serves Binance-style WebSocket streams — is designed in
@@ -374,7 +379,11 @@ market-data restart.
 - Tests: add/retire without restart, first trade/bar capture, service restart rediscovers,
   duplicate/wire-mismatch quarantine, two-replica writer election.
 
-**Done when:** the acceptance gates in
+**Status:** D0–D3 are implemented (file/NATS/Kubernetes registration, dynamic runtime, history
+add/remove, `market-data-register` readiness gate, the operator `DiscoveryRegistered`/
+`DiscoveryReady` conditions and the options cell `Ready` gate). **Remaining:** D4 (durable/HA
+registry, multi-replica ready quorum and the 100–1,000-symbol soak). **Done when:** the
+acceptance gates in
 [`MARKET_DATA_DISCOVERY.md`](./MARKET_DATA_DISCOVERY.md#11-acceptance-gates) pass. The full design
 is in that document.
 
@@ -457,7 +466,7 @@ PARTIAL_BAR|BAR_CLOSE`; bit 4 reserved), `market_seq`, `log_index`, `ordinal`, b
 | U13 | **done (demo)** | Binance client protocol: raw/combined endpoints, live `SUBSCRIBE`/`UNSUBSCRIBE` across symbols on one connection, 1024-stream cap, ping/pong, 24 h rotation |
 | U14 | **partial** | health/readiness, metrics, graceful shutdown, stateless multi-instance design; per-instance parity test and `/metrics` runbook still open |
 | U15 | **partial** | engine→Aeron→service→WS end-to-end test and crate README done; `ws_fanout` benchmark and numbers are published (16/64 clients, 110-158k delivered frames/s on macOS loopback); Linux pinned run remains open |
-| U16 | **design** | dynamic symbol discovery: registration/heartbeat/retire, runtime feed/WS/history creation, supervisor ready gate; see [`MARKET_DATA_DISCOVERY.md`](./MARKET_DATA_DISCOVERY.md) |
+| U16 | **done (D0–D3)** | registration/heartbeat/retire over file, NATS and the Kubernetes `MarketDataRegistration` CR; mutable symbol runtime creates the feed, WS catalogue and dynamic history child tables without a restart; per-symbol cleanup drains a retired feed; supervisor `ready` gate implemented. D4 (durable/HA registry, 100–1,000-symbol soak) remains; see [`MARKET_DATA_DISCOVERY.md`](./MARKET_DATA_DISCOVERY.md) |
 | U7 | **partial** | Archive recording/replay is done in the reference service (`--archive-dir`/`--replay-dir`, `tests/archive.rs`); the snapshot-request stream 2010 is implemented on both engine and service, with an embedded-driver round-trip test. Multi-symbol is deployment-level. The Aeron adapter moved to U10 |
 
 ## Verification (2026-10-28)

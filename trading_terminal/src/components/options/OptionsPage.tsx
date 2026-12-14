@@ -62,6 +62,17 @@ function underlyingOf(target: DeskTarget): string {
   return target.options_underlying?.trim() || "OPTIONS";
 }
 
+const RISK_PHASES = new Set(["trading", "listed", "ready"]);
+
+function riskPhase(phase: string | undefined): boolean {
+  const normalized = phase?.trim().toLowerCase() ?? "";
+  return normalized === "" || RISK_PHASES.has(normalized);
+}
+
+function phaseLabel(phase: string): string {
+  return phase.replaceAll("_", " ");
+}
+
 function medianStrike(rows: OptionChainRow[]): number {
   const strikes = [...new Set(rows.map((row) => Number(row.strike)))]
     .filter((value) => Number.isFinite(value) && value > 0)
@@ -235,6 +246,13 @@ export function OptionsPage({ targets, ready, userId }: Props) {
       ) ?? source
     );
   }, [selection?.contract, deepLink.contract, targetsForUnderlying, source]);
+
+  // The selected BFF target carries the LiveContract phase/revision. A
+  // close-only/settling family is visible before the per-contract ledger read
+  // arrives, and its banner disables new risk in the ticket.
+  const selectedPhase = selectedTarget?.phase?.trim().toLowerCase() ?? "";
+  const selectedPhaseLabel = phaseLabel(selectedPhase);
+  const phaseBlocksRisk = selectedPhase !== "" && !riskPhase(selectedPhase);
 
   // Contracts with an active public mark stream update the chain row. A
   // listed contract whose mark is not published yet keeps a small per-contract
@@ -659,6 +677,12 @@ export function OptionsPage({ targets, ready, userId }: Props) {
         now={now}
       />
       {warning ? <div className="warning-banner options-warning">{warning}</div> : null}
+      {phaseBlocksRisk ? (
+        <div className="warning-banner options-warning" data-options-phase={selectedPhase}>
+          Contract is {selectedPhaseLabel}; new risk is disabled. Cancels and reduce-only
+          orders remain available.
+        </div>
+      ) : null}
       <div className="options-main">
         <div className="options-left-column">
           <div className="options-workspace">

@@ -9,10 +9,10 @@ use std::collections::BTreeMap;
 
 use matchengine_k8s_control_plane::billboard;
 use matchengine_k8s_control_plane::model::{
-    Cell, LedgerService, LiveContractPhase, LiveProduct, MarketDataService, MarketDataSymbolStatus,
-    OptionExpiry, OptionLedgerService, OptionSeries, OptionUnderlying, OptionsRiskPolicy,
-    OrderSystem, PerpLedgerService, Phase, SymbolDeployment, SymbolRoute, SymbolShard,
-    TradingSymbol,
+    Cell, LedgerService, LiveContractPhase, LiveContractSettlement, LiveProduct, MarketDataService,
+    MarketDataSymbolStatus, OptionChainExpiry, OptionExpiry, OptionLedgerService, OptionSeries,
+    OptionUnderlying, OptionsRiskPolicy, OrderSystem, PerpLedgerService, Phase, SymbolDeployment,
+    SymbolRoute, SymbolShard, TradingSymbol,
 };
 use matchengine_k8s_control_plane::operator::{
     DeploymentObservation, Observations, OptionLedgerObservation,
@@ -168,7 +168,7 @@ fn quickstart_catalog_is_valid_and_renders() {
     assert_eq!(history.database, "market_bars");
     assert_eq!(history.replica, 1);
 
-    for name in ["quick-spot", "quick-perp", "quick-options-qqq-261225"] {
+    for name in ["quick-spot", "quick-perp", "quick-options-261225"] {
         let objects = render_shard(&catalog, name, &Default::default())
             .unwrap_or_else(|error| panic!("render {name}: {error:?}"));
         assert!(objects.iter().any(|object| object["kind"] == "StatefulSet"));
@@ -178,10 +178,10 @@ fn quickstart_catalog_is_valid_and_renders() {
     // renamed; recreating `quick-options-*` would reset every engine's log.
     let options = catalog
         .shards
-        .get("quick-options-qqq-261225")
+        .get("quick-options-261225")
         .expect("static option shard");
     assert_eq!(options.workload_name(), "quick-options");
-    let objects = render_shard(&catalog, "quick-options-qqq-261225", &Default::default()).unwrap();
+    let objects = render_shard(&catalog, "quick-options-261225", &Default::default()).unwrap();
     let stateful_set = objects
         .iter()
         .find(|object| object["kind"] == "StatefulSet")
@@ -615,6 +615,14 @@ fn live_contract_projection_covers_terms_engine_feed_and_revisions() {
         revision: 7,
         ready_contracts: 20,
         total_contracts: 20,
+        expiries: vec![OptionChainExpiry {
+            expiry: "qqq-261225".to_string(),
+            expiry_ts: 1_798_156_800_000,
+            contracts: 20,
+            ready: 20,
+            phase: Phase::Trading,
+            revision: 7,
+        }],
         ..Default::default()
     });
 
@@ -661,7 +669,7 @@ fn live_contract_projection_covers_terms_engine_feed_and_revisions() {
         usize::from(
             catalog
                 .shards
-                .get("quick-options-qqq-261225")
+                .get("quick-options-261225")
                 .expect("static options shard")
                 .spec
                 .replicas
@@ -678,13 +686,21 @@ fn live_contract_projection_covers_terms_engine_feed_and_revisions() {
     assert!(option.status.ready);
     assert_eq!(option.status.revision, 1);
     assert_eq!(option.status.chain_revision, 7);
+    let group = option.status.group.as_ref().expect("option family group");
+    assert_eq!(group.name, "QQQ-261225");
+    assert_eq!(group.underlying, "QQQ");
+    assert_eq!(group.chain_revision, 7);
+    assert_eq!(group.phase, LiveContractPhase::Trading);
+    assert!(!group.close_only);
+    assert_eq!(group.contracts, 20);
+    assert_eq!(group.ready_contracts, 20);
     assert_eq!(
         option
             .status
             .family_shard
             .as_ref()
             .map(|shard| shard.name.as_str()),
-        Some("quick-options-qqq-261225")
+        Some("quick-options-261225")
     );
     assert!(
         option
@@ -787,6 +803,11 @@ fn live_contract_projection_covers_terms_engine_feed_and_revisions() {
         .expect("options targets");
     let targets: Value = serde_json::from_str(targets).unwrap();
     assert_eq!(targets["catalogRevision"], 7);
+    let groups = targets["groups"].as_array().expect("target groups");
+    assert_eq!(groups.len(), 1);
+    assert_eq!(groups[0]["family"], "QQQ-261225");
+    assert_eq!(groups[0]["chainRevision"], 7);
+    assert_eq!(groups[0]["contracts"], 20);
     let contract = targets["targets"]
         .as_array()
         .unwrap()
@@ -795,6 +816,7 @@ fn live_contract_projection_covers_terms_engine_feed_and_revisions() {
         .expect("contract 1 target");
     assert_eq!(contract["phase"], "trading");
     assert_eq!(contract["chainRevision"], 7);
+    assert_eq!(contract["group"], "QQQ-261225");
 
     // A contract that is in the cell spec but not yet in the LiveContract
     // projection is still emitted with its binding fallback, so a newly
@@ -866,4 +888,137 @@ fn live_contract_projection_covers_terms_engine_feed_and_revisions() {
     assert_eq!(contract["optionsExpiryTs"], 1_798_156_800_000u64);
     assert_eq!(contract["optionsStrike"], "600");
     assert_eq!(contract["optionsRight"], "call");
+
+    // Settlement is projected from the replicated ledger record, and a later
+    // conflicting record never replaces it (#53d).
+    let mut settled_ledger = option_ledger.clone();
+    let settled_service = settled_ledger.get_mut("quick-options-ledger").unwrap();
+    settled_service
+        .ledger_contracts
+        .insert(1, "Settled".to_string());
+    settled_service.settlements.insert(
+        1,
+        LiveContractSettlement {
+            price: "600.5".to_string(),
+            ts_ms: 1_798_243_200_000,
+            epoch: 1,
+            sources: vec!["venue-a".to_string(), "venue-b".to_string()],
+            quorum_bps: 50,
+            evidence: "accepted=2;quorum_bps=50;ts=1798243200000;sources=venue-a|venue-b"
+                .to_string(),
+            ledger_seq: 77,
+        },
+    );
+    let settled = billboard::project(
+        &catalog,
+        &observations,
+        &market_data,
+        &settled_ledger,
+        &existing,
+        now_ms + 3_000,
+    );
+    let settled = settled
+        .into_iter()
+        .find(|update| update.contract.name == "option-qqq-261225-600-c")
+        .expect("settled contract update")
+        .contract;
+    let settlement = settled
+        .status
+        .settlement
+        .as_ref()
+        .expect("settlement block");
+    assert_eq!(settlement.price, "600.5");
+    assert_eq!(settlement.epoch, 1);
+    assert_eq!(settlement.sources, vec!["venue-a", "venue-b"]);
+    assert_eq!(settlement.quorum_bps, 50);
+    assert_eq!(settlement.ledger_seq, 77);
+    assert_eq!(settled.status.phase, LiveContractPhase::Settled);
+
+    let mut settled_existing = existing.clone();
+    settled_existing.insert(settled.name.clone(), settled.clone());
+    let mut conflicting = settled_ledger.clone();
+    conflicting
+        .get_mut("quick-options-ledger")
+        .unwrap()
+        .settlements
+        .get_mut(&1)
+        .unwrap()
+        .price = "999".to_string();
+    let conflict = billboard::project(
+        &catalog,
+        &observations,
+        &market_data,
+        &conflicting,
+        &settled_existing,
+        now_ms + 4_000,
+    );
+    let conflict = conflict
+        .into_iter()
+        .find(|update| update.contract.name == "option-qqq-261225-600-c")
+        .expect("conflict update")
+        .contract;
+    assert_eq!(
+        conflict
+            .status
+            .settlement
+            .as_ref()
+            .expect("immutable settlement")
+            .price,
+        "600.5"
+    );
+    assert!(conflict.status.message.contains("settlement mismatch"));
+
+    // Delisting adds an immutable tombstone with the configured retention.
+    let mut delisted_ledger = settled_ledger.clone();
+    delisted_ledger
+        .get_mut("quick-options-ledger")
+        .unwrap()
+        .ledger_contracts
+        .insert(1, "Delisted".to_string());
+    let delisted_contract = billboard::project(
+        &catalog,
+        &observations,
+        &market_data,
+        &delisted_ledger,
+        &settled_existing,
+        now_ms + 5_000,
+    )
+    .into_iter()
+    .find(|update| update.contract.name == "option-qqq-261225-600-c")
+    .expect("delisted update")
+    .contract;
+    assert_eq!(delisted_contract.status.phase, LiveContractPhase::Delisted);
+    let tombstone = delisted_contract
+        .status
+        .tombstone
+        .as_ref()
+        .expect("tombstone");
+    assert!(tombstone.retention_until_ms > now_ms + 5_000);
+    assert_eq!(tombstone.reason, "delisted");
+    assert!(
+        delisted_contract
+            .status
+            .settlement
+            .as_ref()
+            .is_some_and(|settlement| settlement.price == "600.5")
+    );
+
+    // A replay after a restart/re-list is stable: the tombstone and settlement
+    // are preserved and no write is produced for the unchanged phase.
+    let mut delisted_existing = settled_existing.clone();
+    delisted_existing.insert(delisted_contract.name.clone(), delisted_contract.clone());
+    let replay = billboard::project(
+        &catalog,
+        &observations,
+        &market_data,
+        &delisted_ledger,
+        &delisted_existing,
+        now_ms + 6_000,
+    );
+    assert!(
+        replay
+            .iter()
+            .all(|update| update.contract.name != delisted_contract.name),
+        "unchanged tombstone/settlement must not rewrite: {replay:?}"
+    );
 }

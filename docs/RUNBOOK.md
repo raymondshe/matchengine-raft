@@ -1577,9 +1577,10 @@ Phases and evidence:
 | `adoption` | With the operator scaled to zero, the rendered manifests are applied by hand; after scaling the operator up it bootstraps the group without recreating the StatefulSet, PVCs or pods (UIDs compared) and the engine is usable. |
 | `nats` | Creates an acceptance-only `MarketDataService` with `transport.mode: nats`, proves the shard rolls onto `--market-data-nats-*`, the canonical `md.<cell>.<feed-group>` subject and sink=`nats`, the service is FeedReady and `/ready` 200, then restarts the market-data pod and proves it re-subscribes and requests a fresh snapshot. |
 
-`render` also asserts the order-system render: one Deployment/Service/PDB/Ingress and one HPA per
-user shard, a one-replica HPA floor with a 70% CPU target, `maxUnavailable: 0` with one surge pod,
-and no `spec.replicas` in the rendered Deployment (the HPA owns it). It checks the live HPAs keep
+`render` also asserts the order-system render: one Deployment/Service/PDB/HPA for the whole
+`OrderSystem`, a base-host Ingress plus per-shard alias Ingresses, a one-replica HPA floor with a
+70% CPU target, `maxUnavailable: 0` with one surge pod, and no `spec.replicas` in the rendered
+Deployment (the HPA owns it). It checks the live HPAs keep
 their one-replica floor as well.
 
 The harness starts a manager port-forward on `18099` when the manager is not already reachable; use
@@ -1724,10 +1725,10 @@ Do not point the market-data tier at the engine's WAL/snapshot PVCs or put feed 
 
 ### Order systems
 
-`OrderSystem` is a separate CRD for stateless order-entry BFFs. `spec.shards` partitions users by
-inclusive numeric ranges; `spec.targets` lists engine symbols, and every shard receives the same
-target list, so any user shard can trade every engine process/symbol. The renderer builds one
-ConfigMap plus one Deployment/Service/PDB/HPA (and optional Ingress) per user shard, with engine HTTP
+`OrderSystem` is a separate CRD for stateless order-entry BFFs. `spec.shards` records inclusive
+numeric user ranges as capacity/deployment metadata; `spec.targets` lists engine symbols, and the
+one rendered BFF serves every user and every target. The renderer builds one ConfigMap plus one
+Deployment/Service/PDB/HPA and a base-host Ingress with per-shard alias Ingresses, with engine HTTP
 addresses derived from the symbol deployment's pod-0 headless DNS.
 
 ```sh
@@ -2541,7 +2542,7 @@ status honest and never changes engine state.
 |---|---|
 | Manager pod restarted and the catalog looks like the 3-shard demo | JSON mode only: `/data` is an `emptyDir` or `--state` was not set. Use CRD mode or recreate from the saved catalog/bundles. CRD mode rebuilds from CRDs. |
 | `kubernetes_api` 403 in CRD mode | The manager ServiceAccount lacks RBAC or its token is not mounted. Apply `deploy/rbac.yaml`, set `serviceAccountName: match-manager`, and `automountServiceAccountToken: true`. |
-| `kubernetes_api` 404 in CRD mode | The five `matching.io` CRDs are not installed. Run `cargo run -- crds \| kubectl apply -f -`. |
+| `kubernetes_api` 404 in CRD mode | The seventeen `matching.io` CRDs are not installed (sixteen control-plane kinds plus the auxiliary `MarketDataRegistration` CRD). Run `cargo run -- crds \| kubectl apply -f -`. |
 | CRD manager starts with an empty catalog | No CRs exist in the listed namespaces, or list/watch RBAC is missing. Restore with `crd-restore` or create symbols/shards through the API. |
 | Operator has no Lease holder | Check `kubectl -n match-control get lease match-engine-operator`; verify the `match-operator` ServiceAccount has `coordination.k8s.io/leases` permissions and the pod token is mounted. |
 | Operator cannot apply workloads | Check the `match-operator` ClusterRole for StatefulSet/Service/ConfigMap/PDB/NetworkPolicy create/update/delete, pods list/watch/patch/delete, and CR `patch`/`update` for migration. |

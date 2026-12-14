@@ -617,6 +617,10 @@ impl OptionStateMachine {
         self.inner.lock().await.state.settlement(contract)
     }
 
+    pub async fn settlements_view(&self) -> Vec<ExpirySettlement> {
+        self.inner.lock().await.state.settlements_view()
+    }
+
     pub async fn settlement_record(
         &self,
         contract: ContractId,

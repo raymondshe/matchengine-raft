@@ -40,7 +40,7 @@ first three plus an expandable `+N more of M` scroller. Its image picker lists e
 node-cached, running, or catalog-recorded order-system image. The matching-engine shard tabs are
 **overview**, **upgrade**, **backup**, **preview plan**, **manifests** and **objects**; the
 **backup** tab renders the status published by the scheduled backup Jobs (see below). The
-screenshot shows the live `quick-options-qqq-261225` shard with 20 option processes Ready,
+screenshot shows the live `quick-options-261225` shard with 20 option processes Ready,
 the generated `quick-options-261214/15/16` date shards, and the dedicated spot/perp shards in
 the catalog.
 
@@ -208,11 +208,11 @@ contracts, workers and phases. The read-only `/plan` endpoint previews the next
 daily dates, strikes and deterministic contract ids from the additive
 `spec.listing` block without writing. The operator materializes the generated
 expiry/series/symbol/deployment/route CRs (and, with `placement.shardPerExpiry`,
-one `<prefix>-<underlying>-<YYMMDD>` supervisor shard per date, where `prefix` is
-`placement.shard` and `placement.templateShard` names the clone template), appends the ledger
+one `<target>-<YYMMDD>` supervisor shard per date, where `target` is `placement.shard` and
+`placement.templateShard` names the clone template), appends the ledger
 binding and publishes `status.chain` (revision, next listing, per-expiry ready/phase) with
 `ListingPartial`/`ChainReady` conditions. The static 12-25 chain is
-`quick-options-qqq-261225`; `spec.workloadName: quick-options` pins its existing
+`quick-options-261225`; `spec.workloadName: quick-options` pins its existing
 StatefulSet/Services/PVCs so the catalog rename adopted the live engine data in place, and
 generated dates never inherit the pin. Generated bindings use `engineId: 0`
 (a valid engine member ordinal and the dispatcher/ingestor cursor namespace);
@@ -286,10 +286,10 @@ curl -s 'http://127.0.0.1:8099/api/v1/option-ledger-services/quick-options-ledge
 
 The checked-in lab listing enables three daily dates with 21 strikes centered on the live QQQ index
 (42 contracts each, 146 contracts/4 expiries including the static chain), one supervisor shard per
-date under `maxProcessesPerPod: 64`. The static chain is `quick-options-qqq-261225` and keeps the
+date under `maxProcessesPerPod: 64`. The static chain is `quick-options-261225` and keeps the
 workload name `quick-options`; dates materialized after the naming change get
-`quick-options-qqq-<YYMMDD>` names, while the existing `quick-options-261214/15/16` shards keep their
-legacy names so their StatefulSets/PVCs are not recreated. The preview fits and the operator materializes each shard. `capacity_exceeded`/`slot_conflict` are reported only when a plan no longer
+`quick-options-<YYMMDD>` names; existing `quick-options-261214/15/16` shards keep their names so
+their StatefulSets/PVCs are not recreated. The preview fits and the operator materializes each shard. `capacity_exceeded`/`slot_conflict` are reported only when a plan no longer
 fits; `scripts/options-daily-rotation.sh live` adds a date and proves zero pod restarts.
 
 `deploy/quickstart/platform.yaml` is covered by `tests/quickstart.rs`, which validates the CR
@@ -393,7 +393,8 @@ The manager has two persistence backends behind the `CatalogStore` abstraction:
   `OptionUnderlying`, `OptionExpiry`, `OptionSeries`, `OptionsRiskPolicy`,
   `OptionLedgerService`, `TradingTerminal`) through the Kubernetes API server. The
   operator additionally writes `MarketDataRegistration` and the `LiveContract` read model
-  (`#53a`); the manager never writes those derived objects. etcd stores them underneath, but
+  (`#53a`/`#53c`, including the per-family `status.group` projection); the manager never writes
+  those derived objects. etcd stores them underneath, but
   the manager never opens an etcd connection. The concrete key layout, live inventory and
   size/write guidance are in [`docs/ETCD_STORAGE.md`](../docs/ETCD_STORAGE.md); the
   `LiveContract` design and B1 details are in
@@ -544,7 +545,7 @@ for installation and the HPA scale verification.
 
 ## ☸️ Cell operator
 
-`match-operator` is the Lease-elected reconciler for a cell. It watches the sixteen control-plane CRDs, projects the `LiveContract` read model from the catalog and observations, renders
+`match-operator` is the Lease-elected reconciler for a cell. It watches the sixteen control-plane CRDs plus the auxiliary `MarketDataRegistration` CRD, projects the `LiveContract` read model from the catalog and observations, renders
 each shard with the same deterministic renderer as the manager, and reconciles the result:
 
 - **Lease election** — `coordination.k8s.io/v1` Lease, default
@@ -660,9 +661,10 @@ create/update/delete on registrations for the operations plan, while `match-mark
 read-only. The operator renders one registration per option contract and one per active
 spot/perpetual deployment (#53b); a discovery-enabled service renders no static `--symbol`/feed
 args, so a new spot/perp contract appears without a market-data rollout. The normalized
-`LiveContract` projection is the [#53 billboard](../docs/CONTRACT_BILLBOARD.md) (B1/#53a and
-B2/#53b landed); #53c–#53d add the remaining group/settlement consumers and gates. Deleting a CR retires the live feed and
-keeps its history/read model. The manager console's **live symbols** tab reads the service's own
+`LiveContract` projection is the [#53 billboard](../docs/CONTRACT_BILLBOARD.md) (B1/#53a,
+B2/#53b, the B3/#53c group projection and the B4/#53d settlement/tombstone gates landed).
+Deleting a CR retires the live feed and keeps its ledger history; the read model is tombstoned
+and later pruned. The manager console's **live symbols** tab reads the service's own
 `/discovery/status` and `/ready` through `GET /api/v1/market-data-services/{name}/symbols`, so it
 shows discovered contracts that are not yet reflected in the CR status.
 
@@ -801,8 +803,13 @@ option chain: one 3-pod packed shard hosts one single-symbol engine process per 
 one voter per contract group per pod, and `processes.json` for dynamic strike add/remove. The shard
 has per-contract slot/port/`raftIdOffset` allocation and a member-set target for the
 BFF/dispatcher/ingestor. The 82-contract `qqq-261225` chain runs in one shard; the dynamic target
-catalog (S3) is live and carries a LiveContract-derived `catalogRevision` plus per-target
-phase/chain revision, while rotation/rollout drills (S4/S5) remain. Dedicated shards stay available for
+catalog (S3) is live and carries a LiveContract-derived `catalogRevision`, a `groups` array and
+per-target group/phase/chain revision (#53c). The S4 readiness/add/remove/one-pod roll drills
+are live: `scripts/options-supervisor-drills.sh all` (or `readiness|add|remove|roll`) adds a
+temporary contract, drains it and replaces one pod at a time while asserting per-contract quorum
+and `LiveContract` readiness. The S5 phase rotates a live expiry with
+`scripts/options-expiry-rotation-drills.sh add`, proves a failed rotation is fail-closed and rolls
+it back; both scripts pass on the quickstart cell. Dedicated shards stay available for
 hot/single contracts and multi-book is deferred. Design:
 [`OPTIONS_SYSTEM_DESIGN.md`](../docs/options/OPTIONS_SYSTEM_DESIGN.md) §2.2 and
 [`OPTIONS_ENGINE_GROUPING.md`](../docs/options/OPTIONS_ENGINE_GROUPING.md).
@@ -1192,6 +1199,7 @@ crate on Rust 1.89.
   CRD/etcd bundle path is live-validated. Validate the volume path on a snapshot-capable cluster.
   CRD backup/restore and the scheduled CRD drill are tested.
 - The spot, perpetual and options ledgers are rendered as `LedgerService`/`PerpLedgerService`/`OptionLedgerService` (voters, Services, PDB, NetworkPolicy and workers). Remaining: the PostgreSQL projection/failover drill (#38/#39c) and user-range routing (#46g).
+- Manager requests carry `X-Request-ID` end to end: accepted or generated at the edge, echoed on every response (including errors), logged with method/path/status/latency, stored on audit rows and error bodies, forwarded to the engine/ledger console proxies, and shown in the GUI audit/error text. Audit rows outside a request use `system`.
 - No authentication or authorization. The real manager and operator sit behind the platform's
   SSO and RBAC; the public engine edge remains plaintext behind the gateway.
 - The demo audit log is in-memory. Production audit belongs in an append-only store, not etcd.

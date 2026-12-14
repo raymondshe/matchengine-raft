@@ -120,8 +120,9 @@ the internal-only HTTP contract; TLS and operator authentication stay at the gat
 - `POST /read` - Read from the local state machine (may be stale)
 - `POST /linearizable_read` - Linearizable read; the request must reach the leader
 - `POST /follower_read` - Linearizable read served locally after fetching a fresh leader linearizer per read; the follower does not cache linearizers because an older one could miss a completed write. Reuses one process-wide HTTP client for the hop. gRPC `ReadLinearizable` and follower `StreamEvents` use the same leader anchor over gRPC.
-- `POST /events` - Read a page of the replicated match-event log (`after`, `limit`, `wait_ms`); linearizable and leader-only, with optional long-poll
+- `POST /events` - Read a page of the replicated match-event log (`after`, `limit`, `wait_ms`); linearizable and leader-only, with optional long-poll. A `wait_ms > 0` request takes one of `--max-inflight-event-waits` long-poll slots (default **1,024**, `0` disables the limit); a full set returns `429`, while `wait_ms = 0` pages never take a slot.
 - `GET /events/status` - Retained event window, eviction counters and retention limit
+- `GET /events/admission` - Long-poll admission counters (limit, in flight, peak, admitted, rejected)
 - gRPC `EventService.StreamEvents` - Stream postcard-encoded event pages with the same cursor, `wait_ms` and `max_pages` on the gRPC listener; `POST /events` remains JSON
 
 #### Read consistency and lease reads

@@ -1701,7 +1701,7 @@ mod tests {
                 },
                 "engine": {
                     "engineId": "qqq-600c-q1",
-                    "shard": "quick-options-qqq-261225",
+                    "shard": "quick-options-261225",
                     "packing": "supervisor",
                     "httpAddr": "quick-options-slot-0.match-quickstart.svc.cluster.local:21201",
                     "grpcAddr": "quick-options-slot-0.match-quickstart.svc.cluster.local:22201",

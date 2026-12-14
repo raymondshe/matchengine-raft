@@ -3690,16 +3690,15 @@ fn default_listing_overdue_ms() -> u64 {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct OptionListingPlacement {
-    /// Supervisor shard that hosts the static chain and the naming prefix for
+    /// Supervisor shard that hosts the static chain and the target/prefix for
     /// generated dates. With `shardPerExpiry` a generated shard is named
-    /// `<shard>-<underlying>-<YYMMDD>`.
+    /// `<shard>-<YYMMDD>`.
     #[serde(default)]
     pub shard: String,
     /// Optional supervisor shard cloned for each generated expiry date.
-    /// Defaults to `shard`. Set this when the static chain already has its own
-    /// date/underlying shard name (for example
-    /// `quick-options-qqq-261225`) so generated names keep the plain `shard`
-    /// prefix instead of nesting another expiry.
+    /// Defaults to `shard`. Set this when the static chain has its own
+    /// `<target>-<YYMMDD>` shard name (for example `quick-options-261225`)
+    /// while generated names keep the plain `shard` prefix.
     #[serde(default)]
     pub template_shard: String,
     /// Create one supervisor shard per expiry date so each chain gets its own
@@ -3793,6 +3792,11 @@ pub struct OptionChainExpiry {
     pub ready: u32,
     #[serde(default)]
     pub phase: Phase,
+    /// Monotonic per-family chain revision (#53c). It increments only when
+    /// this expiry's generated set, readiness or phase changes, so a terminal
+    /// can re-read one family instead of the whole cell.
+    #[serde(default)]
+    pub revision: u64,
 }
 
 /// Derive the contract lifecycle phase from the expiry calendar. The ledger
@@ -4151,6 +4155,11 @@ pub struct LiveContractStatus {
     pub contract_applied: bool,
     #[serde(default)]
     pub chain_revision: u64,
+    /// Compact per-family group projection (#53c). Present for options so a
+    /// reader can gate a chain refresh on one family revision; spot/perp
+    /// contracts have no group.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub group: Option<LiveContractGroup>,
     /// Options family supervisor shard status (None for dedicated shards).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub family_shard: Option<LiveContractFamilyShard>,
@@ -4158,8 +4167,39 @@ pub struct LiveContractStatus {
     pub risk: Option<LiveContractRisk>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub settlement: Option<LiveContractSettlement>,
+    /// Retirement tombstone. Once set it is immutable until the object is
+    /// pruned after `retention_until_ms` (#53d).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tombstone: Option<LiveContractTombstone>,
     #[serde(default)]
     pub updated_at_ms: u64,
+}
+
+/// One option family's chain/phase projection.
+///
+/// It is duplicated on every contract in the family (bounded to one small
+/// block per object) so a reader that already watches its contracts needs no
+/// second list. A standalone per-family object remains an option only if a
+/// consumer needs a dedicated watch.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct LiveContractGroup {
+    #[serde(default)]
+    pub name: String,
+    #[serde(default)]
+    pub underlying: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expiry_ts: Option<u64>,
+    #[serde(default)]
+    pub phase: LiveContractPhase,
+    #[serde(default)]
+    pub close_only: bool,
+    #[serde(default)]
+    pub chain_revision: u64,
+    #[serde(default)]
+    pub contracts: u32,
+    #[serde(default)]
+    pub ready_contracts: u32,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
@@ -4194,6 +4234,18 @@ pub struct LiveContractRisk {
     pub max_age_ms: u64,
 }
 
+/// Retirement marker retained until the read model is safe to delete.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct LiveContractTombstone {
+    #[serde(default)]
+    pub retired_at_ms: u64,
+    #[serde(default)]
+    pub retention_until_ms: u64,
+    #[serde(default)]
+    pub reason: String,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "camelCase")]
 pub struct LiveContractSettlement {
@@ -4201,6 +4253,10 @@ pub struct LiveContractSettlement {
     pub price: String,
     #[serde(default)]
     pub ts_ms: u64,
+    /// Replicated settlement epoch; a later epoch does not replace the
+    /// immutable record.
+    #[serde(default)]
+    pub epoch: u64,
     #[serde(default)]
     pub sources: Vec<String>,
     #[serde(default)]

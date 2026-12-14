@@ -124,7 +124,9 @@ NATS announcement, a file-based bootstrap and a Kubernetes-derived adapter.
     "strike": "100000",
     "right": "call",
     "multiplier": "1",
-    "settlement_style": "cash"
+    "settlement_style": "cash",
+    "phase": "trading",
+    "chain_revision": 42
   },
   "heartbeat_ms": 1000,
   "started_at_ms": 1765296000000
@@ -146,7 +148,7 @@ NATS announcement, a file-based bootstrap and a Kubernetes-derived adapter.
 | `feed.wire_version` | yes | Must equal the service's compiled market-data wire version |
 | `feed.snapshot_every_ms` | no | Expected reset cadence; readiness uses it to bound the first snapshot |
 | `engine.*` | no | Admin/readiness links, never used for writes |
-| `contract` | option | Display/chain metadata; the options ledger remains authoritative |
+| `contract` | option | Display/chain metadata; the options ledger remains authoritative. `phase`/`chain_revision` are mutable LiveContract status (see below) |
 | `heartbeat_ms` | yes | Announcer cadence; service TTL is derived from it |
 
 **Validation rules (fail closed per document):**
@@ -163,6 +165,11 @@ NATS announcement, a file-based bootstrap and a Kubernetes-derived adapter.
   overlap another live symbol's range on the same prefix; wire version matches;
 - `registration_id` and `generation` are stable; changing symbol identity or feed coordinates
   requires `retire` + a new registration (a new contract is a new ID);
+- option contract *terms* (`underlying`, `expiry_ts`, `strike`, `right`, `multiplier`,
+  `settlement_style`) are immutable per generation; `phase` and `chain_revision` are mutable
+  lifecycle status and a same-generation re-announcement updates the live document in place (no
+  feed restart), so a ledger close-only/settling transition reaches `!optionSymbol`,
+  `/discovery/status` and `/info` (#53c);
 - option contracts require non-empty `underlying`, `expiry_ts`, `strike`, `right` and `multiplier`;
 - one live registration per `symbol`, `symbol_id` and `registration_id`.
 
@@ -402,6 +409,10 @@ struct SymbolRuntime {
 | Stale for `--discovery-grace-ms` | Stop the feed, release the history Lease after a final flush, keep the symbol in the history/query catalogue; live WS subscriptions receive a `status` notice |
 | Explicit `retire` | Drain the feed, flush/seal bars, release the Lease, mark `retired`; `/klines` and `/bars` still serve history |
 | Re-register after stale/retire | Reuse the runtime, restart the source, reset watermarks only if `generation` changed; the engine's reset snapshot repairs depth |
+
+Stopping a discovered feed is a controlled drain: the per-symbol `TaskGuard` is disarmed before the
+stop, so removing/rotating one contract never fails the whole market-data process. An unexpected
+source end without a stop still fails closed. The S4 add/remove drill found and fixed this bug.
 
 Retired contracts stay in the read model for the documented retention period (at least the
 options expiry/settlement audit window). Live `@depth`/`@trade` subscriptions for a retired symbol

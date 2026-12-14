@@ -122,6 +122,16 @@ pub struct TargetSpec {
     /// Spot cash or the demo-only perpetual margin overlay.
     #[serde(default)]
     pub product: Product,
+    /// LiveContract lifecycle phase (`trading`, `close_only`, `settling`, ...).
+    /// Empty on a target file without the projection.
+    #[serde(default)]
+    pub phase: String,
+    /// Per-family LiveContract chain revision; 0 when unprojected.
+    #[serde(default)]
+    pub chain_revision: u64,
+    /// LiveContract family group (`QQQ-261225`); empty when unprojected.
+    #[serde(default)]
+    pub group: String,
     /// All Raft members of the engine cluster. The gRPC client uses them for
     /// leader discovery, so a rolling pod reboot does not strand order entry.
     #[serde(default)]
@@ -228,6 +238,10 @@ impl OrderEntryMode {
 
 fn default_engine_id() -> u64 {
     1
+}
+
+fn is_zero_u64(value: &u64) -> bool {
+    *value == 0
 }
 
 /// The gRPC client derives the transport port from the HTTP/member address;
@@ -450,6 +464,10 @@ pub struct EngineBackend {
     pub id: String,
     pub label: String,
     pub product: Product,
+    /// LiveContract phase/revision/group projection from the target file.
+    phase: String,
+    chain_revision: u64,
+    group: String,
     pub engine_id: u64,
     pub http_addr: String,
     pub ledger_target: u64,
@@ -547,6 +565,7 @@ impl EngineBackend {
                     target.options_pricer_addr.as_deref(),
                     options_target,
                     contract,
+                    target.phase.clone(),
                 )
                 .expect("options ledger/pricer endpoint address is valid")
             })
@@ -607,6 +626,9 @@ impl EngineBackend {
             id: target.id,
             label,
             product: target.product,
+            phase: target.phase,
+            chain_revision: target.chain_revision,
+            group: target.group,
             engine_id: target.engine_id,
             http_addr: target.engine,
             ledger_target,
@@ -677,6 +699,9 @@ impl EngineBackend {
             options_expiry_ts: self.options_expiry_ts,
             options_strike: self.options_strike.clone(),
             options_right: self.options_right.clone(),
+            phase: self.phase.clone(),
+            chain_revision: self.chain_revision,
+            group: self.group.clone(),
             market_data: self.market_data_addr.is_some(),
             market_data_symbol: if self.product == Product::Options {
                 String::new()
@@ -2835,6 +2860,9 @@ pub struct DemoApp {
     targets: std::sync::RwLock<Vec<Arc<EngineBackend>>>,
     default_mode: OrderEntryMode,
     order_wait: Duration,
+    /// Last applied dynamic catalog revision. A reverted ConfigMap cannot move
+    /// the live target set backwards (#53d).
+    catalog_revision: AtomicU64,
 }
 
 impl DemoApp {
@@ -2871,13 +2899,27 @@ impl DemoApp {
             ),
             default_mode,
             order_wait,
+            catalog_revision: AtomicU64::new(0),
         }
     }
 
     /// Builds a new target set and swaps it atomically only after every
     /// backend is constructed. Duplicate ids are rejected before the swap, so
     /// an invalid dynamic file keeps the old set serving traffic.
+    #[cfg(test)]
     pub fn reload_targets(&self, targets: Vec<TargetSpec>) -> Result<(), String> {
+        self.reload_targets_at(targets, 0)
+    }
+
+    /// Reloads a dynamic catalog only when its root revision is not older than
+    /// the applied one. `0` means an unversioned file and is always accepted.
+    pub fn reload_targets_at(&self, targets: Vec<TargetSpec>, revision: u64) -> Result<(), String> {
+        let previous = self.catalog_revision.load(Ordering::Acquire);
+        if revision > 0 && previous > 0 && revision < previous {
+            return Err(format!(
+                "catalog revision {revision} is older than the applied revision {previous}"
+            ));
+        }
         let mut seen = std::collections::BTreeSet::new();
         for target in &targets {
             if target.id.trim().is_empty() {
@@ -2907,6 +2949,9 @@ impl DemoApp {
             .targets
             .write()
             .unwrap_or_else(|poisoned| poisoned.into_inner()) = next;
+        if revision > previous {
+            self.catalog_revision.store(revision, Ordering::Release);
+        }
         Ok(())
     }
 
@@ -4296,6 +4341,12 @@ pub struct BackendInfo {
     pub options_expiry_ts: Option<u64>,
     pub options_strike: Option<String>,
     pub options_right: Option<String>,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub phase: String,
+    #[serde(skip_serializing_if = "is_zero_u64")]
+    pub chain_revision: u64,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub group: String,
     pub market_data: bool,
     /// Feed name for a spot/perp target. An options target omits it: the
     /// terminal resolves the feed by the contract's engine symbol id from the
@@ -4688,6 +4739,9 @@ mod tests {
             engine: engine.to_string(),
             engine_id,
             product,
+            phase: String::new(),
+            chain_revision: 0,
+            group: String::new(),
             engine_members: Vec::new(),
             ledger_addr: None,
             ledger_target: None,
@@ -5259,6 +5313,63 @@ mod tests {
         .unwrap();
         let order = ticket.build_order(0).unwrap();
         assert_eq!(Some(150), order.owner_id);
+    }
+
+    #[test]
+    fn target_file_parses_the_live_contract_group_projection() {
+        let file: TargetsFile = serde_json::from_str(
+            r#"{
+                "catalogRevision": 9,
+                "groups": [{"family": "QQQ-261225", "chainRevision": 9}],
+                "targets": [{
+                    "id": "QQQ-261225-600-C",
+                    "engine": "127.0.0.1:24403",
+                    "product": "options",
+                    "phase": "close_only",
+                    "chainRevision": 9,
+                    "group": "QQQ-261225",
+                    "optionsContract": 1
+                }]
+            }"#,
+        )
+        .unwrap();
+        assert_eq!(9, file.catalog_revision);
+        assert_eq!("close_only", file.targets[0].phase);
+        assert_eq!(9, file.targets[0].chain_revision);
+        assert_eq!("QQQ-261225", file.targets[0].group);
+    }
+
+    #[test]
+    fn a_reverted_catalog_revision_keeps_the_applied_targets() {
+        let app = DemoApp::new(vec![target("spot", Product::Spot, 1, "127.0.0.1:24401")]);
+        let updated = vec![target("spot", Product::Spot, 1, "127.0.0.1:24402")];
+        app.reload_targets_at(updated.clone(), 9).unwrap();
+        assert_eq!(
+            "127.0.0.1:24402",
+            app.backends().spot.expect("spot").http_addr
+        );
+        let error = app.reload_targets_at(updated.clone(), 8).unwrap_err();
+        assert!(error.contains("older"), "{error}");
+        assert_eq!(
+            "127.0.0.1:24402",
+            app.backends().spot.expect("spot").http_addr
+        );
+        app.reload_targets_at(updated, 10).unwrap();
+    }
+
+    #[test]
+    fn backend_info_carries_the_live_contract_group_projection() {
+        let mut option = target("qqq-261225-600-c", Product::Options, 1, "127.0.0.1:24403");
+        option.phase = "close_only".to_string();
+        option.chain_revision = 42;
+        option.group = "QQQ-261225".to_string();
+        option.options_contract = Some(1);
+        option.options_underlying = Some("QQQ".to_string());
+        let app = DemoApp::new(vec![option]);
+        let info = app.backends().options.expect("options target");
+        assert_eq!("close_only", info.phase);
+        assert_eq!(42, info.chain_revision);
+        assert_eq!("QQQ-261225", info.group);
     }
 
     #[test]

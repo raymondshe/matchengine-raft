@@ -179,19 +179,24 @@ Open <http://127.0.0.1:24300/demo/>: the tabs cover the order ticket, the full o
 
 Generated options targets from `OptionLedgerService` set `engineId: 0` (a valid member ordinal used
 as the initial leader hint); `optionsTarget`/`optionsContract` carry the replicated ids. Dynamic
-options targets also carry a root `catalogRevision` and per-target `phase`/`chainRevision`/
-`liveRevision` from the operator's `LiveContract` projection; the reload log prints the catalog
-revision, and the target set still swaps only on a content change. The same projection adds
+options targets also carry a root `catalogRevision`, a `groups` array and per-target `group`/
+`phase`/`chainRevision`/`liveRevision` from the operator's `LiveContract` projection;
+`chainRevision` is the per-family revision. The reload log prints the catalog revision, and the
+target set still swaps only on a content change. The BFF forwards `phase`/`chainRevision`/`group`
+to the terminal, which re-seeds the chain only when the family revision or structure changes and
+blocks new risk on a close-only/settling group. The same projection adds
 `optionsExpiryTs`, `optionsStrike` and `optionsRight`, so `GET /eapi/v1/*` can resolve a contract
 symbol to its target from the catalog with no ledger read. A legacy target without those three
 fields keeps the per-backend contract fallback.
 
 Every target is an independent engine process/cluster with its own symbol and book. The trading
 pair selector in the WebUI lists all targets; changing it switches the book, events, orders and
-freeze estimates without restarting the process. The same user shard can therefore place orders on
-every configured engine/symbol. The Kubernetes control plane renders one Deployment per user range
-and passes the same target list to each one. The control plane **order systems** page links each
-shard to this WebUI (`http://<shard>.<spec.ingress>/demo/`); it does not proxy order entry.
+freeze estimates without restarting the process. The same stateless BFF can therefore place orders
+on every configured engine/symbol. The Kubernetes control plane renders one
+Deployment/Service/PDB/HPA for the whole `OrderSystem` and passes the same target list to it;
+`spec.shards` is capacity metadata used to render per-shard alias Ingresses, not one workload per
+range. The control plane **order systems** page links each alias to this WebUI
+(`http://<shard>.<spec.ingress>/demo/`); it does not proxy order entry.
 
 Each engine must already be initialized and have a leader before its product accepts orders. The
 demo can start earlier; it shows a "no leader" banner per backend. Point each flag at a leader for

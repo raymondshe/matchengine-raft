@@ -301,8 +301,7 @@ fn poll_loop(
     let _ = driver.as_ref();
     let mut request_publication: Option<AeronExclusivePublication> = None;
     let mut pending_request: Option<SnapshotRequest> = None;
-    let mut last_message = Instant::now();
-    let mut retry_after = Duration::from_secs(5);
+    let mut watchdog = IdleWatchdog::new(WATCHDOG_TIMEOUT);
     loop {
         while let Ok(request) = request_rx.try_recv() {
             // Keep the newest request; a stale retry is not useful once a
@@ -389,80 +388,92 @@ fn poll_loop(
             return;
         }
         if received > 0 {
-            last_message = Instant::now();
-            retry_after = Duration::from_secs(5);
-        } else if last_message.elapsed() >= retry_after {
-            // A freshly created subscription can occasionally miss the image
-            // registration race and never join the stream. Rebuild the
-            // subscriptions with backoff; this also recovers after an engine
-            // leader transfer. Blocking sleeps are fine in this blocking task.
-            tracing::warn!(
-                stream_base,
-                channel = %channel.to_string_lossy(),
-                retry_secs = retry_after.as_secs(),
-                "Aeron feed idle; restarting media driver and client"
-            );
-            let error = SourceError::reconnect(
-                "aeron",
-                "feed idle; rebuilding subscriptions may have missed frames",
-            )
-            .with_symbol_id(symbol_id)
-            .into_io_error();
-            if tx.blocking_send(Err(error)).is_err() {
-                return;
-            }
-            request_publication = None;
-            if embedded {
-                for subscription in subscriptions.drain(..) {
-                    let _ = subscription.close();
-                }
-                // Drop the client before its driver, then let the old embedded
-                // driver release the Aeron directory before starting a new one.
-                aeron = None;
-                driver = None;
-                let _ = driver.as_ref();
-                std::thread::sleep(Duration::from_secs(1));
-                match setup(
-                    channel.to_string_lossy().into_owned(),
-                    stream_base,
-                    dir.as_deref(),
-                    embedded,
-                    tx.clone(),
-                ) {
-                    Ok((
-                        new_driver,
-                        new_aeron,
-                        new_subscriptions,
-                        _tx,
-                        _channel,
-                        _request,
-                        _dir,
-                    )) => {
-                        driver = new_driver;
+            watchdog.observe_frame(Instant::now());
+        } else {
+            match watchdog.poll(Instant::now()) {
+                WatchdogAction::Idle => {}
+                WatchdogAction::RestartOnce => {
+                    // A fresh subscription can miss the image-registration race
+                    // and never join the stream. Make exactly one restart attempt
+                    // per stall episode; a second stall without a frame keeps the
+                    // feed unhealthy instead of looping.
+                    tracing::warn!(
+                        stream_base,
+                        channel = %channel.to_string_lossy(),
+                        timeout_secs = WATCHDOG_TIMEOUT.as_secs(),
+                        "Aeron feed stalled; restarting media driver and client once"
+                    );
+                    let error =
+                        SourceError::stalled("aeron", "feed stalled; one restart requested")
+                            .with_symbol_id(symbol_id)
+                            .into_io_error();
+                    if tx.blocking_send(Err(error)).is_err() {
+                        return;
+                    }
+                    request_publication = None;
+                    if embedded {
+                        for subscription in subscriptions.drain(..) {
+                            let _ = subscription.close();
+                        }
+                        // Drop the client before its driver, then let the old
+                        // embedded driver release the Aeron directory before
+                        // starting a new one.
+                        aeron = None;
+                        driver = None;
                         let _ = driver.as_ref();
-                        aeron = Some(new_aeron);
-                        subscriptions = new_subscriptions;
-                        tracing::info!(
+                        std::thread::sleep(Duration::from_secs(1));
+                        match setup(
+                            channel.to_string_lossy().into_owned(),
                             stream_base,
-                            channel = %channel.to_string_lossy(),
-                            "Aeron source restarted with a fresh media driver"
+                            dir.as_deref(),
+                            embedded,
+                            tx.clone(),
+                        ) {
+                            Ok((
+                                new_driver,
+                                new_aeron,
+                                new_subscriptions,
+                                _tx,
+                                _channel,
+                                _request,
+                                _dir,
+                            )) => {
+                                driver = new_driver;
+                                let _ = driver.as_ref();
+                                aeron = Some(new_aeron);
+                                subscriptions = new_subscriptions;
+                                tracing::info!(
+                                    stream_base,
+                                    channel = %channel.to_string_lossy(),
+                                    "Aeron source restarted after the watchdog attempt"
+                                );
+                            }
+                            Err(error) => {
+                                tracing::warn!(%error, "Aeron source restart failed");
+                            }
+                        }
+                    } else if let Some(client) = aeron.as_mut() {
+                        resubscribe_client(
+                            client,
+                            &channel,
+                            stream_base,
+                            client_dir.as_deref(),
+                            &mut subscriptions,
                         );
                     }
-                    Err(error) => {
-                        tracing::warn!(%error, "Aeron source restart failed");
-                    }
+                    watchdog.restart_attempted(Instant::now());
                 }
-            } else if let Some(client) = aeron.as_mut() {
-                resubscribe_client(
-                    client,
-                    &channel,
-                    stream_base,
-                    client_dir.as_deref(),
-                    &mut subscriptions,
-                );
+                WatchdogAction::StillStalled => {
+                    // Alert once; no second restart until a frame proves this
+                    // episode ended.
+                    tracing::warn!(
+                        stream_base,
+                        channel = %channel.to_string_lossy(),
+                        timeout_secs = WATCHDOG_TIMEOUT.as_secs(),
+                        "Aeron feed still stalled; watchdog restart already attempted"
+                    );
+                }
             }
-            last_message = Instant::now();
-            retry_after = (retry_after * 2).min(Duration::from_secs(30));
         }
         if received == 0 {
             // Blocking poll backoff: this function runs inside `spawn_blocking`,
@@ -483,5 +494,120 @@ mod tests {
         assert_eq!(SourceErrorKind::Decode, error.kind());
         assert_eq!(Some(7), error.symbol_id());
         assert_eq!(Some(2003), error.stream_id());
+    }
+}
+
+/// Stall timeout for the Aeron source. It sits inside the documented 5–30 s
+/// watchdog window and is intentionally longer than one heartbeat interval.
+const WATCHDOG_TIMEOUT: Duration = Duration::from_secs(15);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum WatchdogAction {
+    Idle,
+    RestartOnce,
+    StillStalled,
+}
+
+/// One restart attempt per continuous stall. Receiving any frame starts a new
+/// episode, so a later stall may restart once again; a restart that never
+/// produces a frame never loops.
+struct IdleWatchdog {
+    timeout: Duration,
+    last_activity: Instant,
+    restart_attempted: bool,
+    still_stalled_logged: bool,
+}
+
+impl IdleWatchdog {
+    fn new(timeout: Duration) -> Self {
+        Self {
+            timeout,
+            last_activity: Instant::now(),
+            restart_attempted: false,
+            still_stalled_logged: false,
+        }
+    }
+
+    fn observe_frame(&mut self, now: Instant) {
+        self.last_activity = now;
+        self.restart_attempted = false;
+        self.still_stalled_logged = false;
+    }
+
+    fn restart_attempted(&mut self, now: Instant) {
+        self.last_activity = now;
+        self.restart_attempted = true;
+        self.still_stalled_logged = false;
+    }
+
+    fn poll(&mut self, now: Instant) -> WatchdogAction {
+        if now.saturating_duration_since(self.last_activity) < self.timeout {
+            return WatchdogAction::Idle;
+        }
+        if !self.restart_attempted {
+            self.restart_attempted = true;
+            self.last_activity = now;
+            return WatchdogAction::RestartOnce;
+        }
+        if !self.still_stalled_logged {
+            self.still_stalled_logged = true;
+            return WatchdogAction::StillStalled;
+        }
+        WatchdogAction::Idle
+    }
+}
+
+#[cfg(test)]
+mod watchdog_tests {
+    use super::IdleWatchdog;
+    use super::WatchdogAction;
+    use std::time::Duration;
+    use std::time::Instant;
+
+    #[test]
+    fn one_restart_per_stall_episode() {
+        let mut watchdog = IdleWatchdog::new(Duration::from_millis(10));
+        let start = Instant::now();
+        assert_eq!(WatchdogAction::Idle, watchdog.poll(start));
+        assert_eq!(
+            WatchdogAction::RestartOnce,
+            watchdog.poll(start + Duration::from_millis(11))
+        );
+        assert_eq!(
+            WatchdogAction::StillStalled,
+            watchdog.poll(start + Duration::from_millis(23))
+        );
+        assert_eq!(
+            WatchdogAction::Idle,
+            watchdog.poll(start + Duration::from_millis(35)),
+            "a restart that never recovers must not loop"
+        );
+
+        // A frame ends the episode; a later stall is eligible for one new
+        // restart.
+        watchdog.observe_frame(start + Duration::from_millis(40));
+        assert_eq!(
+            WatchdogAction::RestartOnce,
+            watchdog.poll(start + Duration::from_millis(51))
+        );
+    }
+
+    #[test]
+    fn restart_attempt_does_not_restart_again_before_frames() {
+        let mut watchdog = IdleWatchdog::new(Duration::from_millis(5));
+        let start = Instant::now();
+        assert_eq!(
+            WatchdogAction::RestartOnce,
+            watchdog.poll(start + Duration::from_millis(6))
+        );
+        watchdog.restart_attempted(start + Duration::from_millis(6));
+        assert_eq!(
+            WatchdogAction::StillStalled,
+            watchdog.poll(start + Duration::from_millis(12))
+        );
+        assert_eq!(
+            WatchdogAction::Idle,
+            watchdog.poll(start + Duration::from_millis(18))
+        );
     }
 }

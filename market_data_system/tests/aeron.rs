@@ -215,7 +215,9 @@ async fn wait_ready(addr: &str, expected: u16) {
         }
         tokio::time::sleep(Duration::from_millis(25)).await;
     }
-    panic!("readiness did not become {expected}");
+    let (_, body) = http_get(addr, "/ready").await;
+    let (_, metrics) = http_get(addr, "/metrics").await;
+    panic!("readiness did not become {expected}: {body} {metrics}");
 }
 
 async fn next_json(ws: &mut Ws) -> Value {
@@ -263,8 +265,11 @@ async fn aeron_channel_feeds_the_service() {
 
     // Seed book state, then subscribe and verify snapshot-on-subscribe.
     publish(&snapshot_publication, &snapshot()).await;
+    wait_ready(&running.addr, 200).await;
+    // The readiness gate holds the BBO until the snapshot establishes the
+    // generation, so publish it after readiness before subscribing.
     publish(&bbo_publication, &bbo()).await;
-    tokio::time::sleep(Duration::from_millis(500)).await;
+    tokio::time::sleep(Duration::from_millis(200)).await;
 
     let (mut ws, _) = tokio_tungstenite::connect_async(format!("ws://{}/ws", running.addr))
         .await

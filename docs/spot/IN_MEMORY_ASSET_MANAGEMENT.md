@@ -103,7 +103,7 @@ rediscovered. §7 onward specifies the recommended design in enough detail to im
 | Order-system BFF | Stateless Actix process; forwards to one or more engine targets; estimates freeze and settlement legs from `SymbolConfig` and order fields; serves the demo UI | No enforcement, no durable balance state, no overspend protection |
 | `freeze.rs` | Pure estimate of the §6.6 freeze and maker/taker settlement legs; supports `Received`, `Quote`, `Base` and a demo linear perpetual | The policy is already specified; the missing piece is an authoritative ledger that applies it |
 | Event feed | `/write` response events, `POST /events` cursor pages, gRPC `StreamEvents`; `events_bridge` reference sidecar; bounded retention | A ledger can consume fills and lifecycle events, but must handle gaps and duplicates |
-| Deployment | Stateless order-system Deployment/Ingress (one per user range in CRD mode); the process itself serves any user; gateway/state-tier work is deferred | The ledger cannot live in a BFF pod; it needs a shared authority with a stable identity |
+| Deployment | Stateless order-system Deployment/Ingress (one per `OrderSystem`; `spec.shards` is capacity/alias metadata); the process serves any user; gateway/state-tier work is deferred | The ledger cannot live in a BFF pod; it needs a shared authority with a stable identity |
 
 ### 2.2 Why the estimate is not enough
 
@@ -436,7 +436,7 @@ is **per-user solvency across assets**, not per-asset conservation or per-symbol
 
 | Axis | Atomic unit | Cross-shard on a fill | Hot spot | User portfolio | Fit with this system |
 |---|---|---|---|---|---|
-| **By user range (D7)** | one user's available/held balances | no atomic cross-shard entry — two local hold consumptions, each posted against a per-cell clearing account | a hot user, isolatable by moving that user to a dedicated cell | one cell | good: the control plane already renders one BFF Deployment per user range (`OrderSystem.spec.shards`); pair it with one ledger cell per range. The BFF is stateless, so the cell or a thin router enforces the range |
+| **By user range (D7)** | one user's available/held balances | no atomic cross-shard entry — two local hold consumptions, each posted against a per-cell clearing account | a hot user, isolatable by moving that user to a dedicated cell | one cell | good: the control plane renders one stateless BFF per `OrderSystem`; `OrderSystem.spec.shards` records the intended user ranges for a future sharded state tier. The BFF serves any user, so the cell or a thin router enforces the range |
 | By asset | one asset's total supply and postings | yes — every trade touches base and quote | the quote asset (USD/USDT) becomes a global shard | scattered | poor for the trading ledger; good for the custody/treasury ledger |
 | By symbol | one symbol's fills and positions | yes — the shared quote balance must be funded or coordinated across symbols | the quote asset again | scattered | matches the engine topology, not the balance topology; good for derivative positions/margin, not spot balances |
 

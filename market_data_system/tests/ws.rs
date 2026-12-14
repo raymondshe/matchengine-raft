@@ -91,7 +91,11 @@ fn heartbeat(seq: u64) -> MarketMessage {
 }
 
 fn snapshot(boundary: u64) -> MarketMessage {
-    message(
+    snapshot_for(0, boundary)
+}
+
+fn snapshot_for(symbol_id: u32, boundary: u64) -> MarketMessage {
+    let mut message = message(
         STREAM_DEPTH_SNAPSHOT,
         flags::SNAPSHOT | flags::RESET,
         boundary,
@@ -109,7 +113,9 @@ fn snapshot(boundary: u64) -> MarketMessage {
                 orders: 2,
             }],
         }),
-    )
+    );
+    message.symbol_id = symbol_id;
+    message
 }
 
 fn large_snapshot(boundary: u64, levels: usize) -> MarketMessage {
@@ -454,6 +460,7 @@ async fn serves_snapshots_streams_and_conflated_depth() {
 async fn terminal_trade_subscribe_replays_the_last_fifty_trades_oldest_first() {
     let config = Config::for_test("127.0.0.1:0");
     let (tx, source) = channel_source(128);
+    tx.send(Ok(snapshot(0))).await.unwrap();
     let running = start_single(config, source).await;
 
     for seq in 1..=60 {
@@ -508,6 +515,7 @@ async fn terminal_trade_subscribe_replays_the_last_fifty_trades_oldest_first() {
 async fn fast_trade_subscribe_stays_live_only() {
     let config = Config::for_test("127.0.0.1:0");
     let (tx, source) = channel_source(128);
+    tx.send(Ok(snapshot(0))).await.unwrap();
     let running = start_single(config, source).await;
 
     for seq in 1..=60 {
@@ -652,6 +660,7 @@ async fn concurrent_subscribes_keep_the_depth_boundary_during_feed_updates() {
 async fn combined_streams_wrap_payloads() {
     let config = Config::for_test("127.0.0.1:0");
     let (tx, source) = channel_source(64);
+    tx.send(Ok(snapshot(0))).await.unwrap();
     let running = start_single(config, source).await;
 
     let (mut ws, _) = tokio_tungstenite::connect_async(format!(
@@ -678,6 +687,7 @@ async fn combined_streams_wrap_payloads() {
 async fn market_aliases_accept_option_stream_names() {
     let config = Config::for_test("127.0.0.1:0");
     let (tx, source) = channel_source(64);
+    tx.send(Ok(snapshot(0))).await.unwrap();
     let running = start_single(config, source).await;
 
     let (mut ws, _) = tokio_tungstenite::connect_async(format!(
@@ -852,6 +862,8 @@ async fn one_connection_switches_between_two_symbols() {
     });
     let (eur_tx, eur_source) = channel_source(16);
     let (btc_tx, btc_source) = channel_source(16);
+    eur_tx.send(Ok(snapshot(0))).await.unwrap();
+    btc_tx.send(Ok(snapshot_for(1, 0))).await.unwrap();
     let running = start(
         config.clone(),
         vec![
@@ -925,6 +937,8 @@ async fn one_connection_holds_two_symbols_at_once() {
     });
     let (eur_tx, eur_source) = channel_source(16);
     let (btc_tx, btc_source) = channel_source(16);
+    eur_tx.send(Ok(snapshot(0))).await.unwrap();
+    btc_tx.send(Ok(snapshot_for(1, 0))).await.unwrap();
     let running = start(
         config.clone(),
         vec![
@@ -1050,6 +1064,7 @@ async fn terminal_conflates_latest_value_streams_but_fast_does_not() {
     let mut config = Config::for_test("127.0.0.1:0");
     config.terminal_conflation_ms = 1_000;
     let (tx, source) = channel_source(16);
+    tx.send(Ok(snapshot(0))).await.unwrap();
     let running = start_single(config, source).await;
 
     let (mut terminal, _) = tokio_tungstenite::connect_async(format!(
@@ -1110,6 +1125,7 @@ async fn terminal_frame_budget_flushes_the_newest_pending_value() {
     config.terminal_conflation_ms = 0;
     config.terminal_max_frames_per_second = 1;
     let (tx, source) = channel_source(16);
+    tx.send(Ok(snapshot(0))).await.unwrap();
     let running = start_single(config, source).await;
 
     let (mut terminal, _) = tokio_tungstenite::connect_async(format!(
@@ -1157,6 +1173,8 @@ async fn terminal_budget_flushes_pending_streams_without_starvation() {
     });
     let (eur_tx, eur_source) = channel_source(16);
     let (btc_tx, btc_source) = channel_source(16);
+    eur_tx.send(Ok(snapshot(0))).await.unwrap();
+    btc_tx.send(Ok(snapshot_for(1, 0))).await.unwrap();
     let running = start(
         config.clone(),
         vec![
@@ -1203,6 +1221,7 @@ async fn terminal_unsubscribe_releases_a_held_value_before_the_ack() {
     let mut config = Config::for_test("127.0.0.1:0");
     config.terminal_conflation_ms = 1_000;
     let (tx, source) = channel_source(16);
+    tx.send(Ok(snapshot(0))).await.unwrap();
     let running = start_single(config, source).await;
 
     let (mut ws, _) = tokio_tungstenite::connect_async(format!(
@@ -1372,9 +1391,10 @@ async fn source_loss_requires_a_fresh_snapshot_before_ready() {
     assert_eq!("eurusd", resync["s"]);
     assert_eq!("source_reconnect", resync["reason"]);
 
-    // A heartbeat proves liveness only. It must not complete the lost tape.
+    // A heartbeat is held with every other non-snapshot frame: it must not
+    // publish, refresh readiness, or complete the lost tape.
     tx.send(Ok(heartbeat(12))).await.unwrap();
-    wait_last_ts(&running.addr, "eurusd", 1_500).await;
+    tokio::time::sleep(Duration::from_millis(100)).await;
     let (status, body) = http_get(&running.addr, "/ready").await;
     assert_eq!(503, status, "heartbeat hid source loss: {body}");
     assert_eq!(
@@ -1429,10 +1449,10 @@ async fn source_loss_requires_a_fresh_snapshot_before_ready() {
     );
     let (_, metrics) = http_get(&running.addr, "/metrics").await;
     let metrics: Value = serde_json::from_str(&metrics).unwrap();
-    assert_eq!(2, metrics["source_losses"]);
+    assert_eq!(1, metrics["source_losses"]);
     assert_eq!(1, metrics["source_reconnects"]);
     assert_eq!(1, metrics["source_reconnect_successes"]);
-    assert_eq!(1, metrics["source_loss_coalesced"]);
+    assert_eq!(0, metrics["source_loss_coalesced"]);
     assert_eq!(0, metrics["decode_errors"]);
     assert_eq!(1, metrics["source_recoveries"]);
     assert_eq!(
@@ -1481,7 +1501,7 @@ async fn malformed_items_from_every_source_use_the_same_resync_path() {
         assert_eq!("decode_error", resync["reason"]);
 
         tx.send(Ok(heartbeat(12))).await.unwrap();
-        wait_last_ts(&running.addr, "eurusd", 1_500).await;
+        tokio::time::sleep(Duration::from_millis(100)).await;
         let (status, body) = http_get(&running.addr, "/ready").await;
         assert_eq!(503, status, "{source}: heartbeat hid decode loss: {body}");
 
@@ -1533,7 +1553,6 @@ async fn malformed_jsonl_line_between_valid_frames_requires_recovery() {
         .await
         .expect("startup snapshot request")
         .expect("snapshot requester open");
-    wait_last_ts(&running.addr, "eurusd", 1_500).await;
     tokio::time::timeout(Duration::from_secs(2), requests.recv())
         .await
         .expect("malformed JSONL must request a fresh snapshot")
@@ -2023,6 +2042,7 @@ async fn ping_is_answered_and_binary_frames_are_rejected() {
 async fn repeated_idle_heartbeats_are_forwarded() {
     let config = Config::for_test("127.0.0.1:0");
     let (tx, source) = channel_source(8);
+    tx.send(Ok(snapshot(0))).await.unwrap();
     let running = start_single(config, source).await;
     let (mut ws, _) = tokio_tungstenite::connect_async(format!("ws://{}/ws", running.addr))
         .await
@@ -2663,6 +2683,7 @@ async fn options_mark_and_index_streams_follow_the_pricer() {
 async fn option_ticker_tracks_the_rolling_trade_window() {
     let config = Config::for_test("127.0.0.1:0");
     let (tx, source) = channel_source(16);
+    tx.send(Ok(snapshot(0))).await.unwrap();
     let running = start_single(config, source).await;
     let (mut ws, _) = tokio_tungstenite::connect_async(format!("ws://{}/ws", running.addr))
         .await

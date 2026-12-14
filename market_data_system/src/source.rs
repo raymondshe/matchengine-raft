@@ -37,8 +37,12 @@ pub enum SourceErrorKind {
     Loss,
     /// The transport disconnected or is about to reconnect.
     Reconnect,
-    /// The transport reconnected; a fresh snapshot is still required.
+    /// The transport reconnected after a disconnect. The preceding
+    /// `Reconnect` already invalidated the generation and requested the
+    /// snapshot; this signal is the liveness confirmation.
     Reconnected,
+    /// The watchdog detected a stalled source and requested one restart.
+    Stalled,
     /// A frame could not be decoded, so its position is unknown.
     Decode,
     /// A decoded frame violated the feed's configured identity
@@ -53,6 +57,7 @@ impl SourceErrorKind {
             Self::Loss => "source_loss",
             Self::Reconnect => "source_reconnect",
             Self::Reconnected => "source_reconnected",
+            Self::Stalled => "source_stalled",
             Self::Decode => "decode_error",
             Self::Semantic => "semantic_mismatch",
         }
@@ -84,6 +89,11 @@ impl SourceError {
 
     pub fn reconnected(source: &'static str, message: impl Into<String>) -> Self {
         Self::new(SourceErrorKind::Reconnected, source, message)
+    }
+
+    /// Emitted once per stalled episode before the one restart attempt.
+    pub fn stalled(source: &'static str, message: impl Into<String>) -> Self {
+        Self::new(SourceErrorKind::Stalled, source, message)
     }
 
     pub fn decode(source: &'static str, message: impl Into<String>) -> Self {
@@ -135,9 +145,9 @@ impl SourceError {
         let kind = match self.kind {
             SourceErrorKind::Decode => io::ErrorKind::InvalidData,
             SourceErrorKind::Semantic => io::ErrorKind::InvalidData,
-            SourceErrorKind::Reconnect | SourceErrorKind::Reconnected => {
-                io::ErrorKind::ConnectionAborted
-            }
+            SourceErrorKind::Reconnect
+            | SourceErrorKind::Reconnected
+            | SourceErrorKind::Stalled => io::ErrorKind::ConnectionAborted,
             SourceErrorKind::Loss => io::ErrorKind::ConnectionReset,
         };
         io::Error::new(kind, self)

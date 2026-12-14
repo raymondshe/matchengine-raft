@@ -9,9 +9,9 @@ market-data discovery, the order-entry BFF with its native `/options/v1` and Bin
 `/eapi/v1` REST surface, the `options-expiry`/`options-risk` workers, the options CRDs and
 `OptionLedgerService` cell renderer/API/GUI, the family discovery/ready gate and listing lifecycle,
 and the chain-first terminal. The dynamic target catalog (#54 S3) and the #49c
-WebSocket surface are complete; the strategy/IV builder (UI-4), the remaining
-`LiveContract` consumers (#53c/#53d), the rotation/rollout drills (#54 S4/S5) and
-discovery registry HA (#47 D4) remain. The #57 performance/scale slices are landed;
+WebSocket surface are complete; the strategy/IV builder (UI-4) and discovery registry HA (#47 D4)
+remain. The `LiveContract`
+settlement/tombstone slice (#53d) is complete. The #57 performance/scale slices are landed;
 only the 1M-position/snapshot acceptance rerun remains. The
 daily-expiry/next-date chain automation is implemented; see
 [`OPTIONS_DAILY_EXPIRY.md`](./OPTIONS_DAILY_EXPIRY.md). It reuses the operator and the existing
@@ -27,7 +27,7 @@ reduce-only fill race. D4 is verified on the OrbStack quickstart (40 contracts/1
 restarts across a `liveExpiries` 2→10 rotation); the checked-in quickstart profile materializes three
 daily dates with 21 strikes centered on the live index (42 contracts each, 146 total with the
 static chain) in one supervisor shard per date. Date shards are named
-`<prefix>-<underlying>-<YYMMDD>`; the static 12-25 chain is `quick-options-qqq-261225` and pins
+`<target>-<YYMMDD>`; the static 12-25 chain is `quick-options-261225` and pins
 `spec.workloadName: quick-options`, so the catalog rename adopted its existing StatefulSet, Services
 and PVCs instead of recreating per-contract engine state. Retirement deletes a date's generated
 `TradingSymbol`/series/expiry/deployment CRs and its shard once the ledger reports `Delisted` and
@@ -76,9 +76,9 @@ The live QQQ reference cell lists the full **82-contract** `qqq-261225` chain (s
   bootstrap, workers, manager API/GUI, the discovery/ready gate, listing/expiry statuses,
   metrics/alerts, option backup and the `options-qqq` reference cell. Packed supervisor family
   shards are supported (the live 82-contract chain uses one), as are dedicated shards.
-  The dynamic target catalog (S3) is live; the remaining `LiveContract` consumers
-  (#53c/#53d), rotation/rollout drills (S4/S5) and discovery registry HA (#47 D4)
-  remain ([design](OPTIONS_SYSTEM_DESIGN.md) §2.2, [grouping](OPTIONS_ENGINE_GROUPING.md)).
+  The dynamic target catalog (S3) and the `LiveContract` settlement/tombstone slice
+  (#53d), the S4 readiness/add/remove/one-pod roll drills and the S5 rotation/failure/rollback
+  drills are live; discovery registry HA (#47 D4) remains ([design](OPTIONS_SYSTEM_DESIGN.md) §2.2, [grouping](OPTIONS_ENGINE_GROUPING.md)).
 - [Options terminal](../../trading_terminal/README.md#options-mode) — chain-first
   workspace: underlying/expiry strip, filters, windowed two-sided chain, contract/underlying chart,
   WebSocket book/tape with BFF fallback, margin/leverage ticket, add-margin panel, payoff,

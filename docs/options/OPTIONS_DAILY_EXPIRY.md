@@ -274,9 +274,9 @@ spec:
       maxSourceAgeMs: 300000      # close publication window, not a 5 s live-quote window
       overdueMs: 300000
     placement:
-      shard: qqq-options              # generated-shard prefix
-      templateShard: qqq-options-qqq-261225  # optional: clone this shard
-      shardPerExpiry: true            # clone to qqq-options-qqq-<YYMMDD> per date
+      shard: qqq-options              # generated-shard target/prefix
+      templateShard: qqq-options-261225  # optional: clone this shard
+      shardPerExpiry: true            # clone to qqq-options-<YYMMDD> per date
       firstContractId: 100000000      # per-underlying u32 range
       contractIdBlock: 4096
     retention:
@@ -300,12 +300,12 @@ Notes:
 - `settlement.fallbackPrice` (or `OptionExpiry.spec.settlementPrice`) is a lab/demo escape hatch.
   Production should require the source quorum.
 - `placement.shard` is required when `listing.enabled`; it is the generated-shard prefix
-  (`<shard>-<underlying>-<YYMMDD>`). `placement.templateShard` optionally names the supervisor
+  (`<target>-<YYMMDD>`). `placement.templateShard` optionally names the supervisor
   shard that is cloned; it defaults to `shard`, and lets the static chain keep its own
   date/underlying name. The template must be a packed supervisor shard in the same cell. The
   shard's `packing.maxProcessesPerPod` is the authoritative capacity; the listing policy does not
   duplicate it. With `shardPerExpiry: true` the operator clones the template to
-  `<shard>-<underlying>-<YYMMDD>` for each date; otherwise every date shares the template. A
+  `<target>-<YYMMDD>` for each date; otherwise every date shares the template. A
   missing template is reported as `shard_missing`; a full shard as `capacity_exceeded` and an
   occupied supervisor slot as `slot_conflict`.
 - A generated date is centered on the live index **when it is first created**, then frozen. A
@@ -964,7 +964,7 @@ example `qqq-options` with 3 pods. Every contract is one child process per pod; 
 group has one voter on each pod. The shard is a host and a port/slot allocator.
 
 For a daily chain with a liquid ladder, set `placement.shardPerExpiry: true`. The operator clones
-the placement shard template to `<shard>-<underlying>-<YYMMDD>` for each generated date, gives the
+the placement shard template to `<target>-<YYMMDD>` for each generated date, gives the
 clone a unique NATS subject prefix and stream range, and places that date's ladder in it. Each
 expiry chain then gets its own 3-pod supervisor set and child budget instead of sharing capacity
 with every other date. The generated `SymbolDeployment` records the clone name as `shardRef`; no
@@ -974,7 +974,7 @@ new CRD or multi-book engine is introduced. A template shard whose own date has 
 Renaming a long-lived static shard to the date/underlying convention would normally recreate its
 StatefulSet and PVCs and discard every per-contract engine log. `SymbolShard.spec.workloadName`
 pins the previous Kubernetes workload name instead: the catalog name becomes
-`quick-options-qqq-261225`, while the StatefulSet, headless/slot Services, pod DNS and
+`quick-options-261225`, while the StatefulSet, headless/slot Services, pod DNS and
 `data-quick-options-N` PVCs stay exactly as they were. The operator, manager API, renderer,
 reconcile plans and backups all use the pinned workload name for DNS/label lookups; only catalog
 references (`shardRef`, `templateShard`) use the new name. Every other shard defaults to its

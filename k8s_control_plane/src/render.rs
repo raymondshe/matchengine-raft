@@ -2811,6 +2811,8 @@ struct OrderSystemTargetResolved {
     /// LiveContract phase/revision projection (empty/0 when not yet available).
     phase: String,
     chain_revision: u64,
+    /// LiveContract family group (`QQQ-261225`); empty before projection.
+    group: String,
 }
 
 struct OrderSystemCtx<'a> {
@@ -2923,6 +2925,9 @@ fn order_system_target_value(target: &OrderSystemTargetResolved) -> Value {
     }
     if target.chain_revision > 0 {
         entry["chainRevision"] = json!(target.chain_revision);
+    }
+    if !target.group.is_empty() {
+        entry["group"] = json!(target.group);
     }
     entry
 }
@@ -3121,7 +3126,15 @@ fn order_system_options_targets(
                 engine,
                 engine_id: binding.engine_id,
                 phase: live.map_or_else(String::new, |live| live.status.phase.as_str().to_string()),
-                chain_revision: live.map_or(0, |live| live.status.chain_revision),
+                chain_revision: live.map_or(0, |live| {
+                    live.status
+                        .group
+                        .as_ref()
+                        .map(|group| group.chain_revision)
+                        .filter(|revision| *revision > 0)
+                        .unwrap_or(live.status.chain_revision)
+                }),
+                group: live.map_or_else(String::new, |live| live.spec.family.clone()),
                 product: OrderSystemProduct::Options,
                 engine_members,
                 ledger_addr: None,
@@ -3160,6 +3173,7 @@ fn order_system_options_config_map(
         .unwrap_or(0);
     let body = serde_json::to_string_pretty(&json!({
         "catalogRevision": catalog_revision,
+        "groups": order_system_option_groups(options),
         "targets": targets,
     }))
     .unwrap_or_default();
@@ -3173,6 +3187,61 @@ fn order_system_options_config_map(
         },
         "data": { "options-targets.json": body },
     })
+}
+
+/// Compact per-family projection for the reloadable BFF target file (#53c).
+/// A family entry carries the highest chain revision and the most restrictive
+/// phase, so a worker can decide whether the group changed without reading
+/// every target.
+fn order_system_option_groups(options: &[OrderSystemTargetResolved]) -> Vec<Value> {
+    let mut groups: std::collections::BTreeMap<&str, (u64, u64, &str, &str)> =
+        std::collections::BTreeMap::new();
+    for target in options {
+        if target.group.is_empty() {
+            continue;
+        }
+        let entry =
+            groups
+                .entry(target.group.as_str())
+                .or_insert((target.chain_revision, 0, "", ""));
+        entry.0 = entry.0.max(target.chain_revision);
+        entry.1 += 1;
+        if entry.2.is_empty() || phase_rank(&target.phase) > phase_rank(entry.2) {
+            entry.2 = target.phase.as_str();
+        }
+        if entry.3.is_empty() {
+            entry.3 = target.options_underlying.as_deref().unwrap_or("");
+        }
+    }
+    groups
+        .into_iter()
+        .map(|(group, (revision, contracts, phase, underlying))| {
+            json!({
+                "family": group,
+                "underlying": underlying,
+                "chainRevision": revision,
+                "phase": phase,
+                "contracts": contracts,
+            })
+        })
+        .collect()
+}
+
+fn phase_rank(phase: &str) -> u8 {
+    match phase.trim().to_ascii_lowercase().as_str() {
+        "announced" => 0,
+        "initializing" => 1,
+        "feed_pending" => 2,
+        "ready" => 3,
+        "trading" => 4,
+        "close_only" => 5,
+        "expired" => 6,
+        "settling" => 7,
+        "settled" => 8,
+        "delisted" => 9,
+        "failed" => 10,
+        _ => 0,
+    }
 }
 
 fn order_system_config_map(ctx: &OrderSystemCtx<'_>, config: &Value) -> Value {
@@ -3768,6 +3837,7 @@ pub fn render_order_system_with_live(
             },
             phase: "trading".to_string(),
             chain_revision: 0,
+            group: String::new(),
             engine,
             engine_id: deployment.spec.raft_id_offset,
             product: target.product,
@@ -5976,6 +6046,86 @@ fn option_ledger_bootstrap_config(ctx: &OptionLedgerCtx<'_>) -> Value {
     })
 }
 
+/// Per-family chain/phase projection for the reloadable worker target file.
+/// It is derived from the same LiveContract group block as each target's
+/// `chainRevision`, so the two annotations cannot disagree while the
+/// operator's projection catches up one reconcile behind the ledger status.
+/// Public registration/`!optionSymbol` vocabulary for a projected phase.
+/// Pre-trading readiness stays `listed` so the Binance-compatible event keeps
+/// its existing values; close-only/settling and later are passed through.
+fn option_registration_phase(phase: crate::model::LiveContractPhase) -> &'static str {
+    use crate::model::LiveContractPhase;
+
+    match phase {
+        LiveContractPhase::Announced
+        | LiveContractPhase::Initializing
+        | LiveContractPhase::FeedPending
+        | LiveContractPhase::Ready => "listed",
+        LiveContractPhase::Trading => "trading",
+        LiveContractPhase::CloseOnly => "close_only",
+        LiveContractPhase::Expired => "expired",
+        LiveContractPhase::Settling => "settling",
+        LiveContractPhase::Settled => "settled",
+        LiveContractPhase::Delisted => "delisted",
+        LiveContractPhase::Failed => "failed",
+    }
+}
+
+fn option_ledger_groups(ctx: &OptionLedgerCtx<'_>) -> Vec<Value> {
+    use std::collections::BTreeMap;
+
+    // family -> (chain revision, contracts, ready, phase, underlying, expiry)
+    let mut groups: BTreeMap<&str, (u64, u64, u64, &str, &str, u64)> = BTreeMap::new();
+    for contract in &ctx.contracts {
+        let Some(group) = ctx
+            .live_by_target
+            .get(&(
+                ctx.service.name.as_str(),
+                contract.binding.contract,
+                contract.binding.target,
+            ))
+            .and_then(|live| live.status.group.as_ref())
+        else {
+            continue;
+        };
+        if group.name.trim().is_empty() {
+            continue;
+        }
+        let phase = group.phase.as_str();
+        let entry = groups.entry(group.name.as_str()).or_insert((
+            group.chain_revision,
+            u64::from(group.contracts),
+            u64::from(group.ready_contracts),
+            phase,
+            group.underlying.as_str(),
+            group.expiry_ts.unwrap_or(0),
+        ));
+        entry.0 = entry.0.max(group.chain_revision);
+        entry.1 = entry.1.max(u64::from(group.contracts));
+        entry.2 = entry.2.max(u64::from(group.ready_contracts));
+        entry.5 = entry.5.max(group.expiry_ts.unwrap_or(0));
+        if phase_rank(phase) > phase_rank(entry.3) {
+            entry.3 = phase;
+        }
+    }
+    groups
+        .into_iter()
+        .map(
+            |(family, (revision, contracts, ready, phase, underlying, expiry_ts))| {
+                json!({
+                    "family": family,
+                    "underlying": underlying,
+                    "expiryTs": expiry_ts,
+                    "chainRevision": revision,
+                    "phase": phase,
+                    "contracts": contracts,
+                    "readyContracts": ready,
+                })
+            },
+        )
+        .collect()
+}
+
 fn option_target_json(contract: &ResolvedOptionContract, live: Option<&LiveContract>) -> Value {
     let mut entry = json!({
         "target": contract.binding.target,
@@ -5989,8 +6139,18 @@ fn option_target_json(contract: &ResolvedOptionContract, live: Option<&LiveContr
     });
     if let Some(live) = live {
         entry["phase"] = json!(live.status.phase.as_str());
-        entry["chainRevision"] = json!(live.status.chain_revision);
+        entry["chainRevision"] = json!(
+            live.status
+                .group
+                .as_ref()
+                .map(|group| group.chain_revision)
+                .filter(|revision| *revision > 0)
+                .unwrap_or(live.status.chain_revision)
+        );
         entry["liveRevision"] = json!(live.status.revision);
+        if !live.spec.family.is_empty() {
+            entry["group"] = json!(live.spec.family);
+        }
     }
     entry
 }
@@ -6025,6 +6185,7 @@ fn option_ledger_targets_config(ctx: &OptionLedgerCtx<'_>) -> Value {
         .collect();
     let body = serde_json::to_string_pretty(&json!({
         "catalogRevision": catalog_revision,
+        "groups": option_ledger_groups(ctx),
         "targets": targets,
     }))
     .unwrap_or_default();
@@ -6147,6 +6308,23 @@ fn option_ledger_registrations(ctx: &OptionLedgerCtx<'_>) -> Vec<Value> {
                 OPTION_CONTRACT_LABEL.to_string(),
                 contract.binding.contract.to_string(),
             );
+            let live = ctx.live_by_target.get(&(
+                ctx.service.name.as_str(),
+                contract.binding.contract,
+                contract.binding.target,
+            ));
+            let phase = live.map_or_else(
+                || option_contract_phase(&contract.expiry).to_string(),
+                |live| option_registration_phase(live.status.phase).to_string(),
+            );
+            let chain_revision = live.map_or(0, |live| {
+                live.status
+                    .group
+                    .as_ref()
+                    .map(|group| group.chain_revision)
+                    .filter(|revision| *revision > 0)
+                    .unwrap_or(live.status.chain_revision)
+            });
             let mut feed_spec = json!({
                 "transport": feed.transport,
                 "stream_base": feed.stream_base,
@@ -6191,7 +6369,8 @@ fn option_ledger_registrations(ctx: &OptionLedgerCtx<'_>) -> Vec<Value> {
                     },
                     "contract": {
                         "underlying": contract.underlying.spec.code,
-                        "phase": option_contract_phase(&contract.expiry),
+                        "phase": phase,
+                        "chain_revision": chain_revision,
                         "expiry_ts": contract.expiry.spec.expiry_ts,
                         "strike": contract.series.spec.strike,
                         "right": right,

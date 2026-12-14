@@ -376,6 +376,12 @@ export interface DeskTarget {
   /** Market-data symbol for the target (defaults to the target id). */
   market_data?: boolean;
   market_data_symbol?: string;
+  /** LiveContract lifecycle phase (`trading`, `close_only`, `settling`, ...). */
+  phase?: string;
+  /** Per-family LiveContract chain revision (0/absent when unprojected). */
+  chain_revision?: number;
+  /** LiveContract family group (`QQQ-261225`). */
+  group?: string;
 }
 
 export interface DeskBackends {

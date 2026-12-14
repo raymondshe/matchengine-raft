@@ -16,8 +16,11 @@ The 2026-12-01 correctness batch makes event time the only sealing authority, de
 TDengine TIMESTAMP strictly (and `bar_gaps.open` as a JSON boolean), selects rollup sources with
 range-local probes that fail closed, returns `410` for wholly expired ranges from verified `KEEP`,
 quarantines out-of-range DECIMAL rows without blocking valid siblings, and exposes durable-history
-lag/finality through `/history/status` and `/ready`. Live TDengine 3.3.6.13 acceptance is still
-required before history is authoritative.
+lag/finality through `/history/status` and `/ready`. Authoritative history was live-validated in the
+OrbStack lab on TDengine 3.3.6.13 (`history-arm64-v23`, 2026-12-01): event-time sealing, durable-gap
+finality, exact `/klines`/`/bars` values, spool replay and the `503` outage path pass. The remaining
+live-only checks are `410` with a shortened `KEEP`, duplicate-`NOW`, `REPLICA 3`/VGROUP on three
+dnodes and non-UTC `INTERVAL` (TODO #2).
 
 **Lab deployment ownership (2026-11-25):** the global terminal service is a **read-only querier**
 (`--history-read-only`): it serves `/klines` from TDengine but never taps trades or writes rows.
@@ -56,7 +59,7 @@ It builds directly on the API investigation in
 [`THIRD_PARTY_INVESTIGATION.md`](./THIRD_PARTY_INVESTIGATION.md) Part VII, which measured the
 reference behaviour and its quirks.
 
-Last updated: 2026-11-25.
+Last updated: 2026-12-14.
 
 Related documents: [`THIRD_PARTY_INVESTIGATION.md`](./THIRD_PARTY_INVESTIGATION.md) Part VII
 (the Binance contract and its gaps), [`MARKET_DATA_PLAN.md`](./MARKET_DATA_PLAN.md) (the engine
@@ -207,7 +210,7 @@ failure mode the one-store rule exists to prevent.
 
 | Environment | Topology |
 |---|---|
-| Local / OrbStack demo | One single-dnode TDengine container (a planned `k8s_control_plane/deploy/tdengine.yaml`), one `--role=writer` pod, one or more `--role=reader` pods |
+| Local / OrbStack demo | One single-dnode TDengine container (`k8s_control_plane/deploy/tdengine.yaml`), data on an 8 Gi `local-path` PVC (plus an IPv4 bridge for `taosAdapter`), one `--role=writer` pod, one or more `--role=reader` pods |
 | Kubernetes (phase 1) | TDengine 3 dnodes + 3 mnodes with `REPLICA 3`; writer `Deployment` (1 replica, Lease, small spool PVC); reader `Deployment` (N, no volume); one `Service` fronts writer and readers |
 | Kubernetes (phase 3) | Readers scale with an HPA; TDengine scales by adding dnodes/vgroups; no object store on the read path |
 | Air-gapped / CI | A throwaway TDengine container; `--role=writer --import-dir` seeds the store; readers run against the same DSN |
@@ -494,8 +497,10 @@ PVC for the spool; readers need nothing.
   different version refuses to start, exactly as the engine refuses a mismatched snapshot version;
   there is no mixed-version bar deployment.
 - **Lab.** One dnode, `REPLICA 1`, `VGROUPS 1`, a container from
-  `tdengine/tdengine:3.3.6.13`. Its manifest will live next to `nats.yaml` and expose only
-  6041 (`taosAdapter`) inside the cluster.
+  `tdengine/tdengine:3.3.6.13`. Its manifest is `k8s_control_plane/deploy/tdengine.yaml` next to
+  `nats.yaml`; data is on an 8 Gi `local-path` PVC so a pod eviction does not wipe the bar history
+  and force every writer to rebuild its schema, and only 6041 (`taosAdapter`) is exposed inside the
+  cluster.
 - **Production.** Three dnodes and three mnodes, `REPLICA 3`, `VGROUPS` sized to the host count.
   Each vgroup is a Raft group; the connector follows the vnode leader through `taosAdapter`, so a
   dnode failure is a brief retry, not a data loss. TDengine's Helm chart or operator owns the
@@ -1584,7 +1589,11 @@ the writer closes an open gap only when the exact **sealed** window is durably r
 late-window or poison repair, including one loaded after restart), so a loss range stays open
 until an exact repair closes it. Startup loads every open gap and `/history/status` re-reads the
 durable gap table (including on a read-only replica) and reports `input_incomplete`,
-`open_gap_count` and `open_gaps`; any open gap holds `authoritative_finality`. `429` honours
+`open_gap_count` and `open_gaps`; any open gap holds `authoritative_finality`. Finality is also held
+while the durable frontier (the persisted per-interval cursor) is behind the observed event
+watermark, while a recovery or late-window re-derivation is pending, or when a dropped history-tap
+event is recorded; the sealed-through floor falls back to the last safe boundary and a fresh pod
+with an empty spool never inherits the previous pod's finality claim. `429` honours
 `Retry-After` and `418` disables the source for a minute. `/bars` refuses a range that overlaps an
 open gap with `409` and returns the overlapping ranges in `X-Bar-Open-Gaps`; `/klines` serves the
 dense reference array and adds the same header. A hole is never smoothed over silently. The archive

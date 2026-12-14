@@ -1,0 +1,75 @@
+name: Supply chain
+
+# #7a: advisory scan plus a published SPDX SBOM for every Rust lockfile.
+# The fast pin gate runs in ci.yml on every push/PR; this workflow runs the
+# scanners nightly and whenever a lockfile or the gate itself changes.
+on:
+  schedule:
+    - cron: "23 3 * * *"
+  workflow_dispatch:
+  push:
+    branches: [master]
+    paths:
+      - "**/Cargo.lock"
+      - ".github/workflows/security.yml"
+      - "scripts/check-pins.py"
+  pull_request:
+    paths:
+      - "**/Cargo.lock"
+      - ".github/workflows/security.yml"
+      - "scripts/check-pins.py"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: supply-chain-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  audit-and-sbom:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+      - name: Verify pinned actions and base images
+        run: python3 scripts/check-pins.py
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+        with:
+          toolchain: stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+
+      - name: Install cargo-audit
+        uses: taiki-e/install-action@062d82859d20a0f57c83c675991076a8024f2d02 # v2
+        with:
+          tool: cargo-audit@0.23.0
+
+      - name: Install cargo-sbom
+        run: cargo install cargo-sbom --version 0.10.0 --locked
+
+      - name: RustSec advisory scan
+        # k8s_control_plane/.cargo/audit.toml documents the one kube 5.0
+        # exception; every other lockfile must be clean.
+        run: |
+          set -eu
+          for dir in match_engine match_engine/fuzz order_system k8s_control_plane perp_ledger options_ledger ledger market_data_system; do
+            echo "::group::cargo audit $dir"
+            (cd "$dir" && cargo audit)
+            echo "::endgroup::"
+          done
+
+      - name: Generate SPDX SBOMs
+        run: |
+          set -eu
+          mkdir -p sbom
+          for dir in match_engine match_engine/fuzz order_system k8s_control_plane perp_ledger options_ledger ledger market_data_system; do
+            name=${dir//\//-}
+            cargo sbom --project-directory "$dir" --output-format spdx_json_2_3 > "sbom/$name.spdx.json"
+          done
+
+      - name: Upload SBOMs
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: rust-sbom-${{ github.run_id }}
+          path: sbom/*.spdx.json
+          retention-days: 90

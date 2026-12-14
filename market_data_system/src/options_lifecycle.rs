@@ -14,6 +14,7 @@ use bytes::Bytes;
 use tokio::sync::watch;
 use tracing::info;
 
+use crate::discovery::DiscoveryState;
 use crate::feed::Registry;
 use crate::feed::SymbolMap;
 use crate::protocol;
@@ -22,6 +23,7 @@ const FULL_REFRESH: Duration = Duration::from_secs(30);
 
 pub async fn run(
     symbols: SymbolMap,
+    discovery: Option<Arc<DiscoveryState>>,
     registry: Arc<Mutex<Registry>>,
     mut stop: watch::Receiver<bool>,
 ) {
@@ -43,8 +45,17 @@ pub async fn run(
                 {
                     let map = symbols.read().expect("symbol map lock");
                     for (name, runtime) in map.iter() {
-                        let Some(contract) = runtime
-                            .registration
+                        // Discovery re-announces mutable phase/revision in the
+                        // same generation; the runtime copy is the add-time
+                        // snapshot. Prefer the live document so a ledger
+                        // close-only/settling transition is published without
+                        // a retire or feed restart (#53c).
+                        let meta = discovery
+                            .as_ref()
+                            .and_then(|discovery| discovery.symbol_state(&runtime.spec.symbol))
+                            .map(|(_, meta)| meta)
+                            .or_else(|| runtime.registration.clone());
+                        let Some(contract) = meta
                             .as_ref()
                             .and_then(|meta| meta.contract.as_ref())
                         else {
@@ -140,13 +151,14 @@ mod tests {
                         multiplier: Some("100".to_string()),
                         settlement_style: Some("cash".to_string()),
                         phase: "trading".to_string(),
+                        chain_revision: 7,
                     }),
                     started_at_ms: 0,
                 }),
                 synthetic: false,
             }),
         );
-        let task = tokio::spawn(run(symbols.clone(), registry.clone(), stop_rx));
+        let task = tokio::spawn(run(symbols.clone(), None, registry.clone(), stop_rx));
         let payload = tokio::time::timeout(Duration::from_secs(2), receiver.recv())
             .await
             .expect("lifecycle frame")

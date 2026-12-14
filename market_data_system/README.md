@@ -82,6 +82,9 @@ The production path is built for a live feed, not a request/response API:
   journal and `try_send`s into a bounded tap. A full queue drops frames and
   emits `GAP`; consensus latency is independent of subscribers.
 - **Startup reset:** the engine can emit an empty pre-configuration reset snapshot with `symbol_id: 0` before `ConfigureSymbol`; the feed ignores that frame instead of quarantining the symbol, then accepts the configured-id reset.
+- **Generation/readiness gate:** a symbol is not ready until a depth snapshot for the current source generation is accepted. A transport loss/restart, `GAP`, engine epoch change, or watchdog stall increments `source_generation` and holds every non-snapshot frame (trades, BBO, bars, heartbeats) until a snapshot covers the observed frontier; frames from an older engine epoch are discarded. `/discovery/status` exposes `source_generation`/`source_ready`, and `/metrics` adds `source_generations`/`source_gated_frames`/`source_stale_frames`.
+- **Aeron idle watchdog:** a 15 s stall triggers exactly one media-driver/client restart and one `source_stalled` signal. A restart that never produces a frame logs a single "still stalled" warning and does not restart again; any received frame starts a new episode. `/metrics` exposes `source_watchdog_trips`.
+- **Task-failure supervision:** a critical feed/history/HTTP task that ends unexpectedly makes `/health` return `503` and exits the process for a Kubernetes restart. A per-symbol stop from runtime discovery (contract removal or rotation) disarms its feed guard first, so the controlled drain does not fail the whole service; an unexpected source end still fails closed. This was found by the S4 add/remove drill: a removed option contract used to stop its feed and restart market data, making every symbol `feed_pending` during rediscovery.
 - **Deterministic content**: `(symbol_id, stream_id, market_seq, sub_seq)` keys
   are identical on leader, followers, failover and restart, so instances and
   clients can deduplicate and replay safely.
@@ -218,7 +221,13 @@ Static `--symbol` remains the compatible bare-metal/bootstrap path; in
 Kubernetes with `discovery.k8s`, the rendered service is registration-only
 (no static `--symbol` args), so spot/perp and option symbols all arrive
 through `MarketDataRegistration` and a new contract needs no market-data
-rollout (#53b). A configured perpetual mark source waits for its discovered
+rollout (#53b). An option registration also carries the mutable
+`contract.phase` and `contract.chain_revision` from the operator's
+`LiveContract` group projection (#53c); a close-only/settling re-announcement
+updates the live document within the same generation (no retire or feed
+restart), so `!optionSymbol`, `/discovery/status` and `/info` show the new
+phase. `/discovery/status` also aggregates a `groups` object per family
+(phase, chain revision, contracts/ready). A configured perpetual mark source waits for its discovered
 symbol runtime instead of being dropped at startup. A writer deployment also
 materializes dynamic history: the registration ensures the TDengine child
 tables, acquires/releases the per-symbol Lease, seeds the builder from
@@ -410,9 +419,11 @@ for the periodic snapshot, and killing one service does not affect the other.
   connected. The source keeps that request pending and retries it instead of
   dropping it.
 - A freshly created Aeron subscription can occasionally miss the image
-  registration race and receive no fragments. Each source re-subscribes
-  after 5 s without a fragment, backing off to 30 s, and resets the watchdog on
-  the first message. This also recovers a feed after an engine leader transfer.
+  registration race and receive no fragments. The source runs a 15 s idle
+  watchdog: the first stall sends one `source_stalled` signal and rebuilds the
+  subscription/media driver once; a second stall without a frame logs one
+  "still stalled" warning and stops restarting. Any received frame starts a new
+  episode. This also recovers a feed after an engine leader transfer.
   Engine publishers keep `interface={pod_ip}`; market-data receivers strip the
   parameter and bind wildcard so several pods on one node can join the same
   group.
