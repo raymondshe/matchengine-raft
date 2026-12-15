@@ -9,16 +9,21 @@ use actix_web::HttpRequest;
 use actix_web::HttpResponse;
 use actix_web::get;
 use actix_web::web;
+use actix_ws::CloseCode;
+use actix_ws::CloseReason;
 use actix_ws::Message;
 use futures::StreamExt;
 use matchengine_raft::match_result::EventId;
 use serde::Deserialize;
 use serde_json::json;
-use tokio::sync::mpsc;
 
 use crate::event_hub::EventHub;
 use crate::options_private::same_origin;
 use crate::private_assets::AssetHub;
+use crate::private_limits::DeskSocketInbox;
+use crate::private_limits::DeskSocketTx;
+use crate::private_limits::LimitReject;
+use crate::private_limits::PrivateSocketLimiter;
 
 const FRAME_QUEUE: usize = 64;
 const EVENTS_LIMIT: usize = 500;
@@ -41,6 +46,7 @@ pub async fn private_stream(
     body: web::Payload,
     hub: web::Data<AssetHub>,
     event_hub: web::Data<EventHub>,
+    limiter: web::Data<PrivateSocketLimiter>,
     query: web::Query<PrivateStreamQuery>,
 ) -> Result<HttpResponse, actix_web::Error> {
     if !same_origin(&request) {
@@ -61,8 +67,20 @@ pub async fn private_stream(
         .limit
         .unwrap_or(EVENTS_LIMIT)
         .clamp(1, MAX_EVENTS_LIMIT);
+    let lease = match limiter.acquire(user_id) {
+        Ok(lease) => lease,
+        Err(LimitReject::PerUser) => {
+            return Ok(HttpResponse::TooManyRequests()
+                .insert_header(("Retry-After", "1"))
+                .json(json!({"error": "per-user private stream connection limit reached"})));
+        }
+        Err(LimitReject::Global) => {
+            return Ok(HttpResponse::ServiceUnavailable()
+                .json(json!({"error": "private stream connection limit reached"})));
+        }
+    };
     let (response, mut session, mut stream) = actix_ws::handle(&request, body)?;
-    let (tx, mut rx) = mpsc::channel::<String>(FRAME_QUEUE);
+    let (tx, inbox) = DeskSocketTx::channel(FRAME_QUEUE);
 
     // One shared poller serves every socket for this target/user. The hub
     // immediately sends its last changed frame, then only changed frames.
@@ -71,7 +89,7 @@ pub async fn private_stream(
     // One shared event watcher per target serves every socket. The same
     // channel already carries the shared asset frames from `AssetHub`.
     let (event_key, event_id, start_watcher) =
-        event_hub.subscribe(target, after, limit, tx.clone());
+        event_hub.subscribe(target, user_id, after, limit, tx.clone());
     if start_watcher {
         let event_hub = event_hub.clone();
         let watched = event_key.clone();
@@ -80,8 +98,14 @@ pub async fn private_stream(
         });
     }
     drop(tx);
+    let DeskSocketInbox {
+        mut frames,
+        mut close,
+    } = inbox;
 
     actix_web::rt::spawn(async move {
+        let _lease = lease;
+        let mut close_reason = None;
         loop {
             tokio::select! {
                 message = stream.next() => match message {
@@ -94,17 +118,35 @@ pub async fn private_stream(
                     Some(Ok(_)) => {}
                     Some(Err(_)) => break,
                 },
-                frame = rx.recv() => match frame {
+                frame = frames.recv() => match frame {
                     Some(frame) => {
                         if session.text(frame).await.is_err() {
                             break;
                         }
                     }
                     None => break,
+                },
+                changed = close.changed() => {
+                    if changed.is_ok() {
+                        close_reason = close.borrow().clone();
+                    }
+                    break;
                 }
             }
         }
-        let _ = session.close(None).await;
+        match close_reason {
+            Some((code, reason)) => {
+                let _ = session
+                    .close(Some(CloseReason {
+                        code: CloseCode::from(code),
+                        description: Some(reason),
+                    }))
+                    .await;
+            }
+            None => {
+                let _ = session.close(None).await;
+            }
+        }
         hub.unsubscribe(&asset_key, asset_id);
         event_hub.unsubscribe(&event_key, event_id);
     });

@@ -47,6 +47,8 @@ const state = {
     stream: null,
     interval: null,
     lastTime: null,
+    formatKey: null,
+    observedPrecision: 0,
   },
   frameCount: 0,
   metricsTimer: null,
@@ -437,24 +439,21 @@ function renderBbo() {
   const { bid, bidSize, ask, askSize } = state.bbo;
   const hasBid = bid !== null;
   const hasAsk = ask !== null;
-  const spread = hasBid && hasAsk ? Number(ask) - Number(bid) : null;
-  const mid = hasBid && hasAsk ? (Number(ask) + Number(bid)) / 2 : null;
-  $("best-bid").textContent = hasBid ? bid : "—";
-  $("best-bid-size").textContent = hasBid && bidSize !== null ? `size ${bidSize}` : "—";
-  $("best-ask").textContent = hasAsk ? ask : "—";
-  $("best-ask-size").textContent = hasAsk && askSize !== null ? `size ${askSize}` : "—";
-  $("spread").textContent = spread === null ? "—" : trimNumber(spread);
+  const exactSpread = hasBid && hasAsk ? addDecimals(ask, bid, -1) : null;
+  const exactMid = hasBid && hasAsk ? midDecimals(ask, bid) : null;
+  const observed = Math.max(observedDigits(bid), observedDigits(ask));
+  const spread = exactSpread === null ? null : Number(exactSpread);
+  const mid = exactMid === null ? null : Number(exactMid);
+  $("best-bid").textContent = hasBid ? formatPrice(bid, symbolSpec(), observed) : "—";
+  $("best-bid-size").textContent = hasBid && bidSize !== null ? `size ${formatQuantity(bidSize)}` : "—";
+  $("best-ask").textContent = hasAsk ? formatPrice(ask, symbolSpec(), observed) : "—";
+  $("best-ask-size").textContent = hasAsk && askSize !== null ? `size ${formatQuantity(askSize)}` : "—";
+  $("spread").textContent = exactSpread === null ? "—" : formatPrice(exactSpread, symbolSpec(), observed);
   $("spread-bps").textContent = spread === null || !mid
     ? "—"
     : `${(spread / mid * 10000).toFixed(1)} bps`;
-  $("mid").textContent = mid === null ? "—" : trimNumber(mid);
-  $("book-spread").textContent = spread === null ? "—" : trimNumber(spread);
-}
-
-// Keep trailing zeros off derived values so 98.5 does not read as 98.500000.
-function trimNumber(value) {
-  if (!Number.isFinite(value)) return "—";
-  return value.toFixed(6).replace(/(\.\d*?)0+$/, "$1").replace(/\.$/, "");
+  $("mid").textContent = exactMid === null ? "—" : formatPrice(exactMid, symbolSpec(), observed);
+  $("book-spread").textContent = exactSpread === null ? "—" : formatPrice(exactSpread, symbolSpec(), observed);
 }
 
 function applySnapshot(data, source) {
@@ -529,12 +528,12 @@ function renderLevels(body, levels) {
     const row = document.createElement("tr");
     const share = max > 0 ? Math.min(100, (Number(size) / max) * 100) : 0;
     row.style.setProperty("--depth", `${share.toFixed(1)}%`);
-    for (const value of [price, size]) {
-      const cell = document.createElement("td");
-      cell.className = "num";
-      cell.textContent = value;
-      row.appendChild(cell);
-    }
+    const priceCell = cellText(formatPrice(price), "num");
+    priceCell.title = price;
+    row.appendChild(priceCell);
+    const sizeCell = cellText(formatQuantity(size), "num");
+    sizeCell.title = size;
+    row.appendChild(sizeCell);
     body.appendChild(row);
   }
 }
@@ -600,8 +599,8 @@ function trimTrades() {
     side.className = trade.side === "BUY" ? "buy" : "sell";
     row.appendChild(time);
     row.appendChild(side);
-    row.appendChild(cellText(trade.price, "num"));
-    row.appendChild(cellText(trade.qty, "num"));
+    row.appendChild(cellText(formatPrice(trade.price), "num"));
+    row.appendChild(cellText(formatQuantity(trade.qty), "num"));
     body.appendChild(row);
   }
 }
@@ -628,6 +627,149 @@ function localTime(seconds, withSeconds = true) {
     ...(withSeconds ? { second: "2-digit" } : {}),
     hour12: false,
   });
+}
+
+// Price-axis precision follows the order book's tick. Discovery
+// registrations carry price_decimals/price_tick; for static --symbol setups
+// fall back to the most fractional digit seen in the kline frames.
+function fractionDigits(value) {
+  const text = String(value ?? "").trim();
+  const match = /^[+-]?(\d+)(?:\.(\d+))?$/.exec(text);
+  if (!match) return 0;
+  return Math.min((match[2] || "").replace(/0+$/, "").length, 18);
+}
+
+function quantityPrecision(spec) {
+  const rawStep = spec && typeof spec.quantity_step === "string" ? spec.quantity_step.trim() : "";
+  if (rawStep) {
+    const match = /^[+-]?\d*(?:\.(\d*))?$/.exec(rawStep);
+    if (match) return Math.min((match[1] || "").replace(/0+$/, "").length, 18);
+  }
+  const rawDecimals = spec ? spec.quantity_decimals : null;
+  const decimals =
+    rawDecimals === null || rawDecimals === undefined || rawDecimals === ""
+      ? Number.NaN
+      : Number(rawDecimals);
+  return Number.isFinite(decimals) && decimals >= 0 ? Math.min(Math.trunc(decimals), 18) : null;
+}
+
+/**
+ * Round an exact decimal string to `decimals` digits without `Number`; the
+ * market-data page shows engine quantities verbatim otherwise.
+ */
+function formatFixedDecimal(value, decimals, trim) {
+  if (decimals === null || decimals === undefined) return String(value ?? "—");
+  const text = String(value ?? "").trim();
+  if (!text) return "—";
+  const negative = text.startsWith("-");
+  const body = negative ? text.slice(1) : text;
+  const [whole = "0", fraction = ""] = body.split(".");
+  if (!/^\d*$/.test(whole) || !/^\d*$/.test(fraction)) return text;
+  let scaled = BigInt((whole || "0") + fraction.slice(0, decimals).padEnd(decimals, "0"));
+  if (fraction.length > decimals && Number(fraction[decimals]) >= 5) scaled += 1n;
+  const rendered = scaled.toString().padStart(decimals + 1, "0");
+  const resultWhole = rendered.slice(0, rendered.length - decimals) || "0";
+  let resultFraction = decimals ? rendered.slice(rendered.length - decimals) : "";
+  if (trim) resultFraction = resultFraction.replace(/0+$/, "");
+  return `${negative ? "-" : ""}${resultWhole}${resultFraction ? `.${resultFraction}` : ""}`;
+}
+
+/** Round a base/contract quantity at the symbol's advertised quantity precision. */
+function formatQuantity(value, spec = symbolSpec()) {
+  return formatFixedDecimal(value, quantityPrecision(spec), true);
+}
+
+/** Fraction digits actually present in a decimal string (`1.25000` → 2). */
+function observedDigits(value) {
+  const match = /^[+-]?\d*(?:\.(\d*))?$/.exec(String(value ?? "").trim());
+  return match ? (match[1] || "").replace(/0+$/, "").length : 0;
+}
+
+/** Price at the symbol's advertised tick precision, fixed like the engine feed. */
+function formatPrice(value, spec = symbolSpec(), observedPrecision = observedDigits(value)) {
+  const format = priceFormatForSymbol(spec, observedPrecision);
+  return formatFixedDecimal(value, Number.isFinite(format.precision) ? format.precision : 2, false);
+}
+
+/** Signed decimal parts for exact spread/mid arithmetic (never `Number`). */
+function decimalParts(value) {
+  const text = String(value ?? "").trim();
+  const negative = text.startsWith("-");
+  const body = negative ? text.slice(1) : text;
+  const match = /^(\d*)(?:\.(\d*))?$/.exec(body);
+  if (!match || !body.replace(".", "")) return null;
+  const fraction = match[2] || "";
+  return { negative, digits: BigInt((match[1] || "0") + fraction), scale: fraction.length };
+}
+
+function decimalFromScaled(value, scale) {
+  const negative = value < 0n;
+  const rendered = (negative ? -value : value).toString().padStart(scale + 1, "0");
+  const whole = rendered.slice(0, rendered.length - scale) || "0";
+  const fraction = scale ? rendered.slice(rendered.length - scale).replace(/0+$/, "") : "";
+  return `${negative ? "-" : ""}${whole}${fraction ? `.${fraction}` : ""}`;
+}
+
+function addDecimals(left, right, sign = 1) {
+  const a = decimalParts(left);
+  const b = decimalParts(right);
+  if (!a || !b) return left || right;
+  const scale = Math.max(a.scale, b.scale);
+  const aScaled = (a.negative ? -a.digits : a.digits) * 10n ** BigInt(scale - a.scale);
+  const bScaled = (b.negative ? -b.digits : b.digits) * 10n ** BigInt(scale - b.scale);
+  return decimalFromScaled(aScaled + BigInt(sign) * bScaled, scale);
+}
+
+function midDecimals(left, right) {
+  const a = decimalParts(left);
+  const b = decimalParts(right);
+  if (!a || !b) return left || right;
+  const scale = Math.max(a.scale, b.scale);
+  const sum =
+    (a.negative ? -a.digits : a.digits) * 10n ** BigInt(scale - a.scale) +
+    (b.negative ? -b.digits : b.digits) * 10n ** BigInt(scale - b.scale);
+  if (sum % 2n === 0n) return decimalFromScaled(sum / 2n, scale);
+  return decimalFromScaled(sum * 5n, scale + 1);
+}
+
+function priceFormatForSymbol(spec, observedPrecision = 0) {
+  const rawTick = spec && typeof spec.price_tick === "string" ? spec.price_tick.trim() : "";
+  let precision = null;
+  let minMove = null;
+  if (rawTick) {
+    const parsed = Number(rawTick);
+    if (Number.isFinite(parsed) && parsed > 0) {
+      minMove = parsed;
+      const match = /^\+?(\d+)(?:\.(\d+))?$/.exec(rawTick);
+      if (match) {
+        precision = Math.min((match[2] || "").replace(/0+$/, "").length, 18);
+      } else {
+        precision = Math.min(18, Math.max(0, Math.ceil(-Math.log10(parsed) - 1e-9)));
+      }
+    }
+  }
+  if (precision === null) {
+    const rawDecimals = spec ? spec.price_decimals : null;
+    const decimals =
+      rawDecimals === null || rawDecimals === undefined || rawDecimals === ""
+        ? Number.NaN
+        : Number(rawDecimals);
+    if (Number.isFinite(decimals) && decimals >= 0) precision = Math.min(Math.trunc(decimals), 18);
+  }
+  if (precision === null && observedPrecision > 0) precision = Math.min(observedPrecision, 18);
+  if (precision === null) precision = 2;
+  if (!(minMove > 0)) minMove = 10 ** -precision;
+  return { type: "price", precision, minMove };
+}
+
+function applyKlinePriceFormat() {
+  const candles = state.kline.candles;
+  if (!candles) return;
+  const format = priceFormatForSymbol(symbolSpec(), state.kline.observedPrecision);
+  const key = `${format.precision}:${format.minMove}`;
+  if (state.kline.formatKey === key) return;
+  state.kline.formatKey = key;
+  candles.applyOptions({ priceFormat: format });
 }
 
 function ensureKlineChart() {
@@ -681,6 +823,8 @@ function ensureKlineChart() {
   state.kline.chart = chart;
   state.kline.candles = candles;
   state.kline.volume = volume;
+  state.kline.formatKey = null;
+  applyKlinePriceFormat();
   return true;
 }
 
@@ -701,10 +845,13 @@ function resetKlineChart() {
   state.kline.stream = null;
   state.kline.interval = null;
   state.kline.lastTime = null;
+  state.kline.observedPrecision = 0;
+  state.kline.formatKey = null;
   if (state.kline.candles) state.kline.candles.setData([]);
   if (state.kline.volume) state.kline.volume.setData([]);
   $("kline-interval").textContent = "—";
   $("kline-stats").textContent = "Subscribe to kline_1s or kline_1m.";
+  applyKlinePriceFormat();
 }
 
 function renderKline(data, raw) {
@@ -721,6 +868,16 @@ function renderKline(data, raw) {
   }
   $("kline-interval").textContent = interval;
 
+  const observed = Math.max(
+    fractionDigits(k.o),
+    fractionDigits(k.h),
+    fractionDigits(k.l),
+    fractionDigits(k.c),
+  );
+  if (observed > state.kline.observedPrecision) {
+    state.kline.observedPrecision = observed;
+    applyKlinePriceFormat();
+  }
   const time = Math.floor(Number(k.t) / 1000);
   const open = Number(k.o);
   const high = Number(k.h);

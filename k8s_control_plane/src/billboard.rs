@@ -272,7 +272,7 @@ pub fn project_with_current(
         let observation = deployment.and_then(|deployment| observations.get(&deployment.name));
         let route = catalog.route_for_symbol(&symbol.name);
         let engine = engine_block(deployment, shard, symbol, "");
-        let (feed, feed_ready) = spot_feed(catalog, symbol, shard, market_data);
+        let (feed, feed_ready) = spot_feed(catalog, symbol, shard, deployment, market_data);
         let engine_ready =
             observation.is_some_and(|observation| observation.ready && observation.configured);
         let disabled = deployment.is_none()
@@ -356,7 +356,7 @@ pub fn project_with_current(
                 deployment.and_then(|deployment| catalog.shards.get(&deployment.spec.shard_ref));
             let observation = deployment.and_then(|deployment| observations.get(&deployment.name));
             let engine = engine_block(deployment, shard, symbol, &service.namespace);
-            let (feed, feed_ready) = spot_feed(catalog, symbol, shard, market_data);
+            let (feed, feed_ready) = spot_feed(catalog, symbol, shard, deployment, market_data);
             let engine_ready =
                 observation.is_some_and(|observation| observation.ready && observation.configured);
             let disabled = deployment.is_none()
@@ -434,6 +434,19 @@ pub fn project_with_current(
     Projection { updates, current }
 }
 
+/// True when a projected spec differs. Terms are gated by `contract_hash`;
+/// the remaining metadata is compared directly so placement/feed/grouping
+/// changes still patch the object.
+fn spec_changed(previous: &LiveContractSpec, next: &LiveContractSpec) -> bool {
+    if previous.contract_hash != next.contract_hash {
+        return true;
+    }
+    let mut comparable = next.clone();
+    comparable.terms = previous.terms.clone();
+    comparable.contract_hash = previous.contract_hash.clone();
+    comparable != *previous
+}
+
 fn diff_against(
     mut next: LiveContract,
     existing: &BTreeMap<String, LiveContract>,
@@ -441,7 +454,10 @@ fn diff_against(
 ) -> Option<LiveContractUpdate> {
     if let Some(previous) = existing.get(&next.name) {
         next.spec.created_at_ms = previous.spec.created_at_ms;
-        let spec_changed = next.spec != previous.spec;
+        // `contract_hash` is the canonical terms-change gate: equal hashes let
+        // the diff skip deep term comparison and compare only placement/feed/
+        // ledger/grouping metadata; a differing hash always patches the spec.
+        let spec_changed = spec_changed(&previous.spec, &next.spec);
         let mut status = next.status;
         status.revision = previous.status.revision;
         status.observed_revision = previous.status.observed_revision;
@@ -629,12 +645,15 @@ fn spot_feed(
     catalog: &Catalog,
     symbol: &TradingSymbol,
     shard: Option<&SymbolShard>,
+    deployment: Option<&SymbolDeployment>,
     market_data: &BTreeMap<String, MarketDataObservation>,
 ) -> (LiveContractFeed, bool) {
-    let feed = contract_feed(catalog, shard, 0, &symbol.name).unwrap_or_else(|| LiveContractFeed {
-        transport: "unknown".to_string(),
-        ..LiveContractFeed::default()
-    });
+    let slot = deployment.map_or(0, |deployment| deployment.spec.placement.slot);
+    let feed =
+        contract_feed(catalog, shard, slot, &symbol.name).unwrap_or_else(|| LiveContractFeed {
+            transport: "unknown".to_string(),
+            ..LiveContractFeed::default()
+        });
     // A discovered spot/perp symbol is not declared in a feed group; its
     // readiness is reported by the discovery-only service for the cell.
     let md = market_data_for(catalog, &symbol.name)
@@ -984,7 +1003,7 @@ fn option_retention_until(
         .max(now_ms)
 }
 
-fn option_family(code: &str, expiry: &str) -> String {
+pub(crate) fn option_family(code: &str, expiry: &str) -> String {
     let suffix = expiry.rsplit_once('-').map_or(expiry, |(_, suffix)| suffix);
     format!("{}-{suffix}", code.to_ascii_uppercase())
 }
@@ -1033,4 +1052,19 @@ fn is_option_symbol(catalog: &Catalog, symbol: &str) -> bool {
         .option_series
         .values()
         .any(|series| series.spec.symbol == symbol)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn option_families_are_expiry_scoped() {
+        assert_eq!(option_family("QQQ", "qqq-261225"), "QQQ-261225");
+        assert_eq!(option_family("qqq", "qqq-261226"), "QQQ-261226");
+        assert_ne!(
+            option_family("QQQ", "qqq-261225"),
+            option_family("QQQ", "qqq-261226")
+        );
+    }
 }

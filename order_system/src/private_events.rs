@@ -1,35 +1,38 @@
 //! Private match-event push socket for the spot/perp desk.
 //!
-//! The terminal used to re-issue `/demo/api/events` every 700 ms with the same
-//! cursor while a target was idle. This socket keeps one bounded engine
-//! long-poll in flight (`wait_ms=1000`) and sends a frame only when the page
-//! contains events. The cursor is preserved across reconnects, so a client
-//! resumes without replaying the retained window.
-
-use std::time::Duration;
+//! This legacy single-purpose endpoint shares the same per-target `EventHub`
+//! watcher as `/demo/api/private/stream`, so N sockets on one target still run
+//! one engine `/events` long-poll and receive the same reconnect backfill.
 
 use actix_web::HttpRequest;
 use actix_web::HttpResponse;
 use actix_web::get;
 use actix_web::web;
+use actix_ws::CloseCode;
+use actix_ws::CloseReason;
 use actix_ws::Message;
 use futures::StreamExt;
 use matchengine_raft::match_result::EventId;
 use serde::Deserialize;
 use serde_json::json;
 
+use crate::event_hub::EventHub;
 use crate::options_private::same_origin;
-use crate::state::DemoApp;
+use crate::private_limits::DeskSocketInbox;
+use crate::private_limits::DeskSocketTx;
+use crate::private_limits::LimitReject;
+use crate::private_limits::PrivateSocketLimiter;
 
-const EVENTS_WAIT_MS: u64 = 1_000;
+const EVENT_QUEUE: usize = 64;
 const EVENTS_LIMIT: usize = 500;
 const MAX_EVENTS_LIMIT: usize = 1_000;
-const ERROR_RETRY: Duration = Duration::from_millis(500);
 
 #[derive(Deserialize)]
 pub struct PrivateEventsQuery {
     #[serde(default, alias = "target")]
     pub product: Option<String>,
+    #[serde(default)]
+    pub user_id: Option<u64>,
     pub after_log_index: Option<u64>,
     pub after_ordinal: Option<u32>,
     pub limit: Option<usize>,
@@ -39,7 +42,8 @@ pub struct PrivateEventsQuery {
 pub async fn private_events(
     request: HttpRequest,
     body: web::Payload,
-    app: web::Data<DemoApp>,
+    event_hub: web::Data<EventHub>,
+    limiter: web::Data<PrivateSocketLimiter>,
     query: web::Query<PrivateEventsQuery>,
 ) -> Result<HttpResponse, actix_web::Error> {
     if !same_origin(&request) {
@@ -59,15 +63,37 @@ pub async fn private_events(
         .unwrap_or(EVENTS_LIMIT)
         .clamp(1, MAX_EVENTS_LIMIT);
     let target = query.product.clone().unwrap_or_default();
+    let user_id = query.user_id.unwrap_or(0);
+    let lease = match limiter.acquire(user_id) {
+        Ok(lease) => lease,
+        Err(LimitReject::PerUser) => {
+            return Ok(HttpResponse::TooManyRequests()
+                .insert_header(("Retry-After", "1"))
+                .json(json!({"error": "per-user private stream connection limit reached"})));
+        }
+        Err(LimitReject::Global) => {
+            return Ok(HttpResponse::ServiceUnavailable()
+                .json(json!({"error": "private stream connection limit reached"})));
+        }
+    };
     let (response, mut session, mut stream) = actix_ws::handle(&request, body)?;
-    let app = app.clone();
+    let (tx, inbox) = DeskSocketTx::channel(EVENT_QUEUE);
+    let (event_key, event_id, start_watcher) =
+        event_hub.subscribe(target, user_id, after, limit, tx);
+    if start_watcher {
+        let event_hub = event_hub.clone();
+        let watched = event_key.clone();
+        tokio::spawn(async move {
+            crate::event_hub::watch(event_hub, watched).await;
+        });
+    }
+    let DeskSocketInbox {
+        mut frames,
+        mut close,
+    } = inbox;
     actix_web::rt::spawn(async move {
-        let mut after = after;
-        // A fresh subscriber starts at the retained tail. Replaying the whole
-        // 32k-event window on connect was both slow and useless for a terminal
-        // that only needs live events; a reconnecting cursor still catches up.
-        let mut started = after.is_some();
-        let mut last_error: Option<String> = None;
+        let _lease = lease;
+        let mut close_reason = None;
         loop {
             tokio::select! {
                 message = stream.next() => match message {
@@ -80,77 +106,36 @@ pub async fn private_events(
                     Some(Ok(_)) => {}
                     Some(Err(_)) => break,
                 },
-                result = app.events_with_wait(&target, after, limit, EVENTS_WAIT_MS) => {
-                    match result {
-                        Ok(page) => {
-                            if !started {
-                                let frame = json!({
-                                    "type": "resync",
-                                    "data": {
-                                        "reason": "tail",
-                                        "last_event_id": page.last_event_id,
-                                        "oldest_event_id": page.oldest_event_id,
-                                    },
-                                })
-                                .to_string();
-                                if session.text(frame).await.is_err() {
-                                    break;
-                                }
-                                after = page.last_event_id;
-                                started = true;
-                            } else if let (Some(cursor), Some(oldest)) =
-                                (after, page.oldest_event_id)
-                                && oldest > cursor
-                            {
-                                // The reconnect cursor fell out of retention;
-                                // jump to the tail instead of replaying the whole
-                                // retained window.
-                                let frame = json!({
-                                    "type": "resync",
-                                    "data": {
-                                        "reason": "trimmed",
-                                        "last_event_id": page.last_event_id,
-                                        "oldest_event_id": page.oldest_event_id,
-                                    },
-                                })
-                                .to_string();
-                                if session.text(frame).await.is_err() {
-                                    break;
-                                }
-                                after = page.last_event_id;
-                            } else {
-                                if !page.events.is_empty() {
-                                    let frame = json!({"type": "events", "data": page}).to_string();
-                                    if session.text(frame).await.is_err() {
-                                        break;
-                                    }
-                                }
-                                if let Some(next) = page.next_after {
-                                    after = Some(next);
-                                }
-                            }
-                            last_error = None;
-                        }
-                        Err(error) => {
-                            let message = format!("{}: {}", error.kind, error.message);
-                            if last_error.as_deref() != Some(message.as_str()) {
-                                let frame = json!({
-                                    "type": "error",
-                                    "error": {"kind": error.kind, "message": error.message},
-                                })
-                                .to_string();
-                                if session.text(frame).await.is_err() {
-                                    break;
-                                }
-                                last_error = Some(message);
-                            }
-                            tokio::time::sleep(ERROR_RETRY).await;
+                frame = frames.recv() => match frame {
+                    Some(frame) => {
+                        if session.text(frame).await.is_err() {
+                            break;
                         }
                     }
+                    None => break,
+                },
+                changed = close.changed() => {
+                    if changed.is_ok() {
+                        close_reason = close.borrow().clone();
+                    }
+                    break;
                 }
             }
         }
-        let _ = session.close(None).await;
+        match close_reason {
+            Some((code, reason)) => {
+                let _ = session
+                    .close(Some(CloseReason {
+                        code: CloseCode::from(code),
+                        description: Some(reason),
+                    }))
+                    .await;
+            }
+            None => {
+                let _ = session.close(None).await;
+            }
+        }
+        event_hub.unsubscribe(&event_key, event_id);
     });
     Ok(response)
 }

@@ -1410,9 +1410,83 @@ At the production 1 MiB per-connection cap, the 12.3 KB depth frame exhausts the
 after roughly 85 queued frames, before the 1,024-frame count cap; the 256 MiB process cap is the
 aggregate backstop. At 4,096 connections the average process allowance is 64 KiB per connection,
 so large/combined frames bind the byte budget first. These are same-host synthetic BBO/loopback
-measurements, not Aeron/NATS ingestion, real network latency or production TLS; the large-frame
-aggregate and slow-consumer `1013` rows remain follow-up stress work in
-[`MARKET_DATA_SOAK_DESIGN.md`](./MARKET_DATA_SOAK_DESIGN.md#51-18b-follow-up-actions--aggregate-tier-and-large-frame-byte-budget).
+measurements, not Aeron/NATS ingestion, real network latency or production TLS. The large-frame
+aggregate and slow-consumer `1013` rows were completed by #18a on 2026-12-15 (below); the B9 RSS/FD
+progressive curve remains optional capacity profiling.
+
+### Local soak and #18b large-frame/slow-consumer follow-ups (#18a, 2026-12-15)
+
+`ws_soak` local mode was fixed and extended so it can serve as a long-running soak gate without the
+old source-lifetime failure. The local channel source now seeds a valid depth snapshot and emits
+every subscribed stream type — `bookTicker`, `trade`, `depth@100ms` and `kline_1s` — instead of
+BBO only. `--payload` selects `mixed` (default), `bookTicker`, `trade`, `kline`, `depth-update`,
+`depth-snapshot` (large RESET snapshots) or `combined` (`/stream?streams=...` envelope);
+`--snapshot-levels` sets the synthetic depth size (200 for the large-frame rows below). The
+producer runs until shutdown, client loops use a periodic read wake-up (`--read-deadline-ms`,
+default 1000) so quiet streams and stop signals cannot strand the run, slow-consumer injection
+happens only in the `slow` phase, and clients count `1013` closes correctly and reconnect after a
+`1013` to receive a fresh cached snapshot. `scripts/market-data-soak.sh` exposes the same switches
+through `PAYLOAD`, `SNAPSHOT_LEVELS`, `SLOW_FRACTION`, `SLOW_PAUSE_MS`, `MAX_QUEUE_BYTES`,
+`MAX_TOTAL_QUEUE_BYTES`, `SYMBOLS` and `EXPECT_SLOW_1013`.
+
+Local runs on the Apple-silicon development host (same-host loopback, client and service in one
+process; `snapshot_levels=200`, terminal profile, queue 1,024, 1 MiB per connection and 256 MiB
+process byte caps unless noted):
+
+| Run | Shape | Duration / rate | Frames | Max frame | Queue peak (frames / bytes) | Closes 1013 | Errors / gaps / source losses | Peak RSS | Wall |
+|---|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| Mixed 5-phase soak | 64 clients × 16 streams (4 symbols, all four kinds) | 5 s × 5 phases, 2,000/s | 344,209 steady / 331,066 churn / 346,376 storm / 317,926 slow / 359,131 reconnect | 12,290 B | 18 / 243,433 B (steady) | 16 in slow phase (all injected slow clients) | 0 / 0 / 0 | not sampled | 5 s per phase |
+| B2 mixed aggregate | 4,096 × 4 mixed (4 symbols) | 5 s, 200/s | **702,258** (bookTicker 147,594; trade 201,277; depth-update 163,081; kline 182,114; snapshots 4,096) | 12,289 B | 14 / 356,294 B | 0 | 0 / 0 / 0 | **764.4 MiB** | 5.85 s |
+| B7 depth aggregate | 4,096 × 4 `depth@100ms` | 5 s, 2 snapshots/s | 99,646 (55,502 depth snapshots, 39,261 resync, 4,096 control) | **12,289 B** | 3 / 1,061,229 B | 0 | 0 / 0 / 0 | **968.8 MiB** | 6.90 s |
+| B7 combined aggregate | 4,096 × 4 combined `/stream` | 5 s, 2 snapshots/s | 99,153 (55,646 depth snapshots, 39,411 resync, 4,096 control) | **12,329 B** | 3 / 3,117,242 B | 0 | 0 / 0 / 0 | **921.2 MiB** | 6.87 s |
+| B8 slow depth consumers | 32 × 4 `depth@100ms`, 25% slow for 1.5 s, `max_queue_bytes=64 KiB` | 6 s, 300/s | 109,067 (54,591 snapshots, 54,436 resync) | 12,291 B | 10 / 604,414 B | **8** (all slow clients; each reconnected for resync) | 0 / 0 / 0 | 35.1 MiB | 6.03 s |
+
+For the mixed 5-phase row, all four stream kinds were delivered in every phase (`frame_kinds` in
+the artifacts), reconnect completed 64 reconnects in the reconnect phase, and `source_losses`,
+`decode_errors`, `feed_identity_rejections` and `feed_stream_mismatches` stayed 0. In B2 all
+16,384 subscriptions were admitted with zero connection/subscription rejections. In B7 both
+4,096 × 4 large-frame shapes kept all 16,384 subscriptions, stayed within the byte cap, and
+produced zero `1013` closes, client errors or sequence gaps. In B8 the eight slow clients were the
+only ones closed with `1013`; all eight reconnected and received a snapshot, while the healthy
+24 clients stayed contiguous with zero errors. `queue_bytes_peak` is the process-wide aggregate
+across connections; `queue_peak` is the highest used outbound slot count on a connection.
+
+Reproduction (the release bench was built with
+`cargo bench --manifest-path market_data_system/Cargo.toml --bench ws_soak --no-run`):
+
+```sh
+BIN=$(ls market_data_system/target/release/deps/ws_soak-* | grep -v '\.d$' | head -1)
+SYMS='eurusd:1:EUR:USD,gbpusd:2:GBP:USD,btcusdt:3:BTC:USDT,ethusdt:4:ETH:USDT'
+
+# Mixed local soak across all phases (also runs through scripts/market-data-soak.sh).
+"$BIN" --mode local --phase steady --payload mixed --clients 4096 --streams 4 \
+  --symbols "$SYMS" --duration 5 --rate 200 --snapshot-levels 200 \
+  --connect-delay-ms 1 --connect-retries 8 --label b2-mixed-4096x4 \
+  --out /tmp/ws-soak-b2.jsonl
+
+# B7 large-frame aggregate: raw depth snapshots and combined envelope.
+"$BIN" --mode local --phase steady --payload depth-snapshot --clients 4096 --streams 4 \
+  --symbols "$SYMS" --duration 5 --rate 2 --snapshot-levels 200 \
+  --connect-delay-ms 1 --connect-retries 8 --label b7-depth-4096x4 \
+  --out /tmp/ws-soak-b7-depth.jsonl
+"$BIN" --mode local --phase steady --payload combined --clients 4096 --streams 4 \
+  --symbols "$SYMS" --duration 5 --rate 2 --snapshot-levels 200 \
+  --connect-delay-ms 1 --connect-retries 8 --label b7-combined-4096x4 \
+  --out /tmp/ws-soak-b7-combined.jsonl
+
+# B8 slow-consumer isolation with 64 KiB per-connection byte cap.
+"$BIN" --mode local --phase slow --payload depth-snapshot --clients 32 --streams 4 \
+  --symbols "$SYMS" --duration 6 --rate 300 --snapshot-levels 200 \
+  --max-queue-bytes 65536 --slow-fraction 0.25 --slow-pause-ms 1500 \
+  --label local-18a-slow --out /tmp/ws-soak-b8.jsonl
+```
+
+Raw JSONL samples and generated reports are under the gitignored `dist/soak/local-18a-mixed/`,
+`dist/soak/local-18a-b7/` and `dist/soak/local-18a-slow/` directories. These are single-host,
+in-process synthetic results (same caveats as the #18b table); they close the #18a local-soak and
+B7/B8 follow-ups but are not a production or multi-host capacity claim. `ws_soak --mode remote`
+still drives the deployed ingress with the same phases and now supports the payload/read-deadline
+options.
 
 ### Terminal private-push payloads (2026-12-14)
 
@@ -1426,9 +1500,10 @@ The quickstart desk measured on a 146-contract options chain:
 | `GET /api/v3/exchangeInfo` (spot) | 1,035 | once + 60 s refresh |
 | `GET /fapi/v1/exchangeInfo` (perp) | 939 | once + 60 s refresh |
 | `GET /eapi/v1/exchangeInfo` (146 options) | 120,798 | once + 60 s refresh, shared contract cache |
-| Options private `SNAPSHOT` (200-order history) | 237,262 | connect/resync only |
+| Options private `SNAPSHOT` (200-order history, before #59d) | 237,262 | connect/resync only; replaced by a 50-order recent window |
 | Options private `OVERVIEW_PATCH` (placement) | 1,383 | per applied batch; changed account/order only |
 | Options private `OVERVIEW_PATCH` (cancel) | 1,346 | per applied batch; order state/removal only |
+| Options private `OVERVIEW_PATCH` regression ceiling | **4,096** | `overview_patch_stays_under_the_documented_ceiling` unit test |
 
 Before this change the 1 Hz desk poll repeated the ~95 KB target catalog every second. The
 terminal now discovers the three products from the Binance-shaped exchangeInfo documents and
@@ -1437,10 +1512,60 @@ catalog once per minute. The private asset and match-event sockets also share on
 `(target,user)` and per target respectively; N idle tabs no longer mean N ledger reads or N engine
 `/events` long-polls. Two desk sockets on one target both received the same 19-event page from one
 watcher in the lab check. The options private stream sends one full `SNAPSHOT` on connect and
-`OVERVIEW_PATCH` (changed sections only) afterwards: a placement was 1,383 bytes against the
-237,262-byte connect snapshot, and a cancel was 1,346 bytes. The connect snapshot is large because
-the test user had 200 retained orders; #59d tracks a smaller first paint (for example a bounded
-recent-order page with REST history behind it).
+`OVERVIEW_PATCH` (changed sections only) afterwards: a placement was 1,383 bytes and a cancel was
+1,346 bytes. The connect `SNAPSHOT` now carries at most **50** recent orders; older history is
+loaded lazily from `GET /options/v1/orders` when the history tab opens. A unit test pins the
+single-order `OVERVIEW_PATCH` ceiling at **4,096 bytes** so a regression that resends the whole
+order window fails CI.
+
+#59 also closed the remaining private-push scale gaps (2026-12-15):
+
+- **Admission and overflow (#59a).** Desk `/demo/api/private/{assets,events,stream}` and the
+  options `/private/stream` share one `PrivateSocketLimiter`: global default 8,192 connections per
+  replica, per-user default 16 (`--private-ws-max-connections{,-per-user}`). A per-user cap answers
+  `429` with `Retry-After: 1`; the global cap answers `503`; the RAII lease releases on socket exit.
+  A slow consumer whose bounded queue fills receives an explicit close frame `1013` rather than
+  accumulating queued frames.
+- **Adaptive assets (#59b).** One `AssetHub` poll per `(target,user)` backs off from 1 s to 2 s,
+  4 s and 5 s while unchanged, resets to 1 s on a changed frame, and wakes immediately when the
+  shared match-event watcher observes events for that target. `/metrics` exposes
+  `order_private_asset_accounts`, `_subscribers`, `_polls_total`, `_changed_total`,
+  `_polls_per_second`, `_changed_frame_ratio`, plus event hub and socket/limit/rejection gauges.
+- **Shared events and soak (#59c).** `/demo/api/private/events` and `/demo/api/private/stream` both
+  use the shared per-target `EventHub`. A fresh subscriber starts at the retained tail without
+  replaying history; burst pages advance by `next_after` (never the engine tail) and retention loss
+  resyncs with reason `trimmed`. Unit tests fan one page to 1,000 sockets with one in-flight
+  watcher, assert burst pages are not lost or duplicated with ring backfill on reconnect, and
+  assert 1,000 asset sockets share one poll per account. The soak creates 1,000 sockets on one
+  target/user in-process; the worker budget is bounded by distinct `(target,user)` and target
+  watchers, not sockets.
+- **Smaller options reads (#59e).** Normal options `dispatch_batch` updates use per-contract
+  `GetUserState` (`user_state_after`) plus batched `GetOrders` (`orders_after`) for only the
+  changed order ids and merge into the cached overview; `user_overview_after` remains the
+  gap/reconnect fallback. The normal fill/order path no longer reads all contracts and up to 200
+  orders and 64 transfers per affected user per batch.
+- **Binance-shaped desk pushes (#59f).** The match-event watcher emits `executionReport` (spot) and
+  `ORDER_TRADE_UPDATE` + `ACCOUNT_UPDATE` (perp) frames scoped to the subscribed user before the
+  raw event page. Terminal `patchDeskStateOrder` updates/removes open orders from fills, cancels,
+  amends and new rests, and `ACCOUNT_UPDATE` patches positions/account balance; the
+  `/demo/api/state` fallback still runs for unpatched events, reconnect and the 30 s reconcile.
+  Perp terminal orders remain resolvable for event projection through the retained router binding
+  (`Read` key `binding:<target>:<sequence>`).
+
+### Perp ledger read budget (2026-12-15, #46g)
+
+`cargo bench --manifest-path perp_ledger/Cargo.toml --bench read_budget` measures the per-cell
+admission path (`perp_ledger/src/read_budget.rs`) with the default 256 concurrent-request and
+4,096 weighted-unit limits. On the development host, 200,000 acquisitions per round over five
+rounds reported best-of: point permit **40.6 ns/op**, `GetUserState` permit (cost 9) **39.2 ns/op**,
+and a rejected 4,096-row page (cost 65 against a 64-unit budget) **42.2 ns/op**. The one-second
+rate window was disabled for the tight loop; its reset/reject path is covered by deterministic
+unit tests. The overhead is two atomic reservations plus a permit drop per read, so the budget
+does not add measurable cost beside the state lock. Bounded read pages remove O(cell) work:
+`bindings_page` binary-seeks the retained binding log, a 520-crossed-conditional page stays at the
+requested 10 rows, bridge complete/failed/all pages merge creation-ordered indexes, and console
+order/position pages read derived `(created_seq, order_id)` / `(user, instrument)` indexes
+(`cargo test --manifest-path perp_ledger/Cargo.toml`).
 
 ### Transport observability (2026-11-10)
 

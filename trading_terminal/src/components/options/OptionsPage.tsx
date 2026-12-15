@@ -17,12 +17,16 @@ import { useLiveTab } from "../../hooks/useLiveTab";
 import { useUnderlyingSamples } from "../../hooks/useUnderlyingSamples";
 import {
   cancelOptionOrder,
+  getOptionOrders,
   type OptionChainRow,
+  type OptionOrderView,
   type OptionSide,
   type OptionStateView,
 } from "../../lib/options";
 import { percent } from "../../lib/optionFormat";
 import { optionCloseSeed, parseOptionDeepLink } from "../../lib/optionTicket";
+import { listedOptionTarget, riskPhaseAllowed } from "../../lib/optionLifecycle";
+import { displayForOptionContract } from "../../lib/symbolFormat";
 import type { DeskTarget } from "../../lib/types";
 import { OrderBook } from "../OrderBook";
 import { Trades } from "../Trades";
@@ -30,6 +34,7 @@ import { OptionsBottomTabs, type OptionsPositionRow } from "./OptionsBottomTabs"
 import { OptionsChain } from "./OptionsChain";
 import { OptionsChart } from "./OptionsChart";
 import { OptionsHeader } from "./OptionsHeader";
+import { OptionsStrategy } from "./OptionsStrategy";
 import { OptionTicket, type TicketSeed } from "./OptionTicket";
 
 interface Props {
@@ -40,7 +45,7 @@ interface Props {
   userId: number;
 }
 
-type Workspace = "chain" | "chart";
+type Workspace = "chain" | "chart" | "strategy";
 
 function useMediaQuery(query: string): boolean {
   const [matches, setMatches] = useState(
@@ -62,13 +67,6 @@ function optionsOf(targets: DeskTarget[]): DeskTarget[] {
 
 function underlyingOf(target: DeskTarget): string {
   return target.options_underlying?.trim() || "OPTIONS";
-}
-
-const RISK_PHASES = new Set(["trading", "listed", "ready"]);
-
-function riskPhase(phase: string | undefined): boolean {
-  const normalized = phase?.trim().toLowerCase() ?? "";
-  return normalized === "" || RISK_PHASES.has(normalized);
 }
 
 function phaseLabel(phase: string): string {
@@ -134,10 +132,27 @@ export function OptionsPage({ targets, ready, catalogError = null, userId }: Pro
   // mark fallback. The chain snapshot covers the first paint.
   const bootAt = useRef(Date.now()).current;
   const bootReady = Date.now() - bootAt >= 5000;
+  const [now, setNow] = useState(() => Date.now());
+  useEffect(() => {
+    const timer = setInterval(() => setNow(Date.now()), 1000);
+    return () => clearInterval(timer);
+  }, []);
   const optionsTargets = useMemo(() => optionsOf(targets), [targets]);
+  const listedOptionsTargets = useMemo(
+    () => optionsTargets.filter((target) => listedOptionTarget(target, now)),
+    [optionsTargets, now],
+  );
   const underlyings = useMemo(
-    () => [...new Set(optionsTargets.map(underlyingOf))].sort(),
-    [optionsTargets],
+    () =>
+      [
+        ...new Set(
+          (listedOptionsTargets.length > 0
+            ? listedOptionsTargets
+            : optionsTargets
+          ).map(underlyingOf),
+        ),
+      ].sort(),
+    [listedOptionsTargets, optionsTargets],
   );
   const [underlying, setUnderlying] = useState<string | null>(() => deepLink.underlying);
   const effectiveUnderlying =
@@ -147,6 +162,8 @@ export function OptionsPage({ targets, ready, catalogError = null, userId }: Pro
     if (underlying === null && effectiveUnderlying) setUnderlying(effectiveUnderlying);
   }, [underlying, effectiveUnderlying]);
 
+  // Keep the full target list for positions, orders and settlement labels;
+  // only the live chain is restricted to listed (non-expired) contracts.
   const targetsForUnderlying = useMemo(
     () =>
       optionsTargets.filter(
@@ -154,33 +171,54 @@ export function OptionsPage({ targets, ready, catalogError = null, userId }: Pro
       ),
     [optionsTargets, effectiveUnderlying],
   );
-  const source = useMemo(
+  const activeTargetsForUnderlying = useMemo(
+    () => targetsForUnderlying.filter((target) => listedOptionTarget(target, now)),
+    [targetsForUnderlying, now],
+  );
+  const anySource = useMemo(
     () =>
       targetsForUnderlying.find((target) => target.options_pricer) ??
       targetsForUnderlying[0] ??
       null,
     [targetsForUnderlying],
   );
+  const chainSource = useMemo(
+    () =>
+      activeTargetsForUnderlying.find((target) => target.options_pricer) ??
+      activeTargetsForUnderlying[0] ??
+      null,
+    [activeTargetsForUnderlying],
+  );
+  const source = chainSource ?? anySource;
 
   const markMap = useOptionMarkMap(source);
-  const chain = useOptionsChain(targetsForUnderlying, source, effectiveUnderlying, markMap);
+  const chain = useOptionsChain(
+    activeTargetsForUnderlying,
+    chainSource,
+    effectiveUnderlying,
+    markMap,
+  );
+  const activeChainRows = useMemo(
+    () => chain.rows.filter((row) => row.expiryTs > now),
+    [chain.rows, now],
+  );
   const expiries = useMemo(
-    () => [...new Set(chain.rows.map((row) => row.expiryTs))].sort((a, b) => a - b),
-    [chain.rows],
+    () => [...new Set(activeChainRows.map((row) => row.expiryTs))].sort((a, b) => a - b),
+    [activeChainRows],
   );
   const [expiry, setExpiry] = useState<number | "all" | null>(() => deepLink.expiry);
-  const nearestExpiry = useMemo(() => {
-    const now = Date.now();
-    return expiries.find((ts) => ts > now) ?? expiries[expiries.length - 1] ?? null;
-  }, [expiries]);
+  const nearestExpiry = useMemo(
+    () => expiries.find((ts) => ts > now) ?? expiries[expiries.length - 1] ?? null,
+    [expiries, now],
+  );
   const activeExpiry: number | "all" = expiry ?? nearestExpiry ?? "all";
   // OI is sequenced per expiry; only subscribe the expiry that is displayed.
   const openInterestRows = useMemo(
     () =>
       activeExpiry === "all"
-        ? chain.rows
-        : chain.rows.filter((row) => row.expiryTs === activeExpiry),
-    [chain.rows, activeExpiry],
+        ? activeChainRows
+        : activeChainRows.filter((row) => row.expiryTs === activeExpiry),
+    [activeChainRows, activeExpiry],
   );
   const openInterest = useOptionOpenInterestMap(
     source?.options_underlying ?? "",
@@ -219,22 +257,19 @@ export function OptionsPage({ targets, ready, catalogError = null, userId }: Pro
   const [seed, setSeed] = useState<TicketSeed | null>(null);
   const seedCounter = useRef(0);
   const [workspace, setWorkspace] = useState<Workspace>(() =>
-    deepLink.tab === "chart" ? "chart" : "chain",
+    deepLink.tab === "chart" || deepLink.tab === "strategy"
+      ? deepLink.tab
+      : "chain",
   );
   const [sheetOpen, setSheetOpen] = useState(false);
   const isMobile = useMediaQuery("(max-width: 767px)");
   const [marginSeed, setMarginSeed] = useState<{ nonce: number } | null>(null);
   const marginCounter = useRef(0);
-  const [now, setNow] = useState(() => Date.now());
-  useEffect(() => {
-    const timer = setInterval(() => setNow(Date.now()), 1000);
-    return () => clearInterval(timer);
-  }, []);
 
   const selectedRow =
     selection === null
       ? null
-      : chain.rows.find((row) => row.contract === selection.contract) ?? null;
+      : activeChainRows.find((row) => row.contract === selection.contract) ?? null;
   const selectedTarget = useMemo(() => {
     // Resolve by contract id, not by the visible chain row: a deep strike can
     // be absent from the pricer chain while the user still holds a position.
@@ -254,7 +289,7 @@ export function OptionsPage({ targets, ready, catalogError = null, userId }: Pro
   // arrives, and its banner disables new risk in the ticket.
   const selectedPhase = selectedTarget?.phase?.trim().toLowerCase() ?? "";
   const selectedPhaseLabel = phaseLabel(selectedPhase);
-  const phaseBlocksRisk = selectedPhase !== "" && !riskPhase(selectedPhase);
+  const phaseBlocksRisk = !riskPhaseAllowed(selectedPhase);
 
   // Contracts with an active public mark stream update the chain row. A
   // listed contract whose mark is not published yet keeps a small per-contract
@@ -271,7 +306,7 @@ export function OptionsPage({ targets, ready, catalogError = null, userId }: Pro
   // Keep the selected row's mark in sync when it uses the per-contract BFF
   // fallback (listed contracts without a published optionMarkPrice frame).
   const displayRows = useMemo(() => {
-    return chain.rows.map((row) => {
+    return activeChainRows.map((row) => {
       const oi = openInterest.get(row.symbol);
       const fallback =
         selectedFallbackMark && row.contract === selectedContractId
@@ -298,10 +333,14 @@ export function OptionsPage({ targets, ready, catalogError = null, userId }: Pro
         tsMs: fallback.tsMs || next.tsMs,
       };
     });
-  }, [chain.rows, openInterest, selectedContractId, selectedFallbackMark]);
+  }, [activeChainRows, openInterest, selectedContractId, selectedFallbackMark]);
 
   const privateStream = useOptionsPrivateStream(userId, ready && live);
   const account = useOptionsAccount(selectedTarget);
+  const contractDisplay = useMemo(
+    () => displayForOptionContract(account.contract),
+    [account.contract],
+  );
   // One ledger-wide snapshot; the private stream asks for a refresh instead
   // of the page polling `/options/v1/state` once per contract target.
   const portfolio = useOptionsPortfolio(
@@ -324,14 +363,14 @@ export function OptionsPage({ targets, ready, catalogError = null, userId }: Pro
   const underlyingPriceNum = useMemo(() => {
     if (underlyingMarkNum > 0) return underlyingMarkNum;
     const scoped = activeExpiry === "all"
-      ? chain.rows
-      : chain.rows.filter((row) => row.expiryTs === activeExpiry);
+      ? activeChainRows
+      : activeChainRows.filter((row) => row.expiryTs === activeExpiry);
     return medianStrike(scoped);
-  }, [underlyingMarkNum, chain.rows, activeExpiry]);
+  }, [underlyingMarkNum, activeChainRows, activeExpiry]);
 
   const atm = useMemo(
-    () => atmIv(chain.rows, activeExpiry, underlyingPriceNum),
-    [chain.rows, activeExpiry, underlyingPriceNum],
+    () => atmIv(activeChainRows, activeExpiry, underlyingPriceNum),
+    [activeChainRows, activeExpiry, underlyingPriceNum],
   );
 
   // The selected chain row is patched from the contract feed so the ticket and
@@ -354,12 +393,12 @@ export function OptionsPage({ targets, ready, catalogError = null, userId }: Pro
   // ATM call. A selected contract that disappears after a filter/series change
   // falls back to the new nearest row.
   useEffect(() => {
-    if (chain.rows.length === 0 || selectedRow) return;
+    if (activeChainRows.length === 0 || selectedRow) return;
     const fromUrl = urlContract.current === null
       ? null
-      : chain.rows.find((row) => row.contract === urlContract.current) ?? null;
+      : activeChainRows.find((row) => row.contract === urlContract.current) ?? null;
     urlContract.current = null;
-    const row = fromUrl ?? nearestRow(chain.rows, activeExpiry, underlyingPriceNum);
+    const row = fromUrl ?? nearestRow(activeChainRows, activeExpiry, underlyingPriceNum);
     if (!row) return;
     if (fromUrl) {
       // A deep link names the contract the user came to see. Deep-ITM strikes
@@ -377,7 +416,7 @@ export function OptionsPage({ targets, ready, catalogError = null, userId }: Pro
     setSelection({ contract: row.contract, side, price });
     seedCounter.current += 1;
     setSeed({ side, price, nonce: seedCounter.current });
-  }, [chain.rows, selectedRow, activeExpiry, underlyingPriceNum]);
+  }, [activeChainRows, selectedRow, activeExpiry, underlyingPriceNum]);
 
   useEffect(() => {
     const url = new URL(window.location.href);
@@ -387,7 +426,7 @@ export function OptionsPage({ targets, ready, catalogError = null, userId }: Pro
     else url.searchParams.set("expiry", String(activeExpiry));
     if (selectedRow) url.searchParams.set("contract", String(selectedRow.contract));
     else url.searchParams.delete("contract");
-    if (workspace === "chart") url.searchParams.set("tab", "chart");
+    if (workspace !== "chain") url.searchParams.set("tab", workspace);
     else url.searchParams.delete("tab");
     window.history.replaceState(null, "", url);
   }, [effectiveUnderlying, activeExpiry, selectedRow?.contract, workspace]);
@@ -420,7 +459,7 @@ export function OptionsPage({ targets, ready, catalogError = null, userId }: Pro
     (row?: OptionsPositionRow) => {
       if (row) {
         const contract = row.view.position.contract;
-        const chainRow = chain.rows.find(
+        const chainRow = activeChainRows.find(
           (entry) => entry.contract === contract,
         );
         setSelection({
@@ -437,7 +476,7 @@ export function OptionsPage({ targets, ready, catalogError = null, userId }: Pro
       setMarginSeed({ nonce: marginCounter.current });
       revealTicket();
     },
-    [chain.rows, selection?.side, revealTicket],
+    [activeChainRows, selection?.side, revealTicket],
   );
 
   const onBookPrice = useCallback(
@@ -464,14 +503,19 @@ export function OptionsPage({ targets, ready, catalogError = null, userId }: Pro
   // label from the target catalog before falling back to "contract N".
   const contractLabel = useCallback(
     (contract: number) => {
-      const chainRow = chain.rows.find((row) => row.contract === contract);
+      const chainRow = activeChainRows.find((row) => row.contract === contract);
       if (chainRow) return chainRow.symbol;
       const target = targetsForUnderlying.find(
         (entry) => entry.options_contract === contract,
       );
-      return target?.label ?? target?.id ?? `contract ${contract}`;
+      return (
+        target?.options_symbol?.trim() ||
+        target?.label ||
+        target?.id ||
+        `contract ${contract}`
+      );
     },
-    [chain.rows, targetsForUnderlying],
+    [activeChainRows, targetsForUnderlying],
   );
 
   const positions = useMemo<OptionsPositionRow[]>(() => {
@@ -483,7 +527,7 @@ export function OptionsPage({ targets, ready, catalogError = null, userId }: Pro
       const contract = view.position.contract;
       if (seen.has(contract)) continue;
       seen.add(contract);
-      const chainRow = chain.rows.find((row) => row.contract === contract);
+      const chainRow = activeChainRows.find((row) => row.contract === contract);
       rows.push({
         target:
           targetsForUnderlying.find(
@@ -497,7 +541,7 @@ export function OptionsPage({ targets, ready, catalogError = null, userId }: Pro
     return rows;
   }, [
     overview,
-    chain.rows,
+    activeChainRows,
     contractLabel,
     targetsForUnderlying,
     portfolio.source,
@@ -532,16 +576,45 @@ export function OptionsPage({ targets, ready, catalogError = null, userId }: Pro
     return (overview?.transfers ?? []).map((transfer) => ({ target, transfer }));
   }, [overview, portfolio.source, source]);
 
+  // The private stream's SNAPSHOT/diff carries a bounded recent-order window.
+  // Fetch the full REST history lazily when the history tab is opened and
+  // merge the pushed recent rows over it so live updates win.
+  const [historyOrders, setHistoryOrders] = useState<OptionOrderView[] | null>(null);
+  useEffect(() => {
+    setHistoryOrders(null);
+  }, [source?.id, userId]);
+  const loadHistory = useCallback(async () => {
+    const target = source?.id ?? selectedTarget?.id ?? null;
+    if (!target) return;
+    try {
+      const rows = await getOptionOrders(target, userId, false, 512);
+      setHistoryOrders(rows);
+    } catch {
+      // Keep the recent window as the fallback history.
+    }
+  }, [source?.id, selectedTarget?.id, userId]);
+
   const relevantOrders = useMemo(() => {
-    const rows = overview?.orders ?? [];
+    const recent = overview?.orders ?? [];
+    const byId = new Map<string, OptionOrderView>();
+    for (const row of historyOrders ?? recent) byId.set(row.order.id, row);
+    if (historyOrders) {
+      for (const row of recent) byId.set(row.order.id, row);
+    }
+    let rows = [...byId.values()];
     const contractIds = new Set(
       targetsForUnderlying
         .map((target) => target.options_contract)
         .filter((value): value is number => typeof value === "number"),
     );
-    if (contractIds.size === 0) return rows;
-    return rows.filter((order) => contractIds.has(order.order.contract));
-  }, [overview, targetsForUnderlying]);
+    if (contractIds.size > 0) {
+      rows = rows.filter((order) => contractIds.has(order.order.contract));
+    }
+    if (historyOrders) {
+      rows.sort((left, right) => right.order.created_seq - left.order.created_seq);
+    }
+    return rows;
+  }, [overview, historyOrders, targetsForUnderlying]);
 
   const cancel = useCallback(
     async (order: (typeof relevantOrders)[number]) => {
@@ -566,20 +639,20 @@ export function OptionsPage({ targets, ready, catalogError = null, userId }: Pro
 
   const selectPosition = useCallback(
     (row: OptionsPositionRow) => {
-      const chainRow = chain.rows.find(
+      const chainRow = activeChainRows.find(
         (entry) => entry.contract === row.view.position.contract,
       );
       if (!chainRow) return;
       const size = Number(row.view.position.size);
       select(chainRow, size >= 0 ? "Sell" : "Buy");
     },
-    [chain.rows, select],
+    [activeChainRows, select],
   );
 
   const closePosition = useCallback(
     (row: OptionsPositionRow) => {
       const contract = row.view.position.contract;
-      const chainRow = chain.rows.find(
+      const chainRow = activeChainRows.find(
         (entry) => entry.contract === contract,
       );
       const seed = optionCloseSeed(
@@ -594,7 +667,7 @@ export function OptionsPage({ targets, ready, catalogError = null, userId }: Pro
       setSeed({ ...seed, nonce: seedCounter.current });
       revealTicket();
     },
-    [chain.rows, revealTicket],
+    [activeChainRows, revealTicket],
   );
 
   const warning = chain.warning ?? account.warning ?? portfolio.warning;
@@ -609,7 +682,7 @@ export function OptionsPage({ targets, ready, catalogError = null, userId }: Pro
     : sourceMark
       ? (sourceMark.healthy || !source?.options_pricer) &&
         (markAge === null || markAge < 5000)
-      : chain.rows.length > 0;
+      : activeChainRows.length > 0;
 
   // The ticket only needs the user account/margin; both are ledger-wide. The
   // contract-specific mark/risk come from the public stream and the chain row.
@@ -707,12 +780,21 @@ export function OptionsPage({ targets, ready, catalogError = null, userId }: Pro
               >
                 Chart & book
               </button>
+              <button
+                type="button"
+                className={workspace === "strategy" ? "active" : ""}
+                onClick={() => setWorkspace("strategy")}
+              >
+                Strategy & IV
+              </button>
               <span className="muted small options-workspace-meta">
-                {market.source === "ws"
-                  ? "contract WebSocket"
-                  : market.source === "rest"
-                    ? "REST book · 700ms"
-                    : "select a contract for its book"}
+                {workspace === "strategy"
+                  ? "multi-leg payoff · live IV surface"
+                  : market.source === "ws"
+                    ? "contract WebSocket"
+                    : market.source === "rest"
+                      ? "REST book · 700ms"
+                      : "select a contract for its book"}
               </span>
             </div>
             <div className="options-workspace-body">
@@ -728,10 +810,11 @@ export function OptionsPage({ targets, ready, catalogError = null, userId }: Pro
                   liveRow={liveRow}
                   side={selection?.side ?? "Buy"}
                   positions={positionByContract}
+                  display={contractDisplay}
                   onSelect={select}
                   onReveal={revealSelected}
                 />
-              ) : (
+              ) : workspace === "chart" ? (
                 <div className="options-chart-view">
                   <OptionsChart
                     market={market}
@@ -739,6 +822,7 @@ export function OptionsPage({ targets, ready, catalogError = null, userId }: Pro
                     markHealthy={markHealthy}
                     indexAvailable={underlyingMarkNum > 0}
                     symbol={liveRow?.symbol ?? null}
+                    priceTick={account.contract?.priceTick ?? null}
                   />
                   <div className="options-book-col">
                     <OrderBook
@@ -747,7 +831,7 @@ export function OptionsPage({ targets, ready, catalogError = null, userId }: Pro
                       note={market.note}
                       quoteAsset={account.contract?.quoteAsset ?? "USD"}
                       baseAsset="contracts"
-                      tick={account.contract?.priceTick}
+                      display={contractDisplay}
                       lastTrade={
                         market.trades[0]
                           ? {
@@ -758,23 +842,46 @@ export function OptionsPage({ targets, ready, catalogError = null, userId }: Pro
                       }
                       onPrice={onBookPrice}
                     />
-                    <Trades trades={market.trades} />
+                    <Trades trades={market.trades} display={contractDisplay} />
                   </div>
                 </div>
+              ) : (
+                <OptionsStrategy
+                  key={effectiveUnderlying ?? "options"}
+                  rows={displayRows}
+                  expiry={activeExpiry}
+                  underlyingPrice={underlyingPriceNum > 0 ? underlyingPriceNum : null}
+                  selectedRow={liveRow ?? selectedRow}
+                  selectedSide={selection?.side ?? "Buy"}
+                  multiplier={Number(account.contract?.multiplier ?? 100)}
+                  onTradeLeg={(row, side) => {
+                    const price =
+                      side === "Buy"
+                        ? Number(row.ask) > 0
+                          ? row.ask
+                          : row.mark
+                        : Number(row.bid) > 0
+                          ? row.bid
+                          : row.mark;
+                    select(row, side, price);
+                  }}
+                />
               )}
             </div>
           </div>
           <OptionsBottomTabs
             positions={positions}
             orders={relevantOrders}
-            chain={chain.rows}
+            chain={activeChainRows}
             symbolFor={contractLabel}
+            display={contractDisplay}
             settlements={settlements}
             transfers={transfers}
             onSelectPosition={selectPosition}
             onClosePosition={closePosition}
             onCancel={cancel}
             onAddMargin={openMargin}
+            onHistory={loadHistory}
           />
         </div>
         <OptionTicket
@@ -803,7 +910,7 @@ export function OptionsPage({ targets, ready, catalogError = null, userId }: Pro
       ) : null}
       <div className="options-foot muted small">
         <span>
-          {chain.rows.length} contract{chain.rows.length === 1 ? "" : "s"} ·{" "}
+          {activeChainRows.length} contract{activeChainRows.length === 1 ? "" : "s"} ·{" "}
           {source?.options_pricer ? "pricer marks" : "ledger marks"} ·{" "}
           {market.source === "ws" ? "live book" : market.source === "rest" ? "REST book" : "no book"}
         </span>

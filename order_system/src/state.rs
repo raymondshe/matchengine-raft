@@ -14,6 +14,7 @@ use serde::Deserialize;
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 use serde_json::Value;
+use serde_json::json;
 use tokio::sync::Mutex as AsyncMutex;
 
 use matchengine_ledger::types::LedgerCommand;
@@ -960,6 +961,128 @@ impl EngineBackend {
             source_target: self.public_id(),
             balances,
         })
+    }
+
+    /// Resolve one engine sequence to the owning user and current order terms
+    /// for the desk private stream. Ledger-backed targets use the replicated
+    /// intent; the legacy inline path falls back to the cached engine book.
+    pub(crate) async fn stream_order(&self, sequence: u64) -> Option<StreamOrder> {
+        if let Some(perp) = &self.perp {
+            // The engine event page can become visible a beat before the
+            // dispatcher's `BindPerpOrder` commits to the ledger. Retry the
+            // sequence lookup briefly so a fast taker fill still resolves to
+            // its owner instead of being dropped from the private stream.
+            for attempt in 0..4 {
+                if let Ok(Some(view)) = perp.order_for_sequence(sequence).await {
+                    let order = view.order;
+                    return Some(StreamOrder {
+                        user: order.user,
+                        client_key: order.client_key,
+                        engine_order: order.engine_order,
+                        price: order.price,
+                        volume: order.volume,
+                        filled_volume: order.filled_volume,
+                        remaining: order.open_volume(),
+                        reduce_only: order.reduce_only,
+                    });
+                }
+                if attempt < 3 {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            }
+        }
+        if let Some(ledger) = &self.ledger
+            && let Ok(Some(order)) = ledger.find_by_sequence(sequence).await
+        {
+            return Some(StreamOrder {
+                user: order.user,
+                client_key: order.client_key,
+                engine_order: order.engine_order,
+                price: order.price,
+                volume: order.volume,
+                filled_volume: order.filled_volume,
+                remaining: order.open_volume(),
+                reduce_only: false,
+            });
+        }
+        let (orders, stops) = self.full_book().await.ok()?;
+        let order = orders
+            .iter()
+            .chain(stops.iter())
+            .find(|order| order.sequence == sequence)?;
+        let user = order.owner_id?;
+        Some(StreamOrder {
+            user,
+            client_key: u128::from(order.id),
+            engine_order: *order,
+            price: order.price,
+            volume: order.volume,
+            filled_volume: Fixed::ZERO,
+            remaining: order.open_volume(),
+            reduce_only: false,
+        })
+    }
+
+    pub(crate) async fn stream_asset_codes(&self) -> Option<(String, String)> {
+        let symbol: SymbolConfig = self.read_json("symbol_config").await.ok()?;
+        Some((symbol.base_asset.code, symbol.quote_asset.code))
+    }
+
+    /// Fresh futures `ACCOUNT_UPDATE` body for one perp user after a match
+    /// event. Uses the uncached perp read so a fill is reflected immediately.
+    pub(crate) async fn stream_perp_account_update(&self, user_id: u64) -> Option<Value> {
+        let perp = self.perp.as_ref()?;
+        let symbol: SymbolConfig = self.read_json("symbol_config").await.ok()?;
+        let asset = matchengine_ledger::types::asset_id(&symbol.quote_asset.code);
+        let view = perp.user_state_now(user_id, asset).await.ok()?;
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |value| value.as_millis() as u64);
+        let total = view.account.available + view.account.held;
+        let balances = json!([{
+            "a": symbol.quote_asset.code,
+            "wb": total,
+            "cw": view.account.available,
+            "bc": 0,
+        }]);
+        let positions: Vec<Value> = view
+            .positions
+            .iter()
+            .filter(|row| row.position.size != Fixed::ZERO)
+            .map(|row| {
+                let position = row.position;
+                let unrealized = view.mark.map_or(Fixed::ZERO, |mark| {
+                    (mark.mark - position.entry_price) * position.size
+                });
+                json!({
+                    "s": self.public_id(),
+                    "pa": position.size,
+                    "ep": position.entry_price,
+                    "up": unrealized,
+                    "mt": "isolated",
+                    "iw": position.margin,
+                    "ps": if position.size >= Fixed::ZERO { "LONG" } else { "SHORT" },
+                    "i": position.instrument,
+                    "pnl": position.realized_pnl,
+                    "liq": position.liquidation_price,
+                    "fi": position.funding_index,
+                })
+            })
+            .collect();
+        Some(json!({
+            "e": "ACCOUNT_UPDATE",
+            "E": now,
+            "T": now,
+            "a": {
+                "m": "ORDER",
+                "B": balances,
+                "P": positions,
+            },
+            "acct": {
+                "available": view.account.available,
+                "held": view.account.held,
+            },
+        }))
     }
 
     /// Per-user perp collateral/positions/mark for the state response. Spot
@@ -2225,10 +2348,10 @@ impl EngineBackend {
                 state: view.order.state.as_str().to_string(),
                 engine_sequence: view.order.engine_sequence,
                 cancel_pending: view.order.cancel_pending,
-                amend_pending: false,
+                amend_pending: view.order.pending_amend.is_some(),
                 submit: view.submit.as_str().to_string(),
                 cancel: view.cancel.map(|state| state.as_str().to_string()),
-                amend: None,
+                amend: view.amend.map(|state| state.as_str().to_string()),
             });
         }
         let ledger = self.ledger.as_ref().ok_or_else(|| {
@@ -2639,8 +2762,9 @@ impl EngineBackend {
                 .amend_intent(intent.id, new_price, new_open, new_hold)
                 .await?;
             // Ledger-only entry: the dispatcher performs the engine amend and
-            // commits ConfirmAmend/RejectAmend (plus a bind when the reprice
-            // gets a new sequence). The BFF only observes the durable result.
+            // commits AckAmendDispatch/RejectAmend; the ingestor's ordered
+            // Amended event confirms the pending terms and binds the new
+            // sequence. The BFF only observes the durable result.
             if self.order_entry == OrderEntryMode::Ledger {
                 if self.order_wait.is_zero() {
                     let result = self.ledger_pending_result(
@@ -2738,14 +2862,11 @@ impl EngineBackend {
             && !rejected
             && result.error.is_none()
         {
-            if let Err(error) = ledger.confirm_amend(intent_id).await {
-                eprintln!("ledger warning: amend confirm failed for {intent_id}: {error}");
-            }
-            if let Some(new_sequence) = amended
-                && new_sequence != old_sequence
-                && let Err(error) = ledger.bind(intent_id, new_sequence).await
-            {
-                eprintln!("ledger warning: amend bind failed for {intent_id}: {error}");
+            // Close the outbox record without confirming or binding: the
+            // ingestor confirms the terms and binds the new sequence when the
+            // replicated Amended event lands, after any earlier fill.
+            if let Err(error) = ledger.ack_amend_dispatch(intent_id).await {
+                eprintln!("ledger warning: amend ack failed for {intent_id}: {error}");
             }
         }
         result
@@ -2975,6 +3096,28 @@ impl DemoApp {
         }
     }
 
+    /// Lightweight target phase/revision snapshot for polling clients. The
+    /// options view keeps its desk poll suspended, so this is the compact
+    /// replacement for re-polling `/demo/api/backends` or exchangeInfo.
+    pub fn target_phases(&self) -> TargetPhasesState {
+        let targets = self
+            .targets()
+            .iter()
+            .map(|target| TargetPhaseInfo {
+                id: target.public_id(),
+                product: target.product,
+                phase: target.phase.clone(),
+                chain_revision: target.chain_revision,
+                group: target.group.clone(),
+            })
+            .collect();
+        TargetPhasesState {
+            schema_version: SCHEMA_VERSION,
+            catalog_revision: self.catalog_revision.load(Ordering::Acquire),
+            targets,
+        }
+    }
+
     pub(crate) fn targets(&self) -> Vec<Arc<EngineBackend>> {
         self.targets
             .read()
@@ -3087,7 +3230,7 @@ impl DemoApp {
         ))
     }
 
-    fn backend(&self, target: &str) -> Result<Arc<EngineBackend>, ApiError> {
+    pub(crate) fn backend(&self, target: &str) -> Result<Arc<EngineBackend>, ApiError> {
         let targets = self.targets();
         if target.is_empty() {
             return targets
@@ -4372,6 +4515,28 @@ pub struct BackendsState {
     pub targets: Vec<BackendInfo>,
 }
 
+/// Compact lifecycle metadata for the terminal's target-phase refresh (#53f).
+/// It deliberately omits addresses, ledger keys and static terms; the full
+/// catalog stays on `/demo/api/backends` and the Binance-shaped exchangeInfo
+/// documents.
+#[derive(Serialize, Clone, Debug, PartialEq, Eq)]
+pub struct TargetPhaseInfo {
+    pub id: String,
+    pub product: Product,
+    /// Always serialized (empty when unprojected) so a phase/revision refresh
+    /// can clear a previous value instead of treating omission as "unchanged".
+    pub phase: String,
+    pub chain_revision: u64,
+    pub group: String,
+}
+
+#[derive(Serialize, Clone, Debug, PartialEq, Eq)]
+pub struct TargetPhasesState {
+    pub schema_version: u8,
+    pub catalog_revision: u64,
+    pub targets: Vec<TargetPhaseInfo>,
+}
+
 #[derive(Serialize, Clone)]
 pub struct NodeState {
     pub id: u64,
@@ -4420,6 +4585,20 @@ pub struct DeskOrder {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub leverage: Option<u32>,
     pub economics: Option<OrderEconomics>,
+}
+
+/// Order context used by the desk private stream to build Binance-shaped
+/// `executionReport` / `ORDER_TRADE_UPDATE` frames from engine match events.
+#[derive(Clone, Debug)]
+pub(crate) struct StreamOrder {
+    pub user: u64,
+    pub client_key: u128,
+    pub engine_order: Order,
+    pub price: Fixed,
+    pub volume: Fixed,
+    pub filled_volume: Fixed,
+    pub remaining: Fixed,
+    pub reduce_only: bool,
 }
 
 #[derive(Serialize, Clone)]
@@ -5317,6 +5496,52 @@ mod tests {
         .unwrap();
         let order = ticket.build_order(0).unwrap();
         assert_eq!(Some(150), order.owner_id);
+    }
+
+    #[test]
+    fn target_phases_exposes_compact_lifecycle_metadata() {
+        let spot = target("spot", Product::Spot, 1, "127.0.0.1:24401");
+        let mut option = target("qqq-261225-600-c", Product::Options, 1, "127.0.0.1:24403");
+        option.phase = "close_only".to_string();
+        option.chain_revision = 42;
+        option.group = "QQQ-261225".to_string();
+        option.options_contract = Some(1);
+        option.options_underlying = Some("QQQ".to_string());
+        option.options_expiry_ts = Some(1_798_156_800_000);
+        option.options_strike = Some("600".to_string());
+        option.options_right = Some("call".to_string());
+        let app = DemoApp::new(vec![spot.clone(), option.clone()]);
+        app.reload_targets_at(vec![spot, option], 9).unwrap();
+        let phases = app.target_phases();
+        assert_eq!(phases.catalog_revision, 9);
+        let option = phases
+            .targets
+            .iter()
+            .find(|entry| entry.id == "QQQ-261225-600-C")
+            .expect("option target phase");
+        assert_eq!(option.product, Product::Options);
+        assert_eq!(option.phase, "close_only");
+        assert_eq!(option.chain_revision, 42);
+        assert_eq!(option.group, "QQQ-261225");
+        let value = serde_json::to_value(&phases).unwrap();
+        let option_value = value["targets"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|entry| entry["id"] == "QQQ-261225-600-C")
+            .expect("option target phase");
+        assert_eq!(option_value["product"], "options");
+        let spot = value["targets"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|entry| entry["id"] == "spot")
+            .expect("spot target phase");
+        assert_eq!(spot["phase"], "");
+        assert_eq!(spot["chain_revision"], 0);
+        assert_eq!(spot["group"], "");
+        assert!(spot.get("engine").is_none());
+        assert!(spot.get("options_contract").is_none());
     }
 
     #[test]

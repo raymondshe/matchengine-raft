@@ -107,6 +107,10 @@ NATS announcement, a file-based bootstrap and a Kubernetes-derived adapter.
   "symbol_id": 101,
   "base_asset": "BTC",
   "quote_asset": "USDT",
+  "price_decimals": 5,
+  "price_tick": "0.00001",
+  "quantity_decimals": 2,
+  "quantity_step": "0.01",
   "feed": {
     "transport": "nats",
     "subject_prefix": "md.match-eu-1.btc",
@@ -144,6 +148,8 @@ NATS announcement, a file-based bootstrap and a Kubernetes-derived adapter.
 | `cell`, `family`, `product` | yes | Scope and grouping (`spot`, `perp`, `option`) |
 | `symbol`, `symbol_id` | yes | Public stream name and engine `symbol_id`; unique within a cell |
 | `base_asset`, `quote_asset` | yes | Fee/display metadata; must match `ConfigureSymbol` |
+| `price_decimals`, `price_tick` | no | Display/tick precision for charts and clients (the operator renders them from `TradingSymbol`/`OptionSeries`). Additive and mutable on a same-generation refresh; `/info` exposes the same fields, so chart axes use the order book's tick precision instead of a fixed 2-decimal default |
+| `quantity_decimals`, `quantity_step` | no | Base/contract quantity display precision and lot/step (the operator renders them from `TradingSymbol.baseLot` or `OptionSeries.qtyStep`). Additive and mutable like the price fields; `/info` exposes them so order-book size, tape quantity and trade tables use the same precision as the engine |
 | `feed.transport` | yes | `nats` or `aeron` |
 | `feed.subject_prefix`, `feed.stream_base` | NATS | Exact publisher prefix and first stream id (source subscribes to the symbol's stream range) |
 | `feed.channel` | Aeron | Multicast channel or IPC path |
@@ -162,6 +168,8 @@ NATS announcement, a file-based bootstrap and a Kubernetes-derived adapter.
 - two NATS registrations on the same `subject_prefix` must not use overlapping stream ranges
   (each symbol now gets an eight-id stride inside its feed group);
 - `base_asset`/`quote_asset` non-empty and stable for the registration generation;
+- optional `price_decimals` is `0..=18` and optional `price_tick` parses as a positive decimal;
+- optional `quantity_decimals` is `0..=18` and optional `quantity_step` parses as a positive decimal;
 - `feed.transport` supported by this build (`aeron` requires the feature);
 - NATS prefix tokens are non-empty ASCII alphanumerics/`_`/`-`; the seven-subject range does not
   overlap another live symbol's range on the same prefix; wire version matches;
@@ -187,6 +195,19 @@ Three transports share one registration document and one reconcile loop:
   is the production path and the one the operations plan reuses.
 - **NATS announcements** for bare metal and non-Kubernetes deployments, where no API server exists.
 - **A watched JSON file** for demos, tests and manually started engines.
+
+### 3.1 Price and quantity precision on the wire and in history
+
+The registration precision fields are display metadata only: prices and
+quantities on the engine wire, JSON payloads, `price_ticks`/`bars_*` and
+`GET /klines` stay 18-scale `Fixed` values (exact decimal strings; TDengine
+stores `DECIMAL(38,18)` and reads `CAST(... AS VARCHAR)`). Chart clients should
+use `price_tick` (fraction digits, e.g. `0.00001` → 5) or `price_decimals` to
+configure the axis/price formatter; order-book size, tape quantity and order
+tables should use `quantity_step` (e.g. `0.01` → 2) or `quantity_decimals`.
+A missing field falls back to the observed decimal digits and then the legacy
+defaults. This keeps one symbol's price, base quantity and quote values on the
+same advertised precision across REST, WebSocket, history and the terminal.
 
 ### 4.1 Kubernetes registrations (etcd-backed, default in Kubernetes)
 
@@ -477,9 +498,11 @@ control channel that owns add/remove.
 
 ## 8. API and observability
 
-- `GET /info` returns static and discovered symbols with `registration`, `state`, `discovered` and
-  `history_ready`; feed coordinates and the full registration document are in `/discovery/status`.
-  The `streams` list stays global.
+- `GET /info` returns static and discovered symbols with `registration`, `state`, `discovered`,
+  `history_ready`, `price_decimals`, `price_tick`, `quantity_decimals` and `quantity_step`; feed
+  coordinates and the full registration document are in `/discovery/status`. The `streams` list
+  stays global. Precision fields are `null` for a static `--symbol` without registration metadata;
+  chart/order-book clients fall back to the observed digits and then the legacy defaults.
 - `GET /ready` keeps failing only for configured symbols; a discovered symbol that is stale or
   waiting for its first snapshot is reported per symbol and does not take down the process.
   A discovery-only deployment is ready when the discovery transport is connected and at least one

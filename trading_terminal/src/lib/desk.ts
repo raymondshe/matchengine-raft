@@ -14,6 +14,7 @@ import type {
   DeskEventPage,
   DeskOrderStatus,
   DeskPerpPosition,
+  DeskTargetPhases,
   DeskState,
   DeskTransferAccount,
   DeskWalletTransfer,
@@ -71,6 +72,11 @@ function postJSON<T>(url: string, body: unknown): Promise<T> {
 
 export function getBackends(): Promise<DeskBackends> {
   return fetchJSON<DeskBackends>("/demo/api/backends");
+}
+
+/** Compact lifecycle metadata polled while the terminal is live (#53f). */
+export function getTargetPhases(): Promise<DeskTargetPhases> {
+  return fetchJSON<DeskTargetPhases>("/demo/api/target-phases");
 }
 
 export function getState(target: string, depth = 20, userId?: number): Promise<DeskState> {

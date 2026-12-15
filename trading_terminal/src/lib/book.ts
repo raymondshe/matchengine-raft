@@ -150,11 +150,29 @@ function applyLevels(levels: DepthLevel[] | SnapshotLevel[], map: Map<string, st
   }
 }
 
-/** Keep the last complete top of book: an empty side is not a new quote. */
+/**
+ * Apply a full bookTicker record. The engine sends both sides on every BBO
+ * frame and uses price zero for an empty side, so a missing side must clear
+ * the cached quote instead of leaving the previous resting bid/ask on screen.
+ */
 export function mergeBbo(previous: Bbo, frame: { b: string; B: string; a: string; A: string }): Bbo {
-  const bid = Number(frame.b) > 0 ? frame.b : previous.bid;
-  const ask = Number(frame.a) > 0 ? frame.a : previous.ask;
-  const bidSize = frame.B !== undefined && frame.B !== null && frame.B !== "" ? frame.B : previous.bidSize;
-  const askSize = frame.A !== undefined && frame.A !== null && frame.A !== "" ? frame.A : previous.askSize;
+  const bid = Number(frame.b) > 0 ? frame.b : null;
+  const ask = Number(frame.a) > 0 ? frame.a : null;
+  const bidSize =
+    bid === null
+      ? null
+      : frame.B !== undefined && frame.B !== null && frame.B !== ""
+        ? frame.B
+        : bid === previous.bid
+          ? previous.bidSize
+          : null;
+  const askSize =
+    ask === null
+      ? null
+      : frame.A !== undefined && frame.A !== null && frame.A !== ""
+        ? frame.A
+        : ask === previous.ask
+          ? previous.askSize
+          : null;
   return { bid, bidSize, ask, askSize };
 }

@@ -612,8 +612,8 @@ impl OptionPosition {
         self.size != Fixed::ZERO && self.state != OptionPositionState::Closed
     }
 
-    pub fn notional(&self, underlying_price: Fixed, multiplier: Fixed) -> Fixed {
-        underlying_price.max(Fixed::ZERO) * multiplier * self.abs_size()
+    pub fn notional(&self, underlying_price: Fixed, strike: Fixed, multiplier: Fixed) -> Fixed {
+        underlying_price.max(strike).max(Fixed::ZERO) * multiplier * self.abs_size()
     }
 }
 

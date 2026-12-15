@@ -1,7 +1,8 @@
 # Live contract billboard (etcd-backed)
 
 **Status:** B1 (`#53a`) implemented 2026-12-12; B2 (`#53b`) implemented
-2026-12-13; B3 (`#53c`) and B4 (`#53d`) implemented 2026-12-14. The operator projects one
+2026-12-13; B3 (`#53c`) and B4 (`#53d`) implemented 2026-12-14; the `#53f` consumer
+consistency fixes landed 2026-12-15. The operator projects one
 `LiveContract` CRD object per spot, perpetual and option contract and writes
 one `MarketDataRegistration` per option contract and per active spot/perpetual
 engine deployment. A discovery-enabled market-data service no longer bakes the
@@ -74,15 +75,19 @@ consensus-backed discovery and status plane:
 
 Balances, positions, orders, fills, WAL and snapshots stay in their product ledgers and PVCs.
 
-| Need | Billboard slice | Consumers |
+The Consumers column names the intended consumer. Today no product service watches `LiveContract`
+directly: runtime paths consume the operator-rendered target files and `MarketDataRegistration`
+(see §7.1.1).
+
+| Need | Billboard slice | Intended consumers |
 |---|---|---|
 | Contract grouping / chain | `grouping.group`, `grouping.expiry_ts`, `grouping.chain_revision` | market data, terminal, BFF chain read, option supervisor |
-| Market-data discovery | `feed.registration`, `feed.ready`, `feed.history_ready` | market data, supervisor, BFF/terminal gates |
+| Market-data discovery | `feed.registration`, `feed.ready` (`status.history_ready` reserved) | market data, supervisor, BFF/terminal gates |
 | Engine placement | `engine.*` | operator, BFF, dispatcher/ingestor, monitoring |
-| Ledger/contract binding | `ledger.*`, `contract_hash` | BFF, dispatcher/ingestor, expiry/risk workers |
+| Ledger/contract binding | `spec.ledger` (options), `contract_hash` | BFF, dispatcher/ingestor, expiry/risk workers; `contract_hash` gates the projection spec patch |
 | Settlement | `status.phase`, `settlement.*` | expiry worker, risk worker, BFF, terminal, reconciliation |
 | Expiry | `terms.expiry_ts`/`last_trade_ts`/`settlement_ts`, `status.phase` | expiry worker, supervisor, market data retire, terminal |
-| Risk freshness | `risk.epoch`/`risk.healthy` | BFF ticket gate, risk worker, dispatcher |
+| Risk freshness | `risk.epoch`/`risk.healthy` (reserved, currently `None`) | future BFF ticket/risk gate; options ledger/pricer remain authoritative today |
 
 ---
 
@@ -304,17 +309,33 @@ omitted; options fill the derivation/expiry blocks.
 |---|---|
 | `contract_id` | Stable public ID. A new strike/expiry/right or changed deliverable is a new ID; never reuse a retired ID |
 | `generation` | Increments when the engine data directory or sequence space is reset |
-| `contract_hash` | Hash of canonicalized `terms`; consumers reject a mismatch with the ledger contract |
+| `contract_hash` | Hash of canonicalized `terms`; the operator's projection uses it as the reconcile terms-changed gate (a changed hash patches the spec; equal hashes compare only placement/feed/grouping metadata) |
 | `terms` | Immutable for the life of the contract; validated against the ledger spec and the engine `ConfigureSymbol` |
 | `engine` | Placement/leader/release view; not an order-book source. `packing` is `dedicated` or `supervisor`; `members` is the per-contract three-voter member set (pod + child HTTP/Raft ports) so the BFF/dispatcher/ingestor can follow the contract leader without a per-contract leader Service. |
 | `feed` | Feed registration identity and readiness; the full registration document remains in `MarketDataRegistration` |
-| `ledger` | Product ledger cell, target/instrument/contract id and last applied sequence |
-| `risk` | Only for products with a replicated risk checkpoint; stale means no new risk |
+| `ledger` | Options ledger cell, target/contract id. Spot/perp remain `None` (reserved; #53f) |
+| `risk` | Reserved (#53f), currently `None`; risk checkpoints stay in the product ledgers/pricer |
 | `grouping` | Chain/family key and the revision of the strike/expiry set |
 | `status.phase` | See the lifecycle below |
 | `settlement` | Null until settled; then an immutable record (price, timestamp, sources/quorum, evidence, ledger seq) |
 | `revision` | Monotonic per contract; B1 increments it only when the projected spec/status changes (unchanged reconciles are not written). `status.group.chainRevision` is the per-family revision (B3). |
 | `source` | Audit trail: owner, observed generation and the objects projected into this record |
+
+**Reserved status fields (#53f).** The following schema fields are intentionally
+reserved and are not gates today:
+
+| Field | Current value | Reason / owner |
+|---|---|---|
+| `status.history_ready` | `false` | A future history-writer acknowledgement; the operator already gates options feed readiness on its own history probe, and no product consumes this field. |
+| `status.risk` | `None` | A future replicated risk-checkpoint projection; options risk epochs/marks remain ledger/pricer-authoritative. |
+| `status.ledger_applied_seq` | `None` | A future ledger sequence projection; product ledgers own their applied sequence and no consumer gates on it. |
+| spot/perp `spec.ledger` | `None` | Options populate `spec.ledger`; spot/perp ledger bindings are still per `LedgerService`/`PerpLedgerService` and are reserved for a later slice. |
+
+No product service lists or watches `livecontracts` directly: the BFF and
+workers consume the operator-rendered target files, and market data consumes
+`MarketDataRegistration`. The terminal's compact `/demo/api/target-phases`
+refresh is a projection of the BFF's loaded target catalog, not a direct
+Kubernetes watch.
 
 ### 5.2 Lifecycle
 
@@ -328,8 +349,8 @@ failed <-------------------------------------------┘
 
 - **announced**: contract terms and IDs allocated; no engine/feed yet.
 - **initializing**: engine group starting/initialized and `ConfigureSymbol` applied.
-- **feed_pending**: registration created; waiting for market-data `ready` (and `history_ready` if
-  required).
+- **feed_pending**: registration created; waiting for market-data `ready` (and `history_ready`
+  once that reserved field has a producer/consumer).
 - **ready**: feed and ledger contract applied; target may be enabled.
 - **trading**: risk checkpoint fresh and the engine is leader/quorate.
 - **close_only**: no new risk-increasing orders; cancels/reduce-only allowed.
@@ -423,9 +444,10 @@ catalog plus engine/market-data/ledger observations once per reconcile.
 - B1 populates terms, engine (including the per-contract member set), feed
   identity/readiness, the options ledger reference, grouping and phase for
   spot, perpetual and options. Options phase follows the replicated ledger
-  status when available and the listing calendar otherwise. `risk`,
-  `settlement` is populated by B4 from the immutable options-ledger record;
-  `risk` and the spot/perp ledger status remain schema-ready/null. S3 populates
+  status when available and the listing calendar otherwise. `settlement` is
+  populated by B4 from the immutable options-ledger record; `history_ready`,
+  `risk`, `ledger_applied_seq` and spot/perp `spec.ledger` are explicitly
+  reserved placeholders (#53f) and are not gates. S3 populates
   `status.chain_revision` from `OptionLedgerService.status.chain.revision` and
   adds `status.family_shard` (name/phase/ready/replicas/children, where
   `children` is engine processes per pod). B3 adds `status.group` with the
@@ -558,8 +580,10 @@ stays `expired`/`settling` with a failure reason and an alert; the ledger has no
 
 ### 7.8 Consistency gates
 
-- **Contract hash:** the BFF/dispatcher compare `contract_hash` with the ledger contract before
-  enabling a target.
+- **Contract hash:** the operator projection compares `contract_hash` as the
+  terms-changed gate before patching a `LiveContract` spec; equal hashes compare
+  only placement/feed/ledger/grouping metadata. A BFF/ledger term comparison is
+  not a separate gate yet; the rendered target files remain the runtime input.
 - **Revision gate:** a consumer that sees revision N waits until its cache has applied N before
   serving reads or enabling writes. On reconnect, re-list and compare. B4 makes the reloaded
   target catalog monotonic: the BFF/dispatcher/ingestor ignore a lower `catalogRevision`, and

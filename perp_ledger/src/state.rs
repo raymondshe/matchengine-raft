@@ -480,6 +480,10 @@ pub struct PerpState {
     bridge_transfers: FxHashMap<TransferId, BridgeTransfer>,
     /// Pending transfers ordered by `(created_ms, transfer_id)` for the worker.
     bridge_pending: BTreeSet<(u64, TransferId)>,
+    /// Terminal transfers indexed by `(created_ms, transfer_id)` so the
+    /// complete/failed read pages never scan retained history.
+    bridge_complete: BTreeSet<(u64, TransferId)>,
+    bridge_failed: BTreeSet<(u64, TransferId)>,
     /// Derived newest-first per-user transfer index.
     user_bridge_transfers: FxHashMap<UserId, BTreeSet<(u64, TransferId)>>,
     /// Last reconciliation observation per collateral asset.
@@ -490,6 +494,9 @@ pub struct PerpState {
     /// not sort the whole lifetime outbox.
     outbox_pending: FxHashMap<TargetId, BTreeSet<(u64, OrderId, OutboxKind)>>,
     outbox_leases: FxHashMap<(OrderId, OutboxKind), OutboxLease>,
+    /// Derived `(created_seq, order_id)` index for the bounded console order
+    /// page (newest first).
+    order_created: BTreeSet<(u64, OrderId)>,
     /// Runtime index of retained terminal orders, oldest first.
     terminal_orders: BTreeSet<(u64, OrderId)>,
     /// Runtime index of retained terminal conditionals.
@@ -635,31 +642,32 @@ impl PerpState {
             .collect()
     }
 
-    /// Global snapshot for the read-only status console.
+    /// Bounded page of positions ordered by `(user, instrument)` for the
+    /// read-only status console, driven by the derived user index.
     pub fn positions_page(&self, limit: usize) -> Vec<PositionView> {
-        let mut rows: Vec<PositionView> = self
-            .positions
-            .values()
-            .map(|position| PositionView {
-                position: *position,
-                mark: self.mark_checkpoint.get(&position.instrument).copied(),
+        self.user_positions
+            .iter()
+            .take(limit)
+            .filter_map(|(user, instrument)| {
+                self.positions
+                    .get(&(*user, *instrument))
+                    .map(|position| PositionView {
+                        position: *position,
+                        mark: self.mark_checkpoint.get(instrument).copied(),
+                    })
             })
-            .collect();
-        rows.sort_by_key(|view| (view.position.user, view.position.instrument));
-        rows.truncate(limit);
-        rows
+            .collect()
     }
 
-    /// Global newest-first order page for the read-only status console.
+    /// Global newest-first order page for the read-only status console,
+    /// bounded by the derived `(created_seq, order_id)` index.
     pub fn orders_page(&self, limit: usize) -> Vec<OrderView> {
-        let mut rows: Vec<OrderView> = self
-            .orders
-            .keys()
-            .filter_map(|order_id| self.order_view(*order_id))
-            .collect();
-        rows.sort_by_key(|view| std::cmp::Reverse(view.order.created_seq));
-        rows.truncate(limit);
-        rows
+        self.order_created
+            .iter()
+            .rev()
+            .take(limit)
+            .filter_map(|(_, order_id)| self.order_view(*order_id))
+            .collect()
     }
 
     /// All configured instruments, ordered by id.
@@ -757,6 +765,26 @@ impl PerpState {
         self.order_view(order_id)
     }
 
+    /// Resolves an engine sequence to its ledger order, including sequences
+    /// superseded by an amend or cleared when the dispatcher settled a
+    /// terminal engine response ahead of the ingestor.
+    ///
+    /// `sequence_orders` is the order's current identity. The replicated
+    /// binding log keeps earlier sequences for the target, so an event that
+    /// was ordered before the amend (or cancel) can still be applied when the
+    /// dispatcher learned the new sequence first. Public sequence reads stay
+    /// current-only; this lookup is for ordered event ingestion.
+    fn resolve_sequence(&self, target: TargetId, sequence: u64) -> Option<OrderId> {
+        self.sequence_orders
+            .get(&(target, sequence))
+            .copied()
+            .or_else(|| {
+                self.bindings
+                    .get(&(target, sequence))
+                    .map(|binding| binding.order_id)
+            })
+    }
+
     pub fn conditional(&self, order_id: OrderId) -> Option<ConditionalOrder> {
         self.conditionals.get(&order_id).cloned()
     }
@@ -808,47 +836,80 @@ impl PerpState {
         let Some(index) = self.conditional_index.get(&instrument) else {
             return Vec::new();
         };
+        let cap = limit.clamp(1, 4096);
         let min = Fixed::from_raw(i128::MIN);
         let max = Fixed::from_raw(i128::MAX);
+        let ranges = |kind: TriggerKind, side: OrderSide| {
+            let crossed_below = matches!(
+                (kind, side),
+                (TriggerKind::TakeProfit, OrderSide::Buy)
+                    | (TriggerKind::StopLoss, OrderSide::Sell)
+            );
+            // `crossed_below` fires when `mark <= trigger_price`, so the
+            // crossed trigger prices are `[mark, MAX]`; otherwise they are
+            // `[MIN, mark]`.
+            let (start_price, end_price) = if crossed_below {
+                (mark, max)
+            } else {
+                (min, mark)
+            };
+            let start = TriggerKey {
+                kind,
+                side,
+                price: start_price,
+                order_id: 0,
+            };
+            let end = TriggerKey {
+                kind,
+                side,
+                price: end_price,
+                order_id: OrderId::MAX,
+            };
+            start..=end
+        };
+        // Common case: collect and return the exact order-id-sorted page. If a
+        // mark move crosses more than the bounded scan allowance, fall back to
+        // a lazy trigger-key-ordered page so one read never walks a huge
+        // crossed range under the state lock.
+        let soft_limit = cap.saturating_mul(4).max(512);
         let mut ids = Vec::new();
-        for kind in [TriggerKind::TakeProfit, TriggerKind::StopLoss] {
+        let mut bounded_fallback = false;
+        'collect: for kind in [TriggerKind::TakeProfit, TriggerKind::StopLoss] {
             for side in [OrderSide::Buy, OrderSide::Sell] {
-                let crossed_below = matches!(
-                    (kind, side),
-                    (TriggerKind::TakeProfit, OrderSide::Buy)
-                        | (TriggerKind::StopLoss, OrderSide::Sell)
-                );
-                // `crossed_below` fires when `mark <= trigger_price`, so the
-                // crossed trigger prices are `[mark, MAX]`; otherwise they are
-                // `[MIN, mark]`.
-                let (start_price, end_price) = if crossed_below {
-                    (mark, max)
-                } else {
-                    (min, mark)
-                };
-                let start = TriggerKey {
-                    kind,
-                    side,
-                    price: start_price,
-                    order_id: 0,
-                };
-                let end = TriggerKey {
-                    kind,
-                    side,
-                    price: end_price,
-                    order_id: OrderId::MAX,
-                };
-                for key in index.range(start..=end) {
+                for key in index.range(ranges(kind, side)) {
                     ids.push(key.order_id);
+                    if ids.len() > soft_limit {
+                        bounded_fallback = true;
+                        break 'collect;
+                    }
                 }
             }
+        }
+        if bounded_fallback {
+            let mut rows = Vec::with_capacity(cap.min(256));
+            'page: for kind in [TriggerKind::TakeProfit, TriggerKind::StopLoss] {
+                for side in [OrderSide::Buy, OrderSide::Sell] {
+                    for key in index.range(ranges(kind, side)) {
+                        if cursor.is_some_and(|cursor| key.order_id <= cursor) {
+                            continue;
+                        }
+                        if let Some(conditional) = self.conditionals.get(&key.order_id) {
+                            rows.push(conditional.clone());
+                            if rows.len() >= cap {
+                                break 'page;
+                            }
+                        }
+                    }
+                }
+            }
+            return rows;
         }
         ids.sort_unstable();
         ids.dedup();
         if let Some(cursor) = cursor {
             ids.retain(|order_id| *order_id > cursor);
         }
-        ids.truncate(limit.clamp(1, 4096));
+        ids.truncate(cap);
         ids.into_iter()
             .filter_map(|order_id| self.conditionals.get(&order_id).cloned())
             .collect()
@@ -863,10 +924,23 @@ impl PerpState {
     }
 
     /// Replays the replicated sequence→cell binding log after `after_seq`.
+    /// The retained log is ordered by its strictly increasing `seq`, so this
+    /// seeks by binary search and returns only the requested page instead of
+    /// walking history on every router refresh.
     pub fn bindings_since(&self, after_seq: u64, limit: usize) -> Vec<RouterBinding> {
+        let mut low = 0usize;
+        let mut high = self.binding_log.len();
+        while low < high {
+            let mid = low + (high - low) / 2;
+            if self.binding_log[mid].seq <= after_seq {
+                low = mid + 1;
+            } else {
+                high = mid;
+            }
+        }
         self.binding_log
             .iter()
-            .filter(|binding| binding.seq > after_seq)
+            .skip(low)
             .take(limit.clamp(1, 8192))
             .copied()
             .collect()
@@ -915,15 +989,72 @@ impl PerpState {
         state: Option<BridgeState>,
         limit: usize,
     ) -> Vec<BridgeTransfer> {
-        let mut transfers: Vec<_> = self
-            .bridge_transfers
-            .values()
-            .filter(|transfer| state.is_none_or(|state| transfer.state == state))
-            .cloned()
-            .collect();
-        transfers.sort_by_key(|transfer| (transfer.created_ms, transfer.transfer_id));
-        transfers.truncate(limit.clamp(1, 4096));
-        transfers
+        let limit = limit.clamp(1, 4096);
+        let fetch = |transfer_id: &TransferId| self.bridge_transfers.get(transfer_id).cloned();
+        match state {
+            Some(BridgeState::Complete) => self
+                .bridge_complete
+                .iter()
+                .take(limit)
+                .filter_map(|(_, transfer_id)| fetch(transfer_id))
+                .collect(),
+            Some(BridgeState::Failed) => self
+                .bridge_failed
+                .iter()
+                .take(limit)
+                .filter_map(|(_, transfer_id)| fetch(transfer_id))
+                .collect(),
+            Some(BridgeState::Pending) => self
+                .bridge_pending
+                .iter()
+                .filter_map(|(_, transfer_id)| fetch(transfer_id))
+                .filter(|transfer| transfer.state == BridgeState::Pending)
+                .take(limit)
+                .collect(),
+            None => {
+                // Merge the three creation-time-ordered indexes without
+                // scanning the retained terminal history.
+                let mut pending = self.bridge_pending.iter().peekable();
+                let mut complete = self.bridge_complete.iter().peekable();
+                let mut failed = self.bridge_failed.iter().peekable();
+                let mut rows = Vec::with_capacity(limit.min(256));
+                while rows.len() < limit {
+                    let next = [
+                        pending.peek().copied(),
+                        complete.peek().copied(),
+                        failed.peek().copied(),
+                    ]
+                    .into_iter()
+                    .flatten()
+                    .min();
+                    let Some(key) = next else {
+                        break;
+                    };
+                    if pending.peek().is_some_and(|candidate| **candidate == *key) {
+                        pending.next();
+                    } else if complete.peek().is_some_and(|candidate| **candidate == *key) {
+                        complete.next();
+                    } else {
+                        failed.next();
+                    }
+                    if let Some(transfer) = fetch(&key.1) {
+                        rows.push(transfer);
+                    }
+                }
+                rows
+            }
+            Some(_) => {
+                let mut transfers: Vec<_> = self
+                    .bridge_transfers
+                    .values()
+                    .filter(|transfer| transfer.state == state.expect("matched Some"))
+                    .cloned()
+                    .collect();
+                transfers.sort_by_key(|transfer| (transfer.created_ms, transfer.transfer_id));
+                transfers.truncate(limit);
+                transfers
+            }
+        }
     }
 
     /// One coherent per-user view for the BFF poll path. Called under one
@@ -974,25 +1105,26 @@ impl PerpState {
     }
 
     pub fn bridge_stats(&self) -> BridgeStats {
-        let mut stats = BridgeStats {
-            total: self.bridge_transfers.len() as u64,
-            ..BridgeStats::default()
-        };
-        for transfer in self.bridge_transfers.values() {
-            if transfer.is_pending() {
-                stats.pending += 1;
-                stats.pending_amount += transfer.amount;
-            } else if transfer.state == BridgeState::Complete {
-                stats.complete += 1;
-            } else {
-                stats.failed += 1;
+        let pending = self.bridge_pending.len() as u64;
+        let complete = self.bridge_complete.len() as u64;
+        let failed = self.bridge_failed.len() as u64;
+        let mut pending_amount = Fixed::ZERO;
+        for (_, transfer_id) in &self.bridge_pending {
+            if let Some(transfer) = self.bridge_transfers.get(transfer_id) {
+                pending_amount += transfer.amount;
             }
         }
-        stats.oldest_pending_ms = self
-            .bridge_pending
-            .first()
-            .map(|(created_ms, _)| *created_ms);
-        stats
+        BridgeStats {
+            total: self.bridge_transfers.len() as u64,
+            pending,
+            complete,
+            failed,
+            pending_amount,
+            oldest_pending_ms: self
+                .bridge_pending
+                .first()
+                .map(|(created_ms, _)| *created_ms),
+        }
     }
 
     /// Total user collateral that the spot escrow must back. User holds and
@@ -1876,7 +2008,7 @@ impl PerpState {
             created_seq: seq,
             updated_seq: seq,
         };
-        self.orders.insert(order_id, order);
+        self.insert_order(order);
         self.client_keys.insert((user, client_key), order_id);
         if reduce_only {
             self.adjust_reduce_reserved(user, instrument, side, volume);
@@ -2242,7 +2374,7 @@ impl PerpState {
             created_seq: seq,
             updated_seq: seq,
         };
-        self.orders.insert(order_id, order);
+        self.insert_order(order);
         if conditional.reduce_only {
             self.adjust_reduce_reserved(
                 conditional.user,
@@ -2407,15 +2539,14 @@ impl PerpState {
                 skipped += 1;
                 continue;
             }
-            let order_id = *self
-                .sequence_orders
-                .get(&(target, posting.order_sequence))
-                .ok_or(PerpErrorCode::UnknownSequence)?;
-            let order = self
-                .orders
-                .get(&order_id)
-                .ok_or(PerpErrorCode::UnknownOrder)?;
             if posting.kind == PerpEventKind::Fill {
+                let order_id = self
+                    .resolve_sequence(target, posting.order_sequence)
+                    .ok_or(PerpErrorCode::UnknownSequence)?;
+                let order = self
+                    .orders
+                    .get(&order_id)
+                    .ok_or(PerpErrorCode::UnknownOrder)?;
                 let expected_side = match posting.role {
                     crate::types::PostingRole::Taker => posting.side,
                     crate::types::PostingRole::Maker => posting.side.opposite(),
@@ -2440,9 +2571,10 @@ impl PerpState {
                 continue;
             }
             applied += 1;
-            let order_id = self.sequence_orders[&(target, posting.order_sequence)];
+            let resolved = self.resolve_sequence(target, posting.order_sequence);
             match posting.kind {
                 PerpEventKind::Fill => {
+                    let order_id = resolved.ok_or(PerpErrorCode::UnknownSequence)?;
                     self.apply_fill_to_order(
                         order_id,
                         posting.price,
@@ -2452,25 +2584,39 @@ impl PerpState {
                     )?;
                 }
                 PerpEventKind::Rested => {
-                    if let Some(order) = self.orders.get_mut(&order_id)
+                    if let Some(order_id) = resolved
+                        && let Some(order) = self.orders.get_mut(&order_id)
                         && !order.state.is_terminal()
+                        && order.filled_volume == Fixed::ZERO
                     {
                         order.state = OrderState::Open;
                         order.updated_seq = seq;
                     }
                 }
                 PerpEventKind::Cancelled | PerpEventKind::Expired => {
-                    let state = match posting.kind {
-                        PerpEventKind::Cancelled => OrderState::Cancelled,
-                        _ => OrderState::Expired,
-                    };
-                    self.terminate_order(order_id, state, seq)?;
+                    if let Some(order_id) = resolved
+                        && let Some(order) = self.orders.get(&order_id).copied()
+                        && !order.state.is_terminal()
+                    {
+                        let state = match posting.kind {
+                            PerpEventKind::Cancelled => OrderState::Cancelled,
+                            _ => OrderState::Expired,
+                        };
+                        self.terminate_order(order_id, state, seq)?;
+                    }
                 }
                 PerpEventKind::Rejected => {
-                    let order = *self
-                        .orders
-                        .get(&order_id)
-                        .ok_or(PerpErrorCode::UnknownOrder)?;
+                    let Some(order) = resolved.and_then(|order_id| {
+                        self.orders
+                            .get(&order_id)
+                            .copied()
+                            .map(|order| (order_id, order))
+                    }) else {
+                        self.record_seen_fill(key);
+                        last = Some(posting.event_id);
+                        continue;
+                    };
+                    let (order_id, order) = order;
                     if order.state.is_terminal() {
                         // A stale cancel/amend rejection after settlement has
                         // no postings, but it must retire a pending cancel so
@@ -2498,33 +2644,45 @@ impl PerpState {
                     let previous_sequence =
                         posting.previous_sequence.unwrap_or(posting.order_sequence);
                     let found = self
-                        .sequence_orders
-                        .get(&(target, previous_sequence))
-                        .copied()
-                        .or_else(|| {
-                            self.sequence_orders
-                                .get(&(target, posting.order_sequence))
-                                .copied()
-                        });
-                    if let Some(order_id) = found {
-                        let order = *self
-                            .orders
+                        .resolve_sequence(target, previous_sequence)
+                        .or_else(|| self.resolve_sequence(target, posting.order_sequence));
+                    if let Some(order) = found.and_then(|order_id| {
+                        self.orders
                             .get(&order_id)
-                            .ok_or(PerpErrorCode::UnknownOrder)?;
-                        if let Some(pending) = order.pending_amend
-                            && pending.new_price == posting.price
-                            && pending.new_volume == posting.volume
-                        {
-                            self.confirm_amend(order_id, seq)?;
-                        }
-                        if posting.order_sequence != previous_sequence {
-                            self.bind_order(
-                                order_id,
-                                engine_id,
+                            .copied()
+                            .map(|order| (order_id, order))
+                    }) {
+                        let (order_id, order) = order;
+                        if !order.state.is_terminal() {
+                            if let Some(pending) = order.pending_amend
+                                && pending.new_price == posting.price
+                                && pending.new_volume == posting.volume
+                            {
+                                self.confirm_amend(order_id, seq)?;
+                            }
+                            if posting.order_sequence != previous_sequence
+                                && self
+                                    .orders
+                                    .get(&order_id)
+                                    .and_then(|order| order.engine_sequence)
+                                    != Some(posting.order_sequence)
+                            {
+                                self.bind_order(
+                                    order_id,
+                                    engine_id,
+                                    posting.order_sequence,
+                                    order.cell,
+                                    seq,
+                                )?;
+                            }
+                        } else if posting.order_sequence != previous_sequence {
+                            self.record_binding(
+                                target,
                                 posting.order_sequence,
+                                order_id,
+                                order.user,
                                 order.cell,
-                                seq,
-                            )?;
+                            );
                         }
                     }
                 }
@@ -2543,25 +2701,12 @@ impl PerpState {
     }
 
     fn cancel_intent(&mut self, order_id: OrderId, seq: u64) -> Result<PerpOutcome, PerpErrorCode> {
-        let (user, hold_asset, terminal) = {
-            let order = self
-                .orders
-                .get_mut(&order_id)
-                .ok_or(PerpErrorCode::UnknownOrder)?;
-            if order.state.is_terminal() {
-                (order.user, order.hold_asset, true)
-            } else {
-                if order.pending_amend.is_some() {
-                    return Err(PerpErrorCode::AmendPending);
-                }
-                if !order.cancel_pending {
-                    order.cancel_pending = true;
-                    order.updated_seq = seq;
-                }
-                (order.user, order.hold_asset, false)
-            }
-        };
-        if terminal {
+        let order = *self
+            .orders
+            .get(&order_id)
+            .ok_or(PerpErrorCode::UnknownOrder)?;
+        let (user, hold_asset) = (order.user, order.hold_asset);
+        if order.state.is_terminal() {
             // Cancelling an already-terminal order is idempotent. Retire a
             // stale cancel record and any superseded amend record instead of
             // leaving the dispatcher to retry them forever.
@@ -2576,6 +2721,31 @@ impl PerpState {
                 available: view.available,
                 held: view.held,
             });
+        }
+        // A cancel supersedes a pending amend instead of failing with
+        // `amend_pending` forever (for example when the ingestor has not
+        // confirmed the engine's `Amended` event yet). If the dispatcher
+        // already acknowledged the engine amend, keep the pending terms: the
+        // cancel request reads the pending price, and the ingestor's ordered
+        // `Amended` event must still confirm them after any fill ordered before
+        // the amend. Otherwise retire the amend and release its hold delta.
+        if order.pending_amend.is_some() {
+            let amend_dispatched = self
+                .outbox
+                .get(&(order_id, OutboxKind::Amend))
+                .is_some_and(|record| record.state == OutboxState::Done);
+            if !amend_dispatched {
+                self.retire_pending_amend(order_id, seq)?;
+            }
+        }
+        if !self
+            .orders
+            .get(&order_id)
+            .is_some_and(|order| order.cancel_pending)
+            && let Some(order) = self.orders.get_mut(&order_id)
+        {
+            order.cancel_pending = true;
+            order.updated_seq = seq;
         }
         if !self.outbox.contains_key(&(order_id, OutboxKind::Cancel)) {
             self.push_outbox(order_id, OutboxKind::Cancel, OutboxState::Pending, seq);
@@ -2897,7 +3067,9 @@ impl PerpState {
         order.engine_id = Some(engine_id);
         order.engine_sequence = Some(engine_sequence);
         order.cell = cell;
-        order.state = OrderState::Open;
+        if matches!(order.state, OrderState::PendingSubmit | OrderState::Unknown) {
+            order.state = OrderState::Open;
+        }
         order.updated_seq = seq;
         if let Some(previous) = previous_sequence
             && previous != engine_sequence
@@ -2923,6 +3095,18 @@ impl PerpState {
         user: UserId,
         cell: u32,
     ) {
+        // Re-binding the same order/sequence (the ingestor can confirm an
+        // Amended event after the dispatcher already bound the new sequence)
+        // must not append a duplicate entry to the bounded router log.
+        if self
+            .bindings
+            .get(&(target, engine_sequence))
+            .is_some_and(|existing| {
+                existing.order_id == order_id && existing.user == user && existing.cell == cell
+            })
+        {
+            return;
+        }
         self.router_seq += 1;
         let binding = RouterBinding {
             target,
@@ -3037,24 +3221,24 @@ impl PerpState {
             }
             match event.kind {
                 PerpEventKind::Fill => {
-                    let taker = *self
-                        .sequence_orders
-                        .get(&(target, event.order_sequence))
+                    let taker = self
+                        .resolve_sequence(target, event.order_sequence)
                         .ok_or(PerpErrorCode::UnknownSequence)?;
                     let maker_sequence = event
                         .counterparty_sequence
                         .ok_or(PerpErrorCode::UnknownSequence)?;
-                    let maker = *self
-                        .sequence_orders
-                        .get(&(target, maker_sequence))
+                    let maker = self
+                        .resolve_sequence(target, maker_sequence)
                         .ok_or(PerpErrorCode::UnknownSequence)?;
-                    if self.orders[&taker].side != event.side {
+                    let taker_order = self.orders.get(&taker).ok_or(PerpErrorCode::UnknownOrder)?;
+                    let maker_order = self.orders.get(&maker).ok_or(PerpErrorCode::UnknownOrder)?;
+                    if taker_order.side != event.side {
                         return Err(PerpErrorCode::InvalidOrder);
                     }
                     if event.price <= Fixed::ZERO
                         || event.volume <= Fixed::ZERO
-                        || event.volume > self.orders[&taker].open_volume()
-                        || event.volume > self.orders[&maker].open_volume()
+                        || event.volume > taker_order.open_volume()
+                        || event.volume > maker_order.open_volume()
                     {
                         return Err(PerpErrorCode::InvalidOrder);
                     }
@@ -3091,9 +3275,15 @@ impl PerpState {
             applied += 1;
             match event.kind {
                 PerpEventKind::Fill => {
-                    let taker = self.sequence_orders[&(target, event.order_sequence)];
-                    let maker_sequence = event.counterparty_sequence.expect("validated");
-                    let maker = self.sequence_orders[&(target, maker_sequence)];
+                    let taker = self
+                        .resolve_sequence(target, event.order_sequence)
+                        .ok_or(PerpErrorCode::UnknownSequence)?;
+                    let maker_sequence = event
+                        .counterparty_sequence
+                        .ok_or(PerpErrorCode::UnknownSequence)?;
+                    let maker = self
+                        .resolve_sequence(target, maker_sequence)
+                        .ok_or(PerpErrorCode::UnknownSequence)?;
                     self.apply_fill_to_order(
                         taker,
                         event.price,
@@ -3110,18 +3300,19 @@ impl PerpState {
                     )?;
                 }
                 PerpEventKind::Rested => {
-                    if let Some(&order_id) =
-                        self.sequence_orders.get(&(target, event.order_sequence))
+                    if let Some(order_id) = self.resolve_sequence(target, event.order_sequence)
                         && let Some(order) = self.orders.get_mut(&order_id)
                         && !order.state.is_terminal()
+                        && order.filled_volume == Fixed::ZERO
                     {
                         order.state = OrderState::Open;
                         order.updated_seq = seq;
                     }
                 }
                 PerpEventKind::Cancelled | PerpEventKind::Expired => {
-                    if let Some(&order_id) =
-                        self.sequence_orders.get(&(target, event.order_sequence))
+                    if let Some(order_id) = self.resolve_sequence(target, event.order_sequence)
+                        && let Some(order) = self.orders.get(&order_id).copied()
+                        && !order.state.is_terminal()
                     {
                         let state = match event.kind {
                             PerpEventKind::Cancelled => OrderState::Cancelled,
@@ -3131,17 +3322,22 @@ impl PerpState {
                     }
                 }
                 PerpEventKind::Rejected => {
-                    let Some(&order_id) = self.sequence_orders.get(&(target, event.order_sequence))
+                    let Some((order_id, order)) = self
+                        .resolve_sequence(target, event.order_sequence)
+                        .and_then(|order_id| {
+                            self.orders
+                                .get(&order_id)
+                                .copied()
+                                .map(|order| (order_id, order))
+                        })
                     else {
-                        // Unbound rejection: no postings, advance the cursor.
+                        // Unbound rejection (including a sequence whose
+                        // terminal order has been pruned): no postings,
+                        // advance the cursor.
                         self.record_seen_fill(key);
                         cursor = Some(event.event_id);
                         continue;
                     };
-                    let order = *self
-                        .orders
-                        .get(&order_id)
-                        .ok_or(PerpErrorCode::UnknownOrder)?;
                     if order.state.is_terminal() {
                         // A stale cancel/amend rejection after the order
                         // already settled has no postings, but it must retire
@@ -3172,32 +3368,55 @@ impl PerpState {
                 PerpEventKind::Triggered => {}
                 PerpEventKind::Amended => {
                     let previous_sequence = event.previous_sequence.unwrap_or(event.order_sequence);
-                    let order_id = match self.sequence_orders.get(&(target, previous_sequence)) {
-                        Some(order_id) => Some(*order_id),
-                        None => self
-                            .sequence_orders
-                            .get(&(target, event.order_sequence))
-                            .copied(),
-                    };
-                    if let Some(order_id) = order_id {
-                        let order = *self
-                            .orders
-                            .get(&order_id)
-                            .ok_or(PerpErrorCode::UnknownOrder)?;
-                        if let Some(pending) = order.pending_amend {
-                            // Confirm only the matching pending amend. A
-                            // dispatcher/BFF may already have confirmed a
-                            // later amend before the ingestor consumes this
-                            // event; the stale event is already reflected.
-                            if pending.new_price == event.price
-                                && pending.new_volume == event.volume
-                            {
-                                self.confirm_amend(order_id, seq)?;
+                    let order = self
+                        .resolve_sequence(target, previous_sequence)
+                        .or_else(|| self.resolve_sequence(target, event.order_sequence))
+                        .and_then(|order_id| {
+                            self.orders
+                                .get(&order_id)
+                                .copied()
+                                .map(|order| (order_id, order))
+                        });
+                    if let Some((order_id, order)) = order {
+                        if !order.state.is_terminal() {
+                            if let Some(pending) = order.pending_amend {
+                                // Confirm only the matching pending amend. A
+                                // dispatcher/BFF may already have confirmed a
+                                // later amend before the ingestor consumes this
+                                // event; the stale event is already reflected.
+                                if pending.new_price == event.price
+                                    && pending.new_volume == event.volume
+                                {
+                                    self.confirm_amend(order_id, seq)?;
+                                }
                             }
-                        }
-                        if event.order_sequence != previous_sequence {
-                            let cell = self.orders.get(&order_id).map_or(0, |order| order.cell);
-                            self.bind_order(order_id, _engine_id, event.order_sequence, cell, seq)?;
+                            if event.order_sequence != previous_sequence
+                                && self
+                                    .orders
+                                    .get(&order_id)
+                                    .and_then(|order| order.engine_sequence)
+                                    != Some(event.order_sequence)
+                            {
+                                self.bind_order(
+                                    order_id,
+                                    _engine_id,
+                                    event.order_sequence,
+                                    order.cell,
+                                    seq,
+                                )?;
+                            }
+                        } else if event.order_sequence != previous_sequence {
+                            // The dispatcher settled the order from the amend
+                            // response before this event was consumed. Keep the
+                            // new sequence resolvable for later fills without
+                            // reopening the terminal order.
+                            self.record_binding(
+                                target,
+                                event.order_sequence,
+                                order_id,
+                                order.user,
+                                order.cell,
+                            );
                         }
                     }
                 }
@@ -3250,6 +3469,19 @@ impl PerpState {
         {
             return Err(PerpErrorCode::InvalidOrder);
         }
+        if snapshot.filled_volume + volume > snapshot.volume {
+            return Err(PerpErrorCode::InvalidOrder);
+        }
+        let was_terminal = snapshot.state.is_terminal();
+        let previous_state = snapshot.state;
+        if was_terminal {
+            // The dispatcher may have settled a cancel from the engine
+            // response before the ingestor consumed a fill ordered ahead of
+            // it. Re-index the retained terminal order at its new sequence
+            // instead of leaving a stale `(updated_seq, id)` entry.
+            self.terminal_orders
+                .remove(&(snapshot.updated_seq, order_id));
+        }
         let (
             user,
             instrument,
@@ -3265,12 +3497,13 @@ impl PerpState {
                 .orders
                 .get_mut(&order_id)
                 .ok_or(PerpErrorCode::UnknownOrder)?;
-            if order.filled_volume + volume > order.volume {
-                return Err(PerpErrorCode::InvalidOrder);
-            }
             order.filled_volume += volume;
             order.state = if order.filled_volume >= order.volume {
                 OrderState::Filled
+            } else if was_terminal {
+                // A fill ordered before an early terminal settlement consumes
+                // volume but must not reopen a cancelled/expired order.
+                previous_state
             } else {
                 OrderState::PartiallyFilled
             };
@@ -3304,7 +3537,7 @@ impl PerpState {
             }
         }
 
-        if reduce_only {
+        if reduce_only && !was_terminal {
             self.adjust_reduce_reserved(user, instrument, side, Fixed::from_raw(-volume.raw()));
         }
         let spec = self
@@ -3520,7 +3753,7 @@ impl PerpState {
                 self.active_adls.remove(&(order.user, order.instrument));
             }
         }
-        if order_full {
+        if order_full || was_terminal {
             self.record_terminal_order(order_id);
         }
         let new_position = self
@@ -4082,7 +4315,7 @@ impl PerpState {
             created_seq: seq,
             updated_seq: seq,
         };
-        self.orders.insert(order_id, intent);
+        self.insert_order(intent);
         self.adjust_reduce_reserved(user, instrument, side, volume);
         self.active_adls.insert((user, instrument), order_id);
         self.push_outbox(order_id, OutboxKind::Submit, OutboxState::Pending, seq);
@@ -4233,7 +4466,7 @@ impl PerpState {
             created_seq: seq,
             updated_seq: seq,
         };
-        self.orders.insert(order_id, intent);
+        self.insert_order(intent);
         self.active_adls
             .insert((BACKSTOP_USER, instrument), order_id);
         self.push_outbox(order_id, OutboxKind::Submit, OutboxState::Pending, seq);
@@ -4604,7 +4837,7 @@ impl PerpState {
             created_seq: seq,
             updated_seq: seq,
         };
-        self.orders.insert(order_id, intent);
+        self.insert_order(intent);
         self.adjust_reduce_reserved(user, instrument, side, volume);
         self.active_liquidations
             .insert((user, instrument), order_id);
@@ -5486,11 +5719,14 @@ impl PerpState {
             target_status: state.target_status.into_iter().collect(),
             bridge_transfers: state.bridge_transfers.into_iter().collect(),
             bridge_pending: BTreeSet::new(),
+            bridge_complete: BTreeSet::new(),
+            bridge_failed: BTreeSet::new(),
             user_bridge_transfers: FxHashMap::default(),
             bridge_backing: state.bridge_backing.into_iter().collect(),
             outbox: state.outbox.into_iter().collect(),
             outbox_pending: FxHashMap::default(),
             outbox_leases: state.outbox_leases.into_iter().collect(),
+            order_created: BTreeSet::new(),
             terminal_orders: BTreeSet::new(),
             terminal_conditionals: BTreeSet::new(),
             terminal_bridge_transfers: BTreeSet::new(),
@@ -5572,10 +5808,16 @@ impl PerpState {
         }
     }
 
+    fn insert_order(&mut self, order: OrderIntent) {
+        self.order_created.insert((order.created_seq, order.id));
+        self.orders.insert(order.id, order);
+    }
+
     fn remove_order(&mut self, order_id: OrderId) {
         let Some(order) = self.orders.get(&order_id).copied() else {
             return;
         };
+        self.order_created.remove(&(order.created_seq, order_id));
         for kind in [OutboxKind::Submit, OutboxKind::Cancel, OutboxKind::Amend] {
             if let Some(record) = self.outbox.remove(&(order_id, kind)) {
                 self.index_outbox_record(order_id, kind, record.seq, OutboxState::Done);
@@ -5667,8 +5909,21 @@ impl PerpState {
         if !transfer.state.is_terminal() {
             return;
         }
+        let key = (transfer.created_ms, transfer_id);
+        let state = transfer.state;
+        let updated_seq = transfer.updated_seq;
+        self.bridge_pending.remove(&key);
+        match state {
+            BridgeState::Complete => {
+                self.bridge_complete.insert(key);
+            }
+            BridgeState::Failed => {
+                self.bridge_failed.insert(key);
+            }
+            _ => {}
+        }
         self.terminal_bridge_transfers
-            .insert((transfer.updated_seq, transfer_id));
+            .insert((updated_seq, transfer_id));
         self.prune_terminal_bridge_transfers();
     }
 
@@ -5691,6 +5946,10 @@ impl PerpState {
         };
         self.bridge_pending
             .remove(&(transfer.created_ms, transfer_id));
+        self.bridge_complete
+            .remove(&(transfer.created_ms, transfer_id));
+        self.bridge_failed
+            .remove(&(transfer.created_ms, transfer_id));
         if let Some(ids) = self.user_bridge_transfers.get_mut(&transfer.user) {
             ids.remove(&(transfer.created_ms, transfer_id));
             if ids.is_empty() {
@@ -5703,11 +5962,27 @@ impl PerpState {
 
     fn rebuild_derived(&mut self) {
         self.bridge_pending.clear();
+        self.bridge_complete.clear();
+        self.bridge_failed.clear();
         for transfer in self.bridge_transfers.values() {
-            if transfer.is_pending() {
-                self.bridge_pending
-                    .insert((transfer.created_ms, transfer.transfer_id));
+            match transfer.state {
+                BridgeState::Complete => {
+                    self.bridge_complete
+                        .insert((transfer.created_ms, transfer.transfer_id));
+                }
+                BridgeState::Failed => {
+                    self.bridge_failed
+                        .insert((transfer.created_ms, transfer.transfer_id));
+                }
+                _ => {
+                    self.bridge_pending
+                        .insert((transfer.created_ms, transfer.transfer_id));
+                }
             }
+        }
+        self.order_created.clear();
+        for order in self.orders.values() {
+            self.order_created.insert((order.created_seq, order.id));
         }
         self.open_interest.clear();
         self.position_counts.clear();
@@ -6012,12 +6287,18 @@ impl PerpState {
             if order.filled_volume > order.volume {
                 return Err(format!("order {order_id} overfilled"));
             }
+            if !self.order_created.contains(&(order.created_seq, *order_id)) {
+                return Err(format!("order {order_id} missing from created index"));
+            }
             if order.open_volume() > Fixed::ZERO
                 && order.state.is_terminal()
                 && order.hold_amount > Fixed::ZERO
             {
                 // The hold may be released on terminal; not an error.
             }
+        }
+        if self.order_created.len() != self.orders.len() {
+            return Err("order created index length mismatch".to_string());
         }
         for (transfer_id, transfer) in &self.bridge_transfers {
             if transfer.transfer_id != *transfer_id || transfer.amount <= Fixed::ZERO {
@@ -6029,12 +6310,21 @@ impl PerpState {
                     transfer.state
                 ));
             }
-            let queued = self
-                .bridge_pending
-                .contains(&(transfer.created_ms, *transfer_id));
+            let key = (transfer.created_ms, *transfer_id);
+            let queued = self.bridge_pending.contains(&key);
             if queued != transfer.is_pending() {
                 return Err(format!(
                     "bridge transfer {transfer_id} pending queue mismatch"
+                ));
+            }
+            if self.bridge_complete.contains(&key) != (transfer.state == BridgeState::Complete) {
+                return Err(format!(
+                    "bridge transfer {transfer_id} complete index mismatch"
+                ));
+            }
+            if self.bridge_failed.contains(&key) != (transfer.state == BridgeState::Failed) {
+                return Err(format!(
+                    "bridge transfer {transfer_id} failed index mismatch"
                 ));
             }
         }

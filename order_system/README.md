@@ -49,7 +49,7 @@ per-user `GetUserState` read; the dedicated endpoints remain API-compatible. The
 full V1 stack is [`scripts/demo-perp-mvp.sh`](../scripts/demo-perp-mvp.sh); see
 [`docs/perp/PERPETUAL_MVP.md`](../docs/perp/PERPETUAL_MVP.md). The index/mark service, funding,
 liquidation/ADL, conditional TP/SL, the perp control-plane flow, the operations path and
-router/ingestor scale round out the service; #46g product depth continues. Options V1 is also
+router/ingestor scale and the #46g per-cell read-budget residual round out the service. Options V1 is also
 available ([survey](../docs/options/OPTIONS_SYSTEM_SURVEY.md)): the options BFF, the
 `OptionLedgerService` control-plane cell and the chain-first terminal complete the stack. An options
 target reserves premium/stress IM through the options ledger, the options
@@ -183,8 +183,10 @@ options targets also carry a root `catalogRevision`, a `groups` array and per-ta
 `phase`/`chainRevision`/`liveRevision` from the operator's `LiveContract` projection;
 `chainRevision` is the per-family revision. The reload log prints the catalog revision, and the
 target set still swaps only on a content change. The BFF forwards `phase`/`chainRevision`/`group`
-to the terminal, which re-seeds the chain only when the family revision or structure changes and
-blocks new risk on a close-only/settling group. The same projection adds
+to the terminal (also compactly via `GET /demo/api/target-phases` every 5 s while the desk state
+poll is suspended), which re-seeds the chain only when the family revision or structure changes
+and blocks new risk on a close-only/settling group; `feed_pending` remains orderable, matching the
+BFF risk-phase gate. The same projection adds
 `optionsExpiryTs`, `optionsStrike` and `optionsRight`, so `GET /eapi/v1/*` can resolve a contract
 symbol to its target from the catalog with no ledger read. A legacy target without those three
 fields keeps the per-backend contract fallback.
@@ -274,7 +276,9 @@ stack. The funding-index sweep, live funding schedule, liquidation/ADL execution
 decisions and position/risk views are available. Product/leverage tags live in demo-process memory
 keyed by the backend's order sequence, so they survive a page reload but not a demo restart. See
 [`docs/spot/FEE_DEDUCTION.md`](../docs/spot/FEE_DEDUCTION.md) §6.6.3 for the general derivative policy and
-[`perp_ledger/README.md`](../perp_ledger/README.md) for the perp service.
+[`perp_ledger/README.md`](../perp_ledger/README.md) for the perp service. Perp-ledger reads carry a
+per-cell weighted read budget; an exhausted ledger returns `RESOURCE_EXHAUSTED`, which the BFF maps
+to HTTP `429 perp_read_budget` with the ledger's retry hint.
 
 ## 🧾 Ledger service
 
@@ -423,11 +427,18 @@ terminal Wallet page shows spot, perpetual and options accounts, a from/to trans
 merged history (`GET /demo/api/wallet/transfers` returns the perp and options histories); `/demo/api/assets`
 returns the options ledger's collateral for an options target. `/demo/api/private/assets?target=…&user_id=…`
 is the same-origin balance push socket: the first frame is the `AssetsState` snapshot, later frames
-are sent only when the balance changes. `/demo/api/private/events?target=…` is the match-event
-socket: it starts at the retained tail, sends live event pages, and resyncs when a reconnect cursor
-has fallen out of retention. The terminal uses `/demo/api/private/stream?target=…&user_id=…`, which
-multiplexes both frame types on one private desk socket, and keeps `/demo/api/assets` plus
-`/demo/api/events` as fallbacks. The options add-margin panel and
+are sent only when the balance changes, and the shared per-account poll backs off 1 s → 2 s → 4 s → 5 s
+while idle with an immediate wake on match events. `/demo/api/private/events?target=…` is the
+match-event socket backed by the same per-target `EventHub` as the desk stream: it starts at the
+retained tail, drains burst pages by `next_after`, and resyncs when a reconnect cursor has fallen
+out of retention. For the socket's `user_id`, normalized Binance `executionReport` (spot) or
+`ORDER_TRADE_UPDATE` + `ACCOUNT_UPDATE` (perp) frames are sent before the raw page; the terminal
+patches open orders and perp positions from them and still falls back to `/demo/api/state` for
+unpatched events/reconnect. `/demo/api/private/stream?target=…&user_id=…` multiplexes assets,
+events and the normalized frames on one private desk socket. Every desk and options private socket
+shares a per-replica limiter (default 8,192 total, 16 per user; `429` per-user, `503` global,
+`1013` slow-consumer close), and `GET /metrics` exposes shared-poll/event-hub/subscriber/rejection
+gauges. The terminal keeps `/demo/api/assets` plus `/demo/api/events` as fallbacks. The options add-margin panel and
 Transactions tab continue to use the same transfer record; the read is the `transfers` list in
 `GET /options/v1/state`.
 

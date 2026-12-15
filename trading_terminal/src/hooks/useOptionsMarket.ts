@@ -215,7 +215,9 @@ export function useOptionsMarket(
       const view = bookRef.current.view(DEPTH_ROWS);
       view.stale = view.stale || restStale.current;
       const best = bookRef.current.best();
-      if (best.bid || best.ask) bboRef.current = best;
+      // Once a snapshot has established the book it is authoritative even
+      // when both sides are empty; a stale bookTicker quote must clear.
+      if (view.lastUpdateId !== null) bboRef.current = best;
       setBook(view);
       setBbo({ ...bboRef.current });
       setTrades([...tradesRef.current]);
@@ -230,16 +232,12 @@ export function useOptionsMarket(
       const kind = String(data.e ?? "");
 
       if (kind === "bookTicker") {
-        const bid = String(data.b ?? "");
-        const ask = String(data.a ?? "");
-        if (Number(bid) > 0 && Number(ask) > 0) {
-          bboRef.current = mergeBbo(bboRef.current, {
-            b: bid,
-            B: String(data.B ?? ""),
-            a: ask,
-            A: String(data.A ?? ""),
-          });
-        }
+        bboRef.current = mergeBbo(bboRef.current, {
+          b: String(data.b ?? ""),
+          B: String(data.B ?? ""),
+          a: String(data.a ?? ""),
+          A: String(data.A ?? ""),
+        });
         return;
       }
       if (kind === "depthSnapshot") {
@@ -353,8 +351,7 @@ export function useOptionsMarket(
             bids: depth.bids.map(([price, size]) => [price, size, 1]),
             asks: depth.asks.map(([price, size]) => [price, size, 1]),
           });
-          const best = bookRef.current.best();
-          if (best.bid || best.ask) bboRef.current = best;
+          bboRef.current = bookRef.current.best();
           noteRef.current = `REST ${contractSymbol} · depth 700ms`;
         } catch {
           if (cancelled) return;

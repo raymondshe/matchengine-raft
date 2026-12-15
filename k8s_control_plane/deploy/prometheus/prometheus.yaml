@@ -328,6 +328,14 @@ data:
             annotations:
               summary: "Perp ledger outbox has a large pending backlog"
               description: "The dispatcher is not draining pending submit/cancel/amend records."
+          - alert: PerpLedgerReadBudgetSaturated
+            expr: max(rate(perp_read_budget_rejected[5m])) > 0
+            for: 5m
+            labels:
+              severity: warning
+            annotations:
+              summary: "Perp ledger cell is rejecting reads over its read budget"
+              description: "Read polls or risk-worker queries are exceeding the cell's per-cell read limit; check perp_read_budget_* and tune readBudget or read coalescing."
           - alert: LedgerTargetCloseOnly
             expr: max(ledger_targets_close_only) > 0
             for: 1m

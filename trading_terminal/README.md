@@ -15,7 +15,8 @@ margin/leverage ticket with payoff, and positions/open orders/history/exercise/t
 [interactive wireframe](../docs/options/options-terminal-wireframe.html). The chain is windowed for
 hundreds of strikes, the chart/book tab streams the selected contract, and the mobile layout uses
 a trade bottom sheet. The private options user-data stream (`/private/stream`) is implemented; the
-UI-4 strategy builder/IV surface remains.
+strategy builder/IV surface (UI-4) is implemented in the **Strategy & IV** workspace tab with
+presets, custom legs, multi-leg payoff/breakevens and a live smile/wireframe surface.
 
 **One public and one private socket.** The SPA keeps a single `/md/ws` for every product's market
 data (the optional `/mdopt/ws` options-cell fallback is the only exception) and a single private
@@ -25,6 +26,13 @@ wallet's `/demo/api/private/assets` when the desk stream is not mounted for its 
 `LiveTabProvider` lease elects one visible/interacted browser tab; background tabs release the
 lease and close both sockets, and a stale claim is taken over after 6 s. `data-live-tab` and
 `data-private-sockets` expose the state for diagnostics.
+
+The desk socket also carries normalized `executionReport` (spot) or `ORDER_TRADE_UPDATE` +
+`ACCOUNT_UPDATE` (perp) frames; `patchDeskStateOrder` updates open orders and the perp positions
+table from a fill/cancel/amend without a `/demo/api/state` read, with the snapshot/reconcile path
+kept as the fallback for unpatched events and reconnects. The options `SNAPSHOT` carries a bounded
+recent-order window and the history tab loads older rows from `/options/v1/orders` on demand.
+Private sockets share a per-user connection cap and close a slow consumer with `1013`.
 
 **First-run star gate.** The SPA opens with a blocking dialog that asks the visitor to star
 [`raymondshe/matchengine-raft`](https://github.com/raymondshe/matchengine-raft) on GitHub. The
@@ -97,6 +105,9 @@ reinvented:
   client, including the durable 202 intent and cancel path
 - `src/lib/optionTicket.ts` — pure option deep-link parsing, tick snapping and
   the reduce-only Close seed, covered by `tests/options.test.ts`
+- `src/lib/optionsStrategy.ts` — pure strategy presets, multi-leg expiry payoff,
+  breakevens, max profit/loss and IV-surface grouping, covered by
+  `tests/optionsStrategy.test.ts`
 - `src/lib/socket.ts` — close/lifecycle helpers: it defers `close()` on a CONNECTING socket
   until it opens, enforces one registered private socket per page and exposes the diagnostic
   `data-private-sockets` state.
@@ -114,6 +125,11 @@ reinvented:
   feed (shared `/md/ws` or REST fallback), options orders (1.2 s) and mark (1.5 s) hooks. The
   options chain re-seeds only when the target structure or the BFF `chain_revision` (LiveContract
   family revision) changes; a `close_only`/`settling` target shows a banner and blocks new risk.
+  While the desk poll is suspended (options/wallet views), `useDesk` polls the compact
+  `GET /demo/api/target-phases` every 5 s to refresh lifecycle metadata without re-reading the
+  full catalog; `feed_pending` is allowed alongside `trading`/`listed`/`ready` to match the BFF.
+- `src/lib/targetPhases.ts` — pure merge of the compact phase/revision snapshot into the loaded
+  catalog, covered by `tests/targetPhases.test.ts`.
 
 The terminal uses the Binance trade-page layout (book+tape left, chart over
 order tabs center, ticket right), cumulative depth bars on a ladder anchored
@@ -237,6 +253,14 @@ engine/CR symbol is internal and the manager displays the same canonical label:
   contract; otherwise the page reads the public BFF `/eapi/v1/depth|trades`
   until discovery catches up. The selected chain row is patched from the live
   BBO so the ticket reacts before the next chain poll.
+- the **Strategy & IV** tab adds preset multi-leg structures (long call/put,
+  bull/bear spreads, straddle, strangle, iron condor) and a manual leg picker.
+  Legs are editable, can be sent one at a time to the ordinary ticket, and feed
+  a live multi-leg payoff with net debit/credit, max profit/loss and all
+  breakevens. The same tab renders the live IV smile for one expiry or a
+  strike × expiry wireframe for **All**, with call/put/both selection; it is
+  computed from `@optionMarkPrice` and makes no extra BFF/pricer poll. Atomic
+  combo orders and RFQ/blocks remain later work.
 - the ticket's **Add margin** panel deposits/withdraws USD collateral through
   the options-ledger bridge; the Positions tab computes per-position leverage
   and opens the same panel. A position keeps its opening leverage, so the
@@ -290,6 +314,27 @@ seeds `BarStore` from the TDengine-backed rows. A closed history bar is final;
 live trade/kline frames only update the open window. The chart header reports
 the number of seeded bars (`HISTORY 500` in the screenshot), so a cold load is
 visibly backed by the store rather than by an empty tape.
+
+The chart's price axis uses the instrument's `price_tick`/`price_decimals`
+(`src/lib/chartPrice.ts`), taken from the desk `SymbolConfig`, `/md/info`'s
+registration precision or the selected option contract, so a 5-decimal order
+book such as GBP/USD (`0.00001`) paints 5-decimal axis/crosshair/last/Mark
+labels instead of Lightweight Charts' 2-decimal default. The market-data wire,
+`/klines` and TDengine history preserve exact decimal price strings; chart
+series narrow them to JavaScript numbers for painting.
+
+The same precision contract now covers every tabular display
+(`src/lib/symbolFormat.ts`): order-book levels and cumulative depth, the trade
+tape, open orders/stops, conditional orders, fills, positions/TP-SL and the
+perp mark/24h strip. Price uses the instrument tick; base size uses
+`base_lot`/the base asset decimals; quote values use the quote asset decimals.
+Level aggregation and cumulative totals use exact signed `BigInt` decimal
+helpers (`src/lib/decimal.ts`), so summing `2.79 + 1.18` renders `3.97` rather
+than the former floating-point `3.9699999999999998`, and a 5-decimal GBP/USD
+price stays `1.25000` instead of `1.25`/`1.250000`. When the desk config is not
+loaded yet, `/md/info` supplies additive `price_decimals`/`price_tick` and
+`quantity_decimals`/`quantity_step` from the market-data registration; static
+`--symbol` feeds fall back to the observed decimal digits.
 
 ### Trade tape
 

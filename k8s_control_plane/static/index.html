@@ -157,6 +157,11 @@
   .order-system-table th:nth-child(5), .order-system-table td:nth-child(5) { width: 13%; }
   .order-system-table th:nth-child(6), .order-system-table td:nth-child(6) { width: 15%; }
   .order-system-table .ledger-target-row { flex-wrap: wrap; }
+  .order-options-block {
+    margin-top: 4px; padding: 4px 6px;
+    border: 1px solid var(--border); border-radius: 6px; background: var(--panel);
+  }
+  .order-options-block .ledger-target-row { padding: 0 0 2px; }
   .service-image { font-size: 10px; overflow-wrap: anywhere; }
   .symbol-cell { white-space: nowrap; }
   .order-target-list {
@@ -557,7 +562,9 @@
           <p class="muted" style="margin:0">Each user-ID shard has its own Deployment, Service and WebUI,
             and can target every engine shard and trading symbol. Open a shard's
             <strong>Demo order desk</strong> link to place and manage orders there; the manager does not proxy
-            order entry. The links use each
+            order entry. Dynamic options targets resolved from each shard's
+            <span class="mono">spec.optionsDiscovery</span> (options ledger, pricer and market data) are
+            shown alongside the static targets. The links use each
             shard's Ingress host. On OrbStack, install
             <span class="mono">k8s_control_plane/deploy/ingress-nginx.yaml</span> and run
             <span class="mono">scripts/ingress-frontdoor.sh start</span>; otherwise port-forward the shard
@@ -2141,16 +2148,63 @@ function orderSystemWebuiUrl(spec) {
   return `${scheme}://${ingress}/demo/`;
 }
 
+function optionExpiryCode(ts) {
+  const value = Number(ts || 0);
+  if (!Number.isFinite(value) || value <= 0) return "—";
+  const date = new Date(value);
+  if (Number.isNaN(date.getTime())) return "—";
+  const yy = String(date.getUTCFullYear() % 100).padStart(2, "0");
+  const mm = String(date.getUTCMonth() + 1).padStart(2, "0");
+  const dd = String(date.getUTCDate()).padStart(2, "0");
+  return `${yy}${mm}${dd}`;
+}
+
+function renderOrderSystemOptions(system) {
+  const spec = system.spec || {};
+  const configured = Array.isArray(spec.optionsDiscovery) ? spec.optionsDiscovery : [];
+  const resolved = Array.isArray(system.resolvedOptions) ? system.resolvedOptions : [];
+  if (!configured.length && !resolved.length) return "";
+  const entries = resolved.length ? resolved : configured.map((item) => ({
+    ledgerService: item.ledgerService,
+    pricerAddr: item.pricerAddr,
+    marketDataAddr: item.marketDataAddr,
+    contractCount: null,
+    groups: [],
+  }));
+  const listenBucket = String(spec.optionsListenKeyBucket || "").trim();
+  return entries.map((entry) => {
+    const count = entry.contractCount == null
+      ? "not resolved"
+      : `${entry.contractCount} contract${Number(entry.contractCount) === 1 ? "" : "s"}`;
+    const groups = (entry.groups || []).map((group) =>
+      `${esc(group.underlying || "—")} ${esc(optionExpiryCode(group.expiryTs))} × ${esc(group.count)}`).join(" · ");
+    return `<div class="order-options-block">
+      <div class="ledger-target-row"><span class="badge neutral">options</span><span>${esc(entry.ledgerService || "options discovery")}</span><span class="muted">${esc(count)}</span></div>
+      ${entry.ledgerAddr ? `<div class="muted mono">ledger ${esc(entry.ledgerAddr)}</div>` : ""}
+      ${entry.pricerAddr ? `<div class="muted mono">pricer ${esc(entry.pricerAddr)}</div>` : ""}
+      ${entry.marketDataAddr ? `<div class="muted mono">market data ${esc(entry.marketDataAddr)}</div>` : ""}
+      ${listenBucket ? `<div class="muted mono">listen-key bucket ${esc(listenBucket)}</div>` : ""}
+      ${groups ? `<div class="muted">${groups}</div>` : ""}
+    </div>`;
+  }).join("");
+}
+
 function renderOrderSystems() {
   const ready = orderSystemItems.filter((system) => (system.status?.phase || "") === "Ready").length;
   const shards = orderSystemItems.reduce((count, system) => count + (system.spec?.shards || []).length, 0);
   const targets = orderSystemItems.reduce((count, system) => count + (system.spec?.targets || []).length, 0);
+  const optionEntries = orderSystemItems.reduce((count, system) =>
+    count + (system.resolvedOptions || []).length, 0);
+  const optionContracts = orderSystemItems.reduce((count, system) =>
+    count + (system.resolvedOptions || []).reduce((sum, entry) =>
+      sum + Number(entry.contractCount ?? 0), 0), 0);
   const replicas = orderSystemItems.reduce((count, system) =>
     count + Number(system.status?.readyReplicas ?? 0), 0);
   const cards = [
     ["systems", orderSystemItems.length, `${ready} ready`],
     ["user shards", shards, "ranges"],
-    ["engine targets", targets, "symbols"],
+    ["engine targets", targets, "static symbols"],
+    ["options contracts", optionContracts, `${optionEntries} discovery`],
     ["ready replicas", replicas, "all shards"],
   ];
   $("orderSystemCards").innerHTML = cards.map(([label, value, note]) =>
@@ -2168,7 +2222,12 @@ function renderOrderSystems() {
     const targetMore = systemTargets.length > 3
       ? `<details><summary>+${systemTargets.length - 3} more of ${systemTargets.length}</summary><div class="order-target-list">${systemTargets.slice(3).map(targetRow).join("")}</div></details>`
       : "";
-    const targetCell = systemTargets.length ? `${targetRows}${targetMore}` : "—";
+    const optionsCell = renderOrderSystemOptions(system);
+    const optionsError = system.resolvedOptionsError
+      ? `<div class="issue warning">options discovery: ${esc(system.resolvedOptionsError)}</div>`
+      : "";
+    const staticTargetCell = systemTargets.length ? `${targetRows}${targetMore}` : "";
+    const targetCell = [staticTargetCell, optionsCell, optionsError].filter(Boolean).join("") || "—";
     const phase = status.phase || (spec.paused ? "Paused" : "Pending");
     const phaseClass = phase === "Ready" ? "ok" : phase === "Failed" || phase === "Degraded" ? "err" : "warn";
     const serviceRows = (status.shards || []).map((shard) =>
@@ -2353,11 +2412,19 @@ function tradingTerminalWebuiUrl(spec) {
 }
 
 // Prefer a TradingTerminal CR's ingress; otherwise derive the shared
-// terminal host from the console host (`console.<domain>` -> `terminal.<domain>`).
+// terminal host from the console host (`console.<domain>` -> `terminal.<domain>`),
+// or the local quickstart port-forward (`127.0.0.1:8099` -> `127.0.0.1:8080`).
+// Quickstart runs the terminal as the static `quick-terminal` Deployment/Service
+// instead of a TradingTerminal CR, so it still needs a direct WebUI link.
 function tradingTerminalFallbackUrl() {
   const host = location.hostname;
-  if (!host.startsWith("console.")) return "";
-  return `${location.protocol}//terminal.${host.slice("console.".length)}/`;
+  if (host.startsWith("console.")) {
+    return `${location.protocol}//terminal.${host.slice("console.".length)}/`;
+  }
+  if (host === "127.0.0.1" || host === "localhost" || host === "[::1]") {
+    return `${location.protocol}//${host}:8080/`;
+  }
+  return "";
 }
 
 function syncTradingTerminalOpen() {
@@ -2379,6 +2446,7 @@ function syncTradingTerminalOpen() {
 
 function renderTradingTerminals() {
   syncTradingTerminalOpen();
+  const fallbackUrl = tradingTerminalFallbackUrl();
   const ready = tradingTerminalItems.filter((terminal) => (terminal.status?.phase || "") === "Ready").length;
   const replicas = tradingTerminalItems.reduce((count, terminal) =>
     count + Number(terminal.status?.readyReplicas ?? 0), 0);
@@ -2421,10 +2489,20 @@ function renderTradingTerminals() {
         <div class="muted">${esc(status.message || "")}</div></td>
     </tr>`;
   }).join("");
-  $("tradingTerminalRows").innerHTML = rows
-    ? `<div class="table-scroll"><table class="market-table"><thead><tr><th>Terminal</th><th>Proxied upstreams</th><th>WebUI</th><th>Ready</th><th>Phase</th></tr></thead><tbody>${rows}</tbody></table></div>`
+  const emptyRows = fallbackUrl
+    ? `<div class="card" style="margin-top:10px">
+        <h3>Shared terminal</h3>
+        <p class="muted" style="margin:0 0 8px">No <span class="mono">TradingTerminal</span> objects are registered.
+          The quickstart stack serves the terminal from the static <span class="mono">quick-terminal</span>
+          Deployment/Service through the local port-forward.</p>
+        <a class="primary" href="${esc(fallbackUrl)}" target="_blank" rel="noreferrer" title="Open the quickstart trading terminal">Open trading terminal ↗</a>
+        <div class="muted mono" style="margin-top:6px">${esc(fallbackUrl)}</div>
+      </div>`
     : `<div class="muted" style="padding:18px 0">No <span class="mono">TradingTerminal</span> objects yet. Create one with
        <span class="mono">POST /api/v1/trading-terminals</span>.</div>`;
+  $("tradingTerminalRows").innerHTML = rows
+    ? `<div class="table-scroll"><table class="market-table"><thead><tr><th>Terminal</th><th>Proxied upstreams</th><th>WebUI</th><th>Ready</th><th>Phase</th></tr></thead><tbody>${rows}</tbody></table></div>`
+    : emptyRows;
   document.querySelectorAll("[data-terminal-upgrade]").forEach((button) => {
     button.addEventListener("click", () => upgradeTradingTerminal(button.dataset.terminalUpgrade));
   });

@@ -255,11 +255,13 @@ These remain later policy slices (recorded under the #46 design gate and the #46
 
 - cross-margin/portfolio shortfall, socialized-loss governance and insurance-fund governance;
 - dynamic premium-index/interest curves (the MVP uses the venue funding rate + instrument interest);
-- user-range shard routing and per-cell read-query budgets; the liquidator now has per-instrument,
-  per-cell decision and per-cell notional budgets.
+- user-range shard routing (deferred with #43e).
 
-Engine-order ADL, the bankruptcy-price backstop auction, the 100k drill and the latency SLO are
-implemented in the previous sections.
+Per-cell read budgets are implemented (`perp_read_budget_*`, `--max-inflight-reads`,
+`--max-inflight-read-units`, `--read-units-per-sec`, `PerpLedgerService.spec.readBudget`), alongside
+the liquidator's per-instrument, per-cell decision and per-cell notional budgets. Engine-order ADL,
+the bankruptcy-price backstop auction, the 100k drill and the latency SLO are implemented in the
+previous sections.
 
 ## Running it
 

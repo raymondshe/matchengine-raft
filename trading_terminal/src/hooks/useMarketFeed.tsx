@@ -184,6 +184,8 @@ export function MarketFeedProvider({ children }: { children: ReactNode }) {
             entry.symbol_id,
             entry.base_asset,
             entry.quote_asset,
+            entry.price_decimals ?? null,
+            entry.price_tick ?? null,
           ]),
           streams: parsed.streams,
           fastOnly: parsed.fast_only,
@@ -255,16 +257,12 @@ export function MarketFeedProvider({ children }: { children: ReactNode }) {
       frameCounter.current += 1;
 
       if (kind === "bookTicker") {
-        const b = String(data.b ?? "");
-        const a = String(data.a ?? "");
-        if (Number(b) > 0 && Number(a) > 0) {
-          bboRef.current = mergeBbo(bboRef.current, {
-            b,
-            B: String(data.B ?? ""),
-            a,
-            A: String(data.A ?? ""),
-          });
-        }
+        bboRef.current = mergeBbo(bboRef.current, {
+          b: String(data.b ?? ""),
+          B: String(data.B ?? ""),
+          a: String(data.a ?? ""),
+          A: String(data.A ?? ""),
+        });
         return;
       }
       if (kind === "depthSnapshot") {
@@ -379,9 +377,11 @@ export function MarketFeedProvider({ children }: { children: ReactNode }) {
       // The assembled ladder is the authoritative BBO once it has levels
       // (bookTicker only fires on top-of-book changes, so a quiet book would
       // otherwise show "—"); before the first snapshot, bookTicker wins.
-      if (view.bids.length || view.asks.length) {
-        const best = bookRef.current.best();
-        if (best.bid || best.ask) bboRef.current = best;
+      // The assembled ladder is authoritative once a snapshot has arrived,
+      // including an empty book that must clear a stale bookTicker quote;
+      // before the first snapshot, bookTicker wins.
+      if (view.lastUpdateId !== null) {
+        bboRef.current = bookRef.current.best();
       }
       setBbo({ ...bboRef.current });
       setBook(view);

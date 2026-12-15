@@ -331,9 +331,29 @@ async fn main() -> anyhow::Result<()> {
                     skipped += 1;
                     continue;
                 }
-                let Some(position) = client.position(risk.user, spec.instrument_id).await? else {
-                    skipped += 1;
-                    continue;
+                let position = match client.position(risk.user, spec.instrument_id).await {
+                    Ok(Some(position)) => position,
+                    Ok(None) => {
+                        skipped += 1;
+                        continue;
+                    }
+                    Err(error) => {
+                        warn!(
+                            instrument = spec.instrument_id,
+                            user = risk.user,
+                            %error,
+                            "liquidation candidate read failed"
+                        );
+                        skipped += 1;
+                        if matches!(
+                            &error,
+                            matchengine_perp_ledger::client::ClientError::Status(status)
+                                if status.code() == tonic::Code::ResourceExhausted
+                        ) {
+                            break;
+                        }
+                        continue;
+                    }
                 };
                 let volume = target_volume(&risk, spec, target_health, max_fraction);
                 if volume <= Fixed::ZERO {

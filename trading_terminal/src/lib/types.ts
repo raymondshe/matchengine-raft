@@ -11,6 +11,12 @@ export interface SymbolInfo {
   symbol_id: number;
   base_asset: string;
   quote_asset: string;
+  /** Instrument tick precision when the registration carries it. */
+  price_decimals?: number | null;
+  price_tick?: string | null;
+  /** Base/contract quantity precision when the registration carries it. */
+  quantity_decimals?: number | null;
+  quantity_step?: string | null;
 }
 
 export interface MdInfo {
@@ -390,6 +396,20 @@ export interface DeskBackends {
   user_id_max?: number;
 }
 
+export interface DeskTargetPhase {
+  id: string;
+  product?: string;
+  phase?: string;
+  chain_revision?: number;
+  group?: string;
+}
+
+export interface DeskTargetPhases {
+  schema_version?: number;
+  catalog_revision?: number;
+  targets: DeskTargetPhase[];
+}
+
 /** Binance-shaped balance row: `free` is ledger available, `locked` is held. */
 export interface DeskBalance {
   asset: string;
@@ -544,6 +564,7 @@ export interface DeskEvent {
   side: string;
   order_sequence: number;
   counterparty_sequence: number | null;
+  previous_sequence?: number | null;
   price: string;
   volume: string;
   quote_volume: string;
@@ -553,6 +574,66 @@ export interface DeskEvent {
   maker_fee_asset: string | null;
   error: string[];
   reason?: string;
+}
+
+/** Binance-shaped private order frame (`executionReport` / `ORDER_TRADE_UPDATE`). */
+export interface DeskOrderReport {
+  e: "executionReport" | "ORDER_TRADE_UPDATE";
+  E: number;
+  T?: number;
+  s: string;
+  c: string;
+  S: "BUY" | "SELL";
+  o: string;
+  f: string;
+  q: string;
+  p: string;
+  ap?: string;
+  sp?: string;
+  x: string;
+  X: string;
+  r?: string;
+  i: number;
+  l: string;
+  z: string;
+  L: string;
+  n: string;
+  N: string;
+  t: number;
+  O: number;
+  Z: string;
+  Q: string;
+  m: boolean;
+  R: boolean;
+  prev?: number | null;
+  remaining?: string;
+  seq?: number;
+}
+
+export interface DeskAccountPositionUpdate {
+  s: string;
+  pa: string;
+  ep: string;
+  up?: string;
+  mt?: string;
+  iw: string;
+  ps?: string;
+  i?: number;
+  pnl?: string;
+  liq?: string;
+  fi?: string;
+}
+
+export interface DeskAccountUpdate {
+  e: "ACCOUNT_UPDATE";
+  E: number;
+  T?: number;
+  a?: {
+    m?: string;
+    B?: { a: string; wb: string; cw: string; bc?: string }[];
+    P?: DeskAccountPositionUpdate[];
+  };
+  acct?: { available: string; held: string };
 }
 
 export interface DeskEventPage {

@@ -144,13 +144,25 @@ async fn main() -> anyhow::Result<()> {
                 state.next_due = now + 5_000;
                 continue;
             };
-            let Some(current) = client.funding(state.spec.instrument_id).await? else {
-                warn!(
-                    instrument = state.spec.instrument_id,
-                    "funding state missing; retrying"
-                );
-                state.next_due = now + 5_000;
-                continue;
+            let current = match client.funding(state.spec.instrument_id).await {
+                Ok(Some(current)) => current,
+                Ok(None) => {
+                    warn!(
+                        instrument = state.spec.instrument_id,
+                        "funding state missing; retrying"
+                    );
+                    state.next_due = now + 5_000;
+                    continue;
+                }
+                Err(error) => {
+                    warn!(
+                        instrument = state.spec.instrument_id,
+                        %error,
+                        "funding state read failed; retrying"
+                    );
+                    state.next_due = now + 5_000;
+                    continue;
+                }
             };
             let epoch = current.epoch.saturating_add(1);
             let mut plan_view = view;

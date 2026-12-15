@@ -931,11 +931,25 @@ async fn info(state: Data<AppState>) -> HttpResponse {
                     })
                     .unwrap_or((None, None, None));
                 let registration = registration.or_else(|| runtime.registration.clone());
+                let price_decimals = registration.as_ref().and_then(|meta| meta.price_decimals);
+                let price_tick = registration
+                    .as_ref()
+                    .and_then(|meta| meta.price_tick.clone());
+                let quantity_decimals = registration
+                    .as_ref()
+                    .and_then(|meta| meta.quantity_decimals);
+                let quantity_step = registration
+                    .as_ref()
+                    .and_then(|meta| meta.quantity_step.clone());
                 Some(json!({
                     "symbol": runtime.spec.symbol,
                     "symbol_id": runtime.spec.symbol_id,
                     "base_asset": runtime.spec.base_asset,
                     "quote_asset": runtime.spec.quote_asset,
+                    "price_decimals": price_decimals,
+                    "price_tick": price_tick,
+                    "quantity_decimals": quantity_decimals,
+                    "quantity_step": quantity_step,
                     "discovered": registration.is_some(),
                     "state": discovery_state,
                     "history_ready": history_ready,

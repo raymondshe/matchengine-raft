@@ -182,7 +182,12 @@ The `PerpLedgerService` renderer adds the same scrape annotations to every perp 
 labelled `app.kubernetes.io/name=match-perp-ledger` and scrapes the read-only status listener.
 Metrics include `perp_raft_has_leader`, `perp_raft_last_applied`, `perp_state_seq`,
 `perp_positions`, `perp_pending_outbox`, `perp_outbox_leases`, `perp_liquidations`,
-`perp_bridge_pending`, `perp_submit_*` and `perp_await_pending_*`. The same listener backs the HTTP
+`perp_bridge_pending`, `perp_submit_*` and `perp_await_pending_*`. Per-cell read budgets export
+`perp_read_budget_requests_limit`, `perp_read_budget_units_limit`,
+`perp_read_budget_units_per_sec`, `perp_read_budget_inflight_reads`, `perp_read_budget_peak_reads`,
+`perp_read_budget_inflight_units`, `perp_read_budget_peak_units`,
+`perp_read_budget_window_units`, `perp_read_budget_admitted` and `perp_read_budget_rejected`;
+`PerpLedgerReadBudgetSaturated` alerts on sustained rejects. The same listener backs the HTTP
 startup/readiness/liveness probes: `/ready` is 503 without a known leader or applied state machine.
 All perp binaries drain on SIGTERM, so a voter roll does not wait out the 30 s grace period.
 

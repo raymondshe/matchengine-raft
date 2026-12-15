@@ -39,9 +39,9 @@ use crate::reconcile::{
     ShardObservation, summarize,
 };
 use crate::render::{
-    Profile, RenderOptions, as_list, render_ledger_service, render_market_data_service,
-    render_option_ledger_service, render_order_system, render_perp_ledger_service, render_shard,
-    render_trading_terminal,
+    Profile, RenderOptions, as_list, order_system_options_discovery_summary, render_ledger_service,
+    render_market_data_service, render_option_ledger_service, render_order_system,
+    render_perp_ledger_service, render_shard, render_trading_terminal,
 };
 use crate::request_id;
 use crate::store::{AuditEntry, Catalog, Store, now_epoch};
@@ -2340,9 +2340,24 @@ async fn market_data_manifests(
 
 async fn order_systems(State(store): State<Arc<Store>>) -> Json<Value> {
     let catalog = store.snapshot();
-    Json(json!({
-        "items": catalog.order_systems.values().collect::<Vec<_>>(),
-    }))
+    let items: Vec<Value> = catalog
+        .order_systems
+        .values()
+        .map(|system| {
+            let mut item = serde_json::to_value(system).unwrap_or_else(|_| json!({}));
+            match order_system_options_discovery_summary(&catalog, system) {
+                Ok(options) => {
+                    item["resolvedOptions"] = Value::Array(options);
+                }
+                Err(error) => {
+                    item["resolvedOptions"] = json!([]);
+                    item["resolvedOptionsError"] = json!(error.message);
+                }
+            }
+            item
+        })
+        .collect();
+    Json(json!({ "items": items }))
 }
 
 async fn create_order_system(
@@ -2462,13 +2477,28 @@ async fn order_system_detail(
             })
         })
         .collect();
-    Ok(Json(json!({
+    let resolved_options = match order_system_options_discovery_summary(&catalog, system) {
+        Ok(options) => json!({ "resolvedOptions": options }),
+        Err(error) => json!({
+            "resolvedOptions": [],
+            "resolvedOptionsError": error.message,
+        }),
+    };
+    let mut body = json!({
         "orderSystem": system,
         "service": service,
         "url": url,
         "shards": shards,
         "validation": report.scoped(&scope),
-    })))
+    });
+    if let Some(object) = body.as_object_mut()
+        && let Some(options) = resolved_options.as_object()
+    {
+        for (key, value) in options {
+            object.insert(key.clone(), value.clone());
+        }
+    }
+    Ok(Json(body))
 }
 
 async fn order_system_manifests(

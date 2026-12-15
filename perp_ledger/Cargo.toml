@@ -57,3 +57,7 @@ harness = false
 name = "retention"
 harness = false
 
+[[bench]]
+name = "read_budget"
+harness = false
+

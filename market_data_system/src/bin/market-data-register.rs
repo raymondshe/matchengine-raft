@@ -649,6 +649,8 @@ mod tests {
             "symbol_id": 101,
             "base_asset": "BTC",
             "quote_asset": "USDT",
+            "price_decimals": 2,
+            "price_tick": "0.01",
             "feed": {
                 "transport": "nats",
                 "subject_prefix": "md.match-eu-1.btc",

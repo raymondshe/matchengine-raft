@@ -5,7 +5,7 @@
 // options ledger does not persist an index history, so this is a live rolling
 // line rather than a backfilled candle series.
 
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import {
   AreaSeries,
   CandlestickSeries,
@@ -16,6 +16,7 @@ import {
   type UTCTimestamp,
 } from "lightweight-charts";
 import type { BarInterval } from "../../lib/bars";
+import { chartPriceFormat, type ChartPriceFormat } from "../../lib/chartPrice";
 import type { OptionsMarketState } from "../../hooks/useOptionsMarket";
 
 export interface UnderlyingSample {
@@ -29,6 +30,8 @@ interface Props {
   markHealthy: boolean;
   indexAvailable: boolean;
   symbol: string | null;
+  /** Contract price tick; drives the contract chart's axis precision. */
+  priceTick?: string | null;
 }
 
 type Mode = "contract" | "underlying";
@@ -39,6 +42,7 @@ export function OptionsChart({
   markHealthy,
   indexAvailable,
   symbol,
+  priceTick = null,
 }: Props) {
   const containerRef = useRef<HTMLDivElement | null>(null);
   const chartRef = useRef<IChartApi | null>(null);
@@ -49,6 +53,9 @@ export function OptionsChart({
   const [chartVersion, setChartVersion] = useState(0);
   const [hasData, setHasData] = useState(false);
   const aliveRef = useRef(false);
+  const contractFormat = useMemo(() => chartPriceFormat(priceTick), [priceTick]);
+  const priceFormatRef = useRef<ChartPriceFormat>(contractFormat);
+  priceFormatRef.current = contractFormat;
 
   // ---- create the chart for the active mode ----
   useEffect(() => {
@@ -90,6 +97,7 @@ export function OptionsChart({
         borderDownColor: "#f6465d",
         wickUpColor: "#2ebd85",
         wickDownColor: "#f6465d",
+        priceFormat: priceFormatRef.current,
         priceLineVisible: false,
         lastValueVisible: true,
       });
@@ -99,6 +107,7 @@ export function OptionsChart({
         topColor: "rgba(240, 185, 11, 0.28)",
         bottomColor: "rgba(240, 185, 11, 0.02)",
         lineWidth: 2,
+        priceFormat: chartPriceFormat(undefined, 2),
         priceLineVisible: true,
         lastValueVisible: true,
       });
@@ -117,6 +126,15 @@ export function OptionsChart({
       }
     };
   }, [mode, interval]);
+
+  useEffect(() => {
+    if (!aliveRef.current) return;
+    if (mode === "contract") {
+      candleRef.current?.applyOptions({ priceFormat: contractFormat });
+    } else {
+      areaRef.current?.applyOptions({ priceFormat: chartPriceFormat(undefined, 2) });
+    }
+  }, [mode, chartVersion, contractFormat]);
 
   // ---- contract bars ----
   useEffect(() => {

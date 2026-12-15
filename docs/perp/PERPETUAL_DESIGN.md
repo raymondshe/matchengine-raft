@@ -15,8 +15,10 @@ only the `orderEntry: "inline"` migration fallback. Mark-based TP/SL decisions, 
 router and the #46b collateral bridge (`perp-bridge` with a durable transfer table and
 reconciliation gate) are landed; the live mark-trigger worker (#46c), the funding producer and
 liquidation/insurance/ADL with the engine-order ADL and bankruptcy-price backstop auction (#46f) are
-also implemented, including the 100k drill and published latency SLO. The control-plane
-`PerpLedgerService` CRD is implemented. Cross-margin/portfolio shortfall, dynamic premium curves, user-range
+also implemented, including the 100k drill and published latency SLO. The per-cell read
+admission/weighted read budget (`perp_read_budget_*`) with bounded derived-index pages is
+implemented (#46g P2 residual), and the control-plane `PerpLedgerService` CRD renders the budget
+(`spec.readBudget`). Cross-margin/portfolio shortfall, dynamic premium curves, user-range
 routing and deeper multi-voter scale drills remain. The V1 MVP launcher is `scripts/demo-perp-mvp.sh` (see
 [`PERPETUAL_MVP.md`](./PERPETUAL_MVP.md)); it runs the whole stack and drives
 spot→bridge→trade→position→withdraw end to end. **D1 is decided
@@ -1139,7 +1141,16 @@ The perp ledger is in-memory and deterministic:
 - Reads are **keyed and paged** (`GetPosition`, `GetPositions(user)`, `GetOpenOrders(user)`, bounded risk pages), and
   dashboards use incremental per-instrument/cell aggregates. Never clone the full 1M-position
   cell for a per-user poll or an all-user snapshot; the spot BFF's all-user cache pattern does not
-  scale to perp positions.
+  scale to perp positions. Each perp cell enforces a **per-cell read budget**: every read RPC
+  acquires a permit charged by its bounded page (`1 + ceil(limit / 64)` units; point reads cost
+  1) against concurrent-request (default 256), weighted in-flight-unit (default 4,096) and
+  one-second rate (default 100,000 units) limits, rejecting excess reads with
+  `RESOURCE_EXHAUSTED` and a retry hint. `bindings_page` seeks the retained log instead of
+  filtering it, triggerable pages fall back to a lazy bounded scan on a mass mark move, bridge
+  complete/failed/all pages merge creation-ordered derived indexes, and console position/order
+  pages read derived indexes. The limits are `--max-inflight-reads`,
+  `--max-inflight-read-units`/`--read-units-per-sec`; `PerpLedgerService.spec.readBudget` renders
+  them, and the BFF maps exhaustion to HTTP `429 perp_read_budget`.
 - Co-locate the perp cell with the engine/oracle fleet (same region/AZ) for low fill/mark latency;
   one cell serves many engine targets, so this is a network-placement rule, not one process per
   symbol.

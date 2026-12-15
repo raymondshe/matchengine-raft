@@ -1395,6 +1395,28 @@ impl Feed {
                 .depth
                 .apply(OrderSide::Sell, level.price, level.volume, level.orders);
         }
+        // The snapshot is authoritative for the current top of book too.
+        // Reconcile the cached BBO so a snapshot of an emptied book cannot
+        // leave a stale resting bid/ask visible to `bookTicker` snapshots or
+        // the option mark projection (which merges `state.bbo`).
+        if let Some(bbo) = state.bbo.as_mut() {
+            let best_bid = snapshot.bids.first();
+            let best_ask = snapshot.asks.first();
+            bbo.bid = best_bid.map_or(Fixed::ZERO, |level| level.price);
+            bbo.bid_volume = best_bid.map_or(Fixed::ZERO, |level| level.volume);
+            bbo.ask = best_ask.map_or(Fixed::ZERO, |level| level.price);
+            bbo.ask_volume = best_ask.map_or(Fixed::ZERO, |level| level.volume);
+            bbo.mid = if bbo.bid > Fixed::ZERO && bbo.ask > Fixed::ZERO {
+                bbo.bid.midpoint(bbo.ask)
+            } else {
+                None
+            };
+            bbo.spread = if bbo.bid > Fixed::ZERO && bbo.ask > Fixed::ZERO {
+                Some(bbo.ask - bbo.bid)
+            } else {
+                None
+            };
+        }
         // The snapshot is anchored at the next market sequence; its last
         // included update id is therefore `market_seq` itself in 1-based form.
         state.last_update_id = message.market_seq;
@@ -1831,6 +1853,37 @@ mod tests {
         feed.apply(message);
         assert!(feed.shared.lock().unwrap().semantic_error.is_some());
         assert_eq!(1, feed.stats.identity_rejections.load(Ordering::Relaxed));
+    }
+
+    #[test]
+    fn empty_reset_snapshot_clears_cached_bbo() {
+        let mut feed = test_feed(1);
+        feed.apply(snapshot_message(1, 1, flags::RESET, 0));
+        let mut quote = bbo_message(1, 2, 1_200);
+        quote.body = MessageBody::Bbo(BboRecord {
+            last_trade: None,
+            bid: Fixed::from_units(99),
+            bid_volume: Fixed::from_units(3),
+            ask: Fixed::from_units(101),
+            ask_volume: Fixed::from_units(2),
+            mid: None,
+            spread: None,
+        });
+        feed.apply(quote);
+        assert_eq!(
+            Fixed::from_units(99),
+            feed.shared.lock().unwrap().bbo.as_ref().unwrap().bid
+        );
+
+        feed.apply(snapshot_message(1, 1, flags::RESET, 3));
+        let state = feed.shared.lock().unwrap();
+        let bbo = state.bbo.as_ref().expect("cached bbo");
+        assert_eq!(Fixed::ZERO, bbo.bid);
+        assert_eq!(Fixed::ZERO, bbo.bid_volume);
+        assert_eq!(Fixed::ZERO, bbo.ask);
+        assert_eq!(Fixed::ZERO, bbo.ask_volume);
+        assert_eq!(None, bbo.mid);
+        assert_eq!(None, bbo.spread);
     }
 
     #[test]

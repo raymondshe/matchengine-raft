@@ -515,15 +515,37 @@ curl -s -u root:taosdata -X POST http://tdengine.match-eu-1.example/rest/sql \
   -d 'SELECT SERVER_VERSION()'
 ```
 
-The TDengine manifest is the single-dnode lab profile: `emptyDir` storage, `taosadapter` on 6042 and
-a Node sidecar owning IPv4 `0.0.0.0:6041` (the Service/NetworkPolicy port). It is not the
+The TDengine manifest is the single-dnode lab profile: an 8 Gi `local-path` PVC, `taosadapter` on
+6042 and a Node sidecar owning IPv4 `0.0.0.0:6041` (the Service/NetworkPolicy port). It is not the
 three-dnode `REPLICA 3` production topology in [HISTORICAL_BARS.md](./HISTORICAL_BARS.md).
 `k8s_control_plane/deploy/tdengine-ha.yaml` is that production profile: a three-replica StatefulSet
-with stable FQDNs and `firstEp`, per-dnode `data`/`logs` PVCs, a PodDisruptionBudget, a
-market-data-only NetworkPolicy and resource requests. Copy
-`tdengine-credentials.yaml.example` to a real Secret, apply it with the production overlay, and
-configure `MarketDataService.spec.history` with `--tdengine-replica 3` so the bar database itself
-is created with `REPLICA 3`.
+with stable FQDNs, per-dnode `data`/`logs` PVCs, a PodDisruptionBudget, a
+market-data-only NetworkPolicy and resource requests. The manifest exports `TAOS_FQDN` and
+`TAOS_FIRST_EP` per dnode, sets `publishNotReadyAddresses` on the headless service so the first
+node is resolvable while the others join, runs the same IPv4 adapter bridge as the lab profile,
+and uses a one-shot `tdengine-ha-bootstrap` Job to create the two follower mnodes. The image
+entrypoint needs root to write `/etc/hosts` and `/etc/timezone`; the container drops Linux
+capabilities. Copy `tdengine-credentials.yaml.example` to a real Secret, apply it with the
+production overlay, and configure `MarketDataService.spec.history` with `--tdengine-replica 3` so
+the bar database itself is created with `REPLICA 3`.
+
+After the StatefulSet and bootstrap Job are ready, verify the topology and run the live acceptance
+test through a local port-forward:
+
+```sh
+kubectl -n match-eu-1 rollout status statefulset/tdengine-ha
+kubectl -n match-eu-1 wait --for=condition=complete job/tdengine-ha-bootstrap --timeout=20m
+kubectl -n match-eu-1 exec tdengine-ha-0 -c tdengine -- taos -s 'show dnodes; show mnodes;'
+kubectl -n match-eu-1 port-forward svc/tdengine 16063:6041 &
+TDENGINE_HA_URL=http://127.0.0.1:16063 \
+  cargo test --manifest-path market_data_system/Cargo.toml --test history \
+  tdengine_replica_three_schema_spans_three_dnodes
+```
+
+The test creates a temporary `REPLICA 3`/`VGROUPS 3` database, asserts that every vgroup has three
+replicas on three distinct dnodes, writes and reads a bar, then drops the database. Run the normal
+`TDENGINE_URL` suite against the same port and `TDENGINE_TZ_URL` against a non-UTC dnode to cover
+the short-`KEEP` `410` and UTC `INTERVAL(24h)` checks.
 
 `tdengine-ingress.yaml` exposes only HTTP REST (6041) as `tdengine.match-eu-1.example` using the
 class-less ingress-nginx controller and the port-80 front door from step 5 — no `kubectl port-forward`

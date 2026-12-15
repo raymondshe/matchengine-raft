@@ -7,7 +7,7 @@
 // `update` removes the out-of-order/`Cannot update oldest data` class of errors,
 // and switching symbol or interval simply yields a new array.
 
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import {
   CandlestickSeries,
   ColorType,
@@ -21,8 +21,16 @@ import {
   type UTCTimestamp,
 } from "lightweight-charts";
 import { useMarketFeed } from "../hooks/useMarketFeed";
+import { chartPriceFormat, type ChartPriceFormat } from "../lib/chartPrice";
 
-export function Chart() {
+interface Props {
+  /** Engine SymbolConfig.price_tick (the order book's price increment). */
+  priceTick?: string | null;
+  /** Engine SymbolConfig.price_decimals (fallback when tick is unavailable). */
+  priceDecimals?: number | null;
+}
+
+export function Chart({ priceTick = null, priceDecimals = null }: Props = {}) {
   const containerRef = useRef<HTMLDivElement | null>(null);
   const chartRef = useRef<IChartApi | null>(null);
   const candlesRef = useRef<ISeriesApi<"Candlestick"> | null>(null);
@@ -33,8 +41,27 @@ export function Chart() {
   // checks this guard; lightweight-charts throws "Object is disposed" for an
   // API call on a removed chart/series.
   const aliveRef = useRef(false);
-  const { interval, subscribeBars, historyCount, historyError, markPrice } = useMarketFeed();
+  const {
+    interval,
+    subscribeBars,
+    historyCount,
+    historyError,
+    markPrice,
+    symbol,
+    symbols,
+  } = useMarketFeed();
   const [hasBars, setHasBars] = useState(false);
+  const feedSymbol = symbols.find((entry) => entry.symbol === symbol);
+  const priceFormat = useMemo(
+    () =>
+      chartPriceFormat(
+        priceTick ?? feedSymbol?.price_tick ?? null,
+        priceDecimals ?? feedSymbol?.price_decimals ?? null,
+      ),
+    [priceTick, priceDecimals, feedSymbol?.price_tick, feedSymbol?.price_decimals],
+  );
+  const priceFormatRef = useRef<ChartPriceFormat>(priceFormat);
+  priceFormatRef.current = priceFormat;
 
   // ---- create the chart once ----
   useEffect(() => {
@@ -76,6 +103,9 @@ export function Chart() {
       borderDownColor: "#f6465d",
       wickUpColor: "#2ebd85",
       wickDownColor: "#f6465d",
+      // Match the order book's tick precision instead of the library's
+      // 2-decimal default (for example 0.00001 -> 5 decimal digits).
+      priceFormat: priceFormatRef.current,
       // The right-axis label carries the last price; the dashed line across
       // the plot would sit on top of a flat one-trade candle.
       priceLineVisible: false,
@@ -120,6 +150,13 @@ export function Chart() {
       }
     };
   }, []);
+
+  // ---- keep the price axis on the active symbol's tick precision ----
+  useEffect(() => {
+    const candles = candlesRef.current;
+    if (!aliveRef.current || !candles) return;
+    candles.applyOptions({ priceFormat });
+  }, [priceFormat]);
 
   // ---- mark-price line (perp only; the stream is silent for spot) ----
   useEffect(() => {

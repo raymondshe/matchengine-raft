@@ -1702,6 +1702,401 @@ fn amended_event_confirms_pending_terms_and_moves_the_sequence() {
 }
 
 #[test]
+fn cancel_supersedes_a_pending_amend_not_yet_dispatched() {
+    let mut state = two_user_state();
+    assert!(
+        state
+            .apply(&place(100, 7, OrderSide::Buy, 100, 1, 10, false, 101, 10))
+            .is_ok()
+    );
+    assert!(state.apply(&bind(100, 1)).is_ok());
+    assert!(
+        state
+            .apply(&PerpCommand::AmendPerpIntent {
+                order_id: 100,
+                new_price: Fixed::from_units(101),
+                new_volume: Fixed::from_units(2),
+                new_hold_amount: Fixed::from_units(21),
+            })
+            .is_ok()
+    );
+    assert_eq!(state.held(7, 2), Fixed::from_units(21));
+
+    let cancel = state.apply(&PerpCommand::CancelPerpIntent { order_id: 100 });
+    assert!(cancel.is_ok(), "{cancel:?}");
+    let view = state.order_view(100).unwrap();
+    assert!(view.order.cancel_pending);
+    assert!(view.order.pending_amend.is_none());
+    assert_eq!(view.order.price, Fixed::from_units(100));
+    assert_eq!(view.order.volume, Fixed::from_units(1));
+    assert_eq!(view.order.hold_amount, Fixed::from_units(10));
+    assert_eq!(state.held(7, 2), Fixed::from_units(10));
+    assert_eq!(view.amend, Some(OutboxState::Done));
+    assert_eq!(view.cancel, Some(OutboxState::Pending));
+    state.validate().unwrap();
+}
+
+#[test]
+fn cancel_supersedes_a_dispatched_amend_until_the_amended_event_confirms() {
+    let mut state = two_user_state();
+    assert!(
+        state
+            .apply(&place(100, 7, OrderSide::Buy, 100, 2, 10, false, 101, 20))
+            .is_ok()
+    );
+    assert!(state.apply(&bind(100, 1)).is_ok());
+    assert!(
+        state
+            .apply(&PerpCommand::AmendPerpIntent {
+                order_id: 100,
+                new_price: Fixed::from_units(101),
+                new_volume: Fixed::from_units(2),
+                new_hold_amount: Fixed::from_units(21),
+            })
+            .is_ok()
+    );
+    assert!(
+        state
+            .apply(&PerpCommand::AckAmendDispatch { order_id: 100 })
+            .is_ok()
+    );
+    assert!(state.apply(&bind(100, 2)).is_ok());
+
+    let cancel = state.apply(&PerpCommand::CancelPerpIntent { order_id: 100 });
+    assert!(cancel.is_ok(), "{cancel:?}");
+    let view = state.order_view(100).unwrap();
+    assert!(view.order.cancel_pending);
+    // The amended terms stay pending so a fill ordered before the Amended
+    // event still applies the old terms; the dispatcher's cancel request
+    // carries the pending price.
+    assert!(view.order.pending_amend.is_some());
+    assert_eq!(view.order.price, Fixed::from_units(100));
+    assert_eq!(view.order.volume, Fixed::from_units(2));
+    assert_eq!(view.order.hold_amount, Fixed::from_units(20));
+    assert_eq!(state.held(7, 2), Fixed::from_units(21));
+    assert_eq!(view.order.engine_sequence, Some(2));
+    assert_eq!(state.order_by_sequence(1, 2).unwrap().order.id, 100);
+    assert_eq!(view.amend, Some(OutboxState::Done));
+    assert_eq!(view.cancel, Some(OutboxState::Pending));
+    state.validate().unwrap();
+
+    // An old-sequence fill ordered before the amend, then the Amended and
+    // Cancelled events, settle the original volume and the new open volume
+    // without rejecting the page.
+    let old_fill = fill(1, 1, 99, OrderSide::Buy, 100, 1);
+    let amended = amended_event(2, 1, 2, 101, 2);
+    let cancelled = PerpEvent {
+        event_id: EventId {
+            log_index: 3,
+            ordinal: 0,
+        },
+        kind: PerpEventKind::Cancelled,
+        order_sequence: 2,
+        counterparty_sequence: None,
+        previous_sequence: None,
+        side: OrderSide::Buy,
+        price: Fixed::from_units(101),
+        volume: Fixed::from_units(2),
+        notional: Fixed::ZERO,
+        taker_fee: Fixed::ZERO,
+        maker_fee: Fixed::ZERO,
+    };
+    // The maker side of the fill is an unrelated resting order on sequence 99.
+    assert!(
+        state
+            .apply(&place(200, 8, OrderSide::Sell, 100, 1, 10, false, 201, 10))
+            .is_ok()
+    );
+    assert!(state.apply(&bind(200, 99)).is_ok());
+    assert!(
+        state
+            .apply(&PerpCommand::ApplyPerpEvents {
+                target: 1,
+                engine_id: 1,
+                events: std::sync::Arc::new(vec![old_fill, amended]),
+            })
+            .is_ok()
+    );
+    assert!(
+        state
+            .apply(&PerpCommand::ApplyPerpEvents {
+                target: 1,
+                engine_id: 1,
+                events: std::sync::Arc::new(vec![cancelled]),
+            })
+            .is_ok()
+    );
+    let settled = state.order(100).unwrap();
+    assert_eq!(settled.state, OrderState::Cancelled);
+    assert_eq!(settled.price, Fixed::from_units(101));
+    // filled 1 (old terms) + new open volume 2.
+    assert_eq!(settled.volume, Fixed::from_units(3));
+    assert_eq!(settled.filled_volume, Fixed::from_units(1));
+    assert_eq!(settled.engine_sequence, Some(2));
+    assert!(settled.pending_amend.is_none());
+    assert_eq!(state.held(7, 2), Fixed::from_units(10));
+    assert_eq!(state.held(8, 2), Fixed::from_units(10));
+    state.validate().unwrap();
+}
+
+#[test]
+fn fill_on_superseded_sequence_applies_before_amend_confirms() {
+    let mut state = two_user_state();
+    assert!(
+        state
+            .apply(&place(100, 7, OrderSide::Buy, 100, 2, 10, false, 101, 20))
+            .is_ok()
+    );
+    assert!(
+        state
+            .apply(&place(200, 8, OrderSide::Sell, 100, 2, 10, false, 201, 20))
+            .is_ok()
+    );
+    assert!(state.apply(&bind(100, 1)).is_ok());
+    assert!(state.apply(&bind(200, 2)).is_ok());
+    // Rebinding the same order/sequence is idempotent and does not append a
+    // duplicate entry to the router binding log.
+    let bindings_before = state.bindings_since(0, 10).len();
+    assert!(state.apply(&bind(100, 1)).is_ok());
+    assert_eq!(state.bindings_since(0, 10).len(), bindings_before);
+
+    assert!(
+        state
+            .apply(&PerpCommand::AmendPerpIntent {
+                order_id: 100,
+                new_price: Fixed::from_units(101),
+                new_volume: Fixed::from_units(1),
+                new_hold_amount: Fixed::from_units(11),
+            })
+            .is_ok()
+    );
+    assert!(
+        state
+            .apply(&PerpCommand::AckAmendDispatch { order_id: 100 })
+            .is_ok()
+    );
+    // The dispatcher records the amendment's new engine sequence before the
+    // ingestor consumes the earlier fill on the old sequence.
+    assert!(state.apply(&bind(100, 3)).is_ok());
+    assert!(state.order_by_sequence(1, 1).is_none());
+    assert_eq!(state.binding(1, 1).unwrap().order_id, 100);
+
+    let events = vec![
+        fill(1, 1, 2, OrderSide::Buy, 100, 1),
+        amended_event(2, 1, 3, 101, 1),
+    ];
+    let response = state.apply(&PerpCommand::ApplyPerpEvents {
+        target: 1,
+        engine_id: 1,
+        events: std::sync::Arc::new(events),
+    });
+    assert!(
+        matches!(response.outcome, PerpOutcome::Ingested { applied: 2, .. }),
+        "{response:?}"
+    );
+    let order = state.order(100).unwrap();
+    assert_eq!(order.price, Fixed::from_units(101));
+    assert_eq!(order.volume, Fixed::from_units(2));
+    assert_eq!(order.filled_volume, Fixed::from_units(1));
+    assert_eq!(order.engine_sequence, Some(3));
+    assert_eq!(order.state, OrderState::PartiallyFilled);
+    assert!(order.pending_amend.is_none());
+    assert_eq!(state.order_by_sequence(1, 3).unwrap().order.id, 100);
+    assert_eq!(
+        state.position_view(7, 1).unwrap().position.size,
+        Fixed::from_units(1)
+    );
+    assert_eq!(state.held(7, 2), Fixed::from_units(11));
+    state.validate().unwrap();
+}
+
+#[test]
+fn cross_cell_postings_resolve_a_superseded_sequence() {
+    let mut state = two_user_state();
+    assert!(
+        state
+            .apply(&place(100, 7, OrderSide::Buy, 100, 2, 10, false, 101, 20))
+            .is_ok()
+    );
+    assert!(state.apply(&bind(100, 1)).is_ok());
+    assert!(
+        state
+            .apply(&PerpCommand::AmendPerpIntent {
+                order_id: 100,
+                new_price: Fixed::from_units(101),
+                new_volume: Fixed::from_units(1),
+                new_hold_amount: Fixed::from_units(11),
+            })
+            .is_ok()
+    );
+    assert!(
+        state
+            .apply(&PerpCommand::AckAmendDispatch { order_id: 100 })
+            .is_ok()
+    );
+    assert!(state.apply(&bind(100, 3)).is_ok());
+
+    let fill_posting = PerpPosting {
+        event_id: EventId {
+            log_index: 1,
+            ordinal: 0,
+        },
+        kind: PerpEventKind::Fill,
+        order_sequence: 1,
+        counterparty_sequence: Some(99),
+        previous_sequence: None,
+        side: OrderSide::Buy,
+        price: Fixed::from_units(100),
+        volume: Fixed::from_units(1),
+        notional: Fixed::from_units(100),
+        fee: Fixed::ZERO,
+        role: PostingRole::Taker,
+    };
+    let amended_posting = PerpPosting {
+        event_id: EventId {
+            log_index: 2,
+            ordinal: 0,
+        },
+        kind: PerpEventKind::Amended,
+        order_sequence: 3,
+        counterparty_sequence: None,
+        previous_sequence: Some(3),
+        side: OrderSide::Buy,
+        price: Fixed::from_units(101),
+        volume: Fixed::from_units(1),
+        notional: Fixed::ZERO,
+        fee: Fixed::ZERO,
+        role: PostingRole::Taker,
+    };
+    let response = state.apply(&PerpCommand::ApplyPerpPostings {
+        target: 1,
+        engine_id: 1,
+        cursor: EventId {
+            log_index: 2,
+            ordinal: 0,
+        },
+        postings: vec![fill_posting, amended_posting],
+    });
+    assert!(
+        matches!(
+            response.outcome,
+            PerpOutcome::PostingsIngested { applied: 2, .. }
+        ),
+        "{response:?}"
+    );
+    let order = state.order(100).unwrap();
+    assert_eq!(order.price, Fixed::from_units(101));
+    assert_eq!(order.volume, Fixed::from_units(2));
+    assert_eq!(order.filled_volume, Fixed::from_units(1));
+    assert_eq!(order.state, OrderState::PartiallyFilled);
+    assert!(order.pending_amend.is_none());
+    assert_eq!(state.held(7, 2), Fixed::from_units(11));
+    state.validate().unwrap();
+}
+
+#[test]
+fn late_fills_after_an_early_cancel_settlement_apply_without_reopening() {
+    let mut state = two_user_state();
+    assert!(
+        state
+            .apply(&place(100, 7, OrderSide::Buy, 100, 2, 10, false, 101, 20))
+            .is_ok()
+    );
+    assert!(
+        state
+            .apply(&place(200, 8, OrderSide::Sell, 100, 2, 10, false, 201, 20))
+            .is_ok()
+    );
+    assert!(state.apply(&bind(100, 1)).is_ok());
+    assert!(state.apply(&bind(200, 2)).is_ok());
+    // The dispatcher settles the cancel from the engine response before the
+    // ingestor consumes the fill ordered ahead of that cancel.
+    assert!(
+        state
+            .apply(&PerpCommand::CancelPerpOrder { order_id: 100 })
+            .is_ok()
+    );
+    assert_eq!(state.order(100).unwrap().state, OrderState::Cancelled);
+    assert_eq!(state.held(7, 2), Fixed::ZERO);
+
+    let cancelled = PerpEvent {
+        event_id: EventId {
+            log_index: 2,
+            ordinal: 0,
+        },
+        kind: PerpEventKind::Cancelled,
+        order_sequence: 1,
+        counterparty_sequence: None,
+        previous_sequence: None,
+        side: OrderSide::Buy,
+        price: Fixed::from_units(100),
+        volume: Fixed::from_units(1),
+        notional: Fixed::ZERO,
+        taker_fee: Fixed::ZERO,
+        maker_fee: Fixed::ZERO,
+    };
+    let events = vec![fill(1, 1, 2, OrderSide::Buy, 100, 1), cancelled];
+    let response = state.apply(&PerpCommand::ApplyPerpEvents {
+        target: 1,
+        engine_id: 1,
+        events: std::sync::Arc::new(events),
+    });
+    assert!(
+        matches!(response.outcome, PerpOutcome::Ingested { applied: 2, .. }),
+        "{response:?}"
+    );
+    let order = state.order(100).unwrap();
+    assert_eq!(order.state, OrderState::Cancelled);
+    assert_eq!(order.filled_volume, Fixed::from_units(1));
+    assert_eq!(
+        state.position_view(7, 1).unwrap().position.size,
+        Fixed::from_units(1)
+    );
+    assert_eq!(state.held(7, 2), Fixed::from_units(10));
+    assert_eq!(state.held(8, 2), Fixed::from_units(20));
+    assert_eq!(
+        state
+            .terminal_orders
+            .iter()
+            .filter(|(_, order_id)| *order_id == 100)
+            .count(),
+        1
+    );
+    state.validate().unwrap();
+
+    // A second fill on the same old sequence completes the order; it becomes
+    // Filled (the engine filled it before the cancel could apply) while the
+    // resting maker is filled too.
+    let response = state.apply(&PerpCommand::ApplyPerpEvents {
+        target: 1,
+        engine_id: 1,
+        events: std::sync::Arc::new(vec![fill(3, 1, 2, OrderSide::Buy, 100, 1)]),
+    });
+    assert!(
+        matches!(response.outcome, PerpOutcome::Ingested { applied: 1, .. }),
+        "{response:?}"
+    );
+    let order = state.order(100).unwrap();
+    assert_eq!(order.state, OrderState::Filled);
+    assert_eq!(order.filled_volume, Fixed::from_units(2));
+    assert_eq!(state.order(200).unwrap().state, OrderState::Filled);
+    assert_eq!(
+        state.position_view(7, 1).unwrap().position.size,
+        Fixed::from_units(2)
+    );
+    assert_eq!(state.held(7, 2), Fixed::from_units(20));
+    assert_eq!(
+        state
+            .terminal_orders
+            .iter()
+            .filter(|(_, order_id)| *order_id == 100)
+            .count(),
+        1
+    );
+    state.validate().unwrap();
+}
+
+#[test]
 fn rejected_cancel_keeps_the_resting_order_open() {
     let mut state = PerpState::default();
     assert!(
@@ -6332,6 +6727,166 @@ fn binding_page_reports_the_replicated_eviction_watermark() {
     assert_eq!(page.bindings.len(), 1);
     assert_eq!(page.bindings[0].engine_sequence, 3);
     assert_eq!(state.bindings_since(0, 8192), page.bindings);
+    state.validate().unwrap();
+}
+
+#[test]
+fn bounded_read_pages_use_derived_indexes_and_survive_reload() {
+    let mut state = two_user_state();
+    assert!(
+        state
+            .apply(&place(10, 7, OrderSide::Buy, 100, 1, 10, false, 10, 10))
+            .is_ok()
+    );
+    assert!(
+        state
+            .apply(&place(20, 8, OrderSide::Sell, 100, 1, 10, false, 20, 10,))
+            .is_ok()
+    );
+    assert!(state.apply(&bind(10, 1)).is_ok());
+    assert!(state.apply(&bind(20, 2)).is_ok());
+    assert!(
+        state
+            .apply(&PerpCommand::ApplyPerpEvents {
+                target: 1,
+                engine_id: 1,
+                events: std::sync::Arc::new(vec![fill(1, 1, 2, OrderSide::Buy, 100, 1)]),
+            })
+            .is_ok()
+    );
+
+    // Newest-first order page, user-indexed position page and binary-seeked
+    // binding pages are all bounded by their requested limit.
+    assert_eq!(state.orders_page(1)[0].order.id, 20);
+    assert_eq!(state.orders_page(10).len(), 2);
+    let positions = state.positions_page(1);
+    assert_eq!(positions.len(), 1);
+    assert_eq!(positions[0].position.user, 7);
+    assert_eq!(state.positions_page(10).len(), 2);
+    let page = state.bindings_since(0, 1);
+    assert_eq!(page.len(), 1);
+    assert_eq!(page[0].engine_sequence, 1);
+    let page = state.bindings_since(1, 1);
+    assert_eq!(page.len(), 1);
+    assert_eq!(page[0].engine_sequence, 2);
+    assert!(state.bindings_since(2, 8_192).is_empty());
+
+    // Complete/failed/all/pending bridge pages are served by the derived
+    // state indexes in creation order.
+    let begin = |transfer_id: u128, now_ms: u64| PerpCommand::BeginBridgeTransfer {
+        transfer_id,
+        user: 7,
+        asset: 2,
+        amount: Fixed::from_units(10),
+        direction: BridgeDirection::Deposit,
+        now_ms,
+    };
+    assert!(state.apply(&begin(1, 1_000)).is_ok());
+    for to in [
+        BridgeState::SpotSourceApplied,
+        BridgeState::SpotDestinationApplied,
+        BridgeState::Complete,
+    ] {
+        assert!(
+            state
+                .apply(&PerpCommand::AdvanceBridgeTransfer {
+                    transfer_id: 1,
+                    to,
+                    now_ms: 1_100,
+                })
+                .is_ok()
+        );
+    }
+    assert!(state.apply(&begin(2, 2_000)).is_ok());
+    assert!(
+        state
+            .apply(&PerpCommand::FailBridgeTransfer {
+                transfer_id: 2,
+                reason: "test".to_string(),
+                now_ms: 2_100,
+            })
+            .is_ok()
+    );
+    assert!(state.apply(&begin(3, 3_000)).is_ok());
+    let ids = |rows: Vec<BridgeTransfer>| -> Vec<u128> {
+        rows.into_iter().map(|row| row.transfer_id).collect()
+    };
+    assert_eq!(
+        ids(state.bridge_transfers_by_state(Some(BridgeState::Complete), 10)),
+        vec![1]
+    );
+    assert_eq!(
+        ids(state.bridge_transfers_by_state(Some(BridgeState::Failed), 10)),
+        vec![2]
+    );
+    assert_eq!(ids(state.bridge_transfers_by_state(None, 2)), vec![1, 2]);
+    assert_eq!(
+        ids(state.bridge_transfers_by_state(None, 10)),
+        vec![1, 2, 3]
+    );
+    let stats = state.bridge_stats();
+    assert_eq!(stats.total, 3);
+    assert_eq!(stats.pending, 1);
+    assert_eq!(stats.complete, 1);
+    assert_eq!(stats.failed, 1);
+    assert_eq!(stats.pending_amount, Fixed::from_units(10));
+
+    // Rebuilding the derived indexes from a snapshot preserves the pages.
+    let restored = PerpState::from_canonical(state.canonical());
+    assert_eq!(restored.orders_page(1)[0].order.id, 20);
+    assert_eq!(restored.positions_page(1)[0].position.user, 7);
+    assert_eq!(restored.bindings_since(1, 1)[0].engine_sequence, 2);
+    assert_eq!(
+        ids(restored.bridge_transfers_by_state(Some(BridgeState::Complete), 10)),
+        vec![1]
+    );
+    assert_eq!(restored.bridge_stats(), stats);
+    restored.validate().unwrap();
+}
+
+#[test]
+fn triggerable_page_stays_bounded_when_a_mark_crosses_hundreds() {
+    let mut state = two_user_state();
+    assert!(
+        state
+            .apply(&PerpCommand::CreditCollateral {
+                transfer_id: 99,
+                user: 9,
+                asset: 2,
+                amount: Fixed::from_units(1_000_000),
+            })
+            .is_ok()
+    );
+    for index in 0u128..520 {
+        let order_id = 1_000 + index;
+        assert!(
+            state
+                .apply(&conditional(
+                    order_id,
+                    9,
+                    OrderSide::Sell,
+                    100,
+                    1,
+                    10,
+                    false,
+                    TriggerKind::TakeProfit,
+                    110,
+                    TriggerSource::Mark,
+                ))
+                .is_ok()
+        );
+    }
+    let page = state.triggerable(1, Fixed::from_units(120), None, 10);
+    assert_eq!(page.len(), 10);
+    assert!(
+        page.iter()
+            .all(|conditional| (1_000..1_520).contains(&conditional.id))
+    );
+    // The exact order-id path stays deterministic for ordinary pages.
+    let exact = state.triggerable(1, Fixed::from_units(120), None, 1_000);
+    assert_eq!(exact.len(), 520);
+    assert_eq!(exact[0].id, 1_000);
+    assert!(exact.windows(2).all(|pair| pair[0].id < pair[1].id));
     state.validate().unwrap();
 }
 

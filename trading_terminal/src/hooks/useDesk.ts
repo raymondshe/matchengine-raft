@@ -7,14 +7,18 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { usePrivateFeed } from "./usePrivateFeed";
 import { loadCatalog } from "../lib/catalog";
 import * as desk from "../lib/desk";
+import { patchDeskStateOrder } from "../lib/deskPatch";
+import { mergeTargetPhases } from "../lib/targetPhases";
 import type {
   ConditionalBody,
+  DeskAccountUpdate,
   DeskAssets,
   DeskBackends,
   DeskConditionalOrder,
   DeskConditionalResult,
   DeskEvent,
   DeskOrderEntry,
+  DeskOrderReport,
   DeskPerpPosition,
   DeskState,
   DeskWalletTransfer,
@@ -70,11 +74,15 @@ const STATE_EVENT_DEBOUNCE_MS = 1_000;
 // (retried while the BFF is down) plus a slow refresh is enough.
 const CATALOG_REFRESH_MS = 60_000;
 const CATALOG_RETRY_MAX_MS = 10_000;
+// Lightweight lifecycle refresh; the full catalog stays on its 60 s cadence
+// and the options view does not need to re-enable the desk state poll (#53f).
+const TARGET_PHASE_REFRESH_MS = 5_000;
 
 export function useDesk(
   symbol: string | null,
   userId: number,
   enabled = true,
+  refreshPhases = false,
 ): DeskSnapshot {
   const [backends, setBackends] = useState<DeskBackends | null>(null);
   const [catalogError, setCatalogError] = useState<string | null>(null);
@@ -92,6 +100,7 @@ export function useDesk(
   const connectedRef = useRef(false);
   const wasConnectedRef = useRef(false);
   const stateSequences = useRef<Set<number>>(new Set());
+  const patchedSequences = useRef<Map<number, number>>(new Map());
   const seenEvents = useRef<Set<string>>(new Set());
   const refreshTimer = useRef<number | undefined>(undefined);
   const pausedRef = useRef(paused);
@@ -113,13 +122,78 @@ export function useDesk(
     () => (backends?.targets ?? []).some((entry) => entry.id === target && entry.product === "perpetual"),
     [backends, target],
   );
-  // One private socket for the active target carries both balances and match
-  // events. The desk state poll below only reads orders/positions.
+  // Patch the open-order rows from a normalized execution report so a fill or
+  // cancel does not require a full `/demo/api/state` read. Any unpatched event
+  // still falls back to the snapshot path below.
+  const applyOrderReport = useCallback((report: DeskOrderReport) => {
+    const sequence = Number(report.i);
+    if (!Number.isFinite(sequence) || sequence <= 0) return;
+    const previous = report.prev == null ? null : Number(report.prev);
+    const now = Date.now();
+    patchedSequences.current.set(sequence, now + 5_000);
+    if (previous && previous > 0) patchedSequences.current.set(previous, now + 5_000);
+    if (patchedSequences.current.size > 200) {
+      for (const [seq, until] of patchedSequences.current) {
+        if (until <= now) patchedSequences.current.delete(seq);
+      }
+    }
+    setState((current) => (current ? patchDeskStateOrder(current, report) : current));
+  }, []);
+
+  // ACCOUNT_UPDATE carries the fresh perp positions after a fill/cancel; patch
+  // the positions table and account balance without polling the state route.
+  const applyAccountUpdate = useCallback(
+    (update: DeskAccountUpdate) => {
+      const rows = update.a?.P;
+      if (Array.isArray(rows)) {
+        setPositions((current) => {
+          const byInstrument = new Map<number, DeskPerpPosition>();
+          for (const entry of current ?? []) {
+            byInstrument.set(entry.position.instrument, entry);
+          }
+          return rows.map((row) => {
+            const instrument = Number(row.i ?? 0);
+            const existing = byInstrument.get(instrument);
+            return {
+              position: {
+                user: existing?.position.user ?? userId,
+                instrument,
+                size: row.pa,
+                entry_price: row.ep,
+                margin: row.iw,
+                realized_pnl: row.pnl ?? existing?.position.realized_pnl ?? "0",
+                funding_index: row.fi ?? existing?.position.funding_index ?? "0",
+                liquidation_price:
+                  row.liq ?? existing?.position.liquidation_price ?? "0",
+                state: existing?.position.state ?? "open",
+                opened_seq: existing?.position.opened_seq ?? 0,
+                updated_seq: existing?.position.updated_seq ?? 0,
+              },
+              mark: existing?.mark ?? null,
+            };
+          });
+        });
+      }
+      if (update.acct) {
+        const account = update.acct;
+        setState((current) =>
+          current?.perp
+            ? { ...current, perp: { ...current.perp, account } }
+            : current,
+        );
+      }
+    },
+    [userId],
+  );
+
+  // One private socket for the active target carries balances, match events
+  // and normalized Binance order/account patches.
   const privateFeed = usePrivateFeed(
     target,
     userId,
     enabled && Boolean(target),
     paused,
+    { onOrder: applyOrderReport, onAccount: applyAccountUpdate },
   );
 
   const applyState = useCallback((next: DeskState) => {
@@ -197,6 +271,37 @@ export function useDesk(
     };
   }, []);
 
+  // ---- lightweight target phase/revision refresh ----
+  // The options view keeps the desk state poll disabled, so this compact
+  // endpoint supplies close-only/settling/feed-pending phases without
+  // re-reading the ~120 KB exchangeInfo documents or the full desk state.
+  const hasCatalog = backends !== null;
+  useEffect(() => {
+    if (!refreshPhases || !hasCatalog) return;
+    let cancelled = false;
+    const load = async () => {
+      if (document.hidden) return;
+      try {
+        const snapshot = await desk.getTargetPhases();
+        if (cancelled || !snapshot || !Array.isArray(snapshot.targets)) return;
+        setBackends((current) => mergeTargetPhases(current, snapshot));
+      } catch {
+        // Keep the last phase snapshot through a transient BFF restart.
+      }
+    };
+    void load();
+    const interval = window.setInterval(() => void load(), TARGET_PHASE_REFRESH_MS);
+    const onVisibility = () => {
+      if (!document.hidden) void load();
+    };
+    document.addEventListener("visibilitychange", onVisibility);
+    return () => {
+      cancelled = true;
+      window.clearInterval(interval);
+      document.removeEventListener("visibilitychange", onVisibility);
+    };
+  }, [refreshPhases, hasCatalog]);
+
   // ---- initial snapshot, fallback while disconnected, slow reconcile ----
   useEffect(() => {
     if (!symbol || !enabled) return;
@@ -235,17 +340,25 @@ export function useDesk(
     }
     const known = stateSequences.current;
     let touched = false;
+    const now = Date.now();
     for (const event of events) {
       const key = `${event.event_id.log_index}:${event.event_id.ordinal}`;
       if (seenEvents.current.has(key)) continue;
       seenEvents.current.add(key);
-      if (
-        known.has(event.order_sequence) ||
-        (event.counterparty_sequence !== null &&
-          known.has(event.counterparty_sequence))
-      ) {
-        touched = true;
-      }
+      const sequences = [
+        event.order_sequence,
+        event.counterparty_sequence,
+        event.previous_sequence ?? null,
+      ].filter((seq): seq is number => seq !== null);
+      const knownSequences = sequences.filter((seq) => known.has(seq));
+      if (knownSequences.length === 0) continue;
+      // A normalized execution report already patched this sequence. Only
+      // reconcile through `/demo/api/state` when a touched order was not
+      // patched (for example an older BFF that does not emit reports).
+      const allPatched = knownSequences.every(
+        (seq) => (patchedSequences.current.get(seq) ?? 0) > now,
+      );
+      if (!allPatched) touched = true;
     }
     if (seenEvents.current.size > 5_000) seenEvents.current.clear();
     if (!touched || refreshTimer.current !== undefined) return;

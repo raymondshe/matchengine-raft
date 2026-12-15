@@ -51,6 +51,21 @@ export function percent(value: string | number | null | undefined, digits = 2): 
   return `${(parsed * 100).toFixed(digits)}%`;
 }
 
+/**
+ * A bid/ask IV belongs to that orderbook side: without a positive side price
+ * (or a positive solved IV) the cell must render "—", not the mark IV.
+ */
+export function sideIv(
+  price: string | number | null | undefined,
+  iv: string | number | null | undefined,
+): string | null {
+  const quote = numberValue(price);
+  if (!(quote > 0)) return null;
+  const value = numberValue(iv);
+  if (!(value > 0)) return null;
+  return String(iv);
+}
+
 export function ratio(value: string | number | null | undefined, digits = 2): string {
   const parsed = numberValue(value);
   if (!Number.isFinite(parsed)) return "—";

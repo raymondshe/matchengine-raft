@@ -252,6 +252,13 @@ async fn perp_ledger_commits_collateral_intent_fill_and_reads_position() {
             .await
             .is_ok()
     );
+    // Read keys serialize u128 ids as strings; serde_json::Value cannot hold
+    // a full-width u128 number.
+    let outbox = read_json(&mut client, "outbox:10").await;
+    let outbox = outbox.as_array().expect("outbox array");
+    assert_eq!(outbox.len(), 2);
+    assert!(outbox.iter().all(|record| record["order_id"].is_string()));
+    assert!(outbox.iter().any(|record| record["order_id"] == "10"));
     let claim = |worker: u64, now_ms: u64| {
         let mut client = client.clone();
         async move {
@@ -306,6 +313,24 @@ async fn perp_ledger_commits_collateral_intent_fill_and_reads_position() {
         .await
         .is_ok()
     );
+    let binding = read_json(&mut client, "binding:1:1").await;
+    assert_eq!(binding["order_id"], "10");
+    assert_eq!(binding["user"], 7);
+    let bindings = read_json(&mut client, "bindings:0:10").await;
+    let bindings = bindings.as_array().expect("bindings array");
+    assert_eq!(bindings.len(), 2);
+    assert_eq!(bindings[0]["order_id"], "10");
+    let page = read_json(&mut client, "bindings_page:0:10").await;
+    assert_eq!(page["bindings"][1]["order_id"], "20");
+    // The client decodes the JSON-safe views back into u128 order ids.
+    let ledger_client =
+        PerpLedgerClient::connect_lazy_uri(&format!("http://{}", harness.api.addr)).unwrap();
+    let resolved = ledger_client.binding(1, 1).await.unwrap().unwrap();
+    assert_eq!(resolved.order_id, 10);
+    assert_eq!(ledger_client.bindings_since(0, 10).await.unwrap().len(), 2);
+    let page = ledger_client.binding_page(0, 10).await.unwrap();
+    assert_eq!(page.bindings.len(), 2);
+    assert_eq!(page.bindings[1].order_id, 20);
 
     let fill = PerpEvent {
         event_id: EventId {

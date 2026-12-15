@@ -2021,6 +2021,11 @@ pub struct PerpLedgerServiceSpec {
     /// cell; the default is 256 MiB.
     #[serde(default = "default_perp_max_snapshot_bytes")]
     pub max_snapshot_bytes: u64,
+    /// Per-cell read admission and weighted query budget. Defaults match the
+    /// perp-ledger binary (256 requests / 4,096 units in flight / 100,000
+    /// units per second; 0 disables a dimension).
+    #[serde(default)]
+    pub read_budget: PerpReadBudget,
     /// Perp markets served by this cell. Each market references a
     /// `TradingSymbol` and an engine target id.
     #[serde(default)]
@@ -2031,6 +2036,28 @@ pub struct PerpLedgerServiceSpec {
     pub resources: Option<Resources>,
     #[serde(default)]
     pub paused: bool,
+}
+
+/// Per-cell read admission and weighted query budget for a perp ledger cell.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PerpReadBudget {
+    #[serde(default = "default_perp_max_inflight_reads")]
+    pub max_inflight_reads: u64,
+    #[serde(default = "default_perp_max_inflight_read_units")]
+    pub max_inflight_read_units: u64,
+    #[serde(default = "default_perp_read_units_per_sec")]
+    pub read_units_per_sec: u64,
+}
+
+impl Default for PerpReadBudget {
+    fn default() -> Self {
+        Self {
+            max_inflight_reads: default_perp_max_inflight_reads(),
+            max_inflight_read_units: default_perp_max_inflight_read_units(),
+            read_units_per_sec: default_perp_read_units_per_sec(),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -2175,6 +2202,18 @@ fn default_perp_snapshot_interval_ms() -> u64 {
 
 fn default_perp_max_snapshot_bytes() -> u64 {
     256 * 1024 * 1024
+}
+
+fn default_perp_max_inflight_reads() -> u64 {
+    256
+}
+
+fn default_perp_max_inflight_read_units() -> u64 {
+    4_096
+}
+
+fn default_perp_read_units_per_sec() -> u64 {
+    100_000
 }
 
 fn default_perp_ledger_api_port() -> u16 {
@@ -3960,10 +3999,16 @@ pub struct LiveContractSpec {
     #[serde(default = "default_generation")]
     pub generation: u32,
     #[serde(default)]
+    /// Hash of canonicalized `terms`; the operator's projection uses it as the
+    /// terms-changed gate before patching the spec.
     pub contract_hash: String,
     pub terms: LiveContractTerms,
     pub engine: LiveContractEngine,
     pub feed: LiveContractFeed,
+    /// Options bind their OptionLedgerService/target/contract here. Spot and
+    /// perpetual targets leave this `None`: their ledger binding is still
+    /// per LedgerService/PerpLedgerService and is reserved for a later slice
+    /// (#53f), not a LiveContract gate today.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ledger: Option<LiveContractLedger>,
     pub grouping: LiveContractGrouping,
@@ -4155,10 +4200,16 @@ pub struct LiveContractStatus {
     pub leader: Option<String>,
     #[serde(default)]
     pub feed_ready: bool,
+    /// Reserved (#53f): a future history-writer acknowledgement. The current
+    /// projection leaves this `false`; history readiness is still checked by
+    /// the operator's own chains/status, not by a LiveContract consumer.
     #[serde(default)]
     pub history_ready: bool,
     #[serde(default)]
     pub feed_observed_at_ms: u64,
+    /// Reserved (#53f): a future ledger applied-sequence projection. The
+    /// current projection leaves this `None`; product ledgers own their
+    /// applied sequence and no LiveContract consumer gates on it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ledger_applied_seq: Option<u64>,
     #[serde(default)]
@@ -4173,6 +4224,9 @@ pub struct LiveContractStatus {
     /// Options family supervisor shard status (None for dedicated shards).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub family_shard: Option<LiveContractFamilyShard>,
+    /// Reserved (#53f): a future replicated risk-checkpoint projection. The
+    /// current projection leaves this `None`; the options ledger and pricer
+    /// remain authoritative for risk epochs/marks.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub risk: Option<LiveContractRisk>,
     #[serde(default, skip_serializing_if = "Option::is_none")]

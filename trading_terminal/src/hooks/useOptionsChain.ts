@@ -8,6 +8,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { getOptionChain, type OptionChainRow, type OptionMarkTick } from "../lib/options";
 import { isTransientFeedError } from "../lib/feedErrors";
+import { listedOptionTarget } from "../lib/optionLifecycle";
 import { stressChainRows } from "../lib/optionsStress";
 import type { DeskTarget } from "../lib/types";
 
@@ -68,12 +69,14 @@ export function useOptionsChain(
   // marks arrive on the public socket, so no REST snapshot is needed.
   const catalogRows = useMemo<OptionChainRow[]>(() => {
     const rows: OptionChainRow[] = [];
+    const now = Date.now();
     for (const target of targets) {
       const contract = target.options_contract;
       const expiryTs = target.options_expiry_ts;
       const strike = target.options_strike?.trim();
       const right = target.options_right?.trim().toLowerCase();
       if (!contract || !expiryTs || !strike || !right) return [];
+      if (!listedOptionTarget(target, now)) continue;
       const isCall = right === "call" || right === "c" || right === "buy";
       rows.push({
         symbol: target.options_symbol?.trim() || target.id,
@@ -165,8 +168,10 @@ export function useOptionsChain(
             .map((target) => target.options_contract)
             .filter((value): value is number => typeof value === "number" && value > 0),
         );
+        const now = Date.now();
         for (const page of pages) {
           for (const row of page.contracts) {
+            if (row.expiryTs <= now) continue;
             if (seen.has(row.contract)) continue;
             if (mapped.size > 0 && !mapped.has(row.contract)) continue;
             seen.add(row.contract);
@@ -234,13 +239,15 @@ export function useOptionsChain(
         iv: tick.iv || row.iv,
         last: tick.last && tick.last !== "0" ? tick.last : row.last,
         volume: tick.volume && tick.volume !== "0" ? tick.volume : row.volume,
-        bidIv: tick.bidIv,
-        askIv: tick.askIv,
+        bidIv: tick.bid ? tick.bidIv : null,
+        askIv: tick.ask ? tick.askIv : null,
         greeks: tick.greeks,
         stressImPerContract: tick.stressIm,
         stressMmPerContract: tick.stressMm,
-        bid: tick.bid ?? row.bid,
-        ask: tick.ask ?? row.ask,
+        // The engine BBO is authoritative for the book columns. A zero side
+        // clears any REST/pricer fallback instead of showing a synthetic quote.
+        bid: tick.bid ?? "0",
+        ask: tick.ask ?? "0",
         tsMs: tick.tsMs || row.tsMs,
       };
     });

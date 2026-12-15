@@ -1,6 +1,17 @@
 import type { TapeEntry } from "../hooks/useMarketFeed";
+import {
+  formatSymbolPrice,
+  formatSymbolQuantity,
+  type SymbolDisplay,
+} from "../lib/symbolFormat";
 
-export function Trades({ trades }: { trades: TapeEntry[] }) {
+export function Trades({
+  trades,
+  display,
+}: {
+  trades: TapeEntry[];
+  display: SymbolDisplay;
+}) {
   return (
     <div className="panel trades-panel">
       <div className="panel-head">
@@ -26,8 +37,8 @@ export function Trades({ trades }: { trades: TapeEntry[] }) {
               <tr key={trade.id}>
                 <td className="muted" title={trade.title}>{trade.time}</td>
                 <td className={trade.side === "BUY" ? "buy" : "sell"}>{trade.side}</td>
-                <td className="num">{trade.price}</td>
-                <td className="num">{trade.qty}</td>
+                <td className="num">{formatSymbolPrice(trade.price, display)}</td>
+                <td className="num">{formatSymbolQuantity(trade.qty, display)}</td>
               </tr>
             ))
           )}

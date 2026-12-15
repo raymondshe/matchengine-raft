@@ -11,13 +11,13 @@ import type {
   OptionTransfer,
 } from "../../lib/options";
 import type { DeskTarget } from "../../lib/types";
+import { orderStateLabel, timestamp } from "../../lib/optionFormat";
 import {
-  fixed,
-  fixedExact,
-  orderStateLabel,
-  timestamp,
-  usd,
-} from "../../lib/optionFormat";
+  formatSymbolPrice,
+  formatSymbolQuantity,
+  formatSymbolQuote,
+  type SymbolDisplay,
+} from "../../lib/symbolFormat";
 
 export interface OptionsPositionRow {
   target: DeskTarget;
@@ -43,12 +43,16 @@ interface Props {
   chain: OptionChainRow[];
   /** Resolve a ledger contract id when the visible chain omits the strike. */
   symbolFor?: (contract: number) => string;
+  /** Contract price/quantity precision for prices, sizes and quote values. */
+  display: SymbolDisplay;
   settlements: OptionsSettlementRow[];
   transfers: OptionsTransferRow[];
   onSelectPosition: (row: OptionsPositionRow) => void;
   onClosePosition: (row: OptionsPositionRow) => void;
   onAddMargin?: (row: OptionsPositionRow) => void;
   onCancel: (order: OptionOrderView) => Promise<void>;
+  /** Lazy REST history behind the bounded recent-order snapshot. */
+  onHistory?: () => void | Promise<void>;
 }
 
 type Tab = "positions" | "open" | "history" | "exercise" | "transactions";
@@ -98,15 +102,21 @@ export function OptionsBottomTabs({
   orders,
   chain,
   symbolFor,
+  display,
   settlements,
   transfers,
   onSelectPosition,
   onClosePosition,
   onAddMargin,
   onCancel,
+  onHistory,
 }: Props) {
   const [tab, setTab] = useState<Tab>("positions");
   const [cancelling, setCancelling] = useState<string | null>(null);
+  const selectTab = (next: Tab) => {
+    setTab(next);
+    if (next === "history") void onHistory?.();
+  };
   const openOrders = useMemo(() => orders.filter(isOpen), [orders]);
   const activePositions = useMemo(
     () => positions.filter((row) => Number(row.view.position.size) !== 0),
@@ -129,19 +139,19 @@ export function OptionsBottomTabs({
     <section className="panel options-bottom">
       <div className="panel-head options-bottom-head">
         <div className="tabs" role="tablist">
-          <TabButton tab="positions" active={tab} onClick={setTab}>
+          <TabButton tab="positions" active={tab} onClick={selectTab}>
             Positions <span className="count">{activePositions.length}</span>
           </TabButton>
-          <TabButton tab="open" active={tab} onClick={setTab}>
+          <TabButton tab="open" active={tab} onClick={selectTab}>
             Open orders <span className="count">{openOrders.length}</span>
           </TabButton>
-          <TabButton tab="history" active={tab} onClick={setTab}>
+          <TabButton tab="history" active={tab} onClick={selectTab}>
             Order history <span className="count">{orders.length}</span>
           </TabButton>
-          <TabButton tab="exercise" active={tab} onClick={setTab}>
+          <TabButton tab="exercise" active={tab} onClick={selectTab}>
             Exercise history <span className="count">{settlements.length}</span>
           </TabButton>
-          <TabButton tab="transactions" active={tab} onClick={setTab}>
+          <TabButton tab="transactions" active={tab} onClick={selectTab}>
             Transactions <span className="count">{transfers.length}</span>
           </TabButton>
         </div>
@@ -154,6 +164,7 @@ export function OptionsBottomTabs({
         {tab === "positions" ? (
           <PositionsTable
             rows={activePositions}
+            display={display}
             onSelect={onSelectPosition}
             onClose={onClosePosition}
             onAddMargin={onAddMargin}
@@ -164,6 +175,7 @@ export function OptionsBottomTabs({
             orders={openOrders}
             chain={chain}
             symbolFor={symbolFor}
+            display={display}
             cancel={cancel}
             cancelling={cancelling}
             empty="No working option orders"
@@ -174,11 +186,12 @@ export function OptionsBottomTabs({
             orders={orders}
             chain={chain}
             symbolFor={symbolFor}
+            display={display}
             empty="No option orders yet"
           />
         ) : null}
-        {tab === "exercise" ? <SettlementsTable rows={settlements} /> : null}
-        {tab === "transactions" ? <TransfersTable rows={transfers} /> : null}
+        {tab === "exercise" ? <SettlementsTable rows={settlements} display={display} /> : null}
+        {tab === "transactions" ? <TransfersTable rows={transfers} display={display} /> : null}
       </div>
     </section>
   );
@@ -220,11 +233,13 @@ function positionLeverage(row: OptionsPositionRow): number | null {
 
 function PositionsTable({
   rows,
+  display,
   onSelect,
   onClose,
   onAddMargin,
 }: {
   rows: OptionsPositionRow[];
+  display: SymbolDisplay;
   onSelect: (row: OptionsPositionRow) => void;
   onClose: (row: OptionsPositionRow) => void;
   onAddMargin?: (row: OptionsPositionRow) => void;
@@ -265,15 +280,17 @@ function PositionsTable({
                 <td className={size >= 0 ? "buy" : "sell"}>
                   {size >= 0 ? "LONG" : "SHORT"}
                 </td>
-                <td className="num mono">{fixedExact(row.view.position.size)}</td>
-                <td className="num mono">{fixed(row.view.position.entry_price, 4)}</td>
-                <td className="num mono">{row.mark ? fixed(row.mark, 4) : "—"}</td>
+                <td className="num mono">{formatSymbolQuantity(row.view.position.size.replace(/^-/, ""), display)}</td>
+                <td className="num mono">{formatSymbolPrice(row.view.position.entry_price, display)}</td>
+                <td className="num mono">{row.mark ? formatSymbolPrice(row.mark, display) : "—"}</td>
                 <td className={`num mono ${pnl === null ? "" : pnl >= 0 ? "buy" : "sell"}`}>
-                  {pnl === null ? "—" : `${pnl >= 0 ? "+" : ""}${usd(pnl)}`}
+                  {pnl === null
+                    ? "—"
+                    : `${pnl >= 0 ? "+" : ""}${formatSymbolQuote(String(pnl), display)}`}
                 </td>
-                <td className="num mono">{fixed(row.view.position.margin, 2)}</td>
+                <td className="num mono">{formatSymbolQuote(row.view.position.margin, display)}</td>
                 <td className="num mono">{leverage === null ? "—" : `${leverage.toFixed(2)}x`}</td>
-                <td className="num mono">{fixed(row.view.position.realized_pnl, 2)}</td>
+                <td className="num mono">{formatSymbolQuote(row.view.position.realized_pnl, display)}</td>
                 <td className="actions-cell options-row-actions">
                   {onAddMargin ? (
                     <button
@@ -311,6 +328,7 @@ function OrdersTable({
   orders,
   chain,
   symbolFor,
+  display,
   cancel,
   cancelling,
   empty,
@@ -318,6 +336,7 @@ function OrdersTable({
   orders: OptionOrderView[];
   chain: OptionChainRow[];
   symbolFor?: (contract: number) => string;
+  display: SymbolDisplay;
   cancel?: (order: OptionOrderView) => Promise<void>;
   cancelling?: string | null;
   empty: string;
@@ -353,9 +372,9 @@ function OrdersTable({
                   {contractSymbol(chain, order.contract, symbolFor)}
                 </td>
                 <td className={order.side === "Buy" ? "buy" : "sell"}>{order.side}</td>
-                <td className="num mono">{fixed(order.price, 4)}</td>
-                <td className="num mono">{fixedExact(order.volume)}</td>
-                <td className="num mono">{fixedExact(order.filled_volume)}</td>
+                <td className="num mono">{formatSymbolPrice(order.price, display)}</td>
+                <td className="num mono">{formatSymbolQuantity(order.volume, display)}</td>
+                <td className="num mono">{formatSymbolQuantity(order.filled_volume, display)}</td>
                 <td>
                   <span className={`badge ${isOpen(entry) ? "warn" : "neutral"}`}>
                     {orderStateLabel(order.state)}
@@ -383,7 +402,7 @@ function OrdersTable({
   );
 }
 
-function SettlementsTable({ rows }: { rows: OptionsSettlementRow[] }) {
+function SettlementsTable({ rows, display }: { rows: OptionsSettlementRow[]; display: SymbolDisplay }) {
   return (
     <table className="data-table options-table">
       <thead>
@@ -407,11 +426,11 @@ function SettlementsTable({ rows }: { rows: OptionsSettlementRow[] }) {
           rows.map((row) => (
             <tr key={`${row.target.id}:${row.record.contract}`}>
               <td className="mono">{row.symbol}</td>
-              <td className="num mono">{fixed(row.record.settlement_price, 4)}</td>
-              <td className="num mono">{fixedExact(row.record.contracts)}</td>
-              <td className="num mono">{usd(row.record.value)}</td>
-              <td className="num mono">{usd(row.record.fee)}</td>
-              <td className="num mono">{usd(row.record.shortfall)}</td>
+              <td className="num mono">{formatSymbolPrice(row.record.settlement_price, display)}</td>
+              <td className="num mono">{formatSymbolQuantity(row.record.contracts, display)}</td>
+              <td className="num mono">{formatSymbolQuote(row.record.value, display)}</td>
+              <td className="num mono">{formatSymbolQuote(row.record.fee, display)}</td>
+              <td className="num mono">{formatSymbolQuote(row.record.shortfall, display)}</td>
               <td className={row.record.long ? "buy" : "sell"}>{row.record.long ? "LONG" : "SHORT"}</td>
               <td className="num mono">{row.record.seq}</td>
             </tr>
@@ -422,7 +441,7 @@ function SettlementsTable({ rows }: { rows: OptionsSettlementRow[] }) {
   );
 }
 
-function TransfersTable({ rows }: { rows: OptionsTransferRow[] }) {
+function TransfersTable({ rows, display }: { rows: OptionsTransferRow[]; display: SymbolDisplay }) {
   return (
     <table className="data-table options-table">
       <thead>
@@ -445,7 +464,7 @@ function TransfersTable({ rows }: { rows: OptionsTransferRow[] }) {
             <tr key={`${row.target.id}:${row.transfer.transfer_id}`}>
               <td className="mono muted">{row.transfer.transfer_id.slice(-10)}</td>
               <td>{row.transfer.direction}</td>
-              <td className="num mono">{usd(row.transfer.amount)}</td>
+              <td className="num mono">{formatSymbolQuote(row.transfer.amount, display)}</td>
               <td>
                 <span className={`badge ${row.transfer.state === "complete" ? "good" : row.transfer.state === "failed" ? "bad" : "warn"}`}>
                   {row.transfer.state}

@@ -3,6 +3,9 @@
 //! Skipped unless `TDENGINE_URL` is set (for example
 //! `TDENGINE_URL=http://127.0.0.1:16041`). Each run uses a fresh database and
 //! drops it afterwards, so it never touches the lab's `market_bars`.
+//! `TDENGINE_HA_URL` adds the three-dnode `REPLICA 3` placement check and
+//! `TDENGINE_TZ_URL` adds the UTC `INTERVAL(24h)` check against a non-UTC
+//! server.
 
 use std::collections::BTreeMap;
 use std::collections::HashMap;
@@ -69,6 +72,21 @@ use tokio::net::TcpStream;
 
 fn fixed(text: &str) -> Fixed {
     text.parse().unwrap()
+}
+
+fn test_database(prefix: &str) -> String {
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos();
+    format!("{prefix}_{}_{}", std::process::id(), nanos % 1_000_000_000)
+}
+
+fn current_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis() as u64
 }
 
 fn trade(seq: u64, ts_ms: u64, price: &str, volume: &str) -> MarketMessage {
@@ -3320,24 +3338,472 @@ async fn tdengine_verifies_an_operator_managed_schema_without_writes() {
         eprintln!("TDENGINE_URL unset; skipping TDengine schema verification test");
         return;
     };
-    let config = HistoryConfig {
+    let spec = SymbolSpec {
+        symbol: "eurusd".to_string(),
+        symbol_id: 0,
+        base_asset: "EUR".to_string(),
+        quote_asset: "USD".to_string(),
+    };
+    let database = test_database("mdhist_schema");
+    let writer = HistoryConfig {
+        url: url.clone(),
+        database: database.clone(),
+        auto_create: true,
+        replica: 1,
+        vgroups: 1,
+        ..HistoryConfig::default()
+    };
+    let store = HistoryStore::new(&writer).unwrap();
+    let _ = store.drop_database().await;
+    store
+        .ensure_schema(&writer, std::slice::from_ref(&spec))
+        .await
+        .unwrap();
+
+    // The read-only gate verifies the same operator-managed schema without
+    // issuing DDL/DML or depending on a lab-specific symbol table.
+    let reader = HistoryConfig {
         url,
-        database: "market_bars".to_string(),
+        database,
         read_only: true,
         auto_create: false,
         ..HistoryConfig::default()
     };
-    let store = HistoryStore::new(&config).unwrap();
-    let spec = SymbolSpec {
-        symbol: "btcusdt".to_string(),
-        symbol_id: 3,
-        base_asset: "BTC".to_string(),
-        quote_asset: "USDT".to_string(),
-    };
     store
-        .verify_schema(&config, std::slice::from_ref(&spec))
+        .verify_schema(&reader, std::slice::from_ref(&spec))
         .await
         .unwrap();
+    store.drop_database().await.unwrap();
+}
+
+#[tokio::test]
+async fn tdengine_shortened_keep_returns_410_and_rejects_a_longer_expectation() {
+    let Ok(url) = std::env::var("TDENGINE_URL") else {
+        eprintln!("TDENGINE_URL unset; skipping TDengine short-KEEP test");
+        return;
+    };
+    let database = test_database("mdhist_keep");
+    let spec = mock_spec();
+    let writer = HistoryConfig {
+        enabled: true,
+        url: url.clone(),
+        database: database.clone(),
+        auto_create: true,
+        keep_days: 3_650,
+        replica: 1,
+        vgroups: 1,
+        ..HistoryConfig::default()
+    };
+    let store = HistoryStore::new(&writer).unwrap();
+    let _ = store.drop_database().await;
+    store
+        .ensure_schema(&writer, std::slice::from_ref(&spec))
+        .await
+        .unwrap();
+    assert_eq!(3_650, store.verified_retention().await.unwrap().keep_days);
+
+    let now_ms = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis() as u64;
+    let now_us = now_ms * 1_000;
+    let first_us = (now_ms - 60 * 86_400_000) * 1_000;
+    let sealed_us = (now_ms - 2_000) * 1_000;
+    store
+        .sql(&format!(
+            "INSERT INTO bar_state_eurusd VALUES \
+             ({now_us}, {sealed_us}, {first_us}, 0, 0, 0, 0, 'keep-test', 1)"
+        ))
+        .await
+        .unwrap();
+
+    // Simulate an operator shortening the production ten-year retention to
+    // thirty days. TDengine 3.3.6.13 accepts the shorter KEEP because it still
+    // satisfies KEEP >= 3 * DURATION.
+    store
+        .sql(&format!("ALTER DATABASE {database} KEEP 30"))
+        .await
+        .unwrap();
+    assert_eq!(30, store.verified_retention().await.unwrap().keep_days);
+
+    let mut config = Config::for_test("127.0.0.1:0");
+    config.history = HistoryConfig {
+        enabled: true,
+        read_only: true,
+        url: url.clone(),
+        database: database.clone(),
+        auto_create: false,
+        keep_days: 30,
+        replica: 1,
+        vgroups: 1,
+        spool_dir: spool_dir(),
+        ..HistoryConfig::default()
+    };
+    config.symbols = vec![spec.clone()];
+    let (_source_tx, source) = ready_source(8);
+    let service = start(config, vec![(spec.clone(), source)]).await.unwrap();
+    let addr = service.addr.clone();
+
+    // Forty days ago is inside the sixty-day listing history but outside the
+    // shortened thirty-day KEEP. It must be 410, not synthetic empty bars.
+    let expired_ms = now_ms - 40 * 86_400_000;
+    let expired = format!("/klines?symbol=eurusd&interval=1s&startTime={expired_ms}&limit=1");
+    let response = get_response(&addr, &expired).await.unwrap();
+    assert_eq!(410, response.status);
+    assert_eq!("30", response.headers.get("x-bar-retention-days").unwrap());
+    let expired_bars = format!(
+        "/bars?symbol=eurusd&interval=1s&startTimeUs={}&endTimeUs={}",
+        expired_ms * 1_000,
+        expired_ms * 1_000
+    );
+    let response = get_response(&addr, &expired_bars).await.unwrap();
+    assert_eq!(410, response.status);
+
+    // Older than the first stored event, not just older than KEEP: keep the
+    // documented pre-listing empty response.
+    let pre_listing_ms = now_ms - 70 * 86_400_000;
+    let pre_listing =
+        format!("/klines?symbol=eurusd&interval=1s&startTime={pre_listing_ms}&limit=1");
+    let response = get_response(&addr, &pre_listing).await.unwrap();
+    assert_eq!(200, response.status);
+    assert_eq!(serde_json::json!([]), response.body);
+    let pre_listing_bars = format!(
+        "/bars?symbol=eurusd&interval=1s&startTimeUs={}&endTimeUs={}",
+        pre_listing_ms * 1_000,
+        pre_listing_ms * 1_000
+    );
+    let response = get_response(&addr, &pre_listing_bars).await.unwrap();
+    assert_eq!(200, response.status);
+
+    // A writer that expects the old, longer retention must refuse to start
+    // against the shortened database.
+    let stale_writer = HistoryConfig {
+        url,
+        database: database.clone(),
+        auto_create: false,
+        read_only: false,
+        keep_days: 3_650,
+        replica: 1,
+        vgroups: 1,
+        ..HistoryConfig::default()
+    };
+    assert!(
+        store
+            .verify_schema(&stale_writer, std::slice::from_ref(&spec))
+            .await
+            .is_err()
+    );
+
+    service.shutdown().await;
+    store.drop_database().await.unwrap();
+}
+
+#[tokio::test]
+async fn tdengine_database_duration_allows_one_day_keep() {
+    let Ok(url) = std::env::var("TDENGINE_URL") else {
+        eprintln!("TDENGINE_URL unset; skipping TDengine one-day-KEEP test");
+        return;
+    };
+    let database = test_database("mdhist_keep1");
+    let spec = mock_spec();
+    let config = HistoryConfig {
+        enabled: true,
+        url,
+        database: database.clone(),
+        auto_create: true,
+        keep_days: 1,
+        replica: 1,
+        vgroups: 1,
+        ..HistoryConfig::default()
+    };
+    let store = HistoryStore::new(&config).unwrap();
+    let _ = store.drop_database().await;
+    // TDengine requires KEEP >= 3 * DURATION; the schema writer must build a
+    // compatible duration for a one-day retention.
+    store
+        .ensure_schema(&config, std::slice::from_ref(&spec))
+        .await
+        .unwrap();
+    assert_eq!(1, store.verified_retention().await.unwrap().keep_days);
+    store.drop_database().await.unwrap();
+}
+
+#[tokio::test]
+async fn tdengine_duplicate_now_replaces_rows_while_audit_rows_stay_distinct() {
+    let Ok(url) = std::env::var("TDENGINE_URL") else {
+        eprintln!("TDENGINE_URL unset; skipping TDengine duplicate-NOW test");
+        return;
+    };
+    let database = test_database("mdhist_dup");
+    let spec = mock_spec();
+    let config = HistoryConfig {
+        enabled: true,
+        url,
+        database: database.clone(),
+        auto_create: true,
+        keep_days: 30,
+        replica: 1,
+        vgroups: 1,
+        ..HistoryConfig::default()
+    };
+    let store = HistoryStore::new(&config).unwrap();
+    let _ = store.drop_database().await;
+    store
+        .ensure_schema(&config, std::slice::from_ref(&spec))
+        .await
+        .unwrap();
+    let now_us = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_micros() as u64;
+
+    // TDengine treats the primary timestamp as the row key: a second insert
+    // at the same microsecond replaces the first row. This is the live
+    // duplicate-NOW behavior the audit allocator must avoid.
+    store
+        .sql("CREATE TABLE IF NOT EXISTS duplicate_now (ts TIMESTAMP, v INT)")
+        .await
+        .unwrap();
+    store
+        .sql(&format!("INSERT INTO duplicate_now VALUES ({now_us}, 1)"))
+        .await
+        .unwrap();
+    store
+        .sql(&format!("INSERT INTO duplicate_now VALUES ({now_us}, 2)"))
+        .await
+        .unwrap();
+    let rows = store
+        .sql("SELECT ts, v FROM duplicate_now ORDER BY ts")
+        .await
+        .unwrap();
+    assert_eq!(1, rows.len());
+    assert_eq!(2, rows[0][1].as_u64().unwrap());
+
+    // Rapidly written state/gap/revision rows use one monotonic allocator, so
+    // none of them overwrite a sibling even when wall time does not advance.
+    for rev in 0..4u64 {
+        state::write_state(
+            &store,
+            "eurusd",
+            now_us,
+            now_us.saturating_sub(10 * 86_400_000_000),
+            rev,
+            0,
+            0,
+            0,
+            "duplicate-now-test",
+            rev + 1,
+        )
+        .await
+        .unwrap();
+        state::append_gap(
+            &store,
+            "eurusd",
+            now_us + rev,
+            now_us + rev + 1,
+            true,
+            None,
+            state::GAP_REASON_FEED,
+            "duplicate-now-test",
+        )
+        .await
+        .unwrap();
+        state::append_revision(
+            &store,
+            "eurusd",
+            "1s",
+            now_us + rev * 1_000,
+            rev as u32,
+            "{\"rev\":0}",
+            "{\"rev\":1}",
+            "dup-now-test",
+        )
+        .await
+        .unwrap();
+    }
+    let state = store
+        .sql("SELECT ts FROM bar_state_eurusd ORDER BY ts")
+        .await
+        .unwrap();
+    let gaps = store
+        .sql("SELECT ts FROM bar_gaps_eurusd ORDER BY ts")
+        .await
+        .unwrap();
+    let revisions = store
+        .sql("SELECT ts FROM bar_revisions_eurusd ORDER BY ts")
+        .await
+        .unwrap();
+    assert_eq!(4, state.len());
+    assert_eq!(4, gaps.len());
+    assert_eq!(4, revisions.len());
+    for rows in [state, gaps, revisions] {
+        let mut seen = std::collections::HashSet::new();
+        for row in rows {
+            assert!(
+                seen.insert(row[0].to_string()),
+                "audit row timestamp was reused: {row:?}"
+            );
+        }
+    }
+
+    store.drop_database().await.unwrap();
+}
+
+#[tokio::test]
+async fn tdengine_replica_three_schema_spans_three_dnodes() {
+    let Ok(url) = std::env::var("TDENGINE_HA_URL") else {
+        eprintln!("TDENGINE_HA_URL unset; skipping TDengine HA schema test");
+        return;
+    };
+    let database = test_database("mdhist_ha");
+    let spec = mock_spec();
+    let config = HistoryConfig {
+        enabled: true,
+        url,
+        database: database.clone(),
+        auto_create: true,
+        keep_days: 30,
+        replica: 3,
+        vgroups: 3,
+        ..HistoryConfig::default()
+    };
+    let store = HistoryStore::new(&config).unwrap();
+    let _ = store.drop_database().await;
+    store
+        .ensure_schema(&config, std::slice::from_ref(&spec))
+        .await
+        .unwrap();
+
+    let meta = store
+        .sql(&format!(
+            "SELECT `replica`, `vgroups` FROM information_schema.ins_databases WHERE name='{database}'"
+        ))
+        .await
+        .unwrap();
+    assert_eq!(1, meta.len());
+    assert_eq!(3, meta[0][0].as_u64().unwrap());
+    assert_eq!(3, meta[0][1].as_u64().unwrap());
+
+    let vnodes = store.sql("SHOW VNODES").await.unwrap();
+    let mut dnodes = std::collections::BTreeSet::new();
+    let mut groups: std::collections::BTreeMap<u64, usize> = std::collections::BTreeMap::new();
+    for row in vnodes {
+        if row.get(2).and_then(Value::as_str) != Some(database.as_str()) {
+            continue;
+        }
+        let dnode = row[0].as_u64().unwrap();
+        let group = row[1].as_u64().unwrap();
+        dnodes.insert(dnode);
+        *groups.entry(group).or_default() += 1;
+    }
+    assert_eq!(
+        3,
+        dnodes.len(),
+        "replicas must span three dnodes: {groups:?}"
+    );
+    assert_eq!(3, groups.len(), "three vgroups requested: {groups:?}");
+    assert!(
+        groups.values().all(|replicas| *replicas == 3),
+        "every vgroup must have three replicas: {groups:?}"
+    );
+
+    let ts_ms = current_ms();
+    let mut row = BarRow::new(ts_ms * 1_000);
+    row.apply_trade(&history_trade(1, ts_ms, "1.25", "2"));
+    row.sealed = true;
+    row.seq = 1;
+    store
+        .upsert(MIN_MS, "eurusd", std::slice::from_ref(&row))
+        .await
+        .unwrap();
+    let bars = store
+        .bars(MIN_MS, "eurusd", row.ts_us, row.ts_us + MIN_MS * 1_000)
+        .await
+        .unwrap();
+    assert_eq!(1, bars.len());
+    assert_eq!(row.close, bars[0].close);
+
+    store.drop_database().await.unwrap();
+}
+
+#[tokio::test]
+async fn tdengine_non_utc_server_keeps_utc_interval_windows() {
+    let Ok(url) = std::env::var("TDENGINE_TZ_URL") else {
+        eprintln!("TDENGINE_TZ_URL unset; skipping TDengine non-UTC interval test");
+        return;
+    };
+    let database = test_database("mdhist_tz");
+    let spec = mock_spec();
+    let config = HistoryConfig {
+        enabled: true,
+        url,
+        database: database.clone(),
+        auto_create: true,
+        keep_days: 30,
+        replica: 1,
+        vgroups: 1,
+        ..HistoryConfig::default()
+    };
+    let store = HistoryStore::new(&config).unwrap();
+    let _ = store.drop_database().await;
+    store
+        .ensure_schema(&config, std::slice::from_ref(&spec))
+        .await
+        .unwrap();
+    let zone = store.sql("SELECT timezone()").await.unwrap();
+    let zone = zone[0][0].as_str().unwrap_or_default();
+    assert!(
+        !zone.to_ascii_uppercase().contains("UTC"),
+        "TDENGINE_TZ_URL must point at a non-UTC server: {zone}"
+    );
+
+    // 2026-12-01 00:00:00Z through the last second of that UTC day.
+    let day_ms = 86_400_000u64;
+    let base_ms = 1_796_083_200_000u64;
+    let mut rows = Vec::new();
+    for (seq, offset_ms) in [
+        (1u64, 0u64),
+        (2, 30 * 60_000),
+        (3, 12 * 3_600_000),
+        (4, day_ms - 1_000),
+    ] {
+        let mut row = BarRow::new((base_ms + offset_ms) * 1_000);
+        row.apply_trade(&history_trade(seq, base_ms + offset_ms, "1.25", "1"));
+        row.sealed = true;
+        row.seq = seq;
+        rows.push(row);
+    }
+    store.upsert(MIN_MS, "eurusd", &rows).await.unwrap();
+
+    // 24h is a fixed-width UTC window even when the TDengine server itself is
+    // not UTC; a calendar `1d` query would anchor at local midnight instead.
+    let bars = store
+        .rollup(
+            day_ms,
+            MIN_MS,
+            "eurusd",
+            base_ms * 1_000,
+            (base_ms + day_ms) * 1_000,
+        )
+        .await
+        .unwrap();
+    assert_eq!(1, bars.len(), "24h rollup split at a non-UTC boundary");
+    assert_eq!(base_ms * 1_000, bars[0].ts_us);
+    let local_days = store
+        .sql(&format!(
+            "SELECT _wstart AS ts, COUNT(*) FROM bars_1m_eurusd \
+             WHERE ts >= {} AND ts < {} INTERVAL(1d)",
+            base_ms * 1_000,
+            (base_ms + day_ms) * 1_000
+        ))
+        .await
+        .unwrap();
+    assert!(
+        local_days.len() > 1,
+        "non-UTC server did not use local calendar days: {local_days:?}"
+    );
+
+    store.drop_database().await.unwrap();
 }
 
 async fn sql_post(client: &reqwest::Client, url: &str, sql: &str) -> Value {

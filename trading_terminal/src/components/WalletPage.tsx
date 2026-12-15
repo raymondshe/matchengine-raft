@@ -15,6 +15,12 @@ import type {
   DeskWalletTransfer,
 } from "../lib/types";
 import { formatAmount, formatAmountCompact } from "../lib/format";
+import {
+  displayForInfo,
+  formatSymbolPrice,
+  formatSymbolQuantity,
+  formatSymbolQuote,
+} from "../lib/symbolFormat";
 
 interface Props {
   backends: DeskBackends | null;
@@ -217,6 +223,7 @@ export function WalletPage({
   activeAssets = null,
 }: Props) {
   const wallet = useWallet(backends, userId, activeTarget, activeAssets);
+  const { symbols } = useMarketFeed();
   const [from, setFrom] = useState<DeskTransferAccount>("spot");
   const [to, setTo] = useState<DeskTransferAccount>("perp");
   const [amount, setAmount] = useState("");
@@ -228,6 +235,11 @@ export function WalletPage({
   const optionsQuote = wallet.optionsAssets?.balances[0] ?? null;
   const perpAsset = perpQuote?.asset ?? "USDT";
   const optionsAsset = optionsQuote?.asset ?? "USD";
+  const perpSymbolId = activeTarget ?? wallet.perpTarget?.id ?? null;
+  const positionDisplay = useMemo(
+    () => displayForInfo(symbols.find((entry) => entry.symbol === perpSymbolId)),
+    [symbols, perpSymbolId],
+  );
 
   // Fall back to the configured derivative account when the default target
   // is absent.
@@ -769,22 +781,22 @@ export function WalletPage({
                           {size > 0 ? "Long" : "Short"}
                         </td>
                         <td className="num mono" title={formatAmount(entry.position.size)}>
-                          {formatAmountCompact(entry.position.size)}
+                          {formatSymbolQuantity(entry.position.size.replace(/^-/, ""), positionDisplay)}
                         </td>
                         <td className="num mono" title={formatAmount(entry.position.entry_price)}>
-                          {formatAmountCompact(entry.position.entry_price)}
+                          {formatSymbolPrice(entry.position.entry_price, positionDisplay)}
                         </td>
                         <td className="num mono" title={entry.mark?.mark ? formatAmount(entry.mark.mark) : undefined}>
-                          {entry.mark?.mark ? formatAmountCompact(entry.mark.mark) : "—"}
+                          {entry.mark?.mark ? formatSymbolPrice(entry.mark.mark, positionDisplay) : "—"}
                         </td>
                         <td className="num mono" title={formatAmount(entry.position.margin)}>
-                          {formatAmountCompact(entry.position.margin)}
+                          {formatSymbolQuote(entry.position.margin, positionDisplay)}
                         </td>
                         <td className="num mono" title={formatAmount(entry.position.liquidation_price)}>
-                          {formatAmountCompact(entry.position.liquidation_price)}
+                          {formatSymbolPrice(entry.position.liquidation_price, positionDisplay)}
                         </td>
                         <td className={`num mono ${upnl === null ? "" : signClass(upnl)}`}>
-                          {upnl === null ? "—" : upnl.toFixed(4)}
+                          {upnl === null ? "—" : formatSymbolQuote(String(upnl), positionDisplay)}
                         </td>
                       </tr>
                     );

@@ -1,38 +1,94 @@
 //! Shared match-event fan-out for the desk private sockets.
 //!
-//! `/demo/api/private/stream` used to run one engine `/events` long-poll per
-//! socket. With N idle terminals that is N requests per second for the same
-//! page. `EventHub` keeps one watcher per target, a bounded recent-event ring
-//! for reconnect backfill and a local fan-out to every subscribed socket. The
-//! engine cost is therefore one long-poll per target, independent of the
-//! number of terminals.
+//! `/demo/api/private/stream` and `/demo/api/private/events` used to run one
+//! engine `/events` long-poll per socket. With N idle terminals that is N
+//! requests per second for the same page. `EventHub` keeps one watcher per
+//! target, a bounded recent-event ring for reconnect backfill and a local
+//! fan-out to every subscribed socket. The engine cost is therefore one
+//! long-poll per target, independent of the number of terminals.
 
 use std::collections::HashMap;
+use std::collections::HashSet;
 use std::collections::VecDeque;
+use std::future::Future;
+use std::pin::Pin;
 use std::sync::Arc;
 use std::sync::Mutex;
 use std::sync::atomic::AtomicU64;
 use std::sync::atomic::Ordering;
 use std::time::Duration;
+use std::time::SystemTime;
+use std::time::UNIX_EPOCH;
 
 use actix_web::web;
 use matchengine_raft::match_result::EventId;
 use matchengine_raft::match_result::MatchEvent;
+use matchengine_raft::match_result::MatchEventKind;
+use matchengine_raft::order_book::FeeAsset;
+use matchengine_raft::order_book::Fixed;
+use matchengine_raft::order_book::OrderSide;
+use matchengine_raft::order_book::OrderType;
+use matchengine_raft::order_book::TimeInForce;
+use serde_json::Value;
 use serde_json::json;
-use tokio::sync::mpsc;
 
+use crate::freeze::Product;
+use crate::private_assets::AssetHub;
+use crate::private_limits::DeskSocketTx;
+use crate::state::ApiError;
 use crate::state::DemoApp;
+use crate::state::EngineBackend;
+use crate::state::EventsPage;
+use crate::state::StreamOrder;
 
 const WAIT_MS: u64 = 1_000;
 const PAGE_LIMIT: usize = 1_000;
 const RECENT_LIMIT: usize = 4_096;
+/// Bounded look-back window used to hydrate a fresh watcher/terminal with the
+/// current user's recent fills/events. Expressing the start as a log-index
+/// floor lets the engine's existing cursor API return a recent slice without a
+/// wire change; the 500-event cap keeps order-owner resolution cheap.
+const PREFILL_LOG_WINDOW: u64 = 256;
+const PREFILL_LIMIT: usize = 200;
+const PREFILL_MAX_PAGES: usize = 2;
 const ERROR_RETRY: Duration = Duration::from_millis(500);
+/// Internal cursor for a target whose engine window was empty at subscribe
+/// time. It is never sent to clients; the next event page advances it.
+const FRESH_EVENT_CURSOR: EventId = EventId {
+    log_index: 0,
+    ordinal: 0,
+};
+
+fn public_cursor(cursor: Option<EventId>) -> Option<EventId> {
+    cursor.filter(|cursor| *cursor != FRESH_EVENT_CURSOR)
+}
+
+type BoxFuture<T> = Pin<Box<dyn Future<Output = T> + Send + 'static>>;
+type EventFetch = Arc<
+    dyn Fn(String, Option<EventId>, usize, u64) -> BoxFuture<Result<EventsPage, ApiError>>
+        + Send
+        + Sync,
+>;
+
+struct Subscriber {
+    user_id: u64,
+    tx: DeskSocketTx,
+}
+
+/// One retained event plus the users whose orders it touches. Fills belong to
+/// both the taker and the maker; other events belong to the order's owner.
+/// Backfill and live fan-out use this to keep each socket's Fills & Events
+/// feed scoped to its current user.
+struct RecentEvent {
+    event: MatchEvent,
+    users: Vec<u64>,
+}
 
 #[derive(Default)]
 struct TargetState {
-    subscribers: HashMap<u64, mpsc::Sender<String>>,
+    subscribers: HashMap<u64, Subscriber>,
     /// Bounded event ring for a reconnect whose cursor is still in range.
-    recent: VecDeque<MatchEvent>,
+    recent: VecDeque<RecentEvent>,
     /// Last event broadcast to the target, the next watcher cursor.
     cursor: Option<EventId>,
     /// The engine's retained-window oldest event, used to detect a trim.
@@ -46,20 +102,49 @@ struct HubInner {
     targets: HashMap<String, TargetState>,
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct EventHubStats {
+    pub targets: usize,
+    pub watching: usize,
+    pub subscribers: usize,
+}
+
 /// Shared match-event watcher. One instance per BFF process.
 pub struct EventHub {
-    app: web::Data<DemoApp>,
+    fetch: EventFetch,
+    app: Option<web::Data<DemoApp>>,
+    assets: Option<Arc<AssetHub>>,
     inner: Mutex<HubInner>,
     next: AtomicU64,
 }
 
 impl EventHub {
-    pub fn new(app: web::Data<DemoApp>) -> Arc<Self> {
+    pub fn new(app: web::Data<DemoApp>, assets: Option<Arc<AssetHub>>) -> Arc<Self> {
+        let fetch_app = app.clone();
+        let fetch: EventFetch = Arc::new(move |target, after, limit, wait_ms| {
+            let app = fetch_app.clone();
+            Box::pin(async move { app.events_with_wait(&target, after, limit, wait_ms).await })
+        });
+        Self::with_parts(fetch, Some(app), assets)
+    }
+
+    fn with_parts(
+        fetch: EventFetch,
+        app: Option<web::Data<DemoApp>>,
+        assets: Option<Arc<AssetHub>>,
+    ) -> Arc<Self> {
         Arc::new(Self {
+            fetch,
             app,
+            assets,
             inner: Mutex::new(HubInner::default()),
             next: AtomicU64::new(1),
         })
+    }
+
+    #[cfg(test)]
+    fn with_fetch(fetch: EventFetch, assets: Option<Arc<AssetHub>>) -> Arc<Self> {
+        Self::with_parts(fetch, None, assets)
     }
 
     /// Registers a socket and returns `(target, id, start_watcher)`. The caller
@@ -68,9 +153,10 @@ impl EventHub {
     pub fn subscribe(
         &self,
         target: String,
+        user_id: u64,
         after: Option<EventId>,
         limit: usize,
-        tx: mpsc::Sender<String>,
+        tx: DeskSocketTx,
     ) -> (String, u64, bool) {
         let id = self.next.fetch_add(1, Ordering::Relaxed);
         let mut inner = self.inner.lock().unwrap_or_else(|p| p.into_inner());
@@ -81,11 +167,13 @@ impl EventHub {
         if state.cursor.is_none() {
             state.cursor = after;
         }
-        let backfill = backfill(state, &target, after, limit.clamp(1, PAGE_LIMIT));
-        if let Some(frame) = backfill {
-            let _ = tx.try_send(frame);
+        let backfill = backfill(state, &target, user_id, after, limit.clamp(1, PAGE_LIMIT));
+        for frame in backfill {
+            if !tx.send(frame) {
+                tx.overload();
+            }
         }
-        state.subscribers.insert(id, tx);
+        state.subscribers.insert(id, Subscriber { user_id, tx });
         let start = !state.watching;
         if start {
             state.watching = true;
@@ -99,18 +187,58 @@ impl EventHub {
             state.subscribers.remove(&id);
         }
     }
+
+    pub fn stats(&self) -> EventHubStats {
+        let inner = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+        EventHubStats {
+            targets: inner.targets.len(),
+            watching: inner
+                .targets
+                .values()
+                .filter(|state| state.watching)
+                .count(),
+            subscribers: inner
+                .targets
+                .values()
+                .map(|state| state.subscribers.len())
+                .sum(),
+        }
+    }
+}
+
+fn events_frame(
+    target: &str,
+    events: Vec<MatchEvent>,
+    next_after: Option<EventId>,
+    oldest: Option<EventId>,
+    last: Option<EventId>,
+) -> String {
+    json!({
+        "type": "events",
+        "data": {
+            "schema_version": crate::state::SCHEMA_VERSION,
+            "target": target,
+            "events": events,
+            "next_after": next_after,
+            "oldest_event_id": oldest,
+            "last_event_id": last,
+            "has_more": false,
+        },
+    })
+    .to_string()
 }
 
 fn backfill(
     state: &TargetState,
     target: &str,
+    user_id: u64,
     after: Option<EventId>,
     limit: usize,
-) -> Option<String> {
-    let last = state.cursor;
+) -> Vec<String> {
+    let last = public_cursor(state.cursor);
     let oldest = state.oldest;
     let Some(after) = after else {
-        return Some(
+        let mut frames = vec![
             json!({
                 "type": "resync",
                 "data": {
@@ -120,13 +248,30 @@ fn backfill(
                 },
             })
             .to_string(),
-        );
+        ];
+        // Hydrate a fresh socket with this user's recent events from the
+        // shared ring so Fills & Events is immediately populated instead of
+        // starting blank until the next trade.
+        let mut recent: Vec<MatchEvent> = state
+            .recent
+            .iter()
+            .filter(|entry| entry.users.contains(&user_id))
+            .map(|entry| entry.event)
+            .collect();
+        if recent.len() > limit {
+            recent.drain(..recent.len() - limit);
+        }
+        if !recent.is_empty() {
+            let next_after = last.or_else(|| recent.last().map(|event| event.event_id));
+            frames.push(events_frame(target, recent, next_after, oldest, last));
+        }
+        return frames;
     };
-    let buffered_oldest = state.recent.front().map(|event| event.event_id);
+    let buffered_oldest = state.recent.front().map(|entry| entry.event.event_id);
     if oldest.is_some_and(|oldest| after < oldest)
         || buffered_oldest.is_some_and(|buffer_oldest| after < buffer_oldest)
     {
-        return Some(
+        return vec![
             json!({
                 "type": "resync",
                 "data": {
@@ -136,19 +281,19 @@ fn backfill(
                 },
             })
             .to_string(),
-        );
+        ];
     }
     let events: Vec<MatchEvent> = state
         .recent
         .iter()
-        .filter(|event| event.event_id > after)
-        .copied()
+        .filter(|entry| entry.users.contains(&user_id) && entry.event.event_id > after)
+        .map(|entry| entry.event)
         .collect();
     // Never truncate a backfill: the client has no follow-up request for the
     // omitted middle. A cursor that needs more than the configured page is
     // resynced to the tail instead.
     if events.len() > limit {
-        return Some(
+        return vec![
             json!({
                 "type": "resync",
                 "data": {
@@ -158,7 +303,7 @@ fn backfill(
                 },
             })
             .to_string(),
-        );
+        ];
     }
     // A reconnect can carry a cursor that is ahead of this process's watcher
     // (for example after a BFF restart). Never move the client cursor back.
@@ -166,20 +311,82 @@ fn backfill(
         Some(last) if last >= after => Some(last),
         _ => Some(after),
     };
-    Some(
-        json!({
-            "type": "events",
-            "data": {
-                "target": target,
-                "events": events,
-                "next_after": next_after,
-                "oldest_event_id": oldest,
-                "last_event_id": last,
-                "has_more": false,
-            },
+    vec![events_frame(target, events, next_after, oldest, last)]
+}
+
+async fn hydrate_recent(
+    hub: web::Data<EventHub>,
+    target: String,
+    last: EventId,
+    subscribed_users: HashSet<u64>,
+) {
+    // Drain forward to the probe tail (bounded pages) and keep the newest
+    // PREFILL_LIMIT events; a fixed look-back can hold more than one page on
+    // a busy market, and truncating the front would otherwise omit the most
+    // recent fills/events.
+    let start = EventId {
+        log_index: last.log_index.saturating_sub(PREFILL_LOG_WINDOW),
+        ordinal: 0,
+    };
+    let mut history_events: Vec<MatchEvent> = Vec::new();
+    let mut fetch_cursor = Some(start);
+    for _ in 0..PREFILL_MAX_PAGES {
+        let Ok(history) = hub.fetch.clone()(target.clone(), fetch_cursor, PREFILL_LIMIT, 0).await
+        else {
+            break;
+        };
+        let mut page_last = None;
+        for event in history.events {
+            if event.event_id > last {
+                break;
+            }
+            page_last = Some(event.event_id);
+            history_events.push(event);
+        }
+        let Some(page_last) = page_last else {
+            break;
+        };
+        if page_last >= last {
+            break;
+        }
+        fetch_cursor = Some(page_last);
+    }
+    if history_events.len() > PREFILL_LIMIT {
+        let excess = history_events.len() - PREFILL_LIMIT;
+        history_events.drain(..excess);
+    }
+    if history_events.is_empty() {
+        return;
+    }
+    let normalized = normalize_events(&hub, &target, &history_events, &subscribed_users).await;
+    let mut inner = hub.inner.lock().unwrap_or_else(|p| p.into_inner());
+    let Some(state) = inner.targets.get_mut(&target) else {
+        return;
+    };
+    let history: Vec<RecentEvent> = history_events
+        .iter()
+        .enumerate()
+        .map(|(index, event)| RecentEvent {
+            event: *event,
+            users: normalized.owners.get(index).cloned().unwrap_or_default(),
         })
-        .to_string(),
-    )
+        .collect();
+    // History precedes any live events the watcher has already appended.
+    let live = std::mem::take(&mut state.recent);
+    state.recent.extend(history);
+    state.recent.extend(live);
+    while state.recent.len() > RECENT_LIMIT {
+        state.recent.pop_front();
+    }
+    let tail = public_cursor(state.cursor);
+    let oldest = state.oldest;
+    for (user, events) in normalized.events_by_user {
+        if events.is_empty() {
+            continue;
+        }
+        let frame = events_frame(&target, events, tail, oldest, tail);
+        send_to_user(state, user, &frame);
+    }
 }
 
 /// Watches one target until it has no subscribers. The caller spawns this from
@@ -203,30 +410,198 @@ pub async fn watch(hub: web::Data<EventHub>, target: String) {
             }
             continue;
         }
-        match hub
-            .app
-            .events_with_wait(&target, cursor, PAGE_LIMIT, WAIT_MS)
-            .await
-        {
+        // A fresh target has no cursor yet. Establish the retained tail with a
+        // one-event probe instead of replaying the whole retained window.
+        if cursor.is_none() {
+            match hub.fetch.clone()(target.clone(), None, 1, 0).await {
+                Ok(page) => {
+                    let last_event_id = page.last_event_id;
+                    let subscribed_users: HashSet<u64> = {
+                        let mut inner = hub.inner.lock().unwrap_or_else(|p| p.into_inner());
+                        let Some(state) = inner.targets.get_mut(&target) else {
+                            return;
+                        };
+                        state.oldest = page.oldest_event_id;
+                        state.cursor = Some(last_event_id.unwrap_or(FRESH_EVENT_CURSOR));
+                        state.last_error = None;
+                        let frame = json!({
+                            "type": "resync",
+                            "data": {
+                                "reason": "tail",
+                                "last_event_id": last_event_id,
+                                "oldest_event_id": page.oldest_event_id,
+                            },
+                        })
+                        .to_string();
+                        send_to_subscribers(state, &frame);
+                        state
+                            .subscribers
+                            .values()
+                            .map(|subscriber| subscriber.user_id)
+                            .collect()
+                    };
+                    // Hydrate a fresh watcher with the current user's recent
+                    // fills/events from the engine's retained tail. Run it off
+                    // the watcher task: resolving order owners is a sequence of
+                    // engine/ledger reads and must not stall live event pages.
+                    if let Some(last) = last_event_id {
+                        let hub = hub.clone();
+                        let target = target.clone();
+                        tokio::spawn(async move {
+                            hydrate_recent(hub, target, last, subscribed_users).await;
+                        });
+                    }
+                }
+                Err(error) => {
+                    let message = format!("{}: {}", error.kind, error.message);
+                    {
+                        let mut inner = hub.inner.lock().unwrap_or_else(|p| p.into_inner());
+                        let Some(state) = inner.targets.get_mut(&target) else {
+                            return;
+                        };
+                        if state.last_error.as_deref() != Some(message.as_str()) {
+                            let frame = json!({
+                                "type": "error",
+                                "error": {"kind": error.kind, "message": error.message},
+                            })
+                            .to_string();
+                            send_to_subscribers(state, &frame);
+                            state.last_error = Some(message);
+                        }
+                    }
+                    tokio::time::sleep(ERROR_RETRY).await;
+                }
+            }
+            continue;
+        }
+        match hub.fetch.clone()(target.clone(), cursor, PAGE_LIMIT, WAIT_MS).await {
             Ok(page) => {
-                let mut inner = hub.inner.lock().unwrap_or_else(|p| p.into_inner());
-                let Some(state) = inner.targets.get_mut(&target) else {
-                    return;
+                let subscribed_users: HashSet<u64> = {
+                    let mut inner = hub.inner.lock().unwrap_or_else(|p| p.into_inner());
+                    let Some(state) = inner.targets.get_mut(&target) else {
+                        return;
+                    };
+                    state.oldest = page.oldest_event_id;
+                    state.last_error = None;
+                    if cursor.is_some_and(|cursor| {
+                        cursor != FRESH_EVENT_CURSOR
+                            && page.oldest_event_id.is_some_and(|oldest| cursor < oldest)
+                    }) {
+                        // The watcher fell behind retention. Skip the page and
+                        // resync every subscriber to the retained tail; the
+                        // terminal reconciles with `/demo/api/state` on resync.
+                        state.recent.clear();
+                        state.cursor = Some(
+                            page.last_event_id
+                                .or(public_cursor(cursor))
+                                .unwrap_or(FRESH_EVENT_CURSOR),
+                        );
+                        let frame = json!({
+                            "type": "resync",
+                            "data": {
+                                "reason": "trimmed",
+                                "last_event_id": public_cursor(state.cursor),
+                                "oldest_event_id": state.oldest,
+                            },
+                        })
+                        .to_string();
+                        send_to_subscribers(state, &frame);
+                        drop(inner);
+                        if let Some(assets) = &hub.assets {
+                            assets.refresh_target(&target);
+                        }
+                        continue;
+                    }
+                    if !page.events.is_empty() {
+                        // Continue from the page's own cursor so a burst larger
+                        // than one page is drained without skipping the middle.
+                        state.cursor = page
+                            .next_after
+                            .or_else(|| page.events.last().map(|event| event.event_id));
+                    }
+                    state
+                        .subscribers
+                        .values()
+                        .map(|subscriber| subscriber.user_id)
+                        .collect()
                 };
-                state.oldest = page.oldest_event_id;
-                if let Some(last) = page.last_event_id {
-                    state.cursor = Some(last);
-                }
-                for event in &page.events {
-                    state.recent.push_back(*event);
-                }
-                while state.recent.len() > RECENT_LIMIT {
-                    state.recent.pop_front();
-                }
-                state.last_error = None;
                 if !page.events.is_empty() {
-                    let frame = json!({"type": "events", "data": page}).to_string();
-                    send_to_subscribers(state, &frame);
+                    let normalized =
+                        normalize_events(&hub, &target, &page.events, &subscribed_users).await;
+                    let mut inner = hub.inner.lock().unwrap_or_else(|p| p.into_inner());
+                    let Some(state) = inner.targets.get_mut(&target) else {
+                        return;
+                    };
+                    for (index, event) in page.events.iter().enumerate() {
+                        let users = normalized.owners.get(index).cloned().unwrap_or_default();
+                        state.recent.push_back(RecentEvent {
+                            event: *event,
+                            users,
+                        });
+                    }
+                    while state.recent.len() > RECENT_LIMIT {
+                        state.recent.pop_front();
+                    }
+                    // Send normalized order frames before the events page so
+                    // the terminal records the patched order sequence before
+                    // its fallback event handler evaluates the page.
+                    let NormalizedEvents {
+                        updates,
+                        events_by_user,
+                        perp_users,
+                        owners: _,
+                        broadcast_all,
+                    } = normalized;
+                    if broadcast_all {
+                        for (user, frames) in updates {
+                            for frame in frames {
+                                send_to_user(state, user, &frame);
+                            }
+                        }
+                        let frame = json!({"type": "events", "data": &page}).to_string();
+                        send_to_subscribers(state, &frame);
+                    } else {
+                        for (user, frames) in updates {
+                            for frame in frames {
+                                send_to_user(state, user, &frame);
+                            }
+                        }
+                        for (user, events) in events_by_user {
+                            if events.is_empty() {
+                                continue;
+                            }
+                            let frame = user_events_frame(&page, events);
+                            send_to_user(state, user, &frame);
+                        }
+                    }
+                    drop(inner);
+                    for user in perp_users {
+                        let hub = hub.clone();
+                        let target = target.clone();
+                        tokio::spawn(async move {
+                            // The perp ledger ingestor applies the same engine
+                            // events asynchronously; give it a moment to commit
+                            // before reading the fresh account snapshot.
+                            tokio::time::sleep(Duration::from_millis(150)).await;
+                            let Some(app) = hub.app.as_ref() else {
+                                return;
+                            };
+                            let Ok(backend) = app.backend(&target) else {
+                                return;
+                            };
+                            let Some(account) = backend.stream_perp_account_update(user).await
+                            else {
+                                return;
+                            };
+                            let mut inner = hub.inner.lock().unwrap_or_else(|p| p.into_inner());
+                            if let Some(state) = inner.targets.get_mut(&target) {
+                                send_to_user(state, user, &account.to_string());
+                            }
+                        });
+                    }
+                    if let Some(assets) = &hub.assets {
+                        assets.refresh_target(&target);
+                    }
                 }
             }
             Err(error) => {
@@ -252,14 +627,803 @@ pub async fn watch(hub: web::Data<EventHub>, target: String) {
     }
 }
 
+fn user_events_frame(page: &EventsPage, events: Vec<MatchEvent>) -> String {
+    json!({
+        "type": "events",
+        "data": {
+            "schema_version": page.schema_version,
+            "target": page.target,
+            "product": page.product,
+            "events": events,
+            "next_after": page.next_after,
+            "oldest_event_id": page.oldest_event_id,
+            "last_event_id": page.last_event_id,
+            "has_more": page.has_more,
+        },
+    })
+    .to_string()
+}
+
 fn send_to_subscribers(state: &mut TargetState, frame: &str) {
     let mut failed = Vec::new();
-    for (id, tx) in state.subscribers.iter() {
-        if tx.try_send(frame.to_string()).is_err() {
+    for (id, subscriber) in state.subscribers.iter() {
+        if !subscriber.tx.send(frame.to_string()) {
+            subscriber.tx.overload();
             failed.push(*id);
         }
     }
     for id in failed {
         state.subscribers.remove(&id);
+    }
+}
+
+/// Send one frame only to sockets belonging to `user_id`.
+fn send_to_user(state: &mut TargetState, user_id: u64, frame: &str) {
+    let mut failed = Vec::new();
+    for (id, subscriber) in state.subscribers.iter() {
+        if subscriber.user_id == user_id && !subscriber.tx.send(frame.to_string()) {
+            subscriber.tx.overload();
+            failed.push(*id);
+        }
+    }
+    for id in failed {
+        state.subscribers.remove(&id);
+    }
+}
+
+fn now_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |value| value.as_millis() as u64)
+}
+
+async fn order_context(
+    backend: &EngineBackend,
+    sequence: u64,
+    cache: &mut HashMap<u64, Option<StreamOrder>>,
+) -> Option<StreamOrder> {
+    if let Some(order) = cache.get(&sequence) {
+        return order.clone();
+    }
+    let order = backend.stream_order(sequence).await;
+    cache.insert(sequence, order.clone());
+    order
+}
+
+fn fee_code(event: &MatchEvent, is_maker: bool, base: &str, quote: &str) -> String {
+    let asset = if is_maker {
+        event.maker_fee_asset
+    } else {
+        event.taker_fee_asset
+    };
+    match asset {
+        Some(FeeAsset::Base) => base.to_string(),
+        Some(FeeAsset::Quote) => quote.to_string(),
+        None => String::new(),
+    }
+}
+
+fn side_label(side: OrderSide) -> &'static str {
+    match side {
+        OrderSide::Buy => "BUY",
+        OrderSide::Sell => "SELL",
+    }
+}
+
+fn opposite(side: OrderSide) -> OrderSide {
+    match side {
+        OrderSide::Buy => OrderSide::Sell,
+        OrderSide::Sell => OrderSide::Buy,
+    }
+}
+
+/// View a fill from the maker's side: the maker's own sequence is the primary
+/// order, the counterparty is the taker, and the side is flipped.
+fn maker_event(event: &MatchEvent) -> MatchEvent {
+    let mut view = *event;
+    if let Some(maker_sequence) = event.counterparty_sequence {
+        view.order_sequence = maker_sequence;
+        view.counterparty_sequence = Some(event.order_sequence);
+    }
+    view.side = opposite(event.side);
+    view
+}
+
+fn order_type_label(order: &StreamOrder) -> &'static str {
+    match order.engine_order.live {
+        OrderType::Limit => "LIMIT",
+        OrderType::Market => "MARKET",
+    }
+}
+
+fn tif_label(tif: TimeInForce) -> &'static str {
+    match tif {
+        TimeInForce::Gtc => "GTC",
+        TimeInForce::Ioc => "IOC",
+        TimeInForce::Fok => "FOK",
+        TimeInForce::Gtd(_) => "GTD",
+        TimeInForce::Day => "DAY",
+    }
+}
+
+fn execution_and_status(
+    product: Product,
+    event: &MatchEvent,
+    order: &StreamOrder,
+    cumulative: Fixed,
+) -> (&'static str, &'static str) {
+    match event.kind {
+        MatchEventKind::Fill => {
+            let filled = cumulative >= order.volume || order.remaining <= Fixed::ZERO;
+            ("TRADE", if filled { "FILLED" } else { "PARTIALLY_FILLED" })
+        }
+        MatchEventKind::Rested => ("NEW", "NEW"),
+        MatchEventKind::Cancelled => ("CANCELED", "CANCELED"),
+        MatchEventKind::Expired => ("EXPIRED", "EXPIRED"),
+        MatchEventKind::Rejected => ("REJECTED", "REJECTED"),
+        MatchEventKind::Amended => (
+            match product {
+                Product::Spot => "REPLACED",
+                _ => "AMENDMENT",
+            },
+            "NEW",
+        ),
+        MatchEventKind::Triggered => ("NEW", "NEW"),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn order_update_frame(
+    product: Product,
+    symbol: &str,
+    event: &MatchEvent,
+    order: &StreamOrder,
+    sequence: u64,
+    side: OrderSide,
+    is_maker: bool,
+    base: &str,
+    quote: &str,
+    now: u64,
+) -> Value {
+    let is_fill = event.kind == MatchEventKind::Fill;
+    let fill_qty = if is_fill { event.volume } else { Fixed::ZERO };
+    let fill_price = if is_fill { event.price } else { Fixed::ZERO };
+    let cumulative = if is_fill {
+        order.filled_volume.max(fill_qty)
+    } else {
+        order.filled_volume
+    };
+    let (execution, status) = execution_and_status(product, event, order, cumulative);
+    let fee = if is_fill {
+        if is_maker {
+            event.maker_fee
+        } else {
+            event.taker_fee
+        }
+    } else {
+        Fixed::ZERO
+    };
+    let fee_asset = fee_code(event, is_maker, base, quote);
+    let trade_id = event
+        .event_id
+        .log_index
+        .saturating_mul(1_000_000)
+        .saturating_add(u64::from(event.event_id.ordinal));
+    let reason = event
+        .reason
+        .map(|reason| format!("{reason:?}"))
+        .unwrap_or_default();
+    let desc = json!({
+        "s": symbol,
+        "c": order.client_key.to_string(),
+        "S": side_label(side),
+        "o": order_type_label(order),
+        "f": tif_label(order.engine_order.tif),
+        "q": order.volume,
+        "p": order.price,
+        "ap": if is_fill { fill_price } else { Fixed::ZERO },
+        "sp": order.engine_order.stop_price,
+        "x": execution,
+        "X": status,
+        "r": reason,
+        "i": sequence,
+        "l": fill_qty,
+        "z": cumulative,
+        "L": fill_price,
+        "n": fee,
+        "N": fee_asset,
+        "T": now,
+        "t": trade_id,
+        "O": order.engine_order.timestamp,
+        "Z": order.price * cumulative,
+        "Q": fill_price * fill_qty,
+        "m": is_maker,
+        "R": order.reduce_only,
+        "prev": event.previous_sequence,
+        "remaining": order.remaining,
+        "seq": order.engine_sequence_placeholder(sequence),
+    });
+    match product {
+        Product::Perpetual => json!({
+            "e": "ORDER_TRADE_UPDATE",
+            "E": now,
+            "T": now,
+            "o": desc,
+        }),
+        _ => {
+            let mut frame = desc;
+            if let Some(object) = frame.as_object_mut() {
+                object.insert("e".to_string(), json!("executionReport"));
+                object.insert("E".to_string(), json!(now));
+            }
+            frame
+        }
+    }
+}
+
+impl StreamOrder {
+    fn engine_sequence_placeholder(&self, sequence: u64) -> u64 {
+        sequence
+    }
+}
+
+struct NormalizedEvents {
+    updates: HashMap<u64, Vec<String>>,
+    events_by_user: HashMap<u64, Vec<MatchEvent>>,
+    perp_users: HashSet<u64>,
+    owners: Vec<Vec<u64>>,
+    /// Test-only hubs without a backend preserve the old all-subscriber page
+    /// so the fan-out tests can exercise the socket/watcher layer.
+    broadcast_all: bool,
+}
+
+fn broadcast_normalized(
+    events: &[MatchEvent],
+    subscribed_users: &HashSet<u64>,
+) -> NormalizedEvents {
+    let users: Vec<u64> = subscribed_users.iter().copied().collect();
+    NormalizedEvents {
+        updates: HashMap::new(),
+        events_by_user: HashMap::new(),
+        perp_users: HashSet::new(),
+        owners: vec![users; events.len()],
+        broadcast_all: true,
+    }
+}
+
+fn push_user_event(
+    events_by_user: &mut HashMap<u64, Vec<MatchEvent>>,
+    subscribed_users: &HashSet<u64>,
+    event: MatchEvent,
+    user: u64,
+    seen: &mut Vec<u64>,
+) {
+    if seen.contains(&user) {
+        return;
+    }
+    seen.push(user);
+    if subscribed_users.contains(&user) {
+        events_by_user.entry(user).or_default().push(event);
+    }
+}
+
+async fn normalize_events(
+    hub: &EventHub,
+    target: &str,
+    events: &[MatchEvent],
+    subscribed_users: &HashSet<u64>,
+) -> NormalizedEvents {
+    let Some(app) = hub.app.as_ref() else {
+        return broadcast_normalized(events, subscribed_users);
+    };
+    let Ok(backend) = app.backend(target) else {
+        return broadcast_normalized(events, subscribed_users);
+    };
+    let product = backend.product;
+    let symbol = backend.public_id();
+    let (base, quote) = backend.stream_asset_codes().await.unwrap_or_default();
+    let now = now_ms();
+    let mut contexts: HashMap<u64, Option<StreamOrder>> = HashMap::new();
+    let mut updates: HashMap<u64, Vec<String>> = HashMap::new();
+    let mut events_by_user: HashMap<u64, Vec<MatchEvent>> = HashMap::new();
+    let mut perp_users: HashSet<u64> = HashSet::new();
+    let mut owners: Vec<Vec<u64>> = Vec::with_capacity(events.len());
+
+    for event in events {
+        let mut seen_users: Vec<u64> = Vec::new();
+        if event.kind == MatchEventKind::Fill {
+            if let Some(order) = order_context(&backend, event.order_sequence, &mut contexts).await
+            {
+                let user = order.user;
+                let subscribed = subscribed_users.contains(&user);
+                if subscribed {
+                    push_user_event(
+                        &mut events_by_user,
+                        subscribed_users,
+                        *event,
+                        user,
+                        &mut seen_users,
+                    );
+                    let frame = order_update_frame(
+                        product,
+                        &symbol,
+                        event,
+                        &order,
+                        event.order_sequence,
+                        event.side,
+                        false,
+                        &base,
+                        &quote,
+                        now,
+                    );
+                    updates.entry(user).or_default().push(frame.to_string());
+                    if product == Product::Perpetual {
+                        perp_users.insert(user);
+                    }
+                } else if !seen_users.contains(&user) {
+                    seen_users.push(user);
+                }
+            }
+            if let Some(counterparty) = event.counterparty_sequence
+                && let Some(order) = order_context(&backend, counterparty, &mut contexts).await
+            {
+                let user = order.user;
+                let subscribed = subscribed_users.contains(&user);
+                if subscribed {
+                    push_user_event(
+                        &mut events_by_user,
+                        subscribed_users,
+                        maker_event(event),
+                        user,
+                        &mut seen_users,
+                    );
+                    let frame = order_update_frame(
+                        product,
+                        &symbol,
+                        event,
+                        &order,
+                        counterparty,
+                        opposite(event.side),
+                        true,
+                        &base,
+                        &quote,
+                        now,
+                    );
+                    updates.entry(user).or_default().push(frame.to_string());
+                    if product == Product::Perpetual {
+                        perp_users.insert(user);
+                    }
+                } else if !seen_users.contains(&user) {
+                    seen_users.push(user);
+                }
+            }
+        } else {
+            // An amended event can carry the new sequence before the ledger's
+            // binding update is visible; fall back to the previous sequence.
+            let mut resolved = order_context(&backend, event.order_sequence, &mut contexts).await;
+            if resolved.is_none()
+                && let Some(previous) = event.previous_sequence
+            {
+                resolved = order_context(&backend, previous, &mut contexts).await;
+            }
+            if let Some(order) = resolved {
+                let user = order.user;
+                if subscribed_users.contains(&user) {
+                    push_user_event(
+                        &mut events_by_user,
+                        subscribed_users,
+                        *event,
+                        user,
+                        &mut seen_users,
+                    );
+                    let frame = order_update_frame(
+                        product,
+                        &symbol,
+                        event,
+                        &order,
+                        event.order_sequence,
+                        event.side,
+                        false,
+                        &base,
+                        &quote,
+                        now,
+                    );
+                    updates.entry(user).or_default().push(frame.to_string());
+                    if product == Product::Perpetual {
+                        perp_users.insert(user);
+                    }
+                } else if !seen_users.contains(&user) {
+                    seen_users.push(user);
+                }
+            }
+        }
+        owners.push(seen_users);
+    }
+
+    NormalizedEvents {
+        updates,
+        events_by_user,
+        perp_users,
+        owners,
+        broadcast_all: false,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::Arc;
+    use std::sync::Mutex;
+    use std::sync::atomic::AtomicUsize;
+
+    use matchengine_raft::order_book::MatchErrors;
+    use matchengine_raft::order_book::VolumeUnit;
+
+    use crate::freeze::Product;
+    use crate::private_limits::DeskSocketTx;
+
+    fn event(log_index: u64, sequence: u64) -> MatchEvent {
+        MatchEvent {
+            event_id: EventId {
+                log_index,
+                ordinal: 0,
+            },
+            kind: MatchEventKind::Rested,
+            order_sequence: sequence,
+            side: OrderSide::Buy,
+            counterparty_sequence: None,
+            previous_sequence: None,
+            price: Fixed::from_units(100),
+            volume: Fixed::from_units(1),
+            quote_volume: Fixed::ZERO,
+            volume_unit: VolumeUnit::Base,
+            taker_fee_asset: None,
+            maker_fee_asset: None,
+            taker_fee: Fixed::ZERO,
+            maker_fee: Fixed::ZERO,
+            error: MatchErrors::default(),
+            reason: None,
+        }
+    }
+
+    fn page(
+        events: Vec<MatchEvent>,
+        next_after: Option<EventId>,
+        oldest: Option<EventId>,
+        last: Option<EventId>,
+        has_more: bool,
+    ) -> EventsPage {
+        EventsPage {
+            schema_version: crate::state::SCHEMA_VERSION,
+            target: "gbpusd".to_string(),
+            product: Product::Spot,
+            events,
+            next_after,
+            oldest_event_id: oldest,
+            last_event_id: last,
+            has_more,
+        }
+    }
+
+    fn id(log_index: u64) -> EventId {
+        EventId {
+            log_index,
+            ordinal: 0,
+        }
+    }
+
+    struct Mock {
+        pages: Mutex<std::collections::VecDeque<EventsPage>>,
+        calls: AtomicUsize,
+        inflight: AtomicUsize,
+        peak_inflight: AtomicUsize,
+    }
+
+    impl Mock {
+        fn new(pages: Vec<EventsPage>) -> Arc<Self> {
+            Arc::new(Self {
+                pages: Mutex::new(pages.into()),
+                calls: AtomicUsize::new(0),
+                inflight: AtomicUsize::new(0),
+                peak_inflight: AtomicUsize::new(0),
+            })
+        }
+
+        fn fetch(self: &Arc<Self>) -> EventFetch {
+            let state = self.clone();
+            Arc::new(move |_target, after, limit, wait_ms| {
+                state.calls.fetch_add(1, Ordering::Relaxed);
+                let current = state.inflight.fetch_add(1, Ordering::Relaxed) + 1;
+                state.peak_inflight.fetch_max(current, Ordering::Relaxed);
+                // The watcher's bounded history hydration probe has its own
+                // dedicated page size; keep it empty so the scripted live
+                // pages below are delivered by the normal long-poll.
+                let queued = if limit == PREFILL_LIMIT {
+                    None
+                } else {
+                    state
+                        .pages
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner())
+                        .pop_front()
+                };
+                let state = state.clone();
+                Box::pin(async move {
+                    let result = match queued {
+                        Some(page) => Ok(page),
+                        None => {
+                            if wait_ms > 0 {
+                                tokio::time::sleep(Duration::from_millis(500)).await;
+                            }
+                            Ok(page(Vec::new(), after, Some(id(0)), after, false))
+                        }
+                    };
+                    state.inflight.fetch_sub(1, Ordering::Relaxed);
+                    result
+                })
+            })
+        }
+    }
+
+    fn parse_events(frame: &str) -> Vec<MatchEvent> {
+        let value: Value = serde_json::from_str(frame).unwrap();
+        let events = value["data"]["events"]
+            .as_array()
+            .cloned()
+            .unwrap_or_default();
+        events
+            .into_iter()
+            .map(|event| serde_json::from_value(event).unwrap())
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn one_watcher_fans_a_page_to_one_thousand_desk_sockets() {
+        let mock = Mock::new(vec![page(
+            vec![event(3, 10), event(4, 11)],
+            Some(id(4)),
+            Some(id(1)),
+            Some(id(4)),
+            false,
+        )]);
+        let hub = EventHub::with_fetch(mock.fetch(), None);
+        let mut inboxes = Vec::with_capacity(1_000);
+        for index in 0..1_000u64 {
+            let (tx, inbox) = DeskSocketTx::channel(8);
+            hub.subscribe("gbpusd".to_string(), index % 7 + 1, Some(id(2)), 500, tx);
+            inboxes.push(inbox);
+        }
+        let watch_hub = web::Data::from(hub.clone());
+        let watcher = tokio::spawn(async move {
+            watch(watch_hub, "gbpusd".to_string()).await;
+        });
+        for inbox in &mut inboxes {
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+            loop {
+                let frame = tokio::time::timeout_at(deadline, inbox.frames.recv())
+                    .await
+                    .expect("all 1000 sockets receive the page")
+                    .expect("socket queue open");
+                let events = parse_events(&frame);
+                if events.is_empty() {
+                    continue;
+                }
+                let ids: Vec<u64> = events
+                    .iter()
+                    .map(|event| event.event_id.log_index)
+                    .collect();
+                assert_eq!(ids, vec![3, 4]);
+                break;
+            }
+        }
+        assert!(mock.pages.lock().unwrap().is_empty());
+        assert_eq!(mock.peak_inflight.load(Ordering::Relaxed), 1);
+        assert!(
+            mock.calls.load(Ordering::Relaxed) <= 2,
+            "one shared watcher, not one per socket: {} calls",
+            mock.calls.load(Ordering::Relaxed)
+        );
+        watcher.abort();
+        assert_eq!(hub.stats().subscribers, 1_000);
+    }
+
+    #[tokio::test]
+    async fn target_with_no_events_waits_instead_of_spinning() {
+        let mock = Mock::new(Vec::new());
+        let hub = EventHub::with_fetch(mock.fetch(), None);
+        let (tx, mut inbox) = DeskSocketTx::channel(8);
+        hub.subscribe("gbpusd".to_string(), 7, None, 500, tx);
+        let watch_hub = web::Data::from(hub.clone());
+        let watcher = tokio::spawn(async move {
+            watch(watch_hub, "gbpusd".to_string()).await;
+        });
+        let frame = tokio::time::timeout(Duration::from_secs(1), inbox.frames.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        let value: Value = serde_json::from_str(&frame).unwrap();
+        assert_eq!(value["type"], "resync");
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        assert!(
+            mock.calls.load(Ordering::Relaxed) <= 2,
+            "empty target must wait on the long-poll, not spin: {} calls",
+            mock.calls.load(Ordering::Relaxed)
+        );
+        watcher.abort();
+    }
+
+    #[tokio::test]
+    async fn fresh_subscriber_starts_at_the_retained_tail_without_replaying_history() {
+        let pages = vec![
+            page(
+                vec![event(1, 1)],
+                Some(id(1)),
+                Some(id(1)),
+                Some(id(2)),
+                true,
+            ),
+            page(
+                vec![event(3, 3)],
+                Some(id(3)),
+                Some(id(1)),
+                Some(id(3)),
+                false,
+            ),
+        ];
+        let mock = Mock::new(pages);
+        let hub = EventHub::with_fetch(mock.fetch(), None);
+        let (tx, mut inbox) = DeskSocketTx::channel(8);
+        hub.subscribe("gbpusd".to_string(), 7, None, 500, tx);
+        let watch_hub = web::Data::from(hub.clone());
+        let watcher = tokio::spawn(async move {
+            watch(watch_hub, "gbpusd".to_string()).await;
+        });
+        let mut tail = None;
+        let mut events = Vec::new();
+        while events.is_empty() {
+            let frame = tokio::time::timeout(Duration::from_secs(3), inbox.frames.recv())
+                .await
+                .expect("frames arrive")
+                .expect("queue open");
+            let value: Value = serde_json::from_str(&frame).unwrap();
+            if value["type"] == "resync" {
+                tail = value["data"]["last_event_id"]["log_index"].as_u64();
+            } else if value["type"] == "events" {
+                for event in parse_events(&frame) {
+                    events.push(event.event_id.log_index);
+                }
+            }
+        }
+        assert_eq!(tail, Some(2));
+        assert_eq!(events, vec![3]);
+        watcher.abort();
+    }
+
+    #[tokio::test]
+    async fn burst_pages_are_not_lost_or_duplicated_and_reconnect_backfills() {
+        let pages = vec![
+            page(
+                vec![event(2, 1), event(3, 2)],
+                Some(id(3)),
+                Some(id(0)),
+                Some(id(5)),
+                true,
+            ),
+            page(
+                vec![event(4, 3), event(5, 4)],
+                Some(id(5)),
+                Some(id(0)),
+                Some(id(5)),
+                false,
+            ),
+        ];
+        let mock = Mock::new(pages);
+        let hub = EventHub::with_fetch(mock.fetch(), None);
+        let (tx, mut inbox) = DeskSocketTx::channel(8);
+        hub.subscribe("gbpusd".to_string(), 7, Some(id(1)), 500, tx);
+        let watch_hub = web::Data::from(hub.clone());
+        let watcher = tokio::spawn(async move {
+            watch(watch_hub, "gbpusd".to_string()).await;
+        });
+        let mut received = Vec::new();
+        while received.len() < 4 {
+            let frame = tokio::time::timeout(Duration::from_secs(3), inbox.frames.recv())
+                .await
+                .expect("burst pages arrive")
+                .expect("queue open");
+            let value: Value = serde_json::from_str(&frame).unwrap();
+            if value["type"] == "events" {
+                for event in parse_events(&frame) {
+                    received.push(event.event_id.log_index);
+                }
+            }
+        }
+        assert_eq!(received, vec![2, 3, 4, 5]);
+        assert_eq!(mock.peak_inflight.load(Ordering::Relaxed), 1);
+
+        // Reconnect at cursor 3: the ring backfill is 4..=5 with no loss or
+        // duplicate, and it advances the client cursor to the watcher cursor.
+        let (tx, mut reconnect) = DeskSocketTx::channel(8);
+        hub.subscribe("gbpusd".to_string(), 7, Some(id(3)), 500, tx);
+        let frame = reconnect.frames.recv().await.unwrap();
+        let value: Value = serde_json::from_str(&frame).unwrap();
+        assert_eq!(value["type"], "events");
+        let ids: Vec<u64> = value["data"]["events"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|event| event["event_id"]["log_index"].as_u64().unwrap())
+            .collect();
+        assert_eq!(ids, vec![4, 5]);
+        assert_eq!(value["data"]["next_after"]["log_index"], 5);
+        watcher.abort();
+    }
+
+    #[test]
+    fn backfill_hydrates_and_filters_recent_events_for_the_current_user() {
+        let mut state = TargetState {
+            cursor: Some(id(2)),
+            oldest: Some(id(1)),
+            ..TargetState::default()
+        };
+        state.recent.push_back(RecentEvent {
+            event: event(1, 10),
+            users: vec![7],
+        });
+        state.recent.push_back(RecentEvent {
+            event: event(2, 11),
+            users: vec![8],
+        });
+
+        // Fresh connect: resync tail followed by only user 7's recent events.
+        let frames = backfill(&state, "gbpusd", 7, None, 500);
+        assert_eq!(frames.len(), 2);
+        let resync: Value = serde_json::from_str(&frames[0]).unwrap();
+        assert_eq!(resync["type"], "resync");
+        assert_eq!(resync["data"]["reason"], "tail");
+        let hydrated: Value = serde_json::from_str(&frames[1]).unwrap();
+        assert_eq!(hydrated["type"], "events");
+        let hydrated_events = hydrated["data"]["events"].as_array().unwrap();
+        assert_eq!(hydrated_events.len(), 1);
+        assert_eq!(hydrated_events[0]["order_sequence"], 10);
+
+        // Reconnect with a cursor returns only this user's newer events and
+        // advances the cursor to the shared watcher tail.
+        state.recent.push_back(RecentEvent {
+            event: event(3, 12),
+            users: vec![7, 8],
+        });
+        state.cursor = Some(id(3));
+        let frames = backfill(&state, "gbpusd", 7, Some(id(1)), 500);
+        assert_eq!(frames.len(), 1);
+        let page: Value = serde_json::from_str(&frames[0]).unwrap();
+        let events = page["data"]["events"].as_array().unwrap();
+        let ids: Vec<u64> = events
+            .iter()
+            .map(|event| event["event_id"]["log_index"].as_u64().unwrap())
+            .collect();
+        assert_eq!(ids, vec![3]);
+        assert_eq!(page["data"]["next_after"]["log_index"], 3);
+
+        let other = backfill(&state, "gbpusd", 8, Some(id(1)), 500);
+        let other_page: Value = serde_json::from_str(&other[0]).unwrap();
+        let other_events = other_page["data"]["events"].as_array().unwrap();
+        let other_ids: Vec<u64> = other_events
+            .iter()
+            .map(|event| event["event_id"]["log_index"].as_u64().unwrap())
+            .collect();
+        assert_eq!(other_ids, vec![2, 3]);
+    }
+
+    #[test]
+    fn maker_view_rewrites_sequence_and_side() {
+        let mut fill = event(7, 42);
+        fill.kind = MatchEventKind::Fill;
+        fill.counterparty_sequence = Some(77);
+        let maker = maker_event(&fill);
+        assert_eq!(maker.order_sequence, 77);
+        assert_eq!(maker.counterparty_sequence, Some(42));
+        assert_eq!(maker.side, OrderSide::Sell);
+        assert_eq!(maker.event_id, fill.event_id);
     }
 }

@@ -17,8 +17,10 @@ the collateral bridge, the live index/mark service and trigger worker, funding,
 liquidation/insurance/ADL, engine-order ADL, the backstop auction, the 100k drill and the published
 latency SLO. The operations path serves `/health`, `/ready`, `/metrics` and a read-only `/console/`,
 with HTTP probes, scrape annotations, a console Service/Ingress and SIGTERM drain for every perp
-binary. Router/ingestor scale is complete; the next work is user-range routing and D19
-portfolio-margin exploration. The #43 ledger scale/storage design is
+binary. Router/ingestor scale is complete, including the per-cell read admission budget
+(`--max-inflight-reads`, `--max-inflight-read-units`, `--read-units-per-sec`) and bounded read
+pages; the next work is user-range routing and D19 portfolio-margin exploration. The #43 ledger
+scale/storage design is
 shared with the spot ledger (same store/cell/migration contract; separate Raft group, wire/snapshot
 version and release train) and its implementation is deferred:
 [`docs/LEDGER_SCALE_DESIGN.md`](../docs/LEDGER_SCALE_DESIGN.md). The options service runs on the
@@ -191,9 +193,18 @@ position + margin + entry/realized/unrealized PnL
   reads the vault. See [`docs/perp/LIQUIDATION_AND_FUNDING.md`](../docs/perp/LIQUIDATION_AND_FUNDING.md).
 - **Ingest recovery:** an unbound lifecycle event (cancel/rest/reject/expire/
   trigger) is ignored and advances the cursor; a fill for an unbound sequence
-  still waits for the bind grace and then closes the target. This prevents a
-  cancel from an order the ledger never tracked (for example during a roll)
-  from permanently closing the market.
+  still waits for the bind grace and then closes the target. Event ingestion
+  resolves a sequence through the current sequence map first and then through
+  the retained replicated `RouterBinding` log, so a fill ordered before an
+  amend (or before an early cancel response) still applies after the
+  dispatcher has bound the new engine sequence or terminated the order: an
+  amended order's old sequence keeps its binding, and a late fill on a
+  terminal order settles volume/position without reopening it (becoming
+  `filled` if it completes the order). Rebinding an unchanged order/sequence
+  does not append a duplicate binding, keeping the 1,000,000-entry log
+  comfortably above the default 262,144-event engine retention window. This
+  prevents a cancel from an order the ledger never tracked (for example during
+  a roll) from permanently closing the market.
 - **Conditional TP/SL (v5):** `PlacePerpConditional` stores a mark-triggered
   take-profit/stop-loss with its own hold and a per-instrument ordered trigger
   index. `TriggerPerpConditional` logs a bounded, idempotent decision carrying
@@ -223,14 +234,27 @@ position + margin + entry/realized/unrealized PnL
   that already applied the page; a restarted worker that sees the replicated
   close-only gate stays halted until an operator clears it after
   reconciliation.
-- **Read surface:** account, order, position(s), positions for a user,
-  instrument, mark, risk (with optional mark), instrument risk (mark/funding/
-  insurance/open interest/position count), liquidation candidates, conditional
-  order, decision (JSON-safe ids), triggerable page (JSON-safe ids), target status, router bindings and
-  `bindings_page` (retained page plus watermark), posting
-  idempotency, bridge transfer, pending transfers, bridge stats, bridge
-  liability/backing, funding, funding sweep, insurance, pending outbox and
-  stats through `LedgerApi.Read`.
+- **Read surface and per-cell read budget:** account, order, position(s),
+  positions for a user, instrument, mark, risk (with optional mark), instrument
+  risk (mark/funding/insurance/open interest/position count), liquidation
+  candidates, conditional order, decision (JSON-safe ids), triggerable page
+  (JSON-safe ids), target status, router bindings and `bindings_page` (retained
+  page plus watermark), posting idempotency, bridge transfer, pending
+  transfers, bridge stats, bridge liability/backing, funding, funding sweep,
+  insurance, pending outbox and stats through `LedgerApi.Read`. Every read RPC
+  acquires a per-cell read permit charged by its bounded page (`1 + ceil(limit
+  / 64)` units; point reads cost 1): the cell caps concurrent requests
+  (`--max-inflight-reads`, default 256), weighted in-flight units
+  (`--max-inflight-read-units`, default 4096) and units per one-second window
+  (`--read-units-per-sec`, default 100000; each 0 disables that check). Excess
+  reads fail with `RESOURCE_EXHAUSTED`, a `retry-after-ms` hint and no state
+  lock wait; the BFF maps that to HTTP `429 perp_read_budget`. Pages use
+  derived indexes: `bindings_page` binary-seeks the retained binding log,
+  `triggerable` falls back to a lazy bounded page when a mark crosses more
+  than the scan allowance, bridge complete/failed/all pages merge their
+  creation-ordered indexes, and console position/order pages read the
+  `(user, instrument)` and `(created_seq, order_id)` indexes. Counters are on
+  `/metrics` (`perp_read_budget_*`) and `/console/api/summary`.
 - **Client:** `perp_ledger::client::PerpLedgerClient` (submit/batch, account,
   order, order-by-sequence, instrument, positions, mark, conditionals,
   `GetUserState`, trigger/cancel conditional, bindings, cross-cell postings and
@@ -261,7 +285,17 @@ position + margin + entry/realized/unrealized PnL
   old terms. The lease is renewed by its owner and reclaimable after expiry, so
   dispatcher replicas cannot both own a record before a leader change/restart.
   The deterministic `perp-intent:<id>`/`perp-cancel:<id>:<seq>` keys make a
-  retry safe.
+  retry safe. `CancelPerpIntent` supersedes a pending amend: when the dispatcher
+  already acknowledged the engine amend (`amend` outbox `Done`) it keeps the
+  pending terms until the ingestor consumes the ordered `Amended` event, and
+  the cancel request carries `pending_amend.new_price` with the bound new
+  sequence; otherwise it retires the amend and releases its reserved hold
+  delta before queueing the cancel. A cancel therefore never dead-ends on
+  `amend_pending`, and a fill ordered before the amend still sees the old terms
+  and volume. The retained router binding is readable as `Read` key
+  `binding:<target>:<sequence>` (including after a terminal order leaves the
+  live sequence map), which the BFF private stream uses to normalize desk
+  `ORDER_TRADE_UPDATE` frames.
 - **Ingestor:** `perp-ingestor` consumes the engine event log through the gRPC
   `MatchEngineApi.Events` RPC, converts `MatchEvent` pages to `ApplyPerpEvents`
   and persists the cursor. It confirms a pending amend when the replicated
@@ -349,12 +383,19 @@ cargo run --bin perp-ledger -- \
   --raft-addr 127.0.0.1:7201 \
   --status-addr 127.0.0.1:7202 \
   --data-dir /tmp/matchengine-perp-ledger \
+  --max-inflight-reads 256 \
+  --max-inflight-read-units 4096 \
+  --read-units-per-sec 100000 \
   --init
 ```
 
 A follower redirect derives the leader API port as `raft_port - --api-port-offset`;
 the offset defaults to the local `raft_port - api_port` (1 for Kubernetes Raft 7201 → API 7200,
 100 for a same-host Raft 7200/API 7100 layout). Explicit `0` keeps the uniform API-port fallback.
+The three read-budget flags also read `PERP_MAX_INFLIGHT_READS`,
+`PERP_MAX_INFLIGHT_READ_UNITS` and `PERP_READ_UNITS_PER_SEC`; the control plane renders them from
+`PerpLedgerService.spec.readBudget`. Setting any limit to `0` disables that rejection check while
+keeping its counters.
 
 ### Status, metrics and shutdown
 
@@ -364,7 +405,7 @@ the offset defaults to the local `raft_port - api_port` (1 for Kubernetes Raft 7
 |---|---|
 | `/health` | 200 while the Raft core is running; 503 after it stops. Liveness probe. |
 | `/ready` | 200 only with a running core, a known leader and an applied state machine; 503 on a leaderless or stopped node. Readiness probe. |
-| `/metrics` | Prometheus text: Raft term/log/applied/snapshot/leader/voters, quorum-ack and leader-contact age, state `seq`, accounts/holds/instruments/positions/orders/conditionals/decisions/bindings, pending outbox/leases, funding sweeps, insurance pools, liquidations, bridge pending/complete/failed, and the submit/await-pending counters. |
+| `/metrics` | Prometheus text: Raft term/log/applied/snapshot/leader/voters, quorum-ack and leader-contact age, state `seq`, accounts/holds/instruments/positions/orders/conditionals/decisions/bindings, pending outbox/leases, funding sweeps, insurance pools, liquidations, bridge pending/complete/failed, submit/await-pending counters and the per-cell read-budget limit/in-flight/peak/window/admitted/rejected counters (`perp_read_budget_*`). |
 | `/console/` | Read-only embedded perp console (shared `ledger/web/console-lite` assets): node/cluster state, accounts, positions, orders, instruments, outbox/leases, bridge, funding/insurance/liquidation counters and per-key lookup. |
 | `/console/api/summary`, `/console/api/lookup` | JSON pages behind the console; large `u128` order/hold/transfer IDs are serialized as strings. |
 
@@ -596,9 +637,10 @@ outbox:<limit>
 cargo test
 cargo test --test perp_ha            # 3-voter leader kill + leader-aware client
 cargo test --test perp_router_ha     # cross-cell router + perp-cell leader kill
-cargo test --test status             # /health, /ready, /metrics, /console and the SIGTERM drain
+cargo test --test status             # /health, /ready, /metrics, /console, read budget and SIGTERM drain
 cargo clippy --all-targets -- -D warnings
 cargo fmt --all -- --check
+cargo bench --bench read_budget      # per-cell read admission overhead
 cargo bench --bench positions
 PERP_SLO_CHECK=1 cargo bench --bench positions -- --check
 ```
@@ -610,6 +652,9 @@ dispatcher→engine→ingestor→position pipeline (`perp_pipeline.rs`), includi
 place→fill→position, amend→engine→ingestor→confirm, mark-triggered TP/SL
 through the dispatcher and the close-only gate, and two targets on two
 engines dispatched and ingested by one process with one engine batch per target.
+`tests/status.rs` also proves the per-cell read budget admits point reads,
+rejects an over-budget page with `RESOURCE_EXHAUSTED` + `retry-after-ms`, and
+reports limits/admitted/rejected on `/metrics` and the console summary.
 `perp_router.rs` boots two perp cells, splits a cross-cell fill into one
 posting per cell, checks duplicate-posting idempotency and proves an unbound
 sequence moves every router cell close-only. `perp_router_ha.rs` makes the
@@ -646,9 +691,11 @@ The options V1 surface is complete
 ([design](../docs/options/OPTIONS_SYSTEM_DESIGN.md)); the perp-specific work below continues
 alongside it.
 
-1. **#46g product depth** — user-range shard routing (D11), per-cell read budgets, the
-   portfolio-margin gap (D19) and compliance. The leader-aware client, three-voter leader-kill drill,
+1. **#46g product depth** — the P2 residual is complete: per-cell read admission/weighted read
+   budgets, bounded/indexed read pages, `perp_read_budget_*` metrics and the `PerpLedgerService`
+   `readBudget` renderer fields join the leader-aware client, three-voter leader-kill drill,
    cross-cell router leader-kill drill, liquidator decision/notional budgets, conditional
-   entry/TP-SL, risk panels and public risk fields are in place.
+   entry/TP-SL, risk panels and public risk fields. Remaining program items are user-range shard
+   routing (D11, deferred with #43e), the P3 portfolio-margin gap (D19) and postponed compliance.
 2. **Cross-margin/portfolio shortfall**, dynamic premium/interest curves and insurance/socialized-loss
    governance remain later policy work.

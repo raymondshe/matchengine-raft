@@ -1,7 +1,7 @@
 # Production TDengine profile for the historical-bar store.
 #
 # The checked-in tdengine.yaml is the disposable single-dnode lab profile
-# (emptyDir, taosAdapter on 6042 plus an IPv4 bridge sidecar, REPLICA 1).
+# (8 Gi local-path PVC, taosAdapter on 6042 plus an IPv4 bridge sidecar, REPLICA 1).
 # This overlay replaces it with three dnodes/mnodes, per-dnode PVCs and a
 # database created with REPLICA 3 by market_data_system --tdengine-replica 3.
 #
@@ -13,22 +13,34 @@
 #   * TLS/ingress policy for the REST endpoint; the lab Ingress is plaintext
 #     and must not be reused in production.
 ---
+# TDengine's image entrypoint needs to write /etc/hosts and /etc/timezone, so
+# the dnode runs as root inside the pod. Capabilities are dropped below; this
+# profile intentionally trades a non-root UID for a working, HA-capable image.
+# The bootstrap script is only used by pod 0 after its taosd is reachable.
 apiVersion: v1
 kind: ConfigMap
 metadata:
-  name: tdengine-ha-config
+  name: tdengine-ha-bootstrap
   namespace: match-eu-1
   labels:
     matching.io/role: market-data-history
 data:
-  taos.cfg.tpl: |-
-    # Rendered per pod by the init container; __FQDN__ and __FIRST_EP__ are
-    # substituted from the pod's stable DNS name.
-    fqdn __FQDN__
-    firstEp __FIRST_EP__
-    serverPort 6030
-    supportVnodes 4096
-    debugFlag 131
+  bootstrap-mnodes.sh: |
+    #!/bin/sh
+    set -u
+    first_ep="${TAOS_FIRST_EP:-tdengine-ha-0.tdengine-ha-headless.match-eu-1.svc.cluster.local:6030}"
+    host="${first_ep%:*}"
+    port="${first_ep##*:}"
+    i=0
+    while [ "$i" -lt 120 ]; do
+      taos -h "$host" -P "$port" -s 'create mnode on dnode 2' >/dev/null 2>&1 || true
+      taos -h "$host" -P "$port" -s 'create mnode on dnode 3' >/dev/null 2>&1 || true
+      count=$(taos -h "$host" -P "$port" -s 'show mnodes' 2>/dev/null | grep -c 'tdengine-ha-[0-9]')
+      [ "$count" -ge 3 ] && exit 0
+      i=$((i + 1))
+      sleep 5
+    done
+    exit 1
 ---
 apiVersion: v1
 kind: Service
@@ -39,6 +51,8 @@ metadata:
     matching.io/role: market-data-history
 spec:
   clusterIP: None
+  # Node 1/2 resolve node 0 before it reports Ready so the cluster can form.
+  publishNotReadyAddresses: true
   selector:
     app.kubernetes.io/name: tdengine-ha
   ports:
@@ -90,54 +104,55 @@ spec:
         matching.io/role: market-data-history
     spec:
       securityContext:
-        runAsUser: 10001
-        runAsGroup: 10001
+        # The image entrypoint writes /etc/hosts and /etc/timezone; it cannot
+        # run as an arbitrary UID. Keep the data/log volumes group-writable and
+        # drop Linux capabilities on the dnode itself.
         fsGroup: 10001
         seccompProfile:
           type: RuntimeDefault
-      initContainers:
-        - name: render-config
-          image: busybox:1.36
-          command: ["/bin/sh", "-c"]
-          args:
-            - |
-              set -eu
-              FQDN="$(hostname).tdengine-ha-headless.match-eu-1.svc.cluster.local"
-              FIRST_EP="tdengine-ha-0.tdengine-ha-headless.match-eu-1.svc.cluster.local:6030"
-              sed -e "s|__FQDN__|$FQDN|" -e "s|__FIRST_EP__|$FIRST_EP|" \
-                /etc/taos-tpl/taos.cfg.tpl > /etc/taos/taos.cfg
-          volumeMounts:
-            - name: template
-              mountPath: /etc/taos-tpl
-              readOnly: true
-            - name: config
-              mountPath: /etc/taos
       containers:
         - name: tdengine
           image: tdengine/tdengine:3.3.6.13
           imagePullPolicy: IfNotPresent
           env:
-            # taos.cfg is rendered by the init container with the full
-            # headless-service FQDN; TAOS_FQDN must match it (a bare pod name
-            # would disagree with fqdn/firstEp in taos.cfg).
             - name: POD_NAME
               valueFrom:
                 fieldRef:
                   fieldPath: metadata.name
+            # TAOS_FQDN/TAOS_FIRST_EP are read by taosd itself; the headless
+            # service publishes unready pods so node 0 is resolvable while the
+            # rest of the cluster joins.
             - name: TAOS_FQDN
               value: "$(POD_NAME).tdengine-ha-headless.match-eu-1.svc.cluster.local"
+            - name: TAOS_FIRST_EP
+              value: "tdengine-ha-0.tdengine-ha-headless.match-eu-1.svc.cluster.local:6030"
             - name: TZ
               value: UTC
+            # Preserve the production vnode/debug profile from the old rendered
+            # taos.cfg while FQDN/firstEp come from the env overrides above.
+            - name: TAOS_SUPPORT_VNODES
+              value: "4096"
+            - name: TAOS_DEBUG_FLAG
+              value: "131"
+            # taosAdapter binds IPv6 on this image; the sidecar owns the IPv4
+            # Service port. Keeper/explorer are not part of this database.
+            - name: TAOS_ADAPTER_PORT
+              value: "6042"
+            - name: TAOS_DISABLE_KEEPER
+              value: "1"
+            - name: TAOS_DISABLE_EXPLORER
+              value: "1"
           ports:
             - name: rest
               containerPort: 6041
             - name: native
               containerPort: 6030
           readinessProbe:
-            tcpSocket:
-              port: rest
+            exec:
+              command: ["/bin/sh", "-c", "taos -s 'select server_version()' >/dev/null 2>&1"]
             initialDelaySeconds: 15
             periodSeconds: 10
+            failureThreshold: 6
           resources:
             requests:
               cpu: "1"
@@ -150,18 +165,33 @@ spec:
             capabilities:
               drop: ["ALL"]
           volumeMounts:
-            - name: config
-              mountPath: /etc/taos
             - name: data
               mountPath: /var/lib/taos
             - name: logs
               mountPath: /var/log/taos
-      volumes:
-        - name: template
-          configMap:
-            name: tdengine-ha-config
-        - name: config
-          emptyDir: {}
+        # taosAdapter 3.3.6 binds an IPv6-only :::6041 listener, which this
+        # lab's IPv4 ClusterIP cannot reach. The adapter is moved to 6042 and
+        # this sidecar owns IPv4 0.0.0.0:6041, forwarding to 127.0.0.1:6042.
+        - name: ipv4-bridge
+          image: node:22-alpine
+          imagePullPolicy: IfNotPresent
+          command: ["node", "-e"]
+          args:
+            - |
+              const net = require('net');
+              net.createServer((client) => {
+                const upstream = net.connect({ host: '127.0.0.1', port: 6042 });
+                client.on('error', () => upstream.destroy());
+                upstream.on('error', () => client.destroy());
+                client.pipe(upstream).pipe(client);
+              }).listen({ host: '0.0.0.0', port: 6041 }, () => console.log('ipv4 bridge 6041 -> 127.0.0.1:6042'));
+          securityContext:
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop: ["ALL"]
+            runAsNonRoot: true
+            runAsUser: 1000
+            runAsGroup: 1000
   volumeClaimTemplates:
     - metadata:
         name: data
@@ -177,6 +207,58 @@ spec:
         resources:
           requests:
             storage: 20Gi
+---
+# The image entrypoint creates dnodes but not mnodes. Run this once after the
+# StatefulSet starts; it retries until all three dnodes are visible, then
+# promotes dnodes 2/3. A completed Job is a no-op on re-apply.
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: tdengine-ha-bootstrap
+  namespace: match-eu-1
+  labels:
+    app.kubernetes.io/name: tdengine-ha-bootstrap
+    matching.io/role: market-data-history
+spec:
+  backoffLimit: 10
+  activeDeadlineSeconds: 1800
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: tdengine-ha-bootstrap
+        matching.io/role: market-data-history
+    spec:
+      restartPolicy: OnFailure
+      securityContext:
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: bootstrap
+          image: tdengine/tdengine:3.3.6.13
+          imagePullPolicy: IfNotPresent
+          command: ["/bin/sh", "/etc/tdengine/bootstrap-mnodes.sh"]
+          env:
+            - name: TAOS_FIRST_EP
+              value: "tdengine-ha-0.tdengine-ha-headless.match-eu-1.svc.cluster.local:6030"
+          resources:
+            requests:
+              cpu: 25m
+              memory: 64Mi
+            limits:
+              cpu: 250m
+              memory: 256Mi
+          securityContext:
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop: ["ALL"]
+          volumeMounts:
+            - name: bootstrap
+              mountPath: /etc/tdengine
+              readOnly: true
+      volumes:
+        - name: bootstrap
+          configMap:
+            name: tdengine-ha-bootstrap
 ---
 apiVersion: policy/v1
 kind: PodDisruptionBudget
@@ -216,6 +298,15 @@ spec:
         - podSelector:
             matchLabels:
               app.kubernetes.io/name: tdengine-ha
+      ports:
+        - protocol: TCP
+          port: 6030
+        - protocol: TCP
+          port: 6041
+    - from:
+        - podSelector:
+            matchLabels:
+              app.kubernetes.io/name: tdengine-ha-bootstrap
       ports:
         - protocol: TCP
           port: 6030

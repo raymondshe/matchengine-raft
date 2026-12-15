@@ -7,6 +7,7 @@ import { useEffect, useState } from "react";
 import { use24hStats } from "../hooks/use24hStats";
 import { useMarketFeed } from "../hooks/useMarketFeed";
 import { formatAmount } from "../lib/format";
+import { formatSymbolPrice, type SymbolDisplay } from "../lib/symbolFormat";
 
 function fundingPercent(rate: string | undefined): string {
   const value = Number(rate ?? 0);
@@ -24,19 +25,9 @@ function countdown(target: number | undefined, now: number): string {
   return `${String(hours).padStart(2, "0")}:${String(minutes).padStart(2, "0")}:${String(seconds).padStart(2, "0")}`;
 }
 
-function displayPrice(value: string | undefined): string {
-  if (!value) return "—";
-  const parsed = Number(value);
-  if (!Number.isFinite(parsed)) return "—";
-  return parsed.toLocaleString(undefined, {
-    minimumFractionDigits: 2,
-    maximumFractionDigits: 2,
-  });
-}
-
-function price(value: number | null): string {
-  if (value === null || !Number.isFinite(value)) return "—";
-  return value.toLocaleString(undefined, { maximumFractionDigits: 6 });
+function numberPrice(value: number | null | undefined, display: SymbolDisplay): string {
+  if (value === null || value === undefined || !Number.isFinite(value)) return "—";
+  return formatSymbolPrice(String(value), display);
 }
 
 function compact(value: number | null): string {
@@ -54,7 +45,13 @@ function signedPercent(value: number | null): string {
   return `${sign}${value.toFixed(2)}%`;
 }
 
-export function ContractStats({ openInterest }: { openInterest?: string | null }) {
+export function ContractStats({
+  openInterest,
+  display,
+}: {
+  openInterest?: string | null;
+  display: SymbolDisplay;
+}) {
   const { markPrice, symbol } = useMarketFeed();
   const day = use24hStats(symbol);
   const [now, setNow] = useState(() => Date.now());
@@ -81,13 +78,13 @@ export function ContractStats({ openInterest }: { openInterest?: string | null }
       <div className="contract-item contract-mark">
         <span className="contract-label">Mark Price</span>
         <strong className="contract-value mark" title={mark ? formatAmount(mark) : undefined}>
-          {displayPrice(mark)}
+          {formatSymbolPrice(mark, display)}
         </strong>
       </div>
       <div className="contract-item">
         <span className="contract-label">Index Price</span>
         <strong className="contract-value" title={index ? formatAmount(index) : undefined}>
-          {displayPrice(index)}
+          {formatSymbolPrice(index, display)}
         </strong>
       </div>
       <div className="contract-item">
@@ -106,11 +103,11 @@ export function ContractStats({ openInterest }: { openInterest?: string | null }
       </div>
       <div className="contract-item contract-day-secondary">
         <span className="contract-label">24h High</span>
-        <strong className="contract-value">{price(day.high)}</strong>
+        <strong className="contract-value">{numberPrice(day.high, display)}</strong>
       </div>
       <div className="contract-item contract-day-secondary">
         <span className="contract-label">24h Low</span>
-        <strong className="contract-value">{price(day.low)}</strong>
+        <strong className="contract-value">{numberPrice(day.low, display)}</strong>
       </div>
       <div className="contract-item contract-day-secondary">
         <span className="contract-label">24h Vol (USDT)</span>

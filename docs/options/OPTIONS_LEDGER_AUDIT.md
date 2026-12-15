@@ -57,23 +57,35 @@ accounting semantics, wire/snapshot formats or the authoritative ledger contract
 Added regression tests: `positions_page_resumes_after_the_cursor` and
 `targeted_outbox_page_merges_targets_in_sequence_order`.
 
-## Remaining prioritized backlog
+## Follow-ups landed 2026-12-15 (#58a–#58f)
+
+| Change | Effect | Files |
+|---|---|---|
+| **#58a** derived `contract_orders`, `contract_open_orders` and `user_open_orders` indexes | `orders_by_contract` and `orders_for_user(open_only)` no longer scan retained history; `has_open_orders` is O(1). Indexes update on place/bind/confirm/fill/terminal/prune and rebuild once on snapshot load. | `src/state.rs` |
+| **#58b** shared placement gates for amends and `max(S,K)` short notional | `amend_intent` now runs the same contract/target/bridge/last-trade gates plus the placement quote gates (checkpoint, account close-only, OI/short/position caps, reduce-only reservation excluding the amended order). Existing short positions use `max(S,K) × multiplier` notional in the account cap. | `src/state.rs`, `src/types.rs` |
+| **#58c** batched `GetOrders` RPC and bounded preparation reads | The protobuf API adds additive `GetOrders` (up to 4096 ids, one state lock); the client chunks at 512 and falls back to 16-way bounded single-order reads on an older voter. The dispatcher reads a claimed page's intents in one call and prefetches contract specs with bounded 16-way concurrency. | `proto/ledger.proto`, `src/api.rs`, `src/client.rs`, `src/dispatch.rs` |
+| **#58d** background terminal archive writer | Apply hands pruned rows to a bounded 256-batch `ArchiveSink` thread and returns without JSON encode/fsync. The writer coalesces queued batches and syncs each batch; overflow is explicitly best-effort and logged, and clean drop drains and joins the writer. Terminal-order cap pruning also archives the removed order. | `src/store/state_machine.rs`, `src/state.rs` |
+| **#58e** incremental bridge counters and liability accumulator | `bridge_stats`/`bridge_liability` and `stats()` use retained terminal counters and a per-asset user-collateral accumulator maintained by every user bucket change and rebuilt on load. Bridge failure stays idempotent without duplicate terminal entries. | `src/state.rs` |
+| **#58f** real snapshot/apply overlap and cap-boundary tests | The 100k-position snapshot test starts `build_snapshot`, applies a real Raft entry while the encode holds the Arc, and asserts `cow_clones == 1` with the snapshot retaining the pre-apply sequence. Exact-boundary tests cover terminal orders, contracts and settlement records. | `src/store/state_machine.rs`, `src/state.rs` |
+
+## Remaining P3 backlog
 
 | Rank | Enhancement | Evidence and impact | Effort |
 |---:|---|---|---|
-| **#58a (P2)** | Add a non-terminal per-contract/per-user open-order index | `orders_by_contract` collects and sorts every order for the contract, and `user_orders(open_only)` filters retained terminal history. Terminal history is capped at 10,000 orders, but expiry/liquidation/BFF reads still pay for it. | Medium |
-| **#58b (P2)** | Unify the remaining risk gates and notional semantics | The IM/MM formula is now shared, but `amend_intent` still reimplements a subset and omits target-close/checkpoint/OI/account-close gates. Short notional uses `max(S,K)` in one place and only `S` in another (`types.rs:343-345,615-617`). | Medium |
-| **#58c (P2)** | Batch dispatcher preparation reads | `dispatch.rs` still performs one `order` RPC per claimed record (plus the now-cached contract read). A 128-record page should use `GetOrders`/one batched read and bounded concurrency instead of serial round trips. | Medium |
-| **#58d (P2)** | Move terminal archive writes off the client-response path | `append_archive` performs blocking JSON writes and `sync_data()` while the apply path waits. Use a bounded writer task or buffered append with explicit durability semantics. | Medium |
-| **#58e (P2, small)** | Replace bridge metric scans with counters | `bridge_stats`/`bridge_liability` rescan transfers and accounts; the bridge reconciliation loop invokes both. Keep a pending/terminal counter and an asset liability accumulator. | Small |
-| **#58f (P2, small)** | Exercise snapshot overlap in a real test | The current snapshot test completes the snapshot then calls `Arc::make_mut` manually. Run apply during encode and assert `cow_clones`, and add scale cases near the terminal-order/contract/settlement caps. | Small |
-| **#58g (P3)** | Slim `OptionPositionView` if the wire can change | Each row clones a full contract spec. A page-level contract map would avoid 512 clones, but that is a response-shape change and needs a client migration plan. | Medium |
+| **#58g (P3 unless a read-shape change is scheduled)** | Slim `OptionPositionView` if the wire can change | Each row clones a full contract spec. A page-level contract map would avoid 512 clones, but that is a response-shape change and needs a client migration plan. | Medium |
 | **#58h (P3)** | Remove or justify genuinely unused helpers | `OptionPositionRisk`, `api.rs` decode helpers, `dispatch.rs::target_map`, `ingest.rs::parse_target` and worker `liveRevision` are unused. `OptionEvent.notional` and `PendingAmend.previous_price/previous_volume/delta_hold` are serialized; keep them unless a wire decision is made. | Small |
 
-`TODO.md` tracks this table as **#58** (P2, ranked 17) and the Billboard consistency fixes below as
-**#53f** (P2, ranked 16).
+`TODO.md` tracks the #58 P2 follow-ups as landed and #58g/#58h as the remaining P3 backlog; the
+The Billboard consistency fixes below were landed as **#53f** (P2) on 2026-12-15.
 
 ## LiveContract / Billboard review
+
+**Resolution (2026-12-15):** all six consumer gaps below were fixed by **#53f** (see
+`TODO.md` History): expiry-scoped option registration families, the deployment slot in
+`spot_feed`, real supervisor `engine_members` in BFF targets, one BFF/terminal risk-phase set
+with the compact `GET /demo/api/target-phases` refresh, explicit reserved-field documentation,
+and `contract_hash` as the projection's terms-change gate. No product service watches
+`livecontracts` directly; the direct-etcd B5 service remains deferred (#53e).
 
 ### What works
 
@@ -86,7 +98,7 @@ Added regression tests: `positions_page_resumes_after_the_cursor` and
 - The supervisor family shard and expiry/risk workers already read the group revision and phase
   instead of inventing a second lifecycle source.
 
-### Gaps that matter
+### Gaps found (fixed by #53f)
 
 1. **Stale target metadata in the terminal.** The options view deliberately disables the desk
    poll (`App.tsx`), but the options target list (including `phase`) comes from that same desk
@@ -133,7 +145,7 @@ Added regression tests: `positions_page_resumes_after_the_cursor` and
 5. **Terms hash.** Use `contract_hash` to skip unchanged reconciles/annotations, or drop it from
    the rendered payload.
 
-These consumer fixes are tracked as **#53f** in `TODO.md`; the ledger backlog is **#58**.
+These consumer fixes were landed as **#53f**; the remaining ledger backlog is **#58** (P3).
 
 ## Verification
 
@@ -145,7 +157,7 @@ cargo clippy --all-targets -- -D warnings
 cargo test
 ```
 
-All three pass after the landed changes. The suite covers 73 library tests plus the options E2E,
+All three pass after the landed changes. The suite covers 78 library tests plus the options E2E,
 pipeline, HA, bridge, pricer and worker integration tests.
 
 ## Non-goals

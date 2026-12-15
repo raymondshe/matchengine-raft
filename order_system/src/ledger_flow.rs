@@ -432,10 +432,11 @@ impl LedgerEnforcement {
             .await
     }
 
-    /// Waits for the dispatcher to confirm or reject a pending amend. An
-    /// accepted reprice is followed by a second `BindOrder`; callers re-read
-    /// after [`AMEND_BIND_SETTLE`] so the returned sequence is the amended
-    /// identity.
+    /// Waits for the dispatcher to acknowledge or reject a pending amend. An
+    /// accepted reprice stays pending until the ingestor's ordered `Amended`
+    /// event confirms the terms and binds the new engine sequence; callers
+    /// re-read after [`AMEND_BIND_SETTLE`] so the returned sequence is the
+    /// amended identity.
     pub async fn wait_for_amend(
         &self,
         order_id: u128,
@@ -460,7 +461,9 @@ impl LedgerEnforcement {
                     format!("ledger intent {order_id} disappeared"),
                 )
             })?;
-            if !outbox_pending(&view, kind) || Instant::now() >= deadline {
+            let settled = !outbox_pending(&view, kind)
+                && (kind != OutboxKind::Amend || view.order.pending_amend.is_none());
+            if settled || Instant::now() >= deadline {
                 return Ok(view);
             }
             tokio::time::sleep(OUTBOX_POLL).await;
@@ -542,6 +545,20 @@ impl LedgerEnforcement {
         }
     }
 
+    pub async fn ack_amend_dispatch(&self, order_id: u128) -> Result<(), ApiError> {
+        let response = self
+            .submit(LedgerCommand::AckAmendDispatch { order_id })
+            .await?;
+        match response.outcome {
+            LedgerOutcome::Intent { .. } => Ok(()),
+            LedgerOutcome::Rejected { code } => Err(ledger_error(code)),
+            other => Err(ApiError::decode(format!(
+                "unexpected ledger AckAmendDispatch response: {other:?}"
+            ))),
+        }
+    }
+
+    #[allow(dead_code)]
     pub async fn confirm_amend(&self, order_id: u128) -> Result<(), ApiError> {
         let response = self
             .submit(LedgerCommand::ConfirmAmend { order_id })

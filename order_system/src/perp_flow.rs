@@ -515,6 +515,27 @@ impl PerpEnforcement {
             .map_err(perp_client_error)
     }
 
+    /// Resolve an engine sequence even after the order became terminal (the
+    /// ledger drops its live sequence mapping, but the router binding log and
+    /// terminal order row remain readable for the private-stream projector).
+    pub async fn order_for_sequence(&self, sequence: u64) -> Result<Option<OrderView>, ApiError> {
+        if let Some(view) = self.order_by_sequence(sequence).await? {
+            return Ok(Some(view));
+        }
+        let Some(binding) = self
+            .client
+            .binding(self.target, sequence)
+            .await
+            .map_err(perp_client_error)?
+        else {
+            return Ok(None);
+        };
+        self.client
+            .order(binding.order_id)
+            .await
+            .map_err(perp_client_error)
+    }
+
     /// One coherent per-user read, cached for the BFF poll interval. The
     /// underlying ledger request holds one state lock, so all fields reflect
     /// the same applied sequence.
@@ -553,6 +574,20 @@ impl PerpEnforcement {
         }
         cache.insert(user, (now, view.clone()));
         Ok(view)
+    }
+
+    /// Uncached state read for event-driven account updates. The normal poll
+    /// cache can be up to one second old, which is too stale right after a
+    /// fill event.
+    pub async fn user_state_now(
+        &self,
+        user: u64,
+        asset: u32,
+    ) -> Result<matchengine_perp_ledger::types::UserStateView, ApiError> {
+        self.client
+            .user_state(user, asset, self.instrument, 256, 256)
+            .await
+            .map_err(perp_client_error)
     }
 
     pub async fn clear_user_state_cache(&self) {
@@ -680,6 +715,20 @@ fn now_ms() -> u64 {
 }
 
 fn perp_client_error(error: PerpClientError) -> ApiError {
+    if let PerpClientError::Status(status) = &error
+        && status.code() == tonic::Code::ResourceExhausted
+    {
+        let retry_ms = status
+            .metadata()
+            .get("retry-after-ms")
+            .and_then(|value| value.to_str().ok())
+            .unwrap_or("10");
+        return ApiError::new(
+            StatusCode::TOO_MANY_REQUESTS,
+            "perp_read_budget",
+            format!("{} (retry after {retry_ms} ms)", status.message()),
+        );
+    }
     ApiError::new(
         StatusCode::BAD_GATEWAY,
         "perp_ledger_error",
@@ -947,5 +996,20 @@ mod tests {
         let mut order = order(Fixed::from_units(10_005) / Fixed::from_units(100));
         order.volume = Fixed::from_units(2) / Fixed::from_units(10_000);
         validate_order_shape(&spec, &order).unwrap();
+    }
+
+    #[test]
+    fn exhausted_perp_read_budget_maps_to_429() {
+        let mut status = tonic::Status::resource_exhausted(
+            "perp ledger read budget exhausted: inflight reads 2/2",
+        );
+        status
+            .metadata_mut()
+            .insert("retry-after-ms", "1000".parse().unwrap());
+        let error = perp_client_error(PerpClientError::Status(status));
+        assert_eq!(error.status, StatusCode::TOO_MANY_REQUESTS);
+        assert_eq!(error.kind, "perp_read_budget");
+        assert!(error.message.contains("read budget"), "{error}");
+        assert!(error.message.contains("retry after 1000 ms"), "{error}");
     }
 }

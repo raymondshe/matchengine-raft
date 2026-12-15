@@ -3,12 +3,35 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 
+import { listedOptionTarget, riskPhaseAllowed } from "../src/lib/optionLifecycle";
+import { sideIv } from "../src/lib/optionFormat";
 import { transferOptionCollateral } from "../src/lib/options";
 import {
   optionCloseSeed,
   parseOptionDeepLink,
   snapToTick,
 } from "../src/lib/optionTicket";
+
+test("expired and settling option contracts stay out of the live chain", () => {
+  const now = 1_797_291_000_000; // after the 2026-12-14 21:00 UTC expiry
+  const target = (phase: string | undefined, options_expiry_ts: number) => ({
+    id: "QQQ-261214-590-C",
+    product: "options",
+    options_expiry_ts,
+    phase,
+  });
+  assert.equal(listedOptionTarget(target("settling", 1_797_282_000_000), now), false);
+  assert.equal(listedOptionTarget(target("delisted", 1_797_282_000_000), now), false);
+  assert.equal(listedOptionTarget(target("expired", 1_797_368_400_000), now), false);
+  assert.equal(listedOptionTarget(target("expiry_halt", 1_797_368_400_000), now), false);
+  assert.equal(listedOptionTarget(target("trading", 1_797_368_400_000), now), true);
+  assert.equal(listedOptionTarget(target("close_only", 1_797_368_400_000), now), true);
+  assert.equal(listedOptionTarget(target("settling", 1_797_368_400_000), now), false);
+  assert.equal(listedOptionTarget(target(undefined, 1_797_282_000_000), now), false);
+  // Older catalogs without option terms still reach the bounded chain read.
+  assert.equal(listedOptionTarget(target("trading", 0), now), true);
+  assert.equal(listedOptionTarget(target("settling", 0), now), false);
+});
 
 test("tick snapping rounds to the nearest ledger tick", () => {
   assert.equal(snapToTick("10.234", "0.01"), "10.23");
@@ -118,4 +141,32 @@ test("Add margin posts a deposit or withdraw to the options wallet route", async
   } finally {
     globalThis.fetch = original;
   }
+});
+
+test("risk phase gate matches the BFF feed_pending allowance", () => {
+  for (const phase of ["", "trading", "LISTED", " ready ", "feed_pending"]) {
+    assert.equal(riskPhaseAllowed(phase), true, phase);
+  }
+  for (const phase of [
+    "close_only",
+    "expired",
+    "expiry_halt",
+    "settling",
+    "settled",
+    "delisted",
+    "failed",
+    "announced",
+    "initializing",
+  ]) {
+    assert.equal(riskPhaseAllowed(phase), false, phase);
+  }
+});
+
+test("side IV is hidden without a live side price or solved side IV", () => {
+  assert.equal(sideIv("0", "0.69"), null);
+  assert.equal(sideIv("", "0.25"), null);
+  assert.equal(sideIv("31.08", null), null);
+  assert.equal(sideIv("31.08", "0"), null);
+  assert.equal(sideIv("31.08", "0.69"), "0.69");
+  assert.equal(sideIv(29.06, 0.25), "0.25");
 });

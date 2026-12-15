@@ -15,7 +15,12 @@ use matchengine_perp_ledger::PerpCommand;
 use matchengine_perp_ledger::PerpLogStore;
 use matchengine_perp_ledger::PerpRaft;
 use matchengine_perp_ledger::PerpStateMachine;
+use matchengine_perp_ledger::api;
+use matchengine_perp_ledger::client::ClientError;
+use matchengine_perp_ledger::client::PerpLedgerClient;
 use matchengine_perp_ledger::network::NoopNetworkFactory;
+use matchengine_perp_ledger::read_budget::ReadBudget;
+use matchengine_perp_ledger::read_budget::ReadBudgetConfig;
 use matchengine_perp_ledger::status;
 use matchengine_raft::order_book::Fixed;
 use openraft::BasicNode;
@@ -177,6 +182,100 @@ async fn health_ready_and_metrics_report_the_perp_raft_state() {
     assert!(not_ready.contains("503 Service Unavailable"), "{not_ready}");
 
     status.shutdown().await;
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn read_budget_admits_point_reads_and_rejects_over_budget_pages() {
+    let (raft, state_machine, dir) = spawn_node().await;
+    let budget = Arc::new(ReadBudget::new(ReadBudgetConfig {
+        max_inflight_reads: 2,
+        max_inflight_units: 4,
+        units_per_sec: 0,
+    }));
+    let api = api::spawn_at_with_read_budget(
+        raft.clone(),
+        state_machine.clone(),
+        "127.0.0.1:0".parse().unwrap(),
+        1,
+        Arc::clone(&budget),
+    )
+    .await
+    .unwrap();
+    let status = status::spawn_with_read_budget(
+        raft.clone(),
+        state_machine,
+        "127.0.0.1:0".parse().unwrap(),
+        budget,
+    )
+    .await
+    .unwrap();
+    let client = PerpLedgerClient::connect_lazy_uri(&api.addr.to_string()).unwrap();
+
+    // Point reads cost one unit and fit the cell budget.
+    let account = client.account(7, 2).await.unwrap();
+    assert_eq!(account.available, Fixed::ZERO);
+    let account = client.account(7, 2).await.unwrap();
+    assert_eq!(account.held, Fixed::ZERO);
+
+    // A 4096-row triggerable page costs 65 units and is rejected before it
+    // reaches the state machine. Aggregate operator reads are also weighted.
+    let error = client
+        .triggerable(1, Fixed::from_units(100), 4096)
+        .await
+        .expect_err("page over the unit budget must be rejected");
+    match error {
+        ClientError::Status(status) => {
+            assert_eq!(status.code(), tonic::Code::ResourceExhausted);
+            assert!(status.message().contains("read budget"), "{status}");
+            assert_eq!(
+                status
+                    .metadata()
+                    .get("retry-after-ms")
+                    .and_then(|value| value.to_str().ok()),
+                Some("10")
+            );
+        }
+        other => panic!("expected ResourceExhausted, got {other:?}"),
+    }
+    let error = client
+        .read_json("stats")
+        .await
+        .expect_err("aggregate read over the unit budget must be rejected");
+    assert!(matches!(
+        error,
+        ClientError::Status(status) if status.code() == tonic::Code::ResourceExhausted
+    ));
+
+    let metrics = fetch_until(
+        status.addr,
+        "/metrics",
+        "perp_read_budget_admitted 2",
+        "read budget admitted",
+    )
+    .await;
+    for line in [
+        "perp_read_budget_requests_limit 2",
+        "perp_read_budget_units_limit 4",
+        "perp_read_budget_units_per_sec 0",
+        "perp_read_budget_inflight_reads 0",
+        "perp_read_budget_peak_reads 1",
+        "perp_read_budget_inflight_units 0",
+        "perp_read_budget_peak_units 1",
+        "perp_read_budget_admitted 2",
+        "perp_read_budget_rejected 2",
+    ] {
+        assert!(metrics.contains(line), "missing {line}:\n{metrics}");
+    }
+    let summary = fetch(status.addr, "/console/api/summary").await;
+    assert!(
+        summary.contains("200 OK") && summary.contains("\"read_budget\""),
+        "{summary}"
+    );
+
+    api.shutdown().await;
+    status.shutdown().await;
+    raft.shutdown().await.unwrap();
     let _ = std::fs::remove_dir_all(dir);
 }
 

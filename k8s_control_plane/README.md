@@ -107,7 +107,11 @@ set and sends the last applied sequence as `min_seq`. The lab runs three voters 
 scale a cell with `perp-cli add-learner`/`change-membership` and delete a voter gracefully (a force
 delete on the same local-path PVC can start the replacement before PID 1 exits and corrupt the WAL).
 Each voter also exposes `/health`, `/ready` and `/metrics` on `apiPort + 2`, plus the read-only
-embedded `/console/` UI. The renderer always adds a pod-0-pinned `<name>-console` Service on the
+embedded `/console/` UI. `spec.readBudget` (`maxInflightReads` default 256,
+`maxInflightReadUnits` default 4096, `readUnitsPerSec` default 100000; 0 disables a dimension)
+renders `--max-inflight-reads`, `--max-inflight-read-units` and `--read-units-per-sec`; the ledger
+returns `RESOURCE_EXHAUSTED` with `retry-after-ms` over budget and exports `perp_read_budget_*`.
+The renderer always adds a pod-0-pinned `<name>-console` Service on the
 status port; `spec.consoleHost` adds an Ingress in front of it.
 The renderer adds HTTP startup/readiness/liveness probes, Prometheus scrape annotations and the
 observability NetworkPolicy rule. All perp binaries drain on SIGTERM, so a voter roll does not wait out the grace
@@ -379,9 +383,12 @@ overlays add the cell components:
 Because the overlay directories are siblings of `deploy/`, the build uses
 `kubectl kustomize --load-restrictor=LoadRestrictionsNone`; CI validates both overlays. The
 production overlay uses `deploy/tdengine-ha.yaml` (three dnodes/mnodes, per-dnode PVCs, `REPLICA 3`,
-PodDisruptionBudget, NetworkPolicy) and enforces restricted Pod Security; the lab keeps the
-single-dnode `emptyDir` profile. Backup Secrets are templated as `*.yaml.example` and wired by
-`scripts/install-control-plane.sh`; `scripts/backup-local-lab.sh` remains the lab shortcut.
+PodDisruptionBudget, NetworkPolicy) and enforces restricted Pod Security on the control-plane
+namespace; the lab keeps the single-dnode `local-path` profile. The TDengine image entrypoint
+needs root to prepare `/etc/hosts` and the timezone, so its pods run as root with all capabilities
+dropped; the bootstrap Job creates the follower mnodes. Backup Secrets are templated as
+`*.yaml.example` and wired by `scripts/install-control-plane.sh`; `scripts/backup-local-lab.sh`
+remains the lab shortcut.
 
 ## 🧩 CRD-backed desired state
 
@@ -643,7 +650,8 @@ The operator also drives the engine lifecycle once the workload exists:
   the ledger foundation, BFF multi-ledger path, dispatcher/ingestor, position/margin core, bridge,
   index/mark service, funding producer and liquidation/insurance/ADL. **Options V1 is complete**
   ([design](../docs/options/OPTIONS_SYSTEM_DESIGN.md),
-  [survey](../docs/options/OPTIONS_SYSTEM_SURVEY.md)); #46g product depth continues.
+  [survey](../docs/options/OPTIONS_SYSTEM_SURVEY.md)); #46g's P2 read-budget residual is complete
+  (user-range routing and D19 remain deferred/postponed).
 
 The operator ServiceAccount needs `pods/delete`, PVC list/patch/delete, and CR `patch`/`update` in
 addition to list/watch; `deploy/rbac.yaml` includes them. The manager ServiceAccount additionally
@@ -1203,7 +1211,7 @@ crate on Rust 1.89.
   CSI `VolumeSnapshot`/`VolumeGroupSnapshot` CRDs or snapshot driver, so only the checksummed
   CRD/etcd bundle path is live-validated. Validate the volume path on a snapshot-capable cluster.
   CRD backup/restore and the scheduled CRD drill are tested.
-- The spot, perpetual and options ledgers are rendered as `LedgerService`/`PerpLedgerService`/`OptionLedgerService` (voters, Services, PDB, NetworkPolicy and workers). Remaining: the PostgreSQL projection/failover drill (#38/#39c) and user-range routing (#46g).
+- The spot, perpetual and options ledgers are rendered as `LedgerService`/`PerpLedgerService`/`OptionLedgerService` (voters, Services, PDB, NetworkPolicy and workers). Remaining: the PostgreSQL projection/failover drill (#38/#39c) and user-range routing (#43e/#46g deferred).
 - Manager requests carry `X-Request-ID` end to end: accepted or generated at the edge, echoed on every response (including errors), logged with method/path/status/latency, stored on audit rows and error bodies, forwarded to the engine/ledger console proxies, and shown in the GUI audit/error text. Audit rows outside a request use `system`.
 - No authentication or authorization. The real manager and operator sit behind the platform's
   SSO and RBAC; the public engine edge remains plaintext behind the gateway.

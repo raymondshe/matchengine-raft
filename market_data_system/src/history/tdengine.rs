@@ -290,9 +290,12 @@ impl HistoryStore {
         let db = valid_identifier(&db_name)?;
         if config.auto_create {
             self.sql_root(&format!(
-                "CREATE DATABASE IF NOT EXISTS {db} PRECISION 'us' KEEP {} DURATION 10d \
+                "CREATE DATABASE IF NOT EXISTS {db} PRECISION 'us' KEEP {} DURATION {} \
                  VGROUPS {} REPLICA {} CACHEMODEL 'last_row'",
-                config.keep_days, config.vgroups, config.replica
+                config.keep_days,
+                database_duration(config.keep_days),
+                config.vgroups,
+                config.replica
             ))
             .await?;
         }
@@ -1503,6 +1506,19 @@ pub fn tdengine_interval(interval_ms: u64) -> Option<&'static str> {
     }
 }
 
+/// TDengine requires `KEEP >= 3 * DURATION`. The default 10-day duration makes
+/// every configured retention shorter than 30 days impossible to create even
+/// though the CLI/CRD only requires one day. Scale the duration down with the
+/// requested KEEP so a short-retention lab/probe database can be created.
+fn database_duration(keep_days: u32) -> String {
+    let hours = (u64::from(keep_days) * 24 / 3).clamp(1, 24 * 10);
+    if hours % 24 == 0 {
+        format!("{}d", hours / 24)
+    } else {
+        format!("{hours}h")
+    }
+}
+
 fn validate_range(from_us: u64, to_us: u64) -> io::Result<()> {
     if from_us > to_us {
         return Err(io::Error::other(format!(
@@ -2193,6 +2209,18 @@ mod tests {
             "unquoted KEEP is a syntax error on TDengine 3.3: {statement}"
         );
         assert!(statement.contains("WHERE name = 'market_bars'"));
+    }
+
+    #[test]
+    fn database_duration_scales_down_for_short_keep() {
+        // TDengine rejects KEEP < 3 * DURATION. The default 10d duration
+        // would make a one-day KEEP impossible.
+        assert_eq!("8h", database_duration(1));
+        assert_eq!("16h", database_duration(2));
+        assert_eq!("1d", database_duration(3));
+        assert_eq!("32h", database_duration(4));
+        assert_eq!("10d", database_duration(30));
+        assert_eq!("10d", database_duration(3_650));
     }
 
     #[tokio::test]

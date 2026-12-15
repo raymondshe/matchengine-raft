@@ -251,3 +251,16 @@ Result on the same Mac16,12 host (single process, loopback, 4,096 clients × one
 The 4,096 × 1,024 combination is intentionally not admitted: one receiver per
 stream would exceed the global 16,384 budget and the 512 Mi pod budget. Capacity
 for higher aggregate stream counts remains a #18 soak item.
+
+## 2026-12-15 follow-up (#18a): local source and read-deadline fix
+
+The local-source and driver limitations above are fixed. `ws_soak --mode local` now seeds a valid
+depth snapshot and emits every subscribed public stream type (`bookTicker`, `trade`,
+`depth@100ms`, `kline_1s`); `--payload` adds single-kind, `depth-snapshot` (large RESET snapshots
+with `--snapshot-levels`) and `combined` (`/stream?streams=...`) modes. The producer runs until
+shutdown instead of ending mid-soak, client loops use a periodic read wake-up plus stop signal,
+and the `slow` phase pauses only its injected fraction, records close `1013`, and reconnects the
+closed clients for a resync snapshot. The five-phase local soak completes with `source_losses=0`,
+`decode_errors=0`, zero client errors/gaps, and all four stream kinds delivered. B7/B8 results
+(4,096 × 4 200-level depth/combined and 32 × 4 slow-consumer isolation) are recorded in
+[`PERFORMANCE.md`](./PERFORMANCE.md#local-soak-and-18b-large-frameslow-consumer-follow-ups-18a-2026-12-15).

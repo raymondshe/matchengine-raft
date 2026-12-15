@@ -143,6 +143,10 @@ mod tests {
                     family: "QQQ".to_string(),
                     product: Product::Option,
                     transport: FeedTransport::Nats,
+                    price_decimals: Some(2),
+                    price_tick: Some("0.01".to_string()),
+                    quantity_decimals: Some(0),
+                    quantity_step: Some("1".to_string()),
                     contract: Some(ContractRegistration {
                         underlying: "QQQ".to_string(),
                         expiry_ts: 1_797_022_800_000,

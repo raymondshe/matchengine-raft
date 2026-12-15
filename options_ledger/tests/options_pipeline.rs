@@ -502,6 +502,71 @@ async fn dispatcher_and_ingestor_turn_fills_into_positions_then_settle() {
         "engine book did not reflect the amended price: {orders:?}"
     );
 
+    // A crossing amend is rejected by the engine (`amend_would_cross`) while
+    // the original resting order stays live. The rejected event carries the
+    // resting sequence, so the ingestor must not terminate the ledger order;
+    // the dispatcher's RejectAmend clears pending terms and restores the hold.
+    assert!(
+        option
+            .submit(&place(35, 8, OrderSide::Sell, 36, 102, 1))
+            .await
+            .unwrap()
+            .is_ok()
+    );
+    dispatcher.tick().await;
+    wait_for("order 35 to bind", || async {
+        option.order(35).await.unwrap().is_some_and(|view| {
+            view.order.state == matchengine_options_ledger::types::OrderState::Open
+        })
+    })
+    .await;
+    assert!(
+        option
+            .amend_intent(30, Fixed::from_units(102), Fixed::from_units(1), NOW)
+            .await
+            .unwrap()
+            .is_ok()
+    );
+    dispatcher.tick().await;
+    wait_for("the rejected amend to retire", || async {
+        option.order(30).await.unwrap().is_some_and(|view| {
+            view.order.pending_amend.is_none()
+                && view.amend == Some(matchengine_options_ledger::types::OutboxState::Done)
+        })
+    })
+    .await;
+    let after_rejected_amend = option.order(30).await.unwrap().unwrap();
+    assert_eq!(
+        after_rejected_amend.order.state,
+        matchengine_options_ledger::types::OrderState::Open,
+        "a rejected amend must not terminate the resting order: {after_rejected_amend:?}"
+    );
+    assert_eq!(after_rejected_amend.order.price, Fixed::from_units(98));
+    assert_eq!(after_rejected_amend.order.filled_volume, Fixed::ZERO);
+    let after_rejected_account = option.account(7, quote).await.unwrap();
+    assert_eq!(after_rejected_account.available, Fixed::from_units(80_200));
+    assert_eq!(after_rejected_account.held, Fixed::from_units(9_800));
+    let raw = engine_client
+        .read(&"orderbook_orders".to_string())
+        .await
+        .unwrap();
+    let orders: Vec<Order> = serde_json::from_str(&raw).unwrap();
+    assert!(
+        orders
+            .iter()
+            .any(|order| order.price == Fixed::from_units(98) && order.owner_id == Some(7)),
+        "the engine book must still contain the original resting buy: {orders:?}"
+    );
+
+    assert!(option.cancel_intent(35).await.unwrap().is_ok());
+    dispatcher.tick().await;
+    wait_for("order 35 to cancel", || async {
+        option.order(35).await.unwrap().is_some_and(|view| {
+            view.order.state == matchengine_options_ledger::types::OrderState::Cancelled
+        })
+    })
+    .await;
+
     // Cancel the resting order; the engine Cancelled event releases the hold.
     assert!(option.cancel_intent(30).await.unwrap().is_ok());
     dispatcher.tick().await;

@@ -76,6 +76,8 @@ mod tests {
         assert!(INDEX.contains("function syncTradingTerminalOpen()"));
         assert!(INDEX.contains("function tradingTerminalFallbackUrl()"));
         assert!(INDEX.contains("terminal.${host.slice(\"console.\".length)}"));
+        assert!(INDEX.contains("host === \"127.0.0.1\""));
+        assert!(INDEX.contains("${location.protocol}//${host}:8080/"));
         assert!(INDEX.contains("open terminal ↗"));
     }
 
@@ -337,6 +339,13 @@ mod tests {
         assert!(INDEX.contains("/api/v1/images?orderSystem="));
         assert!(INDEX.contains("/upgrade`"));
         assert!(INDEX.contains("hpa ${esc(minReplicas)}"));
+        assert!(INDEX.contains("function renderOrderSystemOptions"));
+        assert!(INDEX.contains("resolvedOptions"));
+        assert!(INDEX.contains("optionsDiscovery"));
+        assert!(INDEX.contains("options contracts"));
+        assert!(INDEX.contains("optionsListenKeyBucket"));
+        assert!(INDEX.contains("optionExpiryCode"));
+        assert!(INDEX.contains("order-options-block"));
     }
 
     #[test]
@@ -442,6 +451,8 @@ mod tests {
         assert!(INDEX.contains("/manifests"));
         assert!(INDEX.contains("Proxied upstreams"));
         assert!(INDEX.contains("Trading terminal</a>"));
+        assert!(INDEX.contains("Shared terminal"));
+        assert!(INDEX.contains("Open trading terminal ↗"));
         assert!(INDEX.contains("/md/*"));
         assert!(INDEX.contains("/demo/api/*"));
         // View switching, hash boot mapping and live refresh.

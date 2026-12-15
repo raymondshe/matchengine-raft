@@ -18,9 +18,15 @@ range-local probes that fail closed, returns `410` for wholly expired ranges fro
 quarantines out-of-range DECIMAL rows without blocking valid siblings, and exposes durable-history
 lag/finality through `/history/status` and `/ready`. Authoritative history was live-validated in the
 OrbStack lab on TDengine 3.3.6.13 (`history-arm64-v23`, 2026-12-01): event-time sealing, durable-gap
-finality, exact `/klines`/`/bars` values, spool replay and the `503` outage path pass. The remaining
-live-only checks are `410` with a shortened `KEEP`, duplicate-`NOW`, `REPLICA 3`/VGROUP on three
-dnodes and non-UTC `INTERVAL` (TODO #2).
+finality, exact `/klines`/`/bars` values, spool replay and the `503` outage path pass. The 2026-12-15
+#2 acceptance pass closed the remaining live checks against the same pinned version:
+`410`/pre-listing behavior after shortening `KEEP` from 3650 to 30 days (the schema helper also
+scales `DURATION` so TDengine's `KEEP >= 3 * DURATION` rule does not reject a short retention),
+duplicate-timestamp replacement versus the monotonic audit allocator, `REPLICA 3`/`VGROUPS 3`
+placement across three dnodes (a K8s HA profile also forms three mnodes and serves REST through its
+IPv4 bridge), and UTC `INTERVAL(24h)`/`INTERVAL(72h)` windows on a non-UTC server. Named live tests
+are in `market_data_system/tests/history.rs`; see TODO #2 History and
+[`docs/RUNBOOK.md`](./RUNBOOK.md) for the commands.
 
 **Lab deployment ownership (2026-11-25):** the global terminal service is a **read-only querier**
 (`--history-read-only`): it serves `/klines` from TDengine but never taps trades or writes rows.
@@ -47,9 +53,10 @@ with no stored row from a Binance-compatible REST endpoint (source=rest, rate-bu
 fails closed with `409` and `X-Bar-Open-Gaps` when a requested range overlaps an open gap, while
 `/klines` keeps the dense reference array and surfaces the same gap in that header. `/bars?since=`
 rejects cursors at or below the published repair floor with `410`. Still deferred: the archive
-importer and reconciler, time-zone and `1w`/`1M` windows, reader HPAs, backup and the three-dnode
-deployment. The sections below describe the complete target; §17 marks
-which phase each piece belongs to.
+importer and reconciler, time-zone and `1w`/`1M` windows, reader HPAs and backup. The three-dnode
+`REPLICA 3` Kubernetes profile is implemented in `k8s_control_plane/deploy/tdengine-ha.yaml` and
+live-validated (three dnodes, three mnodes, per-vgroup replica placement). The sections below
+describe the complete target; §17 marks which phase each piece belongs to.
 
 The store is **TDengine**. Bars are written as exact `DECIMAL(38,18)` rows and read back as exact
 decimal text; no value in the bar path passes through a binary float or a 96-bit client decimal
@@ -628,9 +635,12 @@ process or volume.
 
 TDengine deletes data older than the database's `KEEP`. The bar database is created with
 `KEEP 3650` (10 years) by default; an archive import that reaches further back must raise `KEEP`
-**before** the first old row is written (`ALTER DATABASE … KEEP` is allowed upward). A write older
-than `KEEP` is rejected by TDengine; the importer treats that as a hard configuration error, not a
-row to skip.
+**before** the first old row is written. TDengine 3.3 also requires `KEEP >= 3 * DURATION`; the
+auto-create helper scales `DURATION` down with the configured `KEEP` (for example 8h for a one-day
+`KEEP`) so a short-retention lab/probe database can be created. `ALTER DATABASE … KEEP` accepts a
+shorter value on 3.3.6.13 as long as the duration constraint still holds; verify the actual value
+through `information_schema` after changing it. A write older than `KEEP` is rejected by TDengine;
+the importer treats that as a hard configuration error, not a row to skip.
 
 The retained boundary is read from `information_schema.ins_databases.keep` and verified, not assumed
 from the configured flag. On TDengine 3.3 `keep` is a reserved word and must be backtick-quoted;
@@ -1830,8 +1840,8 @@ elections are expected and short.
 | Differential | Live vs REST for one full day per symbol; every difference must be explainable as a revision |
 | Load | 1 M bars/day ingest, 1000-bar queries at 200 rps, 8 concurrent readers, WS 5 000 subscribers on one instance |
 
-**How the integration tests run.** A `TDENGINE_URL`-gated suite (default `ws://127.0.0.1:6041`) that
-is skipped when the variable is unset, plus a CI service container:
+**How the integration tests run.** A `TDENGINE_URL`-gated suite (default
+`http://127.0.0.1:6041`) that is skipped when the variable is unset, plus a CI service container:
 
 ```yaml
 services:
@@ -1842,9 +1852,15 @@ services:
       TAOS_FQDN: localhost
 ```
 
-Each run creates a unique database (`mdtest_<pid>`) and drops it; tests never share a database and
-never point at the lab's `market_bars`. The engine's `cargo test` stays DB-free; only the
-`market_data_system` integration target needs the container.
+Two optional live-acceptance variables select the remaining topology checks: `TDENGINE_HA_URL`
+points at a three-dnode cluster and runs `tdengine_replica_three_schema_spans_three_dnodes` (fresh
+`REPLICA 3`/`VGROUPS 3` database, `SHOW VNODES` placement, write/read); `TDENGINE_TZ_URL` points at
+a non-UTC server and runs `tdengine_non_utc_server_keeps_utc_interval_windows` (UTC `24h` rollup
+versus a local calendar `1d`). The standard suite also covers `410` after shortening `KEEP` from
+3650 to 30 days, one-day KEEP creation through the scaled `DURATION`, and duplicate-timestamp/
+audit-row behavior. Each run creates a unique database (`mdtest_<pid>`) and
+drops it; tests never share a database and never point at the lab's `market_bars`. The engine's
+`cargo test` stays DB-free; only the `market_data_system` integration target needs the container.
 
 ## 17. Rollout plan
 
@@ -1932,15 +1948,17 @@ with its spool PVC, and points both at the DSN. TDengine itself is installed onc
 3. **TDengine version pin.** 3.3.6.13 is what was measured; 3.3.7.0 renamed the image to
    `tdengine/tsdb` and may change decimal/interval details. Decide the upgrade cadence and whether
    the lab tracks the production pin.
-4. **Vgroup and replica sizing.** The measured run used one vgroup and one replica. Production
-   needs three dnodes/three mnodes and `REPLICA 3`; the vgroup count should be sized to the host
-   count and the `1s` ingest rate, and re-checked with the same benchmark on the real cluster.
+4. **Vgroup and replica sizing.** The original measured run used one vgroup and one replica. The
+   2026-12-15 #2 live pass created `REPLICA 3`/`VGROUPS 3` across three dnodes and formed three
+   mnodes in a disposable Kubernetes profile with per-vgroup replica placement; the vgroup count
+   should still be sized to the host count and the `1s` ingest rate, and re-checked with the same
+   benchmark on the real cluster.
 5. **Backup and disaster recovery.** `taosdump` is logical and can be slow for a `1s` year; a
    storage-level snapshot depends on the deployment. Define RPO/RTO, whether `1s` is backed up in
    full or reconstructible from `1m` + archive, and how a restore is validated.
 6. **`KEEP` sizing.** 10 years is a default, not a decision. A full archive import from the
-   listing date and a 20-year retention target change it; `ALTER DATABASE … KEEP` is upward-only
-   and must happen before the first old write.
+   listing date and a 20-year retention target change it; verify any change against the
+   `KEEP >= 3 * DURATION` constraint and through `information_schema` before the first old write.
 7. **Connector choice and pooling.** The `taos` Rust connector supports pure WebSocket
    (`features = ["ws"]`) and avoids a C client. Confirm the production pool size, reconnect
    behaviour, and whether the connector's `Value::Decimal` is ever reached (the serving path casts
@@ -1961,9 +1979,10 @@ with its spool PVC, and points both at the DSN. TDengine itself is installed onc
 12. **Should the engine keep `Bar` frames at all** once the historical path is authoritative?
     Current answer: keep them as a heartbeat/diagnostic and mark them explicitly non-durable in the
     wire docs.
-13. **TDengine on the OrbStack lab.** A three-dnode/three-mnode cluster may be too heavy for the
-    single-node lab; the lab can run one dnode with `REPLICA 1` while production runs three. The
-    operator should make that a documented profile, not an accident.
+13. **TDengine on the OrbStack lab.** A three-dnode/three-mnode cluster ran successfully in a
+    disposable namespace for the 2026-12-15 #2 acceptance pass, but its resource cost still makes
+    one dnode with `REPLICA 1` the default persistent lab profile while production runs three.
+    Keep both manifests documented profiles.
 
 ## 20. References
 

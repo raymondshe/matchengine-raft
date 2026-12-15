@@ -159,7 +159,7 @@ the same service at `http://terminal.match-eu-1.example/md/*`. The OrbStack exam
 perp feed (`spec.history` in the manifest), so the chart loads bars from the
 existing `market_bars` database. The mark service writes a coarse checkpoint
 every 60 s, so `/demo/api/state` now carries a `mark`; mark-based uPnL panels
-remain #46g.
+are later UI polish (the #46g P2 read-budget residual is complete).
 
 ## Trading terminal
 

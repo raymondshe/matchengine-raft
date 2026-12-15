@@ -1,10 +1,13 @@
 # Options trading UI — Binance-referenced design
 
-**Status:** implemented (UI-1, UI-2 and UI-3), 2026-12-13. The chain-first page, margin ticket,
-payoff, positions/orders/exercise/transactions, deep links, windowed chain, contract/underlying
-chart, WebSocket book/tape, add-margin flow, private user-data `/private/stream` and mobile bottom
-sheet live in [`trading_terminal/src/components/options/`](../../trading_terminal/src/components/options/).
-The strategy builder/IV surface (UI-4) remains open. This document specifies the options trading screen for the existing React terminal, using
+**Status:** implemented (UI-1, UI-2, UI-3 and UI-4), 2026-12-15. The chain-first page,
+margin ticket, payoff, positions/orders/exercise/transactions, deep links, windowed chain,
+contract/underlying chart, WebSocket book/tape, add-margin flow, private user-data
+`/private/stream`, strategy builder, IV surface and mobile bottom sheet live in
+[`trading_terminal/src/components/options/`](../../trading_terminal/src/components/options/).
+RFQ/blocks and atomic combo orders remain later work; the strategy builder executes individual
+legs through the ordinary ticket. This document specifies the options trading screen for the
+existing React terminal, using
 [Binance Options](https://www.binance.com/en/eoptions) as the interaction reference and **QQQ/USD**
 as the concrete instrument (100 shares per contract, USD premium/settlement).
 
@@ -194,6 +197,28 @@ Positions show `CALL`/`PUT` badges, long/short signed contracts and a health bar
 selects the contract in the chain/ticket. Pending 202 intents appear in Open Orders with a `Pending`
 badge until the dispatcher binds.
 
+### 3.7 Strategy builder and IV surface
+
+The **Strategy & IV** workspace tab is a multi-leg analysis surface, not an atomic combo order:
+
+- Presets build the common structures from the active expiry: long call, long put, bull call
+  spread, bear put spread, straddle, strangle and iron condor. Presets use the nearest ATM strike
+  and the next wing; a chain with too few strikes refuses the preset instead of silently
+  substituting a different payoff.
+- A manual leg picker chooses right, strike, side and quantity on the nearest/active expiry. The
+  currently selected chain contract can be added with one click as a buy or sell leg.
+- Legs are editable (side/quantity) and removable. The payoff chart updates live from the chain
+  marks; the summary shows net debit/credit, max profit, max loss (`Unlimited` for unbounded
+  tails) and all breakevens.
+- **Ticket** on a leg selects that contract and seeds the ordinary single-leg ticket with the leg's
+  side. The page explicitly does not pretend that this is an atomic spread; RFQ/blocks and combo
+  execution remain later work.
+- The IV surface is computed from the same chain marks: a single expiry renders the call/put IV
+  smile, while `All` renders a wireframe across strike × expiry × IV. Calls, puts or both can be
+  shown. Deep ITM/OTM sentinel IVs (below `1e-4`) are omitted so they do not flatten the surface;
+  the underlying/ATM marker stays visible. The surface follows the 1 s mark stream and adds no
+  BFF/pricer request.
+
 ---
 
 ## 4. Interaction rules
@@ -365,7 +390,11 @@ The live QQQ reference cell now lists the full **82-contract** `qqq-261225` chai
 | `src/components/options/OptionTicket.tsx` | Buy/Sell, margin/leverage, mark strip, preview, submit |
 | `src/components/options/PayoffChart.tsx` | Expiry payoff SVG |
 | `src/components/options/OptionsBottomTabs.tsx` | Positions/orders/history/exercise/transactions |
-| `src/components/options/OptionsPage.tsx` | Selection, filters, deep links, portfolio merge, chain/chart workspace and mobile sheet |
+| `src/components/options/OptionsPage.tsx` | Selection, filters, deep links, portfolio merge, chain/chart/strategy workspace and mobile sheet |
+| `src/components/options/OptionsStrategy.tsx` | Preset/custom legs, strategy summary, per-leg ticket handoff |
+| `src/components/options/StrategyPayoffChart.tsx` | Multi-leg expiry payoff SVG |
+| `src/components/options/OptionsIvSurface.tsx` | IV smile and multi-expiry wireframe |
+| `src/lib/optionsStrategy.ts` | Pure preset selection, payoff/breakeven summary and IV-surface grouping |
 | `src/components/options/OptionsChart.tsx` | Contract candles, live underlying line and interval/mode tabs |
 | `src/components/options/OptionTicket.tsx` | Ticket, mark strip, margin quote, add-margin panel and payoff |
 | `src/hooks/useOptionsMarket.ts` | Contract WebSocket/REST book, tape and bars for the selected row |
@@ -408,7 +437,8 @@ underlying/selected contract streams, and the wallet/transfer components for USD
    options bridge) and a true <768 px bottom sheet are implemented. The Positions tab computes
    per-position leverage; the ticket's lower-leverage control applies to new orders because an
    existing position's opening leverage is fixed in the ledger.
-4. **UI-4 — advanced.** Strategy builder, option chart, IV surface, RFQ/blocks later.
+4. **UI-4 — advanced (implemented).** Strategy builder, multi-leg payoff/breakevens, IV smile and
+   surface, and per-leg ticket handoff. RFQ/blocks and atomic combo execution remain later work.
 
 Acceptance checks:
 
@@ -420,6 +450,10 @@ Acceptance checks:
 - Stale feed/close-only/expired/insufficient margin disable the right action with a reason.
 - Keyboard-only and screen-reader paths cover selection, side, amount and submit.
 - Mobile bottom-sheet ticket keeps the selected strike and side.
+- Strategy presets build the expected strikes/sides; a leg handoff seeds the ticket without
+  duplicating the order; payoff breakevens/max values match the pure helper tests.
+- The IV surface renders a single-expiry smile or an all-expiry wireframe, follows the live marks
+  and ignores sentinel zero-ish IVs.
 
 ---
 

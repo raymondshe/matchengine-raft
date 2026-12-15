@@ -104,6 +104,10 @@ fn registration(symbol: &str, symbol_id: u32, registration_id: &str) -> Value {
         "symbol_id": symbol_id,
         "base_asset": "DYN",
         "quote_asset": "USD",
+        "price_decimals": 5,
+        "price_tick": "0.00001",
+        "quantity_decimals": 2,
+        "quantity_step": "0.01",
         "feed": {
             "transport": "nats",
             "subject_prefix": "md.test.dyn",
@@ -341,6 +345,18 @@ async fn discovery_state_snapshot_preloads_before_the_transport_reconnects() {
         info_has_symbol(&running, SYMBOL).await
     })
     .await;
+    let (_, info_body) = http_get(&running.addr, "/info").await;
+    let info: Value = serde_json::from_str(&info_body).unwrap();
+    let entry = info["symbols"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|entry| entry["symbol"] == SYMBOL)
+        .unwrap();
+    assert_eq!(entry["price_decimals"], 5);
+    assert_eq!(entry["price_tick"], "0.00001");
+    assert_eq!(entry["quantity_decimals"], 2);
+    assert_eq!(entry["quantity_step"], "0.01");
     let tx = factory.sender(SYMBOL);
     tx.send(Ok(snapshot())).await.unwrap();
     tx.send(Ok(heartbeat(2))).await.unwrap();

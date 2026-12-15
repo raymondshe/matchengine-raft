@@ -2576,6 +2576,7 @@ mod tests {
                     snapshot_logs: 10_000,
                     snapshot_interval_ms: 0,
                     max_snapshot_bytes: 1 << 20,
+                    read_budget: Default::default(),
                     markets: Vec::new(),
                     workers: Default::default(),
                     resources: None,

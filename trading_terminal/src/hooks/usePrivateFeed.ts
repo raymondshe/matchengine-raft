@@ -7,7 +7,12 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { getAssets } from "../lib/desk";
 import { registerPrivateSocket, releasePrivateSocket, wasSuperseded } from "../lib/socket";
-import type { DeskAssets, DeskEvent } from "../lib/types";
+import type {
+  DeskAccountUpdate,
+  DeskAssets,
+  DeskEvent,
+  DeskOrderReport,
+} from "../lib/types";
 
 const SOFT_CAP = 5_000;
 const PAGE_LIMIT = 500;
@@ -26,8 +31,14 @@ export interface PrivateFeedState {
   reset: () => void;
 }
 
+export interface PrivateFeedHandlers {
+  onOrder?: (report: DeskOrderReport) => void;
+  onAccount?: (update: DeskAccountUpdate) => void;
+}
+
 interface Frame {
   type?: string;
+  e?: string;
   data?: {
     reason?: string;
     // assets
@@ -75,7 +86,10 @@ export function usePrivateFeed(
   userId: number,
   enabled = true,
   paused = false,
+  handlers: PrivateFeedHandlers = {},
 ): PrivateFeedState {
+  const handlersRef = useRef(handlers);
+  handlersRef.current = handlers;
   const [assets, setAssets] = useState<DeskAssets | null>(null);
   const [events, setEvents] = useState<DeskEvent[]>([]);
   const [cursor, setCursor] = useState<EventId | null>(null);
@@ -146,6 +160,14 @@ export function usePrivateFeed(
       timer = window.setTimeout(connect, delay);
     };
     const applyFrame = (frame: Frame) => {
+      if (frame.e === "executionReport" || frame.e === "ORDER_TRADE_UPDATE") {
+        handlersRef.current.onOrder?.(frame as unknown as DeskOrderReport);
+        return;
+      }
+      if (frame.e === "ACCOUNT_UPDATE") {
+        handlersRef.current.onAccount?.(frame as unknown as DeskAccountUpdate);
+        return;
+      }
       if (frame.type === "error") {
         setWarning(frame.error?.message ?? "private stream error");
         return;
@@ -162,12 +184,19 @@ export function usePrivateFeed(
         return;
       }
       if (frame.type === "resync") {
-        eventsRef.current.clear();
+        const reason = frame.data?.reason;
         const next = frame.data?.last_event_id ?? null;
+        // A tail resync on a fresh connection must not wipe the recent
+        // per-user history the server sends right after it, or events already
+        // shown when a second socket attaches. Only a retention trim (or a
+        // brand-new session with no events) clears the table.
+        if (reason === "trimmed" || !cursorRef.current) {
+          eventsRef.current.clear();
+          setEvents([]);
+        }
         cursorRef.current = next;
         setCursor(next);
-        setEvents([]);
-        if (frame.data?.reason === "trimmed") {
+        if (reason === "trimmed") {
           setWarning("Event history trimmed; waiting for new events.");
         }
         return;

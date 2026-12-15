@@ -694,9 +694,10 @@ impl MarketDataProcessor {
         };
         let bid = book.best_bid();
         let ask = book.best_ask();
-        if bid.is_none() && ask.is_none() && book.last_trade.is_none() {
-            return;
-        }
+        // Emit even when both sides are empty. Consumers keep the latest BBO
+        // as their cached top of book, so a cancel/fill that clears the book
+        // must publish zero bid/ask to clear that cache instead of leaving the
+        // last resting quote visible forever.
         let (bid_price, bid_volume) = bid.map_or((Fixed::ZERO, Fixed::ZERO), |level| {
             (level.price, level.volume)
         });

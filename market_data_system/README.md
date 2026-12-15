@@ -224,7 +224,12 @@ Static `--symbol` remains the compatible bare-metal/bootstrap path; in
 Kubernetes with `discovery.k8s`, the rendered service is registration-only
 (no static `--symbol` args), so spot/perp and option symbols all arrive
 through `MarketDataRegistration` and a new contract needs no market-data
-rollout (#53b). An option registration also carries the mutable
+rollout (#53b). Registrations also carry additive `price_decimals`/`price_tick`
+and `quantity_decimals`/`quantity_step` from `TradingSymbol`/`OptionSeries`;
+`/info` exposes them per symbol so charting, order-book size and tape clients
+can render with the engine's advertised precision (the market-data wire and
+TDengine history themselves carry exact decimal strings). An option
+registration also carries the mutable
 `contract.phase` and `contract.chain_revision` from the operator's
 `LiveContract` group projection (#53c); a close-only/settling re-announcement
 updates the live document within the same generation (no retire or feed
@@ -527,6 +532,14 @@ frames/s. The aggregate tier and 200-level/combined frame-byte evidence is in
 `ws_soak` accepts connection/subscription/queue limits, connect retry/stagger and chunked
 subscriptions for those runs.
 
+Local `ws_soak` seeds a depth snapshot and emits all four public stream kinds by default
+(`--payload mixed`; alternatives `bookTicker`, `trade`, `kline`, `depth-update`, `depth-snapshot`
+and `combined`). `--snapshot-levels` controls the synthetic depth size, `--slow-pause-ms` and
+`--slow-fraction` tune the `slow` phase (its clients stop reading, are closed with `1013`, then
+reconnect for a resync snapshot), and `--read-deadline-ms` keeps quiet streams from blocking the
+driver. Example local soak commands and the 2026-12-15 B7/B8 results are in
+[`docs/PERFORMANCE.md`](../docs/PERFORMANCE.md#local-soak-and-18b-large-frameslow-consumer-follow-ups-18a-2026-12-15).
+
 `bookTicker` is a latest-value stream, so slow clients intentionally
 coalesce older updates. The full table and caveats are in
 [`docs/PERFORMANCE.md`](../docs/PERFORMANCE.md#websocket-fan-out-2026-11-10).
@@ -745,7 +758,12 @@ cargo run -- --addr 127.0.0.1:24700 \
 
 `TDENGINE_URL` must point at `taosAdapter` (6041), not the native 6030 port.
 `tests/history.rs` runs end to end when `TDENGINE_URL` is set and otherwise
-skips; it creates and drops its own database.
+skips; it creates and drops its own database. `TDENGINE_HA_URL` additionally runs
+the three-dnode `REPLICA 3`/`VGROUPS 3` placement check, and `TDENGINE_TZ_URL`
+runs the UTC `INTERVAL(24h)` check against a non-UTC server. The standard suite
+also shortens a `KEEP 3650` database to 30 days and checks the `410`/pre-listing
+behavior, and it creates a one-day `KEEP` database: the schema writer scales
+TDengine `DURATION` down so the `KEEP >= 3 * DURATION` rule still holds.
 
 The OrbStack lab runs a single dnode from
 `k8s_control_plane/deploy/tdengine.yaml` (localhost FQDN, 8 Gi `local-path` PVC).
@@ -753,13 +771,17 @@ The OrbStack lab runs a single dnode from
 ClusterIP cannot reach, so the manifest moves the adapter to 6042 and adds a
 tiny Node sidecar that owns IPv4 `0.0.0.0:6041` and forwards to
 `127.0.0.1:6042`; the Service and the market-data NetworkPolicy stay on 6041.
-The global market-data service is built from `docker/k8s-history.Dockerfile`
+`k8s_control_plane/deploy/tdengine-ha.yaml` is the three-dnode profile: it sets
+`TAOS_FQDN`/`TAOS_FIRST_EP` for each dnode, publishes unready headless endpoints
+so the cluster can form, runs the same IPv4 adapter bridge, and uses a bootstrap
+Job to create the three mnodes. The image entrypoint must run as root because it
+prepares `/etc/hosts` and `/etc/timezone`; capabilities are dropped. The global
+market-data service is built from `docker/k8s-history.Dockerfile`
 (`matchengine-marketdata:history-arm64-v31`) and receives `--history` plus the
 DSN from `MarketDataService.spec.history`; the options-cell discovery service uses
 `history-arm64-v32` for its dynamic history. The terminal image
 (`matchengine-trading-terminal:arm64-v66`) seeds its chart through the same-origin
-`/md/klines` proxy. That is a lab profile, not the three-dnode `REPLICA 3`
-production topology in §4.7.2 of the design.
+`/md/klines` proxy.
 
 The terminal view backed by this store (500 seeded `1m` bars, `HISTORY 500` in
 the chart header):

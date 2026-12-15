@@ -1228,6 +1228,24 @@ impl PerpLedgerClient {
             .map_err(|error| ClientError::Decode(error.to_string()))
     }
 
+    /// One retained sequence→order binding, including terminal orders whose
+    /// active sequence mapping has already been removed.
+    pub async fn binding(
+        &self,
+        target: TargetId,
+        sequence: u64,
+    ) -> Result<Option<crate::types::RouterBinding>, ClientError> {
+        let value = self
+            .read_json(&format!("binding:{target}:{sequence}"))
+            .await?;
+        if value.is_null() {
+            return Ok(None);
+        }
+        let view: crate::types::RouterBindingView = serde_json::from_value(value)
+            .map_err(|error| ClientError::Decode(error.to_string()))?;
+        view.into_binding().map(Some).map_err(ClientError::Decode)
+    }
+
     pub async fn bindings_since(
         &self,
         after_seq: u64,
@@ -1236,7 +1254,13 @@ impl PerpLedgerClient {
         let value = self
             .read_json(&format!("bindings:{after_seq}:{limit}"))
             .await?;
-        serde_json::from_value(value).map_err(|error| ClientError::Decode(error.to_string()))
+        let views: Vec<crate::types::RouterBindingView> = serde_json::from_value(value)
+            .map_err(|error| ClientError::Decode(error.to_string()))?;
+        views
+            .into_iter()
+            .map(crate::types::RouterBindingView::into_binding)
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(ClientError::Decode)
     }
 
     /// One retained binding page plus its replicated watermark.
@@ -1248,7 +1272,9 @@ impl PerpLedgerClient {
         let value = self
             .read_json(&format!("bindings_page:{after_seq}:{limit}"))
             .await?;
-        serde_json::from_value(value).map_err(|error| ClientError::Decode(error.to_string()))
+        let view: crate::types::BindingPageView = serde_json::from_value(value)
+            .map_err(|error| ClientError::Decode(error.to_string()))?;
+        view.into_page().map_err(ClientError::Decode)
     }
 
     pub async fn set_mark_checkpoint(

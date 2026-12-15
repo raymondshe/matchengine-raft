@@ -11,12 +11,17 @@ import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } fr
 import type { OptionChainRow, OptionSide } from "../../lib/options";
 import {
   expiryTabLabel,
-  fixed,
   greek,
   optionSideLabel,
   percent,
+  sideIv,
   usdCompact,
 } from "../../lib/optionFormat";
+import {
+  formatSymbolPrice,
+  formatSymbolQuantity,
+  type SymbolDisplay,
+} from "../../lib/symbolFormat";
 
 interface Props {
   rows: OptionChainRow[];
@@ -30,6 +35,8 @@ interface Props {
   liveRow?: OptionChainRow | null;
   side: OptionSide;
   positions: Map<number, string>;
+  /** Contract price/quantity precision for strikes and premiums. */
+  display: SymbolDisplay;
   onSelect: (row: OptionChainRow, side: OptionSide, price?: string) => void;
   onReveal: () => void;
 }
@@ -50,11 +57,12 @@ function toNumber(value: string): number {
   return Number.isFinite(parsed) ? parsed : 0;
 }
 
-function positionText(size: string | undefined): string {
+function positionText(size: string | undefined, display: SymbolDisplay): string {
   if (!size) return "";
-  const value = Number(size);
-  if (!Number.isFinite(value) || value === 0) return "";
-  return `${value > 0 ? "+" : ""}${value}`;
+  const negative = size.trim().startsWith("-");
+  const formatted = formatSymbolQuantity(size, display);
+  if (formatted === "—" || formatted === "0") return "";
+  return `${negative ? "" : "+"}${formatted}`;
 }
 
 export function OptionsChain({
@@ -68,6 +76,7 @@ export function OptionsChain({
   liveRow,
   side,
   positions,
+  display,
   onSelect,
   onReveal,
 }: Props) {
@@ -332,27 +341,27 @@ export function OptionsChain({
                     <td className="num muted">{call ? greek(call.greeks.delta) : "—"}</td>
                     {call ? (
                       <>
-                        <PriceCell row={call} kind="ask" onSelect={onSelect} />
-                        <PriceCell row={call} kind="mark" onSelect={onSelect} />
-                        <PriceCell row={call} kind="bid" onSelect={onSelect} />
+                        <PriceCell row={call} kind="ask" onSelect={onSelect} display={display} />
+                        <PriceCell row={call} kind="mark" onSelect={onSelect} display={display} />
+                        <PriceCell row={call} kind="bid" onSelect={onSelect} display={display} />
                       </>
                     ) : (
                       <EmptyCells count={3} />
                     )}
-                    <td className="num mono pos-cell">{positionText(call ? positions.get(call.contract) : undefined)}</td>
+                    <td className="num mono pos-cell">{positionText(call ? positions.get(call.contract) : undefined, display)}</td>
                     <td className="strike-cell" onClick={() => row && onSelect(row, side, row.mark)}>
-                      <span className="mono">{fixed(entry.strike, 2)}</span>
+                      <span className="mono">{formatSymbolPrice(entry.strike, display)}</span>
                       {expiry === "all" ? (
                         <span className="strike-expiry">{expiryTabLabel(entry.expiryTs)}</span>
                       ) : null}
                       {isAtm ? <span className="atm-badge">ATM</span> : null}
                     </td>
-                    <td className="num mono pos-cell">{positionText(put ? positions.get(put.contract) : undefined)}</td>
+                    <td className="num mono pos-cell">{positionText(put ? positions.get(put.contract) : undefined, display)}</td>
                     {put ? (
                       <>
-                        <PriceCell row={put} kind="bid" onSelect={onSelect} />
-                        <PriceCell row={put} kind="mark" onSelect={onSelect} />
-                        <PriceCell row={put} kind="ask" onSelect={onSelect} />
+                        <PriceCell row={put} kind="bid" onSelect={onSelect} display={display} />
+                        <PriceCell row={put} kind="mark" onSelect={onSelect} display={display} />
+                        <PriceCell row={put} kind="ask" onSelect={onSelect} display={display} />
                       </>
                     ) : (
                       <EmptyCells count={3} />
@@ -408,19 +417,23 @@ function EmptyCells({ count }: { count: number }) {
 function PriceCell({
   row,
   kind,
+  display,
   onSelect,
 }: {
   row: OptionChainRow;
   kind: "bid" | "mark" | "ask";
+  display: SymbolDisplay;
   onSelect: (row: OptionChainRow, side: OptionSide, price?: string) => void;
 }) {
   const price = kind === "bid" ? row.bid : kind === "ask" ? row.ask : row.mark;
   const iv =
     kind === "bid"
-      ? row.bidIv ?? row.iv
+      ? sideIv(price, row.bidIv)
       : kind === "ask"
-        ? row.askIv ?? row.iv
-        : row.iv;
+        ? sideIv(price, row.askIv)
+        : Number(price) > 0
+          ? row.iv
+          : null;
   const clickable = kind !== "mark" && Number(price) > 0;
   const side: OptionSide = kind === "ask" ? "Buy" : "Sell";
   return (
@@ -433,7 +446,7 @@ function PriceCell({
       }}
       title={`${optionSideLabel(row.option_side)} ${side} ${price} · IV ${percent(iv)}`}
     >
-      <span className="premium">{Number(price) > 0 ? fixed(price, 2) : "—"}</span>
+      <span className="premium">{Number(price) > 0 ? formatSymbolPrice(price, display) : "—"}</span>
       <span className="iv">{percent(iv)}</span>
     </td>
   );

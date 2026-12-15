@@ -506,6 +506,10 @@ fn market_data_registrations(catalog: &Catalog, ctx: &Ctx<'_>) -> Vec<Value> {
                 "symbol_id": symbol.spec.symbol_id,
                 "base_asset": symbol.spec.base.code,
                 "quote_asset": symbol.spec.quote.code,
+                "price_decimals": symbol.spec.price_decimals,
+                "price_tick": symbol.spec.price_tick,
+                "quantity_decimals": crate::validate::decimal_places(&symbol.spec.base_lot).unwrap_or(0),
+                "quantity_step": symbol.spec.base_lot,
                 "feed": feed_spec,
                 "engine": {
                     "engine_id": deployment.name,
@@ -3088,25 +3092,21 @@ fn order_system_options_targets(
                     deployment.spec.placement.http_port
                 )
             };
-            let engine_members = if supervisor {
-                Vec::new()
-            } else {
-                (0..shard.spec.replicas)
-                    .map(|ordinal| {
-                        (
-                            deployment.spec.raft_id_offset + u64::from(ordinal),
-                            format!(
-                                "{}-{}.{}-headless.{}.svc.cluster.local:{}",
-                                shard.workload_name(),
-                                ordinal,
-                                shard.workload_name(),
-                                shard_namespace,
-                                deployment.spec.placement.http_port
-                            ),
-                        )
-                    })
-                    .collect()
-            };
+            let engine_members = (0..shard.spec.replicas)
+                .map(|ordinal| {
+                    (
+                        deployment.spec.raft_id_offset + u64::from(ordinal),
+                        format!(
+                            "{}-{}.{}-headless.{}.svc.cluster.local:{}",
+                            shard.workload_name(),
+                            ordinal,
+                            shard.workload_name(),
+                            shard_namespace,
+                            deployment.spec.placement.http_port
+                        ),
+                    )
+                })
+                .collect();
             let live = live_by_target
                 .get(&(service.name.as_str(), binding.contract, binding.target))
                 .copied();
@@ -3159,6 +3159,84 @@ fn order_system_options_targets(
         }
     }
     Ok(targets)
+}
+
+/// Compact resolution of `OrderSystem.spec.optionsDiscovery` for the manager
+/// API/GUI. Counts the contracts the BFF will load from each referenced
+/// `OptionLedgerService` without needing the operator's LiveContract cache.
+pub fn order_system_options_discovery_summary(
+    catalog: &Catalog,
+    system: &OrderSystem,
+) -> Result<Vec<Value>, ApiError> {
+    if system.spec.options_discovery.is_empty() {
+        return Ok(Vec::new());
+    }
+    let cell = catalog.cells.get(&system.spec.cell).ok_or_else(|| {
+        market_data_error(
+            "order_system_cell",
+            &system.name,
+            format!("cell {} is not registered", system.spec.cell),
+        )
+    })?;
+    let namespace = if system.namespace.is_empty() {
+        cell.namespace.clone()
+    } else {
+        system.namespace.clone()
+    };
+    let targets = order_system_options_targets(catalog, system, &namespace, &BTreeMap::new())?;
+    let mut entries = Vec::with_capacity(system.spec.options_discovery.len());
+    for discovery in &system.spec.options_discovery {
+        let service_name = discovery.ledger_service.trim();
+        let service = catalog.option_ledger_services.get(service_name);
+        let ledger_namespace = service.map_or_else(
+            || namespace.clone(),
+            |service| {
+                if service.namespace.is_empty() {
+                    namespace.clone()
+                } else {
+                    service.namespace.clone()
+                }
+            },
+        );
+        let ledger_addr = service.map_or_else(String::new, |service| {
+            format!(
+                "{}.{}.svc.cluster.local:{}",
+                dns_label(&service.name),
+                ledger_namespace,
+                service.spec.api_port
+            )
+        });
+        let matching: Vec<&OrderSystemTargetResolved> = targets
+            .iter()
+            .filter(|target| target.options_ledger_addr.as_deref() == Some(ledger_addr.as_str()))
+            .collect();
+        let mut grouped: BTreeMap<(String, u64), usize> = BTreeMap::new();
+        for target in &matching {
+            let underlying = target.options_underlying.clone().unwrap_or_default();
+            let expiry_ts = target.options_expiry_ts.unwrap_or(0);
+            *grouped.entry((underlying, expiry_ts)).or_default() += 1;
+        }
+        let groups: Vec<Value> = grouped
+            .into_iter()
+            .map(|((underlying, expiry_ts), count)| {
+                json!({
+                    "underlying": underlying,
+                    "expiryTs": expiry_ts,
+                    "count": count,
+                })
+            })
+            .collect();
+        entries.push(json!({
+            "ledgerService": service_name,
+            "ledgerNamespace": ledger_namespace,
+            "ledgerAddr": ledger_addr,
+            "pricerAddr": discovery.pricer_addr.trim(),
+            "marketDataAddr": discovery.market_data_addr.trim(),
+            "contractCount": matching.len(),
+            "groups": groups,
+        }));
+    }
+    Ok(entries)
 }
 
 fn order_system_options_config_map(
@@ -5068,12 +5146,16 @@ fn perp_ledger_stateful_set(ctx: &PerpLedgerCtx<'_>) -> Value {
     } else {
         " \\\n  --wal-sync false".to_string()
     };
+    let read_budget = &ctx.service.spec.read_budget;
     let script = format!(
-        "set -eu\nmembers=\"{members}\"\nset -- --id \"${{POD_ORDINAL}}\" \\\n  --api-addr 0.0.0.0:{api} \\\n  --raft-addr 0.0.0.0:{raft} \\\n  --status-addr 0.0.0.0:{status} \\\n  --data-dir /data \\\n  --instance-prefix {prefix} \\\n  --bootstrap-instruments /etc/perp/instruments.json \\\n  --snapshot-logs {snapshot_logs} \\\n  --snapshot-interval-ms {snapshot_interval_ms} \\\n  --max-snapshot-bytes {max_snapshot_bytes} \\\n  --members \"${{members}}\"{wal_sync}\nif [ \"${{POD_ORDINAL}}\" = \"0\" ]; then\n  set -- \"$@\" --init\nfi\nexec /usr/local/bin/perp-ledger \"$@\"",
+        "set -eu\nmembers=\"{members}\"\nset -- --id \"${{POD_ORDINAL}}\" \\\n  --api-addr 0.0.0.0:{api} \\\n  --raft-addr 0.0.0.0:{raft} \\\n  --status-addr 0.0.0.0:{status} \\\n  --data-dir /data \\\n  --instance-prefix {prefix} \\\n  --bootstrap-instruments /etc/perp/instruments.json \\\n  --snapshot-logs {snapshot_logs} \\\n  --snapshot-interval-ms {snapshot_interval_ms} \\\n  --max-snapshot-bytes {max_snapshot_bytes} \\\n  --max-inflight-reads {max_inflight_reads} \\\n  --max-inflight-read-units {max_inflight_read_units} \\\n  --read-units-per-sec {read_units_per_sec} \\\n  --members \"${{members}}\"{wal_sync}\nif [ \"${{POD_ORDINAL}}\" = \"0\" ]; then\n  set -- \"$@\" --init\nfi\nexec /usr/local/bin/perp-ledger \"$@\"",
         prefix = ctx.service.spec.instance_prefix,
         snapshot_logs = ctx.service.spec.snapshot_logs,
         snapshot_interval_ms = ctx.service.spec.snapshot_interval_ms,
         max_snapshot_bytes = ctx.service.spec.max_snapshot_bytes,
+        max_inflight_reads = read_budget.max_inflight_reads,
+        max_inflight_read_units = read_budget.max_inflight_read_units,
+        read_units_per_sec = read_budget.read_units_per_sec,
     );
     json!({
         "apiVersion": "apps/v1",
@@ -6355,12 +6437,19 @@ fn option_ledger_registrations(ctx: &OptionLedgerCtx<'_>) -> Vec<Value> {
                     ),
                     "generation": contract.series.spec.generation.max(1),
                     "cell": ctx.cell.name,
-                    "family": contract.underlying.spec.code,
+                    "family": crate::billboard::option_family(
+                        &contract.underlying.spec.code,
+                        &contract.expiry.name,
+                    ),
                     "product": "option",
                     "symbol": contract.series.spec.symbol,
                     "symbol_id": contract.symbol_id,
                     "base_asset": contract.underlying.spec.code,
                     "quote_asset": contract.underlying.spec.quote,
+                    "price_decimals": crate::validate::decimal_places(&contract.series.spec.price_tick).unwrap_or(0),
+                    "price_tick": contract.series.spec.price_tick,
+                    "quantity_decimals": crate::validate::decimal_places(&contract.series.spec.qty_step).unwrap_or(0),
+                    "quantity_step": contract.series.spec.qty_step,
                     "feed": feed_spec,
                     "engine": {
                         "engine_id": format!("{}-{}", contract.engine_name, contract.engine_id),
@@ -11897,6 +11986,11 @@ mod tests {
                 "image": "matchengine-perp-ledger:test",
                 "replicas": 3,
                 "spotLedger": "ledger-ha",
+                "readBudget": {
+                    "maxInflightReads": 128,
+                    "maxInflightReadUnits": 2048,
+                    "readUnitsPerSec": 50000
+                },
                 "markets": [{"symbol": "btcusdt", "target": 31, "instrument": 1}]
             }
         }))
@@ -11924,6 +12018,12 @@ mod tests {
         assert_eq!(annotations["prometheus.io/path"], "/metrics");
         let script = container["args"][0].as_str().unwrap();
         assert!(script.contains("--status-addr 0.0.0.0:7202"), "{script}");
+        assert!(script.contains("--max-inflight-reads 128"), "{script}");
+        assert!(
+            script.contains("--max-inflight-read-units 2048"),
+            "{script}"
+        );
+        assert!(script.contains("--read-units-per-sec 50000"), "{script}");
 
         let headless = objects
             .iter()

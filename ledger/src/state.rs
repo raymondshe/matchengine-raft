@@ -1032,6 +1032,7 @@ impl LedgerState {
             }
             LedgerCommand::ConfirmAmend { order_id } => self.confirm_amend(*order_id, seq),
             LedgerCommand::RejectAmend { order_id } => self.reject_amend(*order_id, seq),
+            LedgerCommand::AckAmendDispatch { order_id } => self.ack_amend_dispatch(*order_id, seq),
             LedgerCommand::SettleBatch {
                 settlement_id,
                 fills,
@@ -1232,9 +1233,26 @@ impl LedgerState {
         if order.state.is_terminal() {
             return Err(LedgerErrorCode::OrderTerminal);
         }
+        // A cancel supersedes a pending amend instead of failing with
+        // `amend_pending`. If the amend was never dispatched, reject it and
+        // release its reserved delta before queueing the cancel. If the
+        // dispatcher may already have written the amend, keep the pending terms
+        // and let the ordered `Amended` event confirm them (the dispatcher
+        // defers the cancel request until then, so it targets the engine's new
+        // price/sequence instead of racing the amend).
         if order.pending_amend.is_some() {
-            return Err(LedgerErrorCode::AmendPending);
+            let maybe_dispatched = self
+                .outbox
+                .get(&(order_id, OutboxKind::Amend))
+                .is_some_and(|record| record.state != OutboxState::Pending || record.attempts > 0);
+            if !maybe_dispatched {
+                self.reject_amend(order_id, seq)?;
+            }
         }
+        let order = *self
+            .orders
+            .get(&order_id)
+            .ok_or(LedgerErrorCode::OrderNotFound)?;
         if order.cancel_pending {
             return Ok(self.intent_outcome(&order));
         }
@@ -1615,8 +1633,54 @@ impl LedgerState {
             self.mark_outbox(order_id, OutboxKind::Amend, OutboxState::Done);
             return Ok(self.intent_outcome(&order));
         };
-        if pending.release_pending > Fixed::ZERO {
-            self.release_hold_amount(order.hold_id, pending.release_pending)?;
+        // Reconcile the live hold to the amended target. `amend_intent` may
+        // have adjusted it before a fill consumed part of the old hold; the
+        // engine amend applies its new open volume after that fill, so the
+        // remaining order still needs `target_hold` reserved.
+        let current_hold = self
+            .holds
+            .get(&order.hold_id)
+            .map_or(Fixed::ZERO, |hold| hold.remaining);
+        if pending.target_hold > current_hold {
+            let delta = pending
+                .target_hold
+                .checked_sub(current_hold)
+                .ok_or(LedgerErrorCode::InvalidAmount)?;
+            if self.available(order.user, order.hold_asset) < delta {
+                return Err(LedgerErrorCode::InsufficientFunds);
+            }
+            self.post(
+                AccountOwner::User(order.user),
+                order.hold_asset,
+                Bucket::Available,
+                neg(delta),
+            )?;
+            self.post(
+                AccountOwner::User(order.user),
+                order.hold_asset,
+                Bucket::Held,
+                delta,
+            )?;
+            self.journal_hold(order.hold_id);
+            if let Some(hold) = self.holds.get_mut(&order.hold_id) {
+                hold.remaining = pending.target_hold;
+            } else {
+                self.holds.insert(
+                    order.hold_id,
+                    Hold {
+                        id: order.hold_id,
+                        user: order.user,
+                        asset: order.hold_asset,
+                        remaining: pending.target_hold,
+                        order_id: Some(order.id),
+                    },
+                );
+            }
+        } else if pending.target_hold < current_hold {
+            let release = current_hold
+                .checked_sub(pending.target_hold)
+                .ok_or(LedgerErrorCode::InvalidAmount)?;
+            self.release_hold_amount(order.hold_id, release)?;
         }
         let Some(order) = self.orders.get_mut(&order_id) else {
             return Err(LedgerErrorCode::OrderNotFound);
@@ -1656,6 +1720,30 @@ impl LedgerState {
         let outcome = self.intent_outcome(&updated);
         self.mark_outbox(order_id, OutboxKind::Amend, OutboxState::Dead);
         Ok(outcome)
+    }
+
+    /// Closes the engine-write outbox record after the dispatcher accepted an
+    /// amend response without confirming the terms. The ingestor's ordered
+    /// `Amended` event remains the only place that reprices the order and moves
+    /// its engine sequence, so fills ordered before that event apply against
+    /// the old terms and volume.
+    fn ack_amend_dispatch(
+        &mut self,
+        order_id: OrderId,
+        _seq: u64,
+    ) -> Result<LedgerOutcome, LedgerErrorCode> {
+        let order = *self
+            .orders
+            .get(&order_id)
+            .ok_or(LedgerErrorCode::OrderNotFound)?;
+        if self
+            .outbox
+            .get(&(order_id, OutboxKind::Amend))
+            .is_some_and(|record| record.state == OutboxState::Pending)
+        {
+            self.mark_outbox(order_id, OutboxKind::Amend, OutboxState::Done);
+        }
+        Ok(self.intent_outcome(&order))
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1725,11 +1813,9 @@ impl LedgerState {
         {
             return Err(LedgerErrorCode::InvalidFill);
         }
-        if taker.pending_amend.is_some() || maker.pending_amend.is_some() {
-            // The ingestor parks the fill and retries after ConfirmAmend so the
-            // hold and the pending amended terms stay internally consistent.
-            return Err(LedgerErrorCode::AmendPending);
-        }
+        // A fill ordered before an amend confirmation applies against the old
+        // terms and volume. `confirm_amend` later adds the pending new open
+        // volume to the updated filled volume when the `Amended` event lands.
 
         let (buyer, seller) = match (taker.side, maker.side) {
             (OrderSide::Buy, OrderSide::Sell) => (taker, maker),
@@ -2173,10 +2259,12 @@ impl LedgerState {
             }
             EngineEventKind::Amended => {
                 let previous_sequence = event.previous_sequence.unwrap_or(event.order_sequence);
-                // The inline BFF path confirms and binds the new sequence before
-                // the ingestor consumes the replicated event. In that case the
-                // previous mapping is already gone; resolve the same intent by
-                // its new sequence and apply the event idempotently.
+                // Direct `ConfirmAmend`/`BindOrder` commands (tests, operator
+                // recovery) may have already confirmed and bound the new
+                // sequence before the ingestor consumes the replicated event.
+                // In that case the previous mapping is already gone; resolve
+                // the same intent by its new sequence and apply the event
+                // idempotently.
                 // An amend for an order the ledger never bound carries no
                 // ledger-side postings; like Rested/Cancelled/Expired, ignore
                 // it so a legacy engine order cannot stall the whole target.
@@ -2199,22 +2287,38 @@ impl LedgerState {
                     .orders
                     .get(&order_id)
                     .ok_or(LedgerErrorCode::OrderNotFound)?;
+                if order.state.is_terminal() {
+                    // A terminal order cannot be repriced or rebound. Retire a
+                    // stale pending amend without reopening the order.
+                    if order.pending_amend.is_some() {
+                        self.journal_order(order_id);
+                        if let Some(current) = self.orders.get_mut(&order_id) {
+                            current.pending_amend = None;
+                            current.updated_seq = seq;
+                        }
+                        self.mark_outbox(order_id, OutboxKind::Amend, OutboxState::Done);
+                    }
+                    return Ok(());
+                }
                 if let Some(pending) = order.pending_amend {
-                    // The dispatcher/BFF may already have confirmed an earlier
-                    // amend, and this event can be for that earlier amend while
-                    // a newer one is pending. Only the matching event confirms
-                    // the pending terms; a non-matching event is stale history.
+                    // The dispatcher may have confirmed an earlier amend, and
+                    // this event can be for that earlier amend while a newer
+                    // one is pending. Only the matching event confirms the
+                    // pending terms; a non-matching event is stale history.
                     if pending.new_price == event.price && pending.new_volume == event.volume {
                         self.confirm_amend(order_id, seq)?;
                     }
                 }
-                // No pending amend means the inline/dispatcher path already
-                // confirmed this amend (or a later one) before the ingestor
-                // consumed the event. Amended events are idempotent: the
-                // engine identity below is the only thing still worth binding.
-                // Never fail ingest on a superseded amend; the cursor must
-                // keep advancing or a rapid amend burst closes the target.
-                if event.order_sequence != previous_sequence {
+                // The dispatcher closes the outbox record on the engine
+                // response but leaves confirmation and the new sequence to this
+                // ordered event, so a fill before the amend has already
+                // applied against the old terms and sequence.
+                if event.order_sequence != previous_sequence
+                    && !(self.orders.get(&order_id).is_some_and(|order| {
+                        order.engine_sequence == Some(event.order_sequence)
+                            && order.engine_id == Some(engine_id)
+                    }))
+                {
                     self.bind_order(order_id, engine_id, event.order_sequence, seq)?;
                 }
             }
@@ -3674,6 +3778,39 @@ mod tests {
     }
 
     #[test]
+    fn cancel_supersedes_a_pending_amend_and_releases_its_delta() {
+        let mut state = LedgerState::default();
+        deposit(&mut state, 7, QUOTE, 10_000, 1);
+        place_buy(&mut state, 100, 900, 7, 100, 10, 1_000);
+        let amended = state.apply(&LedgerCommand::AmendIntent {
+            order_id: 100,
+            new_price: Fixed::from_units(100),
+            new_volume: Fixed::from_units(20),
+            new_hold_amount: Fixed::from_units(2_000),
+        });
+        assert_eq!(intent_state(&amended), OrderState::PendingSubmit);
+        assert_eq!(state.held(7, QUOTE), Fixed::from_units(2_000));
+
+        let cancel = state.apply(&LedgerCommand::CancelIntent { order_id: 100 });
+        assert_eq!(intent_state(&cancel), OrderState::PendingSubmit);
+        let order = state.order(100).unwrap();
+        assert!(order.cancel_pending);
+        assert!(order.pending_amend.is_none());
+        assert_eq!(order.hold_amount, Fixed::from_units(1_000));
+        assert_eq!(state.held(7, QUOTE), Fixed::from_units(1_000));
+        assert_eq!(state.available(7, QUOTE), Fixed::from_units(9_000));
+        assert_eq!(
+            state.order_view(100).unwrap().amend,
+            Some(OutboxState::Dead)
+        );
+        assert_eq!(
+            state.order_view(100).unwrap().cancel,
+            Some(OutboxState::Pending)
+        );
+        state.validate().unwrap();
+    }
+
+    #[test]
     fn cancel_releases_only_when_the_engine_confirms() {
         let mut state = LedgerState::default();
         deposit(&mut state, 7, QUOTE, 10_000, 1);
@@ -4049,26 +4186,39 @@ mod tests {
     }
 
     #[test]
-    fn fill_during_pending_amend_is_parked() {
+    fn fill_during_pending_amend_applies_old_terms() {
         let mut state = LedgerState::default();
         deposit(&mut state, 7, QUOTE, 10_000, 1);
         deposit(&mut state, 8, BASE, 10, 2);
         place_buy(&mut state, 100, 900, 7, 100, 10, 1_000);
         place_sell(&mut state, 200, 901, 8, 100, 10);
+        bind(&mut state, 100, 7, 10);
+        bind(&mut state, 200, 7, 20);
         state.apply(&LedgerCommand::AmendIntent {
             order_id: 100,
-            new_price: Fixed::from_units(100),
+            new_price: Fixed::from_units(101),
             new_volume: Fixed::from_units(20),
-            new_hold_amount: Fixed::from_units(2_000),
+            new_hold_amount: Fixed::from_units(2_020),
         });
-        let fill = settle(&mut state, (1, 17, 0), 100, 200, 100, 1, 0, 0);
-        assert_eq!(
-            fill.outcome,
-            LedgerOutcome::Rejected {
-                code: LedgerErrorCode::AmendPending
-            }
+        let fill = apply_events(&mut state, vec![engine_fill(1, 0, 10, 20, 100, 1, 0, 0)]);
+        assert!(
+            matches!(fill.outcome, LedgerOutcome::Ingested { applied: 1, .. }),
+            "{fill}"
         );
-        assert_eq!(state.order(100).unwrap().filled_volume, Fixed::ZERO);
+        let order = state.order(100).unwrap();
+        assert_eq!(order.filled_volume, Fixed::from_units(1));
+        assert_eq!(order.volume, Fixed::from_units(10));
+        assert_eq!(order.price, Fixed::from_units(100));
+        assert!(order.pending_amend.is_some());
+        // The later Amended event confirms the new open volume on top of the
+        // fill that was ordered before it.
+        let amended = amended(2, 10, 10, 101, 20);
+        assert!(apply_events(&mut state, vec![amended]).is_ok());
+        let order = state.order(100).unwrap();
+        assert_eq!(order.price, Fixed::from_units(101));
+        assert_eq!(order.volume, Fixed::from_units(21));
+        assert_eq!(order.open_volume(), Fixed::from_units(20));
+        assert!(order.pending_amend.is_none());
         state.validate().unwrap();
     }
 
@@ -4891,6 +5041,211 @@ mod tests {
         assert_eq!(order.engine_sequence, Some(11));
         assert!(state.order_by_sequence(1, 10).is_none());
         assert_eq!(state.order_by_sequence(1, 11).unwrap().id, 100);
+        state.validate().unwrap();
+    }
+
+    #[test]
+    fn fill_before_amend_event_settles_old_terms_then_rebinds_after_ack() {
+        let mut state = LedgerState::default();
+        deposit(&mut state, 7, QUOTE, 10_000, 1);
+        deposit(&mut state, 8, BASE, 10, 2);
+        place_buy(&mut state, 100, 900, 7, 100, 10, 1_000);
+        place_sell(&mut state, 200, 901, 8, 100, 10);
+        bind(&mut state, 100, 7, 10);
+        bind(&mut state, 200, 7, 20);
+        assert!(
+            state
+                .apply(&LedgerCommand::AmendIntent {
+                    order_id: 100,
+                    new_price: Fixed::from_units(101),
+                    new_volume: Fixed::from_units(10),
+                    new_hold_amount: Fixed::from_units(1_010),
+                })
+                .is_ok()
+        );
+        // Dispatcher accepted the engine amend: only close the outbox record.
+        let ack = state.apply(&LedgerCommand::AckAmendDispatch { order_id: 100 });
+        assert!(
+            matches!(ack.outcome, LedgerOutcome::Intent { .. }),
+            "{ack:?}"
+        );
+        let order = state.order(100).unwrap();
+        assert_eq!(order.price, Fixed::from_units(100));
+        assert_eq!(order.engine_sequence, Some(10));
+        assert!(order.pending_amend.is_some());
+        assert_eq!(
+            state.order_view(100).unwrap().amend,
+            Some(OutboxState::Done)
+        );
+
+        // The engine log has a fill on the old sequence before the Amended
+        // event, and the ingestor sees both in order after the dispatcher ack.
+        let response = apply_events(
+            &mut state,
+            vec![
+                engine_fill(1, 0, 10, 20, 100, 4, 0, 0),
+                amended(2, 10, 11, 101, 10),
+            ],
+        );
+        assert!(
+            matches!(
+                response.outcome,
+                LedgerOutcome::Ingested {
+                    applied: 2,
+                    skipped: 0,
+                    ..
+                }
+            ),
+            "{response:?}"
+        );
+        let order = state.order(100).unwrap();
+        assert_eq!(order.price, Fixed::from_units(101));
+        assert_eq!(order.volume, Fixed::from_units(14));
+        assert_eq!(order.filled_volume, Fixed::from_units(4));
+        assert_eq!(order.open_volume(), Fixed::from_units(10));
+        assert_eq!(order.state, OrderState::PartiallyFilled);
+        assert_eq!(order.engine_sequence, Some(11));
+        assert!(order.pending_amend.is_none());
+        assert_eq!(order.hold_amount, Fixed::from_units(1_010));
+        assert!(state.order_by_sequence(1, 10).is_none());
+        assert_eq!(state.order_by_sequence(1, 11).unwrap().id, 100);
+        assert_eq!(state.available(7, QUOTE), Fixed::from_units(8_590));
+        assert_eq!(state.held(7, QUOTE), Fixed::from_units(1_010));
+        assert_eq!(state.available(7, BASE), Fixed::from_units(4));
+        assert_eq!(state.available(8, QUOTE), Fixed::from_units(400));
+        state.validate().unwrap();
+    }
+
+    #[test]
+    fn same_sequence_amend_with_earlier_fill_keeps_new_open_volume() {
+        let mut state = LedgerState::default();
+        deposit(&mut state, 7, QUOTE, 10_000, 1);
+        deposit(&mut state, 8, BASE, 10, 2);
+        place_buy(&mut state, 100, 900, 7, 100, 10, 1_000);
+        place_sell(&mut state, 200, 901, 8, 100, 10);
+        bind(&mut state, 100, 7, 10);
+        bind(&mut state, 200, 7, 20);
+        assert!(
+            state
+                .apply(&LedgerCommand::AmendIntent {
+                    order_id: 100,
+                    new_price: Fixed::from_units(100),
+                    new_volume: Fixed::from_units(6),
+                    new_hold_amount: Fixed::from_units(600),
+                })
+                .is_ok()
+        );
+        assert!(
+            state
+                .apply(&LedgerCommand::AckAmendDispatch { order_id: 100 })
+                .is_ok()
+        );
+        let response = apply_events(
+            &mut state,
+            vec![
+                engine_fill(1, 0, 10, 20, 100, 4, 0, 0),
+                amended(2, 10, 10, 100, 6),
+            ],
+        );
+        assert!(
+            matches!(
+                response.outcome,
+                LedgerOutcome::Ingested {
+                    applied: 2,
+                    skipped: 0,
+                    ..
+                }
+            ),
+            "{response:?}"
+        );
+        let order = state.order(100).unwrap();
+        assert_eq!(order.price, Fixed::from_units(100));
+        assert_eq!(order.volume, Fixed::from_units(10));
+        assert_eq!(order.filled_volume, Fixed::from_units(4));
+        assert_eq!(order.open_volume(), Fixed::from_units(6));
+        assert_eq!(order.engine_sequence, Some(10));
+        assert!(order.pending_amend.is_none());
+        assert_eq!(state.held(7, QUOTE), Fixed::from_units(600));
+        assert_eq!(state.available(7, BASE), Fixed::from_units(4));
+        state.validate().unwrap();
+    }
+
+    #[test]
+    fn cancel_after_dispatched_amend_waits_for_amended_event_then_cancels_new_identity() {
+        let mut state = LedgerState::default();
+        deposit(&mut state, 7, QUOTE, 10_000, 1);
+        place_buy(&mut state, 100, 900, 7, 100, 10, 1_000);
+        bind(&mut state, 100, 7, 10);
+        assert!(
+            state
+                .apply(&LedgerCommand::AmendIntent {
+                    order_id: 100,
+                    new_price: Fixed::from_units(101),
+                    new_volume: Fixed::from_units(10),
+                    new_hold_amount: Fixed::from_units(1_010),
+                })
+                .is_ok()
+        );
+        assert!(
+            state
+                .apply(&LedgerCommand::AckAmendDispatch { order_id: 100 })
+                .is_ok()
+        );
+        let cancel = state.apply(&LedgerCommand::CancelIntent { order_id: 100 });
+        assert!(cancel.is_ok(), "{cancel:?}");
+        let order = state.order(100).unwrap();
+        assert!(order.cancel_pending);
+        assert!(order.pending_amend.is_some());
+        assert_eq!(order.price, Fixed::from_units(100));
+        assert_eq!(state.held(7, QUOTE), Fixed::from_units(1_010));
+        assert_eq!(
+            state.order_view(100).unwrap().cancel,
+            Some(OutboxState::Pending)
+        );
+
+        // The ordered Amended event confirms the new terms and moves the
+        // order to the engine's amended identity; the cancel stays queued.
+        let amended_event = amended(1, 10, 11, 101, 10);
+        let response = apply_events(&mut state, vec![amended_event]);
+        assert!(
+            matches!(response.outcome, LedgerOutcome::Ingested { applied: 1, .. }),
+            "{response:?}"
+        );
+        let order = state.order(100).unwrap();
+        assert_eq!(order.price, Fixed::from_units(101));
+        assert_eq!(order.engine_sequence, Some(11));
+        assert!(order.cancel_pending);
+        assert!(order.pending_amend.is_none());
+        assert_eq!(state.order_by_sequence(1, 11).unwrap().id, 100);
+
+        let cancelled = EngineEvent {
+            event_id: EventId {
+                log_index: 2,
+                ordinal: 0,
+            },
+            kind: EngineEventKind::Cancelled,
+            order_sequence: 11,
+            counterparty_sequence: None,
+            previous_sequence: None,
+            side: OrderSide::Buy,
+            price: Fixed::from_units(101),
+            volume: Fixed::from_units(10),
+            notional: Fixed::ZERO,
+            taker_fee: Fixed::ZERO,
+            taker_fee_leg: FeeLeg::Quote,
+            maker_fee: Fixed::ZERO,
+            maker_fee_leg: FeeLeg::Quote,
+        };
+        let response = apply_events(&mut state, vec![cancelled]);
+        assert!(
+            matches!(response.outcome, LedgerOutcome::Ingested { applied: 1, .. }),
+            "{response:?}"
+        );
+        let order = state.order(100).unwrap();
+        assert_eq!(order.state, OrderState::Cancelled);
+        assert!(!order.cancel_pending);
+        assert_eq!(state.available(7, QUOTE), Fixed::from_units(10_000));
+        assert_eq!(state.held(7, QUOTE), Fixed::ZERO);
         state.validate().unwrap();
     }
 

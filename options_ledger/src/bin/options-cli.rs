@@ -9,6 +9,7 @@ use anyhow::Result;
 use clap::Parser;
 use clap::Subcommand;
 use matchengine_options_ledger::client::OptionLedgerClient;
+use matchengine_options_ledger::dispatch::{EngineTarget, TargetClient};
 use matchengine_options_ledger::types::ContractStatus;
 use matchengine_options_ledger::types::ExerciseStyle;
 use matchengine_options_ledger::types::MarginMode;
@@ -21,6 +22,7 @@ use matchengine_options_ledger::types::OrderSide;
 use matchengine_options_ledger::types::SettlementStyle;
 use matchengine_options_ledger::types::asset_id;
 use matchengine_raft::order_book::Fixed;
+use matchengine_raft::store::MatchEngineRequest;
 
 #[derive(Parser, Debug)]
 #[command(about = "Option-ledger contract/account/position admin CLI")]
@@ -282,6 +284,21 @@ enum Command {
     Order {
         #[arg(long)]
         order_id: u128,
+    },
+    /// Cancel one resting engine order through the gRPC MatchEngineApi.
+    /// Recovery helper for shards with `httpWrites: false` (the HTTP
+    /// `/write_batch` route is disabled there).
+    CancelEngineOrder {
+        /// Engine HTTP address (`host:port` or `http://...`); port + 1000 is gRPC.
+        #[arg(long)]
+        engine: String,
+        /// Raft id hint for the engine target (leader redirects still apply).
+        #[arg(long, default_value_t = 0)]
+        engine_id: u64,
+        /// Resting order JSON from engine `/read orderbook_order:<sequence>`,
+        /// or `-` to read it from stdin.
+        #[arg(long)]
+        order: String,
     },
     /// Cancel one order; already-terminal orders are an idempotent no-op.
     Cancel {
@@ -623,6 +640,35 @@ async fn main() -> Result<()> {
         Command::Order { order_id } => {
             let order = client.order(order_id).await?;
             println!("{}", serde_json::to_string_pretty(&order)?);
+        }
+        Command::CancelEngineOrder {
+            engine,
+            engine_id,
+            order,
+        } => {
+            let raw = if order == "-" {
+                let mut buffer = String::new();
+                std::io::Read::read_to_string(&mut std::io::stdin(), &mut buffer)?;
+                buffer
+            } else {
+                order
+            };
+            let order: matchengine_raft::order_book::Order = serde_json::from_str(&raw)
+                .with_context(|| "parse --order JSON from engine /read orderbook_order:<seq>")?;
+            let mut engine_client = TargetClient::new(EngineTarget {
+                http_addr: engine,
+                engine_id,
+            })?;
+            let cancel_key = format!(
+                "options-admin-cancel:{}:{}",
+                order.symbol_id, order.sequence
+            );
+            let request = MatchEngineRequest::Cancel {
+                order,
+                client_request_id: Some(cancel_key),
+            };
+            let result = engine_client.write(&request).await?;
+            println!("{}", serde_json::to_string_pretty(&result.response)?);
         }
         Command::Cancel { order_id } => {
             let response = client.cancel_intent(order_id).await?;

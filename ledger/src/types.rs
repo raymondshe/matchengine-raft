@@ -472,6 +472,11 @@ pub enum LedgerCommand {
     /// sequence and response, so the batch is only a storage/transport
     /// optimization. Nested batches are allowed but never produced.
     Batch { commands: Vec<LedgerCommand> },
+    /// The dispatcher accepted the engine amend response. This only closes the
+    /// engine-write outbox record; the pending terms stay unconfirmed until the
+    /// ingestor applies the replicated `Amended` event in engine order, so a
+    /// fill ordered before that event still settles against the old terms.
+    AckAmendDispatch { order_id: OrderId },
 }
 
 /// Replicated close-only gate for one engine target.
@@ -726,6 +731,9 @@ impl std::fmt::Display for LedgerCommand {
                 targets.len()
             ),
             Self::Batch { commands } => write!(f, "batch(commands={})", commands.len()),
+            Self::AckAmendDispatch { order_id } => {
+                write!(f, "ack_amend_dispatch(order={order_id})")
+            }
         }
     }
 }

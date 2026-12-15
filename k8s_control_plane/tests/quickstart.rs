@@ -23,6 +23,7 @@ use matchengine_k8s_control_plane::render::{
     render_order_system, render_perp_ledger_service, render_shard,
 };
 use matchengine_k8s_control_plane::store::Catalog;
+use matchengine_k8s_control_plane::validate::decimal_places;
 use matchengine_k8s_control_plane::validate::validate_catalog;
 use serde::Deserialize;
 use serde::de::DeserializeOwned;
@@ -340,6 +341,20 @@ fn quickstart_spot_and_perp_registrations_match_the_engine_feed() {
             .unwrap_or_else(|| panic!("{shard} has no {name} registration: {objects:?}"));
         assert_eq!(registration["spec"]["product"], product);
         assert_eq!(registration["spec"]["symbol"], symbol);
+        let config = catalog
+            .symbols
+            .get(symbol)
+            .expect("quickstart TradingSymbol");
+        assert_eq!(
+            registration["spec"]["price_decimals"],
+            config.spec.price_decimals
+        );
+        assert_eq!(registration["spec"]["price_tick"], config.spec.price_tick);
+        assert_eq!(registration["spec"]["quantity_step"], config.spec.base_lot);
+        assert_eq!(
+            registration["spec"]["quantity_decimals"],
+            decimal_places(&config.spec.base_lot).unwrap_or(0)
+        );
         assert_eq!(registration["spec"]["feed"]["transport"], "nats");
         assert_eq!(registration["spec"]["feed"]["subject_prefix"], prefix);
         assert_eq!(registration["spec"]["feed"]["stream_base"], 2001);
@@ -387,6 +402,142 @@ fn quickstart_spot_and_perp_registrations_match_the_engine_feed() {
         !args.iter().any(|arg| arg == "--symbol"),
         "static --symbol entries would duplicate the registrations: {args:?}"
     );
+}
+
+#[test]
+fn quickstart_option_registrations_use_expiry_scoped_family() {
+    let catalog = catalog();
+    let objects = render_option_ledger_service(&catalog, "quick-options-ledger", None).unwrap();
+    let registrations: Vec<&Value> = objects
+        .iter()
+        .filter(|object| object["kind"] == "MarketDataRegistration")
+        .collect();
+    assert_eq!(
+        registrations.len(),
+        catalog
+            .option_ledger_services
+            .get("quick-options-ledger")
+            .expect("options ledger")
+            .spec
+            .contracts
+            .len()
+    );
+    for registration in registrations {
+        assert_eq!(registration["spec"]["product"], "option");
+        assert_eq!(
+            registration["spec"]["family"], "QQQ-261225",
+            "option registrations must group by expiry-scoped family, not underlying code: {registration}"
+        );
+        assert_eq!(registration["spec"]["contract"]["underlying"], "QQQ");
+        assert_eq!(registration["spec"]["price_tick"], "0.01");
+        assert_eq!(registration["spec"]["price_decimals"], 2);
+        assert_eq!(registration["spec"]["quantity_step"], "1");
+        assert_eq!(registration["spec"]["quantity_decimals"], 0);
+    }
+}
+
+#[test]
+fn supervisor_spot_feed_uses_deployment_slot() {
+    let mut catalog = catalog();
+    let mut symbol = catalog
+        .symbols
+        .get("gbpusd")
+        .expect("gbpusd symbol")
+        .clone();
+    symbol.name = "supfx".to_string();
+    symbol.spec.symbol_id = 29;
+    catalog.symbols.insert(symbol.name.clone(), symbol);
+
+    let mut deployment = catalog
+        .deployments
+        .get("gbpusd-q1")
+        .expect("gbpusd deployment")
+        .clone();
+    deployment.name = "supfx-q1".to_string();
+    deployment.spec.symbol_ref = "supfx".to_string();
+    deployment.spec.shard_ref = "quick-options-261225".to_string();
+    deployment.spec.placement = matchengine_k8s_control_plane::model::Placement {
+        slot: 60,
+        http_port: 21261,
+    };
+    catalog
+        .deployments
+        .insert(deployment.name.clone(), deployment);
+
+    let mut observations = Observations::new();
+    observations.insert(
+        "supfx-q1".to_string(),
+        DeploymentObservation {
+            pods: Vec::new(),
+            leader_pod: Some(0),
+            leader_pod_name: Some("quick-options-0".to_string()),
+            leader_addr: Some(
+                "quick-options-0.quick-options-headless.match-quickstart.svc.cluster.local:21261"
+                    .to_string(),
+            ),
+            ready: true,
+            phase: Phase::Ready,
+            applied_index: Some(1),
+            lag: Some(0),
+            voters: vec![0, 1, 2],
+            learners: Vec::new(),
+            configured: true,
+            config_locked: false,
+        },
+    );
+    let market_data = BTreeMap::from([(
+        "quickstart-marketdata".to_string(),
+        MarketDataObservation {
+            service: "quickstart-marketdata".to_string(),
+            cell: "quickstart".to_string(),
+            replicas: 1,
+            ready_replicas: 1,
+            available: true,
+            deployment_exists: true,
+            feed_ready: true,
+            symbols: vec![MarketDataSymbolStatus {
+                name: "supfx".to_string(),
+                ready: true,
+                ..Default::default()
+            }],
+            ..Default::default()
+        },
+    )]);
+    let updates = billboard::project(
+        &catalog,
+        &observations,
+        &market_data,
+        &BTreeMap::new(),
+        &BTreeMap::new(),
+        1_797_038_691_000,
+    );
+    let spot = updates
+        .into_iter()
+        .map(|update| update.contract)
+        .find(|contract| contract.name == "spot-supfx")
+        .expect("spot-supfx live contract");
+    assert_eq!(spot.spec.engine.packing, "supervisor");
+    assert_eq!(
+        spot.spec.feed.subject_prefix,
+        "md.quickstart.quickstart-marketdata.60"
+    );
+    assert_eq!(spot.spec.feed.stream_base, 2001 + 60 * 10);
+    assert_eq!(spot.status.phase, LiveContractPhase::Trading);
+
+    // The rendered MarketDataRegistration shares the same slot-specific feed
+    // coordinates as the engine publisher and LiveContract feed block.
+    let objects = render_shard(&catalog, "quick-options-261225", &Default::default()).unwrap();
+    let registration = objects
+        .iter()
+        .find(|object| {
+            object["kind"] == "MarketDataRegistration" && object["metadata"]["name"] == "spot-supfx"
+        })
+        .expect("spot-supfx registration");
+    assert_eq!(
+        registration["spec"]["feed"]["subject_prefix"],
+        "md.quickstart.quickstart-marketdata.60"
+    );
+    assert_eq!(registration["spec"]["feed"]["stream_base"], 2001 + 60 * 10);
 }
 
 #[test]
@@ -854,6 +1005,57 @@ fn live_contract_projection_covers_terms_engine_feed_and_revisions() {
     );
     assert!(unchanged.is_empty(), "{} updates", unchanged.len());
 
+    // `contract_hash` gates terms changes. A changed term patches the spec
+    // with a new hash; a non-term placement change patches despite the same
+    // terms hash.
+    let mut terms_catalog = catalog.clone();
+    terms_catalog
+        .option_series
+        .get_mut("qqq-261225-600-c")
+        .expect("600 call series")
+        .spec
+        .strike = "601".to_string();
+    let terms_changed = billboard::project(
+        &terms_catalog,
+        &observations,
+        &market_data,
+        &option_ledger,
+        &existing,
+        now_ms + 500,
+    );
+    assert_eq!(1, terms_changed.len(), "{terms_changed:?}");
+    assert_eq!(terms_changed[0].contract.name, "option-qqq-261225-600-c");
+    assert!(terms_changed[0].spec_changed);
+    assert_ne!(
+        terms_changed[0].contract.spec.contract_hash,
+        option.spec.contract_hash
+    );
+
+    let mut placement_catalog = catalog.clone();
+    placement_catalog
+        .shards
+        .get_mut("quick-options-261225")
+        .expect("options shard")
+        .spec
+        .replicas = 4;
+    let placement_changed = billboard::project(
+        &placement_catalog,
+        &observations,
+        &market_data,
+        &option_ledger,
+        &existing,
+        now_ms + 750,
+    );
+    let moved = placement_changed
+        .iter()
+        .find(|update| update.contract.name == "option-qqq-261225-600-c")
+        .expect("engine member change patches the spec");
+    assert!(moved.spec_changed);
+    assert_eq!(
+        moved.contract.spec.contract_hash, option.spec.contract_hash,
+        "a placement-only change keeps the terms hash"
+    );
+
     // A ledger phase change bumps only that contract's revision.
     let mut moved = option_ledger.clone();
     moved
@@ -981,6 +1183,34 @@ fn live_contract_projection_covers_terms_engine_feed_and_revisions() {
     assert_eq!(contract["optionsExpiryTs"], 1_798_156_800_000u64);
     assert_eq!(contract["optionsStrike"], "600");
     assert_eq!(contract["optionsRight"], "call");
+
+    let summary = matchengine_k8s_control_plane::render::order_system_options_discovery_summary(
+        &catalog,
+        catalog
+            .order_systems
+            .get("quick-orders")
+            .expect("quick-orders"),
+    )
+    .expect("options discovery summary");
+    assert_eq!(summary.len(), 1);
+    assert_eq!(summary[0]["ledgerService"], "quick-options-ledger");
+    assert_eq!(summary[0]["contractCount"], 20);
+    assert_eq!(
+        summary[0]["ledgerAddr"],
+        "quick-options-ledger.match-quickstart.svc.cluster.local:7400"
+    );
+    assert_eq!(summary[0]["groups"][0]["underlying"], "QQQ");
+    assert_eq!(summary[0]["groups"][0]["count"], 20);
+
+    let members = contract["engineMembers"]
+        .as_array()
+        .expect("supervisor BFF target engineMembers");
+    assert!(!members.is_empty());
+    assert_eq!(members.len(), option.spec.engine.members.len());
+    for (member, expected) in members.iter().zip(option.spec.engine.members.iter()) {
+        assert_eq!(member["nodeId"].as_u64(), Some(expected.raft_id));
+        assert_eq!(member["addr"].as_str(), Some(expected.http_addr.as_str()));
+    }
 
     // Settlement is projected from the replicated ledger record, and a later
     // conflicting record never replaces it (#53d).

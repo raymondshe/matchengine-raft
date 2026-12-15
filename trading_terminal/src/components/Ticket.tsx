@@ -7,7 +7,8 @@
 import { useEffect, useMemo, useState } from "react";
 import { isMultipleOfStep } from "../lib/decimal";
 import { getOrderStatus, newClientId } from "../lib/desk";
-import { formatAmount, formatAmountCompact } from "../lib/format";
+import { formatAmount } from "../lib/format";
+import { displayForConfig, formatSymbolQuote } from "../lib/symbolFormat";
 import { useFreezePreview } from "../hooks/useFreezePreview";
 import { useMarketFeed } from "../hooks/useMarketFeed";
 import type { DeskSnapshot } from "../hooks/useDesk";
@@ -133,11 +134,6 @@ function stateLabel(state: string): string {
     .join(" ");
 }
 
-function trim(value: number): string {
-  if (!Number.isFinite(value)) return "—";
-  return value.toFixed(6).replace(/(\.\d*?)0+$/, "$1").replace(/\.$/, "");
-}
-
 function percent(rate: string): string {
   const value = Number(rate);
   if (!Number.isFinite(value)) return rate;
@@ -171,6 +167,7 @@ export function Ticket({ desk, userId, pendingPrice, onConsumePrice }: Props) {
   const [form, setForm] = useState<TicketForm>(DEFAULT_FORM);
 
   const config = desk.state?.symbol.config ?? null;
+  const display = useMemo(() => displayForConfig(config), [config]);
   const steps = useMemo<TicketSteps | null>(
     () =>
       config
@@ -404,13 +401,13 @@ export function Ticket({ desk, userId, pendingPrice, onConsumePrice }: Props) {
           <div>
             <span className="muted small">Margin balance</span>
             <strong className="mono">
-              {formatAmountCompact(String(marginBalance), 2)} {quote}
+              {formatSymbolQuote(String(marginBalance), display)} {quote}
             </strong>
           </div>
           <div>
             <span className="muted small">Maint. margin</span>
-            <strong className="mono" title={maintenanceMargin !== null ? formatAmount(String(maintenanceMargin)) : undefined}>
-              {maintenanceMargin !== null ? formatAmountCompact(String(maintenanceMargin), 2) : "—"}
+            <strong className="mono" title={maintenanceMargin !== null ? formatSymbolQuote(String(maintenanceMargin), display) : undefined}>
+              {maintenanceMargin !== null ? formatSymbolQuote(String(maintenanceMargin), display) : "—"}
             </strong>
           </div>
           <div>
@@ -604,7 +601,7 @@ export function Ticket({ desk, userId, pendingPrice, onConsumePrice }: Props) {
         {total !== null && Number.isFinite(total) ? (
           <div className="total-row">
             <span className="muted small">{isPerp ? "Cost" : "Total"}</span>
-            <span className="num">{trim(total)} {quote}</span>
+            <span className="num">{formatSymbolQuote(String(total), display)} {quote}</span>
           </div>
         ) : null}
 

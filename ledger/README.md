@@ -125,9 +125,11 @@ payload is rejected with `duplicate_client_key`. The engine submission is an ide
    hold until an operator rebinds or cancels it. The engine pins submission records for live
    orders and keeps terminal records while their entry is still in the event window, so this
    resolves the common crash-between-write-and-bind case.
-   An amend binds the identity carried by the engine's
-   `Amended` event: a same-price volume reduction keeps the resting sequence, while a price move
-   re-inserts under a new one. The amend request's own `sequence` is never an order identity;
+   An amend closes the engine-write outbox record with `AckAmendDispatch`; the
+   engine's ordered `Amended` event confirms the pending terms and binds the new
+   identity: a same-price volume reduction keeps the resting sequence, while a
+   price move re-inserts under a new one. The amend request's own `sequence` is
+   never an order identity;
 2. `CancelIntent`/`AmendIntent` append their own outbox records; a cancel never releases the hold
    until the engine confirms a terminal event, and an amend reserves an increase before dispatch;
 3. `SettleFill` settles both order sides and fees in one entry, consumes the holds, advances
@@ -139,9 +141,15 @@ payload is rejected with `duplicate_client_key`. The engine submission is an ide
 4. unknown engine outcomes keep the hold; `ConfirmAmend`/`RejectAmend` release or apply the
    reserved delta only after the outcome is known.
 
-A fill that arrives while an amend is pending is rejected with `amend_pending`; the ingestor blocks
-the page and retries after `ConfirmAmend`. This is the one deliberate ordering constraint in the
-ledger.
+A fill that arrives while an amend is pending applies against the old terms and
+volume. When the ordered `Amended` event lands, `ConfirmAmend` adds the new open
+volume to the updated filled volume and reconciles the hold to the amended
+target (including a top-up after a pre-amend fill consumed part of the old
+hold). A `CancelIntent` supersedes an unconfirmed pending amend: an amend that
+the dispatcher never claimed is rejected and its reserved delta released; an
+amend that is acknowledged or claimed is left pending and the dispatcher defers
+the cancel request until the ingestor's `Amended` event confirms the new terms
+and sequence.
 
 ## 📥 Engine event ingestion
 
@@ -164,21 +172,24 @@ the postings, so a crash cannot advance the cursor without settling the page.
 - **Blocked, not skipped.** An unknown fill sequence, an overflowed notional/fee, an unfunded
   hold (the owner has no available balance for the shortfall), or a cursor older than the retained
   engine window stops the page and is retried. The cursor does not advance, so the fill cannot be
-  lost. An unknown sequence, or a fill racing a pending amend (`amend_pending`), gets a short
-  (5 s) retry grace first: the dispatcher/BFF binds or confirms in a separate ledger entry just
-  after the engine write, so the ingestor can observe the fill first; a normal bind/confirm race
-  retries successfully instead of closing the symbol. The first retry backs off 10 ms (exponential
-  thereafter), so the normal race does not add a 100 ms tail. Any fatal page error that remains
-  after that grace (unknown fill still unbound, a still-pending amend, expired cursor, overflow,
-  invalid event, or an unexpected ledger response) writes the replicated close-only gate for that
-  target, so new places/amends fail with `target_closed` while cancels continue; `ledger-cli
-  open-target` reopens it only after reconciliation. A reconciler/dispatcher must bind the missing
-  order, fund the account, or repair the target before the stream resumes.
+  lost. An unknown sequence (or a legacy `amend_pending` response) gets a short (5 s) retry grace
+  first: the dispatcher/BFF binds in a separate ledger entry just after the engine write, so the
+  ingestor can observe the fill first; a normal bind race retries successfully instead of closing
+  the symbol. The first retry backs off 10 ms (exponential thereafter), so the normal race does
+  not add a 100 ms tail. Any fatal page error that remains after that grace (unknown fill still
+  unbound, expired cursor, overflow, invalid event, or an unexpected ledger response) writes the
+  replicated close-only gate for that target, so new places/amends fail with `target_closed` while
+  cancels continue; `ledger-cli open-target` reopens it only after reconciliation. A
+  reconciler/dispatcher must bind the missing order, fund the account, or repair the target before
+  the stream resumes.
 - **Amend ordering.** `ConfirmAmend` is idempotent, and an `Amended` event confirms a pending
-  amend only when its price/volume match. If the dispatcher/BFF already confirmed that amend or a
-  newer one, the ingestor treats the event as already applied (and still binds an engine identity
-  change). Rapid successive amends therefore advance the cursor without `amend_mismatch`, a
-  retry loop or a close-only gate.
+  amend only when its price/volume match. The dispatcher's amend response only appends
+  `AckAmendDispatch` (closing the outbox record without repricing or rebinding), so the ingestor
+  processes any earlier fill on the old sequence against the old terms and then confirms and binds
+  the new sequence from the ordered `Amended` event. If an amend was already confirmed (for example
+  by an operator/direct command), the ingestor treats the event as already applied and still binds
+  an engine identity change. Rapid successive amends therefore advance the cursor without
+  `amend_mismatch`, a retry loop or a close-only gate.
 - **Idempotent.** Replaying a page after a crash is a no-op for every already-applied event; the
   ledger returns `applied`/`skipped` counters and the cursor.
 - **Atomic batches.** `ApplyEngineEvents` and `SettleBatch` apply in place with a journal of the
@@ -288,8 +299,9 @@ the postings, so a crash cannot advance the cursor without settling the page.
   `SettleFill`; maker/taker fees post to the fee account.
 
 Order lifecycle commands: `PlaceIntent`, `CancelIntent`, `AmendIntent`, `BindOrder`, `RejectOrder`,
-`CancelOrder`, `ExpireOrder`, `ConfirmAmend`, `RejectAmend`, `SettleFill`, `SettleBatch`,
-`ApplyEngineEvents`, `QuarantineOutbox`, `SetTargetStatus` and `ClaimOutbox`.
+`CancelOrder`, `ExpireOrder`, `ConfirmAmend`, `RejectAmend`, `AckAmendDispatch`, `SettleFill`,
+`SettleBatch`, `ApplyEngineEvents`, `QuarantineOutbox`, `SetTargetStatus`, `ClaimOutbox` and
+`Batch`.
 
 The dispatcher lease is a replicated `ClaimOutbox` write persisted in snapshot v7. It prevents a
 leader change or worker restart from handing the same record to another replica before expiry;

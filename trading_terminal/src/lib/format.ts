@@ -43,3 +43,21 @@ export function addAmounts(left: string, right: string): string {
     : "";
   return fraction ? `${whole}.${fraction}` : whole;
 }
+
+/** Subtracts `right` from `left` exactly, clamping at zero. */
+export function subtractAmounts(left: string, right: string): string {
+  const [leftWhole, leftFraction = ""] = left.split(".");
+  const [rightWhole, rightFraction = ""] = right.split(".");
+  const scale = Math.max(leftFraction.length, rightFraction.length);
+  const scaled = (whole: string, fraction: string): bigint =>
+    BigInt(`${whole || "0"}${fraction.padEnd(scale, "0")}`);
+  const difference =
+    scaled(leftWhole, leftFraction) - scaled(rightWhole, rightFraction);
+  if (difference <= 0n) return "0";
+  const digits = difference.toString().padStart(scale + 1, "0");
+  const whole = digits.slice(0, digits.length - scale) || "0";
+  const fraction = scale
+    ? digits.slice(digits.length - scale).replace(/0+$/, "")
+    : "";
+  return fraction ? `${whole}.${fraction}` : whole;
+}

@@ -275,8 +275,8 @@ day one; it means the product is incomplete without it.
 | Positions/orders/exercise history | yes | Per-user, paginated |
 | Expiry calendar/status | yes | Cutoff/settlement |
 | Options trading UI | yes | Binance-referenced chain-first layout, expiry/strike filters, margin ticket, payoff, positions/orders/history; see [`OPTIONS_TRADING_UI.md`](./OPTIONS_TRADING_UI.md) |
-| Terminal chain and ticket | yes | Chain, Greeks, payoff, positions |
-| Strategy builder | later | Multi-leg preview and atomicity contract |
+| Terminal chain and ticket | yes | Chain, Greeks, payoff, strategy builder and IV surface |
+| Strategy builder | yes (preview) | Multi-leg presets/custom legs, payoff/breakevens and IV smile/wireframe; atomic combo execution/RFQ remain later |
 | RFQ/block UI | later | Separate workflow |
 | Portfolio risk view | later | Cross-product aggregation |
 | Binance native extensions | yes | Margin quote, effective leverage, health, chain and expiry reads under `/options/v1` |

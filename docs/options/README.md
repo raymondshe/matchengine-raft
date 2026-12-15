@@ -9,12 +9,14 @@ market-data discovery, the order-entry BFF with its native `/options/v1` and Bin
 `/eapi/v1` REST surface, the `options-expiry`/`options-risk` workers, the options CRDs and
 `OptionLedgerService` cell renderer/API/GUI, the family discovery/ready gate and listing lifecycle,
 and the chain-first terminal. The dynamic target catalog (#54 S3) and the #49c
-WebSocket surface are complete; the strategy/IV builder (UI-4) and discovery registry HA (#47 D4)
-remain. The `LiveContract`
+WebSocket surface are complete; the strategy/IV builder (UI-4) is implemented and
+discovery registry HA (#47 D4) remains. The `LiveContract`
 settlement/tombstone slice (#53d) is complete. The #57 performance/scale slices are landed;
 only the 1M-position/snapshot acceptance rerun remains. The 2026-12-14 audit (#58) landed its
-index/read/snapshot cleanups; the remaining follow-ups and the `LiveContract` consumer review
-(#53f) are in [`OPTIONS_LEDGER_AUDIT.md`](./OPTIONS_LEDGER_AUDIT.md). The
+index/read/snapshot cleanups and the 2026-12-15 follow-ups landed #58a–#58f (open-order indexes,
+amend gates, batched `GetOrders` dispatcher reads, background archive writer, bridge counters and
+snapshot-overlap/cap tests), and the `LiveContract` consumer review (#53f) is complete. Only the
+P3 #58g/#58h cleanup remains in [`OPTIONS_LEDGER_AUDIT.md`](./OPTIONS_LEDGER_AUDIT.md). The
 daily-expiry/next-date chain automation is implemented; see
 [`OPTIONS_DAILY_EXPIRY.md`](./OPTIONS_DAILY_EXPIRY.md). It reuses the operator and the existing
 supervisor shard and adds no new deployment or CRD. Its ledger-retention slice R0 removes a full
@@ -84,8 +86,8 @@ The live QQQ reference cell lists the full **82-contract** `qqq-261225` chain (s
 - [Options terminal](../../trading_terminal/README.md#options-mode) — chain-first
   workspace: underlying/expiry strip, filters, windowed two-sided chain, contract/underlying chart,
   WebSocket book/tape with BFF fallback, margin/leverage ticket, add-margin panel, payoff,
-  positions/open orders/order history/exercise/transactions, mobile bottom sheet and deep links.
-  The private user-data stream is implemented; the UI-4 strategy builder/IV surface remains.
+  strategy builder/IV surface, positions/open orders/order history/exercise/transactions,
+  mobile bottom sheet and deep links. The private user-data stream is implemented.
   The page keeps one public `/md/ws` (or the `/mdopt/ws` options-cell fallback) plus one private
   socket, and only the live browser tab holds them (a 2 s cross-tab lease; `data-private-sockets`
   reports the active private socket).
@@ -114,8 +116,8 @@ The live QQQ reference cell lists the full **82-contract** `qqq-261225` chain (s
   writing, stress IM/MM, 5×/8× leverage caps, worked QQQ/USD examples, health/liquidation/backstop and
   the insurance pool.
 - [Options ledger audit and Billboard review](OPTIONS_LEDGER_AUDIT.md) — the 2026-12-14
-  performance/duplication audit: verified cleanup table, the remaining #58 backlog and the
-  `LiveContract` consumer-consistency review (#53f).
+  performance/duplication audit and 2026-12-15 follow-ups: verified cleanup tables, the remaining
+  P3 #58 backlog and the completed `LiveContract` consumer-consistency review (#53f).
 - [Market-data dynamic symbol discovery](../MARKET_DATA_DISCOVERY.md) — the register/heartbeat/
   retire protocol that adds a new contract engine's feed, WebSocket streams and TDengine history
   without a market-data restart.

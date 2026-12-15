@@ -21,13 +21,18 @@ import {
 } from "../../lib/options";
 import type { DeskTarget } from "../../lib/types";
 import {
-  fixed,
   greek,
   orderStateLabel,
   percent,
   ratio,
   usd,
 } from "../../lib/optionFormat";
+import {
+  displayForOptionContract,
+  formatSymbolPrice,
+  formatSymbolQuantity,
+} from "../../lib/symbolFormat";
+import { riskPhaseAllowed } from "../../lib/optionLifecycle";
 import { snapToTick } from "../../lib/optionTicket";
 import { PayoffChart } from "./PayoffChart";
 
@@ -96,6 +101,7 @@ export function OptionTicket({
   const quoteGeneration = useRef(0);
 
   const right = contract?.right ?? (row?.option_side === "PUT" ? "put" : "call");
+  const display = displayForOptionContract(contract);
   const multiplier = Number(contract?.multiplier ?? 100);
   const status = contract?.status;
   const markTs = mark?.underlyingTsMs || mark?.tsMs || row?.tsMs || 0;
@@ -110,7 +116,7 @@ export function OptionTicket({
   const lifecycleClosed =
     target?.phase !== undefined &&
     target.phase.trim() !== "" &&
-    !["trading", "listed", "ready"].includes(target.phase.trim().toLowerCase());
+    !riskPhaseAllowed(target.phase);
   const maxLeverage = Math.max(1, contract?.maxLeverage ?? 5);
   const minOrder = Number(contract?.minOrder ?? 1);
   const maxOrder = Number(contract?.maxOrder ?? 1_000_000);
@@ -392,7 +398,7 @@ export function OptionTicket({
           <div className="muted small option-contract-meta">
             <span>
               {contract
-                ? `strike ${fixed(contract.strike, 2)} · ${new Date(contract.expiryTs).toISOString().slice(0, 10)} · ×${contract.multiplier}`
+                ? `strike ${formatSymbolPrice(contract.strike, display)} · ${new Date(contract.expiryTs).toISOString().slice(0, 10)} · ×${contract.multiplier}`
                 : "click a chain row to select"}
             </span>
             <span className={`badge ${status === "trading" ? "good" : "warn"}`}>
@@ -417,11 +423,11 @@ export function OptionTicket({
       <div className="option-mark-strip">
         <div>
           <span className="muted small">Mark</span>
-          <strong className="mono">{mark ? fixed(mark.markPrice, 4) : row ? fixed(row.mark, 4) : "—"}</strong>
+          <strong className="mono">{mark ? formatSymbolPrice(mark.markPrice, display) : row ? formatSymbolPrice(row.mark, display) : "—"}</strong>
         </div>
         <div>
           <span className="muted small">Last</span>
-          <strong className="mono">{row ? fixed(row.last, 4) : "—"}</strong>
+          <strong className="mono">{row ? formatSymbolPrice(row.last, display) : "—"}</strong>
         </div>
         <div>
           <span className="muted small">IV</span>
@@ -645,7 +651,7 @@ export function OptionTicket({
             ) : null}
             <div>
               <span className="muted small">Max contracts</span>
-              <strong className="mono">{fixed(quote.max_contracts, 0)}</strong>
+              <strong className="mono">{formatSymbolQuantity(quote.max_contracts, display)}</strong>
             </div>
             <div>
               <span className="muted small">Risk epoch</span>

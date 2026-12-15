@@ -4,8 +4,8 @@ This is the product-facing API map for the three markets served by one order-ent
 
 | Product | BFF REST | Binance-compatible REST | Public WebSocket | Private user data |
 |---|---|---|---|---|
-| **Spot** | `/demo/api/*` | `/api/v3/*` (demo subset) | `/ws`, `/ws/<stream>`, `/stream` | `/demo/api/private/assets` balance push and `/demo/api/private/events` match-event push plus REST state; no Binance-style order/fill user-data stream |
-| **Perpetual** | `/demo/api/*`, `/demo/api/perp/*` | no Binance `/fapi/v1` order API; `/fapi/v1/premiumIndex`, `/fapi/v1/indexPriceKlines` and `/fapi/v1/markPriceKlines` are served by market data | same public hub, including `<symbol>@markPrice` | `/demo/api/private/assets` balance push and `/demo/api/private/events` match-event push plus REST state/positions/conditionals; no Binance-style order/fill user-data stream |
+| **Spot** | `/demo/api/*` | `/api/v3/*` (demo subset) | `/ws`, `/ws/<stream>`, `/stream` | `/demo/api/private/stream` balances, match events and normalized `executionReport` frames plus REST state; no userDataStream key |
+| **Perpetual** | `/demo/api/*`, `/demo/api/perp/*` | no Binance `/fapi/v1` order API; `/fapi/v1/premiumIndex`, `/fapi/v1/indexPriceKlines` and `/fapi/v1/markPriceKlines` are served by market data | same public hub, including `<symbol>@markPrice` | `/demo/api/private/stream` balances, match events and normalized `ORDER_TRADE_UPDATE`/`ACCOUNT_UPDATE` frames plus REST state/positions/conditionals; no listenKey |
 | **Options** | `/options/v1/*` | `/eapi/v1/*` | public hub plus `optionMarkPrice`/`optionTicker`/`optionOpenInterest`/`!index@arr`/`!optionSymbol`; `/market/stream` and `/public/stream` aliases | `/private/stream` (listen key) |
 
 Deep dives:
@@ -18,7 +18,7 @@ Deep dives:
 
 The engine's internal Actix/gRPC API is documented separately in [`API.md`](./API.md). The product APIs below are the browser/partner-facing surface and never require direct access to an engine or ledger port.
 
-Status: current implementation, 2026-12-14. Spot/perp publish balances and match events over one `/demo/api/private/stream` desk socket (`/demo/api/private/assets` remains the wallet-only balance socket); options has the complete private `/private/stream` user-data stream. The desk sockets share one asset poll per `(target,user)` and one match-event watcher per target, and the options stream sends a full `SNAPSHOT` once then changed-section `OVERVIEW_PATCH` frames. A page keeps one public `/md/ws` (or the `/mdopt/ws` options-cell fallback) and one private socket; only the live browser tab holds them. The demo BFF trusts `user_id` for spot/perp, so a production gateway must supply authentication and authorization. Binance compatibility is subset/projection-based, not drop-in; read [§9](#9-compatibility-summary-and-gaps) before pointing a Binance SDK at these endpoints.
+Status: current implementation, 2026-12-15. Spot/perp publish balances, match events and normalized `executionReport`/`ORDER_TRADE_UPDATE`/`ACCOUNT_UPDATE` frames over one `/demo/api/private/stream` desk socket (`/demo/api/private/assets` remains the wallet-only balance socket); options has the complete private `/private/stream` user-data stream. The desk sockets share one adaptive asset poll per `(target,user)`, one match-event watcher per target and a per-user socket limiter, and the options stream sends a bounded 50-order `SNAPSHOT` once then changed-section `OVERVIEW_PATCH` frames with a 4,096-byte single-order regression ceiling. The BFF `/metrics` exposes the private-hub gauges. A page keeps one public `/md/ws` (or the `/mdopt/ws` options-cell fallback) and one private socket; only the live browser tab holds them. The demo BFF trusts `user_id` for spot/perp, so a production gateway must supply authentication and authorization. Binance compatibility is subset/projection-based, not drop-in; read [§9](#9-compatibility-summary-and-gaps) before pointing a Binance SDK at these endpoints.
 
 Contents: [Topology](#1-topology-and-target-selection) · [Conventions](#2-common-conventions) · [Spot](#3-spot-bff) · [Perpetual](#4-perpetual-bff) · [Options](#5-options-bff) · [Public WS](#6-public-market-data-websocket) · [Private WS](#7-private-user-data-websocket-options-and-assets) · [Limits](#8-limits-and-failure-behavior) · [Compatibility](#9-compatibility-summary-and-gaps)
 
@@ -82,16 +82,31 @@ add the family projection used to gate a chain refresh:
 Every field is omitted when empty/zero, so a target file that predates the `LiveContract`
 projection serializes without them and the consumer keeps the legacy behaviour. The options target
 catalog also carries a root `catalogRevision` (monotonic across reloads) and per-family
-`chainRevision`; the BFF, dispatcher and ingestor reject a reverted catalog revision.
+`chainRevision`; the BFF, dispatcher and ingestor reject a reverted catalog revision. Because the
+options view keeps the desk state poll suspended, the terminal refreshes lifecycle metadata every
+5 s from the compact `GET /demo/api/target-phases` endpoint:
+
+```json
+{"schema_version":3,"catalog_revision":44,
+ "targets":[{"id":"QQQ-261225-600-C","product":"options","phase":"close_only",
+             "chain_revision":44,"group":"QQQ-261225"}]}
+```
+
+The endpoint omits labels, engine/ledger addresses and option terms; it always serializes
+`phase`/`chain_revision`/`group` (empty/zero when unprojected) so a refresh can clear an old value.
+Merging it into the loaded catalog changes only those lifecycle fields, so the chain snapshot is
+not torn down when a target moves `feed_pending` → `trading` or `trading` → `close_only`. Newly
+hot-added targets still arrive through the full catalog refresh.
 
 An options target in `close_only`, `settling`, `expired`, `settled` or `delisted` is close-only for
 new risk: the BFF returns `400 options_contract_not_trading` for a non-reduce-only placement before
 it reserves collateral or writes an intent. Cancels and reduce-only orders remain available. The
 `feed_pending` (market data not ready) is also allowed: the engine and ledger are live, and the
 ledger's replicated close-only/last-trade gate remains authoritative (a short still needs a fresh
-mark). `announced`/`initializing` (no active deployment, engine not ready or ledger contract not
-applied) remain non-tradeable. Spot/perp targets carry `phase` as metadata only; their risk gates
-are the ledger/perp-ledger checks.
+mark). The BFF and terminal share the same risk-phase set
+(`""`, `trading`, `listed`, `ready`, `feed_pending`); `announced`/`initializing` (no active
+deployment, engine not ready or ledger contract not applied) remain non-tradeable. Spot/perp
+targets carry `phase` as metadata only; their risk gates are the ledger/perp-ledger checks.
 
 ---
 
@@ -187,6 +202,7 @@ Base path: `http://<bff>/demo/api`. Mutations require `X-Demo-Action`.
 | Method | Path | Purpose |
 |---|---|---|
 | `GET` | `/backends` | Configured targets and product metadata |
+| `GET` | `/target-phases` | Compact target `id`/`phase`/`chain_revision`/`group` snapshot for periodic refresh |
 | `GET` | `/state?target=…&depth=…&user_id=…&include_backends=false` | Per-user spot/perp state: book, own orders/stops, freeze, perp overlay/positions, node health; the target catalog is included unless `include_backends=false` |
 | `GET` | `/assets?target=…&user_id=…` | Ledger-backed balances (`asset`, `free`, `locked`) |
 | `GET` | `/book?target=…&depth=…` | Full book view (bids/asks/stops, capped) |
@@ -356,7 +372,9 @@ Conditional ticket:
 
 The trigger is the **mark price**, not the last trade. A stale/unhealthy mark or an out-of-band limit
 price is rejected before the ledger reservation (`503 perp_mark_stale`/`perp_mark_unhealthy`/
-`perp_mark_unavailable`, `400 perp_price_band`). A price or volume that is not an exact multiple of
+`perp_mark_unavailable`, `400 perp_price_band`). A perp-ledger read rejected over the per-cell read
+budget returns `429 perp_read_budget` (the ledger's `RESOURCE_EXHAUSTED` + `retry-after-ms` hint);
+retry after the hint or reduce polling. A price or volume that is not an exact multiple of
 the instrument `price_tick`/`qty_step` is also rejected with `400` before the hold or durable
 intent; the message names the tick/step (for example, `amount must be a multiple of the 0.0001 BTC
 step`). The BFF uses `perpMarkAddr` when configured.
@@ -635,9 +653,13 @@ websocat "ws://127.0.0.1:24300/private/stream?listenKey=$key"
 ```
 
 The stream is push-after-commit, not a replay log. A reconnect gets a fresh `SNAPSHOT` on the
-socket, then only changed sections as `OVERVIEW_PATCH`; `/options/v1/overview`,
-`/eapi/v1/marginAccount`, `/eapi/v1/position` and open orders are the fallback when the socket is
-unavailable.
+socket, then only changed sections as `OVERVIEW_PATCH`; the `SNAPSHOT` carries a bounded **50-order**
+recent window (older history is loaded on demand from `GET /options/v1/orders`), and a unit test
+pins a single-order/account patch under the documented **4,096-byte** ceiling (lab measurements
+1,346–1,383 bytes). Normal ledger dispatch reads one contract's `GetUserState` and the changed
+order rows in a batched `GetOrders` call and merges them locally; the full overview is re-read only
+on a gap/reconnect. `/options/v1/overview`, `/eapi/v1/marginAccount`, `/eapi/v1/position` and open
+orders remain the fallback when the socket is unavailable.
 
 | Event | Meaning |
 |---|---|
@@ -698,7 +720,12 @@ The first frame is sent on connect and the socket then sends only when the balan
 An invalid/unknown target sends `{"type":"error","error":{"kind":…,"message":…}}`. The socket is
 same-origin guarded; the demo BFF takes `user_id` from the query, so a production gateway must
 supply authentication. A client that cannot open the socket falls back to
-`GET /demo/api/assets?target=…&user_id=…` with backoff.
+`GET /demo/api/assets?target=…&user_id=…` with backoff. All private desk/options sockets share a
+per-replica limiter (defaults: 8,192 total, 16 per user); a per-user cap returns `429` with
+`Retry-After: 1`, the global cap returns `503`, and a slow consumer whose bounded queue fills is
+closed with code `1013`. Idle asset polling backs off from 1 s to 5 s and wakes immediately on a
+match event; `/metrics` on the BFF exposes shared-poll/s, changed-frame-ratio, watcher/subscriber
+and rejection gauges.
 
 Match events use a separate same-origin socket:
 
@@ -723,8 +750,24 @@ Live pages then arrive only when events exist:
 
 A reconnect with `after_log_index`/`after_ordinal` catches up from that cursor; if it has fallen
 out of retention, the server sends `{"type":"resync","data":{"reason":"trimmed",…}}` and resumes
-at the tail. The old 700 ms REST cursor poll is no longer needed; `GET /demo/api/events` remains
-for snapshots and non-browser clients, and now accepts `wait_ms` up to 1000.
+at the tail. Burst pages advance by `next_after` so a page larger than one response is drained
+without gaps, and one shared watcher per target serves every socket.
+
+For a `user_id`, the same sockets emit Binance-shaped order/account frames **before** the raw
+event page:
+
+```json
+{"e":"executionReport","E":1797136000000,"s":"GBPUSD","S":"BUY","o":"LIMIT",
+ "q":"0.01","p":"1.25","x":"TRADE","X":"FILLED","i":51282,"l":"0.01","L":"1.24",
+ "z":"0.01","n":"0.0001","N":"GBP","prev":null,"remaining":"0"}
+```
+
+Spot uses flat `executionReport`; perp uses `{"e":"ORDER_TRADE_UPDATE","o":{…}}` plus a fresh
+`{"e":"ACCOUNT_UPDATE","a":{"B":[…],"P":[…]}}` after the ledger ingestor commits (contracts
+without a position are omitted from `P`). The terminal patches open orders and perp positions from
+these frames; an unpatched event, reconnect or the 30 s reconcile still reads `/demo/api/state`.
+The old 700 ms REST cursor poll is no longer needed; `GET /demo/api/events` remains for snapshots
+and non-browser clients, and now accepts `wait_ms` up to 1000.
 
 The terminal uses one multiplexed desk socket for both feeds:
 
@@ -813,7 +856,7 @@ parity.
 | `GET /api/v3/allOrders`, `/myTrades`, `/myAllocations`, `/myPreventedMatches` | ✗ | Demo history comes from `/demo/api/state` and the match-event cursor; no Binance trade/allocation pulls |
 | `GET /api/v3/depth`, `/trades`, `/historicalTrades`, `/aggTrades`, `/klines`, `/uiKlines`, `/avgPrice` | ✗ on the BFF | The market-data service has `/klines` and WS streams, but not the `/api/v3/*` paths or aggregate/avg-price endpoints |
 | `GET /api/v3/ticker/24hr`, `/ticker/price`, `/ticker/bookTicker`, `/ticker/tradingDay`, `/ticker/rollingWindow`, `/rateLimit/order` | ✗ | No Binance ticker/rate-limit reads on the BFF |
-| `POST /api/v3/userDataStream`, `PUT/DELETE /api/v3/userDataStream`; WS `executionReport`, `outboundAccountPosition`, `balanceUpdate`, `listStatus` | ◐ | `/demo/api/private/assets` pushes balance snapshots and `/demo/api/private/events` pushes match events; no userDataStream key, executionReport or listStatus |
+| `POST /api/v3/userDataStream`, `PUT/DELETE /api/v3/userDataStream`; WS `executionReport`, `outboundAccountPosition`, `balanceUpdate`, `listStatus` | ◐ | `/demo/api/private/stream` and `/demo/api/private/events` push normalized `executionReport` frames for the queried `user_id` plus `/demo/api/private/assets` balance snapshots; no userDataStream key, outboundAccountPosition or listStatus |
 | WS `aggTrade`, `miniTicker`/`!miniTicker@arr`, `ticker`/`!ticker@arr`, `windowTicker`, `!bookTicker`, `avgPrice` | ✗/◐ | Hub has `trade`, `bookTicker`, diff/partial `depth`, `kline` plus engine extensions; no aggregate, mini/ticker, all-market or avg-price streams |
 | Kline interval catalogue | ◐ | The engine/hub default is `1s`/`1m`; Binance Spot exposes `1m`–`1M` (and `1s` on newer endpoints) |
 | Binance WS API (`order.place`, `order.cancel`, `order.status`, `userDataStream.subscribe`, …) | ✗ | No trading over WebSocket |
@@ -830,7 +873,7 @@ parity.
 | `GET /fapi/v1/openOrders`, `/allOrders`, `/myTrades`, `/income`, `/commissionRate`, `/forceOrders` | ✗ | Custom `/demo/api/perp/positions` and conditionals; no trade/income/force-order pulls |
 | `GET /fapi/v2/account`, `/balance`, `/fapi/v2/positionRisk` | ◐ | Positions/margin are exposed through `/demo/api/perp/positions` and `/demo/api/state`; fields/symbols are not Binance-shaped |
 | `POST /fapi/v1/leverage`, `/marginType`, `/positionMargin`, `/positionMode`, `/multiAssetsMargin` | ✗ | Leverage is chosen on the order ticket; no account-level leverage/margin-mode mutation routes |
-| `POST/PUT/DELETE /fapi/v1/listenKey`; WS `ACCOUNT_UPDATE`, `ORDER_TRADE_UPDATE`, `MARGIN_CALL`, `ACCOUNT_CONFIG_UPDATE`, `TRADE_LITE` | ◐ | `/demo/api/private/assets` pushes the collateral balance and `/demo/api/private/events` pushes match events; orders/positions/margin calls still use BFF REST, and there is no listenKey |
+| `POST/PUT/DELETE /fapi/v1/listenKey`; WS `ACCOUNT_UPDATE`, `ORDER_TRADE_UPDATE`, `MARGIN_CALL`, `ACCOUNT_CONFIG_UPDATE`, `TRADE_LITE` | ◐ | `/demo/api/private/stream` pushes normalized `ORDER_TRADE_UPDATE` and `ACCOUNT_UPDATE` frames for the queried `user_id`; no listenKey, margin-call or config-update stream, and orders/leverage mutations use BFF REST |
 | Public `/fapi/v1/exchangeInfo` | ✅ | Perp symbols, contract type, status, filters and the BFF target/lifecycle extensions |
 | Public `/fapi/v1/depth`, `trades`, `historicalTrades`, `aggTrades`, `klines`, `continuousKlines`, `ticker/*`, `bookTicker`, `fundingRate`, `fundingInfo`, `openInterest`, `openInterestHist` | ◐/✗ | Only `/fapi/v1/premiumIndex`, `/fapi/v1/indexPriceKlines` and `/fapi/v1/markPriceKlines` are served by market data |
 | WS `aggTrade`, `miniTicker`/`ticker` (all-market), `forceOrder`/`!forceOrder@arr`, `compositeIndex`, `continuousKline`, `contractInfo`, `assetIndex`, `!markPrice@arr` | ✗/◐ | Hub has `trade`, `bookTicker`, `depth`, `kline` and `markPrice`; no liquidation/ADL, composite-index, continuous-contract or asset-index streams |
@@ -881,10 +924,10 @@ parity.
 - **Field-level parity:** Binance endpoints have exact field names, enum spellings, nullability and
   pagination rules. The native BFF shapes differ, and several `/eapi`/`/api/v3` endpoints are
   projections rather than byte-for-byte clones.
-- **Private spot/perp data:** balances are pushed over `/demo/api/private/assets` and raw match
-  events over `/demo/api/private/events`, but orders, normalized fills, positions and margin calls
-  still require BFF REST reads. A full Binance-style `executionReport`/`ORDER_TRADE_UPDATE` stream
-  is the largest remaining architectural difference for a Binance trading client.
+- **Private spot/perp data:** balances push over `/demo/api/private/assets`, raw match events over
+  `/demo/api/private/events`, and normalized `executionReport` / `ORDER_TRADE_UPDATE` /
+  `ACCOUNT_UPDATE` frames over either desk socket for the queried `user_id`; a production listen-key
+  (`userDataStream`/`listenKey`) flow, margin calls and some REST-only mutations remain missing.
 
 ### 9.5 Priority
 

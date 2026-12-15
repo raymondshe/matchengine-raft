@@ -652,9 +652,12 @@ Two deployment-only defects were found and fixed:
    `state_first_ts=2026-12-01T01:07:50Z` reconciled to `2026-11-26T15:25:00Z`; the 2026-11-28 range
    served again. Deployed as v17.
 
-Still unverified live: `410 Gone` (the lab's `KEEP 3650d` with five days of data cannot produce a
-wholly expired post-listing range), multi-tier `KEEP`, `REPLICA 3`/VGROUP placement, and non-UTC
-`INTERVAL` windows. These remain covered by integration tests and the SQL remediation queue.
+Still unverified live at the time: `410 Gone` (the lab's `KEEP 3650d` with five days of data cannot
+produce a wholly expired post-listing range), multi-tier `KEEP`, `REPLICA 3`/VGROUP placement, and
+non-UTC `INTERVAL` windows. These remain covered by integration tests and the SQL remediation queue.
+The 2026-12-15 #2 acceptance pass closed the single-tier short-`KEEP` `410`, duplicate-timestamp/
+audit-allocator, three-dnode `REPLICA 3`/`VGROUPS 3` (including a three-mnode K8s profile) and
+non-UTC `INTERVAL(24h)` checks; multi-tier `KEEP` remains rejected by design rather than guessed.
 
 **Fence/restart live check (2026-12-01, `history-arm64-v18`).** Deploying the new writer to
 `me-btcusdt-marketdata` upgraded `bar_state` in place with `fence BIGINT`. The writer allocated

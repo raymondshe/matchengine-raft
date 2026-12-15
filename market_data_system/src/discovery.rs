@@ -172,6 +172,21 @@ pub struct RegistrationDoc {
     pub symbol_id: u32,
     pub base_asset: String,
     pub quote_asset: String,
+    /// Display precision advertised to charting clients; additive and mutable
+    /// on the same registration identity. Older registrations omit it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub price_decimals: Option<u8>,
+    /// Minimum price increment (the order book's tick), e.g. `0.00001`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub price_tick: Option<String>,
+    /// Display precision for base/contract quantity; additive and mutable on
+    /// the same registration identity like the price fields.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub quantity_decimals: Option<u8>,
+    /// Minimum base quantity increment (the order book's size step), e.g.
+    /// `0.01` for GBP or `1` for an option contract.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub quantity_step: Option<String>,
     pub feed: FeedRegistration,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub engine: Option<EngineRegistration>,
@@ -227,6 +242,10 @@ pub struct RegistrationMeta {
     pub family: String,
     pub product: Product,
     pub transport: FeedTransport,
+    pub price_decimals: Option<u8>,
+    pub price_tick: Option<String>,
+    pub quantity_decimals: Option<u8>,
+    pub quantity_step: Option<String>,
     pub contract: Option<ContractRegistration>,
     pub started_at_ms: u64,
 }
@@ -240,6 +259,10 @@ impl From<&RegistrationDoc> for RegistrationMeta {
             family: doc.family.clone(),
             product: doc.product,
             transport: doc.feed.transport,
+            price_decimals: doc.price_decimals,
+            price_tick: doc.price_tick.clone(),
+            quantity_decimals: doc.quantity_decimals,
+            quantity_step: doc.quantity_step.clone(),
             contract: doc.contract.clone(),
             started_at_ms: doc.started_at_ms,
         }
@@ -661,6 +684,10 @@ impl DiscoveryState {
                     "symbol_id": live.doc.symbol_id,
                     "base_asset": live.doc.base_asset,
                     "quote_asset": live.doc.quote_asset,
+                    "price_decimals": live.doc.price_decimals,
+                    "price_tick": live.doc.price_tick,
+                    "quantity_decimals": live.doc.quantity_decimals,
+                    "quantity_step": live.doc.quantity_step,
                     "feed": live.doc.feed,
                     "engine": live.doc.engine,
                     "contract": live.doc.contract,
@@ -988,6 +1015,36 @@ fn validate_registration(
     if doc.base_asset.trim().is_empty() || doc.quote_asset.trim().is_empty() {
         return Err("base_asset and quote_asset must not be empty".to_string());
     }
+    if let Some(decimals) = doc.price_decimals
+        && decimals > 18
+    {
+        return Err("price_decimals must be between 0 and 18".to_string());
+    }
+    if let Some(tick) = doc.price_tick.as_deref().map(str::trim)
+        && !tick.is_empty()
+    {
+        let parsed = tick
+            .parse::<Fixed>()
+            .map_err(|_| "price_tick must be an exact decimal".to_string())?;
+        if parsed <= Fixed::ZERO {
+            return Err("price_tick must be positive".to_string());
+        }
+    }
+    if let Some(decimals) = doc.quantity_decimals
+        && decimals > 18
+    {
+        return Err("quantity_decimals must be between 0 and 18".to_string());
+    }
+    if let Some(step) = doc.quantity_step.as_deref().map(str::trim)
+        && !step.is_empty()
+    {
+        let parsed = step
+            .parse::<Fixed>()
+            .map_err(|_| "quantity_step must be an exact decimal".to_string())?;
+        if parsed <= Fixed::ZERO {
+            return Err("quantity_step must be positive".to_string());
+        }
+    }
     if !(100..=60_000).contains(&doc.heartbeat_ms) {
         return Err("heartbeat_ms must be between 100 and 60000".to_string());
     }
@@ -1125,6 +1182,8 @@ fn same_registration_identity(left: &RegistrationDoc, right: &RegistrationDoc) -
         && left.symbol_id == right.symbol_id
         && left.base_asset == right.base_asset
         && left.quote_asset == right.quote_asset
+        // price/quantity precision fields are display metadata and may be
+        // filled in on a heartbeat/refresh without retiring the registration.
         && left.feed == right.feed
         && match (&left.contract, &right.contract) {
             (None, None) => true,
@@ -2236,6 +2295,10 @@ mod tests {
             symbol_id: 101,
             base_asset: "BTC".to_string(),
             quote_asset: "USDT".to_string(),
+            price_decimals: Some(2),
+            price_tick: Some("0.01".to_string()),
+            quantity_decimals: Some(1),
+            quantity_step: Some("0.1".to_string()),
             feed: FeedRegistration {
                 transport: FeedTransport::Nats,
                 subject_prefix: Some("md.match-eu-1.btc".to_string()),
@@ -2296,6 +2359,54 @@ mod tests {
         let mut terms = doc();
         terms.contract.as_mut().unwrap().strike = Some("101000".to_string());
         assert!(!same_registration_identity(&first, &terms));
+
+        // Display precision is additive metadata and can be filled in on a
+        // same-generation refresh without a retire/register.
+        let mut precision = doc();
+        precision.price_decimals = Some(5);
+        precision.price_tick = Some("0.00001".to_string());
+        precision.quantity_decimals = Some(2);
+        precision.quantity_step = Some("0.01".to_string());
+        assert!(same_registration_identity(&first, &precision));
+    }
+
+    #[test]
+    fn registration_precision_metadata_is_validated() {
+        let mut bad = doc();
+        bad.price_decimals = Some(19);
+        assert!(validate(&bad).unwrap_err().contains("price_decimals"));
+
+        let mut bad = doc();
+        bad.price_tick = Some("0".to_string());
+        assert!(validate(&bad).unwrap_err().contains("price_tick"));
+
+        let mut bad = doc();
+        bad.price_tick = Some("not-a-tick".to_string());
+        assert!(validate(&bad).unwrap_err().contains("price_tick"));
+
+        let mut bad = doc();
+        bad.quantity_decimals = Some(19);
+        assert!(validate(&bad).unwrap_err().contains("quantity_decimals"));
+
+        let mut bad = doc();
+        bad.quantity_step = Some("0".to_string());
+        assert!(validate(&bad).unwrap_err().contains("quantity_step"));
+
+        let mut bad = doc();
+        bad.quantity_step = Some("not-a-step".to_string());
+        assert!(validate(&bad).unwrap_err().contains("quantity_step"));
+
+        let mut good = doc();
+        good.price_decimals = Some(5);
+        good.price_tick = Some("0.00001".to_string());
+        good.quantity_decimals = Some(2);
+        good.quantity_step = Some("0.01".to_string());
+        validate(&good).unwrap();
+        let meta = RegistrationMeta::from(&good);
+        assert_eq!(meta.price_decimals, Some(5));
+        assert_eq!(meta.price_tick.as_deref(), Some("0.00001"));
+        assert_eq!(meta.quantity_decimals, Some(2));
+        assert_eq!(meta.quantity_step.as_deref(), Some("0.01"));
     }
 
     #[test]

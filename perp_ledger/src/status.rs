@@ -37,6 +37,7 @@ use tokio::task::JoinHandle;
 
 use crate::PerpRaft;
 use crate::PerpStateMachine;
+use crate::read_budget::ReadBudget;
 
 const CONSOLE_INDEX: &str = include_str!("../../ledger/web/console-lite/index.html");
 const CONSOLE_CSS: &str = include_str!("../../ledger/web/console-lite/app.css");
@@ -63,6 +64,7 @@ impl StatusHandle {
 struct StatusState {
     raft: PerpRaft,
     state_machine: PerpStateMachine,
+    read_budget: Arc<ReadBudget>,
     started_at_ms: u64,
 }
 
@@ -72,12 +74,24 @@ pub async fn spawn(
     state_machine: PerpStateMachine,
     addr: SocketAddr,
 ) -> io::Result<StatusHandle> {
+    spawn_with_read_budget(raft, state_machine, addr, Arc::new(ReadBudget::default())).await
+}
+
+/// Binds the status listener with the API server's shared read budget so
+/// `/metrics` and the console summary report the same per-cell counters.
+pub async fn spawn_with_read_budget(
+    raft: PerpRaft,
+    state_machine: PerpStateMachine,
+    addr: SocketAddr,
+    read_budget: Arc<ReadBudget>,
+) -> io::Result<StatusHandle> {
     let listener = TcpListener::bind(addr).await?;
     let addr = listener.local_addr()?;
     let (shutdown_tx, shutdown_rx) = oneshot::channel();
     let state = Arc::new(StatusState {
         raft,
         state_machine,
+        read_budget,
         started_at_ms: now_ms(),
     });
     let app = Router::new()
@@ -278,6 +292,37 @@ async fn metrics(State(state): State<Arc<StatusState>>) -> Response {
         "perp_await_pending_wakeups {}",
         crate::api::AWAIT_PENDING_WAKEUPS.load(Ordering::Relaxed)
     );
+    let read = state.read_budget.status();
+    let _ = writeln!(
+        text,
+        "perp_read_budget_requests_limit {}",
+        read.max_inflight_reads
+    );
+    let _ = writeln!(
+        text,
+        "perp_read_budget_units_limit {}",
+        read.max_inflight_units
+    );
+    let _ = writeln!(
+        text,
+        "perp_read_budget_units_per_sec {}",
+        read.units_per_sec
+    );
+    let _ = writeln!(
+        text,
+        "perp_read_budget_inflight_reads {}",
+        read.inflight_reads
+    );
+    let _ = writeln!(text, "perp_read_budget_peak_reads {}", read.peak_reads);
+    let _ = writeln!(
+        text,
+        "perp_read_budget_inflight_units {}",
+        read.inflight_units
+    );
+    let _ = writeln!(text, "perp_read_budget_peak_units {}", read.peak_units);
+    let _ = writeln!(text, "perp_read_budget_window_units {}", read.window_units);
+    let _ = writeln!(text, "perp_read_budget_admitted {}", read.admitted);
+    let _ = writeln!(text, "perp_read_budget_rejected {}", read.rejected);
     (StatusCode::OK, text).into_response()
 }
 
@@ -406,6 +451,7 @@ async fn console_summary(State(state): State<Arc<StatusState>>) -> Json<Value> {
         .iter()
         .map(crate::types::BridgeTransferView::from)
         .collect();
+    let read_budget = state.read_budget.status();
     let voters: BTreeSet<_> = metrics.membership_config.membership().voter_ids().collect();
     let nodes: Vec<Value> = metrics
         .membership_config
@@ -443,6 +489,7 @@ async fn console_summary(State(state): State<Arc<StatusState>>) -> Json<Value> {
         "instruments": instruments,
         "outbox": outbox,
         "bridge": { "stats": bridge, "pending": bridge_pending },
+        "read_budget": read_budget,
         "ts_ms": now_ms(),
     }))
 }
@@ -515,6 +562,7 @@ async fn console_lookup(
                     .state_machine
                     .order_by_sequence(target, sequence)
                     .await
+                    .map(|view| console_order(&view))
             )
         }
         ["instrument", id] => {

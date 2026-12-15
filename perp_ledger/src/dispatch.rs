@@ -690,7 +690,13 @@ fn batch_request(intent: &OrderIntent, kind: OutboxKind) -> Option<MatchEngineRe
             let mut order = intent.engine_order;
             order.owner_id = Some(intent.user);
             order.sequence = intent.engine_sequence.unwrap_or(0);
-            order.price = intent.price;
+            // A cancel may supersede an amend whose engine write succeeded but
+            // whose Amended event the ingestor has not confirmed yet. The
+            // engine key carries the amended price even while the ledger keeps
+            // the old terms pending for fills ordered before the amend.
+            order.price = intent
+                .pending_amend
+                .map_or(intent.price, |pending| pending.new_price);
             Some(MatchEngineRequest::Cancel {
                 order,
                 client_request_id: Some(format!(
@@ -834,5 +840,56 @@ mod tests {
     #[test]
     fn other_rejections_are_not_order_not_found() {
         assert!(!cancel_order_missing(&rejected(RejectReason::InvalidOrder)));
+    }
+
+    #[test]
+    fn a_cancel_request_uses_the_pending_amended_price() {
+        let intent = OrderIntent {
+            id: 1,
+            client_key: 1,
+            user: 7,
+            instrument: 1,
+            side: crate::types::OrderSide::Buy,
+            price: Fixed::from_units(100),
+            volume: Fixed::from_units(2),
+            filled_volume: Fixed::ZERO,
+            reduce_only: false,
+            leverage: 10,
+            hold_id: 1,
+            hold_asset: 2,
+            hold_amount: Fixed::from_units(20),
+            state: OrderState::Open,
+            cancel_pending: true,
+            pending_amend: Some(crate::types::PendingAmend {
+                new_price: Fixed::from_units(101),
+                new_volume: Fixed::from_units(1),
+                target_hold: Fixed::from_units(11),
+                previous_price: Fixed::from_units(100),
+                previous_volume: Fixed::from_units(2),
+                previous_hold: Fixed::from_units(20),
+                delta_hold: Fixed::ZERO,
+                release_pending: Fixed::from_units(9),
+            }),
+            engine_id: Some(1),
+            engine_sequence: Some(5),
+            cell: 0,
+            decision_id: None,
+            engine_order: Order::new(
+                OrderSide::Buy,
+                Fixed::from_units(100),
+                Fixed::from_units(2),
+                0,
+            ),
+            created_seq: 1,
+            updated_seq: 2,
+        };
+        let request = batch_request(&intent, OutboxKind::Cancel).expect("cancel request");
+        match request {
+            MatchEngineRequest::Cancel { order, .. } => {
+                assert_eq!(order.price, Fixed::from_units(101));
+                assert_eq!(order.sequence, 5);
+            }
+            other => panic!("unexpected cancel request: {other:?}"),
+        }
     }
 }

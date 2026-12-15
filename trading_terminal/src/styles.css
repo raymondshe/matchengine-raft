@@ -1737,6 +1737,245 @@ body {
 .options-book-col .book-panel { flex: 11; min-height: 0; }
 .options-book-col .trades-panel { flex: 9; min-height: 0; }
 
+/* ---------- strategy builder and IV surface ---------- */
+
+.options-strategy-view {
+  flex: 1;
+  min-width: 0;
+  min-height: 0;
+  display: grid;
+  grid-template-columns: minmax(0, 1.05fr) minmax(360px, 0.95fr);
+  gap: 6px;
+  overflow: hidden;
+}
+.options-strategy-panel {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  min-height: 0;
+  overflow: auto;
+}
+.options-strategy-side {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  min-width: 0;
+  min-height: 0;
+  overflow: auto;
+}
+.strategy-clear {
+  margin-left: auto;
+  background: var(--panel-2);
+  border: 1px solid var(--border);
+  border-radius: 4px;
+  color: var(--muted);
+  font: 600 10px/1.2 var(--mono);
+  padding: 3px 8px;
+  cursor: pointer;
+}
+.strategy-clear:hover:not(:disabled) { color: var(--text); border-color: var(--muted); }
+.strategy-clear:disabled { opacity: 0.4; cursor: default; }
+.strategy-presets {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 5px;
+  padding: 7px 12px;
+  border-bottom: 1px solid rgba(43, 49, 57, 0.6);
+}
+.strategy-presets button {
+  background: var(--panel-2);
+  border: 1px solid var(--border);
+  border-radius: 4px;
+  color: var(--muted);
+  font: 600 10px/1.2 var(--mono);
+  padding: 4px 8px;
+  cursor: pointer;
+}
+.strategy-presets button:hover {
+  color: var(--accent);
+  border-color: rgba(240, 185, 11, 0.35);
+  background: rgba(240, 185, 11, 0.06);
+}
+.strategy-picker {
+  padding: 8px 12px;
+  border-bottom: 1px solid rgba(43, 49, 57, 0.6);
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+}
+.strategy-picker-head { display: flex; justify-content: space-between; gap: 8px; }
+.strategy-picker-row {
+  display: grid;
+  grid-template-columns: repeat(5, minmax(0, 1fr));
+  gap: 6px;
+  align-items: end;
+}
+.strategy-picker-row label {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  color: var(--muted);
+  font-size: 9.5px;
+}
+.strategy-picker-row select,
+.strategy-picker-row input {
+  width: 100%;
+  background: var(--panel-2);
+  border: 1px solid var(--border);
+  color: var(--text);
+  border-radius: 4px;
+  padding: 4px 5px;
+  font: 600 10.5px/1.2 var(--mono);
+}
+.strategy-add-button {
+  background: rgba(240, 185, 11, 0.1);
+  border: 1px solid rgba(240, 185, 11, 0.4);
+  border-radius: 4px;
+  color: var(--accent);
+  font: 700 10px/1.2 var(--mono);
+  padding: 5px 8px;
+  cursor: pointer;
+}
+.strategy-add-button:hover:not(:disabled) { background: rgba(240, 185, 11, 0.18); }
+.strategy-add-button:disabled { opacity: 0.4; cursor: default; }
+.strategy-selected {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 6px 12px;
+  border-bottom: 1px solid rgba(43, 49, 57, 0.45);
+  font-size: 10.5px;
+}
+.strategy-selected .ghost {
+  background: transparent;
+  border: 1px solid var(--border);
+  border-radius: 4px;
+  color: var(--muted);
+  font: 600 9.5px/1.2 var(--mono);
+  padding: 3px 7px;
+  cursor: pointer;
+}
+.strategy-selected .ghost:hover { color: var(--accent); border-color: rgba(240, 185, 11, 0.4); }
+.strategy-notice {
+  margin: 6px 12px 0;
+  padding: 5px 8px;
+  border: 1px solid rgba(240, 185, 11, 0.3);
+  border-radius: 4px;
+  color: var(--warn);
+  background: rgba(240, 185, 11, 0.06);
+  font-size: 10px;
+}
+.strategy-legs { flex: 1; min-height: 120px; overflow: auto; }
+.strategy-empty {
+  padding: 18px 12px;
+  color: var(--muted);
+  font-size: 10.5px;
+  line-height: 1.5;
+}
+.strategy-legs-table { width: 100%; }
+.strategy-legs-table th,
+.strategy-legs-table td { font-size: 10px; }
+.strategy-legs-table select,
+.strategy-legs-table input {
+  background: var(--panel-2);
+  border: 1px solid var(--border);
+  color: var(--text);
+  border-radius: 3px;
+  padding: 2px 4px;
+  font: 600 10px/1.2 var(--mono);
+}
+.strategy-legs-table .strategy-qty { width: 48px; }
+.strategy-leg-meta { display: block; color: var(--muted); font-size: 8.5px; }
+.strategy-leg-actions { display: flex; gap: 4px; justify-content: flex-end; }
+.strategy-leg-actions .ghost {
+  background: transparent;
+  border: 1px solid var(--border);
+  border-radius: 3px;
+  color: var(--muted);
+  font: 600 9px/1.2 var(--mono);
+  padding: 2px 5px;
+  cursor: pointer;
+}
+.strategy-leg-actions .ghost:hover:not(:disabled) { color: var(--accent); border-color: rgba(240, 185, 11, 0.4); }
+.strategy-leg-actions .ghost:disabled { opacity: 0.35; cursor: default; }
+.strategy-leg-actions .strategy-remove { color: var(--sell); }
+.strategy-payoff-panel { padding: 6px 8px; }
+.strategy-payoff { border: 0; padding: 0; background: transparent; }
+.strategy-payoff-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  margin-bottom: 3px;
+}
+.strategy-payoff svg { width: 100%; height: 168px; display: block; overflow: visible; }
+.strategy-line { stroke: var(--accent); stroke-width: 1.8; }
+.strategy-strike { stroke: rgba(240, 185, 11, 0.22); stroke-width: 0.7; stroke-dasharray: 2 3; }
+.strategy-underlying { stroke: rgba(61, 150, 255, 0.7); stroke-width: 0.9; stroke-dasharray: 3 2; }
+.payoff-label.strategy-axis-label { font-size: 8px; }
+.strategy-underlying-label { fill: #3d96ff; font: 8px var(--mono); }
+.strategy-payoff-empty {
+  padding: 32px 12px;
+  text-align: center;
+  color: var(--muted);
+  border: 1px dashed var(--border);
+  border-radius: 5px;
+  font-size: 10.5px;
+  line-height: 1.5;
+}
+.strategy-summary {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 5px 10px;
+  border-top: 1px solid rgba(43, 49, 57, 0.5);
+  padding-top: 5px;
+  margin-top: 4px;
+}
+.strategy-summary > div { display: flex; flex-direction: column; gap: 1px; }
+.strategy-summary strong { font-size: 10.5px; }
+.strategy-breakevens { grid-column: 1 / -1; }
+.options-iv-panel { display: flex; flex-direction: column; min-height: 0; }
+.iv-surface-head {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 7px 10px;
+  border-bottom: 1px solid var(--border);
+  flex: none;
+}
+.iv-surface-head h2 {
+  margin: 0;
+  display: inline;
+  font: 600 11px/1 var(--sans);
+  text-transform: uppercase;
+  letter-spacing: 0.8px;
+  color: var(--muted);
+  margin-right: 8px;
+}
+.iv-surface-head .options-view-tabs { margin-left: auto; }
+.iv-chart-wrap { padding: 2px 6px 0; min-height: 0; }
+.iv-chart-wrap svg { width: 100%; height: auto; display: block; overflow: visible; }
+.iv-grid { stroke: rgba(43, 49, 57, 0.75); stroke-width: 0.7; }
+.iv-axis-label { fill: var(--muted); font: 8.5px var(--mono); }
+.iv-smile { fill: none; stroke-width: 1.6; }
+.iv-smile.iv-call { stroke: var(--buy); fill: none; }
+.iv-smile.iv-put { stroke: var(--sell); fill: none; }
+.iv-point.iv-call { fill: var(--buy); stroke: var(--buy); }
+.iv-point.iv-put { fill: var(--sell); stroke: var(--sell); }
+.iv-point { opacity: 0.9; }
+.iv-mesh { fill: none; stroke-width: 0.7; opacity: 0.42; }
+.iv-mesh.iv-call { stroke: var(--buy); }
+.iv-mesh.iv-put { stroke: var(--sell); }
+.iv-surface-foot {
+  display: flex;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 5px 10px;
+  border-top: 1px solid rgba(43, 49, 57, 0.5);
+}
+.iv-surface-empty { padding: 20px 12px; color: var(--muted); font-size: 10.5px; line-height: 1.5; }
+
 .option-account-actions {
   grid-column: 1 / -1;
   display: flex;
@@ -1902,6 +2141,27 @@ body {
   .options-bottom { min-height: 200px; }
   .options-bottom-head { overflow-x: auto; }
   .options-foot { flex-direction: column; gap: 2px; }
+}
+
+@media (max-width: 980px) {
+  .options-strategy-view {
+    display: flex;
+    flex-direction: column;
+    overflow: visible;
+  }
+  .options-strategy-panel,
+  .options-strategy-side { flex: none; overflow: visible; }
+  .strategy-picker-row { grid-template-columns: repeat(5, minmax(0, 1fr)); }
+}
+
+@media (max-width: 767px) {
+  .options-strategy-view { display: flex; flex-direction: column; }
+  .options-strategy-panel,
+  .options-strategy-side { flex: none; overflow: visible; }
+  .strategy-picker-row { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .strategy-presets { max-height: 108px; overflow-y: auto; }
+  .strategy-legs-table { min-width: 0; }
+  .strategy-payoff svg { height: 150px; }
 }
 
 @media (prefers-reduced-motion: reduce) {

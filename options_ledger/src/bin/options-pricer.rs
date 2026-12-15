@@ -1609,6 +1609,16 @@ mod tests {
             Err(tonic::Status::unimplemented("test ledger"))
         }
 
+        async fn get_orders(
+            &self,
+            _: tonic::Request<matchengine_options_ledger::api::pb::OrdersRequest>,
+        ) -> Result<
+            tonic::Response<matchengine_options_ledger::api::pb::OrdersResponse>,
+            tonic::Status,
+        > {
+            Err(tonic::Status::unimplemented("test ledger"))
+        }
+
         async fn get_order_by_sequence(
             &self,
             _: tonic::Request<matchengine_options_ledger::api::pb::SequenceRequest>,

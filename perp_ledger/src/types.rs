@@ -556,6 +556,81 @@ pub struct BindingPage {
     pub bindings: Vec<RouterBinding>,
 }
 
+/// JSON-safe view of a router binding. `OrderId` is a full-width u128 and
+/// `serde_json::Value` cannot hold every u128 as a number, so the read API
+/// carries the order id as a decimal string.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RouterBindingView {
+    pub target: TargetId,
+    pub engine_sequence: u64,
+    pub order_id: String,
+    pub user: UserId,
+    pub cell: u32,
+    pub seq: u64,
+}
+
+impl From<RouterBinding> for RouterBindingView {
+    fn from(binding: RouterBinding) -> Self {
+        Self {
+            target: binding.target,
+            engine_sequence: binding.engine_sequence,
+            order_id: binding.order_id.to_string(),
+            user: binding.user,
+            cell: binding.cell,
+            seq: binding.seq,
+        }
+    }
+}
+
+impl RouterBindingView {
+    pub fn into_binding(self) -> Result<RouterBinding, String> {
+        Ok(RouterBinding {
+            target: self.target,
+            engine_sequence: self.engine_sequence,
+            order_id: self
+                .order_id
+                .parse()
+                .map_err(|error| format!("invalid binding order id: {error}"))?,
+            user: self.user,
+            cell: self.cell,
+            seq: self.seq,
+        })
+    }
+}
+
+/// JSON-safe one-page binding read.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BindingPageView {
+    pub watermark: u64,
+    pub bindings: Vec<RouterBindingView>,
+}
+
+impl From<BindingPage> for BindingPageView {
+    fn from(page: BindingPage) -> Self {
+        Self {
+            watermark: page.watermark,
+            bindings: page
+                .bindings
+                .into_iter()
+                .map(RouterBindingView::from)
+                .collect(),
+        }
+    }
+}
+
+impl BindingPageView {
+    pub fn into_page(self) -> Result<BindingPage, String> {
+        Ok(BindingPage {
+            watermark: self.watermark,
+            bindings: self
+                .bindings
+                .into_iter()
+                .map(RouterBindingView::into_binding)
+                .collect::<Result<Vec<_>, _>>()?,
+        })
+    }
+}
+
 /// One side of an engine event applied to a single cell. A same-cell fill uses
 /// `ApplyPerpEvents` atomically; a cross-cell fill is projected into one
 /// posting per cell with the local user's role, fee and open volume.
@@ -625,6 +700,28 @@ pub struct OutboxRecord {
     pub state: OutboxState,
     pub attempts: u32,
     pub seq: u64,
+}
+
+/// JSON-safe outbox view for the `outbox` read key (u128 ids as strings).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OutboxRecordView {
+    pub order_id: String,
+    pub kind: OutboxKind,
+    pub state: OutboxState,
+    pub attempts: u32,
+    pub seq: u64,
+}
+
+impl From<OutboxRecord> for OutboxRecordView {
+    fn from(record: OutboxRecord) -> Self {
+        Self {
+            order_id: record.order_id.to_string(),
+            kind: record.kind,
+            state: record.state,
+            attempts: record.attempts,
+            seq: record.seq,
+        }
+    }
 }
 
 /// A short advisory claim held by one perp dispatcher. The lease is

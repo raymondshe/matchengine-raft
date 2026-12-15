@@ -67,7 +67,7 @@ once settled, and the idle cadence (1 s by default) is a local timer check rathe
 | **`options-dispatcher`** | Sole engine writer. Claims pending submit/cancel/amend records under a replicated lease, groups by target and coalesces one engine `Batch` | this README |
 | **`options-ingestor`** | Ordered fill/lifecycle ingestion (`ApplyOptionEvents`); one loop per target in `--ingest` multi-target mode | this README |
 | **`options-bridge`** | Spot escrow ↔ option collateral worker: deposit, withdraw, reconcile, stuck-transfer reporting and the `bridge_not_backed` gate | this README |
-| **`options-cli`** | Contract/account/position/risk/settlement/liquidation admin, membership, stats, state digest and pending-outbox reads | this README |
+| **`options-cli`** | Contract/account/position/risk/settlement/liquidation admin, membership, stats, state digest and pending-outbox reads; `cancel-engine-order` cancels one resting engine order over gRPC for `httpWrites: false` recovery | this README |
 | **`options-pricer`** | Off-ledger marks/IV/Greeks, stress checkpoint (`SetRiskCheckpoint`), NATS mark view and HTTP chain/surface read model | this README |
 | **`options-expiry`** | Close-only cutoff, expiry halt, working-order cancellation, source-quorum settlement price, paged `SettleExpiryBatch`, optional delist | this README |
 | **`options-risk`** | Bounded health sweep, stale-mark gate, working-order cancellation and forced `LiquidateOptionPosition` with the insurance/shortfall waterfall | this README |
@@ -148,11 +148,27 @@ signed position + premium/margin accounting
 - **Outbox:** `PlaceOptionIntent` / `CancelOptionIntent` / `AmendOptionIntent` append a pending
   outbox record in the same replicated entry as the collateral/position mutation. `ClaimOutbox`
   takes a replicated lease (1–300 s), the dispatcher writes the engine, then `BindOptionOrder`
-  seals the engine sequence. A full fill retires a pending cancel/amend; cancels and binds are
-  idempotent under deterministic client keys.
+  seals a placement's engine sequence. An accepted amend only appends `AckAmendDispatch`; the
+  dispatcher does not reprice or bind it, so the ingestor applies the ordered engine events (an
+  earlier fill against the old terms and sequence, then the `Amended` event confirms the new open
+  volume and binds the new sequence). A cancel while an amend may have been dispatched waits for
+  the `Amended` event to clear the pending terms before dispatching the cancel against the new
+  identity; an unclaimed amend is rejected first. A full fill retires a pending cancel/amend;
+  cancels and binds are idempotent under deterministic client keys.
 - **Fills:** one engine fill event per taker is applied atomically for both sides. The ledger moves
   premium from the buyer's hold to the seller, books fees, updates signed positions and releases or
-  keeps margin. Dedupe is by `(target, log_index, ordinal)` with a bounded seen-fill ring.
+  keeps margin. Dedupe is by `(target, log_index, ordinal)` with a bounded seen-fill ring. Amend
+  `new_volume` is the new open volume: confirmation sets `volume = filled_volume + new_volume` and
+  reconciles the hold to the amended target after any pre-amend fill. A fill ordered before a
+  dispatcher-settled cancel is still applied without resurrecting the cancelled order (a partial
+  late fill keeps the terminal state; a completing fill makes it `filled`), and short margin falls
+  back to available collateral if the dispatcher already released the hold.
+- **Engine rejections:** a `Rejected` engine event is not itself a ledger transition. Rejected
+  amends and cancels reference the resting order's existing sequence while the engine leaves that
+  order live (`amend_would_cross`, `order_not_found`), so the ingestor skips the event and the
+  dispatcher settles the intent from the same engine response (`RejectAmend`, `CancelOptionOrder`
+  or `RejectOptionOrder`). Terminating the resting order from the event would orphan it in the
+  engine book and release its hold.
 - **Account health:** `health = (available + short margin + mark-to-market short PnL) / MM`,
   computed from the latest replicated checkpoint and only the requested user's positions. Close-only
   starts at `health <= close_only_health` (1.25 default) and forced close at
@@ -184,9 +200,13 @@ signed position + premium/margin accounting
   per-user settlement records at 500,000; margin/liquidation decisions at 100,000 each; transfer
   idempotency records at 100,000; insurance pools at 1,024 (empty unreferenced pools are removed
   with their contract). Pruning is by sorted key, not wall-clock. Rows removed by a cap are
-  appended to `<archive-dir>/terminal.jsonl` when `--archive-dir` is set. Risk-checkpoint marks
-  for unknown/terminal contracts are ignored (counted as `options_ignored_marks`, not fatal), and
-  a fill-side reduce-only guard drops the excess instead of opening the opposite side.
+  appended to `<archive-dir>/terminal.jsonl` by a bounded background writer when `--archive-dir`
+  is set (coalesced batches, `sync_data` per drained batch, explicit overflow warning, drain/join
+  on drop). Derived per-contract and per-user open-order indexes back the order history reads;
+  bridge stats/liability use incremental counters and an asset liability accumulator.
+  Risk-checkpoint marks for unknown/terminal contracts are ignored (counted as
+  `options_ignored_marks`, not fatal), and a fill-side reduce-only guard drops the excess instead
+  of opening the opposite side.
 
 ## 🔌 API
 
@@ -196,6 +216,11 @@ follower. `ReadRequest.binary` returns a postcard payload for hot internal reads
 remains JSON for operator/UI consumers. The client tries the member set first (follower-preferred)
 and follows a stale follower's leader hint; a mixed-version voter that ignores the binary flag is
 handled by a JSON fallback. `SubmitBatch` accepts 1..=128 non-nested commands as one caller batch.
+`GetOrders` batches up to 4096 order ids in one state lock (the dispatcher reads its claimed page
+with it and falls back to bounded-concurrency single reads on an older voter). The client's
+`user_state_after`/`orders_after` variants carry an explicit `min_seq` barrier; the BFF options
+private stream uses them for per-contract order/fill updates and reserves the ledger-wide
+`user_overview_after` read for a gap/reconnect.
 
 JSON reads (`Read`) include:
 
@@ -245,6 +270,16 @@ options-cli settle-expiry --contract 1 --epoch 1 --settlement-price 600 \
   --settlement-ts 1798761600000 --evidence qqq-close
 options-cli liquidate --decision-id 1 --user 8 --contract 1 --mark-epoch 2 \
   --execution-price 120 --reason margin_call --evidence 'health=0.40'
+```
+
+Cancel one resting engine order through the gRPC `MatchEngineApi` when HTTP writes are disabled
+(for example an orphaned order left by an old rejected-amend bug): read the order JSON from the
+engine and pipe it into `cancel-engine-order` (`--order -` reads stdin):
+
+```bash
+curl -sS -X POST http://127.0.0.1:21215/read -H 'content-type: application/json' \
+  -d '"orderbook_order:194"' | jq -r .Ok | \
+  options-cli cancel-engine-order --engine 127.0.0.1:21215 --order -
 ```
 
 Publish the off-ledger risk checkpoint and chain read model:
@@ -388,9 +423,10 @@ From `options_ledger/`:
     stale/failed source leaving the contract unsettled without inventing a price, and adoption of
     another replica's settlement.
   - `options_pipeline.rs`: a real match engine, dispatcher and ingestor turn option intents into
-    positions, amend through the engine, release holds on cancel, and settle at expiry; a
-    post-only engine rejection reaches `RejectOptionOrder` and releases its hold, a superseded
-    amend is idempotent after a fill, and an expired ingestor cursor moves the target close-only.
+    positions, amend through the engine (the ingestor confirms and binds the `Amended` sequence),
+    release holds on cancel, and settle at expiry; a post-only engine rejection reaches
+    `RejectOptionOrder` and releases its hold, a superseded amend is idempotent after a fill, and
+    an expired ingestor cursor moves the target close-only.
   - `options_ha.rs`: three-voter leader kill and one-to-three voter growth with the leader-aware
     client, replicated claims and `SubmitBatch`, a real pending-outbox claim after failover, a
     late learner installing the purged-log snapshot, quorum-loss fail-closed writes, and an

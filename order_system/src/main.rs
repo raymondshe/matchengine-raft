@@ -5,12 +5,14 @@ mod event_hub;
 mod exchange_api;
 mod freeze;
 mod ledger_flow;
+mod metrics;
 mod options_api;
 mod options_flow;
 mod options_private;
 mod perp_flow;
 mod private_assets;
 mod private_events;
+mod private_limits;
 mod private_stream;
 mod state;
 
@@ -160,6 +162,20 @@ struct Opt {
     /// Maximum concurrent options private WebSocket connections per replica.
     #[arg(long, default_value_t = 8192)]
     options_ws_max_connections: usize,
+
+    /// Maximum concurrent desk private WebSocket connections per replica.
+    #[arg(
+        long,
+        default_value_t = private_limits::DEFAULT_PRIVATE_MAX_CONNECTIONS
+    )]
+    private_ws_max_connections: usize,
+
+    /// Maximum concurrent private WebSocket connections per user (desk and options).
+    #[arg(
+        long,
+        default_value_t = private_limits::DEFAULT_PRIVATE_MAX_CONNECTIONS_PER_USER
+    )]
+    private_ws_max_connections_per_user: usize,
 
     /// NATS URL for the shared listen-key bucket. Without it the BFF keeps
     /// process-local keys (single-replica fallback).
@@ -529,15 +545,20 @@ async fn main() -> anyhow::Result<()> {
     // The engine may still be starting or uninitialized; the page polls until it
     // is ready and shows the connection error until then.
     let app = web::Data::from(app);
+    let private_limits = web::Data::from(private_limits::PrivateSocketLimiter::new(
+        opt.private_ws_max_connections,
+        opt.private_ws_max_connections_per_user,
+    ));
     // One shared asset poller for every `/demo/api/private/assets` and
     // `/demo/api/private/stream` socket. N idle tabs for the same account cost
-    // one ledger read per second, not N.
-    let asset_hub: web::Data<private_assets::AssetHub> =
-        web::Data::from(private_assets::AssetHub::new(app.clone()));
+    // one ledger read per adaptive interval, not N.
+    let asset_hub_arc = private_assets::AssetHub::new(app.clone());
+    let asset_hub: web::Data<private_assets::AssetHub> = web::Data::from(asset_hub_arc.clone());
     // One shared match-event watcher per target. N desk sockets do not each
-    // run an engine `/events` long-poll.
+    // run an engine `/events` long-poll; match events also wake the shared
+    // asset poller immediately.
     let event_hub: web::Data<event_hub::EventHub> =
-        web::Data::from(event_hub::EventHub::new(app.clone()));
+        web::Data::from(event_hub::EventHub::new(app.clone(), Some(asset_hub_arc)));
     let api_state = web::Data::new(api_state);
     // One private ledger feed per BFF replica. The feed starts only when an
     // options target is configured; the REST/poll paths are unchanged.
@@ -554,6 +575,7 @@ async fn main() -> anyhow::Result<()> {
             .app_data(app.clone())
             .app_data(asset_hub.clone())
             .app_data(event_hub.clone())
+            .app_data(private_limits.clone())
             .app_data(api_state.clone())
             .app_data(web::Data::from(private_state.clone()))
             .app_data(web::JsonConfig::default().limit(1024 * 1024))
@@ -565,7 +587,9 @@ async fn main() -> anyhow::Result<()> {
             .service(api::css)
             .service(api::health)
             .service(api::ready)
+            .service(metrics::metrics)
             .service(api::backends)
+            .service(api::target_phases)
             .service(api::state)
             .service(api::assets)
             .service(private_assets::private_assets)

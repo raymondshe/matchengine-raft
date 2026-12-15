@@ -1,10 +1,8 @@
 import { useMarketFeed } from "../hooks/useMarketFeed";
+import { midDecimalStrings, subtractDecimalStrings } from "../lib/decimal";
+import { listedOptionTarget } from "../lib/optionLifecycle";
+import { displayForInfo, formatSymbolPrice } from "../lib/symbolFormat";
 import type { DeskTarget } from "../lib/types";
-
-function trim(value: number): string {
-  if (!Number.isFinite(value)) return "—";
-  return value.toFixed(6).replace(/(\.\d*?)0+$/, "$1").replace(/\.$/, "");
-}
 
 export type TerminalView = "spot" | "perp" | "options" | "wallet";
 
@@ -25,6 +23,7 @@ export function Header({
     useMarketFeed();
 
   const info = symbols.find((entry) => entry.symbol === symbol);
+  const display = displayForInfo(info);
   const targetById = new Map(targets.map((target) => [target.id, target]));
   // Only symbols with a matching desk target are tradeable. The feed also
   // carries synthetic option streams (`!index`, `!optionSymbol`) and the
@@ -38,10 +37,15 @@ export function Header({
     (entry) => targetById.get(entry.symbol)?.product === "perpetual",
   );
   const optionsTargets = targets.filter((target) => target.product === "options");
+  const listedOptions = optionsTargets.filter((target) =>
+    listedOptionTarget(target, Date.now()),
+  );
   const optionsUnderlying = optionsTargets[0]?.options_underlying?.trim() || "OPTIONS";
   const symbolReady = ready?.symbols?.[symbol ?? ""]?.ready ?? ready?.ready ?? false;
-  const spread = bbo.bid !== null && bbo.ask !== null ? Number(bbo.ask) - Number(bbo.bid) : null;
-  const mid = bbo.bid !== null && bbo.ask !== null ? (Number(bbo.ask) + Number(bbo.bid)) / 2 : null;
+  const spread =
+    bbo.bid !== null && bbo.ask !== null ? subtractDecimalStrings(bbo.ask, bbo.bid) : null;
+  const mid =
+    bbo.bid !== null && bbo.ask !== null ? midDecimalStrings(bbo.ask, bbo.bid) : null;
 
   // Last trade and book sequence come from the market-data feed (trade tape
   // and STATUS frames), never from the order-system REST poll.
@@ -132,7 +136,7 @@ export function Header({
           </div>
           <div className="price-block">
             <span className={`last-price ${lastTrade ? priceTone : ""}`}>
-              {lastTrade ?? (mid ? trim(mid) : "—")}
+              {lastTrade ? formatSymbolPrice(lastTrade, display) : mid ? formatSymbolPrice(mid, display) : "—"}
             </span>
             <span className="price-caption muted">
               {lastTrade ? `last trade · ${quoteOf(info)}` : "no trade yet"}
@@ -141,15 +145,15 @@ export function Header({
           <div className="stat-block">
             <div className="stat">
               <span className="stat-label">Bid</span>
-              <span className="stat-value buy">{bbo.bid ?? "—"}</span>
+              <span className="stat-value buy">{bbo.bid !== null ? formatSymbolPrice(bbo.bid, display) : "—"}</span>
             </div>
             <div className="stat">
               <span className="stat-label">Ask</span>
-              <span className="stat-value sell">{bbo.ask ?? "—"}</span>
+              <span className="stat-value sell">{bbo.ask !== null ? formatSymbolPrice(bbo.ask, display) : "—"}</span>
             </div>
             <div className="stat">
               <span className="stat-label">Spread</span>
-              <span className="stat-value">{spread === null ? "—" : trim(spread)}</span>
+              <span className="stat-value">{spread === null ? "—" : formatSymbolPrice(spread, display)}</span>
             </div>
             <div className="stat">
               <span className="stat-label">Book seq</span>
@@ -161,7 +165,7 @@ export function Header({
         <div className="wallet-header-context options-header-context">
           <strong>{optionsUnderlying}/USD options</strong>
           <span className="muted small">
-            chain-first · {optionsTargets.length} contract target{optionsTargets.length === 1 ? "" : "s"}
+            chain-first · {listedOptions.length} contract target{listedOptions.length === 1 ? "" : "s"}
           </span>
         </div>
       ) : (

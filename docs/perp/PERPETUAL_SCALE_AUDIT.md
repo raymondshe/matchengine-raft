@@ -284,6 +284,16 @@ use the per-instrument index. A full-cell risk snapshot should be a bounded page
 indexes, and `GetUserState` returns account, positions, conditionals, transfers, mark and risk under
 one state lock. At 1M positions a user-state read measures sub-3 µs warm and 100 sequential polls ~70-90 µs.
 
+**Update (2026-12-15, #46g read budgets):** every perp read RPC now acquires a per-cell permit
+charged by its bounded page (`1 + ceil(limit / 64)` units) against configurable concurrent-request
+(default 256), weighted in-flight-unit (default 4,096) and one-second rate (default 100,000 units)
+limits; excess reads fail with `RESOURCE_EXHAUSTED` and a retry hint instead of queueing on the
+state lock, and the counters are exported as `perp_read_budget_*`. `bindings_page` binary-seeks
+the retained binding log, `triggerable` falls back to a lazy bounded page when a mark crosses more
+than the scan allowance, bridge complete/failed/all pages merge creation-ordered derived indexes,
+and console position/order pages use derived indexes. The limits are rendered per cell through
+`PerpLedgerService.spec.readBudget`; the BFF maps exhaustion to HTTP `429 perp_read_budget`.
+
 ---
 
 ## 4. Capacity model

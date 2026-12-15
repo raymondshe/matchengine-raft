@@ -317,13 +317,19 @@ fn publish(
                     let state = runtime.shared.lock().expect("symbol state lock");
                     (state.bbo.clone(), state.rolling.last, state.rolling.volume)
                 });
+        // Side IVs belong to the live orderbook side. The pricer's side IVs
+        // come from its quote feed; expose them only when the engine BBO
+        // actually has that side, otherwise a stale/synthetic quote shows an
+        // ask/bid IV next to an empty orderbook.
+        let has_bid = bbo.as_ref().is_some_and(|bbo| bbo.bid > Fixed::ZERO);
+        let has_ask = bbo.as_ref().is_some_and(|bbo| bbo.ask > Fixed::ZERO);
         let record = OptionMarkRecord {
             contract: entry.contract,
             symbol: runtime.map_or_else(|| symbol.clone(), |runtime| runtime.spec.symbol.clone()),
             mark: entry.mark,
             iv: entry.iv,
-            bid_iv: entry.bid_iv,
-            ask_iv: entry.ask_iv,
+            bid_iv: if has_bid { entry.bid_iv } else { None },
+            ask_iv: if has_ask { entry.ask_iv } else { None },
             delta: entry.delta,
             gamma: entry.gamma,
             vega: entry.vega,
@@ -579,6 +585,10 @@ mod tests {
         let value: serde_json::Value = serde_json::from_slice(&payload).unwrap();
         assert_eq!("qqq-261214-645-c", value["s"]);
         assert_eq!(11, value["contract"]);
+        assert_eq!("0", value["bo"]);
+        assert_eq!("0", value["ao"]);
+        assert!(value["bidIv"].is_null());
+        assert!(value["askIv"].is_null());
     }
 
     #[test]

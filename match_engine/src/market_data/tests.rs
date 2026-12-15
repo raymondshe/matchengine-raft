@@ -369,6 +369,74 @@ fn each_frame_emits_its_own_post_batch_depth_total() {
 }
 
 #[test]
+fn cancel_to_empty_publishes_zero_bbo_to_clear_consumers() {
+    let mut h = harness(MarketDataConfig::default());
+    h.processor.ingest(frame(
+        1,
+        1_000,
+        vec![
+            depth(OrderSide::Buy, 99.5, 3.0, 1),
+            depth(OrderSide::Sell, 100.5, 5.0, 1),
+        ],
+        vec![],
+    ));
+    h.clear();
+    h.processor.ingest(frame(
+        2,
+        1_001,
+        vec![
+            depth(OrderSide::Buy, 99.5, -3.0, -1),
+            depth(OrderSide::Sell, 100.5, -5.0, -1),
+        ],
+        vec![],
+    ));
+
+    let bbo = h
+        .bodies()
+        .into_iter()
+        .find_map(|body| match body {
+            MessageBody::Bbo(bbo) => Some(bbo),
+            _ => None,
+        })
+        .expect("clearing bbo message");
+    assert_eq!(Fixed::ZERO, bbo.bid);
+    assert_eq!(Fixed::ZERO, bbo.bid_volume);
+    assert_eq!(Fixed::ZERO, bbo.ask);
+    assert_eq!(Fixed::ZERO, bbo.ask_volume);
+    assert_eq!(None, bbo.mid);
+    assert_eq!(None, bbo.spread);
+    assert_eq!(None, bbo.last_trade);
+}
+
+#[test]
+fn empty_reset_snapshot_publishes_zero_bbo() {
+    let mut h = harness(MarketDataConfig::default());
+    h.processor.apply_snapshot(SnapshotFrame {
+        log_index: 11,
+        market_seq: 10,
+        ts_ms: 5_000,
+        symbol_id: 0,
+        bids: Vec::new(),
+        asks: Vec::new(),
+        last_trade: None,
+        book_sequence: 11,
+        pending_stops: 0,
+    });
+
+    let bbo = h
+        .bodies()
+        .into_iter()
+        .find_map(|body| match body {
+            MessageBody::Bbo(bbo) => Some(bbo),
+            _ => None,
+        })
+        .expect("empty snapshot still clears the cached BBO");
+    assert_eq!(Fixed::ZERO, bbo.bid);
+    assert_eq!(Fixed::ZERO, bbo.ask);
+    h.assert_unique_keys();
+}
+
+#[test]
 fn removed_depth_level_is_published_as_a_zero_volume_level() {
     let mut h = harness(MarketDataConfig::default());
     h.processor.ingest(frame(

@@ -441,6 +441,10 @@ impl PerpStateMachine {
         self.inner.lock().await.state.bridge_backing(asset)
     }
 
+    pub async fn binding(&self, target: TargetId, sequence: u64) -> Option<RouterBinding> {
+        self.inner.lock().await.state.binding(target, sequence)
+    }
+
     pub async fn bindings_since(&self, after_seq: u64, limit: usize) -> Vec<RouterBinding> {
         self.inner
             .lock()

@@ -8,6 +8,7 @@
 //! when a lease expires mid-write.
 
 use std::collections::HashMap;
+use std::collections::HashSet;
 use std::fmt;
 use std::time::Duration;
 use std::time::SystemTime;
@@ -32,8 +33,10 @@ use tracing::warn;
 use crate::client::ClientError;
 use crate::client::OptionLedgerClient;
 use crate::types::OptionContractSpec;
+use crate::types::OrderId;
 use crate::types::OrderIntent;
 use crate::types::OrderState;
+use crate::types::OrderView;
 use crate::types::OutboxKind;
 use crate::types::OutboxRecord;
 use crate::types::TargetId;
@@ -194,6 +197,8 @@ fn leader_addr(status: &tonic::Status) -> Option<String> {
 
 /// Matches the engine's `MatchEngineRequest::Batch` edge cap.
 const MAX_ENGINE_BATCH: usize = 128;
+/// Bounded fan-out when resolving contract specs for a claimed page.
+const PREPARE_CONTRACT_CONCURRENCY: usize = 16;
 const DEFAULT_LEASE_MS: u64 = 30_000;
 
 fn unix_ms() -> u64 {
@@ -351,13 +356,68 @@ impl OptionDispatcher {
         }
         self.stats.scanned += records.len() as u64;
 
-        // Prepare each record once, then group by engine target. One engine
-        // batch can only address one target, so the page is coalesced per
-        // target and each chunk is capped at the engine's 128-request limit.
-        let mut groups: HashMap<TargetId, Vec<Prepared>> = HashMap::new();
+        // Read every claimed intent in one batched RPC, then prepare each
+        // record once and group by engine target. One engine batch can only
+        // address one target, so the page is coalesced per target and each
+        // chunk is capped at the engine's 128-request limit.
+        let mut order_ids = Vec::new();
+        let mut seen = HashSet::new();
+        for record in &records {
+            if seen.insert(record.order_id) {
+                order_ids.push(record.order_id);
+            }
+        }
+        let views = match self.ledger.orders(&order_ids).await {
+            Ok(views) if views.len() == order_ids.len() => views,
+            Ok(views) => {
+                self.stats.failures += 1;
+                warn!(
+                    expected = order_ids.len(),
+                    got = views.len(),
+                    "option dispatcher batched order read returned an unexpected count"
+                );
+                sleep(self.idle).await;
+                return;
+            }
+            Err(error) => {
+                self.stats.failures += 1;
+                warn!(%error, "option dispatcher could not read claimed orders");
+                sleep(self.idle).await;
+                return;
+            }
+        };
+        let mut order_views: HashMap<OrderId, Option<OrderView>> =
+            order_ids.into_iter().zip(views).collect();
+        let contract_ids: Vec<u32> = order_views
+            .values()
+            .flatten()
+            .map(|view| view.order.contract)
+            .collect::<HashSet<_>>()
+            .into_iter()
+            .collect();
         let mut specs: HashMap<u32, OptionContractSpec> = HashMap::new();
+        for chunk in contract_ids.chunks(PREPARE_CONTRACT_CONCURRENCY) {
+            let ledger = &self.ledger;
+            let reads = chunk
+                .iter()
+                .copied()
+                .map(|contract| async move { (contract, ledger.contract(contract).await) });
+            for (contract, result) in futures::future::join_all(reads).await {
+                match result {
+                    Ok(Some(spec)) => {
+                        specs.insert(contract, spec);
+                    }
+                    Ok(None) => {}
+                    Err(error) => {
+                        warn!(%error, contract, "option dispatcher could not read a contract");
+                    }
+                }
+            }
+        }
+        let mut groups: HashMap<TargetId, Vec<Prepared>> = HashMap::new();
         for record in records {
-            match self.prepare(record, &mut specs).await {
+            let view = order_views.remove(&record.order_id).flatten();
+            match self.prepare(record, view, &mut specs).await {
                 Ok(Some(prepared)) => {
                     if self.targets.contains_key(&prepared.target) {
                         groups.entry(prepared.target).or_default().push(prepared);
@@ -428,9 +488,10 @@ impl OptionDispatcher {
     async fn prepare(
         &self,
         record: OutboxRecord,
+        view: Option<OrderView>,
         specs: &mut HashMap<u32, OptionContractSpec>,
     ) -> Result<Option<Prepared>, DispatchError> {
-        let Some(view) = self.ledger.order(record.order_id).await? else {
+        let Some(view) = view else {
             return Ok(None);
         };
         let intent = view.order;
@@ -441,7 +502,10 @@ impl OptionDispatcher {
                 }
             }
             OutboxKind::Cancel => {
-                if intent.state.is_terminal() || !intent.cancel_pending {
+                if intent.state.is_terminal()
+                    || !intent.cancel_pending
+                    || intent.pending_amend.is_some()
+                {
                     return Ok(None);
                 }
             }
@@ -676,25 +740,15 @@ fn apply_response(
                 });
                 applied.rejected = 1;
             } else {
-                // Do not confirm from the dispatcher: the ingestor confirms
-                // the pending terms when the replicated Amended event arrives,
-                // so a fill that precedes that event still applies old terms.
+                // Do not confirm or bind the new sequence from the dispatcher:
+                // the ingestor confirms the pending terms and binds the new
+                // sequence when the replicated Amended event arrives, after
+                // any fill ordered before it has applied against the old terms.
                 // Close the engine-write outbox record now; otherwise the next
-                // tick re-sends the amend with the newly bound sequence and a
-                // different dedupe key, which the engine rejects as stale.
+                // tick re-sends the amend.
                 commands.push(crate::types::OptionCommand::AckAmendDispatch {
                     order_id: item.intent.id,
                 });
-                if let Some(sequence) =
-                    amended_sequence(response, item.intent.engine_sequence.unwrap_or(0))
-                    && item.intent.engine_sequence != Some(sequence)
-                {
-                    commands.push(crate::types::OptionCommand::BindOptionOrder {
-                        order_id: item.intent.id,
-                        engine_id,
-                        engine_sequence: sequence,
-                    });
-                }
                 applied.amended = 1;
             }
         }
@@ -749,24 +803,6 @@ fn batch_request(intent: &OrderIntent, kind: OutboxKind) -> Option<MatchEngineRe
             })
         }
     }
-}
-
-/// The identity the engine gave the order after an amendment. The amend
-/// request consumes its own sequence; a same-price reduction keeps the resting
-/// order's sequence, while a reprice re-inserts it under a new one.
-fn amended_sequence(response: &MatchEngineResponse, old_sequence: u64) -> Option<u64> {
-    let mut current = old_sequence;
-    let mut found = false;
-    for event in &response.events {
-        if event.kind != MatchEventKind::Amended {
-            continue;
-        }
-        if event.previous_sequence == Some(current) || event.order_sequence == current {
-            current = event.order_sequence;
-            found = true;
-        }
-    }
-    found.then_some(current)
 }
 
 fn has_rejected(response: &MatchEngineResponse) -> bool {

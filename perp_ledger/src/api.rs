@@ -8,6 +8,7 @@ use std::collections::BTreeMap;
 use std::collections::BTreeSet;
 use std::io;
 use std::net::SocketAddr;
+use std::sync::Arc;
 use std::sync::atomic::AtomicU64;
 use std::sync::atomic::Ordering;
 use std::time::Duration;
@@ -30,13 +31,21 @@ use tonic::transport::Server;
 
 use crate::LedgerRaft;
 use crate::LedgerStateMachine;
+use crate::read_budget::ReadBudget;
+use crate::read_budget::ReadPermit;
+use crate::read_budget::page_cost;
+use crate::read_budget::read_key_cost;
+use crate::read_budget::user_state_cost;
 use crate::submit::SubmitBatcher;
 use crate::types::AccountView;
+use crate::types::BindingPageView;
 use crate::types::BridgeTransferView;
 use crate::types::LedgerCommand;
 use crate::types::OrderId;
 use crate::types::OrderView;
 use crate::types::OutboxRecord;
+use crate::types::OutboxRecordView;
+use crate::types::RouterBindingView;
 use crate::types::TargetId;
 use crate::wire;
 use crate::wire::decode_command;
@@ -105,6 +114,11 @@ pub struct LedgerApiService {
     /// node; a follower's batch fails with a leader redirect like any other
     /// `client_write`.
     batcher: SubmitBatcher,
+    /// Per-cell read admission and weighted query budget. Every read RPC holds
+    /// one permit for the bounded work it requests; over-budget reads return
+    /// `RESOURCE_EXHAUSTED` with a retry hint instead of piling up behind the
+    /// state lock.
+    read_budget: Arc<ReadBudget>,
 }
 
 impl LedgerApiService {
@@ -115,17 +129,48 @@ impl LedgerApiService {
         api_port_offset: u16,
         batcher: SubmitBatcher,
     ) -> Self {
+        Self::with_read_budget(
+            raft,
+            state_machine,
+            api_port,
+            api_port_offset,
+            batcher,
+            Arc::new(ReadBudget::default()),
+        )
+    }
+
+    pub fn with_read_budget(
+        raft: LedgerRaft,
+        state_machine: LedgerStateMachine,
+        api_port: u16,
+        api_port_offset: u16,
+        batcher: SubmitBatcher,
+        read_budget: Arc<ReadBudget>,
+    ) -> Self {
         Self {
             raft,
             state_machine,
             api_port,
             api_port_offset,
             batcher,
+            read_budget,
         }
     }
 
     async fn account(&self, user: u64, asset: u32) -> AccountView {
         self.state_machine.account_view(user, asset).await
+    }
+
+    /// Reserves read-budget capacity for one RPC. `ResourceExhausted` is the
+    /// same edge signal the matching engine uses for write admission.
+    fn admit_read(&self, units: usize) -> Result<ReadPermit, Status> {
+        self.read_budget.try_acquire(units).map_err(|rejected| {
+            let mut status = Status::resource_exhausted(rejected.message());
+            if let Ok(value) = MetadataValue::try_from(rejected.retry_after_ms().to_string()) {
+                status.metadata_mut().insert("retry-after-ms", value);
+            }
+            status
+        })
     }
 
     /// Rejects a follower for a control-plane query that must observe the
@@ -273,6 +318,7 @@ impl LedgerApi for LedgerApiService {
         request: Request<AccountRequest>,
     ) -> Result<Response<AccountResponse>, Status> {
         let request = request.get_ref();
+        let _permit = self.admit_read(1)?;
         self.ensure_read_seq(request.min_seq).await?;
         let view = self.account(request.user, request.asset).await;
         let mut buffer = Vec::with_capacity(32);
@@ -285,16 +331,17 @@ impl LedgerApi for LedgerApiService {
         request: Request<UserStateRequest>,
     ) -> Result<Response<UserStateResponse>, Status> {
         let request = request.get_ref();
-        if request.leader_only {
-            self.ensure_leader()?;
-        }
-        self.ensure_read_seq(request.min_seq).await?;
         let conditional_limit = usize::try_from(request.conditional_limit)
             .unwrap_or(0)
             .clamp(1, 256);
         let transfer_limit = usize::try_from(request.transfer_limit)
             .unwrap_or(0)
             .clamp(1, 4096);
+        let _permit = self.admit_read(user_state_cost(conditional_limit, transfer_limit))?;
+        if request.leader_only {
+            self.ensure_leader()?;
+        }
+        self.ensure_read_seq(request.min_seq).await?;
         let view = self
             .state_machine
             .user_state_view(
@@ -318,6 +365,7 @@ impl LedgerApi for LedgerApiService {
         &self,
         request: Request<OrderRequest>,
     ) -> Result<Response<OrderResponse>, Status> {
+        let _permit = self.admit_read(1)?;
         if request.get_ref().leader_only {
             self.ensure_leader()?;
         }
@@ -335,6 +383,7 @@ impl LedgerApi for LedgerApiService {
         request: Request<SequenceRequest>,
     ) -> Result<Response<OrderResponse>, Status> {
         let request = request.get_ref();
+        let _permit = self.admit_read(1)?;
         if request.leader_only {
             self.ensure_leader()?;
         }
@@ -353,6 +402,7 @@ impl LedgerApi for LedgerApiService {
         request: Request<CursorRequest>,
     ) -> Result<Response<CursorResponse>, Status> {
         let request = request.get_ref();
+        let _permit = self.admit_read(1)?;
         self.ensure_read_seq(request.min_seq).await?;
         let cursor = self
             .state_machine
@@ -365,6 +415,7 @@ impl LedgerApi for LedgerApiService {
 
     async fn read(&self, request: Request<ReadRequest>) -> Result<Response<ReadResponse>, Status> {
         let request = request.get_ref();
+        let _permit = self.admit_read(read_key_cost(&request.key))?;
         self.ensure_read_seq(request.min_seq).await?;
         let parts: Vec<&str> = request.key.split(':').collect();
         let value = match parts.as_slice() {
@@ -614,6 +665,20 @@ impl LedgerApi for LedgerApiService {
                     .map_err(|_| Status::invalid_argument("invalid target"))?;
                 serde_json::json!(self.state_machine.target_status(target).await)
             }
+            ["binding", target, sequence] => {
+                let target = target
+                    .parse::<TargetId>()
+                    .map_err(|_| Status::invalid_argument("invalid target"))?;
+                let sequence = sequence
+                    .parse::<u64>()
+                    .map_err(|_| Status::invalid_argument("invalid sequence"))?;
+                let binding = self
+                    .state_machine
+                    .binding(target, sequence)
+                    .await
+                    .map(RouterBindingView::from);
+                serde_json::json!(binding)
+            }
             ["bindings", after, limit] => {
                 let after = after
                     .parse::<u64>()
@@ -622,7 +687,14 @@ impl LedgerApi for LedgerApiService {
                     .parse::<usize>()
                     .map_err(|_| Status::invalid_argument("invalid limit"))?
                     .clamp(1, 8192);
-                serde_json::json!(self.state_machine.bindings_since(after, limit).await)
+                let bindings: Vec<RouterBindingView> = self
+                    .state_machine
+                    .bindings_since(after, limit)
+                    .await
+                    .into_iter()
+                    .map(RouterBindingView::from)
+                    .collect();
+                serde_json::json!(bindings)
             }
             ["bindings_page", after, limit] => {
                 let after = after
@@ -632,7 +704,9 @@ impl LedgerApi for LedgerApiService {
                     .parse::<usize>()
                     .map_err(|_| Status::invalid_argument("invalid limit"))?
                     .clamp(1, 8192);
-                serde_json::json!(self.state_machine.binding_page(after, limit).await)
+                let page =
+                    BindingPageView::from(self.state_machine.binding_page(after, limit).await);
+                serde_json::json!(page)
             }
             ["posting", target, log_index, ordinal] => {
                 let target = target
@@ -730,7 +804,14 @@ impl LedgerApi for LedgerApiService {
                     .parse::<usize>()
                     .map_err(|_| Status::invalid_argument("invalid limit"))?
                     .clamp(1, 4096);
-                serde_json::json!(self.state_machine.pending_outbox(limit).await)
+                let records: Vec<OutboxRecordView> = self
+                    .state_machine
+                    .pending_outbox(limit)
+                    .await
+                    .into_iter()
+                    .map(OutboxRecordView::from)
+                    .collect();
+                serde_json::json!(records)
             }
             _ => {
                 return Err(Status::invalid_argument(format!(
@@ -752,8 +833,9 @@ impl LedgerApi for LedgerApiService {
         request: Request<OutboxRequest>,
     ) -> Result<Response<OutboxResponse>, Status> {
         let request = request.get_ref();
-        self.ensure_read_seq(request.min_seq).await?;
         let limit = request.limit.clamp(1, 4096) as usize;
+        let _permit = self.admit_read(page_cost(limit))?;
+        self.ensure_read_seq(request.min_seq).await?;
         let records = self.state_machine.pending_outbox(limit).await;
         let seq = self.state_machine.seq().await;
         let mut buffer = Vec::with_capacity(records.len() * 32);
@@ -784,10 +866,14 @@ impl LedgerApi for LedgerApiService {
         AWAIT_PENDING_WAITS.fetch_add(1, Ordering::Relaxed);
         loop {
             let _ = changed.borrow_and_update();
-            let (records, seq) = self
-                .state_machine
-                .claimable_outbox_page(worker, now_ms, limit, &request.targets)
-                .await;
+            // Charge each preview scan separately and release the permit
+            // while the long-poll sleeps on the applied-sequence watch.
+            let (records, seq) = {
+                let _permit = self.admit_read(page_cost(limit))?;
+                self.state_machine
+                    .claimable_outbox_page(worker, now_ms, limit, &request.targets)
+                    .await
+            };
             if !records.is_empty() || wait_ms == 0 || Instant::now() >= deadline {
                 if records.is_empty() {
                     AWAIT_PENDING_TIMEOUTS.fetch_add(1, Ordering::Relaxed);
@@ -983,6 +1069,9 @@ fn api_addr_from_raft(raft_addr: &str, api_port: u16, api_port_offset: u16) -> S
 /// A running API server and its shutdown handle.
 pub struct ApiHandle {
     pub addr: SocketAddr,
+    /// The cell's read budget, shared with the optional status listener so
+    /// `/metrics` and `/console/api/summary` report the same counters.
+    pub read_budget: Arc<ReadBudget>,
     shutdown: oneshot::Sender<()>,
     join: JoinHandle<io::Result<()>>,
 }
@@ -1005,18 +1094,45 @@ pub async fn spawn(raft: LedgerRaft, state_machine: LedgerStateMachine) -> io::R
     .await
 }
 
-/// Serves `LedgerApi` on a specific address.
+/// Serves `LedgerApi` on a specific address with the default read budget.
 pub async fn spawn_at(
     raft: LedgerRaft,
     state_machine: LedgerStateMachine,
     addr: SocketAddr,
     api_port_offset: u16,
 ) -> io::Result<ApiHandle> {
+    spawn_at_with_read_budget(
+        raft,
+        state_machine,
+        addr,
+        api_port_offset,
+        Arc::new(ReadBudget::default()),
+    )
+    .await
+}
+
+/// Serves `LedgerApi` on a specific address with an explicit per-cell read
+/// budget. The budget handle is returned in [`ApiHandle::read_budget`] so the
+/// status listener can report the same counters.
+pub async fn spawn_at_with_read_budget(
+    raft: LedgerRaft,
+    state_machine: LedgerStateMachine,
+    addr: SocketAddr,
+    api_port_offset: u16,
+    read_budget: Arc<ReadBudget>,
+) -> io::Result<ApiHandle> {
     let listener = TcpListener::bind(addr).await?;
     let addr = listener.local_addr()?;
     let (shutdown_tx, shutdown_rx) = oneshot::channel();
     let batcher = SubmitBatcher::spawn(raft.clone(), addr.port(), api_port_offset);
-    let service = LedgerApiService::new(raft, state_machine, addr.port(), api_port_offset, batcher);
+    let service = LedgerApiService::with_read_budget(
+        raft,
+        state_machine,
+        addr.port(),
+        api_port_offset,
+        batcher,
+        Arc::clone(&read_budget),
+    );
 
     let join = tokio::spawn(async move {
         Server::builder()
@@ -1030,6 +1146,7 @@ pub async fn spawn_at(
 
     Ok(ApiHandle {
         addr,
+        read_budget,
         shutdown: shutdown_tx,
         join,
     })

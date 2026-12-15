@@ -4,6 +4,8 @@
 #
 #   MODE=local  scripts/market-data-soak.sh
 #   MODE=remote LABEL=lab-1 scripts/market-data-soak.sh
+#   MODE=local PAYLOAD=depth-snapshot SNAPSHOT_LEVELS=200 MAX_QUEUE_BYTES=65536 \
+#     SLOW_PAUSE_MS=1500 EXPECT_SLOW_1013=1 scripts/market-data-soak.sh
 #
 # Mode "local" starts the reference service in-process and uses a synthetic
 # channel source. Mode "remote" drives the deployed global terminal service
@@ -20,6 +22,14 @@ DURATION="${DURATION:-60}"
 CLIENTS="${CLIENTS:-64}"
 STREAMS="${STREAMS:-32}"
 RATE="${RATE:-5000}"
+PAYLOAD="${PAYLOAD:-mixed}"
+SNAPSHOT_LEVELS="${SNAPSHOT_LEVELS:-20}"
+SLOW_FRACTION="${SLOW_FRACTION:-0.25}"
+SLOW_PAUSE_MS="${SLOW_PAUSE_MS:-5000}"
+MAX_QUEUE_BYTES="${MAX_QUEUE_BYTES:-}"
+MAX_TOTAL_QUEUE_BYTES="${MAX_TOTAL_QUEUE_BYTES:-}"
+SYMBOLS="${SYMBOLS:-}"
+EXPECT_SLOW_1013="${EXPECT_SLOW_1013:-0}"
 PHASES="${PHASES:-steady churn storm slow reconnect}"
 WS_URL="${WS_URL:-ws://terminal.match-eu-1.example/md/ws}"
 METRICS_URL="${METRICS_URL:-http://terminal.match-eu-1.example/md/metrics}"
@@ -27,7 +37,7 @@ METRICS_URL="${METRICS_URL:-http://terminal.match-eu-1.example/md/metrics}"
 OUT_DIR="$ROOT/dist/soak/$LABEL"
 mkdir -p "$OUT_DIR"
 
-echo "mode=$MODE label=$LABEL clients=$CLIENTS streams=$STREAMS duration=${DURATION}s"
+echo "mode=$MODE label=$LABEL clients=$CLIENTS streams=$STREAMS duration=${DURATION}s payload=$PAYLOAD"
 echo "output: $OUT_DIR"
 
 EXTRA_URLS=""
@@ -62,7 +72,14 @@ run_phase() {
     --rate "$RATE"
     --label "$LABEL"
     --out "$out"
+    --payload "$PAYLOAD"
+    --snapshot-levels "$SNAPSHOT_LEVELS"
+    --slow-fraction "$SLOW_FRACTION"
+    --slow-pause-ms "$SLOW_PAUSE_MS"
   )
+  if [ -n "$MAX_QUEUE_BYTES" ]; then args+=(--max-queue-bytes "$MAX_QUEUE_BYTES"); fi
+  if [ -n "$MAX_TOTAL_QUEUE_BYTES" ]; then args+=(--max-total-queue-bytes "$MAX_TOTAL_QUEUE_BYTES"); fi
+  if [ -n "$SYMBOLS" ]; then args+=(--symbols "$SYMBOLS"); fi
   if [ "$MODE" = "remote" ]; then
     args+=(--ws-url "$WS_URL" --metrics-url "$METRICS_URL" --extra-urls "$EXTRA_URLS")
   fi
@@ -77,24 +94,31 @@ run_phase steady 0 "$OUT_DIR/baseline.jsonl"
 failed=0
 for phase in $PHASES; do
   run_phase "$phase" "$CLIENTS" || { echo "FAIL: $phase driver"; failed=1; continue; }
-  python3 - "$OUT_DIR/$phase.jsonl" "$phase" <<'PY' || failed=1
+  python3 - "$OUT_DIR/$phase.jsonl" "$phase" "$EXPECT_SLOW_1013" "$MODE" <<'PY' || failed=1
 import json,sys
-path, phase = sys.argv[1], sys.argv[2]
+path, phase, expect_slow_1013, mode = sys.argv[1], sys.argv[2], sys.argv[3], sys.argv[4]
 lines = [json.loads(l) for l in open(path) if l.strip()]
 summary = [l for l in lines if "summary" in l]
 if not summary:
     print(f"FAIL {phase}: no summary"); raise SystemExit(1)
 s = summary[-1]["summary"]
-print(f"  {phase}: frames={s['frames']} gaps={s['sequence_gaps']} reconnects={s['reconnects']} errors={s['errors']}")
+print(f"  {phase}: frames={s['frames']} gaps={s['sequence_gaps']} reconnects={s['reconnects']} close_1013={s.get('close_1013', 0)} errors={s['errors']} max_frame={s.get('max_frame_bytes', 0)}B")
 if s["frames"] == 0 or s["errors"] > 0:
     print(f"FAIL {phase}: driver errors"); raise SystemExit(1)
 if phase != "slow" and s["sequence_gaps"] > 0:
     print(f"FAIL {phase}: unexpected sequence gaps"); raise SystemExit(1)
+if phase == "slow" and expect_slow_1013 == "1" and s.get("close_1013", 0) == 0:
+    print("FAIL slow: expected at least one 1013 close"); raise SystemExit(1)
 samples = [l for l in lines if "metrics" in l and l["metrics"]]
 if samples:
-    peak = samples[-1]["metrics"].get("queue_peak", 0)
+    metrics = samples[-1]["metrics"]
+    peak = metrics.get("queue_peak", 0)
     if peak > 1024:
         print(f"FAIL {phase}: queue_peak {peak} > 1024"); raise SystemExit(1)
+    if mode == "local":
+        for key in ("source_losses", "decode_errors", "feed_identity_rejections", "feed_stream_mismatches"):
+            if metrics.get(key, 0) > 0:
+                print(f"FAIL {phase}: {key}={metrics[key]}"); raise SystemExit(1)
 PY
 done
 
@@ -108,10 +132,10 @@ for path in sorted(glob.glob(f"{out}/*.jsonl")):
     if sums:
         rows.append((pathlib.Path(path).stem,sums[-1]))
 report=[f"# Market-data soak — {label}", "", f"Mode: {mode}", "",
-        "| Phase | Frames | Gaps | Reconnects | Errors | Elapsed |",
-        "|---|---:|---:|---:|---:|---:|"]
+        "| Phase | Frames | Gaps | Reconnects | Close 1013 | Max frame | Errors | Elapsed |",
+        "|---|---:|---:|---:|---:|---:|---:|---:|"]
 for name,s in rows:
-    report.append(f"| {name} | {s['frames']} | {s['sequence_gaps']} | {s['reconnects']} | {s['errors']} | {s['elapsed_s']}s |")
+    report.append(f"| {name} | {s['frames']} | {s['sequence_gaps']} | {s['reconnects']} | {s.get('close_1013', 0)} | {s.get('max_frame_bytes', 0)} | {s['errors']} | {s['elapsed_s']}s |")
 report += ["", "Raw samples and service metrics are in the JSONL files in this directory.", ""]
 pathlib.Path(out,"report.md").write_text("\n".join(report))
 print(f"report: {out}/report.md")

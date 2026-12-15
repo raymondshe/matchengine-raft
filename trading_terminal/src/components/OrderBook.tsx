@@ -12,6 +12,19 @@
 
 import { useMemo, useState } from "react";
 import type { BookView, Bbo } from "../lib/book";
+import {
+  addDecimalStrings,
+  floorDecimalToStep,
+  midDecimalStrings,
+  subtractDecimalStrings,
+} from "../lib/decimal";
+import { formatAmount } from "../lib/format";
+import {
+  formatSymbolPrice,
+  formatSymbolQuantity,
+  priceBucketStep,
+  type SymbolDisplay,
+} from "../lib/symbolFormat";
 
 interface Props {
   book: BookView;
@@ -19,21 +32,16 @@ interface Props {
   note: string;
   quoteAsset: string;
   baseAsset: string;
-  /** Exchange tick size; drives the Binance-style price aggregation menu. */
-  tick?: string;
+  /** Symbol-defined price/quantity precision. */
+  display: SymbolDisplay;
   lastTrade: { price: string; side: "BUY" | "SELL" | null } | null;
   onPrice: (price: string) => void;
-}
-
-function trim(value: number): string {
-  if (!Number.isFinite(value)) return "—";
-  return value.toFixed(6).replace(/(\.\d*?)0+$/, "$1").replace(/\.$/, "");
 }
 
 interface Row {
   price: string;
   size: string;
-  cumulative: number;
+  cumulative: string;
 }
 
 /**
@@ -41,31 +49,41 @@ interface Row {
  * feed sends both sides best-price-first, so one pass suffices; the caller
  * reverses the ask rows for display.
  */
-function decimalsOf(value: number): number {
-  if (!Number.isFinite(value) || value <= 0) return 0;
-  const text = value.toFixed(12).replace(/0+$/, "");
-  const dot = text.indexOf(".");
-  return dot < 0 ? 0 : text.length - dot - 1;
+function precisionOptions(
+  display: SymbolDisplay,
+): { value: string; label: string }[] {
+  const tick = display.priceTick?.trim() ?? "";
+  if (!tick) return [];
+  const values = [1, 10, 100, 1000]
+    .map((factor) => priceBucketStep(tick, factor))
+    .filter((value): value is string => Boolean(value))
+    .filter((value) => Number(value) > 0);
+  const seen = new Set<string>();
+  return values
+    .filter((value) => {
+      if (seen.has(value)) return false;
+      seen.add(value);
+      return true;
+    })
+    .map((value) => ({ value, label: formatAmount(value) }));
 }
 
-/** Group levels into fixed price buckets, preserving best-price-first order. */
-function aggregate(levels: [string, string][], bucket: number): [string, string][] {
-  if (!Number.isFinite(bucket) || bucket <= 0) return levels;
-  const decimals = decimalsOf(bucket);
-  const grouped = new Map<string, number>();
+/** Group levels into exact price buckets, preserving best-price-first order. */
+function aggregate(levels: [string, string][], bucket: string): [string, string][] {
+  if (!bucket.trim()) return levels;
+  const grouped = new Map<string, string>();
   for (const [price, size] of levels) {
-    const value = Number(price);
-    if (!Number.isFinite(value)) continue;
-    const key = (Math.floor(value / bucket + 1e-9) * bucket).toFixed(decimals);
-    grouped.set(key, (grouped.get(key) ?? 0) + (Number(size) || 0));
+    const key = floorDecimalToStep(price, bucket);
+    if (key === null) continue;
+    grouped.set(key, addDecimalStrings(grouped.get(key) ?? "0", size));
   }
-  return [...grouped].map(([price, size]) => [price, String(size)]);
+  return [...grouped].map(([price, size]) => [price, size]);
 }
 
 function withCumulative(levels: [string, string][]): Row[] {
-  let running = 0;
+  let running = "0";
   return levels.map(([price, size]) => {
-    running += Number(size) || 0;
+    running = addDecimalStrings(running, size);
     return { price, size, cumulative: running };
   });
 }
@@ -76,23 +94,15 @@ export function OrderBook({
   note,
   quoteAsset,
   baseAsset,
-  tick,
+  display,
   lastTrade,
   onPrice,
 }: Props) {
-  const tickValue = Number(tick ?? 0);
-  const precisionOptions = useMemo(() => {
-    const base = Number.isFinite(tickValue) && tickValue > 0 ? tickValue : 0;
-    if (base <= 0) return [] as { value: number; label: string }[];
-    const values = [1, 10, 100, 1000]
-      .map((factor) => Number((base * factor).toPrecision(12)))
-      .filter((value, index, list) => list.indexOf(value) === index);
-    return values.map((value) => ({ value, label: value.toFixed(decimalsOf(value)) }));
-  }, [tickValue]);
-  const [bucket, setBucket] = useState(() => precisionOptions[0]?.value ?? 0);
-  const effectiveBucket = precisionOptions.some((option) => option.value === bucket)
+  const options = useMemo(() => precisionOptions(display), [display]);
+  const [bucket, setBucket] = useState(() => options[0]?.value ?? "");
+  const effectiveBucket = options.some((option) => option.value === bucket)
     ? bucket
-    : precisionOptions[0]?.value ?? 0;
+    : options[0]?.value ?? "";
   const asksRaw = aggregate(book.asks, effectiveBucket);
   const bidsRaw = aggregate(book.bids, effectiveBucket);
 
@@ -102,27 +112,36 @@ export function OrderBook({
   // Display order: best bid nearest the spread, worst at the bottom.
   const bids = withCumulative(bidsRaw);
 
-  const spread = bbo.bid !== null && bbo.ask !== null ? Number(bbo.ask) - Number(bbo.bid) : null;
-  const maxCumulative = Math.max(bids.at(-1)?.cumulative ?? 0, askRows.at(-1)?.cumulative ?? 0, 0);
+  const spread =
+    bbo.bid !== null && bbo.ask !== null
+      ? subtractDecimalStrings(bbo.ask, bbo.bid)
+      : null;
+  const mid =
+    bbo.bid !== null && bbo.ask !== null ? midDecimalStrings(bbo.bid, bbo.ask) : null;
+  const maxCumulative = Math.max(
+    Number(bids.at(-1)?.cumulative ?? 0),
+    Number(askRows.at(-1)?.cumulative ?? 0),
+    0,
+  );
 
   const levelRow = (row: Row, side: "bid" | "ask") => (
     <tr
       key={`${side}-${row.price}`}
       className={`level ${side}`}
       onClick={() => onPrice(row.price)}
-      title={`${side === "ask" ? "Sell" : "Buy"} ${baseAsset} at ${row.price}`}
+      title={`${side === "ask" ? "Sell" : "Buy"} ${baseAsset} at ${formatSymbolPrice(row.price, display)}`}
     >
-      <td className="num">{row.price}</td>
-      <td className="num">{row.size}</td>
+      <td className="num">{formatSymbolPrice(row.price, display)}</td>
+      <td className="num">{formatSymbolQuantity(row.size, display)}</td>
       <td
         className="num cum"
         style={
           {
-            "--depth": `${maxCumulative > 0 ? Math.min(100, (row.cumulative / maxCumulative) * 100).toFixed(1) : "0"}%`,
+            "--depth": `${maxCumulative > 0 ? Math.min(100, (Number(row.cumulative) / maxCumulative) * 100).toFixed(1) : "0"}%`,
           } as React.CSSProperties
         }
       >
-        {trim(row.cumulative)}
+        {formatSymbolQuantity(row.cumulative, display)}
       </td>
     </tr>
   );
@@ -147,15 +166,15 @@ export function OrderBook({
       <div className="panel-head">
         <h2>Order book</h2>
         <div className="book-tools">
-          {precisionOptions.length ? (
+          {options.length ? (
             <label className="book-precision">
               <span className="muted small">Precision</span>
               <select
                 value={effectiveBucket}
-                onChange={(event) => setBucket(Number(event.target.value))}
+                onChange={(event) => setBucket(event.target.value)}
                 aria-label="Price precision"
               >
-                {precisionOptions.map((option) => (
+                {options.map((option) => (
                   <option key={option.value} value={option.value}>
                     {option.label}
                   </option>
@@ -177,11 +196,11 @@ export function OrderBook({
         {side(asks, "ask")}
         <div className="book-mid">
           <span className={`mid-price ${lastTrade?.side === "SELL" ? "sell" : lastTrade?.side === "BUY" ? "buy" : ""}`}>
-            {lastTrade?.price ?? "—"}
+            {lastTrade ? formatSymbolPrice(lastTrade.price, display) : "—"}
           </span>
           <span className="spread-meta">
-            {spread !== null
-              ? `spread ${trim(spread)} · mid ${trim((Number(bbo.ask) + Number(bbo.bid)) / 2)}`
+            {spread !== null && mid !== null
+              ? `spread ${formatSymbolPrice(spread, display)} · mid ${formatSymbolPrice(mid, display)}`
               : lastTrade
                 ? "last trade"
                 : ""}

@@ -114,6 +114,11 @@ pub async fn backends(app: Data<DemoApp>) -> HttpResponse {
     HttpResponse::Ok().json(app.backends())
 }
 
+#[get("/demo/api/target-phases")]
+pub async fn target_phases(app: Data<DemoApp>) -> HttpResponse {
+    HttpResponse::Ok().json(app.target_phases())
+}
+
 #[get("/demo/api/state")]
 pub async fn state(app: Data<DemoApp>, query: Query<StateQuery>) -> HttpResponse {
     let target = query.product.as_deref().unwrap_or("");

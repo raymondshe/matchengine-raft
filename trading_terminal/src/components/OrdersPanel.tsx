@@ -4,7 +4,7 @@
 // time priority, a new price or larger open volume re-inserts under a new
 // sequence, and crossing amendments are refused.
 
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { newClientId } from "../lib/desk";
 import type { DeskSnapshot } from "../hooks/useDesk";
 import type {
@@ -14,7 +14,14 @@ import type {
   DeskPerpPosition,
 } from "../lib/types";
 import { useMarketFeed } from "../hooks/useMarketFeed";
-import { formatAmount, formatAmountCompact } from "../lib/format";
+import { formatAmount } from "../lib/format";
+import {
+  displayForConfig,
+  formatSymbolPrice,
+  formatSymbolQuantity,
+  formatSymbolQuote,
+  type SymbolDisplay,
+} from "../lib/symbolFormat";
 
 type Tab = "orders" | "stops" | "positions" | "conditional" | "fills";
 
@@ -28,6 +35,7 @@ export function OrdersPanel({ desk }: { desk: DeskSnapshot }) {
   const positions = (desk.positions ?? []).filter((entry) => Number(entry.position.size) !== 0);
   const conditionals = desk.conditionals;
   const [tpSl, setTpSl] = useState<DeskPerpPosition | null>(null);
+  const display = useMemo(() => displayForConfig(state?.symbol.config ?? null), [state?.symbol.config]);
   const panelRef = useRef<HTMLDivElement | null>(null);
   useEffect(() => {
     if (tpSl) panelRef.current?.scrollTo({ top: 0, left: 0 });
@@ -73,14 +81,28 @@ export function OrdersPanel({ desk }: { desk: DeskSnapshot }) {
       </div>
 
       {tab === "orders" ? (
-        <OrdersTable entries={orders} onCancel={desk.cancelOrder} onAmend={setAmendEntry} empty="No resting orders" />
+        <OrdersTable
+          entries={orders}
+          display={display}
+          onCancel={desk.cancelOrder}
+          onAmend={setAmendEntry}
+          empty="No resting orders"
+        />
       ) : null}
       {tab === "stops" ? (
-        <OrdersTable entries={stops} onCancel={desk.cancelOrder} onAmend={setAmendEntry} empty="No parked stops" stops />
+        <OrdersTable
+          entries={stops}
+          display={display}
+          onCancel={desk.cancelOrder}
+          onAmend={setAmendEntry}
+          empty="No parked stops"
+          stops
+        />
       ) : null}
       {tab === "conditional" ? (
         <ConditionalsTable
           conditionals={conditionals}
+          display={display}
           onCancel={async (entry) => {
             await desk.cancelConditional(entry);
           }}
@@ -91,6 +113,7 @@ export function OrdersPanel({ desk }: { desk: DeskSnapshot }) {
           {tpSl ? (
             <TpSlEditor
               entry={tpSl}
+              display={display}
               onClose={() => setTpSl(null)}
               onPlace={async (entry, triggerKind, triggerPrice) => {
                 const size = Number(entry.position.size);
@@ -116,6 +139,7 @@ export function OrdersPanel({ desk }: { desk: DeskSnapshot }) {
           ) : null}
           <PositionsTable
             positions={positions}
+            display={display}
             onTpSl={(entry) => setTpSl(entry)}
             onClose={async (entry) => {
             const size = Number(entry.position.size);
@@ -153,12 +177,14 @@ export function OrdersPanel({ desk }: { desk: DeskSnapshot }) {
 
 function OrdersTable({
   entries,
+  display,
   onCancel,
   onAmend,
   empty,
   stops = false,
 }: {
   entries: DeskOrderEntry[];
+  display: SymbolDisplay;
   onCancel: (entry: DeskOrderEntry) => Promise<unknown>;
   onAmend: (entry: DeskOrderEntry) => void;
   empty: string;
@@ -191,9 +217,9 @@ function OrdersTable({
               <tr key={`${order.side}-${order.sequence}`} title={typeLabel(order)}>
                 <td className="mono">{order.sequence}</td>
                 <td className={order.side === "Sell" ? "sell" : "buy"}>{order.side}</td>
-                <td className="num mono">{stops ? order.stop_price : order.price}</td>
-                <td className="num mono">{order.volume}</td>
-                <td className="num mono">{freeze ? `${freeze.amount} ${freeze.asset}` : "—"}</td>
+                <td className="num mono">{formatSymbolPrice(stops ? order.stop_price : order.price, display)}</td>
+                <td className="num mono">{formatSymbolQuantity(order.volume, display)}</td>
+                <td className="num mono">{freeze ? `${formatAmount(freeze.amount)} ${freeze.asset}` : "—"}</td>
                 <td className="actions-cell">
                   <div className="actions">
                     <button
@@ -227,10 +253,12 @@ function OrdersTable({
 
 function TpSlEditor({
   entry,
+  display,
   onClose,
   onPlace,
 }: {
   entry: DeskPerpPosition;
+  display: SymbolDisplay;
   onClose: () => void;
   onPlace: (
     entry: DeskPerpPosition,
@@ -269,11 +297,12 @@ function TpSlEditor({
     <div className="tp-sl-editor">
       <div className="tp-sl-head">
         <strong>
-          TP/SL · {size > 0 ? "Long" : "Short"} {entry.position.size.replace(/^-/, "")} @{" "}
-          {formatAmount(entry.position.entry_price)}
+          TP/SL · {size > 0 ? "Long" : "Short"}{" "}
+          {formatSymbolQuantity(entry.position.size.replace(/^-/, ""), display)} @{" "}
+          {formatSymbolPrice(entry.position.entry_price, display)}
         </strong>
         <span className="muted small">
-          mark {entry.mark?.mark ? formatAmount(entry.mark.mark) : "—"}
+          mark {entry.mark?.mark ? formatSymbolPrice(entry.mark.mark, display) : "—"}
         </span>
       </div>
       <div className="tp-sl-fields">
@@ -314,9 +343,11 @@ function TpSlEditor({
 
 function ConditionalsTable({
   conditionals,
+  display,
   onCancel,
 }: {
   conditionals: DeskConditionalOrder[];
+  display: SymbolDisplay;
   onCancel: (entry: DeskConditionalOrder) => Promise<unknown>;
 }) {
   const [busy, setBusy] = useState<string | null>(null);
@@ -352,13 +383,13 @@ function ConditionalsTable({
                   {entry.side === "buy" ? "Buy" : "Sell"}
                 </td>
                 <td className="num mono" title={formatAmount(entry.volume)}>
-                  {formatAmountCompact(entry.volume, 8)}
+                  {formatSymbolQuantity(entry.volume, display)}
                 </td>
                 <td className="num mono" title={formatAmount(entry.price)}>
-                  {formatAmountCompact(entry.price, 2)}
+                  {formatSymbolPrice(entry.price, display)}
                 </td>
                 <td className="num mono" title={formatAmount(entry.trigger_price)}>
-                  {formatAmountCompact(entry.trigger_price, 2)}
+                  {formatSymbolPrice(entry.trigger_price, display)}
                 </td>
                 <td>{entry.reduce_only ? "Yes" : "No"}</td>
                 <td>
@@ -403,10 +434,12 @@ function ConditionalsTable({
 
 function PositionsTable({
   positions,
+  display,
   onClose,
   onTpSl,
 }: {
   positions: DeskPerpPosition[];
+  display: SymbolDisplay;
   onClose: (entry: DeskPerpPosition) => Promise<unknown>;
   onTpSl: (entry: DeskPerpPosition) => void;
 }) {
@@ -429,9 +462,11 @@ function PositionsTable({
     <>
       <div className="positions-summary">
         <span className="muted small">Unrealized PnL</span>
-        <span className={`mono ${totalPnl >= 0 ? "buy" : "sell"}`}>{marked ? totalPnl.toFixed(4) : "—"}</span>
+        <span className={`mono ${totalPnl >= 0 ? "buy" : "sell"}`}>
+          {marked ? formatSymbolQuote(String(totalPnl), display) : "—"}
+        </span>
         <span className="muted small">Margin</span>
-        <span className="mono">{totalMargin.toFixed(4)}</span>
+        <span className="mono">{formatSymbolQuote(String(totalMargin), display)}</span>
       </div>
       <table className="data-table positions-table">
         <thead>
@@ -465,26 +500,26 @@ function PositionsTable({
                   <td className={size > 0 ? "buy" : "sell"}>
                     {size > 0 ? "Long" : "Short"}{" "}
                     <span className="mono muted" title={formatAmount(position.size)}>
-                      {formatAmountCompact(position.size.replace(/^-/, ""), 4)}
+                      {formatSymbolQuantity(position.size.replace(/^-/, ""), display)}
                     </span>
                   </td>
                   <td className="num mono" title={formatAmount(position.entry_price)}>
-                    {formatAmountCompact(position.entry_price, 2)}
+                    {formatSymbolPrice(position.entry_price, display)}
                   </td>
                   <td className="num mono" title={entry.mark?.mark ? formatAmount(entry.mark.mark) : undefined}>
-                    {entry.mark?.mark ? formatAmountCompact(entry.mark.mark, 2) : "—"}
+                    {entry.mark?.mark ? formatSymbolPrice(entry.mark.mark, display) : "—"}
                   </td>
                   <td className={`num mono ${pnl === null ? "muted" : pnl >= 0 ? "buy" : "sell"}`}>
-                    {pnl === null ? "—" : pnl.toFixed(2)}
+                    {pnl === null ? "—" : formatSymbolQuote(String(pnl), display)}
                   </td>
                   <td className={`num mono ${roe === null ? "muted" : roe >= 0 ? "buy" : "sell"}`}>
                     {roe === null ? "—" : `${roe.toFixed(2)}%`}
                   </td>
                   <td className="num mono" title={formatAmount(position.margin)}>
-                    {formatAmountCompact(position.margin, 2)}
+                    {formatSymbolQuote(position.margin, display)}
                   </td>
                   <td className="num mono" title={formatAmount(position.liquidation_price)}>
-                    {formatAmountCompact(position.liquidation_price, 2)}
+                    {formatSymbolPrice(position.liquidation_price, display)}
                   </td>
                   <td className="actions-cell">
                     <div className="actions">

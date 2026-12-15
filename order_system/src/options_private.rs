@@ -37,6 +37,7 @@ use matchengine_options_ledger::types::OptionUserEventKind;
 use matchengine_options_ledger::types::OrderState;
 use matchengine_options_ledger::types::OrderView;
 use matchengine_options_ledger::types::UserOverviewView;
+use matchengine_options_ledger::types::UserStateView;
 use matchengine_options_ledger::wire::decode_value;
 use matchengine_raft::order_book::Fixed;
 use serde::Deserialize;
@@ -50,12 +51,18 @@ use crate::options_flow::PricerClient;
 use crate::options_flow::PricerMark;
 use crate::options_flow::option_api_symbol;
 use crate::options_flow::underlying_base;
+use crate::private_limits::LimitReject;
+use crate::private_limits::PrivateSocketLimiter;
 use crate::state::DemoApp;
 use crate::state::EngineBackend;
 
 /// Binance keeps a listen key alive for 60 minutes; `PUT` resets the age.
 pub const LISTEN_KEY_TTL: Duration = Duration::from_secs(60 * 60);
 const PRIVATE_MAX_QUEUE: usize = 256;
+/// Bounded recent-order window carried by the private `SNAPSHOT` and diffs.
+/// Full history stays behind the REST `/options/v1/orders` read.
+const PRIVATE_OVERVIEW_ORDER_LIMIT: usize = 50;
+const PRIVATE_OVERVIEW_TRANSFER_LIMIT: usize = 64;
 
 struct ListenEntry {
     user: u64,
@@ -530,6 +537,7 @@ pub struct OptionsPrivateState {
     pricer: Option<PricerClient>,
     underlying_id: u32,
     underlying_code: String,
+    default_contract: u32,
     risk_levels: Mutex<HashMap<u64, String>>,
     /// Last overview sent to a connected user. An event pushes only the
     /// changed sections against this state; a reconnect gets a full
@@ -566,6 +574,11 @@ impl OptionsPrivateState {
             Some(options) => options.underlying_id().await.unwrap_or(0),
             None => 0,
         };
+        let default_contract = backend
+            .as_ref()
+            .and_then(|backend| backend.options())
+            .map(|options| options.contract_id())
+            .unwrap_or(0);
         let state = Arc::new(Self {
             app: app.clone(),
             listen_keys,
@@ -574,6 +587,7 @@ impl OptionsPrivateState {
             pricer,
             underlying_id,
             underlying_code,
+            default_contract,
             risk_levels: Mutex::new(HashMap::new()),
             last_overview: Mutex::new(HashMap::new()),
             max_connections: max_connections.max(1),
@@ -661,7 +675,15 @@ impl OptionsPrivateState {
 
     async fn overview(&self, user: u64) -> Option<UserOverviewView> {
         let client = self.ledger.as_ref()?;
-        client.user_overview(user, 0, 200, 64).await.ok()
+        client
+            .user_overview(
+                user,
+                0,
+                PRIVATE_OVERVIEW_ORDER_LIMIT,
+                PRIVATE_OVERVIEW_TRANSFER_LIMIT,
+            )
+            .await
+            .ok()
     }
 
     fn snapshot(&self, overview: &UserOverviewView) -> Value {
@@ -706,11 +728,7 @@ impl OptionsPrivateState {
     /// Diff against the last frame sent to this user. Sections that did not
     /// change are omitted; removed positions/orders are sent as ids so a
     /// cancel or a closed position does not require a full overview.
-    fn overview_patch(
-        &self,
-        previous: &UserOverviewView,
-        overview: &UserOverviewView,
-    ) -> Option<Value> {
+    fn overview_patch(previous: &UserOverviewView, overview: &UserOverviewView) -> Option<Value> {
         let mut changed = false;
         let mut patch = serde_json::Map::new();
         if previous.account != overview.account {
@@ -938,6 +956,7 @@ impl OptionsPrivateState {
         &self,
         event: &OptionUserEvent,
         overview: &UserOverviewView,
+        fetched: &HashMap<u128, OrderView>,
     ) -> Option<Value> {
         let order_id = event.order_id?;
         let view = match overview
@@ -945,6 +964,7 @@ impl OptionsPrivateState {
             .iter()
             .find(|view| view.order.id == order_id)
             .cloned()
+            .or_else(|| fetched.get(&order_id).cloned())
         {
             Some(view) => view,
             None => self.ledger.as_ref()?.order(order_id).await.ok().flatten()?,
@@ -1031,6 +1051,51 @@ impl OptionsPrivateState {
     }
 }
 
+/// Merge one per-contract `UserStateView` into the user's cached overview.
+/// Account, positions and transfers are ledger-wide; settlement and risk are
+/// updated for the requested contract.
+fn merge_user_state(overview: &mut UserOverviewView, state: UserStateView) {
+    let contract = state.contract;
+    overview.account = state.account;
+    overview.positions = state.positions;
+    overview.transfers = state.transfers;
+    overview.settlements.retain(|row| row.contract != contract);
+    if let Some(record) = state.settlement {
+        overview.settlements.push(record);
+        overview.settlements.sort_by_key(|row| row.contract);
+    }
+    let first_contract = overview
+        .positions
+        .iter()
+        .map(|row| row.contract.contract_id)
+        .min();
+    if overview.positions.is_empty() {
+        overview.risk = None;
+    } else if first_contract == Some(contract) {
+        overview.risk = state.margin;
+    }
+    overview.seq = overview.seq.max(state.seq);
+}
+
+/// Upsert fetched order rows into the bounded recent-order window.
+fn merge_order_rows(orders: &mut Vec<OrderView>, updates: Vec<OrderView>, limit: usize) {
+    let mut by_id: HashMap<u128, OrderView> =
+        orders.drain(..).map(|view| (view.order.id, view)).collect();
+    for view in updates {
+        by_id.insert(view.order.id, view);
+    }
+    let mut merged: Vec<OrderView> = by_id.into_values().collect();
+    merged.sort_by(|left, right| {
+        right
+            .order
+            .created_seq
+            .cmp(&left.order.created_seq)
+            .then_with(|| right.order.id.cmp(&left.order.id))
+    });
+    merged.truncate(limit.max(1));
+    *orders = merged;
+}
+
 fn binance_status(state: OrderState) -> &'static str {
     match state {
         OrderState::PendingSubmit | OrderState::Open => "NEW",
@@ -1097,19 +1162,139 @@ async fn dispatch_batch(
         _ => None,
     };
     for (user, events) in by_user {
-        let Ok(overview) = client.user_overview_after(user, 0, 200, 64, seq).await else {
-            continue;
-        };
-        // One diff per user per applied batch. A reconnect gets a full
-        // SNAPSHOT from the handshake; afterwards only changed sections are
-        // pushed, so a fill or cancel does not resend 200 orders.
         let previous = state
             .last_overview
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .remove(&user);
+        let mut overview = match previous.clone() {
+            Some(previous) => previous,
+            None => {
+                let Ok(full) = client
+                    .user_overview_after(
+                        user,
+                        0,
+                        PRIVATE_OVERVIEW_ORDER_LIMIT,
+                        PRIVATE_OVERVIEW_TRANSFER_LIMIT,
+                        seq,
+                    )
+                    .await
+                else {
+                    continue;
+                };
+                full
+            }
+        };
+
+        // Use per-contract state reads for normal order/fill updates; fall
+        // back to the ledger-wide overview only when a targeted read fails
+        // (a detected gap/reconnect). This avoids reading up to 200 orders
+        // and 64 transfers for every affected user on every applied batch.
+        let mut contracts: HashSet<u32> = events
+            .iter()
+            .filter_map(|event| (event.contract != 0).then_some(event.contract))
+            .collect();
+        if let Some(first) = overview
+            .positions
+            .iter()
+            .map(|row| row.contract.contract_id)
+            .min()
+        {
+            // `UserOverviewView.risk` summarises the smallest open-contract
+            // position; include it so a cash change updates that risk view too.
+            contracts.insert(first);
+        }
+        if contracts.is_empty() && state.default_contract != 0 {
+            contracts.insert(state.default_contract);
+        }
+        let mut targeted_ok = true;
+        let mut fetched_contracts = HashSet::new();
+        for contract in contracts {
+            match client
+                .user_state_after(
+                    user,
+                    overview.asset,
+                    contract,
+                    PRIVATE_OVERVIEW_TRANSFER_LIMIT,
+                    seq,
+                )
+                .await
+            {
+                Ok(view) => {
+                    fetched_contracts.insert(contract);
+                    merge_user_state(&mut overview, view);
+                }
+                Err(_) => {
+                    targeted_ok = false;
+                    break;
+                }
+            }
+        }
+        if targeted_ok
+            && let Some(first) = overview
+                .positions
+                .iter()
+                .map(|row| row.contract.contract_id)
+                .min()
+            && !fetched_contracts.contains(&first)
+        {
+            match client
+                .user_state_after(
+                    user,
+                    overview.asset,
+                    first,
+                    PRIVATE_OVERVIEW_TRANSFER_LIMIT,
+                    seq,
+                )
+                .await
+            {
+                Ok(view) => merge_user_state(&mut overview, view),
+                Err(_) => targeted_ok = false,
+            }
+        }
+        if !targeted_ok {
+            let Ok(full) = client
+                .user_overview_after(
+                    user,
+                    0,
+                    PRIVATE_OVERVIEW_ORDER_LIMIT,
+                    PRIVATE_OVERVIEW_TRANSFER_LIMIT,
+                    seq,
+                )
+                .await
+            else {
+                continue;
+            };
+            overview = full;
+        }
+
+        let mut order_ids = Vec::new();
+        let mut seen_orders = HashSet::new();
+        for event in &events {
+            if let Some(order_id) = event.order_id
+                && seen_orders.insert(order_id)
+            {
+                order_ids.push(order_id);
+            }
+        }
+        let mut fetched_orders = HashMap::new();
+        if !order_ids.is_empty()
+            && let Ok(views) = client.orders_after(&order_ids, seq).await
+        {
+            let mut updates = Vec::new();
+            for view in views.into_iter().flatten() {
+                fetched_orders.insert(view.order.id, view.clone());
+                updates.push(view);
+            }
+            merge_order_rows(&mut overview.orders, updates, PRIVATE_OVERVIEW_ORDER_LIMIT);
+        }
+        overview.seq = overview.seq.max(seq);
+
+        // One diff per user per applied batch. A reconnect gets a full
+        // SNAPSHOT from the handshake; afterwards only changed sections are
+        // pushed, so a fill or cancel does not resend the order window.
         let frame = match previous.as_ref() {
-            Some(previous) => state.overview_patch(previous, &overview),
+            Some(previous) => OptionsPrivateState::overview_patch(previous, &overview),
             None => Some(state.snapshot(&overview)),
         };
         state
@@ -1128,7 +1313,9 @@ async fn dispatch_batch(
                     event.kind,
                     OptionUserEventKind::OrderChanged | OptionUserEventKind::Fill
                 )
-                && let Some(message) = state.order_trade_update(event, &overview).await
+                && let Some(message) = state
+                    .order_trade_update(event, &overview, &fetched_orders)
+                    .await
             {
                 state.hub.send(user, WsOut::Text(message.to_string()));
             }
@@ -1225,9 +1412,10 @@ pub async fn private_stream(
     request: HttpRequest,
     body: web::Payload,
     state: web::Data<OptionsPrivateState>,
+    limiter: web::Data<PrivateSocketLimiter>,
     query: web::Query<StreamQuery>,
 ) -> Result<HttpResponse, actix_web::Error> {
-    private_stream_inner(request, body, state, query.listen_key.clone()).await
+    private_stream_inner(request, body, state, limiter, query.listen_key.clone()).await
 }
 
 /// Native `/ws/<listenKey>` alias used by clients that already hold a key.
@@ -1236,15 +1424,17 @@ pub async fn private_stream_alias(
     request: HttpRequest,
     body: web::Payload,
     state: web::Data<OptionsPrivateState>,
+    limiter: web::Data<PrivateSocketLimiter>,
     path: web::Path<String>,
 ) -> Result<HttpResponse, actix_web::Error> {
-    private_stream_inner(request, body, state, Some(path.into_inner())).await
+    private_stream_inner(request, body, state, limiter, Some(path.into_inner())).await
 }
 
 async fn private_stream_inner(
     request: HttpRequest,
     body: web::Payload,
     state: web::Data<OptionsPrivateState>,
+    limiter: web::Data<PrivateSocketLimiter>,
     listen_key: Option<String>,
 ) -> Result<HttpResponse, actix_web::Error> {
     if !same_origin(&request) {
@@ -1260,12 +1450,25 @@ async fn private_stream_inner(
         return Ok(HttpResponse::ServiceUnavailable()
             .json(json!({"error": "private stream connection limit reached"})));
     }
+    let lease = match limiter.acquire(user) {
+        Ok(lease) => lease,
+        Err(LimitReject::PerUser) => {
+            return Ok(HttpResponse::TooManyRequests()
+                .insert_header(("Retry-After", "1"))
+                .json(json!({"error": "per-user private stream connection limit reached"})));
+        }
+        Err(LimitReject::Global) => {
+            return Ok(HttpResponse::ServiceUnavailable()
+                .json(json!({"error": "private stream connection limit reached"})));
+        }
+    };
     let (response, mut session, mut stream) = actix_ws::handle(&request, body)?;
     let (id, mut rx) = state.hub.register(user, key.clone());
 
     let worker = state.clone();
     let worker_key = key.clone();
     actix_web::rt::spawn(async move {
+        let _lease = lease;
         if let Some(overview) = worker.overview(user).await {
             worker.remember_overview(user, &overview);
             let _ = session.text(worker.snapshot(&overview).to_string()).await;
@@ -1376,6 +1579,142 @@ pub async fn delete_native_key(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use matchengine_options_ledger::types::AccountView;
+    use matchengine_options_ledger::types::ContractStatus;
+    use matchengine_options_ledger::types::ExerciseStyle;
+    use matchengine_options_ledger::types::MarginMode;
+    use matchengine_options_ledger::types::MarginTier;
+    use matchengine_options_ledger::types::OptionRight;
+    use matchengine_options_ledger::types::OrderIntent;
+    use matchengine_options_ledger::types::OrderSide;
+    use matchengine_options_ledger::types::OutboxState;
+    use matchengine_options_ledger::types::SettlementStyle;
+    use matchengine_raft::order_book::Order;
+
+    /// Regression ceiling for one changed order row + account section. The
+    /// 2026-12-14 lab measurement was 1,346 bytes for a cancel patch; a
+    /// regression that reintroduces the full 50-order window fails here.
+    const OVERVIEW_PATCH_CEILING_BYTES: usize = 4_096;
+
+    fn sample_overview(order_state: OrderState, seq: u64) -> UserOverviewView {
+        let contract = 685205004u32;
+        let price = Fixed::from_units(4) + Fixed::from_raw(250_000_000_000_000_000);
+        let volume = Fixed::from_units(1);
+        let spec = OptionContractSpec {
+            contract_id: contract,
+            target: 1,
+            symbol_id: 7,
+            underlying_id: 1,
+            contract_multiplier: Fixed::from_units(100),
+            quote_asset: 2,
+            settlement_asset: 2,
+            premium_asset: 2,
+            expiry_ts: 1_797_368_400_000,
+            last_trade_ts: 1_797_350_000_000,
+            settlement_ts: 1_797_368_400_000,
+            strike: Fixed::from_units(600),
+            right: OptionRight::Call,
+            exercise_style: ExerciseStyle::European,
+            settlement_style: SettlementStyle::Cash,
+            price_tick: Fixed::from_raw(100_000_000_000_000),
+            qty_step: Fixed::from_units(1),
+            min_order: Fixed::from_units(1),
+            max_order: Fixed::from_units(1_000),
+            max_position: Fixed::from_units(10_000),
+            max_exercise: Fixed::from_units(10_000),
+            status: ContractStatus::Trading,
+            auto_exercise: true,
+            price_band_bps: 500,
+            max_leverage: 5,
+            margin_tiers: vec![MarginTier {
+                max_notional: Fixed::from_units(1_000_000),
+                max_leverage: 5,
+                maintenance_margin_rate: Fixed::from_units(1) / Fixed::from_units(100),
+            }],
+            maker_fee_rate: Fixed::from_units(1) / Fixed::from_units(1_000),
+            taker_fee_rate: Fixed::from_units(2) / Fixed::from_units(1_000),
+            exercise_fee_rate: Fixed::ZERO,
+            settlement_fee_rate: Fixed::ZERO,
+            insurance_pool: 1,
+        };
+        let _ = spec;
+        let mut engine_order = Order::new(
+            matchengine_raft::order_book::OrderSide::Buy,
+            price,
+            volume,
+            1,
+        );
+        engine_order.symbol_id = 7;
+        let order = OrderIntent {
+            id: 771_898_399_110_116_619_063_600,
+            client_key: 253_417_569_547_947_481_725_533_568_141_126_453_386,
+            user: 7,
+            contract,
+            side: OrderSide::Buy,
+            price,
+            volume,
+            filled_volume: Fixed::ZERO,
+            reduce_only: false,
+            margin_mode: MarginMode::Standard,
+            requested_leverage: 5,
+            risk_epoch: 1,
+            im_per_contract: Fixed::ZERO,
+            mm_per_contract: Fixed::ZERO,
+            max_initial_margin: Fixed::ZERO,
+            hold_id: 771_898_399_110_116_619_063_600,
+            hold_asset: 2,
+            hold_amount: Fixed::from_units(400),
+            state: order_state,
+            cancel_pending: false,
+            pending_amend: None,
+            engine_id: Some(1),
+            engine_sequence: Some(992),
+            engine_order,
+            created_seq: 1,
+            updated_seq: seq,
+        };
+        UserOverviewView {
+            user: 7,
+            asset: 2,
+            account: AccountView {
+                available: Fixed::from_units(1_000),
+                held: Fixed::from_units(400),
+                seq,
+            },
+            positions: Vec::new(),
+            orders: vec![OrderView {
+                order,
+                submit: OutboxState::Done,
+                cancel: (order_state == OrderState::Cancelled).then_some(OutboxState::Done),
+                amend: None,
+            }],
+            transfers: Vec::new(),
+            settlements: Vec::new(),
+            risk: None,
+            seq,
+        }
+    }
+
+    #[test]
+    fn overview_patch_stays_under_the_documented_ceiling() {
+        let previous = sample_overview(OrderState::Open, 1);
+        let mut current = previous.clone();
+        current.seq = 2;
+        current.account.available = Fixed::from_units(990);
+        current.account.seq = 2;
+        current.orders[0].order.state = OrderState::Cancelled;
+        current.orders[0].order.updated_seq = 2;
+        current.orders[0].cancel = Some(OutboxState::Done);
+        let patch = OptionsPrivateState::overview_patch(&previous, &current)
+            .expect("changed sections must produce a patch");
+        let bytes = serde_json::to_vec(&patch).unwrap().len();
+        assert!(
+            bytes <= OVERVIEW_PATCH_CEILING_BYTES,
+            "OVERVIEW_PATCH regressed to {bytes} bytes (ceiling {OVERVIEW_PATCH_CEILING_BYTES})"
+        );
+        assert_eq!(PRIVATE_OVERVIEW_ORDER_LIMIT, 50);
+        assert_eq!(patch["e"], "OVERVIEW_PATCH");
+    }
 
     #[tokio::test]
     async fn listen_keys_are_stable_validated_and_deleted() {

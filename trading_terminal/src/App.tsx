@@ -14,6 +14,7 @@ import { OptionsPage } from "./components/options/OptionsPage";
 import { useDesk } from "./hooks/useDesk";
 import { useMarketFeed } from "./hooks/useMarketFeed";
 import { useLiveTab } from "./hooks/useLiveTab";
+import { displayForConfig } from "./lib/symbolFormat";
 
 // Binance spot-trade-page arrangement:
 //   left column   order book over the trade tape
@@ -44,7 +45,7 @@ export function App() {
   // The options and wallet pages own their data feeds; keeping the desk poll
   // (and its private socket) alive while hidden only duplicates traffic.
   const tradingView = view === "spot" || view === "perp";
-  const desk = useDesk(feed.symbol, userId, tradingView && live);
+  const desk = useDesk(feed.symbol, userId, tradingView && live, live);
   const [pendingPrice, setPendingPrice] = useState<string | null>(null);
   const [starred, setStarred] = useState(hasStarred);
   // `useDesk` receives a fresh backends object from the state poll every
@@ -107,6 +108,17 @@ export function App() {
   }, []);
 
   const config = desk.state?.symbol.config ?? null;
+  const feedSpec = feed.symbols.find((entry) => entry.symbol === feed.symbol);
+  const display = useMemo(() => {
+    const base = displayForConfig(config);
+    return {
+      ...base,
+      priceTick: base.priceTick ?? feedSpec?.price_tick ?? null,
+      priceDecimals: base.priceDecimals ?? feedSpec?.price_decimals ?? null,
+      quantityStep: base.quantityStep ?? feedSpec?.quantity_step ?? null,
+      quantityDecimals: base.quantityDecimals ?? feedSpec?.quantity_decimals ?? null,
+    };
+  }, [config, feedSpec]);
   // The mid row is driven by the market-data trade tape only; the order-system
   // REST poll is for the desk (own orders/events), not for book display.
   const lastTrade = feed.trades[0]
@@ -132,7 +144,7 @@ export function App() {
           </div>
         ) : null}
         {view === "perp" ? (
-          <ContractStats openInterest={desk.state?.perp?.risk?.open_interest ?? null} />
+          <ContractStats openInterest={desk.state?.perp?.risk?.open_interest ?? null} display={display} />
         ) : null}
         {view === "wallet" ? (
           <WalletPage
@@ -164,14 +176,17 @@ export function App() {
                 note={feed.bookNote}
                 quoteAsset={config?.quote_asset.code ?? "quote"}
                 baseAsset={config?.base_asset.code ?? "base"}
-                tick={config?.price_tick}
+                display={display}
                 lastTrade={lastTrade}
                 onPrice={onPrice}
               />
-              <Trades trades={feed.trades} />
+              <Trades trades={feed.trades} display={display} />
             </section>
             <section className="col center-column">
-              <Chart />
+              <Chart
+                priceTick={config?.price_tick}
+                priceDecimals={config?.price_decimals}
+              />
               <OrdersPanel desk={desk} />
             </section>
             <section className="col ticket-column">

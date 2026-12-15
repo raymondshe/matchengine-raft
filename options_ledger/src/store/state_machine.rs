@@ -7,8 +7,12 @@ use std::io::Write;
 use std::path::Path;
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::sync::Mutex as StdMutex;
 use std::sync::atomic::AtomicU64;
 use std::sync::atomic::Ordering;
+use std::sync::mpsc::SyncSender;
+use std::sync::mpsc::TrySendError;
+use std::sync::mpsc::sync_channel;
 use std::time::Instant;
 
 use futures::Stream;
@@ -148,15 +152,94 @@ impl SnapshotMetrics {
     }
 }
 
+const ARCHIVE_QUEUE_DEPTH: usize = 256;
+
+/// Bounded background writer for the node-local terminal archive. Apply hands
+/// pruned rows to the queue and returns to the client response without waiting
+/// for JSON encoding/fsync. The queue is explicitly best-effort: on overflow
+/// the batch is dropped with a loud warning, matching the archive's
+/// non-replicated semantics.
+struct ArchiveSink {
+    tx: StdMutex<Option<SyncSender<Vec<ArchiveRecord>>>>,
+    handle: StdMutex<Option<std::thread::JoinHandle<()>>>,
+}
+
+impl ArchiveSink {
+    fn spawn(dir: PathBuf) -> io::Result<Arc<Self>> {
+        let (tx, rx) = sync_channel::<Vec<ArchiveRecord>>(ARCHIVE_QUEUE_DEPTH);
+        let handle = std::thread::Builder::new()
+            .name("options-archive".to_string())
+            .spawn(move || {
+                while let Ok(mut records) = rx.recv() {
+                    while let Ok(next) = rx.try_recv() {
+                        records.extend(next);
+                    }
+                    append_archive(&dir, &records);
+                }
+            })?;
+        Ok(Arc::new(Self {
+            tx: StdMutex::new(Some(tx)),
+            handle: StdMutex::new(Some(handle)),
+        }))
+    }
+
+    fn enqueue(&self, records: Vec<ArchiveRecord>) {
+        let guard = self
+            .tx
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let Some(tx) = guard.as_ref() else {
+            tracing::warn!(
+                records = records.len(),
+                "option terminal archive writer is closed; dropping batch"
+            );
+            return;
+        };
+        match tx.try_send(records) {
+            Ok(()) => {}
+            Err(TrySendError::Full(records)) => tracing::warn!(
+                records = records.len(),
+                depth = ARCHIVE_QUEUE_DEPTH,
+                "option terminal archive queue full; dropping batch"
+            ),
+            Err(TrySendError::Disconnected(records)) => tracing::warn!(
+                records = records.len(),
+                "option terminal archive writer stopped; dropping batch"
+            ),
+        }
+    }
+}
+
+impl Drop for ArchiveSink {
+    fn drop(&mut self) {
+        // Close the sender first so the writer drains and exits, then join it
+        // so queued records are not lost on a clean shutdown.
+        let tx = self
+            .tx
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .take();
+        drop(tx);
+        let handle = self
+            .handle
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .take();
+        if let Some(handle) = handle {
+            let _ = handle.join();
+        }
+    }
+}
+
 /// Replicated option ledger state machine. Cloning shares the same state and is
 /// used by OpenRaft's snapshot builder and the read API.
 #[derive(Clone)]
 pub struct OptionStateMachine {
     dir: PathBuf,
-    /// Optional node-local terminal archive. Pruned rows are appended to
-    /// `terminal.jsonl` before they leave the state; the archive is not
-    /// replicated and does not affect the state hash (#56/R3).
-    archive_dir: Option<PathBuf>,
+    /// Optional node-local terminal archive. Pruned rows are handed to the
+    /// background writer for `terminal.jsonl`; the archive is not replicated
+    /// and does not affect the state hash (#56/R3).
+    archive: Option<Arc<ArchiveSink>>,
     inner: Arc<Mutex<Inner>>,
     /// Applied sequence. Read/wait paths use it as a coarse wakeup clock.
     state_watch: watch::Sender<u64>,
@@ -304,9 +387,13 @@ impl OptionStateMachine {
     ) -> io::Result<Self> {
         let dir = dir.into();
         std::fs::create_dir_all(&dir)?;
-        if let Some(archive) = &archive_dir {
-            std::fs::create_dir_all(archive)?;
-        }
+        let archive = match archive_dir {
+            Some(archive) => {
+                std::fs::create_dir_all(&archive)?;
+                Some(ArchiveSink::spawn(archive)?)
+            }
+            None => None,
+        };
 
         let (state, last_applied_log, last_membership, current_snapshot) =
             match read_snapshot::<OptionTypeConfig>(&dir)? {
@@ -333,7 +420,7 @@ impl OptionStateMachine {
 
         Ok(Self {
             dir,
-            archive_dir,
+            archive,
             inner: Arc::new(Mutex::new(Inner {
                 state: Arc::new(state),
                 last_applied_log,
@@ -442,6 +529,10 @@ impl OptionStateMachine {
 
     pub async fn order_view(&self, order_id: OrderId) -> Option<OrderView> {
         self.inner.lock().await.state.order_view(order_id)
+    }
+
+    pub async fn order_views(&self, order_ids: &[OrderId]) -> Vec<Option<OrderView>> {
+        self.inner.lock().await.state.order_views(order_ids)
     }
 
     pub async fn order_by_sequence(&self, target: TargetId, sequence: u64) -> Option<OrderView> {
@@ -868,9 +959,9 @@ impl RaftStateMachine<OptionTypeConfig> for OptionStateMachine {
             };
 
             if !pruned.is_empty()
-                && let Some(dir) = &self.archive_dir
+                && let Some(archive) = &self.archive
             {
-                append_archive(dir, &pruned);
+                archive.enqueue(pruned);
             }
 
             self.state_watch.send_if_modified(|current| {
@@ -1185,6 +1276,46 @@ mod tests {
         }
     }
 
+    #[test]
+    fn archive_sink_drains_on_drop() {
+        let stamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!(
+            "options-archive-sink-{}-{stamp}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let sink = ArchiveSink::spawn(dir.clone()).unwrap();
+        sink.enqueue(vec![ArchiveRecord::Contract { spec: spec() }]);
+        sink.enqueue(vec![ArchiveRecord::SettlementRecord {
+            record: crate::types::OptionSettlement {
+                contract: 1,
+                user: 7,
+                contracts: Fixed::from_units(1),
+                settlement_price: Fixed::from_units(600),
+                intrinsic: Fixed::from_units(100),
+                value: Fixed::from_units(10_000),
+                fee: Fixed::ZERO,
+                shortfall: Fixed::ZERO,
+                long: true,
+                seq: 3,
+            },
+        }]);
+        drop(sink);
+        let body = std::fs::read_to_string(dir.join("terminal.jsonl")).unwrap();
+        let records: Vec<serde_json::Value> = body
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect();
+        assert_eq!(records.len(), 2);
+        assert_eq!(records[0]["kind"], "contract");
+        assert_eq!(records[1]["kind"], "settlement_record");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[tokio::test]
     async fn large_snapshot_uses_copy_on_write_and_reports_metrics() {
         let stamp = std::time::SystemTime::now()
@@ -1223,39 +1354,60 @@ mod tests {
         }
 
         let started = Instant::now();
-        let snapshot = machine.build_snapshot().await.unwrap();
+        let mut builder = machine.clone();
+        let snapshot_task = tokio::spawn(async move { builder.build_snapshot().await });
+        for _ in 0..10_000 {
+            if Arc::strong_count(&machine.inner.lock().await.state) > 1 {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+        assert!(
+            Arc::strong_count(&machine.inner.lock().await.state) > 1,
+            "snapshot builder did not take a copy-on-write state reference"
+        );
+
+        // A real apply through the Raft state machine while the encode task
+        // still holds the snapshot Arc must trigger one COW copy and record it.
+        use openraft::storage::RaftStateMachine as _;
+        let leader = openraft::impls::leader_id_adv::LeaderId {
+            term: 1u64,
+            node_id: 1u64,
+        };
+        let log_id = openraft::LogId::new(leader, 1);
+        let entry: openraft::alias::EntryOf<OptionTypeConfig> = openraft::Entry {
+            log_id,
+            payload: EntryPayload::Normal(OptionCommand::Noop),
+        };
+        let apply_started = Instant::now();
+        machine
+            .apply(futures::stream::iter(vec![Ok::<_, io::Error>((
+                entry, None,
+            ))]))
+            .await
+            .unwrap();
+        let copy_us = apply_started.elapsed().as_micros();
+        let snapshot = snapshot_task.await.unwrap().unwrap();
         assert!(snapshot.snapshot.len() > 1_000_000);
         let metrics = machine.snapshot_metrics();
         assert_eq!(metrics.snapshots, 1);
+        assert_eq!(metrics.cow_clones, 1);
         assert!(metrics.last_bytes > 1_000_000);
         assert!(
             metrics.last_clone_us < 10_000,
             "the Arc snapshot clone must stay O(1): {metrics:?}"
         );
+        assert!(
+            copy_us < 2_000_000,
+            "the COW copy must stay bounded at 100k positions: {copy_us} us"
+        );
+        assert_eq!(machine.seq().await, 1);
+        let captured = decode_snapshot::<OptionTypeConfig>(&snapshot.snapshot).unwrap();
+        assert_eq!(captured.seq(), 0, "snapshot keeps the pre-apply state");
         eprintln!(
-            "100k-position snapshot: {metrics:?} in {:?}",
+            "100k-position snapshot: {metrics:?} in {:?} (overlap apply COW {copy_us} us)",
             started.elapsed()
         );
-
-        // A held snapshot Arc forces the next mutation to copy the state; the
-        // apply loop records that as `options_apply_cow_clones`. Measure the
-        // worst-case apply stall if a write lands during the encode.
-        let held = machine.inner.lock().await.state.clone();
-        assert!(Arc::strong_count(&held) >= 2);
-        let copy_started = Instant::now();
-        {
-            let mut inner = machine.inner.lock().await;
-            let _ = Arc::make_mut(&mut inner.state);
-        }
-        eprintln!(
-            "100k-position COW copy: {} us",
-            copy_started.elapsed().as_micros()
-        );
-        assert!(
-            copy_started.elapsed().as_millis() < 2_000,
-            "the COW copy must stay bounded at 100k positions"
-        );
-        drop(held);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

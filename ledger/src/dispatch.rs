@@ -89,6 +89,7 @@ fn unix_ms() -> u64 {
 /// request; a same-price reduction keeps the resting order's sequence, and a
 /// move re-inserts it under a new one. Only the `Amended` event carries the
 /// order's final identity.
+#[cfg(test)]
 fn amended_sequence(response: &MatchEngineResponse, old_sequence: u64) -> Option<u64> {
     let mut current = old_sequence;
     let mut found = false;
@@ -865,6 +866,11 @@ impl Dispatcher {
             if intent.state.is_terminal() {
                 continue;
             }
+            if record.kind == OutboxKind::Cancel && intent.pending_amend.is_some() {
+                // Wait for the ingestor's ordered Amended event to confirm the
+                // new terms and sequence before cancelling against them.
+                continue;
+            }
             // Keep the existing lookup/claim guard on the per-record path; it
             // is rare and must not be weakened by the coalesced path.
             let stale = self.quarantine_after_seqs > 0
@@ -1043,19 +1049,13 @@ impl Dispatcher {
                         });
                         self.stats.rejected = self.stats.rejected.saturating_add(1);
                     } else {
-                        commands.push(LedgerCommand::ConfirmAmend {
+                        // Do not confirm or bind the new sequence from the
+                        // dispatcher: the ingestor confirms and binds when the
+                        // replicated Amended event lands, after any fill ordered
+                        // before it has applied against the old terms.
+                        commands.push(LedgerCommand::AckAmendDispatch {
                             order_id: intent.id,
                         });
-                        if let Some(sequence) =
-                            amended_sequence(&response, intent.engine_sequence.unwrap_or(0))
-                            && intent.engine_sequence != Some(sequence)
-                        {
-                            commands.push(LedgerCommand::BindOrder {
-                                order_id: intent.id,
-                                engine_id,
-                                engine_sequence: sequence,
-                            });
-                        }
                         self.stats.amended = self.stats.amended.saturating_add(1);
                     }
                 }
@@ -1166,6 +1166,11 @@ impl Dispatcher {
         }
         let intent = view.order;
         if intent.state.is_terminal() {
+            return Ok(());
+        }
+        if record.kind == OutboxKind::Cancel && intent.pending_amend.is_some() {
+            // The ingestor will confirm the pending amend terms and bind the
+            // new sequence; the next tick cancels the amended engine order.
             return Ok(());
         }
         let current = self.ledger.last_seq();
@@ -1369,23 +1374,10 @@ impl Dispatcher {
                 } else {
                     let _ = self
                         .ledger
-                        .submit(&LedgerCommand::ConfirmAmend {
+                        .submit(&LedgerCommand::AckAmendDispatch {
                             order_id: intent.id,
                         })
                         .await;
-                    if let Some(sequence) =
-                        amended_sequence(&result.response, intent.engine_sequence.unwrap_or(0))
-                        && intent.engine_sequence != Some(sequence)
-                    {
-                        let _ = self
-                            .ledger
-                            .submit(&LedgerCommand::BindOrder {
-                                order_id: intent.id,
-                                engine_id: target.target.engine_id,
-                                engine_sequence: sequence,
-                            })
-                            .await;
-                    }
                     self.stats.amended = self.stats.amended.saturating_add(1);
                 }
                 Ok(())

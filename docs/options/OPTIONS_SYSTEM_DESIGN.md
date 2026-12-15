@@ -17,9 +17,9 @@ CRDs and the `OptionLedgerService` cell renderer/API/GUI are implemented (#51a);
 supervisor's discovery registration/ready gate, dynamic NATS feed and drain/restart behavior
 (#51b) and the listing/expiry lifecycle with metrics/alerts (#51c) are landed. The chain-first
 terminal is implemented through #52c: windowed 500-strike chain, contract/underlying chart,
-WebSocket book/tape with BFF fallback, add-margin/collateral flow, mobile bottom sheet and the
-live QQQ/USD walkthrough. The private user-data stream (`/private/stream`) is implemented (#49c);
-the strategy builder/IV surface remains future work. **Design revision (2026-12-09):** the options engine placement reuses the existing
+WebSocket book/tape with BFF fallback, add-margin/collateral flow, strategy builder/IV surface,
+mobile bottom sheet and the live QQQ/USD walkthrough. The private user-data stream
+(`/private/stream`) is implemented (#49c). **Design revision (2026-12-09):** the options engine placement reuses the existing
 **supervisor mode** already used by packed spot/perp shards. One 3-pod **family supervisor shard**
 per underlying/capacity bucket runs one single-symbol engine child per contract per pod; each
 contract group has one voter per pod. Adding/removing a daily-expiry contract updates
@@ -683,10 +683,10 @@ order, not the current working ranks.
    `tests/workers.rs`, `options_e2e` and the ledger unit tests.
 8. **BFF/terminal/control plane** — the options BFF, native `/options/v1`, the Binance-compatible
    `/eapi/v1` **REST** surface and the chain-first terminal (#52a–#52c) are implemented
-   (2026-12-09); the signed REST smoke suite, rejected-amend hold conservation, the 500-strike
-   long-task check and the live QQQ/USD walkthrough pass. Remaining: the strategy builder/IV
-   surface, the private `/private/stream` user-data WS and the public `/market`/`/public`
-   stream aliases. Gate: end-to-end demo, SDK smoke, operator listing/expiry,
+   (2026-12-09; strategy/IV UI-4 2026-12-15); the signed REST smoke suite,
+   rejected-amend hold conservation, the 500-strike long-task check and the live QQQ/USD
+   walkthrough pass. The private `/private/stream` user-data WS and the public `/market`/`/public`
+   stream aliases are also implemented. Gate: end-to-end demo, SDK smoke, operator listing/expiry,
    backup/restore drill.
 9. **Later** — portfolio-margin aggregator, RFQ/block, combos/auctions, American/physical if needed.
 

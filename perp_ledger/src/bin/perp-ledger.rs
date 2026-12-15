@@ -13,6 +13,11 @@ use matchengine_perp_ledger::api;
 use matchengine_perp_ledger::network::grpc::LedgerGrpcNetworkFactory;
 use matchengine_perp_ledger::network::grpc::MAX_SNAPSHOT_BYTES;
 use matchengine_perp_ledger::network::grpc::spawn_server_with_snapshot_limit;
+use matchengine_perp_ledger::read_budget::DEFAULT_MAX_INFLIGHT_READ_UNITS;
+use matchengine_perp_ledger::read_budget::DEFAULT_MAX_INFLIGHT_READS;
+use matchengine_perp_ledger::read_budget::DEFAULT_READ_UNITS_PER_SEC;
+use matchengine_perp_ledger::read_budget::ReadBudget;
+use matchengine_perp_ledger::read_budget::ReadBudgetConfig;
 use openraft::BasicNode;
 use openraft::async_runtime::WatchReceiver;
 use tracing::info;
@@ -72,6 +77,30 @@ struct Opt {
     /// Fsync every N ms instead of every append. Omitted/0 keeps every-append.
     #[arg(long, env = "PERP_WAL_FSYNC_MS", conflicts_with = "wal_sync")]
     wal_fsync_ms: Option<u64>,
+    /// Per-cell concurrent read-request budget. 0 disables this rejection
+    /// check while still tracking counters.
+    #[arg(
+        long,
+        env = "PERP_MAX_INFLIGHT_READS",
+        default_value_t = DEFAULT_MAX_INFLIGHT_READS
+    )]
+    max_inflight_reads: usize,
+    /// Per-cell weighted in-flight read-unit budget (64 rows per unit).
+    /// 0 disables this rejection check.
+    #[arg(
+        long,
+        env = "PERP_MAX_INFLIGHT_READ_UNITS",
+        default_value_t = DEFAULT_MAX_INFLIGHT_READ_UNITS
+    )]
+    max_inflight_read_units: usize,
+    /// Per-cell read units allowed per one-second window. 0 disables the
+    /// rate check.
+    #[arg(
+        long,
+        env = "PERP_READ_UNITS_PER_SEC",
+        default_value_t = DEFAULT_READ_UNITS_PER_SEC
+    )]
+    read_units_per_sec: usize,
 }
 
 /// True when a new entry has been applied since the last snapshot. The timer
@@ -184,32 +213,44 @@ async fn main() -> anyhow::Result<()> {
         spawn_server_with_snapshot_limit(raft.clone(), opt.raft_addr, opt.max_snapshot_bytes)
             .await
             .context("serve Raft transport")?;
-    let api_server = api::spawn_at(
+    let read_budget = Arc::new(ReadBudget::new(ReadBudgetConfig {
+        max_inflight_reads: opt.max_inflight_reads,
+        max_inflight_units: opt.max_inflight_read_units,
+        units_per_sec: opt.read_units_per_sec,
+    }));
+    let api_server = api::spawn_at_with_read_budget(
         raft.clone(),
         state_machine.clone(),
         opt.api_addr,
         api_port_offset,
+        read_budget,
     )
     .await
     .context("serve perp ledger API")?;
     let status_server = match opt.status_addr {
         Some(addr) => Some(
-            matchengine_perp_ledger::status::spawn(raft.clone(), state_machine.clone(), addr)
-                .await
-                .context("serve perp ledger status")?,
+            matchengine_perp_ledger::status::spawn_with_read_budget(
+                raft.clone(),
+                state_machine.clone(),
+                addr,
+                api_server.read_budget.clone(),
+            )
+            .await
+            .context("serve perp ledger status")?,
         ),
         None => None,
     };
 
     println!(
-        "perp-ledger id={} api={} raft={} status={:?} data={} snapshot_interval={}ms max_snapshot={}B",
+        "perp-ledger id={} api={} raft={} status={:?} data={} snapshot_interval={}ms max_snapshot={}B read_budget={:?}",
         opt.id,
         api_server.addr,
         raft_server.addr,
         status_server.as_ref().map(|server| server.addr),
         node_dir.display(),
         opt.snapshot_interval_ms,
-        opt.max_snapshot_bytes
+        opt.max_snapshot_bytes,
+        api_server.read_budget.config()
     );
 
     if opt.init {

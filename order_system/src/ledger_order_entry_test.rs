@@ -21,6 +21,9 @@ use matchengine_ledger::LedgerStateMachine;
 use matchengine_ledger::client::LedgerClient;
 use matchengine_ledger::dispatch::Dispatcher;
 use matchengine_ledger::dispatch::EngineTarget;
+use matchengine_ledger::ingest::GrpcEventSource;
+use matchengine_ledger::ingest::IngestConfig;
+use matchengine_ledger::ingest::Ingestor;
 use matchengine_ledger::network::NoopNetworkFactory;
 use matchengine_ledger::types::OrderState;
 use matchengine_ledger::types::asset_id;
@@ -200,6 +203,31 @@ async fn ledger_only_place_is_submitted_once_by_the_dispatcher() {
     tokio::time::sleep(Duration::from_millis(100)).await;
 
     let dispatcher_client = LedgerClient::connect(api.addr).await.unwrap();
+    let ingestor_client = LedgerClient::connect(api.addr).await.unwrap();
+    let source = GrpcEventSource::connect(ENGINE_ADDR).await.unwrap();
+    let mut ingestor = Ingestor::new(
+        source,
+        ingestor_client,
+        IngestConfig {
+            target: LEDGER_TARGET,
+            engine_id: ENGINE_ID,
+            page_limit: 128,
+            idle_wait_ms: 10,
+            retry_initial: Duration::from_millis(10),
+            retry_max: Duration::from_millis(50),
+            unknown_sequence_grace: Duration::from_secs(5),
+        },
+    )
+    .await
+    .unwrap();
+    let (ingest_shutdown_tx, ingest_shutdown_rx) = tokio::sync::oneshot::channel::<()>();
+    let ingestor_task = tokio::spawn(async move {
+        ingestor
+            .run_until(async {
+                let _ = ingest_shutdown_rx.await;
+            })
+            .await;
+    });
     let mut dispatcher = Dispatcher::new(
         dispatcher_client,
         HashMap::from([(
@@ -373,9 +401,8 @@ async fn ledger_only_place_is_submitted_once_by_the_dispatcher() {
     assert_eq!("CANCELED", cancelled_exchange.status());
     assert_eq!(1, engine_orders(&engine_client).await.len());
 
-    // The direct cancel is dispatched by the ledger worker too. Without an
-    // ingestor the durable intent remains `pending_cancel`; the engine order is
-    // already gone. Applying the terminal event from the ingestor finishes it.
+    // The direct cancel is dispatched by the ledger worker and the ingestor
+    // applies the terminal engine event, releasing the hold.
     let cancelled = app
         .cancel(CancelTicket {
             user_id: 7,
@@ -386,7 +413,7 @@ async fn ledger_only_place_is_submitted_once_by_the_dispatcher() {
         })
         .await
         .unwrap();
-    assert_eq!(cancelled.state.as_deref(), Some("pending_cancel"));
+    assert_eq!(cancelled.state.as_deref(), Some("cancelled"));
     assert!(engine_orders(&engine_client).await.is_empty());
     assert!(
         ledger
@@ -475,6 +502,8 @@ async fn ledger_only_place_is_submitted_once_by_the_dispatcher() {
         ),
     }
 
+    let _ = ingest_shutdown_tx.send(());
+    ingestor_task.await.unwrap();
     engine.shutdown().await.unwrap();
     api.shutdown().await;
     raft.shutdown().await.unwrap();

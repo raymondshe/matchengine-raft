@@ -1384,7 +1384,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn amend_pending_waits_for_confirm_grace_then_closes() {
+    async fn fill_during_pending_amend_ingests_old_terms_and_advances() {
         let mut state = seeded_state();
         let amend = state.apply(&LedgerCommand::AmendIntent {
             order_id: 100,
@@ -1398,43 +1398,25 @@ mod tests {
             page: page(vec![fill_event(1, 0, 10, 20)]),
             last_after: None,
         };
-        let mut config = IngestConfig::new(1, 7);
-        config.unknown_sequence_grace = Duration::from_millis(50);
-        let mut ingestor = Ingestor::new(source, sink, config).await.unwrap();
-
-        // A fill racing the dispatcher's ConfirmAmend is transient: the first
-        // rejection must not close the target.
-        let error = ingestor.run_once().await.unwrap_err();
-        assert!(matches!(
-            error,
-            IngestError::Rejected(LedgerErrorCode::AmendPending)
-        ));
-        assert_eq!(ingestor.cursor(), None);
+        let mut ingestor = Ingestor::new(source, sink, IngestConfig::new(1, 7))
+            .await
+            .unwrap();
+        let report = ingestor.run_once().await.unwrap();
+        assert_eq!(report.applied, 1);
+        assert_eq!(report.cursor, Some(event_id(1, 0)));
+        let state = ingestor.ledger.state.clone();
+        let order = state.order(100).unwrap();
+        assert_eq!(order.filled_volume, Fixed::from_units(4));
+        assert_eq!(order.volume, Fixed::from_units(10));
+        assert_eq!(order.price, Fixed::from_units(100));
+        assert!(order.pending_amend.is_some());
         assert!(
-            !ingestor
-                .ledger
-                .state
+            !state
                 .target_status()
                 .get(&1)
-                .is_some_and(|status| status.close_only),
-            "the amend grace must keep the target open"
+                .is_some_and(|status| status.close_only)
         );
-
-        // A pending amend that never confirms still closes after the grace.
-        sleep(Duration::from_millis(80)).await;
-        let error = ingestor.run_once().await.unwrap_err();
-        assert!(matches!(
-            error,
-            IngestError::Rejected(LedgerErrorCode::AmendPending)
-        ));
-        let status = ingestor
-            .ledger
-            .state
-            .target_status()
-            .get(&1)
-            .expect("an expired grace closes the target");
-        assert!(status.close_only);
-        assert!(status.reason.contains("amend_pending"));
+        state.validate().unwrap();
     }
 
     #[tokio::test]

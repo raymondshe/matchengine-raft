@@ -3,9 +3,11 @@
 - **Date:** 2026-11-25
 - **Status:** the prior soak design is implemented and validated on OrbStack; see `TODO.md`
   History (2026-11-26). The #18b core aggregate-cap/frame-byte evidence is recorded in
-  `PERFORMANCE.md` (2026-12-09); large-frame aggregate and slow-consumer `1013` runs remain
-  follow-up stress work in §5.1. This design document is retained as the evidence and reproduction
-  guide.
+  `PERFORMANCE.md` (2026-12-09); the #18a local-soak source/read-deadline fix and the B7
+  large-frame aggregate and B8 slow-consumer `1013` follow-ups landed 2026-12-15 (see
+  `PERFORMANCE.md#local-soak-and-18b-large-frameslow-consumer-follow-ups-18a-2026-12-15`). The B9
+  progressive RSS/FD curve remains optional capacity profiling. This design document is retained as
+  the evidence and reproduction guide.
 - **Scope:** `market_data_system` WebSocket fan-out, the engine market-data tap, and the OrbStack
   deployment. Does **not** change matching semantics or prove multi-host Aeron/NATS behaviour.
 
@@ -330,14 +332,26 @@ tap/apply counters from the isolation check. The final report belongs in
 **Progress (2026-12-09):** B1 (4,096 × 1), B2 (4,096 × 4, 16,384 subscriptions) and B3
 (16 × 1,024) passed with zero rejects/errors and queue peaks of 526,040 / 1,593,128 / 425,184 B;
 the 200-level depth and combined frames measured 12,278 / 12,317 B. B4's literal 4,096 × 1,024
-product remains rejected by the 16,384 subscription cap; B7 (large-frame aggregate), B8
-(slow-consumer `1013`) and RSS/FD curves remain follow-up stress work.
+product remains rejected by the 16,384 subscription cap.
+
+**Progress (2026-12-15, #18a):** local `ws_soak` now seeds a valid depth snapshot, emits all four
+public stream kinds (`bookTicker`, `trade`, `depth@100ms`, `kline_1s`) plus `--payload
+depth-snapshot|combined` large frames, uses a periodic read deadline, runs its producer until
+shutdown, and counts/reconnects slow-consumer `1013` closes. The local five-phase soak completed
+with zero client errors, sequence gaps, source losses, decode errors or identity/stream-mismatch
+counters. B7 passed for both 4,096 × 4 raw `depth@100ms` and 4,096 × 4 combined `/stream` with
+200-level frames (0 errors/gaps/`1013`, peak RSS 921–969 MiB; max frames 12,289/12,329 B). B8
+passed with 32 × 4 depth clients, 25% paused for 1.5 s and a 64 KiB per-connection cap: the 8 slow
+clients were the only ones closed with `1013`, all 8 reconnected and received a resync snapshot,
+and healthy peers stayed contiguous. Results and commands are in
+[`PERFORMANCE.md`](./PERFORMANCE.md#local-soak-and-18b-large-frameslow-consumer-follow-ups-18a-2026-12-15);
+the B9 progressive RSS/FD curve remains optional profiling.
 
 **Acceptance for #18b (core):** the aggregate-cap result and byte limits are recorded, the
 4,096 × 1,024 product rejection is explicit, the 4,096 × 4 and 16 × 1,024 tiers pass their
 queue/error bounds, and the large/combined-frame budget is stated as a formula plus measured
-values. RSS/FD curves, the large-frame aggregate row and slow-consumer `1013` isolation remain
-follow-up stress work. No production claim is made for the rejected product.
+values. B7/B8 were closed by #18a on 2026-12-15; the B9 RSS/FD curve remains optional profiling.
+No production claim is made for the rejected product.
 
 ## 6. Safety and stop conditions
 
