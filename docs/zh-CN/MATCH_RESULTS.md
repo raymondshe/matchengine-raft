@@ -28,8 +28,8 @@ POST /write { Place | Cancel | Amend | PurgeExpired | ConfigureSymbol }
 `Place` 支持可选的 `client_order_id`；用同一个 id 重试会返回原序列号和事件，而不会重复下单。
 `Cancel`/`Amend` 找不到挂单时仍会消耗一个序列号，并产生 `rejected`（`order_not_found`）事件，
 不会静默确认。事件窗口由 `--max-events`（环境变量 `MAX_EVENTS`，默认 262144）限制；提交去重表另有固定的
-262144 条上限，避免重试结果依赖节点本地参数。两者都包含在快照 v10 中。去重表淘汰后，同一
-`client_order_id` 的重试会成为新订单。
+262144 条上限，避免重试结果依赖节点本地参数。两者都包含在快照 v11 中。去重表淘汰后，同一
+`client_order_id` 的重试会成为新订单；`Cancel`/`Amend` 的 `client_request_id` 共享该去重命名空间。
 `GET /events/status` 报告最旧/最新保留 id 和淘汰计数；消费者从 `next_after` 继续，并按 `event_id`
 去重。
 
@@ -73,8 +73,10 @@ POST /events
 否则在超时后返回空页（`next_after` 保持不变）。等待由节点本地 `watch` 通道唤醒，不持有状态机锁。
 
 集群内消费者也可以使用 gRPC 监听器（HTTP 端口 + 1000）上的 `EventService.StreamEvents`：它按同一
-游标流式推送与 `POST /events` 相同的 JSON 页，空闲时每 `wait_ms` 发一个空心跳页，并支持
-`max_pages`。参考 MQ bridge sidecar 消费 `POST /events`，在目标确认每一页后提交游标：
+游标流式推送与 `POST /events` 相同 schema 的 **postcard 编码页**（`StreamEventsPage.payload` 为
+`EventsResponse` 的 postcard 镜像；`POST /events` 仍为 JSON），空闲时每 `wait_ms` 发一个空心跳页，
+并支持 `max_pages`。流打开时用一次 leader 一致读锚定（默认 `local_lease`，回退核心 lease/`ReadIndex`）。
+参考 MQ bridge sidecar 消费 `POST /events`，在目标确认每一页后提交游标：
 
 ```bash
 cargo run --bin events_bridge -- \

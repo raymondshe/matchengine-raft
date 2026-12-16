@@ -11,9 +11,9 @@ cross-cell settlement and migration contracts are common; the two ledgers keep s
 schemas, Raft groups, wire/snapshot versions and release trains.
 
 **Related:** [`LEDGER_SCALING.md`](./LEDGER_SCALING.md) (earlier investigation),
-[`IN_MEMORY_ASSET_MANAGEMENT.md`](./spot/IN_MEMORY_ASSET_MANAGEMENT.md) (D6/D7 cell model),
-[`LEDGER_RAFT_IMPLEMENTATION.md`](./spot/LEDGER_RAFT_IMPLEMENTATION.md) (current spot ledger),
-[`ledger/README.md`](../ledger/README.md), [`perp_ledger/README.md`](../perp_ledger/README.md),
+[`IN_MEMORY_ASSET_MANAGEMENT.md`](./spot/IN_MEMORY_ASSET_MANAGEMENT.md) (condensed design record: D6/D7 cell model),
+[`LEDGER_RAFT_IMPLEMENTATION.md`](./spot/LEDGER_RAFT_IMPLEMENTATION.md) (historical blueprint),
+[`ledger/README.md`](../ledger/README.md) (current spot ledger contract), [`perp_ledger/README.md`](../perp_ledger/README.md),
 [`PERPETUAL_SCALE_AUDIT.md`](./perp/PERPETUAL_SCALE_AUDIT.md) (perp cell sizing), `#38` (projection),
 `#41` (ledger performance), `#43d` (1M-account restart/soak, complete).
 
@@ -564,6 +564,6 @@ work.** The current cell remains in-memory and within the measured envelope.
   user-range cells, holds and clearing accounts.
 - [`PERPETUAL_SCALE_AUDIT.md`](./perp/PERPETUAL_SCALE_AUDIT.md) — the sequence→cell router, cross-cell
   fill completeness and per-cell capacity lessons.
-- [`LEDGER_RAFT_IMPLEMENTATION.md`](./spot/LEDGER_RAFT_IMPLEMENTATION.md) — current Raft, WAL, snapshot,
-  ingestor and dispatcher implementation.
+- [`LEDGER_RAFT_IMPLEMENTATION.md`](./spot/LEDGER_RAFT_IMPLEMENTATION.md) — historical Raft, WAL,
+  snapshot, ingestor and dispatcher blueprint (current contract: [`ledger/README.md`](../ledger/README.md)).
 - [`PERFORMANCE.md`](./PERFORMANCE.md#ledger-1m-account-restart-and-soak-43d) — #43d measurements.

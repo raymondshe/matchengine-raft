@@ -75,7 +75,8 @@ per-cell clearing account and a projector reconciliation. Do not shard the tradi
 or symbol. The design is shared with the perp ledger (same store/cell/migration contract, separate
 Raft group and release train); implementation is deferred. See
 [`docs/LEDGER_SCALE_DESIGN.md`](../docs/LEDGER_SCALE_DESIGN.md) and
-[`docs/spot/IN_MEMORY_ASSET_MANAGEMENT.md`](../docs/spot/IN_MEMORY_ASSET_MANAGEMENT.md) §5.4.1 and §11.5.
+[`docs/spot/IN_MEMORY_ASSET_MANAGEMENT.md`](../docs/spot/IN_MEMORY_ASSET_MANAGEMENT.md) §5.4.1 and §11.5
+(the condensed design record; this README is the current implementation contract).
 
 ## 🧩 Where it fits
 

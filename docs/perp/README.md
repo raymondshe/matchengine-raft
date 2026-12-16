@@ -5,8 +5,9 @@ in [`docs/`](../).
 
 - [Product API reference](../API_REFERENCE.md#4-perpetual-bff) — Perpetual BFF REST, mark/index reads and public WebSocket streams.
 
-- [Perpetual design](PERPETUAL_DESIGN.md) — product scope, separate perp ledger, margin, mark,
-  funding, liquidation/ADL, bridge and open decisions.
+- [Perpetual design record](PERPETUAL_DESIGN.md) — product scope, separate perp ledger, margin,
+  mark, funding, liquidation/ADL, bridge and the open decision log D1–D21 (current contract:
+  [`../../perp_ledger/README.md`](../../perp_ledger/README.md)).
 - [Perpetual V1 MVP](PERPETUAL_MVP.md) — one-command stack, wallet bridge, trade and position
   walkthrough.
 - [Perpetual scale audit](PERPETUAL_SCALE_AUDIT.md) — thousands of symbols, ~1M positions, cell

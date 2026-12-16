@@ -40,7 +40,7 @@ use tokio::task::JoinHandle;
 
 use crate::MatchEngineNodeId;
 use crate::MatchEngineRaft;
-use crate::network::console::NodeSnapshot;
+use crate::network::console::PeerLogTail;
 
 /// How often the leader samples peer snapshots.
 ///
@@ -194,13 +194,13 @@ pub(crate) fn spawn(
                 // Probe first, then read the leader's view again so `matched`
                 // is sampled *after* the round-trip rather than before it.
                 let snapshot = match client
-                    .get(format!("http://{addr}/console/api/node"))
+                    .get(format!("http://{addr}/console/api/node?view=log_tail"))
                     .timeout(PROBE_TIMEOUT)
                     .send()
                     .await
                 {
                     Ok(response) if response.status().is_success() => {
-                        match response.json::<NodeSnapshot>().await {
+                        match response.json::<PeerLogTail>().await {
                             Ok(snapshot) if snapshot.node_id == peer => snapshot,
                             Ok(other) => {
                                 tracing::warn!(peer, found = other.node_id, "wrong peer snapshot");
@@ -208,7 +208,7 @@ pub(crate) fn spawn(
                                 continue;
                             }
                             Err(error) => {
-                                tracing::debug!(peer, %error, "peer snapshot decode failed");
+                                tracing::debug!(peer, %error, "peer log-tail decode failed");
                                 suspicions.remove(&peer);
                                 continue;
                             }
@@ -256,7 +256,7 @@ pub(crate) fn spawn(
                     continue;
                 }
 
-                let Some(current) = Observation::new(matched, snapshot.raft.last_log_index) else {
+                let Some(current) = Observation::new(matched, snapshot.last_log_index) else {
                     suspicions.remove(&peer);
                     continue;
                 };

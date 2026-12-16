@@ -29,8 +29,6 @@ use openraft::raft::VoteRequest;
 use openraft_legacy::network_v1::AppendEntriesResponse;
 use tokio::io::AsyncWriteExt;
 use tokio::sync::Semaphore;
-use tokio::sync::mpsc;
-use tokio_stream::wrappers::ReceiverStream;
 use tonic::Request;
 use tonic::Response;
 use tonic::Status;
@@ -39,7 +37,6 @@ use tonic::Streaming;
 use crate::MatchEngineRaft;
 use crate::MatchEngineTypeConfig;
 use crate::network::MAX_SNAPSHOT_BYTES;
-use crate::network::grpc::STREAM_APPEND_CHANNEL_SIZE;
 use crate::network::grpc::decode;
 use crate::network::grpc::encode;
 use crate::network::grpc::metrics::TransportMetrics;
@@ -472,10 +469,11 @@ impl RaftService for RaftGrpcService {
         let raft = self.raft.clone();
         let hook_raft = self.raft.clone();
         let mut inbound = request.into_inner();
-        let (tx, rx) = mpsc::channel(STREAM_APPEND_CHANNEL_SIZE);
-        let stream_error: Arc<Mutex<Option<Status>>> = Arc::new(Mutex::new(None));
-
-        tokio::spawn(async move {
+        // Run the request decoder and response pump inside the response stream
+        // tonic already drives. Spawning a task plus an mpsc channel for every
+        // heartbeat stream added allocation and wakeup overhead to every replica.
+        let out = async_stream::stream! {
+            let stream_error: Arc<Mutex<Option<Status>>> = Arc::new(Mutex::new(None));
             let error_slot = stream_error.clone();
 
             let requests = async_stream::stream! {
@@ -508,7 +506,7 @@ impl RaftService for RaftGrpcService {
             let mut results = Box::pin(raft.stream_append(requests));
 
             while let Some(item) = results.next().await {
-                let out = match item {
+                let out: Result<AppendResponse, Status> = match item {
                     Ok(result) => {
                         let wire: StreamAppendResult<MatchEngineTypeConfig> =
                             result.map_err(StreamAppendError::from);
@@ -524,19 +522,19 @@ impl RaftService for RaftGrpcService {
                     ))),
                 };
                 let fatal = out.is_err();
-
-                if tx.send(out).await.is_err() || fatal {
+                yield out;
+                if fatal {
                     return;
                 }
             }
 
             let error = { stream_error.lock().unwrap().take() };
             if let Some(status) = error {
-                let _ = tx.send(Err(status)).await;
+                yield Err(status);
             }
-        });
+        };
 
-        Ok(Response::new(Box::pin(ReceiverStream::new(rx))))
+        Ok(Response::new(Box::pin(out)))
     }
 }
 

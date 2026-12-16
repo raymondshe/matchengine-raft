@@ -258,6 +258,11 @@ impl MarketDataProcessor {
             if let Some(snapshot) = self.take_pending() {
                 self.apply_snapshot(snapshot);
             }
+            // Followers in a leader-only feed never publish an idle heartbeat.
+            // Leaving the interval unarmed until this node can publish avoids a
+            // per-process timer wake every second on every replica.
+            let heartbeat_enabled =
+                heartbeat.is_some() && self.last_symbol.is_some() && self.publishing();
             tokio::select! {
                 message = receiver.recv() => match message {
                     Some(Ingest::Frame(frame)) => {
@@ -268,10 +273,10 @@ impl MarketDataProcessor {
                 },
                 _ = async {
                     match heartbeat.as_mut() {
-                        Some(interval) => {
+                        Some(interval) if heartbeat_enabled => {
                             interval.tick().await;
                         }
-                        None => std::future::pending::<()>().await,
+                        _ => std::future::pending::<()>().await,
                     }
                 } => self.emit_idle_heartbeat(),
                 _ = wake.notified() => {}

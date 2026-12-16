@@ -964,7 +964,7 @@ subsets**, not a drop-in Binance replacement.
 - [API.md](./API.md) — engine internal Actix/gRPC API, admin/console and read keys.
 - [MATCH_RESULTS.md](./MATCH_RESULTS.md) — replicated match-event log, cursors and streaming.
 - [MARKET_DATA_WEBSOCKET.md](./MARKET_DATA_WEBSOCKET.md) — public hub design, conflation, limits.
-- [DEMO_ORDER_SYSTEM.md](./DEMO_ORDER_SYSTEM.md) — BFF/WebUI design.
+- [DEMO_ORDER_SYSTEM.md](./DEMO_ORDER_SYSTEM.md) — condensed BFF/WebUI design record (current reference: [`order_system/README.md`](../order_system/README.md)).
 - [spot/FEE_DEDUCTION.md](./spot/FEE_DEDUCTION.md) — freeze and fee semantics.
 - [perp/PERPETUAL_MVP.md](./perp/PERPETUAL_MVP.md), [perp/MARK_PRICE.md](./perp/MARK_PRICE.md).
 - [options/OPTIONS_BINANCE_API.md](./options/OPTIONS_BINANCE_API.md),

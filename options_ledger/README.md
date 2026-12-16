@@ -36,7 +36,8 @@ ledger, and the BFF serves native `/options/v1` plus a signed Binance-compatible
 subset. The `OptionLedgerService` control-plane cell and the chain-first terminal complete the stack
 ([`k8s_control_plane/`](../k8s_control_plane/README.md),
 [`trading_terminal/`](../trading_terminal/README.md)); the UI-4 strategy/IV surface and the private
-user-data WS (#49c) remain future work. The daily-expiry/next-date rotation (#56) is implemented:
+user-data WS (#49c) are implemented (see [`docs/options/README.md`](../docs/options/README.md) and
+[`OPTIONS_WEBSOCKETS.md`](../docs/options/OPTIONS_WEBSOCKETS.md)). The daily-expiry/next-date rotation (#56) is implemented:
 the control plane renders the resolved contract set, the ledger bootstrap watches its files, and a
 new date enters through reloadable target files without rolling the ledger or workers. The live-contract billboard design (terms, engine, feed,
 ledger, grouping, phase, settlement) is in

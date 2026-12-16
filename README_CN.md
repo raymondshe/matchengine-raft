@@ -75,8 +75,8 @@ reduce-only 成交竞态。D4 已在 OrbStack quickstart 验证：40 合约/11 �
 （42 合约），加上 20 个静态合约共 146 合约/4 个到期日。
 私有/公开 WebSocket（#49c）见 [`OPTIONS_WEBSOCKETS.md`](./docs/options/OPTIONS_WEBSOCKETS.md)：账本 `StreamUserEvents`/`GetUserOverview` 事件流、NATS JetStream KV listen key（进程内 fallback）、BFF fan-out hub 和行情 `/market`/`/public` 别名，不新增 pod 或 CRD。
 现货服务是资产基础，
-也是 ledger-only 下单的参考实现。组件架构、功能清单、复用映射和开放决策见
-[`docs/options/OPTIONS_SYSTEM_DESIGN.md`](./docs/options/OPTIONS_SYSTEM_DESIGN.md) 和
+也是 ledger-only 下单的参考实现。组件架构与 V1 设计见
+[`docs/options/OPTIONS_SYSTEM_DESIGN.md`](./docs/options/OPTIONS_SYSTEM_DESIGN.md)；精简的市场/功能调研摘要和决策 O1–O12 见
 [`docs/options/OPTIONS_SYSTEM_SURVEY.md`](./docs/options/OPTIONS_SYSTEM_SURVEY.md)。
 
 <a name="期权服务"></a>
@@ -119,7 +119,7 @@ call/put 链、合约/标的图表、WebSocket 盘口/成交（BFF 回退）、�
 [交易 UI →](./docs/options/OPTIONS_TRADING_UI.md) ·
 [Binance 兼容 API →](./docs/options/OPTIONS_BINANCE_API.md) ·
 [保证金与卖方杠杆 →](./docs/options/OPTIONS_MARGIN_AND_LEVERAGE.md) ·
-[功能清单、设计原则、复用映射与开放决策 O1–O12 →](./docs/options/OPTIONS_SYSTEM_SURVEY.md)
+[期权调研摘要与决策 O1–O12 →](./docs/options/OPTIONS_SYSTEM_SURVEY.md)
 
 #### 期权组件
 
@@ -301,7 +301,7 @@ python3 scripts/perp-sim.py --bff http://127.0.0.1:24900 \
 - 实验室部署：三投票永续账本（`walSync: true`）、三投票永续引擎 shard、优雅 leader kill/rejoin、
   跨 cell router failover、V1 钱包/仓位/条件单 UI、抵押桥，以及永续状态/指标/探针/SIGTERM 运维路径。
 
-设计：[`docs/perp/PERPETUAL_DESIGN.md`](./docs/perp/PERPETUAL_DESIGN.md) ·
+设计记录：[`docs/perp/PERPETUAL_DESIGN.md`](./docs/perp/PERPETUAL_DESIGN.md)（当前契约：[`perp_ledger/README.md`](./perp_ledger/README.md)） ·
 [规模审计](./docs/perp/PERPETUAL_SCALE_AUDIT.md) ·
 [行业笔记](./docs/perp/PERPETUAL_INDUSTRY_NOTES.md) ·
 [mark price](./docs/perp/MARK_PRICE.md) ·
@@ -370,8 +370,8 @@ maker/taker 手续费。
 ./scripts/test-cluster.sh                # 四节点引擎集群和成员变更演练
 ```
 
-节点、dispatcher 和 ingestor 命令见 [`ledger/README.md`](./ledger/README.md)，设计见
-[`docs/spot/IN_MEMORY_ASSET_MANAGEMENT.md`](./docs/spot/IN_MEMORY_ASSET_MANAGEMENT.md)。
+节点、dispatcher 和 ingestor 命令见 [`ledger/README.md`](./ledger/README.md)，精简后的设计决策见
+[`docs/spot/IN_MEMORY_ASSET_MANAGEMENT.md`](./docs/spot/IN_MEMORY_ASSET_MANAGEMENT.md)（当前契约以 [`ledger/README.md`](./ledger/README.md) 为准）。
 
 ![现货交易终端：订单簿、成交和实时 K 线](./docs/spot/trading-terminal-spot.png)
 
@@ -751,16 +751,16 @@ fsync 模式、1 ms batch linger、1,024-entry payload/purge 设置、async WAL 
 - [期权服务](./options_ledger/README.md) — 账本、合约/风险、权利金与压力保证金、dispatcher/ingestor/bridge、到期结算、API 和命令。
 - [现货服务](./ledger/README.md) — 账户/冻结、order intent/outbox、dispatcher、ingestor、HA、对账和扩展。
 - [永续 V1 MVP](./docs/perp/PERPETUAL_MVP.md) — 一键栈、钱包桥、交易和仓位 walkthrough。
-- [永续设计](./docs/perp/PERPETUAL_DESIGN.md) — 仓位/保证金、mark/funding、liquidation/insurance/ADL、bridge 和开放决策。
+- [永续设计记录](./docs/perp/PERPETUAL_DESIGN.md) — 仓位/保证金、mark/funding、liquidation/insurance/ADL、bridge 和开放决策日志（当前契约：[`perp_ledger/README.md`](./perp_ledger/README.md)）。
 - [永续规模审计](./docs/perp/PERPETUAL_SCALE_AUDIT.md) — 数千 symbol、约 1M 仓位、WAL/快照和分片计算。
 - [永续行业笔记](./docs/perp/PERPETUAL_INDUSTRY_NOTES.md) — Binance/OKX/Bybit/Hyperliquid/dYdX/Deribit 机制和来源。
 - [期权系统设计](./docs/options/OPTIONS_SYSTEM_DESIGN.md) — 下一个产品优先级：组件架构、contract-family supervisor、独立账本、定价/风险、到期结算和阶段门禁。
-- [期权调研](./docs/options/OPTIONS_SYSTEM_SURVEY.md) — 市场调研、功能清单、设计原则、复用映射和开放决策 O1–O12。
+- [期权调研](./docs/options/OPTIONS_SYSTEM_SURVEY.md) — 精简的市场/功能调研、设计原则、复用映射和决策 O1–O12 的结果。
 - [Mark price](./docs/perp/MARK_PRICE.md) — 公式、来源策略、错误码和示例。
 - [Liquidation 与 funding](./docs/perp/LIQUIDATION_AND_FUNDING.md) — auction、ADL、insurance、socialized loss 和 funding sweep。
 - [账本恢复矩阵](./docs/spot/LEDGER_RECOVERY_MATRIX.md) — 崩溃、驱逐、隔离和 resync 场景。
-- [现货账本设计](./docs/spot/IN_MEMORY_ASSET_MANAGEMENT.md) — 冻结、复式记账、方案调研和数据库投影契约。
-- [账本 Raft 实现](./docs/spot/LEDGER_RAFT_IMPLEMENTATION.md) — OpenRaft 复用、gRPC 传输、快照、能力和性能。
+- [现货账本设计](./docs/spot/IN_MEMORY_ASSET_MANAGEMENT.md) — 精简后的设计决策、冻结/复式记账依据、跨 cell 与数据库投影契约和未决项（当前契约：[`ledger/README.md`](./ledger/README.md)）。
+- [账本 Raft 实现](./docs/spot/LEDGER_RAFT_IMPLEMENTATION.md) — 历史蓝图与架构/复用决策（当前契约：[`ledger/README.md`](./ledger/README.md)）。
 - [备份与恢复](./docs/RAFT_BACKUP_RESTORE.md) — 共享演练契约和按服务的状态 digest。
 
 **共享平台**
@@ -779,7 +779,7 @@ fsync 模式、1 ms batch linger、1,024-entry payload/purge 设置、async WAL 
 - [历史 K 线](./docs/HISTORICAL_BARS.md) — TDengine schema、精确 decimal 契约、HA 契约和测量；[交互式 Archify 导出](./docs/historical-bars-tdengine.html) 与 PNG 预览一起签入。
 - [实验室可观测性](./docs/OBSERVABILITY.md) — HPA CPU 的 metrics-server、Prometheus bridge、operator 指标、告警、Grafana dashboard 和 Loki 日志。
 - [Runbook](./docs/RUNBOOK.md) — 集群、升级、迁移和恢复流程。
-- [第三方调研](./docs/THIRD_PARTY_INVESTIGATION.md) — 外部引擎评审。
+- [第三方调研](./docs/THIRD_PARTY_INVESTIGATION.md) — 精简的外部引擎调研：结论、可借鉴经验和防护要点。
 - [TODO](./TODO.md) — 当前优先级和路线图。
 
 ```shell

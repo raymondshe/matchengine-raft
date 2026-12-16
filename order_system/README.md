@@ -6,9 +6,10 @@
 
 A standalone order-entry WebUI for a running `matchengine-raft` node. It runs as a **separate
 process** in `order_system/`; the engine binary is not modified. The product-facing REST/WS map is
-[`docs/API_REFERENCE.md`](../docs/API_REFERENCE.md); this README covers the implementation and demo
-workflow. See
-[`docs/DEMO_ORDER_SYSTEM.md`](../docs/DEMO_ORDER_SYSTEM.md) for the design.
+[`docs/API_REFERENCE.md`](../docs/API_REFERENCE.md); this README covers the current implementation
+and demo workflow. See
+[`docs/DEMO_ORDER_SYSTEM.md`](../docs/DEMO_ORDER_SYSTEM.md) for the condensed historical design
+record (BFF rationale, freeze policy and demo limits).
 
 The demo has two pieces:
 
@@ -344,10 +345,10 @@ JSON order-write routes.
 The demo derives ledger asset ids by hashing the symbol's base/quote codes; a production deployment
 should use the shared asset registry (a later step).
 
-The design and current implementation are in
-[`docs/spot/IN_MEMORY_ASSET_MANAGEMENT.md`](../docs/spot/IN_MEMORY_ASSET_MANAGEMENT.md),
-[`docs/spot/LEDGER_RAFT_IMPLEMENTATION.md`](../docs/spot/LEDGER_RAFT_IMPLEMENTATION.md) and
-[`ledger/README.md`](../ledger/README.md).
+The current implementation contract is [`ledger/README.md`](../ledger/README.md); the condensed
+design decisions and historical blueprint are
+[`docs/spot/IN_MEMORY_ASSET_MANAGEMENT.md`](../docs/spot/IN_MEMORY_ASSET_MANAGEMENT.md) and
+[`docs/spot/LEDGER_RAFT_IMPLEMENTATION.md`](../docs/spot/LEDGER_RAFT_IMPLEMENTATION.md).
 
 ### Borrowed exchange-style REST API
 

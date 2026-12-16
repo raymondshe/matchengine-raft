@@ -84,8 +84,9 @@ metrics. The manager exposes `GET/POST /api/v1/ledger-services`, detail/manifest
 `GET /api/v1/images?ledgerService={name}`, with a **spots** GUI view (`#ledger` remains the stable
 link). `spec.consoleHost` adds an
 Ingress to the embedded ledger console; the operator rolls stale voters followers-first and waits for
-each replacement to become Ready. See [`ledger/README.md`](../ledger/README.md) and
-[`docs/spot/LEDGER_RAFT_IMPLEMENTATION.md`](../docs/spot/LEDGER_RAFT_IMPLEMENTATION.md).
+each replacement to become Ready. See [`ledger/README.md`](../ledger/README.md) for the current
+ledger contract and [`docs/spot/LEDGER_RAFT_IMPLEMENTATION.md`](../docs/spot/LEDGER_RAFT_IMPLEMENTATION.md)
+for the historical blueprint.
 
 ## ♾️ Perpetual ledger service
 
@@ -660,7 +661,7 @@ The operator also drives the engine lifecycle once the workload exists:
   the ledger foundation, BFF multi-ledger path, dispatcher/ingestor, position/margin core, bridge,
   index/mark service, funding producer and liquidation/insurance/ADL. **Options V1 is complete**
   ([design](../docs/options/OPTIONS_SYSTEM_DESIGN.md),
-  [survey](../docs/options/OPTIONS_SYSTEM_SURVEY.md)); #46g's P2 read-budget residual is complete
+  [condensed survey](../docs/options/OPTIONS_SYSTEM_SURVEY.md)); #46g's P2 read-budget residual is complete
   (user-range routing and D19 remain deferred/postponed).
 
 The operator ServiceAccount needs `pods/delete`, PVC list/patch/delete, and CR `patch`/`update` in

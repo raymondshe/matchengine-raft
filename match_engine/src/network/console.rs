@@ -351,9 +351,31 @@ pub async fn js() -> HttpResponse {
     asset("text/javascript; charset=utf-8", APP_JS)
 }
 
+/// Minimal peer probe used by the leader-side log-reversion watcher.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PeerLogTail {
+    pub node_id: MatchEngineNodeId,
+    pub last_log_index: Option<u64>,
+}
+
 /// Returns the local node snapshot.
+///
+/// `?view=log_tail` returns only [`PeerLogTail`] for the periodic leader
+/// reversion probe, avoiding a full console/state-machine snapshot on every
+/// peer poll.
 #[get("/console/api/node")]
-pub async fn node(app: Data<MatchEngineApp>) -> HttpResponse {
+pub async fn node(app: Data<MatchEngineApp>, request: HttpRequest) -> HttpResponse {
+    if request
+        .query_string()
+        .split('&')
+        .any(|pair| pair == "view=log_tail")
+    {
+        let metrics = app.raft.metrics().borrow_watched().clone();
+        return HttpResponse::Ok().json(PeerLogTail {
+            node_id: app.id,
+            last_log_index: metrics.last_log_index,
+        });
+    }
     HttpResponse::Ok().json(collect_node_snapshot(&app).await)
 }
 

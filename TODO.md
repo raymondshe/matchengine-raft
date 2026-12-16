@@ -116,16 +116,17 @@ clearing policy service, PostgreSQL
 projection/reconciliation, asset registry, scoped service authorization (#40a; user-facing
 authorization is postponed), generic batched/streaming RPC and the database-failover drill;
 per-target ingestor leases and the HPA are implemented.
-Design: `docs/spot/IN_MEMORY_ASSET_MANAGEMENT.md`; code plan: `docs/spot/LEDGER_RAFT_IMPLEMENTATION.md`.
+Current spot ledger contract: `ledger/README.md`; condensed design record: `docs/spot/IN_MEMORY_ASSET_MANAGEMENT.md`;
+historical blueprint: `docs/spot/LEDGER_RAFT_IMPLEMENTATION.md`.
 Order-system placement/tuning benchmark: `docs/ORDER_SYSTEM_BENCH.md`.
 Bare-metal 3-node ledger-vs-engine Raft comparison: `docs/RAFT_3NODE_COMPARISON.md`.
-Perpetual/position-management design: `docs/perp/PERPETUAL_DESIGN.md` (#46); D1 is decided
-(separate perp ledger + bridge), D2 is isolated margin v1, D11 is user-range sharding and D18 is
-the durable bridge worker; D3–D10, D12–D17 and D19–D20 are the policy gate. D4/D6/D8 are
-recorded at MVP scope and #46f is complete.
+Perpetual/position-management design record and decision log: `docs/perp/PERPETUAL_DESIGN.md` (#46; current contract:
+`perp_ledger/README.md`); D1 is decided (separate perp ledger + bridge), D2 is isolated margin v1, D11 is user-range
+sharding and D18 is the durable bridge worker; D1, D2, D4, D6, D8, D11, D18 and D21 are decided across the V1 slices
+with #46a policy sign-offs and D19/D3/D5/D7/D9/D10/D12–D17/D20 still tracked by the design gate. #46f is complete.
 Options architecture and V1 design: `docs/options/OPTIONS_SYSTEM_DESIGN.md`; the V1 reference
 example is **QQQ/USD** (100 shares per contract, USD quote), with crypto/USDT using the same model.
-Market survey, feature inventory, design principles, reuse map and open decisions O1–O12:
+Condensed market/feature survey, design principles, reuse map and decisions O1–O12:
 `docs/options/OPTIONS_SYSTEM_SURVEY.md`. Option writing margin/leverage:
 `docs/options/OPTIONS_MARGIN_AND_LEVERAGE.md` (stress IM/MM, cash-secured/margin modes, proposed
 5×/8× caps, liquidation/backstop and insurance pool). API compatibility:
@@ -918,6 +919,16 @@ P0 defect priority; the historical-bar work (#17 active; #2/#3/#16 done in Histo
   `ReadWriteOnce` spool PVC; btcusdt wrote a spool file, rejected a higher fence, restarted, and
   replayed the post-cursor fill. Remaining: PVC quota/eviction behavior and a true two-writer
   split-brain drill.
+- **Market-data audit residuals (2026-11-30 audit, condensed):** the audit is archived in
+  `docs/MARKET_DATA_SYSTEM_AUDIT_2026-11-30.md`; all blockers and substantive correctness findings
+  are remediated. Remaining open residuals are MDS-I09 (market-data Origin/Host/per-IP policy and
+  route allowlist; security gates `#1a/#1c`), MDS-I21 (TDengine Secret/TLS; `#1d`), MDS-I25 (NATS
+  auth/mTLS; `#1d/#18c`), MDS-S01 (REST/TDengine redirect hardening; `#1c`), MDS-S03/S04 (archive
+  durability/trade-ID bounds; `#31`) and the partial MDS-S05 detached transport-source task join.
+  Evidence residuals are the live two-writer split-brain drill above, concurrent live gap/revision
+  writes, archive importer/reconciler (`#17`) and multi-host transport/TLS (`#10/#18c/#1d`);
+  MDS-I23 production CRs must set API CIDR/ports and MDS-SQL10 notices can expire if a writer is
+  stopped longer than KEEP.
 - **Ledger lab (#37):** the lab cell is `LedgerService/ledger-ha`; `ledger-ha.yaml` is the static
   bootstrap fallback and `ledger-ha-lab.yaml` adds OrbStack node/pod access. Current images are
   ledger `arm64-v46` (wire 6), perp ledger `arm64-v23` (wire 8, three voters) and BFF `arm64-v49`.
@@ -929,6 +940,24 @@ P0 defect priority; the historical-bar work (#17 active; #2/#3/#16 done in Histo
   entries there.
 
 ## History
+
+- **2026-12-16 — §2.7 docs consolidation and non-adopted benchmark cleanup.** Condensed the
+  superseded design/review/audit documents while keeping durable decisions, migration contracts,
+  open items and links: `docs/spot/IN_MEMORY_ASSET_MANAGEMENT.md`, `docs/DEMO_ORDER_SYSTEM.md`,
+  `docs/THIRD_PARTY_INVESTIGATION.md`, `docs/perp/PERPETUAL_DESIGN.md`, `docs/AERON_SOLUTION.md`,
+  `docs/spot/LEDGER_RAFT_IMPLEMENTATION.md`, `docs/options/OPTIONS_SYSTEM_SURVEY.md`,
+  `docs/MARKET_DATA_SYSTEM_AUDIT_2026-11-30.md`, `docs/RAFT_REVIEW.md` and `docs/CODE_REVIEW.md`
+  (all current contracts remain in `ledger/README.md`, `perp_ledger/README.md`, `options_ledger/README.md`,
+  `order_system/README.md`, AGENTS and the product READMEs; status/version claims cross-checked and
+  stale statuses fixed in AGENTS/options_ledger README). Removed the two non-adopted book-layout
+  prototype benches plus their `[[bench]]` entries; measured conclusions remain in
+  `docs/PERFORMANCE.md` and the `apply_path`/`book_replay`/`replay_mix` gates are untouched.
+  Updated inbound/outbound links and descriptions across READMEs and product docs, kept all Chinese
+  documentation and synced `README_CN.md`, `docs/zh-CN/PERFORMANCE.md`, `docs/zh-CN/API.md`,
+  `docs/zh-CN/MATCH_RESULTS.md` and `docs/zh-CN/PROJECT_STRUCTURE.md`. Checks: no remaining
+  prototype references outside the audit report; Markdown relative-link scan clean across the
+  repository; `python3 scripts/check-docs.py` and `check-pins.py`; engine bench target check;
+  `git diff --check`.
 
 - **2026-12-16 — #60b TERM-002 options quote freshness and stale_risk recovery (complete).**
   The options ledger now accepts a short's `expected_risk_epoch` inside a bounded

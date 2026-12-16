@@ -48,14 +48,6 @@ name = "book_replay"
 harness = false
 
 [[bench]]
-name = "level_book"
-harness = false
-
-[[bench]]
-name = "sorted_book"
-harness = false
-
-[[bench]]
 name = "apply_path"
 harness = false
 

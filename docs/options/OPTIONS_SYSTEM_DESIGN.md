@@ -29,9 +29,9 @@ supervisors, the S3 LiveContract-driven target catalog, the S4 readiness/add/rem
 (§2.2 and `TODO.md`). The live QQQ chain runs
 82 contracts in one 3-pod family shard. The full comparison is in
 [`OPTIONS_ENGINE_GROUPING.md`](./OPTIONS_ENGINE_GROUPING.md).
-The product survey and
-feature inventory are in [`OPTIONS_SYSTEM_SURVEY.md`](./OPTIONS_SYSTEM_SURVEY.md); this document
-turns the recommended shape into components, data contracts, lifecycle flows and acceptance gates.
+The condensed product survey and
+feature inventory summary are in [`OPTIONS_SYSTEM_SURVEY.md`](./OPTIONS_SYSTEM_SURVEY.md); this document
+owns the component architecture, data contracts, lifecycle flows and acceptance gates.
 
 **Scope:** a centralized, exchange-operated options market on the existing matching-engine,
 spot-ledger, market-data, BFF, terminal and Kubernetes control-plane stack.
@@ -726,8 +726,8 @@ order, not the current working ranks.
 
 ## 9. References
 
-- [`OPTIONS_SYSTEM_SURVEY.md`](./OPTIONS_SYSTEM_SURVEY.md) — market survey, feature inventory,
-  design principles and O1–O12.
+- [`OPTIONS_SYSTEM_SURVEY.md`](./OPTIONS_SYSTEM_SURVEY.md) — condensed market/feature survey,
+  design principles and outcomes of O1–O12.
 - [`../SHARED_COMPONENTS.md`](../SHARED_COMPONENTS.md) — shared platform components.
 - [`../perp/PERPETUAL_DESIGN.md`](../perp/PERPETUAL_DESIGN.md),
   [`../perp/LIQUIDATION_AND_FUNDING.md`](../perp/LIQUIDATION_AND_FUNDING.md) — separate-ledger,

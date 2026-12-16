@@ -56,6 +56,7 @@ Raft 节点间 RPC 仅由 `--http-addr` 端口 + 1000 上的 gRPC 提供；HTTP 
   核心和存储可用时返回 `200`，否则返回 `503`。
 - `GET /ready` - 就绪检查：仅在节点健康且已知集群领导者时返回 `200`；启动、选举或分区期间返回
   `503`。知道领导者的 follower 可服务读请求，写请求仍需发送给领导者。
+- `GET /pretrade/status` - 交易前诊断：始终返回 `200`，包含已应用的 `symbol_config`、`symbol_locked`、挂单/止损计数、`sequence`、健康/领导者/恢复标记以及阻止 `ready` 的 `reasons`；它是客户端 provisioning helper 的探针（`/ready` 仍是运维门禁）。
 - `GET /read-policy/status` - 当前 leader 读策略及各读路径的 lease/ReadIndex 计数
 - `GET /admission/status` - 每节点写入准入上限及当前/峰值/准入/拒绝计数
 - `GET /console/` - 内置运维控制台（HTML/CSS/JS），无需构建步骤或外部资源；当前 `BASE/QUOTE` symbol 作为醒目标题
@@ -64,6 +65,8 @@ Raft 节点间 RPC 仅由 `--http-addr` 端口 + 1000 上的 gRPC 提供；HTTP 
 - `POST /console/api/actions/transfer-leader` - 优雅领导者切换（仅领导者）
 - `POST /console/api/actions/elect` - 尽力而为的本地 Pre-Vote 选举请求
 - `POST /console/api/actions/snapshot` - 触发本地快照
+- `POST /console/api/actions/purge-log` - 清理本节点截至快照覆盖索引的日志
+- `POST /console/api/actions/runtime-config` - 切换节点本地 OpenRaft 运行时开关
 - `GET /console/api/actions` - 最近的内存操作记录
 
 控制台操作要求 `X-Console-Action: 1` 请求头，并在进程内串行执行。控制台继承内部 HTTP
@@ -74,19 +77,22 @@ Raft 节点间 RPC 仅由 `--http-addr` 端口 + 1000 上的 gRPC 提供；HTTP 
 - `POST /write` - 通过 Raft 提交 `Place`、`Cancel`、`Amend`、`PurgeExpired` 或 `ConfigureSymbol` 请求。
   订单/变更请求返回分配的 `market_seq`（`Place` 同时是订单序列号），并携带该条目的首批事件（上限 512）。
   `ConfigureSymbol` 返回状态字符串，拒绝时使用 `error` 字段，不消耗市场序列号。`Place` 支持可选的
-  `client_order_id`，用于幂等重试。`/write` 也接受 `Batch { requests }` 信封；`/write_batch` 则以裸
-  JSON 数组接收同样的请求。
+  `client_order_id`，`Cancel`/`Amend` 支持可选的 `client_request_id`，用于幂等重试（共享同一命名空间）。
+  `/write` 也接受 `Batch { requests }` 信封；`/write_batch` 则以裸 JSON 数组接收同样的请求。
 - `POST /write_batch` - 将 1–128 个非嵌套请求放入一个 Raft entry；响应中的 `batch` 数组逐项返回结果，
   事件序号在整个 entry 内连续。
 - `/write` 和 `/write_batch` 共享每节点在途准入上限（默认 **1,024** 个请求）。达到上限时返回
   `429 Too Many Requests`，客户端应退避重试。上限按请求计数，不按订单计数，因此一个 128 单批次
   只占一个名额。约 1,024 个并发客户端且需要更紧尾延迟时可降到 `512`；`--max-inflight-writes 0`
   可关闭拒绝；`GET /admission/status` 报告上限、当前在途、峰值、准入和拒绝总数。
+  `MATCHENGINE_HTTP_WRITES=0` 拒绝两条 JSON 写路由上的订单变更，但保留 `ConfigureSymbol` 供
+  provisioning 使用；订单入口改走 gRPC `MatchEngineApi`。
 - `POST /read` - 从本地状态机读取（可能读到旧值）
 - `POST /linearizable_read` - 线性一致性读；请求必须到达领导者
 - `POST /follower_read` - 从领导者获取 fresh linearizer 后在本地完成的线性一致性读；不在 follower 缓存 linearizer（旧值可能漏掉已完成的写），但复用单个进程级 HTTP client
-- `POST /events` - 分页读取复制的撮合事件日志（`after`、`limit`、`wait_ms`）；线性一致，仅领导者，支持长轮询
+- `POST /events` - 分页读取复制的撮合事件日志（`after`、`limit`、`wait_ms`）；线性一致，仅领导者，支持长轮询。`wait_ms > 0` 的请求占用一个 `--max-inflight-event-waits` 长轮询名额（默认 **1,024**，`0` 关闭限制），满额返回 `429`；`wait_ms = 0` 的普通页不占名额
 - `GET /events/status` - 保留事件窗口、淘汰计数和保留上限
+- `GET /events/admission` - 长轮询准入计数（上限、在途、峰值、准入、拒绝）
 
 #### 读一致性与 lease read
 
@@ -103,7 +109,7 @@ Raft 节点间 RPC 仅由 `--http-addr` 端口 + 1000 上的 gRPC 提供；HTTP 
 Lease 与 local-lease read 假设节点间**时钟漂移有界**。使用 NTP 或 PTP；除非部署能保证 leader
 lease 不会超过实际领导权，否则设置 `--read-policy read_index`。local-lease 缓存命中可能越过尚未
 完成的写请求；需要读到某次写结果的客户端应先等待写响应。客户端重试是 **at-least-once**：需要
-去重的写请求应设置 `client_order_id`，复制的提交映射会返回原始 sequence 和事件。下游事件消费者
+去重的写请求应设置 `client_order_id`（`Place`）或 `client_request_id`（`Cancel`/`Amend`），复制的共享提交映射会返回原始 sequence 和事件。下游事件消费者
 应保证幂等：从 `(log_index, ordinal)` 恢复并按 `event_id` 去重；local-lease read 不改变这两个
 契约。状态端点按读路径报告 `lease_attempts`、`lease_hits`、`lease_fallbacks`、
 `lease_failures`、`read_index_attempts` 和 `read_index_failures`。
@@ -115,8 +121,9 @@ lease 不会超过实际领导权，否则设置 `--read-policy read_index`。lo
 ```rust
 pub enum MatchEngineRequest {
     Place { order: Order, client_order_id: Option<String> },
-    Cancel { order: Order },
-    Amend { order: Order, price: Option<Fixed>, volume: Option<Fixed> },
+    Cancel { order: Order, client_request_id: Option<String> },
+    Amend { order: Order, price: Option<Fixed>, volume: Option<Fixed>,
+            client_request_id: Option<String> },
     PurgeExpired { now_ms: u64, day_close_ms: Option<u64> },
     ConfigureSymbol { config: SymbolConfig },
     Batch { requests: Vec<MatchEngineRequest> },
@@ -135,9 +142,9 @@ pub struct MatchEngineResponse {
 每个订单/变更请求消耗一个 `market_seq`；`Place` 同时把它作为订单序列号，`ConfigureSymbol` 不消耗。
 响应最多携带 512 个事件，完整批次从 `/events` 读取。成交事件携带 `quote_volume`、`volume_unit`、
 `taker_fee`/`taker_fee_asset` 和 `maker_fee`/`maker_fee_asset`；行情 `TRADE` 与成交 `LIFECYCLE`
-记录也包含相同字段（wire v6）。`client_order_id` 可选，只影响 `Place`：同一 id 重试返回原序列号和
-事件，不会重复下单。长度必须为 1–128 字节，字符集为 `[A-Za-z0-9._:-]`；空字符串会被拒绝，
-不需要幂等时请省略该字段。
+记录也包含相同字段（wire v7）。`client_order_id`（`Place`）与 `client_request_id`（`Cancel`/`Amend`）
+可选并共享同一幂等命名空间：同一 key 重试返回原 sequence 和事件，不会重复下单或变更。长度必须为
+1–128 字节，字符集为 `[A-Za-z0-9._:-]`；空字符串会被拒绝，不需要幂等时请省略该字段。
 
 `/write_batch` 在一个 `apply` 调用中按顺序执行子请求，后一项能看到前一项的结果；每项保留自己的
 序列号和事件，所有事件共享该 entry 的日志索引且序号连续。单项被拒绝不会中止整个批次。空批次、
@@ -187,8 +194,30 @@ pub struct MatchEngineResponse {
 吃单方按吃单费率收费，挂单方按挂单费率收费；费用按 18 位小数向零截断。名义金额或费用超出支持的定点范围时
 会通过 `error` 返回 `notional_overflow`、`taker_fee_overflow`、`maker_fee_overflow` 等错误码。
 存在错误码时对应数值字段为 `0`，因此只有错误码缺失时零才是真实值；Rust 消费方可使用
-`MatchResult`/`MatchEvent` 的 `exact_*` 访问器。为保持 snapshot v10/wire v6 契约，未改为可空字段。
+`MatchResult`/`MatchEvent` 的 `exact_*` 访问器。为保持 snapshot v11/wire v7 契约，未改为可空字段。
 引擎只记录费用，不维护余额：订单系统冻结交易资产，清算系统从冻结资产中扣费。
+
+### Provisioning helper 与交易前就绪
+
+`MatchEngineClient` 提供标准的 provisioning 流程：
+
+```rust
+let config = SymbolConfig::new(7, 2, 2)?;
+let status = client.provision_symbol(config.clone()).await??;
+assert_eq!(config, status.symbol_config);
+
+// 等待节点健康、已恢复、有 leader、未锁定且订单簿为空。
+let ready = client
+    .wait_for_pretrade_ready(&config, Duration::from_secs(15))
+    .await??;
+assert!(ready.ready);
+```
+
+`provision_symbol` 在本地校验配置，拒绝已锁定 symbol 或非空订单簿，仅当已应用配置不同时才写入
+`ConfigureSymbol`，随后校验已应用配置。`wait_for_pretrade_ready` 轮询 `GET /pretrade/status`：
+配置不匹配立即失败，传输错误和 `ready == false` 在超时前重试；两者与 `write`/`write_batch` 一样
+返回外层传输错误和内层应用错误。`GET /pretrade/status` 只读本节点；启用下单前请把客户端指向 leader
+（或让写路径转发）。
 
 法币、稳定币、加密货币、ETF 和股票等标的的 base/quote 数量语义与按资产扣费已实现。
 ETF/股票 base 的费用始终以 quote 资产结算；加密货币和法币对法币（FX）默认使用收到资产，
@@ -212,8 +241,8 @@ ETF/股票 base 的费用始终以 quote 资产结算；加密货币和法币对
 - `sequence` 由引擎在应用时分配；后续撤单/改单必须使用返回的序列号。簿上订单键为
   `(方向, 当前价格, sequence)`，停在场外的止损单为 `(方向, sequence)`。`Place` 中客户端发送的
   `sequence` 会被忽略。
-- `client_order_id` 仅用于 `Place` 幂等，保留最近 262,144 次提交；窗口内重试返回原序列号和事件，
-  被淘汰后重试会变成新订单。它从不用于定位挂单。
+- `client_order_id`（`Place`）与 `client_request_id`（`Cancel`/`Amend`）用于幂等，共享并保留最近
+  262,144 次提交；窗口内重试返回原序列号和事件，被淘汰后重试会变成新请求。它们从不用于定位挂单。
 
 `Cancel` 或 `Amend` 的键找不到挂单时，仍会消耗一个 `market_seq`，并产生原因为 `order_not_found`
 的 `rejected` 事件。`/write` 仍返回 `200`，因为请求已经提交；权威结果是事件而不是 HTTP 状态码。

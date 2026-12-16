@@ -52,7 +52,6 @@ use crate::network::grpc::MAX_MESSAGE_SIZE;
 use crate::network::grpc::SNAPSHOT_CHANNEL_SIZE;
 use crate::network::grpc::SNAPSHOT_CHUNK_SIZE;
 use crate::network::grpc::SNAPSHOT_CHUNK_SIZE_MAX;
-use crate::network::grpc::STREAM_APPEND_CHANNEL_SIZE;
 use crate::network::grpc::decode;
 use crate::network::grpc::encode;
 use crate::network::grpc::metrics::TransportMetrics;
@@ -539,29 +538,27 @@ where
             self.metrics.record_stream(heartbeat);
             let metrics = self.metrics.clone();
 
-            let (tx, rx) = mpsc::channel::<AppendRequest>(STREAM_APPEND_CHANNEL_SIZE);
-
             // Only time out a wait that has a request behind it. `soft_ttl` is one
             // heartbeat interval, and the heartbeat worker polls for the first
-            // response without waiting for the feeder to send, so an unconditional
-            // timer would fire on an otherwise healthy stream. With no request in
-            // flight the HTTP/2 keep-alive (see `make_channel`) bounds the wait.
+            // response without waiting for the stream to yield a request, so an
+            // unconditional timer would fire on an otherwise healthy stream. With
+            // no request in flight the HTTP/2 keep-alive (see `make_channel`)
+            // bounds the wait.
             let inflight = Arc::new(AtomicUsize::new(0));
             let inflight_feed = inflight.clone();
-
-            // The request stream is independent of the response stream: without
-            // this task the client would alternate send/recv and lose pipelining.
-            tokio::spawn(async move {
+            let metrics_feed = metrics.clone();
+            // Map the caller's request stream directly into tonic's request
+            // stream. The previous implementation spawned a task and allocated an
+            // mpsc channel for every call; heartbeats open one call every 500 ms,
+            // so that task/channel churn dominated idle leaders.
+            let request_stream = async_stream::stream! {
                 let mut input = input;
                 while let Some(req) = input.next().await {
                     match encode(&req) {
                         Ok(payload) => {
                             inflight_feed.fetch_add(1, Ordering::SeqCst);
-                            metrics.record_append_request(heartbeat);
-                            if tx.send(AppendRequest { payload }).await.is_err() {
-                                inflight_feed.fetch_sub(1, Ordering::SeqCst);
-                                break;
-                            }
+                            metrics_feed.record_append_request(heartbeat);
+                            yield AppendRequest { payload };
                         }
                         Err(e) => {
                             tracing::error!(%e, "failed to encode streamed AppendEntries");
@@ -569,9 +566,9 @@ where
                         }
                     }
                 }
-            });
+            };
 
-            let response = tokio::time::timeout(ttl, client.append_stream(ReceiverStream::new(rx)))
+            let response = tokio::time::timeout(ttl, client.append_stream(request_stream))
                 .await
                 .map_err(|_| {
                     RPCError::Timeout(Timeout {

@@ -111,17 +111,25 @@ async fn run_publisher(
 ) {
     let request_subject = format!("{prefix}.snapshot.request");
     let mut backoff = Duration::from_secs(1);
+    // Keep followers idle: a leader-only feed publishes nothing until a
+    // takeover snapshot arrives, so do not open a NATS connection, subscribe or
+    // run a flush timer on a replica that has never had a frame to publish.
+    let mut pending = match frames.recv().await {
+        Some(frame) => Some(frame),
+        None => return,
+    };
     loop {
-        let client = match async_nats::connect(&url).await {
-            Ok(client) => {
-                backoff = Duration::from_secs(1);
-                client
-            }
-            Err(error) => {
-                tracing::warn!(%url, %error, "NATS connect failed; retrying");
-                tokio::time::sleep(backoff).await;
-                backoff = (backoff * 2).min(Duration::from_secs(30));
-                continue;
+        let client = loop {
+            match async_nats::connect(&url).await {
+                Ok(client) => {
+                    backoff = Duration::from_secs(1);
+                    break client;
+                }
+                Err(error) => {
+                    tracing::warn!(%url, %error, "NATS connect failed; retrying");
+                    tokio::time::sleep(backoff).await;
+                    backoff = (backoff * 2).min(Duration::from_secs(30));
+                }
             }
         };
         tracing::info!(%url, %prefix, "NATS market-data publisher connected");
@@ -133,9 +141,16 @@ async fn run_publisher(
                 None
             }
         };
-        let mut flush = tokio::time::interval(Duration::from_millis(100));
-        flush.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        if let Some((stream, payload)) = pending.take() {
+            let subject = format!("{prefix}.{stream}");
+            if let Err(error) = client.publish(subject, payload.into()).await {
+                tracing::warn!(stream, %error, "NATS publish failed");
+            }
+        }
 
+        // `async_nats` writes each published command from its connection task;
+        // no periodic `Client::flush` is needed while idle. Waking every 100 ms
+        // to flush cost each engine process measurable CPU with no traffic.
         loop {
             tokio::select! {
                 frame = frames.recv() => {
@@ -165,11 +180,6 @@ async fn run_publisher(
                         Err(error) => {
                             tracing::warn!(%error, "discarding malformed NATS snapshot request");
                         }
-                    }
-                }
-                _ = flush.tick() => {
-                    if let Err(error) = client.flush().await {
-                        tracing::warn!(%error, "NATS flush failed");
                     }
                 }
             }

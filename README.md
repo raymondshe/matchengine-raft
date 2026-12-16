@@ -86,9 +86,9 @@ WebSocket surface (#49c) is in
 fallback, a BFF fan-out hub and market-data `/market`/`/public` aliases, with no new
 pod or CRD. The spot service is the balance-owning foundation and the
 reference implementation of ledger-only order entry. See the
-[options system design](./docs/options/OPTIONS_SYSTEM_DESIGN.md) and
-[survey](./docs/options/OPTIONS_SYSTEM_SURVEY.md) for the component architecture, feature inventory,
-reuse map and open decisions.
+[options system design](./docs/options/OPTIONS_SYSTEM_DESIGN.md) for the component architecture and
+V1 design, and the [options survey](./docs/options/OPTIONS_SYSTEM_SURVEY.md) for the condensed
+market/feature survey summary and decisions O1–O12.
 
 <a name="options-service"></a>
 ### 📈 Options — ledger, pricing, control plane and terminal
@@ -143,7 +143,7 @@ margin are deliberately later phases.
 [Trading UI →](./docs/options/OPTIONS_TRADING_UI.md) ·
 [Binance-compatible API →](./docs/options/OPTIONS_BINANCE_API.md) ·
 [Margin and writing leverage →](./docs/options/OPTIONS_MARGIN_AND_LEVERAGE.md) ·
-[Survey, feature inventory and open decisions O1–O12 →](./docs/options/OPTIONS_SYSTEM_SURVEY.md)
+[Options survey summary and decisions O1–O12 →](./docs/options/OPTIONS_SYSTEM_SURVEY.md)
 
 #### Options components
 
@@ -345,7 +345,7 @@ list and command reference.
   graceful leader kill/rejoin, cross-cell router failover, the V1 wallet/positions/conditional UI,
   the collateral bridge and the perp status/metrics/probe/SIGTERM operations path.
 
-Design: [`docs/perp/PERPETUAL_DESIGN.md`](./docs/perp/PERPETUAL_DESIGN.md) ·
+Design record: [`docs/perp/PERPETUAL_DESIGN.md`](./docs/perp/PERPETUAL_DESIGN.md) (current contract: [`perp_ledger/README.md`](./perp_ledger/README.md)) ·
 [scale audit](./docs/perp/PERPETUAL_SCALE_AUDIT.md) ·
 [industry notes](./docs/perp/PERPETUAL_INDUSTRY_NOTES.md) ·
 [mark price](./docs/perp/MARK_PRICE.md) ·
@@ -420,7 +420,7 @@ authority. [Open the interactive diagram](./docs/order-clearing-engine.html).*
 ```
 
 See [`ledger/README.md`](./ledger/README.md) for the node, dispatcher and ingestor commands, and
-[`docs/spot/IN_MEMORY_ASSET_MANAGEMENT.md`](./docs/spot/IN_MEMORY_ASSET_MANAGEMENT.md) for the design.
+[`docs/spot/IN_MEMORY_ASSET_MANAGEMENT.md`](./docs/spot/IN_MEMORY_ASSET_MANAGEMENT.md) for the condensed design decisions (current contract: [`ledger/README.md`](./ledger/README.md)).
 
 ![Spot trading terminal with order book, trade tape and live candles](./docs/spot/trading-terminal-spot.png)
 
@@ -850,16 +850,16 @@ are in [`docs/OBSERVABILITY.md`](./docs/OBSERVABILITY.md).
 - [Options service](./options_ledger/README.md) — ledger, contracts/risk, premium and stress margin, dispatcher/ingestor/bridge, expiry settlement, API and commands.
 - [Spot service](./ledger/README.md) — accounts/holds, order intent/outbox, dispatcher, ingestor, HA, reconcile and scaling.
 - [Perpetual V1 MVP](./docs/perp/PERPETUAL_MVP.md) — one-command stack, wallet bridge, trade and position walkthrough.
-- [Perpetual design](./docs/perp/PERPETUAL_DESIGN.md) — position/margin, mark/funding, liquidation/insurance/ADL, bridge and open decisions.
+- [Perpetual design record](./docs/perp/PERPETUAL_DESIGN.md) — position/margin, mark/funding, liquidation/insurance/ADL, bridge and the open decision log (current contract: [`perp_ledger/README.md`](./perp_ledger/README.md)).
 - [Perpetual scale audit](./docs/perp/PERPETUAL_SCALE_AUDIT.md) — thousands of symbols, ~1M positions, WAL/snapshot and sharding math.
 - [Perpetual industry notes](./docs/perp/PERPETUAL_INDUSTRY_NOTES.md) — Binance/OKX/Bybit/Hyperliquid/dYdX/Deribit mechanics and sources.
 - [Options system design](./docs/options/OPTIONS_SYSTEM_DESIGN.md) — V1 component architecture, contract-family supervisor, separate ledger, pricing/risk, expiry settlement and phased gates.
-- [Options survey](./docs/options/OPTIONS_SYSTEM_SURVEY.md) — market survey, feature inventory, design principles, reuse map and open decisions O1–O12.
+- [Options survey](./docs/options/OPTIONS_SYSTEM_SURVEY.md) — condensed market/feature survey, design principles, reuse map and outcomes of decisions O1–O12.
 - [Mark price](./docs/perp/MARK_PRICE.md) — formula, source policy, error codes and worked example.
 - [Liquidation and funding](./docs/perp/LIQUIDATION_AND_FUNDING.md) — auction, ADL, insurance, socialized loss and funding sweeps.
 - [Ledger recovery matrix](./docs/spot/LEDGER_RECOVERY_MATRIX.md) — crash, eviction, quarantine and resync scenarios.
-- [Spot ledger design](./docs/spot/IN_MEMORY_ASSET_MANAGEMENT.md) — holds, double-entry postings, the solution survey and the database projection contract.
-- [Ledger Raft implementation](./docs/spot/LEDGER_RAFT_IMPLEMENTATION.md) — OpenRaft reuse, gRPC transport, snapshots, capabilities and performance.
+- [Spot ledger design](./docs/spot/IN_MEMORY_ASSET_MANAGEMENT.md) — condensed design decisions, holds/double-entry rationale, cross-cell and database-projection contracts and open items (current contract: [`ledger/README.md`](./ledger/README.md)).
+- [Ledger Raft implementation](./docs/spot/LEDGER_RAFT_IMPLEMENTATION.md) — historical blueprint and architecture/reuse decisions (current contract: [`ledger/README.md`](./ledger/README.md)).
 - [Ledger scale design](./docs/LEDGER_SCALE_DESIGN.md) — shared spot/perp #43 storage and partitioning design, sizing, cross-cell settlement and the Archify diagram; implementation deferred.
 - [Backup and restore](./docs/RAFT_BACKUP_RESTORE.md) — the shared drill contract and per-service state digests.
 
@@ -879,7 +879,7 @@ are in [`docs/OBSERVABILITY.md`](./docs/OBSERVABILITY.md).
 - [Historical bars](./docs/HISTORICAL_BARS.md) — TDengine schema, exact-decimal contract, HA contract and measurements; the [interactive Archify export](./docs/historical-bars-tdengine.html) is checked in beside its PNG preview.
 - [Lab observability](./docs/OBSERVABILITY.md) — metrics-server for HPA CPU, Prometheus bridge, operator metrics, alerts, Grafana dashboard and Loki log shipping.
 - [Runbook](./docs/RUNBOOK.md) — cluster, upgrade, migration and recovery procedures.
-- [Third-party investigations](./docs/THIRD_PARTY_INVESTIGATION.md) — external engine reviews.
+- [Third-party investigations](./docs/THIRD_PARTY_INVESTIGATION.md) — condensed external-engine survey: verdicts, transferable lessons and guardrails.
 - [TODO](./TODO.md) — current priorities and roadmap.
 
 ```shell

@@ -94,9 +94,9 @@ The live QQQ reference cell lists the full **82-contract** `qqq-261225` chain (s
 - [Options pricer/risk service](../../options_ledger/README.md) — the `options-pricer` service:
   Black-Scholes marks, bid/ask IV, Greeks, per-expiry/right surface, the QQQ/USD stress checkpoint,
   source quorum/staleness/move guards, NATS mark view and the bounded `/v1/chain` read model.
-- [Options system survey](OPTIONS_SYSTEM_SURVEY.md) — market survey, feature inventory, design
-  principles, architecture options, reuse map, data model, expiry/settlement, margin/risk, open
-  decisions O1–O12, phased plan and sources.
+- [Options system survey](OPTIONS_SYSTEM_SURVEY.md) — condensed market/feature survey, design
+  principles, architecture/reuse decisions, outcomes of decisions O1–O12 and the historical phased
+  plan with current status (design owned by [`OPTIONS_SYSTEM_DESIGN.md`](./OPTIONS_SYSTEM_DESIGN.md)).
 - [Options system architecture and V1 design](OPTIONS_SYSTEM_DESIGN.md) — component architecture,
   contract-family supervisor (reusing the spot supervisor mode; one existing engine per
   contract), dynamic market-data registration, separate options ledger, pricing/risk, expiry

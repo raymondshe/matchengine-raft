@@ -20,9 +20,10 @@ hidden iceberg reserve and be maintained on partial fills, full removals, iceber
 cancels, amendments and snapshot restore — the same stale-derived-state risk the external reviews
 warn about. Add an `assert_matches`-style full recomputation to `OrderBook` if it is attempted.
 
-Measurable with `read_e2e` (`/read orderbook_depth:20`) and the depth case in `level_book` /
-`sorted_book`, but those benches use one order per level; a deep same-price fixture is needed to show
-the win.
+Measurable with `read_e2e` (`/read orderbook_depth:20`) and the depth case of the earlier
+per-level/sorted-vector prototype benchmarks (the prototype bench files were removed; their measured
+conclusions remain in [`PERFORMANCE.md`](./PERFORMANCE.md)). Those benches used one order per level,
+so a deep same-price fixture is needed to show the win.
 
 ### F6 — Per-fill tree descent and large struct copies
 

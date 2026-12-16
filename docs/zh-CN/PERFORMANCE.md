@@ -52,7 +52,7 @@
 | 异步 WAL | 存储 6.6x，但 e2e 18.3k vs 17.3k（噪声） | 关闭；请求路径无收益 |
 | 10ms fsync | 7,374 writes/s，p99 2.2-3.0ms | 不采用：被两种方案同时压制 |
 | 100ms fsync | 9,495 vs 9,648 writes/s；仍有损且无四投票者保护 | 不选；仅在接受 100ms 丢失窗口且有 4 投票者时使用 |
-| 每价位 bucket | sweep 1.84x/cancel 3.31x，但稀疏 amend 0.75x/BBO advance 0.87x | 保留当前订单簿；仅原型 |
+| 每价位 bucket | sweep 2.00x / deep cancel 3.27x / amend 2.28–2.74x / BBO query 6.09x；但稀疏 amend 0.88x、depth 0.94x | 保留当前订单簿；原型基准已移除，实测结论保留在英文性能文档 |
 | Arena 分配器（`bumpalo`） | 外部评审中单操作延迟差 79-88% | 保留内联缓冲；不采用 |
 | 高负载全量 `/read orderbook_orders` | p99 134ms，峰值 RSS 1.49GiB | 用 `orderbook_depth:N`，全量读不要放热路径 |
 | 无界行情队列 | 2M fills/s 过载测试依赖丢弃 + GAP | 保留 8,192 有界队列 |
@@ -301,7 +301,7 @@ lease 结果，因为原始 alpha.37 `ReadPolicy::LeaseRead` 基线仍经过 Raf
 - 快照安装不再在内存中缓冲整个接收体：chunk 写入快照目录下的 `snapshot-staging-*`，受 256 MiB 的 `MAX_SNAPSHOT_BYTES` 限制，并在安装前校验长度/CRC。postcard 解码仍需要一块连续体和内存中的状态机。
 - 一个进程/集群只交易一个标的；多标的需要横向部署多个实例。
 
-## 数据格式`Order` 的价格/数量、`last_trade_price`、撮合事件、深度/BBO/spread、JSONL 行情和 wire v6 均使用精确的 18 位定点整数。快照 **v10** 和 wire **v6** 是相对旧版本的破坏性变更，升级时请重建数据目录。每个进程/集群只支持一个标的，`SymbolConfig` 已复制并在交易开始后锁定。18 位 BTC 分析、微基准和迁移记录见
+## 数据格式`Order` 的价格/数量、`last_trade_price`、撮合事件、深度/BBO/spread、JSONL 行情和 wire v7 均使用精确的 18 位定点整数。快照 **v11** 和 wire **v7** 是相对旧版本的破坏性变更，升级时请重建数据目录。每个进程/集群只支持一个标的，`SymbolConfig` 已复制并在交易开始后锁定。18 位 BTC 分析、微基准和迁移记录见
 [`docs/DECIMAL.md`](../DECIMAL.md)。
 
 已知差距与路线图统一记录在 [`TODO.md`](../../TODO.md)。

@@ -34,8 +34,6 @@ cargo bench --bench p0_bench -- duplicate|read|read-page|snapshot  # P0 lock/sca
 cargo bench --bench book_replay   # book-only sweeps, deep cancels and BBO advances
 cargo bench --bench book_replay -- --matrix  # occupancy scenario matrix: static/normal/wide-swing/flash-crash
 cargo bench --bench replay_mix    # realistic add/cancel/amend/stop/iceberg replay with per-op percentiles
-cargo bench --bench level_book    # per-level bucket prototype vs the current book
-cargo bench --bench sorted_book   # sorted-vector price ladder vs the current book (book-only)
 cargo bench --bench apply_path    # apply-path heap allocations per applied entry
 cargo bench --bench apply_path -- --check   # exact allocation regression gate
 cargo bench --bench book_replay -- --check  # loose warm p50/p99 gate
@@ -60,8 +58,8 @@ its scope.
 | `book_replay` | `OrderBook` only: 100-level and single-level sweeps, deep cancels, BBO advancement and static BBO queries; clone/eviction outside the timed window | HTTP, Raft, WAL/snapshots, market-data feed, event construction, fees | Closed-loop, in-process; one pristine book per round | `Instant` per round; best-of-5 repeats, warm p50/p99, interleaved cold p50/p99 after a 64 MiB eviction sweep | 5-14% run-to-run; cold adds ~8-22%; 1k/20k cases differ in tree depth, not just order count |
 | `book_replay --matrix` | Four calibrated standing-book shapes (static 20.9k orders/60 levels to flash-crash 240/210) with a 50k-op steady-state mix: 45% add, 43% cancel, 10% amend, 2% taker | HTTP, Raft, WAL/snapshots, market-data feed, event construction, fees, occupancy sampling in the timed pass | Closed-loop, in-process; 10 whole-replay trials per shape; initial book and fixture cloned outside the timer | `Instant` per whole replay; median, population stddev and CV; occupancy sampled every 64 ops in a separate untimed pass | Static CV 2-7% across runs; the other shapes are below 3%; not the external 2M-message flow |
 | `replay_mix` | Deterministic 100,000-operation `OrderBook` stream: limit adds, icebergs, parked stops, cancels, amendments and market takers, with maker/taker fees on every order; whole-replay and per-operation timings | HTTP, Raft, WAL/snapshots, market-data feed, event construction, symbol/tick validation | Closed-loop, in-process; fixture generated at startup, book rebuilt per round | `Instant` per operation for the per-kind table; 20 whole-replay warm rounds plus 20 interleaved cold rounds after a 64 MiB eviction sweep | Four runs; whole-replay warm p50 within 5%, per-operation p50 within ~30%; p99 and max are host-noise sensitive |
-| `level_book` | Prototype per-level buckets plus the current `OrderBook`: match sweeps, deep cancels, sparse/dense amends, depth, BBO queries and BBO advancement; plain limit orders only; clone/eviction outside the timed window | Stops, icebergs, GTD expiry, validation, events, depth journal, market-data feed, fees beyond `MatchResult` construction | Closed-loop, in-process; paired current/prototype books | `Instant` per round; best-of-5 repeats, warm p50/p99, interleaved cold p50/p99 after a 64 MiB eviction sweep | 5-10% run-to-run, BBO-query ratio 4.9-5.6x; sparse one-order-per-level cases are the prototype's worst case |
-| `sorted_book` | Bench-only sorted-vector price ladder plus the current `OrderBook`: match sweeps, deep cancels, same-price/price-move amends, depth, BBO queries and BBO advancement; plain limit orders only; clone/eviction outside the timed window | Stops, icebergs, GTD expiry, validation, events, depth journal, market-data feed, fees beyond `MatchResult` construction; no production adoption | Closed-loop, in-process; paired current/sorted books | `Instant` per round; best-of-5 repeats, warm p50/p99, interleaved cold p50/p99 after a 64 MiB eviction sweep | Four runs: match/cancel/amend-volume wins stable in direction but 2.24-2.46x on cancel/amend; price-move amend and BBO advance regress consistently; BBO-query win reflects the prototype's cached BBO |
+| Per-level bucket prototype (removed after the experiment) | Bench-only per-level buckets plus the current `OrderBook`: match sweeps, deep cancels, sparse/dense amends, depth, BBO queries and BBO advancement; plain limit orders only; clone/eviction outside the timed window | Stops, icebergs, GTD expiry, validation, events, depth journal, market-data feed, fees beyond `MatchResult` construction | Closed-loop, in-process; paired current/prototype books | `Instant` per round; best-of-5 repeats, warm p50/p99, interleaved cold p50/p99 after a 64 MiB eviction sweep | 5-10% run-to-run, BBO-query ratio 4.9-5.6x; sparse one-order-per-level cases are the prototype's worst case |
+| Sorted-vector prototype (removed after the experiment) | Bench-only sorted-vector price ladder plus the current `OrderBook`: match sweeps, deep cancels, same-price/price-move amends, depth, BBO queries and BBO advancement; plain limit orders only; clone/eviction outside the timed window | Stops, icebergs, GTD expiry, validation, events, depth journal, market-data feed, fees beyond `MatchResult` construction; no production adoption | Closed-loop, in-process; paired current/sorted books | `Instant` per round; best-of-5 repeats, warm p50/p99, interleaved cold p50/p99 after a 64 MiB eviction sweep | Four runs: match/cancel/amend-volume wins stable in direction but 2.24-2.46x on cancel/amend; price-move amend and BBO advance regress consistently; BBO-query win reflects the prototype's cached BBO |
 | `apply_path` | `StateMachineStore::apply` only: blank, rest, cancel, fill and 128-request batch workloads; a counting global allocator reports heap calls and requested bytes | HTTP, Raft, WAL, snapshots, market-data tap, event-log reads, response serialization | Closed-loop, direct apply; 50k entries or 1k batches per workload | Counting allocator; per-entry averages | Requested bytes include realloc churn and are not a live-memory high-water mark |
 | `e2e` `/write` | HTTP decode/validation, Raft proposal/commit, WAL append + `sync_data`, apply, response serialization | Cross-node replication, external client network beyond loopback | Sequential and concurrent bursts are closed-loop; `--duration --clients` is closed-loop; `--rate` is fixed-rate open-loop with an absolute schedule | `Instant` per request; p50/p95/p99/max; open-loop also reports dispatch lag and service latency | Medians/percentiles; runtime A/B uses four alternating runs, the 2026-11-06 rerun uses three; open-loop tails include generator scheduling |
 | `e2e` `/write_batch` | Same as `/write`, with 1–128 requests per Raft entry and one WAL fsync per entry | Same as `/write` | 200 sequential batches per size; 100 concurrent 32-order batches | `Instant` per batch | Medians of three runs per size; batch latency includes payload/apply growth |
@@ -189,9 +187,9 @@ per-order estimates and should not be compared directly across processes.
 | `p0_bench snapshot` | 171 MiB | 100k-order book plus snapshot capture/encode/write buffers |
 
 The `p0_bench read` peak is a warning about large `/read` responses, not a per-order book cost.
-`level_book` runs the current book and the prototype in one process, so its RSS is not a
-per-design A/B; measure each design in a dedicated process before using memory as an adoption
-criterion. For per-order sizing, use the workload's own measured RSS delta or a dedicated
+The removed per-level bucket prototype ran the current book and the prototype in one process, so its
+RSS was not a per-design A/B; measure each design in a dedicated process before using memory as an
+adoption criterion. For per-order sizing, use the workload's own measured RSS delta or a dedicated
 allocation profile; do not infer it from these whole-process peaks.
 
 The bounded read path (#43b) caps a page at `MAX_ORDER_READ_PAGE = 200` and exposes
@@ -405,9 +403,10 @@ stops and amendments are single tree insertions and stay sub-microsecond at p99.
 
 ## Per-level bucket prototype (2026-11-04, rerun 2026-11-10)
 
-`cargo bench --bench level_book` compares a bench-only prototype with `OrderBook` on the same
-workloads. The prototype keeps one `Vec<Option<Order>>` per price level, a `head` cursor for the
-consumed prefix, a sequence-keyed location index for cancel/amend and cached best bid/ask prices.
+The bench-only prototype was removed after the experiment; the measurements and adoption decision
+are retained here. It compared a per-level bucket layout with `OrderBook` on the same workloads. The
+prototype keeps one `Vec<Option<Order>>` per price level, a `head` cursor for the consumed prefix, a
+sequence-keyed location index for cancel/amend and cached best bid/ask prices.
 The index uses an identity hasher for the monotonic `u64` sequence keys; the standard SipHash
 variant was also tried and made the sparse cases below slower.
 
@@ -453,9 +452,9 @@ leaderboard alone.
 
 ## Sorted-vector price ladder A/B (2026-11-10)
 
-`cargo bench --bench sorted_book` is a second **book-only prototype** experiment. It keeps price
-levels in a sorted `Vec<(price, Level)>`, uses binary search for lookup and `Vec::insert` /
-`Vec::remove` for level creation/removal, and caches the BBO. The per-level order vector, sequence
+A second **book-only prototype** experiment (also removed after measurement; results retained here)
+kept price levels in a sorted `Vec<(price, Level)>`, used binary search for lookup and `Vec::insert` /
+`Vec::remove` for level creation/removal, and cached the BBO. The per-level order vector, sequence
 index and verification workload match the per-level bucket prototype, so this isolates the price
 ladder. It covers plain limit orders only and is not production code.
 
@@ -2037,7 +2036,7 @@ already covered by design, two are traps, and the measurement discipline transfe
 
 | Their optimization | Their measurement | Our status | Verdict |
 |---|---|---|---|
-| Flat array + bitmap instead of `BTreeMap` | 7.8x-318x at depth 100-1000 | Prototyped as per-level buckets (`level_book`): 2.00x sweep, 3.27x deep cancel, 2.28x/2.74x amend, 6.09x BBO query, 1.04x BBO advance; 0.88x sparse amend and 0.94x depth | Do not adopt wholesale: the sparse case still loses, the prototype is plain-limit only, and no 3-node/real-sink run exists |
+| Flat array + bitmap instead of `BTreeMap` | 7.8x-318x at depth 100-1000 | Prototyped as per-level buckets (bench removed; results above): 2.00x sweep, 3.27x deep cancel, 2.28x/2.74x amend, 6.09x BBO query, 1.04x BBO advance; 0.88x sparse amend and 0.94x depth | Do not adopt wholesale: the sparse case still loses, the prototype is plain-limit only, and no 3-node/real-sink run exists |
 | Cached best-bid/ask index | `bbo` 354 ns -> 0.88 ns | BBO already reads the tree edges: ~3.0 ms per 1M queries; the prototype's cached BBO is 6.1x against that and 1.04x on advance | Skip the production change; the prototype keeps the cache only |
 | `Vec` order index keyed by per-book sequential ids | 1.7-1.8x after removing SipHash | No secondary index exists here: a resting order is identified by `(side, price, sequence)`, which is also its tree key, and the sequence is dense and per book by construction | Already better; no action |
 | Store the index-in-level so cancel needs no intra-level scan | Their stated next win | No intra-level `Vec` to scan; cancel is one tree remove | Already better; a prerequisite only if the bucket layout lands |
@@ -2058,9 +2057,10 @@ The measurement rules transferred regardless of layout and are now implemented:
   is enforced by `match_engine/benches/bench_support`: clone before `Instant::now()`, drop after the duration is
   recorded, and a 64 MiB eviction sweep between clone and op for the cold rows. The tables label
   warm and cold separately.
-- **Percentiles, not just best-of-5.** `book_replay` and `level_book` report warm p50/p99 over every
-  per-round sample and keep best-of-5 for continuity. The 1k-ask sweep's p99 is 2.0x its p50 while
-  best-of-5 sits on the p50, which is exactly the tail a regression gate needs to see.
+- **Percentiles, not just best-of-5.** `book_replay` reports warm p50/p99 over every per-round sample
+  and keeps best-of-5 for continuity (the removed per-level prototype followed the same rule). The
+  1k-ask sweep's p99 is 2.0x its p50 while best-of-5 sits on the p50, which is exactly the tail a
+  regression gate needs to see.
 - **A realistic-mix replay is now implemented.** They treat ITCH replay as the only
   production-like signal because it carries a real add/cancel/modify mix. `cargo bench --bench
   replay_mix` replays a deterministic 100,000-operation add/cancel/amend/stop/iceberg/taker
