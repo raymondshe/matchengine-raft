@@ -166,6 +166,24 @@ pub struct HistoryConfig {
     pub repair_window_secs: u64,
     /// Re-append open gap notices at this cadence so they outlive `KEEP`.
     pub gap_refresh_secs: u64,
+    /// Per-query TDengine deadline. A timed-out request counts toward the
+    /// store circuit breaker so a stalled database cannot pin writer tasks.
+    pub query_timeout_ms: u64,
+    /// Initial circuit-breaker open/retry delay; doubles up to `retry_max_ms`.
+    pub retry_ms: u64,
+    /// Maximum circuit-breaker backoff delay.
+    pub retry_max_ms: u64,
+    /// Consecutive transient TDengine failures before the breaker opens.
+    pub failure_threshold: u32,
+    /// SQL rows fetched per bounded gap audit page.
+    pub gap_page_limit: usize,
+    /// Closed gap audit rows older than this are pruned; open gaps are kept.
+    pub gap_retention_days: u64,
+    /// How often the writer compacts `bar_state` to one current row/symbol.
+    pub state_prune_interval_secs: u64,
+    /// Maximum accepted delay between observed event time and durable sealed
+    /// finality before history readiness reports degraded.
+    pub max_seal_lag_secs: u64,
     /// Opt-in single-writer coordination. A non-empty prefix creates one
     /// Kubernetes Lease per symbol (`<prefix>-<symbol>`).
     pub lease_name_prefix: Option<String>,
@@ -210,6 +228,14 @@ impl Default for HistoryConfig {
             spool_days: 7,
             repair_window_secs: 3_600,
             gap_refresh_secs: 86_400,
+            query_timeout_ms: 5_000,
+            retry_ms: 500,
+            retry_max_ms: 30_000,
+            failure_threshold: 3,
+            gap_page_limit: 512,
+            gap_retention_days: 30,
+            state_prune_interval_secs: 300,
+            max_seal_lag_secs: 120,
             lease_name_prefix: None,
             lease_namespace: "default".to_string(),
             lease_identity: String::new(),

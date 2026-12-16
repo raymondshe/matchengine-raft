@@ -19,10 +19,16 @@ export function patchDeskStateOrder(
   const sequence = Number(report.i);
   if (!Number.isFinite(sequence) || sequence <= 0) return current;
   const previous = report.prev == null ? null : Number(report.prev);
-  const terminal = ["FILLED", "CANCELED", "CANCELLED", "EXPIRED", "REJECTED"].includes(
+  const rejected = report.x === "REJECTED" || report.X === "REJECTED";
+  const terminal = ["FILLED", "CANCELED", "CANCELLED", "EXPIRED"].includes(
     report.X,
   );
   const creating = ["NEW", "REPLACED", "AMENDMENT"].includes(report.x);
+  if (rejected) {
+    // A rejected cancel/amend leaves the resting order unchanged; a rejected
+    // placement has no row yet. Never remove an existing order for a rejection.
+    return current;
+  }
   const patchOrders = (items: DeskOrderEntry[], allowCreate: boolean) => {
     const existing = items.find(
       (entry) =>

@@ -206,6 +206,8 @@ omitted; options fill the derivation/expiry blocks.
     "settlement": "USD",
     "tick": "0.01",
     "lot": "1",
+    "price_decimals": 2,
+    "quantity_decimals": 0,
     "min_order": "1",
     "max_order": "1000",
     "multiplier": "100",
@@ -310,7 +312,7 @@ omitted; options fill the derivation/expiry blocks.
 | `contract_id` | Stable public ID. A new strike/expiry/right or changed deliverable is a new ID; never reuse a retired ID |
 | `generation` | Increments when the engine data directory or sequence space is reset |
 | `contract_hash` | Hash of canonicalized `terms`; the operator's projection uses it as the reconcile terms-changed gate (a changed hash patches the spec; equal hashes compare only placement/feed/grouping metadata) |
-| `terms` | Immutable for the life of the contract; validated against the ledger spec and the engine `ConfigureSymbol` |
+| `terms` | Immutable for the life of the contract; validated against the ledger spec and the engine `ConfigureSymbol`. `tick`/`lot` are the order-book increments; `priceDecimals`/`quantityDecimals` are the canonical symbol-level display/acceptance accuracy, propagated into `MarketDataRegistration` (`price_decimals`/`price_tick`/`quantity_decimals`/`quantity_step`), the order-system target catalog, `/info`, exchangeInfo and the terminal (so BTC perp prices render at 2 decimals instead of raw 18-digit wire values) |
 | `engine` | Placement/leader/release view; not an order-book source. `packing` is `dedicated` or `supervisor`; `members` is the per-contract three-voter member set (pod + child HTTP/Raft ports) so the BFF/dispatcher/ingestor can follow the contract leader without a per-contract leader Service. |
 | `feed` | Feed registration identity and readiness; the full registration document remains in `MarketDataRegistration` |
 | `ledger` | Options ledger cell, target/contract id. Spot/perp remain `None` (reserved; #53f) |

@@ -20,16 +20,31 @@ test("spot and perp symbols use the BFF target id and feed name", () => {
     group: "",
     market_data: true,
     market_data_symbol: "gbpusd",
+    price_decimals: null,
+    price_tick: null,
+    quantity_decimals: null,
+    quantity_step: null,
+    quote_decimals: null,
   });
   const perp = perpTarget({
     symbol: "BTCUSDT-PERP",
     targetId: "btcusdt-perp",
     phase: "trading",
     marketDataSymbol: "btcusdt-perp",
+    priceDecimals: 2,
+    priceTick: "0.01",
+    quantityDecimals: 4,
+    quantityStep: "0.0001",
+    quoteDecimals: 6,
   });
   assert.equal(perp.id, "btcusdt-perp");
   assert.equal(perp.product, "perpetual");
   assert.equal(perp.phase, "trading");
+  assert.equal(perp.price_decimals, 2);
+  assert.equal(perp.price_tick, "0.01");
+  assert.equal(perp.quantity_decimals, 4);
+  assert.equal(perp.quantity_step, "0.0001");
+  assert.equal(perp.quote_decimals, 6);
 });
 
 test("spot fallback derives the lowercase target from the Binance symbol", () => {

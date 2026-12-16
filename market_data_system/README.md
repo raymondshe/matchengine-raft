@@ -431,16 +431,26 @@ the same deterministic content. Use these signals:
 
 - `GET /health` — `200` means the critical tasks (feed, history writer/spool/REST, HTTP) are
   alive. `503` means a task exited or the process is failing closed; Kubernetes should restart it.
-  Do not use `/ready` as a liveness probe.
+  Do not use `/ready` as a liveness probe. With history enabled the body also carries a `history`
+  block (TDengine breaker state, writer lag, dropped-event/row counters, `ready`/`degraded`); a
+  TDengine outage keeps liveness `200`, reports `status: "degraded"` and keeps the writer spooling
+  rather than crash-looping the pod.
 - `GET /ready` — `200` means every configured/discovered symbol has accepted a snapshot for its
-  current source generation, has a fresh heartbeat and has no sticky semantic error. A `503` pod
-  must be drained from the load balancer; the other replicas keep serving.
+  current source generation, has a fresh heartbeat and has no sticky semantic error, and (with
+  history) TDengine is reachable and the writer has no blocked/input-incomplete windows, dropped
+  trade events or seal lag beyond `--history-max-seal-lag-secs`. The response includes the same
+  `history` readiness block. A `503` pod must be drained from the load balancer; the other
+  replicas keep serving.
 - `GET /metrics` — JSON. The global counters are per-instance; the `symbols.<symbol>` object is
   the replica-comparable state:
   - `ready`, `snapshot_seen`, `source_ready`, `depth_stale`, `source_generation`;
   - `last_ts_ms` and `event_watermark_ms` (the same applied frame should produce the same values);
   - `streams` and `subscribers` for the same client subscription set;
-  - `history` when the writer/history tier is enabled.
+  - `history` when the writer/history tier is enabled: `store` breaker counters
+    (`circuit_open`, `consecutive_failures`, `rejected`, `timed_out`, `total_failures`,
+    `last_error`, `query_timeout_ms`), writer summary (`lagging_symbols`, `blocked_windows`,
+    `pending_rows`, `input_incomplete_symbols`, `max_seal_lag_ms`), and `dropped_events`,
+    `watermark_drops`, `dropped_rows`, `recovered_windows`, `gaps_detected`.
 
 A quick diff across two pods:
 
@@ -476,8 +486,13 @@ Diagnosis:
   snapshot; expected during recovery, not indefinitely.
 - `slow_closes`, rising `queue_bytes`/`queue_depth` or `broadcast_lag` — a slow consumer is
   accumulating queued frames; inspect the connection and the conflation settings.
-- `history_lagging_symbols`, `history_blocked_windows`, `history_gaps_detected` and
-  `/history/status` — history writer lag or gaps; this does not stop live WS delivery.
+- `history_lagging_symbols`, `history_blocked_windows`, `history_gaps_detected`,
+  `history_dropped_events` (real trade-tap drops), `history_watermark_drops` (advisory coalescing,
+  not data loss), `history_dropped_rows`, `history_recovered_windows` and `/history/status` —
+  history writer lag or gaps; this does not stop live WS delivery. The top-level `history` object
+  reports the TDengine breaker: queries time out at `--tdengine-query-timeout-ms`, the breaker
+  opens after `--tdengine-failure-threshold` transient failures and backs off exponentially from
+  `--tdengine-retry-ms` to `--tdengine-retry-max-ms`.
 
 The deterministic parity proof is
 `cargo test --manifest-path market_data_system/Cargo.toml --test parity`: two instances receive
@@ -711,11 +726,27 @@ is strict, rollup source probes are range-local and return `503` on failure, who
 return `410` from verified `KEEP`, and a row outside `DECIMAL(38,18)` is quarantined without
 blocking valid siblings. A jump between trade log positions is **not** treated as lost input
 (non-trade Raft entries are normal); only a GAP frame, a typed source-loss/decode signal or a
-dropped history-tap event marks the symbol incomplete. Plain writer lag writes no durable gap.
-Startup and `/history/status` (including read-only replicas) load durable open gaps and hold
+dropped trade event marks the symbol incomplete. Dropped advisory watermarks are counted separately
+in `history_watermark_drops` and never create input-loss gaps. Plain writer lag writes no durable
+gap. Startup and `/history/status` (including read-only replicas) load durable open gaps through
+bounded `LIMIT` pages (reconciliation probes at most a small batch of symbols per tick) and hold
 finality while any remain; only an exact sealed-window rewrite closes a local late-window or poison
-gap, so an input-loss range stays open until an explicit exact repair. A failed REST gap close is
-retried on the next poll while the gap stays open. On startup the writer reconciles `bar_state.first_ts`
+gap, so an input-loss range stays open until an explicit exact repair. Degenerate loss
+notices no wider than 1 µs (legacy `0..1 µs` and same-watermark washed-out `feed input lost` rows)
+are ignored, and initial discovery after a restart resumes durable history without a self-inflicted
+discovery gap. Ingest validation rejects non-positive OHLC prices and negative volumes before SQL
+construction, and `/klines` never fabricates zero-priced pre-listing candles (quiet windows only
+carry a previous close once a real row exists). A failed REST gap close is
+retried on the next poll while the gap stays open. The writer writes a `bar_state` row only when
+its values change (not every second for idle symbols), compacts `bar_state` to its newest row per
+symbol on `--history-state-prune-interval-secs`, and prunes closed gap notices older than
+`--history-gap-retention-days` (open-gap symbols are skipped so a hole cannot be deleted). Each
+TDengine query has a `--tdengine-query-timeout-ms` deadline; transient errors open a shared circuit
+breaker after `--tdengine-failure-threshold` failures with exponential backoff
+(`--tdengine-retry-ms`..`--tdengine-retry-max-ms`), so an overloaded store is not hammered by every
+symbol each second. While the breaker is open trades keep landing in the local spool; rows evicted
+from the bounded in-memory queue are recorded as rewind windows and re-derived exactly from the
+spool once the store recovers. On startup the writer reconciles `bar_state.first_ts`
 with the oldest stored `1s` bar, so a legacy checkpoint seeded from a later observed trade cannot
 make pre-restart history look pre-listing. The retention probe reads
 `information_schema.ins_databases.keep` with the reserved column backtick-quoted. Run

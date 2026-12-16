@@ -475,6 +475,22 @@ Flags actually wired in the current code (the table above is the full design voc
 | `--history-rest-tail-poll-secs` | `60` | Backfill cadence |
 | `--history-rest-tail-weight-per-min` | `750` | 25% of the published 6000/min request-weight ceiling |
 | `--history-rest-tail-page-limit` | `1000` | Rows per klines page |
+| `--tdengine-query-timeout-ms` | `5000` | Per-query TDengine deadline |
+| `--tdengine-retry-ms`, `--tdengine-retry-max-ms` | `500` / `30000` | Circuit-breaker initial/backoff ceiling |
+| `--tdengine-failure-threshold` | `3` | Consecutive transient failures before opening the breaker |
+| `--history-gap-page-limit` | `512` | Rows per paginated `bar_gaps` query |
+| `--history-gap-retention-days` | `30` | Closed gap audit retention (open gaps are never pruned) |
+| `--history-state-prune-interval-secs` | `300` | `bar_state` compaction cadence |
+| `--history-max-seal-lag-secs` | `120` | History readiness seal-lag bound |
+
+The TDengine client is wrapped in one shared circuit breaker per process: transient failures
+(HTTP 5xx/429, transport/timeout errors, TDengine SQL errors such as code 1850 "Query memory
+exhausted") open the circuit after `--tdengine-failure-threshold` consecutive failures and back off
+exponentially from `--tdengine-retry-ms` to `--tdengine-retry-max-ms`; while open, queries fail
+fast and do not reach TDengine, and one half-open probe closes the circuit on success. Startup
+`ping` gets bounded retries via `sql_retry`, and the writer retries pending/spooled rows on its
+tick cadence. Deterministic schema/legacy-column errors (for example code 9730/`Invalid column
+name`) do not open the breaker and still reach the migration fallback.
 
 ### 4.7 TDengine as the shared store
 
@@ -1316,11 +1332,15 @@ The `CAST` columns are the exactness boundary (§7.2); no other read path decode
 
 ### 7.5 State, gaps and audit
 
-- **`bar_state`** — one current row per symbol, read with `LAST_ROW`. It carries the event-time
-  watermark, the first stored bar, the global revision counter, the repair floor, the last applied
-  trade id and the writer epoch. The writer updates it after each seal and on startup.
-  `last_ord` is a TDengine `INT`: the persisted cursor is clamped to `i32::MAX`, so a blocked
-  window at ordinal `0` cannot write an out-of-range value that makes the row unreadable.
+- **`bar_state`** — one current row per symbol, carrying the event-time watermark, the first stored
+  bar, the global revision counter, the repair floor, the last applied trade id and the writer
+  epoch. The writer records the last written fingerprint and only appends a row when the values
+  change (idle symbols do not write one row per second); a separate maintenance task compacts
+  `bar_state` to the newest row per symbol every `--history-state-prune-interval-secs` (bounded
+  batches, eight symbols per second), which keeps the stable to one current row per symbol rather
+  than millions of historical checkpoints. `last_ord` is a TDengine `INT`: the persisted cursor is
+  clamped to `i32::MAX`, so a blocked window at ordinal `0` cannot write an out-of-range value that
+  makes the row unreadable.
 - **`bar_gaps`** — append-only and keyed by the time the gap was **noticed**, not by the gap's own
   window: TDengine deletes rows older than `KEEP`, and an unrepaired 2025 hole must not disappear
   from the table in 2035 merely because its bars aged out. `gap_start`/`gap_end` carry the missing
@@ -1328,13 +1348,20 @@ The `CAST` columns are the exactness boundary (§7.2); no other read path decode
   loss or a legacy row), and `reason`/`detail` distinguish local re-derivation, feed loss and
   import/REST misses. A gap is closed by a successful repair, which writes a `bar_revisions` record
   for every repaired bar and then appends a second row with the same `(i, gap_start)`, a newer `ts`
-  and `open=false` — the record of the hole survives the repair. Gaps are rare, so the reader loads
-  the symbol's rows and reduces them by `(i, gap_start)` (newest `ts` wins); there is no online
-  aggregate to get wrong. Every independent source loss is appended as its own range, so repairing
-  the first cannot clear a later one. Only an exact **sealed-window** rewrite closes a repairable
-  local gap (late-window or poison repair); a multi-window input-loss range stays open until an
-  explicit exact repair. If a REST close fails after its rows are durable, the close is queued and
-  retried on the next poll while the gap remains open (fail-closed).
+  and `open=false` — the record of the hole survives the repair. Reads are paginated with
+  `LIMIT --history-gap-page-limit` and a `ts <` cursor, then reduced newest-first by
+  `(i, gap_start)` so each query stays bounded; a single-tick reconciliation batch probes at most a
+  few symbols instead of fanning out across the whole catalogue. Degenerate loss notices no
+  wider than `1 µs` (the legacy `0..1 µs` row and same-watermark `feed input lost` artifacts from
+  dropped advisory watermarks) are ignored. Initial discovery after a restart resumes durable
+  history without recording a self-inflicted discovery gap; a symbol that genuinely arrives later
+  still records one. Closed notices older than
+  `--history-gap-retention-days` are pruned per symbol in bounded batches; symbols with an open gap
+  are skipped so an unrepaired hole cannot be deleted. Every independent source loss is appended as
+  its own range, so repairing the first cannot clear a later one. Only an exact **sealed-window**
+  rewrite closes a repairable local gap (late-window or poison repair); a multi-window input-loss
+  range stays open until an explicit exact repair. If a REST close fails after its rows are durable,
+  the close is queued and retried on the next poll while the gap remains open (fail-closed).
 - **`bar_revisions`** — append-only audit. `old_json`/`new_json` are canonical serializations of the
   full bar, so a disputed value can be reconstructed exactly without a second table. TDengine has
   no unique constraint beyond the timestamp, so retry idempotence is explicit: the writer first
@@ -1597,7 +1624,11 @@ source-loss/decode signal, or a dropped history-tap event marks inputs incomplet
 loss is written as an open range that is deliberately never exactly one materialized window wide;
 the writer closes an open gap only when the exact **sealed** window is durably rewritten (a
 late-window or poison repair, including one loaded after restart), so a loss range stays open
-until an exact repair closes it. Startup loads every open gap and `/history/status` re-reads the
+until an exact repair closes it. Ingest validation rejects non-positive OHLC prices and negative
+volumes before any SQL is built (the row is quarantined as `bar_decimal_rejected_total`), so a bad
+engine frame can never land as a negative historical bar. `/klines` and `/bars` never fabricate
+zero-priced pre-listing candles: dense quiet windows only carry a previous close once a real row is
+known. Startup loads every open gap and `/history/status` re-reads the
 durable gap table (including on a read-only replica) and reports `input_incomplete`,
 `open_gap_count` and `open_gaps`; any open gap holds `authoritative_finality`. Finality is also held
 while the durable frontier (the persisted per-interval cursor) is behind the observed event
@@ -1752,7 +1783,7 @@ or 60 `1m` rows — a single-digit-millisecond query.
 
 | Failure | Detection | Behaviour |
 |---|---|---|
-| TDengine unreachable | connect/query timeout | The writer keeps spooling trades, retries with backoff, `/ready=false`; readers return `503` with `Retry-After`; new WS subscribes are refused, existing live frames continue for the current window |
+| TDengine unreachable / query memory exhausted | Per-query timeout or transient SQL/HTTP failure; breaker opens after threshold | The writer keeps spooling trades and retries pending/rewound rows with exponential breaker backoff; `/health` stays `200` with `status: degraded` and `/ready` is `503`; readers return `503` with `Retry-After`; new WS subscribes are refused, existing live frames continue for the current window |
 | Write timeout after commit | Client timeout, unknown outcome | Retry the same idempotent upsert; the second write is a no-op in value terms |
 | Partial multi-subtable insert | Statement error on one group | One statement per subtable, so only the failed group is retried; the succeeded groups are not repeated |
 | Vgroup leader election | `Redirect`/`NotReady` from the connector | Connector retries; at most one failed query; no data loss (Raft) |
@@ -1785,15 +1816,24 @@ or 60 `1m` rows — a single-digit-millisecond query.
   `bar_db_query_latency_seconds` (histogram), `bar_db_queue_depth`, `bar_db_queue_full_total`,
   `bar_decimal_rejected_total`, `bar_gap_windows` (gauge), `bar_upsert_rows_total`.
 
-`GET /health` is liveness plus the TDengine connection and schema check. `GET /ready` requires:
-feed freshness within `--feed-timeout-secs` (writer and WS-serving readers), seal lag under
-`--max-seal-lag-secs`, TDengine reachable, schema version matching, and no gap overlapping now.
-`GET /info` advertises the symbol catalogue, interval set, retention window, the `since` repair
-floor, `sealed_through`, and `schema: 1` — the client's contract probe.
+`GET /health` is liveness plus the TDengine connection and schema check. It stays HTTP `200` while
+critical tasks run so a TDengine outage does not crash-loop the writer (which keeps spooling), but
+the body reports `status: "degraded"` and a `history` block when the breaker is open or writer lag,
+blocked windows, input-incomplete symbols, dropped trade events or seal lag beyond
+`--history-max-seal-lag-secs` degrade history. `GET /ready` requires: feed freshness within
+`--feed-timeout-secs` (writer and WS-serving readers), seal lag under `--history-max-seal-lag-secs`,
+TDengine reachable (breaker closed) and schema version matching, and, for a writer, no blocked or
+input-incomplete windows and no dropped trade events; its `history` block mirrors `/health` and
+`/metrics`. `GET /info` advertises the symbol catalogue, interval set, retention window, the `since`
+repair floor, `sealed_through`, and `schema: 1` — the client's contract probe.
 
-A single failed TDengine query does not flap `/ready`; the service degrades after
-`--tdengine-query-timeout-ms` consecutive failures. The distinction matters because vgroup leader
-elections are expected and short.
+A single failed TDengine query does not immediately flap `/ready`: the breaker opens after
+`--tdengine-failure-threshold` consecutive transient failures (default 3), backs off exponentially
+(`--tdengine-retry-ms`..`--tdengine-retry-max-ms`), admits one half-open probe and closes on
+success. The distinction matters because vgroup leader elections are expected and short. While the
+breaker is open, live frames, feeds and the local trade spool continue; pending rows remain queued
+up to the memory bound and rows evicted beyond it are recorded for exact spool re-derivation
+(`history_recovered_windows`), so recovery does not lose bars silently.
 
 ## 15. Security and operations
 

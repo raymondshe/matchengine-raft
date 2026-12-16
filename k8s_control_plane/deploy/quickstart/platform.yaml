@@ -58,7 +58,7 @@ spec:
   cell: quickstart
   environment: lab
   class: Dedicated
-  image: matchengine-raft:0.0.35
+  image: matchengine-raft:0.0.37
   replicas: 3
   httpWrites: false
   defaultProcessResources:
@@ -152,7 +152,7 @@ spec:
   cell: quickstart
   environment: lab
   class: Dedicated
-  image: matchengine-raft:0.0.35
+  image: matchengine-raft:0.0.37
   replicas: 3
   httpWrites: false
   defaultProcessResources:
@@ -1313,7 +1313,7 @@ spec:
   cell: quickstart
   environment: lab
   class: Packed
-  image: matchengine-raft:0.0.35
+  image: matchengine-raft:0.0.37
   replicas: 3
   # The catalog name follows <target>-<expiry-date>; the workload name stays
   # `quick-options` so the StatefulSet, Services and PVCs created for this
@@ -2094,7 +2094,7 @@ metadata:
   namespace: match-quickstart
 spec:
   cell: quickstart
-  image: matchengine-marketdata:0.0.35
+  image: matchengine-marketdata:0.0.37
   history:
     url: http://tdengine.match-quickstart.svc.cluster.local:6041
     database: market_bars
@@ -2171,7 +2171,7 @@ metadata:
   namespace: match-quickstart
 spec:
   cell: quickstart
-  image: matchengine-ledger:0.0.35
+  image: matchengine-ledger:0.0.37
   release:
     wireVersion: 6
     snapshotVersion: 7
@@ -2196,10 +2196,10 @@ spec:
   resources:
     requests:
       cpu: 50m
-      memory: 128Mi
+      memory: 256Mi
     limits:
       cpu: 500m
-      memory: 512Mi
+      memory: 1Gi
   paused: false
 ---
 apiVersion: matching.io/v1
@@ -2209,7 +2209,7 @@ metadata:
   namespace: match-quickstart
 spec:
   cell: quickstart
-  image: matchengine-perp-ledger:0.0.35
+  image: matchengine-perp-ledger:0.0.37
   release:
     wireVersion: 8
     snapshotVersion: 8
@@ -2258,10 +2258,10 @@ spec:
   resources:
     requests:
       cpu: 50m
-      memory: 96Mi
+      memory: 512Mi
     limits:
       cpu: 500m
-      memory: 384Mi
+      memory: 2Gi
   paused: false
 ---
 apiVersion: matching.io/v1
@@ -2271,7 +2271,7 @@ metadata:
   namespace: match-quickstart
 spec:
   cell: quickstart
-  image: matchengine-options-ledger:0.0.35
+  image: matchengine-options-ledger:0.0.37
   replicas: 1
   storage:
     className: local-path
@@ -2488,7 +2488,7 @@ metadata:
   namespace: match-quickstart
 spec:
   cell: quickstart
-  image: matchengine-order-system:0.0.35
+  image: matchengine-order-system:0.0.37
   port: 24300
   replicas: 1
   requireLedger: true
@@ -2566,7 +2566,7 @@ spec:
           type: RuntimeDefault
       containers:
         - name: terminal
-          image: matchengine-trading-terminal:0.0.35
+          image: matchengine-trading-terminal:0.0.37
           imagePullPolicy: IfNotPresent
           ports:
             - name: http
@@ -2665,7 +2665,7 @@ spec:
           type: RuntimeDefault
       containers:
         - name: mark
-          image: matchengine-perp-ledger:0.0.35
+          image: matchengine-perp-ledger:0.0.37
           imagePullPolicy: IfNotPresent
           command: ["/usr/local/bin/perp-mark"]
           args:
@@ -2768,7 +2768,7 @@ spec:
           type: RuntimeDefault
       containers:
         - name: funding
-          image: matchengine-perp-ledger:0.0.35
+          image: matchengine-perp-ledger:0.0.37
           imagePullPolicy: IfNotPresent
           command: ["/usr/local/bin/perp-funding"]
           args:
@@ -2836,7 +2836,7 @@ spec:
           type: RuntimeDefault
       containers:
         - name: liquidator
-          image: matchengine-perp-ledger:0.0.35
+          image: matchengine-perp-ledger:0.0.37
           imagePullPolicy: IfNotPresent
           command: ["/usr/local/bin/perp-liquidator"]
           args:
@@ -3110,7 +3110,7 @@ spec:
           type: RuntimeDefault
       containers:
         - name: pricer
-          image: matchengine-options-ledger:0.0.35
+          image: matchengine-options-ledger:0.0.37
           imagePullPolicy: IfNotPresent
           command: ["/usr/local/bin/options-pricer"]
           args:
@@ -3287,7 +3287,7 @@ spec:
           type: RuntimeDefault
       containers:
         - name: seed
-          image: matchengine-ledger:0.0.35
+          image: matchengine-ledger:0.0.37
           imagePullPolicy: IfNotPresent
           command: ["/bin/sh", "-c"]
           args:

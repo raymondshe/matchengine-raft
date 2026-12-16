@@ -37,10 +37,7 @@ use crate::types::AccountView;
 use crate::types::BridgeTransferView;
 use crate::types::LedgerCommand;
 use crate::types::OrderId;
-use crate::types::OrderView;
-use crate::types::OutboxRecord;
 use crate::types::TargetId;
-use crate::wire;
 use crate::wire::decode_command;
 use crate::wire::decode_value;
 use crate::wire::encode_response;
@@ -1260,28 +1257,6 @@ pub async fn spawn_at(
         shutdown: shutdown_tx,
         join,
     })
-}
-
-/// Decodes an `AccountResponse` payload (used by the test/client helpers).
-pub fn decode_account(bytes: &[u8]) -> Result<AccountView, wire::WireError> {
-    decode_value(bytes)
-}
-
-/// Decodes a `GetOrder` payload.
-pub fn decode_order(bytes: &[u8]) -> Result<Option<OrderView>, wire::WireError> {
-    decode_value(bytes)
-}
-
-/// Decodes a `PendingOutbox` payload.
-pub fn decode_outbox(bytes: &[u8]) -> Result<Vec<OutboxRecord>, wire::WireError> {
-    decode_value(bytes)
-}
-
-/// Decodes a `GetCursor` payload.
-pub fn decode_cursor(
-    bytes: &[u8],
-) -> Result<Option<matchengine_raft::match_result::EventId>, wire::WireError> {
-    decode_value(bytes)
 }
 
 #[cfg(test)]

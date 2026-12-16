@@ -367,7 +367,7 @@ function OrdersTable({
               <tr key={order.id}>
                 <td
                   className="mono"
-                  title={`ledger contract ${order.contract}`}
+                  title={`contract ${order.contract}`}
                 >
                   {contractSymbol(chain, order.contract, symbolFor)}
                 </td>

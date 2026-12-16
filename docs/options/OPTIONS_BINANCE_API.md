@@ -505,6 +505,7 @@ Additive extension fields: `marginMode`, `leverage`, `initialMargin`, `maintenan
 | `selfTradePreventionMode` | no | `NONE`, `EXPIRE_TAKER`, `EXPIRE_MAKER`, `EXPIRE_BOTH` |
 | `leverage` | no | **extension**; 1..policy cap |
 | `marginMode` | no | **extension**; `CASH_SECURED` or `MARGIN` |
+| `expectedRiskEpoch` | no | **extension**; quoted risk epoch; a short accepts it within 5 checkpoint epochs of the current epoch (`risk_stale` otherwise) |
 
 ```json
 {
@@ -539,8 +540,9 @@ Additive extension fields: `marginMode`, `leverage`, `initialMargin`, `maintenan
 Order flow:
 
 1. Verify key/signature, contract status, precision, `reduceOnly`, STP and margin.
-2. For `SELL`, call `QuoteOptionMargin` with the requested leverage/margin mode; reject with
-   `-2010` + `reason` if stale/insufficient/over cap.
+2. For `SELL`, call `QuoteOptionMargin` with the requested leverage/margin mode; the ledger
+   recomputes the quote at apply and accepts an `expectedRiskEpoch` within 5 epochs of the current
+   checkpoint; reject with `-2010` + `reason` if stale/insufficient/over cap.
 3. Write `PlaceOptionIntent` + outbox; return HTTP `200` with the Binance-shaped order,
    `orderId` = ledger intent/order id, `status = NEW`/`ACCEPTED`.
 4. `ACK` returns after the intent is durable. `RESULT` waits for the dispatcher bind and first

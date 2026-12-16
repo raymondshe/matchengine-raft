@@ -59,6 +59,7 @@ use crate::types::OptionCommand;
 use crate::types::OptionContractSpec;
 use crate::types::OptionMarginQuote;
 use crate::types::OptionMark;
+use crate::types::OptionPositionPage;
 use crate::types::OptionPositionView;
 use crate::types::OptionResponse;
 use crate::types::OptionRiskCheckpoint;
@@ -886,7 +887,7 @@ impl OptionLedgerClient {
         contract: ContractId,
         start_user: UserId,
         limit: usize,
-    ) -> Result<Vec<OptionPositionView>, ClientError> {
+    ) -> Result<OptionPositionPage, ClientError> {
         self.read_postcard(&format!(
             "positions_by_contract:{contract}:{start_user}:{limit}"
         ))
@@ -898,7 +899,7 @@ impl OptionLedgerClient {
         &self,
         after: Option<(UserId, ContractId)>,
         limit: usize,
-    ) -> Result<Vec<OptionPositionView>, ClientError> {
+    ) -> Result<OptionPositionPage, ClientError> {
         let (user, contract) = after.unwrap_or((0, 0));
         let value = self
             .read_json(&format!("positions_page:{user}:{contract}:{limit}"))

@@ -4037,6 +4037,14 @@ pub struct LiveContractTerms {
     pub tick: String,
     #[serde(default)]
     pub lot: String,
+    /// Display/acceptance precision for price: the billboard's canonical
+    /// symbol-level accuracy (e.g. 2 for a BTC/USDT perp with tick 0.01).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub price_decimals: Option<u8>,
+    /// Display/acceptance precision for base/contract volume, derived from the
+    /// lot step (e.g. 4 for a 0.0001 BTC lot).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub quantity_decimals: Option<u8>,
     #[serde(default)]
     pub min_order: String,
     #[serde(default)]

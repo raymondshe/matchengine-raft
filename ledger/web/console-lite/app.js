@@ -138,8 +138,16 @@ function render(data) {
     ["held", (row) => row.held],
   ]);
 
-  $("positions-meta").textContent = `${(data.positions || []).length} row(s)`;
-  renderInto("positions", data.positions || [], [
+  const rawPositions = data.positions;
+  const positions = Array.isArray(rawPositions)
+    ? rawPositions
+    : (rawPositions?.positions || []).map((position) => ({
+        position,
+        mark: rawPositions.marks?.[position.contract] ?? null,
+        contract: rawPositions.contracts?.[position.contract] ?? null,
+      }));
+  $("positions-meta").textContent = `${positions.length} row(s)`;
+  renderInto("positions", positions, [
     ["user", (row) => (row.position || row).user],
     [isOptions ? "contract" : "instrument", (row) => (row.position || row).contract ?? (row.position || row).instrument],
     ["size", (row) => (row.position || row).size],

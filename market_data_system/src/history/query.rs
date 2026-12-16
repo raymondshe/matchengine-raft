@@ -157,7 +157,7 @@ pub fn klines(rows: Vec<BarRow>, interval_ms: u64, window: &KlineWindow) -> Vec<
         .into_iter()
         .map(|row| (row.ts_us / 1_000, row))
         .collect();
-    let mut previous_close = window.initial_close.unwrap_or(Fixed::ZERO);
+    let mut previous_close = window.initial_close;
     let mut result = Vec::new();
     let mut open_ms = window.start_ms;
     while open_ms <= window.end_ms && result.len() < window.limit {
@@ -165,15 +165,23 @@ pub fn klines(rows: Vec<BarRow>, interval_ms: u64, window: &KlineWindow) -> Vec<
         let row = by_open.get(&open_ms);
         let bar = match row {
             Some(row) => {
-                previous_close = row.close;
+                previous_close = Some(row.close);
                 row.clone()
             }
             None => {
+                // Never invent a zero-priced bar before the first known close:
+                // pre-listing windows are absent in Binance klines, not flat
+                // candles at zero. Quiet windows after the first print carry
+                // the previous close forward.
+                let Some(close) = previous_close else {
+                    open_ms = open_ms.saturating_add(width_ms);
+                    continue;
+                };
                 let mut flat = BarRow::new(open_ms.saturating_mul(1_000));
-                flat.open = previous_close;
-                flat.high = previous_close;
-                flat.low = previous_close;
-                flat.close = previous_close;
+                flat.open = close;
+                flat.high = close;
+                flat.low = close;
+                flat.close = close;
                 flat.sealed = true;
                 flat
             }
@@ -258,22 +266,26 @@ pub fn native_row(bar: &BarRow, interval_ms: u64, synthetic: bool, sealed: bool)
 pub fn native_bars(rows: Vec<BarRow>, interval_ms: u64, window: &BarsWindow) -> Vec<Value> {
     let width_us = interval_ms.saturating_mul(1_000).max(1);
     let by_open: HashMap<u64, BarRow> = rows.into_iter().map(|row| (row.ts_us, row)).collect();
-    let mut previous_close = window.initial_close.unwrap_or(Fixed::ZERO);
+    let mut previous_close = window.initial_close;
     let mut result = Vec::new();
     let mut open_us = window.start_us;
     while open_us <= window.end_us && result.len() < window.limit {
         let close_us = open_us.saturating_add(width_us).saturating_sub(1);
         let (bar, synthetic) = match by_open.get(&open_us) {
             Some(row) => {
-                previous_close = row.close;
+                previous_close = Some(row.close);
                 (row.clone(), false)
             }
             None => {
+                let Some(close) = previous_close else {
+                    open_us = open_us.saturating_add(width_us);
+                    continue;
+                };
                 let mut flat = BarRow::new(open_us);
-                flat.open = previous_close;
-                flat.high = previous_close;
-                flat.low = previous_close;
-                flat.close = previous_close;
+                flat.open = close;
+                flat.high = close;
+                flat.low = close;
+                flat.close = close;
                 (flat, true)
             }
         };
@@ -401,9 +413,38 @@ mod tests {
             end_ms: start + 100_000,
             limit: 3,
             sealed_through_ms: start + 200_000,
-            initial_close: None,
+            initial_close: Some(decimal::parse("1.0").unwrap()),
         };
         assert_eq!(klines(Vec::new(), 1_000, &window).len(), 3);
+        let empty = KlineWindow {
+            initial_close: None,
+            ..window
+        };
+        assert!(
+            klines(Vec::new(), 1_000, &empty).is_empty(),
+            "pre-listing windows must not become zero-priced candles"
+        );
+    }
+
+    #[test]
+    fn skips_windows_before_the_first_known_close() {
+        let start = 1_735_689_600_000u64;
+        let first = start + 3_000;
+        let rows = vec![row(first, "1.1")];
+        let window = KlineWindow {
+            start_ms: start,
+            end_ms: start + 5_000,
+            limit: 10,
+            sealed_through_ms: start + 10_000,
+            initial_close: None,
+        };
+        let bars = klines(rows, 1_000, &window);
+        assert_eq!(bars.len(), 3);
+        assert_eq!(bars[0][0], first);
+        assert_eq!(bars[0][1], "1.000000000000000000");
+        assert_eq!(bars[2][0], first + 2_000);
+        assert_eq!(bars[2][1], "1.100000000000000000");
+        assert_eq!(bars[2][11], "1");
     }
 
     #[test]

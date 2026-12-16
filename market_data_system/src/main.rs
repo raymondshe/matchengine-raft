@@ -335,6 +335,30 @@ struct Opt {
     /// Re-append open gap notices at this cadence, in seconds (0 disables).
     #[clap(long, default_value_t = 86_400)]
     history_gap_refresh_secs: u64,
+    /// Per-query TDengine deadline, in milliseconds.
+    #[clap(long, default_value_t = 5_000)]
+    tdengine_query_timeout_ms: u64,
+    /// Initial circuit-breaker retry delay after TDengine failures.
+    #[clap(long, default_value_t = 500)]
+    tdengine_retry_ms: u64,
+    /// Maximum circuit-breaker backoff delay, in milliseconds.
+    #[clap(long, default_value_t = 30_000)]
+    tdengine_retry_max_ms: u64,
+    /// Consecutive transient TDengine failures before opening the circuit.
+    #[clap(long, default_value_t = 3)]
+    tdengine_failure_threshold: u32,
+    /// Rows per bounded gap audit query page.
+    #[clap(long, default_value_t = 512)]
+    history_gap_page_limit: usize,
+    /// Days of closed gap audit rows retained (open gaps are never pruned).
+    #[clap(long, default_value_t = 30)]
+    history_gap_retention_days: u64,
+    /// Cadence for compacting bar_state to one current row per symbol.
+    #[clap(long, default_value_t = 300)]
+    history_state_prune_interval_secs: u64,
+    /// Maximum seal lag before history readiness reports degraded.
+    #[clap(long, default_value_t = 120)]
+    history_max_seal_lag_secs: u64,
     /// Enable per-symbol Kubernetes Leases with this name prefix (empty disables).
     #[clap(long, env = "MARKET_DATA_LEASE_PREFIX")]
     history_lease_prefix: Option<String>,
@@ -756,6 +780,14 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     config.history.spool_days = opt.spool_days.max(1);
     config.history.repair_window_secs = opt.repair_window_secs.max(60);
     config.history.gap_refresh_secs = opt.history_gap_refresh_secs;
+    config.history.query_timeout_ms = opt.tdengine_query_timeout_ms.max(100);
+    config.history.retry_ms = opt.tdengine_retry_ms.max(10);
+    config.history.retry_max_ms = opt.tdengine_retry_max_ms.max(config.history.retry_ms);
+    config.history.failure_threshold = opt.tdengine_failure_threshold.max(1);
+    config.history.gap_page_limit = opt.history_gap_page_limit.clamp(32, 10_000);
+    config.history.gap_retention_days = opt.history_gap_retention_days.max(1);
+    config.history.state_prune_interval_secs = opt.history_state_prune_interval_secs.max(10);
+    config.history.max_seal_lag_secs = opt.history_max_seal_lag_secs;
     config.history.lease_name_prefix = opt.history_lease_prefix.filter(|name| !name.is_empty());
     config.history.lease_namespace = opt
         .history_lease_namespace

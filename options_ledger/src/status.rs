@@ -411,7 +411,8 @@ async fn console_summary(State(state): State<Arc<StatusState>>) -> Json<Value> {
     let metrics = state.raft.metrics().borrow_watched().clone();
     let stats = state.state_machine.stats().await;
     let accounts = state.state_machine.accounts_page(200).await;
-    let positions = state.state_machine.positions_page(None, 200).await;
+    let positions: crate::types::OptionPositionPage =
+        state.state_machine.positions_page(None, 200).await;
     let orders = state.state_machine.orders_page(100).await;
     let contracts = state.state_machine.contracts_view().await;
     let settlements = state.state_machine.settlements_view().await;

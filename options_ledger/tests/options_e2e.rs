@@ -3642,16 +3642,16 @@ async fn full_close_removes_execution_state_and_survives_a_snapshot() {
             .await
             .is_empty()
     );
+    let page: matchengine_options_ledger::types::OptionPositionPage =
+        read(&mut client, "positions_page:0:0:10").await;
     assert!(
-        read::<Vec<OptionPositionView>>(&mut client, "positions_page:0:0:10")
-            .await
-            .is_empty(),
+        page.is_empty() && page.contracts.is_empty(),
         "the bounded risk sweep page omits the closed position"
     );
+    let contract_page: matchengine_options_ledger::types::OptionPositionPage =
+        read(&mut client, "positions_by_contract:1:0:10").await;
     assert!(
-        read::<Vec<OptionPositionView>>(&mut client, "positions_by_contract:1:0:10")
-            .await
-            .is_empty(),
+        contract_page.is_empty() && contract_page.contracts.is_empty(),
         "the contract-scoped risk page omits the closed position"
     );
     let risk: OptionRiskView = read(&mut client, "contract_risk:1").await;

@@ -7,6 +7,8 @@
 import { useEffect, useMemo, useState } from "react";
 import { isMultipleOfStep } from "../lib/decimal";
 import { getOrderStatus, newClientId } from "../lib/desk";
+import { humanizeDeskError, isTargetClosedError } from "../lib/deskErrors";
+import { phaseBlockedBanner, phaseBlocksTrading } from "../lib/marketPhase";
 import { formatAmount } from "../lib/format";
 import { displayForConfig, formatSymbolQuote } from "../lib/symbolFormat";
 import { useFreezePreview } from "../hooks/useFreezePreview";
@@ -175,8 +177,12 @@ export function Ticket({ desk, userId, pendingPrice, onConsumePrice }: Props) {
         : null,
     [config?.base_lot, config?.price_tick, config?.base_asset.code],
   );
-  const isPerp = (desk.backends?.targets ?? []).find((entry) => entry.id === (symbol ?? ""))?.product === "perpetual";
   const target = symbol ?? "";
+  const activeTarget = (desk.backends?.targets ?? []).find((entry) => entry.id === target);
+  const isPerp = activeTarget?.product === "perpetual";
+  const marketPhase = activeTarget?.phase;
+  const phaseBlocksRisk = phaseBlocksTrading(marketPhase);
+  const phaseBanner = phaseBlockedBanner(marketPhase, isPerp);
 
   // Clicking a book level fills the limit price.
   useEffect(() => {
@@ -209,10 +215,21 @@ export function Ticket({ desk, userId, pendingPrice, onConsumePrice }: Props) {
 
   const [submitting, setSubmitting] = useState(false);
   const [result, setResult] = useState<{ ok: boolean; title: string; text: string } | null>(null);
+  const reduceOnlyException = isPerp && form.reduceOnly;
+  const tradingBlocked = phaseBlocksRisk && !reduceOnlyException;
+  const spotGateClosed = phaseBlocksRisk && !isPerp;
 
   const submit = async (event: React.FormEvent) => {
     event.preventDefault();
     if (!target) return;
+    if (tradingBlocked) {
+      setResult({
+        ok: false,
+        title: "Trading unavailable",
+        text: phaseBanner ?? "This market is temporarily closed for new orders.",
+      });
+      return;
+    }
     if (isPerp && form.conditional) {
       const volume = form.volume.trim();
       const price = form.price.trim();
@@ -307,7 +324,13 @@ export function Ticket({ desk, userId, pendingPrice, onConsumePrice }: Props) {
         });
       }
     } catch (error) {
-      setResult({ ok: false, title: "Rejected", text: error instanceof Error ? error.message : String(error) });
+      const message = humanizeDeskError(error);
+      if (isTargetClosedError(error)) {
+        void desk.refreshPhases();
+        setResult({ ok: false, title: "Trading unavailable", text: message });
+      } else {
+        setResult({ ok: false, title: "Rejected", text: message });
+      }
     } finally {
       setSubmitting(false);
     }
@@ -396,6 +419,16 @@ export function Ticket({ desk, userId, pendingPrice, onConsumePrice }: Props) {
         <span className="muted small">{isPerp ? "Isolated · perpetual" : "Spot"}</span>
       </div>
 
+      {phaseBanner ? (
+        <div
+          className="ticket-closed-banner"
+          role="alert"
+          data-market-phase={marketPhase?.trim().toLowerCase() || "closed"}
+        >
+          {phaseBanner}
+        </div>
+      ) : null}
+
       {isPerp && marginBalance !== null ? (
         <div className="ticket-risk" aria-label="Margin account">
           <div>
@@ -423,6 +456,7 @@ export function Ticket({ desk, userId, pendingPrice, onConsumePrice }: Props) {
         <button
           type="button"
           className={`side-tab buy ${form.side === "Buy" ? "active" : ""}`}
+          disabled={spotGateClosed}
           onClick={() => update("side", "Buy" as Side)}
         >
           Buy{isPerp ? " / Long" : ""}
@@ -430,6 +464,7 @@ export function Ticket({ desk, userId, pendingPrice, onConsumePrice }: Props) {
         <button
           type="button"
           className={`side-tab sell ${form.side === "Sell" ? "active" : ""}`}
+          disabled={spotGateClosed}
           onClick={() => update("side", "Sell" as Side)}
         >
           Sell{isPerp ? " / Short" : ""}
@@ -437,6 +472,7 @@ export function Ticket({ desk, userId, pendingPrice, onConsumePrice }: Props) {
       </div>
 
       <form onSubmit={submit} className="ticket-form">
+        <fieldset className="ticket-fieldset" disabled={spotGateClosed}>
         <div className="type-row">
           <select
             value={form.type}
@@ -595,7 +631,7 @@ export function Ticket({ desk, userId, pendingPrice, onConsumePrice }: Props) {
               Max
             </button>
           ) : (
-            <span className="muted small">{desk.assets ? "ledger off" : ""}</span>
+            <span className="muted small">{desk.assets ? "balances unavailable" : ""}</span>
           )}
         </div>
         {total !== null && Number.isFinite(total) ? (
@@ -723,12 +759,13 @@ export function Ticket({ desk, userId, pendingPrice, onConsumePrice }: Props) {
                 ? `${preview.maker ? "worst-case maker" : "taker"} · ${preview.freeze.basis} · fee ${percent(preview.freeze.fee_rate)} · ref ${preview.freeze.reference_price}`
                 : "Fill the ticket to preview the order-system freeze.")}
           </div>
-          <div className="muted small">{isPerp ? "isolated margin held by the perp ledger" : "demo estimate · engine holds no balances"}</div>
+          <div className="muted small">{isPerp ? "isolated margin" : "demo estimate · engine holds no balances"}</div>
         </div>
 
-        <button type="submit" className={`submit ${form.side === "Buy" ? "buy" : "sell"}`} disabled={submitting}>
+        <button type="submit" className={`submit ${form.side === "Buy" ? "buy" : "sell"}`} disabled={submitting || tradingBlocked}>
           {submitting ? "Submitting…" : `${form.side === "Buy" ? "Buy" : "Sell"} ${base}${isPerp ? ` · ${form.leverage}x` : ""}`}
         </button>
+        </fieldset>
       </form>
 
       {result ? (

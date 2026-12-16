@@ -197,6 +197,7 @@ fn batch_request(intent: &OrderIntent, kind: OutboxKind) -> Option<MatchEngineRe
                 client_request_id: Some(engine_amend_key(
                     &order,
                     intent.id,
+                    intent.open_volume(),
                     Some(pending.new_price),
                     Some(pending.new_volume),
                 )),
@@ -897,7 +898,7 @@ impl Dispatcher {
                 continue;
             };
             let engine_id = target.engine_id();
-            let mut chunks = Vec::new();
+            let mut chunks = std::collections::VecDeque::new();
             for chunk in group.chunks(self.batch_max) {
                 let (requests, prepared) = prepare_batch(chunk.to_vec());
                 if requests.is_empty() {
@@ -908,7 +909,7 @@ impl Dispatcher {
                     self.last_attempt
                         .insert((record.order_id, record.kind), now);
                 }
-                chunks.push((requests, prepared));
+                chunks.push_back((requests, prepared));
             }
             if !chunks.is_empty() {
                 jobs.push((target_id, engine_id, target.clone(), chunks));
@@ -916,28 +917,42 @@ impl Dispatcher {
         }
 
         let concurrency = self.target_concurrency.max(1);
-        let results = futures::stream::iter(jobs.into_iter().map(
-            |(target_id, engine_id, mut target, chunks)| async move {
-                let mut outcomes = Vec::with_capacity(chunks.len());
-                for (requests, prepared) in chunks {
+        let mut dispatched = 0usize;
+        // Each target's engine writes preserve chunk order, but a chunk's
+        // engine response is committed to the ledger before the next chunk
+        // is sent. Binding only after every chunk of a large page would leave
+        // earlier fills unbound while later engine writes run and can exceed
+        // the ingestor's bind grace.
+        while !jobs.is_empty() {
+            let round = jobs
+                .drain(..)
+                .map(|(target_id, engine_id, target, mut chunks)| {
+                    let (requests, prepared) = chunks.pop_front().expect("non-empty chunk queue");
+                    (target_id, engine_id, target, chunks, requests, prepared)
+                })
+                .collect::<Vec<_>>();
+            let results = futures::stream::iter(round.into_iter().map(
+                |(target_id, engine_id, mut target, chunks, requests, prepared)| async move {
                     let result = target.write(&MatchEngineRequest::Batch { requests }).await;
                     let transport_failure = matches!(result, Err(DispatchError::Unknown(_)));
-                    outcomes.push((prepared, result));
-                    if transport_failure {
-                        // A dead target should not burn one timeout per chunk.
-                        break;
-                    }
-                }
-                (target_id, engine_id, outcomes)
-            },
-        ))
-        .buffer_unordered(concurrency)
-        .collect::<Vec<_>>()
-        .await;
+                    (
+                        target_id,
+                        engine_id,
+                        target,
+                        chunks,
+                        prepared,
+                        result,
+                        transport_failure,
+                    )
+                },
+            ))
+            .buffer_unordered(concurrency)
+            .collect::<Vec<_>>()
+            .await;
 
-        let mut dispatched = 0usize;
-        for (target_id, engine_id, outcomes) in results {
-            for (prepared, result) in outcomes {
+            for (target_id, engine_id, target, chunks, prepared, result, transport_failure) in
+                results
+            {
                 let count = prepared.len();
                 match result {
                     Ok(result) => {
@@ -973,6 +988,9 @@ impl Dispatcher {
                         self.stats.failures = self.stats.failures.saturating_add(1);
                         warn!(target = target_id, ?error, "batched engine dispatch failed");
                     }
+                }
+                if !transport_failure && !chunks.is_empty() {
+                    jobs.push((target_id, engine_id, target, chunks));
                 }
             }
         }
@@ -1356,6 +1374,7 @@ impl Dispatcher {
             client_request_id: Some(engine_amend_key(
                 &order,
                 intent.id,
+                intent.open_volume(),
                 Some(pending.new_price),
                 Some(pending.new_volume),
             )),

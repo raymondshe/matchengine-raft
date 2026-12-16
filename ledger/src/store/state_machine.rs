@@ -239,6 +239,17 @@ impl LedgerStateMachine {
         inner.state.order_view(order_id)
     }
 
+    /// Replicated close-only gate for one engine target.
+    pub async fn target_status(&self, target: TargetId) -> Option<crate::types::TargetStatus> {
+        self.inner
+            .lock()
+            .await
+            .state
+            .target_status()
+            .get(&target)
+            .cloned()
+    }
+
     /// Last applied engine event for a target/engine pair.
     pub async fn engine_cursor(
         &self,

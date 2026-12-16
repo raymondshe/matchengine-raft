@@ -59,6 +59,7 @@ use crate::types::OptionMarginQuote;
 use crate::types::OptionMark;
 use crate::types::OptionOutcome;
 use crate::types::OptionPosition;
+use crate::types::OptionPositionPage;
 use crate::types::OptionPositionState;
 use crate::types::OptionPositionView;
 use crate::types::OptionResponse;
@@ -79,6 +80,7 @@ use crate::types::OutboxLease;
 use crate::types::OutboxRecord;
 use crate::types::OutboxState;
 use crate::types::PendingAmend;
+use crate::types::RISK_EPOCH_ACCEPT_WINDOW;
 use crate::types::TargetId;
 use crate::types::TargetStatus;
 use crate::types::TransferId;
@@ -520,21 +522,30 @@ impl OptionState {
     }
 
     /// Bounded risk sweep page. Closed positions are omitted; the cursor is
-    /// `(user, contract)` and callers resume with the last returned pair.
+    /// `(user, contract)` and callers resume with the last returned pair. The
+    /// page carries one contract spec and mark per distinct contract instead
+    /// of cloning them into every row.
     pub fn positions_page(
         &self,
         after: Option<(UserId, ContractId)>,
         limit: usize,
-    ) -> Vec<OptionPositionView> {
+    ) -> OptionPositionPage {
         let start = match after {
             Some(after) => std::ops::Bound::Excluded(after),
             None => std::ops::Bound::Unbounded,
         };
-        self.user_positions
+        let limit = limit.clamp(1, 512);
+        let mut page = OptionPositionPage::default();
+        for (user, contract) in self
+            .user_positions
             .range((start, std::ops::Bound::Unbounded))
-            .filter_map(|(user, contract)| self.position_view(*user, *contract))
-            .take(limit.clamp(1, 512))
-            .collect()
+        {
+            if page.positions.len() >= limit {
+                break;
+            }
+            self.push_position_page_row(&mut page, *user, *contract);
+        }
+        page
     }
 
     /// Bounded risk sweep page for one contract. `start_user` is inclusive;
@@ -545,28 +556,62 @@ impl OptionState {
         contract: ContractId,
         start_user: UserId,
         limit: usize,
-    ) -> Vec<OptionPositionView> {
-        // Every row on this page belongs to the same contract, so resolve the
-        // spec and mark once instead of once per position.
+    ) -> OptionPositionPage {
         let Some(spec) = self.contracts.get(&contract).cloned() else {
-            return Vec::new();
+            return OptionPositionPage::default();
         };
-        let mark = self.mark_view(contract);
-        self.contract_positions
+        let limit = limit.clamp(1, 512);
+        let mut positions = Vec::new();
+        for (_, user) in self
+            .contract_positions
             .range((contract, start_user)..=(contract, UserId::MAX))
-            .filter_map(|(_, user)| {
-                let position = *self.positions.get(&(*user, contract))?;
-                if position.state == OptionPositionState::Closed && position.size == Fixed::ZERO {
-                    return None;
-                }
-                Some(OptionPositionView {
-                    position,
-                    mark,
-                    contract: spec.clone(),
-                })
-            })
-            .take(limit.clamp(1, 512))
-            .collect()
+        {
+            if positions.len() >= limit {
+                break;
+            }
+            let Some(position) = self.positions.get(&(*user, contract)).copied() else {
+                continue;
+            };
+            if position.state == OptionPositionState::Closed && position.size == Fixed::ZERO {
+                continue;
+            }
+            positions.push(position);
+        }
+        if positions.is_empty() {
+            return OptionPositionPage::default();
+        }
+        OptionPositionPage {
+            contracts: BTreeMap::from([(contract, spec)]),
+            marks: self
+                .mark_view(contract)
+                .map(|mark| BTreeMap::from([(contract, mark)]))
+                .unwrap_or_default(),
+            positions,
+        }
+    }
+
+    fn push_position_page_row(
+        &self,
+        page: &mut OptionPositionPage,
+        user: UserId,
+        contract: ContractId,
+    ) {
+        let Some(position) = self.positions.get(&(user, contract)).copied() else {
+            return;
+        };
+        if position.state == OptionPositionState::Closed && position.size == Fixed::ZERO {
+            return;
+        }
+        let Some(spec) = self.contracts.get(&contract).cloned() else {
+            return;
+        };
+        if let std::collections::btree_map::Entry::Vacant(entry) = page.contracts.entry(contract) {
+            entry.insert(spec);
+            if let Some(mark) = self.mark_view(contract) {
+                page.marks.insert(contract, mark);
+            }
+        }
+        page.positions.push(position);
     }
 
     pub fn liquidation(&self, decision_id: DecisionId) -> Option<OptionLiquidation> {
@@ -2435,7 +2480,18 @@ impl OptionState {
             requested_leverage,
             now_ms,
         )?;
-        if expected_risk_epoch != 0 && quote.risk_epoch != expected_risk_epoch {
+        if expected_risk_epoch != 0
+            && side == OrderSide::Sell
+            && !reduce_only
+            && (expected_risk_epoch > quote.risk_epoch
+                || quote.risk_epoch.saturating_sub(expected_risk_epoch) > RISK_EPOCH_ACCEPT_WINDOW)
+        {
+            // A bounded window lets a human-paced quote/submit cycle survive
+            // the pricer's periodic epoch advance while still rejecting a
+            // stale or future quote. The quote is recomputed at apply time
+            // with the current checkpoint; `max_initial_margin` still caps any
+            // margin increase. Buys are paid in full and reduce-only orders
+            // add no risk, so neither depends on the checkpoint epoch.
             return Err(OptionErrorCode::StaleRisk);
         }
         if max_initial_margin > Fixed::ZERO && quote.initial_margin > max_initial_margin {
@@ -5248,6 +5304,81 @@ mod tests {
     }
 
     #[test]
+    fn risk_epoch_window_accepts_recent_quotes_and_rejects_stale_or_future() {
+        let usd = asset_id("USD");
+        let qqq = asset_id("QQQ");
+        let mut state = OptionState::default();
+        state.contracts.insert(1, fee_spec(usd, qqq));
+        state.risk_policies.insert(qqq, fee_policy(qqq));
+        let checkpoint = |epoch: u64| OptionRiskCheckpoint {
+            underlying_id: qqq,
+            underlying_price: Fixed::from_units(500),
+            epoch,
+            ts_ms: 1_000,
+            marks: vec![OptionMark {
+                contract: 1,
+                mark: Fixed::from_units(100),
+                iv: Fixed::ZERO,
+                stress_im_per_contract: Fixed::from_units(1_000),
+                stress_mm_per_contract: Fixed::from_units(800),
+            }],
+        };
+        state.risk_checkpoints.insert(qqq, checkpoint(10));
+        for (user, transfer) in [(7, 1), (8, 2)] {
+            state.apply(&OptionCommand::CreditCollateral {
+                transfer_id: transfer,
+                user,
+                asset: usd,
+                amount: Fixed::from_units(200_000),
+            });
+        }
+        let place = |order_id: u128, user: u64, side: OrderSide, expected_risk_epoch: u64| {
+            OptionCommand::PlaceOptionIntent {
+                order_id,
+                client_key: order_id,
+                user,
+                contract: 1,
+                side,
+                price: Fixed::from_units(100),
+                volume: Fixed::from_units(1),
+                margin_mode: MarginMode::Standard,
+                requested_leverage: 5,
+                expected_risk_epoch,
+                max_initial_margin: Fixed::ZERO,
+                reduce_only: false,
+                hold_id: order_id,
+                now_ms: 1_000,
+                engine_order: option_engine_order(side, 100, 1),
+            }
+        };
+        // Five epochs behind the current checkpoint is the inclusive edge.
+        assert!(matches!(
+            state.apply(&place(1, 8, OrderSide::Sell, 5)).outcome,
+            OptionOutcome::Intent { .. }
+        ));
+        // Six behind is stale.
+        assert_eq!(
+            state.apply(&place(2, 8, OrderSide::Sell, 4)).outcome,
+            OptionOutcome::Rejected {
+                code: OptionErrorCode::StaleRisk
+            }
+        );
+        // A future epoch is rejected for a short.
+        assert_eq!(
+            state.apply(&place(3, 8, OrderSide::Sell, 11)).outcome,
+            OptionOutcome::Rejected {
+                code: OptionErrorCode::StaleRisk
+            }
+        );
+        // Paid-in-full buys do not depend on the risk checkpoint epoch.
+        assert!(matches!(
+            state.apply(&place(4, 7, OrderSide::Buy, 1)).outcome,
+            OptionOutcome::Intent { .. }
+        ));
+        state.validate().unwrap();
+    }
+
+    #[test]
     fn close_only_blocks_risk_increasing_amends() {
         let usd = asset_id("USD");
         let qqq = asset_id("QQQ");
@@ -6465,19 +6596,85 @@ mod tests {
         let first = state.positions_page(None, 2);
         assert_eq!(
             first
+                .positions
                 .iter()
-                .map(|view| view.position.user)
+                .map(|position| position.user)
                 .collect::<Vec<_>>(),
             vec![1, 2]
         );
+        assert_eq!(first.contracts.len(), 1);
+        assert_eq!(first.contract(1).unwrap().contract_id, 1);
         let second = state.positions_page(Some((2, 1)), 2);
         assert_eq!(
             second
+                .positions
                 .iter()
-                .map(|view| view.position.user)
+                .map(|position| position.user)
                 .collect::<Vec<_>>(),
             vec![3]
         );
+    }
+
+    #[test]
+    fn position_pages_share_one_contract_spec_and_mark_per_contract() {
+        let usd = asset_id("USD");
+        let qqq = asset_id("QQQ");
+        let mut state = OptionState::default();
+        state.contracts.insert(1, fee_spec(usd, qqq));
+        let mut second = fee_spec(usd, qqq);
+        second.contract_id = 2;
+        second.target = 2;
+        second.strike = Fixed::from_units(600);
+        state.contracts.insert(2, second);
+        state.risk_checkpoints.insert(
+            qqq,
+            OptionRiskCheckpoint {
+                underlying_id: qqq,
+                underlying_price: Fixed::from_units(500),
+                epoch: 1,
+                ts_ms: 1_000,
+                marks: vec![
+                    OptionMark {
+                        contract: 1,
+                        mark: Fixed::from_units(100),
+                        iv: Fixed::ZERO,
+                        stress_im_per_contract: Fixed::from_units(10_000),
+                        stress_mm_per_contract: Fixed::from_units(3_000),
+                    },
+                    OptionMark {
+                        contract: 2,
+                        mark: Fixed::from_units(120),
+                        iv: Fixed::ZERO,
+                        stress_im_per_contract: Fixed::from_units(12_000),
+                        stress_mm_per_contract: Fixed::from_units(3_600),
+                    },
+                ],
+            },
+        );
+        for (user, contract) in [(1, 1), (2, 1), (3, 2)] {
+            let mut row = position(user, 1, 0);
+            row.contract = contract;
+            state.positions.insert((user, contract), row);
+        }
+        state.rebuild_derived();
+
+        let page = state.positions_page(None, 10);
+        assert_eq!(page.len(), 3);
+        assert_eq!(page.contracts.len(), 2);
+        assert_eq!(page.marks.len(), 2);
+        assert_eq!(page.contract(1).unwrap().strike, Fixed::from_units(500));
+        assert_eq!(page.contract(2).unwrap().strike, Fixed::from_units(600));
+        assert_eq!(page.mark(1).unwrap().mark, Fixed::from_units(100));
+        assert_eq!(page.mark(2).unwrap().mark, Fixed::from_units(120));
+        let round_trip: OptionPositionPage =
+            serde_json::from_value(serde_json::to_value(&page).unwrap()).unwrap();
+        assert_eq!(round_trip, page);
+
+        let contract_page = state.positions_by_contract(1, 0, 10);
+        assert_eq!(contract_page.len(), 2);
+        assert_eq!(contract_page.contracts.len(), 1);
+        assert_eq!(contract_page.mark(1).unwrap().mark, Fixed::from_units(100));
+        assert!(contract_page.positions.iter().all(|p| p.contract == 1));
     }
 
     #[test]
@@ -6548,29 +6745,32 @@ mod tests {
 
         let page = state.positions_by_contract(1, 0, 10);
         assert_eq!(
-            page.iter()
-                .map(|view| (view.position.user, view.position.contract))
+            page.positions
+                .iter()
+                .map(|position| (position.user, position.contract))
                 .collect::<Vec<_>>(),
             vec![(7, 1), (8, 1)]
         );
         assert!(
-            page.iter().all(|view| view.position.contract == 1),
+            page.positions.iter().all(|position| position.contract == 1),
             "contract 2 must not leak into contract 1's risk page"
         );
 
         let from_eight = state.positions_by_contract(1, 8, 10);
         assert_eq!(
             from_eight
+                .positions
                 .iter()
-                .map(|view| view.position.user)
+                .map(|position| position.user)
                 .collect::<Vec<_>>(),
             vec![8]
         );
         assert_eq!(
             state
                 .positions_by_contract(2, 0, 10)
+                .positions
                 .iter()
-                .map(|view| view.position.user)
+                .map(|position| position.user)
                 .collect::<Vec<_>>(),
             vec![7]
         );

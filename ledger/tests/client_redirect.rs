@@ -30,6 +30,8 @@ use matchengine_ledger::api::pb::SubmitBatchRequest;
 use matchengine_ledger::api::pb::SubmitBatchResponse;
 use matchengine_ledger::api::pb::SubmitRequest;
 use matchengine_ledger::api::pb::SubmitResponse;
+use matchengine_ledger::api::pb::TargetStatusRequest;
+use matchengine_ledger::api::pb::TargetStatusResponse;
 use matchengine_ledger::api::pb::TransferLeaderRequest;
 use matchengine_ledger::api::pb::ledger_api_server::LedgerApi;
 use matchengine_ledger::api::pb::ledger_api_server::LedgerApiServer;
@@ -130,6 +132,13 @@ impl LedgerApi for Follower {
         &self,
         _request: Request<CursorRequest>,
     ) -> Result<Response<CursorResponse>, Status> {
+        Err(self.redirect())
+    }
+
+    async fn get_target_status(
+        &self,
+        _request: Request<TargetStatusRequest>,
+    ) -> Result<Response<TargetStatusResponse>, Status> {
         Err(self.redirect())
     }
 
@@ -318,6 +327,20 @@ impl LedgerApi for Leader {
         _request: Request<CursorRequest>,
     ) -> Result<Response<CursorResponse>, Status> {
         Err(Status::unimplemented("get_cursor"))
+    }
+
+    async fn get_target_status(
+        &self,
+        _request: Request<TargetStatusRequest>,
+    ) -> Result<Response<TargetStatusResponse>, Status> {
+        self.hits.fetch_add(1, Ordering::SeqCst);
+        let mut payload = Vec::new();
+        encode_value(
+            &Option::<matchengine_ledger::types::TargetStatus>::None,
+            &mut payload,
+        )
+        .unwrap();
+        Ok(Response::new(TargetStatusResponse { payload, seq: 7 }))
     }
 
     async fn pending_outbox(

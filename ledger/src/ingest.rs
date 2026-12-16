@@ -42,7 +42,11 @@ use tokio::time::sleep;
 use tonic::Streaming;
 use tonic::transport::Channel;
 use tonic::transport::Endpoint;
+use tracing::info;
 use tracing::warn;
+
+use crate::ingest_status::IngestSnapshot;
+use crate::ingest_status::SharedIngestSnapshot;
 
 use crate::client::ClientError;
 use crate::client::LedgerClient;
@@ -549,12 +553,16 @@ pub struct IngestConfig {
     pub retry_max: Duration,
     /// How long a transient page rejection (`UnknownSequence` or
     /// `AmendPending`) may be retried before the target is closed. The inline
-    /// BFF binds/confirms in a separate ledger entry immediately after the
-    /// engine write, so the ingestor can observe a fill before that entry
-    /// lands. A short grace turns the normal race into a retry instead of a
-    /// close-only incident; a genuinely stuck page still closes the target once
-    /// the grace expires.
+    /// BFF or ledger dispatcher binds/confirms in a separate ledger entry
+    /// shortly after the engine write, so the ingestor can observe a fill
+    /// before that entry lands. A short grace turns the normal race into a
+    /// retry instead of a close-only incident; a genuinely stuck page still
+    /// closes the target once the grace expires.
     pub unknown_sequence_grace: Duration,
+    /// Minimum spacing between identical `ledger ingest stalled` warnings.
+    /// Repeated retry races are counted and reported as `suppressed` on the
+    /// next warning instead of flooding the worker log.
+    pub stall_log_interval: Duration,
 }
 
 impl IngestConfig {
@@ -571,6 +579,7 @@ impl IngestConfig {
             retry_initial: Duration::from_millis(10),
             retry_max: Duration::from_secs(2),
             unknown_sequence_grace: Duration::from_secs(5),
+            stall_log_interval: Duration::from_secs(30),
         }
     }
 }
@@ -582,6 +591,30 @@ pub struct IngestStats {
     pub applied: u64,
     pub skipped: u64,
     pub failures: u64,
+    /// `UnknownSequence` rejections retried inside the bind grace (normal
+    /// engine-write/ledger-bind race) and grace expirations that latched the
+    /// close-only gate.
+    pub unknown_sequence_retries: u64,
+    pub unknown_sequence_grace_expired: u64,
+    /// Same counters for the transient pending-amend rejection.
+    pub amend_pending_retries: u64,
+    pub amend_pending_grace_expired: u64,
+    /// Close-only gate publications attempted after a fatal ingest stall.
+    pub close_only_publishes: u64,
+    pub close_only_publish_failures: u64,
+    /// True while this worker is stalled with the close-only gate published;
+    /// cleared when a page applies again (the replicated gate itself stays
+    /// until an operator opens the target).
+    pub close_only_active: bool,
+    /// Rate-limited warning emission and suppression counters.
+    pub stall_warnings: u64,
+    pub suppressed_stall_logs: u64,
+    pub stall_recoveries: u64,
+    /// Idle polls while this replica does not own the Kubernetes Lease.
+    pub standby_polls: u64,
+    /// Observed engine tail log index minus the replicated consumed cursor.
+    pub cursor_lag_logs: u64,
+    pub has_more: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -612,6 +645,20 @@ pub struct Ingestor<S, L> {
     /// instead of closing the target on the first observation.
     amend_pending_anchor: Option<Option<EventId>>,
     amend_pending_since: Option<Instant>,
+    unknown_sequence_expired: bool,
+    amend_pending_expired: bool,
+    engine_tail: Option<EventId>,
+    stall: StallTracker,
+    last_close_only_warn: Option<Instant>,
+    snapshot: Option<SharedIngestSnapshot>,
+}
+
+#[derive(Debug, Default)]
+struct StallTracker {
+    active_since: Option<Instant>,
+    attempts: u64,
+    last_warn: Option<(Option<&'static str>, Instant)>,
+    suppressed_since_warn: u64,
 }
 
 impl<S, L> Ingestor<S, L>
@@ -633,7 +680,91 @@ where
             unknown_sequence_since: None,
             amend_pending_anchor: None,
             amend_pending_since: None,
+            unknown_sequence_expired: false,
+            amend_pending_expired: false,
+            engine_tail: None,
+            stall: StallTracker::default(),
+            last_close_only_warn: None,
+            snapshot: None,
         })
+    }
+
+    /// Attaches a shared status snapshot updated after every page/attempt.
+    pub fn with_snapshot(mut self, snapshot: SharedIngestSnapshot) -> Self {
+        self.snapshot = Some(snapshot);
+        self.publish_snapshot();
+        self
+    }
+
+    /// Current point-in-time status (without the external Lease flag).
+    pub fn snapshot(&self) -> IngestSnapshot {
+        let now = Instant::now();
+        IngestSnapshot {
+            target: self.config.target,
+            engine_id: self.config.engine_id,
+            stats: self.stats,
+            cursor: self.cursor,
+            engine_tail: self.engine_tail,
+            stalled: self.stall.active_since.is_some(),
+            stall_elapsed_ms: self.stall.active_since.map_or(0, |since| {
+                saturating_ms(now.saturating_duration_since(since))
+            }),
+            stall_attempts: self.stall.attempts,
+            grace_remaining_ms: self.grace_remaining_ms(now),
+        }
+    }
+
+    /// Publishes the current snapshot to the optional status listener.
+    pub fn publish_snapshot(&self) {
+        if let Some(shared) = &self.snapshot {
+            let mut guard = shared
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            *guard = self.snapshot();
+        }
+    }
+
+    fn grace_remaining_ms(&self, now: Instant) -> u64 {
+        let grace = self.config.unknown_sequence_grace;
+        let unknown = self
+            .unknown_sequence_since
+            .filter(|_| !self.unknown_sequence_expired)
+            .map(|since| grace.saturating_sub(now.saturating_duration_since(since)));
+        let amend = self
+            .amend_pending_since
+            .filter(|_| !self.amend_pending_expired)
+            .map(|since| grace.saturating_sub(now.saturating_duration_since(since)));
+        unknown
+            .into_iter()
+            .chain(amend)
+            .max()
+            .map_or(0, saturating_ms)
+    }
+
+    fn refresh_lag(&mut self) {
+        self.stats.cursor_lag_logs = match (self.engine_tail, self.cursor) {
+            (Some(tail), Some(cursor)) => tail.log_index.saturating_sub(cursor.log_index),
+            _ => 0,
+        };
+    }
+
+    fn observe_page_tail(&mut self, tail: Option<EventId>, has_more: bool) {
+        if let Some(tail) = tail
+            && self.engine_tail.is_none_or(|previous| tail > previous)
+        {
+            self.engine_tail = Some(tail);
+        }
+        self.stats.has_more = has_more;
+        self.refresh_lag();
+    }
+
+    fn clear_grace_state(&mut self) {
+        self.unknown_sequence_anchor = None;
+        self.unknown_sequence_since = None;
+        self.unknown_sequence_expired = false;
+        self.amend_pending_anchor = None;
+        self.amend_pending_since = None;
+        self.amend_pending_expired = false;
     }
 
     pub fn stats(&self) -> IngestStats {
@@ -662,13 +793,37 @@ where
             return;
         }
         match self.ledger.set_close_only(self.config.target, reason).await {
-            Ok(()) => self.close_only_marked_at = Some(Instant::now()),
+            Ok(()) => {
+                let first = !self.stats.close_only_active;
+                self.close_only_marked_at = Some(Instant::now());
+                self.stats.close_only_publishes = self.stats.close_only_publishes.saturating_add(1);
+                self.stats.close_only_active = true;
+                if first {
+                    warn!(
+                        target = self.config.target,
+                        engine = self.config.engine_id,
+                        cursor_log = self.cursor.map_or(0, |cursor| cursor.log_index),
+                        cursor_ordinal = self.cursor.map_or(0, |cursor| cursor.ordinal),
+                        reason,
+                        "ledger ingest moved target close-only"
+                    );
+                }
+            }
             Err(mark_error) => {
-                warn!(
-                    target = self.config.target,
-                    %mark_error,
-                    "failed to publish close-only gate for a stalled ingest"
-                );
+                self.stats.close_only_publish_failures =
+                    self.stats.close_only_publish_failures.saturating_add(1);
+                let warn_due = self
+                    .last_close_only_warn
+                    .is_none_or(|at| at.elapsed() >= self.config.stall_log_interval);
+                if warn_due {
+                    self.last_close_only_warn = Some(Instant::now());
+                    warn!(
+                        target = self.config.target,
+                        %mark_error,
+                        reason,
+                        "failed to publish close-only gate for a stalled ingest"
+                    );
+                }
             }
         }
     }
@@ -680,6 +835,7 @@ where
             // read pages or submit cursor writes while another worker owns the
             // target. Sleep here: returning immediately makes `run_until`
             // busy-spin a core on every standby replica.
+            self.stats.standby_polls = self.stats.standby_polls.saturating_add(1);
             sleep(Duration::from_millis(self.config.idle_wait_ms.max(50))).await;
             return Ok(IngestReport {
                 fetched: 0,
@@ -700,6 +856,7 @@ where
                 return Err(error);
             }
         };
+        self.observe_page_tail(page.last_event_id, page.has_more);
 
         if let (Some(cursor), Some(oldest)) = (after, page.oldest_event_id)
             && oldest > cursor
@@ -709,19 +866,18 @@ where
             self.mark_close_only(&error.to_string()).await;
             return Err(error);
         }
-        self.close_only_marked_at = None;
 
         if page.events.is_empty() {
             self.stats.pages = self.stats.pages.saturating_add(1);
-            self.unknown_sequence_anchor = None;
-            self.unknown_sequence_since = None;
-            self.amend_pending_anchor = None;
-            self.amend_pending_since = None;
+            self.clear_grace_state();
+            self.close_only_marked_at = None;
+            self.stats.close_only_active = false;
             if let Some(next) = page.next_after
                 && self.cursor.is_none_or(|cursor| next > cursor)
             {
                 self.cursor = Some(next);
             }
+            self.refresh_lag();
             return Ok(IngestReport {
                 fetched: 0,
                 applied: 0,
@@ -767,49 +923,62 @@ where
             crate::types::LedgerOutcome::Rejected { code } => {
                 self.stats.failures = self.stats.failures.saturating_add(1);
                 let error = IngestError::Rejected(code);
+                let now = Instant::now();
+                let grace = self.config.unknown_sequence_grace;
                 if code == LedgerErrorCode::UnknownSequence {
-                    // The BFF binds the engine sequence in a separate ledger
-                    // entry immediately after the engine write. Retry the same
-                    // page for a short grace so that normal bind/ingest race is
-                    // not escalated to a close-only incident. A genuinely
-                    // unbound fill still closes the target when the grace
-                    // expires.
-                    let now = Instant::now();
-                    let expired = if self.unknown_sequence_anchor == Some(after) {
-                        self.unknown_sequence_since.is_some_and(|since| {
-                            since.elapsed() >= self.config.unknown_sequence_grace
-                        })
-                    } else {
+                    // The BFF/dispatcher binds the engine sequence in a
+                    // separate ledger entry shortly after the engine write.
+                    // Retry the same page for a short grace so that normal
+                    // bind/ingest race is not escalated to a close-only
+                    // incident. A genuinely unbound fill still closes the
+                    // target when the grace expires.
+                    if self.unknown_sequence_anchor != Some(after) {
                         self.unknown_sequence_anchor = Some(after);
                         self.unknown_sequence_since = Some(now);
-                        false
-                    };
-                    if expired || self.config.unknown_sequence_grace.is_zero() {
+                        self.unknown_sequence_expired = false;
+                    }
+                    let expired = grace.is_zero()
+                        || self
+                            .unknown_sequence_since
+                            .is_some_and(|since| now.saturating_duration_since(since) >= grace);
+                    if expired {
+                        if !self.unknown_sequence_expired {
+                            self.unknown_sequence_expired = true;
+                            self.stats.unknown_sequence_grace_expired =
+                                self.stats.unknown_sequence_grace_expired.saturating_add(1);
+                        }
                         self.mark_close_only(&error.to_string()).await;
+                    } else {
+                        self.stats.unknown_sequence_retries =
+                            self.stats.unknown_sequence_retries.saturating_add(1);
                     }
                 } else if code == LedgerErrorCode::AmendPending {
                     // A fill can arrive while an amend is pending. The ledger
                     // rejects that page until the dispatcher/BFF confirms the
                     // amend; retry the same page for the same grace instead of
                     // closing a healthy target on the first race.
-                    let now = Instant::now();
-                    let expired = if self.amend_pending_anchor == Some(after) {
-                        self.amend_pending_since.is_some_and(|since| {
-                            since.elapsed() >= self.config.unknown_sequence_grace
-                        })
-                    } else {
+                    if self.amend_pending_anchor != Some(after) {
                         self.amend_pending_anchor = Some(after);
                         self.amend_pending_since = Some(now);
-                        false
-                    };
-                    if expired || self.config.unknown_sequence_grace.is_zero() {
+                        self.amend_pending_expired = false;
+                    }
+                    let expired = grace.is_zero()
+                        || self
+                            .amend_pending_since
+                            .is_some_and(|since| now.saturating_duration_since(since) >= grace);
+                    if expired {
+                        if !self.amend_pending_expired {
+                            self.amend_pending_expired = true;
+                            self.stats.amend_pending_grace_expired =
+                                self.stats.amend_pending_grace_expired.saturating_add(1);
+                        }
                         self.mark_close_only(&error.to_string()).await;
+                    } else {
+                        self.stats.amend_pending_retries =
+                            self.stats.amend_pending_retries.saturating_add(1);
                     }
                 } else {
-                    self.unknown_sequence_anchor = None;
-                    self.unknown_sequence_since = None;
-                    self.amend_pending_anchor = None;
-                    self.amend_pending_since = None;
+                    self.clear_grace_state();
                     self.mark_close_only(&error.to_string()).await;
                 }
                 return Err(error);
@@ -823,20 +992,89 @@ where
         };
 
         self.cursor = Some(cursor);
-        self.unknown_sequence_anchor = None;
-        self.unknown_sequence_since = None;
-        self.amend_pending_anchor = None;
-        self.amend_pending_since = None;
+        self.clear_grace_state();
+        self.close_only_marked_at = None;
+        self.stats.close_only_active = false;
         self.stats.pages = self.stats.pages.saturating_add(1);
         self.stats.events = self.stats.events.saturating_add(page.events.len() as u64);
         self.stats.applied = self.stats.applied.saturating_add(u64::from(applied));
         self.stats.skipped = self.stats.skipped.saturating_add(u64::from(skipped));
+        self.refresh_lag();
         Ok(IngestReport {
             fetched: page.events.len(),
             applied,
             skipped,
             cursor: self.cursor,
         })
+    }
+
+    /// Records one failed `run_once` and emits at most one warning per
+    /// `stall_log_interval` per error class, carrying the suppressed count.
+    fn note_stall(&mut self, error: &IngestError) {
+        let now = Instant::now();
+        let class = error.class();
+        if self.stall.active_since.is_none() {
+            self.stall.active_since = Some(now);
+            self.stall.attempts = 0;
+        }
+        self.stall.attempts = self.stall.attempts.saturating_add(1);
+        let warn_due = self.stall.last_warn.is_none_or(|(last_class, at)| {
+            last_class != Some(class) || at.elapsed() >= self.config.stall_log_interval
+        });
+        if warn_due {
+            let suppressed = std::mem::take(&mut self.stall.suppressed_since_warn);
+            let stall_ms = self
+                .stall
+                .active_since
+                .map_or(0, |since| saturating_ms(since.elapsed()));
+            let grace_remaining_ms = self.grace_remaining_ms(now);
+            self.stats.stall_warnings = self.stats.stall_warnings.saturating_add(1);
+            warn!(
+                error = %error,
+                class,
+                target = self.config.target,
+                engine = self.config.engine_id,
+                cursor_log = self.cursor.map_or(0, |cursor| cursor.log_index),
+                cursor_ordinal = self.cursor.map_or(0, |cursor| cursor.ordinal),
+                engine_tail_log = self.engine_tail.map_or(0, |tail| tail.log_index),
+                cursor_lag_logs = self.stats.cursor_lag_logs,
+                attempts = self.stall.attempts,
+                stall_ms,
+                grace_remaining_ms,
+                suppressed,
+                recoveries = self.stats.stall_recoveries,
+                close_only = self.stats.close_only_active,
+                "ledger ingest stalled"
+            );
+            self.stall.last_warn = Some((Some(class), now));
+        } else {
+            self.stall.suppressed_since_warn = self.stall.suppressed_since_warn.saturating_add(1);
+            self.stats.suppressed_stall_logs = self.stats.suppressed_stall_logs.saturating_add(1);
+        }
+    }
+
+    /// Clears the active stall and logs recovery only for a non-trivial stall
+    /// (short bind races remain metric-only to keep high-rate logs quiet).
+    fn note_recovered(&mut self) {
+        let Some(since) = self.stall.active_since.take() else {
+            return;
+        };
+        let attempts = std::mem::replace(&mut self.stall.attempts, 0);
+        let stall_ms = saturating_ms(since.elapsed());
+        self.stats.stall_recoveries = self.stats.stall_recoveries.saturating_add(1);
+        if stall_ms >= 1_000 {
+            info!(
+                target = self.config.target,
+                engine = self.config.engine_id,
+                cursor_log = self.cursor.map_or(0, |cursor| cursor.log_index),
+                cursor_ordinal = self.cursor.map_or(0, |cursor| cursor.ordinal),
+                attempts,
+                stall_ms,
+                suppressed = self.stall.suppressed_since_warn,
+                close_only = self.stats.close_only_active,
+                "ledger ingest recovered"
+            );
+        }
     }
 
     /// Runs until `shutdown` resolves, retrying the same page after a
@@ -851,21 +1089,49 @@ where
             tokio::select! {
                 () = &mut shutdown => break,
                 result = self.run_once() => match result {
-                    Ok(report) => {
+                    Ok(_report) => {
                         backoff = self.config.retry_initial;
+                        if !self.ledger.owns_lease() {
+                            // A standby replica is paused, not recovered.
+                            self.publish_snapshot();
+                            continue;
+                        }
+                        self.note_recovered();
+                        self.publish_snapshot();
                         // The source's `page` already waited `idle_wait_ms`
                         // (long-poll, persistent stream, or HTTP wait). Sleeping
                         // again would add a second idle interval before the next
                         // read and delay a freshly committed event.
-                        let _ = report;
                     }
                     Err(error) => {
-                        warn!(?error, target = self.config.target, engine = self.config.engine_id, "ledger ingest stalled");
+                        self.note_stall(&error);
+                        self.publish_snapshot();
                         sleep(backoff).await;
                         backoff = (backoff * 2).min(self.config.retry_max);
                     }
                 }
             }
+        }
+    }
+}
+
+fn saturating_ms(duration: Duration) -> u64 {
+    duration.as_millis().min(u128::from(u64::MAX)) as u64
+}
+
+impl IngestError {
+    /// Stable short error class used for warning dedupe and metrics.
+    pub fn class(&self) -> &'static str {
+        match self {
+            Self::Engine(_) => "engine",
+            Self::Ledger(_) => "ledger",
+            Self::LeaseLost => "lease_lost",
+            Self::Rejected(LedgerErrorCode::UnknownSequence) => "unknown_sequence",
+            Self::Rejected(LedgerErrorCode::AmendPending) => "amend_pending",
+            Self::Rejected(_) => "ledger_rejected",
+            Self::CursorExpired { .. } => "cursor_expired",
+            Self::MatchDataUnavailable { .. } => "match_data_unavailable",
+            Self::InvalidEvent { .. } => "invalid_event",
         }
     }
 }
@@ -1366,6 +1632,12 @@ mod tests {
             "the grace must keep the target open"
         );
 
+        let stats = ingestor.stats();
+        assert_eq!(stats.unknown_sequence_retries, 1);
+        assert_eq!(stats.unknown_sequence_grace_expired, 0);
+        assert_eq!(stats.close_only_publishes, 0);
+        assert!(ingestor.grace_remaining_ms(Instant::now()) > 0);
+
         // A genuinely unbound fill still closes after the grace expires.
         sleep(Duration::from_millis(80)).await;
         let error = ingestor.run_once().await.unwrap_err();
@@ -1378,9 +1650,324 @@ mod tests {
             .state
             .target_status()
             .get(&1)
-            .expect("an expired grace closes the target");
+            .expect("an expired grace closes the target")
+            .clone();
         assert!(status.close_only);
         assert!(status.reason.contains("unknown_sequence"));
+        let stats = ingestor.stats();
+        assert_eq!(stats.unknown_sequence_retries, 1);
+        assert_eq!(stats.unknown_sequence_grace_expired, 1);
+        assert_eq!(stats.close_only_publishes, 1);
+        assert!(stats.close_only_active);
+        assert_eq!(ingestor.grace_remaining_ms(Instant::now()), 0);
+
+        // Repeated fatal attempts re-publish the gate only on the 30 s
+        // cadence, not on every backoff tick.
+        let error = ingestor.run_once().await.unwrap_err();
+        assert!(matches!(
+            error,
+            IngestError::Rejected(LedgerErrorCode::UnknownSequence)
+        ));
+        let status_again = ingestor
+            .ledger
+            .state
+            .target_status()
+            .get(&1)
+            .expect("close-only gate");
+        assert_eq!(status_again.updated_seq, status.updated_seq);
+        let stats = ingestor.stats();
+        assert_eq!(stats.unknown_sequence_grace_expired, 1);
+        assert_eq!(stats.close_only_publishes, 1);
+    }
+
+    #[tokio::test]
+    async fn unknown_sequence_bind_inside_grace_recovers_and_keeps_the_target_open() {
+        let sink = FakeSink {
+            state: seeded_state(),
+        };
+        let source = FakeSource {
+            page: page(vec![fill_event(1, 0, 10, 999)]),
+            last_after: None,
+        };
+        let mut config = IngestConfig::new(1, 7);
+        config.unknown_sequence_grace = Duration::from_secs(1);
+        let mut ingestor = Ingestor::new(source, sink, config).await.unwrap();
+
+        let error = ingestor.run_once().await.unwrap_err();
+        assert!(matches!(
+            error,
+            IngestError::Rejected(LedgerErrorCode::UnknownSequence)
+        ));
+        assert_eq!(ingestor.stats().unknown_sequence_retries, 1);
+        assert!(
+            !ingestor
+                .ledger
+                .state
+                .target_status()
+                .get(&1)
+                .is_some_and(|status| status.close_only)
+        );
+
+        // The dispatcher binds while the ingestor is backing off.
+        let bind = ingestor.ledger.state.apply(&LedgerCommand::BindOrder {
+            order_id: 200,
+            engine_id: 7,
+            engine_sequence: 999,
+        });
+        assert!(bind.is_ok(), "{bind}");
+        let report = ingestor.run_once().await.unwrap();
+        assert_eq!(report.applied, 1);
+        assert_eq!(report.cursor, Some(event_id(1, 0)));
+        let stats = ingestor.stats();
+        assert_eq!(stats.unknown_sequence_retries, 1);
+        assert_eq!(stats.unknown_sequence_grace_expired, 0);
+        assert_eq!(stats.close_only_publishes, 0);
+        assert!(!stats.close_only_active);
+        assert!(
+            !ingestor
+                .ledger
+                .state
+                .target_status()
+                .get(&1)
+                .is_some_and(|status| status.close_only)
+        );
+    }
+
+    #[tokio::test]
+    async fn cursor_lag_metrics_follow_the_observed_engine_tail() {
+        let sink = FakeSink {
+            state: seeded_state(),
+        };
+        let mut response_page = page(vec![fill_event(1, 0, 10, 20)]);
+        response_page.last_event_id = Some(event_id(5, 0));
+        response_page.has_more = true;
+        let source = FakeSource {
+            page: response_page,
+            last_after: None,
+        };
+        let mut ingestor = Ingestor::new(source, sink, IngestConfig::new(1, 7))
+            .await
+            .unwrap();
+        let report = ingestor.run_once().await.unwrap();
+        assert_eq!(report.applied, 1);
+        let stats = ingestor.stats();
+        assert_eq!(stats.cursor_lag_logs, 4);
+        assert!(stats.has_more);
+        let snapshot = ingestor.snapshot();
+        assert_eq!(snapshot.engine_tail, Some(event_id(5, 0)));
+        assert_eq!(snapshot.cursor, Some(event_id(1, 0)));
+        let metrics = snapshot.prometheus_text(false);
+        assert!(
+            metrics.contains("ledger_ingest_cursor_lag_logs 4"),
+            "{metrics}"
+        );
+        assert!(metrics.contains("ledger_ingest_has_more 1"), "{metrics}");
+        assert!(metrics.contains("ledger_ingest_lease_held 0"), "{metrics}");
+    }
+
+    struct BacklogSource {
+        last_page: u64,
+    }
+
+    #[async_trait]
+    impl EngineEventSource for BacklogSource {
+        async fn page(
+            &mut self,
+            after: Option<EventId>,
+            _limit: usize,
+            _wait_ms: u64,
+        ) -> Result<EventsResponse, IngestError> {
+            let next = after.map_or(1, |cursor| cursor.log_index + 1);
+            if next > self.last_page {
+                sleep(Duration::from_secs(30)).await;
+                return Ok(EventsResponse {
+                    events: Vec::new(),
+                    next_after: after,
+                    oldest_event_id: Some(event_id(1, 0)),
+                    last_event_id: Some(event_id(self.last_page, 0)),
+                    has_more: false,
+                });
+            }
+            Ok(EventsResponse {
+                events: vec![fill_event(next, 0, next * 2, next * 2 + 1)],
+                next_after: Some(event_id(next, 0)),
+                oldest_event_id: Some(event_id(1, 0)),
+                last_event_id: Some(event_id(next, 0)),
+                has_more: false,
+            })
+        }
+    }
+
+    struct RaceSink {
+        cursor: Option<EventId>,
+        page_attempts: std::collections::HashMap<u64, u32>,
+        rejections_per_page: u32,
+        close_only_calls: u32,
+    }
+
+    #[async_trait]
+    impl LedgerSink for RaceSink {
+        async fn submit(&mut self, command: LedgerCommand) -> Result<LedgerResponse, IngestError> {
+            match command {
+                LedgerCommand::ApplyEngineEvents { events, .. } => {
+                    let Some(last) = events.last().map(|event| event.event_id) else {
+                        return Ok(LedgerResponse {
+                            seq: 0,
+                            outcome: crate::types::LedgerOutcome::Empty,
+                            records: Vec::new(),
+                            batch: Vec::new(),
+                        });
+                    };
+                    let attempts = self.page_attempts.entry(last.log_index).or_default();
+                    if *attempts < self.rejections_per_page {
+                        *attempts += 1;
+                        return Ok(LedgerResponse {
+                            seq: 0,
+                            outcome: crate::types::LedgerOutcome::Rejected {
+                                code: LedgerErrorCode::UnknownSequence,
+                            },
+                            records: Vec::new(),
+                            batch: Vec::new(),
+                        });
+                    }
+                    self.cursor = Some(last);
+                    Ok(LedgerResponse {
+                        seq: 0,
+                        outcome: crate::types::LedgerOutcome::Ingested {
+                            applied: events.len() as u32,
+                            skipped: 0,
+                            cursor: last,
+                        },
+                        records: Vec::new(),
+                        batch: Vec::new(),
+                    })
+                }
+                LedgerCommand::SetTargetStatus {
+                    target, close_only, ..
+                } => {
+                    self.close_only_calls = self.close_only_calls.saturating_add(1);
+                    Ok(LedgerResponse {
+                        seq: 0,
+                        outcome: crate::types::LedgerOutcome::TargetStatus { target, close_only },
+                        records: Vec::new(),
+                        batch: Vec::new(),
+                    })
+                }
+                _ => Ok(LedgerResponse {
+                    seq: 0,
+                    outcome: crate::types::LedgerOutcome::Empty,
+                    records: Vec::new(),
+                    batch: Vec::new(),
+                }),
+            }
+        }
+
+        async fn cursor(
+            &mut self,
+            _target: u64,
+            _engine_id: u64,
+        ) -> Result<Option<EventId>, IngestError> {
+            Ok(self.cursor)
+        }
+
+        async fn set_close_only(&mut self, _target: u64, _reason: &str) -> Result<(), IngestError> {
+            self.close_only_calls = self.close_only_calls.saturating_add(1);
+            Ok(())
+        }
+    }
+
+    #[tokio::test]
+    async fn high_rate_bind_race_soak_does_not_stall_or_flood_warnings() {
+        const PAGES: u64 = 100;
+        const REJECTIONS: u32 = 3;
+        let sink = RaceSink {
+            cursor: None,
+            page_attempts: std::collections::HashMap::new(),
+            rejections_per_page: REJECTIONS,
+            close_only_calls: 0,
+        };
+        let source = BacklogSource { last_page: PAGES };
+        let mut config = IngestConfig::new(1, 7);
+        config.retry_initial = Duration::from_millis(1);
+        config.retry_max = Duration::from_millis(2);
+        config.unknown_sequence_grace = Duration::from_secs(5);
+        config.stall_log_interval = Duration::from_secs(30);
+        let snapshot = SharedIngestSnapshot::default();
+        let mut ingestor = Ingestor::new(source, sink, config)
+            .await
+            .unwrap()
+            .with_snapshot(snapshot.clone());
+        let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel::<()>();
+        let task = tokio::spawn(async move {
+            ingestor
+                .run_until(async {
+                    let _ = shutdown_rx.await;
+                })
+                .await;
+            ingestor
+        });
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            let state = snapshot.lock().unwrap().clone();
+            if state.cursor == Some(event_id(PAGES, 0)) {
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "soak did not reach the final page: {state:?}"
+            );
+            sleep(Duration::from_millis(1)).await;
+        }
+        let _ = shutdown_tx.send(());
+        let ingestor = task.await.unwrap();
+        let stats = ingestor.stats();
+        assert_eq!(stats.pages, PAGES);
+        assert_eq!(stats.failures, PAGES * u64::from(REJECTIONS));
+        assert_eq!(
+            stats.unknown_sequence_retries,
+            PAGES * u64::from(REJECTIONS)
+        );
+        assert_eq!(stats.unknown_sequence_grace_expired, 0);
+        assert_eq!(stats.close_only_publishes, 0);
+        assert!(!stats.close_only_active);
+        assert_eq!(ingestor.ledger.close_only_calls, 0);
+        assert_eq!(stats.cursor_lag_logs, 0);
+        assert_eq!(ingestor.cursor(), Some(event_id(PAGES, 0)));
+        assert_eq!(stats.stall_warnings, 1, "one warning per 30 s window");
+        assert_eq!(
+            stats.suppressed_stall_logs,
+            PAGES * u64::from(REJECTIONS) - 1
+        );
+        assert_eq!(stats.stall_recoveries, PAGES);
+        let snapshot = ingestor.snapshot();
+        assert!(!snapshot.stalled);
+        assert_eq!(snapshot.grace_remaining_ms, 0);
+        let metrics = snapshot.prometheus_text(true);
+        assert!(
+            metrics.contains("ledger_ingest_pages_total 100"),
+            "{metrics}"
+        );
+        assert!(
+            metrics.contains("ledger_ingest_unknown_sequence_retries_total 300"),
+            "{metrics}"
+        );
+        assert!(
+            metrics.contains("ledger_ingest_stall_warnings_total 1"),
+            "{metrics}"
+        );
+        assert!(
+            metrics.contains("ledger_ingest_suppressed_stall_logs_total 299"),
+            "{metrics}"
+        );
+        assert!(metrics.contains("ledger_ingest_close_only 0"), "{metrics}");
+        assert!(metrics.contains("ledger_ingest_lease_held 1"), "{metrics}");
+        assert_eq!(
+            metrics
+                .lines()
+                .filter(|line| line.starts_with("ledger_ingest_pages_total "))
+                .count(),
+            1
+        );
     }
 
     #[tokio::test]

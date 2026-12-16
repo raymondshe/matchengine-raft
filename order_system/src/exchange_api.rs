@@ -360,6 +360,16 @@ struct ExchangeSymbol {
     permissions: Vec<String>,
     #[serde(rename = "defaultSelfTradePreventionMode")]
     default_self_trade_prevention_mode: String,
+    #[serde(rename = "priceDecimals", skip_serializing_if = "Option::is_none")]
+    price_decimals: Option<u8>,
+    #[serde(rename = "priceTick", skip_serializing_if = "Option::is_none")]
+    price_tick: Option<String>,
+    #[serde(rename = "quantityDecimals", skip_serializing_if = "Option::is_none")]
+    quantity_decimals: Option<u8>,
+    #[serde(rename = "quantityStep", skip_serializing_if = "Option::is_none")]
+    quantity_step: Option<String>,
+    #[serde(rename = "quoteDecimals", skip_serializing_if = "Option::is_none")]
+    quote_decimals: Option<u8>,
     /// BFF target id; the terminal uses it instead of the uppercase Binance
     /// symbol so `/demo/api/state` and the ledger routes keep their lowercase
     /// ids (`gbpusd`).
@@ -447,6 +457,13 @@ pub async fn perp_exchange_info(app: web::Data<DemoApp>) -> HttpResponse {
     }
 }
 
+fn fixed_decimal_places(value: Fixed) -> u8 {
+    value
+        .to_string()
+        .split_once('.')
+        .map_or(0, |(_, fraction)| fraction.len() as u8)
+}
+
 pub(crate) async fn perp_exchange_info_inner(
     app: &DemoApp,
 ) -> Result<serde_json::Value, ExchangeError> {
@@ -457,6 +474,20 @@ pub(crate) async fn perp_exchange_info_inner(
         }
         let config = backend.symbol_config().await?;
         let info = backend.info();
+        // Symbol-level precision projected from the LiveContract billboard via
+        // the target file, falling back to the replicated engine config.
+        let price_decimals = info.price_decimals.unwrap_or(config.price_decimals);
+        let quantity_decimals = info
+            .quantity_decimals
+            .unwrap_or_else(|| fixed_decimal_places(config.base_lot));
+        let price_tick = info
+            .price_tick
+            .clone()
+            .unwrap_or_else(|| config.price_tick.to_string());
+        let quantity_step = info
+            .quantity_step
+            .clone()
+            .unwrap_or_else(|| config.base_lot.to_string());
         let phase = info.phase.trim().to_ascii_lowercase();
         let trading = phase.is_empty()
             || matches!(
@@ -471,10 +502,15 @@ pub(crate) async fn perp_exchange_info_inner(
             "baseAsset": config.base_asset.code,
             "quoteAsset": config.quote_asset.code,
             "marginAsset": config.quote_asset.code,
-            "pricePrecision": config.quote_asset.decimals,
-            "quantityPrecision": config.base_asset.decimals,
+            "pricePrecision": price_decimals,
+            "quantityPrecision": quantity_decimals,
             "baseAssetPrecision": config.base_asset.decimals,
             "quotePrecision": config.quote_asset.decimals,
+            "priceDecimals": price_decimals,
+            "quantityDecimals": quantity_decimals,
+            "priceTick": price_tick,
+            "quantityStep": quantity_step,
+            "quoteDecimals": config.quote_asset.decimals,
             "underlyingType": "COIN",
             "underlyingSubType": [],
             "orderTypes": [
@@ -487,13 +523,13 @@ pub(crate) async fn perp_exchange_info_inner(
                     "filterType": "PRICE_FILTER",
                     "minPrice": "0",
                     "maxPrice": "0",
-                    "tickSize": config.price_tick,
+                    "tickSize": price_tick,
                 },
                 {
                     "filterType": "LOT_SIZE",
                     "minQty": "0",
                     "maxQty": "0",
-                    "stepSize": config.base_lot,
+                    "stepSize": quantity_step,
                 },
                 {
                     "filterType": "MIN_NOTIONAL",
@@ -921,6 +957,7 @@ pub(crate) async fn account_inner(
 }
 
 pub(crate) async fn exchange_info_inner(app: &DemoApp) -> Result<ExchangeInfo, ExchangeError> {
+    app.refresh_effective_phases().await;
     let mut symbols = Vec::new();
     for backend in app.targets() {
         if backend.product != crate::freeze::Product::Spot {
@@ -945,6 +982,19 @@ fn exchange_symbol(info: &crate::state::BackendInfo, config: &SymbolConfig) -> E
             phase.as_str(),
             "trading" | "listed" | "ready" | "feed_pending"
         );
+    let price_decimals = info.price_decimals.unwrap_or(config.price_decimals);
+    let quantity_decimals = info
+        .quantity_decimals
+        .unwrap_or_else(|| fixed_decimal_places(config.base_lot));
+    let price_tick = info
+        .price_tick
+        .clone()
+        .unwrap_or_else(|| config.price_tick.to_string());
+    let quantity_step = info
+        .quantity_step
+        .clone()
+        .unwrap_or_else(|| config.base_lot.to_string());
+    let quote_decimals = info.quote_decimals.unwrap_or(config.quote_asset.decimals);
     ExchangeSymbol {
         symbol: symbol_name(&info.id),
         status: if trading { "TRADING" } else { "BREAK" }.to_string(),
@@ -975,13 +1025,13 @@ fn exchange_symbol(info: &crate::state::BackendInfo, config: &SymbolConfig) -> E
                 "filterType": "PRICE_FILTER",
                 "minPrice": "0",
                 "maxPrice": "0",
-                "tickSize": config.price_tick.to_string(),
+                "tickSize": price_tick.clone(),
             }),
             serde_json::json!({
                 "filterType": "LOT_SIZE",
                 "minQty": "0",
                 "maxQty": "0",
-                "stepSize": config.base_lot.to_string(),
+                "stepSize": quantity_step.clone(),
             }),
             serde_json::json!({
                 "filterType": "MIN_NOTIONAL",
@@ -992,6 +1042,11 @@ fn exchange_symbol(info: &crate::state::BackendInfo, config: &SymbolConfig) -> E
         ],
         permissions: vec!["SPOT".to_string()],
         default_self_trade_prevention_mode: "NONE".to_string(),
+        price_decimals: Some(price_decimals),
+        price_tick: Some(price_tick),
+        quantity_decimals: Some(quantity_decimals),
+        quantity_step: Some(quantity_step),
+        quote_decimals: Some(quote_decimals),
         target_id: info.id.clone(),
         label: info.label.clone(),
         phase: info.phase.clone(),
@@ -1254,6 +1309,19 @@ mod tests {
     use crate::state::TargetSpec;
 
     #[test]
+    fn fixed_decimal_places_derives_lot_and_tick_precision() {
+        assert_eq!(
+            fixed_decimal_places(Fixed::from_units(1) / Fixed::from_units(100)),
+            2
+        );
+        assert_eq!(
+            fixed_decimal_places(Fixed::from_units(1) / Fixed::from_units(10_000)),
+            4
+        );
+        assert_eq!(fixed_decimal_places(Fixed::from_units(1)), 0);
+    }
+
+    #[test]
     fn side_and_symbol_helpers_are_case_insensitive() {
         assert_eq!(OrderSide::Buy, parse_side("buy").unwrap());
         assert_eq!(OrderSide::Sell, parse_side("SELL").unwrap());
@@ -1338,6 +1406,11 @@ mod tests {
             options_expiry_ts: None,
             options_strike: None,
             options_right: None,
+            price_decimals: None,
+            price_tick: None,
+            quantity_decimals: None,
+            quantity_step: None,
+            quote_decimals: None,
             order_entry: Some(OrderEntryMode::Inline),
         }];
         let app = web::Data::new(DemoApp::new_with_config(

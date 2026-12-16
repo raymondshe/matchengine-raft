@@ -722,10 +722,10 @@ export function OptionsPage({ targets, ready, catalogError = null, userId }: Pro
     return (
       <div className="options-page">
         <div className="panel options-empty">
-          <h2>No options target</h2>
+          <h2>Options unavailable</h2>
           <p className="muted">
-            Add an options target to the order BFF (`product: "options"`) and a listed
-            contract to the options ledger. The chain-first page appears here automatically.
+            No options are available for this account right now. The chain-first page appears
+            here automatically once contracts are listed.
           </p>
         </div>
       </div>
@@ -911,7 +911,7 @@ export function OptionsPage({ targets, ready, catalogError = null, userId }: Pro
       <div className="options-foot muted small">
         <span>
           {activeChainRows.length} contract{activeChainRows.length === 1 ? "" : "s"} ·{" "}
-          {source?.options_pricer ? "pricer marks" : "ledger marks"} ·{" "}
+          {source?.options_pricer ? "pricer marks" : "reference marks"} ·{" "}
           {market.source === "ws" ? "live book" : market.source === "rest" ? "REST book" : "no book"}
         </span>
         <span>

@@ -447,7 +447,7 @@ export interface OptionPlaceResult {
 }
 
 interface ApiErrorBody {
-  error?: { message?: string; code?: string };
+  error?: { message?: string; code?: string; kind?: string };
 }
 
 export class OptionsError extends Error {

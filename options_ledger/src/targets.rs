@@ -32,9 +32,6 @@ pub struct OptionTargetEntry {
     /// LiveContract chain revision at projection time.
     #[serde(default)]
     pub chain_revision: u64,
-    /// LiveContract per-contract revision at projection time.
-    #[serde(default)]
-    pub live_revision: u64,
     /// LiveContract family group (`QQQ-261225`); empty on older files.
     #[serde(default)]
     pub group: String,
@@ -191,8 +188,8 @@ mod tests {
                     {"family": "QQQ-261225", "underlying": "QQQ", "chainRevision": 9, "phase": "trading", "contracts": 2, "readyContracts": 2}
                 ],
                 "targets": [
-                    {"target": 31, "contract": 300000000, "engine": "engine:21201", "engineId": 4, "phase": "trading", "chainRevision": 9, "group": "QQQ-261225"},
-                    {"target": 32, "contract": 300000001, "engine": "engine:21202", "chainRevision": 9, "group": "QQQ-261225"}
+                    {"target": 31, "contract": 300000000, "engine": "engine:21201", "engineId": 4, "phase": "trading", "chainRevision": 9, "liveRevision": 4, "group": "QQQ-261225"},
+                    {"target": 32, "contract": 300000001, "engine": "engine:21202", "chainRevision": 9, "liveRevision": 4, "group": "QQQ-261225"}
                 ]
             }"#,
         )

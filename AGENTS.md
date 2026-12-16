@@ -71,7 +71,11 @@ that directory to `PATH` or invoke the absolute paths when they are not already 
   still-unbound fill after the grace is fatal. A fill racing a pending amend (`amend_pending`)
   gets the same grace and is retried after `ConfirmAmend`, so the normal amend/fill race does not
   close the target. The first retry backs off 10 ms (exponential thereafter), so neither race adds
-  a 100 ms tail.
+  a 100 ms tail. The ledger exposes the replicated gate through the read-only
+  `LedgerApi.GetTargetStatus` RPC; the BFF overlays it onto `phase` (500 ms cache): closed →
+  `close_only`, unreadable → `unavailable`, otherwise the configured phase. `/demo/api/backends`,
+  `/demo/api/target-phases`, `/demo/api/state` and `/api/v3/exchangeInfo` (`status: BREAK`) agree,
+  and the terminal disables new spot risk with a banner and humanized `target_closed` error.
   Unbound lifecycle events are ignored; a fill for an unbound sequence blocks. `ConfirmAmend` is
   idempotent and an `Amended` event confirms only a matching `pending_amend`; a superseded event is
   treated as already applied while the cursor advances (#45g). `dispatcher` is the outbox recovery
@@ -113,7 +117,13 @@ that directory to `PATH` or invoke the absolute paths when they are not already 
   `--wal-fsync-ms N` (rendered from `LedgerService.spec.walFsyncMs`) fsyncs every N ms instead,
   trading a bounded crash window for throughput, and `--wal-sync false` disables fsync entirely.
   The ledger binary can run CL1
-  ingestion with `--engine-addr`. The Raft transport uses a bidirectional `AppendStream` with
+  ingestion with `--engine-addr`. The spot ingestor worker `--status-addr` (rendered as
+  `<apiPort+3>`, 7103 in the lab) serves `/health`, `/ready` and `ledger_ingest_*` Prometheus
+  metrics (retry/grace/close-only/stall-warning/standby/cursor-lag/lease); repeated
+  `ledger ingest stalled` WARNs are deduplicated per error class to `--stall-log-interval-ms`
+  (default 30 s) with a suppressed count. The dispatcher binds each coalesced engine Batch chunk
+  before sending the next, and a late bind never auto-clears a latched close-only gate; see
+  `ledger/README.md` and `docs/OBSERVABILITY.md`. The Raft transport uses a bidirectional `AppendStream` with
   role-specific replication/heartbeat/snapshot channels, HTTP/2 windows/keepalive and a bounded
   gRPC drain on shutdown; the optional `--status-addr` serves `/health`, `/ready`, `/metrics` and an
   embedded `/console/` WebUI (node/cluster, accounts, orders, holds, outbox, cursors, targets;
@@ -270,7 +280,8 @@ that directory to `PATH` or invoke the absolute paths when they are not already 
   order through gRPC (recovery for `httpWrites: false` shards). Reads include
   `contract:<id>`, `account:<user>:<asset>`, `position:<user>:<contract>`,
   `positions:<user>`, `positions_page:<after_user>:<after_contract>:<limit>`,
-  `positions_by_contract:<contract>:<start_user>:<limit>`,
+  `positions_by_contract:<contract>:<start_user>:<limit>` (both pages return
+  `OptionPositionPage` with page-level `contracts`/`marks` maps and flat `positions` rows),
   `risk:<user>:<contract>`, `contract_risk:<contract>`, `mark:<contract>`,
   `risk_checkpoint:<underlying>`; per-contract open interest/counts are maintained incrementally,
   so `contract_risk`/`contract_risks` do not scan positions,
@@ -910,7 +921,14 @@ CI (`.github/workflows/ci.yml`) runs `cargo fmt --all -- --check` (and the `matc
   Writes/pings/pongs/closes have `--write-timeout-secs`; queue overflow closes with `1013`; all
   inbound frames count toward the 5/s limiter and client Ping gets Pong. `/klines` and `/bars` admit
   at most `--max-history-queries` concurrent TDengine queries, and history flushes are chunked at
-  `--tdengine-batch-rows`.
+  `--tdengine-batch-rows`. The TDengine client has a per-query timeout and shared exponential
+  circuit breaker (`--tdengine-query-timeout-ms`, `--tdengine-failure-threshold`,
+  `--tdengine-retry-ms`/`--tdengine-retry-max-ms`); `bar_state` only writes on change and compacts
+  to one current row per symbol, `bar_gaps` reads are paginated and bounded per tick, closed gap
+  rows have `--history-gap-retention-days` retention, and `/health`/`/ready`/`/metrics` carry a
+  `history` breaker/writer-lag/dropped-counter block (`/health` stays 200 with `status: degraded`
+  during a store outage while `/ready` is 503). Dropped advisory watermarks are counted separately
+  from lost trades and never create input gaps.
   Leases and REST tail are opt-in. The archive importer, reconciler, reader HPAs, time-zone anchors
   and three-dnode HA remain design/work items.
   The OrbStack lab wires it up with `k8s_control_plane/deploy/tdengine.yaml` (single dnode plus an

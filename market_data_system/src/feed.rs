@@ -429,8 +429,17 @@ pub struct Stats {
     /// marks only that symbol incomplete; a global counter would hold every
     /// symbol's finality after one symbol's queue filled.
     pub history_dropped_by_symbol: Mutex<HashMap<String, u64>>,
+    /// Advisory watermark sends coalesced/dropped when the writer channel was
+    /// busy. Watermarks carry no trades and must never mark input loss.
+    pub history_watermark_drops: AtomicU64,
     /// Bar rows dropped when a failed upsert cannot be requeued.
     pub history_dropped_rows: AtomicU64,
+    /// Pending bar rows retained across outage ticks (gauge, refreshed by the
+    /// writer's checkpoint).
+    pub history_pending_rows: AtomicU64,
+    /// Blocked windows successfully re-derived from the trade spool after an
+    /// outage.
+    pub history_recovered_windows: AtomicU64,
     /// Flushes skipped because the per-symbol Lease was held by another writer.
     pub history_lease_skipped_flushes: AtomicU64,
     /// Feed-position discontinuities recorded in `bar_gaps`.
@@ -515,7 +524,10 @@ impl Stats {
             "close_code_1013": self.close_code_1013.load(Ordering::Relaxed),
             "close_code_policy": self.close_code_policy.load(Ordering::Relaxed),
             "history_dropped_events": self.history_dropped_events.load(Ordering::Relaxed),
+            "history_watermark_drops": self.history_watermark_drops.load(Ordering::Relaxed),
             "history_dropped_rows": self.history_dropped_rows.load(Ordering::Relaxed),
+            "history_pending_rows": self.history_pending_rows.load(Ordering::Relaxed),
+            "history_recovered_windows": self.history_recovered_windows.load(Ordering::Relaxed),
             "history_lease_skipped_flushes": self
                 .history_lease_skipped_flushes
                 .load(Ordering::Relaxed),
@@ -1343,7 +1355,12 @@ impl Feed {
                 })
                 .is_err()
         {
-            self.stats.note_history_drop(&self.symbol.symbol);
+            // A watermark is an advisory event-time hint, not a trade. Dropping
+            // it must not fabricate an input-loss gap; the next frame carries a
+            // newer watermark. Expose the drop separately.
+            self.stats
+                .history_watermark_drops
+                .fetch_add(1, Ordering::Relaxed);
         }
     }
 
@@ -2081,5 +2098,56 @@ mod tests {
     #[test]
     fn update_range_without_a_previous_boundary_starts_at_the_window() {
         assert_eq!((41, 43), update_range(40, 42, None));
+    }
+
+    #[test]
+    fn dropped_watermarks_do_not_count_as_lost_trades_or_input_gaps() {
+        use matchengine_raft::market_data::STREAM_STATUS;
+        use matchengine_raft::market_data::StatusRecord;
+        let mut feed = test_feed(0);
+        {
+            let mut shared = feed.shared.lock().unwrap();
+            shared.source_ready = true;
+            shared.snapshot_seen = true;
+            shared.epoch = 1;
+        }
+        let (tx, _rx) = tokio::sync::mpsc::channel(1);
+        feed.history_tx = Some(tx);
+        let message = |seq, ts_ms| MarketMessage {
+            stream: STREAM_STATUS,
+            flags: 0,
+            market_seq: seq,
+            sub_seq: 0,
+            log_index: seq,
+            ordinal: 0,
+            epoch: 1,
+            leader_id: 1,
+            ts_ms,
+            symbol_id: 0,
+            body: MessageBody::Status(StatusRecord {
+                last_log_index: seq,
+                last_ordinal: 0,
+                last_market_seq: seq,
+                last_sub_seq: 0,
+                applied_index: seq,
+                book_sequence: seq,
+                pending_stops: 0,
+            }),
+        };
+        feed.apply(message(1, 1_000));
+        feed.apply(message(2, 1_001));
+        assert_eq!(
+            feed.stats
+                .history_watermark_drops
+                .load(std::sync::atomic::Ordering::Relaxed),
+            1
+        );
+        assert_eq!(
+            feed.stats
+                .history_dropped_events
+                .load(std::sync::atomic::Ordering::Relaxed),
+            0
+        );
+        assert_eq!(feed.stats.history_dropped_for("btcusdt"), 0);
     }
 }

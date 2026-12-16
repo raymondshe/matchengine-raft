@@ -200,6 +200,11 @@ fn target(ledger_addr: String) -> TargetSpec {
         options_expiry_ts: Some(1_800_000_000_000),
         options_strike: Some("500".to_string()),
         options_right: Some("call".to_string()),
+        price_decimals: None,
+        price_tick: None,
+        quantity_decimals: None,
+        quantity_step: None,
+        quote_decimals: None,
         order_entry: Some(OrderEntryMode::Ledger),
     }
 }
@@ -617,6 +622,109 @@ async fn options_bff_native_and_binance_surfaces_round_trip() {
     )
     .await;
     assert_eq!(actix_web::http::StatusCode::BAD_REQUEST, response.status());
+
+    // TERM-002/#60b: a quote stays valid across >2 s of 1 Hz checkpoint
+    // epochs (the old exact-epoch rule rejected any human-paced click).
+    let old_epoch = margin_quote["risk_epoch"]
+        .as_u64()
+        .expect("quote risk epoch");
+    let old_max_im = margin_quote["required_hold"]
+        .as_str()
+        .expect("quote required hold")
+        .to_string();
+    let updater = OptionLedgerClient::connect_lazy_uri(&options_api.addr.to_string()).unwrap();
+    for lag in [1u64, 2u64] {
+        tokio::time::sleep(Duration::from_millis(1_000)).await;
+        let mut advanced = checkpoint();
+        advanced.epoch = old_epoch + lag;
+        advanced.ts_ms = crate::options_flow::now_ms();
+        assert!(
+            updater
+                .submit(&OptionCommand::SetRiskCheckpoint {
+                    checkpoint: advanced
+                })
+                .await
+                .unwrap()
+                .is_ok()
+        );
+    }
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    let quote_after_wait = serde_json::json!({
+        "user_id": 8,
+        "side": "sell",
+        "price": "100",
+        "volume": "1",
+        "leverage": 5,
+        "expected_risk_epoch": old_epoch,
+        "max_initial_margin": old_max_im,
+        "client_order_id": "bff-quote-window"
+    });
+    let response = actix_web::test::call_service(
+        &app,
+        actix_web::test::TestRequest::post()
+            .uri("/options/v1/orders")
+            .set_json(quote_after_wait)
+            .to_request(),
+    )
+    .await;
+    assert_eq!(actix_web::http::StatusCode::ACCEPTED, response.status());
+    let quote_window_body: serde_json::Value = actix_web::test::read_body_json(response).await;
+    let window_id: u128 = quote_window_body["order_id"]
+        .as_str()
+        .unwrap()
+        .parse()
+        .unwrap();
+    wait_for("quote-window bind", || async {
+        option
+            .order(window_id)
+            .await
+            .unwrap()
+            .is_some_and(|view| view.order.engine_sequence.is_some())
+    })
+    .await;
+    let response = actix_web::test::call_service(
+        &app,
+        actix_web::test::TestRequest::delete()
+            .uri(&format!("/options/v1/orders/{window_id}"))
+            .to_request(),
+    )
+    .await;
+    assert_eq!(actix_web::http::StatusCode::ACCEPTED, response.status());
+    wait_for("quote-window cancel", || async {
+        option.order(window_id).await.unwrap().is_some_and(|view| {
+            view.order.state == matchengine_options_ledger::types::OrderState::Cancelled
+        })
+    })
+    .await;
+
+    // A genuinely stale/future quote still fails with the typed error the
+    // terminal retries/refreshes on.
+    let future_quote = serde_json::json!({
+        "user_id": 8,
+        "side": "sell",
+        "price": "100",
+        "volume": "1",
+        "leverage": 5,
+        "expected_risk_epoch": old_epoch + 10,
+        "max_initial_margin": "10000",
+        "client_order_id": "bff-quote-future"
+    });
+    let response = actix_web::test::call_service(
+        &app,
+        actix_web::test::TestRequest::post()
+            .uri("/options/v1/orders")
+            .set_json(future_quote)
+            .to_request(),
+    )
+    .await;
+    assert_eq!(actix_web::http::StatusCode::BAD_REQUEST, response.status());
+    let rejected: serde_json::Value = actix_web::test::read_body_json(response).await;
+    assert_eq!(rejected["error"]["kind"], "options_stale_risk");
+    assert!(
+        rejected["error"]["message"]
+            .as_str()
+            .is_some_and(|message| message.contains("stale_risk"))
+    );
 
     let response = actix_web::test::call_service(
         &app,

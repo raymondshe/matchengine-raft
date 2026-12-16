@@ -157,6 +157,16 @@ scrapes the status listener directly (text exposition, no JSON bridge). Metrics 
 Scraping all three voters is intentional: each exposes the same replicated state and a per-pod
 label makes a stale member visible.
 
+The spot `LedgerService` renderer also gives each per-target ingestor `--status-addr
+0.0.0.0:<apiPort+3>` (7103 in the lab), the same `prometheus.io/scrape` annotations and an
+observability ingress rule to that port. Ingestor metrics are process-local (`ledger_ingest_*`):
+pages/events/applied/skipped/failures, `unknown_sequence` and `amend_pending` retries/grace
+expirations, close-only publishes/failures/active latch, stalled/stall-ms/grace-remaining,
+stall warnings/suppressed/recoveries, standby lease polls, cursor/engine-tail/lag (`tail
+log_index - cursor log_index`), `has_more` and `lease_held`. Repeated `ledger ingest stalled`
+warnings are rate-limited per error class to `--stall-log-interval-ms` (default 30 s) and report
+the suppressed count; short bind-race retries are metric-only.
+
 ### Ledger integrity probe
 
 `deploy/ledger-probe.yaml` runs a synthetic probe in `match-observability` (included by the lab

@@ -183,10 +183,14 @@ options targets also carry a root `catalogRevision`, a `groups` array and per-ta
 `phase`/`chainRevision`/`liveRevision` from the operator's `LiveContract` projection;
 `chainRevision` is the per-family revision. The reload log prints the catalog revision, and the
 target set still swaps only on a content change. The BFF forwards `phase`/`chainRevision`/`group`
-to the terminal (also compactly via `GET /demo/api/target-phases` every 5 s while the desk state
-poll is suspended), which re-seeds the chain only when the family revision or structure changes
-and blocks new risk on a close-only/settling group; `feed_pending` remains orderable, matching the
-BFF risk-phase gate. The same projection adds
+to the terminal (also compactly via `GET /demo/api/target-phases` every 5 s while Spot/Perp/Options
+is live), which re-seeds the chain only when the family revision or structure changes and blocks
+new risk on a close-only/settling group; `feed_pending` remains orderable, matching the BFF
+risk-phase gate. For a ledger-enforced spot target, the BFF overlays the ledger's replicated
+close-only gate read over `GetTargetStatus` (500 ms cache): closed → `close_only`, unreadable →
+`unavailable`, otherwise the configured phase; `/demo/api/backends`, `/demo/api/target-phases`,
+`/demo/api/state` and `/api/v3/exchangeInfo` (`status: BREAK`) all agree, and the terminal disables
+new spot risk with a banner and humanized `target_closed` error. The same projection adds
 `optionsExpiryTs`, `optionsStrike` and `optionsRight`, so `GET /eapi/v1/*` can resolve a contract
 symbol to its target from the catalog with no ledger read. A legacy target without those three
 fields keeps the per-backend contract fallback.

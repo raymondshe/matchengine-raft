@@ -299,6 +299,16 @@ pub trait SymbolAdmin: Send + Sync {
     /// Whether the symbol's bars are materialized. `None` means no opinion
     /// (history disabled); `false` makes a supervisor wait for a writer.
     fn history_ready(&self, symbol: &str) -> Option<bool>;
+
+    /// True while the first authoritative registration set is being applied
+    /// after process start. Symbols added in this window resume durable
+    /// history instead of recording a downtime discovery gap.
+    fn bootstrap_active(&self) -> bool {
+        false
+    }
+
+    /// Ends the initial discovery window (first full set or grace deadline).
+    fn bootstrap_complete(&self) {}
 }
 
 /// Kubernetes-backed discovery (`MarketDataRegistration` CRs in etcd).
@@ -1549,10 +1559,16 @@ async fn run_controller(
     tick.set_missed_tick_behavior(MissedTickBehavior::Delay);
     let ttl = Duration::from_millis(config.ttl_ms.max(100));
     let grace = Duration::from_millis(config.grace_ms.max(ttl.as_millis() as u64));
+    // A full-set transport ends the bootstrap window as soon as its first
+    // set is applied; announcement-only transports end it after 60 s.
+    let bootstrap_deadline = tokio::time::Instant::now() + Duration::from_secs(60);
     loop {
         tokio::select! {
             _ = stop.changed() => break,
             _ = tick.tick() => {
+                if admin.bootstrap_active() && tokio::time::Instant::now() >= bootstrap_deadline {
+                    admin.bootstrap_complete();
+                }
                 check_liveness(&state, &admin, ttl, grace, &status_tx).await;
             }
             command = commands.recv() => {
@@ -1563,6 +1579,7 @@ async fn run_controller(
                     }
                     DiscoveryCommand::FileSet(docs) => {
                         reconcile_set(&config, &state, &admin, docs, Ingress::File, &mut file_ids, &status_tx).await;
+                        admin.bootstrap_complete();
                     }
                     DiscoveryCommand::FileError(reason) => {
                         state.note_parse_error();
@@ -1570,6 +1587,7 @@ async fn run_controller(
                     }
                     DiscoveryCommand::K8sSet(docs) => {
                         reconcile_set(&config, &state, &admin, docs, Ingress::K8s, &mut k8s_ids, &status_tx).await;
+                        admin.bootstrap_complete();
                     }
                     DiscoveryCommand::K8sError(reason) => {
                         state.note_parse_error();
@@ -1577,6 +1595,7 @@ async fn run_controller(
                     }
                     DiscoveryCommand::NatsKvSet(docs) => {
                         reconcile_set(&config, &state, &admin, docs, Ingress::NatsKv, &mut nats_kv_ids, &status_tx).await;
+                        admin.bootstrap_complete();
                     }
                 }
             }

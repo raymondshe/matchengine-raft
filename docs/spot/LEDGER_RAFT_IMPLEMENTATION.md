@@ -522,6 +522,13 @@ Rules for the hot path:
   it compares each ledger cursor with the target engine's `EventsStatus.oldest_event_id` and writes
   the same close-only gate when the cursor is older, covering a stopped ingestor. Prometheus
   scrapes `ledger_targets_close_only`, `ledger_outbox_*` and the ledger alert rules.
+  A late bind never auto-clears the latched gate; it opens only through the operator action, and
+  the gate/cursor/settled fills survive Lease handoff and snapshot restart. The dispatcher commits
+  each coalesced engine `Batch` chunk's binds before sending the next chunk. The ingestor
+  deduplicates repeated `ledger ingest stalled` warnings per error class to
+  `--stall-log-interval-ms` (default 30 s) with a `suppressed` count and serves its own
+  `ledger_ingest_*` retry/grace/close-only/cursor-lag/stall counters on `--status-addr`
+  (rendered as `<apiPort+3>`).
 
 ### 9.2 Dispatch
 

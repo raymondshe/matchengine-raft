@@ -2812,6 +2812,13 @@ struct OrderSystemTargetResolved {
     options_expiry_ts: Option<u64>,
     options_strike: Option<String>,
     options_right: Option<String>,
+    /// Symbol-level accuracy configuration from the LiveContract billboard
+    /// (falling back to the source TradingSymbol/OptionSeries spec).
+    price_decimals: Option<u8>,
+    price_tick: Option<String>,
+    quantity_decimals: Option<u8>,
+    quantity_step: Option<String>,
+    quote_decimals: Option<u8>,
     /// LiveContract phase/revision projection (empty/0 when not yet available).
     phase: String,
     chain_revision: u64,
@@ -2923,6 +2930,21 @@ fn order_system_target_value(target: &OrderSystemTargetResolved) -> Value {
     }
     if let Some(right) = &target.options_right {
         entry["optionsRight"] = json!(right);
+    }
+    if let Some(decimals) = target.price_decimals {
+        entry["priceDecimals"] = json!(decimals);
+    }
+    if let Some(tick) = &target.price_tick {
+        entry["priceTick"] = json!(tick);
+    }
+    if let Some(decimals) = target.quantity_decimals {
+        entry["quantityDecimals"] = json!(decimals);
+    }
+    if let Some(step) = &target.quantity_step {
+        entry["quantityStep"] = json!(step);
+    }
+    if let Some(decimals) = target.quote_decimals {
+        entry["quoteDecimals"] = json!(decimals);
     }
     if !target.phase.is_empty() {
         entry["phase"] = json!(target.phase);
@@ -3155,6 +3177,21 @@ fn order_system_options_targets(
                 options_expiry_ts: Some(expiry.spec.expiry_ts),
                 options_strike: Some(series.spec.strike.clone()),
                 options_right: Some(series.spec.right.clone()),
+                price_decimals: live
+                    .and_then(|live| live.spec.terms.price_decimals)
+                    .or_else(|| crate::validate::decimal_places(&series.spec.price_tick)),
+                price_tick: live
+                    .map(|live| live.spec.terms.tick.clone())
+                    .filter(|tick| !tick.is_empty())
+                    .or_else(|| Some(series.spec.price_tick.clone())),
+                quantity_decimals: live
+                    .and_then(|live| live.spec.terms.quantity_decimals)
+                    .or_else(|| crate::validate::decimal_places(&series.spec.qty_step)),
+                quantity_step: live
+                    .map(|live| live.spec.terms.lot.clone())
+                    .filter(|lot| !lot.is_empty())
+                    .or_else(|| Some(series.spec.qty_step.clone())),
+                quote_decimals: Some(2),
             });
         }
     }
@@ -3906,6 +3943,10 @@ pub fn render_order_system_with_live(
                 )
             })
             .collect();
+        let live_terms = live_contracts
+            .values()
+            .find(|live| live.spec.symbol == symbol.name)
+            .map(|live| &live.spec.terms);
         targets.push(OrderSystemTargetResolved {
             id: symbol.name.clone(),
             label: if target.label.trim().is_empty() {
@@ -3913,6 +3954,21 @@ pub fn render_order_system_with_live(
             } else {
                 target.label.clone()
             },
+            price_decimals: live_terms
+                .and_then(|terms| terms.price_decimals)
+                .or(Some(symbol.spec.price_decimals)),
+            price_tick: live_terms
+                .map(|terms| terms.tick.clone())
+                .filter(|tick| !tick.is_empty())
+                .or_else(|| Some(symbol.spec.price_tick.clone())),
+            quantity_decimals: live_terms
+                .and_then(|terms| terms.quantity_decimals)
+                .or_else(|| crate::validate::decimal_places(&symbol.spec.base_lot)),
+            quantity_step: live_terms
+                .map(|terms| terms.lot.clone())
+                .filter(|lot| !lot.is_empty())
+                .or_else(|| Some(symbol.spec.base_lot.clone())),
+            quote_decimals: Some(symbol.spec.quote.decimals),
             phase: "trading".to_string(),
             chain_revision: 0,
             group: String::new(),
@@ -4037,6 +4093,10 @@ impl LedgerCtx<'_> {
         self.service.spec.api_port.saturating_add(2)
     }
 
+    fn ingestor_status_port(&self) -> u16 {
+        self.service.spec.api_port.saturating_add(3)
+    }
+
     fn headless(&self) -> String {
         format!("{}-headless", self.name())
     }
@@ -4078,12 +4138,67 @@ fn ledger_meta_labels(ctx: &LedgerCtx<'_>) -> BTreeMap<String, String> {
     labels
 }
 
+/// Minimum voter memory configuration applied to every ledger voter pod.
+/// An explicit low CR value (for example the old 96Mi/384Mi lab profile) must
+/// not turn into a pod that OOM-kills under normal replay/connection load.
+pub(crate) const MIN_LEDGER_VOTER_MEMORY_REQUEST_BYTES: u64 = 256 * 1024 * 1024;
+pub(crate) const MIN_LEDGER_VOTER_MEMORY_LIMIT_BYTES: u64 = 1024 * 1024 * 1024;
+pub(crate) const MAX_LEDGER_VOTER_MEMORY_LIMIT_BYTES: u64 = 8 * 1024 * 1024 * 1024;
+
+/// Normalizes ledger voter resources: keeps the CR's CPU settings and any
+/// larger memory values, while enforcing the safe memory request/limit floor.
+pub(crate) fn normalize_ledger_voter_resources(resources: Option<&Resources>) -> Resources {
+    let mut normalized = resources
+        .cloned()
+        .unwrap_or_else(|| Resources::new("200m", "1Gi", "2", "4Gi"));
+    let limit = crate::validate::parse_memory_bytes(&normalized.limits.memory)
+        .unwrap_or(0)
+        .max(MIN_LEDGER_VOTER_MEMORY_LIMIT_BYTES);
+    let request = crate::validate::parse_memory_bytes(&normalized.requests.memory)
+        .unwrap_or(0)
+        .max(MIN_LEDGER_VOTER_MEMORY_REQUEST_BYTES)
+        .min(limit);
+    normalized.limits.memory = crate::api::format_bytes(limit);
+    normalized.requests.memory = crate::api::format_bytes(request);
+    normalized
+}
+
+/// Computes the next memory configuration after a voter container is
+/// OOM-killed. Returns `None` when the template was already raised above the
+/// failed pod's limit (the normal rollout will replace it) or the configured
+/// ceiling is reached.
+pub(crate) fn escalate_ledger_voter_memory(
+    resources: &Resources,
+    observed_limit_bytes: u64,
+) -> Option<Resources> {
+    let current = crate::validate::parse_memory_bytes(&resources.limits.memory)
+        .unwrap_or(0)
+        .max(MIN_LEDGER_VOTER_MEMORY_LIMIT_BYTES);
+    if observed_limit_bytes > 0 && current > observed_limit_bytes {
+        return None;
+    }
+    let base = current.max(observed_limit_bytes);
+    if base >= MAX_LEDGER_VOTER_MEMORY_LIMIT_BYTES {
+        return None;
+    }
+    let next_limit = base.saturating_mul(2).clamp(
+        MIN_LEDGER_VOTER_MEMORY_LIMIT_BYTES,
+        MAX_LEDGER_VOTER_MEMORY_LIMIT_BYTES,
+    );
+    if next_limit <= base {
+        return None;
+    }
+    let current_request =
+        crate::validate::parse_memory_bytes(&resources.requests.memory).unwrap_or(0);
+    let next_request = current_request.max(next_limit / 4).min(next_limit);
+    let mut next = resources.clone();
+    next.limits.memory = crate::api::format_bytes(next_limit);
+    next.requests.memory = crate::api::format_bytes(next_request);
+    Some(next)
+}
+
 fn ledger_resources(ctx: &LedgerCtx<'_>) -> Resources {
-    ctx.service
-        .spec
-        .resources
-        .clone()
-        .unwrap_or_else(|| Resources::new("200m", "1Gi", "2", "4Gi"))
+    normalize_ledger_voter_resources(ctx.service.spec.resources.as_ref())
 }
 
 fn ledger_worker_resources(ctx: &LedgerCtx<'_>) -> Resources {
@@ -4223,7 +4338,12 @@ fn ledger_service_objects(ctx: &LedgerCtx<'_>) -> Vec<Value> {
                     },
                     {
                         "from": [{ "namespaceSelector": { "matchLabels": { "kubernetes.io/metadata.name": "match-observability" } } }],
-                        "ports": [{ "port": status, "protocol": "TCP" }],
+                        "ports": [
+                            { "port": status, "protocol": "TCP" },
+                            // The per-target ingestor Deployment's optional
+                            // `/metrics` listener for retry/grace/lag counters.
+                            { "port": ctx.ingestor_status_port(), "protocol": "TCP" },
+                        ],
                     },
                     {
                         "from": [{ "namespaceSelector": { "matchLabels": { "kubernetes.io/metadata.name": "ingress-nginx" } } }],
@@ -4480,11 +4600,50 @@ fn ledger_worker_deployment(
         if let Some(spec) = deployment["spec"].as_object_mut() {
             spec.remove("replicas");
         }
+        let status = ctx.ingestor_status_port();
+        if let Some(pod_meta) = deployment["spec"]["template"]["metadata"].as_object_mut() {
+            pod_meta.insert(
+                "annotations".to_string(),
+                json!({
+                    "prometheus.io/scrape": "true",
+                    "prometheus.io/port": status.to_string(),
+                    "prometheus.io/path": "/metrics",
+                }),
+            );
+        }
         if let Some(pod_spec) = deployment["spec"]["template"]["spec"].as_object_mut() {
             pod_spec.insert("automountServiceAccountToken".to_string(), json!(true));
             pod_spec.insert(
                 "serviceAccountName".to_string(),
                 json!(format!("{}-ingestor", ctx.name())),
+            );
+        }
+        if let Some(container) =
+            deployment["spec"]["template"]["spec"]["containers"][0].as_object_mut()
+        {
+            container.insert(
+                "ports".to_string(),
+                json!([{ "name": "ingestor-status", "containerPort": status, "protocol": "TCP" }]),
+            );
+            container.insert(
+                "livenessProbe".to_string(),
+                json!({
+                    "httpGet": { "path": "/health", "port": "ingestor-status" },
+                    "initialDelaySeconds": 2,
+                    "periodSeconds": 10,
+                    "timeoutSeconds": 2,
+                    "failureThreshold": 3,
+                }),
+            );
+            container.insert(
+                "readinessProbe".to_string(),
+                json!({
+                    "httpGet": { "path": "/ready", "port": "ingestor-status" },
+                    "initialDelaySeconds": 2,
+                    "periodSeconds": 5,
+                    "timeoutSeconds": 2,
+                    "failureThreshold": 3,
+                }),
             );
         }
     }
@@ -4613,6 +4772,8 @@ fn ledger_worker_objects(ctx: &LedgerCtx<'_>) -> Vec<Value> {
             if target.start_at_tail {
                 args.push(json!("--start-at-tail"));
             }
+            args.push(json!("--status-addr"));
+            args.push(json!(format!("0.0.0.0:{}", ctx.ingestor_status_port())));
             objects.push(ledger_worker_deployment(
                 ctx,
                 &name,
@@ -4927,11 +5088,7 @@ fn perp_ledger_meta_labels(ctx: &PerpLedgerCtx<'_>) -> BTreeMap<String, String> 
 }
 
 fn perp_ledger_resources(ctx: &PerpLedgerCtx<'_>) -> Resources {
-    ctx.service
-        .spec
-        .resources
-        .clone()
-        .unwrap_or_else(|| Resources::new("200m", "1Gi", "2", "4Gi"))
+    normalize_ledger_voter_resources(ctx.service.spec.resources.as_ref())
 }
 
 fn perp_ledger_worker_resources(ctx: &PerpLedgerCtx<'_>) -> Resources {
@@ -5948,11 +6105,7 @@ fn option_ledger_meta_labels(ctx: &OptionLedgerCtx<'_>) -> BTreeMap<String, Stri
 }
 
 fn option_ledger_resources(ctx: &OptionLedgerCtx<'_>) -> Resources {
-    ctx.service
-        .spec
-        .resources
-        .clone()
-        .unwrap_or_else(|| Resources::new("200m", "1Gi", "2", "4Gi"))
+    normalize_ledger_voter_resources(ctx.service.spec.resources.as_ref())
 }
 
 fn option_ledger_worker_resources(ctx: &OptionLedgerCtx<'_>) -> Resources {
@@ -8887,6 +9040,37 @@ mod tests {
     }
 
     #[test]
+    fn ledger_voter_resources_enforce_memory_floor_and_escalation() {
+        let low = Resources::new("50m", "96Mi", "500m", "384Mi");
+        let normalized = normalize_ledger_voter_resources(Some(&low));
+        assert_eq!(normalized.requests.memory, "256Mi");
+        assert_eq!(normalized.limits.memory, "1Gi");
+        assert_eq!(normalized.requests.cpu, "50m");
+        assert_eq!(normalized.limits.cpu, "500m");
+
+        let healthy = Resources::new("50m", "512Mi", "500m", "2Gi");
+        let normalized = normalize_ledger_voter_resources(Some(&healthy));
+        assert_eq!(normalized.requests.memory, "512Mi");
+        assert_eq!(normalized.limits.memory, "2Gi");
+
+        let escalated = escalate_ledger_voter_memory(&normalized, 2 * 1024 * 1024 * 1024)
+            .expect("OOM under 2Gi escalates");
+        assert_eq!(escalated.requests.memory, "1Gi");
+        assert_eq!(escalated.limits.memory, "4Gi");
+        // The template already requested more than the old pod had: let the
+        // normal rollout replace it instead of escalating twice.
+        assert!(
+            escalate_ledger_voter_memory(&normalized, 384 * 1024 * 1024).is_none(),
+            "a pending resource rollout must not double-escalate"
+        );
+        let ceiling = Resources::new("50m", "2Gi", "500m", "8Gi");
+        assert!(
+            escalate_ledger_voter_memory(&ceiling, 8 * 1024 * 1024 * 1024).is_none(),
+            "escalation stops at the ceiling"
+        );
+    }
+
+    #[test]
     fn render_refuses_invalid_placement() {
         let mut catalog = demo_catalog();
         let deployment = catalog
@@ -11106,6 +11290,27 @@ mod tests {
                 .collect();
         assert!(ingestor_args.contains(&"--lease-name"));
         assert!(ingestor_args.contains(&"ledger-ha-ingestor"));
+        let status_flag = ingestor_args
+            .iter()
+            .position(|arg| *arg == "--status-addr")
+            .expect("ingestor status address");
+        assert_eq!(ingestor_args[status_flag + 1], "0.0.0.0:7103");
+        assert_eq!(
+            ingestor["spec"]["template"]["metadata"]["annotations"]["prometheus.io/scrape"],
+            "true"
+        );
+        assert_eq!(
+            ingestor["spec"]["template"]["metadata"]["annotations"]["prometheus.io/port"],
+            "7103"
+        );
+        assert_eq!(
+            ingestor["spec"]["template"]["spec"]["containers"][0]["ports"][0]["containerPort"],
+            7103
+        );
+        assert!(
+            policy.to_string().contains("\"port\":7103"),
+            "observability can scrape the ingestor status port: {policy}"
+        );
 
         let hpa = object(&objects, "HorizontalPodAutoscaler");
         assert_eq!(hpa["metadata"]["name"], "ledger-ha-ingestor-11-hpa");

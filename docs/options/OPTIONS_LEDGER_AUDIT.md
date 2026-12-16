@@ -68,15 +68,15 @@ Added regression tests: `positions_page_resumes_after_the_cursor` and
 | **#58e** incremental bridge counters and liability accumulator | `bridge_stats`/`bridge_liability` and `stats()` use retained terminal counters and a per-asset user-collateral accumulator maintained by every user bucket change and rebuilt on load. Bridge failure stays idempotent without duplicate terminal entries. | `src/state.rs` |
 | **#58f** real snapshot/apply overlap and cap-boundary tests | The 100k-position snapshot test starts `build_snapshot`, applies a real Raft entry while the encode holds the Arc, and asserts `cow_clones == 1` with the snapshot retaining the pre-apply sequence. Exact-boundary tests cover terminal orders, contracts and settlement records. | `src/store/state_machine.rs`, `src/state.rs` |
 
-## Remaining P3 backlog
+## Completed P3 cleanup (#58g–#58h, 2026-12-15)
 
-| Rank | Enhancement | Evidence and impact | Effort |
-|---:|---|---|---|
-| **#58g (P3 unless a read-shape change is scheduled)** | Slim `OptionPositionView` if the wire can change | Each row clones a full contract spec. A page-level contract map would avoid 512 clones, but that is a response-shape change and needs a client migration plan. | Medium |
-| **#58h (P3)** | Remove or justify genuinely unused helpers | `OptionPositionRisk`, `api.rs` decode helpers, `dispatch.rs::target_map`, `ingest.rs::parse_target` and worker `liveRevision` are unused. `OptionEvent.notional` and `PendingAmend.previous_price/previous_volume/delta_hold` are serialized; keep them unless a wire decision is made. | Small |
+| Piece | Change | Effect | Files |
+|---|---|---|---|
+| **#58g** page-level position shape | `positions_page` and `positions_by_contract` now return `OptionPositionPage`: a `contracts` map and a `marks` map keyed once per distinct contract on the page plus flat `positions` rows. `OptionPositionView` remains for single-position and user-state/overview reads. The risk-close worker, `OptionLedgerClient`, the status console (and its JS) and tests were migrated; the console still renders the same position columns. | A 512-row risk page clones one contract spec per distinct contract instead of 512 full specs. The two read keys are a response-shape change; all in-tree clients are migrated. | `src/types.rs`, `src/state.rs`, `src/store/state_machine.rs`, `src/client.rs`, `src/risk_close.rs`, `src/status.rs`, `ledger/web/console-lite/app.js` |
+| **#58h** dead-helper cleanup | Removed unused `OptionPositionRisk`, `api.rs` decode helpers (`decode_account`/`decode_order`/`decode_outbox`/`decode_cursor`), `dispatch.rs::target_map`, `ingest.rs::parse_target` and the unused worker `OptionTargetEntry.live_revision` field. Kept serialized `OptionEvent.notional` and `PendingAmend.previous_*`/`delta_hold` fields. | Reduces dead API surface; operator `liveRevision` annotations still parse/are ignored by the worker target parser. | `src/types.rs`, `src/api.rs`, `src/dispatch.rs`, `src/ingest.rs`, `src/targets.rs` |
 
-`TODO.md` tracks the #58 P2 follow-ups as landed and #58g/#58h as the remaining P3 backlog; the
-The Billboard consistency fixes below were landed as **#53f** (P2) on 2026-12-15.
+`TODO.md` tracks #58 as complete (P2 #58a–#58f plus P3 #58g–#58h). The Billboard consistency fixes
+below were landed as **#53f** (P2) on 2026-12-15.
 
 ## LiveContract / Billboard review
 
@@ -145,7 +145,8 @@ and `contract_hash` as the projection's terms-change gate. No product service wa
 5. **Terms hash.** Use `contract_hash` to skip unchanged reconciles/annotations, or drop it from
    the rendered payload.
 
-These consumer fixes were landed as **#53f**; the remaining ledger backlog is **#58** (P3).
+These consumer fixes were landed as **#53f**. The options-ledger audit backlog #58 is complete
+(#58a–#58f P2 follow-ups plus #58g–#58h P3 cleanup).
 
 ## Verification
 
@@ -157,7 +158,7 @@ cargo clippy --all-targets -- -D warnings
 cargo test
 ```
 
-All three pass after the landed changes. The suite covers 78 library tests plus the options E2E,
+All three pass after the landed changes. The suite covers 85 library tests plus the options E2E,
 pipeline, HA, bridge, pricer and worker integration tests.
 
 ## Non-goals

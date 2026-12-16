@@ -24,6 +24,8 @@ service LedgerApi {
   // are a versioned postcard `Vec<ReconcileOrder>`.
   rpc ListOrders(ListOrdersRequest) returns (OrdersResponse);
   rpc GetCursor(CursorRequest) returns (CursorResponse);
+  // Replicated close-only target gate. Read-only and local.
+  rpc GetTargetStatus(TargetStatusRequest) returns (TargetStatusResponse);
   // Canonical logical state digest for backup/restore drills: hash plus
   // account/order/outbox/cursor counts. Read-only and local.
   rpc GetStateDigest(StateDigestRequest) returns (StateDigestResponse);
@@ -190,6 +192,19 @@ message CursorRequest {
 message CursorResponse {
   // Versioned postcard `Option<EventId>`.
   bytes payload = 1;
+}
+
+message TargetStatusRequest {
+  uint64 target = 1;
+  // Optional read-your-writes barrier.
+  uint64 min_seq = 2;
+}
+
+message TargetStatusResponse {
+  // Versioned postcard `Option<TargetStatus>`.
+  bytes payload = 1;
+  // Applied ledger sequence at the time of the response.
+  uint64 seq = 2;
 }
 
 message Member {

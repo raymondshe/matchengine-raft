@@ -29,6 +29,7 @@ use crate::api::pb::StateDigestRequest;
 use crate::api::pb::SubmitBatchRequest;
 use crate::api::pb::SubmitBatchResponse;
 use crate::api::pb::SubmitRequest;
+use crate::api::pb::TargetStatusRequest;
 use crate::api::pb::TransferLeaderRequest;
 use crate::api::pb::ledger_api_client::LedgerApiClient;
 use crate::network::grpc::MAX_MESSAGE_SIZE;
@@ -39,6 +40,7 @@ use crate::types::LedgerResponse;
 use crate::types::OrderId;
 use crate::types::OrderView;
 use crate::types::OutboxRecord;
+use crate::types::TargetStatus;
 use crate::wire::WireError;
 use crate::wire::decode_command;
 use crate::wire::decode_response;
@@ -549,6 +551,26 @@ impl LedgerClient {
                 decode_value(&response.into_inner().payload).map_err(ClientError::Wire)
             }
         }
+    }
+
+    /// Replicated close-only gate for one engine target. `None` means the
+    /// target is open; `Some(status)` carries the close-only flag, reason and
+    /// the sequence that set it.
+    pub async fn target_status(&self, target: u64) -> Result<Option<TargetStatus>, ClientError> {
+        let request = TargetStatusRequest {
+            target,
+            min_seq: self.last_seq(),
+        };
+        let mut client = self.read_client().await;
+        let response = match client.get_target_status(request).await {
+            Ok(response) => response.into_inner(),
+            Err(status) => {
+                let mut leader = self.read_leader(status).await?;
+                leader.get_target_status(request).await?.into_inner()
+            }
+        };
+        self.note_seq(response.seq);
+        decode_value(&response.payload).map_err(ClientError::Wire)
     }
 
     pub async fn order(&mut self, order_id: OrderId) -> Result<Option<OrderView>, ClientError> {

@@ -473,30 +473,6 @@ fn to_options_event(event: &MatchEvent) -> OptionEvent {
     }
 }
 
-/// Parses `target=engine_id=contract` style ingestor arguments.
-pub fn parse_target(value: &str) -> Result<(TargetId, u64, u32), String> {
-    let mut parts = value.split('=');
-    let target = parts
-        .next()
-        .ok_or_else(|| "target must be target=engine_id=contract".to_string())?
-        .parse::<u64>()
-        .map_err(|error| format!("invalid target: {error}"))?;
-    let engine_id = parts
-        .next()
-        .ok_or_else(|| "target must be target=engine_id=contract".to_string())?
-        .parse::<u64>()
-        .map_err(|error| format!("invalid engine id: {error}"))?;
-    let contract = parts
-        .next()
-        .ok_or_else(|| "target must be target=engine_id=contract".to_string())?
-        .parse::<u32>()
-        .map_err(|error| format!("invalid contract: {error}"))?;
-    if parts.next().is_some() {
-        return Err("target must be target=engine_id=contract".to_string());
-    }
-    Ok((target, engine_id, contract))
-}
-
 /// Runs an iterator of futures with at most `max_inflight` pending at once,
 /// refilling a slot whenever one completes. Unlike chunked `join_all`, a future
 /// that waits (for example a target in its unbound grace window) does not hold

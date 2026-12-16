@@ -490,7 +490,7 @@ export function WalletPage({
             <div className="empty small">No spot balance view.</div>
           )}
           <div className="wallet-card-foot muted small">
-            free · shared spot ledger
+            available · spot account
           </div>
         </section>
 
@@ -498,7 +498,7 @@ export function WalletPage({
           <div className="wallet-card-head">
             <h3>Perp collateral</h3>
             <span className={`badge ${wallet.perpAssets?.ledger ? "good" : "warn"}`}>
-              {wallet.perpAssets?.ledger ? "enforced" : "ledger off"}
+              {wallet.perpAssets?.ledger ? "active" : "unavailable"}
             </span>
           </div>
           {wallet.perpAssets?.balances.length ? (
@@ -527,7 +527,7 @@ export function WalletPage({
           <div className="wallet-card-head">
             <h3>Options collateral</h3>
             <span className={`badge ${wallet.optionsAssets?.ledger ? "good" : "warn"}`}>
-              {wallet.optionsAssets?.ledger ? "enforced" : "ledger off"}
+              {wallet.optionsAssets?.ledger ? "active" : "unavailable"}
             </span>
           </div>
           {wallet.optionsAssets?.balances.length ? (
@@ -809,7 +809,7 @@ export function WalletPage({
           <section className="panel wallet-all-panel">
             <div className="panel-head">
               <h2>All accounts</h2>
-              <span className="muted small">shared ledger · user {userId}</span>
+              <span className="muted small">user {userId}</span>
             </div>
             <div className="wallet-history-scroll">
               <table className="wallet-table compact">
@@ -825,7 +825,7 @@ export function WalletPage({
                   {accountRows.length === 0 ? (
                     <tr>
                       <td colSpan={4} className="empty small">
-                        {wallet.loading ? "Loading balances…" : "No ledger balances for this user."}
+                        {wallet.loading ? "Loading balances…" : "No balances for this user."}
                       </td>
                     </tr>
                   ) : (

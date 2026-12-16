@@ -14,6 +14,7 @@
 //! off-ledger `options-risk` service as a replicated checkpoint; `apply` never
 //! performs Black-Scholes.
 
+use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use matchengine_raft::match_result::EventId;
@@ -467,6 +468,14 @@ impl OptionRiskCheckpoint {
             .copied()
     }
 }
+
+/// Maximum number of risk-checkpoint epochs a short placement may trail the
+/// current replicated epoch. The pricer refreshes checkpoints periodically
+/// (about every 2 s by default), so a human-paced quote/submit cycle remains
+/// valid inside this bounded window; genuinely stale or future epochs still
+/// reject with `stale_risk`. Paid-in-full buys and reduce-only orders do not
+/// depend on the checkpoint and ignore it.
+pub const RISK_EPOCH_ACCEPT_WINDOW: u64 = 5;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct OptionMarginQuote {
@@ -965,19 +974,6 @@ pub struct OptionSettlement {
     pub shortfall: Fixed,
     pub long: bool,
     pub seq: u64,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-pub struct OptionPositionRisk {
-    pub user: UserId,
-    pub contract: ContractId,
-    pub size: Fixed,
-    pub entry_price: Fixed,
-    pub margin: Fixed,
-    pub mark: Fixed,
-    pub unrealized_pnl: Fixed,
-    pub maintenance_margin: Fixed,
-    pub health: Fixed,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -1515,6 +1511,35 @@ pub struct OptionPositionView {
     pub position: OptionPosition,
     pub mark: Option<OptionMark>,
     pub contract: OptionContractSpec,
+}
+
+/// Page-level position read: contract specs and marks are keyed once per
+/// contract on the page while the rows stay a flat list of copyable positions.
+/// `positions_page` and `positions_by_contract` return this shape so a 512-row
+/// page does not clone a full contract spec per row.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OptionPositionPage {
+    pub contracts: BTreeMap<ContractId, OptionContractSpec>,
+    pub marks: BTreeMap<ContractId, OptionMark>,
+    pub positions: Vec<OptionPosition>,
+}
+
+impl OptionPositionPage {
+    pub fn len(&self) -> usize {
+        self.positions.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.positions.is_empty()
+    }
+
+    pub fn contract(&self, contract: ContractId) -> Option<&OptionContractSpec> {
+        self.contracts.get(&contract)
+    }
+
+    pub fn mark(&self, contract: ContractId) -> Option<OptionMark> {
+        self.marks.get(&contract).copied()
+    }
 }
 
 /// One coherent per-user read: collateral, positions, transfers and the

@@ -16,7 +16,7 @@ use futures::StreamExt;
 use futures::future::join_all;
 use k8s_openapi::api::apps::v1::{Deployment, StatefulSet};
 use k8s_openapi::api::coordination::v1::{Lease, LeaseSpec};
-use k8s_openapi::api::core::v1::{Node, PersistentVolumeClaim, Pod};
+use k8s_openapi::api::core::v1::{ContainerStatus, Node, PersistentVolumeClaim, Pod};
 use k8s_openapi::apimachinery::pkg::apis::meta::v1::{MicroTime, ObjectMeta};
 use k8s_openapi::jiff::Timestamp;
 use kube::Client;
@@ -37,8 +37,8 @@ use crate::model::{
     LiveContractSettlement, LiveContractTombstone, MarketDataService, MarketDataSymbolStatus,
     OptionChainExpiry, OptionChainStatus, OptionLedgerServiceStatus, OptionListingStatus,
     OrderSystemProduct, OrderSystemShardStatus, OrderSystemStatus, PackingMode,
-    PerpLedgerServiceStatus, Phase, PhaseStatus, Release, ReleaseBlock, RouteState, RouteStatus,
-    ShardClass, ShardNodeStatus, ShardRolloutStatus, ShardStatus, ShardSymbolStatus,
+    PerpLedgerServiceStatus, Phase, PhaseStatus, Release, ReleaseBlock, Resources, RouteState,
+    RouteStatus, ShardClass, ShardNodeStatus, ShardRolloutStatus, ShardStatus, ShardSymbolStatus,
     SymbolDeployment, SymbolRoute, SymbolShard, TradingSymbol, TradingSymbolStatus,
     TradingTerminal, TradingTerminalStatus, desired_config_hash, dns_label, option_expiry_phase,
 };
@@ -47,7 +47,8 @@ use crate::reconcile::MarketDataObservation;
 use crate::render::{
     LEDGER_SERVICE_LABEL, MANAGED_BY, MARKET_DATA_LABEL, OPTION_LEDGER_SERVICE_LABEL,
     ORDER_SYSTEM_LABEL, PERP_LEDGER_SERVICE_LABEL, Profile, RenderOptions, TRADING_TERMINAL_LABEL,
-    render_ledger_service, render_market_data_service, render_option_ledger_service_with_live,
+    escalate_ledger_voter_memory, normalize_ledger_voter_resources, render_ledger_service,
+    render_market_data_service, render_option_ledger_service_with_live,
     render_order_system_with_live, render_perp_ledger_service, render_shard,
     render_trading_terminal,
 };
@@ -170,6 +171,7 @@ pub async fn run(client: Client, options: OperatorOptions, metrics: Arc<Metrics>
                     migration_actions = stats.migration_actions,
                     action_failures = stats.action_failures,
                     live_contracts = stats.live_contracts,
+                    resource_recoveries = stats.resource_recoveries,
                     "reconcile complete"
                 );
             }
@@ -631,6 +633,7 @@ struct ReconcileStats {
     migration_actions: usize,
     action_failures: usize,
     live_contracts: usize,
+    resource_recoveries: usize,
 }
 
 struct CrdView {
@@ -1491,6 +1494,21 @@ async fn reconcile_once(
             // The renderer must see the generated CRs and the appended or
             // removed bindings in this same reconcile.
             view = load_view(client, options.namespace.as_deref()).await?;
+        }
+    }
+    if !options.dry_run {
+        match recover_oom_ledger_resources(client, &view).await {
+            Ok(recovered) if recovered > 0 => {
+                stats.resource_recoveries = recovered;
+                // Re-render from the patched CRs in the same reconcile so the
+                // StatefulSet carries the raised memory limit immediately.
+                view = load_view(client, options.namespace.as_deref()).await?;
+            }
+            Ok(_) => {}
+            Err(error) => warn!(
+                error = %format!("{error:#}"),
+                "OOM resource recovery failed; continuing with current resources"
+            ),
         }
     }
     let mut desired = BTreeMap::<WorkloadKey, Value>::new();
@@ -4110,6 +4128,9 @@ struct RolloutPod {
     new_containers_starting: bool,
     leader: bool,
     removal_safe: bool,
+    /// A container in this pod is OOMKilled/CrashLoopBackOff/failed and the
+    /// pod is eligible for active recreation instead of waiting for readiness.
+    failed: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -4147,11 +4168,21 @@ fn decide_shard_rollout(
     if pods.iter().any(|pod| pod.terminating) {
         return ShardRolloutDecision::WaitForTerminating;
     }
+    // A failed container on the target revision can never become Ready by
+    // itself: recreate that pod instead of holding the rollout forever.
+    if let Some(pod) = pods.iter().find(|pod| {
+        !pod.terminating && pod.failed && pod.revision.as_deref() == Some(update_revision)
+    }) {
+        return ShardRolloutDecision::Delete {
+            pod: pod.name.clone(),
+        };
+    }
     let waiting_for_ready = pods.iter().any(|pod| {
         !pod.terminating
             && pod.revision.as_deref() == Some(update_revision)
             && !pod.ready
             && !pod.new_containers_starting
+            && !pod.failed
     });
     if waiting_for_ready {
         return ShardRolloutDecision::WaitForReplacement;
@@ -4166,11 +4197,17 @@ fn decide_shard_rollout(
     if release_blocked {
         return ShardRolloutDecision::Blocked;
     }
-    // Non-running first (they hold no process and can block the controller),
-    // then non-leaders, then higher StatefulSet ordinals.
-    outdated.sort_by_key(|pod| (pod.running, pod.leader, std::cmp::Reverse(pod.ordinal)));
+    // Non-running/failed first (they hold no healthy process and can block
+    // the controller), then non-leaders, then higher StatefulSet ordinals.
+    outdated.sort_by_key(|pod| {
+        (
+            pod.running && !pod.failed,
+            pod.leader,
+            std::cmp::Reverse(pod.ordinal),
+        )
+    });
     for pod in outdated {
-        if !pod.running {
+        if !pod.running || pod.failed {
             return ShardRolloutDecision::Delete {
                 pod: pod.name.clone(),
             };
@@ -4265,15 +4302,17 @@ async fn rollout_shards(
                 let name = pod.metadata.name.clone()?;
                 let running = pod_running(pod);
                 let leader = leader_pods.contains(name.as_str());
+                let revision = pod
+                    .metadata
+                    .labels
+                    .as_ref()
+                    .and_then(|labels| labels.get("controller-revision-hash"))
+                    .cloned();
+                let stale = revision.as_deref() != Some(update_revision.as_str());
                 Some(RolloutPod {
                     name,
                     ordinal: pod_index(pod).unwrap_or(0),
-                    revision: pod
-                        .metadata
-                        .labels
-                        .as_ref()
-                        .and_then(|labels| labels.get("controller-revision-hash"))
-                        .cloned(),
+                    revision,
                     terminating: pod.metadata.deletion_timestamp.is_some(),
                     ready: pod_ready(pod),
                     running,
@@ -4285,6 +4324,7 @@ async fn rollout_shards(
                     leader,
                     removal_safe: !running
                         || processes_tolerate_removal(shard, &active, observations, pod),
+                    failed: pod_needs_recovery(pod, stale).is_some(),
                 })
             })
             .collect();
@@ -4498,6 +4538,303 @@ fn pod_has_container(pod: &Pod, name: &str) -> bool {
             .iter()
             .any(|container| container.name == name)
     })
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PodFailure {
+    OomKilled,
+    CrashLoopBackOff,
+    Terminated,
+}
+
+fn terminated_reason(state: Option<&k8s_openapi::api::core::v1::ContainerState>) -> Option<&str> {
+    state
+        .and_then(|state| state.terminated.as_ref())
+        .and_then(|terminated| terminated.reason.as_deref())
+}
+
+fn container_failure(status: &ContainerStatus) -> Option<PodFailure> {
+    let terminated = terminated_reason;
+    let waiting = status
+        .state
+        .as_ref()
+        .and_then(|state| state.waiting.as_ref())
+        .and_then(|waiting| waiting.reason.as_deref());
+    if terminated(status.state.as_ref()) == Some("OOMKilled")
+        || terminated(status.last_state.as_ref()) == Some("OOMKilled")
+    {
+        return Some(PodFailure::OomKilled);
+    }
+    if waiting == Some("CrashLoopBackOff") {
+        return Some(PodFailure::CrashLoopBackOff);
+    }
+    if terminated(status.state.as_ref()) == Some("Error")
+        || terminated(status.last_state.as_ref()) == Some("Error")
+    {
+        return Some(PodFailure::Terminated);
+    }
+    None
+}
+
+/// Classifies a pod whose container has failed and needs active recovery.
+/// An OOMKilled pod that has already been superseded by a higher resource
+/// template is handled by the rollout path; otherwise two completed restarts
+/// (CrashLoopBackOff/Error) trigger a pod recreation instead of waiting for
+/// kubelet backoff forever.
+fn pod_failure(pod: &Pod) -> Option<PodFailure> {
+    let status = pod.status.as_ref()?;
+    let mut fallback = None;
+    if let Some(statuses) = &status.container_statuses {
+        for container in statuses {
+            let failure = container_failure(container);
+            match failure {
+                Some(PodFailure::OomKilled) => return Some(PodFailure::OomKilled),
+                Some(kind) if fallback.is_none() => fallback = Some(kind),
+                _ => {}
+            }
+        }
+    }
+    if fallback.is_some() {
+        return fallback;
+    }
+    (status.phase.as_deref() == Some("Failed")).then_some(PodFailure::Terminated)
+}
+
+fn max_container_restart_count(pod: &Pod) -> i32 {
+    pod.status
+        .as_ref()
+        .and_then(|status| status.container_statuses.as_ref())
+        .map(|statuses| {
+            statuses
+                .iter()
+                .map(|container| container.restart_count)
+                .max()
+                .unwrap_or(0)
+        })
+        .unwrap_or(0)
+}
+
+fn pod_needs_recovery(pod: &Pod, stale: bool) -> Option<PodFailure> {
+    if pod.metadata.deletion_timestamp.is_some() || pod_ready(pod) {
+        // A ready pod is not failed for recovery; a template/resource change
+        // is handled by the normal ready-gated stale rollout below.
+        return None;
+    }
+    let failure = pod_failure(pod)?;
+    let phase_failed = pod
+        .status
+        .as_ref()
+        .and_then(|status| status.phase.as_deref())
+        == Some("Failed");
+    (stale || phase_failed || max_container_restart_count(pod) >= 2).then_some(failure)
+}
+
+fn pod_container_memory_limit_bytes(pod: &Pod) -> Option<u64> {
+    pod.spec.as_ref()?.containers.iter().find_map(|container| {
+        let quantity = container
+            .resources
+            .as_ref()?
+            .limits
+            .as_ref()?
+            .get("memory")?;
+        parse_memory_bytes(&quantity.0).ok()
+    })
+}
+
+fn pod_container_image(pod: &Pod) -> Option<&str> {
+    pod.spec.as_ref()?.containers.first()?.image.as_deref()
+}
+
+fn pod_stale_for_rollout(
+    pod: &Pod,
+    update_revision: &str,
+    desired_image: Option<&str>,
+    desired_memory_limit_bytes: Option<u64>,
+) -> bool {
+    let revision_old = pod
+        .metadata
+        .labels
+        .as_ref()
+        .and_then(|labels| labels.get("controller-revision-hash"))
+        .is_none_or(|revision| revision != update_revision);
+    let image_old = desired_image.is_some_and(|image| pod_container_image(pod) != Some(image));
+    let memory_old = desired_memory_limit_bytes.is_some_and(|desired| {
+        pod_container_memory_limit_bytes(pod).is_some_and(|actual| actual != desired)
+    });
+    revision_old || image_old || memory_old
+}
+
+/// Selects one failed/unhealthy voter pod to recreate, preferring an
+/// OOMKilled stale pod, then any stale failed pod, then a pod that has
+/// exhausted its restart backoff.
+fn failed_voter_for_recovery<'a>(
+    pods: &'a [Pod],
+    update_revision: &str,
+    desired_image: Option<&str>,
+    desired_memory_limit_bytes: Option<u64>,
+) -> Option<&'a Pod> {
+    let mut best: Option<(&'a Pod, bool, bool)> = None;
+    for pod in pods {
+        let stale = pod_stale_for_rollout(
+            pod,
+            update_revision,
+            desired_image,
+            desired_memory_limit_bytes,
+        );
+        let Some(failure) = pod_needs_recovery(pod, stale) else {
+            continue;
+        };
+        let oom = failure == PodFailure::OomKilled;
+        let better = match best {
+            None => true,
+            Some((_, best_oom, best_stale)) => (oom, stale) > (best_oom, best_stale),
+        };
+        if better {
+            best = Some((pod, oom, stale));
+        }
+    }
+    best.map(|(pod, _, _)| pod)
+}
+
+struct LedgerResourceTarget {
+    kind: CrdKind,
+    name: String,
+    workload: String,
+    namespace: String,
+    selector: String,
+    resources: Option<Resources>,
+}
+
+/// Persistent OOM remediation: when a ledger/perp-ledger/option-ledger voter
+/// container was OOM-killed under its current memory limit, raise the CR's
+/// `spec.resources` (doubling the limit up to 8Gi and keeping a 1/4 request)
+/// before rendering. Patching the CR is what makes the change survive the
+/// next reconcile instead of being reverted to a low explicit value.
+async fn recover_oom_ledger_resources(client: &Client, view: &CrdView) -> Result<usize> {
+    let mut targets = Vec::new();
+    for service in view.catalog.ledger_services.values() {
+        targets.push(LedgerResourceTarget {
+            kind: CrdKind::LedgerService,
+            name: service.name.clone(),
+            workload: dns_label(&service.name),
+            namespace: namespace_or_default(&service.namespace).to_string(),
+            selector: format!(
+                "app.kubernetes.io/name=match-ledger,app.kubernetes.io/instance={}",
+                service.name
+            ),
+            resources: service.spec.resources.clone(),
+        });
+    }
+    for service in view.catalog.perp_ledger_services.values() {
+        targets.push(LedgerResourceTarget {
+            kind: CrdKind::PerpLedgerService,
+            name: service.name.clone(),
+            workload: dns_label(&service.name),
+            namespace: namespace_or_default(&service.namespace).to_string(),
+            selector: format!(
+                "app.kubernetes.io/name=match-perp-ledger,app.kubernetes.io/instance={}",
+                service.name
+            ),
+            resources: service.spec.resources.clone(),
+        });
+    }
+    for service in view.catalog.option_ledger_services.values() {
+        targets.push(LedgerResourceTarget {
+            kind: CrdKind::OptionLedgerService,
+            name: service.name.clone(),
+            workload: dns_label(&service.name),
+            namespace: namespace_or_default(&service.namespace).to_string(),
+            selector: format!(
+                "app.kubernetes.io/name=match-options-ledger,app.kubernetes.io/instance={}",
+                service.name
+            ),
+            resources: service.spec.resources.clone(),
+        });
+    }
+    let mut recovered = 0;
+    for target in targets {
+        let pods = match Api::<Pod>::namespaced(client.clone(), &target.namespace)
+            .list(&ListParams::default().labels(&target.selector))
+            .await
+        {
+            Ok(pods) => ledger_voter_pods(pods.items, &target.workload),
+            Err(error) => {
+                warn!(
+                    kind = ?target.kind,
+                    service = %target.name,
+                    %error,
+                    "cannot list ledger voter pods for OOM recovery"
+                );
+                Vec::new()
+            }
+        };
+        let failed = pods
+            .iter()
+            .find(|pod| pod_failure(pod) == Some(PodFailure::OomKilled));
+        let desired = normalize_ledger_voter_resources(target.resources.as_ref());
+        let floor_needed = target.resources.as_ref().is_some_and(|resources| {
+            resources.requests.memory != desired.requests.memory
+                || resources.limits.memory != desired.limits.memory
+        });
+        let escalated = failed.and_then(|pod| {
+            let observed = pod_container_memory_limit_bytes(pod).unwrap_or(0);
+            escalate_ledger_voter_memory(&desired, observed)
+        });
+        let (next, reason) = if let Some(escalated) = escalated {
+            (
+                Some(escalated),
+                "raised ledger voter memory after OOMKilled",
+            )
+        } else if floor_needed {
+            (Some(desired.clone()), "persisted ledger voter memory floor")
+        } else {
+            (None, "")
+        };
+        let Some(next) = next else {
+            continue;
+        };
+        let api = Api::<DynamicObject>::namespaced_with(
+            client.clone(),
+            &target.namespace,
+            &target.kind.api_resource(),
+        );
+        let patch = json!({ "spec": { "resources": next } });
+        match api
+            .patch(&target.name, &PatchParams::default(), &Patch::Merge(patch))
+            .await
+        {
+            Ok(_) => {
+                recovered += 1;
+                info!(
+                    kind = ?target.kind,
+                    service = %target.name,
+                    pod = ?failed.and_then(|pod| pod.metadata.name.as_deref()),
+                    from = %target
+                        .resources
+                        .as_ref()
+                        .map(|resources| resources.limits.memory.as_str())
+                        .unwrap_or("default"),
+                    to = %next.limits.memory,
+                    reason,
+                    "updated ledger voter resources; persisted to CR spec.resources"
+                );
+            }
+            Err(kube::Error::Api(error)) if error.code == 409 => {
+                warn!(
+                    kind = ?target.kind,
+                    service = %target.name,
+                    "ledger voter resource patch conflicted with a concurrent write; retrying next reconcile"
+                );
+            }
+            Err(error) => warn!(
+                kind = ?target.kind,
+                service = %target.name,
+                %error,
+                "ledger voter resource patch failed; retrying next reconcile"
+            ),
+        }
+    }
+    Ok(recovered)
 }
 
 /// True when a not-ready pod's only unready containers belong to an unformed
@@ -5334,7 +5671,9 @@ async fn write_ledger_service_statuses(
 }
 
 /// Roll one stale perp voter at a time. A voter set that is not fully ready
-/// is left alone so a bad image cannot take the cell below quorum.
+/// is left alone (so a bad image cannot take the cell below quorum), except a
+/// failed/OOMKilled voter is always recreated: it is not contributing to the
+/// healthy quorum and waiting for all replicas ready would deadlock recovery.
 async fn rollout_perp_ledger_services(client: &Client, catalog: &Catalog) -> Result<usize> {
     let mut actions = 0;
     for service in catalog.perp_ledger_services.values() {
@@ -5365,16 +5704,43 @@ async fn rollout_perp_ledger_services(client: &Client, catalog: &Catalog) -> Res
             )))
             .await
             .context("list perp ledger pods for rollout")?;
-        let ready = pods.items.iter().filter(|pod| pod_ready(pod)).count();
+        let voter_pods = ledger_voter_pods(pods.items, &name);
+        if voter_pods.is_empty()
+            || voter_pods
+                .iter()
+                .any(|pod| pod.metadata.deletion_timestamp.is_some())
+        {
+            continue;
+        }
+        let desired_resources = normalize_ledger_voter_resources(service.spec.resources.as_ref());
+        let desired_memory = parse_memory_bytes(&desired_resources.limits.memory).ok();
+        let desired_image = Some(service.spec.image.as_str());
+        if let Some(pod) =
+            failed_voter_for_recovery(&voter_pods, &update_revision, desired_image, desired_memory)
+        {
+            let failure = pod_failure(pod);
+            let Some(pod_name) = pod.metadata.name.clone() else {
+                continue;
+            };
+            Api::<Pod>::namespaced(client.clone(), namespace)
+                .delete(&pod_name, &DeleteParams::default())
+                .await
+                .with_context(|| format!("recover failed perp voter {namespace}/{pod_name}"))?;
+            info!(
+                namespace,
+                name = %pod_name,
+                ?failure,
+                "recovering failed perp voter by recreating its pod"
+            );
+            actions += 1;
+            continue;
+        }
+        let ready = voter_pods.iter().filter(|pod| pod_ready(pod)).count();
         if ready < service.spec.replicas as usize {
             continue;
         }
-        let stale = pods.items.iter().find(|pod| {
-            pod.metadata
-                .labels
-                .as_ref()
-                .and_then(|labels| labels.get("controller-revision-hash"))
-                != Some(&update_revision)
+        let stale = voter_pods.iter().find(|pod| {
+            pod_stale_for_rollout(pod, &update_revision, desired_image, desired_memory)
         });
         let Some(pod) = stale else { continue };
         let Some(pod_name) = pod.metadata.name.clone() else {
@@ -5534,30 +5900,43 @@ async fn rollout_option_ledger_services(client: &Client, catalog: &Catalog) -> R
         // Option ledger workers share the service labels. A one-voter rollout
         // must only inspect pods owned by the StatefulSet, or it will delete a
         // healthy bridge/dispatcher pod as if it were a stale voter.
-        let voter_pods: Vec<Pod> = pods
-            .items
-            .into_iter()
-            .filter(|pod| {
-                pod.metadata
-                    .owner_references
-                    .as_ref()
-                    .is_some_and(|references| {
-                        references.iter().any(|reference| {
-                            reference.kind == "StatefulSet" && reference.name == name
-                        })
-                    })
-            })
-            .collect();
+        let voter_pods = ledger_voter_pods(pods.items, &name);
+        if voter_pods.is_empty()
+            || voter_pods
+                .iter()
+                .any(|pod| pod.metadata.deletion_timestamp.is_some())
+        {
+            continue;
+        }
+        let desired_resources = normalize_ledger_voter_resources(service.spec.resources.as_ref());
+        let desired_memory = parse_memory_bytes(&desired_resources.limits.memory).ok();
+        let desired_image = Some(service.spec.image.as_str());
+        if let Some(pod) =
+            failed_voter_for_recovery(&voter_pods, &update_revision, desired_image, desired_memory)
+        {
+            let failure = pod_failure(pod);
+            let Some(pod_name) = pod.metadata.name.clone() else {
+                continue;
+            };
+            Api::<Pod>::namespaced(client.clone(), namespace)
+                .delete(&pod_name, &DeleteParams::default())
+                .await
+                .with_context(|| format!("recover failed option voter {namespace}/{pod_name}"))?;
+            info!(
+                namespace,
+                name = %pod_name,
+                ?failure,
+                "recovering failed option voter by recreating its pod"
+            );
+            actions += 1;
+            continue;
+        }
         let ready = voter_pods.iter().filter(|pod| pod_ready(pod)).count();
         if ready < service.spec.replicas as usize {
             continue;
         }
         let stale = voter_pods.iter().find(|pod| {
-            pod.metadata
-                .labels
-                .as_ref()
-                .and_then(|labels| labels.get("controller-revision-hash"))
-                != Some(&update_revision)
+            pod_stale_for_rollout(pod, &update_revision, desired_image, desired_memory)
         });
         let Some(pod) = stale else { continue };
         let Some(pod_name) = pod.metadata.name.clone() else {
@@ -6654,25 +7033,37 @@ async fn rollout_ledger_services(
         {
             continue;
         }
+        let desired_resources = normalize_ledger_voter_resources(service.spec.resources.as_ref());
+        let desired_memory = parse_memory_bytes(&desired_resources.limits.memory).ok();
+        let desired_image = Some(service.spec.image.as_str());
+        if let Some(pod) =
+            failed_voter_for_recovery(&voters, &update_revision, desired_image, desired_memory)
+        {
+            let failure = pod_failure(pod);
+            let Some(pod_name) = pod.metadata.name.clone() else {
+                continue;
+            };
+            Api::<Pod>::namespaced(client.clone(), namespace)
+                .delete(&pod_name, &DeleteParams::default())
+                .await
+                .with_context(|| format!("recover failed ledger voter {namespace}/{pod_name}"))?;
+            info!(
+                namespace,
+                service = %service.name,
+                pod = %pod_name,
+                ?failure,
+                "recovering failed ledger voter by recreating its pod"
+            );
+            actions += 1;
+            continue;
+        }
         if voters.iter().any(|pod| !pod_ready(pod)) {
             continue;
         }
         let mut stale: Vec<&Pod> = voters
             .iter()
             .filter(|pod| {
-                let revision_old = pod
-                    .metadata
-                    .labels
-                    .as_ref()
-                    .and_then(|labels| labels.get("controller-revision-hash"))
-                    .is_none_or(|revision| revision != &update_revision);
-                let image_old = pod
-                    .spec
-                    .as_ref()
-                    .and_then(|spec| spec.containers.first())
-                    .and_then(|container| container.image.as_deref())
-                    != Some(service.spec.image.as_str());
-                revision_old || image_old
+                pod_stale_for_rollout(pod, &update_revision, desired_image, desired_memory)
             })
             .collect();
         if stale.is_empty() {
@@ -8251,6 +8642,7 @@ mod tests {
             new_containers_starting: false,
             leader,
             removal_safe,
+            failed: false,
         }
     }
 
@@ -8327,6 +8719,44 @@ mod tests {
             decide_shard_rollout(new, &pods, false),
             ShardRolloutDecision::Delete {
                 pod: "fx-eu-01-3".to_string()
+            }
+        );
+    }
+
+    #[test]
+    fn rollout_recovers_failed_target_and_stale_pods() {
+        let old = "old";
+        let new = "new";
+        // A failed target-revision replacement must be recreated instead of
+        // making WaitForReplacement wait forever.
+        let mut pods = vec![
+            decision_pod("fx-eu-01-0", 0, new, true, false, false, false),
+            decision_pod("fx-eu-01-1", 1, new, true, true, false, true),
+        ];
+        pods[0].failed = true;
+        assert_eq!(
+            decide_shard_rollout(new, &pods, false),
+            ShardRolloutDecision::Delete {
+                pod: "fx-eu-01-0".to_string()
+            }
+        );
+
+        // A failed stale pod is replaced even when its removal is not
+        // quorum-safe: it is not a healthy voter and blocks recovery otherwise.
+        let mut pods = vec![decision_pod(
+            "fx-eu-01-0",
+            0,
+            old,
+            true,
+            false,
+            false,
+            false,
+        )];
+        pods[0].failed = true;
+        assert_eq!(
+            decide_shard_rollout(new, &pods, false),
+            ShardRolloutDecision::Delete {
+                pod: "fx-eu-01-0".to_string()
             }
         );
     }
@@ -8600,6 +9030,128 @@ mod tests {
         )]));
         assert_eq!(pod_index(&pod), Some(2));
         assert!(!pod_running(&pod));
+    }
+
+    #[test]
+    fn failed_voter_detection_selects_oom_and_crashloop_pods_for_recovery() {
+        use k8s_openapi::api::core::v1::{
+            Container, ContainerState, ContainerStateTerminated, ContainerStateWaiting,
+            ContainerStatus, PodSpec, PodStatus, ResourceRequirements,
+        };
+        use k8s_openapi::apimachinery::pkg::api::resource::Quantity;
+
+        let make_pod = |name: &str,
+                        revision: &str,
+                        memory: &str,
+                        status: Option<ContainerState>,
+                        last_state: Option<ContainerState>,
+                        restart_count: i32| {
+            Pod {
+                metadata: k8s_openapi::apimachinery::pkg::apis::meta::v1::ObjectMeta {
+                    name: Some(name.to_string()),
+                    labels: Some(std::collections::BTreeMap::from([(
+                        "controller-revision-hash".to_string(),
+                        revision.to_string(),
+                    )])),
+                    ..Default::default()
+                },
+                spec: Some(PodSpec {
+                    containers: vec![Container {
+                        name: "perp-ledger".to_string(),
+                        image: Some("matchengine-perp-ledger:0.0.37".to_string()),
+                        resources: Some(ResourceRequirements {
+                            limits: Some(std::collections::BTreeMap::from([(
+                                "memory".to_string(),
+                                Quantity(memory.to_string()),
+                            )])),
+                            ..Default::default()
+                        }),
+                        ..Default::default()
+                    }],
+                    ..Default::default()
+                }),
+                status: Some(PodStatus {
+                    container_statuses: Some(vec![ContainerStatus {
+                        name: "perp-ledger".to_string(),
+                        restart_count,
+                        state: status,
+                        last_state,
+                        ..Default::default()
+                    }]),
+                    ..Default::default()
+                }),
+            }
+        };
+        let oom_last = Some(ContainerState {
+            terminated: Some(ContainerStateTerminated {
+                reason: Some("OOMKilled".to_string()),
+                ..Default::default()
+            }),
+            ..Default::default()
+        });
+        let crashloop = Some(ContainerState {
+            waiting: Some(ContainerStateWaiting {
+                reason: Some("CrashLoopBackOff".to_string()),
+                ..Default::default()
+            }),
+            ..Default::default()
+        });
+
+        let oom = make_pod(
+            "quick-perp-ledger-0",
+            "old-rev",
+            "384Mi",
+            None,
+            oom_last.clone(),
+            1,
+        );
+        assert_eq!(pod_failure(&oom), Some(PodFailure::OomKilled));
+        assert!(
+            pod_needs_recovery(&oom, false).is_none(),
+            "one restart on the current template waits for kubelet before churn"
+        );
+        assert!(
+            pod_needs_recovery(&oom, true).is_some(),
+            "an OOM-killed stale pod is recovered immediately"
+        );
+        assert!(pod_stale_for_rollout(
+            &oom,
+            "new-rev",
+            Some("matchengine-perp-ledger:0.0.37"),
+            Some(1024 * 1024 * 1024),
+        ));
+        assert_eq!(
+            failed_voter_for_recovery(
+                std::slice::from_ref(&oom),
+                "new-rev",
+                Some("matchengine-perp-ledger:0.0.37"),
+                Some(1024 * 1024 * 1024),
+            )
+            .and_then(|pod| pod.metadata.name.as_deref()),
+            Some("quick-perp-ledger-0")
+        );
+
+        let crash = make_pod(
+            "quick-perp-ledger-0",
+            "new-rev",
+            "2Gi",
+            crashloop.clone(),
+            None,
+            2,
+        );
+        assert_eq!(pod_failure(&crash), Some(PodFailure::CrashLoopBackOff));
+        assert!(pod_needs_recovery(&crash, false).is_some());
+        assert_eq!(
+            failed_voter_for_recovery(&[crash], "new-rev", None, None)
+                .and_then(|pod| pod.metadata.name.as_deref()),
+            Some("quick-perp-ledger-0")
+        );
+
+        let waiting_once = make_pod("quick-perp-ledger-0", "new-rev", "2Gi", crashloop, None, 1);
+        assert!(
+            pod_needs_recovery(&waiting_once, false).is_none(),
+            "one transient restart is left to kubelet"
+        );
     }
 
     #[test]

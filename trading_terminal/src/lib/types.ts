@@ -388,6 +388,12 @@ export interface DeskTarget {
   chain_revision?: number;
   /** LiveContract family group (`QQQ-261225`). */
   group?: string;
+  /** Symbol-level accuracy projected from the LiveContract billboard. */
+  price_decimals?: number | null;
+  price_tick?: string | null;
+  quantity_decimals?: number | null;
+  quantity_step?: string | null;
+  quote_decimals?: number | null;
 }
 
 export interface DeskBackends {

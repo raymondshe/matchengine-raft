@@ -895,6 +895,8 @@ fn option_terms(
         settlement: Some(underlying.settlement.clone()),
         tick: series.price_tick.clone(),
         lot: series.qty_step.clone(),
+        price_decimals: crate::validate::decimal_places(&series.price_tick),
+        quantity_decimals: crate::validate::decimal_places(&series.qty_step),
         min_order: series.min_order.clone(),
         max_order: series.max_order.clone(),
         max_position: Some(series.max_position.clone()),
@@ -928,6 +930,8 @@ fn spot_terms(symbol: &TradingSymbol) -> LiveContractTerms {
         settlement: Some(symbol.spec.quote.code.clone()),
         tick: symbol.spec.price_tick.clone(),
         lot: symbol.spec.base_lot.clone(),
+        price_decimals: Some(symbol.spec.price_decimals),
+        quantity_decimals: crate::validate::decimal_places(&symbol.spec.base_lot),
         min_order: String::new(),
         max_order: String::new(),
         max_position: None,
@@ -958,6 +962,8 @@ fn perp_terms(symbol: &TradingSymbol, market: &crate::model::PerpMarket) -> Live
         settlement: Some(symbol.spec.quote.code.clone()),
         tick: symbol.spec.price_tick.clone(),
         lot: symbol.spec.base_lot.clone(),
+        price_decimals: Some(symbol.spec.price_decimals),
+        quantity_decimals: crate::validate::decimal_places(&symbol.spec.base_lot),
         min_order: String::new(),
         max_order: market.max_order.clone(),
         max_position: Some(market.max_position.clone()),
@@ -1057,6 +1063,40 @@ fn is_option_symbol(catalog: &Catalog, symbol: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn spot_terms_carry_the_symbol_precision_configuration() {
+        let symbol = TradingSymbol {
+            name: "btcusdt".to_string(),
+            namespace: String::new(),
+            spec: crate::model::TradingSymbolSpec {
+                symbol_id: 1,
+                base: crate::model::AssetId {
+                    code: "BTC".to_string(),
+                    class: crate::model::AssetClass::Crypto,
+                    decimals: 8,
+                },
+                quote: crate::model::AssetId {
+                    code: "USDT".to_string(),
+                    class: crate::model::AssetClass::Stablecoin,
+                    decimals: 6,
+                },
+                price_decimals: 2,
+                price_tick: "0.01".to_string(),
+                base_lot: "0.0001".to_string(),
+                fee_asset_policy: crate::model::FeeAssetPolicy::Quote,
+                stp: crate::model::StpMode::CancelResting,
+                owner: String::new(),
+                generation: 1,
+            },
+            status: Default::default(),
+        };
+        let terms = spot_terms(&symbol);
+        assert_eq!(terms.tick, "0.01");
+        assert_eq!(terms.lot, "0.0001");
+        assert_eq!(terms.price_decimals, Some(2));
+        assert_eq!(terms.quantity_decimals, Some(4));
+    }
 
     #[test]
     fn option_families_are_expiry_scoped() {

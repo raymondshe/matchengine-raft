@@ -446,6 +446,18 @@ body {
 .side-tab.sell.active { background: rgba(246, 70, 93, 0.16); color: var(--sell); }
 
 .ticket-form { display: flex; flex-direction: column; gap: 9px; padding: 10px 12px 12px; overflow-y: auto; min-height: 0; }
+.ticket-fieldset { border: 0; margin: 0; padding: 0; min-width: 0; display: flex; flex-direction: column; gap: 9px; }
+.ticket-fieldset:disabled { opacity: 0.65; }
+.ticket-closed-banner {
+  margin: 8px 12px 0;
+  padding: 7px 9px;
+  border-radius: 4px;
+  background: rgba(246, 70, 93, 0.12);
+  border: 1px solid rgba(246, 70, 93, 0.35);
+  color: #ffb4bd;
+  font-size: 11px;
+  line-height: 1.4;
+}
 
 .type-row { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
 .type-row select {
@@ -1561,6 +1573,7 @@ body {
 }
 .option-quote > div { display: flex; flex-direction: column; gap: 1px; }
 .option-quote strong { font-size: 10.5px; }
+.option-quote strong.warn { color: var(--warn); }
 .option-quote-placeholder {
   padding: 7px 8px;
   border: 1px dashed var(--border);

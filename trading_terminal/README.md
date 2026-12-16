@@ -125,9 +125,12 @@ reinvented:
   feed (shared `/md/ws` or REST fallback), options orders (1.2 s) and mark (1.5 s) hooks. The
   options chain re-seeds only when the target structure or the BFF `chain_revision` (LiveContract
   family revision) changes; a `close_only`/`settling` target shows a banner and blocks new risk.
-  While the desk poll is suspended (options/wallet views), `useDesk` polls the compact
-  `GET /demo/api/target-phases` every 5 s to refresh lifecycle metadata without re-reading the
-  full catalog; `feed_pending` is allowed alongside `trading`/`listed`/`ready` to match the BFF.
+  While Spot, Perp or Options is live, `useDesk` polls the compact `GET /demo/api/target-phases`
+  every 5 s to refresh lifecycle metadata (including the replicated ledger gate) without
+  re-reading the full catalog; `feed_pending` is allowed alongside `trading`/`listed`/`ready` to
+  match the BFF. A blocked spot market disables the Buy/Sell side tabs and ticket with a
+  “Trading unavailable / close-only” banner, and `target_closed` rejections refresh the phase and
+  show humanized copy (`src/lib/marketPhase.ts`, `src/lib/deskErrors.ts`).
 - `src/lib/targetPhases.ts` — pure merge of the compact phase/revision snapshot into the loaded
   catalog, covered by `tests/targetPhases.test.ts`.
 
@@ -239,9 +242,12 @@ engine/CR symbol is internal and the manager displays the same canonical label:
   keeps the accent marker;
 - the ticket quotes stress margin from
   `GET /options/v1/margin/quote` before submitting, shows IM/MM/effective
-  leverage/max contracts for a write, hides the margin block for a buy, draws
-  the expiry payoff and polls the durable `202` intent until the dispatcher
-  binds it;
+  leverage/max contracts and the quote age for a write, refreshes the quote
+  quietly every 4 s, hides the margin block for a buy, draws the expiry payoff
+  and polls the durable `202` intent until the dispatcher binds it. If the
+  ledger still rejects a submit with `options_stale_risk`, the ticket
+  re-quotes and retries the submit once, then shows an actionable "review and
+  submit once more" message if the fresh quote also expired;
 - the bottom panel merges per-contract positions across the cell and shows
   open orders, order history, expiry settlement/exercise records and USD
   collateral transfers. Close pre-fills the reduce-only opposite side; cancel
@@ -315,7 +321,11 @@ live trade/kline frames only update the open window. The chart header reports
 the number of seeded bars (`HISTORY 500` in the screenshot), so a cold load is
 visibly backed by the store rather than by an empty tape.
 
-The chart's price axis uses the instrument's `price_tick`/`price_decimals`
+The terminal resolves price/quantity accuracy from the desk `symbol_config`, then the
+billboard-projected order-system target (`price_decimals`/`price_tick`/`quantity_decimals`/
+`quantity_step`/`quote_decimals`), then `/md/info`; an entirely unconfigured symbol caps observed
+digits at 8 so scaled wire values never render as 18-decimals. The chart's price axis uses the
+instrument's `price_tick`/`price_decimals`
 (`src/lib/chartPrice.ts`), taken from the desk `SymbolConfig`, `/md/info`'s
 registration precision or the selected option contract, so a 5-decimal order
 book such as GBP/USD (`0.00001`) paints 5-decimal axis/crosshair/last/Mark

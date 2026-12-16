@@ -1,7 +1,7 @@
 import { useMarketFeed } from "../hooks/useMarketFeed";
 import { midDecimalStrings, subtractDecimalStrings } from "../lib/decimal";
 import { listedOptionTarget } from "../lib/optionLifecycle";
-import { displayForInfo, formatSymbolPrice } from "../lib/symbolFormat";
+import { displayForInfo, displayForTarget, formatSymbolPrice, mergeDisplay } from "../lib/symbolFormat";
 import type { DeskTarget } from "../lib/types";
 
 export type TerminalView = "spot" | "perp" | "options" | "wallet";
@@ -23,8 +23,11 @@ export function Header({
     useMarketFeed();
 
   const info = symbols.find((entry) => entry.symbol === symbol);
-  const display = displayForInfo(info);
   const targetById = new Map(targets.map((target) => [target.id, target]));
+  const display = mergeDisplay(
+    displayForInfo(info),
+    displayForTarget(targetById.get(symbol ?? "")),
+  );
   // Only symbols with a matching desk target are tradeable. The feed also
   // carries synthetic option streams (`!index`, `!optionSymbol`) and the
   // underlying (`qqq`) that have no BFF target; including them made the spot
@@ -204,11 +207,11 @@ export function Header({
             <span className="chip neutral">options chain</span>
             <span className="chip good">
               <span className="dot good" />
-              ledger entry
+              order entry
             </span>
           </>
         ) : (
-          <span className="chip neutral">demo · ledger-backed</span>
+          <span className="chip neutral">demo account</span>
         )}
       </div>
     </header>

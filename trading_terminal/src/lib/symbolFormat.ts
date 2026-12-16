@@ -41,6 +41,50 @@ export function displayForInfo(info: SymbolInfo | null | undefined): SymbolDispl
   };
 }
 
+/** Slot-level fallback from the LiveContract billboard target catalog. */
+export function displayForTarget(
+  target:
+    | {
+        price_decimals?: number | null;
+        price_tick?: string | null;
+        quantity_decimals?: number | null;
+        quantity_step?: string | null;
+        quote_decimals?: number | null;
+      }
+    | null
+    | undefined,
+): SymbolDisplay {
+  if (!target) return {};
+  return {
+    priceTick: target.price_tick,
+    priceDecimals: target.price_decimals,
+    quantityStep: target.quantity_step,
+    quantityDecimals: target.quantity_decimals,
+    quoteDecimals: target.quote_decimals,
+  };
+}
+
+/** Merges precision sources in priority order (desk config → billboard target
+ * → market-data registration), keeping the first defined value per field. */
+export function mergeDisplay(
+  ...sources: Array<SymbolDisplay | null | undefined>
+): SymbolDisplay {
+  const pick = <K extends keyof SymbolDisplay>(key: K): SymbolDisplay[K] => {
+    for (const source of sources) {
+      const value = source?.[key];
+      if (value !== null && value !== undefined) return value;
+    }
+    return null;
+  };
+  return {
+    priceTick: pick("priceTick"),
+    priceDecimals: pick("priceDecimals"),
+    quantityStep: pick("quantityStep"),
+    quantityDecimals: pick("quantityDecimals"),
+    quoteDecimals: pick("quoteDecimals"),
+  };
+}
+
 /** Option contract precision (price tick, contract quantity step, USD quote). */
 export function displayForOptionContract(
   contract: { priceTick?: string | null; qtyStep?: string | null } | null | undefined,
@@ -63,7 +107,9 @@ export function pricePrecision(display: SymbolDisplay, sample?: string | null): 
   const configured = decimalPlaces(display.priceTick) ?? display.priceDecimals;
   if (configured !== null && configured !== undefined) return clampDecimals(configured, 2);
   const observed = sample ? decimalPlaces(sample) : null;
-  if (observed !== null && observed > 0) return clampDecimals(observed, 18);
+  // A missing symbol config must not expose an 18-digit scaled wire value;
+  // cap the last-resort observed precision to a readable bound.
+  if (observed !== null && observed > 0) return Math.min(clampDecimals(observed, 8), 8);
   return 2;
 }
 

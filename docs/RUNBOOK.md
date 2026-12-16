@@ -1852,8 +1852,13 @@ kubectl -n match-eu-1 get hpa | grep ledger-ha-ingestor
 ```
 
 The CPU-driven scale drill raises the HPA ceiling, burns CPU in the holder, runs a settlement
-workload/cross, checks the lease holder/cursor/zero-sum, and restores the original max. For the
-quickstart spot cell:
+workload/cross, checks the lease holder/cursor/zero-sum, and restores the original max. The
+renderer gives each ingestor `--status-addr 0.0.0.0:<apiPort+3>` (7103 in the lab) with
+`prometheus.io/scrape` annotations and an observability NetworkPolicy rule, so the `match-ledger`
+Prometheus job scrapes both voters and workers. The ingestor `/metrics` exposes `ledger_ingest_*`
+(retry/grace, close-only latch, stall/log suppression/recovery, standby polls, cursor lag and
+lease held). Repeated `ledger ingest stalled` warnings are deduplicated to one per
+`--stall-log-interval-ms` (default 30 s) with the suppressed count. For the quickstart spot cell:
 
 ```sh
 NAMESPACE=match-quickstart LEDGER_SERVICE=quick-spot-ledger TARGET=1 \
@@ -2086,10 +2091,24 @@ the console surfaces as `503` because the pinned console Service has no ready en
 carry a 10-minute `/health` startup probe so the 1 s liveness probe cannot kill a slow replay;
 `Raft::new` replays before the status listener binds.
 
+**Operator-level recovery (2026-12-16).** Ledger voters (`LedgerService`,
+`PerpLedgerService`, `OptionLedgerService`) are rendered with a safe memory floor of
+`requests.memory: 256Mi`, `limits.memory: 1Gi` even if a CR still carries the old
+96Mi/384Mi profile. When a voter container reports `OOMKilled`, the operator persists a higher
+budget into the CR's `spec.resources` (doubling the limit up to 8Gi, with request at least 1/4 of
+the limit) so a later reconcile cannot revert it, then deletes the failed/stale pod even while the
+replica set is not fully ready so the replacement starts with the new template. Stale
+`CrashLoopBackOff`/failed pods are also recreated once they have restarted twice; a shard
+rollout similarly recreates a failed target-revision pod instead of waiting forever for `/ready`.
+Patch the CR, not the StatefulSet: the operator intentionally owns `OnDelete` pod replacement.
+Manual intervention is only needed when the fed memory reaches the 8Gi ceiling or the replay
+legitimately needs more memory.
+
 1. Stop the writers: pause the `OrderSystem` and scale the ledger workers off
    (`spec.workers.ingestor: false`, `dispatcher: false`), or scale the BFF to zero.
-2. Raise the voter budget (`resources.requests.memory: 1Gi`, `limits.memory: 4Gi` is the lab
-   default) and restart the voters. Do not let workers add entries while they replay.
+2. Raise the voter budget on the CR (`resources.requests.memory`/`limits.memory`; for a large
+   snapshot, set it explicitly above the failed limit) and let the operator recreate the voters.
+   Do not let workers add entries while they replay.
 3. If the retained log still cannot be replayed within the budget, reset the disposable cell:
    pause the `LedgerService` and both workers, scale the operator to zero (so it cannot recreate the
    StatefulSet mid-wipe), delete the StatefulSet and its per-voter `data-<name>-N` PVCs, then scale

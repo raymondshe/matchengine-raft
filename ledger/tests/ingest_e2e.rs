@@ -271,6 +271,7 @@ async fn real_engine_fills_are_ingested_and_settled_once() {
             retry_initial: Duration::from_millis(10),
             retry_max: Duration::from_millis(50),
             unknown_sequence_grace: Duration::from_secs(5),
+            stall_log_interval: Duration::from_secs(30),
         },
     )
     .await

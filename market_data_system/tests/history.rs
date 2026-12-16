@@ -421,9 +421,13 @@ fn trade_message(trade: HistoryTrade) -> MarketMessage {
 struct MockHistoryState {
     bars: BTreeMap<(u64, String, u64), BarRow>,
     state: Option<BarState>,
+    state_ts: u64,
+    state_deletes: u64,
     statements: Vec<String>,
     gaps: Vec<(u64, u64, bool)>,
     gap_intervals: Vec<Option<u64>>,
+    gap_ts: Vec<u64>,
+    gap_deletes: u64,
     keep_days: u64,
 }
 
@@ -432,11 +436,31 @@ impl Default for MockHistoryState {
         Self {
             bars: BTreeMap::new(),
             state: None,
+            state_ts: 0,
+            state_deletes: 0,
             statements: Vec::new(),
             gaps: Vec::new(),
             gap_intervals: Vec::new(),
+            gap_ts: Vec::new(),
+            gap_deletes: 0,
             keep_days: 3650,
         }
+    }
+}
+
+impl MockHistoryState {
+    fn push_gap(&mut self, start: u64, end: u64, open: bool, interval: Option<u64>, ts: u64) {
+        self.gaps.push((start, end, open));
+        self.gap_intervals.push(interval);
+        self.gap_ts.push(ts);
+    }
+
+    fn gap_ts_at(&self, index: usize) -> u64 {
+        self.gap_ts.get(index).copied().unwrap_or(0)
+    }
+
+    fn gap_interval_at(&self, index: usize) -> Option<u64> {
+        self.gap_intervals.get(index).copied().flatten()
     }
 }
 
@@ -445,7 +469,9 @@ struct MockHistory {
     state: Arc<Mutex<MockHistoryState>>,
     fail_minute: Arc<AtomicBool>,
     fail_all: Arc<AtomicBool>,
+    fail_memory: Arc<AtomicBool>,
     fail_range_probe: Arc<AtomicBool>,
+    delay_ms: Arc<AtomicU64>,
     handle: tokio::task::JoinHandle<()>,
 }
 
@@ -463,11 +489,15 @@ impl MockHistory {
         }
         let fail_minute = Arc::new(AtomicBool::new(false));
         let fail_all = Arc::new(AtomicBool::new(false));
+        let fail_memory = Arc::new(AtomicBool::new(false));
         let fail_range_probe = Arc::new(AtomicBool::new(false));
+        let delay_ms = Arc::new(AtomicU64::new(0));
         let task_state = state.clone();
         let task_fail = fail_minute.clone();
         let task_fail_all = fail_all.clone();
+        let task_fail_memory = fail_memory.clone();
         let task_fail_range_probe = fail_range_probe.clone();
+        let task_delay = delay_ms.clone();
         let handle = tokio::spawn(async move {
             loop {
                 let Ok((mut stream, _)) = listener.accept().await else {
@@ -476,7 +506,9 @@ impl MockHistory {
                 let state = task_state.clone();
                 let fail_minute = task_fail.clone();
                 let fail_all = task_fail_all.clone();
+                let fail_memory = task_fail_memory.clone();
                 let fail_range_probe = task_fail_range_probe.clone();
+                let delay_ms = task_delay.clone();
                 tokio::spawn(async move {
                     use tokio::io::AsyncReadExt;
                     use tokio::io::AsyncWriteExt;
@@ -516,6 +548,10 @@ impl MockHistory {
                     }
                     let sql = String::from_utf8_lossy(&buffer[header_end..header_end + length])
                         .to_string();
+                    let delay = delay_ms.load(Ordering::SeqCst);
+                    if delay > 0 {
+                        tokio::time::sleep(Duration::from_millis(delay)).await;
+                    }
                     let range_probe = (sql.starts_with("SELECT 1 FROM bars_")
                         && sql.contains("ts >= "))
                         || (sql.starts_with("SELECT ts, CAST(")
@@ -526,6 +562,8 @@ impl MockHistory {
                         guard.statements.push(sql.clone());
                         let response = if fail_all.load(Ordering::SeqCst) {
                             serde_json::json!({"code": 1, "desc": "injected query failure", "data": []})
+                        } else if fail_memory.load(Ordering::SeqCst) {
+                            serde_json::json!({"code": 1850, "desc": "Query memory exhausted", "data": []})
                         } else if range_probe && fail_range_probe.load(Ordering::SeqCst) {
                             serde_json::json!({"code": 1, "desc": "injected range probe failure", "data": []})
                         } else if sql.starts_with("INSERT INTO bars_1m_")
@@ -554,7 +592,9 @@ impl MockHistory {
             state,
             fail_minute,
             fail_all,
+            fail_memory,
             fail_range_probe,
+            delay_ms,
             handle,
         }
     }
@@ -817,6 +857,8 @@ fn mock_sql_response(sql: &str, state: &mut MockHistoryState) -> serde_json::Val
             1,
             "last_row"
         ]])
+    } else if sql.contains("information_schema.ins_tables") {
+        serde_json::json!([["bar_state_eurusd"]])
     } else if sql.contains("information_schema.ins_databases") {
         serde_json::json!([[state.keep_days.to_string()]])
     } else if sql.starts_with("SELECT schema_version FROM bar_meta") {
@@ -829,7 +871,7 @@ fn mock_sql_response(sql: &str, state: &mut MockHistoryState) -> serde_json::Val
             || serde_json::json!([]),
             |value| {
                 serde_json::json!([[
-                    0,
+                    state.state_ts,
                     value.sealed_through_us,
                     value.first_ts_us,
                     value.revision,
@@ -841,8 +883,26 @@ fn mock_sql_response(sql: &str, state: &mut MockHistoryState) -> serde_json::Val
                 ]])
             },
         )
+    } else if sql.starts_with("SELECT ts FROM bar_state_") {
+        if state.state.is_some() {
+            serde_json::json!([[state.state_ts]])
+        } else {
+            serde_json::json!([])
+        }
+    } else if sql.starts_with("DELETE FROM bar_state_") {
+        let cutoff = sql
+            .split_once("WHERE ts < ")
+            .and_then(|(_, rest)| rest.trim().parse::<u64>().ok())
+            .unwrap_or(u64::MAX);
+        if state.state.is_some() && state.state_ts < cutoff {
+            state.state = None;
+            state.state_ts = 0;
+        }
+        state.state_deletes += 1;
+        serde_json::json!([])
     } else if sql.starts_with("INSERT INTO bar_state_") {
         let values = tuple_values(sql.split_once(" VALUES ").unwrap().1);
+        state.state_ts = values[0].parse().unwrap();
         state.state = Some(BarState {
             sealed_through_us: values[1].parse().unwrap(),
             first_ts_us: values[2].parse().unwrap(),
@@ -867,11 +927,9 @@ fn mock_sql_response(sql: &str, state: &mut MockHistoryState) -> serde_json::Val
         serde_json::json!([])
     } else if sql.starts_with("INSERT INTO bar_gaps_") {
         let values = tuple_values(sql.split_once(" VALUES ").unwrap().1);
+        let ts = values[0].parse().unwrap();
         let start = values[1].parse().unwrap();
         let end = values[2].parse().unwrap();
-        state
-            .gaps
-            .push((start, end, values[3] == "true" || values[3] == "1"));
         let interval = match values.get(4).copied() {
             None | Some("NULL") => None,
             Some(label) => Some(match label.trim_matches('\'') {
@@ -881,28 +939,89 @@ fn mock_sql_response(sql: &str, state: &mut MockHistoryState) -> serde_json::Val
                 other => panic!("unexpected gap interval {other}"),
             }),
         };
-        state.gap_intervals.push(interval);
+        if state.gap_ts.len() < state.gaps.len() {
+            state.gap_ts.resize(state.gaps.len(), 0);
+        }
+        if state.gap_intervals.len() < state.gaps.len() {
+            state.gap_intervals.resize(state.gaps.len(), None);
+        }
+        state.push_gap(
+            start,
+            end,
+            values[3] == "true" || values[3] == "1",
+            interval,
+            ts,
+        );
+        serde_json::json!([])
+    } else if sql.starts_with("DELETE FROM bar_gaps_") {
+        let cutoff = sql
+            .split_once("WHERE ts < ")
+            .and_then(|(_, rest)| rest.trim().parse::<u64>().ok())
+            .unwrap_or(u64::MAX);
+        let mut gaps = Vec::new();
+        let mut intervals = Vec::new();
+        let mut timestamps = Vec::new();
+        for index in 0..state.gaps.len() {
+            let ts = state.gap_ts_at(index);
+            if ts < cutoff {
+                continue;
+            }
+            gaps.push(state.gaps[index]);
+            intervals.push(state.gap_interval_at(index));
+            timestamps.push(ts);
+        }
+        state.gaps = gaps;
+        state.gap_intervals = intervals;
+        state.gap_ts = timestamps;
+        state.gap_deletes += 1;
         serde_json::json!([])
     } else if sql.starts_with("SELECT ts, gap_start, gap_end, open") {
+        let limit = sql
+            .split_once("LIMIT ")
+            .and_then(|(_, rest)| rest.split_whitespace().next())
+            .and_then(|value| value.parse::<usize>().ok())
+            .unwrap_or(usize::MAX);
+        let ts_before = sql
+            .split_once("ts < ")
+            .and_then(|(_, rest)| rest.split_whitespace().next())
+            .and_then(|value| value.parse::<u64>().ok());
+        let end_after = sql
+            .split_once("gap_end > ")
+            .and_then(|(_, rest)| rest.split_whitespace().next())
+            .and_then(|value| value.parse::<u64>().ok());
+        let start_before = sql
+            .split_once("gap_start < ")
+            .and_then(|(_, rest)| rest.split_whitespace().next())
+            .and_then(|value| value.parse::<u64>().ok());
+        let mut indices: Vec<(u64, usize)> = (0..state.gaps.len())
+            .filter(|index| {
+                let ts = state.gap_ts_at(*index);
+                let (start, end, _) = state.gaps[*index];
+                ts_before.is_none_or(|before| ts < before)
+                    && end_after.is_none_or(|after| end > after)
+                    && start_before.is_none_or(|before| start < before)
+            })
+            .map(|index| (state.gap_ts_at(index), index))
+            .collect();
+        indices.sort_by(|a, b| b.cmp(a));
         serde_json::json!(
-            state
-                .gaps
-                .iter()
-                .enumerate()
-                .rev()
-                .map(|(index, (start, end, open))| {
-                    let interval = state.gap_intervals.get(index).copied().flatten().map_or(
-                        serde_json::Value::Null,
-                        |interval| {
-                            serde_json::json!(match interval {
-                                SEC_MS => "1s",
-                                MIN_MS => "1m",
-                                FIVE_MIN_MS => "5m",
-                                other => panic!("unexpected gap interval {other}"),
-                            })
-                        },
-                    );
-                    serde_json::json!([0, start, end, open, interval, 0, ""])
+            indices
+                .into_iter()
+                .take(limit)
+                .map(|(ts, index)| {
+                    let (start, end, open) = state.gaps[index];
+                    let interval =
+                        state
+                            .gap_interval_at(index)
+                            .map_or(serde_json::Value::Null, |interval| {
+                                serde_json::json!(match interval {
+                                    SEC_MS => "1s",
+                                    MIN_MS => "1m",
+                                    FIVE_MIN_MS => "5m",
+                                    other => panic!("unexpected gap interval {other}"),
+                                })
+                            });
+                    serde_json::json!([ts, start, end, open, interval, 0, ""])
                 })
                 .collect::<Vec<_>>()
         )
@@ -3987,6 +4106,7 @@ async fn dynamic_symbol_add_materializes_bars_and_retirement_keeps_rows() {
             spec: dynamic.clone(),
             shared: dynamic_shared,
             owns: Arc::new(AtomicBool::new(true)),
+            bootstrap: false,
             reply,
         })
         .await
@@ -4343,6 +4463,7 @@ async fn dynamic_add_over_existing_history_records_a_discovery_gap() {
             spec: dynamic,
             shared: Arc::new(Mutex::new(SharedState::default())),
             owns: Arc::new(AtomicBool::new(true)),
+            bootstrap: false,
             reply,
         })
         .await
@@ -4359,4 +4480,468 @@ async fn dynamic_add_over_existing_history_records_a_discovery_gap() {
         snapshot.gaps
     );
     runtime.shutdown().await;
+}
+
+#[tokio::test]
+async fn bootstrap_dynamic_add_resumes_history_without_a_discovery_gap() {
+    let mock = MockHistory::start(&[]).await;
+    let base = 1_735_689_600_000;
+    let dir = spool_dir();
+    let config = mock_config(&mock, dir);
+    let runtime = matchengine_marketdata::history::runtime::start(
+        config.history.clone(),
+        &[],
+        HashMap::new(),
+        Arc::new(Mutex::new(Registry::default())),
+        Arc::new(Stats::default()),
+        tokio::sync::watch::channel(false).1,
+        Arc::new(TaskHealth::new()),
+    )
+    .await
+    .expect("history runtime");
+    {
+        let mut state = mock.state.lock().unwrap();
+        state.state = Some(BarState {
+            sealed_through_us: base * 1_000,
+            first_ts_us: base * 1_000,
+            last_log: 1,
+            last_ord: 0,
+            writer_epoch: "old-writer".to_string(),
+            fence: 1,
+            ..BarState::default()
+        });
+    }
+    let dynamic = SymbolSpec {
+        symbol: "dynusd".to_string(),
+        symbol_id: 7,
+        base_asset: "DYN".to_string(),
+        quote_asset: "USD".to_string(),
+    };
+    let (reply, ack) = tokio::sync::oneshot::channel();
+    runtime
+        .control
+        .send(HistoryControl::AddSymbol {
+            spec: dynamic,
+            shared: Arc::new(Mutex::new(SharedState::default())),
+            owns: Arc::new(AtomicBool::new(true)),
+            bootstrap: true,
+            reply,
+        })
+        .await
+        .expect("control channel");
+    ack.await.expect("ack").expect("add symbol");
+    let snapshot = mock.snapshot();
+    assert!(
+        snapshot.gaps.is_empty(),
+        "bootstrap discovery resumes durable history without a gap: {:?}",
+        snapshot.gaps
+    );
+    runtime.shutdown().await;
+}
+
+#[tokio::test]
+async fn tdengine_timeout_and_circuit_breaker_back_off_and_recover() {
+    let mock = MockHistory::start(&[]).await;
+    mock.delay_ms.store(300, Ordering::SeqCst);
+    let mut config = HistoryConfig {
+        url: mock.url.clone(),
+        database: "mock_bars".to_string(),
+        query_timeout_ms: 50,
+        retry_ms: 30,
+        retry_max_ms: 120,
+        failure_threshold: 2,
+        ..HistoryConfig::default()
+    };
+    let store = HistoryStore::new(&config).unwrap();
+    let first = store.sql("SELECT SERVER_VERSION()").await.unwrap_err();
+    assert_eq!(first.kind(), std::io::ErrorKind::TimedOut, "{first}");
+    let health = store.health();
+    assert_eq!(health.timed_out, 1);
+    assert_eq!(health.total_failures, 1);
+    assert!(!health.circuit_open);
+
+    let second = store.sql("SELECT SERVER_VERSION()").await.unwrap_err();
+    assert_eq!(second.kind(), std::io::ErrorKind::TimedOut, "{second}");
+    let health = store.health();
+    assert_eq!(health.timed_out, 2);
+    assert!(health.circuit_open);
+    assert!(health.open_until_ms.is_some());
+
+    let before = mock.snapshot().statements.len();
+    let rejected = store.sql("SELECT SERVER_VERSION()").await.unwrap_err();
+    assert!(rejected.to_string().contains("circuit open"), "{rejected}");
+    let health = store.health();
+    assert_eq!(health.rejected, 1);
+    assert_eq!(before, mock.snapshot().statements.len());
+
+    // After the backoff, a single half-open probe is admitted; once the store
+    // answers again the breaker closes.
+    tokio::time::sleep(Duration::from_millis(80)).await;
+    mock.delay_ms.store(0, Ordering::SeqCst);
+    let rows = store.sql("SELECT SERVER_VERSION()").await.unwrap();
+    assert_eq!(rows.len(), 1);
+    let health = store.health();
+    assert!(!health.circuit_open);
+    assert_eq!(health.consecutive_failures, 0);
+    assert_eq!(health.last_error, None);
+    assert!(health.total_successes >= 1);
+
+    // `sql_retry` performs bounded transient retries with backoff; a memory
+    // exhaustion response is not retried forever.
+    mock.fail_memory.store(true, Ordering::SeqCst);
+    let mut retry_config = config.clone();
+    retry_config.failure_threshold = 10;
+    let retry_store = HistoryStore::new(&retry_config).unwrap();
+    let statements_before = mock.snapshot().statements.len();
+    let error = retry_store
+        .sql_retry("SELECT SERVER_VERSION()", 3)
+        .await
+        .unwrap_err();
+    assert!(error.to_string().contains("1850"), "{error}");
+    assert!(mock.snapshot().statements.len() >= statements_before + 3);
+    config.failure_threshold = 2;
+}
+
+#[tokio::test]
+async fn tdengine_outage_surfaces_health_ready_and_recovers_without_bar_loss() {
+    let mock = MockHistory::start(&[]).await;
+    let dir = spool_dir();
+    let mut config = mock_config(&mock, dir.clone());
+    config.history.retry_ms = 50;
+    config.history.retry_max_ms = 200;
+    config.history.query_timeout_ms = 200;
+    config.history.failure_threshold = 2;
+    config.history.state_prune_interval_secs = 1;
+    config.heartbeat_timeout = Duration::from_secs(300);
+    let (source_tx, source) = ready_source(64);
+    let service = start(config, vec![(mock_spec(), source)]).await.unwrap();
+    let addr = service.addr.clone();
+    let base = 1_735_689_600_000u64;
+
+    source_tx
+        .send(Ok(trade_message(history_trade(1, base, "1", "1"))))
+        .await
+        .unwrap();
+    mock.wait_for(|state| {
+        [SEC_MS, MIN_MS, FIVE_MIN_MS].iter().all(|interval| {
+            state
+                .bars
+                .contains_key(&(*interval, "eurusd".to_string(), base * 1_000))
+        })
+    })
+    .await;
+    // Wait for the feed-generation snapshot to make the symbol ready.
+    let mut initially_ready = false;
+    for _ in 0..100 {
+        if let Some(response) = get_response(&addr, "/ready").await
+            && response.status == 200
+        {
+            initially_ready = true;
+            assert_eq!(response.body["history"]["ready"], true);
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(initially_ready, "/ready never became 200 before outage");
+
+    mock.fail_memory.store(true, Ordering::SeqCst);
+    let extra = 12u64;
+    for index in 0..extra {
+        let seq = index + 2;
+        let ts_ms = base + 1_000 + index * 1_000;
+        source_tx
+            .send(Ok(trade_message(history_trade(seq, ts_ms, "1.1", "1"))))
+            .await
+            .unwrap();
+    }
+
+    let mut opened = None;
+    for _ in 0..200 {
+        if let Some(response) = get_response(&addr, "/health").await
+            && response.body["history"]["circuit_open"] == true
+        {
+            opened = Some(response);
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    let health = opened.expect("breaker never opened during TDengine outage");
+    assert_eq!(health.status, 200, "liveness stays up while spooling");
+    assert_eq!(health.body["status"], "degraded");
+    assert_eq!(health.body["history"]["store_available"], false);
+    assert_eq!(health.body["history"]["ready"], false);
+    assert!(
+        health.body["history"]["store"]["total_failures"]
+            .as_u64()
+            .unwrap()
+            >= 2
+    );
+    let ready = get_response(&addr, "/ready").await.unwrap();
+    assert_eq!(ready.status, 503);
+    assert_eq!(ready.body["ready"], false);
+    assert_eq!(ready.body["history"]["ready"], false);
+    let metrics = get_json(&addr, "/metrics").await.unwrap();
+    assert_eq!(metrics["history"]["degraded"], true);
+    assert_eq!(metrics["history"]["circuit_open"], true);
+    assert_eq!(metrics["history_dropped_events"], 0);
+
+    // Every trade consumed during the outage is durable in the local spool
+    // before the store recovers, so eviction/restart can rewind from it.
+    let mut spooled_lines = 0usize;
+    for _ in 0..100 {
+        spooled_lines = 0;
+        if let Ok(entries) = std::fs::read_dir(std::path::PathBuf::from(&dir).join("eurusd")) {
+            for entry in entries.flatten() {
+                if entry.path().extension().and_then(|value| value.to_str()) == Some("trades")
+                    && let Ok(text) = std::fs::read_to_string(entry.path())
+                {
+                    spooled_lines += text.lines().filter(|line| !line.trim().is_empty()).count();
+                }
+            }
+        }
+        if spooled_lines >= (extra + 1) as usize {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert!(
+        spooled_lines >= (extra + 1) as usize,
+        "outage trades were not spooled: {spooled_lines}"
+    );
+
+    // The breaker must stop the per-symbol query fan-out while TDengine is
+    // exhausted; only bounded half-open probes may hit the store.
+    let before = mock.snapshot().statements.len();
+    tokio::time::sleep(Duration::from_millis(600)).await;
+    let after = mock.snapshot().statements.len();
+    assert!(
+        after.saturating_sub(before) <= 8,
+        "queries spiked while the circuit was open: {before} -> {after}"
+    );
+
+    mock.fail_memory.store(false, Ordering::SeqCst);
+    let expected_log = extra + 1;
+    let mut recovered = false;
+    let mut last_ready = None;
+    let mut last_bar_count = 0usize;
+    let mut last_total_trades = 0u64;
+    let mut last_state_log = None;
+    for _ in 0..300 {
+        let snapshot = mock.snapshot();
+        let one_seconds: Vec<&BarRow> = snapshot
+            .bars
+            .iter()
+            .filter_map(|(key, row)| {
+                (key.0 == SEC_MS
+                    && key.1 == "eurusd"
+                    && key.2 >= base * 1_000
+                    && key.2 < (base + (extra + 1) * 1_000) * 1_000)
+                    .then_some(row)
+            })
+            .collect();
+        let total_trades: u64 = one_seconds.iter().map(|row| row.trades).sum();
+        last_bar_count = one_seconds.len();
+        last_total_trades = total_trades;
+        last_state_log = snapshot.state.as_ref().map(|state| state.last_log);
+        if snapshot
+            .state
+            .as_ref()
+            .is_some_and(|state| state.last_log == expected_log)
+            && one_seconds.len() == (extra + 1) as usize
+            && total_trades == extra + 1
+        {
+            last_ready = get_response(&addr, "/ready").await;
+            if let Some(response) = &last_ready
+                && response.status == 200
+                && response.body["history"]["ready"] == true
+            {
+                recovered = true;
+                break;
+            }
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    let final_snapshot = mock.snapshot();
+    assert!(
+        recovered,
+        "writer did not recover; state_log={last_state_log:?} bars={last_bar_count} trades={last_total_trades} ready_status={:?} ready={:?} history={:?} symbol_ready={:?} bar_keys={:?} inserts={} last_statements={:?}",
+        last_ready.as_ref().map(|r| r.status),
+        last_ready.as_ref().map(|r| r.body["ready"].clone()),
+        last_ready
+            .as_ref()
+            .map(|r| r.body["history"]["ready"].clone()),
+        last_ready
+            .as_ref()
+            .map(|r| r.body["symbols"]["eurusd"]["ready"].clone()),
+        final_snapshot.bars.keys().take(5).collect::<Vec<_>>(),
+        final_snapshot
+            .statements
+            .iter()
+            .filter(|sql| sql.starts_with("INSERT INTO bars"))
+            .count(),
+        final_snapshot
+            .statements
+            .iter()
+            .rev()
+            .take(8)
+            .collect::<Vec<_>>()
+    );
+    let health = get_response(&addr, "/health").await.unwrap();
+    assert_eq!(health.status, 200);
+    assert_eq!(health.body["status"], "ok");
+    assert_eq!(health.body["history"]["ready"], true);
+    assert_eq!(health.body["history"]["store_available"], true);
+    let status: Value = get_json(&addr, "/history/status").await.unwrap();
+    assert_eq!(status["symbols"]["eurusd"]["lagging"], false);
+    assert_eq!(status["symbols"]["eurusd"]["authoritative_finality"], true);
+
+    let snapshot = mock.snapshot();
+    assert_eq!(
+        snapshot
+            .bars
+            .get(&(MIN_MS, "eurusd".to_string(), base * 1_000))
+            .expect("1m bar")
+            .trades,
+        extra + 1
+    );
+    assert_eq!(
+        snapshot
+            .bars
+            .get(&(FIVE_MIN_MS, "eurusd".to_string(), base * 1_000))
+            .expect("5m bar")
+            .trades,
+        extra + 1
+    );
+    assert!(snapshot.gaps.iter().all(|(_, _, open)| !*open));
+    let metrics = get_json(&addr, "/metrics").await.unwrap();
+    assert_eq!(metrics["history_dropped_events"], 0);
+    assert_eq!(metrics["history_dropped_rows"], 0);
+    assert!(
+        metrics["history"]["store"]["total_failures"]
+            .as_u64()
+            .unwrap()
+            >= 2
+    );
+
+    service.shutdown().await;
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn state_and_gap_tables_are_compacted_and_retained() {
+    let mock = MockHistory::start(&[]).await;
+    let dir = spool_dir();
+    let mut config = mock_config(&mock, dir.clone());
+    config.history.state_prune_interval_secs = 1;
+    config.history.gap_retention_days = 30;
+    let now_us_value = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_micros() as u64;
+    let old_ts = now_us_value.saturating_sub(40 * 86_400_000_000);
+    let recent_ts = now_us_value.saturating_sub(1_000_000);
+    {
+        let mut state = mock.state.lock().unwrap();
+        state.push_gap(100, 200, false, Some(SEC_MS), old_ts);
+        state.push_gap(300, 400, false, Some(SEC_MS), recent_ts);
+    }
+    let (source_tx, source) = ready_source(8);
+    let service = start(config, vec![(mock_spec(), source)]).await.unwrap();
+    let base = 1_735_689_600_000;
+    source_tx
+        .send(Ok(trade_message(history_trade(1, base, "1", "1"))))
+        .await
+        .unwrap();
+
+    let mut pruned = None;
+    for _ in 0..200 {
+        let snapshot = mock.snapshot();
+        if snapshot.state_deletes >= 1
+            && snapshot.gap_deletes >= 1
+            && snapshot.gaps.len() == 1
+            && snapshot.gaps[0].0 == 300
+        {
+            pruned = Some(snapshot);
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    let snapshot = pruned.expect("maintenance did not prune state/gap tables");
+    assert!(
+        snapshot
+            .statements
+            .iter()
+            .any(|sql| sql.starts_with("DELETE FROM bar_state_eurusd WHERE ts < "))
+    );
+    assert!(
+        snapshot
+            .statements
+            .iter()
+            .any(|sql| sql.starts_with("DELETE FROM bar_gaps_eurusd WHERE ts < "))
+    );
+    assert!(
+        snapshot.state.is_some(),
+        "compaction must keep the newest bar_state row"
+    );
+    assert_eq!(snapshot.gaps[0].0, 300);
+    assert_eq!(snapshot.gaps[0].1, 400);
+
+    service.shutdown().await;
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn gap_loading_is_paginated_deduped_and_ignores_degenerate_loss_notices() {
+    let mock = MockHistory::start(&[]).await;
+    {
+        let mut state = mock.state.lock().unwrap();
+        // 80 distinct gaps over three pages; each key first appears open and
+        // is superseded by a newer closed notice.
+        for index in 0..80u64 {
+            let start = (index + 1) * 1_000_000;
+            let end = start + 1_000;
+            state.push_gap(start, end, true, Some(SEC_MS), 1_000 + index * 2);
+            state.push_gap(start, end, false, Some(SEC_MS), 1_001 + index * 2);
+        }
+        // A zero-start watermark-drop artifact, a non-zero same-watermark
+        // `feed input lost` artifact, and a genuinely newer open notice.
+        state.push_gap(0, 1, true, None, 500);
+        state.push_gap(500_000, 500_001, true, None, 501);
+        state.push_gap(999_000_000, 1_000_000_000, true, None, 900);
+    }
+    let config = HistoryConfig {
+        url: mock.url.clone(),
+        database: "mock_bars".to_string(),
+        gap_page_limit: 32,
+        ..HistoryConfig::default()
+    };
+    let store = HistoryStore::new(&config).unwrap();
+    let gaps = state::load_gaps(&store, "eurusd").await.unwrap();
+    assert_eq!(gaps.len(), 81);
+    assert!(gaps.iter().all(|gap| !state::is_degenerate_gap(gap)));
+    let open: Vec<_> = gaps.iter().filter(|gap| gap.open).collect();
+    assert_eq!(open.len(), 1);
+    assert_eq!(open[0].start_us, 999_000_000);
+    assert_eq!(open[0].end_us, 1_000_000_000);
+    assert!(
+        gaps.iter()
+            .filter(|gap| gap.interval_ms == Some(SEC_MS))
+            .all(|gap| !gap.open)
+    );
+    assert_eq!(
+        gaps.iter()
+            .filter(|gap| gap.interval_ms == Some(SEC_MS))
+            .count(),
+        80
+    );
+    let statements = mock.snapshot().statements;
+    assert!(
+        statements.len() >= 3,
+        "expected paged reads: {statements:?}"
+    );
+    assert!(
+        statements.iter().all(|sql| sql.contains("LIMIT 32")),
+        "unbounded gap query: {statements:?}"
+    );
+    assert!(statements.iter().skip(1).all(|sql| sql.contains("ts < ")));
 }

@@ -75,7 +75,7 @@ add the family projection used to gate a chain refresh:
 
 | Field | Product | Meaning |
 |---|---|---|
-| `phase` | all | `trading`, `close_only`, `settling`, `expired`, `settled`, `delisted`, … |
+| `phase` | all | `trading`, `close_only`, `settling`, `expired`, `settled`, `delisted`, `unavailable`, …. For a ledger-enforced spot target the BFF overlays the replicated ledger close-only gate: a closed gate reports `close_only`, and an unreadable gate reports `unavailable` instead of claiming `trading`. |
 | `chain_revision` | options | Monotonic per-family chain revision; the terminal re-seeds the chain only when it changes |
 | `group` | options | LiveContract family name (`QQQ-261225`) |
 
@@ -83,8 +83,9 @@ Every field is omitted when empty/zero, so a target file that predates the `Live
 projection serializes without them and the consumer keeps the legacy behaviour. The options target
 catalog also carries a root `catalogRevision` (monotonic across reloads) and per-family
 `chainRevision`; the BFF, dispatcher and ingestor reject a reverted catalog revision. Because the
-options view keeps the desk state poll suspended, the terminal refreshes lifecycle metadata every
-5 s from the compact `GET /demo/api/target-phases` endpoint:
+desk state poll stays event-driven (there is no periodic `/demo/api/state` read), the terminal
+refreshes lifecycle metadata every 5 s while Spot, Perpetual or Options is live from the compact
+`GET /demo/api/target-phases` endpoint:
 
 ```json
 {"schema_version":3,"catalog_revision":44,
@@ -105,8 +106,20 @@ it reserves collateral or writes an intent. Cancels and reduce-only orders remai
 ledger's replicated close-only/last-trade gate remains authoritative (a short still needs a fresh
 mark). The BFF and terminal share the same risk-phase set
 (`""`, `trading`, `listed`, `ready`, `feed_pending`); `announced`/`initializing` (no active
-deployment, engine not ready or ledger contract not applied) remain non-tradeable. Spot/perp
-targets carry `phase` as metadata only; their risk gates are the ledger/perp-ledger checks.
+deployment, engine not ready or ledger contract not applied) remain non-tradeable.
+
+For a ledger-enforced spot target, the BFF overlays the ledger's replicated close-only gate
+(`GetTargetStatus`, cached for 500 ms) onto every phase surface: `/demo/api/backends`,
+`/demo/api/target-phases`, `/demo/api/state`, and `/api/v3/exchangeInfo` (`status: BREAK`,
+`isSpotTradingAllowed: false`) report `close_only` while the gate is closed and `unavailable` when
+the gate cannot be read. The terminal shows a “Trading unavailable / close-only” banner in the
+ticket, disables new spot Buy/Sell entry (and new perp risk except reduce-only closes), and maps
+`409 ledger_rejected` `target_closed` to “This market is temporarily closed for new orders.
+Existing orders can still be cancelled.” A perp target's phase remains metadata for its
+ledger/mark checks; the ticket enforces the same phase gate. The phase smoke test in
+`order_system/src/ledger_order_entry_test.rs` asserts that `phase=trading` implies the ledger
+accepts a minimum order and that closing the gate surfaces `close_only`/`BREAK` and rejects a new
+order with `target_closed`.
 
 ---
 
@@ -457,9 +470,13 @@ Place ticket:
 ```
 
 A buy holds `price × multiplier × volume` premium plus fee; a sell holds stress IM plus fee and
-requires a fresh risk epoch/checkpoint. A non-reduce-only placement is rejected with
-`400 options_contract_not_trading` when the target's projected `phase` is close-only/settling or
-the ledger contract is not accepting new risk; reduce-only cancels/orders continue. Response `202`:
+requires a fresh risk checkpoint. The short's `expected_risk_epoch` is accepted when it trails the
+current checkpoint epoch by at most 5 epochs; an older or future epoch returns
+`400 options_stale_risk` (`/eapi/v1` reason `risk_stale`), while paid-in-full buys and reduce-only
+orders ignore the expected epoch. The ledger recomputes the quote at apply time with the current
+checkpoint. A non-reduce-only placement is rejected with `400 options_contract_not_trading` when
+the target's projected `phase` is close-only/settling or the ledger contract is not accepting new
+risk; reduce-only cancels/orders continue. Response `202`:
 
 ```json
 {

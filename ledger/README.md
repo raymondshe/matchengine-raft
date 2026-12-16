@@ -64,7 +64,7 @@ them:
 - a durable Raft log plus state-machine snapshots; PostgreSQL is planned as an asynchronous
   projection, not the order-path authority;
 - a binary internal API (`Submit`, `SubmitBatch`, `GetAccount`, `GetOrder`, `GetOrders`, `GetOrderBySequence`, `GetCursor`,
-  `PendingOutbox`, `AwaitPending`, `ClaimOutbox`) and a node binary.
+  `GetTargetStatus`, `PendingOutbox`, `AwaitPending`, `ClaimOutbox`) and a node binary.
 
 ## 📈 Scale-out
 
@@ -176,12 +176,32 @@ the postings, so a crash cannot advance the cursor without settling the page.
   first: the dispatcher/BFF binds in a separate ledger entry just after the engine write, so the
   ingestor can observe the fill first; a normal bind race retries successfully instead of closing
   the symbol. The first retry backs off 10 ms (exponential thereafter), so the normal race does
-  not add a 100 ms tail. Any fatal page error that remains after that grace (unknown fill still
+  not add a 100 ms tail. The dispatcher commits each coalesced engine Batch chunk's binds before
+  sending the next chunk, so a large claimed page cannot leave early fills unbound while later
+  engine writes run. Any fatal page error that remains after that grace (unknown fill still
   unbound, expired cursor, overflow, invalid event, or an unexpected ledger response) writes the
   replicated close-only gate for that target, so new places/amends fail with `target_closed` while
   cancels continue; `ledger-cli open-target` reopens it only after reconciliation. A
   reconciler/dispatcher must bind the missing order, fund the account, or repair the target before
-  the stream resumes.
+  the stream resumes. A late bind does not auto-clear the gate: a page that eventually applies
+  keeps `close_only` true until the operator opens the target, and the gate, cursor and settled
+  fills survive Lease handoff and snapshot/restart.
+- **Race diagnosis, logging and metrics.** A fill is visible in the engine event log before the
+  dispatcher's separate ledger `BindOrder` entry commits, so a healthy high-rate stream briefly
+  sees `Rejected(UnknownSequence)` and retries inside the grace; the earlier multi-second
+  close-only incident was a fill racing a pending amend whose gate stayed latched after the late
+  confirmation. Dispatcher amend success now only acknowledges dispatch and the ordered `Amended`
+  event confirms the terms, so normal fill/amend races do not close the target. Repeated
+  `ledger ingest stalled` warnings are deduplicated per error class and emitted at most once per
+  `--stall-log-interval-ms` (env `INGESTOR_STALL_LOG_INTERVAL_MS`, default 30 s), carrying the
+  suppressed count, cursor/engine-tail/lag, attempts, grace remaining and close-only state; short
+  recovered races are metric-only. `IngestStats` tracks per-page/applied/skipped/failure counters,
+  `UnknownSequence`/`AmendPending` retries and grace expirations, close-only publishes/failures
+  and active latch, warning/suppression/recovery counts, standby polls, cursor lag in engine log
+  entries (`tail.log_index - cursor.log_index`) and `has_more`. `ingestor --status-addr` serves
+  `/health`, `/ready` and Prometheus `/metrics` (`ledger_ingest_*`: pages/events/applied/skipped/
+  failures, retries, grace expirations, close-only, stalled/stall ms/grace remaining, stall
+  warnings/suppressed/recoveries, standby polls, cursor/tail/lag/has_more and lease held).
 - **Amend ordering.** `ConfirmAmend` is idempotent, and an `Amended` event confirms a pending
   amend only when its price/volume match. The dispatcher's amend response only appends
   `AckAmendDispatch` (closing the outbox record without repricing or rebinding), so the ingestor
@@ -218,7 +238,10 @@ the postings, so a crash cannot advance the cursor without settling the page.
 - One-node Raft harness with restart/snapshot recovery tests.
 - Versioned postcard wire codec and `wire` benchmark.
 - Internal gRPC ledger API (`Submit`, `SubmitBatch`, `GetAccount`, `GetOrder`, `GetOrders`, `GetOrderBySequence`, `GetCursor`,
-  `PendingOutbox`, `AwaitPending`, `ClaimOutbox`) using `bytes`/postcard payloads.
+  `GetTargetStatus`, `PendingOutbox`, `AwaitPending`, `ClaimOutbox`) using `bytes`/postcard payloads.
+  `GetTargetStatus` is a local read of the replicated close-only gate; the order-system BFF uses it
+  to project `close_only`/`unavailable` into its phase surfaces instead of advertising `trading`
+  while new places are rejected.
 - gRPC Raft transport: bidirectional `AppendStream` with role-specific replication/heartbeat/snapshot
   channels, unary AppendEntries/Vote/PreVote, chunked InstallSnapshot and a bounded server drain on
   shutdown.
@@ -478,7 +501,10 @@ overlap is idempotent.
 The renderer adds one HPA per target Deployment (`<deployment>-hpa`) with `minReplicas: 1`,
 `maxReplicas` from `workers.ingestorMaxReplicas` (default 3) and CPU utilization
 `workers.ingestorCpuPercent` (default 70). The HPA does not reset on the operator's reconcile
-because ingestor Deployments omit `spec.replicas`; the HPA owns the scale. Set
+because ingestor Deployments omit `spec.replicas`; the HPA owns the scale. Each ingestor also
+receives `--status-addr 0.0.0.0:<apiPort+3>` (7103 in the lab), Prometheus scrape annotations on
+that port, `/health`/`/ready` probes and an observability NetworkPolicy ingress rule, so the
+`match-ledger` Prometheus job scrapes both voters (7102) and ingestor workers (7103). Set
 `ingestorMaxReplicas: 1` to disable standby replicas, or omit `--lease-name` outside Kubernetes
 for the original single-worker mode.
 
@@ -494,8 +520,10 @@ is no single-voter `ledger.yaml` cell. The image is
 `ledger/docker/k8s.Dockerfile` (build from the repository root because the crate has a path
 dependency on `match_engine`).
 
-The optional `--status-addr` listener serves `/health`, `/ready`, `/metrics` and the embedded
-operational console at `/console/`. The console shows node/cluster state, Raft replication, accounts,
+The ledger voter's optional `--status-addr` listener serves `/health`, `/ready`, `/metrics` and the
+embedded operational console at `/console/` (the separate ingestor worker's `--status-addr`
+serves its own `/health`, `/ready` and `ledger_ingest_*` `/metrics`). The console shows node/cluster
+state, Raft replication, accounts,
 order intents, holds, outbox records and per-target cursors; it can transfer leadership, request a
 snapshot, purge a local log and repair an order intent's engine sequence or release its ledger hold.
 Set `spec.consoleHost` on a `LedgerService` to render one Ingress to the `status` Service port (7102

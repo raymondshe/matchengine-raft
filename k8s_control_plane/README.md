@@ -77,8 +77,10 @@ k8s_control_plane/
 
 `LedgerService` renders the spot ledger cell independently of the engine shards: a fixed 3/5-voter
 StatefulSet with per-voter PVCs, API/Raft/status Services, PDB, anti-affinity and NetworkPolicy,
-plus optional ingestor/dispatcher Deployments and a per-target ingestor Lease/HPA. The manager
-exposes `GET/POST /api/v1/ledger-services`, detail/manifests/scale/upgrade endpoints and
+plus optional ingestor/dispatcher Deployments and a per-target ingestor Lease/HPA. Each ingestor
+renders `--status-addr 0.0.0.0:<apiPort+3>` with Prometheus scrape annotations, `/health`/`/ready`
+probes and an observability policy rule for its `ledger_ingest_*` retry/grace/close-only/lag
+metrics. The manager exposes `GET/POST /api/v1/ledger-services`, detail/manifests/scale/upgrade endpoints and
 `GET /api/v1/images?ledgerService={name}`, with a **spots** GUI view (`#ledger` remains the stable
 link). `spec.consoleHost` adds an
 Ingress to the embedded ledger console; the operator rolls stale voters followers-first and waits for
@@ -615,6 +617,14 @@ The operator also drives the engine lifecycle once the workload exists:
   `updateStrategy: OnDelete` the StatefulSet controller can briefly report `currentRevision` equal
   to `updateRevision` while every pod still runs the old template. This handles image/resource
   changes as well as adding, removing and re-adding containers without a bootstrap deadlock.
+- **Failed-voter recovery and resource escalation** — ledger voter pods (spot, perp and
+  options) are rendered with a safe memory floor (`256Mi` request / `1Gi` limit). If a voter
+  container reports `OOMKilled`, the operator patches the CR's `spec.resources` (doubling the
+  memory limit up to `8Gi`, request at least 1/4 of the limit) and persists it before rendering,
+  so a low explicit CR value cannot revert a manual `1Gi` patch. Failed/stale voter pods are
+  deleted and recreated even when the cell is not fully ready; replicas that are `CrashLoopBackOff`
+  after two restarts are also recreated. `SymbolShard` rollout decisions do the same for a failed
+  target-revision pod, and a failed stale pod is replaced without waiting for quorum-safe removal.
 - **Fast termination** — the engine binary handles SIGTERM/SIGINT as PID 1, so a containers-mode
   pod drains immediately instead of waiting for Kubernetes' 60-second grace period and SIGKILL.
 - **Retention** — orphaned shard PVCs are labeled and annotated with

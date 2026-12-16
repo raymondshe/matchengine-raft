@@ -186,6 +186,8 @@ export function MarketFeedProvider({ children }: { children: ReactNode }) {
             entry.quote_asset,
             entry.price_decimals ?? null,
             entry.price_tick ?? null,
+            entry.quantity_decimals ?? null,
+            entry.quantity_step ?? null,
           ]),
           streams: parsed.streams,
           fastOnly: parsed.fast_only,
@@ -444,6 +446,9 @@ export function MarketFeedProvider({ children }: { children: ReactNode }) {
           const openMs = Number(row[0]);
           const values = [row[1], row[2], row[3], row[4], row[5]].map(Number);
           if (!Number.isFinite(openMs) || openMs <= 0 || !values.every(Number.isFinite)) continue;
+          // Skip non-positive OHLC rows (pre-listing zero fills from an older
+          // market-data service) so the chart never draws fake crash candles.
+          if (values.slice(0, 4).some((value) => value <= 0)) continue;
           bars.push({
             time: Math.floor(openMs / 1_000),
             open: values[0],

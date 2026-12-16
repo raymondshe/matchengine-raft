@@ -216,6 +216,7 @@ async fn ledger_only_place_is_submitted_once_by_the_dispatcher() {
             retry_initial: Duration::from_millis(10),
             retry_max: Duration::from_millis(50),
             unknown_sequence_grace: Duration::from_secs(5),
+            stall_log_interval: Duration::from_secs(30),
         },
     )
     .await
@@ -257,7 +258,7 @@ async fn ledger_only_place_is_submitted_once_by_the_dispatcher() {
         engine: ENGINE_ADDR.to_string(),
         engine_id: ENGINE_ID,
         product: Product::Spot,
-        phase: String::new(),
+        phase: "trading".to_string(),
         chain_revision: 0,
         group: String::new(),
         engine_members: Vec::new(),
@@ -277,6 +278,11 @@ async fn ledger_only_place_is_submitted_once_by_the_dispatcher() {
         options_expiry_ts: None,
         options_strike: None,
         options_right: None,
+        price_decimals: None,
+        price_tick: None,
+        quantity_decimals: None,
+        quantity_step: None,
+        quote_decimals: None,
         order_entry: Some(OrderEntryMode::Ledger),
     }];
     let app = DemoApp::new_with_config(targets, OrderEntryMode::Auto, Duration::from_secs(2));
@@ -464,6 +470,101 @@ async fn ledger_only_place_is_submitted_once_by_the_dispatcher() {
     for item in &cancels.results {
         assert_eq!(item.result.state.as_deref(), Some("pending_cancel"));
     }
+    for _ in 0..200 {
+        if engine_orders(&engine_client).await.is_empty() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert!(engine_orders(&engine_client).await.is_empty());
+
+    // TERM-001/#60a smoke: phase=trading must mean the ledger gate accepts a
+    // minimum order, and a closed gate must surface as close_only/BREAK in
+    // every phase surface instead of advertising trading.
+    app.refresh_effective_phases_forced().await;
+    assert_eq!(app.target_phases().targets[0].phase, "trading");
+    assert_eq!(app.backends().spot.expect("spot target").phase, "trading");
+    let open_info = serde_json::to_value(
+        crate::exchange_api::exchange_info_inner(&app)
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(open_info["symbols"][0]["status"], "TRADING");
+    assert_eq!(open_info["symbols"][0]["phase"], "trading");
+    assert_eq!(open_info["symbols"][0]["isSpotTradingAllowed"], true);
+
+    assert!(
+        ledger
+            .submit(&LedgerCommand::SetTargetStatus {
+                target: LEDGER_TARGET,
+                close_only: true,
+                reason: "phase-gate smoke close".to_string(),
+            })
+            .await
+            .unwrap()
+            .is_ok()
+    );
+    app.refresh_effective_phases_forced().await;
+    assert_eq!(app.target_phases().targets[0].phase, "close_only");
+    assert_eq!(
+        app.backends().spot.expect("spot target").phase,
+        "close_only"
+    );
+    let closed_info = serde_json::to_value(
+        crate::exchange_api::exchange_info_inner(&app)
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(closed_info["symbols"][0]["status"], "BREAK");
+    assert_eq!(closed_info["symbols"][0]["phase"], "close_only");
+    assert_eq!(closed_info["symbols"][0]["isSpotTradingAllowed"], false);
+    let closed_state = app.state("btcusdt", 1, None, false).await.unwrap();
+    assert_eq!(closed_state.backend.phase, "close_only");
+    let closed_error = match app.place(ticket("closed-gate-order")).await {
+        Err(error) => error,
+        Ok(_) => panic!("a closed ledger gate must reject new orders"),
+    };
+    assert_eq!(closed_error.status, actix_web::http::StatusCode::CONFLICT);
+    assert_eq!(closed_error.kind, "ledger_rejected");
+    assert_eq!(closed_error.message, "target_closed");
+    assert!(engine_orders(&engine_client).await.is_empty());
+
+    assert!(
+        ledger
+            .submit(&LedgerCommand::SetTargetStatus {
+                target: LEDGER_TARGET,
+                close_only: false,
+                reason: "phase-gate smoke open".to_string(),
+            })
+            .await
+            .unwrap()
+            .is_ok()
+    );
+    app.refresh_effective_phases_forced().await;
+    assert_eq!(app.target_phases().targets[0].phase, "trading");
+    let mut minimum = ticket("phase-minimum-order");
+    minimum.volume = symbol.base_lot;
+    minimum.price = Some(Fixed::from_units(100));
+    let minimum = accepted(app.place(minimum).await.unwrap());
+    let minimum_sequence = minimum.sequence.expect("minimum order bound");
+    assert_eq!(minimum.state.as_deref(), Some("open"));
+    let cancelled_minimum = app
+        .cancel(CancelTicket {
+            user_id: 7,
+            target: "btcusdt".to_string(),
+            side: OrderSide::Buy,
+            price: Fixed::from_units(100),
+            sequence: minimum_sequence,
+        })
+        .await
+        .unwrap();
+    assert!(
+        cancelled_minimum.error.is_none(),
+        "{:?}",
+        cancelled_minimum.error
+    );
     for _ in 0..200 {
         if engine_orders(&engine_client).await.is_empty() {
             break;

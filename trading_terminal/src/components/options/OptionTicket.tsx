@@ -33,6 +33,14 @@ import {
   formatSymbolQuantity,
 } from "../../lib/symbolFormat";
 import { riskPhaseAllowed } from "../../lib/optionLifecycle";
+import {
+  formatQuoteAge,
+  placeWithStaleRiskRetry,
+  QUOTE_REFRESH_MS,
+  QUOTE_STALE_AGE_MS,
+  quoteAgeMs,
+  STALE_RISK_RETRIED_COPY,
+} from "../../lib/optionQuote";
 import { snapToTick } from "../../lib/optionTicket";
 import { PayoffChart } from "./PayoffChart";
 
@@ -90,6 +98,8 @@ export function OptionTicket({
   const [marginMode, setMarginMode] = useState<OptionMarginMode>("standard");
   const [leverage, setLeverage] = useState(1);
   const [quote, setQuote] = useState<OptionMarginQuote | null>(null);
+  const [quoteFetchedAt, setQuoteFetchedAt] = useState<number | null>(null);
+  const [quoteNow, setQuoteNow] = useState(() => Date.now());
   const [quoteError, setQuoteError] = useState<string | null>(null);
   const [quoting, setQuoting] = useState(false);
   const [submitting, setSubmitting] = useState(false);
@@ -211,12 +221,29 @@ export function OptionTicket({
     volumeValue >= (Number.isFinite(minOrder) ? minOrder : 0) &&
     volumeValue <= (Number.isFinite(maxOrder) ? maxOrder : Number.POSITIVE_INFINITY);
 
+  const requestQuote = () => {
+    if (!target || !contract) {
+      return Promise.reject(new Error("no options contract"));
+    }
+    return getOptionMarginQuote({
+      target: target.id,
+      userId,
+      side,
+      price: snappedPrice,
+      volume,
+      reduceOnly,
+      marginMode,
+      leverage,
+    });
+  };
+
   // Debounced ledger margin quote. The quote also fixes the risk epoch the
   // order must present, so a stale mark cannot silently place at new margin.
   useEffect(() => {
     quoteGeneration.current += 1;
     const generation = quoteGeneration.current;
     setQuote(null);
+    setQuoteFetchedAt(null);
     setQuoteError(null);
     if (!target || !contract || !validShape || userId < 0) {
       setQuoting(false);
@@ -228,24 +255,18 @@ export function OptionTicket({
     }
     const timer = setTimeout(() => {
       setQuoting(true);
-      getOptionMarginQuote({
-        target: target.id,
-        userId,
-        side,
-        price: snappedPrice,
-        volume,
-        reduceOnly,
-        marginMode,
-        leverage,
-      })
+      requestQuote()
         .then((next) => {
           if (generation !== quoteGeneration.current) return;
           setQuote(next);
+          setQuoteFetchedAt(Date.now());
+          setQuoteNow(Date.now());
           setQuoteError(null);
         })
         .catch((error) => {
           if (generation !== quoteGeneration.current) return;
           setQuote(null);
+          setQuoteFetchedAt(null);
           setQuoteError(error instanceof Error ? error.message : String(error));
         })
         .finally(() => {
@@ -266,6 +287,50 @@ export function OptionTicket({
     validShape,
     status,
   ]);
+
+  const hasQuote = quote !== null;
+  // Keep a long-open ticket's quote fresh in the background; submitting still
+  // retries once with a fresh quote if the epoch window is exceeded.
+  useEffect(() => {
+    if (!hasQuote || !target || !contract || !validShape || userId < 0) return;
+    if (!reduceOnly && !allowedRisk(status)) return;
+    const generation = quoteGeneration.current;
+    const timer = setInterval(() => {
+      requestQuote()
+        .then((next) => {
+          if (generation !== quoteGeneration.current) return;
+          setQuote(next);
+          setQuoteFetchedAt(Date.now());
+          setQuoteNow(Date.now());
+          setQuoteError(null);
+        })
+        .catch(() => {
+          // Keep the current quote visible; submit refreshes on stale_risk.
+        });
+    }, QUOTE_REFRESH_MS);
+    return () => clearInterval(timer);
+  }, [
+    hasQuote,
+    target,
+    contract,
+    userId,
+    side,
+    snappedPrice,
+    volume,
+    reduceOnly,
+    marginMode,
+    leverage,
+    validShape,
+    status,
+  ]);
+
+  // Tick the displayed quote age while a quote is on screen.
+  useEffect(() => {
+    if (!quote) return;
+    setQuoteNow(Date.now());
+    const timer = setInterval(() => setQuoteNow(Date.now()), 500);
+    return () => clearInterval(timer);
+  }, [quote]);
 
   const submitBlocked = useMemo(() => {
     if (!target) return "no options target";
@@ -311,31 +376,47 @@ export function OptionTicket({
       setResult({ ok: false, title: "Ticket blocked", text: submitBlocked });
       return;
     }
+    if (!quote) return;
     setSubmitting(true);
     setResult(null);
     try {
-      const response = await placeOptionOrder({
-        user_id: userId,
-        symbol: target.id,
-        side,
-        price: snappedPrice,
-        volume,
-        reduce_only: reduceOnly,
-        margin_mode: marginMode,
-        leverage,
-        // A reduce-only order cannot add risk, so it must not fail just
-        // because the pricer epoch advanced while the ticket was reviewed.
-        expected_risk_epoch: reduceOnly ? 0 : quote?.risk_epoch,
-        // The ledger caps only the opening short's initial margin; a buy's
-        // initial_margin field is the full notional while required_hold is
-        // just premium + fee. Sending required_hold for a buy rejects it as
-        // quote_exceeded.
-        max_initial_margin:
-          side === "Sell" && !reduceOnly ? quote?.required_hold : undefined,
-        client_order_id: newOptionClientId(),
-        tif,
-        post_only: postOnly,
-        wait_ms: 0,
+      const { result: response, retried } = await placeWithStaleRiskRetry({
+        quote,
+        place: (activeQuote) =>
+          placeOptionOrder({
+            user_id: userId,
+            symbol: target.id,
+            side,
+            price: snappedPrice,
+            volume,
+            reduce_only: reduceOnly,
+            margin_mode: marginMode,
+            leverage,
+            // Reduce-only orders add no risk and paid-in-full buys do not
+            // depend on the checkpoint epoch; shorts present the quoted epoch,
+            // which the ledger accepts inside a bounded refresh window.
+            expected_risk_epoch: reduceOnly ? 0 : activeQuote.risk_epoch,
+            // The ledger caps only the opening short's initial margin; a
+            // buy's initial_margin field is the full notional while
+            // required_hold is just premium + fee. Sending required_hold for
+            // a buy rejects it as quote_exceeded.
+            max_initial_margin:
+              side === "Sell" && !reduceOnly ? activeQuote.required_hold : undefined,
+            client_order_id: newOptionClientId(),
+            tif,
+            post_only: postOnly,
+            wait_ms: 0,
+          }),
+        requote: async () => {
+          const fresh = await requestQuote();
+          return fresh;
+        },
+        onQuote: (fresh) => {
+          setQuote(fresh);
+          setQuoteFetchedAt(Date.now());
+          setQuoteNow(Date.now());
+          setQuoteError(null);
+        },
       });
       let finalState = response.state;
       let engineSequence = response.engine_sequence;
@@ -353,13 +434,14 @@ export function OptionTicket({
         }
       }
       const rejected = finalState === "Rejected" || finalState === "rejected";
+      const detail =
+        engineSequence !== null && engineSequence !== undefined
+          ? `engine sequence ${engineSequence}`
+          : response.message;
       setResult({
         ok: !rejected,
         title: `${orderStateLabel(finalState)} · ${orderId}`,
-        text:
-          engineSequence !== null && engineSequence !== undefined
-            ? `engine sequence ${engineSequence}`
-            : response.message,
+        text: retried ? `${detail} · ${STALE_RISK_RETRIED_COPY}` : detail,
       });
       setSeedNote(null);
       onPlaced();
@@ -656,6 +738,21 @@ export function OptionTicket({
             <div>
               <span className="muted small">Risk epoch</span>
               <strong className="mono">{quote.risk_epoch}</strong>
+            </div>
+            <div>
+              <span className="muted small">Quote age</span>
+              <strong
+                className={`mono ${
+                  quoteFetchedAt !== null &&
+                  quoteAgeMs(quoteFetchedAt, quoteNow) > QUOTE_STALE_AGE_MS
+                    ? "warn"
+                    : ""
+                }`}
+              >
+                {quoteFetchedAt === null
+                  ? "—"
+                  : formatQuoteAge(quoteAgeMs(quoteFetchedAt, quoteNow))}
+              </strong>
             </div>
           </div>
         ) : (

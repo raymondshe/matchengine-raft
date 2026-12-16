@@ -64,6 +64,7 @@ use crate::types::OptionLiquidation;
 use crate::types::OptionMarginQuote;
 use crate::types::OptionMark;
 use crate::types::OptionPosition;
+use crate::types::OptionPositionPage;
 use crate::types::OptionPositionView;
 use crate::types::OptionResponse;
 use crate::types::OptionRiskCheckpoint;
@@ -642,7 +643,7 @@ impl OptionStateMachine {
         &self,
         after: Option<(UserId, ContractId)>,
         limit: usize,
-    ) -> Vec<OptionPositionView> {
+    ) -> OptionPositionPage {
         self.inner.lock().await.state.positions_page(after, limit)
     }
 
@@ -651,7 +652,7 @@ impl OptionStateMachine {
         contract: crate::types::ContractId,
         start_user: UserId,
         limit: usize,
-    ) -> Vec<OptionPositionView> {
+    ) -> OptionPositionPage {
         self.inner
             .lock()
             .await

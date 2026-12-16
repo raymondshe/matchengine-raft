@@ -848,11 +848,6 @@ fn terminal_without_fill(response: &MatchEngineResponse, sequence: u64) -> Optio
     if filled { None } else { terminal }
 }
 
-/// One-line helper used by the binary for a target mapping.
-pub fn target_map(entries: &[(TargetId, EngineTarget)]) -> HashMap<TargetId, EngineTarget> {
-    entries.iter().cloned().collect()
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;

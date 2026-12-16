@@ -73,6 +73,8 @@ use pb::SubmitBatchRequest;
 use pb::SubmitBatchResponse;
 use pb::SubmitRequest;
 use pb::SubmitResponse;
+use pb::TargetStatusRequest;
+use pb::TargetStatusResponse;
 use pb::TransferLeaderRequest;
 use pb::ledger_api_server::LedgerApi;
 use pb::ledger_api_server::LedgerApiServer;
@@ -384,6 +386,22 @@ impl LedgerApi for LedgerApiService {
         let mut buffer = Vec::with_capacity(32);
         encode_value(&cursor, &mut buffer).map_err(|error| Status::internal(error.to_string()))?;
         Ok(Response::new(CursorResponse { payload: buffer }))
+    }
+
+    async fn get_target_status(
+        &self,
+        request: Request<TargetStatusRequest>,
+    ) -> Result<Response<TargetStatusResponse>, Status> {
+        let request = request.get_ref();
+        self.ensure_read_seq(request.min_seq).await?;
+        let status = self.state_machine.target_status(request.target).await;
+        let mut buffer = Vec::with_capacity(64);
+        encode_value(&status, &mut buffer).map_err(|error| Status::internal(error.to_string()))?;
+        let seq = self.state_machine.seq().await;
+        Ok(Response::new(TargetStatusResponse {
+            payload: buffer,
+            seq,
+        }))
     }
 
     async fn get_state_digest(

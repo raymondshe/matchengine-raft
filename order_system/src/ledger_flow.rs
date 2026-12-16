@@ -29,6 +29,7 @@ use matchengine_ledger::types::OrderState;
 use matchengine_ledger::types::OrderView;
 use matchengine_ledger::types::OutboxKind;
 use matchengine_ledger::types::OutboxState;
+use matchengine_ledger::types::TargetStatus;
 use matchengine_ledger::types::asset_id;
 use matchengine_raft::order_book::Fixed;
 use matchengine_raft::order_book::Order;
@@ -122,6 +123,12 @@ impl LedgerEnforcement {
             next_id: AtomicU64::new(1),
             id_lock: Mutex::new(0),
         })
+    }
+
+    /// Replicated close-only gate for this target. Used by the BFF to make
+    /// lifecycle phase surfaces reflect the ledger's actual admission gate.
+    pub async fn target_status(&self) -> Result<Option<TargetStatus>, LedgerClientError> {
+        self.client.target_status(self.target).await
     }
 
     /// Reads the user's ledger balances for the symbol's base and quote

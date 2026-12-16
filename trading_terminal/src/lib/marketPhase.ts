@@ -1,0 +1,22 @@
+// Spot/perp lifecycle-phase presentation shared by the ticket gate and tests.
+
+import { riskPhaseAllowed } from "./optionLifecycle";
+
+export function phaseBlocksTrading(phase: string | undefined): boolean {
+  const normalized = phase?.trim().toLowerCase() ?? "";
+  return normalized !== "" && !riskPhaseAllowed(normalized);
+}
+
+export function phaseBlockedBanner(phase: string | undefined, isPerp: boolean): string | null {
+  if (!phaseBlocksTrading(phase)) return null;
+  const normalized = phase?.trim().toLowerCase() ?? "";
+  if (normalized === "close_only") {
+    return isPerp
+      ? "Trading unavailable — this market is close-only. Reduce-only closes are allowed; new risk is disabled."
+      : "Trading unavailable — this market is close-only. New orders are disabled; existing orders can still be cancelled.";
+  }
+  const label = normalized.replaceAll("_", " ");
+  return isPerp
+    ? `Trading unavailable — market status: ${label}. Reduce-only closes may be available; new risk is disabled.`
+    : `Trading unavailable — market status: ${label}. New orders are disabled.`;
+}

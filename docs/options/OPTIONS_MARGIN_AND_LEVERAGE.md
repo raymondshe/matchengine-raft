@@ -278,8 +278,12 @@ OptionBackstopAccount(asset) -> balance/positions (internal clearing entity)
 2. The ledger uses the latest `OptionRiskCheckpoint` to return premium estimate, `N`, `IM`, `MM`,
    effective leverage, max contracts and `risk_epoch`.
 3. The BFF submits `PlaceOptionIntent` with the quote's `risk_epoch` and `max_initial_margin`.
-4. The ledger validates: contract trading, risk checkpoint fresh, leverage ≤ policy cap, available
-   cash ≥ `IM_required + fees`, no close-only, position/OI limits.
+4. The ledger revalidates: contract trading, risk checkpoint fresh, leverage ≤ policy cap, available
+   cash ≥ `IM_required + fees`, no close-only, position/OI limits. `expected_risk_epoch` is accepted
+   when it trails the current checkpoint epoch by at most `RISK_EPOCH_ACCEPT_WINDOW` (5) epochs;
+   a future epoch or one outside that window rejects with `stale_risk`. The quote is recomputed at
+   apply time with the current checkpoint and `max_initial_margin` still caps any margin increase.
+   Paid-in-full buys and reduce-only orders ignore the expected epoch (reduce-only sends `0`).
 5. The ledger writes the intent/outbox and holds `IM_required` from `available` to `held`; the
    premium is credited when the fill applies.
 6. The dispatcher writes the engine order; the ingestor applies fills. A partial fill holds margin
@@ -314,7 +318,9 @@ SetOptionRiskCheckpoint {
 - One leader/lease holder submits the checkpoint; epochs are monotonic and the ledger rejects older
   or duplicate epochs, so a deposed risk worker cannot move margin backwards.
 - A checkpoint older than `max_risk_age_ms` blocks new risk-increasing orders and liquidation
-  decisions; cancels and reduce-only orders remain allowed.
+  decisions; cancels and reduce-only orders remain allowed. A short placement may present an
+  `expected_risk_epoch` up to `RISK_EPOCH_ACCEPT_WINDOW` (5) epochs behind the current replicated
+  epoch; older or future epochs reject with `stale_risk`.
 - The mark checkpoint is also the evidence used by `OptionRiskDecision`; the ledger never recomputes
   Black-Scholes in `apply`.
 
@@ -424,8 +430,13 @@ option order. The terminal **Wallet** page exposes the same options ledger colla
 account and supports `spot`/`perp`/`options` from/to transfers; perp↔options routes through spot
 and requires matching quote assets.
 
-The BFF's `QuoteOptionMargin` read is advisory. The ledger revalidates at apply; a stale
-`risk_epoch` returns a typed `risk_stale` error and the ticket refreshes the quote.
+The BFF's `QuoteOptionMargin` read is advisory. The ledger recomputes the quote at apply and
+accepts an `expected_risk_epoch` that is at most 5 checkpoint epochs behind the current checkpoint
+(the pricer refreshes about every 2 s, so a human-paced quote/submit succeeds); an older or future
+epoch rejects with `stale_risk` (BFF kind `options_stale_risk`, `/eapi/v1` reason `risk_stale`).
+The terminal shows the quote's age, refreshes it quietly in the background every 4 s, and on a
+`stale_risk` rejection re-quotes and retries the submit once, with actionable copy if a second
+rejection still occurs.
 
 API mapping: the Binance-compatible `/eapi/v1/order` accepts optional `leverage` and `marginMode`
 extensions; `/eapi/v1/marginAccount` and `/eapi/v1/position` expose additive `leverage`,
@@ -445,6 +456,7 @@ Metrics: `options_risk_checkpoint_age_ms`, `options_im_total`, `options_mm_total
 | Failure | Behaviour |
 |---|---|
 | Risk checkpoint stale/missing | Reject new short/margin-increasing orders; allow fully paid buys, cancel/reduce; alert |
+| Quote epoch stale/future | Short rejects `stale_risk` outside the 5-epoch accept window; terminal re-quotes and retries once (buys and reduce-only ignore the epoch) |
 | Risk worker down | Existing positions remain; close-only/liquidation waits for a fresh checkpoint; settlement uses the expiry price, not the mark |
 | Mark/IV outlier | Risk service rejects the surface; ledger keeps the last accepted checkpoint until it goes stale |
 | Duplicate margin decision | Idempotent by `decision_id` and `position_seq`; no double hold/release |

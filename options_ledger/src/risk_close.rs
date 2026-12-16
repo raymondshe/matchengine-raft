@@ -218,16 +218,16 @@ impl RiskWorker {
             }
             let page_len = page.len();
             let mut last_user = None;
-            for view in page {
-                last_user = Some(view.position.user);
+            for position in page.positions {
+                last_user = Some(position.user);
                 stats.scanned += 1;
-                if view.position.size >= Fixed::ZERO {
+                if position.size >= Fixed::ZERO {
                     continue;
                 }
                 stats.shorts += 1;
                 let risk = match self
                     .client
-                    .risk(view.position.user, self.config.contract)
+                    .risk(position.user, self.config.contract)
                     .await?
                 {
                     Some(risk) => risk,
@@ -253,10 +253,7 @@ impl RiskWorker {
                 // A working order would let the position reopen after the
                 // close. Cancel the user's orders for this contract first and
                 // retry on the next scan once the ingestor retires them.
-                let open = self
-                    .client
-                    .orders_for_user(view.position.user, true, 64)
-                    .await?;
+                let open = self.client.orders_for_user(position.user, true, 64).await?;
                 let mut cancelled = 0u64;
                 for order in open
                     .iter()
@@ -277,9 +274,9 @@ impl RiskWorker {
                     &spec,
                 );
                 let decision_id = liquidation_decision_id(
-                    view.position.user,
+                    position.user,
                     self.config.contract,
-                    view.position.updated_seq,
+                    position.updated_seq,
                     risk.risk_epoch,
                 );
                 let evidence = format!(
@@ -288,9 +285,9 @@ impl RiskWorker {
                 );
                 let command = OptionCommand::LiquidateOptionPosition {
                     decision_id,
-                    user: view.position.user,
+                    user: position.user,
                     contract: self.config.contract,
-                    position_seq: view.position.updated_seq,
+                    position_seq: position.updated_seq,
                     mark_epoch: risk.risk_epoch,
                     execution_price,
                     reason: "margin_call".to_string(),

@@ -523,6 +523,13 @@ async fn grpc_api_submits_commands_and_queries_accounts() {
             close_only: true
         }
     );
+    let status = client
+        .target_status(1)
+        .await
+        .unwrap()
+        .expect("close-only status is readable over gRPC");
+    assert!(status.close_only);
+    assert_eq!(status.reason, "grpc test");
     let blocked = client
         .submit(&LedgerCommand::PlaceIntent {
             order_id: 50,
@@ -557,6 +564,7 @@ async fn grpc_api_submits_commands_and_queries_accounts() {
         .await
         .unwrap();
     assert!(reopened.is_ok());
+    assert_eq!(client.target_status(1).await.unwrap(), None);
     let allowed = client
         .submit(&LedgerCommand::PlaceIntent {
             order_id: 50,

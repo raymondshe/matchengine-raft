@@ -60,7 +60,9 @@ export function chartPriceFormat(
   }
   if (precision === null) precision = DEFAULT_PRECISION;
   if (minMove === null || !Number.isFinite(minMove) || minMove <= 0) {
-    minMove = 10 ** -precision;
+    // Parse the decimal exponent instead of `10 ** -precision`, which rounds
+    // (for example 10 ** -5 is 0.000009999999999999999).
+    minMove = Number(`1e-${precision}`);
   }
   return { type: "price", precision, minMove };
 }

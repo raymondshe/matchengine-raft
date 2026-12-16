@@ -306,6 +306,11 @@ async fn bff_serves_a_perp_target_and_binds_the_perp_intent() {
         options_expiry_ts: None,
         options_strike: None,
         options_right: None,
+        price_decimals: None,
+        price_tick: None,
+        quantity_decimals: None,
+        quantity_step: None,
+        quote_decimals: None,
         order_entry: Some(OrderEntryMode::Ledger),
     }];
     let app = DemoApp::new_with_config(targets, OrderEntryMode::Auto, Duration::ZERO);
@@ -364,6 +369,11 @@ async fn bff_serves_a_perp_target_and_binds_the_perp_intent() {
         options_expiry_ts: None,
         options_strike: None,
         options_right: None,
+        price_decimals: None,
+        price_tick: None,
+        quantity_decimals: None,
+        quantity_step: None,
+        quote_decimals: None,
         order_entry: Some(OrderEntryMode::Ledger),
     }];
     let bad_app = DemoApp::new_with_config(mismatched, OrderEntryMode::Auto, Duration::ZERO);

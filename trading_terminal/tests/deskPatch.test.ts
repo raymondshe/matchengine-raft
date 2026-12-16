@@ -161,6 +161,17 @@ test("a fully filled IOC that never rested does not add an order row", () => {
   assert.equal(filled.orders.total, 0);
 });
 
+test("a rejected amend or cancel report keeps the resting order", () => {
+  const initial = state([entry(10, "100", "2")]);
+  const rejected = patchDeskStateOrder(
+    initial,
+    report({ i: 10, x: "REJECTED", X: "REJECTED", l: "0" }),
+  );
+  assert.equal(rejected, initial);
+  assert.equal(rejected.orders.items.length, 1);
+  assert.equal(rejected.orders.items[0].order.sequence, 10);
+});
+
 test("exact decimal subtraction preserves 18-scale quantities", () => {
   assert.equal(subtractAmounts("0.0032", "0.001"), "0.0022");
   assert.equal(subtractAmounts("1.234567890123456789", "0.000000000000000001"), "1.234567890123456788");

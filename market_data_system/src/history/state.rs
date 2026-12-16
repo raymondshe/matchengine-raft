@@ -326,45 +326,133 @@ pub async fn load_gaps_overlapping(
     load_gaps_filtered(store, symbol, Some((start_us, end_us))).await
 }
 
+/// A notice no wider than one microsecond (such as the legacy `0..1 µs`
+/// feed-wide row or a same-watermark `feed input lost` row from a dropped
+/// advisory watermark) is not a missing materialized window: bars are at
+/// least one second wide. Ignoring it keeps finality from being held forever
+/// by an empty range.
+pub fn is_degenerate_gap(gap: &BarGap) -> bool {
+    gap.end_us <= gap.start_us.saturating_add(1)
+}
+
 async fn load_gaps_filtered(
     store: &HistoryStore,
     symbol: &str,
     range: Option<(u64, u64)>,
 ) -> io::Result<Vec<BarGap>> {
     let table = format!("bar_gaps_{}", ident(symbol)?);
-    let filter = range.map_or_else(String::new, |(start, end)| {
-        format!(" WHERE gap_end > {start} AND gap_start < {end}")
-    });
-    let statement = format!(
-        "SELECT ts, gap_start, gap_end, open, i, reason, detail FROM {table}{filter} \
-         ORDER BY ts DESC"
-    );
-    // A read-only instance may start before the writer has applied the
-    // interval/reason/detail migration. Fall back to the legacy four-column
-    // shape; those rows are treated as feed-wide gaps.
-    let rows = match store.sql(&statement).await {
-        Ok(rows) => rows,
-        Err(error) if is_legacy_gap_schema(&error) => {
-            store
-                .sql(&format!(
-                    "SELECT ts, gap_start, gap_end, open FROM {table}{filter} ORDER BY ts DESC"
-                ))
-                .await?
-        }
-        Err(error) => return Err(error),
-    };
+    let page_limit = store.gap_page_limit();
+    let mut before_ts: Option<u64> = None;
     let mut seen = std::collections::HashSet::new();
     let mut gaps = Vec::new();
-    for (index, row) in rows.into_iter().enumerate() {
-        let gap = parse_gap_row(&row).map_err(|error| {
-            io::Error::other(format!("invalid TDengine bar_gaps row {index}: {error}"))
-        })?;
-        if !seen.insert((gap.interval_ms, gap.start_us, gap.end_us)) {
-            continue;
+    let mut page_index = 0usize;
+    loop {
+        let mut conditions = Vec::new();
+        if let Some((start, end)) = range {
+            conditions.push(format!("gap_end > {start}"));
+            conditions.push(format!("gap_start < {end}"));
         }
-        gaps.push(gap);
+        if let Some(before) = before_ts {
+            conditions.push(format!("ts < {before}"));
+        }
+        let filter = if conditions.is_empty() {
+            String::new()
+        } else {
+            format!(" WHERE {}", conditions.join(" AND "))
+        };
+        let statement = format!(
+            "SELECT ts, gap_start, gap_end, open, i, reason, detail FROM {table}{filter} \
+             ORDER BY ts DESC LIMIT {page_limit}"
+        );
+        // A read-only instance may start before the writer has applied the
+        // interval/reason/detail migration. Fall back to the legacy four-column
+        // shape; those rows are treated as feed-wide gaps.
+        let rows = match store.sql(&statement).await {
+            Ok(rows) => rows,
+            Err(error) if is_legacy_gap_schema(&error) => {
+                store
+                    .sql(&format!(
+                        "SELECT ts, gap_start, gap_end, open FROM {table}{filter} \
+                         ORDER BY ts DESC LIMIT {page_limit}"
+                    ))
+                    .await?
+            }
+            Err(error) => return Err(error),
+        };
+        let count = rows.len();
+        let mut page_oldest = None;
+        for (index, row) in rows.into_iter().enumerate() {
+            let gap = parse_gap_row(&row).map_err(|error| {
+                io::Error::other(format!(
+                    "invalid TDengine bar_gaps row {page_index}:{index}: {error}"
+                ))
+            })?;
+            page_oldest =
+                Some(page_oldest.map_or(gap.noticed_us, |oldest: u64| oldest.min(gap.noticed_us)));
+            if is_degenerate_gap(&gap) {
+                continue;
+            }
+            if !seen.insert((gap.interval_ms, gap.start_us, gap.end_us)) {
+                continue;
+            }
+            gaps.push(gap);
+        }
+        page_index += 1;
+        if count < page_limit {
+            break;
+        }
+        let Some(oldest) = page_oldest else {
+            break;
+        };
+        if before_ts == Some(oldest) {
+            break;
+        }
+        before_ts = Some(oldest);
     }
     Ok(gaps)
+}
+
+/// Compacts an append-only `bar_state` table to its newest row. `bar_state` is
+/// a current-state checkpoint, not an audit log; the previous writer wrote a
+/// row per symbol per second and accumulated millions of rows that made state
+/// reads and TDengine memory pressure untenable.
+pub async fn prune_state_keep_latest(store: &HistoryStore, symbol: &str) -> io::Result<bool> {
+    let table = format!("bar_state_{}", ident(symbol)?);
+    let rows = store
+        .sql(&format!("SELECT ts FROM {table} ORDER BY ts DESC LIMIT 1"))
+        .await?;
+    let Some(row) = rows.first() else {
+        return Ok(false);
+    };
+    if row.is_empty() {
+        return Err(io::Error::other("short bar_state timestamp row"));
+    }
+    let latest = timestamp_us(&row[0], "bar_state.ts")?;
+    if latest == 0 {
+        return Ok(false);
+    }
+    store
+        .sql(&format!("DELETE FROM {table} WHERE ts < {latest}"))
+        .await?;
+    Ok(true)
+}
+
+/// Prunes gap audit rows older than `cutoff_us`. Callers must refresh current
+/// open-gap notices first (or skip pruning a symbol whose open gaps live only
+/// in older rows) so an open hole is never dropped without a replacement row.
+pub async fn prune_gaps_before(
+    store: &HistoryStore,
+    symbol: &str,
+    cutoff_us: u64,
+) -> io::Result<()> {
+    if cutoff_us == 0 {
+        return Ok(());
+    }
+    let table = format!("bar_gaps_{}", ident(symbol)?);
+    store
+        .sql(&format!("DELETE FROM {table} WHERE ts < {cutoff_us}"))
+        .await
+        .map(|_| ())
 }
 
 fn is_legacy_gap_schema(error: &io::Error) -> bool {

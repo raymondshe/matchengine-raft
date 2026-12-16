@@ -12,7 +12,9 @@ import {
 } from "../src/lib/decimal";
 import {
   displayForOptionContract,
+  displayForTarget,
   formatSymbolPrice,
+  mergeDisplay,
   formatSymbolQuantity,
   formatSymbolQuote,
 } from "../src/lib/symbolFormat";
@@ -40,11 +42,41 @@ test("prices use fixed tick precision and exact bucket rounding", () => {
   assert.equal(formatSymbolQuote("12.345", gbpUsd), "12.35");
 });
 
-test("a symbol without advertised precision keeps the observed digits", () => {
+test("a symbol without advertised precision keeps readable observed digits", () => {
   assert.equal(formatSymbolPrice("1.25176", {}), "1.25176");
   assert.equal(formatSymbolPrice("1.25", {}), "1.25");
+  // A scaled 18-decimal wire mark is capped when no symbol config is present.
+  assert.equal(formatSymbolPrice("44636.521133546947385823", {}), "44,636.52113355");
   assert.equal(formatSymbolQuantity("3.9699999999999998", {}), "3.97");
   assert.equal(formatSymbolQuantity("1.234567890123456789", {}), "1.23456789");
+});
+
+test("billboard target precision renders BTC mark and index at two decimals", () => {
+  const btcDisplay = displayForTarget({
+    price_decimals: 2,
+    price_tick: "0.01",
+    quantity_decimals: 4,
+    quantity_step: "0.0001",
+    quote_decimals: 6,
+  });
+  assert.equal(formatSymbolPrice("44636.521133546947385823", btcDisplay), "44,636.52");
+  assert.equal(formatSymbolPrice("44635.58891304", btcDisplay), "44,635.59");
+  assert.equal(formatSymbolQuantity("0.012345", btcDisplay), "0.0123");
+  assert.equal(formatSymbolQuote("1234.5678", btcDisplay), "1,234.5678");
+});
+
+test("display precision merges desk config, billboard target and /info in order", () => {
+  const display = mergeDisplay(
+    { priceDecimals: 2 },
+    { priceDecimals: 2, priceTick: "0.01", quantityDecimals: 4, quantityStep: "0.0001" },
+    { priceTick: "0.00001", quantityStep: "0.01", quoteDecimals: 6 },
+  );
+  assert.equal(display.priceTick, "0.01");
+  assert.equal(display.priceDecimals, 2);
+  assert.equal(display.quantityDecimals, 4);
+  assert.equal(display.quantityStep, "0.0001");
+  assert.equal(display.quoteDecimals, 6);
+  assert.equal(formatSymbolPrice("44636.521133546947385823", display), "44,636.52");
 });
 
 test("option chain, ticket and tables use the contract tick and quantity step", () => {

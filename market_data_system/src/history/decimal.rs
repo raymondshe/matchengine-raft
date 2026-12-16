@@ -92,6 +92,10 @@ pub fn zero_wire() -> String {
 pub enum BarRowValidationErrorKind {
     /// A price/volume field is outside `DECIMAL(38,18)`.
     DecimalOutOfRange { raw: i128 },
+    /// An OHLC price must be strictly positive.
+    NonPositivePrice { raw: i128 },
+    /// A volume field must be non-negative.
+    NegativeValue { raw: i128 },
     /// A TDengine TIMESTAMP cannot be represented by its signed 64-bit storage.
     TimestampOutOfRange { value: u64 },
     /// A signed BIGINT/INT field exceeds its TDengine column range.
@@ -139,6 +143,20 @@ impl fmt::Display for BarRowValidationError {
                     to_sql(Fixed::from_raw(raw))
                 )
             }
+            BarRowValidationErrorKind::NonPositivePrice { raw } => {
+                write!(
+                    formatter,
+                    " (price must be positive, raw={raw}, value={})",
+                    to_sql(Fixed::from_raw(raw))
+                )
+            }
+            BarRowValidationErrorKind::NegativeValue { raw } => {
+                write!(
+                    formatter,
+                    " (value must be non-negative, raw={raw}, value={})",
+                    to_sql(Fixed::from_raw(raw))
+                )
+            }
             BarRowValidationErrorKind::TimestampOutOfRange { value } => {
                 write!(formatter, " (TIMESTAMP, max={}, value={value})", i64::MAX)
             }
@@ -162,6 +180,22 @@ pub fn validate_bar(row: &BarRow) -> Result<(), BarRowValidationError> {
         let raw = value.raw();
         if raw <= -DECIMAL_MAX_RAW || raw >= DECIMAL_MAX_RAW {
             return Err(BarRowValidationErrorKind::DecimalOutOfRange { raw });
+        }
+        Ok(())
+    }
+
+    fn price(value: Fixed) -> Result<(), BarRowValidationErrorKind> {
+        decimal(value)?;
+        if value <= Fixed::ZERO {
+            return Err(BarRowValidationErrorKind::NonPositivePrice { raw: value.raw() });
+        }
+        Ok(())
+    }
+
+    fn volume(value: Fixed) -> Result<(), BarRowValidationErrorKind> {
+        decimal(value)?;
+        if value < Fixed::ZERO {
+            return Err(BarRowValidationErrorKind::NegativeValue { raw: value.raw() });
         }
         Ok(())
     }
@@ -195,14 +229,14 @@ pub fn validate_bar(row: &BarRow) -> Result<(), BarRowValidationError> {
     }
 
     check!("ts_us", row.ts_us, timestamp);
-    check!("open", row.open, decimal);
-    check!("high", row.high, decimal);
-    check!("low", row.low, decimal);
-    check!("close", row.close, decimal);
-    check!("volume", row.volume, decimal);
-    check!("quote_volume", row.quote_volume, decimal);
-    check!("taker_base", row.taker_base, decimal);
-    check!("taker_quote", row.taker_quote, decimal);
+    check!("open", row.open, price);
+    check!("high", row.high, price);
+    check!("low", row.low, price);
+    check!("close", row.close, price);
+    check!("volume", row.volume, volume);
+    check!("quote_volume", row.quote_volume, volume);
+    check!("taker_base", row.taker_base, volume);
+    check!("taker_quote", row.taker_quote, volume);
     if let Some(value) = row.last_ts_us {
         check!("last_ts_us", value, timestamp);
     }
@@ -271,6 +305,16 @@ mod tests {
         assert_eq!(parse(""), None);
     }
 
+    fn valid_row(ts_us: u64) -> BarRow {
+        let mut row = BarRow::new(ts_us);
+        let price = Fixed::from_raw(SCALE);
+        row.open = price;
+        row.high = price;
+        row.low = price;
+        row.close = price;
+        row
+    }
+
     #[test]
     fn validation_identifies_every_decimal_field() {
         let fields = [
@@ -284,7 +328,7 @@ mod tests {
             "taker_quote",
         ];
         for field in fields {
-            let mut row = BarRow::new(1_735_689_600_000_000);
+            let mut row = valid_row(1_735_689_600_000_000);
             let value = Fixed::from_raw(DECIMAL_MAX_RAW);
             match field {
                 "open" => row.open = value,
@@ -311,9 +355,9 @@ mod tests {
 
     #[test]
     fn validation_accepts_exact_decimal_endpoints_and_rejects_the_next_unit() {
-        let mut row = BarRow::new(7);
+        let mut row = valid_row(7);
         row.open = Fixed::from_raw(DECIMAL_MAX_RAW - 1);
-        row.close = Fixed::from_raw(-DECIMAL_MAX_RAW + 1);
+        row.close = Fixed::from_raw(1);
         assert!(validate_bar(&row).is_ok());
         row.open = Fixed::from_raw(DECIMAL_MAX_RAW);
         assert!(matches!(
@@ -325,7 +369,7 @@ mod tests {
             })
         ));
         row.open = Fixed::from_raw(DECIMAL_MAX_RAW - 1);
-        row.close = Fixed::from_raw(-DECIMAL_MAX_RAW);
+        row.close = Fixed::from_raw(DECIMAL_MAX_RAW);
         assert!(matches!(
             validate_bar(&row),
             Err(BarRowValidationError {
@@ -337,8 +381,47 @@ mod tests {
     }
 
     #[test]
+    fn validation_rejects_non_positive_prices_and_negative_volumes() {
+        for field in ["open", "high", "low", "close"] {
+            for value in [Fixed::ZERO, Fixed::from_raw(-1)] {
+                let mut row = valid_row(7);
+                match field {
+                    "open" => row.open = value,
+                    "high" => row.high = value,
+                    "low" => row.low = value,
+                    "close" => row.close = value,
+                    _ => unreachable!(),
+                }
+                let error = validate_bar(&row).unwrap_err();
+                assert_eq!(error.field, field);
+                assert_eq!(
+                    error.kind,
+                    BarRowValidationErrorKind::NonPositivePrice { raw: value.raw() }
+                );
+                assert!(error.to_string().contains("price must be positive"));
+            }
+        }
+        for field in ["volume", "quote_volume", "taker_base", "taker_quote"] {
+            let mut row = valid_row(7);
+            match field {
+                "volume" => row.volume = Fixed::from_raw(-1),
+                "quote_volume" => row.quote_volume = Fixed::from_raw(-1),
+                "taker_base" => row.taker_base = Fixed::from_raw(-1),
+                "taker_quote" => row.taker_quote = Fixed::from_raw(-1),
+                _ => unreachable!(),
+            }
+            let error = validate_bar(&row).unwrap_err();
+            assert_eq!(error.field, field);
+            assert_eq!(
+                error.kind,
+                BarRowValidationErrorKind::NegativeValue { raw: -1 }
+            );
+        }
+    }
+
+    #[test]
     fn validation_catches_aggregate_overflow_before_sql() {
-        let mut row = BarRow::new(42);
+        let mut row = valid_row(42);
         let first = Fixed::from_raw(60_000_000_000_000_000_000_000_000_000_000_000_000);
         let second = Fixed::from_raw(50_000_000_000_000_000_000_000_000_000_000_000_000);
         row.volume = first.saturating_add(second);
@@ -363,7 +446,7 @@ mod tests {
             })
         ));
 
-        let mut row = BarRow::new(42);
+        let mut row = valid_row(42);
         row.first_log = Some(i64::MAX as u64 + 1);
         assert!(matches!(
             validate_bar(&row),

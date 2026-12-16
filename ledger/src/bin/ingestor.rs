@@ -6,6 +6,7 @@
 //! a fill. Run one worker per engine target; the ledger's `UnknownSequence`
 //! rejection makes duplicate workers safe but wasteful.
 
+use std::net::SocketAddr;
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 use std::sync::atomic::Ordering;
@@ -20,6 +21,8 @@ use matchengine_ledger::ingest::GrpcEventSource;
 use matchengine_ledger::ingest::IngestConfig;
 use matchengine_ledger::ingest::Ingestor;
 use matchengine_ledger::ingest::LedgerSink;
+use matchengine_ledger::ingest_status;
+use matchengine_ledger::ingest_status::SharedIngestSnapshot;
 use matchengine_ledger::lease::LeaseConfig;
 use matchengine_ledger::lease::LeaseManager;
 use matchengine_ledger::lease::LeasedLedger;
@@ -69,6 +72,14 @@ struct Opt {
     /// covering the normal engine-write/ledger-bind race (0..=60000).
     #[arg(long, default_value_t = 5_000)]
     unknown_sequence_grace_ms: u64,
+    /// Minimum spacing between repeated `ledger ingest stalled` warnings in
+    /// milliseconds. Repeated retry races are counted and summarized.
+    #[arg(long, env = "INGESTOR_STALL_LOG_INTERVAL_MS", default_value_t = 30_000)]
+    stall_log_interval_ms: u64,
+    /// Optional HTTP status/metrics listener (`host:port` or `http://host:port`)
+    /// serving `/health`, `/ready` and Prometheus `/metrics`.
+    #[arg(long, env = "INGESTOR_STATUS_ADDR")]
+    status_addr: Option<String>,
     /// Override the restored cursor, as `log_index:ordinal`.
     #[arg(long)]
     start_after: Option<String>,
@@ -118,6 +129,10 @@ async fn main() -> anyhow::Result<()> {
         "--events-status-timeout-ms must be 0..=60000"
     );
     anyhow::ensure!(
+        opt.stall_log_interval_ms <= 600_000,
+        "--stall-log-interval-ms must be 0..=600000"
+    );
+    anyhow::ensure!(
         opt.lease_ttl_secs >= 5,
         "--lease-ttl-secs must be at least 5"
     );
@@ -161,12 +176,25 @@ async fn main() -> anyhow::Result<()> {
     } else {
         (None, Arc::new(AtomicBool::new(true)))
     };
+    let snapshot = SharedIngestSnapshot::default();
+    let status = match opt.status_addr.as_deref() {
+        Some(addr) => {
+            let addr = parse_status_addr(addr)?;
+            Some(
+                ingest_status::spawn(addr, snapshot.clone(), owned.clone())
+                    .await
+                    .context("bind ingestor status listener")?,
+            )
+        }
+        None => None,
+    };
     let ledger = LeasedLedger::new(ledger, owned);
 
     let mut config = IngestConfig::new(opt.target, opt.engine_id);
     config.page_limit = opt.page_limit;
     config.idle_wait_ms = opt.idle_wait_ms;
     config.unknown_sequence_grace = Duration::from_millis(opt.unknown_sequence_grace_ms);
+    config.stall_log_interval = Duration::from_millis(opt.stall_log_interval_ms);
 
     let start_after = opt.start_after.as_deref().map(parse_event_id).transpose()?;
     let start_at_tail = if opt.start_at_tail && start_after.is_none() {
@@ -183,22 +211,53 @@ async fn main() -> anyhow::Result<()> {
         None
     };
 
-    match opt.transport {
+    let result = match opt.transport {
         Transport::Grpc => {
             let source = GrpcEventSource::connect(&opt.engine_addr)
                 .await
                 .context("connect engine gRPC event stream")?
                 .with_persistent_stream(opt.persistent_event_stream);
-            run(source, ledger, config, start_after, start_at_tail, lease).await
+            run(
+                source,
+                ledger,
+                config,
+                start_after,
+                start_at_tail,
+                lease,
+                snapshot,
+            )
+            .await
         }
         Transport::Http => {
             let source = MatchEngineClient::<MatchEngineTypeConfig>::new(
                 opt.engine_id,
                 opt.engine_addr.clone(),
             );
-            run(source, ledger, config, start_after, start_at_tail, lease).await
+            run(
+                source,
+                ledger,
+                config,
+                start_after,
+                start_at_tail,
+                lease,
+                snapshot,
+            )
+            .await
         }
+    };
+    if let Some(status) = status {
+        status.shutdown().await;
     }
+    result
+}
+
+fn parse_status_addr(value: &str) -> anyhow::Result<SocketAddr> {
+    let raw = value
+        .strip_prefix("http://")
+        .or_else(|| value.strip_prefix("https://"))
+        .unwrap_or(value);
+    raw.parse()
+        .with_context(|| format!("invalid --status-addr {value:?}; expected host:port"))
 }
 
 fn parse_event_id(value: &str) -> anyhow::Result<EventId> {
@@ -231,6 +290,7 @@ struct LeaseRuntime {
     owned: Arc<AtomicBool>,
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn run<S, L>(
     source: S,
     ledger: L,
@@ -238,6 +298,7 @@ async fn run<S, L>(
     start_after: Option<EventId>,
     start_at_tail: Option<EventId>,
     lease: Option<LeaseRuntime>,
+    snapshot: SharedIngestSnapshot,
 ) -> anyhow::Result<()>
 where
     S: EngineEventSource,
@@ -245,7 +306,8 @@ where
 {
     let mut ingestor = Ingestor::new(source, ledger, config)
         .await
-        .context("restore ledger cursor")?;
+        .context("restore ledger cursor")?
+        .with_snapshot(snapshot);
     if let Some(event_id) = start_after {
         ingestor.set_cursor(Some(event_id));
         println!(
@@ -262,14 +324,17 @@ where
         );
     }
 
+    ingestor.publish_snapshot();
     println!(
-        "ledger ingestor target={} engine={} cursor={:?} lease_held={}",
+        "ledger ingestor target={} engine={} cursor={:?} lease_held={} grace_ms={} stall_log_interval_ms={}",
         config.target,
         config.engine_id,
         ingestor.cursor(),
         lease
             .as_ref()
-            .is_none_or(|runtime| runtime.owned.load(Ordering::Acquire))
+            .is_none_or(|runtime| runtime.owned.load(Ordering::Acquire)),
+        config.unknown_sequence_grace.as_millis(),
+        config.stall_log_interval.as_millis(),
     );
 
     let stop = lease.as_ref().map(|runtime| runtime.stop.clone());
@@ -289,8 +354,23 @@ where
 
     let stats = ingestor.stats();
     println!(
-        "ledger ingestor stopped: pages={} events={} applied={} skipped={} failures={}",
-        stats.pages, stats.events, stats.applied, stats.skipped, stats.failures
+        "ledger ingestor stopped: pages={} events={} applied={} skipped={} failures={} unknown_sequence_retries={} unknown_sequence_grace_expired={} amend_pending_retries={} amend_pending_grace_expired={} close_only_publishes={} close_only_active={} stall_warnings={} suppressed_stall_logs={} stall_recoveries={} standby_polls={} cursor_lag_logs={}",
+        stats.pages,
+        stats.events,
+        stats.applied,
+        stats.skipped,
+        stats.failures,
+        stats.unknown_sequence_retries,
+        stats.unknown_sequence_grace_expired,
+        stats.amend_pending_retries,
+        stats.amend_pending_grace_expired,
+        stats.close_only_publishes,
+        stats.close_only_active,
+        stats.stall_warnings,
+        stats.suppressed_stall_logs,
+        stats.stall_recoveries,
+        stats.standby_polls,
+        stats.cursor_lag_logs,
     );
     tokio::time::sleep(Duration::from_millis(10)).await;
     Ok(())

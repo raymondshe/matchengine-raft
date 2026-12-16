@@ -45,6 +45,9 @@ export interface DeskSnapshot {
   warning: string | null;
   togglePause: () => void;
   resetEvents: () => void;
+  /** Refresh the compact phase/revision snapshot immediately (for example
+   * after a `target_closed` rejection). */
+  refreshPhases: () => Promise<void>;
   place: (body: Omit<PlaceBody, "user_id" | "target">) => Promise<DeskWriteResult>;
   placeConditional: (
     body: Omit<ConditionalBody, "user_id" | "target">,
@@ -62,14 +65,13 @@ export interface DeskSnapshot {
   ) => Promise<DeskWalletTransferResult>;
 }
 
-// The desk state is event-driven: one initial read, one after each write, a
-// debounced read when a private match event touches one of this user's
-// orders, and a slow reconciliation. The old 1 s `/demo/api/state` poll is
-// gone; public book/trades come from `/md/ws` and balances/events from the
-// private socket.
-const STATE_FALLBACK_MS = 5_000;
-const STATE_RECONCILE_MS = 30_000;
-const STATE_EVENT_DEBOUNCE_MS = 1_000;
+// The desk state is event-driven: one initial read, one after each write and
+// one on a private-socket reconnect. There is no periodic `/demo/api/state`
+// poll, no disconnected fallback timer and no per-event snapshot read; public
+// book/trades come from `/md/ws` and orders/fills/balances from the private
+// socket's normalized frames.
+const STATE_RETRY_INITIAL_MS = 2_000;
+const STATE_RETRY_MAX_MS = 30_000;
 // The target catalog changes only on a listing/expiry roll. One initial read
 // (retried while the BFF is down) plus a slow refresh is enough.
 const CATALOG_REFRESH_MS = 60_000;
@@ -97,14 +99,9 @@ export function useDesk(
   const loadingRef = useRef({ state: false });
   const pendingRefresh = useRef(false);
   const stateGeneration = useRef(0);
-  const connectedRef = useRef(false);
-  const wasConnectedRef = useRef(false);
-  const stateSequences = useRef<Set<number>>(new Set());
-  const patchedSequences = useRef<Map<number, number>>(new Map());
-  const seenEvents = useRef<Set<string>>(new Set());
-  const refreshTimer = useRef<number | undefined>(undefined);
-  const pausedRef = useRef(paused);
-  pausedRef.current = paused;
+  const stateLoadedRef = useRef(false);
+  const wasConnectedRef = useRef<boolean | null>(null);
+  const retryTimer = useRef<number | undefined>(undefined);
 
   // Target id: the BFF addresses engines by target id; the terminal picks the
   // target whose id matches the market symbol, falling back to the symbol.
@@ -122,21 +119,9 @@ export function useDesk(
     () => (backends?.targets ?? []).some((entry) => entry.id === target && entry.product === "perpetual"),
     [backends, target],
   );
-  // Patch the open-order rows from a normalized execution report so a fill or
-  // cancel does not require a full `/demo/api/state` read. Any unpatched event
-  // still falls back to the snapshot path below.
+  // Patch the open-order rows from a normalized execution report so a fill,
+  // cancel or amend never requires a full `/demo/api/state` read.
   const applyOrderReport = useCallback((report: DeskOrderReport) => {
-    const sequence = Number(report.i);
-    if (!Number.isFinite(sequence) || sequence <= 0) return;
-    const previous = report.prev == null ? null : Number(report.prev);
-    const now = Date.now();
-    patchedSequences.current.set(sequence, now + 5_000);
-    if (previous && previous > 0) patchedSequences.current.set(previous, now + 5_000);
-    if (patchedSequences.current.size > 200) {
-      for (const [seq, until] of patchedSequences.current) {
-        if (until <= now) patchedSequences.current.delete(seq);
-      }
-    }
     setState((current) => (current ? patchDeskStateOrder(current, report) : current));
   }, []);
 
@@ -200,13 +185,18 @@ export function useDesk(
     setState(next);
     if (next.backends) setBackends(next.backends);
     stateFailures.current = 0;
+    stateLoadedRef.current = true;
+    if (retryTimer.current !== undefined) {
+      window.clearTimeout(retryTimer.current);
+      retryTimer.current = undefined;
+    }
     setReconnecting((current) => (current ? false : current));
     setWarning(null);
   }, []);
 
-  // One authoritative per-user snapshot. It is called on mount, after a write,
-  // on a reconnect and when a private event touches one of our orders; not on
-  // a timer.
+  // One authoritative per-user snapshot. It is called on mount/target change,
+  // after a write and on a reconnect; never on a periodic timer or a websocket
+  // event.
   const refreshState = useCallback(async () => {
     if (document.hidden) return;
     if (loadingRef.current.state) {
@@ -226,7 +216,19 @@ export function useDesk(
       if (generation !== stateGeneration.current) return;
       stateFailures.current += 1;
       if (stateFailures.current >= 3) setReconnecting(true);
-      window.setTimeout(() => void refreshState(), 2_000);
+      // Retry only until the first snapshot for this session is loaded; after
+      // that, reconnects/writes/events drive reconciliation instead of a
+      // background poll.
+      if (!stateLoadedRef.current && retryTimer.current === undefined) {
+        const delay = Math.min(
+          STATE_RETRY_MAX_MS,
+          STATE_RETRY_INITIAL_MS * 2 ** Math.min(stateFailures.current - 1, 4),
+        );
+        retryTimer.current = window.setTimeout(() => {
+          retryTimer.current = undefined;
+          void refreshState();
+        }, delay);
+      }
     } finally {
       loadingRef.current.state = false;
       if (pendingRefresh.current) {
@@ -272,119 +274,58 @@ export function useDesk(
   }, []);
 
   // ---- lightweight target phase/revision refresh ----
-  // The options view keeps the desk state poll disabled, so this compact
-  // endpoint supplies close-only/settling/feed-pending phases without
-  // re-reading the ~120 KB exchangeInfo documents or the full desk state.
+  // The spot/perp and options views use this compact endpoint for real
+  // close-only/settling/feed-pending phases (including the replicated ledger
+  // gate) without re-reading the full exchangeInfo documents or desk state.
+  const refreshTargetPhases = useCallback(async () => {
+    if (document.hidden) return;
+    try {
+      const snapshot = await desk.getTargetPhases();
+      if (!snapshot || !Array.isArray(snapshot.targets)) return;
+      setBackends((current) => mergeTargetPhases(current, snapshot));
+    } catch {
+      // Keep the last phase snapshot through a transient BFF restart.
+    }
+  }, []);
   const hasCatalog = backends !== null;
   useEffect(() => {
     if (!refreshPhases || !hasCatalog) return;
-    let cancelled = false;
-    const load = async () => {
-      if (document.hidden) return;
-      try {
-        const snapshot = await desk.getTargetPhases();
-        if (cancelled || !snapshot || !Array.isArray(snapshot.targets)) return;
-        setBackends((current) => mergeTargetPhases(current, snapshot));
-      } catch {
-        // Keep the last phase snapshot through a transient BFF restart.
-      }
-    };
-    void load();
-    const interval = window.setInterval(() => void load(), TARGET_PHASE_REFRESH_MS);
+    void refreshTargetPhases();
+    const interval = window.setInterval(() => void refreshTargetPhases(), TARGET_PHASE_REFRESH_MS);
     const onVisibility = () => {
-      if (!document.hidden) void load();
+      if (!document.hidden) void refreshTargetPhases();
     };
     document.addEventListener("visibilitychange", onVisibility);
     return () => {
-      cancelled = true;
       window.clearInterval(interval);
       document.removeEventListener("visibilitychange", onVisibility);
     };
-  }, [refreshPhases, hasCatalog]);
+  }, [refreshPhases, hasCatalog, refreshTargetPhases]);
 
-  // ---- initial snapshot, fallback while disconnected, slow reconcile ----
+  // ---- initial snapshot (no periodic state poll) ----
   useEffect(() => {
     if (!symbol || !enabled) return;
     stateFailures.current = 0;
+    stateLoadedRef.current = false;
     setReconnecting(false);
     void refreshState();
-    const fallback = window.setInterval(() => {
-      if (!connectedRef.current && !pausedRef.current) void refreshState();
-    }, STATE_FALLBACK_MS);
-    const reconcile = window.setInterval(() => {
-      if (!pausedRef.current) void refreshState();
-    }, STATE_RECONCILE_MS);
-    return () => {
-      window.clearInterval(fallback);
-      window.clearInterval(reconcile);
-    };
   }, [symbol, target, userId, enabled, refreshState]);
 
-  // A reconnect can have missed events; reconcile once.
+  // A reconnect can have missed events; reconcile once on the real
+  // false->true transition (the first connect does not duplicate the mount
+  // snapshot).
   useEffect(() => {
-    connectedRef.current = privateFeed.connected;
-    if (privateFeed.connected && !wasConnectedRef.current) {
+    if (privateFeed.connected && wasConnectedRef.current === false) {
       void refreshState();
     }
     wasConnectedRef.current = privateFeed.connected;
   }, [privateFeed.connected, refreshState]);
 
-  // The private event page is the trigger for a per-user state reconciliation.
-  // Only events that reference one of this user's open order/stop sequences
-  // count, so another user's activity does not cause a read.
-  useEffect(() => {
-    const events = privateFeed.events;
-    if (events.length === 0) {
-      seenEvents.current.clear();
-      return;
-    }
-    const known = stateSequences.current;
-    let touched = false;
-    const now = Date.now();
-    for (const event of events) {
-      const key = `${event.event_id.log_index}:${event.event_id.ordinal}`;
-      if (seenEvents.current.has(key)) continue;
-      seenEvents.current.add(key);
-      const sequences = [
-        event.order_sequence,
-        event.counterparty_sequence,
-        event.previous_sequence ?? null,
-      ].filter((seq): seq is number => seq !== null);
-      const knownSequences = sequences.filter((seq) => known.has(seq));
-      if (knownSequences.length === 0) continue;
-      // A normalized execution report already patched this sequence. Only
-      // reconcile through `/demo/api/state` when a touched order was not
-      // patched (for example an older BFF that does not emit reports).
-      const allPatched = knownSequences.every(
-        (seq) => (patchedSequences.current.get(seq) ?? 0) > now,
-      );
-      if (!allPatched) touched = true;
-    }
-    if (seenEvents.current.size > 5_000) seenEvents.current.clear();
-    if (!touched || refreshTimer.current !== undefined) return;
-    refreshTimer.current = window.setTimeout(() => {
-      refreshTimer.current = undefined;
-      void refreshState();
-    }, STATE_EVENT_DEBOUNCE_MS);
-  }, [privateFeed.events, refreshState]);
-
-  // Publish the sequences the private event filter should watch.
-  useEffect(() => {
-    const sequences = new Set<number>();
-    for (const entry of state?.orders.items ?? []) {
-      sequences.add(entry.order.sequence);
-    }
-    for (const entry of state?.stops.items ?? []) {
-      sequences.add(entry.order.sequence);
-    }
-    stateSequences.current = sequences;
-  }, [state]);
-
   useEffect(
     () => () => {
-      if (refreshTimer.current !== undefined) {
-        window.clearTimeout(refreshTimer.current);
-        refreshTimer.current = undefined;
+      if (retryTimer.current !== undefined) {
+        window.clearTimeout(retryTimer.current);
+        retryTimer.current = undefined;
       }
     },
     [],
@@ -515,6 +456,7 @@ export function useDesk(
     warning: warning ?? privateFeed.warning,
     togglePause,
     resetEvents: privateFeed.reset,
+    refreshPhases: refreshTargetPhases,
     place,
     placeConditional,
     cancelConditional,

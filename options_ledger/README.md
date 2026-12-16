@@ -140,7 +140,11 @@ signed position + premium/margin accounting
   thresholds, and checkpoint max age.
 - **Risk checkpoint:** per underlying — underlying price, epoch and one mark per contract with
   `mark`, `iv`, `stress_im_per_contract` and `stress_mm_per_contract`. Placements that need margin
-  are rejected with `stale_risk`/`risk_checkpoint_missing` outside the policy window.
+  are rejected with `stale_risk`/`risk_checkpoint_missing` outside the policy window. A short
+  placement's `expected_risk_epoch` may trail the current checkpoint epoch by up to
+  `RISK_EPOCH_ACCEPT_WINDOW` (5) epochs; older or future epochs reject with `stale_risk`. Paid-in-
+  full buys and reduce-only orders ignore the expected epoch, and the quote is always recomputed at
+  apply time with the current checkpoint.
 - **Margin:** `N = max(S, K) × multiplier × contracts`;
   `IM = ceil(im_buffer × max(stress_im × q, im_floor × N, N / L_max))`;
   `MM = ceil(mm_buffer × max(stress_mm × q, mm_floor × N))`. The quote endpoint returns premium,
@@ -227,7 +231,10 @@ JSON reads (`Read`) include:
 - `contract:<id>`, `contracts` (via stats/bootstrap)
 - `account:<user>:<asset>`, `positions:<user>`, `position:<user>:<contract>`,
   `positions_page:<after_user>:<after_contract>:<limit>`,
-  `positions_by_contract:<contract>:<start_user>:<limit>`
+  `positions_by_contract:<contract>:<start_user>:<limit>`. The two bounded position pages
+  return `OptionPositionPage` with a page-level `contracts` map, a `marks` map and flat
+  `positions` rows, so a 512-row risk page carries one contract spec per distinct contract
+  instead of cloning it into every row; the client decodes the same shape.
 - `risk:<user>:<contract>`, `contract_risk:<contract>`, `mark:<contract>`,
   `risk_checkpoint:<underlying>`; OI/position counts are maintained incrementally per contract,
   so these reads do not scan the position table
@@ -380,6 +387,8 @@ date adds a lane without rolling either Deployment; a removed target stops its l
 annotates the file with a root `catalogRevision`, a `groups` array and per-target `group`, `phase`,
 `chainRevision` and `liveRevision` from its `LiveContract` projection; `chainRevision` is the
 family revision from `OptionChainExpiry.revision`, and the reload log prints the catalog revision.
+`liveRevision` is projection metadata for the BFF/UI; the options dispatcher/ingestor ignore it and
+reload on the file content hash/catalog revision.
 The dispatcher skips a reload when only the phase/revision annotation changed; the ingestor
 re-keys only a lane whose engine/contract mapping changed. The
 ingestor also retries a target whose contract has not been bootstrapped yet on every reload tick,

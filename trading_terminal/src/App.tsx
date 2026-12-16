@@ -14,7 +14,7 @@ import { OptionsPage } from "./components/options/OptionsPage";
 import { useDesk } from "./hooks/useDesk";
 import { useMarketFeed } from "./hooks/useMarketFeed";
 import { useLiveTab } from "./hooks/useLiveTab";
-import { displayForConfig } from "./lib/symbolFormat";
+import { displayForConfig, displayForInfo, displayForTarget, mergeDisplay } from "./lib/symbolFormat";
 
 // Binance spot-trade-page arrangement:
 //   left column   order book over the trade tape
@@ -45,7 +45,10 @@ export function App() {
   // The options and wallet pages own their data feeds; keeping the desk poll
   // (and its private socket) alive while hidden only duplicates traffic.
   const tradingView = view === "spot" || view === "perp";
-  const desk = useDesk(feed.symbol, userId, tradingView && live, live);
+  // Spot/perp and options both need the compact lifecycle refresh so a
+  // closed ledger gate disables new risk before submission. Desk state remains
+  // event-driven with no periodic `/demo/api/state` poll.
+  const desk = useDesk(feed.symbol, userId, tradingView && live, live && (tradingView || view === "options"));
   const [pendingPrice, setPendingPrice] = useState<string | null>(null);
   const [starred, setStarred] = useState(hasStarred);
   // `useDesk` receives a fresh backends object from the state poll every
@@ -109,16 +112,16 @@ export function App() {
 
   const config = desk.state?.symbol.config ?? null;
   const feedSpec = feed.symbols.find((entry) => entry.symbol === feed.symbol);
-  const display = useMemo(() => {
-    const base = displayForConfig(config);
-    return {
-      ...base,
-      priceTick: base.priceTick ?? feedSpec?.price_tick ?? null,
-      priceDecimals: base.priceDecimals ?? feedSpec?.price_decimals ?? null,
-      quantityStep: base.quantityStep ?? feedSpec?.quantity_step ?? null,
-      quantityDecimals: base.quantityDecimals ?? feedSpec?.quantity_decimals ?? null,
-    };
-  }, [config, feedSpec]);
+  const activeTarget = targets.find((target) => target.id === feed.symbol);
+  const display = useMemo(
+    () =>
+      mergeDisplay(
+        displayForConfig(config),
+        displayForTarget(activeTarget),
+        displayForInfo(feedSpec),
+      ),
+    [config, activeTarget, feedSpec],
+  );
   // The mid row is driven by the market-data trade tape only; the order-system
   // REST poll is for the desk (own orders/events), not for book display.
   const lastTrade = feed.trades[0]
@@ -184,8 +187,8 @@ export function App() {
             </section>
             <section className="col center-column">
               <Chart
-                priceTick={config?.price_tick}
-                priceDecimals={config?.price_decimals}
+                priceTick={display.priceTick}
+                priceDecimals={display.priceDecimals}
               />
               <OrdersPanel desk={desk} />
             </section>
@@ -204,7 +207,7 @@ export function App() {
           <span>matchengine terminal · demo</span>
           <span>
             {view === "options"
-              ? "options chain · ledger-only entry · pricer marks"
+              ? "options chain · order entry · pricer marks"
               : view === "wallet"
                 ? "wallet · spot, perpetual and options collateral"
                 : desk.reconnecting

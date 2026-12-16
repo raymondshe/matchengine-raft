@@ -47,7 +47,7 @@ export function AssetsPanel({ desk, userId }: Props) {
         <h2>Wallet</h2>
         <span className={`chip ${ledger ? "good" : "warn"}`}>
           <span className={`dot ${ledger ? "good" : "warn"}`} />
-          {assets ? (ledger ? `user ${userId}` : "ledger off") : "loading"}
+          {assets ? (ledger ? `user ${userId}` : "unavailable") : "loading"}
         </span>
       </div>
       {balances.length > 0 ? (
@@ -82,7 +82,7 @@ export function AssetsPanel({ desk, userId }: Props) {
           {assets
             ? ledger
               ? "No balances for this user."
-              : "No ledger balance view is available."
+              : "No balance view is available for this market."
             : "Loading balances…"}
         </div>
       )}

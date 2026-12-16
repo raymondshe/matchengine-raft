@@ -17,6 +17,7 @@ use serde_json::Value;
 use serde_json::json;
 use tokio::sync::Mutex as AsyncMutex;
 
+use matchengine_ledger::client::ClientError as LedgerClientError;
 use matchengine_ledger::types::LedgerCommand;
 use matchengine_ledger::types::OrderIntent;
 use matchengine_ledger::types::OrderState;
@@ -90,6 +91,18 @@ const STATE_CACHE_TTL: Duration = Duration::from_millis(1_000);
 /// Shared full-book snapshot TTL. One engine read serves every user/depth
 /// view for this window; the BFF filters by owner locally.
 const FULL_BOOK_CACHE_TTL: Duration = Duration::from_millis(1_000);
+/// How long a ledger target-status probe (the close-only gate that overrides
+/// the catalog phase) may be reused before refreshing again.
+const LEDGER_PHASE_TTL: Duration = Duration::from_millis(500);
+/// Bound the phase probe so a slow/unreachable ledger cannot stall the phase
+/// and catalog endpoints.
+const LEDGER_PHASE_PROBE_TIMEOUT: Duration = Duration::from_millis(750);
+
+#[derive(Debug, Clone)]
+struct EffectivePhase {
+    phase: String,
+    checked_at: Option<Instant>,
+}
 /// A perp<->options transfer is two durable spot-hub bridge legs. Wait for
 /// the first (source -> spot) leg before creating the second, bounded so an
 /// HTTP request still returns promptly; a retry with the same client id
@@ -201,6 +214,20 @@ pub struct TargetSpec {
     pub options_strike: Option<String>,
     #[serde(default)]
     pub options_right: Option<String>,
+    /// Symbol-level display/acceptance accuracy projected from the
+    /// LiveContract billboard (prices).
+    #[serde(default)]
+    pub price_decimals: Option<u8>,
+    #[serde(default)]
+    pub price_tick: Option<String>,
+    /// Symbol-level display/acceptance accuracy for base/contract volume.
+    #[serde(default)]
+    pub quantity_decimals: Option<u8>,
+    #[serde(default)]
+    pub quantity_step: Option<String>,
+    /// Quote/settlement asset display precision for notional values.
+    #[serde(default)]
+    pub quote_decimals: Option<u8>,
 }
 
 /// Who submits an order mutation to the engine.
@@ -467,6 +494,9 @@ pub struct EngineBackend {
     pub product: Product,
     /// LiveContract phase/revision/group projection from the target file.
     phase: String,
+    /// Effective phase including the replicated ledger close-only gate. Phase
+    /// readers use this cached value; `refresh_effective_phase()` updates it.
+    effective_phase: Mutex<EffectivePhase>,
     chain_revision: u64,
     group: String,
     pub engine_id: u64,
@@ -492,6 +522,12 @@ pub struct EngineBackend {
     options_expiry_ts: Option<u64>,
     options_strike: Option<String>,
     options_right: Option<String>,
+    /// Symbol-level accuracy from the LiveContract billboard target file.
+    price_decimals: Option<u8>,
+    price_tick: Option<String>,
+    quantity_decimals: Option<u8>,
+    quantity_step: Option<String>,
+    quote_decimals: Option<u8>,
     /// Optional market-data REST base for `/klines` history.
     market_data_addr: Option<String>,
     /// Symbol name expected by the market-data service (`/klines`).
@@ -599,6 +635,11 @@ impl EngineBackend {
         let options_expiry_ts = target.options_expiry_ts;
         let options_strike = target.options_strike.clone();
         let options_right = target.options_right.clone();
+        let price_decimals = target.price_decimals;
+        let price_tick = target.price_tick.clone();
+        let quantity_decimals = target.quantity_decimals;
+        let quantity_step = target.quantity_step.clone();
+        let quote_decimals = target.quote_decimals;
         let market_data_addr = target.market_data_addr.clone();
         let market_data_symbol = target
             .market_data_symbol
@@ -623,11 +664,16 @@ impl EngineBackend {
         } else {
             target.label
         };
+        let configured_phase = target.phase.clone();
         Self {
             id: target.id,
             label,
             product: target.product,
             phase: target.phase,
+            effective_phase: Mutex::new(EffectivePhase {
+                phase: configured_phase,
+                checked_at: None,
+            }),
             chain_revision: target.chain_revision,
             group: target.group,
             engine_id: target.engine_id,
@@ -644,6 +690,11 @@ impl EngineBackend {
             options_expiry_ts,
             options_strike,
             options_right,
+            price_decimals,
+            price_tick,
+            quantity_decimals,
+            quantity_step,
+            quote_decimals,
             market_data_addr,
             market_data_symbol,
             leverages: Mutex::new(HashMap::new()),
@@ -677,6 +728,57 @@ impl EngineBackend {
         }
     }
 
+    fn effective_phase(&self) -> String {
+        self.effective_phase
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .phase
+            .clone()
+    }
+
+    /// Refreshes the effective lifecycle phase from the replicated ledger
+    /// close-only gate. Only ledger-enforced targets (spot) have a gate; the
+    /// configured LiveContract phase is kept when the gate is open. A closed
+    /// gate always reports `close_only`; an unreachable/unreadable gate reports
+    /// `unavailable` so the BFF never advertises `trading` when admission is
+    /// not verified. TTL caching keeps these reads off the hot path.
+    async fn refresh_effective_phase(&self, force: bool) {
+        let Some(ledger) = self.ledger.as_ref() else {
+            return;
+        };
+        if !force {
+            let guard = self
+                .effective_phase
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if guard
+                .checked_at
+                .is_some_and(|at| at.elapsed() < LEDGER_PHASE_TTL)
+            {
+                return;
+            }
+        }
+        let phase =
+            match tokio::time::timeout(LEDGER_PHASE_PROBE_TIMEOUT, ledger.target_status()).await {
+                Ok(Ok(Some(status))) if status.close_only => "close_only".to_string(),
+                Ok(Ok(_)) => self.phase.clone(),
+                // An older ledger without the read RPC keeps the static catalog
+                // phase; upgrade the ledger before relying on gate-aware phases.
+                Ok(Err(LedgerClientError::Status(status)))
+                    if status.code() == tonic::Code::Unimplemented =>
+                {
+                    self.phase.clone()
+                }
+                _ => "unavailable".to_string(),
+            };
+        let mut guard = self
+            .effective_phase
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        guard.phase = phase;
+        guard.checked_at = Some(Instant::now());
+    }
+
     pub fn info(&self) -> BackendInfo {
         BackendInfo {
             id: self.public_id(),
@@ -700,7 +802,12 @@ impl EngineBackend {
             options_expiry_ts: self.options_expiry_ts,
             options_strike: self.options_strike.clone(),
             options_right: self.options_right.clone(),
-            phase: self.phase.clone(),
+            price_decimals: self.price_decimals,
+            price_tick: self.price_tick.clone(),
+            quantity_decimals: self.quantity_decimals,
+            quantity_step: self.quantity_step.clone(),
+            quote_decimals: self.quote_decimals,
+            phase: self.effective_phase(),
             chain_revision: self.chain_revision,
             group: self.group.clone(),
             market_data: self.market_data_addr.is_some(),
@@ -2810,7 +2917,7 @@ impl EngineBackend {
                 let new_sequence = settled.order.engine_sequence;
                 return self.finish_amend(old_sequence, new_sequence, Ok(result));
             }
-            (Some(intent.id), Some((new_price, new_open)))
+            (Some(intent.id), Some((new_price, new_open, current_open)))
         } else {
             (None, None)
         };
@@ -2819,9 +2926,13 @@ impl EngineBackend {
         // transport/timeout failure must leave the tag on the still-resting
         // order; only a completed write can move it.
         let engine_request_id = match (ledger_amend, ledger_amend_terms) {
-            (Some(intent_id), Some((new_price, new_open))) => {
-                engine_amend_key(&order, intent_id, Some(new_price), Some(new_open))
-            }
+            (Some(intent_id), Some((new_price, new_open, previous_open))) => engine_amend_key(
+                &order,
+                intent_id,
+                previous_open,
+                Some(new_price),
+                Some(new_open),
+            ),
             _ => amend_request_id(&order, None, request.new_price, request.new_volume),
         };
         let result = self
@@ -3076,6 +3187,23 @@ impl DemoApp {
         Ok(())
     }
 
+    /// Refreshes every target whose effective phase depends on a replicated
+    /// ledger gate. Targets without a ledger are skipped without I/O.
+    pub async fn refresh_effective_phases(&self) {
+        for target in self.targets() {
+            target.refresh_effective_phase(false).await;
+        }
+    }
+
+    /// Test helper that bypasses the phase-probe TTL so gate transitions are
+    /// deterministic without sleeps.
+    #[cfg(test)]
+    pub async fn refresh_effective_phases_forced(&self) {
+        for target in self.targets() {
+            target.refresh_effective_phase(true).await;
+        }
+    }
+
     pub fn backends(&self) -> BackendsState {
         let current = self.targets();
         let targets: Vec<BackendInfo> = current.iter().map(|target| target.info()).collect();
@@ -3106,7 +3234,7 @@ impl DemoApp {
             .map(|target| TargetPhaseInfo {
                 id: target.public_id(),
                 product: target.product,
-                phase: target.phase.clone(),
+                phase: target.effective_phase(),
                 chain_revision: target.chain_revision,
                 group: target.group.clone(),
             })
@@ -3268,6 +3396,7 @@ impl DemoApp {
         user_id: Option<u64>,
         include_backends: bool,
     ) -> Result<StateResponse, ApiError> {
+        self.refresh_effective_phases().await;
         let backend = self.backend(target)?;
         let state = backend.state(depth, user_id).await?;
         Ok(StateResponse {
@@ -4488,6 +4617,16 @@ pub struct BackendInfo {
     pub options_expiry_ts: Option<u64>,
     pub options_strike: Option<String>,
     pub options_right: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub price_decimals: Option<u8>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub price_tick: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub quantity_decimals: Option<u8>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub quantity_step: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub quote_decimals: Option<u8>,
     #[serde(skip_serializing_if = "String::is_empty")]
     pub phase: String,
     #[serde(skip_serializing_if = "is_zero_u64")]
@@ -4942,6 +5081,11 @@ mod tests {
             options_expiry_ts: None,
             options_strike: None,
             options_right: None,
+            price_decimals: None,
+            price_tick: None,
+            quantity_decimals: None,
+            quantity_step: None,
+            quote_decimals: None,
             order_entry: None,
         }
     }

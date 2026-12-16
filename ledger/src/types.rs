@@ -57,6 +57,7 @@ pub fn engine_cancel_key(order: &Order, ledger_intent: OrderId) -> String {
 pub fn engine_amend_key(
     order: &Order,
     ledger_intent: OrderId,
+    previous_open_volume: Fixed,
     new_price: Option<Fixed>,
     new_volume: Option<Fixed>,
 ) -> String {
@@ -69,6 +70,12 @@ pub fn engine_amend_key(
     hasher.update(&order.price.raw().to_le_bytes());
     hasher.update(&order.sequence.to_le_bytes());
     hasher.update(&ledger_intent.to_le_bytes());
+    // The order can be reduced in place at the same price/sequence and then
+    // amended back to a previously requested size. Include the current open
+    // volume so that transition is a new engine amendment instead of a hit on
+    // an older dedupe record (which would leave the ledger's pending amend
+    // unconfirmed and block a queued cancel indefinitely).
+    hasher.update(&previous_open_volume.raw().to_le_bytes());
     if let Some(price) = new_price {
         hasher.update(&price.raw().to_le_bytes());
     }
@@ -838,27 +845,40 @@ mod tests {
         buy.side = OrderSide::Buy;
         assert_ne!(cancel, engine_cancel_key(&buy, 42));
 
-        let amend = engine_amend_key(&order, 42, Some(Fixed::from_units(101)), None);
+        let previous = Fixed::from_units(1);
+        let amend = engine_amend_key(&order, 42, previous, Some(Fixed::from_units(101)), None);
         assert_eq!(
             amend,
-            engine_amend_key(&order, 42, Some(Fixed::from_units(101)), None)
-        );
-        assert_ne!(
-            amend,
-            engine_amend_key(&order, 42, Some(Fixed::from_units(102)), None)
+            engine_amend_key(&order, 42, previous, Some(Fixed::from_units(101)), None)
         );
         assert_ne!(
             amend,
             engine_amend_key(
                 &order,
                 42,
+                Fixed::from_units(2),
+                Some(Fixed::from_units(101)),
+                None
+            ),
+            "a different previous open volume is a distinct amendment"
+        );
+        assert_ne!(
+            amend,
+            engine_amend_key(&order, 42, previous, Some(Fixed::from_units(102)), None)
+        );
+        assert_ne!(
+            amend,
+            engine_amend_key(
+                &order,
+                42,
+                previous,
                 Some(Fixed::from_units(101)),
                 Some(Fixed::from_units(1))
             )
         );
         assert_ne!(
             amend,
-            engine_amend_key(&order, 43, Some(Fixed::from_units(101)), None)
+            engine_amend_key(&order, 43, previous, Some(Fixed::from_units(101)), None)
         );
     }
 }

@@ -111,11 +111,13 @@ pub async fn ready(app: Data<DemoApp>) -> HttpResponse {
 
 #[get("/demo/api/backends")]
 pub async fn backends(app: Data<DemoApp>) -> HttpResponse {
+    app.refresh_effective_phases().await;
     HttpResponse::Ok().json(app.backends())
 }
 
 #[get("/demo/api/target-phases")]
 pub async fn target_phases(app: Data<DemoApp>) -> HttpResponse {
+    app.refresh_effective_phases().await;
     HttpResponse::Ok().json(app.target_phases())
 }
 

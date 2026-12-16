@@ -141,6 +141,7 @@ struct DynamicSymbolAdmin {
     history_symbols: Arc<RwLock<HashMap<String, SymbolSpec>>>,
     history_enabled: bool,
     history_read_only: bool,
+    bootstrap: AtomicBool,
 }
 
 impl DynamicSymbolAdmin {
@@ -179,6 +180,7 @@ impl SymbolAdmin for DynamicSymbolAdmin {
         let history_symbols = self.history_symbols.clone();
         let history_enabled = self.history_enabled;
         let history_read_only = self.history_read_only;
+        let bootstrap = self.bootstrap.load(Ordering::Acquire);
         Box::pin(async move {
             if *global_stop.borrow() {
                 return Err(io::Error::new(
@@ -213,6 +215,7 @@ impl SymbolAdmin for DynamicSymbolAdmin {
                         spec: spec.clone(),
                         shared: shared.clone(),
                         owns: lease.clone(),
+                        bootstrap,
                         reply,
                     })
                     .await
@@ -362,6 +365,14 @@ impl SymbolAdmin for DynamicSymbolAdmin {
             .expect("history lease flags")
             .get(symbol)
             .map(|flag| flag.load(Ordering::Acquire))
+    }
+
+    fn bootstrap_active(&self) -> bool {
+        self.bootstrap.load(Ordering::Acquire)
+    }
+
+    fn bootstrap_complete(&self) {
+        self.bootstrap.store(false, Ordering::Release);
     }
 }
 
@@ -764,6 +775,7 @@ pub async fn start_with_snapshot_requesters(
         history_symbols: history_symbols.clone(),
         history_enabled: config.history.enabled,
         history_read_only: config.history.read_only,
+        bootstrap: AtomicBool::new(true),
     });
     let discovery = if config.discovery.enabled {
         let admin: Arc<dyn SymbolAdmin> = dynamic_admin.clone();
@@ -992,19 +1004,139 @@ async fn discovery_status(state: Data<AppState>) -> HttpResponse {
     }
 }
 
+struct HistoryHealthView {
+    json: serde_json::Value,
+    ready: bool,
+    degraded: bool,
+}
+
+/// Summarizes store breaker state, writer lag/drop counters and readiness.
+fn history_health(state: &AppState) -> Option<HistoryHealthView> {
+    let config = &state.config.history;
+    if !config.enabled {
+        return None;
+    }
+    let store_health = state.history.as_ref().map(|store| store.health());
+    let progress = state
+        .history_status
+        .as_ref()
+        .map(HistoryStatus::snapshot)
+        .unwrap_or_default();
+    let lagging_symbols = progress.values().filter(|value| value.lagging).count() as u64;
+    let blocked_windows: u64 = progress
+        .values()
+        .map(|value| value.blocked_windows as u64)
+        .sum();
+    let pending_rows: u64 = progress
+        .values()
+        .map(|value| value.pending_rows as u64)
+        .sum();
+    let input_incomplete_symbols = progress
+        .values()
+        .filter(|value| value.input_incomplete)
+        .count() as u64;
+    let max_seal_lag_us = progress
+        .values()
+        .map(|value| {
+            value
+                .observed_watermark_us
+                .saturating_sub(value.durable_sealed_through_us)
+        })
+        .max()
+        .unwrap_or(0);
+    let max_seal_lag_ms = max_seal_lag_us / 1_000;
+    let seal_lag_exceeded = max_seal_lag_us > config.max_seal_lag_secs.saturating_mul(1_000_000);
+    let dropped_events = state
+        .stats
+        .history_dropped_events
+        .load(std::sync::atomic::Ordering::Relaxed);
+    let watermark_drops = state
+        .stats
+        .history_watermark_drops
+        .load(std::sync::atomic::Ordering::Relaxed);
+    let dropped_rows = state
+        .stats
+        .history_dropped_rows
+        .load(std::sync::atomic::Ordering::Relaxed);
+    let recovered_windows = state
+        .stats
+        .history_recovered_windows
+        .load(std::sync::atomic::Ordering::Relaxed);
+    let gaps_detected = state
+        .stats
+        .history_gaps_detected
+        .load(std::sync::atomic::Ordering::Relaxed);
+    let store_available = store_health
+        .as_ref()
+        .is_some_and(|store_state| store_state.available);
+    let circuit_open = store_health
+        .as_ref()
+        .is_some_and(|store_state| store_state.circuit_open);
+    let store_degraded = !store_available
+        || store_health
+            .as_ref()
+            .is_some_and(|store_state| store_state.consecutive_failures > 0);
+    let writer_degraded = !config.read_only
+        && (blocked_windows > 0
+            || input_incomplete_symbols > 0
+            || seal_lag_exceeded
+            || dropped_events > 0);
+    let history_ready = store_available && (config.read_only || !writer_degraded);
+    let degraded = store_degraded || writer_degraded;
+    let summary = json!({
+        "enabled": true,
+        "read_only": config.read_only,
+        "ready": history_ready,
+        "degraded": degraded,
+        "store": store_health,
+        "store_available": store_available,
+        "circuit_open": circuit_open,
+        "writer": {
+            "symbols": progress.len(),
+            "lagging_symbols": lagging_symbols,
+            "blocked_windows": blocked_windows,
+            "pending_rows": pending_rows,
+            "input_incomplete_symbols": input_incomplete_symbols,
+            "max_seal_lag_ms": max_seal_lag_ms,
+            "max_seal_lag_limit_ms": config.max_seal_lag_secs.saturating_mul(1_000),
+            "seal_lag_exceeded": seal_lag_exceeded,
+        },
+        "dropped_events": dropped_events,
+        "watermark_drops": watermark_drops,
+        "dropped_rows": dropped_rows,
+        "recovered_windows": recovered_windows,
+        "gaps_detected": gaps_detected,
+    });
+    Some(HistoryHealthView {
+        json: summary,
+        ready: history_ready,
+        degraded,
+    })
+}
+
 #[get("/health")]
 async fn health(state: Data<AppState>) -> HttpResponse {
     let tasks = state.task_health.snapshot();
-    let healthy = state.task_health.healthy();
-    let status = if healthy {
+    let tasks_healthy = state.task_health.healthy();
+    let history = history_health(state.get_ref());
+    let history_degraded = history.as_ref().is_some_and(|view| view.degraded);
+    // Liveness stays 200 while tasks run so a TDengine outage keeps the
+    // writer spooling instead of crash-looping the pod; the JSON status and
+    // /ready surface the degradation.
+    let status = if tasks_healthy {
         StatusCode::OK
     } else {
         StatusCode::SERVICE_UNAVAILABLE
     };
-    HttpResponse::build(status).json(json!({
-        "status": if healthy { "ok" } else { "degraded" },
+    let degraded = !tasks_healthy || history_degraded;
+    let mut body = json!({
+        "status": if degraded { "degraded" } else { "ok" },
         "tasks": tasks,
-    }))
+    });
+    if let Some(history) = history {
+        body["history"] = history.json;
+    }
+    HttpResponse::build(status).json(body)
 }
 
 #[get("/ready")]
@@ -1083,13 +1215,15 @@ async fn ready(state: Data<AppState>) -> HttpResponse {
         }
         _ => true,
     };
-    let all_ready = configured_ready && discovery_ready;
+    let history = history_health(state.get_ref());
+    let history_ready = history.as_ref().is_none_or(|view| view.ready);
+    let all_ready = configured_ready && discovery_ready && history_ready;
     let status = if all_ready {
         StatusCode::OK
     } else {
         StatusCode::SERVICE_UNAVAILABLE
     };
-    HttpResponse::build(status).json(json!({
+    let mut body = json!({
         "ready": all_ready,
         "tasks_healthy": tasks_healthy,
         "tasks": tasks,
@@ -1099,7 +1233,11 @@ async fn ready(state: Data<AppState>) -> HttpResponse {
             "live": discovery.live_count(),
         })),
         "symbols": symbols,
-    }))
+    });
+    if let Some(history) = history {
+        body["history"] = history.json;
+    }
+    HttpResponse::build(status).json(body)
 }
 
 /// Durable history progress, separated from feed heartbeat liveness. A writer
@@ -1258,6 +1396,9 @@ async fn metrics(state: Data<AppState>) -> HttpResponse {
     };
     if let Some(discovery) = &state.discovery {
         body["discovery"] = discovery.metrics_json();
+    }
+    if let Some(history) = history_health(state.get_ref()) {
+        body["history"] = history.json;
     }
     let mut symbols = serde_json::Map::new();
     let history_progress = state

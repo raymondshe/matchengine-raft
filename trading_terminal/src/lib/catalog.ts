@@ -30,6 +30,12 @@ interface ExchangeSymbol {
   ledger?: boolean;
   baseAsset?: string;
   quoteAsset?: string;
+  /** Symbol-level billboard accuracy for spot/perp discovery. */
+  priceDecimals?: number | null;
+  priceTick?: string | null;
+  quantityDecimals?: number | null;
+  quantityStep?: string | null;
+  quoteDecimals?: number | null;
   // Options extensions.
   contractId?: number;
   optionsTarget?: number;
@@ -71,6 +77,11 @@ export function spotTarget(symbol: ExchangeSymbol): DeskTarget {
     group: symbol.group ?? "",
     market_data: symbol.marketData ?? true,
     market_data_symbol: symbol.marketDataSymbol?.trim() || id,
+    price_decimals: symbol.priceDecimals ?? null,
+    price_tick: symbol.priceTick ?? null,
+    quantity_decimals: symbol.quantityDecimals ?? null,
+    quantity_step: symbol.quantityStep ?? null,
+    quote_decimals: symbol.quoteDecimals ?? null,
   };
 }
 
@@ -85,6 +96,11 @@ export function perpTarget(symbol: ExchangeSymbol): DeskTarget {
     group: symbol.group ?? "",
     market_data: symbol.marketData ?? true,
     market_data_symbol: symbol.marketDataSymbol?.trim() || id,
+    price_decimals: symbol.priceDecimals ?? null,
+    price_tick: symbol.priceTick ?? null,
+    quantity_decimals: symbol.quantityDecimals ?? null,
+    quantity_step: symbol.quantityStep ?? null,
+    quote_decimals: symbol.quoteDecimals ?? null,
   };
 }
 

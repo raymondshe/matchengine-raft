@@ -6,9 +6,16 @@
 
 use std::collections::HashMap;
 use std::io;
+use std::sync::Arc;
+use std::sync::Mutex;
+use std::time::Duration;
+use std::time::Instant;
+use std::time::SystemTime;
+use std::time::UNIX_EPOCH;
 
 use reqwest::Client;
 use serde::Deserialize;
+use serde::Serialize;
 use serde_json::Value;
 
 use crate::config::HistoryConfig;
@@ -128,6 +135,81 @@ struct RestResponse {
     data: Option<Vec<Vec<Value>>>,
 }
 
+/// Point-in-time health of the shared TDengine circuit breaker.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize)]
+pub struct HistoryStoreHealth {
+    /// True while queries are admitted (circuit closed or half-open probe).
+    pub available: bool,
+    pub circuit_open: bool,
+    pub consecutive_failures: u32,
+    pub open_until_ms: Option<u64>,
+    pub total_failures: u64,
+    pub total_successes: u64,
+    pub rejected: u64,
+    pub timed_out: u64,
+    pub last_error: Option<String>,
+    pub last_failure_ms: u64,
+    pub last_success_ms: u64,
+    pub query_timeout_ms: u64,
+    pub retry_ms: u64,
+    pub retry_max_ms: u64,
+    pub failure_threshold: u32,
+}
+
+#[derive(Debug, Default)]
+struct BreakerState {
+    consecutive_failures: u32,
+    open_until: Option<Instant>,
+    probe_in_flight: bool,
+    total_failures: u64,
+    total_successes: u64,
+    rejected: u64,
+    timed_out: u64,
+    last_error: Option<String>,
+    last_failure_ms: u64,
+    last_success_ms: u64,
+}
+
+fn skip_breaker_for_schema_error(error: &io::Error) -> bool {
+    let message = error.to_string();
+    message.contains("Invalid column name")
+        || message.contains("SQL error 9730")
+        || message.contains("Table does not exist")
+}
+
+/// Classifies an error as a transient dependency failure that should open the
+/// circuit. Schema/legacy-column errors are deterministic and must still reach
+/// the caller's migration fallback immediately.
+pub fn is_transient_tdengine_error(error: &io::Error) -> bool {
+    if skip_breaker_for_schema_error(error) {
+        return false;
+    }
+    if matches!(
+        error.kind(),
+        io::ErrorKind::TimedOut
+            | io::ErrorKind::ConnectionRefused
+            | io::ErrorKind::ConnectionReset
+            | io::ErrorKind::ConnectionAborted
+            | io::ErrorKind::NotConnected
+            | io::ErrorKind::UnexpectedEof
+    ) {
+        return true;
+    }
+    let message = error.to_string();
+    message.contains("TDengine request")
+        || message.contains("TDengine response")
+        || message.contains("TDengine HTTP error")
+        || message.contains("TDengine SQL error")
+        || message.contains("circuit open")
+}
+
+fn now_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis() as u64
+}
+
 #[derive(Clone)]
 pub struct HistoryStore {
     http: Client,
@@ -135,12 +217,22 @@ pub struct HistoryStore {
     user: String,
     password: String,
     pub database: String,
+    query_timeout_ms: u64,
+    retry_ms: u64,
+    retry_max_ms: u64,
+    failure_threshold: u32,
+    gap_page_limit: usize,
+    gap_retention_days: u64,
+    state_prune_interval_secs: u64,
+    max_seal_lag_secs: u64,
+    breaker: Arc<Mutex<BreakerState>>,
 }
 
 impl HistoryStore {
     pub fn new(config: &HistoryConfig) -> io::Result<Self> {
+        let query_timeout_ms = config.query_timeout_ms.max(100);
         let http = Client::builder()
-            .timeout(std::time::Duration::from_secs(10))
+            .timeout(Duration::from_millis(query_timeout_ms))
             .build()
             .map_err(|error| io::Error::other(format!("TDengine HTTP client: {error}")))?;
         Ok(Self {
@@ -151,13 +243,197 @@ impl HistoryStore {
             // The database name is also the /rest/sql/<db> path segment, so
             // sanitize it once here and use the same identifier everywhere.
             database: history_table_name(&config.database),
+            query_timeout_ms,
+            retry_ms: config.retry_ms.max(10),
+            retry_max_ms: config.retry_max_ms.max(config.retry_ms.max(10)),
+            failure_threshold: config.failure_threshold.max(1),
+            gap_page_limit: config.gap_page_limit.clamp(32, 10_000),
+            gap_retention_days: config.gap_retention_days.max(1),
+            state_prune_interval_secs: config.state_prune_interval_secs.max(1),
+            max_seal_lag_secs: config.max_seal_lag_secs,
+            breaker: Arc::new(Mutex::new(BreakerState::default())),
         })
+    }
+
+    pub fn gap_page_limit(&self) -> usize {
+        self.gap_page_limit
+    }
+
+    pub fn gap_retention_days(&self) -> u64 {
+        self.gap_retention_days
+    }
+
+    pub fn state_prune_interval_secs(&self) -> u64 {
+        self.state_prune_interval_secs
+    }
+
+    pub fn max_seal_lag_secs(&self) -> u64 {
+        self.max_seal_lag_secs
+    }
+
+    /// Every `bar_state_<symbol>` subtable in the database. Used by the
+    /// maintenance compactor to compact retired symbols too, not only symbols
+    /// currently registered with this process.
+    pub async fn bar_state_tables(&self) -> io::Result<Vec<String>> {
+        let rows = self
+            .sql(&format!(
+                "SELECT table_name FROM information_schema.ins_tables WHERE db_name={} \
+                 AND table_name LIKE 'bar_state_%'",
+                sql_literal(&self.database)
+            ))
+            .await?;
+        let mut names = Vec::with_capacity(rows.len());
+        for row in rows {
+            let Some(name) = row.first().and_then(Value::as_str) else {
+                continue;
+            };
+            if let Some(symbol) = name.strip_prefix("bar_state_") {
+                names.push(symbol.to_string());
+            }
+        }
+        names.sort();
+        names.dedup();
+        Ok(names)
+    }
+
+    /// Snapshot of the circuit breaker and query counters for health/metrics.
+    pub fn health(&self) -> HistoryStoreHealth {
+        let state = self.breaker.lock().expect("history breaker lock");
+        let now = Instant::now();
+        let open_until = state.open_until;
+        let circuit_open = open_until.is_some_and(|until| until > now);
+        let open_until_ms = open_until.map(|until| {
+            let remaining = until.saturating_duration_since(now).as_millis() as u64;
+            now_ms().saturating_add(remaining)
+        });
+        HistoryStoreHealth {
+            available: !circuit_open,
+            circuit_open,
+            consecutive_failures: state.consecutive_failures,
+            open_until_ms,
+            total_failures: state.total_failures,
+            total_successes: state.total_successes,
+            rejected: state.rejected,
+            timed_out: state.timed_out,
+            last_error: state.last_error.clone(),
+            last_failure_ms: state.last_failure_ms,
+            last_success_ms: state.last_success_ms,
+            query_timeout_ms: self.query_timeout_ms,
+            retry_ms: self.retry_ms,
+            retry_max_ms: self.retry_max_ms,
+            failure_threshold: self.failure_threshold,
+        }
+    }
+
+    /// True while the breaker admits queries.
+    pub fn available(&self) -> bool {
+        self.health().available
+    }
+
+    /// Acquires admission from the shared breaker; returns a fast error while
+    /// the circuit is open or records a single half-open probe in flight.
+    fn breaker_admit(&self, statement: &str) -> io::Result<()> {
+        let mut state = self.breaker.lock().expect("history breaker lock");
+        if let Some(until) = state.open_until {
+            let now = Instant::now();
+            if now < until {
+                state.rejected = state.rejected.saturating_add(1);
+                let retry_ms = until.duration_since(now).as_millis();
+                return Err(io::Error::new(
+                    io::ErrorKind::ConnectionAborted,
+                    format!(
+                        "TDengine circuit open; retry in {retry_ms}ms (statement: {})",
+                        statement.chars().take(180).collect::<String>()
+                    ),
+                ));
+            }
+            if state.probe_in_flight {
+                state.rejected = state.rejected.saturating_add(1);
+                return Err(io::Error::new(
+                    io::ErrorKind::ConnectionAborted,
+                    "TDengine circuit half-open probe in flight",
+                ));
+            }
+            state.probe_in_flight = true;
+        }
+        Ok(())
+    }
+
+    fn breaker_success(&self) {
+        let mut state = self.breaker.lock().expect("history breaker lock");
+        state.consecutive_failures = 0;
+        state.open_until = None;
+        state.probe_in_flight = false;
+        state.total_successes = state.total_successes.saturating_add(1);
+        state.last_success_ms = now_ms();
+        state.last_error = None;
+    }
+
+    fn breaker_failure(&self, error: &io::Error) {
+        let mut state = self.breaker.lock().expect("history breaker lock");
+        let now = Instant::now();
+        let now_wall = now_ms();
+        state.total_failures = state.total_failures.saturating_add(1);
+        state.last_failure_ms = now_wall;
+        state.last_error = Some(error.to_string());
+        if error.kind() == io::ErrorKind::TimedOut || error.to_string().contains("timed out") {
+            state.timed_out = state.timed_out.saturating_add(1);
+        }
+        if !is_transient_tdengine_error(error) {
+            // The server answered; schema/legacy errors use the caller's
+            // migration fallback and must not trip the circuit.
+            state.consecutive_failures = 0;
+            state.open_until = None;
+            state.probe_in_flight = false;
+            return;
+        }
+        state.consecutive_failures = state.consecutive_failures.saturating_add(1);
+        state.probe_in_flight = false;
+        if state.consecutive_failures >= self.failure_threshold {
+            let exponent = state
+                .consecutive_failures
+                .saturating_sub(self.failure_threshold)
+                .min(10);
+            let delay_ms = self
+                .retry_ms
+                .saturating_mul(1u64 << exponent)
+                .min(self.retry_max_ms);
+            state.open_until = Some(now + Duration::from_millis(delay_ms));
+        } else {
+            state.open_until = None;
+        }
     }
 
     /// Runs one SQL statement and returns its rows.
     pub async fn sql(&self, statement: &str) -> io::Result<Vec<Vec<Value>>> {
         let url = format!("{}/rest/sql/{}", self.base, self.database);
         self.sql_url(url, statement).await
+    }
+
+    /// Runs one SQL statement with a bounded transient retry/backoff. Used by
+    /// startup verification; runtime callers retry through their own cadence
+    /// and the circuit breaker.
+    pub async fn sql_retry(&self, statement: &str, attempts: u32) -> io::Result<Vec<Vec<Value>>> {
+        let attempts = attempts.max(1);
+        let mut last_error = None;
+        for attempt in 0..attempts {
+            match self.sql(statement).await {
+                Ok(rows) => return Ok(rows),
+                Err(error) => {
+                    let retryable = is_transient_tdengine_error(&error);
+                    last_error = Some(error);
+                    if !retryable || attempt + 1 >= attempts {
+                        break;
+                    }
+                    let delay_ms = self
+                        .retry_ms
+                        .saturating_mul(1u64 << attempt.min(6))
+                        .min(self.retry_max_ms);
+                    tokio::time::sleep(Duration::from_millis(delay_ms)).await;
+                }
+            }
+        }
+        Err(last_error.unwrap_or_else(|| io::Error::other("TDengine retry had no result")))
     }
 
     /// Runs one SQL statement against the server root, without a database
@@ -169,6 +445,16 @@ impl HistoryStore {
     }
 
     async fn sql_url(&self, url: String, statement: &str) -> io::Result<Vec<Vec<Value>>> {
+        self.breaker_admit(statement)?;
+        let result = self.execute_sql_url(url, statement).await;
+        match &result {
+            Ok(_) => self.breaker_success(),
+            Err(error) => self.breaker_failure(error),
+        }
+        result
+    }
+
+    async fn execute_sql_url(&self, url: String, statement: &str) -> io::Result<Vec<Vec<Value>>> {
         let response = self
             .http
             .post(url)
@@ -176,13 +462,31 @@ impl HistoryStore {
             .body(statement.to_string())
             .send()
             .await
-            .map_err(|error| io::Error::other(format!("TDengine request: {error}")))?;
+            .map_err(|error| {
+                if error.is_timeout() {
+                    io::Error::new(
+                        io::ErrorKind::TimedOut,
+                        format!(
+                            "TDengine request timed out after {}ms: {error}",
+                            self.query_timeout_ms
+                        ),
+                    )
+                } else {
+                    io::Error::other(format!("TDengine request: {error}"))
+                }
+            })?;
         let status = response.status();
         if !status.is_success() {
-            return Err(io::Error::other(format!(
+            let retryable = matches!(status.as_u16(), 429 | 500..=599);
+            let message = format!(
                 "TDengine HTTP error {status} (statement: {})",
                 statement.chars().take(180).collect::<String>()
-            )));
+            );
+            return Err(if retryable {
+                io::Error::new(io::ErrorKind::ConnectionAborted, message)
+            } else {
+                io::Error::other(message)
+            });
         }
         if response
             .content_length()
@@ -194,10 +498,19 @@ impl HistoryStore {
                 statement.chars().take(180).collect::<String>()
             )));
         }
-        let bytes = response
-            .bytes()
-            .await
-            .map_err(|error| io::Error::other(format!("TDengine response body: {error}")))?;
+        let bytes = response.bytes().await.map_err(|error| {
+            if error.is_timeout() {
+                io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    format!(
+                        "TDengine response timed out after {}ms: {error}",
+                        self.query_timeout_ms
+                    ),
+                )
+            } else {
+                io::Error::other(format!("TDengine response body: {error}"))
+            }
+        })?;
         if bytes.len() > MAX_SQL_RESPONSE_BYTES {
             return Err(io::Error::other(format!(
                 "TDengine response exceeds {} bytes (statement: {})",
@@ -231,7 +544,9 @@ impl HistoryStore {
     }
 
     pub async fn ping(&self) -> io::Result<()> {
-        self.sql("SELECT SERVER_VERSION()").await.map(|_| ())
+        self.sql_retry("SELECT SERVER_VERSION()", 3)
+            .await
+            .map(|_| ())
     }
 
     /// Verifies the database's actual KEEP setting through TDengine metadata.
@@ -2227,6 +2542,11 @@ mod tests {
     async fn decimal_validation_is_typed_and_poison_rows_are_isolated() {
         let store = HistoryStore::new(&HistoryConfig::default()).unwrap();
         let mut poison = BarRow::new(42);
+        let price = decimal::parse("1").unwrap();
+        poison.open = price;
+        poison.high = price;
+        poison.low = price;
+        poison.close = price;
         poison.volume = Fixed::from_raw(decimal::DECIMAL_MAX_RAW);
         let error = store
             .upsert(MIN_MS, "btc-usdt", std::slice::from_ref(&poison))
@@ -2246,8 +2566,13 @@ mod tests {
             ..HistoryConfig::default()
         })
         .unwrap();
+        let mut valid = BarRow::new(43);
+        valid.open = price;
+        valid.high = price;
+        valid.low = price;
+        valid.close = price;
         let rejected = store
-            .upsert_valid_rows(MIN_MS, "btc-usdt", &[BarRow::new(43), poison])
+            .upsert_valid_rows(MIN_MS, "btc-usdt", &[valid, poison])
             .await
             .unwrap();
         assert_eq!(rejected.len(), 1);

@@ -269,6 +269,11 @@ async fn main() -> anyhow::Result<()> {
             options_expiry_ts: None,
             options_strike: None,
             options_right: None,
+            price_decimals: None,
+            price_tick: None,
+            quantity_decimals: None,
+            quantity_step: None,
+            quote_decimals: None,
         }];
         if let Some(engine) = opt.perp_engine.clone() {
             targets.push(TargetSpec {
@@ -298,6 +303,11 @@ async fn main() -> anyhow::Result<()> {
                 options_expiry_ts: None,
                 options_strike: None,
                 options_right: None,
+                price_decimals: None,
+                price_tick: None,
+                quantity_decimals: None,
+                quantity_step: None,
+                quote_decimals: None,
             });
         }
         if let Some(engine) = opt.options_engine.clone() {
@@ -328,6 +338,11 @@ async fn main() -> anyhow::Result<()> {
                 options_expiry_ts: None,
                 options_strike: None,
                 options_right: None,
+                price_decimals: None,
+                price_tick: None,
+                quantity_decimals: None,
+                quantity_step: None,
+                quote_decimals: None,
             });
         }
         targets
