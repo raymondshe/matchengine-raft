@@ -1,5 +1,8 @@
 # Linux image used by the OrbStack four-container Raft lab.
 #
+# Build from the repository root so the shared/ path dependency is available:
+#   docker build -f match_engine/docker/linux.Dockerfile .
+#
 # The builder compiles the engine for the container architecture; the runtime
 # image keeps only the binary plus the tools needed for health checks and
 # iptables-based partition tests.
@@ -29,9 +32,10 @@ WORKDIR /src
 
 FROM toolchain AS builder
 
-COPY . .
+COPY match_engine ./match_engine
+COPY shared ./shared
 
-RUN cargo build --manifest-path Cargo.toml --release --bin matchengine-raft
+RUN cargo build --manifest-path match_engine/Cargo.toml --release --bin matchengine-raft
 
 FROM debian:bookworm-slim@sha256:e67eeead736ff7bbe258ef088bff683635c561b1fcfefad0806c1df4ab49ce0e AS runtime
 
@@ -46,6 +50,6 @@ RUN apt-get update \
         procps \
     && rm -rf /var/lib/apt/lists/*
 
-COPY --from=builder /src/target/release/matchengine-raft /usr/local/bin/matchengine-raft
+COPY --from=builder /src/match_engine/target/release/matchengine-raft /usr/local/bin/matchengine-raft
 
 ENTRYPOINT ["/usr/local/bin/matchengine-raft"]

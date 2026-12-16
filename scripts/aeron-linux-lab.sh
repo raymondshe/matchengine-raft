@@ -69,7 +69,7 @@ ensure_image() {
         log "building $IMAGE"
         DOCKER_BUILDKIT=${DOCKER_BUILDKIT:-1} \
             docker build --platform linux/amd64 \
-                -f match_engine/docker/linux.Dockerfile --target toolchain -t "$IMAGE" match_engine
+                -f match_engine/docker/linux.Dockerfile --target toolchain -t "$IMAGE" .
     fi
 }
 

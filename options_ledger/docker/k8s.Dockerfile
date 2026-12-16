@@ -20,6 +20,7 @@ RUN apt-get update \
 
 WORKDIR /src
 COPY match_engine ./match_engine
+COPY shared ./shared
 COPY ledger ./ledger
 COPY options_ledger ./options_ledger
 

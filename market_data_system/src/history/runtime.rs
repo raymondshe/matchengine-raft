@@ -41,6 +41,7 @@ use super::builder::Builder;
 use super::lease::LeaseConfig;
 use super::lease::LeaseHandle;
 use super::lease::LeaseManager;
+use super::lease::LeaseProfile;
 use super::query;
 use super::rest;
 use super::rest::RestTail;
@@ -259,6 +260,7 @@ pub async fn start(
                         endpoint: config.lease_endpoint.clone(),
                         token_file: config.lease_token_file.clone(),
                         ca_file: config.lease_ca_file.clone(),
+                        profile: LeaseProfile::Writer,
                     },
                     &symbol_names,
                     stop.clone(),

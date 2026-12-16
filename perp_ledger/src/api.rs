@@ -16,7 +16,6 @@ use std::time::Duration;
 use openraft::BasicNode;
 use openraft::async_runtime::WatchReceiver;
 use openraft::error::ClientWriteError;
-use openraft::error::ForwardToLeader;
 use openraft::error::RaftError;
 use tokio::net::TcpListener;
 use tokio::sync::oneshot;
@@ -28,6 +27,9 @@ use tonic::Response;
 use tonic::Status;
 use tonic::metadata::MetadataValue;
 use tonic::transport::Server;
+
+use matchengine_ledger_kit::api::api_addr_from_raft;
+pub(crate) use matchengine_ledger_kit::api::forward_status;
 
 use crate::LedgerRaft;
 use crate::LedgerStateMachine;
@@ -1021,48 +1023,6 @@ pub(crate) fn map_client_write_error(
         ) => forward_status(forward, api_port, api_port_offset),
         RaftError::APIError(other) => Status::internal(other.to_string()),
         RaftError::Fatal(fatal) => Status::unavailable(fatal.to_string()),
-    }
-}
-
-pub(crate) fn forward_status(
-    forward: ForwardToLeader<crate::LedgerTypeConfig>,
-    api_port: u16,
-    api_port_offset: u16,
-) -> Status {
-    let mut status = Status::failed_precondition("not leader");
-    if let Some(leader_id) = forward.leader_id
-        && let Ok(value) = MetadataValue::try_from(leader_id.to_string())
-    {
-        status.metadata_mut().insert("leader-id", value);
-    }
-    if let Some(node) = forward.leader_node {
-        let api_addr = api_addr_from_raft(&node.addr, api_port, api_port_offset);
-        if let Ok(value) = MetadataValue::try_from(api_addr.as_str()) {
-            status.metadata_mut().insert("leader-addr", value);
-        }
-    }
-    status
-}
-
-/// Derives the leader's API address from its Raft address. The leader's API
-/// port is `raft_port - api_port_offset`; `offset == 0` keeps the uniform
-/// `api_port` fallback. The Kubernetes layout is offset 1 (Raft 7201, API
-/// 7200); a same-host multi-port layout declares its own offset.
-fn api_addr_from_raft(raft_addr: &str, api_port: u16, api_port_offset: u16) -> String {
-    match raft_addr.rsplit_once(':') {
-        Some((host, port)) => {
-            let port = if api_port_offset == 0 {
-                api_port
-            } else {
-                port.parse::<u16>()
-                    .ok()
-                    .and_then(|port| port.checked_sub(api_port_offset))
-                    .filter(|port| *port > 0)
-                    .unwrap_or(api_port)
-            };
-            format!("{host}:{port}")
-        }
-        None => raft_addr.to_string(),
     }
 }
 

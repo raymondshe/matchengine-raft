@@ -52,7 +52,7 @@ jobs:
         # exception; every other lockfile must be clean.
         run: |
           set -eu
-          for dir in match_engine match_engine/fuzz order_system k8s_control_plane perp_ledger options_ledger ledger market_data_system; do
+          for dir in match_engine match_engine/fuzz order_system k8s_control_plane perp_ledger options_ledger ledger market_data_system shared; do
             echo "::group::cargo audit $dir"
             (cd "$dir" && cargo audit)
             echo "::endgroup::"
@@ -62,7 +62,7 @@ jobs:
         run: |
           set -eu
           mkdir -p sbom
-          for dir in match_engine match_engine/fuzz order_system k8s_control_plane perp_ledger options_ledger ledger market_data_system; do
+          for dir in match_engine match_engine/fuzz order_system k8s_control_plane perp_ledger options_ledger ledger market_data_system shared; do
             name=${dir//\//-}
             cargo sbom --project-directory "$dir" --output-format spdx_json_2_3 > "sbom/$name.spdx.json"
           done

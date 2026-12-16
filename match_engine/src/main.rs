@@ -302,27 +302,4 @@ async fn main() -> std::io::Result<()> {
     node.run_until(shutdown_signal()).await
 }
 
-/// Resolves on SIGTERM or Ctrl-C.
-///
-/// The engine is PID 1 in containers-mode pods, so the kernel does not apply the
-/// default SIGTERM disposition; without this handler every rollout relies on the
-/// 60-second grace period and a SIGKILL.
-async fn shutdown_signal() {
-    let ctrl_c = async {
-        let _ = tokio::signal::ctrl_c().await;
-    };
-    #[cfg(unix)]
-    let terminate = async {
-        if let Ok(mut signal) =
-            tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
-        {
-            signal.recv().await;
-        }
-    };
-    #[cfg(not(unix))]
-    let terminate = std::future::pending::<()>();
-    tokio::select! {
-        _ = ctrl_c => {}
-        _ = terminate => {}
-    }
-}
+use matchengine_service::shutdown_signal;

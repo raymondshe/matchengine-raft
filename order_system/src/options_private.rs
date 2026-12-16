@@ -1400,11 +1400,7 @@ pub(crate) fn same_origin(request: &HttpRequest) -> bool {
         return true;
     };
     let origin = origin.to_str().unwrap_or_default();
-    let origin_host = origin
-        .split_once("://")
-        .map(|(_, rest)| rest.split('/').next().unwrap_or(rest))
-        .unwrap_or(origin);
-    origin_host == request.connection_info().host()
+    matchengine_service::origin_matches_host(origin, request.connection_info().host())
 }
 
 #[get("/private/stream")]

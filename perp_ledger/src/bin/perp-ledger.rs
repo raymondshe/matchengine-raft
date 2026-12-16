@@ -6,8 +6,8 @@ use std::time::Duration;
 
 use anyhow::Context;
 use clap::Parser;
+use matchengine_ledger_kit::bootstrap::spawn_snapshot_timer;
 use matchengine_perp_ledger::PerpLogStore;
-use matchengine_perp_ledger::PerpRaft;
 use matchengine_perp_ledger::PerpStateMachine;
 use matchengine_perp_ledger::api;
 use matchengine_perp_ledger::network::grpc::LedgerGrpcNetworkFactory;
@@ -19,9 +19,7 @@ use matchengine_perp_ledger::read_budget::DEFAULT_READ_UNITS_PER_SEC;
 use matchengine_perp_ledger::read_budget::ReadBudget;
 use matchengine_perp_ledger::read_budget::ReadBudgetConfig;
 use openraft::BasicNode;
-use openraft::async_runtime::WatchReceiver;
 use tracing::info;
-use tracing::warn;
 
 #[derive(Parser, Debug)]
 #[command(about = "Raft-replicated perpetual ledger")]
@@ -103,46 +101,6 @@ struct Opt {
     read_units_per_sec: usize,
 }
 
-/// True when a new entry has been applied since the last snapshot. The timer
-/// uses this so an idle node does not rebuild the same snapshot every tick;
-/// this matters now that an idle dispatcher no longer writes claim entries.
-fn snapshot_is_due(last_applied: Option<u64>, snapshot: Option<u64>) -> bool {
-    last_applied.is_some_and(|applied| applied > snapshot.unwrap_or(0))
-}
-
-/// Mirrors the engine's periodic snapshot task. `interval == 0` disables the
-/// timer; the log-count policy still applies.
-fn spawn_snapshot_timer(raft: PerpRaft, interval: Duration) -> Option<tokio::task::JoinHandle<()>> {
-    if interval.is_zero() {
-        return None;
-    }
-    Some(tokio::spawn(async move {
-        let mut ticker = tokio::time::interval(interval);
-        ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-        ticker.tick().await;
-        loop {
-            ticker.tick().await;
-            let metrics = raft.metrics().borrow_watched().clone();
-            let last_applied = metrics.last_applied.map(|id| id.index);
-            let snapshot = metrics.snapshot.map(|id| id.index);
-            if !snapshot_is_due(last_applied, snapshot) {
-                continue;
-            }
-            match raft.trigger().snapshot().await {
-                Ok(()) => info!(
-                    last_applied = ?last_applied,
-                    snapshot = ?snapshot,
-                    "periodic perp snapshot requested"
-                ),
-                Err(error) => {
-                    warn!(%error, "periodic perp snapshot request failed");
-                    return;
-                }
-            }
-        }
-    }))
-}
-
 #[tokio::main(flavor = "multi_thread")]
 async fn main() -> anyhow::Result<()> {
     let filter = tracing_subscriber::EnvFilter::try_from_default_env()
@@ -208,6 +166,7 @@ async fn main() -> anyhow::Result<()> {
     let snapshot_task = spawn_snapshot_timer(
         raft.clone(),
         Duration::from_millis(opt.snapshot_interval_ms),
+        "perp",
     );
     let raft_server =
         spawn_server_with_snapshot_limit(raft.clone(), opt.raft_addr, opt.max_snapshot_bytes)
@@ -331,7 +290,7 @@ async fn main() -> anyhow::Result<()> {
 
 #[cfg(test)]
 mod tests {
-    use super::snapshot_is_due;
+    use matchengine_ledger_kit::bootstrap::snapshot_is_due;
 
     #[test]
     fn periodic_snapshot_skips_idle_and_fires_after_a_new_apply() {

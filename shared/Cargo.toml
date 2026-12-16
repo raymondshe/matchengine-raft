@@ -1,0 +1,3 @@
+[workspace]
+members = ["service", "ledger-kit"]
+resolver = "3"

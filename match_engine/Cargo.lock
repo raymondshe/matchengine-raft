@@ -1787,6 +1787,7 @@ dependencies = [
  "i256",
  "libc",
  "maplit",
+ "matchengine-service",
  "openraft",
  "openraft-legacy",
  "openraft-rt",
@@ -1809,6 +1810,17 @@ dependencies = [
  "tonic-prost-build",
  "tracing",
  "tracing-subscriber",
+]
+
+[[package]]
+name = "matchengine-service"
+version = "0.0.16"
+dependencies = [
+ "reqwest",
+ "serde",
+ "serde_json",
+ "tokio",
+ "tracing",
 ]
 
 [[package]]

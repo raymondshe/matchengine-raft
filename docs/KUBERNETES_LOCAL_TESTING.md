@@ -74,7 +74,7 @@ Build the engine image once. OrbStack Kubernetes can use it directly; k3d needs 
 import.
 
 ```sh
-docker build -f match_engine/docker/linux.Dockerfile -t matchengine-raft:k8s match_engine
+docker build -f match_engine/docker/linux.Dockerfile -t matchengine-raft:k8s .
 ```
 
 The lab image runs as **root** (there is no `USER` in `match_engine/docker/linux.Dockerfile`). For a test that

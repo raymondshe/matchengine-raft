@@ -21,6 +21,12 @@ jobs:
           toolchain: stable
           components: rustfmt, clippy
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+      - name: Shared crates format
+        run: cargo fmt --manifest-path shared/Cargo.toml --all -- --check
+      - name: Shared crates clippy
+        run: cargo clippy --manifest-path shared/Cargo.toml --workspace --all-targets --locked -- -D warnings
+      - name: Shared crates test
+        run: cargo test --manifest-path shared/Cargo.toml --workspace --locked
       - name: Format
         run: |
           cargo fmt --manifest-path match_engine/Cargo.toml --all -- --check
@@ -166,6 +172,8 @@ jobs:
         with:
           toolchain: 1.89.0
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+      - name: Check shared crates MSRV
+        run: cargo check --manifest-path shared/Cargo.toml --workspace --all-targets --locked
       - name: Check MSRV
         run: cargo check --manifest-path match_engine/Cargo.toml --all-targets --locked
       - name: Check control-plane MSRV

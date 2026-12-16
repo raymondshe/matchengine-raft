@@ -1,11 +1,17 @@
 # Project Structure
 
-The repository is a set of eight sibling projects. Seven are Rust crates, each with its own
-`Cargo.toml`, lockfile and README; `trading_terminal/` is a standalone React/TS frontend with its
-own Vite build and no Rust dependency. Repository-wide docs, scripts and Dockerfiles stay at the root.
+The repository is a set of eight sibling projects plus the lightweight `shared/`
+library workspace. Seven service crates each have their own `Cargo.toml`, lockfile and README;
+`shared/` is a two-crate Cargo workspace (`matchengine-service` and
+`matchengine-ledger-kit`) with its own `Cargo.lock`; `trading_terminal/` is a standalone React/TS
+frontend with its own Vite build and no Rust dependency. Repository-wide docs, scripts and
+Dockerfiles stay at the root.
 
 ```text
 .
+├── shared/                       # lightweight shared Rust library workspace (own Cargo.toml/lock)
+│   ├── service/                  # matchengine-service: Kubernetes Lease, lifecycle/now_ms/SIGTERM, action guard
+│   └── ledger-kit/               # matchengine-ledger-kit: wire framing, Raft gRPC transport, submit coalescer, bridge state machine, Raft protos
 ├── match_engine/                 # Raft-replicated matching engine
 │   ├── Cargo.toml
 │   ├── src/                      # engine, order book, storage, network, market data
@@ -106,8 +112,12 @@ the repository root). The standalone projects have the same convention with thei
 
 ## Shared components
 
-The crates already share the generic `LogStore<C>`, `StorageConfig`, the domain types and the
-market-data wire format, but the Raft gRPC transport, the console schema, the Kubernetes `Lease`
-client and the leader-aware clients are still copied. `docs/SHARED_COMPONENTS.md` inventories the
-duplication, measures the build-weight cost and proposes an extraction order
-(`matchengine-types`, service kit, client kit, Raft kit, test kit).
+The services share the generic engine `LogStore<C>`, `StorageConfig`, the domain types and the
+market-data wire format, plus two lightweight path-dependency crates in `shared/`:
+`matchengine-service` (Kubernetes `Lease`, lifecycle/SIGTERM shutdown, `now_ms`, action-header
+guard) and `matchengine-ledger-kit` (versioned wire framing, generic Raft gRPC transport with the
+unchanged per-product proto packages, submit coalescer, redirect/bootstrap helpers and the
+collateral-bridge worker state machine). Each ledger keeps its own command/response schema, wire
+version, snapshot version and release train. `docs/SHARED_COMPONENTS.md` records the current
+layout, what was extracted and the remaining product-specific or deferred pieces (console schema,
+snapshot framing, leader-aware clients, types/market-data-wire/testkit crates, root workspace).

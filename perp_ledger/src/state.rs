@@ -537,6 +537,310 @@ pub struct PerpState {
     seq: u64,
 }
 
+/// The subset of an order an in-page `ApplyPerpEvents` validation pass needs
+/// after earlier events in the same page have changed it. Only touched orders,
+/// sequences, bindings and position sizes are copied, so validating a page
+/// does not clone the whole ledger state.
+#[derive(Debug, Clone, Copy)]
+struct ProjectedOrder {
+    user: UserId,
+    instrument: InstrumentId,
+    side: OrderSide,
+    volume: Fixed,
+    filled_volume: Fixed,
+    reduce_only: bool,
+    state: OrderState,
+    pending_amend: Option<PendingAmend>,
+    engine_sequence: Option<u64>,
+}
+
+impl ProjectedOrder {
+    fn open_volume(self) -> Fixed {
+        Fixed::from_raw(self.volume.raw().saturating_sub(self.filled_volume.raw()))
+    }
+}
+
+struct PageProjection<'a> {
+    state: &'a PerpState,
+    orders: FxHashMap<OrderId, ProjectedOrder>,
+    /// `None` is a tombstone for a sequence removed in this page.
+    sequence_orders: FxHashMap<(TargetId, u64), Option<OrderId>>,
+    /// Bindings recorded by in-page `Amended` events (or dispatcher rebinds).
+    bindings: FxHashMap<(TargetId, u64), Option<OrderId>>,
+    positions: FxHashMap<(UserId, InstrumentId), Fixed>,
+}
+
+impl<'a> PageProjection<'a> {
+    fn new(state: &'a PerpState) -> Self {
+        Self {
+            state,
+            orders: FxHashMap::default(),
+            sequence_orders: FxHashMap::default(),
+            bindings: FxHashMap::default(),
+            positions: FxHashMap::default(),
+        }
+    }
+
+    fn order(&mut self, order_id: OrderId) -> Option<ProjectedOrder> {
+        if let Some(order) = self.orders.get(&order_id) {
+            return Some(*order);
+        }
+        let order = self.state.orders.get(&order_id)?;
+        let projected = ProjectedOrder {
+            user: order.user,
+            instrument: order.instrument,
+            side: order.side,
+            volume: order.volume,
+            filled_volume: order.filled_volume,
+            reduce_only: order.reduce_only,
+            state: order.state,
+            pending_amend: order.pending_amend,
+            engine_sequence: order.engine_sequence,
+        };
+        self.orders.insert(order_id, projected);
+        Some(projected)
+    }
+
+    fn current_sequence_order(&self, target: TargetId, sequence: u64) -> Option<OrderId> {
+        if let Some(slot) = self.sequence_orders.get(&(target, sequence)) {
+            *slot
+        } else {
+            self.state.sequence_orders.get(&(target, sequence)).copied()
+        }
+    }
+
+    fn resolve_sequence(&self, target: TargetId, sequence: u64) -> Option<OrderId> {
+        if let Some(order_id) = self.current_sequence_order(target, sequence) {
+            return Some(order_id);
+        }
+        if let Some(slot) = self.bindings.get(&(target, sequence)) {
+            return *slot;
+        }
+        self.state
+            .bindings
+            .get(&(target, sequence))
+            .map(|binding| binding.order_id)
+    }
+
+    fn position_size(&mut self, user: UserId, instrument: InstrumentId) -> Fixed {
+        let key = (user, instrument);
+        if let Some(size) = self.positions.get(&key) {
+            return *size;
+        }
+        let size = self
+            .state
+            .positions
+            .get(&key)
+            .map_or(Fixed::ZERO, |position| position.size);
+        self.positions.insert(key, size);
+        size
+    }
+
+    /// Mirror the validation-relevant half of `apply_fill_to_order`: the
+    /// reduce-only position guard, cumulative filled-volume limit, order
+    /// state transition and position size change.
+    fn apply_fill(&mut self, order_id: OrderId, volume: Fixed) -> Result<(), PerpErrorCode> {
+        let snapshot = self.order(order_id).ok_or(PerpErrorCode::UnknownOrder)?;
+        let position = self.position_size(snapshot.user, snapshot.instrument);
+        if snapshot.reduce_only
+            && (position == Fixed::ZERO
+                || position.raw().signum() == snapshot.side.sign()
+                || volume > position.abs())
+        {
+            return Err(PerpErrorCode::InvalidOrder);
+        }
+        let new_filled = snapshot.filled_volume + volume;
+        if new_filled > snapshot.volume {
+            return Err(PerpErrorCode::InvalidOrder);
+        }
+        if !self.state.instruments.contains_key(&snapshot.instrument) {
+            return Err(PerpErrorCode::UnknownInstrument);
+        }
+        let was_terminal = snapshot.state.is_terminal();
+        let new_state = if new_filled >= snapshot.volume {
+            OrderState::Filled
+        } else if was_terminal {
+            snapshot.state
+        } else {
+            OrderState::PartiallyFilled
+        };
+        if let Some(stored) = self.orders.get_mut(&order_id) {
+            stored.filled_volume = new_filled;
+            stored.state = new_state;
+            if new_state == OrderState::Filled {
+                stored.pending_amend = None;
+            }
+        }
+        let signed = Fixed::from_raw(volume.raw() * snapshot.side.sign());
+        self.positions
+            .insert((snapshot.user, snapshot.instrument), position + signed);
+        Ok(())
+    }
+
+    fn terminate(&mut self, order_id: OrderId, state: OrderState) -> Result<(), PerpErrorCode> {
+        let order = self.order(order_id).ok_or(PerpErrorCode::UnknownOrder)?;
+        if order.state.is_terminal() {
+            return Err(PerpErrorCode::InvalidOrder);
+        }
+        if let Some(sequence) = order.engine_sequence {
+            let target = self
+                .state
+                .instruments
+                .get(&order.instrument)
+                .map_or(order.instrument as TargetId, |spec| spec.target);
+            self.sequence_orders.insert((target, sequence), None);
+        }
+        if let Some(stored) = self.orders.get_mut(&order_id) {
+            stored.state = state;
+            stored.pending_amend = None;
+        }
+        Ok(())
+    }
+
+    fn bind(&mut self, order_id: OrderId, sequence: u64) -> Result<(), PerpErrorCode> {
+        let order = self.order(order_id).ok_or(PerpErrorCode::UnknownOrder)?;
+        if order.state.is_terminal() {
+            return Err(PerpErrorCode::InvalidOrder);
+        }
+        let target = self
+            .state
+            .instruments
+            .get(&order.instrument)
+            .map(|spec| spec.target)
+            .ok_or(PerpErrorCode::UnknownInstrument)?;
+        if let Some(existing) = self.current_sequence_order(target, sequence)
+            && existing != order_id
+        {
+            return Err(PerpErrorCode::InvalidOrder);
+        }
+        let previous = order.engine_sequence;
+        if let Some(stored) = self.orders.get_mut(&order_id) {
+            stored.engine_sequence = Some(sequence);
+            if matches!(
+                stored.state,
+                OrderState::PendingSubmit | OrderState::Unknown
+            ) {
+                stored.state = OrderState::Open;
+            }
+        }
+        if let Some(previous) = previous
+            && previous != sequence
+        {
+            self.sequence_orders.insert((target, previous), None);
+        }
+        self.sequence_orders
+            .insert((target, sequence), Some(order_id));
+        self.record_binding(target, sequence, order_id);
+        Ok(())
+    }
+
+    fn record_binding(&mut self, target: TargetId, sequence: u64, order_id: OrderId) {
+        self.bindings.insert((target, sequence), Some(order_id));
+    }
+
+    fn apply_event(&mut self, target: TargetId, event: &PerpEvent) -> Result<(), PerpErrorCode> {
+        match event.kind {
+            PerpEventKind::Fill => {
+                let taker = self
+                    .resolve_sequence(target, event.order_sequence)
+                    .ok_or(PerpErrorCode::UnknownSequence)?;
+                let maker_sequence = event
+                    .counterparty_sequence
+                    .ok_or(PerpErrorCode::UnknownSequence)?;
+                let maker = self
+                    .resolve_sequence(target, maker_sequence)
+                    .ok_or(PerpErrorCode::UnknownSequence)?;
+                let taker_order = self.order(taker).ok_or(PerpErrorCode::UnknownOrder)?;
+                let maker_order = self.order(maker).ok_or(PerpErrorCode::UnknownOrder)?;
+                if taker_order.side != event.side {
+                    return Err(PerpErrorCode::InvalidOrder);
+                }
+                if event.price <= Fixed::ZERO
+                    || event.volume <= Fixed::ZERO
+                    || event.volume > taker_order.open_volume()
+                    || event.volume > maker_order.open_volume()
+                {
+                    return Err(PerpErrorCode::InvalidOrder);
+                }
+                // Apply taker then maker exactly as the real apply pass does,
+                // so cumulative in-page fills and shared positions are checked
+                // against the state each fill will actually see.
+                self.apply_fill(taker, event.volume)?;
+                self.apply_fill(maker, event.volume)?;
+            }
+            PerpEventKind::Rested => {
+                if let Some(order_id) = self.resolve_sequence(target, event.order_sequence)
+                    && let Some(order) = self.order(order_id)
+                    && !order.state.is_terminal()
+                    && order.filled_volume == Fixed::ZERO
+                    && let Some(stored) = self.orders.get_mut(&order_id)
+                {
+                    stored.state = OrderState::Open;
+                }
+            }
+            PerpEventKind::Cancelled | PerpEventKind::Expired => {
+                if let Some(order_id) = self.resolve_sequence(target, event.order_sequence)
+                    && let Some(order) = self.order(order_id)
+                    && !order.state.is_terminal()
+                {
+                    let state = match event.kind {
+                        PerpEventKind::Cancelled => OrderState::Cancelled,
+                        _ => OrderState::Expired,
+                    };
+                    self.terminate(order_id, state)?;
+                }
+            }
+            PerpEventKind::Rejected => {
+                if let Some(order_id) = self.resolve_sequence(target, event.order_sequence)
+                    && let Some(order) = self.order(order_id)
+                    && !order.state.is_terminal()
+                    && matches!(order.state, OrderState::PendingSubmit | OrderState::Unknown)
+                {
+                    self.terminate(order_id, OrderState::Rejected)?;
+                }
+            }
+            PerpEventKind::Triggered => {}
+            PerpEventKind::Amended => {
+                let previous_sequence = event.previous_sequence.unwrap_or(event.order_sequence);
+                let order_id = self
+                    .resolve_sequence(target, previous_sequence)
+                    .or_else(|| self.resolve_sequence(target, event.order_sequence));
+                let Some(order_id) = order_id else {
+                    return Ok(());
+                };
+                let Some(order) = self.order(order_id) else {
+                    return Ok(());
+                };
+                if !order.state.is_terminal() {
+                    if let Some(pending) = order.pending_amend
+                        && pending.new_price == event.price
+                        && pending.new_volume == event.volume
+                    {
+                        let volume_raw = order
+                            .filled_volume
+                            .raw()
+                            .checked_add(pending.new_volume.raw())
+                            .ok_or(PerpErrorCode::InvalidOrder)?;
+                        if let Some(stored) = self.orders.get_mut(&order_id) {
+                            stored.volume = Fixed::from_raw(volume_raw);
+                            stored.pending_amend = None;
+                        }
+                    }
+                    let current = self.order(order_id).ok_or(PerpErrorCode::UnknownOrder)?;
+                    if event.order_sequence != previous_sequence
+                        && current.engine_sequence != Some(event.order_sequence)
+                    {
+                        self.bind(order_id, event.order_sequence)?;
+                    }
+                } else if event.order_sequence != previous_sequence {
+                    self.record_binding(target, event.order_sequence, order_id);
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
 impl PerpState {
     pub fn seq(&self) -> u64 {
         self.seq
@@ -3208,58 +3512,29 @@ impl PerpState {
         seq: u64,
     ) -> Result<PerpOutcome, PerpErrorCode> {
         // Validate the page before mutating anything. A page is one Raft entry;
-        // a partial apply would leave the cursor ambiguous.
+        // a partial apply would leave the cursor ambiguous. The projection
+        // replays preceding in-page amend/fill/lifecycle effects so a fill is
+        // checked against the order state it will actually see in the apply
+        // pass (for example an `Amended` event that raises open volume ahead
+        // of a later fill of that order in the same page).
         let existing_cursor = self.engine_cursors.get(&(target, _engine_id)).copied();
         let mut skipped = 0u32;
-        for event in events {
-            let key = (target, event.event_id.log_index, event.event_id.ordinal);
-            if self.seen_fills.contains(&key)
-                || existing_cursor.is_some_and(|cursor| event.event_id <= cursor)
-            {
-                skipped += 1;
-                continue;
-            }
-            match event.kind {
-                PerpEventKind::Fill => {
-                    let taker = self
-                        .resolve_sequence(target, event.order_sequence)
-                        .ok_or(PerpErrorCode::UnknownSequence)?;
-                    let maker_sequence = event
-                        .counterparty_sequence
-                        .ok_or(PerpErrorCode::UnknownSequence)?;
-                    let maker = self
-                        .resolve_sequence(target, maker_sequence)
-                        .ok_or(PerpErrorCode::UnknownSequence)?;
-                    let taker_order = self.orders.get(&taker).ok_or(PerpErrorCode::UnknownOrder)?;
-                    let maker_order = self.orders.get(&maker).ok_or(PerpErrorCode::UnknownOrder)?;
-                    if taker_order.side != event.side {
-                        return Err(PerpErrorCode::InvalidOrder);
-                    }
-                    if event.price <= Fixed::ZERO
-                        || event.volume <= Fixed::ZERO
-                        || event.volume > taker_order.open_volume()
-                        || event.volume > maker_order.open_volume()
-                    {
-                        return Err(PerpErrorCode::InvalidOrder);
-                    }
+        {
+            let mut projection = PageProjection::new(self);
+            let mut seen_in_page: FxHashSet<FillKey> = FxHashSet::default();
+            let mut cursor = existing_cursor;
+            for event in events {
+                let key = (target, event.event_id.log_index, event.event_id.ordinal);
+                if self.seen_fills.contains(&key)
+                    || seen_in_page.contains(&key)
+                    || cursor.is_some_and(|cursor| event.event_id <= cursor)
+                {
+                    skipped += 1;
+                    continue;
                 }
-                PerpEventKind::Cancelled
-                | PerpEventKind::Rejected
-                | PerpEventKind::Expired
-                | PerpEventKind::Rested
-                | PerpEventKind::Triggered => {
-                    // An unbound lifecycle event belongs to an engine order
-                    // this ledger never tracked (for example an order placed
-                    // before a roll or a cancel for an already-evicted
-                    // sequence). It carries no postings; ignore it and advance
-                    // the cursor. A fill for an unbound sequence still blocks
-                    // above because it would change a position.
-                }
-                PerpEventKind::Amended => {
-                    // The previous or the new sequence may be the bound one;
-                    // an amend for a never-bound order carries no postings and
-                    // is ignored by the apply pass.
-                }
+                projection.apply_event(target, event)?;
+                seen_in_page.insert(key);
+                cursor = Some(event.event_id);
             }
         }
 

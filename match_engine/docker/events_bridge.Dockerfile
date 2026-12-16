@@ -29,6 +29,7 @@ RUN apt-get update \
 
 WORKDIR /src
 COPY match_engine ./match_engine
+COPY shared ./shared
 
 RUN cargo build --release --manifest-path match_engine/Cargo.toml --bin events_bridge
 

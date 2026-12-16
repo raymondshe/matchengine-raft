@@ -1,81 +1,41 @@
-//! Versioned postcard wire encoding for the perp-ledger gRPC payloads.
+//! Versioned postcard wire encoding for the perp-ledger ledger gRPC payloads.
 //!
-//! The perp ledger is its own schema. Perp wire/snapshot v8 is intentionally
-//! not interchangeable with the spot ledger's versions; the two services roll
+//! The perp ledger is its own schema. Wire v8 is intentionally
+//! not interchangeable with the other ledger versions; the services roll
 //! independently.
 
-use postcard::Error as PostcardError;
-use serde::Serialize;
-use serde::de::DeserializeOwned;
+use matchengine_ledger_kit::wire::WireCodec;
 
 use crate::types::PerpCommand;
 use crate::types::PerpResponse;
 
 pub const WIRE_VERSION: u8 = 8;
+pub type WireError = matchengine_ledger_kit::wire::WireError;
 
-#[derive(Debug)]
-pub enum WireError {
-    UnsupportedVersion(u8),
-    Decode(PostcardError),
-    Encode(PostcardError),
-}
-
-impl std::fmt::Display for WireError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Self::UnsupportedVersion(version) => {
-                write!(f, "unsupported perp-ledger wire version {version}")
-            }
-            Self::Decode(error) => write!(f, "perp-ledger wire decode: {error}"),
-            Self::Encode(error) => write!(f, "perp-ledger wire encode: {error}"),
-        }
-    }
-}
-
-impl std::error::Error for WireError {}
+const CODEC: WireCodec<WIRE_VERSION> = WireCodec::new("perp-ledger");
 
 pub fn encode_command(command: &PerpCommand, out: &mut Vec<u8>) -> Result<(), WireError> {
-    encode_with_version(command, out)
+    CODEC.encode_value(command, out)
 }
 
 pub fn decode_command(bytes: &[u8]) -> Result<PerpCommand, WireError> {
-    check_version(bytes)?;
-    postcard::from_bytes(&bytes[1..]).map_err(WireError::Decode)
+    CODEC.decode_value(bytes)
 }
 
 pub fn encode_response(response: &PerpResponse, out: &mut Vec<u8>) -> Result<(), WireError> {
-    encode_with_version(response, out)
+    CODEC.encode_value(response, out)
 }
 
 pub fn decode_response(bytes: &[u8]) -> Result<PerpResponse, WireError> {
-    check_version(bytes)?;
-    postcard::from_bytes(&bytes[1..]).map_err(WireError::Decode)
+    CODEC.decode_value(bytes)
 }
 
-fn check_version(bytes: &[u8]) -> Result<(), WireError> {
-    match bytes.first().copied() {
-        Some(WIRE_VERSION) => Ok(()),
-        Some(version) => Err(WireError::UnsupportedVersion(version)),
-        None => Err(WireError::Decode(PostcardError::DeserializeUnexpectedEnd)),
-    }
+pub fn encode_value<T: serde::Serialize>(value: &T, out: &mut Vec<u8>) -> Result<(), WireError> {
+    CODEC.encode_value(value, out)
 }
 
-pub fn encode_value<T: Serialize>(value: &T, out: &mut Vec<u8>) -> Result<(), WireError> {
-    encode_with_version(value, out)
-}
-
-fn encode_with_version<T: Serialize>(value: &T, out: &mut Vec<u8>) -> Result<(), WireError> {
-    out.clear();
-    out.push(WIRE_VERSION);
-    let buffer = std::mem::take(out);
-    let buffer = postcard::to_extend(value, buffer).map_err(WireError::Encode)?;
-    *out = buffer;
-    Ok(())
-}
-
-pub fn decode_value<T: DeserializeOwned>(bytes: &[u8]) -> Result<T, WireError> {
-    check_version(bytes)?;
-    postcard::from_bytes(&bytes[1..]).map_err(WireError::Decode)
+pub fn decode_value<T: serde::de::DeserializeOwned>(bytes: &[u8]) -> Result<T, WireError> {
+    CODEC.decode_value(bytes)
 }
 
 #[cfg(test)]
@@ -106,7 +66,7 @@ mod tests {
         bytes[0] = 99;
         assert!(matches!(
             decode_command(&bytes),
-            Err(WireError::UnsupportedVersion(99))
+            Err(WireError::UnsupportedVersion { version: 99, .. })
         ));
     }
 }

@@ -12,8 +12,6 @@ use std::sync::Mutex;
 use std::sync::atomic::Ordering;
 use std::time::Duration;
 use std::time::Instant;
-use std::time::SystemTime;
-use std::time::UNIX_EPOCH;
 
 use actix_web::HttpRequest;
 use actix_web::HttpResponse;
@@ -1034,21 +1032,15 @@ async fn collect_node_snapshot(app: &MatchEngineApp) -> NodeSnapshot {
 }
 
 fn action_headers_ok(request: &HttpRequest) -> bool {
-    if request.headers().get(ACTION_HEADER).is_none() {
-        return false;
-    }
-    if let Some(origin) = request.headers().get("origin") {
-        let origin = origin.to_str().unwrap_or_default();
-        let origin_host = origin
-            .split_once("://")
-            .map(|(_, rest)| rest.split('/').next().unwrap_or(rest))
-            .unwrap_or(origin);
-        let host = request.connection_info().host().to_string();
-        if origin_host != host {
-            return false;
-        }
-    }
-    true
+    let origin = request
+        .headers()
+        .get("origin")
+        .map(|value| value.to_str().unwrap_or_default());
+    matchengine_service::action_headers_ok(
+        request.headers().get(ACTION_HEADER).is_some(),
+        origin,
+        request.connection_info().host(),
+    )
 }
 
 fn action_error(status: StatusCode, message: impl Into<String>) -> HttpResponse {
@@ -1068,12 +1060,7 @@ fn asset(content_type: &'static str, body: &'static str) -> HttpResponse {
         .body(body)
 }
 
-fn now_ms() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|duration| duration.as_millis() as u64)
-        .unwrap_or_default()
-}
+use matchengine_service::now_ms;
 
 /// Counts distinct adjacent prices in an ordered map iterator.
 ///

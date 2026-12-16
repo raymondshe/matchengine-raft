@@ -25,7 +25,7 @@
 # 引擎 + supervisor，同时打开两种行情出口 feature。
 docker build --platform linux/arm64 -f match_engine/docker/k8s.Dockerfile \
   --build-arg CARGO_FEATURES="market-data-nats market-data-aeron" \
-  -t matchengine-raft:k8s-nats-arm64-v2 match_engine
+  -t matchengine-raft:k8s-nats-arm64-v2 .
 
 # 管理 API 和 operator 共用一个镜像；已检入的 manifest 使用此 tag。
 docker build -f k8s_control_plane/Dockerfile \
@@ -464,7 +464,7 @@ Raft 端口始终是 `httpPort + 1000`。一个 `SymbolShard` 是四个 Pod。Su
 
 ```sh
 # 引擎 + supervisor（修改 match_engine/web/console/ 后必须重建）
-docker build -f match_engine/docker/k8s.Dockerfile -t matchengine-raft:k8s-nonroot match_engine
+docker build -f match_engine/docker/k8s.Dockerfile -t matchengine-raft:k8s-nonroot .
 
 # Manager API + 内嵌 GUI
 docker build -f k8s_control_plane/Dockerfile \

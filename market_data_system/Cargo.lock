@@ -1773,6 +1773,7 @@ dependencies = [
  "ctrlc",
  "futures-util",
  "matchengine-raft",
+ "matchengine-service",
  "reqwest",
  "rusteron-client",
  "rusteron-media-driver",
@@ -1798,6 +1799,7 @@ dependencies = [
  "futures",
  "i256",
  "libc",
+ "matchengine-service",
  "openraft",
  "openraft-legacy",
  "openraft-rt",
@@ -1817,6 +1819,17 @@ dependencies = [
  "tonic-prost-build",
  "tracing",
  "tracing-subscriber",
+]
+
+[[package]]
+name = "matchengine-service"
+version = "0.0.16"
+dependencies = [
+ "reqwest",
+ "serde",
+ "serde_json",
+ "tokio",
+ "tracing",
 ]
 
 [[package]]

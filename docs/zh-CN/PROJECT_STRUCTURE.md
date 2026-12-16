@@ -1,9 +1,12 @@
 # 项目结构
 
-仓库由八个同级项目组成：其中七个是 Rust crate，各自带 `Cargo.toml`、锁文件和 README；`trading_terminal/` 是独立的 React/TS 前端，使用自己的 Vite 构建，不依赖 Rust。跨项目的文档、脚本和 Dockerfile 保留在仓库根目录。
+仓库由八个同级项目以及轻量的 `shared/` 库工作区组成：七个服务 crate 各自带 `Cargo.toml`、锁文件和 README；`shared/` 是包含两个 crate 的 Cargo 工作区（`matchengine-service` 与 `matchengine-ledger-kit`），有自己的 `Cargo.lock`；`trading_terminal/` 是独立的 React/TS 前端，使用自己的 Vite 构建，不依赖 Rust。跨项目的文档、脚本和 Dockerfile 保留在仓库根目录。
 
 ```text
 .
+├── shared/                       # 轻量共享 Rust 库工作区（独立 Cargo.toml 与锁文件）
+│   ├── service/                  # matchengine-service：Kubernetes Lease、生命周期/now_ms/SIGTERM、action header 防护
+│   └── ledger-kit/               # matchengine-ledger-kit：wire 编码、Raft gRPC 传输、submit 合批、桥状态机、Raft proto
 ├── match_engine/                 # Raft 复制撮合引擎
 │   ├── Cargo.toml
 │   ├── src/                      # 引擎、订单簿、存储、网络、行情
@@ -103,4 +106,4 @@ src/
 
 ## 共享组件
 
-这些 crate 已共享通用的 `LogStore<C>`、`StorageConfig`、领域类型和行情 wire 格式，但 Raft gRPC 传输、控制台 schema、Kubernetes `Lease` 客户端和领导者感知客户端仍有拷贝。`docs/SHARED_COMPONENTS.md` 盘点重复、衡量构建成本并提出抽取顺序（`matchengine-types`、service kit、client kit、Raft kit、test kit）。
+服务共享引擎的通用 `LogStore<C>`、`StorageConfig`、领域类型和行情 wire 格式，并共享 `shared/` 中的两个轻量路径依赖 crate：`matchengine-service`（Kubernetes `Lease`、生命周期/SIGTERM 关闭、`now_ms`、action header 防护）与 `matchengine-ledger-kit`（版本化 wire 编码、保持各产品 proto 包名不变的通用 Raft gRPC 传输、submit 合批、redirect/bootstrap 辅助以及抵押桥 worker 状态机/CLI 辅助）。每个账本仍保留自己的命令/响应 schema、wire 版本、snapshot 版本和发布节奏。`docs/SHARED_COMPONENTS.md` 记录当前布局、已抽取内容以及仍保留在产品内或延后的部分（控制台 schema、snapshot framing、leader-aware 客户端、types/market-data-wire/testkit crate、根工作区）。

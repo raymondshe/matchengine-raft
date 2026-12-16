@@ -340,7 +340,7 @@ where
     let stop = lease.as_ref().map(|runtime| runtime.stop.clone());
     ingestor
         .run_until(async move {
-            let _ = tokio::signal::ctrl_c().await;
+            matchengine_service::shutdown_signal().await;
             if let Some(stop) = stop {
                 let _ = stop.send(true);
             }

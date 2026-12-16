@@ -24,7 +24,11 @@ import {
   type OptionStateView,
 } from "../../lib/options";
 import { percent } from "../../lib/optionFormat";
-import { optionCloseSeed, parseOptionDeepLink } from "../../lib/optionTicket";
+import {
+  deepLinkedOptionRow,
+  optionCloseSeed,
+  parseOptionDeepLink,
+} from "../../lib/optionTicket";
 import { listedOptionTarget, riskPhaseAllowed } from "../../lib/optionLifecycle";
 import { displayForOptionContract } from "../../lib/symbolFormat";
 import type { DeskTarget } from "../../lib/types";
@@ -270,19 +274,36 @@ export function OptionsPage({ targets, ready, catalogError = null, userId }: Pro
     selection === null
       ? null
       : activeChainRows.find((row) => row.contract === selection.contract) ?? null;
+  const deepLinkTarget = useMemo(() => {
+    if (deepLink.contract === null) return null;
+    return (
+      targetsForUnderlying.find(
+        (target) =>
+          target.options_contract === deepLink.contract &&
+          (deepLink.expiry === null ||
+            deepLink.expiry === "all" ||
+            target.options_expiry_ts === deepLink.expiry),
+      ) ?? null
+    );
+  }, [targetsForUnderlying, deepLink.contract, deepLink.expiry]);
   const selectedTarget = useMemo(() => {
     // Resolve by contract id, not by the visible chain row: a deep strike can
     // be absent from the pricer chain while the user still holds a position.
     // The deep link seeds the first render so the ledger-wide overview is
-    // addressed by the selected contract instead of the family's first one.
-    const contract = selection?.contract ?? deepLink.contract ?? undefined;
-    if (contract === undefined) return source;
-    return (
-      targetsForUnderlying.find(
-        (target) => target.options_contract === contract,
-      ) ?? source
-    );
-  }, [selection?.contract, deepLink.contract, targetsForUnderlying, source]);
+    // addressed by the selected contract instead of the family's first one;
+    // a contract from another expiry must not override an explicit URL expiry.
+    const contract = selection?.contract;
+    if (contract !== undefined) {
+      return (
+        targetsForUnderlying.find(
+          (target) => target.options_contract === contract,
+        ) ??
+        deepLinkTarget ??
+        source
+      );
+    }
+    return deepLinkTarget ?? source;
+  }, [selection?.contract, deepLinkTarget, targetsForUnderlying, source]);
 
   // The selected BFF target carries the LiveContract phase/revision. A
   // close-only/settling family is visible before the per-contract ledger read
@@ -394,9 +415,11 @@ export function OptionsPage({ targets, ready, catalogError = null, userId }: Pro
   // falls back to the new nearest row.
   useEffect(() => {
     if (activeChainRows.length === 0 || selectedRow) return;
-    const fromUrl = urlContract.current === null
-      ? null
-      : activeChainRows.find((row) => row.contract === urlContract.current) ?? null;
+    const fromUrl = deepLinkedOptionRow(
+      activeChainRows,
+      urlContract.current,
+      deepLink.expiry,
+    );
     urlContract.current = null;
     const row = fromUrl ?? nearestRow(activeChainRows, activeExpiry, underlyingPriceNum);
     if (!row) return;

@@ -18,6 +18,7 @@ RUN apt-get update \
 
 WORKDIR /src
 COPY match_engine ./match_engine
+COPY shared ./shared
 COPY market_data_system ./market_data_system
 
 RUN cargo build --release --manifest-path market_data_system/Cargo.toml

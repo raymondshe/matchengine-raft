@@ -987,21 +987,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 }
 
 async fn wait_for_shutdown_signal() -> Result<(), Box<dyn std::error::Error>> {
-    #[cfg(unix)]
-    {
-        let mut sigterm =
-            tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
-        tokio::select! {
-            result = tokio::signal::ctrl_c() => result?,
-            _ = sigterm.recv() => {}
-        }
-        Ok(())
-    }
-    #[cfg(not(unix))]
-    {
-        tokio::signal::ctrl_c().await?;
-        Ok(())
-    }
+    matchengine_service::shutdown_signal_io().await?;
+    Ok(())
 }
 
 #[cfg(feature = "aeron")]

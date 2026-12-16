@@ -71,29 +71,6 @@ pub use crate::types::OptionCommand as LedgerCommand;
 pub use crate::types::OptionOutcome as LedgerOutcome;
 pub use crate::types::OptionResponse as LedgerResponse;
 
-/// Resolves on SIGINT or SIGTERM, so an options binary running as PID 1 drains
-/// on a Kubernetes roll instead of waiting for the 30 s grace period.
-pub async fn shutdown_signal() {
-    #[cfg(unix)]
-    {
-        use tokio::signal::unix::SignalKind;
-        use tokio::signal::unix::signal;
-
-        match signal(SignalKind::terminate()) {
-            Ok(mut terminate) => {
-                tokio::select! {
-                    _ = tokio::signal::ctrl_c() => {}
-                    _ = terminate.recv() => {}
-                }
-            }
-            Err(error) => {
-                tracing::warn!(%error, "SIGTERM handler unavailable; waiting for SIGINT");
-                let _ = tokio::signal::ctrl_c().await;
-            }
-        }
-    }
-    #[cfg(not(unix))]
-    {
-        let _ = tokio::signal::ctrl_c().await;
-    }
-}
+/// Resolves on SIGINT or SIGTERM, so a binary running as PID 1 drains on
+/// a Kubernetes roll instead of waiting for the 30 s grace period.
+pub use matchengine_service::shutdown_signal;

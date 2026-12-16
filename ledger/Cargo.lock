@@ -1600,7 +1600,9 @@ dependencies = [
  "crc32fast",
  "futures",
  "libc",
+ "matchengine-ledger-kit",
  "matchengine-raft",
+ "matchengine-service",
  "openraft",
  "openraft-legacy",
  "openraft-rt",
@@ -1622,6 +1624,30 @@ dependencies = [
 ]
 
 [[package]]
+name = "matchengine-ledger-kit"
+version = "0.0.16"
+dependencies = [
+ "anyhow",
+ "async-stream",
+ "async-trait",
+ "futures",
+ "matchengine-service",
+ "openraft",
+ "openraft-legacy",
+ "postcard",
+ "prost",
+ "protoc-bin-vendored",
+ "serde",
+ "serde_json",
+ "tokio",
+ "tokio-stream",
+ "tonic",
+ "tonic-prost",
+ "tonic-prost-build",
+ "tracing",
+]
+
+[[package]]
 name = "matchengine-raft"
 version = "0.0.16"
 dependencies = [
@@ -1634,6 +1660,7 @@ dependencies = [
  "futures",
  "i256",
  "libc",
+ "matchengine-service",
  "openraft",
  "openraft-legacy",
  "openraft-rt",
@@ -1653,6 +1680,17 @@ dependencies = [
  "tonic-prost-build",
  "tracing",
  "tracing-subscriber",
+]
+
+[[package]]
+name = "matchengine-service"
+version = "0.0.16"
+dependencies = [
+ "reqwest",
+ "serde",
+ "serde_json",
+ "tokio",
+ "tracing",
 ]
 
 [[package]]

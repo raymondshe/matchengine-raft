@@ -1911,6 +1911,167 @@ fn fill_on_superseded_sequence_applies_before_amend_confirms() {
 }
 
 #[test]
+fn amended_event_in_one_page_lets_a_later_maker_fill_exceed_the_prior_open_volume() {
+    let mut state = two_user_state();
+    // Maker: partially filled Sell 2 -> filled 1, then a pending amend raises
+    // the remaining open volume from 1 to 2.
+    assert!(
+        state
+            .apply(&place(100, 7, OrderSide::Sell, 100, 2, 10, false, 101, 20))
+            .is_ok()
+    );
+    assert!(state.apply(&bind(100, 1)).is_ok());
+    // First taker fills 1 of the maker.
+    assert!(
+        state
+            .apply(&place(200, 8, OrderSide::Buy, 100, 1, 10, false, 201, 10))
+            .is_ok()
+    );
+    assert!(state.apply(&bind(200, 2)).is_ok());
+    assert!(
+        state
+            .apply(&PerpCommand::ApplyPerpEvents {
+                target: 1,
+                engine_id: 1,
+                events: std::sync::Arc::new(vec![fill(1, 2, 1, OrderSide::Buy, 100, 1)]),
+            })
+            .is_ok()
+    );
+    assert_eq!(
+        state.order(100).unwrap().filled_volume,
+        Fixed::from_units(1)
+    );
+    assert_eq!(
+        state.order(100).unwrap().open_volume(),
+        Fixed::from_units(1)
+    );
+
+    assert!(
+        state
+            .apply(&PerpCommand::AmendPerpIntent {
+                order_id: 100,
+                new_price: Fixed::from_units(100),
+                new_volume: Fixed::from_units(2),
+                new_hold_amount: Fixed::from_units(20),
+            })
+            .is_ok()
+    );
+    assert!(
+        state
+            .apply(&PerpCommand::AckAmendDispatch { order_id: 100 })
+            .is_ok()
+    );
+    // The dispatcher records the new engine sequence before the ingestor
+    // consumes the Amended event, leaving the order pending confirmation.
+    assert!(state.apply(&bind(100, 3)).is_ok());
+    assert!(state.order(100).unwrap().pending_amend.is_some());
+    assert_eq!(state.order(100).unwrap().engine_sequence, Some(3));
+
+    // Second taker takes the post-amend remaining volume of 2 in one fill.
+    assert!(
+        state
+            .apply(&place(201, 8, OrderSide::Buy, 100, 2, 10, false, 202, 20))
+            .is_ok()
+    );
+    assert!(state.apply(&bind(201, 4)).is_ok());
+
+    let amended = PerpEvent {
+        event_id: EventId {
+            log_index: 2,
+            ordinal: 0,
+        },
+        kind: PerpEventKind::Amended,
+        order_sequence: 3,
+        counterparty_sequence: None,
+        previous_sequence: Some(1),
+        side: OrderSide::Sell,
+        price: Fixed::from_units(100),
+        volume: Fixed::from_units(2),
+        notional: Fixed::ZERO,
+        taker_fee: Fixed::ZERO,
+        maker_fee: Fixed::ZERO,
+    };
+    let response = state.apply(&PerpCommand::ApplyPerpEvents {
+        target: 1,
+        engine_id: 1,
+        events: std::sync::Arc::new(vec![amended, fill(3, 4, 3, OrderSide::Buy, 100, 2)]),
+    });
+    assert!(
+        matches!(
+            response.outcome,
+            PerpOutcome::Ingested {
+                applied: 2,
+                skipped: 0,
+                ..
+            }
+        ),
+        "{response:?}"
+    );
+    let maker = state.order(100).unwrap();
+    assert_eq!(maker.volume, Fixed::from_units(3));
+    assert_eq!(maker.filled_volume, Fixed::from_units(3));
+    assert_eq!(maker.state, OrderState::Filled);
+    assert!(maker.pending_amend.is_none());
+    assert_eq!(maker.engine_sequence, Some(3));
+    let taker = state.order(201).unwrap();
+    assert_eq!(taker.filled_volume, Fixed::from_units(2));
+    assert_eq!(taker.state, OrderState::Filled);
+    assert_eq!(
+        state.position_view(7, 1).unwrap().position.size,
+        -Fixed::from_units(3)
+    );
+    assert_eq!(
+        state.position_view(8, 1).unwrap().position.size,
+        Fixed::from_units(3)
+    );
+    state.validate().unwrap();
+}
+
+#[test]
+fn cumulative_in_page_overfills_are_rejected_before_any_state_changes() {
+    let mut state = two_user_state();
+    assert!(
+        state
+            .apply(&place(100, 7, OrderSide::Buy, 100, 2, 10, false, 101, 20))
+            .is_ok()
+    );
+    assert!(
+        state
+            .apply(&place(200, 8, OrderSide::Sell, 100, 2, 10, false, 201, 20))
+            .is_ok()
+    );
+    assert!(state.apply(&bind(100, 1)).is_ok());
+    assert!(state.apply(&bind(200, 2)).is_ok());
+
+    // Each fill alone fits the initial open volume, but together they exceed
+    // it. The page must fail validation without applying the first fill.
+    let response = state.apply(&PerpCommand::ApplyPerpEvents {
+        target: 1,
+        engine_id: 1,
+        events: std::sync::Arc::new(vec![
+            fill(1, 1, 2, OrderSide::Buy, 100, 1),
+            fill(2, 1, 2, OrderSide::Buy, 100, 2),
+        ]),
+    });
+    assert!(
+        matches!(
+            response.outcome,
+            PerpOutcome::Rejected {
+                code: PerpErrorCode::InvalidOrder
+            }
+        ),
+        "{response:?}"
+    );
+    assert_eq!(state.order(100).unwrap().filled_volume, Fixed::ZERO);
+    assert_eq!(state.order(100).unwrap().state, OrderState::Open);
+    assert_eq!(state.order(200).unwrap().filled_volume, Fixed::ZERO);
+    assert!(state.position_view(7, 1).is_none());
+    assert!(state.position_view(8, 1).is_none());
+    assert!(state.engine_cursors.is_empty());
+    state.validate().unwrap();
+}
+
+#[test]
 fn cross_cell_postings_resolve_a_superseded_sequence() {
     let mut state = two_user_state();
     assert!(

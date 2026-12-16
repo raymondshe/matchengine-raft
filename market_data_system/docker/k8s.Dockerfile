@@ -32,6 +32,7 @@ RUN rustup component add rustfmt
 
 WORKDIR /src
 COPY match_engine ./match_engine
+COPY shared ./shared
 COPY market_data_system ./market_data_system
 
 RUN cargo build --release \

@@ -1,7 +1,7 @@
 // Pure option-ticket helpers shared by the chain page and its tests.
 
 import { decimalParts } from "./decimal";
-import type { OptionSide } from "./options";
+import type { OptionChainRow, OptionSide } from "./options";
 
 export interface OptionDeepLink {
   underlying: string | null;
@@ -29,6 +29,27 @@ export function parseOptionDeepLink(search: string): OptionDeepLink {
     contract: positiveNumber(params.get("contract")),
     tab: params.get("tab"),
   };
+}
+
+/**
+ * Resolve the contract named by a deep link without letting a cross-expiry
+ * contract silently override an explicit `expiry` query parameter. A null
+ * result leaves the page free to select the nearest row for the requested
+ * expiry.
+ */
+export function deepLinkedOptionRow(
+  rows: readonly OptionChainRow[],
+  contract: number | null,
+  expiry: number | "all" | null,
+): OptionChainRow | null {
+  if (contract === null) return null;
+  return (
+    rows.find(
+      (row) =>
+        row.contract === contract &&
+        (expiry === null || expiry === "all" || row.expiryTs === expiry),
+    ) ?? null
+  );
 }
 
 /**

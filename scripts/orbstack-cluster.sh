@@ -279,7 +279,7 @@ build_runtime_image() {
     if [ "$BUILD" = always ] || ! docker image inspect "$IMAGE" >/dev/null 2>&1; then
         echo "building $IMAGE from match_engine/docker/linux.Dockerfile"
         DOCKER_BUILDKIT=${DOCKER_BUILDKIT:-1} \
-            docker build -f match_engine/docker/linux.Dockerfile -t "$IMAGE" match_engine
+            docker build -f match_engine/docker/linux.Dockerfile -t "$IMAGE" .
     fi
 }
 
@@ -292,7 +292,7 @@ build_builder_image() {
     if [ "$BUILD" = always ] || ! docker image inspect "$BUILDER_IMAGE" >/dev/null 2>&1; then
         echo "building $BUILDER_IMAGE from match_engine/docker/linux.Dockerfile"
         DOCKER_BUILDKIT=${DOCKER_BUILDKIT:-1} \
-            docker build -f match_engine/docker/linux.Dockerfile --target toolchain -t "$BUILDER_IMAGE" match_engine
+            docker build -f match_engine/docker/linux.Dockerfile --target toolchain -t "$BUILDER_IMAGE" .
     fi
 }
 

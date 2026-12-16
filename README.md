@@ -451,6 +451,8 @@ order intent type and risk model, not in the matching/market-data/operations fou
 | [`liquidity-rs`](https://github.com/raymondshe/liquidity-rs) | Liquidity solution for the spot, perpetual and options markets | All three | [Liquidity](https://github.com/raymondshe/liquidity-rs#readme) |
 | [`k8s_control_plane/`](./k8s_control_plane/README.md) | CRDs, Lease-elected operator, rendering/rollouts, `LedgerService`, `PerpLedgerService`, `OptionLedgerService`, market data, order systems, terminal and signed backups | All three | [Control plane](./k8s_control_plane/README.md) |
 | [`match_engine::store`](./docs/STORAGE.md) | Segmented WAL, atomic snapshots, recovery and the portable backup/verify/restore bundle with service state digests | Engine and all three ledger services | [Storage](./docs/STORAGE.md) · [Backup drill](./docs/RAFT_BACKUP_RESTORE.md) |
+| [`shared/service/`](./shared/service/) | `matchengine-service`: Kubernetes `Lease` client/manager, SIGTERM/Ctrl-C drain, `now_ms` and the Origin/action-header guard | Engine, all three ledgers, order desk and market-data service | [Shared components](./docs/SHARED_COMPONENTS.md) |
+| [`shared/ledger-kit/`](./shared/ledger-kit/) | `matchengine-ledger-kit`: versioned wire framing, generic Raft gRPC transport (unchanged per-product proto packages), submit coalescer, redirect/bootstrap helpers and collateral-bridge state machine | All three ledger crates | [Shared components](./docs/SHARED_COMPONENTS.md) |
 
 ### Matching engine
 

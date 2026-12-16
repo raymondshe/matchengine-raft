@@ -6,6 +6,26 @@
 
 // ---------- market data: /info and /ready ----------
 
+export interface MdOptionContract {
+  expiry_ts?: number;
+  strike?: string;
+  right?: string;
+  underlying?: string;
+  chain_revision?: number;
+  multiplier?: string;
+  phase?: string;
+  settlement_style?: string;
+}
+
+export interface MdRegistration {
+  registration_id?: string;
+  family?: string;
+  product?: string;
+  cell?: string;
+  transport?: string;
+  contract?: MdOptionContract | null;
+}
+
 export interface SymbolInfo {
   symbol: string;
   symbol_id: number;
@@ -17,6 +37,8 @@ export interface SymbolInfo {
   /** Base/contract quantity precision when the registration carries it. */
   quantity_decimals?: number | null;
   quantity_step?: string | null;
+  /** Runtime discovery metadata for a dynamically registered option. */
+  registration?: MdRegistration | null;
 }
 
 export interface MdInfo {

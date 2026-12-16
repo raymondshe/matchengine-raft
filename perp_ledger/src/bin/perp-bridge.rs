@@ -5,16 +5,14 @@
 //! durable transfer record; `run` processes pending records; `reconcile`
 //! compares the spot escrow with perp user liabilities.
 
-use std::time::Duration;
-
 use anyhow::Context;
 use anyhow::Result;
 use clap::Parser;
 use clap::Subcommand;
-use matchengine_perp_ledger::bridge::BridgeWorker;
-use matchengine_perp_ledger::bridge::now_ms;
+use matchengine_ledger::client::LedgerClient;
+use matchengine_ledger_kit::bridge_cli;
+use matchengine_ledger_kit::bridge_cli::BridgeRunConfig;
 use matchengine_perp_ledger::client::PerpLedgerClient;
-use matchengine_perp_ledger::types::BridgeDirection;
 use matchengine_perp_ledger::types::asset_id;
 use matchengine_raft::order_book::Fixed;
 
@@ -93,48 +91,39 @@ async fn main() -> Result<()> {
         .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info"));
     let _ = tracing_subscriber::fmt().with_env_filter(filter).try_init();
     let opt = Opt::parse();
-    let asset = parse_asset(&opt.asset);
+    let asset = bridge_cli::parse_asset(&opt.asset, asset_id);
+    let config = BridgeRunConfig {
+        product_addr: opt.perp_addr.clone(),
+        spot_addr: opt.spot_addr.clone(),
+        escrow_user: opt.escrow_user,
+        asset,
+        poll_ms: opt.poll_ms,
+        limit: opt.limit,
+        reconcile_ms: opt.reconcile_ms,
+        stuck_ms: opt.stuck_ms,
+    };
     match &opt.command {
         Command::Run => {
-            let mut worker =
-                BridgeWorker::connect(&opt.perp_addr, &opt.spot_addr, opt.escrow_user, asset)
-                    .await?
-                    .with_poll(Duration::from_millis(opt.poll_ms))
-                    .with_limit(opt.limit)
-                    .with_reconcile_interval(Duration::from_millis(opt.reconcile_ms))
-                    .with_stuck_after(Duration::from_millis(opt.stuck_ms));
-            println!(
-                "perp bridge: perp={} spot={} escrow_user={} asset={}",
-                opt.perp_addr, opt.spot_addr, opt.escrow_user, asset
-            );
-            worker
-                .run_until(async {
-                    matchengine_perp_ledger::shutdown_signal().await;
-                })
-                .await;
-            let stats = worker.stats();
-            println!(
-                "perp bridge stopped: steps={} completed={} failed={} failures={} reconciliations={} stuck={}",
-                stats.steps,
-                stats.completed,
-                stats.failed,
-                stats.failures,
-                stats.reconciliations,
-                stats.stuck
-            );
+            bridge_cli::run_bridge::<PerpLedgerClient, LedgerClient>(&config).await?;
+        }
+        Command::Reconcile => {
+            bridge_cli::reconcile_bridge::<PerpLedgerClient, LedgerClient>(&config).await?;
         }
         Command::Deposit {
             transfer_id,
             user,
             amount,
         } => {
-            begin(
-                &opt,
+            let amount: Fixed = amount
+                .parse()
+                .with_context(|| format!("parse amount {amount:?}"))?;
+            bridge_cli::begin_bridge::<PerpLedgerClient>(
+                &opt.perp_addr,
                 asset,
                 *transfer_id,
                 *user,
                 amount,
-                BridgeDirection::Deposit,
+                true,
             )
             .await?;
         }
@@ -143,86 +132,25 @@ async fn main() -> Result<()> {
             user,
             amount,
         } => {
-            begin(
-                &opt,
+            let amount: Fixed = amount
+                .parse()
+                .with_context(|| format!("parse amount {amount:?}"))?;
+            bridge_cli::begin_bridge::<PerpLedgerClient>(
+                &opt.perp_addr,
                 asset,
                 *transfer_id,
                 *user,
                 amount,
-                BridgeDirection::Withdraw,
+                false,
             )
             .await?;
         }
         Command::Status { transfer_id } => {
-            let client = perp(&opt)?;
-            let transfer = client.bridge_transfer(*transfer_id).await?;
-            println!("{}", serde_json::to_string_pretty(&transfer)?);
+            bridge_cli::status_bridge::<PerpLedgerClient>(&opt.perp_addr, *transfer_id).await?;
         }
         Command::List { state, limit } => {
-            let client = perp(&opt)?;
-            let transfers = client.bridge_transfers(state, *limit).await?;
-            println!("{}", serde_json::to_string_pretty(&transfers)?);
-        }
-        Command::Reconcile => {
-            let mut worker =
-                BridgeWorker::connect(&opt.perp_addr, &opt.spot_addr, opt.escrow_user, asset)
-                    .await?
-                    .with_limit(opt.limit)
-                    .with_stuck_after(Duration::from_millis(opt.stuck_ms));
-            let reconcile = worker.reconcile().await?;
-            println!(
-                "reconcile: spot_escrow={} liability={} backed={} pending={} failed={} stuck={}",
-                reconcile.spot_escrow,
-                reconcile.liability,
-                reconcile.backed,
-                reconcile.pending,
-                reconcile.failed,
-                reconcile.stuck
-            );
+            bridge_cli::list_bridge::<PerpLedgerClient>(&opt.perp_addr, state, *limit).await?;
         }
     }
-    Ok(())
-}
-
-fn parse_asset(value: &str) -> u32 {
-    if !value.is_empty() && value.chars().all(|character| character.is_ascii_digit()) {
-        value.parse().unwrap_or_else(|_| asset_id(value))
-    } else {
-        asset_id(value)
-    }
-}
-
-fn perp(opt: &Opt) -> Result<PerpLedgerClient> {
-    PerpLedgerClient::connect_lazy_uri(&opt.perp_addr)
-        .with_context(|| format!("connect perp ledger {}", opt.perp_addr))
-}
-
-async fn begin(
-    opt: &Opt,
-    asset: u32,
-    transfer_id: u128,
-    user: u64,
-    amount: &str,
-    direction: BridgeDirection,
-) -> Result<()> {
-    let amount: Fixed = amount
-        .parse()
-        .with_context(|| format!("parse amount {amount:?}"))?;
-    let client = perp(opt)?;
-    let response = client
-        .begin_bridge_transfer(transfer_id, user, asset, amount, direction, now_ms())
-        .await?;
-    if let matchengine_perp_ledger::types::PerpOutcome::Rejected { code } = response.outcome {
-        anyhow::bail!("{}", code.as_str());
-    }
-    println!(
-        "{} transfer {} for user {} asset {} amount {} created at seq {}",
-        direction.as_str(),
-        transfer_id,
-        user,
-        asset,
-        amount,
-        response.seq
-    );
     Ok(())
 }

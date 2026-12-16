@@ -6,7 +6,9 @@
 // supports the BFF's Binance-compatible `/eapi/v1/depth|trades|klines` reads.
 // Both paths return the same normalized shapes.
 
-import type { DeskTarget, MdInfo } from "./types";
+import { decimalParts } from "./decimal";
+import type { OptionChainRow, OptionContract } from "./options";
+import type { DeskTarget, MdInfo, MdOptionContract, SymbolInfo } from "./types";
 
 const TIMEOUT_MS = 8000;
 
@@ -47,6 +49,161 @@ export function loadMarketDataInfo(): Promise<MarketDataProbe | null> {
 /** Feed symbol for a target. Hand-written targets default to the target id. */
 export function marketDataSymbol(target: DeskTarget): string {
   return target.market_data_symbol?.trim() || target.id;
+}
+
+/** Identity of the selected option contract used to resolve its feed topic. */
+export interface OptionFeedIdentity {
+  /** Options-ledger contract id (NOT the market-data symbol_id). */
+  contractId: number;
+  symbol?: string;
+  expiryTs?: number;
+  strike?: string;
+  right?: string;
+  underlying?: string;
+}
+
+export function optionFeedIdentity(
+  target: DeskTarget | null,
+  contract: OptionContract | null,
+  row: OptionChainRow | null,
+): OptionFeedIdentity {
+  const symbol =
+    contract?.symbol?.trim() ||
+    row?.symbol?.trim() ||
+    target?.options_symbol?.trim() ||
+    "";
+  return {
+    contractId:
+      target?.options_contract ?? contract?.contractId ?? row?.contract ?? 0,
+    symbol,
+    expiryTs:
+      contract?.expiryTs ?? row?.expiryTs ?? target?.options_expiry_ts ?? undefined,
+    strike:
+      contract?.strike ?? row?.strike ?? target?.options_strike ?? undefined,
+    right:
+      contract?.right ?? row?.right ?? target?.options_right ?? undefined,
+    underlying:
+      target?.options_underlying?.trim() ||
+      contract?.underlying?.trim() ||
+      (symbol.includes("-") ? symbol.split("-")[0] : ""),
+  };
+}
+
+function normalizeRight(value: string | undefined): string {
+  const lower = value?.trim().toLowerCase() ?? "";
+  if (!lower) return "";
+  if (lower.startsWith("c")) return "call";
+  if (lower.startsWith("p")) return "put";
+  return lower;
+}
+
+function underlyingBase(value: string | undefined): string {
+  const compact = (value ?? "").toUpperCase().replace(/[^A-Z0-9]/g, "");
+  for (const suffix of ["USDT", "USDC", "USD"]) {
+    if (compact.length > suffix.length && compact.endsWith(suffix)) {
+      return compact.slice(0, -suffix.length);
+    }
+  }
+  return compact;
+}
+
+function sameDecimalValue(left: string, right: string): boolean {
+  const a = decimalParts(left);
+  const b = decimalParts(right);
+  if (!a || !b) return left.trim() === right.trim();
+  const scale = Math.max(a.scale, b.scale);
+  return (
+    a.digits * 10n ** BigInt(scale - a.scale) ===
+    b.digits * 10n ** BigInt(scale - b.scale)
+  );
+}
+
+function registrationContractMatches(
+  contract: MdOptionContract | null | undefined,
+  identity: OptionFeedIdentity,
+): boolean {
+  if (!contract) return false;
+  if (
+    identity.expiryTs !== undefined &&
+    (contract.expiry_ts === undefined || contract.expiry_ts !== identity.expiryTs)
+  ) {
+    return false;
+  }
+  if (
+    identity.strike !== undefined &&
+    (contract.strike === undefined ||
+      !sameDecimalValue(identity.strike, contract.strike))
+  ) {
+    return false;
+  }
+  const right = normalizeRight(identity.right);
+  if (right && normalizeRight(contract.right) !== right) return false;
+  const underlying = underlyingBase(identity.underlying);
+  const registeredUnderlying = underlyingBase(contract.underlying);
+  if (
+    underlying &&
+    registeredUnderlying &&
+    underlying !== registeredUnderlying
+  ) {
+    return false;
+  }
+  return (
+    identity.expiryTs !== undefined ||
+    identity.strike !== undefined ||
+    right !== ""
+  );
+}
+
+/**
+ * Resolve the market-data feed symbol for an option contract.
+ *
+ * The `/md/info` `symbol_id` is an allocation-order id for dynamically
+ * discovered options and is NOT interchangeable with the ledger contract id
+ * (for example contract 9 is `qqq-640c` with `symbol_id` 11). Prefer the
+ * exchangeInfo `marketDataSymbol`, then the `/md/info` registration id/contract
+ * terms, and only use the legacy `symbol_id` fallback for registrations that
+ * carry no discovery metadata.
+ */
+export function resolveOptionFeedSymbol(
+  symbols: readonly SymbolInfo[],
+  identity: OptionFeedIdentity,
+  explicitSymbol?: string | null,
+): string {
+  if (symbols.length === 0) return "";
+  const explicit = explicitSymbol?.trim() ?? "";
+  if (explicit && symbols.some((symbol) => symbol.symbol === explicit)) {
+    return explicit;
+  }
+  const registered = symbols.filter((symbol) => {
+    const registration = symbol.registration;
+    return Boolean(
+      registration && (registration.product === "option" || registration.contract),
+    );
+  });
+  if (identity.contractId > 0) {
+    const suffix = `-${identity.contractId}`;
+    const idMatches = registered.filter((symbol) =>
+      symbol.registration?.registration_id?.trim().endsWith(suffix),
+    );
+    if (idMatches.length === 1) return idMatches[0].symbol;
+    if (idMatches.length > 1) {
+      const narrowed = idMatches.filter((symbol) =>
+        registrationContractMatches(symbol.registration?.contract, identity),
+      );
+      if (narrowed.length === 1) return narrowed[0].symbol;
+    }
+  }
+  const termMatches = registered.filter((symbol) =>
+    registrationContractMatches(symbol.registration?.contract, identity),
+  );
+  if (termMatches.length === 1) return termMatches[0].symbol;
+  if (identity.contractId > 0) {
+    const legacy = symbols.filter(
+      (symbol) => !symbol.registration && symbol.symbol_id === identity.contractId,
+    );
+    if (legacy.length === 1) return legacy[0].symbol;
+  }
+  return "";
 }
 
 export interface OptionDepth {

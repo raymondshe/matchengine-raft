@@ -1,5 +1,8 @@
 # Non-root engine image for the OrbStack Kubernetes test tier.
 #
+# Build from the repository root so the shared/ path dependency is available:
+#   docker build --platform linux/arm64 -f match_engine/docker/k8s.Dockerfile .
+#
 # The runtime user matches the StatefulSet security context in
 # docs/KUBERNETES_CONTROL_PLANE.md (UID/GID 10001). The engine writes only to
 # /data (PVC) and /tmp (emptyDir); the root filesystem stays read-only.
@@ -26,12 +29,13 @@ RUN apt-get update \
 RUN rustup component add rustfmt
 
 WORKDIR /src
-COPY . .
+COPY match_engine ./match_engine
+COPY shared ./shared
 
 # Optional features, e.g. `market-data-aeron` for a shard that publishes the
 # market-data feed. The default image stays lean.
 ARG CARGO_FEATURES=""
-RUN cargo build --manifest-path Cargo.toml --release \
+RUN cargo build --manifest-path match_engine/Cargo.toml --release \
     ${CARGO_FEATURES:+--features "$CARGO_FEATURES"} \
     --bin matchengine-raft --bin match_supervisor --bin raft-backup
 
@@ -49,9 +53,9 @@ RUN apt-get update \
     && useradd --uid 10001 --gid 10001 --no-create-home \
         --shell /usr/sbin/nologin matchengine
 
-COPY --from=builder /src/target/release/matchengine-raft /usr/local/bin/matchengine-raft
-COPY --from=builder /src/target/release/match_supervisor /usr/local/bin/match_supervisor
-COPY --from=builder /src/target/release/raft-backup /usr/local/bin/raft-backup
+COPY --from=builder /src/match_engine/target/release/matchengine-raft /usr/local/bin/matchengine-raft
+COPY --from=builder /src/match_engine/target/release/match_supervisor /usr/local/bin/match_supervisor
+COPY --from=builder /src/match_engine/target/release/raft-backup /usr/local/bin/raft-backup
 
 ENV HOME=/tmp
 USER 10001:10001

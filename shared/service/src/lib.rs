@@ -1,0 +1,32 @@
+//! Small, dependency-light service helpers shared by the standalone binaries.
+//!
+//! This crate deliberately has no dependency on the matching engine, the
+//! ledgers, their protobuf schemas or any HTTP server framework. It carries:
+//!
+//! - [`lease`]: the Kubernetes `Lease` client and per-symbol manager used by
+//!   the ledger ingestor and the market-data history writer;
+//! - [`lifecycle`]: wall-clock milliseconds and the SIGINT/SIGTERM drain
+//!   signal used by processes that run as PID 1 in a container;
+//! - [`action_guard`]: the Origin/Host + action-header check used by the
+//!   browser-facing console and order-desk mutation routes.
+
+pub mod action_guard;
+pub mod lease;
+pub mod lifecycle;
+
+pub use action_guard::action_headers_ok;
+pub use action_guard::action_headers_ok_optional_host;
+pub use action_guard::origin_matches_host;
+pub use lease::LeaseClient;
+pub use lease::LeaseConfig;
+pub use lease::LeaseHandle;
+pub use lease::LeaseManager;
+pub use lease::LeaseMeta;
+pub use lease::LeaseProfile;
+pub use lease::LeaseResource;
+pub use lease::LeaseSpec;
+pub use lease::can_take_over;
+pub use lease::lease_symbol;
+pub use lifecycle::now_ms;
+pub use lifecycle::shutdown_signal;
+pub use lifecycle::shutdown_signal_io;

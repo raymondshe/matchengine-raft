@@ -537,21 +537,15 @@ pub async fn configure_symbol(
 }
 
 fn action_headers_ok(request: &HttpRequest) -> bool {
-    if request.headers().get(ACTION_HEADER).is_none() {
-        return false;
-    }
-    if let Some(origin) = request.headers().get("origin") {
-        let origin = origin.to_str().unwrap_or_default();
-        let origin_host = origin
-            .split_once("://")
-            .map(|(_, rest)| rest.split('/').next().unwrap_or(rest))
-            .unwrap_or(origin);
-        let host = request.connection_info().host().to_string();
-        if origin_host != host {
-            return false;
-        }
-    }
-    true
+    let origin = request
+        .headers()
+        .get("origin")
+        .map(|value| value.to_str().unwrap_or_default());
+    matchengine_service::action_headers_ok(
+        request.headers().get(ACTION_HEADER).is_some(),
+        origin,
+        request.connection_info().host(),
+    )
 }
 
 pub(crate) fn api_error(error: ApiError) -> HttpResponse {

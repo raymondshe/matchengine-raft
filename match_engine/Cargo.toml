@@ -75,6 +75,7 @@ async-stream = "0.3.6"
 clap = { version = "4.6.10", features = ["derive", "env"] }
 crc32fast = "1.5.6"
 env_logger = "0.11.12"
+matchengine-service = { path = "../shared/service" }
 # Stable 0.10 released after the alpha.37 pin. Pin the exact release until a
 # deliberate upgrade; the transport converts AppendResult explicitly.
 openraft = { version = "=0.10.2", features = ["serde", "type-alias"] }

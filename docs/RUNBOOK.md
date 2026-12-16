@@ -397,7 +397,7 @@ survives a node rebuild, push to a registry with `--registry <host> --push --pin
 # Engine + supervisor, with both market-data egress features.
 docker build --platform linux/arm64 -f match_engine/docker/k8s.Dockerfile \
   --build-arg CARGO_FEATURES="market-data-nats market-data-aeron" \
-  -t matchengine-raft:k8s-nats-arm64-v2 match_engine
+  -t matchengine-raft:k8s-nats-arm64-v2 .
 
 # Manager API and operator share one image; the checked-in manifests use this tag.
 docker build -f k8s_control_plane/Dockerfile \
@@ -999,7 +999,7 @@ The reference OrbStack deployment used during validation (2026-11-14):
 
 ```sh
 # Engine + supervisor (must be rebuilt after changes under match_engine/web/console/)
-docker build -f match_engine/docker/k8s.Dockerfile -t matchengine-raft:k8s-nonroot match_engine
+docker build -f match_engine/docker/k8s.Dockerfile -t matchengine-raft:k8s-nonroot .
 
 # Manager API + embedded GUI
 docker build -f k8s_control_plane/Dockerfile \
@@ -1720,7 +1720,7 @@ multicast) and the market-data image as usual:
 ```sh
 docker build --platform linux/arm64 -f match_engine/docker/k8s.Dockerfile \
   --build-arg CARGO_FEATURES="market-data-nats market-data-aeron" \
-  -t matchengine-raft:k8s-nats-arm64-v1 match_engine
+  -t matchengine-raft:k8s-nats-arm64-v1 .
 docker build --platform linux/arm64 -f market_data_system/docker/k8s.Dockerfile \
   -t matchengine-marketdata:aeron-arm64-v7 .
 ```

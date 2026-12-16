@@ -9,6 +9,7 @@
 
 pub mod api;
 pub mod archive;
+pub mod bridge;
 pub mod client;
 mod console;
 pub mod dispatch;

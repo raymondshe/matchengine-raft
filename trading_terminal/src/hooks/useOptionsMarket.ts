@@ -19,6 +19,8 @@ import {
   getOptionKlines,
   getOptionTrades,
   loadMarketDataInfo,
+  optionFeedIdentity,
+  resolveOptionFeedSymbol,
 } from "../lib/optionsMarket";
 import type { DeskTarget, TradeFrame } from "../lib/types";
 import { useMarketFeed, type TapeEntry } from "./useMarketFeed";
@@ -149,10 +151,16 @@ export function useOptionsMarket(
   // Stress rows are synthetic and have no backend book.
   const synthetic = contractSymbol.includes("STRESS");
   const targetId = target?.id ?? "";
-  // The target carries the contract id before the contract spec request
+  // The target carries the ledger contract id before the contract spec request
   // finishes; use it so a contract switch subscribes the new feed symbol
   // immediately instead of briefly re-subscribing the previous contract.
-  const contractId = target?.options_contract ?? contract?.symbolId ?? 0;
+  const feedIdentity = optionFeedIdentity(target, contract, row);
+  const contractId = feedIdentity.contractId;
+  const feedSymbolHint = target?.market_data_symbol?.trim() ?? "";
+  const feedExpiry = feedIdentity.expiryTs;
+  const feedStrike = feedIdentity.strike ?? "";
+  const feedRight = feedIdentity.right ?? "";
+  const feedUnderlying = feedIdentity.underlying ?? "";
 
   const subscribeBars = useCallback(
     (interval: BarInterval, handler: (bars: Bar[]) => void) => {
@@ -401,15 +409,19 @@ export function useOptionsMarket(
       flushTimer = setInterval(flush, FLUSH_MS);
     };
 
-    // The market-data registry names the feed after the internal
-    // TradingSymbol; resolve it from the contract's engine symbol id. The app
-    // already owns one `/md/ws`; reuse it and only fall back to `/mdopt` when
-    // the global feed does not advertise this contract.
-    const sharedSymbol =
-      contractId === 0
-        ? ""
-        : (sharedFeed.symbols.find((symbol) => symbol.symbol_id === contractId)
-            ?.symbol ?? "");
+    // The market-data registry names an option feed from its registration /
+    // TradingSymbol, not the ledger contract id or the allocation-order
+    // symbol_id. Prefer exchangeInfo's marketDataSymbol, then resolve from
+    // `/md/info` registration metadata. The app already owns one `/md/ws`;
+    // reuse it and only fall back to `/mdopt` when the global feed does not
+    // advertise this contract.
+    const identity = optionFeedIdentity(target, contract, row);
+    const feedHint = target?.market_data_symbol?.trim() ?? "";
+    const sharedSymbol = resolveOptionFeedSymbol(
+      sharedFeed.symbols,
+      identity,
+      feedHint,
+    );
     if (sharedSymbol) {
       startShared(sharedSymbol);
     } else if (contractId === 0 || sharedFeed.symbols.length === 0) {
@@ -421,11 +433,11 @@ export function useOptionsMarket(
         const probe = await loadMarketDataInfo();
         if (cancelled) return;
         const advertised = new Set(probe?.info.streams ?? []);
-        const fallbackSymbol =
-          contractId === 0
-            ? ""
-            : (probe?.info.symbols.find((symbol) => symbol.symbol_id === contractId)
-                ?.symbol ?? "");
+        const fallbackSymbol = resolveOptionFeedSymbol(
+          probe?.info.symbols ?? [],
+          identity,
+          feedHint,
+        );
         // Never open a second global `/md/ws`: the app provider owns that
         // socket. The dedicated `/mdopt/ws` cell is the only separate public
         // feed; otherwise use the BFF REST fallback until discovery advertises
@@ -451,6 +463,15 @@ export function useOptionsMarket(
     targetId,
     contractId,
     contractSymbol,
+    feedSymbolHint,
+    feedExpiry,
+    feedStrike,
+    feedRight,
+    feedUnderlying,
+    row?.contract,
+    row?.expiryTs,
+    row?.strike,
+    row?.right,
     synthetic,
     reset,
     sharedFeed.symbols,

@@ -166,7 +166,7 @@ async fn main() -> anyhow::Result<()> {
     );
     dispatcher
         .run_until(async {
-            let _ = tokio::signal::ctrl_c().await;
+            matchengine_service::shutdown_signal().await;
         })
         .await;
     let stats = dispatcher.stats();

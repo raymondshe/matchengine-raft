@@ -3,10 +3,12 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 
+import type { OptionChainRow } from "../src/lib/options";
 import { listedOptionTarget, riskPhaseAllowed } from "../src/lib/optionLifecycle";
 import { sideIv } from "../src/lib/optionFormat";
 import { transferOptionCollateral } from "../src/lib/options";
 import {
+  deepLinkedOptionRow,
   optionCloseSeed,
   parseOptionDeepLink,
   snapToTick,
@@ -73,6 +75,44 @@ test("invalid deep-link values are ignored", () => {
     contract: null,
     tab: null,
   });
+});
+
+function chainRow(contract: number, expiryTs: number): OptionChainRow {
+  return {
+    symbol: `QQQ-261225-640-C`,
+    option_side: "CALL",
+    contract,
+    expiryTs,
+    right: "Call",
+    strike: "640",
+    bid: "0",
+    ask: "0",
+    last: "0",
+    mark: "0",
+    iv: "0",
+    greeks: { delta: "0", gamma: "0", vega: "0", theta: "0", rho: "0" },
+    openInterest: "0",
+    volume: "0",
+    stressImPerContract: "0",
+    stressMmPerContract: "0",
+    tsMs: 0,
+  };
+}
+
+test("a deep-linked contract cannot override an explicit expiry", () => {
+  const dec16 = 1_797_454_800_000;
+  const dec25 = 1_798_156_800_000;
+  const rows = [chainRow(685209108, dec16), chainRow(9, dec25)];
+
+  // The report's reproduced URL requests 12-25 but names a 12-16 contract;
+  // the mismatched contract must be ignored rather than switching expiry.
+  assert.equal(deepLinkedOptionRow(rows, 685209108, dec25), null);
+  // The canonical 12-25 deep link selects the 640C contract on that expiry.
+  assert.equal(deepLinkedOptionRow(rows, 9, dec25)?.expiryTs, dec25);
+  // Without an explicit expiry the deep link still selects its own expiry.
+  assert.equal(deepLinkedOptionRow(rows, 9, null)?.expiryTs, dec25);
+  assert.equal(deepLinkedOptionRow(rows, 685209108, "all")?.expiryTs, dec16);
+  assert.equal(deepLinkedOptionRow(rows, null, dec25), null);
 });
 
 test("Close seeds a reduce-only opposite-side ticket", () => {

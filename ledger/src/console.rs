@@ -11,8 +11,6 @@ use std::collections::VecDeque;
 use std::sync::Arc;
 use std::sync::Mutex;
 use std::time::Duration;
-use std::time::SystemTime;
-use std::time::UNIX_EPOCH;
 
 use axum::Json;
 use axum::Router;
@@ -157,12 +155,7 @@ pub(crate) fn router(
         .with_state(state)
 }
 
-pub(crate) fn now_ms() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|duration| duration.as_millis().min(u128::from(u64::MAX)) as u64)
-        .unwrap_or(0)
-}
+pub(crate) use matchengine_service::now_ms;
 
 // ---------------------------------------------------------------------------
 // Status endpoints
@@ -1678,26 +1671,17 @@ async fn forward_action<T: Serialize>(
 }
 
 fn action_headers_ok(headers: &HeaderMap) -> bool {
-    if !headers.contains_key(ACTION_HEADER) {
-        return false;
-    }
-    if let Some(origin) = headers
+    let origin = headers
         .get(header::ORIGIN)
-        .and_then(|value| value.to_str().ok())
-    {
-        let origin_host = origin
-            .split_once("://")
-            .map(|(_, rest)| rest.split('/').next().unwrap_or(rest))
-            .unwrap_or(origin);
-        let host = headers
-            .get(header::HOST)
-            .and_then(|value| value.to_str().ok())
-            .unwrap_or("");
-        if !host.is_empty() && origin_host != host {
-            return false;
-        }
-    }
-    true
+        .and_then(|value| value.to_str().ok());
+    let host = headers
+        .get(header::HOST)
+        .and_then(|value| value.to_str().ok());
+    matchengine_service::action_headers_ok_optional_host(
+        headers.contains_key(ACTION_HEADER),
+        origin,
+        host,
+    )
 }
 
 fn action_error(status: StatusCode, message: impl Into<String>) -> Response {

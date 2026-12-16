@@ -399,6 +399,8 @@ maker/taker 手续费。
 | [`liquidity-rs`](https://github.com/raymondshe/liquidity-rs) | 现货、永续和期权市场的流动性方案 | 三套 | [流动性](https://github.com/raymondshe/liquidity-rs#readme) |
 | [`k8s_control_plane/`](./k8s_control_plane/README.md) | CRD、Lease 选举 operator、渲染/滚动、`LedgerService`、`PerpLedgerService`、`OptionLedgerService`、行情、下单系统和签名备份 | 三套 | [控制平面](./k8s_control_plane/README.md) |
 | [`match_engine::store`](./docs/STORAGE.md) | 分段 WAL、原子快照、恢复和带服务状态 digest 的可移植备份/校验/恢复 bundle | 引擎和三个账本服务 | [存储](./docs/STORAGE.md) · [备份演练](./docs/RAFT_BACKUP_RESTORE.md) |
+| [`shared/service/`](./shared/service/) | `matchengine-service`：Kubernetes `Lease` 客户端/管理器、SIGTERM/Ctrl-C 优雅关闭、`now_ms` 与 Origin/action-header 防护 | 引擎、三个账本、下单台和行情服务 | [共享组件](./docs/SHARED_COMPONENTS.md) |
+| [`shared/ledger-kit/`](./shared/ledger-kit/) | `matchengine-ledger-kit`：版本化 wire 编码、保持各产品 proto 包名的通用 Raft gRPC 传输、submit 合批、redirect/bootstrap 辅助和抵押桥状态机/CLI 辅助 | 三个账本 crate | [共享组件](./docs/SHARED_COMPONENTS.md) |
 
 ### 撮合引擎
 

@@ -941,6 +941,38 @@ P0 defect priority; the historical-bar work (#17 active; #2/#3/#16 done in Histo
 
 ## History
 
+- **2026-12-16 — §2.6 cross-crate Rust duplication cleanup.** Added the lightweight `shared/`
+  Cargo workspace with two path-dependency crates: `matchengine-service`
+  (`shared/service/`: Kubernetes `Lease` client/manager shared by the ledger ingestor and
+  market-data history writer with dynamic symbol add/release; `now_ms`; shared
+  SIGINT/SIGTERM `shutdown_signal`/`shutdown_signal_io` used by the ledger/perp/options binaries,
+  market-data main and engine main; strict and optional-host action-header/Origin guards used by
+  the engine console, ledger console and order-system mutation routes) and
+  `matchengine-ledger-kit` (`shared/ledger-kit/`: versioned postcard `WireCodec` framing shared by
+  all three ledgers with their existing wire versions retained; generic Raft gRPC transport,
+  channel profiles, stream-append piping, snapshot chunking/staging and no-op network; the three
+  Raft proto packages kept under their existing names `matchengine.ledger.raft.v1`,
+  `matchengine.perp.raft.v1` and `matchengine.options.raft.v1`; generic submit coalescer/group
+  commit; shared `forward_status`/`api_addr_from_raft`; snapshot timer helper; generic
+  collateral-bridge worker state machine/CLI helpers with product hooks and a spot-ledger
+  `SpotBridgeClient` implemented once in `ledger`). Product command/response/snapshot/JSON types, wire/snapshot
+  versions, proto API packages and release trains are unchanged. `bridge.rs`/`lease.rs`/`submit.rs`/
+  `wire.rs`/`network/{mod,grpc}.rs` in the ledgers are now thin bindings/re-exports; perp/options
+  `bridge` and `perp-bridge`/`options-bridge` behavior kept (shared state machine still drives
+  both CLIs). Dockerfiles and `publish-images.sh` build engine/ledger/market-data/order-system
+  images from the repo root and copy `shared/`; the engine Dockerfiles now use the repo-root
+  context. CI gains shared-crate fmt/clippy/`--locked` test and MSRV checks; the supply-chain
+  workflow audits the additional `shared/Cargo.lock` (nine lockfiles). Focused shared unit tests
+  cover Lease renew/expiry/RFC3339/clock handling and manager handoff, wire framing edge cases,
+  submit coalescing/order/weights/errors, redirect metadata, bridge deposit/withdraw transitions
+  and failure paths, and snapshot-due/timer timing. Deliberately kept product-local for now:
+  `dispatch.rs`, `client.rs`, `api.rs`, `status.rs`, console schema/CSS, snapshot framing,
+  leader-aware clients, per-product test harnesses and fee estimates; the proposed
+  `matchengine-types`/`matchengine-marketdata-wire`/`matchengine-testkit` crates, a root virtual
+  workspace and per-product CLI arg-parser dedup remain follow-ups (see `docs/SHARED_COMPONENTS.md`).
+  Checks: shared fmt/clippy/`--locked` tests; ledger, perp/options ledgers, market-data system,
+  engine, order-system fmt/clippy/tests; `check-docs.py`, `check-pins.py`, `git diff --check`.
+
 - **2026-12-16 — §2.7 docs consolidation and non-adopted benchmark cleanup.** Condensed the
   superseded design/review/audit documents while keeping durable decisions, migration contracts,
   open items and links: `docs/spot/IN_MEMORY_ASSET_MANAGEMENT.md`, `docs/DEMO_ORDER_SYSTEM.md`,

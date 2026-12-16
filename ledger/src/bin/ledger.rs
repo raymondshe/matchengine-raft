@@ -264,7 +264,7 @@ async fn main() -> anyhow::Result<()> {
         None
     };
 
-    tokio::signal::ctrl_c().await.context("wait for Ctrl-C")?;
+    matchengine_service::shutdown_signal().await;
     let _ = shutdown_tx.send(true);
     if let Some(task) = ingest_task {
         let stats = task.await.context("join ledger ingestor")?;
