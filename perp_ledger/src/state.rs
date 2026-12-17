@@ -945,8 +945,23 @@ impl<'a> PageProjection<'a> {
                     {
                         self.bind(order_id, event.order_sequence)?;
                     }
-                } else if event.order_sequence != previous_sequence {
-                    self.record_binding(target, event.order_sequence, order_id);
+                } else {
+                    // The dispatcher may have settled a cancel from the engine
+                    // response before the ingestor consumed an accepted amend.
+                    // Keep the terminal order closed, but restore the amended
+                    // terms so later fills in this page use the new volume.
+                    let volume_raw = order
+                        .filled_volume
+                        .raw()
+                        .checked_add(event.volume.raw())
+                        .ok_or(PerpErrorCode::InvalidOrder)?;
+                    if let Some(stored) = self.orders.get_mut(&order_id) {
+                        stored.volume = Fixed::from_raw(volume_raw);
+                        stored.pending_amend = None;
+                    }
+                    if event.order_sequence != previous_sequence {
+                        self.record_binding(target, event.order_sequence, order_id);
+                    }
                 }
             }
         }
@@ -3179,14 +3194,21 @@ impl PerpState {
                                     seq,
                                 )?;
                             }
-                        } else if posting.order_sequence != previous_sequence {
-                            self.record_binding(
-                                target,
-                                posting.order_sequence,
+                        } else {
+                            self.apply_terminal_amend_terms(
                                 order_id,
-                                order.user,
-                                order.cell,
-                            );
+                                posting.price,
+                                posting.volume,
+                            )?;
+                            if posting.order_sequence != previous_sequence {
+                                self.record_binding(
+                                    target,
+                                    posting.order_sequence,
+                                    order_id,
+                                    order.user,
+                                    order.cell,
+                                );
+                            }
                         }
                     }
                 }
@@ -3704,6 +3726,41 @@ impl PerpState {
         })
     }
 
+    /// Applies an accepted amend's terms to an order that the dispatcher
+    /// already made terminal from an early cancel response. The order stays
+    /// terminal, but late fills ordered after the engine amend still validate
+    /// against the amended total volume.
+    fn apply_terminal_amend_terms(
+        &mut self,
+        order_id: OrderId,
+        price: Fixed,
+        open_volume: Fixed,
+    ) -> Result<(), PerpErrorCode> {
+        let (filled_raw, pending_hold) = {
+            let order = self
+                .orders
+                .get(&order_id)
+                .ok_or(PerpErrorCode::UnknownOrder)?;
+            (
+                order.filled_volume.raw(),
+                order.pending_amend.map(|pending| pending.target_hold),
+            )
+        };
+        let volume_raw = filled_raw
+            .checked_add(open_volume.raw())
+            .ok_or(PerpErrorCode::InvalidOrder)?;
+        if let Some(order) = self.orders.get_mut(&order_id) {
+            order.price = price;
+            order.volume = Fixed::from_raw(volume_raw);
+            order.pending_amend = None;
+            if let Some(target_hold) = pending_hold {
+                order.hold_amount = target_hold;
+            }
+        }
+        self.mark_outbox(order_id, OutboxKind::Amend, OutboxState::Done);
+        Ok(())
+    }
+
     fn apply_events(
         &mut self,
         target: TargetId,
@@ -3880,18 +3937,22 @@ impl PerpState {
                                     seq,
                                 )?;
                             }
-                        } else if event.order_sequence != previous_sequence {
-                            // The dispatcher settled the order from the amend
-                            // response before this event was consumed. Keep the
-                            // new sequence resolvable for later fills without
-                            // reopening the terminal order.
-                            self.record_binding(
-                                target,
-                                event.order_sequence,
-                                order_id,
-                                order.user,
-                                order.cell,
-                            );
+                        } else {
+                            // The dispatcher may have settled the order from an
+                            // early cancel response before this amend event was
+                            // consumed. Keep it terminal, but apply the amended
+                            // terms so fills ordered after the amend can still
+                            // use the new volume.
+                            self.apply_terminal_amend_terms(order_id, event.price, event.volume)?;
+                            if event.order_sequence != previous_sequence {
+                                self.record_binding(
+                                    target,
+                                    event.order_sequence,
+                                    order_id,
+                                    order.user,
+                                    order.cell,
+                                );
+                            }
                         }
                     }
                 }

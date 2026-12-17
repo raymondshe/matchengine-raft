@@ -2221,6 +2221,81 @@ fn cross_cell_postings_resolve_a_superseded_sequence() {
 }
 
 #[test]
+fn terminal_amend_restores_terms_for_late_fills_after_early_cancel() {
+    let mut state = two_user_state();
+    assert!(
+        state
+            .apply(&place(100, 7, OrderSide::Buy, 100, 2, 10, false, 101, 20))
+            .is_ok()
+    );
+    assert!(
+        state
+            .apply(&place(200, 8, OrderSide::Sell, 101, 3, 10, false, 201, 31))
+            .is_ok()
+    );
+    assert!(state.apply(&bind(100, 1)).is_ok());
+    assert!(state.apply(&bind(200, 99)).is_ok());
+    assert!(
+        state
+            .apply(&PerpCommand::AmendPerpIntent {
+                order_id: 100,
+                new_price: Fixed::from_units(101),
+                new_volume: Fixed::from_units(3),
+                new_hold_amount: Fixed::from_units(31),
+            })
+            .is_ok()
+    );
+    assert!(
+        state
+            .apply(&PerpCommand::AckAmendDispatch { order_id: 100 })
+            .is_ok()
+    );
+    assert!(state.apply(&bind(100, 2)).is_ok());
+    assert!(
+        state
+            .apply(&PerpCommand::CancelPerpIntent { order_id: 100 })
+            .is_ok()
+    );
+    // The dispatcher settles the cancel from the engine's `order_not_found`
+    // response before the ingestor consumes the accepted amend and its fills.
+    assert!(
+        state
+            .apply(&PerpCommand::CancelPerpOrder { order_id: 100 })
+            .is_ok()
+    );
+    assert_eq!(state.order(100).unwrap().state, OrderState::Cancelled);
+    assert_eq!(state.held(7, 2), Fixed::ZERO);
+
+    let events = vec![
+        amended_event(1, 1, 2, 101, 3),
+        fill(2, 2, 99, OrderSide::Buy, 101, 2),
+        fill(3, 2, 99, OrderSide::Buy, 101, 1),
+    ];
+    let response = state.apply(&PerpCommand::ApplyPerpEvents {
+        target: 1,
+        engine_id: 1,
+        events: std::sync::Arc::new(events),
+    });
+    assert!(
+        matches!(response.outcome, PerpOutcome::Ingested { applied: 3, .. }),
+        "{response:?}"
+    );
+    let order = state.order(100).unwrap();
+    assert_eq!(order.state, OrderState::Filled);
+    assert_eq!(order.price, Fixed::from_units(101));
+    assert_eq!(order.volume, Fixed::from_units(3));
+    assert_eq!(order.filled_volume, Fixed::from_units(3));
+    assert_eq!(order.engine_sequence, Some(2));
+    assert!(order.pending_amend.is_none());
+    assert_eq!(state.order(200).unwrap().state, OrderState::Filled);
+    assert_eq!(
+        state.position_view(7, 1).unwrap().position.size,
+        Fixed::from_units(3)
+    );
+    state.validate().unwrap();
+}
+
+#[test]
 fn late_fills_after_an_early_cancel_settlement_apply_without_reopening() {
     let mut state = two_user_state();
     assert!(
