@@ -399,6 +399,17 @@ export interface DeskPerpState {
   conditionals?: DeskConditionalOrder[];
   /** Newest-first collateral bridge transfers carried by the same read. */
   transfers?: DeskWalletTransfer[];
+  /** Ledger applied sequence for this per-user view. */
+  seq?: number;
+}
+
+export interface DeskEventId {
+  log_index: number;
+  ordinal: number;
+}
+
+export interface DeskEventsState {
+  last_event_id?: DeskEventId | null;
 }
 
 export interface DeskState {
@@ -409,6 +420,11 @@ export interface DeskState {
   orders: { items: DeskOrderEntry[]; total: number };
   stops: { items: DeskOrderEntry[] };
   freeze: { total: { amount: string; asset: string; orders: number }[]; estimated: number; unestimated: number } | null;
+  /** Engine event cursor this snapshot was built from (stale-response guard). */
+  stateVersion?: DeskEventId | null;
+  /** Ledger applied sequence for the perp/options view, when present. */
+  ledgerSeq?: number | null;
+  events?: DeskEventsState;
   /** Present on a perpetual target; carries replicated open interest/risk. */
   perp?: DeskPerpState | null;
 }
@@ -523,7 +539,7 @@ export interface DeskConditionalOrder {
   trigger_source: string;
   /** Engine order shape when the trigger crosses (`limit` non-market rows). */
   order_type?: "limit" | "market";
-  state: "pending" | "triggered" | "cancelled";
+  state: "pending" | "triggered" | "cancelled" | "cancel_pending";
   decision_id: string | null;
   created_seq: number;
   updated_seq: number;
@@ -672,6 +688,10 @@ export interface DeskOrderReport {
   prev?: number | null;
   remaining?: string;
   seq?: number;
+  /** Engine event cursor carried by the private order frame. */
+  eventId?: string;
+  logIndex?: number;
+  ordinal?: number;
 }
 
 export interface DeskAccountPositionUpdate {
@@ -721,6 +741,7 @@ export interface DeskWriteResult {
   error?: string;
   intent_id?: string;
   state?: string;
+  status?: string;
   status_url?: string;
   message?: string;
 }

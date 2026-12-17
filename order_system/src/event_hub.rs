@@ -116,6 +116,9 @@ pub struct EventHub {
     assets: Option<Arc<AssetHub>>,
     inner: Mutex<HubInner>,
     next: AtomicU64,
+    /// Runtime captured at startup so per-target event watchers run off the
+    /// Actix worker threads that also serve HTTP and probes.
+    runtime: Option<tokio::runtime::Handle>,
 }
 
 impl EventHub {
@@ -139,7 +142,22 @@ impl EventHub {
             assets,
             inner: Mutex::new(HubInner::default()),
             next: AtomicU64::new(1),
+            runtime: tokio::runtime::Handle::try_current().ok(),
         })
+    }
+
+    /// Starts one shared target watcher without pinning it to the Actix
+    /// worker runtime of the socket that happened to subscribe first.
+    pub fn spawn_watch(hub: web::Data<Self>, target: String) {
+        if let Some(runtime) = hub.runtime.clone() {
+            runtime.spawn(async move {
+                watch(hub, target).await;
+            });
+        } else {
+            tokio::spawn(async move {
+                watch(hub, target).await;
+            });
+        }
     }
 
     #[cfg(test)]
@@ -801,12 +819,27 @@ fn order_update_frame(
     now: u64,
 ) -> Value {
     let is_fill = event.kind == MatchEventKind::Fill;
+    let is_amended = event.kind == MatchEventKind::Amended;
     let fill_qty = if is_fill { event.volume } else { Fixed::ZERO };
     let fill_price = if is_fill { event.price } else { Fixed::ZERO };
     let cumulative = if is_fill {
         order.filled_volume.max(fill_qty)
     } else {
         order.filled_volume
+    };
+    // The ledger binding for a reprice/sequence-changing amend can lag the
+    // engine event watcher, so the amended event itself is the authoritative
+    // source for the post-amend price and open volume (#64a).
+    let event_price = if is_amended { event.price } else { order.price };
+    let event_volume = if is_amended {
+        event.volume
+    } else {
+        order.volume
+    };
+    let event_remaining = if is_amended {
+        event.volume
+    } else {
+        order.remaining
     };
     let (execution, status) = execution_and_status(product, event, order, cumulative);
     let fee = if is_fill {
@@ -845,8 +878,8 @@ fn order_update_frame(
         "S": side_label(side),
         "o": order_type_label(order),
         "f": tif_label(order.engine_order.tif),
-        "q": order.volume,
-        "p": order.price,
+        "q": event_volume,
+        "p": event_price,
         "ap": if is_fill { fill_price } else { Fixed::ZERO },
         "sp": order.engine_order.stop_price,
         "x": execution,
@@ -867,7 +900,7 @@ fn order_update_frame(
         "m": is_maker,
         "R": order.reduce_only,
         "prev": event.previous_sequence,
-        "remaining": order.remaining,
+        "remaining": event_remaining,
         "seq": order.engine_sequence_placeholder(sequence),
     });
     match product {
@@ -1553,6 +1586,8 @@ mod tests {
         let mut amended = event(6, 5);
         amended.kind = MatchEventKind::Amended;
         amended.previous_sequence = Some(5);
+        amended.price = Fixed::from_units(101);
+        amended.volume = Fixed::from_units(2);
         let amend_frame = order_update_frame(
             Product::Perpetual,
             "BTCUSDT",
@@ -1569,6 +1604,9 @@ mod tests {
         assert_eq!(amend_frame["o"]["x"], "AMENDMENT");
         assert_eq!(amend_frame["clientOrderId"], "cid-1");
         assert_eq!(amend_frame["eventId"], "6:0");
+        assert_eq!(amend_frame["o"]["p"], "101");
+        assert_eq!(amend_frame["o"]["q"], "2");
+        assert_eq!(amend_frame["o"]["remaining"], "2");
     }
 
     #[test]

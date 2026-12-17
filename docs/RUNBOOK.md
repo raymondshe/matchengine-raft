@@ -690,7 +690,18 @@ kubectl -n match-eu-1 get optionexpiries,optionseries
 
 The smoke script fails unless the cell reports `Ready`, every contract is
 registered, the market-data `/ready` gate passed and the discovery-only
-market-data service itself reports `Ready`. The operator status also
+market-data service itself reports `Ready`.
+
+Pause an options cell before destructive maintenance with
+`POST /api/v1/option-ledger-services/options-qqq/pause` (which scales voters and
+workers to zero); resume with `POST .../resume`. Deleting the cell via
+`DELETE /api/v1/option-ledger-services/options-qqq?confirm=options-qqq&acknowledgeBackup=true`
+requires the cell to be paused, no order-system target referencing it, and either a
+fresh published backup status or the explicit `acknowledgeBackup=true` risk
+acknowledgement. The GUI **options** view exposes pause/resume/delete/upgrade/
+scale/rollback through the shared guarded-action dialog (typed name, target/
+impact/diff, optional reason/approval ID), and spot/perp ledgers plus trading
+terminals expose previous-image rollback. The operator status also
 carries `DiscoveryRegistered`/`DiscoveryReady`, per-contract
 `Trading`/`CloseOnly`/`Expired`/`Settling`/`Settled`/`Delisted` listings and the
 `options_contracts_*` counters; Prometheus has `OptionsContractCloseOnly` and
@@ -947,7 +958,8 @@ details are in [`k8s_control_plane/README.md`](../k8s_control_plane/README.md).
 | Stop an engine | `POST /api/v1/symbols/{symbol}/shutdown` or **stop** | keeps the deployment record, slot/ports and PVC |
 | Start an engine | `POST /api/v1/symbols/{symbol}/start` or **start** | reuses the record/slot/PVC; do not re-run `/init` |
 | Drop a shard | `POST /api/v1/shards/{shard}/drop` or **drop shard** | catalog-only; requires every engine stopped; asks `retainStorage`; the operator prunes workloads/PVCs |
-| Audit | `GET /api/v1/audit` | `shutdown-symbol`, `start-symbol` and `drop-shard` are recorded |
+| Audit | `GET /api/v1/audit` or the GUI **audit** view | durable append-only JSONL (`--audit-log`); filter by actor/action/target/request/operation/approval/time, page with `limit`/`offset`, export CSV/JSONL/JSON via `GET /api/v1/audit/export`; every mutation and console action is recorded |
+| Backup status | `GET /api/v1/backup-status?kind=...&name=...` or the GUI **Backup** column/details modal | shard/spot/perp/options targets; shows bundle/drill ages, checksum, stale reasons, runbook links and CLI snippets; quickstart has no scheduled backups and shows an explicit not-configured warning |
 
 The GUI is served at `/` (and `/console`). In the OrbStack demo it is published through the
 ingress front door:
@@ -1060,9 +1072,11 @@ kubectl -n match-control rollout status deploy/match-manager --timeout=120s
 ```
 
 `GET /api/v1/health` reports `"store":"crd"` in this mode. Status writes use the `/status`
-subresource and are rate-limited per object; audit history remains in memory in the demo and must
-move to an external append-only store in production. Engine WAL/snapshot, order-book, match-event
-and market-data payloads never go into CRDs/etcd.
+subresource and are rate-limited per object. The reference manifests pass `--audit-log
+/data/audit.jsonl` and mount a `1Gi` `match-manager-audit` PVC at `/data`, so audit rows survive
+manager restarts/reschedules; the log is fsynced per mutation and never lives in CRDs/etcd. Without
+`--audit-log` (CLI demos/tests) audit is in-process only. Engine WAL/snapshot, order-book,
+match-event and market-data payloads never go into CRDs/etcd.
 
 #### Deploy the cell operator
 
@@ -1234,8 +1248,10 @@ curl -s 'http://console.match-eu-1.example/api/v1/shards/fx-eu-01/manifests?prof
   | kubectl apply -f -
 ```
 
-Repeat for every shard. A reserved containers shard renders only its ConfigMap, PDB and
-NetworkPolicy; supervisor shards keep their supervisor StatefulSet even with no children.
+Repeat for every shard. A reserved shard (containers or supervisor) renders only its ConfigMap,
+PDB and NetworkPolicy; no Services, StatefulSet, pods or PVCs materialize until the first symbol
+is bound. A shard whose processes are all stopped renders the same minimal set while retaining
+its PVCs.
 
 Wait for the pods, then bootstrap each process once. The manager pod has `curl`; the pod FQDNs are
 reachable from the control namespace:
@@ -1268,9 +1284,10 @@ kubectl -n match-control exec deploy/match-manager -- \
 ```
 
 The exact `ConfigureSymbol` request shape is the engine's `/write` payload; prefer the typed
-`provision_symbol` client helper in `src/client.rs` for production tooling. After a manager
-restart, use `POST /api/v1/shards/{shard}/simulate?scenario=ready` only to make the demo GUI's
-synthesized route status honest; it does not read the real cluster or change engine state.
+`provision_symbol` client helper in `src/client.rs` for production tooling. In JSON/offline demo
+mode only, `POST /api/v1/shards/{shard}/simulate?scenario=ready` makes the demo GUI's synthesized
+route status honest; it does not read the real cluster or change engine state. CRD mode returns
+`409 simulate_live_mode` and the GUI hides **Apply simulated status**.
 
 ### Verify
 
@@ -1486,7 +1503,12 @@ copy that lets this reverse path work.
 
 Use the manager **upgrade** tab's **Upgrade** button, or the API, to write a new image and
 release to one `SymbolShard`. The operator does the rollout; do not patch the StatefulSet directly.
-The **preview plan** tab is read-only and simulates the operator's reconcile steps.
+The **preview plan** tab is read-only and defaults to the live observation: pods/leaders,
+running images, engine probe ready/config/voters state, market-data `/ready` symbol feeds and the
+latest backup timestamp. Synthetic scenarios are a secondary simulator labeled `simulated`.
+**Dry-run change diff** shows the candidate CR and manifest diff plus the post-change live plan
+without applying anything; the API is `POST /api/v1/dry-run` (`kind`, `name`, `action`, candidate
+spec/patch/image or replicas).
 
 The **Target image** dropdown lists engine images already cached on a Kubernetes node and images
 used by running engine pods, with tags, short digests, `● running here` and `◆ configured`
@@ -1607,7 +1629,7 @@ Phases and evidence:
 | `roll` | The digest-pinned reference from `/api/v1/images?shard=` rolls every pod; replacements are one at a time, ready pods never fall below quorum, the manager reports 0/33/66/100, the operator logs one deletion per pod and transfers leadership when needed; rolling back to the tag repeats the checks. The book survives both rolls. |
 | `stopstart` | Shutdown disables the route, removes the StatefulSet and pods but keeps the PVCs (UIDs unchanged); start recreates the StatefulSet from the same PVCs and the sequence/book survive. |
 | `supervisor` | The supervisor ConfigMap/`--max-processes` template; adding a second symbol updates `processes.json` and starts a child without restarting the first (PID continuity); stopping/restarting the second child leaves the first serving; the second child recovers its retained order. |
-| `reserved` | A shard with no process renders only ConfigMap/PDB/NetworkPolicy, reports `Reserved`, and drops with `mode: reserved` and no PVCs. |
+| `reserved` | A reserved supervisor shard renders only ConfigMap/PDB/NetworkPolicy, reports `Reserved`, creates no StatefulSet/Services/pods/PVCs, and drops with `mode: reserved`, no `pvcs` and no storage-retention step. |
 | `migration` | A shadow deployment uses `raftIdOffset = source offset + replicas`; the route transitions `Shadow → Cutover → Active`, the source drains, the target serves the same sequence/book and accepts a new write; patching `state: Rollback` restores the source voters, both orders and the post-cutover write, and disables the target. |
 | `adoption` | With the operator scaled to zero, the rendered manifests are applied by hand; after scaling the operator up it bootstraps the group without recreating the StatefulSet, PVCs or pods (UIDs compared) and the engine is usable. |
 | `nats` | Requires the three-pod NATS StatefulSet, creates an acceptance-only `MarketDataService` with `transport.mode: nats`, proves the shard rolls onto `--market-data-nats-*`, the canonical `md.<cell>.<feed-group>` subject and sink=`nats`, the service is FeedReady and `/ready` 200, restarts the market-data pod, then fails every original NATS pod once and proves the source generation/snapshot/readiness recover. |
@@ -2523,9 +2545,11 @@ finished Jobs via `kubectl -n match-control delete job <name>` or
 `scripts/cleanup-orbstack.sh --apply`; they are history, not live capacity.
 
 Scope the rclone credential to the backup bucket/prefix; the Jobs only need create, read and
-delete permission under that prefix. Edit `match-backup-config` for the shard, namespace,
-`RCLONE_REMOTE` (`s3:<bucket>/<prefix>`; the scripts append `/<shard>`), retention window (default
-`720h`) and age limits. Keep `BACKUP_RETENTION` longer than both age limits so pruning cannot
+delete permission under that prefix. Edit `match-backup-config` for the target
+(`BACKUP_SHARD` = shard/ledger/perp-ledger/option-ledger name, `BACKUP_KIND` = `shard`,
+`ledger`, `perp-ledger` or `option-ledger`), namespace, `RCLONE_REMOTE`
+(`s3:<bucket>/<prefix>`; the scripts append `/<BACKUP_SHARD>`), retention window (default `720h`)
+and age limits. Keep `BACKUP_RETENTION` longer than both age limits so pruning cannot
 remove the object the status job is about to check. The manifest defaults to `BACKUP_MODE: crd-only`
 because the local lab has no CSI snapshot driver; set `volume` or `volume-group` and the matching
 snapshot class when one is available. Rebuild the manager image after pulling this change: the
@@ -2547,12 +2571,25 @@ cargo run --manifest-path k8s_control_plane/Cargo.toml --bin k8s-control-plane -
 Rotate the key by replacing the Secret and running the backup Job immediately; drills signed with
 the old key are rejected until a new signed drill exists.
 
-The manager's shard **backup** tab reads the same record: both Jobs publish the verified status to
-the `match-backup-status` ConfigMap in `match-control`, and `GET /api/v1/backup-status?shard=<name>`
-serves it. The tab shows the newest bundle id/age/checksum, the signed drill kind/age/signer, the
-age limits and the exact stale reasons; `not configured` means no record has been published yet.
-The shard detail's backup gate also uses this record, so a stop-the-world upgrade requires a real
-verified bundle newer than 24 hours rather than the demo simulation.
+Both Jobs publish the verified status to the `match-backup-status` ConfigMap in `match-control`
+(`data[<target>]`). The manager serves it through
+`GET /api/v1/backup-status?kind=<shard|ledger|perp-ledger|option-ledger>&name=<target>` (legacy
+`?shard=<name>` still works). The shard **backup** tab and the spot/perpetual/options **Backup**
+columns show the latest bundle age/checksum, signed-drill kind/age/signer, age limits and exact
+stale reasons; **details** opens the shared modal with the same data, read-only links to
+`/api/v1/backup/runbook` (`?doc=recovery` for the Raft recovery guide), and copyable CLI
+backup/verify/drill/status commands. The manager is read-only for backup execution and never
+triggers Jobs. `not configured` means no record has been published for that target.
+
+The `match-quickstart` overlay deliberately ships without backup CronJobs or a
+`match-backup-status` ConfigMap, so quickstart shard/ledger backup views show an explicit
+**no verified backup** warning; run the CLI against `--namespace match-quickstart` or adapt
+`deploy/backup.yaml` with `BACKUP_KIND`/`BACKUP_SHARD` and `--configmap-namespace match-quickstart`
+before relying on it for DR. Stateless market-data/order-system/terminal services have no
+per-PVC backup target; their desired-state CRDs are included in every catalog bundle (TDengine
+history is backed up separately). The shard detail's backup gate also uses this record, so a
+stop-the-world upgrade requires a real verified bundle newer than 24 hours rather than the demo
+simulation.
 
 A stale bundle or drill exits non-zero; that is the alert signal. `deploy/backup-alerts.yaml` adds
 Prometheus rules for failed Jobs, a 26-hour-old newest bundle, a two-hour-old status check and a
@@ -2567,11 +2604,30 @@ kubectl -n match-control logs job/match-backup-bootstrap -f
 A CRD-only drill verifies the catalog and checksums without a volume snapshot; it is the current
 requirement. The CSI volume drill remains blocked on a snapshot-capable cluster.
 
-Audit/action history is not part of CRDs. Use the external audit store for that.
+Audit/action history is not part of CRDs: it lives in the append-only JSONL file named by
+`--audit-log` (`CONTROL_PLANE_AUDIT_LOG`). The manager and quickstart manifests mount a dedicated
+`1Gi` PVC at `/data` (`match-manager-audit` / `quickstart-manager-audit`) and use
+`/data/audit.jsonl`; keep one manager replica writing that file, protect the PVC, and back it up or
+ship it externally for retention. Startup replays complete rows, truncates only a torn trailing
+line, and refuses to start on a corrupt mid-file row. Inspect or export it without kubectl with:
+
+```sh
+curl -s 'http://console.match-eu-1.example/api/v1/audit?limit=100&actor=alice'
+curl -s 'http://console.match-eu-1.example/api/v1/audit?action=upgrade-shard&from=1798070400'
+curl -sS -o audit.csv 'http://console.match-eu-1.example/api/v1/audit/export?format=csv&actor=alice'
+```
+
+Attribution comes from trusted gateway/operator headers (`X-Actor`/`X-Forwarded-User`, `X-Audit-Reason`,
+`X-Operation-ID`, `X-Approval-ID`); until #61a adds OIDC they are not verified identity, so keep the
+manager on an operator-only network.
 
 **JSON demo fallback.** `serve --state /data/catalog.json` still works for local demos. The
-reference manifest uses an `emptyDir`, so a Deployment rollout reseeds the 3-shard demo catalog and
-loses symbols, routes, disabled states and audit history unless you back `/data` with a PVC:
+reference manifest mounts `/data` on the `match-manager-audit` PVC, so persisted JSON demo state and
+the audit log survive pod restarts; if you run `serve --state` without `--audit-log`, audit history
+stays inside `catalog.json` only. The quickstart manager uses its own
+`quickstart-manager-audit` PVC for `/data/audit.jsonl`. If you retrofit an older manifest with an
+`emptyDir`, a Deployment rollout reseeds the 3-shard demo catalog and loses symbols, routes,
+disabled states and audit history. Use a PVC:
 
 ```yaml
 apiVersion: v1
@@ -2599,8 +2655,9 @@ kubectl -n match-control rollout status deploy/match-manager --timeout=120s
 In JSON mode, export the catalog before any manager rollout and recreate desired state through
 `POST /api/v1/bundles`, `POST /api/v1/shards` and `POST /api/v1/symbols` if the file is lost. This
 does not restart engines; it only rebuilds the manager's view.
-`POST /api/v1/shards/{shard}/simulate?scenario=ready` only makes the demo GUI's synthesized route
-status honest and never changes engine state.
+In JSON/offline demo mode only, `POST /api/v1/shards/{shard}/simulate?scenario=ready` makes the
+demo GUI's synthesized route status honest and never changes engine state; CRD mode refuses it
+with `409 simulate_live_mode`.
 
 ### Troubleshooting
 

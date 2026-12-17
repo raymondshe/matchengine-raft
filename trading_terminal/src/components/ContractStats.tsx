@@ -7,6 +7,7 @@ import { useEffect, useState } from "react";
 import { use24hStats } from "../hooks/use24hStats";
 import { useMarketFeed } from "../hooks/useMarketFeed";
 import { formatAmount } from "../lib/format";
+import { resolvePerpOpenInterest } from "../lib/contractStats";
 import { formatSymbolPrice, type SymbolDisplay } from "../lib/symbolFormat";
 
 function fundingPercent(rate: string | undefined): string {
@@ -70,7 +71,11 @@ export function ContractStats({
   const healthy = markPrice ? markPrice.healthy !== false : false;
   const sources = markPrice?.sources ?? [];
   const age = markPrice?.E ? Math.max(0, now - markPrice.E) : null;
-  const oiBase = openInterest ? Number(openInterest) : null;
+  const resolvedOpenInterest = resolvePerpOpenInterest(
+    openInterest,
+    markPrice?.openInterest,
+  );
+  const oiBase = resolvedOpenInterest !== null ? Number(resolvedOpenInterest) : null;
   const oiUsdt = oiBase !== null && Number.isFinite(oiBase) && mark
     ? oiBase * Number(mark)
     : null;
@@ -118,7 +123,7 @@ export function ContractStats({
       </div>
       <div
         className="contract-item contract-day-secondary"
-        title={oiBase !== null ? `${formatAmount(openInterest ?? "0")} base` : undefined}
+        title={oiBase !== null ? `${formatAmount(resolvedOpenInterest ?? "0")} base` : undefined}
       >
         <span className="contract-label">Open Interest</span>
         <strong className="contract-value">{compact(oiUsdt)} USDT</strong>

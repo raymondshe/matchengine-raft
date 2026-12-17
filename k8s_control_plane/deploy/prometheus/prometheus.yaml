@@ -204,6 +204,22 @@ data:
               severity: warning
             annotations:
               summary: "{{ $labels.__name__ }} is 0 in {{ $labels.service }}"
+          - alert: MarketDataDiscoveryQuarantined
+            expr: marketdata_discovery_quarantined > 0
+            for: 2m
+            labels:
+              severity: warning
+            annotations:
+              summary: "{{ $labels.service }} has quarantined symbol registrations"
+              description: "{{ $value }} quarantined registration(s) on {{ $labels.service }}; check /discovery/status and the manager live symbols view."
+          - alert: MarketDataFeedQuarantined
+            expr: marketdata_discovery_feed_quarantined > 0
+            for: 2m
+            labels:
+              severity: warning
+            annotations:
+              summary: "{{ $labels.service }} has a feed-level semantic quarantine"
+              description: "{{ $value }} live feed(s) on {{ $labels.service }} report a sticky semantic identity violation."
           - alert: OperatorLeaderless
             expr: max(match_operator_leader) == 0
             for: 5m

@@ -273,7 +273,8 @@ Flags: `--discovery-k8s`, `--discovery-k8s-api`, `--discovery-k8s-namespace`,
 `--discovery-k8s-poll-ms`, `--discovery-k8s-token-file`,
 `--discovery-k8s-ca-file`, `--discovery-k8s-selector`, `--discovery-cell`,
 `--discovery-ttl-ms`, `--discovery-grace-ms`, `--discovery-max-symbols`,
-`--discovery-file`, `--discovery-state`, `--discovery-nats-url`,
+`--discovery-retry-ms`, `--discovery-retry-max-ms` (exponential backoff for transient
+feed-start quarantine recovery), `--discovery-file`, `--discovery-state`, `--discovery-nats-url`,
 `--discovery-nats-kv-url`, `--discovery-nats-kv-bucket`,
 `--discovery-nats-kv-replicas` (use 3 on the three-pod NATS cluster) and
 `--discovery-nats-feed-url`; the latter selects the NATS feed server for
@@ -444,7 +445,9 @@ the same deterministic content. Use these signals:
   current source generation, has a fresh heartbeat and has no sticky semantic error, and (with
   history) TDengine is reachable and the writer has no blocked/input-incomplete windows, dropped
   trade events or seal lag beyond `--history-max-seal-lag-secs`. The response includes the same
-  `history` readiness block. A `503` pod must be drained from the load balancer; the other
+  `history` readiness block, plus per-symbol `symbol_id`, `synthetic`, `streams` and `subscribers`
+  so the manager's live-symbol monitor can populate subscriber counts and label pseudo streams
+  without polling `/metrics`. A `503` pod must be drained from the load balancer; the other
   replicas keep serving.
 - `GET /info` and `GET /ready` remain service/ops and discovery endpoints. The terminal reads
   product metadata from the BFF `exchangeInfo` documents and per-symbol readiness from the
@@ -585,10 +588,11 @@ restarts.
 | `<symbol>@kline_<interval>` | Binance kline: `e`, `E`, `s`, `k.{t,T,s,i,o,c,h,l,v,n,x,q}` |
 | `<symbol>@markPrice` / `@markPrice@1s` | perpetual mark/index/funding: `e` (`markPriceUpdate`), `E`, `s`, `p` (mark), `i` (index), `P` (estimated settle; the index in V1), `r` (funding), `T` (next funding), plus additive `epoch`/`healthy`/`reason`/`sources` |
 | `<underlying>@optionMarkPrice` | one frame per option contract per tick (not conflated; the stream key is the underlying and `s` is the contract): `e`, `E`, `s` (contract symbol), `mp`/`mark`, `last`, `volume`, `i` (underlying index), `iv`, `bidIv`/`askIv`, Greeks, `im`/`mm` (stress margin), `bo`/`ao`/`bq`/`aq` (live BBO), `epoch`, `h` |
+| `<underlying>@optionMarkPrice@batch` | additive batched form of the same tick: `e:"optionMarkPriceBatch"`, `E`, `i` (underlying index), `u`, `epoch`, `h`, `reason`, `marks:[{s, contract, mp/mark, last, volume, iv, bidIv/askIv, Greeks, im/mm, bo/ao/bq/aq}]`; one frame per tick, cached for replay to late subscribers |
 | `!index@arr` | options underlying index array: `[{"e":"indexPriceUpdate","E", "s", "i", "p"}]` |
 | `!optionSymbol` | options contract phase event: `e`, `E`, `s`, `ps` (`LISTED`/`TRADING`/`CLOSE_ONLY`/`EXPIRED`/…) |
 | `<symbol>@optionTicker` | options 24 h rolling ticker: `b/B/a/A`, `o/h/l/c`, `v/q`, `n`, `w` |
-| `<underlying>@optionOpenInterest@<exp>` | options open interest: `s`, `expiration`, `sumOpenInterest`, `sumOpenInterestUsd`; sequenced per contract, not conflated |
+| `<underlying>@optionOpenInterest@<exp>` | options open interest: `s`, `expiration`, `sumOpenInterest`, `sumOpenInterestUsd`; sequenced per contract, not conflated; cached latest batch replays on subscribe |
 | `!miniTicker@arr` | all-market 24 h mini-ticker array (`24hrMiniTicker`: `E`, `s`, `c`, `o`, `h`, `l`, `v`, `q`), refreshed every `--all-market-interval-ms` |
 | `!ticker@arr` | all-market 24 h ticker array (`24hrTicker`: adds `p`, `P`, `w`, `x`, `b/B/a/A`, `O`, `C`, `n`), same cadence |
 | `<symbol>@sweep` | one taker with all fills (engine extension) |
@@ -602,10 +606,13 @@ Options marks use `--options-mark-underlying <code> --options-mark-underlying-id
 `MarketDataService.spec.optionsMark`). The service subscribes to the pricer `MarkView` (HTTP
 `/v1/mark/<id>` is the fallback), matches each entry to its discovered contract by the public
 `symbol`, merges the live BBO when that runtime is ready, and publishes one
-`<underlying>@optionMarkPrice` frame per pricer mark plus `!index@arr`. This stream is sequenced,
-not latest-value: the terminal profile must not conflate the per-contract frames into one. A lagging discovery runtime
-does not drop the frame; it only means the frame has no BBO until the runtime catches up. A quiet source republishes the last view with `h:false`; the synthetic
-`<underlying>`/`!index` owners never gate `/ready`. The perpetual `markPrice` stream is the public
+`<underlying>@optionMarkPrice` frame per pricer mark (built only when the singular stream has
+subscribers) plus the additive `<underlying>@optionMarkPrice@batch` frame carrying every contract
+mark per tick and `!index@arr`. The batch frame is cached for replay to late subscribers. These
+streams are sequenced, not latest-value: the terminal profile must not conflate the per-contract
+frames into one. A lagging discovery runtime does not drop the frame; it only means the frame has
+no BBO until the runtime catches up. A quiet source republishes the last view with `h:false`; the
+synthetic `<underlying>`/`!index` owners never gate `/ready`. The perpetual `markPrice` stream is the public
 projection of the private `perp-mark` service. The primary path is NATS:
 `--mark-nats <symbol>:<instrument>:<subject>` (repeatable, with `--nats-url` or
 `--mark-nats-url`), which subscribes to the subject the publisher writes the

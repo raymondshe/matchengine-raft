@@ -8,6 +8,7 @@ import { useEffect, useMemo, useRef, useState } from "react";
 import { isMultipleOfStep, midSnappedToTick } from "../lib/decimal";
 import { getOrderStatus, newClientId } from "../lib/desk";
 import { humanizeDeskError, isTargetClosedError } from "../lib/deskErrors";
+import { PENDING_REJECTED_COPY, rejectedOrderCopy } from "../lib/orderReasons";
 import { cancelReasonText } from "../lib/notifications";
 import { perpPriceBandError } from "../lib/orderValidation";
 import { deskSessionKey } from "../lib/session";
@@ -574,7 +575,7 @@ export function Ticket({ desk, userId, pendingPrice, onConsumePrice, debug = fal
           ok: !rejected,
           title: `${stateLabel(finalState)} · intent ${intentId}`,
           text: rejected
-            ? "the engine rejected the order; check the price tick, quantity step and post-only setting"
+            ? PENDING_REJECTED_COPY
             : engineSequence !== null
               ? `engine sequence ${engineSequence} · ${finalState.replaceAll("_", " ")}`
               : response.message ?? finalState.replaceAll("_", " "),
@@ -583,12 +584,16 @@ export function Ticket({ desk, userId, pendingPrice, onConsumePrice, debug = fal
           clientOrderId: confirmation.body.client_order_id ?? null,
         });
       } else {
-        const rejected = (response.events ?? []).some((event) => event.kind === "rejected");
+        const rejectedEvent = (response.events ?? []).find(
+          (event) => event.kind === "rejected",
+        );
+        const rejected = Boolean(rejectedEvent);
         const sequence = response.sequence ?? null;
-        const detail =
-          response.error ??
-          (response.events ?? []).find((event) => event.kind === "rejected")?.reason ??
-          `${response.events?.length ?? 0} event(s) · log_index ${response.log_index ?? "—"}`;
+        const detail = rejectedEvent
+          ? rejectedOrderCopy(rejectedEvent.reason)
+          : response.error
+            ? humanizeDeskError(response.error)
+            : `${response.events?.length ?? 0} event(s) · log_index ${response.log_index ?? "—"}`;
         setResult({
           ok: !rejected && !response.error,
           title: `${rejected || response.error ? "Rejected" : "Accepted"} · sequence ${sequence ?? "—"}`,

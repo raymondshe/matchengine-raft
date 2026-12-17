@@ -8,6 +8,7 @@
 //! Duplicate replicas and retries converge on the same deterministic decision
 //! id; a missed decision is simply re-proposed on the next scan.
 
+use std::collections::BTreeMap;
 use std::fmt;
 use std::sync::Arc;
 
@@ -109,6 +110,8 @@ pub struct RiskSetStats {
     pub failures: u64,
     /// Contracts whose scan failed (for example no replicated mark yet).
     pub contract_errors: u64,
+    /// Contract errors suppressed by the per-error-class warning throttle.
+    pub suppressed_errors: u64,
 }
 
 impl RiskSetStats {
@@ -369,7 +372,14 @@ pub struct RiskWorkerSet {
     workers: Vec<RiskWorker>,
     max_decisions: usize,
     cursor: usize,
+    /// Per-error-class `(last_logged_ms, suppressed_count)`. Missing marks are
+    /// routine while a chain is listing or its pricer is degraded; logging one
+    /// warning per contract per tick floods the pod logs.
+    error_log: BTreeMap<String, (u64, u64)>,
 }
+
+const ERROR_LOG_INTERVAL_MS: u64 = 60_000;
+const ERROR_LOG_CLASSES: usize = 64;
 
 impl RiskWorkerSet {
     pub fn new(client: OptionLedgerClient, config: RiskSetConfig) -> Result<Self, RiskError> {
@@ -405,6 +415,7 @@ impl RiskWorkerSet {
             workers,
             max_decisions: config.max_decisions,
             cursor: 0,
+            error_log: BTreeMap::new(),
         })
     }
 
@@ -434,6 +445,7 @@ impl RiskWorkerSet {
         }
         let mut remaining = self.max_decisions;
         let mut processed = 0;
+        let mut failures: BTreeMap<String, u64> = BTreeMap::new();
         for offset in 0..len {
             if remaining == 0 {
                 break;
@@ -447,14 +459,60 @@ impl RiskWorkerSet {
                 }
                 Err(error) => {
                     stats.contract_errors += 1;
-                    tracing::warn!(contract = worker.contract(), %error, "risk tick failed");
+                    *failures.entry(error.to_string()).or_insert(0) += 1;
                 }
             }
             processed = offset + 1;
         }
         self.cursor = (self.cursor + processed) % len;
+        stats.suppressed_errors = report_risk_failures(&mut self.error_log, failures, now_ms);
         stats
     }
+}
+
+/// Logs one aggregated warning per error class per interval and returns the
+/// number of contract failures suppressed on this tick.
+fn report_risk_failures(
+    error_log: &mut BTreeMap<String, (u64, u64)>,
+    failures: BTreeMap<String, u64>,
+    now_ms: u64,
+) -> u64 {
+    if failures.is_empty() {
+        error_log.clear();
+        return 0;
+    }
+    let mut suppressed_total = 0u64;
+    for (message, count) in failures {
+        if let Some((last_ms, suppressed)) = error_log.get_mut(&message) {
+            if now_ms.saturating_sub(*last_ms) < ERROR_LOG_INTERVAL_MS {
+                *suppressed = suppressed.saturating_add(count);
+                suppressed_total = suppressed_total.saturating_add(count);
+                tracing::debug!(
+                    contracts = count,
+                    %message,
+                    total_suppressed = *suppressed,
+                    "risk tick failed (throttled)"
+                );
+                continue;
+            }
+            let previously_suppressed = *suppressed;
+            *last_ms = now_ms;
+            *suppressed = 0;
+            tracing::warn!(
+                contracts = count,
+                %message,
+                suppressed = previously_suppressed,
+                "risk tick failed"
+            );
+        } else {
+            if error_log.len() >= ERROR_LOG_CLASSES {
+                error_log.clear();
+            }
+            error_log.insert(message.clone(), (now_ms, 0));
+            tracing::warn!(contracts = count, %message, "risk tick failed");
+        }
+    }
+    suppressed_total
 }
 
 fn matched_execution(mark: Fixed, bps: u32, spec: &OptionContractSpec) -> Fixed {
@@ -622,6 +680,49 @@ mod tests {
         assert_eq!(set.cancelled, 1);
         assert_eq!(set.skipped, 2);
         assert_eq!(set.failures, 2);
+    }
+
+    #[test]
+    fn risk_set_error_warnings_are_throttled_per_class() {
+        let mut error_log = BTreeMap::new();
+        let missing = BTreeMap::from([("no replicated mark is available".to_string(), 3u64)]);
+        assert_eq!(
+            0,
+            report_risk_failures(&mut error_log, missing.clone(), 1_000)
+        );
+        assert_eq!(
+            3,
+            report_risk_failures(&mut error_log, missing.clone(), 2_000)
+        );
+        assert_eq!(
+            3,
+            report_risk_failures(&mut error_log, missing.clone(), 3_000)
+        );
+        // A different error class logs immediately instead of being hidden
+        // behind the missing-mark throttle.
+        let other = BTreeMap::from([("risk ledger: unavailable".to_string(), 1u64)]);
+        assert_eq!(0, report_risk_failures(&mut error_log, other, 3_100));
+        assert_eq!(
+            0,
+            report_risk_failures(
+                &mut error_log,
+                missing.clone(),
+                1_000 + ERROR_LOG_INTERVAL_MS
+            )
+        );
+        // A clean tick clears the state so a later failure warns immediately again.
+        assert_eq!(
+            0,
+            report_risk_failures(
+                &mut error_log,
+                BTreeMap::new(),
+                2_000 + ERROR_LOG_INTERVAL_MS
+            )
+        );
+        assert_eq!(
+            0,
+            report_risk_failures(&mut error_log, missing, 2_100 + ERROR_LOG_INTERVAL_MS)
+        );
     }
 
     #[test]

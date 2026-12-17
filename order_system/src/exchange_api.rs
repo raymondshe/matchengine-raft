@@ -910,6 +910,7 @@ fn fixed_decimal_places(value: Fixed) -> u8 {
 pub(crate) async fn perp_exchange_info_inner(
     app: &DemoApp,
 ) -> Result<serde_json::Value, ExchangeError> {
+    app.trigger_phase_refresh();
     let mut symbols = Vec::new();
     for backend in app.targets() {
         if backend.product != crate::freeze::Product::Perpetual {
@@ -1954,7 +1955,7 @@ pub(crate) async fn account_inner(
 }
 
 pub(crate) async fn exchange_info_inner(app: &DemoApp) -> Result<ExchangeInfo, ExchangeError> {
-    app.refresh_effective_phases().await;
+    app.trigger_phase_refresh();
     let mut symbols = Vec::new();
     for backend in app.targets() {
         if backend.product != crate::freeze::Product::Spot {

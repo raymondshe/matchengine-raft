@@ -21,7 +21,9 @@ in [`docs/`](../).
 - [HA architecture](perp-ha.html) — interactive perpetual service architecture with HA modes.
 
 The shared spot/perp ledger scale and storage design is
-[`../LEDGER_SCALE_DESIGN.md`](../LEDGER_SCALE_DESIGN.md). The `perp_ledger/` crate README remains
+[`../LEDGER_SCALE_DESIGN.md`](../LEDGER_SCALE_DESIGN.md); the unified spot/perpetual/options user-ID
+sharding and migration design is
+[`../LEDGER_USER_SHARDING_DESIGN.md`](../LEDGER_USER_SHARDING_DESIGN.md). The `perp_ledger/` crate README remains
 the implementation guide, including the read-only `/console/` on the status listener and the
 `spec.consoleHost` manager link. Contract/feed registration is mapped in
 [`../ETCD_STORAGE.md`](../ETCD_STORAGE.md); the operator-written `LiveContract` read model (#53a)

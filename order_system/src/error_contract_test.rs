@@ -492,3 +492,88 @@ async fn unified_rate_headers_order_counts_and_rate_limit_visibility() {
     assert_eq!(0, body[0]["count"].as_u64().unwrap());
     assert_eq!(0, body[1]["count"].as_u64().unwrap());
 }
+
+#[actix_web::test]
+async fn health_and_ready_routes_are_cheap_and_report_targets() {
+    let app = actix_web::test::init_service(
+        actix_web::App::new()
+            .app_data(app_data())
+            .service(crate::api::health)
+            .service(crate::api::ready),
+    )
+    .await;
+    let started = std::time::Instant::now();
+    for _ in 0..50 {
+        let response = actix_web::test::call_service(
+            &app,
+            actix_web::test::TestRequest::get()
+                .uri("/ready")
+                .to_request(),
+        )
+        .await;
+        assert_eq!(StatusCode::OK, response.status());
+        let body: Value = actix_web::test::read_body_json(response).await;
+        assert_eq!(true, body["ready"]);
+        assert_eq!(3, body["targets"]);
+    }
+    assert!(
+        started.elapsed() < std::time::Duration::from_millis(500),
+        "50 readiness probes took {:?}",
+        started.elapsed()
+    );
+    let response = actix_web::test::call_service(
+        &app,
+        actix_web::test::TestRequest::get()
+            .uri("/health")
+            .to_request(),
+    )
+    .await;
+    assert_eq!(StatusCode::OK, response.status());
+    let body: Value = actix_web::test::read_body_json(response).await;
+    assert_eq!("ok", body["status"]);
+}
+
+#[tokio::test]
+async fn metrics_reports_targets_and_request_shedding_counters() {
+    use crate::event_hub::EventHub;
+    use crate::load_shed::LoadShed;
+    use crate::private_assets::AssetHub;
+    use crate::private_limits::PrivateSocketLimiter;
+
+    let data = app_data();
+    let assets = AssetHub::new(data.clone());
+    let events = EventHub::new(data.clone(), Some(assets.clone()));
+    let limiter = PrivateSocketLimiter::new(8, 2);
+    let shed = LoadShed::new(1);
+    let app = actix_web::test::init_service(
+        actix_web::App::new()
+            .app_data(data)
+            .app_data(web::Data::from(assets))
+            .app_data(web::Data::from(events))
+            .app_data(web::Data::from(limiter))
+            .app_data(web::Data::from(shed))
+            .service(crate::metrics::metrics),
+    )
+    .await;
+    let response = actix_web::test::call_service(
+        &app,
+        actix_web::test::TestRequest::get()
+            .uri("/metrics")
+            .to_request(),
+    )
+    .await;
+    assert_eq!(StatusCode::OK, response.status());
+    let body = actix_web::test::read_body(response).await;
+    let text = String::from_utf8(body.to_vec()).unwrap();
+    assert!(text.contains("order_targets 3"), "{text}");
+    assert!(text.contains("order_health_ready 1"), "{text}");
+    assert!(
+        text.contains("order_http_max_inflight_requests 1"),
+        "{text}"
+    );
+    assert!(text.contains("order_http_shed_requests_total 0"), "{text}");
+    assert!(
+        text.contains("order_private_socket_max_connections 8"),
+        "{text}"
+    );
+}

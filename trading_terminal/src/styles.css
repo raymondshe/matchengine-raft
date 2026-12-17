@@ -1261,6 +1261,43 @@ body {
 }
 
 .options-warning { margin: 0; }
+.options-chain-degraded {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+}
+.options-chain-degraded .chip-button { flex: none; }
+.options-lifecycle-banner {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+}
+.options-lifecycle-banner .chip-button { flex: none; }
+.options-history-status {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 6px 10px;
+  border-bottom: 1px solid var(--border);
+  font-size: 11px;
+  color: var(--muted);
+}
+.options-history-status.loading { color: var(--warn); }
+.options-history-status.error { color: var(--sell); }
+.options-history-status .chip-button { flex: none; }
+.option-contract-symbol { display: block; }
+.option-contract-cell .badge { display: inline-block; margin-top: 2px; }
+.option-settlement-note { display: block; line-height: 1.25; }
+.option-row-unavailable {
+  display: inline-block;
+  max-width: 150px;
+  white-space: normal;
+  text-align: right;
+  line-height: 1.2;
+}
 
 .options-header {
   flex: none;
@@ -2259,6 +2296,8 @@ summary:focus-visible {
 .notification-tools button { background: transparent; border: 1px solid var(--border); border-radius: 4px; color: var(--muted); padding: 2px 6px; font-size: 10px; cursor: pointer; }
 .notification-list { overflow-y: auto; padding: 4px 0; }
 .notification-row { display: flex; flex-direction: column; gap: 2px; padding: 7px 12px; border-bottom: 1px solid rgba(43, 49, 57, 0.5); font-size: 11px; }
+.notification-row-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+.notification-account { flex: none; font-size: 9.5px; padding: 1px 5px; }
 .notification-row:last-child { border-bottom: none; }
 .notification-row.good strong { color: var(--buy); }
 .notification-row.bad strong { color: var(--sell); }

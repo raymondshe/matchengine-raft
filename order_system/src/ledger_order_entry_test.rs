@@ -1392,3 +1392,369 @@ async fn ledger_only_place_is_submitted_once_by_the_dispatcher() {
     let _ = std::fs::remove_dir_all(ledger_dir);
     let _ = std::fs::remove_dir_all(engine_dir);
 }
+
+/// #64a regression: a `/api/v1/state` snapshot cached inside its 1 s TTL must
+/// still be invalidated when an out-of-process dispatcher binds, cancels or
+/// amends an order (the engine event cursor advances). `fresh=true` must also
+/// bypass the cache for post-write reconciliation.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn state_cache_follows_out_of_process_dispatcher_bind_cancel_and_amend() {
+    const TEST_ENGINE_ADDR: &str = "127.0.0.1:24994";
+    let ledger_dir = unique_dir("freshness-ledger");
+    let engine_dir = unique_dir("freshness-engine");
+    std::fs::create_dir_all(&ledger_dir).unwrap();
+    std::fs::create_dir_all(&engine_dir).unwrap();
+
+    let log =
+        LedgerLogStore::open_with_segment_size_and_sync(ledger_dir.join("log"), 1 << 20, true)
+            .unwrap();
+    let state_machine = LedgerStateMachine::open(ledger_dir.join("snapshot")).unwrap();
+    let config = openraft::Config {
+        cluster_name: "bff-state-freshness".to_string(),
+        election_timeout_min: 100,
+        election_timeout_max: 200,
+        heartbeat_interval: 50,
+        ..Default::default()
+    };
+    let raft = openraft::Raft::new(
+        1,
+        Arc::new(config.validate().unwrap()),
+        NoopNetworkFactory,
+        log,
+        state_machine.clone(),
+    )
+    .await
+    .unwrap();
+    raft.initialize(BTreeMap::from([(1, openraft::BasicNode::new("ledger-1"))]))
+        .await
+        .unwrap();
+    wait_ledger_leader(&raft).await;
+    let api = matchengine_ledger::api::spawn(raft.clone(), state_machine.clone())
+        .await
+        .unwrap();
+
+    let symbol = SymbolConfig::new(1, 2, 4).unwrap();
+    let quote = asset_id(&symbol.quote_asset.code);
+    let mut ledger = LedgerClient::connect(api.addr).await.unwrap();
+    for (asset, amount, external_ref) in [
+        (quote, 1_000, 1),
+        (asset_id(&symbol.base_asset.code), 10, 2),
+    ] {
+        assert!(
+            ledger
+                .submit(&LedgerCommand::Deposit {
+                    user: 7,
+                    asset,
+                    amount: Fixed::from_units(amount),
+                    external_ref,
+                })
+                .await
+                .unwrap()
+                .is_ok()
+        );
+    }
+
+    let engine = build_match_engine_node(
+        ENGINE_ID,
+        TEST_ENGINE_ADDR.to_string(),
+        default_raft_config(),
+        StorageConfig::new(&engine_dir).with_instance_prefix("bff-state-freshness"),
+    )
+    .await
+    .unwrap();
+    let engine_client =
+        MatchEngineClient::<MatchEngineTypeConfig>::new(ENGINE_ID, TEST_ENGINE_ADDR.to_string());
+    engine_client.init().await.unwrap().unwrap();
+    wait_engine_leader(&engine_client).await;
+    engine_client
+        .provision_symbol(symbol.clone())
+        .await
+        .unwrap()
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(100)).await;
+
+    let ingestor_client = LedgerClient::connect(api.addr).await.unwrap();
+    let source = GrpcEventSource::connect(TEST_ENGINE_ADDR).await.unwrap();
+    let mut ingestor = Ingestor::new(
+        source,
+        ingestor_client,
+        IngestConfig {
+            target: LEDGER_TARGET,
+            engine_id: ENGINE_ID,
+            page_limit: 128,
+            idle_wait_ms: 10,
+            retry_initial: Duration::from_millis(10),
+            retry_max: Duration::from_millis(50),
+            unknown_sequence_grace: Duration::from_secs(5),
+            stall_log_interval: Duration::from_secs(30),
+        },
+    )
+    .await
+    .unwrap();
+    let (ingest_shutdown_tx, ingest_shutdown_rx) = tokio::sync::oneshot::channel::<()>();
+    let ingestor_task = tokio::spawn(async move {
+        ingestor
+            .run_until(async {
+                let _ = ingest_shutdown_rx.await;
+            })
+            .await;
+    });
+
+    let target = TargetSpec {
+        id: "btcusdt".to_string(),
+        label: "BTC/USDT".to_string(),
+        engine: TEST_ENGINE_ADDR.to_string(),
+        engine_id: ENGINE_ID,
+        product: Product::Spot,
+        phase: "trading".to_string(),
+        chain_revision: 0,
+        group: String::new(),
+        engine_members: Vec::new(),
+        ledger_addr: Some(api.addr.to_string()),
+        ledger_target: Some(LEDGER_TARGET),
+        perp_ledger_addr: None,
+        perp_instrument: None,
+        perp_target: None,
+        perp_mark_addr: None,
+        options_ledger_addr: None,
+        options_contract: None,
+        options_target: None,
+        options_pricer_addr: None,
+        market_data_addr: None,
+        market_data_symbol: None,
+        options_underlying: None,
+        options_expiry_ts: None,
+        options_strike: None,
+        options_right: None,
+        options_multiplier: None,
+        options_last_trade_ts: None,
+        options_settlement_ts: None,
+        options_cutoff_time: None,
+        price_decimals: None,
+        price_tick: None,
+        quantity_decimals: None,
+        quantity_step: None,
+        quote_decimals: None,
+        order_entry: Some(OrderEntryMode::Ledger),
+    };
+    let app = DemoApp::new_with_config(
+        vec![target.clone()],
+        OrderEntryMode::Auto,
+        Duration::from_secs(2),
+    );
+
+    // 1. Place with the dispatcher stopped: the intent stays pending and the
+    // state cache is warmed with an empty order book.
+    let mut first_ticket = ticket("freshness-1");
+    first_ticket.wait_ms = Some(0);
+    let pending = match app.place(first_ticket).await.unwrap() {
+        PlaceOutcome::Pending(pending) => pending,
+        PlaceOutcome::Accepted(_) => panic!("no dispatcher is running yet"),
+    };
+    let first_intent: u128 = pending.intent_id.parse().unwrap();
+    let warm_empty = app.state("btcusdt", 1, Some(7), false).await.unwrap();
+    assert!(warm_empty.orders.items.is_empty());
+    let warm_empty_version = warm_empty.state_version;
+
+    // 2. Start the dispatcher (delayed bind). As soon as the intent binds, a
+    // non-fresh state read must reflect the new order even within the TTL.
+    let mut dispatcher = Dispatcher::new(
+        LedgerClient::connect(api.addr).await.unwrap(),
+        HashMap::from([(
+            LEDGER_TARGET,
+            EngineTarget {
+                http_addr: TEST_ENGINE_ADDR.to_string(),
+                engine_id: ENGINE_ID,
+            },
+        )]),
+        128,
+        Duration::from_millis(10),
+    )
+    .unwrap()
+    .with_grace(0);
+    let (dispatch_shutdown_tx, dispatch_shutdown_rx) = tokio::sync::oneshot::channel::<()>();
+    let dispatch_task = tokio::spawn(async move {
+        dispatcher
+            .run_until(async {
+                let _ = dispatch_shutdown_rx.await;
+            })
+            .await;
+    });
+    let bound_deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    let first_sequence = loop {
+        let view = ledger.order(first_intent).await.unwrap().unwrap();
+        if view.order.state == OrderState::Open
+            && let Some(sequence) = view.order.engine_sequence
+        {
+            break sequence;
+        }
+        assert!(
+            tokio::time::Instant::now() < bound_deadline,
+            "delayed dispatcher did not bind the first intent: {view:?}"
+        );
+        tokio::time::sleep(Duration::from_millis(2)).await;
+    };
+    let after_bind = app.state("btcusdt", 1, Some(7), false).await.unwrap();
+    assert!(
+        after_bind
+            .orders
+            .items
+            .iter()
+            .any(|entry| entry.order.sequence == first_sequence),
+        "cached state hid the dispatcher-bound order: sequences={:?} version={:?}",
+        after_bind
+            .orders
+            .items
+            .iter()
+            .map(|entry| entry.order.sequence)
+            .collect::<Vec<_>>(),
+        after_bind.state_version
+    );
+    assert_ne!(after_bind.state_version, warm_empty_version);
+    let after_bind_fresh = app
+        .state_with_fresh("btcusdt", 1, Some(7), false, true)
+        .await
+        .unwrap();
+    assert_eq!(after_bind_fresh.orders.items.len(), 1);
+    assert_eq!(after_bind_fresh.state_version, after_bind.state_version);
+
+    // 3. Warm the cache again, then cancel through the ledger directly (an
+    // out-of-process mutation). The next cached-TTL state read must be empty.
+    let warm_open = app.state("btcusdt", 1, Some(7), false).await.unwrap();
+    assert_eq!(warm_open.orders.items.len(), 1);
+    assert!(
+        ledger
+            .submit(&LedgerCommand::CancelIntent {
+                order_id: first_intent
+            })
+            .await
+            .unwrap()
+            .is_ok()
+    );
+    let cancel_deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        let view = ledger.order(first_intent).await.unwrap().unwrap();
+        let orders = engine_orders(&engine_client).await;
+        if view.order.state == OrderState::Cancelled && orders.is_empty() {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < cancel_deadline,
+            "out-of-process cancel did not settle: {view:?}"
+        );
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    let after_cancel = app.state("btcusdt", 1, Some(7), false).await.unwrap();
+    assert!(
+        after_cancel.orders.items.is_empty(),
+        "cached state hid the out-of-process cancel: sequences={:?} version={:?}",
+        after_cancel
+            .orders
+            .items
+            .iter()
+            .map(|entry| entry.order.sequence)
+            .collect::<Vec<_>>(),
+        after_cancel.state_version
+    );
+    assert_ne!(after_cancel.state_version, warm_open.state_version);
+
+    // 4. Place a second order, warm the cache, then amend it out-of-process.
+    let mut second_ticket = ticket("freshness-2");
+    second_ticket.wait_ms = Some(0);
+    let second_pending = match app.place(second_ticket).await.unwrap() {
+        PlaceOutcome::Pending(pending) => pending,
+        PlaceOutcome::Accepted(_) => panic!("ledger-only placement must be pending"),
+    };
+    let second_intent: u128 = second_pending.intent_id.parse().unwrap();
+    let second_bound_deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    let second_sequence = loop {
+        let view = ledger.order(second_intent).await.unwrap().unwrap();
+        if view.order.state == OrderState::Open
+            && let Some(sequence) = view.order.engine_sequence
+        {
+            break sequence;
+        }
+        assert!(
+            tokio::time::Instant::now() < second_bound_deadline,
+            "dispatcher did not bind the second intent: {view:?}"
+        );
+        tokio::time::sleep(Duration::from_millis(2)).await;
+    };
+    let warm_second = app.state("btcusdt", 1, Some(7), false).await.unwrap();
+    assert!(
+        warm_second
+            .orders
+            .items
+            .iter()
+            .any(|entry| entry.order.sequence == second_sequence)
+    );
+    let view = ledger.order(second_intent).await.unwrap().unwrap();
+    assert!(
+        ledger
+            .submit(&LedgerCommand::AmendIntent {
+                order_id: second_intent,
+                new_price: Fixed::from_units(99),
+                new_volume: Fixed::from_units(1),
+                new_hold_amount: view.order.hold_amount,
+            })
+            .await
+            .unwrap()
+            .is_ok()
+    );
+    let amend_deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    let amended_sequence = loop {
+        let view = ledger.order(second_intent).await.unwrap().unwrap();
+        let orders = engine_orders(&engine_client).await;
+        if view.order.pending_amend.is_none()
+            && view.order.price == Fixed::from_units(99)
+            && let Some(sequence) = view.order.engine_sequence
+            && orders
+                .iter()
+                .any(|order| order.sequence == sequence && order.price == Fixed::from_units(99))
+        {
+            break sequence;
+        }
+        assert!(
+            tokio::time::Instant::now() < amend_deadline,
+            "out-of-process amend did not settle: {view:?} orders={orders:?}"
+        );
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    };
+    let after_amend = app.state("btcusdt", 1, Some(7), false).await.unwrap();
+    let entry = after_amend
+        .orders
+        .items
+        .iter()
+        .find(|entry| entry.order.sequence == amended_sequence)
+        .unwrap_or_else(|| {
+            let sequences: Vec<u64> = after_amend
+                .orders
+                .items
+                .iter()
+                .map(|entry| entry.order.sequence)
+                .collect();
+            panic!(
+                "cached state hid the out-of-process amend: seq={amended_sequence} sequences={sequences:?} version={:?}",
+                after_amend.state_version
+            )
+        });
+    assert_eq!(entry.order.price, Fixed::from_units(99));
+    assert!(
+        !after_amend
+            .orders
+            .items
+            .iter()
+            .any(|entry| entry.order.sequence == second_sequence)
+    );
+    assert_ne!(after_amend.state_version, warm_second.state_version);
+
+    let _ = dispatch_shutdown_tx.send(());
+    dispatch_task.await.unwrap();
+    let _ = ingest_shutdown_tx.send(());
+    ingestor_task.await.unwrap();
+    engine.shutdown().await.unwrap();
+    api.shutdown().await;
+    raft.shutdown().await.unwrap();
+    let _ = std::fs::remove_dir_all(ledger_dir);
+    let _ = std::fs::remove_dir_all(engine_dir);
+}

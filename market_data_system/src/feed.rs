@@ -259,6 +259,10 @@ pub type SymbolMap = Arc<RwLock<HashMap<String, Arc<SymbolRuntime>>>>;
 pub struct Registry {
     streams: HashMap<String, broadcast::Sender<Bytes>>,
     receivers: usize,
+    /// Latest batch frames for streams whose publishers emit complete snapshots
+    /// on a slow cadence (option open interest, batched option marks). Replayed
+    /// once to a late subscriber.
+    latest_frames: HashMap<String, Vec<Bytes>>,
 }
 
 impl Registry {
@@ -301,6 +305,26 @@ impl Registry {
         self.streams
             .get(key)
             .is_some_and(|sender| sender.send(payload).is_ok())
+    }
+
+    /// Publishes a complete latest-value batch for one stream key and caches
+    /// it for replay to late subscribers. Returns true when at least one live
+    /// subscriber received a frame.
+    pub fn publish_latest_frames(&mut self, key: &str, payloads: Vec<Bytes>) -> bool {
+        if payloads.is_empty() {
+            return false;
+        }
+        self.latest_frames.insert(key.to_string(), payloads.clone());
+        let mut published = false;
+        for payload in payloads {
+            published |= self.publish(key, payload);
+        }
+        published
+    }
+
+    /// Most recently published complete batch for a stream key, if any.
+    pub fn cached_latest_frames(&self, key: &str) -> Vec<Bytes> {
+        self.latest_frames.get(key).cloned().unwrap_or_default()
     }
 
     pub fn has_subscribers(&self, key: &str) -> bool {

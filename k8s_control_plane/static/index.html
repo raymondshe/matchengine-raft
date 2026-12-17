@@ -117,12 +117,14 @@
   .market-table th:nth-child(6), .market-table td:nth-child(6) { width: 10%; }
   /* Options cells carry a long contract list; give it the space instead of
      wrapping every series/metadata pair into a tall narrow column. */
-  .option-ledger-table { min-width: 900px; }
+  .option-ledger-table { min-width: 1080px; }
   .option-ledger-table th:nth-child(1), .option-ledger-table td:nth-child(1) { width: 18%; }
-  .option-ledger-table th:nth-child(2), .option-ledger-table td:nth-child(2) { width: 9%; }
-  .option-ledger-table th:nth-child(3), .option-ledger-table td:nth-child(3) { width: 43%; }
-  .option-ledger-table th:nth-child(4), .option-ledger-table td:nth-child(4) { width: 18%; }
-  .option-ledger-table th:nth-child(5), .option-ledger-table td:nth-child(5) { width: 12%; }
+  .option-ledger-table th:nth-child(2), .option-ledger-table td:nth-child(2) { width: 8%; }
+  .option-ledger-table th:nth-child(3), .option-ledger-table td:nth-child(3) { width: 35%; }
+  .option-ledger-table th:nth-child(4), .option-ledger-table td:nth-child(4) { width: 16%; }
+  .option-ledger-table th:nth-child(5), .option-ledger-table td:nth-child(5) { width: 13%; }
+  .option-ledger-table th:nth-child(6), .option-ledger-table td:nth-child(6) { width: 10%; }
+  .backup-cell .chip { white-space: nowrap; }
   .option-contract-row {
     display: flex;
     flex-wrap: wrap;
@@ -134,18 +136,20 @@
   .option-contract-meta { font-size: 10px; white-space: nowrap; }
   /* The spot ledger's engine-target list and the perp market list are the
      long columns; the shared market-table widths were sized for other views. */
-  .ledger-table { min-width: 900px; }
+  .ledger-table { min-width: 1080px; }
   .ledger-table th:nth-child(1), .ledger-table td:nth-child(1) { width: 20%; }
-  .ledger-table th:nth-child(2), .ledger-table td:nth-child(2) { width: 9%; }
-  .ledger-table th:nth-child(3), .ledger-table td:nth-child(3) { width: 36%; }
-  .ledger-table th:nth-child(4), .ledger-table td:nth-child(4) { width: 15%; }
-  .ledger-table th:nth-child(5), .ledger-table td:nth-child(5) { width: 20%; }
-  .perp-ledger-table { min-width: 900px; }
+  .ledger-table th:nth-child(2), .ledger-table td:nth-child(2) { width: 8%; }
+  .ledger-table th:nth-child(3), .ledger-table td:nth-child(3) { width: 30%; }
+  .ledger-table th:nth-child(4), .ledger-table td:nth-child(4) { width: 13%; }
+  .ledger-table th:nth-child(5), .ledger-table td:nth-child(5) { width: 15%; }
+  .ledger-table th:nth-child(6), .ledger-table td:nth-child(6) { width: 14%; }
+  .perp-ledger-table { min-width: 1080px; }
   .perp-ledger-table th:nth-child(1), .perp-ledger-table td:nth-child(1) { width: 20%; }
-  .perp-ledger-table th:nth-child(2), .perp-ledger-table td:nth-child(2) { width: 9%; }
-  .perp-ledger-table th:nth-child(3), .perp-ledger-table td:nth-child(3) { width: 31%; }
-  .perp-ledger-table th:nth-child(4), .perp-ledger-table td:nth-child(4) { width: 19%; }
-  .perp-ledger-table th:nth-child(5), .perp-ledger-table td:nth-child(5) { width: 21%; }
+  .perp-ledger-table th:nth-child(2), .perp-ledger-table td:nth-child(2) { width: 8%; }
+  .perp-ledger-table th:nth-child(3), .perp-ledger-table td:nth-child(3) { width: 27%; }
+  .perp-ledger-table th:nth-child(4), .perp-ledger-table td:nth-child(4) { width: 16%; }
+  .perp-ledger-table th:nth-child(5), .perp-ledger-table td:nth-child(5) { width: 15%; }
+  .perp-ledger-table th:nth-child(6), .perp-ledger-table td:nth-child(6) { width: 14%; }
   /* An order system can carry every spot, perp and option target, so the
      engine-target column needs more room than the shared market-table gives
      it. Keep the first few visible and collapse the rest into a scroller. */
@@ -265,6 +269,26 @@
   .audit { margin-top: 26px; }
   .audit li { font-size: 11px; color: var(--muted); font-family: var(--mono); margin-bottom: 3px; }
   .audit ul { list-style: none; padding: 0; margin: 0; }
+  .audit-filters { display: grid; grid-template-columns: repeat(auto-fit, minmax(160px, 1fr)); gap: 10px; align-items: end; }
+  .audit-filters .field input, .audit-filters .field select { width: 100%; }
+  .audit-table { min-width: 1080px; }
+  .audit-table th:nth-child(1), .audit-table td:nth-child(1) { width: 13%; }
+  .audit-table th:nth-child(2), .audit-table td:nth-child(2) { width: 13%; }
+  .audit-table th:nth-child(3), .audit-table td:nth-child(3) { width: 14%; }
+  .audit-table th:nth-child(4), .audit-table td:nth-child(4) { width: 10%; }
+  .audit-table th:nth-child(5), .audit-table td:nth-child(5) { width: 24%; }
+  .audit-table th:nth-child(6), .audit-table td:nth-child(6) { width: 16%; }
+  .audit-table th:nth-child(7), .audit-table td:nth-child(7) { width: 10%; }
+  .audit-diff { margin-top: 5px; }
+  .audit-diff summary { cursor: pointer; color: var(--muted); font-size: 10px; text-transform: uppercase; letter-spacing: .5px; }
+  .audit-diff pre { white-space: pre-wrap; word-break: break-word; max-height: 280px; overflow: auto; background: var(--panel-2); padding: 8px; border-radius: 6px; font: 10px/1.5 var(--mono); margin: 6px 0 0; }
+  .guard-summary { margin: 12px 0; }
+  .guard-diff { white-space: pre-wrap; word-break: break-word; background: var(--panel-2); padding: 8px; border-radius: 6px; font: 11px/1.5 var(--mono); margin: 0; max-height: 180px; overflow: auto; }
+  #guardFields { margin-top: 12px; }
+  #guardFields:empty { display: none; }
+  .guard-check { display: flex; align-items: flex-start; gap: 8px; margin-top: 12px; padding: 10px; border: 1px solid var(--border); border-radius: 8px; background: var(--panel-2); font-size: 12px; }
+  .guard-check input { margin-top: 3px; accent-color: var(--accent); }
+  .guard-check small { display: block; color: var(--muted); font-size: 11px; margin-top: 2px; }
   .aside-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; margin-bottom: 12px; }
   .aside-head h2 { margin: 0; }
   .chip.reserved { color: var(--muted); border-style: dashed; }
@@ -310,6 +334,7 @@
     <button class="view" type="button" data-view="perp" aria-selected="false" title="Raft-replicated perpetual ledger cells, bridge and workers">perpetual</button>
     <button class="view" type="button" data-view="options" aria-selected="false" title="Options ledger cells, expiry and risk-close workers">options</button>
     <button class="view" type="button" data-view="tradingterminal" aria-selected="false" title="Stateless React trading terminal behind nginx">trading terminal</button>
+    <button class="view" type="button" data-view="audit" aria-selected="false" title="Append-only manager and console action history">audit</button>
   </nav>
   <div class="stats" id="stats"></div>
 </header>
@@ -324,7 +349,10 @@
     </div>
     <div id="shardList"></div>
     <div class="audit">
-      <h2>Audit</h2>
+      <div class="aside-head">
+        <h2>Audit</h2>
+        <button id="auditAllBtn" type="button" style="padding:4px 8px;font:10px/1.2 var(--mono)" title="Open the full filtered audit history">all ↗</button>
+      </div>
       <ul id="auditList"></ul>
     </div>
   </aside>
@@ -357,7 +385,7 @@
         </table>
       </div>
       <div class="card" style="margin-top:12px">
-        <h3>Observed leaders (simulated)</h3>
+        <h3 id="leaderHeading">Observed leaders</h3>
         <table>
           <thead><tr><th>Symbol</th><th>Pod</th><th>Leader address</th><th>Ready</th></tr></thead>
           <tbody id="leaderRows"></tbody>
@@ -411,24 +439,36 @@
     </div>
 
     <div class="panel" id="tab-plan">
-      <p class="advanced-note">Uses the selected synthetic observation and the CRD catalog, not
-        live containers. The plan is read-only.</p>
+      <p class="advanced-note">The default plan uses the live observation: Kubernetes pods,
+        engine probes, CR status and backup timestamp. Synthetic scenarios are a secondary
+        simulator; the plan never changes desired state.</p>
       <div class="actions" style="margin-top:12px">
         <label class="field">Observation
           <select id="scenario">
-            <option value="fresh">fresh (nothing bootstrapped)</option>
-            <option value="ready" selected>ready</option>
-            <option value="degraded">degraded (one pod unready)</option>
-            <option value="leader-loss">leader loss</option>
-            <option value="config-drift">config drift</option>
-            <option value="upgrade">older image</option>
+            <option value="live" selected>live observation (cluster / CR status)</option>
+            <optgroup label="Secondary — synthetic simulator">
+              <option value="fresh">fresh (nothing bootstrapped)</option>
+              <option value="ready">ready</option>
+              <option value="degraded">degraded (one pod unready)</option>
+              <option value="leader-loss">leader loss</option>
+              <option value="config-drift">config drift</option>
+              <option value="upgrade">older image</option>
+            </optgroup>
           </select>
         </label>
         <button class="primary" id="planBtn">Build plan</button>
+        <button id="planDiffBtn" title="Dry-run the selected target image/release and show CR + manifest diffs; nothing is applied">Dry-run change diff</button>
         <button id="adoptBtn" title="Demo only: write the selected simulated observation into catalog status; does not execute the plan or change workloads">Apply simulated status</button>
+        <span class="muted" id="adoptDisabled" hidden>Simulated status is disabled in CRD mode; the preview plan is read-only.</span>
       </div>
       <div class="plan-summary" id="planSummary">—</div>
-      <div class="card"><div id="planSteps"><span class="muted">Build a plan to see the operator's next steps.</span></div></div>
+      <div class="card" id="planObservationCard"><div id="planObservation"><span class="muted">Build a plan to load the live observation.</span></div></div>
+      <div class="card" style="margin-top:12px"><div id="planSteps"><span class="muted">Build a plan to see the operator's next steps.</span></div></div>
+      <div class="card" id="planDiffCard" hidden style="margin-top:12px">
+        <h3>Dry-run diff <span class="badge" id="planDiffBadge"></span></h3>
+        <div id="planDiffSummary" class="muted"></div>
+        <div id="planDiffBody"></div>
+      </div>
     </div>
 
     <div class="panel" id="tab-manifests">
@@ -505,9 +545,12 @@
           <div>
             <h3>Live symbols</h3>
             <p class="muted" style="margin:0">Read directly from the selected service's
-              <span class="mono">/discovery/status</span> and <span class="mono">/ready</span>.
-              This includes discovered contracts that are not yet in the CR status, quarantine
-              reasons and the static/discovered split.</p>
+              <span class="mono">/discovery/status</span>, <span class="mono">/ready</span> and
+              <span class="mono">/metrics</span>. Shows quarantined registrations with reasons and ages,
+              discovery counters, partial source/task/history errors, subscribers, and the
+              static/discovered split. Pseudo/synthetic stream owners are labeled and excluded from
+              the tradable-symbol denominators. Search, filter and page the table without rendering
+              hundreds of rows at once.</p>
           </div>
           <label class="field">Service
             <select id="mdLiveService"></select>
@@ -515,13 +558,55 @@
           <button id="mdLiveRefresh" title="Reload live symbols">refresh</button>
         </div>
         <div class="grid" id="mdLiveCards" style="margin-bottom:14px"></div>
+        <div id="mdLivePartialErrors"></div>
+        <div class="card" style="margin-bottom:14px">
+          <div class="aside-head">
+            <h3>Discovery counters</h3>
+            <span class="muted mono">/discovery/status</span>
+          </div>
+          <div id="mdLiveCounters" class="mono muted" style="display:flex;flex-wrap:wrap;gap:8px 18px"></div>
+        </div>
+        <div class="card" style="margin-bottom:14px">
+          <div class="aside-head">
+            <h3>Quarantined registrations</h3>
+            <span class="muted mono" id="mdLiveQuarantineMeta"></span>
+          </div>
+          <div id="mdLiveQuarantineList"></div>
+        </div>
+        <div class="actions" style="margin-bottom:14px">
+          <label class="field">Search
+            <input id="mdLiveSearch" type="search" placeholder="symbol, registration, family, reason" autocomplete="off" spellcheck="false">
+          </label>
+          <label class="field">Filter
+            <select id="mdLiveFilter">
+              <option value="all">all streams</option>
+              <option value="tradable">tradable only</option>
+              <option value="ready">ready</option>
+              <option value="attention">needs attention</option>
+              <option value="quarantined">quarantined</option>
+              <option value="synthetic">pseudo / synthetic</option>
+            </select>
+          </label>
+          <label class="field">Rows
+            <select id="mdLivePageSize">
+              <option value="25">25</option>
+              <option value="50" selected>50</option>
+              <option value="100">100</option>
+              <option value="250">250</option>
+            </select>
+          </label>
+          <span class="muted mono" id="mdLivePageInfo"></span>
+          <button id="mdLivePrev" type="button" title="Previous page">prev</button>
+          <button id="mdLiveNext" type="button" title="Next page">next</button>
+        </div>
         <div id="mdLiveRows"></div>
       </div>
     </div>
 
     <div id="marketDataPlanPanel" class="md-panel" role="tabpanel" aria-label="Market-data preview plan">
-      <p class="advanced-note">Read-only simulation from the CRD catalog and a synthetic observation.
-        It does not contact the cluster or change desired state.</p>
+      <p class="advanced-note">The default plan uses the live observation: Deployment/pod state,
+        `/ready` + `/metrics` symbol feeds, dynamic discovery counts and CR status. Synthetic
+        scenarios are a secondary simulator; the plan never changes desired state.</p>
       <div class="card" style="margin-top:12px">
         <div class="actions">
           <label class="field">Service
@@ -529,19 +614,32 @@
           </label>
           <label class="field">Observation
             <select id="mdPlanScenario">
-              <option value="fresh">fresh (nothing bootstrapped)</option>
-              <option value="ready" selected>ready</option>
-              <option value="healthy">healthy</option>
-              <option value="upgrade">older image</option>
-              <option value="behind">behind desired state</option>
-              <option value="degraded">degraded (one pod unready)</option>
-              <option value="paused">paused</option>
+              <option value="live" selected>live observation (cluster / CR status)</option>
+              <optgroup label="Secondary — synthetic simulator">
+                <option value="fresh">fresh (nothing bootstrapped)</option>
+                <option value="ready">ready</option>
+                <option value="healthy">healthy</option>
+                <option value="upgrade">older image</option>
+                <option value="behind">behind desired state</option>
+                <option value="degraded">degraded (one pod unready)</option>
+                <option value="paused">paused</option>
+              </optgroup>
             </select>
           </label>
+          <label class="field">Target image
+            <input id="mdPlanTargetImage" size="44" spellcheck="false" placeholder="current image">
+          </label>
           <button class="primary" id="mdPlanBtn">Build plan</button>
+          <button id="mdPlanDiffBtn" title="Dry-run the target image change and show CR + manifest diffs; nothing is applied">Dry-run diff</button>
         </div>
         <div class="plan-summary" id="mdPlanSummary">—</div>
+        <div class="card" id="mdPlanObservationCard"><div id="mdPlanObservation"><span class="muted">Build a plan to load the live observation.</span></div></div>
         <div id="mdPlanSteps"><span class="muted">Build a plan to see the operator's next steps.</span></div>
+        <div class="card" id="mdPlanDiffCard" hidden style="margin-top:12px">
+          <h3>Dry-run diff <span class="badge" id="mdPlanDiffBadge"></span></h3>
+          <div id="mdPlanDiffSummary" class="muted"></div>
+          <div id="mdPlanDiffBody"></div>
+        </div>
       </div>
     </div>
   </section>
@@ -669,6 +767,71 @@
         </div>
       </div>
       <div id="tradingTerminalRows"></div>
+    </div>
+  </section>
+</main>
+
+<main id="auditView" class="workspace market-view" hidden>
+  <section class="content">
+    <div class="headline">
+      <h2>Audit history</h2>
+      <span class="sub">append-only manager API and console action log</span>
+      <button id="auditRefresh" title="Reload audit entries" style="margin-left:auto">refresh</button>
+    </div>
+    <div class="card">
+      <form id="auditFilterForm" class="audit-filters">
+        <label class="field">Actor
+          <input id="auditActor" placeholder="alice or api" spellcheck="false">
+        </label>
+        <label class="field">Action
+          <input id="auditAction" placeholder="upgrade-ledger-service" spellcheck="false">
+        </label>
+        <label class="field">Target
+          <input id="auditTarget" placeholder="ledger-ha" spellcheck="false">
+        </label>
+        <label class="field">Request ID
+          <input id="auditRequest" placeholder="req-…" spellcheck="false">
+        </label>
+        <label class="field">Operation ID
+          <input id="auditOperation" placeholder="change-123" spellcheck="false">
+        </label>
+        <label class="field">Approval ID
+          <input id="auditApproval" placeholder="CHG-42" spellcheck="false">
+        </label>
+        <label class="field">Search
+          <input id="auditQ" placeholder="detail, diff, reason…" spellcheck="false">
+        </label>
+        <label class="field">From (local time)
+          <input id="auditFrom" type="datetime-local">
+        </label>
+        <label class="field">To (local time)
+          <input id="auditTo" type="datetime-local">
+        </label>
+        <label class="field">Page size
+          <select id="auditLimit">
+            <option value="25">25</option>
+            <option value="50" selected>50</option>
+            <option value="100">100</option>
+            <option value="250">250</option>
+          </select>
+        </label>
+        <div class="actions" style="margin:0;align-self:end">
+          <button class="primary" type="submit">apply filters</button>
+          <button type="button" id="auditReset">reset</button>
+        </div>
+      </form>
+      <div class="actions" style="margin-top:14px;align-items:center">
+        <a id="auditExportCsv" class="primary" href="/api/v1/audit/export?format=csv" download>export CSV</a>
+        <a id="auditExportJsonl" class="primary" href="/api/v1/audit/export?format=jsonl" download>export JSONL</a>
+        <a id="auditExportJson" href="/api/v1/audit/export?format=json" download>export JSON</a>
+        <span class="muted" id="auditSummary"></span>
+      </div>
+      <div id="auditRows"></div>
+      <div class="actions" style="margin:14px 0 0">
+        <button id="auditPrev" type="button">prev</button>
+        <span class="muted" id="auditPageInfo"></span>
+        <button id="auditNext" type="button">next</button>
+      </div>
     </div>
   </section>
 </main>
@@ -1008,6 +1171,57 @@
   </div>
 </div>
 
+<div id="guardModal" class="modal" aria-hidden="true">
+  <div class="modal-card">
+    <div class="modal-head">
+      <h2 id="guardTitle">Confirm action</h2>
+      <button class="close" type="button" data-close="guardModal" aria-label="Close">×</button>
+    </div>
+    <form id="guardForm">
+      <p class="muted" id="guardIntro"></p>
+      <dl class="kv guard-summary">
+        <dt>Target</dt><dd id="guardTarget"></dd>
+        <dt>Action</dt><dd id="guardAction"></dd>
+        <dt>Impact</dt><dd id="guardImpact"></dd>
+        <dt>Diff</dt><dd><pre id="guardDiff" class="guard-diff"></pre></dd>
+      </dl>
+      <div class="issue warning" id="guardWarning" hidden></div>
+      <div id="guardFields" class="form-grid"></div>
+      <div class="form-grid" style="margin-top:12px;grid-template-columns:repeat(2,minmax(0,1fr))">
+        <label class="field">Change reason / ticket (optional)
+          <input id="guardReason" placeholder="OPS ticket, incident, change reason" spellcheck="false">
+        </label>
+        <label class="field">Approval ID (optional second operator)
+          <input id="guardApproval" placeholder="CHG-1234" spellcheck="false">
+        </label>
+      </div>
+      <label class="field" style="margin-top:12px"><span>Type <code id="guardConfirmName"></code> to confirm</span>
+        <input id="guardConfirmInput" autocomplete="off" spellcheck="false" placeholder="resource name">
+      </label>
+      <p class="muted mono" id="guardStatus" style="min-height:1.2em;margin:8px 0 0"></p>
+      <div class="form-actions">
+        <button type="button" data-close="guardModal">Cancel</button>
+        <button type="submit" class="danger" id="guardSubmit" disabled>Confirm</button>
+      </div>
+    </form>
+  </div>
+</div>
+
+<div id="backupModal" class="modal" aria-hidden="true">
+  <div class="modal-card">
+    <div class="modal-head">
+      <h2 id="backupModalTitle">Backup status</h2>
+      <button class="close" type="button" data-close="backupModal" aria-label="Close">×</button>
+    </div>
+    <div id="backupModalSummary"></div>
+    <div class="grid" id="backupModalCards"></div>
+    <div id="backupModalDetails" style="margin-top:14px"></div>
+    <div class="form-actions">
+      <button type="button" data-close="backupModal">Close</button>
+    </div>
+  </div>
+</div>
+
 <script nonce="__CSP_NONCE__">
 const $ = (id) => document.getElementById(id);
 const esc = (value) => String(value ?? "").replace(/[&<>"']/g, (c) => ({
@@ -1015,6 +1229,7 @@ const esc = (value) => String(value ?? "").replace(/[&<>"']/g, (c) => ({
 }[c]));
 
 let catalog = null;
+let storeMode = "demo";
 
 // Public option labels (`QQQ-261225-500-C`) keyed by the lowercase CR/engine
 // symbol. Non-option symbols keep their internal name.
@@ -1149,6 +1364,8 @@ function setView(view) {
     currentView = "options";
   } else if (view === "tradingterminal") {
     currentView = "tradingterminal";
+  } else if (view === "audit") {
+    currentView = "audit";
   } else {
     currentView = "engine";
   }
@@ -1164,6 +1381,7 @@ function setView(view) {
   $("perpView").hidden = currentView !== "perp";
   $("optionsView").hidden = currentView !== "options";
   $("tradingTerminalView").hidden = currentView !== "tradingterminal";
+  $("auditView").hidden = currentView !== "audit";
   if (currentView === "marketdata") {
     setMarketDataTab(marketDataTab, false);
     history.replaceState(null, "", "#marketdata-" + marketDataTab);
@@ -1183,6 +1401,9 @@ function setView(view) {
   } else if (currentView === "tradingterminal") {
     history.replaceState(null, "", "#tradingterminal");
     loadTradingTerminals();
+  } else if (currentView === "audit") {
+    history.replaceState(null, "", "#audit");
+    loadAuditPage();
   } else {
     history.replaceState(null, "", "#engine");
   }
@@ -1208,6 +1429,31 @@ async function loadMarketData() {
 
 let marketDataLive = null;
 let marketDataLiveLoading = false;
+const marketDataLiveView = { search: "", filter: "all", page: 0, pageSize: 50 };
+
+function formatAgeMs(value) {
+  if (value === null || value === undefined || value === "") return "—";
+  const ms = Number(value);
+  if (!Number.isFinite(ms) || ms < 0) return "—";
+  if (ms < 1000) return `${Math.round(ms)}ms`;
+  const seconds = ms / 1000;
+  if (seconds < 60) return `${seconds.toFixed(seconds < 10 ? 1 : 0)}s`;
+  const minutes = seconds / 60;
+  if (minutes < 60) return `${minutes.toFixed(1)}m`;
+  const hours = minutes / 60;
+  if (hours < 48) return `${hours.toFixed(1)}h`;
+  return `${(hours / 24).toFixed(1)}d`;
+}
+
+function quarantineAgeMs(entry) {
+  const age = Number(entry?.age_ms);
+  if (entry?.age_ms !== null && entry?.age_ms !== undefined && Number.isFinite(age) && age >= 0) {
+    return age;
+  }
+  const base = Number(entry?.first_seen_ms ?? entry?.ts_ms);
+  if (Number.isFinite(base) && base > 0) return Math.max(0, Date.now() - base);
+  return null;
+}
 
 function refreshLiveServices() {
   const select = $("mdLiveService");
@@ -1238,54 +1484,188 @@ async function loadMarketDataLive() {
 function renderMarketDataLive() {
   const result = marketDataLive;
   if (!result) return;
-  const symbols = result.symbols || [];
-  const ready = symbols.filter((symbol) => symbol.ready).length;
-  const discovered = symbols.filter((symbol) => symbol.discovered).length;
-  const historyReady = symbols.filter((symbol) => symbol.history_ready === true).length;
+  const symbols = Array.isArray(result.symbols) ? result.symbols : [];
+  const tradable = symbols.filter((symbol) => !symbol.synthetic);
+  const tradableReady = tradable.filter((symbol) => symbol.ready).length;
+  const historyReady = tradable.filter((symbol) => symbol.history_ready === true).length;
+  const discoveredTradable = tradable.filter((symbol) => symbol.discovered).length;
+  const syntheticCount = symbols.length - tradable.length;
+  const subscribers = symbols.reduce((total, symbol) => {
+    const value = Number(symbol?.subscribers);
+    return total + (Number.isFinite(value) ? value : 0);
+  }, 0);
+  const counters = result.counters || result.discovery?.counters || {};
+  const quarantinedEntries = Array.isArray(result.quarantined)
+    ? result.quarantined
+    : (Array.isArray(result.discovery?.quarantined)
+      ? result.discovery.quarantined
+      : symbols.filter((symbol) => symbol.quarantined).map((symbol) => ({
+          symbol: symbol.symbol,
+          reason: symbol.quarantine_reason,
+          quarantine_reason: symbol.quarantine_reason,
+          attempts: symbol.quarantine_attempts,
+          retryable: symbol.quarantine_retryable,
+          next_retry_ms: symbol.next_retry_ms,
+          age_ms: symbol.age_ms,
+          registration_id: symbol.registration_id,
+        })));
   $("mdLiveCards").innerHTML = [
     ["reachable", result.reachable ? "yes" : "no", result.error || result.namespace],
-    ["live symbols", symbols.length, `${discovered} discovered`],
-    ["feed-ready", `${ready}/${symbols.length}`, "reset snapshot/BBO"],
-    ["history-ready", historyReady, "TDengine writer"],
+    ["tradable feed-ready", `${tradableReady}/${tradable.length}`, `${discoveredTradable} discovered · ${syntheticCount} pseudo/synthetic excluded`],
+    ["history-ready", `${historyReady}/${tradable.length}`, "TDengine writer · tradable only"],
+    ["subscribers", subscribers, "from /ready + /metrics"],
+    ["quarantined", quarantinedEntries.length, `${counters.retry_attempts_total ?? 0} retries · ${counters.quarantine_recovered_total ?? 0} recovered · ${counters.parse_errors_total ?? 0} parse errors`],
   ].map(([label, value, note]) =>
     `<div class="card"><h3>${esc(label)}</h3><div style="font:600 22px/1.1 var(--mono)">${esc(value)}</div><div class="muted">${esc(note)}</div></div>`
   ).join("");
+
+  const partialErrors = Array.isArray(result.partialErrors) ? [...result.partialErrors] : [];
+  if (!partialErrors.length && result.error && result.reachable) {
+    partialErrors.push({ source: "source", error: result.error });
+  }
+  $("mdLivePartialErrors").innerHTML = partialErrors.length
+    ? `<div class="issue warning"><b>Partial source / health errors</b>${partialErrors.map((entry) =>
+        `<div><code>${esc(entry?.source || "source")}</code>${esc(entry?.error || entry)}</div>`).join("")}</div>`
+    : "";
+
+  const counterItems = [
+    ["registered", counters.registered_total],
+    ["heartbeats", counters.heartbeat_total],
+    ["retired", counters.retired_total],
+    ["rejected", counters.rejected_total],
+    ["stale", counters.stale_total],
+    ["parse errors", counters.parse_errors_total],
+    ["retries", counters.retry_attempts_total],
+    ["recovered", counters.quarantine_recovered_total],
+    ["quarantined", counters.quarantined_count],
+    ["feed quarantined", counters.feed_quarantined_count],
+    ["live", counters.live],
+  ];
+  const alertCounters = new Set(["rejected", "stale", "parse errors", "quarantined", "feed quarantined"]);
+  $("mdLiveCounters").innerHTML = counterItems.map(([label, value]) => {
+    const count = Number(value ?? 0);
+    const alert = alertCounters.has(label) && count > 0;
+    return `<span><span class="muted">${esc(label)}</span> <span class="badge ${alert ? "warn" : ""}">${esc(count)}</span></span>`;
+  }).join("");
+
+  $("mdLiveQuarantineMeta").textContent = quarantinedEntries.length
+    ? `${quarantinedEntries.length} active`
+    : "none";
+  $("mdLiveQuarantineList").innerHTML = quarantinedEntries.length
+    ? `<div class="issues" style="margin:0">${quarantinedEntries.map((entry) => {
+        const reason = entry?.quarantine_reason || entry?.reason || "quarantined";
+        const attempts = entry?.quarantine_attempts ?? entry?.attempts;
+        const retryable = entry?.quarantine_retryable ?? entry?.retryable;
+        const age = formatAgeMs(quarantineAgeMs(entry));
+        const next = Number(entry?.next_retry_ms);
+        const nextText = Number.isFinite(next) && next > 0
+          ? ` · next retry ${esc(new Date(next).toLocaleTimeString())}`
+          : "";
+        return `<div class="issue"><code>${esc(entry?.symbol || "unknown")}${entry?.registration_id ? ` · ${esc(entry.registration_id)}` : ""}</code>
+          <strong>${esc(reason)}</strong>
+          <div class="muted">age ${esc(age)}${attempts !== null && attempts !== undefined ? ` · attempts ${esc(attempts)}` : ""}${retryable === false ? " · manual" : retryable === true ? " · auto-retry" : ""}${nextText}</div></div>`;
+      }).join("")}</div>`
+    : '<span class="muted">No quarantined registrations.</span>';
+
   if (!result.reachable) {
     $("mdLiveRows").innerHTML =
       `<div class="issue warning">${esc(result.error || "market-data service unreachable")}</div>`;
+    $("mdLivePageInfo").textContent = "";
+    $("mdLivePrev").disabled = true;
+    $("mdLiveNext").disabled = true;
     return;
   }
   if (!symbols.length) {
     $("mdLiveRows").innerHTML =
       '<div class="muted" style="padding:18px 0">no symbols registered on this service yet</div>';
+    $("mdLivePageInfo").textContent = "";
+    $("mdLivePrev").disabled = true;
+    $("mdLiveNext").disabled = true;
     return;
   }
-  const rows = symbols.map((symbol) => {
+
+  const query = String(marketDataLiveView.search || "").trim().toLowerCase();
+  const filter = marketDataLiveView.filter || "all";
+  const filterMatches = (symbol) => {
+    if (filter === "tradable") return !symbol.synthetic;
+    if (filter === "synthetic") return Boolean(symbol.synthetic);
+    if (filter === "ready") return Boolean(symbol.ready);
+    if (filter === "quarantined") return Boolean(symbol.quarantined);
+    if (filter === "attention") {
+      return !symbol.synthetic && (!symbol.ready || Boolean(symbol.quarantined));
+    }
+    return true;
+  };
+  const searchMatches = (symbol) => {
+    if (!query) return true;
+    return [
+      symbol.symbol,
+      symbolLabel(symbol.symbol),
+      symbol.registration_id,
+      symbol.family,
+      symbol.product,
+      symbol.state,
+      symbol.quarantine_reason,
+    ].some((value) => String(value ?? "").toLowerCase().includes(query));
+  };
+  const filtered = symbols.filter((symbol) => filterMatches(symbol) && searchMatches(symbol));
+  const pageSize = Math.max(1, Number(marketDataLiveView.pageSize) || 50);
+  const pageCount = Math.max(1, Math.ceil(filtered.length / pageSize));
+  const page = Math.min(Math.max(0, Number(marketDataLiveView.page) || 0), pageCount - 1);
+  marketDataLiveView.page = page;
+  const start = page * pageSize;
+  const visible = filtered.slice(start, start + pageSize);
+  $("mdLivePageInfo").textContent = filtered.length
+    ? `showing ${start + 1}–${Math.min(filtered.length, start + pageSize)} of ${filtered.length} matching · ${symbols.length} total · page ${page + 1}/${pageCount}`
+    : `0 of ${symbols.length} match`;
+  $("mdLivePrev").disabled = page <= 0;
+  $("mdLiveNext").disabled = page >= pageCount - 1;
+  if (!visible.length) {
+    $("mdLiveRows").innerHTML =
+      '<div class="muted" style="padding:18px 0">no symbols match the current search/filter</div>';
+    return;
+  }
+  const rows = visible.map((symbol) => {
     const readyBadge = symbol.ready
       ? '<span class="badge ok">ready</span>'
-      : '<span class="badge err">waiting</span>';
-    const discoveredBadge = symbol.discovered
-      ? '<span class="badge ok">discovered</span>'
-      : '<span class="badge">static</span>';
+      : symbol.quarantined
+        ? '<span class="badge err">quarantined</span>'
+        : '<span class="badge err">waiting</span>';
+    const syntheticBadge = symbol.synthetic
+      ? '<span class="badge warn" title="Synthetic stream owner; excluded from tradable-symbol counts">pseudo</span>'
+      : "";
+    const discoveredBadge = symbol.synthetic
+      ? '<span class="badge">synthetic</span>'
+      : symbol.discovered
+        ? '<span class="badge ok">discovered</span>'
+        : '<span class="badge">static</span>';
+    const quarantineDetail = symbol.quarantined
+      ? `<div class="muted">${esc(symbol.quarantine_reason || "quarantined")}${symbol.quarantine_attempts ? ` · attempt ${esc(symbol.quarantine_attempts)}` : ""}${symbol.quarantine_retryable === false ? " · manual" : ""}</div>`
+      : "";
     const history = symbol.history_ready === true
       ? '<span class="badge ok">history</span>'
       : symbol.history_ready === false
         ? '<span class="badge err">no history</span>'
         : '<span class="badge">n/a</span>';
-    const age = Number.isFinite(Number(symbol.age_ms))
-      ? `${Math.round(Number(symbol.age_ms) / 1000)}s`
-      : "—";
+    const age = formatAgeMs(symbol.age_ms);
     const feed = symbol.feed
       ? `${esc(symbol.feed.transport || "")} ${esc(symbol.feed.subject_prefix || symbol.feed.channel || "")} @${esc(symbol.feed.stream_base ?? "—")}`
       : "—";
+    const subscribers = symbol.subscribers === null || symbol.subscribers === undefined
+      ? "—"
+      : symbol.subscribers;
+    const streamNote = symbol.streams === null || symbol.streams === undefined
+      ? ""
+      : `${symbol.streams} stream${Number(symbol.streams) === 1 ? "" : "s"} · `;
     return `<tr>
-      <td><div class="service-name mono symbol-cell" title="${esc(symbol.symbol)}">${esc(symbolLabel(symbol.symbol))}</div>${discoveredBadge}
+      <td><div class="service-name mono symbol-cell" title="${esc(symbol.symbol)}">${esc(symbolLabel(symbol.symbol))}</div>
+        <div>${syntheticBadge} ${discoveredBadge}</div>
         <div class="muted mono">${esc(symbol.registration_id || "")}</div></td>
-      <td>${readyBadge} ${history}<div class="muted">${esc(symbol.state || "")}${symbol.depth_stale ? " · stale" : ""}${symbol.snapshot_seen === false ? " · no snapshot" : ""}</div></td>
+      <td>${readyBadge} ${history}<div class="muted">${esc(symbol.state || "")}${symbol.depth_stale ? " · stale" : ""}${symbol.snapshot_seen === false ? " · no snapshot" : ""}</div>${quarantineDetail}</td>
       <td class="mono">${feed}</td>
       <td class="mono">${esc(symbol.family || "—")}<div class="muted">${esc(symbol.product || "")} · id ${esc(symbol.symbol_id ?? "—")}</div></td>
-      <td class="mono">${age}<div class="muted">last ${esc(symbol.last_ts_ms ?? "—")}</div></td>
-      <td class="mono">${esc(symbol.subscribers ?? "—")}<div class="muted">${symbol.heartbeat_fresh === false ? "heartbeat stale" : ""}</div></td>
+      <td class="mono">${esc(age)}<div class="muted">last ${esc(symbol.last_ts_ms ?? symbol.last_seen_ms ?? "—")}</div></td>
+      <td class="mono">${esc(subscribers)}<div class="muted">${esc(streamNote)}${symbol.heartbeat_fresh === false ? "heartbeat stale" : ""}</div></td>
     </tr>`;
   }).join("");
   $("mdLiveRows").innerHTML =
@@ -1732,26 +2112,72 @@ async function submitMarketDataScale(event) {
   }
 }
 
-async function rollbackMarketData(name) {
+function rollbackMarketData(name) {
   const service = marketDataServiceByName(name);
   const previous = service?.status?.previousImage;
   if (!previous) {
     toast(`${name} has no recorded previous image`, true);
     return;
   }
-  if (!confirm(`Roll ${name} back to ${previous}? The current image becomes the new previous image.`)) return;
-  try {
-    const result = await api(`/api/v1/market-data-services/${encodeURIComponent(name)}/rollback`, {
-      method: "POST",
-      headers: { "content-type": "application/json" },
-      body: "{}",
-    });
-    toast(`rolled ${name} back to ${result.upgrade?.image || previous}`);
-    await loadMarketData();
-    loadAudit();
-  } catch (error) {
-    toast(error.message, true);
+  const current = service?.spec?.image || "";
+  const currentRelease = service?.spec?.release;
+  const previousRelease = service?.status?.previousRelease;
+  let diff = `image: ${current} → ${previous}`;
+  if (currentRelease && previousRelease) {
+    diff += `\nrelease wire/snapshot: ${currentRelease.wireVersion}/${currentRelease.snapshotVersion} → ${previousRelease.wireVersion}/${previousRelease.snapshotVersion}`;
   }
+  openGuardedAction({
+    title: `Roll back market-data service ${name}`,
+    intro: "The current image/release becomes the new rollback target, so this rollback is reversible.",
+    target: name,
+    action: "restore previous market-data image and release",
+    impact: "The operator rolls the stateless market-data Deployment with maxUnavailable: 0 and one surge pod; existing WebSocket connections drain through preStop.",
+    diff,
+    confirmName: name,
+    submitLabel: "Roll back",
+    run: async (values) => {
+      const result = await api(`/api/v1/market-data-services/${encodeURIComponent(name)}/rollback`, {
+        method: "POST",
+        headers: guardedAuditHeaders(values, { "content-type": "application/json" }),
+        body: "{}",
+      });
+      await loadMarketData();
+      loadAudit();
+      return `rolled ${name} back to ${result.upgrade?.image || previous}`;
+    },
+  });
+}
+
+function rollbackTradingTerminal(name) {
+  const terminal = tradingTerminalByName(name);
+  if (!terminal) return;
+  const current = terminal.spec?.image || "";
+  const previous = terminal.spec?.previousImage;
+  if (!previous) {
+    toast(`trading terminal ${name} has no recorded previous image`, true);
+    return;
+  }
+  openGuardedAction({
+    title: `Roll back trading terminal ${name}`,
+    intro: "The current image becomes the new previous image, so a rollback can be reversed by rolling back again.",
+    target: name,
+    action: "restore previous stateless SPA image",
+    impact: "The operator rolls the terminal Deployment with maxUnavailable: 0 and one surge pod. No quorum or leader transfer is involved.",
+    diff: `image: ${current} → ${previous}`,
+    confirmName: name,
+    submitLabel: "Roll back",
+    run: async (values) => {
+      const result = await api(`/api/v1/trading-terminals/${encodeURIComponent(name)}/rollback`, {
+        method: "POST",
+        headers: guardedAuditHeaders(values, { "content-type": "application/json" }),
+        body: "{}",
+      });
+      await loadTradingTerminals();
+      loadAudit();
+      const upgrade = result.upgrade || result;
+      return `rolled back trading terminal ${name} to ${upgrade.image || previous}`;
+    },
+  });
 }
 
 function refreshMarketDataPlanServices() {
@@ -1763,15 +2189,74 @@ function refreshMarketDataPlanServices() {
   if (previous && [...select.options].some((option) => option.value === previous)) select.value = previous;
 }
 
-function renderMarketDataPlan(plan) {
+function epochLabel(seconds) {
+  const value = Number(seconds);
+  if (!Number.isFinite(value) || value <= 0) return "—";
+  return new Date(value * 1000).toISOString().replace("T", " ").replace(/\.\d+Z$/, " UTC");
+}
+
+function observationSourceBadge(plan) {
+  const source = plan.observationSource || "unknown";
+  const origin = plan.observationOrigin || "";
+  if (source === "live") {
+    const label = origin === "kubernetes" ? "cluster pods + probes" : "CR status";
+    return `<span class="badge ok" title="Live observation: ${esc(origin || "live")}">live · ${esc(label)}</span>`;
+  }
+  if (source === "simulated") {
+    return `<span class="badge warn" title="Secondary synthetic simulator; not live containers">simulated · ${esc(plan.scenario || "scenario")}</span>`;
+  }
+  if (source === "explicit") {
+    return `<span class="badge" title="Observation supplied explicitly by the caller">explicit observation</span>`;
+  }
+  return `<span class="badge">${esc(source)}</span>`;
+}
+
+function observationWarningHtml(plan) {
+  return (plan.observationWarnings || []).map((warning) => `<div class="issue warning">${esc(warning)}</div>`).join("");
+}
+
+function shardObservationHtml(plan) {
+  const obs = plan.observation;
+  if (!obs) return `${observationWarningHtml(plan)}<span class="muted">No observation attached.</span>`;
+  const processes = obs.processes || [];
+  if (!processes.length) {
+    return `${observationWarningHtml(plan)}<div class="muted">No active processes observed ${obs.lastBackupAt ? `· last backup ${esc(epochLabel(obs.lastBackupAt))}` : ""}</div>`;
+  }
+  const ready = processes.filter((row) => row.ready).length;
+  const leaders = processes.filter((row) => row.leader).map((row) => `${symbolLabel(row.symbol)}@${row.pod}`);
+  const images = [...new Set(processes.map((row) => row.image).filter(Boolean))];
+  const backup = obs.lastBackupAt ? epochLabel(obs.lastBackupAt) : "none/not configured";
+  const visible = processes.slice(0, 24);
+  return `${observationWarningHtml(plan)}
+    <div class="muted">${ready}/${processes.length} processes ready · leaders ${leaders.length ? esc(leaders.join(", ")) : "none"} · running images ${images.length ? esc(images.join(", ")) : "—"} · last backup ${esc(backup)} · observed ${esc(epochLabel(obs.now))}</div>
+    <div class="table-scroll" style="margin-top:8px"><table class="market-table"><thead><tr><th>Symbol</th><th>Pod</th><th>Ready</th><th>Leader</th><th>Bootstrap</th><th>Running image</th></tr></thead><tbody>${visible.map((row) => `<tr>
+      <td class="mono">${esc(symbolLabel(row.symbol))}</td>
+      <td class="mono">${esc(row.pod)}</td>
+      <td><span class="badge ${row.ready ? "ok" : "err"}">${row.ready ? "ready" : "not ready"}</span></td>
+      <td>${row.leader ? '<span class="badge ok">leader</span>' : "—"}</td>
+      <td>${row.bootstrapped ? "bootstrapped" : "fresh"}</td>
+      <td class="mono">${esc(row.image || "—")}</td>
+    </tr>`).join("")}</tbody></table></div>
+    ${processes.length > visible.length ? `<div class="muted">+${processes.length - visible.length} more processes…</div>` : ""}`;
+}
+
+function marketDataObservationHtml(plan) {
+  const obs = plan.observation;
+  if (!obs) return `${observationWarningHtml(plan)}<span class="muted">No observation attached.</span>`;
+  const symbols = obs.symbols || [];
+  const ready = symbols.filter((symbol) => symbol.ready).length;
+  const unready = symbols.filter((symbol) => !symbol.ready).slice(0, 8).map((symbol) => symbol.name);
+  return `${observationWarningHtml(plan)}
+    <div class="muted">${esc(obs.replicas ?? 0)} replicas (${esc(obs.readyReplicas ?? 0)} ready) · running image ${esc(obs.image || "—")} · symbols <b>${ready}/${symbols.length}</b> ready · ${obs.feedReady ? "feed ready" : "feed not ready"}${obs.message ? ` · ${esc(obs.message)}` : ""} · observed ${esc(epochLabel(obs.now))}</div>
+    ${unready.length ? `<div class="muted">unready: ${esc(unready.join(", "))}${symbols.length - ready > unready.length ? ` (+${symbols.length - ready - unready.length} more)` : ""}</div>` : ""}`;
+}
+
+function planStepsHtml(plan, emptyText) {
   const data = plan.plan || plan;
   const steps = data.steps || [];
-  const badgeClass = data.phase === "ready" ? "ok" : data.phase === "blocked" ? "err" : "warn";
-  $("mdPlanSummary").innerHTML = `<span class="badge ${badgeClass}">${esc(data.phase)}</span>
-    &nbsp; ${esc(plan.summary || "")} &nbsp; <span class="muted">target image</span> ${esc(data.targetImage)}`;
   const blocked = (data.blocked || []).map((item) => `<div class="issue">${esc(item)}</div>`).join("");
   const notes = (data.notes || []).map((item) => `<div class="issue warning">${esc(item)}</div>`).join("");
-  $("mdPlanSteps").innerHTML = (blocked || notes ? `<div class="issues">${blocked}${notes}</div>` : "") +
+  return (blocked || notes ? `<div class="issues">${blocked}${notes}</div>` : "") +
     (steps.length ? steps.map((step, index) => `
       <div class="step">
         <div class="num">${String(index + 1).padStart(2, "0")}</div>
@@ -1780,8 +2265,18 @@ function renderMarketDataPlan(plan) {
           <div class="target">${esc(step.target)}</div>
           ${step.endpoint ? `<div class="endpoint">${esc(step.endpoint)}</div>` : ""}
           <div class="detail">${esc(step.detail)}</div>
+          ${(step.voters || []).length ? `<div class="endpoint">voters: ${(step.voters || []).map((voter) => esc(voter.id) + "=" + esc(voter.addr)).join(", ")}</div>` : ""}
         </div>
-      </div>`).join("") : `<span class="muted">No steps: the service matches desired state.</span>`);
+      </div>`).join("") : `<span class="muted">${esc(emptyText)}</span>`);
+}
+
+function renderMarketDataPlan(plan) {
+  const data = plan.plan || plan;
+  const badgeClass = data.phase === "ready" ? "ok" : data.phase === "blocked" ? "err" : "warn";
+  $("mdPlanSummary").innerHTML = `<span class="badge ${badgeClass}">${esc(data.phase)}</span>
+    ${observationSourceBadge(plan)} &nbsp; ${esc(plan.summary || "")} &nbsp; <span class="muted">target image</span> ${esc(data.targetImage)}`;
+  $("mdPlanObservation").innerHTML = marketDataObservationHtml(plan);
+  $("mdPlanSteps").innerHTML = planStepsHtml(plan, "No steps: the service matches desired state.");
 }
 
 async function loadMarketDataPlan() {
@@ -1791,9 +2286,108 @@ async function loadMarketDataPlan() {
     return;
   }
   const scenario = $("mdPlanScenario").value;
+  const params = new URLSearchParams();
+  if (scenario !== "live") params.set("scenario", scenario);
+  const targetImage = ($("mdPlanTargetImage")?.value || "").trim();
+  if (targetImage) params.set("target_image", targetImage);
+  const suffix = params.toString() ? `?${params}` : "";
   try {
-    const result = await api(`/api/v1/market-data-services/${encodeURIComponent(name)}/plan?scenario=${encodeURIComponent(scenario)}`);
+    const result = await api(`/api/v1/market-data-services/${encodeURIComponent(name)}/plan${suffix}`);
     renderMarketDataPlan(result);
+  } catch (error) {
+    toast(error.message, true);
+  }
+}
+
+function renderDryRunInto(result, prefix) {
+  const card = $(prefix + "Card");
+  const badge = $(prefix + "Badge");
+  const summary = $(prefix + "Summary");
+  const body = $(prefix + "Body");
+  if (!card || !badge || !summary || !body) return;
+  card.hidden = false;
+  badge.className = "badge " + (result.valid ? "ok" : "err");
+  badge.textContent = result.valid ? "valid · not applied" : "blocked · not applied";
+  const catalogChanges = result.catalogDiff?.changed || [];
+  const manifestChanges = result.manifestDiff || [];
+  summary.textContent = `${result.kind} ${result.name} · ${result.action} · ${result.changed ? "desired state would change" : "no desired-state change"} · ${manifestChanges.length} manifest change(s)`;
+  let html = `<div class="muted" style="margin-top:6px">Dry-run only — no CRD or Kubernetes object was modified and no audit row was written.</div>`;
+  if ((result.errors || []).length) {
+    html += `<div class="issues">${result.errors.map((error) => `<div class="issue"><code>${esc(error.code)}</code>${esc(error.message)}</div>`).join("")}</div>`;
+  }
+  if (catalogChanges.length) {
+    html += `<h4>Catalog changes</h4>` + catalogChanges.map((change) => `<div class="card" style="margin-top:8px"><div class="mono">${esc(change.entity)}</div>${(change.changes || []).slice(0, 24).map((item) => `<div class="endpoint">${esc(item.path)}: ${esc(JSON.stringify(item.before))} → ${esc(JSON.stringify(item.after))}</div>`).join("")}${(change.changes || []).length > 24 ? `<div class="muted">+${change.changes.length - 24} more fields</div>` : ""}</div>`).join("");
+  }
+  if (manifestChanges.length) {
+    html += `<h4>Manifest changes (${manifestChanges.length})</h4>` + manifestChanges.map((change) => `<div class="card" style="margin-top:8px"><div class="mono">${esc(change.action)} ${esc(change.key)}</div>${(change.changes || []).slice(0, 24).map((item) => `<div class="endpoint">${esc(item.path)}: ${esc(JSON.stringify(item.before))} → ${esc(JSON.stringify(item.after))}</div>`).join("")}${(change.changes || []).length > 24 ? `<div class="muted">+${change.changes.length - 24} more fields</div>` : ""}</div>`).join("");
+  } else if (result.valid) {
+    html += `<div class="muted" style="margin-top:8px">No rendered manifest changed.</div>`;
+  }
+  if (result.livePlan) {
+    const plan = result.livePlan;
+    const data = plan.plan || plan;
+    const badgeClass = data.phase === "ready" ? "ok" : data.phase === "blocked" ? "err" : "warn";
+    html += `<h4 style="margin-top:14px">Live operator plan after this change ${observationSourceBadge(plan)}</h4>
+      <div class="plan-summary"><span class="badge ${badgeClass}">${esc(data.phase)}</span> ${esc(plan.summary || "")} <span class="muted">target image</span> ${esc(data.targetImage)}</div>
+      <div id="${prefix}LiveObservation">${result.kind === "market-data-service" ? marketDataObservationHtml(plan) : shardObservationHtml(plan)}</div>
+      <div>${planStepsHtml(plan, "No steps: the target matches desired state.")}</div>`;
+  }
+  body.innerHTML = html;
+}
+
+async function runShardDryRun() {
+  if (!selected) return;
+  const shard = detail?.shard;
+  const image = ($("targetImage").value || "").trim() || shard?.spec?.image || "";
+  const release = {
+    wireVersion: Number($("wireVersion").value) || shard?.spec?.release?.wireVersion || 7,
+    snapshotVersion: Number($("snapshotVersion").value) || shard?.spec?.release?.snapshotVersion || 11,
+    mixedVersionSafe: $("mixedSafe").value === "true",
+  };
+  try {
+    $("planDiffCard").hidden = false;
+    $("planDiffSummary").textContent = "evaluating dry-run…";
+    $("planDiffBody").innerHTML = "";
+    $("planDiffBadge").className = "badge";
+    $("planDiffBadge").textContent = "running";
+    const result = await api("/api/v1/dry-run", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ kind: "shard", name: selected, action: "upgrade", image, release, livePlan: true }),
+    });
+    renderDryRunInto(result, "planDiff");
+  } catch (error) {
+    toast(error.message, true);
+  }
+}
+
+async function runMarketDataDryRun() {
+  const name = $("mdPlanService").value;
+  if (!name) {
+    toast("choose a market-data service", true);
+    return;
+  }
+  const service = marketDataItems.find((item) => item.name === name);
+  const image = ($("mdPlanTargetImage").value || "").trim() || service?.spec?.image || "";
+  try {
+    $("mdPlanDiffCard").hidden = false;
+    $("mdPlanDiffSummary").textContent = "evaluating dry-run…";
+    $("mdPlanDiffBody").innerHTML = "";
+    $("mdPlanDiffBadge").className = "badge";
+    $("mdPlanDiffBadge").textContent = "running";
+    const result = await api("/api/v1/dry-run", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({
+        kind: "market-data-service",
+        name,
+        action: "upgrade",
+        image,
+        release: service?.spec?.release || null,
+        livePlan: true,
+      }),
+    });
+    renderDryRunInto(result, "mdPlanDiff");
   } catch (error) {
     toast(error.message, true);
   }
@@ -1811,6 +2405,7 @@ async function loadLedgerServices() {
   try {
     const result = await api("/api/v1/ledger-services");
     ledgerItems = result.items || [];
+    await ensureBackupStatuses("ledger", ledgerItems.map((service) => service.name));
     renderLedgerServices();
   } catch (error) {
     $("ledgerRows").innerHTML = `<div class="issue warning">cannot load spot ledger services: ${esc(error.message)}</div>`;
@@ -1849,23 +2444,28 @@ function renderLedgerServices() {
         <div class="muted mono service-image">${esc(spec.image || "")}</div>
         <a class="mono" href="/api/v1/ledger-services/${encodeURIComponent(service.name)}/manifests" target="_blank">manifests</a>
         <a class="mono" href="/api/v1/ledger-services/${encodeURIComponent(service.name)}/console/" target="_blank" rel="noopener" title="Open the spot ledger Web UI">web ui</a>
-        <div style="margin-top:6px">
+        <div style="margin-top:6px;display:flex;gap:4px;flex-wrap:wrap">
           <button type="button" data-ledger-upgrade="${esc(service.name)}" style="padding:4px 8px;font:11px/1.2 var(--mono)">upgrade</button>
+          <button type="button" data-ledger-rollback="${esc(service.name)}" style="padding:4px 8px;font:11px/1.2 var(--mono)" ${status.previousImage ? "" : "disabled"} title="${status.previousImage ? "Restore the previous ledger image" : "No previous image is recorded"}">rollback</button>
         </div></td>
       <td>${esc(status.readyReplicas ?? 0)}/${esc(status.replicas ?? spec.replicas ?? 0)} voters</td>
       <td>${targetRows || "—"}</td>
       <td>${leader}</td>
+      <td>${backupCellHtml("ledger", service.name, backupCache.get(backupCacheKey("ledger", service.name))?.status || null)}</td>
       <td><span class="badge ${phaseClass}">${esc(phase)}</span>
         <div class="muted">${esc(status.message || "")}</div>
         <div class="muted mono">discovery ${status.discoveryReady ? "ready" : "pending"} · ${esc(status.registeredContracts ?? 0)}/${esc((spec.contracts || []).length)} registered</div></td>
     </tr>`;
   }).join("");
   $("ledgerRows").innerHTML = rows
-    ? `<div class="table-scroll"><table class="market-table ledger-table"><thead><tr><th>Service</th><th>Voters</th><th>Engine targets</th><th>Leader</th><th>Phase</th></tr></thead><tbody>${rows}</tbody></table></div>`
+    ? `<div class="table-scroll"><table class="market-table ledger-table"><thead><tr><th>Service</th><th>Voters</th><th>Engine targets</th><th>Leader</th><th>Backup</th><th>Phase</th></tr></thead><tbody>${rows}</tbody></table></div>`
     : `<div class="muted" style="padding:18px 0">No <span class="mono">LedgerService</span> objects yet. Create one with
        <span class="mono">POST /api/v1/ledger-services</span>.</div>`;
   document.querySelectorAll("[data-ledger-upgrade]").forEach((button) => {
     button.addEventListener("click", () => upgradeLedgerService(button.dataset.ledgerUpgrade));
+  });
+  document.querySelectorAll("[data-ledger-rollback]").forEach((button) => {
+    button.addEventListener("click", () => rollbackLedgerService(button.dataset.ledgerRollback));
   });
 }
 
@@ -1873,27 +2473,142 @@ function ledgerByName(name) {
   return ledgerItems.find((item) => item.name === name) || null;
 }
 
-async function upgradeLedgerService(name) {
-  const service = ledgerByName(name);
-  let current = service?.spec?.image || "";
-  try {
-    const inventory = await api(`/api/v1/images?ledgerService=${encodeURIComponent(name)}`);
-    const choices = (inventory.items || []).map((item) => item.reference).filter(Boolean);
-    if (choices.length) current = choices.slice(0, 3).join("\n");
-  } catch (_) {}
-  const image = window.prompt(`Target spot-ledger image for ${name}`, current);
-  if (!image || image.trim() === "") return;
-  try {
-    const result = await api(`/api/v1/ledger-services/${encodeURIComponent(name)}/upgrade`, {
-      method: "POST",
-      headers: { "content-type": "application/json" },
-      body: JSON.stringify({ image: image.trim() }),
-    });
-    toast(result.changed ? `upgrade requested for ${name}` : `${name} already uses that image`);
-    loadLedgerServices();
-  } catch (error) {
-    toast(error.message, true);
+const LEDGER_FAMILIES = {
+  ledger: {
+    label: "spot",
+    plural: "ledger-services",
+    imagesKey: "ledgerService",
+    items: () => ledgerItems,
+    reload: () => loadLedgerServices(),
+  },
+  perp: {
+    label: "perpetual",
+    plural: "perp-ledger-services",
+    imagesKey: "perpLedgerService",
+    items: () => perpItems,
+    reload: () => loadPerpLedgerServices(),
+  },
+  options: {
+    label: "options",
+    plural: "option-ledger-services",
+    imagesKey: "optionLedgerService",
+    items: () => optionItems,
+    reload: () => loadOptionLedgerServices(),
+  },
+};
+
+function openLedgerUpgrade(family, name) {
+  const config = LEDGER_FAMILIES[family];
+  const service = config.items().find((item) => item.name === name);
+  if (!service) return;
+  const spec = service.spec || {};
+  const current = spec.image || "";
+  const release = spec.release || null;
+  const supportsRelease = family === "options";
+  const impact = family === "options"
+    ? "Operator rolls the options-ledger voters one at a time and verifies /ready, the contract bootstrap and the risk policy. Paused cells must be resumed first. A marker-picked or custom image becomes the new rollback target."
+    : family === "perp"
+      ? "Operator rolls the perpetual-ledger voters one at a time, followers first, waiting for readiness. Paused cells must be resumed first. The current image becomes the rollback target."
+      : "Operator rolls the spot-ledger voters one at a time, followers first, waiting for readiness. Paused cells must be resumed first. The current image becomes the rollback target.";
+  const updateDiff = () => {
+    const target = guardSelectedImage() || "(choose target image)";
+    let diff = `image: ${current} → ${target}`;
+    if (release) {
+      const wire = supportsRelease && $("guardReleaseWire") ? guardFieldValue("guardReleaseWire") : release.wireVersion;
+      const snapshot = supportsRelease && $("guardReleaseSnapshot") ? guardFieldValue("guardReleaseSnapshot") : release.snapshotVersion;
+      diff += `\nrelease wire/snapshot: ${release.wireVersion}/${release.snapshotVersion} → ${wire}/${snapshot}${supportsRelease ? "" : " (unchanged)"}`;
+    }
+    $("guardDiff").textContent = diff;
+  };
+  openGuardedAction({
+    title: `Upgrade ${config.label} ledger ${name}`,
+    intro: "Choose an image from the cluster/catalog inventory or enter a custom reference, review the target and impact, then type the ledger name to confirm.",
+    target: name,
+    action: `request ${config.label} ledger image upgrade`,
+    impact,
+    diff: `image: ${current} → (loading target choices…)`,
+    confirmName: name,
+    submitLabel: "Request upgrade",
+    fieldsHtml: guardImageFieldsHtml(supportsRelease),
+    onOpen: () => {
+      if (supportsRelease && release) {
+        $("guardReleaseWire").value = release.wireVersion ?? "";
+        $("guardReleaseSnapshot").value = release.snapshotVersion ?? "";
+        $("guardReleaseWire").addEventListener("input", updateDiff);
+        $("guardReleaseSnapshot").addEventListener("input", updateDiff);
+      }
+      loadGuardImageOptions(`${config.imagesKey}=${encodeURIComponent(name)}`, current, updateDiff);
+    },
+    updateDiff,
+    run: async (values) => {
+      const image = guardSelectedImage();
+      if (!image) throw new Error("choose or enter a target image");
+      const payload = { image };
+      if (supportsRelease) {
+        const wireVersion = Number(guardFieldValue("guardReleaseWire"));
+        const snapshotVersion = Number(guardFieldValue("guardReleaseSnapshot"));
+        if (!Number.isInteger(wireVersion) || wireVersion < 1 || !Number.isInteger(snapshotVersion) || snapshotVersion < 1) {
+          throw new Error("wire and snapshot versions must be positive integers");
+        }
+        payload.release = { wireVersion, snapshotVersion };
+      }
+      const result = await api(`/api/v1/${config.plural}/${encodeURIComponent(name)}/upgrade`, {
+        method: "POST",
+        headers: guardedAuditHeaders(values, { "content-type": "application/json" }),
+        body: JSON.stringify(payload),
+      });
+      const changed = result.changed ?? result.upgrade?.changed ?? true;
+      await config.reload();
+      loadAudit();
+      return changed ? `upgrade requested for ${name}` : `${name} already matches that target`;
+    },
+  });
+}
+
+function openLedgerRollback(family, name) {
+  const config = LEDGER_FAMILIES[family];
+  const service = config.items().find((item) => item.name === name);
+  if (!service) return;
+  const current = service.spec?.image || "";
+  const previous = service.status?.previousImage;
+  if (!previous) {
+    toast(`${name} has no recorded previous image`, true);
+    return;
   }
+  let diff = `image: ${current} → ${previous}`;
+  if (family === "options" && service.status?.previousRelease && service.spec?.release) {
+    const currentRelease = service.spec.release;
+    const previousRelease = service.status.previousRelease;
+    diff += `\nrelease wire/snapshot: ${currentRelease.wireVersion}/${currentRelease.snapshotVersion} → ${previousRelease.wireVersion}/${previousRelease.snapshotVersion}`;
+  }
+  openGuardedAction({
+    title: `Roll back ${config.label} ledger ${name}`,
+    intro: "The current image becomes the new previous image, so a rollback can be reversed by rolling back again.",
+    target: name,
+    action: `restore previous ${config.label} ledger image`,
+    impact: `Operator rolls the ${config.label} ledger voters one at a time and waits for readiness. Paused cells must be resumed first.`,
+    diff,
+    confirmName: name,
+    submitLabel: "Roll back",
+    run: async (values) => {
+      const result = await api(`/api/v1/${config.plural}/${encodeURIComponent(name)}/rollback`, {
+        method: "POST",
+        headers: guardedAuditHeaders(values, { "content-type": "application/json" }),
+        body: "{}",
+      });
+      await config.reload();
+      loadAudit();
+      return `rolled back ${name} to ${result.image || result.upgrade?.image || previous}`;
+    },
+  });
+}
+
+function upgradeLedgerService(name) {
+  openLedgerUpgrade("ledger", name);
+}
+
+function rollbackLedgerService(name) {
+  openLedgerRollback("ledger", name);
 }
 
 async function loadPerpLedgerServices() {
@@ -1902,6 +2617,7 @@ async function loadPerpLedgerServices() {
   try {
     const result = await api("/api/v1/perp-ledger-services");
     perpItems = result.items || [];
+    await ensureBackupStatuses("perp-ledger", perpItems.map((service) => service.name));
     renderPerpLedgerServices();
   } catch (error) {
     $("perpRows").innerHTML = `<div class="issue warning">cannot load perp ledger services: ${esc(error.message)}</div>`;
@@ -1942,46 +2658,36 @@ function renderPerpLedgerServices() {
         <div class="muted mono service-image">${esc(spec.image || "")}</div>
         <a class="mono" href="/api/v1/perp-ledger-services/${encodeURIComponent(service.name)}/manifests" target="_blank">manifests</a>
         <a class="mono" href="/api/v1/perp-ledger-services/${encodeURIComponent(service.name)}/console/" target="_blank" rel="noopener" title="Open the perpetual ledger Web UI">web ui</a>
-        <div style="margin-top:6px">
+        <div style="margin-top:6px;display:flex;gap:4px;flex-wrap:wrap">
           <button type="button" data-perp-upgrade="${esc(service.name)}" style="padding:4px 8px;font:11px/1.2 var(--mono)">upgrade</button>
+          <button type="button" data-perp-rollback="${esc(service.name)}" style="padding:4px 8px;font:11px/1.2 var(--mono)" ${status.previousImage ? "" : "disabled"} title="${status.previousImage ? "Restore the previous ledger image" : "No previous image is recorded"}">rollback</button>
         </div></td>
       <td>${esc(status.readyReplicas ?? 0)}/${esc(status.replicas ?? spec.replicas ?? 0)} voters</td>
       <td>${marketRows || "—"}</td>
       <td>${esc(workers)}<div class="muted mono">escrow ${esc(spec.spotLedger || "—")}</div></td>
+      <td>${backupCellHtml("perp-ledger", service.name, backupCache.get(backupCacheKey("perp-ledger", service.name))?.status || null)}</td>
       <td><span class="badge ${phaseClass}">${esc(phase)}</span>
         <div class="muted">${esc(status.message || "")}</div></td>
     </tr>`;
   }).join("");
   $("perpRows").innerHTML = rows
-    ? `<div class="table-scroll"><table class="market-table perp-ledger-table"><thead><tr><th>Service</th><th>Voters</th><th>Markets</th><th>Workers</th><th>Phase</th></tr></thead><tbody>${rows}</tbody></table></div>`
+    ? `<div class="table-scroll"><table class="market-table perp-ledger-table"><thead><tr><th>Service</th><th>Voters</th><th>Markets</th><th>Workers</th><th>Backup</th><th>Phase</th></tr></thead><tbody>${rows}</tbody></table></div>`
     : `<div class="muted" style="padding:18px 0">No <span class="mono">PerpLedgerService</span> objects yet. Create one with
        <span class="mono">POST /api/v1/perp-ledger-services</span>.</div>`;
   document.querySelectorAll("[data-perp-upgrade]").forEach((button) => {
     button.addEventListener("click", () => upgradePerpLedgerService(button.dataset.perpUpgrade));
   });
+  document.querySelectorAll("[data-perp-rollback]").forEach((button) => {
+    button.addEventListener("click", () => rollbackPerpLedgerService(button.dataset.perpRollback));
+  });
 }
 
-async function upgradePerpLedgerService(name) {
-  const service = perpItems.find((item) => item.name === name);
-  let current = service?.spec?.image || "";
-  try {
-    const inventory = await api(`/api/v1/images?perpLedgerService=${encodeURIComponent(name)}`);
-    const choices = (inventory.items || []).map((item) => item.reference).filter(Boolean);
-    if (choices.length) current = choices.slice(0, 3).join("\n");
-  } catch (_) {}
-  const image = window.prompt(`Target perp-ledger image for ${name}`, current);
-  if (!image || image.trim() === "") return;
-  try {
-    const result = await api(`/api/v1/perp-ledger-services/${encodeURIComponent(name)}/upgrade`, {
-      method: "POST",
-      headers: { "content-type": "application/json" },
-      body: JSON.stringify({ image: image.trim() }),
-    });
-    toast(result.changed ? `upgrade requested for ${name}` : `${name} already uses that image`);
-    loadPerpLedgerServices();
-  } catch (error) {
-    toast(error.message, true);
-  }
+function upgradePerpLedgerService(name) {
+  openLedgerUpgrade("perp", name);
+}
+
+function rollbackPerpLedgerService(name) {
+  openLedgerRollback("perp", name);
 }
 
 async function loadOptionLedgerServices() {
@@ -1990,6 +2696,7 @@ async function loadOptionLedgerServices() {
   try {
     const result = await api("/api/v1/option-ledger-services");
     optionItems = result.items || [];
+    await ensureBackupStatuses("option-ledger", optionItems.map((service) => service.name));
     renderOptionLedgerServices();
   } catch (error) {
     $("optionsRows").innerHTML = `<div class="issue warning">cannot load option ledger services: ${esc(error.message)}</div>`;
@@ -2016,7 +2723,7 @@ function renderOptionLedgerServices() {
   const rows = optionItems.map((service) => {
     const spec = service.spec || {};
     const status = service.status || {};
-    const phase = status.phase || (spec.paused ? "Paused" : "Pending");
+    const phase = spec.paused ? "Paused" : (status.phase || "Pending");
     const phaseClass = phase === "Ready" ? "ok" : phase === "Failed" || phase === "Degraded" ? "err" : "warn";
     const listings = new Map((status.listings || []).map((listing) => [listing.series, listing]));
     const contractRows = (spec.contracts || []).map((contract) => {
@@ -2042,17 +2749,20 @@ function renderOptionLedgerServices() {
         <div style="margin-top:6px;display:flex;gap:4px;flex-wrap:wrap">
           <button type="button" data-option-upgrade="${esc(service.name)}" style="padding:4px 8px;font:11px/1.2 var(--mono)">upgrade</button>
           <button type="button" data-option-scale="${esc(service.name)}" style="padding:4px 8px;font:11px/1.2 var(--mono)">scale</button>
-          <button type="button" data-option-rollback="${esc(service.name)}" style="padding:4px 8px;font:11px/1.2 var(--mono)">rollback</button>
+          <button type="button" data-option-rollback="${esc(service.name)}" style="padding:4px 8px;font:11px/1.2 var(--mono)" ${status.previousImage ? "" : "disabled"} title="${status.previousImage ? "Restore the previous image and release" : "No previous image is recorded"}">rollback</button>
+          <button type="button" data-option-pause="${esc(service.name)}" style="padding:4px 8px;font:11px/1.2 var(--mono)" title="${spec.paused ? "Restore options voters and workers" : "Scale options voters and workers to zero"}">${spec.paused ? "resume" : "pause"}</button>
+          <button type="button" data-option-delete="${esc(service.name)}" style="padding:4px 8px;font:11px/1.2 var(--mono)" ${spec.paused ? "" : "disabled"} title="${spec.paused ? "Delete this paused option ledger" : "Pause the option ledger before deleting"}">delete</button>
         </div></td>
       <td>${esc(status.readyReplicas ?? 0)}/${esc(status.replicas ?? spec.replicas ?? 0)} voters</td>
       <td>${contractRows || "—"}</td>
       <td>${esc(workers)}<div class="muted mono">escrow ${esc(spec.spotLedger || "—")}</div></td>
+      <td>${backupCellHtml("option-ledger", service.name, backupCache.get(backupCacheKey("option-ledger", service.name))?.status || null)}</td>
       <td><span class="badge ${phaseClass}">${esc(phase)}</span>
         <div class="muted">${esc(status.message || "")}</div></td>
     </tr>`;
   }).join("");
   $("optionsRows").innerHTML = rows
-    ? `<div class="table-scroll"><table class="market-table option-ledger-table"><thead><tr><th>Service</th><th>Voters</th><th>Contracts</th><th>Workers</th><th>Phase</th></tr></thead><tbody>${rows}</tbody></table></div>`
+    ? `<div class="table-scroll"><table class="market-table option-ledger-table"><thead><tr><th>Service</th><th>Voters</th><th>Contracts</th><th>Workers</th><th>Backup</th><th>Phase</th></tr></thead><tbody>${rows}</tbody></table></div>`
     : `<div class="muted" style="padding:18px 0">No <span class="mono">OptionLedgerService</span> objects yet. Create one with
        <span class="mono">POST /api/v1/option-ledger-services</span>.</div>`;
   document.querySelectorAll("[data-option-upgrade]").forEach((button) => {
@@ -2064,62 +2774,134 @@ function renderOptionLedgerServices() {
   document.querySelectorAll("[data-option-rollback]").forEach((button) => {
     button.addEventListener("click", () => rollbackOptionLedgerService(button.dataset.optionRollback));
   });
+  document.querySelectorAll("[data-option-pause]").forEach((button) => {
+    button.addEventListener("click", () => {
+      const service = optionItems.find((item) => item.name === button.dataset.optionPause);
+      toggleOptionLedgerPaused(button.dataset.optionPause, !(service?.spec?.paused));
+    });
+  });
+  document.querySelectorAll("[data-option-delete]").forEach((button) => {
+    button.addEventListener("click", () => openOptionLedgerDelete(button.dataset.optionDelete));
+  });
 }
 
-async function upgradeOptionLedgerService(name) {
+function upgradeOptionLedgerService(name) {
+  openLedgerUpgrade("options", name);
+}
+
+function scaleOptionLedgerService(name) {
   const service = optionItems.find((item) => item.name === name);
-  let current = service?.spec?.image || "";
-  try {
-    const inventory = await api(`/api/v1/images?optionLedgerService=${encodeURIComponent(name)}`);
-    const choices = (inventory.items || []).map((item) => item.reference).filter(Boolean);
-    if (choices.length) current = choices.slice(0, 3).join("\n");
-  } catch (_) {}
-  const image = window.prompt(`Target options-ledger image for ${name}`, current);
-  if (!image || image.trim() === "") return;
-  try {
-    const result = await api(`/api/v1/option-ledger-services/${encodeURIComponent(name)}/upgrade`, {
-      method: "POST",
-      headers: { "content-type": "application/json" },
-      body: JSON.stringify({ image: image.trim() }),
-    });
-    toast(result.changed ? `upgrade requested for ${name}` : `${name} already uses that image`);
-    loadOptionLedgerServices();
-  } catch (error) {
-    toast(error.message, true);
-  }
+  if (!service) return;
+  const current = Number(service.spec?.replicas ?? 3);
+  const updateDiff = () => {
+    const target = guardFieldValue("guardReplicas") || "?";
+    $("guardDiff").textContent = `voters: ${current} → ${target}`;
+  };
+  openGuardedAction({
+    title: `Scale option ledger ${name}`,
+    intro: "Changing the desired replica count alone does not execute Raft membership. Add each new voter as a learner and wait for catch-up before promoting it; transfer leadership before removing a voter.",
+    target: name,
+    action: "change desired option-ledger voter count",
+    impact: "The operator applies the desired StatefulSet replica count and marks the cell Pending. Membership changes still use AddLearner/ChangeMembership; paused cells reject scaling.",
+    diff: `voters: ${current} → ${current}`,
+    confirmName: name,
+    submitLabel: "Scale",
+    fieldsHtml: `<label class="field">Voter count (odd, 1–9)
+        <input id="guardReplicas" type="number" min="1" max="9" step="2" value="${esc(current)}">
+      </label>`,
+    onOpen: updateDiff,
+    updateDiff,
+    run: async (values) => {
+      const replicas = Number(guardFieldValue("guardReplicas"));
+      if (!Number.isInteger(replicas) || replicas < 1 || replicas > 9 || replicas % 2 === 0) {
+        throw new Error("voters must be an odd number from 1 to 9");
+      }
+      const result = await api(`/api/v1/option-ledger-services/${encodeURIComponent(name)}/scale`, {
+        method: "POST",
+        headers: guardedAuditHeaders(values, { "content-type": "application/json" }),
+        body: JSON.stringify({ replicas }),
+      });
+      await loadOptionLedgerServices();
+      loadAudit();
+      return `scale requested for ${name}: ${result.previousReplicas ?? current} → ${result.replicas ?? replicas} voters`;
+    },
+  });
 }
 
-async function scaleOptionLedgerService(name) {
+function rollbackOptionLedgerService(name) {
+  openLedgerRollback("options", name);
+}
+
+function toggleOptionLedgerPaused(name, paused) {
   const service = optionItems.find((item) => item.name === name);
-  const current = service?.spec?.replicas ?? 3;
-  const replicas = Number(window.prompt(`Voter count for ${name} (odd, 1–9)`, current));
-  if (!Number.isInteger(replicas) || replicas < 1) return;
-  try {
-    await api(`/api/v1/option-ledger-services/${encodeURIComponent(name)}/scale`, {
-      method: "POST",
-      headers: { "content-type": "application/json" },
-      body: JSON.stringify({ replicas }),
-    });
-    toast(`scale requested for ${name}`);
-    loadOptionLedgerServices();
-  } catch (error) {
-    toast(error.message, true);
-  }
+  if (!service) return;
+  const spec = service.spec || {};
+  openGuardedAction({
+    title: paused ? `Pause option ledger ${name}` : `Resume option ledger ${name}`,
+    intro: paused
+      ? "Pausing stops active trading and workers. It is required before the cell can be deleted."
+      : "Resuming restores the configured voters and workers; wait for OptionLedgerService.status.phase=Ready before trading.",
+    target: name,
+    action: paused ? "pause option ledger cell" : "resume option ledger cell",
+    impact: paused
+      ? "The operator scales the options voters to zero and omits dispatcher, ingestor, bridge, expiry and risk workers. Holds, positions and ledger state stay on the PVCs."
+      : "The operator restores the configured voters and workers and verifies readiness.",
+    diff: `paused: ${Boolean(spec.paused)} → ${paused}`,
+    confirmName: name,
+    submitLabel: paused ? "Pause" : "Resume",
+    primary: !paused,
+    run: async (values) => {
+      const result = await api(`/api/v1/option-ledger-services/${encodeURIComponent(name)}/${paused ? "pause" : "resume"}`, {
+        method: "POST",
+        headers: guardedAuditHeaders(values, { "content-type": "application/json" }),
+        body: "{}",
+      });
+      await loadOptionLedgerServices();
+      loadAudit();
+      return result.changed
+        ? `${name} ${paused ? "pausing" : "resuming"}`
+        : `${name} is already ${paused ? "paused" : "running"}`;
+    },
+  });
 }
 
-async function rollbackOptionLedgerService(name) {
-  if (!window.confirm(`Roll ${name} back to its previous image/release?`)) return;
-  try {
-    await api(`/api/v1/option-ledger-services/${encodeURIComponent(name)}/rollback`, {
-      method: "POST",
-      headers: { "content-type": "application/json" },
-      body: JSON.stringify({}),
-    });
-    toast(`rollback requested for ${name}`);
-    loadOptionLedgerServices();
-  } catch (error) {
-    toast(error.message, true);
+function openOptionLedgerDelete(name) {
+  const service = optionItems.find((item) => item.name === name);
+  if (!service) return;
+  const spec = service.spec || {};
+  const status = service.status || {};
+  const paused = Boolean(spec.paused);
+  const activePhases = new Set(["Listed", "Trading", "CloseOnly", "Expired", "Settling"]);
+  const active = (status.listings || []).filter((listing) => activePhases.has(listing.phase)).length;
+  let warning = "";
+  if (!paused) {
+    warning = "This option ledger is active. Pause it first; the manager refuses deletion while it is not paused.";
+  } else if (active > 0) {
+    warning = `${active} contract(s) are not settled/delisted. Deletion removes desired state; ledger PVCs/data remain until retired and must not be treated as a backup.`;
   }
+  openGuardedAction({
+    title: `Delete option ledger ${name}`,
+    intro: "Deletion is intentionally guarded: the cell must be paused, no order system may still target it, and the manager requires either a fresh verified backup status or an explicit backup/data-loss acknowledgement.",
+    target: name,
+    action: "remove OptionLedgerService from desired state",
+    impact: `The operator prunes the options cell workloads (${(spec.contracts || []).length} contracts). Ledger PVCs, snapshots and backups are not deleted automatically. Order systems still referencing this ledger block deletion until their options targets are removed.`,
+    diff: `optionLedgerService/${name}: exists → removed\npaused: ${paused}`,
+    warning,
+    confirmName: name,
+    submitLabel: "Delete option ledger",
+    fieldsHtml: `<label class="guard-check" style="grid-column:1/-1"><input id="guardAckBackup" type="checkbox"><span><strong>Acknowledge backup / data-loss risk</strong><small>Required when no fresh verified backup status is published for this cell; the manager checks before deleting.</small></span></label>`,
+    run: async (values) => {
+      const acknowledge = guardFieldChecked("guardAckBackup");
+      const params = new URLSearchParams({ confirm: values.confirm, acknowledgeBackup: String(acknowledge) });
+      await api(`/api/v1/option-ledger-services/${encodeURIComponent(name)}?${params.toString()}`, {
+        method: "DELETE",
+        headers: guardedAuditHeaders(values),
+      });
+      await loadOptionLedgerServices();
+      loadAudit();
+      return `deleted option ledger ${name}`;
+    },
+  });
 }
 
 async function loadOrderSystems() {
@@ -2275,22 +3057,37 @@ function renderOrderSystems() {
   });
 }
 
-async function setOrderSystemPaused(name, start) {
-  const action = start ? "start" : "pause";
-  try {
-    const result = await api(`/api/v1/order-systems/${encodeURIComponent(name)}/${action}`, {
-      method: "POST",
-      headers: { "content-type": "application/json" },
-      body: "{}",
-    });
-    toast(result.changed
-      ? `${name} ${start ? "starting" : "pausing"}`
-      : `${name} is already ${start ? "running" : "paused"}`);
-    await loadOrderSystems();
-    loadAudit();
-  } catch (error) {
-    toast(error.message, true);
-  }
+function setOrderSystemPaused(name, start) {
+  const system = orderSystemByName(name);
+  const spec = system?.spec || {};
+  const paused = !start;
+  openGuardedAction({
+    title: start ? `Resume order system ${name}` : `Pause order system ${name}`,
+    intro: start
+      ? "Resuming restores the configured replica floor and HPA."
+      : "Pausing is a destructive availability change: it scales every stateless order-system shard to zero.",
+    target: name,
+    action: start ? "restore configured replicas and HPA" : "scale stateless order shards to zero",
+    impact: start
+      ? "New orders, cancels, amends and private streams become available after the operator restores the replica floor and HPA; wait for OrderSystem.status.phase=Ready."
+      : "All order-entry shards scale to zero; new orders, cancels, amends and private streams go offline until resumed. Existing connections drain through preStop.",
+    diff: `paused: ${Boolean(spec.paused)} → ${paused}`,
+    confirmName: name,
+    submitLabel: start ? "Resume" : "Pause",
+    primary: start,
+    run: async (values) => {
+      const result = await api(`/api/v1/order-systems/${encodeURIComponent(name)}/${start ? "start" : "pause"}`, {
+        method: "POST",
+        headers: guardedAuditHeaders(values, { "content-type": "application/json" }),
+        body: "{}",
+      });
+      await loadOrderSystems();
+      loadAudit();
+      return result.changed
+        ? `${name} ${start ? "starting" : "pausing"}`
+        : `${name} is already ${start ? "running" : "paused"}`;
+    },
+  });
 }
 
 let orderSystemUpgradeName = null;
@@ -2478,7 +3275,10 @@ function renderTradingTerminals() {
         <div class="muted mono">${esc(terminal.namespace || "")} · ${esc(spec.cell || "—")}</div>
         <div class="muted mono service-image">${esc(spec.image || "")}</div>
         <a class="mono" href="/api/v1/trading-terminals/${encodeURIComponent(terminal.name)}/manifests" target="_blank">manifests</a>
-        <div style="margin-top:6px"><button type="button" data-terminal-upgrade="${esc(terminal.name)}" style="padding:4px 8px;font:11px/1.2 var(--mono)" title="Roll a new stateless terminal image">upgrade</button></div></td>
+        <div style="margin-top:6px;display:flex;gap:4px;flex-wrap:wrap">
+          <button type="button" data-terminal-upgrade="${esc(terminal.name)}" style="padding:4px 8px;font:11px/1.2 var(--mono)" title="Roll a new stateless terminal image">upgrade</button>
+          <button type="button" data-terminal-rollback="${esc(terminal.name)}" style="padding:4px 8px;font:11px/1.2 var(--mono)" ${spec.previousImage ? "" : "disabled"} title="${spec.previousImage ? "Restore the previous terminal image" : "No previous image is recorded"}">rollback</button>
+        </div></td>
       <td>${upstreamRows}</td>
       <td>${webui}</td>
       <td>${esc(status.readyReplicas ?? 0)}/${esc(status.replicas ?? spec.replicas ?? 0)}${hpa}</td>
@@ -2502,6 +3302,9 @@ function renderTradingTerminals() {
     : emptyRows;
   document.querySelectorAll("[data-terminal-upgrade]").forEach((button) => {
     button.addEventListener("click", () => upgradeTradingTerminal(button.dataset.terminalUpgrade));
+  });
+  document.querySelectorAll("[data-terminal-rollback]").forEach((button) => {
+    button.addEventListener("click", () => rollbackTradingTerminal(button.dataset.terminalRollback));
   });
 }
 
@@ -2611,19 +3414,48 @@ function backupTabVisible() {
   return Boolean(document.querySelector("#tab-backup.active"));
 }
 
-function renderBackupStatus() {
-  const status = backupStatus;
-  const hint = $("backupHint");
-  if (!status) {
-    $("backupCards").innerHTML = "";
-    $("backupDetails").innerHTML = '<span class="muted">Select the backup tab to load status.</span>';
-    hint.textContent = "The hourly match-backup-status Job publishes this record.";
-    return;
+const backupCache = new Map();
+const BACKUP_CACHE_MS = 15000;
+
+function backupCacheKey(kind, name) {
+  return `${kind}:${name}`;
+}
+
+async function fetchBackupStatus(kind, name, force = false) {
+  const key = backupCacheKey(kind, name);
+  const cached = backupCache.get(key);
+  if (!force && cached && Date.now() - cached.at < BACKUP_CACHE_MS) return cached.status;
+  let status;
+  try {
+    status = await api(`/api/v1/backup-status?kind=${encodeURIComponent(kind)}&name=${encodeURIComponent(name)}`);
+  } catch (error) {
+    status = {
+      kind, name, shard: name, configured: false, status: "error", ok: false,
+      message: error.message, reasons: [], source: "—",
+    };
   }
-  const tone = status.status === "ok" ? "good" : status.status === "stale" ? "warn" : status.status === "not-configured" ? "" : "bad";
-  const label = status.status === "ok" ? "verified" : status.status === "stale" ? "stale" : status.status === "not-configured" ? "not configured" : "error";
+  backupCache.set(key, { status, at: Date.now() });
+  return status;
+}
+
+async function ensureBackupStatuses(kind, names) {
+  await Promise.all(names.map((name) => fetchBackupStatus(kind, name)));
+}
+
+function backupStatusTone(status) {
+  return status.status === "ok" ? "good" : status.status === "stale" ? "warn" : status.status === "not-configured" ? "" : "bad";
+}
+
+function backupStatusLabel(status) {
+  return status.status === "ok" ? "verified" : status.status === "stale" ? "stale" : status.status === "not-configured" ? "not configured" : "error";
+}
+
+function backupStatusCards(status) {
+  const tone = backupStatusTone(status);
+  const label = backupStatusLabel(status);
   const cards = [
     `<div class="card"><h3>Status</h3><dl class="kv">
+      <dt>target</dt><dd><span class="mono">${esc(status.kind || "shard")}</span> / <span class="mono">${esc(status.name || status.shard || "—")}</span></dd>
       <dt>state</dt><dd><span class="chip ${tone}">${esc(label)}</span></dd>
       <dt>checked</dt><dd>${esc(formatAge(status.checkedAgeSecs))} ago</dd>
       <dt>source</dt><dd class="mono">${esc(status.source || "—")}</dd>
@@ -2650,21 +3482,76 @@ function renderBackupStatus() {
     <dt>drill</dt><dd>${status.maxDrillAgeSecs == null ? "—" : esc(formatAge(status.maxDrillAgeSecs))}</dd>
     <dt>published</dt><dd>${status.publishedAt == null ? "—" : esc(new Date(status.publishedAt * 1000).toLocaleString())}</dd>
   </dl></div>`);
-  $("backupCards").innerHTML = cards.join("");
+  return cards;
+}
+
+function backupStatusWarning(status) {
   const reasons = status.reasons || [];
+  let html = "";
+  if (reasons.length) {
+    html += `<div class="issue warning" style="margin-bottom:12px"><b>Needs attention</b><ul style="margin:8px 0 0 18px">${reasons.map((reason) => `<li>${esc(reason)}</li>`).join("")}</ul></div>`;
+  }
+  if (!status.configured || status.status === "not-configured" || status.status === "error") {
+    html += `<div class="issue warning" style="margin-bottom:12px"><b>No verified backup or restore drill is published for this target</b>
+      <div style="margin-top:5px">${esc(status.message || "")}</div>
+      <div class="muted" style="margin-top:6px">The quickstart overlay ships without scheduled backup Jobs. Configure and run the backup CronJobs (apply <span class="mono">deploy/backup.yaml</span> for the full lab, or run the CLI backup/verify/drill flow below) and publish <span class="mono">match-backup-status</span> before treating this cell as recoverable.</div></div>`;
+  }
+  return html;
+}
+
+function backupDetailsKvHtml(status) {
   const bundle = status.bundle;
   const drill = status.drill;
-  $("backupDetails").innerHTML = `
-    ${reasons.length ? `<div class="issue warning" style="margin-bottom:12px"><b>Needs attention</b><ul style="margin:8px 0 0 18px">${reasons.map((reason) => `<li>${esc(reason)}</li>`).join("")}</ul></div>` : ""}
-    <dl class="kv">
+  return `<dl class="kv">
       <dt>bundle id</dt><dd class="mono">${esc(bundle?.id || "—")}</dd>
       <dt>catalog sha256</dt><dd class="mono">${esc(bundle?.catalogSha256 || "—")}</dd>
       <dt>drill bundle</dt><dd class="mono">${esc(drill?.bundleId || "—")}</dd>
       <dt>drill path</dt><dd class="mono">${esc(drill?.path || "—")}</dd>
       <dt>checked</dt><dd>${esc(formatAge(status.checkedAgeSecs))} ago</dd>
-    </dl>
-    <p class="muted" style="margin:12px 0 0">Configured by <span class="mono">deploy/backup.yaml</span>;
-      the CronJobs publish after verifying the bundle and signed drill.</p>`;
+    </dl>`;
+}
+
+function backupRunbookHtml(kind, name, status) {
+  const targetKind = kind || status.kind || "shard";
+  const targetName = name || status.name || status.shard || "<target>";
+  const namespace = status.bundle?.namespace || "<namespace>";
+  const statusNamespace = (status.source || "").split("/")[0] || "match-control";
+  return `<div class="card" style="margin-top:12px"><h3>Runbook &amp; CLI</h3>
+    <p class="muted" style="margin-top:0">Read-only DR visibility: this console does not trigger backup Jobs. Run the CLI/CronJobs, verify the bundle, drill the restore, and publish <span class="mono">match-backup-status</span>.</p>
+    <p><a class="mono" href="/api/v1/backup/runbook" target="_blank" rel="noopener">backup &amp; restore runbook</a> · <a class="mono" href="/api/v1/backup/runbook?doc=recovery" target="_blank" rel="noopener">Raft backup/recovery guide</a></p>
+    <pre class="mono" style="white-space:pre-wrap;word-break:break-word;background:var(--panel-2);padding:8px;border-radius:6px;margin:0">k8s-control-plane backup ${esc(targetName)} --kind ${esc(targetKind)} --namespace ${esc(namespace)} --id &lt;bundle-id&gt; --out &lt;bundle-dir&gt; --volume-group-snapshot-class &lt;class&gt;
+k8s-control-plane backup-verify --input &lt;bundle-dir&gt;
+k8s-control-plane restore --input &lt;bundle-dir&gt; --drill --attest-key &lt;signing-key&gt; --attest-out &lt;drill-dir&gt;
+k8s-control-plane backup-status --bundle-dir &lt;bundles&gt; --drill-dir &lt;drills&gt; --key &lt;signing-key&gt; --publish-configmap match-backup-status --configmap-namespace ${esc(statusNamespace)}</pre>
+    <p class="muted" style="margin:8px 0 0">For scheduled jobs set <span class="mono">BACKUP_SHARD</span> to the target name, <span class="mono">BACKUP_KIND</span> to <span class="mono">${esc(targetKind)}</span>, and the namespace in <span class="mono">deploy/backup.yaml</span>.</p>
+  </div>`;
+}
+
+function backupCellHtml(kind, name, status) {
+  if (!status) return `<span class="muted">loading…</span>`;
+  const label = backupStatusLabel(status);
+  const tone = backupStatusTone(status);
+  const bits = [];
+  if (status.bundle) bits.push(`bundle ${formatAge(status.bundle.ageSecs)}`);
+  if (status.drill) bits.push(`drill ${formatAge(status.drill.ageSecs)}`);
+  if (status.reasons?.length) bits.push(`${status.reasons.length} reason(s)`);
+  if (!bits.length) bits.push(status.status === "not-configured" ? "no verified backup" : "details");
+  return `<div class="backup-cell"><span class="chip ${tone}">${esc(label)}</span>
+    <div class="muted mono" style="font-size:10px;margin-top:3px">${esc(bits.join(" · "))}</div>
+    <button type="button" data-backup-kind="${esc(kind)}" data-backup-name="${esc(name)}" style="padding:3px 7px;font:10px/1.2 var(--mono);margin-top:5px" title="Show backup/drill details and runbook commands">details</button></div>`;
+}
+
+function renderBackupStatus() {
+  const status = backupStatus;
+  const hint = $("backupHint");
+  if (!status) {
+    $("backupCards").innerHTML = "";
+    $("backupDetails").innerHTML = '<span class="muted">Select the backup tab to load status.</span>';
+    hint.textContent = "The hourly match-backup-status Job publishes this record.";
+    return;
+  }
+  $("backupCards").innerHTML = backupStatusCards(status).join("");
+  $("backupDetails").innerHTML = backupStatusWarning(status) + backupDetailsKvHtml(status) + backupRunbookHtml(status.kind || "shard", status.name || status.shard || selected, status);
   hint.textContent = `source ${status.source || "—"} · checked ${formatAge(status.checkedAgeSecs)} ago`;
 }
 
@@ -2680,6 +3567,22 @@ async function loadBackupStatus() {
     };
   }
   renderBackupStatus();
+}
+
+function renderBackupModal(kind, name, status) {
+  $("backupModalSummary").innerHTML = `<p class="muted" style="margin-top:0">${esc(status.message || "")}</p>`;
+  $("backupModalCards").innerHTML = backupStatusCards(status).join("");
+  $("backupModalDetails").innerHTML = backupStatusWarning(status) + backupDetailsKvHtml(status) + backupRunbookHtml(kind, name, status);
+}
+
+async function openBackupStatus(kind, name, force = false) {
+  $("backupModalTitle").textContent = `Backup status — ${kind} / ${name}`;
+  $("backupModalSummary").innerHTML = `<p class="muted" style="margin-top:0">Loading backup and signed restore-drill status…</p>`;
+  $("backupModalCards").innerHTML = "";
+  $("backupModalDetails").innerHTML = "";
+  openModal("backupModal");
+  const status = await fetchBackupStatus(kind, name, force);
+  renderBackupModal(kind, name, status);
 }
 
 function renderShards() {
@@ -2860,19 +3763,24 @@ function renderOverview() {
   });
 
   const observation = detail.observation || { processes: [] };
+  const observationSource = detail.observationSource || "live";
+  $("leaderHeading").innerHTML = observationSource === "simulated"
+    ? `Observed leaders <span class="badge warn" title="Synthetic observation from the selected scenario; not live CR status">simulated · ${esc(detail.scenario || "scenario")}</span>`
+    : `Observed leaders <span class="badge ok" title="Derived from SymbolShard.status.symbols, SymbolDeployment.status and SymbolRoute.status">live CR status</span>`;
   const leaders = (observation.processes || []).filter((p) => p.leader);
   $("leaderRows").innerHTML = leaders.length ? leaders.map((row) => {
     const deployment = detail.deployments.find((d) => d.spec.symbolRef === row.symbol);
     const port = deployment?.spec.placement.httpPort;
     const entry = consoles[row.symbol];
-    const address = `${detail.shard.name}-${row.pod}.${detail.shard.name}-headless.${detail.shard.namespace}.svc.cluster.local:${port}`;
+    const address = entry?.leaderAddr || `${detail.shard.name}-${row.pod}.${detail.shard.name}-headless.${detail.shard.namespace}.svc.cluster.local:${port}`;
+    const podName = entry?.podName || `${detail.shard.name}-${row.pod}`;
     return `<tr>
       <td class="mono symbol-cell" title="${esc(row.symbol)}">${esc(symbolLabel(row.symbol))}</td>
-      <td class="mono">${esc(detail.shard.name)}-${esc(row.pod)}</td>
+      <td class="mono">${esc(podName)}</td>
       <td class="mono">${entry ? `<a href="${esc(entry.proxyUrl || entry.url)}" target="_blank" rel="noreferrer" title="Open the engine console on this leader through the manager">${esc(address)} ↗</a>` : esc(address)}</td>
       <td><span class="badge ${row.ready ? "ok" : "err"}">${row.ready ? "ready" : "not ready"}</span></td>
     </tr>`;
-  }).join("") : `<tr><td colspan="4" class="muted">${processes.length ? `no leader in scenario ${esc(detail.scenario || "ready")}` : "no processes yet — reserved shard"}</td></tr>`;
+  }).join("") : `<tr><td colspan="4" class="muted">${processes.length ? (observationSource === "simulated" ? `no leader in simulated scenario ${esc(detail.scenario || "scenario")}` : "no leader reported in CR status") : "no processes yet — reserved shard"}</td></tr>`;
 
   renderIssues(validation);
 }
@@ -2880,37 +3788,24 @@ function renderOverview() {
 function renderPlan(plan) {
   loadedPlan = plan;
   const data = plan.plan || plan;
-  const steps = data.steps || [];
   const badgeClass = data.phase === "ready" ? "ok" : data.phase === "blocked" ? "err" : data.phase === "reserved" ? "" : "warn";
   $("planSummary").innerHTML = `<span class="badge ${badgeClass}">${esc(data.phase)}</span>
-    &nbsp; ${esc(plan.summary || "")} &nbsp; <span class="muted">target image</span> ${esc(data.targetImage)}`;
-  const blocked = (data.blocked || []).map((b) => `<div class="issue">${esc(b)}</div>`).join("");
-  const notes = (data.notes || []).map((n) => `<div class="issue warning">${esc(n)}</div>`).join("");
-  $("planSteps").innerHTML = (blocked || notes ? `<div class="issues">${blocked}${notes}</div>` : "") +
-    (steps.length ? steps.map((step, index) => `
-      <div class="step">
-        <div class="num">${String(index + 1).padStart(2, "0")}</div>
-        <div>
-          <div class="action">${esc(step.action)}</div>
-          <div class="target">${esc(step.target)}</div>
-          ${step.endpoint ? `<div class="endpoint">${esc(step.endpoint)}</div>` : ""}
-          <div class="detail">${esc(step.detail)}</div>
-          ${(step.voters || []).length ? `<div class="endpoint">voters: ${(step.voters || []).map((v) => esc(v.id) + "=" + esc(v.addr)).join(", ")}</div>` : ""}
-        </div>
-      </div>`).join("") : `<span class="muted">No steps: the shard matches desired state.</span>`);
+    ${observationSourceBadge(plan)} &nbsp; ${esc(plan.summary || "")} &nbsp; <span class="muted">target image</span> ${esc(data.targetImage)}`;
+  $("planObservation").innerHTML = shardObservationHtml(plan);
+  $("planSteps").innerHTML = planStepsHtml(plan, "No steps: the shard matches desired state.");
 }
 
 async function loadPlan() {
   const scenario = $("scenario").value;
-  const params = new URLSearchParams({
-    scenario,
-    target_image: $("targetImage").value,
-    wire_version: $("wireVersion").value,
-    snapshot_version: $("snapshotVersion").value,
-    mixed_version_safe: $("mixedSafe").value,
-  });
+  const params = new URLSearchParams();
+  if (scenario !== "live") params.set("scenario", scenario);
+  if ($("targetImage").value) params.set("target_image", $("targetImage").value);
+  if ($("wireVersion").value) params.set("wire_version", $("wireVersion").value);
+  if ($("snapshotVersion").value) params.set("snapshot_version", $("snapshotVersion").value);
+  params.set("mixed_version_safe", $("mixedSafe").value);
+  const suffix = params.toString() ? `?${params}` : "";
   try {
-    const result = await api(`/api/v1/shards/${encodeURIComponent(selected)}/plan?${params}`);
+    const result = await api(`/api/v1/shards/${encodeURIComponent(selected)}/plan${suffix}`);
     renderPlan(result);
   } catch (error) {
     toast(error.message, true);
@@ -3088,7 +3983,12 @@ function syncUpgradeTargets() {
 }
 
 async function loadDetail() {
-  detail = await api(`/api/v1/shards/${encodeURIComponent(selected)}?scenario=${encodeURIComponent($("scenario").value)}`);
+  const params = new URLSearchParams();
+  // CRD mode always reports live CR status; offline demo stores keep the selected
+  // synthetic scenario so the GUI stays usable without a cluster.
+  if (storeMode !== "crd" && $("scenario").value) params.set("scenario", $("scenario").value);
+  const query = params.toString();
+  detail = await api(`/api/v1/shards/${encodeURIComponent(selected)}${query ? "?" + query : ""}`);
   $("shardName").textContent = detail.shard.name;
   const cell = detail.cell?.name || detail.shard.spec.cell;
   const active = (detail.deployments || []).filter((deployment) => deployment.spec.desiredState !== "Disabled");
@@ -3099,6 +3999,7 @@ async function loadDetail() {
     ? "Stop every engine in this shard before dropping it"
     : "Drop this shard from the catalog and choose whether to keep its PVCs";
   syncUpgradeTargets();
+  syncSimulateAvailability();
   $("objectsPre").textContent = JSON.stringify(detail, null, 2);
   renderOverview();
   renderIssues(detail.shardValidation || detail.validation);
@@ -3130,7 +4031,7 @@ async function loadManifests() {
   }
 }
 
-async function upgradeShard() {
+function upgradeShard() {
   const image = $("targetImage").value.trim();
   const wire = Number($("wireVersion").value);
   const snapshot = Number($("snapshotVersion").value);
@@ -3143,111 +4044,185 @@ async function upgradeShard() {
     toast("target wire and snapshot versions must be positive integers", true);
     return;
   }
-  const ok = confirm(`Upgrade ${selected} to ${image}?\n\nThis writes the shard spec; the operator replaces pods one at a time with leader transfer and quorum checks. Incompatible wire/snapshot releases are rejected unless the target is marked mixed-version safe.`);
-  if (!ok) return;
-  try {
-    const result = await api(`/api/v1/shards/${encodeURIComponent(selected)}/upgrade`, {
-      method: "POST",
-      headers: { "content-type": "application/json" },
-      body: JSON.stringify({
-        image,
-        release: { wireVersion: wire, snapshotVersion: snapshot, mixedVersionSafe: mixed },
-      }),
-    });
-    const upgrade = result.upgrade;
-    toast(upgrade.changed
-      ? `image upgrade requested · ${upgrade.mode} · wire v${upgrade.release.wireVersion} / snapshot v${upgrade.release.snapshotVersion}`
-      : "image and release are already current");
-    catalog = await api("/api/v1/catalog");
-    renderHeader();
-    renderShards();
-    await loadDetail();
-    loadAudit();
-  } catch (error) {
-    toast(error.message, true);
-  }
+  const name = selected;
+  const shard = detail?.shard?.spec || {};
+  const currentImage = shard.image || "";
+  const currentRelease = shard.release || {};
+  const diff = `image: ${currentImage} → ${image}\nrelease: wire v${currentRelease.wireVersion ?? "—"}/snapshot v${currentRelease.snapshotVersion ?? "—"} mixedSafe=${Boolean(currentRelease.mixedVersionSafe)} → wire v${wire}/snapshot v${snapshot} mixedSafe=${mixed}`;
+  openGuardedAction({
+    title: `Upgrade shard ${name}`,
+    intro: "Review the target image/release and rollout impact before writing the shard spec.",
+    target: name,
+    action: "write shard image and release",
+    impact: "The manager writes spec.image and spec.release; the operator replaces pods one at a time with leader transfer and quorum checks. Incompatible wire/snapshot releases are rejected unless the target is marked mixed-version safe.",
+    diff,
+    confirmName: name,
+    submitLabel: "Upgrade shard",
+    run: async (values) => {
+      const result = await api(`/api/v1/shards/${encodeURIComponent(name)}/upgrade`, {
+        method: "POST",
+        headers: guardedAuditHeaders(values, { "content-type": "application/json" }),
+        body: JSON.stringify({
+          image,
+          release: { wireVersion: wire, snapshotVersion: snapshot, mixedVersionSafe: mixed },
+        }),
+      });
+      const upgrade = result.upgrade;
+      catalog = await api("/api/v1/catalog");
+      renderHeader();
+      renderShards();
+      await loadDetail();
+      loadAudit();
+      return upgrade.changed
+        ? `image upgrade requested · ${upgrade.mode} · wire v${upgrade.release.wireVersion} / snapshot v${upgrade.release.snapshotVersion}`
+        : "image and release are already current";
+    },
+  });
 }
 
-async function adopt() {
+function adopt() {
+  if (storeMode === "crd") {
+    toast("simulate_live_mode: simulated status is disabled in CRD mode; use the read-only preview plan", true);
+    return;
+  }
   const scenario = $("scenario").value;
-  const ok = confirm(`Apply the ${scenario} simulated status?\n\nThis overwrites route, deployment and symbol status in the catalog to look like the selected observation. It does not change desired state, start/stop engines, or call Raft or Kubernetes. In CRD mode it writes status through the API server; the operator will replace it with live observations on its next reconcile. Use only for demo/testing.`);
-  if (!ok) return;
-  try {
-    await api(`/api/v1/shards/${encodeURIComponent(selected)}/simulate?scenario=${encodeURIComponent(scenario)}`, { method: "POST" });
-    toast("simulated status applied: route/deployment/symbol statuses updated");
-    catalog = await api("/api/v1/catalog");
-    renderHeader();
-    renderShards();
-    await loadDetail();
-    if (planVisible()) await loadPlan();
-  } catch (error) {
-    toast(error.message, true);
-  }
+  const name = selected;
+  openGuardedAction({
+    title: `Apply ${scenario} simulated status to ${name}`,
+    intro: "This demo-only action writes synthetic status; it does not change desired state, start/stop engines, or call Raft or Kubernetes.",
+    target: name,
+    action: `write ${scenario} observation into route/deployment/symbol status`,
+    impact: "Route, deployment and symbol status are overwritten to look like the selected observation. The operator replaces them with live observations on its next reconcile. Never use this to diagnose a live cell.",
+    diff: `observationSource: live → simulated (${scenario})\nroute/deployment/symbol status: overwritten from ${scenario}`,
+    confirmName: name,
+    submitLabel: "Apply simulated status",
+    run: async (values) => {
+      await api(`/api/v1/shards/${encodeURIComponent(name)}/simulate?scenario=${encodeURIComponent(scenario)}`, {
+        method: "POST",
+        headers: guardedAuditHeaders(values, { "content-type": "application/json" }),
+        body: "{}",
+      });
+      catalog = await api("/api/v1/catalog");
+      renderHeader();
+      renderShards();
+      await loadDetail();
+      if (planVisible()) await loadPlan();
+      loadAudit();
+      return "simulated status applied: route/deployment/symbol statuses updated";
+    },
+  });
 }
 
-async function shutdownSymbol(name, allowRestart = false) {
-  if (!allowRestart) {
-    const ok = confirm(`Stop ${name}?\n\nThe engine receives SIGTERM, its data directory and slot are retained. If this symbol shares a containers-mode shard with active engines, you will be asked to confirm a rolling restart of the other engines.`);
-    if (!ok) return;
-  }
-  try {
-    const result = await api(`/api/v1/symbols/${encodeURIComponent(name)}/shutdown`, {
-      method: "POST",
-      headers: { "content-type": "application/json" },
-      body: JSON.stringify({ allowRestart }),
-    });
-    const shutdown = result.shutdown;
-    const next = (shutdown.steps || []).map((step) => step.action).join(" → ");
-    toast(`stopped ${name} · ${shutdown.mode} · data retained${shutdown.zeroImpact ? " · no other engine restarted" : ""}${next ? " · apply: " + next : ""}`);
-    catalog = await api("/api/v1/catalog");
-    manifestList = null;
-    renderHeader();
-    renderShards();
-    await loadDetail();
-    if (planVisible()) await loadPlan();
-    loadAudit();
-  } catch (error) {
-    if (!allowRestart && error.code === "restart_required") {
-      const ok = confirm(`${name} shares a containers-mode shard with other active engines.\n\nRemoving its container recreates every pod and restarts the other engines one voter at a time. Continue?`);
-      if (ok) return shutdownSymbol(name, true);
-      return;
-    }
-    toast(error.message, true);
-  }
+function symbolLifecycleContext(name) {
+  const deployments = detail?.deployments || [];
+  const deployment = deployments.find((item) => item.spec.symbolRef === name) || null;
+  const shard = detail?.shard || null;
+  const activeOthers = deployments.filter((item) =>
+    item.spec.symbolRef !== name && item.spec.desiredState !== "Disabled").length;
+  const containers = shard?.spec?.packing?.mode === "containers";
+  return { deployment, shard, activeOthers, needsRestart: containers && activeOthers > 0 };
 }
 
-async function startSymbol(name, allowRestart = false) {
-  if (!allowRestart) {
-    const ok = confirm(`Start ${name}?\n\nThe engine reuses its retained data directory and slot; no new generation or port is allocated.`);
-    if (!ok) return;
-  }
-  try {
-    const result = await api(`/api/v1/symbols/${encodeURIComponent(name)}/start`, {
-      method: "POST",
-      headers: { "content-type": "application/json" },
-      body: JSON.stringify({ allowRestart }),
-    });
-    const start = result.start;
-    const next = (start.steps || []).map((step) => step.action).join(" → ");
-    toast(`marked ${name} Active · ${start.mode}${start.zeroImpact ? " · no other engine restarted" : ""}${next ? " · apply: " + next : ""}`);
-    catalog = await api("/api/v1/catalog");
-    manifestList = null;
-    renderHeader();
-    renderShards();
-    await loadDetail();
-    if (planVisible()) await loadPlan();
-    loadAudit();
-  } catch (error) {
-    if (!allowRestart && error.code === "restart_required") {
-      const ok = confirm(`${name} shares a containers-mode shard with other active engines.\n\nAdding its container back recreates every pod and restarts the other engines one voter at a time. Continue?`);
-      if (ok) return startSymbol(name, true);
-      return;
-    }
-    toast(error.message, true);
-  }
+function shutdownSymbol(name) {
+  const context = symbolLifecycleContext(name);
+  const warning = context.needsRestart
+    ? `${context.shard?.name || "This"} containers-mode shard still hosts ${context.activeOthers} other active engine(s). Stopping ${name} recreates every pod and restarts the others one voter at a time; check the rolling-restart box to proceed.`
+    : "";
+  openGuardedAction({
+    title: `Stop engine ${name}`,
+    intro: "Gracefully stop one engine while keeping its deployment record, slot, ports and data directory.",
+    target: name,
+    action: "mark deployment/route Disabled and stop the process",
+    impact: "The engine receives SIGTERM; its data directory and slot are retained. Starting it later reuses the same data and does not re-run /init.",
+    diff: `deployment/${context.deployment?.name || name}: Active → Disabled\nroute/${name}: Active → Disabled`,
+    warning,
+    confirmName: name,
+    submitLabel: "Stop engine",
+    fieldsHtml: context.needsRestart
+      ? `<label class="guard-check" style="grid-column:1/-1"><input id="guardAllowRestart" type="checkbox"><span><strong>Allow rolling restart of ${context.activeOthers} other active engine(s)</strong><small>Removing this container recreates every pod in the containers-mode shard.</small></span></label>`
+      : "",
+    run: async (values) => {
+      const allowRestart = guardFieldChecked("guardAllowRestart");
+      let result;
+      try {
+        result = await api(`/api/v1/symbols/${encodeURIComponent(name)}/shutdown`, {
+          method: "POST",
+          headers: guardedAuditHeaders(values, { "content-type": "application/json" }),
+          body: JSON.stringify({ allowRestart }),
+        });
+      } catch (error) {
+        if (error.code === "restart_required") {
+          throw new Error(`${error.message} Re-open stop and check the rolling-restart option to proceed.`);
+        }
+        throw error;
+      }
+      const shutdown = result.shutdown;
+      const next = (shutdown.steps || []).map((step) => step.action).join(" → ");
+      catalog = await api("/api/v1/catalog");
+      manifestList = null;
+      renderHeader();
+      renderShards();
+      await loadDetail();
+      if (planVisible()) await loadPlan();
+      loadAudit();
+      return `stopped ${name} · ${shutdown.mode} · data retained${shutdown.zeroImpact ? " · no other engine restarted" : ""}${next ? " · apply: " + next : ""}`;
+    },
+  });
+}
+
+function startSymbol(name) {
+  const context = symbolLifecycleContext(name);
+  const warning = context.needsRestart
+    ? `${context.shard?.name || "This"} containers-mode shard still hosts ${context.activeOthers} other active engine(s). Starting ${name} recreates every pod and restarts the others one voter at a time; check the rolling-restart box to proceed.`
+    : "";
+  openGuardedAction({
+    title: `Start engine ${name}`,
+    intro: "Re-enable a stopped engine from its retained data directory and slot.",
+    target: name,
+    action: "mark deployment/route Active and recover the process",
+    impact: "The engine reuses its existing WAL/snapshot, slot and ports; no new generation or port is allocated and /init is not rerun.",
+    diff: `deployment/${context.deployment?.name || name}: Disabled → Active\nroute/${name}: Disabled → Active`,
+    warning,
+    confirmName: name,
+    submitLabel: "Start engine",
+    primary: true,
+    fieldsHtml: context.needsRestart
+      ? `<label class="guard-check" style="grid-column:1/-1"><input id="guardAllowRestart" type="checkbox"><span><strong>Allow rolling restart of ${context.activeOthers} other active engine(s)</strong><small>Adding this container back recreates every pod in the containers-mode shard.</small></span></label>`
+      : "",
+    run: async (values) => {
+      const allowRestart = guardFieldChecked("guardAllowRestart");
+      let result;
+      try {
+        result = await api(`/api/v1/symbols/${encodeURIComponent(name)}/start`, {
+          method: "POST",
+          headers: guardedAuditHeaders(values, { "content-type": "application/json" }),
+          body: JSON.stringify({ allowRestart }),
+        });
+      } catch (error) {
+        if (error.code === "restart_required") {
+          throw new Error(`${error.message} Re-open start and check the rolling-restart option to proceed.`);
+        }
+        throw error;
+      }
+      const start = result.start;
+      const next = (start.steps || []).map((step) => step.action).join(" → ");
+      catalog = await api("/api/v1/catalog");
+      manifestList = null;
+      renderHeader();
+      renderShards();
+      await loadDetail();
+      if (planVisible()) await loadPlan();
+      loadAudit();
+      return `marked ${name} Active · ${start.mode}${start.zeroImpact ? " · no other engine restarted" : ""}${next ? " · apply: " + next : ""}`;
+    },
+  });
 }
 
 function updateDropChoice() {
+  if (!(detail?.deployments || []).length) {
+    $("dropHint").textContent = "Reserved shard: no workload or PVCs exist; dropping removes only the catalog record.";
+    return;
+  }
   const choice = document.querySelector('input[name="dropStorage"]:checked');
   const retain = !choice || choice.value === "retain";
   $("dropHint").textContent = retain
@@ -3293,7 +4268,10 @@ async function submitDrop(event) {
     });
     const drop = result.drop;
     closeModal("dropModal");
-    toast(`dropped ${name} · ${drop.retainStorage ? "PVCs retained" : "storage deleted"} · ${drop.removedDeployments.length} deployment(s)`);
+    const storage = drop.mode === "reserved"
+      ? "no workloads or PVCs"
+      : (drop.retainStorage ? "PVCs retained" : "storage deleted");
+    toast(`dropped ${name} · ${storage} · ${drop.removedDeployments.length} deployment(s)`);
     catalog = await api("/api/v1/catalog");
     manifestList = null;
     const remaining = Object.keys(catalog.shards || {});
@@ -3314,9 +4292,142 @@ async function loadAudit() {
       const request = entry.requestId
         ? ` <span title="${esc(entry.requestId)}">#${esc(entry.requestId.slice(0, 8))}</span>`
         : "";
-      return `<li>${esc(new Date(entry.at * 1000).toLocaleTimeString())} ${esc(entry.action)} ${esc(entry.target)}${request}</li>`;
+      const actor = entry.actor ? ` · ${esc(entry.actor)}` : "";
+      const title = [entry.detail, entry.reason, entry.operationId, entry.approvalId].filter(Boolean).join(" · ");
+      return `<li title="${esc(title)}">${esc(new Date((entry.atMs || entry.at * 1000)).toLocaleTimeString())} ${esc(entry.action)} ${esc(entry.target)}${actor}${request}</li>`;
     }).join("") || `<li>no entries</li>`;
   } catch (_) { /* audit is optional */ }
+}
+
+let auditState = { offset: 0, limit: 50, total: 0, persistent: false, query: {} };
+
+const AUDIT_FILTER_FIELDS = [
+  ["actor", "auditActor"],
+  ["action", "auditAction"],
+  ["target", "auditTarget"],
+  ["requestId", "auditRequest"],
+  ["operationId", "auditOperation"],
+  ["approvalId", "auditApproval"],
+  ["q", "auditQ"],
+];
+
+function auditDateTimeSeconds(id) {
+  const value = $(id).value;
+  if (!value) return "";
+  const ms = new Date(value).getTime();
+  return Number.isFinite(ms) ? String(Math.floor(ms / 1000)) : "";
+}
+
+function auditQueryParams(includePaging = true) {
+  const params = new URLSearchParams();
+  Object.entries(auditState.query).forEach(([key, value]) => {
+    if (value !== "" && value !== null && value !== undefined) params.set(key, value);
+  });
+  if (includePaging) {
+    params.set("limit", String(auditState.limit));
+    params.set("offset", String(auditState.offset));
+  }
+  return params;
+}
+
+function updateAuditExportLinks() {
+  for (const [format, id] of [["csv", "auditExportCsv"], ["jsonl", "auditExportJsonl"], ["json", "auditExportJson"]]) {
+    const params = auditQueryParams(false);
+    params.set("format", format);
+    $(id).href = `/api/v1/audit/export?${params.toString()}`;
+  }
+}
+
+function auditEntryDetail(entry) {
+  const lines = [];
+  if (entry.detail) lines.push(esc(entry.detail));
+  if (entry.reason) lines.push(`<span class="muted">reason:</span> ${esc(entry.reason)}`);
+  return lines.join("<br>") || `<span class="muted">—</span>`;
+}
+
+function auditEntryIds(entry) {
+  const lines = [];
+  if (entry.requestId) lines.push(`<span class="mono" title="request ID">req ${esc(entry.requestId)}</span>`);
+  if (entry.operationId) lines.push(`<span class="mono" title="operation ID">op ${esc(entry.operationId)}</span>`);
+  if (entry.approvalId) lines.push(`<span class="mono" title="approval ID">appr ${esc(entry.approvalId)}</span>`);
+  return lines.join("<br>") || `<span class="muted">—</span>`;
+}
+
+function renderAuditPage(items) {
+  $("auditSummary").textContent = auditState.total
+    ? `${items.length} shown of ${auditState.total} matching entries · ${auditState.persistent ? "durable JSONL log" : "in-memory audit log"}`
+    : `${auditState.persistent ? "durable JSONL log" : "in-memory audit log"} · no matching entries`;
+  const rows = items.map((entry) => {
+    const time = new Date(entry.atMs || entry.at * 1000);
+    const source = entry.source || "manager";
+    const sourceClass = source === "system" ? "warn" : source === "console" ? "ok" : "";
+    const diff = entry.diff !== null && entry.diff !== undefined
+      ? `<details class="audit-diff"><summary>${esc(entry.diff && Object.keys(entry.diff).length ? Object.keys(entry.diff).join(" / ") : "diff")}</summary><pre>${esc(JSON.stringify({ before: entry.before, after: entry.after, diff: entry.diff }, null, 2))}</pre></details>`
+      : `<span class="muted">—</span>`;
+    return `<tr>
+      <td class="mono">${esc(time.toLocaleString())}<div class="muted">#${esc(entry.id)}</div></td>
+      <td>${esc(entry.actor || "api")} <span class="badge ${sourceClass}">${esc(source)}</span></td>
+      <td class="mono">${esc(entry.action)}</td>
+      <td class="mono">${esc(entry.target)}</td>
+      <td>${auditEntryDetail(entry)}</td>
+      <td>${auditEntryIds(entry)}</td>
+      <td>${diff}</td>
+    </tr>`;
+  }).join("");
+  $("auditRows").innerHTML = rows
+    ? `<div class="table-scroll"><table class="market-table audit-table"><thead><tr><th>Time</th><th>Actor / source</th><th>Action</th><th>Target</th><th>Detail</th><th>IDs</th><th>Diff</th></tr></thead><tbody>${rows}</tbody></table></div>`
+    : `<div class="muted" style="padding:18px 0">No audit entries match these filters.</div>`;
+  const start = auditState.total ? auditState.offset + 1 : 0;
+  const end = auditState.offset + items.length;
+  $("auditPageInfo").textContent = `showing ${start}–${end} of ${auditState.total}`;
+  $("auditPrev").disabled = auditState.offset <= 0;
+  $("auditNext").disabled = end >= auditState.total;
+}
+
+async function loadAuditPage() {
+  try {
+    const params = auditQueryParams(true);
+    const body = await api(`/api/v1/audit?${params.toString()}`);
+    auditState.total = Number(body.total ?? (body.items || []).length);
+    auditState.persistent = Boolean(body.persistent);
+    if (auditState.offset > 0 && auditState.offset >= auditState.total) {
+      auditState.offset = Math.max(0, Math.floor((Math.max(1, auditState.total) - 1) / auditState.limit) * auditState.limit);
+      if (auditState.offset !== Number(params.get("offset"))) return loadAuditPage();
+    }
+    updateAuditExportLinks();
+    renderAuditPage(body.items || []);
+  } catch (error) {
+    $("auditRows").innerHTML = `<div class="issue">cannot load audit history: ${esc(error.message)}</div>`;
+  }
+}
+
+function applyAuditFilters() {
+  const query = {};
+  for (const [key, id] of AUDIT_FILTER_FIELDS) {
+    const value = $(id).value.trim();
+    if (value) query[key] = value;
+  }
+  const from = auditDateTimeSeconds("auditFrom");
+  if (from) query.from = from;
+  const to = auditDateTimeSeconds("auditTo");
+  if (to) query.to = to;
+  auditState.query = query;
+  auditState.limit = Number($("auditLimit").value) || 50;
+  auditState.offset = 0;
+  updateAuditExportLinks();
+  loadAuditPage();
+}
+
+function resetAuditFilters() {
+  for (const [, id] of AUDIT_FILTER_FIELDS) $(id).value = "";
+  $("auditFrom").value = "";
+  $("auditTo").value = "";
+  $("auditLimit").value = "50";
+  auditState.query = {};
+  auditState.limit = 50;
+  auditState.offset = 0;
+  updateAuditExportLinks();
+  loadAuditPage();
 }
 
 function shardUsage(shard) {
@@ -3333,6 +4444,152 @@ function openModal(id) {
 function closeModal(id) {
   $(id).classList.remove("open");
   $(id).setAttribute("aria-hidden", "true");
+  if (id === "guardModal") guardedAction = null;
+}
+
+let guardedAction = null;
+
+function guardedAuditHeaders(values, headers = {}) {
+  const next = { ...headers };
+  if (values?.reason) next["x-audit-reason"] = values.reason;
+  if (values?.approval) next["x-approval-id"] = values.approval;
+  return next;
+}
+
+function guardFieldValue(id) {
+  const element = $(id);
+  return element ? element.value : "";
+}
+
+function guardFieldChecked(id) {
+  return Boolean($(id)?.checked);
+}
+
+function openGuardedAction(config) {
+  guardedAction = config;
+  $("guardTitle").textContent = config.title || "Confirm action";
+  $("guardIntro").textContent = config.intro || "";
+  $("guardIntro").hidden = !config.intro;
+  $("guardTarget").textContent = config.target || "—";
+  $("guardAction").textContent = config.action || "—";
+  $("guardImpact").textContent = config.impact || "—";
+  $("guardDiff").textContent = config.diff || "—";
+  $("guardWarning").hidden = !config.warning;
+  $("guardWarning").textContent = config.warning || "";
+  $("guardFields").innerHTML = config.fieldsHtml || "";
+  $("guardReason").value = config.initialReason || "";
+  $("guardApproval").value = config.initialApproval || "";
+  $("guardConfirmName").textContent = config.confirmName;
+  $("guardConfirmInput").value = "";
+  $("guardStatus").textContent = "";
+  $("guardSubmit").textContent = config.submitLabel || "Confirm";
+  $("guardSubmit").className = config.primary ? "primary" : "danger";
+  $("guardSubmit").disabled = true;
+  openModal("guardModal");
+  if (config.onOpen) config.onOpen();
+  $("guardConfirmInput").focus();
+}
+
+function updateGuardSubmit() {
+  if (!guardedAction) return;
+  $("guardSubmit").disabled = $("guardConfirmInput").value.trim() !== guardedAction.confirmName;
+}
+
+async function submitGuardedAction(event) {
+  event.preventDefault();
+  const action = guardedAction;
+  if (!action) return;
+  const confirm = $("guardConfirmInput").value.trim();
+  if (confirm !== action.confirmName) {
+    $("guardStatus").textContent = `Type ${action.confirmName} to confirm.`;
+    return;
+  }
+  const values = {
+    confirm,
+    reason: $("guardReason").value.trim(),
+    approval: $("guardApproval").value.trim(),
+  };
+  $("guardSubmit").disabled = true;
+  $("guardStatus").textContent = "working…";
+  try {
+    const message = await action.run(values);
+    closeModal("guardModal");
+    if (typeof message === "string" && message) toast(message);
+  } catch (error) {
+    $("guardStatus").textContent = error.message;
+    $("guardSubmit").disabled = false;
+  }
+}
+
+function guardImageFieldsHtml(includeRelease) {
+  return `<label class="field">Target image
+      <select id="guardImageSelect"><option value="">loading images…</option></select>
+    </label>
+    <label class="field">Custom image
+      <input id="guardImage" autocomplete="off" spellcheck="false" placeholder="registry/...@sha256:..." disabled>
+    </label>` + (includeRelease ? `
+    <label class="field">Wire version
+      <input id="guardReleaseWire" type="number" min="1">
+    </label>
+    <label class="field">Snapshot version
+      <input id="guardReleaseSnapshot" type="number" min="1">
+    </label>` : "");
+}
+
+function syncGuardImageSelect() {
+  const select = $("guardImageSelect");
+  if (!select) return;
+  const custom = select.value === "__custom";
+  const input = $("guardImage");
+  if (!input) return;
+  input.disabled = !custom;
+  if (custom) input.focus();
+}
+
+function guardSelectedImage() {
+  const select = $("guardImageSelect");
+  const input = $("guardImage");
+  if (!select) return "";
+  return (select.value === "__custom" ? (input?.value || "") : select.value).trim();
+}
+
+async function loadGuardImageOptions(query, currentImage, onChange) {
+  const select = $("guardImageSelect");
+  if (!select) return;
+  select.addEventListener("change", syncGuardImageSelect);
+  try {
+    const inventory = await api(`/api/v1/images?${query}`);
+    if (select !== $("guardImageSelect")) return;
+    const items = inventory.items || [];
+    select.innerHTML = items.map((image) => {
+      const labels = [image.tag || image.reference];
+      if (image.current) labels.push("current");
+      if (image.runningHere) labels.push("running here");
+      if (image.nodes) labels.push(`${image.nodes} node${image.nodes === 1 ? "" : "s"}`);
+      return `<option value="${esc(image.reference)}">${esc(labels.join(" · "))}</option>`;
+    }).join("") + `<option value="__custom">custom image…</option>`;
+    const current = items.find((image) => image.current)?.reference || currentImage;
+    const alternatives = items.filter((image) => image.reference && image.reference !== current);
+    const chosen = alternatives[0]?.reference || current;
+    const known = [...select.options].some((option) => option.value === chosen);
+    select.value = known ? chosen : "__custom";
+    if (!known && $("guardImage")) $("guardImage").value = chosen || "";
+    syncGuardImageSelect();
+    if (onChange) onChange();
+  } catch (_) {
+    if (select !== $("guardImageSelect")) return;
+    select.innerHTML = `<option value="__custom">custom image…</option>`;
+    select.value = "__custom";
+    if ($("guardImage")) $("guardImage").value = currentImage || "";
+    syncGuardImageSelect();
+    if (onChange) onChange();
+  }
+}
+
+function syncSimulateAvailability() {
+  const crd = storeMode === "crd";
+  if ($("adoptBtn")) $("adoptBtn").hidden = crd;
+  if ($("adoptDisabled")) $("adoptDisabled").hidden = !crd;
 }
 
 function openSymbolModal() {
@@ -3494,6 +4751,11 @@ function bind() {
       event.preventDefault();
       openSymbolModal();
     }
+    const backupTrigger = event.target.closest("[data-backup-kind]");
+    if (backupTrigger) {
+      event.preventDefault();
+      openBackupStatus(backupTrigger.dataset.backupKind, backupTrigger.dataset.backupName, true);
+    }
   });
   $("newShardBtn").addEventListener("click", openShardModal);
   $("symbolForm").addEventListener("submit", submitSymbol);
@@ -3501,6 +4763,14 @@ function bind() {
   $("dropForm").addEventListener("submit", submitDrop);
   $("dropShardBtn").addEventListener("click", openDropModal);
   $("dropConfirmInput").addEventListener("input", updateDropSubmit);
+  $("guardForm").addEventListener("submit", submitGuardedAction);
+  $("guardConfirmInput").addEventListener("input", updateGuardSubmit);
+  $("guardFields").addEventListener("input", () => {
+    if (guardedAction?.updateDiff) guardedAction.updateDiff();
+  });
+  $("guardFields").addEventListener("change", () => {
+    if (guardedAction?.updateDiff) guardedAction.updateDiff();
+  });
   document.querySelectorAll('input[name="dropStorage"]').forEach((radio) => {
     radio.addEventListener("change", updateDropChoice);
   });
@@ -3526,6 +4796,23 @@ function bind() {
   document.querySelectorAll(".view").forEach((button) => {
     button.addEventListener("click", () => setView(button.dataset.view));
   });
+  $("auditAllBtn").addEventListener("click", () => setView("audit"));
+  $("auditRefresh").addEventListener("click", loadAuditPage);
+  $("auditFilterForm").addEventListener("submit", (event) => {
+    event.preventDefault();
+    applyAuditFilters();
+  });
+  $("auditReset").addEventListener("click", resetAuditFilters);
+  $("auditPrev").addEventListener("click", () => {
+    auditState.offset = Math.max(0, auditState.offset - auditState.limit);
+    loadAuditPage();
+  });
+  $("auditNext").addEventListener("click", () => {
+    if (auditState.offset + auditState.limit < auditState.total) {
+      auditState.offset += auditState.limit;
+      loadAuditPage();
+    }
+  });
   document.querySelectorAll(".tab").forEach((tab) => {
     tab.addEventListener("click", () => {
       document.querySelectorAll(".tab").forEach((t) => t.classList.toggle("active", t === tab));
@@ -3536,15 +4823,46 @@ function bind() {
     });
   });
   $("planBtn").addEventListener("click", loadPlan);
+  $("planDiffBtn").addEventListener("click", runShardDryRun);
   $("backupRefresh").addEventListener("click", loadBackupStatus);
   $("marketDataRefresh").addEventListener("click", loadMarketData);
-  $("mdLiveRefresh").addEventListener("click", loadMarketDataLive);
-  $("mdLiveService").addEventListener("change", loadMarketDataLive);
+  $("mdLiveRefresh").addEventListener("click", () => {
+    marketDataLiveView.page = 0;
+    loadMarketDataLive();
+  });
+  $("mdLiveService").addEventListener("change", () => {
+    marketDataLiveView.page = 0;
+    loadMarketDataLive();
+  });
+  $("mdLiveSearch").addEventListener("input", () => {
+    marketDataLiveView.search = $("mdLiveSearch").value;
+    marketDataLiveView.page = 0;
+    renderMarketDataLive();
+  });
+  $("mdLiveFilter").addEventListener("change", () => {
+    marketDataLiveView.filter = $("mdLiveFilter").value;
+    marketDataLiveView.page = 0;
+    renderMarketDataLive();
+  });
+  $("mdLivePageSize").addEventListener("change", () => {
+    marketDataLiveView.pageSize = Number($("mdLivePageSize").value) || 50;
+    marketDataLiveView.page = 0;
+    renderMarketDataLive();
+  });
+  $("mdLivePrev").addEventListener("click", () => {
+    marketDataLiveView.page = Math.max(0, marketDataLiveView.page - 1);
+    renderMarketDataLive();
+  });
+  $("mdLiveNext").addEventListener("click", () => {
+    marketDataLiveView.page += 1;
+    renderMarketDataLive();
+  });
   $("newMarketDataBtn").addEventListener("click", () => openMarketDataEdit(null));
   $("marketDataPlanBtn").addEventListener("click", openMarketDataPlan);
   $("marketDataEditForm").addEventListener("submit", submitMarketDataEdit);
   $("marketDataScaleForm").addEventListener("submit", submitMarketDataScale);
   $("mdPlanBtn").addEventListener("click", loadMarketDataPlan);
+  $("mdPlanDiffBtn").addEventListener("click", runMarketDataDryRun);
   $("orderSystemRefresh").addEventListener("click", loadOrderSystems);
   $("ledgerRefresh").addEventListener("click", loadLedgerServices);
   $("perpRefresh").addEventListener("click", loadPerpLedgerServices);
@@ -3576,7 +4894,10 @@ function bind() {
   $("adoptBtn").addEventListener("click", adopt);
   $("renderBtn").addEventListener("click", loadManifests);
   $("profile").addEventListener("change", loadManifests);
-  $("scenario").addEventListener("change", async () => { await loadDetail(); await loadPlan(); });
+  $("scenario").addEventListener("change", async () => {
+    if (storeMode !== "crd") await loadDetail();
+    await loadPlan();
+  });
   $("downloadBtn").addEventListener("click", () => {
     if (!manifestList) return;
     const blob = new Blob([JSON.stringify(manifestList, null, 2)], { type: "application/json" });
@@ -3595,18 +4916,20 @@ async function boot() {
     const health = await api("/api/v1/health").catch(() => null);
     const mode = $("storeMode");
     if (health && health.store) {
+      storeMode = health.store;
       mode.textContent = health.store === "crd" ? "crd" : "demo";
       mode.title = health.store === "crd"
         ? `desired state stored as matching.io CRDs in ${health.cell || "the cluster"}; reconciled by the operator`
         : "local JSON demo store";
     }
+    syncSimulateAvailability();
     renderHeader();
     const shards = Object.keys(catalog.shards || {});
     selected = shards[0];
     renderShards();
     await loadShard();
     const requestedView = new URLSearchParams(location.search).get("view");
-    const initialView = requestedView === "ordersystem" || requestedView === "tradingterminal"
+    const initialView = requestedView === "ordersystem" || requestedView === "tradingterminal" || requestedView === "audit"
       || requestedView === "ledger" || requestedView === "spots" || requestedView === "perp" || requestedView === "options"
       || requestedView === "marketdata-fast" || requestedView === "marketdata-terminal" || requestedView === "engine"
       ? (requestedView === "spots" ? "ledger" : requestedView)
@@ -3617,7 +4940,8 @@ async function boot() {
               : location.hash === "#perp" ? "perp"
                 : location.hash === "#options" ? "options"
                   : location.hash === "#tradingterminal" ? "tradingterminal"
-                    : "engine";
+                    : location.hash === "#audit" ? "audit"
+                      : "engine";
     setView(initialView);
     loadAudit();
   } catch (error) {
@@ -3665,6 +4989,7 @@ async function refreshLive() {
     if (currentView === "ledger" && liveTicks % 3 === 0) await loadLedgerServices();
     if (currentView === "perp" && liveTicks % 3 === 0) await loadPerpLedgerServices();
     if (currentView === "tradingterminal" && liveTicks % 3 === 0) await loadTradingTerminals();
+    if (currentView === "audit" && liveTicks % 3 === 0) await loadAuditPage();
     loadAudit();
     liveTicks += 1;
     setLive(true);

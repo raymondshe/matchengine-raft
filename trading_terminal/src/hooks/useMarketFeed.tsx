@@ -15,7 +15,13 @@ import {
   type ReactNode,
 } from "react";
 import { BarStore, type Bar, type BarInterval } from "../lib/bars";
-import { DepthBook, mergeBbo, type Bbo, type BookView } from "../lib/book";
+import {
+  DepthBook,
+  isBookTickerFrame,
+  mergeBbo,
+  type Bbo,
+  type BookView,
+} from "../lib/book";
 import { loadCatalog, type CatalogLoad } from "../lib/catalog";
 import { MarketFeed, TERMINAL_STREAMS, streamName, type FeedStatus } from "../lib/feed";
 import { formatUtcDateTime, formatUtcTime } from "../lib/time";
@@ -167,6 +173,20 @@ export function MarketFeedProvider({ children }: { children: ReactNode }) {
   const extraWanted = useRef(new Map<string, Set<string>>());
   const streamHandlers = useRef(new Map<FeedFrameHandler, Set<string>>());
   const syncWantedRef = useRef<() => void>(() => {});
+  const syncQueued = useRef(false);
+  const unmounted = useRef(false);
+
+  // Coalesce subscription map churn across React cleanup/setup within one
+  // tick: replacing a handler must not send UNSUBSCRIBE followed by SUBSCRIBE
+  // for the same unchanged stream set.
+  const scheduleWantedSync = useCallback(() => {
+    if (syncQueued.current) return;
+    syncQueued.current = true;
+    queueMicrotask(() => {
+      syncQueued.current = false;
+      if (!unmounted.current) syncWantedRef.current();
+    });
+  }, []);
 
   const [bbo, setBbo] = useState<Bbo>(bboRef.current);
   const [book, setBook] = useState<BookView>(() => bookRef.current.view(DEPTH_ROWS));
@@ -312,7 +332,7 @@ export function MarketFeedProvider({ children }: { children: ReactNode }) {
 
       frameCounter.current += 1;
 
-      if (kind === "bookTicker") {
+      if (isBookTickerFrame(data)) {
         bboRef.current = mergeBbo(bboRef.current, {
           b: String(data.b ?? ""),
           B: String(data.B ?? ""),
@@ -569,6 +589,13 @@ export function MarketFeedProvider({ children }: { children: ReactNode }) {
     syncWanted();
   }, [syncWanted]);
 
+  useEffect(() => {
+    unmounted.current = false;
+    return () => {
+      unmounted.current = true;
+    };
+  }, []);
+
   const subscribeFeed = useCallback(
     (sourceSymbol: string, streams: readonly string[], handler: FeedFrameHandler) => {
       const handlers = extraHandlers.current.get(sourceSymbol) ?? new Set<FeedFrameHandler>();
@@ -577,7 +604,7 @@ export function MarketFeedProvider({ children }: { children: ReactNode }) {
       const wanted = extraWanted.current.get(sourceSymbol) ?? new Set<string>();
       for (const stream of streams) wanted.add(stream);
       extraWanted.current.set(sourceSymbol, wanted);
-      syncWantedRef.current();
+      scheduleWantedSync();
       return () => {
         const current = extraHandlers.current.get(sourceSymbol);
         current?.delete(handler);
@@ -585,22 +612,22 @@ export function MarketFeedProvider({ children }: { children: ReactNode }) {
           extraHandlers.current.delete(sourceSymbol);
           extraWanted.current.delete(sourceSymbol);
         }
-        syncWantedRef.current();
+        scheduleWantedSync();
       };
     },
-    [],
+    [scheduleWantedSync],
   );
 
   const subscribeStream = useCallback(
     (streams: readonly string[], handler: FeedFrameHandler) => {
       streamHandlers.current.set(handler, new Set(streams));
-      syncWantedRef.current();
+      scheduleWantedSync();
       return () => {
         streamHandlers.current.delete(handler);
-        syncWantedRef.current();
+        scheduleWantedSync();
       };
     },
-    [],
+    [scheduleWantedSync],
   );
 
   const setSymbol = useCallback((next: string) => {

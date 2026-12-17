@@ -53,6 +53,20 @@ export function deepLinkedOptionRow(
 }
 
 /**
+ * True when an explicit selection names a contract that is not in the live
+ * chain and has no selected row. The page must keep that selection blocked
+ * instead of retargeting the ticket to the nearest live contract.
+ */
+export function optionSelectionBlocked(
+  rows: readonly OptionChainRow[],
+  selectionContract: number | null,
+  hasSelectedRow: boolean,
+): boolean {
+  if (selectionContract === null || hasSelectedRow) return false;
+  return !rows.some((row) => row.contract === selectionContract);
+}
+
+/**
  * Round a decimal string to the nearest multiple of `tick`.
  *
  * The ledger rejects an option price that is not an exact tick multiple, and

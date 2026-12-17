@@ -20,7 +20,6 @@ use crate::model::OptionExpirySpec;
 use crate::model::OptionLedgerService;
 use crate::model::OptionSeries;
 use crate::model::OptionSeriesSpec;
-use crate::model::Phase;
 use crate::model::Placement;
 use crate::model::RouteSpec;
 use crate::model::RouteState;
@@ -30,7 +29,6 @@ use crate::model::SymbolRoute;
 use crate::model::SymbolShard;
 use crate::model::TradingSymbol;
 use crate::model::TradingSymbolSpec;
-use crate::model::option_expiry_phase;
 use crate::options_plan;
 use crate::options_plan::ChainPlan;
 use crate::options_plan::PlanContext;
@@ -103,7 +101,7 @@ pub fn materialize(
     // Recover generated bindings from the live OptionSeries/TradingSymbol CRs
     // so the planner still freezes already-created dates instead of shifting
     // their ladder/contract ids and failing immutable-term validation.
-    let recovered_bindings = recover_generated_bindings(catalog, service, now_ms);
+    let recovered_bindings = recover_generated_bindings(catalog, service);
     let bindings_recovered = recovered_bindings != service.spec.contracts;
     // In per-expiry mode each date gets its own shard, so the planner's
     // single-shard capacity/slot context would be wrong. Allocate per shard
@@ -528,7 +526,6 @@ pub fn materialize(
 fn recover_generated_bindings(
     catalog: &Catalog,
     service: &OptionLedgerService,
-    now_ms: u64,
 ) -> Vec<OptionContractBinding> {
     let mut bindings = service.spec.contracts.clone();
     let Some(listing) = service.spec.listing.as_ref() else {
@@ -547,13 +544,15 @@ fn recover_generated_bindings(
         if symbol.spec.owner != service.name {
             continue;
         }
-        let Some(expiry) = catalog.option_expiry(&series.spec.expiry) else {
+        let Some(_expiry) = catalog.option_expiry(&series.spec.expiry) else {
             continue;
         };
-        let (phase, _) = option_expiry_phase(&expiry.spec, now_ms);
-        if matches!(phase, Phase::Delisted | Phase::Settled) {
-            continue;
-        }
+        // Keep recovering every generated binding whose objects still run,
+        // even after the calendar date's Delisted/Settled phase: the ledger
+        // may still be settling an old date, and retirement
+        // (`retire_option_chains`) deletes the objects only after the ledger
+        // reports Delisted. Dropping the binding on a manifest re-apply would
+        // orphan the expiry worker and strand the settled date forever.
         let active_deployment = catalog.deployments.values().any(|deployment| {
             deployment.spec.symbol_ref == series.name
                 && deployment.spec.desired_state != DeploymentState::Disabled
@@ -889,6 +888,44 @@ mod tests {
         let again = materialize(&catalog, &restored, now(), Some("650")).unwrap();
         assert!(!again.changed);
         assert_eq!(again.bindings, recovered.bindings);
+    }
+
+    #[test]
+    fn recovers_generated_bindings_after_the_calendar_date_is_delisted() {
+        let service = service();
+        let first = materialize(&test_catalog(), &service, now(), Some("650")).unwrap();
+        let mut catalog = test_catalog();
+        for expiry in &first.expiries {
+            let mut expiry = expiry.clone();
+            // Calendar says Delisted while the ledger may still be ExpiryHalt/
+            // Settling. The binding must stay recovered until the operator
+            // retires the generated objects after the ledger reports Delisted.
+            expiry.spec.open_ts = 1_000;
+            expiry.spec.last_trade_ts = 2_000;
+            expiry.spec.expiry_ts = 3_000;
+            expiry.spec.settlement_ts = 4_000;
+            catalog.option_expiries.insert(expiry.name.clone(), expiry);
+        }
+        for series in &first.series {
+            catalog
+                .option_series
+                .insert(series.name.clone(), series.clone());
+        }
+        for symbol in &first.symbols {
+            catalog.symbols.insert(symbol.name.clone(), symbol.clone());
+        }
+        for deployment in &first.deployments {
+            catalog
+                .deployments
+                .insert(deployment.name.clone(), deployment.clone());
+        }
+        for route in &first.routes {
+            catalog.routes.insert(route.name.clone(), route.clone());
+        }
+        let mut reset = service.clone();
+        reset.spec.contracts.clear();
+        let recovered = recover_generated_bindings(&catalog, &reset);
+        assert_eq!(recovered, first.bindings);
     }
 
     #[test]

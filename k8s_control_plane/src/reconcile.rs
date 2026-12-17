@@ -55,6 +55,9 @@ pub struct ProcessObservation {
     pub image: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub applied_index: Option<u64>,
+    /// Release reported by the running pod annotations, when observed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub release: Option<Release>,
 }
 
 /// Observation of a whole shard (every process on every pod).
@@ -636,9 +639,16 @@ fn build_plan(
         .map(|row| row.image.as_str())
         .filter(|image| !image.is_empty())
         .collect();
+    let target_release_for_compare = target_release.unwrap_or(&shard.spec.release);
+    let observed_release_drift = observation.processes.iter().any(|row| {
+        row.release
+            .as_ref()
+            .is_some_and(|observed| observed != target_release_for_compare)
+    });
     let needs_upgrade = observed_images
         .iter()
-        .any(|image| *image != plan.target_image);
+        .any(|image| *image != plan.target_image)
+        || observed_release_drift;
     if needs_upgrade {
         if target_release.is_none() {
             plan.notes.push(
@@ -918,6 +928,7 @@ pub fn simulate(
                 config_hash: row_hash,
                 image: observed_image.to_string(),
                 applied_index: bootstrapped.then_some(1_000),
+                release: Some(shard.spec.release.clone()),
             });
         }
     }
@@ -1008,8 +1019,36 @@ pub fn simulate_market_data(
     } else {
         Some(service.spec.release.clone())
     };
-    let symbols: Vec<MarketDataSymbolStatus> = catalog
-        .market_data_symbols(service)
+    // A discovery-enabled service serves the live symbols reported in its status snapshot, not
+    // just the static feed groups declared in the spec. Synthetic scenarios use that same
+    // effective set so the plan's symbol count matches the live view.
+    let synthetic_underlying = service
+        .spec
+        .options_mark
+        .as_ref()
+        .map(|mark| mark.underlying.trim().to_ascii_lowercase())
+        .unwrap_or_default();
+    let symbol_names: Vec<String> =
+        if service.spec.discovery.k8s && !service.status.symbols.is_empty() {
+            let mut names: BTreeSet<String> = service
+                .status
+                .symbols
+                .iter()
+                .map(|symbol| symbol.name.clone())
+                .filter(|name| {
+                    !name.starts_with('!')
+                        && (synthetic_underlying.is_empty()
+                            || name.to_ascii_lowercase() != synthetic_underlying)
+                })
+                .collect();
+            if names.is_empty() {
+                names = catalog.market_data_symbols(service).into_iter().collect();
+            }
+            names.into_iter().collect()
+        } else {
+            catalog.market_data_symbols(service)
+        };
+    let symbols: Vec<MarketDataSymbolStatus> = symbol_names
         .into_iter()
         .map(|symbol| MarketDataSymbolStatus {
             ready: !paused && !fresh && !degraded,
@@ -1180,7 +1219,8 @@ pub fn plan_market_data(
     plan.notes
         .push(format!("rendered objects: {}", kinds.join(", ")));
 
-    let active = catalog.market_data_symbols(service);
+    let static_active = catalog.market_data_symbols(service);
+    let discovery = service.spec.discovery.k8s;
     let write_status = || {
         market_data_step(
             Action::WriteStatus,
@@ -1190,7 +1230,7 @@ pub fn plan_market_data(
             ),
         )
     };
-    if active.is_empty() {
+    if !discovery && static_active.is_empty() && observation.symbols.is_empty() {
         plan.phase = PlanPhase::Reserved;
         plan.notes.push(
             "no active symbols: the renderer scales the Deployment to zero and omits the HPA"
@@ -1203,6 +1243,28 @@ pub fn plan_market_data(
         ));
         plan.steps.push(write_status());
         return Ok(plan);
+    }
+    if discovery {
+        let dynamic_count = observation
+            .symbols
+            .iter()
+            .filter(|symbol| !symbol.name.starts_with('!'))
+            .count();
+        let observed_count = if observation.symbols.is_empty() {
+            service.status.symbols.len()
+        } else {
+            dynamic_count
+        };
+        plan.notes.push(format!(
+            "discovery enabled: {observed_count} observed live symbols ({} declared static feed-group symbol(s))",
+            static_active.len()
+        ));
+        if observed_count == 0 && !service.spec.paused {
+            plan.notes.push(
+                "no symbols are registered yet; the Deployment stays up for discovery and the feed gate waits for registrations"
+                    .to_string(),
+            );
+        }
     }
 
     if service.spec.paused || observation.paused {
@@ -1308,15 +1370,25 @@ pub fn plan_market_data(
         .filter(|symbol| !symbol.ready || symbol.last_frame_age_ms > heartbeat_ms)
         .map(|symbol| symbol.name.as_str())
         .collect();
+    let ready_count = observation
+        .symbols
+        .iter()
+        .filter(|symbol| symbol.ready && symbol.last_frame_age_ms <= heartbeat_ms)
+        .count();
+    let stale_summary = if stale.len() <= 12 {
+        stale.join(", ")
+    } else {
+        format!("{} (+{} more)", stale[..12].join(", "), stale.len() - 12)
+    };
     let feed_detail = if stale.is_empty() {
         format!(
-            "probe /ready and /metrics: {} symbols ready within the heartbeat window",
+            "probe /ready and /metrics: {ready_count}/{} symbols ready within the heartbeat window",
             observation.symbols.len()
         )
     } else {
         format!(
-            "probe /ready and /metrics: stale or unready feeds for {}",
-            stale.join(", ")
+            "probe /ready and /metrics: {ready_count}/{} symbols ready; stale or unready feeds for {stale_summary}",
+            observation.symbols.len()
         )
     };
     plan.steps
@@ -1330,7 +1402,7 @@ pub fn plan_market_data(
             if stale.is_empty() {
                 "no symbol reported ready".to_string()
             } else {
-                stale.join(", ")
+                stale_summary
             }
         ));
     }
@@ -2104,6 +2176,63 @@ mod tests {
         assert!(paused.paused);
         assert_eq!(paused.replicas, 0);
         assert!(!paused.feed_ready);
+    }
+
+    #[test]
+    fn dynamic_discovery_symbols_drive_the_market_data_plan() {
+        let mut catalog = market_data_catalog();
+        let service = catalog
+            .market_data_services
+            .get_mut("fx-marketdata")
+            .unwrap();
+        service.spec.discovery.k8s = true;
+        service.spec.discovery.ready_quorum = "all".to_string();
+        service.status = crate::model::MarketDataServiceStatus {
+            phase: crate::model::Phase::Ready,
+            replicas: 2,
+            ready_replicas: 2,
+            symbols: (0..148)
+                .map(|index| crate::model::MarketDataSymbolStatus {
+                    name: format!("sym-{index}"),
+                    ready: true,
+                    last_frame_age_ms: 1_000,
+                    ..Default::default()
+                })
+                .collect(),
+            ..Default::default()
+        };
+        let observation =
+            simulate_market_data(&catalog, "fx-marketdata", MarketDataScenario::Ready).unwrap();
+        assert_eq!(observation.symbols.len(), 148);
+        let plan = plan_market_data(&catalog, "fx-marketdata", &observation, None, None).unwrap();
+        assert_eq!(plan.phase, PlanPhase::Ready);
+        assert!(
+            plan.notes
+                .iter()
+                .any(|note| note.contains("148 observed live symbols")),
+            "{:?}",
+            plan.notes
+        );
+        let verify = plan
+            .steps
+            .iter()
+            .find(|step| step.action == Action::VerifyFeed)
+            .unwrap();
+        assert!(verify.detail.contains("148/148"), "{}", verify.detail);
+
+        let mut degraded = observation;
+        for symbol in degraded.symbols.iter_mut().take(2) {
+            symbol.ready = false;
+        }
+        degraded.feed_ready = false;
+        let blocked = plan_market_data(&catalog, "fx-marketdata", &degraded, None, None).unwrap();
+        assert_eq!(blocked.phase, PlanPhase::Blocked);
+        let verify = blocked
+            .steps
+            .iter()
+            .find(|step| step.action == Action::VerifyFeed)
+            .unwrap();
+        assert!(verify.detail.contains("146/148"), "{}", verify.detail);
     }
 
     #[test]

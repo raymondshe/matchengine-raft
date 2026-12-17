@@ -73,12 +73,18 @@ export function getBackends(): Promise<DeskBackends> {
   return fetchJSON<DeskBackends>("/api/v1/backends");
 }
 
-export function getState(target: string, depth = 20, userId?: number): Promise<DeskState> {
+export function getState(
+  target: string,
+  depth = 20,
+  userId?: number,
+  options: { fresh?: boolean } = {},
+): Promise<DeskState> {
   const user = userId === undefined ? "" : `&user_id=${encodeURIComponent(String(userId))}`;
+  const fresh = options.fresh ? "&fresh=1" : "";
   // The target catalog is fetched once by `useDesk` and refreshed slowly; do
   // not repeat the full catalog in this one-second poll.
   return fetchJSON<DeskState>(
-    `/api/v1/state?depth=${depth}&target=${encodeURIComponent(target)}${user}&include_backends=false`,
+    `/api/v1/state?depth=${depth}&target=${encodeURIComponent(target)}${user}&include_backends=false${fresh}`,
   );
 }
 

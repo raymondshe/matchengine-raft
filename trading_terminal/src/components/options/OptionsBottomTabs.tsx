@@ -10,6 +10,10 @@ import type {
   OptionSettlementRecord,
   OptionTransfer,
 } from "../../lib/options";
+import type {
+  OptionLifecycleStatus,
+  OptionStatusTone,
+} from "../../lib/historicalOptions";
 import type { DeskTarget } from "../../lib/types";
 import { leverageLabel, orderStateLabel, timestamp } from "../../lib/optionFormat";
 import { csvCell, downloadCsv } from "../../lib/deskHistory";
@@ -27,6 +31,13 @@ export interface OptionsPositionRow {
   view: OptionPositionView;
   symbol: string;
   mark: string | null;
+  /** Ledger lifecycle state (ExpiryHalt/Settling/Settled/Expired/...). */
+  status: OptionLifecycleStatus;
+  statusLabel: string;
+  statusTone: OptionStatusTone;
+  settlementNote: string | null;
+  closeBlockedReason: string | null;
+  marginBlockedReason: string | null;
 }
 
 export interface OptionsSettlementRow {
@@ -56,6 +67,10 @@ interface Props {
   onCancel: (order: OptionOrderView) => Promise<void>;
   /** Lazy REST history behind the bounded recent-order snapshot. */
   onHistory?: () => void | Promise<void>;
+  historyStatus?: "idle" | "loading" | "loaded" | "error";
+  historyTabCount?: string;
+  historyStatusText?: string;
+  onHistoryRetry?: () => void | Promise<void>;
 }
 
 type Tab = "positions" | "open" | "history" | "exercise" | "transactions";
@@ -113,6 +128,10 @@ export function OptionsBottomTabs({
   onAddMargin,
   onCancel,
   onHistory,
+  historyStatus = "idle",
+  historyTabCount,
+  historyStatusText,
+  onHistoryRetry,
 }: Props) {
   const [tab, setTab] = useState<Tab>("positions");
   const [cancelling, setCancelling] = useState<string | null>(null);
@@ -210,7 +229,17 @@ export function OptionsBottomTabs({
             Open orders <span className="count">{openOrders.length}</span>
           </TabButton>
           <TabButton tab="history" active={tab} onClick={selectTab}>
-            Order history <span className="count">{orders.length}</span>
+            Order history{" "}
+            <span
+              className={`count ${historyStatus === "loading" ? "loading" : ""}`}
+              title={
+                historyStatus === "loaded"
+                  ? "All loaded orders"
+                  : "Live snapshot recent-order window; full history loads on demand"
+              }
+            >
+              {historyTabCount ?? orders.length}
+            </span>
           </TabButton>
           <TabButton tab="exercise" active={tab} onClick={selectTab}>
             Exercise history <span className="count">{settlements.length}</span>
@@ -251,13 +280,34 @@ export function OptionsBottomTabs({
           />
         ) : null}
         {tab === "history" ? (
-          <OrdersTable
-            orders={orders}
-            chain={chain}
-            symbolFor={symbolFor}
-            display={display}
-            empty="No option orders yet"
-          />
+          <>
+            <div
+              className={`options-history-status ${historyStatus}`}
+              role="status"
+              data-options-history={historyStatus}
+            >
+              <span>
+                {historyStatusText ??
+                  `Recent ${orders.length} orders in the live snapshot.`}
+              </span>
+              {historyStatus === "error" && onHistoryRetry ? (
+                <button
+                  type="button"
+                  className="chip-button"
+                  onClick={() => void onHistoryRetry()}
+                >
+                  Retry
+                </button>
+              ) : null}
+            </div>
+            <OrdersTable
+              orders={orders}
+              chain={chain}
+              symbolFor={symbolFor}
+              display={display}
+              empty="No option orders yet"
+            />
+          </>
         ) : null}
         {tab === "exercise" ? <SettlementsTable rows={settlements} display={display} /> : null}
         {tab === "transactions" ? <TransfersTable rows={transfers} display={display} /> : null}
@@ -339,13 +389,24 @@ function PositionsTable({
             const size = Number(row.view.position.size);
             const pnl = positionPnl(row);
             const leverage = positionLeverage(row);
+            const actionsBlocked = Boolean(row.closeBlockedReason && row.marginBlockedReason);
             return (
               <tr
                 key={`${row.target.id}:${row.view.position.contract}`}
                 onClick={() => onSelect(row)}
                 className="clickable-row"
               >
-                <td className="mono">{row.symbol}</td>
+                <td className="mono option-contract-cell">
+                  <span className="option-contract-symbol">{row.symbol}</span>
+                  {row.status !== "trading" ? (
+                    <span className={`badge ${row.statusTone}`} data-option-status={row.status}>
+                      {row.statusLabel}
+                    </span>
+                  ) : null}
+                  {row.settlementNote ? (
+                    <span className="muted small option-settlement-note">{row.settlementNote}</span>
+                  ) : null}
+                </td>
                 <td className={size >= 0 ? "buy" : "sell"}>
                   {size >= 0 ? "LONG" : "SHORT"}
                 </td>
@@ -361,28 +422,45 @@ function PositionsTable({
                 <td className="num mono">{leverage === null ? "—" : leverageLabel(leverage)}</td>
                 <td className="num mono">{formatSymbolQuote(row.view.position.realized_pnl, display)}</td>
                 <td className="actions-cell options-row-actions">
-                  {onAddMargin ? (
-                    <button
-                      type="button"
-                      className="ghost options-row-action options-row-add"
-                      onClick={(event) => {
-                        event.stopPropagation();
-                        onAddMargin(row);
-                      }}
+                  {actionsBlocked ? (
+                    <span
+                      className="muted small option-row-unavailable"
+                      title={row.closeBlockedReason ?? row.marginBlockedReason ?? undefined}
                     >
-                      Add margin
-                    </button>
-                  ) : null}
-                  <button
-                    type="button"
-                    className="ghost options-row-action options-row-close"
-                    onClick={(event) => {
-                      event.stopPropagation();
-                      onClose(row);
-                    }}
-                  >
-                    Close
-                  </button>
+                      {row.settlementNote ?? row.statusLabel}
+                    </span>
+                  ) : (
+                    <>
+                      {onAddMargin ? (
+                        <button
+                          type="button"
+                          className="ghost options-row-action options-row-add"
+                          disabled={Boolean(row.marginBlockedReason)}
+                          title={row.marginBlockedReason ?? "Add margin"}
+                          onClick={(event) => {
+                            event.stopPropagation();
+                            if (row.marginBlockedReason) return;
+                            onAddMargin(row);
+                          }}
+                        >
+                          Add margin
+                        </button>
+                      ) : null}
+                      <button
+                        type="button"
+                        className="ghost options-row-action options-row-close"
+                        disabled={Boolean(row.closeBlockedReason)}
+                        title={row.closeBlockedReason ?? "Close position reduce-only"}
+                        onClick={(event) => {
+                          event.stopPropagation();
+                          if (row.closeBlockedReason) return;
+                          onClose(row);
+                        }}
+                      >
+                        Close
+                      </button>
+                    </>
+                  )}
                 </td>
               </tr>
             );

@@ -101,7 +101,7 @@ Phases (run --phases containers,leader,roll,stopstart,supervisor,reserved,migrat
                       again and prove the sequence/book survived.
   supervisor          Create a supervisor-mode shard, add and stop a second symbol
                       without restarting the first child (PID continuity).
-  reserved            Create and drop a reserved shard (no workload).
+  reserved            Create and drop a reserved supervisor shard (no workload/PVCs).
   migration           Migrate a symbol to a second shard with a non-overlapping
                       Raft ID range, then roll it back.
   adoption            Scale the operator down, apply rendered manifests by hand,
@@ -1615,22 +1615,39 @@ phase_supervisor() {
 # ---------------------------------------------------------------------------
 
 phase_reserved() {
-    step "phase: reserved shard"
+    step "phase: reserved supervisor shard"
     create_clean_shard "$SHARD_RES"
-    create_shard "$SHARD_RES" containers "$PORT_RES"
+    create_shard "$SHARD_RES" supervisor "$PORT_RES"
     assert_render_family "$SHARD_RES" reserved
     wait_shard_phase "$SHARD_RES" Reserved 120
+    sleep 3
+    k get cm "$SHARD_RES-shard" >/dev/null 2>&1 ||
+        fail "reserved supervisor shard has no rendered ConfigMap"
     if k get sts "$SHARD_RES" >/dev/null 2>&1; then
-        fail "reserved shard unexpectedly has a StatefulSet"
+        fail "reserved supervisor shard unexpectedly has a StatefulSet"
     fi
-    ok "reserved shard has no StatefulSet"
+    if [ -n "$(k get svc -l "matching.io/cluster=$SHARD_RES" -o name 2>/dev/null || true)" ]; then
+        fail "reserved supervisor shard unexpectedly has Services"
+    fi
+    if [ -n "$(k get pods -l "matching.io/cluster=$SHARD_RES" -o name 2>/dev/null || true)" ]; then
+        fail "reserved supervisor shard unexpectedly has pods"
+    fi
+    if [ -n "$(k get pvc -l "matching.io/cluster=$SHARD_RES" -o name 2>/dev/null || true)" ]; then
+        fail "reserved supervisor shard unexpectedly has PVCs"
+    fi
+    ok "reserved supervisor shard has no StatefulSet, Services, pods or PVCs"
 
     local response
-    response=$(api_post "/api/v1/shards/$SHARD_RES/drop" '{"retainStorage":false}')
+    response=$(api_post "/api/v1/shards/$SHARD_RES/drop" '{"retainStorage":true}')
     assert_eq "$(jq -r '.drop.mode // empty' <<<"$response")" "reserved" \
         "drop reports reserved mode"
     assert_eq "$(jq -r '.drop.zeroImpact // false' <<<"$response")" "true" \
         "dropping a reserved shard has zero impact"
+    assert_eq "$(jq -r '.drop.pvcs | length' <<<"$response")" "0" \
+        "reserved drop reports no PVCs"
+    assert_eq \
+        "$(jq -r '[.drop.steps[].action] | map(select(. == "keep-storage" or . == "delete-storage" or . == "prune-workload")) | length' <<<"$response")" \
+        "0" "reserved drop has no workload or storage-retention steps"
     local start=$SECONDS
     while k get symbolshard "$SHARD_RES" >/dev/null 2>&1; do
         if ((SECONDS - start >= 120)); then
@@ -1639,6 +1656,24 @@ phase_reserved() {
         sleep 2
     done
     ok "reserved shard record was removed"
+    local deadline=$((SECONDS + 60))
+    while k get cm "$SHARD_RES-shard" >/dev/null 2>&1; do
+        if ((SECONDS >= deadline)); then
+            fail "reserved shard ConfigMap was not pruned"
+        fi
+        sleep 1
+    done
+    sleep 2
+    if k get sts "$SHARD_RES" >/dev/null 2>&1; then
+        fail "reserved shard left a StatefulSet after drop"
+    fi
+    if [ -n "$(k get pods -l "matching.io/cluster=$SHARD_RES" -o name 2>/dev/null || true)" ]; then
+        fail "reserved shard left pods after drop"
+    fi
+    if [ -n "$(k get pvc -l "matching.io/cluster=$SHARD_RES" -o name 2>/dev/null || true)" ]; then
+        fail "reserved shard left PVCs after drop"
+    fi
+    ok "reserved supervisor shard drop left no workload, PVCs or retention markers"
 }
 
 # ---------------------------------------------------------------------------

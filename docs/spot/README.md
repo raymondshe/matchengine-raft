@@ -19,8 +19,10 @@ in [`docs/`](../).
   applied-sequence watch.
 
 The shared spot/perp ledger scale and storage design is
-[`../LEDGER_SCALE_DESIGN.md`](../LEDGER_SCALE_DESIGN.md); the spot service's operational and
-deployment docs remain in the common documentation tree. Contract/feed registration is mapped in
+[`../LEDGER_SCALE_DESIGN.md`](../LEDGER_SCALE_DESIGN.md); the unified spot/perpetual/options user-ID
+sharding and migration design is
+[`../LEDGER_USER_SHARDING_DESIGN.md`](../LEDGER_USER_SHARDING_DESIGN.md). The spot service's
+operational and deployment docs remain in the common documentation tree. Contract/feed registration is mapped in
 [`../ETCD_STORAGE.md`](../ETCD_STORAGE.md); the operator-written `LiveContract` read model (#53a)
 and spot feed registration (#53b) are landed, with the design in
 [`../CONTRACT_BILLBOARD.md`](../CONTRACT_BILLBOARD.md).

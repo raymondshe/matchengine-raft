@@ -70,6 +70,11 @@ enum Command {
         /// Namespace of the manager-readable `match-backup-status` ConfigMap.
         #[arg(long, default_value = "match-control", env = "BACKUP_STATUS_NAMESPACE")]
         backup_status_namespace: String,
+        /// Append-only JSONL audit log file. Point it at a persistent volume
+        /// (`/data/audit.jsonl` in the bundled manifests); omit for an
+        /// in-memory-only audit log.
+        #[arg(long, env = "CONTROL_PLANE_AUDIT_LOG")]
+        audit_log: Option<PathBuf>,
     },
     /// Print the sixteen control-plane CustomResourceDefinitions as YAML.
     Crds {
@@ -343,8 +348,9 @@ async fn main() -> Result<()> {
             crd_namespace,
             engine_console_host,
             backup_status_namespace,
+            audit_log,
         } => {
-            serve(
+            serve(ServeOptions {
                 addr,
                 state,
                 no_seed,
@@ -352,7 +358,8 @@ async fn main() -> Result<()> {
                 crd_namespace,
                 engine_console_host,
                 backup_status_namespace,
-            )
+                audit_log,
+            })
             .await
         }
         Command::Crds { out } => {
@@ -973,7 +980,7 @@ fn load_catalog(data: Option<PathBuf>, bundles: &[PathBuf]) -> Result<Catalog> {
     }
 }
 
-async fn serve(
+struct ServeOptions {
     addr: String,
     state: Option<PathBuf>,
     no_seed: bool,
@@ -981,28 +988,46 @@ async fn serve(
     crd_namespace: String,
     engine_console_host: Option<String>,
     backup_status_namespace: String,
-) -> Result<()> {
+    audit_log: Option<PathBuf>,
+}
+
+async fn serve(options: ServeOptions) -> Result<()> {
+    let ServeOptions {
+        addr,
+        state,
+        no_seed,
+        crd,
+        crd_namespace,
+        engine_console_host,
+        backup_status_namespace,
+        audit_log,
+    } = options;
     let store = if crd {
-        Store::crd_with_backup_status(
+        Store::crd_with_backup_status_and_audit(
             crd_namespace.clone(),
             backup_status_namespace.clone(),
             !no_seed,
+            audit_log.clone(),
         )
         .await
         .map_err(|error| anyhow::anyhow!("open CRD catalog: {error}"))?
     } else {
-        Store::open(state.clone(), !no_seed)
+        Store::open_with_audit(state.clone(), !no_seed, audit_log.clone())
             .map_err(|error| anyhow::anyhow!("open catalog: {error}"))?
     };
+    let audit_log_path = store
+        .audit_log_path()
+        .map(|path| path.display().to_string());
     let store = Arc::new(store);
     let listener = tokio::net::TcpListener::bind(&addr)
         .await
         .with_context(|| format!("bind {addr}"))?;
     let local = listener.local_addr()?;
-    tracing::info!(%local, state = ?state, crd, crd_namespace, backup_status_namespace, mode = store.mode(), "control plane listening");
+    tracing::info!(%local, state = ?state, crd, crd_namespace, backup_status_namespace, audit_log = ?audit_log_path, mode = store.mode(), "control plane listening");
     println!("control plane GUI: http://{local}/");
     let console = api::ConsoleOptions {
         host: engine_console_host,
+        ..Default::default()
     };
     axum::serve(listener, api::router_with_options(store, console))
         .with_graceful_shutdown(shutdown_signal())
@@ -1285,6 +1310,35 @@ mod tests {
             Command::Restore {
                 trading_terminal, ..
             } => assert_eq!(trading_terminal, ["terminal-eu", "terminal-us"]),
+            other => panic!("unexpected command: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn serve_cli_accepts_audit_log_path() {
+        let cli = Cli::try_parse_from([
+            "k8s-control-plane",
+            "serve",
+            "--crd",
+            "--no-seed",
+            "--audit-log",
+            "/data/audit.jsonl",
+        ])
+        .unwrap();
+        match cli.command {
+            Command::Serve {
+                crd,
+                no_seed,
+                audit_log,
+                ..
+            } => {
+                assert!(crd);
+                assert!(no_seed);
+                assert_eq!(
+                    audit_log.as_deref(),
+                    Some(std::path::Path::new("/data/audit.jsonl"))
+                );
+            }
             other => panic!("unexpected command: {other:?}"),
         }
     }

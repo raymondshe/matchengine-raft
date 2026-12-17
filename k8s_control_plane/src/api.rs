@@ -25,18 +25,19 @@ use serde_json::{Value, json};
 
 use crate::backup;
 use crate::bundle::ShardBundle;
+use crate::dryrun::DryRunRequest;
 use crate::error::ApiError;
 use crate::model::dns_label;
 use crate::model::{
     Cell, DeploymentState, LedgerService, MarketDataService, MarketDataServiceSpec,
     OptionLedgerRelease, OptionLedgerService, OrderSystem, PerpLedgerService, Release,
-    SymbolDeployment, SymbolRoute, SymbolShard, TradingSymbol, TradingTerminal,
+    ShardSymbolStatus, SymbolDeployment, SymbolRoute, SymbolShard, TradingSymbol, TradingTerminal,
 };
 use crate::options_plan;
 use crate::provision::{self, CreateSymbolRequest};
 use crate::reconcile::{
-    Action, MarketDataObservation, MarketDataScenario, PlanStep, ReconcilePlan, Scenario,
-    ShardObservation, summarize,
+    Action, MarketDataObservation, MarketDataScenario, PlanStep, ProcessObservation, ReconcilePlan,
+    Scenario, ShardObservation, summarize,
 };
 use crate::render::{
     Profile, RenderOptions, as_list, order_system_options_discovery_summary, render_ledger_service,
@@ -47,12 +48,18 @@ use crate::request_id;
 use crate::store::{AuditEntry, Catalog, Store, now_epoch};
 use crate::validate::{Report, per_pod_totals, validate_bundle, validate_catalog, validate_symbol};
 
-/// Options for the engine-console reverse proxy.
+/// Options for the engine and ledger console reverse proxies.
 #[derive(Debug, Clone, Default)]
 pub struct ConsoleOptions {
     /// Dial this host instead of the pod's FQDN. Local demos set `127.0.0.1`; production leaves
     /// it unset and the manager resolves the headless-service DNS name in-cluster.
     pub host: Option<String>,
+    /// Dial this host instead of `<name>-console.<namespace>.svc.cluster.local` for ledger
+    /// consoles. Local demos and proxy tests set `127.0.0.1`.
+    pub ledger_host: Option<String>,
+    /// Dial this port instead of `apiPort + 2` for ledger consoles. Local demos and proxy
+    /// tests use an explicit port.
+    pub ledger_port: Option<u16>,
 }
 
 /// Build the manager router. The GUI is mounted at `/` and `/console`.
@@ -69,7 +76,9 @@ pub fn router_with_options(store: Arc<Store>, console: ConsoleOptions) -> Router
         .route("/api/v1/health", get(health))
         .route("/api/v1/catalog", get(catalog))
         .route("/api/v1/backup-status", get(backup_status))
+        .route("/api/v1/backup/runbook", get(backup_runbook))
         .route("/api/v1/images", get(images))
+        .route("/api/v1/dry-run", post(dry_run))
         .route("/api/v1/cells", get(cells))
         .route("/api/v1/shards", get(shards).post(create_shard))
         .route("/api/v1/shards/{name}", get(shard_detail))
@@ -182,6 +191,10 @@ pub fn router_with_options(store: Arc<Store>, console: ConsoleOptions) -> Router
             post(upgrade_ledger_service),
         )
         .route(
+            "/api/v1/ledger-services/{name}/rollback",
+            post(rollback_ledger_service),
+        )
+        .route(
             "/api/v1/perp-ledger-services",
             get(perp_ledger_services).post(create_perp_ledger_service),
         )
@@ -208,6 +221,10 @@ pub fn router_with_options(store: Arc<Store>, console: ConsoleOptions) -> Router
         .route(
             "/api/v1/perp-ledger-services/{name}/upgrade",
             post(upgrade_perp_ledger_service),
+        )
+        .route(
+            "/api/v1/perp-ledger-services/{name}/rollback",
+            post(rollback_perp_ledger_service),
         )
         .route(
             "/api/v1/option-ledger-services",
@@ -240,6 +257,14 @@ pub fn router_with_options(store: Arc<Store>, console: ConsoleOptions) -> Router
             get(option_ledger_service_plan),
         )
         .route(
+            "/api/v1/option-ledger-services/{name}/pause",
+            post(pause_option_ledger_service),
+        )
+        .route(
+            "/api/v1/option-ledger-services/{name}/resume",
+            post(resume_option_ledger_service),
+        )
+        .route(
             "/api/v1/option-ledger-services/{name}/scale",
             post(scale_option_ledger_service),
         )
@@ -267,9 +292,14 @@ pub fn router_with_options(store: Arc<Store>, console: ConsoleOptions) -> Router
             "/api/v1/trading-terminals/{name}/upgrade",
             post(upgrade_trading_terminal),
         )
+        .route(
+            "/api/v1/trading-terminals/{name}/rollback",
+            post(rollback_trading_terminal),
+        )
         .route("/api/v1/validate", get(validate))
         .route("/api/v1/bundles", post(upsert_bundle))
         .route("/api/v1/audit", get(audit))
+        .route("/api/v1/audit/export", get(audit_export))
         .layer(axum::middleware::from_fn(request_context))
         .layer(Extension(console))
         .with_state(store)
@@ -346,6 +376,23 @@ async fn request_context(mut request: Request, next: axum::middleware::Next) -> 
 
     let method = request.method().clone();
     let path = request.uri().path().to_string();
+    let context = request_id::RequestContext {
+        request_id: id.clone(),
+        actor: attribution_header(
+            request.headers(),
+            &["x-actor", "x-forwarded-user", "x-auth-request-user"],
+            128,
+        ),
+        reason: attribution_header(
+            request.headers(),
+            &["x-audit-reason", "x-operator-reason", "x-reason"],
+            512,
+        ),
+        operation_id: attribution_header(request.headers(), &["x-operation-id"], 128),
+        approval_id: attribution_header(request.headers(), &["x-approval-id"], 128),
+        method: method.to_string(),
+        path: path.clone(),
+    };
     let mutation = matches!(
         method,
         Method::POST | Method::PUT | Method::PATCH | Method::DELETE
@@ -365,7 +412,7 @@ async fn request_context(mut request: Request, next: axum::middleware::Next) -> 
         )
             .into_response()
     } else {
-        request_id::scope(id.clone(), next.run(request)).await
+        request_id::scope_context(context, next.run(request)).await
     };
 
     apply_security_headers(&mut response);
@@ -392,6 +439,96 @@ async fn request_context(mut request: Request, next: axum::middleware::Next) -> 
         );
     }
     response
+}
+
+fn is_mutating_method(method: &Method) -> bool {
+    !matches!(*method, Method::GET | Method::HEAD | Method::OPTIONS)
+}
+
+fn console_action_slug(prefix: &str, path: &str) -> String {
+    let normalized = path
+        .trim_matches('/')
+        .replace(['/', '.', '_'], "-")
+        .to_ascii_lowercase();
+    if normalized.is_empty() {
+        format!("{prefix}-action")
+    } else {
+        format!("{prefix}-{normalized}")
+    }
+}
+
+fn audit_body_preview(bytes: &[u8]) -> Value {
+    const MAX_JSON_BYTES: usize = 64 * 1024;
+    const MAX_TEXT_BYTES: usize = 4096;
+    if bytes.len() <= MAX_JSON_BYTES
+        && let Ok(value) = serde_json::from_slice::<Value>(bytes)
+    {
+        return value;
+    }
+    let end = bytes.len().min(MAX_TEXT_BYTES);
+    let mut text = String::from_utf8_lossy(&bytes[..end]).into_owned();
+    if bytes.len() > end {
+        text.push_str(&format!("… ({} bytes total)", bytes.len()));
+    }
+    Value::String(text)
+}
+
+struct ConsoleActionAudit<'a> {
+    action: &'a str,
+    target: &'a str,
+    detail: String,
+    method: &'a Method,
+    path: &'a str,
+    request_body: &'a [u8],
+    status: StatusCode,
+    response_body: &'a [u8],
+}
+
+async fn record_console_action(
+    store: &Store,
+    entry: ConsoleActionAudit<'_>,
+) -> Result<(), ApiError> {
+    let request_value = audit_body_preview(entry.request_body);
+    let response_value = audit_body_preview(entry.response_body);
+    let before = json!({
+        "method": entry.method.as_str(),
+        "path": entry.path,
+        "request": request_value,
+    });
+    let after = json!({
+        "status": entry.status.as_u16(),
+        "response": response_value,
+    });
+    let diff = json!({
+        "remote": true,
+        "request": request_value,
+        "response": response_value,
+    });
+    store
+        .record_audit(crate::store::AuditRecord {
+            actor: "api",
+            action: entry.action,
+            target: entry.target,
+            detail: entry.detail,
+            before,
+            after,
+            diff,
+        })
+        .await
+}
+
+fn attribution_header(headers: &HeaderMap, names: &[&str], max_len: usize) -> String {
+    for name in names {
+        if let Some(value) = headers
+            .get(*name)
+            .and_then(|value| value.to_str().ok())
+            .map(str::trim)
+            .filter(|value| request_id::valid_text(value, max_len))
+        {
+            return value.to_string();
+        }
+    }
+    String::new()
 }
 
 fn apply_security_headers(response: &mut Response) {
@@ -429,36 +566,119 @@ async fn health(State(store): State<Arc<Store>>) -> Json<Value> {
     }))
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Default, Deserialize)]
 struct BackupStatusQuery {
     #[serde(default)]
     shard: Option<String>,
+    #[serde(default)]
+    kind: Option<String>,
+    #[serde(default)]
+    name: Option<String>,
+}
+
+fn validate_backup_target(
+    catalog: &Catalog,
+    kind: backup::BackupTargetKind,
+    name: &str,
+) -> Result<(), ApiError> {
+    let exists = match kind {
+        backup::BackupTargetKind::Shard => catalog.shards.contains_key(name),
+        backup::BackupTargetKind::Ledger => catalog.ledger_services.contains_key(name),
+        backup::BackupTargetKind::PerpLedger => catalog.perp_ledger_services.contains_key(name),
+        backup::BackupTargetKind::OptionLedger => catalog.option_ledger_services.contains_key(name),
+    };
+    if exists {
+        return Ok(());
+    }
+    let (code, label) = match kind {
+        backup::BackupTargetKind::Shard => ("shard_not_found", "shard"),
+        backup::BackupTargetKind::Ledger => ("ledger_service_not_found", "ledger service"),
+        backup::BackupTargetKind::PerpLedger => {
+            ("perp_ledger_service_not_found", "perp ledger service")
+        }
+        backup::BackupTargetKind::OptionLedger => {
+            ("option_ledger_service_not_found", "option ledger service")
+        }
+    };
+    Err(ApiError::not_found(code, format!("unknown {label} {name}")))
 }
 
 /// Latest backup and signed restore drill published by the backup/status Jobs.
+///
+/// Accepts legacy `?shard=<name>` or `?kind=<shard|ledger|perp-ledger|option-ledger>&name=<name>`.
 async fn backup_status(
     State(store): State<Arc<Store>>,
     Query(query): Query<BackupStatusQuery>,
 ) -> Result<Json<backup::BackupStatusView>, ApiError> {
-    let shard = query
-        .shard
-        .ok_or_else(|| ApiError::bad_request("backup_status_query", "pass ?shard=<shard-name>"))?;
-    let catalog = store.snapshot();
-    if !catalog.shards.contains_key(&shard) {
-        return Err(ApiError::not_found(
-            "shard_not_found",
-            format!("unknown shard {shard}"),
+    let kind = match query.kind.as_deref() {
+        Some(value) => backup::BackupTargetKind::from_query(value).ok_or_else(|| {
+            ApiError::bad_request(
+                "backup_status_kind",
+                "kind must be one of shard, ledger, perp-ledger or option-ledger",
+            )
+        })?,
+        None => backup::BackupTargetKind::Shard,
+    };
+    let name = match (query.name.as_deref(), query.shard.as_deref()) {
+        (Some(name), Some(shard)) if name.trim() != shard.trim() => {
+            return Err(ApiError::bad_request(
+                "backup_status_query",
+                "pass only one target name: name and shard conflict",
+            ));
+        }
+        (Some(name), _) | (_, Some(name)) => name.trim().to_string(),
+        (None, None) => {
+            return Err(ApiError::bad_request(
+                "backup_status_query",
+                "pass ?kind=<kind>&name=<target> or legacy ?shard=<name>",
+            ));
+        }
+    };
+    if name.is_empty() {
+        return Err(ApiError::bad_request(
+            "backup_status_query",
+            "backup target name must not be empty",
         ));
     }
-    let record = store.backup_status(&shard).await?;
-    let mut view = backup::view_backup_status(&shard, record.as_ref(), now_epoch());
+    let catalog = store.snapshot();
+    validate_backup_target(&catalog, kind, &name)?;
+    let record = store.backup_status(&name).await?;
+    let mut view =
+        backup::view_backup_status_for(kind.as_str(), &name, record.as_ref(), now_epoch());
     view.source = format!(
         "{}/{}#{}",
         store.backup_status_namespace(),
         backup::BACKUP_STATUS_CONFIGMAP,
-        shard
+        name
     );
     Ok(Json(view))
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct BackupRunbookQuery {
+    /// `runbook` (default) or `recovery` for the backup/restore implementation guide.
+    #[serde(default)]
+    doc: Option<String>,
+}
+
+/// Read-only backup/verify/drill runbook content served for the GUI backup views.
+async fn backup_runbook(Query(query): Query<BackupRunbookQuery>) -> Response {
+    let doc = query
+        .doc
+        .as_deref()
+        .map(str::trim)
+        .map(str::to_ascii_lowercase);
+    let body = match doc.as_deref() {
+        Some("recovery" | "raft" | "restore") => {
+            include_str!("../../docs/RAFT_BACKUP_RESTORE.md")
+        }
+        _ => include_str!("../../docs/RUNBOOK.md"),
+    };
+    (
+        [(header::CONTENT_TYPE, "text/markdown; charset=utf-8")],
+        body,
+    )
+        .into_response()
 }
 
 #[derive(Debug, Deserialize)]
@@ -941,21 +1161,40 @@ async fn rollback_market_data(
     Ok(Json(json!({ "upgrade": rollback })))
 }
 
-/// Read-only plan preview for a market-data service. `?scenario=` synthesises an observation;
-/// there is no store mutation and no Kubernetes call.
+/// Read-only plan for a market-data service.
+///
+/// Without `?scenario=` the plan is built from the live observation (Deployment/pods +
+/// `/ready` + `/metrics` via the CRD backend, or the operator-written CR status in offline
+/// stores). `?scenario=` explicitly selects the secondary synthetic simulator.
 async fn market_data_plan(
     State(store): State<Arc<Store>>,
     Path(name): Path<String>,
     Query(query): Query<ScenarioQuery>,
 ) -> Result<Json<Value>, ApiError> {
     let catalog = store.snapshot();
-    let scenario = query
-        .scenario
-        .as_deref()
-        .map(MarketDataScenario::parse)
-        .transpose()?
-        .unwrap_or(MarketDataScenario::Ready);
-    let observation = crate::reconcile::simulate_market_data(&catalog, &name, scenario)?;
+    let (observation, source, origin, scenario, warnings) = match query.scenario.as_deref() {
+        Some(value) => {
+            let scenario = MarketDataScenario::parse(value)?;
+            let observation = crate::reconcile::simulate_market_data(&catalog, &name, scenario)?;
+            (
+                observation,
+                "simulated",
+                "simulated",
+                Some(value.to_string()),
+                Vec::new(),
+            )
+        }
+        None => {
+            let service = catalog.market_data_services.get(&name).ok_or_else(|| {
+                ApiError::not_found(
+                    "market_data_not_found",
+                    format!("unknown market-data service {name}"),
+                )
+            })?;
+            let live = store.live_market_data_observation(&catalog, service).await;
+            (live.observation, "live", live.origin, None, live.warnings)
+        }
+    };
     let plan = crate::reconcile::plan_market_data(
         &catalog,
         &name,
@@ -963,13 +1202,20 @@ async fn market_data_plan(
         query.target_image.as_deref(),
         query.target_release().as_ref(),
     )?;
-    Ok(Json(plan_value(&plan)))
+    Ok(plan_response(
+        plan,
+        &observation,
+        source,
+        origin,
+        scenario.as_deref(),
+        warnings,
+    ))
 }
 
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct MarketDataPlanRequest {
-    /// Explicit observation; when absent a scenario is simulated.
+    /// Explicit observation; when absent the live observation (or `scenario`) is used.
     #[serde(default)]
     observation: Option<MarketDataObservation>,
     #[serde(default)]
@@ -986,7 +1232,7 @@ async fn post_market_data_plan(
     Json(request): Json<MarketDataPlanRequest>,
 ) -> Result<Json<Value>, ApiError> {
     let catalog = store.snapshot();
-    let observation = match request.observation {
+    let (observation, source, origin, scenario, warnings) = match request.observation {
         Some(mut observation) => {
             if !observation.service.is_empty() && observation.service != name {
                 return Err(ApiError::bad_request(
@@ -1003,17 +1249,32 @@ async fn post_market_data_plan(
             if observation.now == 0 {
                 observation.now = now_epoch();
             }
-            observation
+            (observation, "explicit", "explicit", None, Vec::new())
         }
-        None => {
-            let scenario = request
-                .scenario
-                .as_deref()
-                .map(MarketDataScenario::parse)
-                .transpose()?
-                .unwrap_or(MarketDataScenario::Ready);
-            crate::reconcile::simulate_market_data(&catalog, &name, scenario)?
-        }
+        None => match request.scenario.as_deref() {
+            Some(value) => {
+                let scenario = MarketDataScenario::parse(value)?;
+                let observation =
+                    crate::reconcile::simulate_market_data(&catalog, &name, scenario)?;
+                (
+                    observation,
+                    "simulated",
+                    "simulated",
+                    Some(value.to_string()),
+                    Vec::new(),
+                )
+            }
+            None => {
+                let service = catalog.market_data_services.get(&name).ok_or_else(|| {
+                    ApiError::not_found(
+                        "market_data_not_found",
+                        format!("unknown market-data service {name}"),
+                    )
+                })?;
+                let live = store.live_market_data_observation(&catalog, service).await;
+                (live.observation, "live", live.origin, None, live.warnings)
+            }
+        },
     };
     let plan = crate::reconcile::plan_market_data(
         &catalog,
@@ -1022,7 +1283,112 @@ async fn post_market_data_plan(
         request.target_image.as_deref(),
         request.target_release.as_ref(),
     )?;
-    Ok(Json(plan_value(&plan)))
+    Ok(plan_response(
+        plan,
+        &observation,
+        source,
+        origin,
+        scenario.as_deref(),
+        warnings,
+    ))
+}
+
+/// Read-only change dry-run: evaluate a candidate change, render the affected manifests and
+/// return CR + manifest diffs plus the live reconcile plan for shard/market-data targets. It
+/// never mutates the catalog, applies Kubernetes objects or writes audit rows.
+async fn dry_run(
+    State(store): State<Arc<Store>>,
+    Json(request): Json<DryRunRequest>,
+) -> Result<Json<Value>, ApiError> {
+    let catalog = store.snapshot();
+    let outcome = crate::dryrun::evaluate(&catalog, &request)?;
+    let mut live_plan = None;
+    if crate::dryrun::is_live_plan_kind(outcome.kind)
+        && request.live_plan.unwrap_or(true)
+        && outcome.valid
+    {
+        match outcome.kind {
+            crate::dryrun::TargetKind::Shard => {
+                if let Some(shard) = catalog.shards.get(&outcome.name) {
+                    let mut live = store.live_shard_observation(&catalog, shard).await;
+                    apply_live_backup_status(&store, &outcome.name, &mut live.observation).await;
+                    let target_image = outcome
+                        .candidate
+                        .shards
+                        .get(&outcome.name)
+                        .map(|target| target.spec.image.clone());
+                    let target_release =
+                        crate::dryrun::shard_release(&outcome.candidate, &outcome.name);
+                    if let Ok(plan) = crate::reconcile::plan_shard(
+                        &outcome.candidate,
+                        &outcome.name,
+                        &live.observation,
+                        target_image.as_deref(),
+                        target_release.as_ref(),
+                    ) {
+                        live_plan = Some(plan_response_value(
+                            plan,
+                            &live.observation,
+                            "live",
+                            live.origin,
+                            None,
+                            live.warnings,
+                        ));
+                    }
+                }
+            }
+            crate::dryrun::TargetKind::MarketData => {
+                if let Some(service) = catalog.market_data_services.get(&outcome.name) {
+                    let live = store.live_market_data_observation(&catalog, service).await;
+                    let target_image = outcome
+                        .candidate
+                        .market_data_services
+                        .get(&outcome.name)
+                        .map(|target| target.spec.image.clone());
+                    let target_release =
+                        crate::dryrun::market_data_release(&outcome.candidate, &outcome.name);
+                    if let Ok(plan) = crate::reconcile::plan_market_data(
+                        &outcome.candidate,
+                        &outcome.name,
+                        &live.observation,
+                        target_image.as_deref(),
+                        target_release.as_ref(),
+                    ) {
+                        live_plan = Some(plan_response_value(
+                            plan,
+                            &live.observation,
+                            "live",
+                            live.origin,
+                            None,
+                            live.warnings,
+                        ));
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    Ok(Json(json!({
+        "dryRun": true,
+        "applied": false,
+        "kind": outcome.kind.as_str(),
+        "name": outcome.name,
+        "action": outcome.action,
+        "changed": outcome.changed,
+        "valid": outcome.valid,
+        "errors": outcome.errors,
+        "validation": outcome.validation,
+        "catalogDiff": outcome.catalog_diff,
+        "beforeSpec": outcome.before_spec,
+        "afterSpec": outcome.after_spec,
+        "manifestDiff": outcome.manifest_diff,
+        "renderedCount": outcome.rendered.len(),
+        "rendered": outcome.rendered,
+        "capacity": outcome.capacity,
+        "targetImage": outcome.target_image,
+        "targetRelease": outcome.target_release,
+        "livePlan": live_plan,
+    })))
 }
 
 #[derive(Debug, Deserialize)]
@@ -1140,7 +1506,7 @@ fn engine_console_url(shard: &SymbolShard, pod: u8, http_port: u16) -> String {
     format!(
         "http://{name}-{pod}.{name}-headless.{namespace}.svc.cluster.local:{http_port}/console/",
         name = shard.workload_name(),
-        namespace = shard.namespace,
+        namespace = shard_namespace(shard),
     )
 }
 
@@ -1229,12 +1595,14 @@ async fn proxy_console(
         .map_err(|error| ApiError::internal(format!("engine console URL {url}: {error}")))?;
 
     let (parts, body) = request.into_parts();
+    let request_method = parts.method.clone();
     // This route handles a raw Request, so axum's DefaultBodyLimit does not apply.
     // Cap the buffered body explicitly before forwarding it to the engine.
     const MAX_PROXY_BODY_BYTES: usize = 1024 * 1024;
     let body = axum::body::to_bytes(body, MAX_PROXY_BODY_BYTES)
         .await
         .map_err(|error| ApiError::bad_request("body", format!("read request body: {error}")))?;
+    let request_body = body.clone();
     let mut upstream = axum::http::Request::builder().method(parts.method).uri(uri);
     for (name, value) in &parts.headers {
         if name.as_str() == "host"
@@ -1270,6 +1638,29 @@ async fn proxy_console(
             )
         })?
         .to_bytes();
+    if is_mutating_method(&request_method) {
+        let action = console_action_slug("console-engine", path);
+        let target = format!("{shard_name}/{symbol}/pod-{pod}");
+        let detail = format!(
+            "engine console {request_method} /console/{path} returned {} on {shard_name}/{symbol} pod {pod}",
+            status.as_u16()
+        );
+        let audit_path = format!("/console/{path}");
+        record_console_action(
+            store,
+            ConsoleActionAudit {
+                action: &action,
+                target: &target,
+                detail,
+                method: &request_method,
+                path: &audit_path,
+                request_body: &request_body,
+                status,
+                response_body: &body,
+            },
+        )
+        .await?;
+    }
     let base = format!("/api/v1/shards/{shard_name}/processes/{symbol}/pods/{pod}/console");
     let body = if should_rewrite(&headers) {
         rewrite_console_body(&body, &base)
@@ -1315,15 +1706,38 @@ fn should_rewrite(headers: &HeaderMap) -> bool {
         })
 }
 
-/// Rewrite the console's absolute asset/API paths onto the manager proxy prefix.
+/// Rewrite the console's asset/API paths onto the manager proxy prefix.
+///
+/// Handles double-quoted, single-quoted and template-literal URLs (including
+/// template expressions), absolute `/console/…`, `/health` and `/events`
+/// paths, and console-relative `api/…` or `./api/…` fetch targets.
 fn rewrite_console_body(body: &[u8], base: &str) -> Vec<u8> {
     let Ok(text) = std::str::from_utf8(body) else {
         return body.to_vec();
     };
-    text.replace("\"/console/", &format!("\"{base}/"))
-        .replace("\"/health\"", &format!("\"{base}/health\""))
-        .replace("\"/events\"", &format!("\"{base}/events\""))
-        .into_bytes()
+    let mut out = text.to_string();
+    for quote in ['"', '\'', '`'] {
+        let replacements = [
+            (format!("{quote}/console/"), format!("{quote}{base}/")),
+            (
+                format!("{quote}/health{quote}"),
+                format!("{quote}{base}/health{quote}"),
+            ),
+            (
+                format!("{quote}/events{quote}"),
+                format!("{quote}{base}/events{quote}"),
+            ),
+            // Relative fetches resolve against the upstream console root when
+            // served directly; anchor them to the manager proxy prefix so they
+            // also work under `/console` without a trailing slash.
+            (format!("{quote}./api/"), format!("{quote}{base}/api/")),
+            (format!("{quote}api/"), format!("{quote}{base}/api/")),
+        ];
+        for (from, to) in replacements {
+            out = out.replace(&from, &to);
+        }
+    }
+    out.into_bytes()
 }
 
 /// Map a proxy subpath onto the engine console and reject everything else.
@@ -1404,50 +1818,104 @@ impl LedgerConsoleKind {
 
 async fn ledger_console_index(
     State(store): State<Arc<Store>>,
+    Extension(options): Extension<ConsoleOptions>,
     Path(name): Path<String>,
     request: Request,
 ) -> Result<Response, ApiError> {
-    proxy_ledger_console(&store, LedgerConsoleKind::Spot, &name, "", request).await
+    proxy_ledger_console(
+        &store,
+        &options,
+        LedgerConsoleKind::Spot,
+        &name,
+        "",
+        request,
+    )
+    .await
 }
 
 async fn ledger_console_proxy(
     State(store): State<Arc<Store>>,
+    Extension(options): Extension<ConsoleOptions>,
     Path((name, path)): Path<(String, String)>,
     request: Request,
 ) -> Result<Response, ApiError> {
-    proxy_ledger_console(&store, LedgerConsoleKind::Spot, &name, &path, request).await
+    proxy_ledger_console(
+        &store,
+        &options,
+        LedgerConsoleKind::Spot,
+        &name,
+        &path,
+        request,
+    )
+    .await
 }
 
 async fn perp_ledger_console_index(
     State(store): State<Arc<Store>>,
+    Extension(options): Extension<ConsoleOptions>,
     Path(name): Path<String>,
     request: Request,
 ) -> Result<Response, ApiError> {
-    proxy_ledger_console(&store, LedgerConsoleKind::Perp, &name, "", request).await
+    proxy_ledger_console(
+        &store,
+        &options,
+        LedgerConsoleKind::Perp,
+        &name,
+        "",
+        request,
+    )
+    .await
 }
 
 async fn perp_ledger_console_proxy(
     State(store): State<Arc<Store>>,
+    Extension(options): Extension<ConsoleOptions>,
     Path((name, path)): Path<(String, String)>,
     request: Request,
 ) -> Result<Response, ApiError> {
-    proxy_ledger_console(&store, LedgerConsoleKind::Perp, &name, &path, request).await
+    proxy_ledger_console(
+        &store,
+        &options,
+        LedgerConsoleKind::Perp,
+        &name,
+        &path,
+        request,
+    )
+    .await
 }
 
 async fn option_ledger_console_index(
     State(store): State<Arc<Store>>,
+    Extension(options): Extension<ConsoleOptions>,
     Path(name): Path<String>,
     request: Request,
 ) -> Result<Response, ApiError> {
-    proxy_ledger_console(&store, LedgerConsoleKind::Options, &name, "", request).await
+    proxy_ledger_console(
+        &store,
+        &options,
+        LedgerConsoleKind::Options,
+        &name,
+        "",
+        request,
+    )
+    .await
 }
 
 async fn option_ledger_console_proxy(
     State(store): State<Arc<Store>>,
+    Extension(options): Extension<ConsoleOptions>,
     Path((name, path)): Path<(String, String)>,
     request: Request,
 ) -> Result<Response, ApiError> {
-    proxy_ledger_console(&store, LedgerConsoleKind::Options, &name, &path, request).await
+    proxy_ledger_console(
+        &store,
+        &options,
+        LedgerConsoleKind::Options,
+        &name,
+        &path,
+        request,
+    )
+    .await
 }
 
 /// Reverse-proxy one ledger's embedded console through the manager origin.
@@ -1457,6 +1925,7 @@ async fn option_ledger_console_proxy(
 /// the guarded action paths are reachable here.
 async fn proxy_ledger_console(
     store: &Store,
+    options: &ConsoleOptions,
     kind: LedgerConsoleKind,
     name: &str,
     path: &str,
@@ -1494,8 +1963,20 @@ async fn proxy_ledger_console(
         ));
     }
     let upstream_path = ledger_console_upstream_path(path)?;
-    let host = format!("{}-console.{namespace}.svc.cluster.local", dns_label(name));
-    let port = api_port.saturating_add(2);
+    let host = options.ledger_host.clone().unwrap_or_else(|| {
+        format!(
+            "{}-console.{}.svc.cluster.local",
+            dns_label(name),
+            if namespace.is_empty() {
+                crate::crd::DEFAULT_NAMESPACE
+            } else {
+                &namespace
+            }
+        )
+    });
+    let port = options
+        .ledger_port
+        .unwrap_or_else(|| api_port.saturating_add(2));
     let query = request
         .uri()
         .query()
@@ -1507,10 +1988,12 @@ async fn proxy_ledger_console(
         .map_err(|error| ApiError::internal(format!("ledger console URL {url}: {error}")))?;
 
     let (parts, body) = request.into_parts();
+    let request_method = parts.method.clone();
     const MAX_PROXY_BODY_BYTES: usize = 1024 * 1024;
     let body = axum::body::to_bytes(body, MAX_PROXY_BODY_BYTES)
         .await
         .map_err(|error| ApiError::bad_request("body", format!("read request body: {error}")))?;
+    let request_body = body.clone();
     let mut upstream = axum::http::Request::builder().method(parts.method).uri(uri);
     for (header_name, value) in &parts.headers {
         if header_name.as_str() == "host"
@@ -1549,6 +2032,31 @@ async fn proxy_ledger_console(
             )
         })?
         .to_bytes();
+    if is_mutating_method(&request_method) {
+        let prefix = format!("console-{}-ledger", kind.label());
+        let action = console_action_slug(&prefix, path);
+        let target = format!("{}-ledger/{name}", kind.label());
+        let detail = format!(
+            "{} ledger console {request_method} /console/{path} returned {} on {name}",
+            kind.label(),
+            status.as_u16()
+        );
+        let audit_path = format!("/console/{path}");
+        record_console_action(
+            store,
+            ConsoleActionAudit {
+                action: &action,
+                target: &target,
+                detail,
+                method: &request_method,
+                path: &audit_path,
+                request_body: &request_body,
+                status,
+                response_body: &body,
+            },
+        )
+        .await?;
+    }
     let base = kind.proxy_base(name);
     let body = if should_rewrite(&headers) {
         rewrite_console_body(&body, &base)
@@ -1628,6 +2136,195 @@ async fn apply_live_backup_status(store: &Store, shard: &str, observation: &mut 
     }
 }
 
+/// Leader information reported by CR status for one deployment.
+#[derive(Debug, Clone, Default)]
+struct LiveLeader {
+    pod: Option<u8>,
+    pod_name: Option<String>,
+    addr: Option<String>,
+    ready: bool,
+    bootstrapped: bool,
+}
+
+fn shard_namespace(shard: &SymbolShard) -> &str {
+    if shard.namespace.is_empty() {
+        crate::crd::DEFAULT_NAMESPACE
+    } else {
+        shard.namespace.as_str()
+    }
+}
+
+/// Parse the pod ordinal from a status `leaderPod` name (for example `quick-perp-2`).
+fn pod_ordinal(value: &str, workload: &str, replicas: u8) -> Option<u8> {
+    let value = value.trim();
+    if value.is_empty() || replicas == 0 {
+        return None;
+    }
+    let suffix = value
+        .strip_prefix(workload)
+        .and_then(|rest| rest.strip_prefix('-'))
+        .or_else(|| value.rsplit_once('-').map(|(_, pod)| pod))
+        .unwrap_or(value);
+    let pod: u8 = suffix.parse().ok()?;
+    (pod < replicas).then_some(pod)
+}
+
+/// Parse a pod ordinal from a status `leaderAddr` host (`<workload>-<pod>.<service>…:port`).
+fn pod_ordinal_from_addr(value: &str, workload: &str, replicas: u8) -> Option<u8> {
+    let host = value.split_whitespace().next()?;
+    let host = host.rsplit('/').next().unwrap_or(host);
+    let host = host.rsplit_once(':').map(|(host, _)| host).unwrap_or(host);
+    let label = host.split('.').next().unwrap_or(host);
+    pod_ordinal(label, workload, replicas)
+}
+
+fn route_for_deployment<'a>(
+    catalog: &'a Catalog,
+    deployment: &SymbolDeployment,
+) -> Option<&'a SymbolRoute> {
+    let matching = || {
+        catalog
+            .routes
+            .values()
+            .filter(|route| route.spec.symbol_ref == deployment.spec.symbol_ref)
+    };
+    matching()
+        .find(|route| {
+            route.spec.active_deployment_ref == deployment.name
+                || route.status.active_deployment_ref == deployment.name
+        })
+        .or_else(|| matching().next())
+}
+
+/// Resolve the observed leader from `SymbolShard.status.symbols`,
+/// `SymbolDeployment.status` and the active `SymbolRoute.status` (in that order).
+fn deployment_leader(
+    catalog: &Catalog,
+    shard: &SymbolShard,
+    deployment: &SymbolDeployment,
+    symbol_status: Option<&ShardSymbolStatus>,
+) -> LiveLeader {
+    let workload = shard.workload_name();
+    let replicas = shard.spec.replicas;
+    let route = route_for_deployment(catalog, deployment);
+    let name_candidates = [
+        symbol_status.and_then(|status| status.leader_pod.as_deref()),
+        deployment.status.leader_pod.as_deref(),
+    ];
+    let addr_candidates = [
+        symbol_status.and_then(|status| status.leader_addr.as_deref()),
+        deployment.status.leader_addr.as_deref(),
+        route.and_then(|route| route.status.leader_addr.as_deref()),
+    ];
+    let mut pod = None;
+    let mut pod_name = None;
+    for candidate in name_candidates.into_iter().flatten() {
+        if let Some(ordinal) = pod_ordinal(candidate, workload, replicas) {
+            pod = Some(ordinal);
+            pod_name = Some(candidate.trim().to_string());
+            break;
+        }
+    }
+    let mut addr = None;
+    for candidate in addr_candidates.into_iter().flatten() {
+        let candidate = candidate.trim();
+        if !candidate.is_empty() {
+            addr = Some(candidate.to_string());
+            break;
+        }
+    }
+    if pod.is_none() {
+        for candidate in addr_candidates.into_iter().flatten() {
+            if let Some(ordinal) = pod_ordinal_from_addr(candidate, workload, replicas) {
+                pod = Some(ordinal);
+                break;
+            }
+        }
+    }
+    if pod_name.is_none()
+        && let Some(ordinal) = pod
+    {
+        pod_name = Some(format!("{workload}-{ordinal}"));
+    }
+    if addr.is_none()
+        && let Some(ordinal) = pod
+    {
+        addr = Some(format!(
+            "{workload}-{ordinal}.{workload}-headless.{}:{}",
+            shard_namespace(shard),
+            deployment.spec.placement.http_port
+        ));
+    }
+    let ready = symbol_status
+        .map(|status| status.ready)
+        .unwrap_or(deployment.status.ready);
+    let bootstrapped = pod.is_some() || addr.is_some();
+    LiveLeader {
+        pod,
+        pod_name,
+        addr,
+        ready,
+        bootstrapped,
+    }
+}
+
+/// Build an observation from live CR status instead of synthesizing one.
+fn live_shard_observation(catalog: &Catalog, shard: &SymbolShard) -> ShardObservation {
+    let mut processes = Vec::new();
+    for deployment in catalog.shard_deployments(&shard.name) {
+        if deployment.spec.desired_state == DeploymentState::Disabled {
+            continue;
+        }
+        let symbol_status = shard.status.symbols.iter().find(|status| {
+            status.deployment_ref == deployment.name || status.name == deployment.spec.symbol_ref
+        });
+        let leader = deployment_leader(catalog, shard, deployment, symbol_status);
+        let image = deployment
+            .spec
+            .image
+            .clone()
+            .filter(|image| !image.trim().is_empty())
+            .unwrap_or_else(|| shard.spec.image.clone());
+        for pod in 0..shard.spec.replicas {
+            let is_leader = leader.pod == Some(pod);
+            let node_ready = shard
+                .status
+                .nodes
+                .iter()
+                .find(|node| node.id == pod)
+                .map(|node| node.ready);
+            let ready = if is_leader {
+                leader.ready
+            } else {
+                node_ready.unwrap_or(deployment.status.ready)
+            };
+            processes.push(ProcessObservation {
+                symbol: deployment.spec.symbol_ref.clone(),
+                deployment: deployment.name.clone(),
+                pod,
+                ready,
+                leader: is_leader,
+                bootstrapped: leader.bootstrapped,
+                voters: Vec::new(),
+                config_hash: symbol_status
+                    .map(|status| status.config_hash.clone())
+                    .unwrap_or_else(|| deployment.spec.config_hash.clone()),
+                image: image.clone(),
+                applied_index: symbol_status
+                    .and_then(|status| status.applied_index)
+                    .or(deployment.status.applied_index),
+                release: None,
+            });
+        }
+    }
+    ShardObservation {
+        shard: shard.name.clone(),
+        processes,
+        last_backup_at: None,
+        now: now_epoch(),
+    }
+}
+
 async fn shard_detail(
     State(store): State<Arc<Store>>,
     Path(name): Path<String>,
@@ -1638,12 +2335,21 @@ async fn shard_detail(
         .shards
         .get(&name)
         .ok_or_else(|| ApiError::not_found("shard_not_found", format!("unknown shard {name}")))?;
-    let scenario = match query.scenario.as_deref() {
-        Some(value) => Scenario::parse(value)?,
-        None => Scenario::Ready,
+    // Simulation is opt-in (`?scenario=…`); the default detail view reports live CR status.
+    let (mut observation, observation_source, scenario) = match query.scenario.as_deref() {
+        Some(value) => {
+            let scenario = Scenario::parse(value)?;
+            (
+                crate::reconcile::simulate(&catalog, &name, scenario),
+                "simulated",
+                Some(scenario),
+            )
+        }
+        None => (Ok(live_shard_observation(&catalog, shard)), "live", None),
     };
-    let mut observation = crate::reconcile::simulate(&catalog, &name, scenario);
-    if let Ok(observed) = observation.as_mut() {
+    if observation_source == "live"
+        && let Ok(observed) = observation.as_mut()
+    {
         apply_live_backup_status(&store, &name, observed).await;
     }
     let validation = validate_catalog(&catalog);
@@ -1667,18 +2373,58 @@ async fn shard_detail(
     let consoles: Vec<Value> = deployments
         .iter()
         .map(|deployment| {
-            let leader = observation.as_ref().ok().and_then(|observation| {
-                observation
-                    .processes
-                    .iter()
-                    .find(|row| row.symbol == deployment.spec.symbol_ref && row.leader)
+            let symbol_status = shard.status.symbols.iter().find(|status| {
+                status.deployment_ref == deployment.name
+                    || status.name == deployment.spec.symbol_ref
             });
-            let pod = leader.map(|row| row.pod).unwrap_or(0);
+            let (pod, pod_name, leader, ready, leader_addr) = if observation_source == "simulated" {
+                let row = observation.as_ref().ok().and_then(|observation| {
+                    observation
+                        .processes
+                        .iter()
+                        .find(|row| row.symbol == deployment.spec.symbol_ref && row.leader)
+                });
+                let pod = row.map(|row| row.pod).unwrap_or(0);
+                let pod_name = format!("{}-{pod}", shard.workload_name());
+                let leader_addr = row.map(|_| {
+                    format!(
+                        "{}-{pod}.{}-headless.{}:{}",
+                        shard.workload_name(),
+                        shard.workload_name(),
+                        shard_namespace(shard),
+                        deployment.spec.placement.http_port
+                    )
+                });
+                (
+                    pod,
+                    pod_name,
+                    row.is_some(),
+                    row.is_some_and(|row| row.ready),
+                    leader_addr,
+                )
+            } else {
+                let target = deployment_leader(&catalog, shard, deployment, symbol_status);
+                let pod = target.pod.unwrap_or(0);
+                let pod_name = target
+                    .pod_name
+                    .unwrap_or_else(|| format!("{}-{pod}", shard.workload_name()));
+                (
+                    pod,
+                    pod_name,
+                    target.pod.is_some(),
+                    target.ready,
+                    target.addr,
+                )
+            };
             json!({
                 "symbol": deployment.spec.symbol_ref,
                 "deployment": deployment.name,
                 "pod": pod,
-                "leader": leader.is_some(),
+                "podName": pod_name,
+                "leader": leader,
+                "ready": ready,
+                "leaderAddr": leader_addr,
+                "source": observation_source,
                 "url": engine_console_url(shard, pod, deployment.spec.placement.http_port),
                 "proxyUrl": format!(
                     "/api/v1/shards/{}/processes/{}/pods/{pod}/console/",
@@ -1710,6 +2456,7 @@ async fn shard_detail(
         "symbols": symbols,
         "routes": routes,
         "observation": observation.ok(),
+        "observationSource": observation_source,
         "scenario": scenario,
         "engineConsoles": consoles,
         "slots": shard.spec.packing.max_processes_per_pod,
@@ -1797,12 +2544,29 @@ async fn shard_plan(
     Query(query): Query<ScenarioQuery>,
 ) -> Result<Json<Value>, ApiError> {
     let catalog = store.snapshot();
-    let scenario = match query.scenario.as_deref() {
-        Some(value) => Scenario::parse(value)?,
-        None => Scenario::Ready,
+    let (mut observation, source, origin, scenario, warnings) = match query.scenario.as_deref() {
+        Some(value) => {
+            let scenario = Scenario::parse(value)?;
+            let observation = crate::reconcile::simulate(&catalog, &name, scenario)?;
+            (
+                observation,
+                "simulated",
+                "simulated",
+                Some(value.to_string()),
+                Vec::new(),
+            )
+        }
+        None => {
+            let shard = catalog.shards.get(&name).ok_or_else(|| {
+                ApiError::not_found("shard_not_found", format!("unknown shard {name}"))
+            })?;
+            let live = store.live_shard_observation(&catalog, shard).await;
+            (live.observation, "live", live.origin, None, live.warnings)
+        }
     };
-    let mut observation = crate::reconcile::simulate(&catalog, &name, scenario)?;
-    apply_live_backup_status(&store, &name, &mut observation).await;
+    if source == "live" {
+        apply_live_backup_status(&store, &name, &mut observation).await;
+    }
     let plan = crate::reconcile::plan_shard(
         &catalog,
         &name,
@@ -1810,13 +2574,20 @@ async fn shard_plan(
         query.target_image.as_deref(),
         query.target_release().as_ref(),
     )?;
-    Ok(Json(plan_value(&plan)))
+    Ok(plan_response(
+        plan,
+        &observation,
+        source,
+        origin,
+        scenario.as_deref(),
+        warnings,
+    ))
 }
 
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct PlanRequest {
-    /// Explicit observation; when absent the demo simulation is used.
+    /// Explicit observation; when absent the live observation (or `scenario`) is used.
     #[serde(default)]
     observation: Option<ShardObservation>,
     #[serde(default)]
@@ -1834,8 +2605,7 @@ async fn post_plan(
     Json(request): Json<PlanRequest>,
 ) -> Result<Json<Value>, ApiError> {
     let catalog = store.snapshot();
-    let explicit = request.observation.is_some();
-    let mut observation = match request.observation {
+    let (mut observation, source, origin, scenario, warnings) = match request.observation {
         Some(mut observation) => {
             if !observation.shard.is_empty() && observation.shard != name {
                 return Err(ApiError::bad_request(
@@ -1852,19 +2622,30 @@ async fn post_plan(
             if observation.now == 0 {
                 observation.now = crate::store::now_epoch();
             }
-            observation
+            (observation, "explicit", "explicit", None, Vec::new())
         }
-        None => {
-            let scenario = request
-                .scenario
-                .as_deref()
-                .map(Scenario::parse)
-                .transpose()?
-                .unwrap_or(Scenario::Ready);
-            crate::reconcile::simulate(&catalog, &name, scenario)?
-        }
+        None => match request.scenario.as_deref() {
+            Some(value) => {
+                let scenario = Scenario::parse(value)?;
+                let observation = crate::reconcile::simulate(&catalog, &name, scenario)?;
+                (
+                    observation,
+                    "simulated",
+                    "simulated",
+                    Some(value.to_string()),
+                    Vec::new(),
+                )
+            }
+            None => {
+                let shard = catalog.shards.get(&name).ok_or_else(|| {
+                    ApiError::not_found("shard_not_found", format!("unknown shard {name}"))
+                })?;
+                let live = store.live_shard_observation(&catalog, shard).await;
+                (live.observation, "live", live.origin, None, live.warnings)
+            }
+        },
     };
-    if !explicit {
+    if source == "live" {
         apply_live_backup_status(&store, &name, &mut observation).await;
     }
     let plan = crate::reconcile::plan_shard(
@@ -1874,14 +2655,65 @@ async fn post_plan(
         request.target_image.as_deref(),
         request.target_release.as_ref(),
     )?;
-    Ok(Json(plan_value(&plan)))
+    Ok(plan_response(
+        plan,
+        &observation,
+        source,
+        origin,
+        scenario.as_deref(),
+        warnings,
+    ))
 }
 
-fn plan_value(plan: &ReconcilePlan) -> Value {
+fn plan_response_value(
+    plan: ReconcilePlan,
+    observation: &(impl serde::Serialize + ?Sized),
+    source: &str,
+    origin: &str,
+    scenario: Option<&str>,
+    warnings: Vec<String>,
+) -> Value {
+    let observation_value = serde_json::to_value(observation).unwrap_or(Value::Null);
+    let observed_at = observation_value.get("now").cloned().unwrap_or(Value::Null);
     json!({
         "plan": plan,
-        "summary": summarize(plan),
+        "summary": summarize(&plan),
+        "observation": observation_value,
+        "observationSource": source,
+        "observationOrigin": origin,
+        "observationWarnings": warnings,
+        "scenario": scenario,
+        "observedAt": observed_at,
+        "live": source == "live",
     })
+}
+
+fn plan_response(
+    plan: ReconcilePlan,
+    observation: &(impl serde::Serialize + ?Sized),
+    source: &str,
+    origin: &str,
+    scenario: Option<&str>,
+    warnings: Vec<String>,
+) -> Json<Value> {
+    Json(plan_response_value(
+        plan,
+        observation,
+        source,
+        origin,
+        scenario,
+        warnings,
+    ))
+}
+
+fn simulation_allowed_in_store(mode: &str) -> Result<(), ApiError> {
+    if mode == "crd" {
+        return Err(ApiError::conflict(
+            "simulate_live_mode",
+            "Apply simulated status is disabled when the manager uses live CRDs; use the read-only preview plan instead",
+        ));
+    }
+    Ok(())
 }
 
 async fn simulate(
@@ -1889,6 +2721,7 @@ async fn simulate(
     Path(name): Path<String>,
     Query(query): Query<ScenarioQuery>,
 ) -> Result<Json<Value>, ApiError> {
+    simulation_allowed_in_store(store.mode())?;
     let scenario = query
         .scenario
         .as_deref()
@@ -2087,6 +2920,17 @@ async fn create_market_data_service(
             if !scoped.is_ok() {
                 return Err(ApiError::unprocessable(scoped));
             }
+            catalog.audit(
+                "api",
+                "create-market-data",
+                &name,
+                format!(
+                    "created market-data service in cell {} ({} replicas, {} symbols)",
+                    service.spec.cell,
+                    service.spec.replicas,
+                    service.spec.symbol_names().len()
+                ),
+            );
             Ok(())
         })
         .await?;
@@ -2164,42 +3008,440 @@ async fn market_data_live_symbols(
     let service = catalog.market_data_services.get(&name).ok_or_else(|| {
         ApiError::not_found("market_data_not_found", format!("unknown service {name}"))
     })?;
-    let namespace = if service.namespace.trim().is_empty() {
-        catalog
-            .cells
-            .get(&service.spec.cell)
-            .map(|cell| cell.namespace.clone())
-            .filter(|namespace| !namespace.trim().is_empty())
-            .unwrap_or_else(|| crate::crd::DEFAULT_NAMESPACE.to_string())
-    } else {
-        service.namespace.clone()
-    };
-    let base = format!(
-        "http://{}.{}.svc.cluster.local:{}",
-        service.name, namespace, service.spec.websocket.port
-    );
+    let namespace = crate::observe::market_data_namespace(&catalog, service);
+    let base = crate::observe::market_data_base_url(&catalog, service);
     let client = reqwest::Client::builder()
         .timeout(std::time::Duration::from_secs(3))
         .build()
         .map_err(|error| ApiError::internal(format!("build market-data client: {error}")))?;
     let discovery = fetch_service_json(&client, &format!("{base}/discovery/status")).await;
     let ready = fetch_service_json(&client, &format!("{base}/ready")).await;
-    let error = discovery
-        .as_ref()
-        .err()
+    let metrics = fetch_service_json(&client, &format!("{base}/metrics")).await;
+    let synthetic_names = market_data_synthetic_names(service);
+    let mut response = live_symbols_body(
+        discovery.as_ref().map_err(String::as_str),
+        ready.as_ref().map_err(String::as_str),
+        metrics.as_ref().map_err(String::as_str),
+        &synthetic_names,
+        now_epoch().saturating_mul(1_000),
+    );
+    if let Some(object) = response.as_object_mut() {
+        object.insert("service".to_string(), json!(service.name));
+        object.insert("namespace".to_string(), json!(namespace));
+        object.insert("url".to_string(), json!(base));
+    }
+    Ok(Json(response))
+}
+
+/// Synthetic stream owners created by the service for derived options/market
+/// streams; they must not inflate tradable-symbol denominators.
+fn market_data_synthetic_names(service: &MarketDataService) -> BTreeSet<String> {
+    let mut names = BTreeSet::from([
+        "!index".to_string(),
+        "!optionsymbol".to_string(),
+        "!miniticker".to_string(),
+        "!ticker".to_string(),
+    ]);
+    if let Some(options) = &service.spec.options_mark {
+        let underlying = options.underlying.trim().to_ascii_lowercase();
+        if !underlying.is_empty() {
+            names.insert(underlying);
+        }
+    }
+    names
+}
+
+fn metric_symbol<'a>(metrics: Option<&'a Value>, symbol: &str) -> Option<&'a Value> {
+    metrics
+        .and_then(|value| value.get("symbols"))
+        .and_then(Value::as_object)
+        .and_then(|symbols| symbols.get(symbol))
+}
+
+fn symbol_synthetic(
+    symbol: &str,
+    discovery_entry: Option<&Value>,
+    ready_entry: Option<&Value>,
+    metrics_entry: Option<&Value>,
+    synthetic_names: &BTreeSet<String>,
+) -> bool {
+    let flagged = |entry: Option<&Value>| {
+        entry
+            .and_then(|value| value.get("synthetic"))
+            .and_then(Value::as_bool)
+            == Some(true)
+    };
+    flagged(discovery_entry)
+        || flagged(ready_entry)
+        || flagged(metrics_entry)
+        || symbol.starts_with('!')
+        || synthetic_names.contains(&symbol.to_ascii_lowercase())
+}
+
+fn live_field(ready_entry: Option<&Value>, metrics_entry: Option<&Value>, key: &str) -> Value {
+    ready_entry
+        .and_then(|entry| entry.get(key))
+        .filter(|value| !value.is_null())
+        .or_else(|| {
+            metrics_entry
+                .and_then(|entry| entry.get(key))
+                .filter(|value| !value.is_null())
+        })
         .cloned()
-        .or_else(|| ready.as_ref().err().cloned());
-    let symbols = merge_live_symbols(discovery.as_ref().ok(), ready.as_ref().ok());
-    Ok(Json(json!({
-        "service": service.name,
-        "namespace": namespace,
-        "url": base,
-        "reachable": discovery.is_ok() || ready.is_ok(),
+        .unwrap_or(Value::Null)
+}
+
+fn partial_error(source: &str, error: impl Into<String>) -> Value {
+    json!({ "source": source, "error": error.into() })
+}
+
+fn history_error_message(history: &Value) -> String {
+    let store_available = history
+        .get("store_available")
+        .and_then(Value::as_bool)
+        .unwrap_or(true);
+    let circuit_open = history
+        .get("circuit_open")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    if !store_available {
+        return if circuit_open {
+            "history store unavailable (circuit open)".to_string()
+        } else {
+            "history store unavailable".to_string()
+        };
+    }
+    let writer = history.get("writer");
+    let count = |key: &str| {
+        writer
+            .and_then(|value| value.get(key))
+            .and_then(Value::as_u64)
+            .unwrap_or(0)
+    };
+    let mut parts = Vec::new();
+    if count("blocked_windows") > 0 {
+        parts.push(format!("{} blocked windows", count("blocked_windows")));
+    }
+    if count("input_incomplete_symbols") > 0 {
+        parts.push(format!(
+            "{} input-incomplete symbols",
+            count("input_incomplete_symbols")
+        ));
+    }
+    if writer
+        .and_then(|value| value.get("seal_lag_exceeded"))
+        .and_then(Value::as_bool)
+        == Some(true)
+    {
+        parts.push(format!(
+            "seal lag {} ms",
+            writer
+                .and_then(|value| value.get("max_seal_lag_ms"))
+                .and_then(Value::as_u64)
+                .unwrap_or(0)
+        ));
+    }
+    let dropped = history
+        .get("dropped_events")
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
+    if dropped > 0 {
+        parts.push(format!("{dropped} dropped events"));
+    }
+    if parts.is_empty() {
+        "history writer is degraded".to_string()
+    } else {
+        format!("history writer is degraded ({})", parts.join(", "))
+    }
+}
+
+fn live_quarantine_entries(
+    discovery: Option<&Value>,
+    ready: Option<&Value>,
+    rows: &[Value],
+    now_ms: u64,
+) -> Vec<Value> {
+    let mut entries: BTreeMap<String, Value> = BTreeMap::new();
+    for source in [discovery, ready].into_iter().flatten() {
+        let Some(records) = source.get("quarantined").and_then(Value::as_array) else {
+            continue;
+        };
+        for record in records {
+            let Some(symbol) = record.get("symbol").and_then(Value::as_str) else {
+                continue;
+            };
+            let mut entry = record.clone();
+            if let Some(object) = entry.as_object_mut() {
+                object
+                    .entry("state".to_string())
+                    .or_insert_with(|| json!("quarantined"));
+                if !object.contains_key("quarantine_reason")
+                    && let Some(reason) = record.get("reason").cloned()
+                {
+                    object.insert("quarantine_reason".to_string(), reason);
+                }
+                if !object.contains_key("quarantine_attempts")
+                    && let Some(attempts) = record.get("attempts").cloned()
+                {
+                    object.insert("quarantine_attempts".to_string(), attempts);
+                }
+                if !object.contains_key("quarantine_retryable")
+                    && let Some(retryable) = record.get("retryable").cloned()
+                {
+                    object.insert("quarantine_retryable".to_string(), retryable);
+                }
+                let base = record
+                    .get("first_seen_ms")
+                    .and_then(Value::as_u64)
+                    .or_else(|| record.get("ts_ms").and_then(Value::as_u64));
+                if let Some(base) = base {
+                    object.insert("age_ms".to_string(), json!(now_ms.saturating_sub(base)));
+                }
+            }
+            entries.entry(symbol.to_string()).or_insert(entry);
+        }
+    }
+    for row in rows {
+        if row.get("quarantined").and_then(Value::as_bool) != Some(true) {
+            continue;
+        }
+        let Some(symbol) = row.get("symbol").and_then(Value::as_str) else {
+            continue;
+        };
+        entries.entry(symbol.to_string()).or_insert_with(|| {
+            let reason = row.get("quarantine_reason").cloned().unwrap_or(Value::Null);
+            let attempts = row
+                .get("quarantine_attempts")
+                .cloned()
+                .unwrap_or(Value::Null);
+            let retryable = row
+                .get("quarantine_retryable")
+                .cloned()
+                .unwrap_or(Value::Null);
+            json!({
+                "symbol": symbol,
+                "state": "quarantined",
+                "reason": reason,
+                "quarantine_reason": reason,
+                "attempts": attempts,
+                "quarantine_attempts": attempts,
+                "retryable": retryable,
+                "quarantine_retryable": retryable,
+                "next_retry_ms": row.get("next_retry_ms").cloned().unwrap_or(Value::Null),
+                "age_ms": row.get("age_ms").cloned().unwrap_or(Value::Null),
+                "last_seen_ms": row.get("last_seen_ms").cloned().unwrap_or(Value::Null),
+                "registration_id": row.get("registration_id").cloned().unwrap_or(Value::Null),
+                "symbol_id": row.get("symbol_id").cloned().unwrap_or(Value::Null),
+                "family": row.get("family").cloned().unwrap_or(Value::Null),
+                "product": row.get("product").cloned().unwrap_or(Value::Null),
+            })
+        });
+    }
+    let mut values: Vec<Value> = entries.into_values().collect();
+    values.sort_by(|left, right| {
+        let age = |value: &Value| value.get("age_ms").and_then(Value::as_u64).unwrap_or(0);
+        age(right).cmp(&age(left)).then_with(|| {
+            left.get("symbol")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .cmp(right.get("symbol").and_then(Value::as_str).unwrap_or(""))
+        })
+    });
+    values
+}
+
+fn live_discovery_counters(discovery: Option<&Value>, quarantined: usize) -> Value {
+    let mut counters = discovery
+        .and_then(|value| value.get("counters"))
+        .and_then(Value::as_object)
+        .cloned()
+        .unwrap_or_default();
+    for key in [
+        "registered_total",
+        "heartbeat_total",
+        "retired_total",
+        "rejected_total",
+        "stale_total",
+        "parse_errors_total",
+        "retry_attempts_total",
+        "quarantine_recovered_total",
+        "quarantined_count",
+        "feed_quarantined_count",
+        "live",
+    ] {
+        counters.entry(key.to_string()).or_insert_with(|| json!(0));
+    }
+    if let Some(discovery) = discovery {
+        if let Some(value) = discovery.get("quarantined_count").cloned() {
+            counters.insert("quarantined_count".to_string(), value);
+        }
+        if let Some(value) = discovery.get("feed_quarantined_count").cloned() {
+            counters.insert("feed_quarantined_count".to_string(), value);
+        }
+        if let Some(value) = discovery.get("live").cloned() {
+            counters.insert("live".to_string(), value);
+        }
+    } else {
+        counters.insert("quarantined_count".to_string(), json!(quarantined));
+    }
+    Value::Object(counters)
+}
+
+fn live_symbols_body(
+    discovery: Result<&Value, &str>,
+    ready: Result<&Value, &str>,
+    metrics: Result<&Value, &str>,
+    synthetic_names: &BTreeSet<String>,
+    now_ms: u64,
+) -> Value {
+    let discovery_ok = discovery.as_ref().ok().copied();
+    let ready_ok = ready.as_ref().ok().copied();
+    let metrics_ok = metrics.as_ref().ok().copied();
+    let discovery_err = discovery.as_ref().err().copied();
+    let ready_err = ready.as_ref().err().copied();
+    let metrics_err = metrics.as_ref().err().copied();
+    let mut symbols = merge_live_symbols(discovery_ok, ready_ok, metrics_ok, synthetic_names);
+    // Record-only quarantine rows carry `last_seen_ms`; derive their age so
+    // the UI can show how long the registration has been stuck.
+    for row in &mut symbols {
+        if row.get("age_ms").is_none_or(Value::is_null)
+            && let Some(last_seen) = row.get("last_seen_ms").and_then(Value::as_u64)
+            && let Some(object) = row.as_object_mut()
+        {
+            object.insert(
+                "age_ms".to_string(),
+                json!(now_ms.saturating_sub(last_seen)),
+            );
+        }
+    }
+    let mut partial_errors = Vec::new();
+    if let Some(error) = discovery_err {
+        partial_errors.push(partial_error("discovery", error));
+    }
+    if let Some(error) = ready_err {
+        partial_errors.push(partial_error("ready", error));
+    }
+    if let Some(error) = metrics_err {
+        partial_errors.push(partial_error("metrics", error));
+    }
+    if let Some(ready_value) = ready_ok {
+        if ready_value.get("tasks_healthy").and_then(Value::as_bool) == Some(false) {
+            let mut found = false;
+            if let Some(tasks) = ready_value.get("tasks").and_then(Value::as_object) {
+                for (name, task) in tasks {
+                    if task.get("running").and_then(Value::as_bool) != Some(true) {
+                        let error = task
+                            .get("error")
+                            .and_then(Value::as_str)
+                            .unwrap_or("task is not running");
+                        partial_errors.push(partial_error("task", format!("{name}: {error}")));
+                        found = true;
+                    }
+                }
+            }
+            if !found {
+                partial_errors.push(partial_error(
+                    "tasks",
+                    "one or more critical tasks are not running",
+                ));
+            }
+        }
+        if let Some(history) = ready_value.get("history") {
+            let history_ready = history
+                .get("ready")
+                .and_then(Value::as_bool)
+                .unwrap_or(true);
+            let degraded = history
+                .get("degraded")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            if degraded || !history_ready {
+                partial_errors.push(partial_error("history", history_error_message(history)));
+            }
+        }
+        if let Some(status) = ready_value.get("discovery")
+            && status.get("enabled").and_then(Value::as_bool) == Some(true)
+            && status.get("transport_ready").and_then(Value::as_bool) == Some(false)
+        {
+            partial_errors.push(partial_error(
+                "discovery",
+                "discovery transport is disconnected",
+            ));
+        }
+    }
+    if let Some(discovery_value) = discovery_ok
+        && discovery_value.get("enabled").and_then(Value::as_bool) == Some(true)
+        && discovery_value.get("connected").and_then(Value::as_bool) == Some(false)
+        && !partial_errors.iter().any(|entry| {
+            entry.get("source").and_then(Value::as_str) == Some("discovery")
+                && entry
+                    .get("error")
+                    .and_then(Value::as_str)
+                    .is_some_and(|message| message.contains("transport is disconnected"))
+        })
+    {
+        partial_errors.push(partial_error(
+            "discovery",
+            "discovery transport is disconnected",
+        ));
+    }
+    let reachable = discovery_ok.is_some() || ready_ok.is_some();
+    let error = discovery_err
+        .or(ready_err)
+        .or(metrics_err)
+        .map(Value::from)
+        .unwrap_or(Value::Null);
+    let total = symbols.len();
+    let synthetic = symbols
+        .iter()
+        .filter(|row| row.get("synthetic").and_then(Value::as_bool) == Some(true))
+        .count();
+    let tradable = total.saturating_sub(synthetic);
+    let tradable_ready = symbols
+        .iter()
+        .filter(|row| {
+            row.get("synthetic").and_then(Value::as_bool) != Some(true)
+                && row.get("ready").and_then(Value::as_bool) == Some(true)
+        })
+        .count();
+    let history_ready = symbols
+        .iter()
+        .filter(|row| {
+            row.get("synthetic").and_then(Value::as_bool) != Some(true)
+                && row.get("history_ready").and_then(Value::as_bool) == Some(true)
+        })
+        .count();
+    let quarantined_rows = symbols
+        .iter()
+        .filter(|row| row.get("quarantined").and_then(Value::as_bool) == Some(true))
+        .count();
+    let subscribers: u64 = symbols
+        .iter()
+        .filter_map(|row| row.get("subscribers").and_then(Value::as_u64))
+        .sum();
+    let quarantined = live_quarantine_entries(discovery_ok, ready_ok, &symbols, now_ms);
+    let quarantined_count = quarantined.len();
+    let counters = live_discovery_counters(discovery_ok, quarantined_count);
+    json!({
+        "reachable": reachable,
         "error": error,
+        "partialErrors": partial_errors,
         "symbols": symbols,
-        "discovery": discovery.ok(),
-        "ready": ready.ok(),
-    })))
+        "summary": {
+            "total": total,
+            "tradable": tradable,
+            "tradableReady": tradable_ready,
+            "synthetic": synthetic,
+            "quarantined": quarantined_rows,
+            "historyReady": history_ready,
+            "subscribers": subscribers,
+        },
+        "quarantined": quarantined,
+        "quarantinedCount": quarantined_count,
+        "counters": counters,
+        "discovery": discovery_ok,
+        "ready": ready_ok,
+    })
 }
 
 async fn fetch_service_json(client: &reqwest::Client, url: &str) -> Result<Value, String> {
@@ -2217,8 +3459,14 @@ async fn fetch_service_json(client: &reqwest::Client, url: &str) -> Result<Value
     serde_json::from_str(&body).map_err(|error| format!("{url}: invalid JSON: {error}"))
 }
 
-/// Combines the live discovery registry with the per-symbol readiness view.
-fn merge_live_symbols(discovery: Option<&Value>, ready: Option<&Value>) -> Vec<Value> {
+/// Combines the live discovery registry with the per-symbol readiness view
+/// and the `/metrics` subscriber counts.
+fn merge_live_symbols(
+    discovery: Option<&Value>,
+    ready: Option<&Value>,
+    metrics: Option<&Value>,
+    synthetic_names: &BTreeSet<String>,
+) -> Vec<Value> {
     let mut rows: BTreeMap<String, Value> = BTreeMap::new();
     if let Some(symbols) = discovery
         .and_then(|value| value.get("symbols"))
@@ -2228,17 +3476,83 @@ fn merge_live_symbols(discovery: Option<&Value>, ready: Option<&Value>) -> Vec<V
             let ready_entry = ready
                 .and_then(|value| value.get("symbols"))
                 .and_then(|symbols| symbols.get(symbol));
+            let metrics_entry = metric_symbol(metrics, symbol);
+            let synthetic = symbol_synthetic(
+                symbol,
+                Some(entry),
+                ready_entry,
+                metrics_entry,
+                synthetic_names,
+            );
+            let discovery_ready = entry.get("ready").and_then(Value::as_bool).unwrap_or(false);
+            let ready_ready = ready_entry
+                .and_then(|value| value.get("ready"))
+                .and_then(Value::as_bool);
+            let discovery_quarantined = entry
+                .get("quarantined")
+                .and_then(Value::as_bool)
+                .unwrap_or(false)
+                || entry.get("state").and_then(Value::as_str) == Some("quarantined");
+            let ready_quarantined = ready_entry.is_some_and(|value| {
+                value
+                    .get("quarantined")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false)
+                    || value.get("semantic_error").is_some_and(Value::is_string)
+                    || value.get("state").and_then(Value::as_str) == Some("quarantined")
+            });
+            let quarantined = discovery_quarantined || ready_quarantined;
+            // The two endpoints must agree: a symbol is ready only when both
+            // discovery and the runtime report ready, and never while
+            // quarantined. If /ready is unavailable, fall back to discovery.
+            let ready = !quarantined && discovery_ready && ready_ready.unwrap_or(true);
+            let state = if quarantined {
+                json!("quarantined")
+            } else {
+                entry.get("state").cloned().unwrap_or(Value::Null)
+            };
+            let quarantine_reason = ready_entry
+                .and_then(|value| value.get("quarantine_reason"))
+                .filter(|value| !value.is_null())
+                .or_else(|| {
+                    entry
+                        .get("quarantine_reason")
+                        .filter(|value| !value.is_null())
+                })
+                .or_else(|| ready_entry.and_then(|value| value.get("semantic_error")))
+                .cloned()
+                .unwrap_or(Value::Null);
             rows.insert(
                 symbol.clone(),
                 json!({
                     "symbol": symbol,
                     "discovered": true,
-                    "state": entry.get("state").cloned().unwrap_or(Value::Null),
-                    "ready": entry.get("ready").cloned().unwrap_or(Value::Bool(false)),
-                    "history_ready": entry
-                        .get("history_ready")
+                    "state": state,
+                    "ready": ready,
+                    "quarantined": quarantined,
+                    "quarantine_reason": quarantine_reason,
+                    "quarantine_attempts": entry
+                        .get("quarantine_attempts")
                         .cloned()
-                        .unwrap_or(Value::Bool(false)),
+                        .or_else(|| ready_entry.and_then(|value| value.get("quarantine_attempts")).cloned())
+                        .unwrap_or(Value::Null),
+                    "quarantine_retryable": entry
+                        .get("quarantine_retryable")
+                        .cloned()
+                        .or_else(|| ready_entry.and_then(|value| value.get("quarantine_retryable")).cloned())
+                        .unwrap_or(Value::Null),
+                    "next_retry_ms": entry
+                        .get("next_retry_ms")
+                        .cloned()
+                        .or_else(|| ready_entry.and_then(|value| value.get("next_retry_ms")).cloned())
+                        .unwrap_or(Value::Null),
+                    "synthetic": synthetic,
+                    "tradable": !synthetic,
+                    "history_ready": !quarantined
+                        && entry
+                            .get("history_ready")
+                            .and_then(Value::as_bool)
+                            .unwrap_or(false),
                     "registration_id": entry
                         .get("registration_id")
                         .cloned()
@@ -2269,39 +3583,87 @@ fn merge_live_symbols(discovery: Option<&Value>, ready: Option<&Value>) -> Vec<V
                         .and_then(|entry| entry.get("event_watermark_ms"))
                         .cloned()
                         .unwrap_or(Value::Null),
-                    "streams": ready_entry
-                        .and_then(|entry| entry.get("streams"))
-                        .cloned()
-                        .unwrap_or(Value::Null),
-                    "subscribers": ready_entry
-                        .and_then(|entry| entry.get("subscribers"))
-                        .cloned()
-                        .unwrap_or(Value::Null),
+                    "streams": live_field(ready_entry, metrics_entry, "streams"),
+                    "subscribers": live_field(ready_entry, metrics_entry, "subscribers"),
                 }),
             );
         }
     }
     // Static `--symbol` entries appear in `/ready` but not in the discovery
     // registry; include them so the table covers the whole live catalogue.
+    // `/ready` also emits placeholders for discovered registrations that are
+    // quarantined before a runtime exists.
     if let Some(symbols) = ready
         .and_then(|value| value.get("symbols"))
         .and_then(Value::as_object)
     {
         for (symbol, entry) in symbols {
             rows.entry(symbol.clone()).or_insert_with(|| {
+                let discovery_entry = discovery
+                    .and_then(|value| value.get("symbols"))
+                    .and_then(Value::as_object)
+                    .and_then(|symbols| symbols.get(symbol));
+                let metrics_entry = metric_symbol(metrics, symbol);
+                let synthetic = symbol_synthetic(
+                    symbol,
+                    discovery_entry,
+                    Some(entry),
+                    metrics_entry,
+                    synthetic_names,
+                );
+                let quarantined = entry
+                    .get("quarantined")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false)
+                    || entry.get("semantic_error").is_some_and(Value::is_string)
+                    || entry.get("state").and_then(Value::as_str) == Some("quarantined");
+                let quarantine_reason = entry
+                    .get("quarantine_reason")
+                    .filter(|value| !value.is_null())
+                    .or_else(|| entry.get("semantic_error"))
+                    .cloned()
+                    .unwrap_or(Value::Null);
                 json!({
                     "symbol": symbol,
-                    "discovered": false,
-                    "state": entry.get("state").cloned().unwrap_or(Value::Null),
-                    "ready": entry.get("ready").cloned().unwrap_or(Value::Bool(false)),
-                    "history_ready": entry
-                        .get("history_ready")
+                    "discovered": entry
+                        .get("discovered")
+                        .and_then(Value::as_bool)
+                        .unwrap_or(false),
+                    "synthetic": synthetic,
+                    "tradable": !synthetic,
+                    "state": if quarantined {
+                        json!("quarantined")
+                    } else {
+                        entry.get("state").cloned().unwrap_or(Value::Null)
+                    },
+                    "ready": !quarantined
+                        && entry.get("ready").and_then(Value::as_bool).unwrap_or(false),
+                    "quarantined": quarantined,
+                    "quarantine_reason": quarantine_reason,
+                    "quarantine_attempts": entry
+                        .get("quarantine_attempts")
                         .cloned()
                         .unwrap_or(Value::Null),
-                    "registration_id": Value::Null,
-                    "symbol_id": Value::Null,
-                    "family": Value::Null,
-                    "product": Value::Null,
+                    "quarantine_retryable": entry
+                        .get("quarantine_retryable")
+                        .cloned()
+                        .unwrap_or(Value::Null),
+                    "next_retry_ms": entry.get("next_retry_ms").cloned().unwrap_or(Value::Null),
+                    "history_ready": if quarantined {
+                        json!(false)
+                    } else {
+                        entry
+                            .get("history_ready")
+                            .cloned()
+                            .unwrap_or(Value::Null)
+                    },
+                    "registration_id": entry
+                        .get("registration_id")
+                        .cloned()
+                        .unwrap_or(Value::Null),
+                    "symbol_id": entry.get("symbol_id").cloned().unwrap_or(Value::Null),
+                    "family": entry.get("family").cloned().unwrap_or(Value::Null),
+                    "product": entry.get("product").cloned().unwrap_or(Value::Null),
                     "feed": Value::Null,
                     "last_seen_ms": Value::Null,
                     "age_ms": Value::Null,
@@ -2313,10 +3675,59 @@ fn merge_live_symbols(discovery: Option<&Value>, ready: Option<&Value>) -> Vec<V
                         .get("event_watermark_ms")
                         .cloned()
                         .unwrap_or(Value::Null),
-                    "streams": Value::Null,
-                    "subscribers": Value::Null,
+                    "streams": live_field(Some(entry), metrics_entry, "streams"),
+                    "subscribers": live_field(Some(entry), metrics_entry, "subscribers"),
                 })
             });
+        }
+    }
+    // Also include discovery quarantine records that failed before a runtime
+    // was created, so the live-symbols table never hides a quarantined
+    // registration that is absent from the discovery live map.
+    for source in [discovery, ready].into_iter().flatten() {
+        let Some(records) = source.get("quarantined").and_then(Value::as_array) else {
+            continue;
+        };
+        for record in records {
+            let Some(symbol) = record.get("symbol").and_then(Value::as_str) else {
+                continue;
+            };
+            if rows.contains_key(symbol) {
+                continue;
+            }
+            let metrics_entry = metric_symbol(metrics, symbol);
+            let synthetic = symbol_synthetic(symbol, None, None, metrics_entry, synthetic_names);
+            rows.insert(
+                symbol.to_string(),
+                json!({
+                    "symbol": symbol,
+                    "discovered": true,
+                    "synthetic": synthetic,
+                    "tradable": !synthetic,
+                    "state": "quarantined",
+                    "ready": false,
+                    "quarantined": true,
+                    "quarantine_reason": record.get("reason").cloned().unwrap_or(Value::Null),
+                    "quarantine_attempts": record.get("attempts").cloned().unwrap_or(Value::Null),
+                    "quarantine_retryable": record.get("retryable").cloned().unwrap_or(Value::Null),
+                    "next_retry_ms": record.get("next_retry_ms").cloned().unwrap_or(Value::Null),
+                    "history_ready": false,
+                    "registration_id": record.get("registration_id").cloned().unwrap_or(Value::Null),
+                    "symbol_id": record.get("symbol_id").cloned().unwrap_or(Value::Null),
+                    "family": record.get("family").cloned().unwrap_or(Value::Null),
+                    "product": record.get("product").cloned().unwrap_or(Value::Null),
+                    "feed": Value::Null,
+                    "last_seen_ms": record.get("ts_ms").cloned().unwrap_or(Value::Null),
+                    "age_ms": Value::Null,
+                    "snapshot_seen": false,
+                    "depth_stale": true,
+                    "heartbeat_fresh": false,
+                    "last_ts_ms": Value::Null,
+                    "event_watermark_ms": Value::Null,
+                    "streams": live_field(None, metrics_entry, "streams"),
+                    "subscribers": live_field(None, metrics_entry, "subscribers"),
+                }),
+            );
         }
     }
     rows.into_values().collect()
@@ -2431,6 +3842,17 @@ async fn create_order_system(
             if !scoped.is_ok() {
                 return Err(ApiError::unprocessable(scoped));
             }
+            catalog.audit(
+                "api",
+                "create-order-system",
+                &name,
+                format!(
+                    "created order system in cell {} ({} replicas, {} targets)",
+                    system.spec.cell,
+                    system.spec.replicas,
+                    system.spec.targets.len()
+                ),
+            );
             Ok(())
         })
         .await?;
@@ -2543,7 +3965,18 @@ async fn set_order_system_paused(
                     format!("unknown order system {name}"),
                 )
             })?;
+            let action = if paused {
+                "pause-order-system"
+            } else {
+                "start-order-system"
+            };
             if system.spec.paused == paused {
+                catalog.audit(
+                    "api",
+                    action,
+                    &name,
+                    format!("unchanged; order system is already {}", if paused { "paused" } else { "running" }),
+                );
                 result = json!({
                     "orderSystem": name,
                     "paused": paused,
@@ -2565,6 +3998,17 @@ async fn set_order_system_paused(
             if !scoped.is_ok() {
                 return Err(ApiError::unprocessable(scoped));
             }
+            catalog.audit(
+                "api",
+                action,
+                &name,
+                format!(
+                    "{} order system; replica floor {} image {}",
+                    if paused { "paused" } else { "started" },
+                    system.spec.replicas,
+                    system.spec.image
+                ),
+            );
             result = json!({
                 "orderSystem": name,
                 "paused": paused,
@@ -2617,6 +4061,12 @@ async fn upgrade_order_system(
                 ));
             }
             if system.spec.image == image {
+                catalog.audit(
+                    "api",
+                    "upgrade-order-system",
+                    &name,
+                    format!("unchanged; order system {name} already has image {image}"),
+                );
                 result = json!({
                     "system": name,
                     "image": image,
@@ -2817,6 +4267,18 @@ async fn create_ledger_service(
             if !scoped.is_ok() {
                 return Err(ApiError::unprocessable(scoped));
             }
+            catalog.audit(
+                "api",
+                "create-ledger-service",
+                &name,
+                format!(
+                    "created ledger service in cell {} ({} voters, api port {}, {} targets)",
+                    service.spec.cell,
+                    service.spec.replicas,
+                    service.spec.api_port,
+                    service.spec.targets.len()
+                ),
+            );
             Ok(())
         })
         .await?;
@@ -2921,6 +4383,15 @@ async fn scale_ledger_service(
                     ),
                 ));
             }
+            catalog.audit(
+                "api",
+                "scale-ledger-service",
+                &name,
+                format!(
+                    "unchanged; voter count {} requires explicit Raft membership operations",
+                    request.replicas
+                ),
+            );
             result = json!({
                 "ledgerService": name,
                 "replicas": request.replicas,
@@ -2967,6 +4438,12 @@ async fn upgrade_ledger_service(
                 ));
             }
             if service.spec.image == image {
+                catalog.audit(
+                    "api",
+                    "upgrade-ledger-service",
+                    &name,
+                    format!("unchanged; ledger service {name} already has image {image}"),
+                );
                 result = json!({
                     "ledgerService": name,
                     "image": image,
@@ -2991,6 +4468,15 @@ async fn upgrade_ledger_service(
             if !scoped.is_ok() {
                 return Err(ApiError::unprocessable(scoped));
             }
+            catalog.audit(
+                "api",
+                "upgrade-ledger-service",
+                &name,
+                format!(
+                    "{image} on ledger service {name}; previous {}; rolling voters",
+                    service.spec.image
+                ),
+            );
             result = json!({
                 "ledgerService": name,
                 "image": image,
@@ -3000,6 +4486,77 @@ async fn upgrade_ledger_service(
                     "apply the new ledger image to the StatefulSet",
                     "delete one voter at a time, followers first, and wait for Ready",
                     "verify the API Service and /ready on every voter"
+                ],
+            });
+            Ok(())
+        })
+        .await?;
+    Ok(Json(result))
+}
+
+async fn rollback_ledger_service(
+    State(store): State<Arc<Store>>,
+    Path(name): Path<String>,
+) -> Result<Json<Value>, ApiError> {
+    let mut result = Value::Null;
+    store
+        .mutate(|catalog| {
+            let service = catalog.ledger_services.get(&name).cloned().ok_or_else(|| {
+                ApiError::not_found(
+                    "ledger_service_not_found",
+                    format!("unknown ledger service {name}"),
+                )
+            })?;
+            if service.spec.paused {
+                return Err(ApiError::conflict(
+                    "ledger_service_paused",
+                    format!("ledger service {name} is paused; resume it before rolling back"),
+                ));
+            }
+            let Some(previous_image) = service
+                .status
+                .previous_image
+                .clone()
+                .filter(|image| !image.trim().is_empty())
+            else {
+                return Err(ApiError::conflict(
+                    "no_previous_image",
+                    format!("ledger service {name} has no previous image to roll back to"),
+                ));
+            };
+            if let Some(target) = catalog.ledger_services.get_mut(&name) {
+                target.spec.image = previous_image.clone();
+                target.status.previous_image = Some(service.spec.image.clone());
+                target.status.phase = crate::model::Phase::Pending;
+                target.status.message =
+                    "rollback requested; operator rolling the ledger voters".to_string();
+                target.status.conditions.clear();
+            }
+            let report = validate_catalog(catalog);
+            let mut scope = BTreeSet::new();
+            scope.insert(name.clone());
+            let scoped = report.scoped(&scope);
+            if !scoped.is_ok() {
+                return Err(ApiError::unprocessable(scoped));
+            }
+            catalog.audit(
+                "api",
+                "rollback-ledger-service",
+                &name,
+                format!(
+                    "rolled back ledger service from {} to {previous_image}; rolling voters",
+                    service.spec.image
+                ),
+            );
+            result = json!({
+                "ledgerService": name,
+                "image": previous_image,
+                "previousImage": service.spec.image,
+                "changed": true,
+                "steps": [
+                    "restore the previous image",
+                    "roll one voter at a time, followers first, and wait for Ready",
+                    "verify /ready on every voter"
                 ],
             });
             Ok(())
@@ -3132,6 +4689,19 @@ async fn create_perp_ledger_service(
             if !scoped.is_ok() {
                 return Err(ApiError::unprocessable(scoped));
             }
+            catalog.audit(
+                "api",
+                "create-perp-ledger-service",
+                &name,
+                format!(
+                    "created perp ledger service in cell {} ({} voters, api port {}, {} markets, spot ledger {})",
+                    service.spec.cell,
+                    service.spec.replicas,
+                    service.spec.api_port,
+                    service.spec.markets.len(),
+                    service.spec.spot_ledger
+                ),
+            );
             Ok(())
         })
         .await?;
@@ -3241,6 +4811,12 @@ async fn upgrade_perp_ledger_service(
                 ));
             }
             if service.spec.image == image {
+                catalog.audit(
+                    "api",
+                    "upgrade-perp-ledger-service",
+                    &name,
+                    format!("unchanged; perp ledger service {name} already has image {image}"),
+                );
                 result = json!({
                     "perpLedgerService": name,
                     "image": image,
@@ -3265,6 +4841,15 @@ async fn upgrade_perp_ledger_service(
             if !scoped.is_ok() {
                 return Err(ApiError::unprocessable(scoped));
             }
+            catalog.audit(
+                "api",
+                "upgrade-perp-ledger-service",
+                &name,
+                format!(
+                    "{image} on perp ledger service {name}; previous {}; rolling voters",
+                    service.spec.image
+                ),
+            );
             result = json!({
                 "perpLedgerService": name,
                 "image": image,
@@ -3274,6 +4859,81 @@ async fn upgrade_perp_ledger_service(
                     "apply the new perp-ledger image to the StatefulSet",
                     "delete one voter at a time and wait for readiness",
                     "verify the API Service and perp instrument bootstrap"
+                ],
+            });
+            Ok(())
+        })
+        .await?;
+    Ok(Json(result))
+}
+
+async fn rollback_perp_ledger_service(
+    State(store): State<Arc<Store>>,
+    Path(name): Path<String>,
+) -> Result<Json<Value>, ApiError> {
+    let mut result = Value::Null;
+    store
+        .mutate(|catalog| {
+            let service = catalog
+                .perp_ledger_services
+                .get(&name)
+                .cloned()
+                .ok_or_else(|| {
+                    ApiError::not_found(
+                        "perp_ledger_service_not_found",
+                        format!("unknown perp ledger service {name}"),
+                    )
+                })?;
+            if service.spec.paused {
+                return Err(ApiError::conflict(
+                    "perp_ledger_service_paused",
+                    format!("perp ledger service {name} is paused; resume it before rolling back"),
+                ));
+            }
+            let Some(previous_image) = service
+                .status
+                .previous_image
+                .clone()
+                .filter(|image| !image.trim().is_empty())
+            else {
+                return Err(ApiError::conflict(
+                    "no_previous_image",
+                    format!("perp ledger service {name} has no previous image to roll back to"),
+                ));
+            };
+            if let Some(target) = catalog.perp_ledger_services.get_mut(&name) {
+                target.spec.image = previous_image.clone();
+                target.status.previous_image = Some(service.spec.image.clone());
+                target.status.phase = crate::model::Phase::Pending;
+                target.status.message =
+                    "rollback requested; operator rolling the perp ledger voters".to_string();
+                target.status.conditions.clear();
+            }
+            let report = validate_catalog(catalog);
+            let mut scope = BTreeSet::new();
+            scope.insert(name.clone());
+            let scoped = report.scoped(&scope);
+            if !scoped.is_ok() {
+                return Err(ApiError::unprocessable(scoped));
+            }
+            catalog.audit(
+                "api",
+                "rollback-perp-ledger-service",
+                &name,
+                format!(
+                    "rolled back perp ledger service from {} to {previous_image}; rolling voters",
+                    service.spec.image
+                ),
+            );
+            result = json!({
+                "perpLedgerService": name,
+                "image": previous_image,
+                "previousImage": service.spec.image,
+                "changed": true,
+                "steps": [
+                    "restore the previous image",
+                    "roll one voter at a time, followers first, and wait for Ready",
+                    "verify /api Service and /ready on every voter"
                 ],
             });
             Ok(())
@@ -3533,6 +5193,18 @@ async fn create_option_ledger_service(
                 .option_ledger_services
                 .insert(name.clone(), service.clone());
             render_option_ledger_service(catalog, &name, None)?;
+            catalog.audit(
+                "api",
+                "create-option-ledger-service",
+                &name,
+                format!(
+                    "created option ledger service in cell {} ({} voters, api port {}, {} contracts)",
+                    service.spec.cell,
+                    service.spec.replicas,
+                    service.spec.api_port,
+                    service.spec.contracts.len()
+                ),
+            );
             Ok(())
         })
         .await?;
@@ -3574,6 +5246,17 @@ async fn update_option_ledger_service(
             catalog
                 .option_ledger_services
                 .insert(name.clone(), next.clone());
+            catalog.audit(
+                "api",
+                "update-option-ledger-service",
+                &name,
+                format!(
+                    "updated option ledger config in cell {} ({} voters, {} contracts); phase Pending",
+                    next.spec.cell,
+                    next.spec.replicas,
+                    next.spec.contracts.len()
+                ),
+            );
             result = json!({ "optionLedgerService": next });
             Ok(())
         })
@@ -3581,25 +5264,302 @@ async fn update_option_ledger_service(
     Ok(Json(result))
 }
 
+#[derive(Debug, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct DeleteOptionLedgerQuery {
+    #[serde(default)]
+    confirm: Option<String>,
+    #[serde(default, alias = "acknowledge_backup")]
+    acknowledge_backup: Option<bool>,
+}
+
+fn normalized_api_address(address: &str) -> String {
+    let trimmed = address.trim();
+    let without_scheme = trimmed
+        .strip_prefix("http://")
+        .or_else(|| trimmed.strip_prefix("https://"))
+        .unwrap_or(trimmed);
+    without_scheme
+        .trim_end_matches('/')
+        .split('/')
+        .next()
+        .unwrap_or_default()
+        .to_ascii_lowercase()
+}
+
+fn option_ledger_matches_address(
+    address: &str,
+    name: &str,
+    namespace: &str,
+    api_port: u16,
+) -> bool {
+    let normalized = normalized_api_address(address);
+    if normalized.is_empty() {
+        return false;
+    }
+    let namespace = if namespace.is_empty() {
+        crate::crd::DEFAULT_NAMESPACE
+    } else {
+        namespace
+    };
+    let name = name.to_ascii_lowercase();
+    let namespace = namespace.to_ascii_lowercase();
+    let candidates = [
+        format!("{name}:{api_port}"),
+        format!("{name}.{namespace}:{api_port}"),
+        format!("{name}.{namespace}.svc:{api_port}"),
+        format!("{name}.{namespace}.svc.cluster.local:{api_port}"),
+    ];
+    candidates
+        .iter()
+        .any(|candidate| candidate.eq_ignore_ascii_case(&normalized))
+}
+
+fn order_systems_referencing_option_ledger(
+    catalog: &Catalog,
+    service: &OptionLedgerService,
+) -> Vec<String> {
+    let mut names: Vec<String> = catalog
+        .order_systems
+        .values()
+        .filter(|system| {
+            system.spec.targets.iter().any(|target| {
+                target.product == crate::model::OrderSystemProduct::Options
+                    && target
+                        .options_ledger_addr
+                        .as_deref()
+                        .is_some_and(|address| {
+                            option_ledger_matches_address(
+                                address,
+                                &service.name,
+                                &service.namespace,
+                                service.spec.api_port,
+                            )
+                        })
+            })
+        })
+        .map(|system| system.name.clone())
+        .collect();
+    names.sort();
+    names.dedup();
+    names
+}
+
+fn option_ledger_delete_not_paused(name: &str) -> ApiError {
+    ApiError::conflict(
+        "option_ledger_not_paused",
+        format!(
+            "option ledger service {name} is active; pause it with POST /api/v1/option-ledger-services/{name}/pause before deleting"
+        ),
+    )
+}
+
+fn option_ledger_delete_referenced(name: &str, references: &[String]) -> ApiError {
+    ApiError::conflict(
+        "option_ledger_referenced",
+        format!(
+            "option ledger service {name} is referenced by order system(s): {}; remove those options targets before deleting",
+            references.join(", ")
+        ),
+    )
+}
+
 async fn delete_option_ledger_service(
     State(store): State<Arc<Store>>,
     Path(name): Path<String>,
+    Query(query): Query<DeleteOptionLedgerQuery>,
+    headers: HeaderMap,
 ) -> Result<Json<Value>, ApiError> {
+    let header_confirm = headers
+        .get("x-confirm-name")
+        .and_then(|value| value.to_str().ok())
+        .map(str::trim);
+    let confirmed = query.confirm.as_deref().map(str::trim) == Some(name.as_str())
+        || header_confirm == Some(name.as_str());
+    if !confirmed {
+        return Err(ApiError::bad_request(
+            "confirmation_required",
+            format!(
+                "deleting option ledger service {name} requires typed confirmation (?confirm={name} or X-Confirm-Name: {name})"
+            ),
+        ));
+    }
+    let snapshot = store.snapshot();
+    let service = snapshot
+        .option_ledger_services
+        .get(&name)
+        .cloned()
+        .ok_or_else(|| {
+            ApiError::not_found(
+                "option_ledger_service_not_found",
+                format!("unknown option ledger service {name}"),
+            )
+        })?;
+    if !service.spec.paused {
+        return Err(option_ledger_delete_not_paused(&name));
+    }
+    let references = order_systems_referencing_option_ledger(&snapshot, &service);
+    if !references.is_empty() {
+        return Err(option_ledger_delete_referenced(&name, &references));
+    }
+    let acknowledged = query.acknowledge_backup.unwrap_or(false);
+    let mut backup_verified = false;
+    if !acknowledged {
+        backup_verified = match store.backup_status(&name).await {
+            Ok(Some(record)) => backup::view_backup_status(&name, Some(&record), now_epoch()).ok,
+            _ => false,
+        };
+        if !backup_verified {
+            return Err(ApiError::conflict(
+                "backup_required",
+                format!(
+                    "option ledger service {name} has no fresh verified backup status; create a backup or repeat with ?acknowledgeBackup=true"
+                ),
+            ));
+        }
+    }
     store
         .mutate(|catalog| {
-            catalog
+            let removed = catalog
                 .option_ledger_services
-                .remove(&name)
+                .get(&name)
+                .cloned()
                 .ok_or_else(|| {
                     ApiError::not_found(
                         "option_ledger_service_not_found",
                         format!("unknown option ledger service {name}"),
                     )
                 })?;
+            if !removed.spec.paused {
+                return Err(option_ledger_delete_not_paused(&name));
+            }
+            let references = order_systems_referencing_option_ledger(catalog, &removed);
+            if !references.is_empty() {
+                return Err(option_ledger_delete_referenced(&name, &references));
+            }
+            catalog.option_ledger_services.remove(&name);
+            let backup_state = if backup_verified {
+                "verified fresh backup"
+            } else {
+                "operator acknowledged backup/data-loss risk"
+            };
+            catalog.audit(
+                "api",
+                "delete-option-ledger-service",
+                &name,
+                format!(
+                    "deleted paused option ledger service in cell {} ({} voters, {} contracts); {backup_state}; operator prunes workloads",
+                    removed.spec.cell,
+                    removed.spec.replicas,
+                    removed.spec.contracts.len()
+                ),
+            );
             Ok(())
         })
         .await?;
-    Ok(Json(json!({ "deleted": name })))
+    Ok(Json(json!({
+        "deleted": name,
+        "backupAcknowledged": acknowledged,
+        "backupVerified": backup_verified
+    })))
+}
+
+async fn pause_option_ledger_service(
+    State(store): State<Arc<Store>>,
+    Path(name): Path<String>,
+) -> Result<Json<Value>, ApiError> {
+    set_option_ledger_paused(store, name, true).await
+}
+
+async fn resume_option_ledger_service(
+    State(store): State<Arc<Store>>,
+    Path(name): Path<String>,
+) -> Result<Json<Value>, ApiError> {
+    set_option_ledger_paused(store, name, false).await
+}
+
+async fn set_option_ledger_paused(
+    store: Arc<Store>,
+    name: String,
+    paused: bool,
+) -> Result<Json<Value>, ApiError> {
+    let action = if paused {
+        "pause-option-ledger-service"
+    } else {
+        "resume-option-ledger-service"
+    };
+    let mut result = Value::Null;
+    store
+        .mutate(|catalog| {
+            let service = catalog
+                .option_ledger_services
+                .get(&name)
+                .cloned()
+                .ok_or_else(|| {
+                    ApiError::not_found(
+                        "option_ledger_service_not_found",
+                        format!("unknown option ledger service {name}"),
+                    )
+                })?;
+            if service.spec.paused == paused {
+                catalog.audit(
+                    "api",
+                    action,
+                    &name,
+                    format!(
+                        "unchanged; option ledger service {name} is already {}",
+                        if paused { "paused" } else { "running" }
+                    ),
+                );
+                result = json!({
+                    "optionLedgerService": name,
+                    "paused": paused,
+                    "changed": false,
+                    "notes": [if paused {
+                        "the option ledger service is already paused"
+                    } else {
+                        "the option ledger service is already running"
+                    }],
+                });
+                return Ok(());
+            }
+            if let Some(target) = catalog.option_ledger_services.get_mut(&name) {
+                target.spec.paused = paused;
+                target.status.phase = crate::model::Phase::Pending;
+                target.status.message = if paused {
+                    "paused; operator scales the options voters and workers to zero"
+                } else {
+                    "resumed; operator restoring the options voters and workers"
+                }
+                .to_string();
+                target.status.conditions.clear();
+            }
+            render_option_ledger_service(catalog, &name, None)?;
+            catalog.audit(
+                "api",
+                action,
+                &name,
+                format!(
+                    "{} option ledger service {name} ({} voters, {} contracts)",
+                    if paused { "paused" } else { "resumed" },
+                    service.spec.replicas,
+                    service.spec.contracts.len()
+                ),
+            );
+            result = json!({
+                "optionLedgerService": name,
+                "paused": paused,
+                "changed": true,
+                "notes": [if paused {
+                    "the operator scales the options voters and workers to zero; existing holds and state stay on the PVCs"
+                } else {
+                    "the operator restores the configured options voters and workers; wait for OptionLedgerService.status.phase=Ready"
+                }],
+            });
+            Ok(())
+        })
+        .await?;
+    Ok(Json(result))
 }
 
 async fn option_ledger_service_detail(
@@ -3730,6 +5690,15 @@ async fn scale_option_ledger_service(
             service.status.message =
                 "replica update requested; use AddLearner/ChangeMembership for a live change"
                     .to_string();
+            catalog.audit(
+                "api",
+                "scale-option-ledger-service",
+                &name,
+                format!(
+                    "scaled option ledger service from {previous} to {} voters; membership changes use AddLearner/ChangeMembership",
+                    request.replicas
+                ),
+            );
             result = json!({
                 "optionLedgerService": name,
                 "previousReplicas": previous,
@@ -3800,6 +5769,12 @@ async fn upgrade_option_ledger_service(
                 ));
             }
             if service.spec.image == image && request.release.is_none() {
+                catalog.audit(
+                    "api",
+                    "upgrade-option-ledger-service",
+                    &name,
+                    format!("unchanged; option ledger service {name} already has image {image}"),
+                );
                 result = json!({
                     "optionLedgerService": name,
                     "image": image,
@@ -3822,6 +5797,15 @@ async fn upgrade_option_ledger_service(
                 target.status.conditions.clear();
             }
             render_option_ledger_service(catalog, &name, None)?;
+            catalog.audit(
+                "api",
+                "upgrade-option-ledger-service",
+                &name,
+                format!(
+                    "{image} on option ledger service {name}; previous {}; rolling voters",
+                    service.spec.image
+                ),
+            );
             result = json!({
                 "optionLedgerService": name,
                 "image": image,
@@ -3856,6 +5840,14 @@ async fn rollback_option_ledger_service(
                         format!("unknown option ledger service {name}"),
                     )
                 })?;
+            if service.spec.paused {
+                return Err(ApiError::conflict(
+                    "option_ledger_service_paused",
+                    format!(
+                        "option ledger service {name} is paused; resume it before rolling back"
+                    ),
+                ));
+            }
             let Some(previous_image) = service.status.previous_image.clone() else {
                 return Err(ApiError::conflict(
                     "no_previous_image",
@@ -3876,6 +5868,15 @@ async fn rollback_option_ledger_service(
                 target.status.conditions.clear();
             }
             render_option_ledger_service(catalog, &name, None)?;
+            catalog.audit(
+                "api",
+                "rollback-option-ledger-service",
+                &name,
+                format!(
+                    "rolled back option ledger service from {} to {previous_image}; rolling voters",
+                    service.spec.image
+                ),
+            );
             result = json!({
                 "optionLedgerService": name,
                 "image": previous_image,
@@ -3975,6 +5976,15 @@ async fn create_trading_terminal(
             if !report.is_ok() {
                 return Err(ApiError::unprocessable(report));
             }
+            catalog.audit(
+                "api",
+                "create-trading-terminal",
+                &name,
+                format!(
+                    "created trading terminal in cell {} ({} replicas, image {})",
+                    terminal.spec.cell, terminal.spec.replicas, terminal.spec.image
+                ),
+            );
             Ok(())
         })
         .await?;
@@ -4058,6 +6068,12 @@ async fn upgrade_trading_terminal(
                 ));
             }
             if terminal.spec.image == image {
+                catalog.audit(
+                    "api",
+                    "upgrade-trading-terminal",
+                    &name,
+                    format!("unchanged; trading terminal {name} already has image {image}"),
+                );
                 result = json!({
                     "terminal": name,
                     "image": image,
@@ -4099,6 +6115,75 @@ async fn upgrade_trading_terminal(
                     "the terminal is stateless, no quorum: no Raft leader transfer or snapshot is involved",
                     "the GUI links to the terminal WebUI, which proxies /md/* and /demo/api/* itself"
                 ],
+            });
+            Ok(())
+        })
+        .await?;
+    Ok(Json(json!({ "upgrade": result })))
+}
+
+async fn rollback_trading_terminal(
+    State(store): State<Arc<Store>>,
+    Path(name): Path<String>,
+) -> Result<Json<Value>, ApiError> {
+    let mut result = Value::Null;
+    store
+        .mutate(|catalog| {
+            let terminal = catalog.trading_terminals.get(&name).cloned().ok_or_else(|| {
+                ApiError::not_found(
+                    "trading_terminal_not_found",
+                    format!("unknown trading terminal {name}"),
+                )
+            })?;
+            if terminal.spec.paused {
+                return Err(ApiError::conflict(
+                    "trading_terminal_paused",
+                    format!("trading terminal {name} is paused; resume it before rolling back"),
+                ));
+            }
+            let Some(previous_image) = terminal
+                .spec
+                .previous_image
+                .clone()
+                .filter(|image| !image.trim().is_empty())
+            else {
+                return Err(ApiError::conflict(
+                    "no_previous_image",
+                    format!("trading terminal {name} has no previous image to roll back to"),
+                ));
+            };
+            if let Some(target) = catalog.trading_terminals.get_mut(&name) {
+                target.spec.previous_image = Some(terminal.spec.image.clone());
+                target.spec.image = previous_image.clone();
+                target.status.phase = crate::model::Phase::Pending;
+                target.status.message =
+                    "rollback requested; operator rolling the terminal Deployment".to_string();
+                target.status.conditions.clear();
+            }
+            let report = validate_catalog(catalog).scoped(&BTreeSet::from([name.clone()]));
+            if !report.is_ok() {
+                return Err(ApiError::unprocessable(report));
+            }
+            catalog.audit(
+                "api",
+                "rollback-trading-terminal",
+                &name,
+                format!(
+                    "rolled back trading terminal from {} to {previous_image}; rolling the stateless SPA",
+                    terminal.spec.image
+                ),
+            );
+            result = json!({
+                "terminal": name,
+                "image": previous_image,
+                "previousImage": terminal.spec.image,
+                "changed": true,
+                "steps": [
+                    { "action": "update-deployment", "detail": "operator writes the previous image to the terminal Deployment" },
+                    { "action": "rolling-update", "detail": "the SPA rolls with maxUnavailable: 0 and one surge pod; existing HTTP connections drain" },
+                    { "action": "verify", "detail": "operator reports ready replicas and the advertised URL in TradingTerminal.status" }
+                ],
+                "notes": ["the terminal is stateless, no quorum: no Raft leader transfer or snapshot is involved"],
             });
             Ok(())
         })
@@ -4154,16 +6239,201 @@ async fn upsert_bundle(
 }
 
 #[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
 struct AuditQuery {
     #[serde(default)]
     limit: Option<usize>,
+    #[serde(default)]
+    offset: Option<usize>,
+    #[serde(default)]
+    actor: Option<String>,
+    #[serde(default)]
+    action: Option<String>,
+    #[serde(default)]
+    target: Option<String>,
+    #[serde(default)]
+    q: Option<String>,
+    #[serde(default, alias = "request_id")]
+    request_id: Option<String>,
+    #[serde(default, alias = "operation_id")]
+    operation_id: Option<String>,
+    #[serde(default, alias = "approval_id")]
+    approval_id: Option<String>,
+    #[serde(default)]
+    from: Option<u64>,
+    #[serde(default)]
+    to: Option<u64>,
+    #[serde(default)]
+    format: Option<String>,
+}
+
+fn audit_matches(entry: &AuditEntry, query: &AuditQuery) -> bool {
+    let contains = |value: &str, needle: &Option<String>| {
+        needle
+            .as_deref()
+            .map(str::trim)
+            .filter(|needle| !needle.is_empty())
+            .is_none_or(|needle| {
+                value
+                    .to_ascii_lowercase()
+                    .contains(&needle.to_ascii_lowercase())
+            })
+    };
+    if !contains(&entry.actor, &query.actor)
+        || !contains(&entry.action, &query.action)
+        || !contains(&entry.target, &query.target)
+        || !contains(&entry.request_id, &query.request_id)
+        || !contains(&entry.operation_id, &query.operation_id)
+        || !contains(&entry.approval_id, &query.approval_id)
+    {
+        return false;
+    }
+    if let Some(from) = query.from
+        && entry.at < from
+    {
+        return false;
+    }
+    if let Some(to) = query.to
+        && entry.at > to
+    {
+        return false;
+    }
+    if let Some(needle) = query
+        .q
+        .as_deref()
+        .map(str::trim)
+        .filter(|needle| !needle.is_empty())
+    {
+        let haystack = format!(
+            "{} {} {} {} {} {} {}",
+            entry.actor,
+            entry.action,
+            entry.target,
+            entry.detail,
+            entry.reason,
+            entry.request_id,
+            serde_json::to_string(&entry.diff).unwrap_or_default()
+        );
+        if !haystack
+            .to_ascii_lowercase()
+            .contains(&needle.to_ascii_lowercase())
+        {
+            return false;
+        }
+    }
+    true
+}
+
+fn filtered_audit(store: &Store, query: &AuditQuery) -> Vec<AuditEntry> {
+    let catalog = store.snapshot();
+    catalog
+        .audit_newest_first()
+        .into_iter()
+        .filter(|entry| audit_matches(entry, query))
+        .collect()
 }
 
 async fn audit(State(store): State<Arc<Store>>, Query(query): Query<AuditQuery>) -> Json<Value> {
-    let catalog = store.snapshot();
+    let filtered = filtered_audit(&store, &query);
+    let total = filtered.len();
+    let offset = query.offset.unwrap_or(0);
     let limit = query.limit.unwrap_or(50).clamp(1, 500);
-    let entries: Vec<AuditEntry> = catalog.recent_audit(limit);
-    Json(json!({ "items": entries }))
+    let items: Vec<AuditEntry> = filtered.into_iter().skip(offset).take(limit).collect();
+    let has_more = offset + items.len() < total;
+    Json(json!({
+        "items": items,
+        "total": total,
+        "offset": offset,
+        "limit": limit,
+        "hasMore": has_more,
+        "nextOffset": has_more.then_some(offset + limit),
+        "persistent": store.audit_log_path().is_some(),
+    }))
+}
+
+fn csv_field(value: &str) -> String {
+    if value.contains([',', '"', '\n', '\r']) {
+        format!("\"{}\"", value.replace('"', "\"\""))
+    } else {
+        value.to_string()
+    }
+}
+
+async fn audit_export(
+    State(store): State<Arc<Store>>,
+    Query(query): Query<AuditQuery>,
+) -> Result<Response, ApiError> {
+    let entries = filtered_audit(&store, &query);
+    let format = query
+        .format
+        .as_deref()
+        .unwrap_or("csv")
+        .to_ascii_lowercase();
+    let (content_type, extension, body) = match format.as_str() {
+        "csv" => {
+            let mut out = String::from(
+                "id,at,atMs,actor,source,action,target,detail,reason,requestId,operationId,approvalId,before,after,diff\n",
+            );
+            for entry in &entries {
+                let before = serde_json::to_string(&entry.before).unwrap_or_default();
+                let after = serde_json::to_string(&entry.after).unwrap_or_default();
+                let diff = serde_json::to_string(&entry.diff).unwrap_or_default();
+                out.push_str(&format!(
+                    "{},{},{},{},{},{},{},{},{},{},{},{},{},{},{}\n",
+                    entry.id,
+                    entry.at,
+                    entry.at_ms,
+                    csv_field(&entry.actor),
+                    csv_field(&entry.source),
+                    csv_field(&entry.action),
+                    csv_field(&entry.target),
+                    csv_field(&entry.detail),
+                    csv_field(&entry.reason),
+                    csv_field(&entry.request_id),
+                    csv_field(&entry.operation_id),
+                    csv_field(&entry.approval_id),
+                    csv_field(&before),
+                    csv_field(&after),
+                    csv_field(&diff),
+                ));
+            }
+            ("text/csv; charset=utf-8", "csv", out)
+        }
+        "jsonl" | "ndjson" => {
+            let mut out = String::new();
+            for entry in &entries {
+                out.push_str(
+                    &serde_json::to_string(entry)
+                        .map_err(|error| ApiError::internal(format!("encode audit: {error}")))?,
+                );
+                out.push('\n');
+            }
+            ("application/x-ndjson; charset=utf-8", "jsonl", out)
+        }
+        "json" => (
+            "application/json; charset=utf-8",
+            "json",
+            serde_json::to_string_pretty(&entries)
+                .map_err(|error| ApiError::internal(format!("encode audit: {error}")))?,
+        ),
+        other => {
+            return Err(ApiError::bad_request(
+                "audit_format",
+                format!("unknown audit export format {other:?}; use csv|jsonl|json"),
+            ));
+        }
+    };
+    Ok((
+        [
+            (header::CONTENT_TYPE, content_type.to_string()),
+            (
+                header::CONTENT_DISPOSITION,
+                format!("attachment; filename=\"control-plane-audit.{extension}\""),
+            ),
+        ],
+        body,
+    )
+        .into_response())
 }
 
 /// Derived cluster-level numbers for the GUI.
@@ -4275,15 +6545,106 @@ mod tests {
                 }
             }
         });
-        let rows = merge_live_symbols(Some(&discovery), Some(&ready));
+        let rows = merge_live_symbols(Some(&discovery), Some(&ready), None, &BTreeSet::new());
         assert_eq!(2, rows.len());
         assert_eq!("dynusd", rows[0]["symbol"]);
         assert_eq!(true, rows[0]["discovered"]);
         assert_eq!("reg-dynusd", rows[0]["registration_id"]);
         assert_eq!(true, rows[0]["snapshot_seen"]);
+        assert_eq!(false, rows[0]["quarantined"]);
         assert_eq!("eurusd", rows[1]["symbol"]);
         assert_eq!(false, rows[1]["discovered"]);
         assert_eq!(false, rows[1]["ready"]);
+    }
+
+    #[test]
+    fn live_symbols_merge_agrees_on_quarantine_and_includes_quarantine_only_rows() {
+        let discovery = json!({
+            "symbols": {
+                "qqq-261216-690-p": {
+                    "state": "quarantined",
+                    "ready": false,
+                    "quarantined": true,
+                    "quarantine_reason": "feed semantic identity violated; symbol quarantined",
+                    "history_ready": true,
+                    "registration_id": "reg-qqq",
+                    "symbol_id": 145,
+                },
+                "eurusd": {
+                    "state": "ready",
+                    "ready": true,
+                    "quarantined": false,
+                    "history_ready": true,
+                    "registration_id": "reg-eur",
+                    "symbol_id": 1,
+                }
+            },
+            "quarantined": [
+                {
+                    "ts_ms": 1000,
+                    "first_seen_ms": 900,
+                    "registration_id": "reg-btc",
+                    "symbol": "btcusdt",
+                    "symbol_id": 2,
+                    "family": "btc",
+                    "product": "spot",
+                    "reason": "feed start failed: TDengine unavailable",
+                    "retryable": true,
+                    "attempts": 2,
+                    "next_retry_ms": 1700
+                }
+            ],
+            "quarantined_count": 1
+        });
+        let ready = json!({
+            "symbols": {
+                "qqq-261216-690-p": {
+                    "ready": false,
+                    "discovered": true,
+                    "state": "quarantined",
+                    "quarantined": true,
+                    "quarantine_reason": "feed semantic identity violated; symbol quarantined",
+                    "semantic_error": "feed semantic identity violated; symbol quarantined",
+                },
+                "eurusd": {
+                    "ready": false,
+                    "discovered": true,
+                    "quarantined": false,
+                    "snapshot_seen": true,
+                }
+            }
+        });
+        let rows = merge_live_symbols(Some(&discovery), Some(&ready), None, &BTreeSet::new());
+        let by_symbol: BTreeMap<&str, &Value> = rows
+            .iter()
+            .map(|row| (row["symbol"].as_str().unwrap(), row))
+            .collect();
+        assert_eq!(3, rows.len());
+        let qqq = by_symbol["qqq-261216-690-p"];
+        assert_eq!(false, qqq["ready"]);
+        assert_eq!(true, qqq["quarantined"]);
+        assert_eq!("quarantined", qqq["state"]);
+        assert_eq!(
+            "feed semantic identity violated; symbol quarantined",
+            qqq["quarantine_reason"]
+        );
+        assert_eq!(
+            false, qqq["history_ready"],
+            "a quarantined symbol must not render as history-ready"
+        );
+        assert_eq!(false, qqq["synthetic"]);
+        // Discovery says ready but /ready is not ready: the merged view must
+        // not report ready (the two endpoints have to agree).
+        let eur = by_symbol["eurusd"];
+        assert_eq!(false, eur["ready"]);
+        let btc = by_symbol["btcusdt"];
+        assert_eq!(false, btc["ready"]);
+        assert_eq!(true, btc["quarantined"]);
+        assert_eq!("quarantined", btc["state"]);
+        assert_eq!("reg-btc", btc["registration_id"]);
+        assert_eq!(2, btc["quarantine_attempts"]);
+        assert_eq!(true, btc["quarantine_retryable"]);
+        assert_eq!(1700, btc["next_retry_ms"]);
     }
 
     #[tokio::test]
@@ -4331,21 +6692,284 @@ mod tests {
                 }
             }
         });
-        let rows = merge_live_symbols(Some(&discovery), Some(&ready));
+        let rows = merge_live_symbols(Some(&discovery), Some(&ready), None, &BTreeSet::new());
         assert_eq!(1, rows.len());
         assert_eq!(true, rows[0]["discovered"]);
         assert_eq!("reg-x", rows[0]["registration_id"]);
         assert_eq!(true, rows[0]["snapshot_seen"]);
         assert_eq!(false, rows[0]["ready"]);
 
-        let discovery_only = merge_live_symbols(Some(&discovery), None);
+        let discovery_only = merge_live_symbols(Some(&discovery), None, None, &BTreeSet::new());
         assert_eq!(1, discovery_only.len());
         assert_eq!(Value::Null, discovery_only[0]["snapshot_seen"]);
 
-        let ready_only = merge_live_symbols(None, Some(&ready));
+        let ready_only = merge_live_symbols(None, Some(&ready), None, &BTreeSet::new());
         assert_eq!(1, ready_only.len());
         assert_eq!(false, ready_only[0]["discovered"]);
         assert_eq!(Value::Null, ready_only[0]["registration_id"]);
+    }
+
+    #[test]
+    fn live_symbols_merge_populates_subscribers_and_marks_synthetic_streams() {
+        let discovery = json!({
+            "symbols": {
+                "eurusd": {
+                    "state": "ready",
+                    "ready": true,
+                    "history_ready": true,
+                    "registration_id": "reg-eur",
+                    "symbol_id": 1,
+                },
+                "qqq-261216-690-p": {
+                    "state": "quarantined",
+                    "ready": false,
+                    "quarantined": true,
+                    "quarantine_reason": "feed semantic identity violated",
+                    "history_ready": true,
+                    "registration_id": "reg-qqq",
+                    "symbol_id": 145,
+                    "family": "qqq",
+                    "product": "option",
+                }
+            }
+        });
+        let ready = json!({
+            "symbols": {
+                "eurusd": {
+                    "ready": true,
+                    "history_ready": true,
+                    "synthetic": false,
+                    "snapshot_seen": true,
+                },
+                "qqq-261216-690-p": {
+                    "ready": false,
+                    "quarantined": true,
+                    "quarantine_reason": "feed semantic identity violated",
+                    "streams": 0,
+                    "subscribers": 0,
+                },
+                "!index": {
+                    "ready": false,
+                    "history_ready": false,
+                    "streams": 0,
+                    "subscribers": 0,
+                },
+                "!optionsymbol": {
+                    "ready": false,
+                    "streams": 0,
+                    "subscribers": 1,
+                },
+                "qqq": {
+                    "ready": false,
+                    "streams": 1,
+                    "subscribers": 2,
+                },
+                "usdjpy": {
+                    "ready": true,
+                    "synthetic": false,
+                    "history_ready": true,
+                    "symbol_id": 7,
+                    "streams": 2,
+                    "subscribers": 3,
+                }
+            }
+        });
+        let metrics = json!({
+            "symbols": {
+                "eurusd": { "synthetic": false, "streams": 4, "subscribers": 11 },
+                "usdjpy": { "synthetic": false, "streams": 9, "subscribers": 99 },
+                "qqq": { "synthetic": true, "streams": 5, "subscribers": 6 }
+            }
+        });
+        let synthetic_names = BTreeSet::from(["qqq".to_string()]);
+        let rows = merge_live_symbols(
+            Some(&discovery),
+            Some(&ready),
+            Some(&metrics),
+            &synthetic_names,
+        );
+        let by_symbol: BTreeMap<&str, &Value> = rows
+            .iter()
+            .map(|row| (row["symbol"].as_str().unwrap(), row))
+            .collect();
+        let eurusd = by_symbol["eurusd"];
+        assert_eq!(
+            11, eurusd["subscribers"],
+            "metrics fills ready-less subscribers"
+        );
+        assert_eq!(4, eurusd["streams"]);
+        assert_eq!(false, eurusd["synthetic"]);
+        assert_eq!(true, eurusd["tradable"]);
+        assert_eq!(true, eurusd["history_ready"]);
+        let usdjpy = by_symbol["usdjpy"];
+        assert_eq!(3, usdjpy["subscribers"], "ready values win over metrics");
+        assert_eq!(2, usdjpy["streams"]);
+        assert_eq!(false, usdjpy["synthetic"]);
+        let qqq = by_symbol["qqq"];
+        assert_eq!(true, qqq["synthetic"], "catalog derived name is pseudo");
+        assert_eq!(false, qqq["tradable"]);
+        assert_eq!(2, qqq["subscribers"]);
+        let index = by_symbol["!index"];
+        assert_eq!(true, index["synthetic"]);
+        assert_eq!(false, index["tradable"]);
+        assert_eq!(true, by_symbol["!optionsymbol"]["synthetic"]);
+        let quarantined = by_symbol["qqq-261216-690-p"];
+        assert_eq!(false, quarantined["history_ready"]);
+        assert_eq!(false, quarantined["synthetic"]);
+        assert_eq!(0, quarantined["subscribers"]);
+    }
+
+    #[test]
+    fn live_symbols_body_reports_quarantines_counters_and_partial_errors() {
+        let discovery = json!({
+            "enabled": true,
+            "connected": true,
+            "live": 1,
+            "quarantined_count": 1,
+            "feed_quarantined_count": 2,
+            "symbols": {
+                "eurusd": {
+                    "state": "ready",
+                    "ready": true,
+                    "history_ready": true,
+                    "registration_id": "reg-eur",
+                    "symbol_id": 1,
+                    "last_seen_ms": 1_950,
+                    "age_ms": 50,
+                }
+            },
+            "quarantined": [{
+                "ts_ms": 1_700,
+                "first_seen_ms": 1_000,
+                "registration_id": "reg-qqq",
+                "symbol": "qqq-261216-690-p",
+                "symbol_id": 145,
+                "family": "qqq",
+                "product": "option",
+                "reason": "feed start failed: TDengine unavailable",
+                "retryable": true,
+                "attempts": 3,
+                "next_retry_ms": 2_000
+            }],
+            "counters": {
+                "registered_total": 5,
+                "rejected_total": 1,
+                "parse_errors_total": 7,
+                "retry_attempts_total": 4,
+                "quarantine_recovered_total": 2
+            }
+        });
+        let metrics = json!({
+            "symbols": {
+                "eurusd": { "streams": 2, "subscribers": 5 }
+            }
+        });
+        let body = live_symbols_body(
+            Ok(&discovery),
+            Err("ready: timeout"),
+            Ok(&metrics),
+            &BTreeSet::new(),
+            2_000,
+        );
+        assert_eq!(true, body["reachable"]);
+        assert_eq!("ready: timeout", body["error"]);
+        let partial = body["partialErrors"].as_array().unwrap();
+        assert_eq!(1, partial.len());
+        assert_eq!("ready", partial[0]["source"]);
+        assert_eq!("ready: timeout", partial[0]["error"]);
+        let quarantined = body["quarantined"].as_array().unwrap();
+        assert_eq!(1, quarantined.len());
+        assert_eq!("qqq-261216-690-p", quarantined[0]["symbol"]);
+        assert_eq!(
+            "feed start failed: TDengine unavailable",
+            quarantined[0]["reason"]
+        );
+        assert_eq!(
+            "feed start failed: TDengine unavailable",
+            quarantined[0]["quarantine_reason"]
+        );
+        assert_eq!(3, quarantined[0]["quarantine_attempts"]);
+        assert_eq!(true, quarantined[0]["quarantine_retryable"]);
+        assert_eq!(1_000, quarantined[0]["age_ms"]);
+        assert_eq!(1, body["quarantinedCount"]);
+        assert_eq!(7, body["counters"]["parse_errors_total"]);
+        assert_eq!(1, body["counters"]["rejected_total"]);
+        assert_eq!(4, body["counters"]["retry_attempts_total"]);
+        assert_eq!(1, body["counters"]["quarantined_count"]);
+        assert_eq!(2, body["counters"]["feed_quarantined_count"]);
+        assert_eq!(2, body["summary"]["total"]);
+        assert_eq!(2, body["summary"]["tradable"]);
+        assert_eq!(5, body["summary"]["subscribers"]);
+
+        let ready = json!({
+            "ready": false,
+            "tasks_healthy": false,
+            "tasks": {
+                "history": { "running": false, "error": "tdengine down" }
+            },
+            "history": {
+                "enabled": true,
+                "ready": false,
+                "degraded": true,
+                "store_available": true,
+                "writer": {
+                    "blocked_windows": 2,
+                    "input_incomplete_symbols": 1,
+                    "seal_lag_exceeded": true,
+                    "max_seal_lag_ms": 1_500
+                },
+                "dropped_events": 9
+            },
+            "discovery": { "enabled": true, "transport_ready": false },
+            "symbols": {
+                "eurusd": { "ready": true, "history_ready": true, "synthetic": false },
+                "!index": { "ready": false, "synthetic": true },
+                "qqq": { "ready": false, "synthetic": false }
+            }
+        });
+        let synthetic_names = BTreeSet::from(["qqq".to_string()]);
+        let body = live_symbols_body(
+            Ok(&discovery),
+            Ok(&ready),
+            Err("metrics: timeout"),
+            &synthetic_names,
+            2_000,
+        );
+        assert_eq!("metrics: timeout", body["error"]);
+        let errors: Vec<(&str, &str)> = body["partialErrors"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|entry| {
+                (
+                    entry["source"].as_str().unwrap(),
+                    entry["error"].as_str().unwrap(),
+                )
+            })
+            .collect();
+        assert!(
+            errors.contains(&("metrics", "metrics: timeout")),
+            "{errors:?}"
+        );
+        assert!(
+            errors.contains(&("task", "history: tdengine down")),
+            "{errors:?}"
+        );
+        assert!(
+            errors.iter().any(|(source, message)| *source == "history"
+                && message.contains("2 blocked windows")
+                && message.contains("1 input-incomplete symbols")
+                && message.contains("seal lag 1500 ms")
+                && message.contains("9 dropped events")),
+            "{errors:?}"
+        );
+        assert!(
+            errors.contains(&("discovery", "discovery transport is disconnected")),
+            "{errors:?}"
+        );
+        assert_eq!(4, body["summary"]["total"]);
+        assert_eq!(2, body["summary"]["tradable"]);
+        assert_eq!(2, body["summary"]["synthetic"]);
     }
 
     fn app() -> Router {
@@ -4475,6 +7099,8 @@ mod tests {
 
         let (status, body) = get_json("/api/v1/backup-status?shard=fx-eu-01").await;
         assert_eq!(status, StatusCode::OK);
+        assert_eq!(body["kind"], "shard");
+        assert_eq!(body["name"], "fx-eu-01");
         assert_eq!(body["shard"], "fx-eu-01");
         assert_eq!(body["configured"], false);
         assert_eq!(body["status"], "not-configured");
@@ -4484,6 +7110,149 @@ mod tests {
                 .as_str()
                 .unwrap()
                 .contains("deploy/backup.yaml")
+        );
+        assert!(body["message"].as_str().unwrap().contains("quickstart"));
+
+        let (status, body) = get_json("/api/v1/backup-status?kind=shard&name=fx-eu-01").await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["kind"], "shard");
+        assert_eq!(body["name"], "fx-eu-01");
+
+        let (status, body) = get_json("/api/v1/backup-status?kind=shard&name=missing").await;
+        assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
+        assert_eq!(body["error"], "shard_not_found");
+        let (status, body) = get_json("/api/v1/backup-status?kind=not-a-kind&name=fx-eu-01").await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+        assert_eq!(body["error"], "backup_status_kind");
+        let (status, body) =
+            get_json("/api/v1/backup-status?kind=shard&name=fx-eu-01&shard=fx-eu-02").await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+        assert_eq!(body["error"], "backup_status_query");
+    }
+
+    #[tokio::test]
+    async fn backup_status_supports_ledgers_and_the_runbook() {
+        let store = Arc::new(Store::in_memory(true));
+        store
+            .mutate(|catalog| {
+                use crate::model::{LedgerService, OptionLedgerService, PerpLedgerService};
+                let spot: LedgerService = serde_json::from_value(json!({
+                    "name": "ledger-ha",
+                    "namespace": "match-eu-1",
+                    "spec": { "cell": "eu-1", "image": "matchengine-ledger:v1" }
+                }))
+                .unwrap();
+                catalog.ledger_services.insert(spot.name.clone(), spot);
+                let perp: PerpLedgerService = serde_json::from_value(json!({
+                    "name": "perp-btcusdt",
+                    "namespace": "match-eu-1",
+                    "spec": {
+                        "cell": "eu-1",
+                        "image": "matchengine-perp-ledger:v1",
+                        "spotLedger": "ledger-ha"
+                    }
+                }))
+                .unwrap();
+                catalog.perp_ledger_services.insert(perp.name.clone(), perp);
+                let options: OptionLedgerService = serde_json::from_value(json!({
+                    "name": "options-qqq",
+                    "namespace": "match-eu-1",
+                    "spec": {
+                        "cell": "eu-1",
+                        "image": "matchengine-options-ledger:v1",
+                        "spotLedger": "ledger-ha"
+                    }
+                }))
+                .unwrap();
+                catalog
+                    .option_ledger_services
+                    .insert(options.name.clone(), options);
+                Ok(())
+            })
+            .await
+            .unwrap();
+        let app = router(store);
+        for (kind, name) in [
+            ("ledger", "ledger-ha"),
+            ("perp-ledger", "perp-btcusdt"),
+            ("option-ledger", "options-qqq"),
+        ] {
+            let (status, body) = get_json_from(
+                app.clone(),
+                &format!("/api/v1/backup-status?kind={kind}&name={name}"),
+            )
+            .await;
+            assert_eq!(status, StatusCode::OK, "{kind}/{name}: {body}");
+            assert_eq!(body["kind"], kind);
+            assert_eq!(body["name"], name);
+            assert_eq!(body["shard"], name);
+            assert_eq!(body["configured"], false);
+            assert_eq!(body["status"], "not-configured");
+            assert_eq!(body["ok"], false);
+            assert!(
+                body["source"]
+                    .as_str()
+                    .unwrap()
+                    .ends_with(&format!("#{name}")),
+                "{body}"
+            );
+            let message = body["message"].as_str().unwrap();
+            assert!(message.contains("deploy/backup.yaml"), "{message}");
+            assert!(message.contains("quickstart"), "{message}");
+        }
+        for (kind, expected) in [
+            ("ledger", "ledger_service_not_found"),
+            ("perp-ledger", "perp_ledger_service_not_found"),
+            ("option-ledger", "option_ledger_service_not_found"),
+        ] {
+            let (status, body) = get_json_from(
+                app.clone(),
+                &format!("/api/v1/backup-status?kind={kind}&name=missing"),
+            )
+            .await;
+            assert_eq!(status, StatusCode::NOT_FOUND, "{kind}: {body}");
+            assert_eq!(body["error"], expected);
+        }
+
+        let response = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/v1/backup/runbook")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        assert!(
+            response
+                .headers()
+                .get(header::CONTENT_TYPE)
+                .unwrap()
+                .to_str()
+                .unwrap()
+                .starts_with("text/markdown")
+        );
+        let bytes = response.into_body().collect().await.unwrap().to_bytes();
+        let text = String::from_utf8_lossy(&bytes);
+        assert!(text.contains("backup-status"), "runbook body");
+
+        let response = app
+            .oneshot(
+                Request::builder()
+                    .uri("/api/v1/backup/runbook?doc=recovery")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let bytes = response.into_body().collect().await.unwrap().to_bytes();
+        let text = String::from_utf8_lossy(&bytes);
+        assert!(
+            text.to_ascii_lowercase().contains("backup"),
+            "recovery guide body"
         );
     }
 
@@ -4514,12 +7283,22 @@ mod tests {
         .await;
         assert_eq!(status, StatusCode::OK, "{body}");
         assert_eq!(body["marketDataService"]["spec"]["replicas"], 2);
-        let (status, body) = get_json_from(app, "/api/v1/market-data-services").await;
+        let (status, body) = get_json_from(app.clone(), "/api/v1/market-data-services").await;
         assert_eq!(status, StatusCode::OK);
         assert_eq!(body["items"][0]["name"], "eu-1-feeds");
         assert_eq!(body["items"][0]["namespace"], "match-eu-1");
         assert_eq!(body["items"][0]["sources"][0]["symbol"], "gbpusd");
         assert_eq!(body["items"][0]["sources"][0]["shard"], "fx-eu-01");
+        let (_, audit) = get_json_from(app, "/api/v1/audit?limit=50").await;
+        assert!(
+            audit["items"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|entry| entry["action"] == "create-market-data"
+                    && entry["target"] == "eu-1-feeds"),
+            "{audit}"
+        );
     }
 
     #[tokio::test]
@@ -4925,6 +7704,329 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn plans_default_to_live_observations_and_scenarios_stay_secondary() {
+        let app = app();
+        let (status, live) = get_json("/api/v1/shards/fx-eu-01/plan").await;
+        assert_eq!(status, StatusCode::OK, "{live}");
+        assert_eq!(live["observationSource"], "live");
+        assert_eq!(live["observationOrigin"], "catalog-status");
+        assert_eq!(live["live"], true);
+        assert!(live["scenario"].is_null());
+        assert_eq!(live["observation"]["shard"], "fx-eu-01");
+        let live_processes = live["observation"]["processes"].as_array().unwrap();
+        assert_eq!(live_processes.len(), 8);
+        assert!(
+            live_processes
+                .iter()
+                .all(|process| process["ready"] == false && process["bootstrapped"] == false),
+            "{live}"
+        );
+        assert_ne!(live["plan"]["phase"], "ready");
+
+        let (status, simulated) = get_json("/api/v1/shards/fx-eu-01/plan?scenario=ready").await;
+        assert_eq!(status, StatusCode::OK, "{simulated}");
+        assert_eq!(simulated["observationSource"], "simulated");
+        assert_eq!(simulated["observationOrigin"], "simulated");
+        assert_eq!(simulated["scenario"], "ready");
+        assert_eq!(simulated["live"], false);
+        assert_eq!(simulated["plan"]["phase"], "ready");
+
+        let (status, posted) = post_json_to(
+            app.clone(),
+            "/api/v1/shards/fx-eu-01/plan",
+            serde_json::json!({}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{posted}");
+        assert_eq!(posted["observationSource"], "live");
+        assert_eq!(posted["observationOrigin"], "catalog-status");
+
+        let catalog = Store::in_memory(true).snapshot();
+        let observation =
+            crate::reconcile::simulate(&catalog, "fx-eu-01", Scenario::Ready).unwrap();
+        let (status, explicit) = post_json_to(
+            app,
+            "/api/v1/shards/fx-eu-01/plan",
+            serde_json::json!({ "observation": observation }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{explicit}");
+        assert_eq!(explicit["observationSource"], "explicit");
+        assert_eq!(explicit["observationOrigin"], "explicit");
+        assert!(explicit["scenario"].is_null());
+    }
+
+    #[tokio::test]
+    async fn market_data_plan_counts_live_dynamic_symbols() {
+        let store = Arc::new(Store::in_memory(true));
+        let app = router(store.clone());
+        create_btc_market_data(app.clone()).await;
+        store
+            .mutate(|catalog| {
+                let service = catalog
+                    .market_data_services
+                    .get_mut("btc-marketdata")
+                    .unwrap();
+                service.spec.discovery.k8s = true;
+                service.status = crate::model::MarketDataServiceStatus {
+                    phase: crate::model::Phase::Degraded,
+                    replicas: 2,
+                    ready_replicas: 2,
+                    symbols: (0..148)
+                        .map(|index| crate::model::MarketDataSymbolStatus {
+                            name: format!("sym-{index}"),
+                            ready: index < 146,
+                            last_frame_age_ms: 1_000,
+                            subscribers: 1,
+                            ..Default::default()
+                        })
+                        .collect(),
+                    message: "feed not ready".to_string(),
+                    ..Default::default()
+                };
+                Ok(())
+            })
+            .await
+            .unwrap();
+
+        let (status, body) = get_json_from(
+            app.clone(),
+            "/api/v1/market-data-services/btc-marketdata/plan",
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["observationSource"], "live");
+        assert_eq!(body["observationOrigin"], "catalog-status");
+        assert!(body["scenario"].is_null());
+        assert_eq!(
+            body["observation"]["symbols"].as_array().unwrap().len(),
+            148
+        );
+        assert_eq!(body["plan"]["phase"], "blocked");
+        assert!(
+            body["plan"]["notes"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|note| note
+                    .as_str()
+                    .unwrap_or("")
+                    .contains("148 observed live symbols")),
+            "{body}"
+        );
+        let verify = body["plan"]["steps"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|step| step["action"] == "verify-feed")
+            .unwrap();
+        assert!(
+            verify["detail"].as_str().unwrap().contains("146/148"),
+            "{verify}"
+        );
+
+        let (status, simulated) = get_json_from(
+            app,
+            "/api/v1/market-data-services/btc-marketdata/plan?scenario=ready",
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{simulated}");
+        assert_eq!(simulated["observationSource"], "simulated");
+        assert_eq!(simulated["observationOrigin"], "simulated");
+        assert_eq!(
+            simulated["observation"]["symbols"]
+                .as_array()
+                .unwrap()
+                .len(),
+            148
+        );
+        assert_eq!(simulated["plan"]["phase"], "ready");
+        let verify = simulated["plan"]["steps"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|step| step["action"] == "verify-feed")
+            .unwrap();
+        assert!(
+            verify["detail"].as_str().unwrap().contains("148/148"),
+            "{verify}"
+        );
+    }
+
+    #[tokio::test]
+    async fn dry_run_shard_upgrade_returns_diffs_without_mutating_state() {
+        let store = Arc::new(Store::in_memory(true));
+        let app = router(store.clone());
+        let before_catalog = serde_json::to_value(store.snapshot()).unwrap();
+        let before_audit = store.snapshot().audit.len();
+        let (status, body) = post_json_to(
+            app.clone(),
+            "/api/v1/dry-run",
+            serde_json::json!({
+                "kind": "shard",
+                "name": "fx-eu-01",
+                "action": "upgrade",
+                "image": "registry.example.com/matchengine-raft@sha256:dryrun",
+                "release": { "wireVersion": 7, "snapshotVersion": 11, "mixedVersionSafe": false },
+                "livePlan": true
+            }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["dryRun"], true);
+        assert_eq!(body["applied"], false);
+        assert_eq!(body["valid"], true, "{body}");
+        assert_eq!(body["changed"], true);
+        assert_eq!(
+            body["targetImage"],
+            "registry.example.com/matchengine-raft@sha256:dryrun"
+        );
+        let catalog_changes = body["catalogDiff"]["changed"].as_array().unwrap();
+        assert_eq!(catalog_changes[0]["entity"], "shards/fx-eu-01");
+        assert!(
+            catalog_changes[0]["changes"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|change| {
+                    change["path"] == "spec.image"
+                        && change["after"] == "registry.example.com/matchengine-raft@sha256:dryrun"
+                })
+        );
+        let manifest_changes = body["manifestDiff"].as_array().unwrap();
+        assert!(
+            manifest_changes.iter().any(|change| {
+                change["key"] == "StatefulSet/fx-eu-01"
+                    && change["action"] == "changed"
+                    && change["changes"].as_array().is_some_and(|changes| {
+                        changes.iter().any(|item| {
+                            item["path"].as_str().is_some_and(|path| {
+                                path.contains("containers") && path.ends_with(".image")
+                            })
+                        })
+                    })
+            }),
+            "{manifest_changes:?}"
+        );
+        assert!(!body["rendered"].as_array().unwrap().is_empty());
+        assert_eq!(body["livePlan"]["observationSource"], "live");
+        assert_eq!(body["livePlan"]["observationOrigin"], "catalog-status");
+        assert_eq!(
+            body["livePlan"]["plan"]["targetImage"],
+            "registry.example.com/matchengine-raft@sha256:dryrun"
+        );
+        let after_catalog = serde_json::to_value(store.snapshot()).unwrap();
+        assert_eq!(before_catalog, after_catalog);
+        assert_eq!(store.snapshot().audit.len(), before_audit);
+
+        let (status, blocked) = post_json_to(
+            app,
+            "/api/v1/dry-run",
+            serde_json::json!({
+                "kind": "shard",
+                "name": "fx-eu-01",
+                "action": "upgrade",
+                "image": "registry.example.com/matchengine-raft@sha256:dryrun",
+                "release": { "wireVersion": 8, "snapshotVersion": 11, "mixedVersionSafe": false }
+            }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{blocked}");
+        assert_eq!(blocked["valid"], false);
+        assert!(
+            blocked["errors"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|error| error["code"] == "release_incompatible"),
+            "{blocked}"
+        );
+    }
+
+    #[tokio::test]
+    async fn dry_run_market_data_scale_validates_bounds_and_renders_diff() {
+        let store = Arc::new(Store::in_memory(true));
+        let app = router(store.clone());
+        create_btc_market_data(app.clone()).await;
+        let before = serde_json::to_value(store.snapshot()).unwrap();
+        let (status, body) = post_json_to(
+            app.clone(),
+            "/api/v1/dry-run",
+            serde_json::json!({
+                "kind": "market-data-service",
+                "name": "btc-marketdata",
+                "action": "scale",
+                "replicas": 3,
+                "minReplicas": 1,
+                "maxReplicas": 5
+            }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["valid"], true, "{body}");
+        assert_eq!(body["afterSpec"]["replicas"], 3);
+        assert_eq!(body["afterSpec"]["autoscaling"]["maxReplicas"], 5);
+        assert!(
+            body["manifestDiff"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|change| {
+                    change["key"] == "HorizontalPodAutoscaler/btc-marketdata"
+                        && change["action"] == "changed"
+                }),
+            "{body}"
+        );
+        assert_eq!(before, serde_json::to_value(store.snapshot()).unwrap());
+
+        let (status, invalid) = post_json_to(
+            app.clone(),
+            "/api/v1/dry-run",
+            serde_json::json!({
+                "kind": "market-data-service",
+                "name": "btc-marketdata",
+                "action": "scale",
+                "replicas": 4,
+                "maxReplicas": 2
+            }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{invalid}");
+        assert_eq!(invalid["valid"], false);
+        assert!(
+            invalid["errors"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|error| error["code"] == "invalid_replica_bounds"),
+            "{invalid}"
+        );
+        assert_eq!(before, serde_json::to_value(store.snapshot()).unwrap());
+
+        let (status, rollback) = post_json_to(
+            app,
+            "/api/v1/dry-run",
+            serde_json::json!({
+                "kind": "market-data-service",
+                "name": "btc-marketdata",
+                "action": "rollback"
+            }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{rollback}");
+        assert_eq!(rollback["valid"], false);
+        assert!(
+            rollback["errors"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|error| error["code"] == "previous_image_missing"),
+            "{rollback}"
+        );
+        assert_eq!(before, serde_json::to_value(store.snapshot()).unwrap());
+    }
+
+    #[tokio::test]
     async fn market_data_plan_get_and_post_return_steps_and_summary() {
         let app = app();
         create_btc_market_data(app.clone()).await;
@@ -5077,12 +8179,29 @@ mod tests {
             body["upgrade"]["shards"],
             serde_json::json!(["users-0", "users-1"])
         );
-        let (status, detail) = get_json_from(app, "/api/v1/order-systems/orders").await;
+        let (status, detail) = get_json_from(app.clone(), "/api/v1/order-systems/orders").await;
         assert_eq!(status, StatusCode::OK);
         assert_eq!(
             detail["orderSystem"]["spec"]["image"],
             "matchengine-order-system:arm64-v2"
         );
+        let (_, audit) = get_json_from(app.clone(), "/api/v1/audit?limit=50").await;
+        let actions: Vec<&str> = audit["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|entry| entry["action"].as_str())
+            .collect();
+        assert!(actions.contains(&"create-order-system"), "{audit}");
+        assert!(actions.contains(&"upgrade-order-system"), "{audit}");
+        let (status, noop) = post_json_to(
+            app,
+            "/api/v1/order-systems/orders/upgrade",
+            json!({"image": "matchengine-order-system:arm64-v2"}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{noop}");
+        assert_eq!(noop["upgrade"]["changed"], false);
     }
 
     #[tokio::test]
@@ -5109,9 +8228,25 @@ mod tests {
         assert_eq!(status, StatusCode::OK, "{body}");
         assert_eq!(body["paused"], false);
         assert_eq!(body["changed"], true);
-        let (status, detail) = get_json_from(app, "/api/v1/order-systems/orders").await;
+        let (status, detail) = get_json_from(app.clone(), "/api/v1/order-systems/orders").await;
         assert_eq!(status, StatusCode::OK);
         assert_eq!(detail["orderSystem"]["spec"]["paused"], false);
+        let (_, audit) = get_json_from(app, "/api/v1/audit?limit=50").await;
+        let actions: Vec<&str> = audit["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|entry| entry["action"].as_str())
+            .collect();
+        assert_eq!(
+            actions
+                .iter()
+                .filter(|action| **action == "pause-order-system")
+                .count(),
+            2,
+            "{audit}"
+        );
+        assert!(actions.contains(&"start-order-system"), "{audit}");
     }
 
     #[tokio::test]
@@ -5279,6 +8414,15 @@ mod tests {
         let app = app();
         create_trading_terminal(app.clone()).await;
 
+        let (status, error) = post_json_to(
+            app.clone(),
+            "/api/v1/trading-terminals/terminal/rollback",
+            json!({}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CONFLICT, "{error}");
+        assert_eq!(error["error"], "no_previous_image");
+
         let (status, body) = post_json_to(
             app.clone(),
             "/api/v1/trading-terminals/terminal/upgrade",
@@ -5323,7 +8467,8 @@ mod tests {
         assert_eq!(status, StatusCode::OK, "{body}");
         assert_eq!(body["upgrade"]["changed"], false);
 
-        let (status, detail) = get_json_from(app, "/api/v1/trading-terminals/terminal").await;
+        let (status, detail) =
+            get_json_from(app.clone(), "/api/v1/trading-terminals/terminal").await;
         assert_eq!(status, StatusCode::OK);
         assert_eq!(
             detail["tradingTerminal"]["spec"]["image"],
@@ -5332,6 +8477,43 @@ mod tests {
         assert_eq!(
             detail["tradingTerminal"]["spec"]["previousImage"],
             "registry.example.com/matchengine-trading-terminal:arm64-v5"
+        );
+        let (status, rolled) = post_json_to(
+            app.clone(),
+            "/api/v1/trading-terminals/terminal/rollback",
+            json!({}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{rolled}");
+        assert_eq!(
+            rolled["upgrade"]["image"],
+            "registry.example.com/matchengine-trading-terminal:arm64-v5"
+        );
+        assert_eq!(
+            rolled["upgrade"]["previousImage"],
+            "registry.example.com/matchengine-trading-terminal:arm64-v6"
+        );
+        let (_, detail) = get_json_from(app.clone(), "/api/v1/trading-terminals/terminal").await;
+        assert_eq!(
+            detail["tradingTerminal"]["spec"]["image"],
+            "registry.example.com/matchengine-trading-terminal:arm64-v5"
+        );
+        let (_, audit) = get_json_from(app, "/api/v1/audit?limit=50").await;
+        let actions: Vec<&str> = audit["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|entry| entry["action"].as_str())
+            .collect();
+        assert!(actions.contains(&"create-trading-terminal"), "{audit}");
+        assert!(actions.contains(&"rollback-trading-terminal"), "{audit}");
+        assert_eq!(
+            actions
+                .iter()
+                .filter(|action| **action == "upgrade-trading-terminal")
+                .count(),
+            2,
+            "{audit}"
         );
     }
 
@@ -5455,13 +8637,29 @@ mod tests {
 
     #[tokio::test]
     async fn shard_detail_includes_engine_console_links() {
+        // Without status there is no live leader; simulation is explicit via `?scenario=`.
         let (status, body) = get_json("/api/v1/shards/fx-eu-01").await;
         assert_eq!(status, StatusCode::OK);
+        assert_eq!(body["observationSource"], "live");
+        assert!(body["scenario"].is_null());
+        let live = body["engineConsoles"].as_array().unwrap();
+        assert_eq!(live.len(), 2);
+        assert!(
+            live.iter()
+                .all(|c| c["leader"] == false && c["pod"] == 0 && c["source"] == "live")
+        );
+
+        let (status, body) = get_json("/api/v1/shards/fx-eu-01?scenario=ready").await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body["observationSource"], "simulated");
+        assert_eq!(body["scenario"], "ready");
         let consoles = body["engineConsoles"].as_array().unwrap();
         assert_eq!(consoles.len(), 2);
         let eurusd = consoles.iter().find(|c| c["symbol"] == "eurusd").unwrap();
         assert_eq!(eurusd["pod"], 0);
+        assert_eq!(eurusd["podName"], "fx-eu-01-0");
         assert_eq!(eurusd["leader"], true);
+        assert_eq!(eurusd["source"], "simulated");
         assert_eq!(
             eurusd["url"],
             "http://fx-eu-01-0.fx-eu-01-headless.match-eu-1.svc.cluster.local:21001/console/"
@@ -5483,12 +8681,164 @@ mod tests {
         // Before bootstrap there is no leader; the link still points at a deterministic pod.
         let (status, body) = get_json("/api/v1/shards/fx-eu-01?scenario=fresh").await;
         assert_eq!(status, StatusCode::OK);
+        assert_eq!(body["observationSource"], "simulated");
         let consoles = body["engineConsoles"].as_array().unwrap();
         assert!(
             consoles
                 .iter()
                 .all(|c| c["leader"] == false && c["pod"] == 0)
         );
+    }
+
+    #[tokio::test]
+    async fn shard_detail_console_pod_matches_cr_status_leader() {
+        let store = Arc::new(Store::in_memory(true));
+        store
+            .mutate(|catalog| {
+                catalog.shards.get_mut("fx-eu-01").unwrap().status.symbols =
+                    vec![ShardSymbolStatus {
+                        name: "eurusd".to_string(),
+                        deployment_ref: "eurusd-g1".to_string(),
+                        generation: 1,
+                        slot: 0,
+                        http_port: 21001,
+                        leader_pod: Some("fx-eu-01-2".to_string()),
+                        leader_addr: Some(
+                            "fx-eu-01-2.fx-eu-01-headless.match-eu-1.svc.cluster.local:21001"
+                                .to_string(),
+                        ),
+                        ready: true,
+                        applied_index: Some(42),
+                        lag: Some(0),
+                        config_hash: "cfg-eurusd".to_string(),
+                    }];
+                // A conflicting deployment status must not override status.symbols.
+                catalog
+                    .deployments
+                    .get_mut("eurusd-g1")
+                    .unwrap()
+                    .status
+                    .leader_pod = Some("fx-eu-01-1".to_string());
+                catalog
+                    .deployments
+                    .get_mut("gbpusd-g1")
+                    .unwrap()
+                    .status
+                    .leader_pod = Some("fx-eu-01-3".to_string());
+                catalog
+                    .deployments
+                    .get_mut("gbpusd-g1")
+                    .unwrap()
+                    .status
+                    .leader_addr = Some(
+                    "fx-eu-01-3.fx-eu-01-headless.match-eu-1.svc.cluster.local:21002".to_string(),
+                );
+                catalog
+                    .deployments
+                    .get_mut("gbpusd-g1")
+                    .unwrap()
+                    .status
+                    .ready = true;
+                Ok(())
+            })
+            .await
+            .unwrap();
+        let app = router(store);
+        let (status, body) = get_json_from(app.clone(), "/api/v1/shards/fx-eu-01").await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["observationSource"], "live");
+        assert!(body["scenario"].is_null());
+
+        let consoles = body["engineConsoles"].as_array().unwrap();
+        let eurusd = consoles.iter().find(|c| c["symbol"] == "eurusd").unwrap();
+        assert_eq!(eurusd["pod"], 2);
+        assert_eq!(eurusd["podName"], "fx-eu-01-2");
+        assert_eq!(eurusd["leader"], true);
+        assert_eq!(eurusd["ready"], true);
+        assert_eq!(eurusd["source"], "live");
+        assert_eq!(
+            eurusd["leaderAddr"],
+            "fx-eu-01-2.fx-eu-01-headless.match-eu-1.svc.cluster.local:21001"
+        );
+        assert_eq!(
+            eurusd["url"],
+            "http://fx-eu-01-2.fx-eu-01-headless.match-eu-1.svc.cluster.local:21001/console/"
+        );
+        assert_eq!(
+            eurusd["proxyUrl"],
+            "/api/v1/shards/fx-eu-01/processes/eurusd/pods/2/console/"
+        );
+        let gbpusd = consoles.iter().find(|c| c["symbol"] == "gbpusd").unwrap();
+        assert_eq!(gbpusd["pod"], 3);
+        assert_eq!(gbpusd["podName"], "fx-eu-01-3");
+        assert_eq!(gbpusd["leader"], true);
+        assert_eq!(
+            gbpusd["proxyUrl"],
+            "/api/v1/shards/fx-eu-01/processes/gbpusd/pods/3/console/"
+        );
+        let processes = body["observation"]["processes"].as_array().unwrap();
+        let leaders: Vec<&Value> = processes
+            .iter()
+            .filter(|process| process["leader"] == true)
+            .collect();
+        assert_eq!(leaders.len(), 2);
+        let eurusd_row = leaders.iter().find(|p| p["symbol"] == "eurusd").unwrap();
+        assert_eq!(eurusd_row["pod"], 2);
+        assert_eq!(eurusd_row["ready"], true);
+        assert_eq!(eurusd_row["configHash"], "cfg-eurusd");
+        assert_eq!(eurusd_row["appliedIndex"], 42);
+        let gbpusd_row = leaders.iter().find(|p| p["symbol"] == "gbpusd").unwrap();
+        assert_eq!(gbpusd_row["pod"], 3);
+        assert_eq!(gbpusd_row["ready"], true);
+
+        // Explicit simulation stays opt-in in the same store.
+        let (status, demo) = get_json_from(app, "/api/v1/shards/fx-eu-01?scenario=fresh").await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(demo["observationSource"], "simulated");
+        assert_eq!(demo["scenario"], "fresh");
+        assert!(
+            demo["engineConsoles"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .all(|c| c["leader"] == false && c["pod"] == 0 && c["source"] == "simulated")
+        );
+    }
+
+    #[tokio::test]
+    async fn shard_detail_leader_falls_back_to_route_status_address() {
+        let store = Arc::new(Store::in_memory(true));
+        store
+            .mutate(|catalog| {
+                catalog.routes.get_mut("eurusd").unwrap().status.leader_addr = Some(
+                    "fx-eu-01-1.fx-eu-01-headless.match-eu-1.svc.cluster.local:21001".to_string(),
+                );
+                Ok(())
+            })
+            .await
+            .unwrap();
+        let (_, body) = get_json_from(router(store), "/api/v1/shards/fx-eu-01").await;
+        assert_eq!(body["observationSource"], "live");
+        let eurusd = body["engineConsoles"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|c| c["symbol"] == "eurusd")
+            .unwrap();
+        assert_eq!(eurusd["pod"], 1);
+        assert_eq!(eurusd["podName"], "fx-eu-01-1");
+        assert_eq!(eurusd["leader"], true);
+        assert_eq!(
+            eurusd["leaderAddr"],
+            "fx-eu-01-1.fx-eu-01-headless.match-eu-1.svc.cluster.local:21001"
+        );
+        let leader = body["observation"]["processes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|process| process["symbol"] == "eurusd" && process["leader"] == true)
+            .unwrap();
+        assert_eq!(leader["pod"], 1);
     }
 
     #[tokio::test]
@@ -5636,14 +8986,353 @@ mod tests {
                 r#"<link href="{base}/app.css"><script src="{base}/app.js"></script><a href="{base}/health">health</a>"#
             )
         );
-        let js = br#"fetch("/console/api/node"); fetch("/console/api/cluster"); fetch("/events");"#;
+        let js = br#"fetch("/console/api/node"); fetch("/console/api/cluster"); fetch("/events"); fetch('/console/api/lookup?key=1'); fetch(`/console/api/ledger/order?${params.toString()}`); fetch("api/summary"); fetch('./api/foo'); fetch("/health");"#;
         let rewritten = String::from_utf8(rewrite_console_body(js, base)).unwrap();
         assert_eq!(
             rewritten,
             format!(
-                r#"fetch("{base}/api/node"); fetch("{base}/api/cluster"); fetch("{base}/events");"#
+                r#"fetch("{base}/api/node"); fetch("{base}/api/cluster"); fetch("{base}/events"); fetch('{base}/api/lookup?key=1'); fetch(`{base}/api/ledger/order?${{params.toString()}}`); fetch("{base}/api/summary"); fetch('{base}/api/foo'); fetch("{base}/health");"#
             )
         );
+        assert!(!rewritten.contains("\"/console/"));
+        assert!(!rewritten.contains("'/console/"));
+        assert!(!rewritten.contains("`/console/"));
+    }
+
+    const SPOT_CONSOLE_HTML: &str = include_str!("../../ledger/web/console/index.html");
+    const SPOT_CONSOLE_JS: &str = include_str!("../../ledger/web/console/app.js");
+    const LITE_CONSOLE_HTML: &str = include_str!("../../ledger/web/console-lite/index.html");
+    const LITE_CONSOLE_JS: &str = include_str!("../../ledger/web/console-lite/app.js");
+
+    async fn mock_console_echo(request: axum::extract::Request) -> Json<Value> {
+        let method = request.method().to_string();
+        let path = request.uri().path().to_string();
+        let query = request.uri().query().unwrap_or("").to_string();
+        let action = request
+            .headers()
+            .get("x-console-action")
+            .and_then(|value| value.to_str().ok())
+            .unwrap_or("")
+            .to_string();
+        let body = axum::body::to_bytes(request.into_body(), 1024 * 1024)
+            .await
+            .unwrap_or_default();
+        Json(json!({
+            "mock": true,
+            "method": method,
+            "path": path,
+            "query": query,
+            "xConsoleAction": action,
+            "body": String::from_utf8_lossy(&body),
+        }))
+    }
+
+    async fn spawn_mock_console(html: &'static str, js: &'static str) -> std::net::SocketAddr {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let app =
+            Router::new()
+                .route(
+                    "/console/",
+                    get(move || async move {
+                        ([(header::CONTENT_TYPE, "text/html; charset=utf-8")], html)
+                    }),
+                )
+                .route(
+                    "/console/app.js",
+                    get(move || async move {
+                        (
+                            [(header::CONTENT_TYPE, "text/javascript; charset=utf-8")],
+                            js,
+                        )
+                    }),
+                )
+                .route("/console/app.css", get(|| async { "/* mock */" }))
+                .route("/health", get(|| async { "ok\n" }))
+                .fallback(any(mock_console_echo));
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+        addr
+    }
+
+    async fn request_text(
+        app: Router,
+        method: &str,
+        uri: &str,
+        headers: &[(&str, &str)],
+        body: &str,
+    ) -> (StatusCode, String) {
+        let mut builder = Request::builder().method(method).uri(uri);
+        for (name, value) in headers {
+            builder = builder.header(*name, *value);
+        }
+        let response = app
+            .oneshot(builder.body(Body::from(body.to_string())).unwrap())
+            .await
+            .unwrap();
+        let status = response.status();
+        let bytes = response.into_body().collect().await.unwrap().to_bytes();
+        (status, String::from_utf8_lossy(&bytes).into_owned())
+    }
+
+    async fn store_with_console_services() -> Arc<Store> {
+        let store = Arc::new(Store::in_memory(true));
+        store
+            .mutate(|catalog| {
+                use crate::model::{LedgerService, OptionLedgerService, PerpLedgerService};
+                let spot: LedgerService = serde_json::from_value(json!({
+                    "name": "ledger-ha",
+                    "namespace": "match-eu-1",
+                    "spec": {
+                        "cell": "eu-1",
+                        "image": "matchengine-ledger:arm64-v40",
+                        "replicas": 3,
+                        "storage": { "className": "local-path", "size": "1Gi" },
+                        "apiPort": 7100,
+                        "instancePrefix": "ledger",
+                        "targets": [],
+                        "workers": { "ingestor": false, "dispatcher": false }
+                    }
+                }))
+                .unwrap();
+                catalog.ledger_services.insert(spot.name.clone(), spot);
+                let perp: PerpLedgerService = serde_json::from_value(json!({
+                    "name": "perp-btcusdt",
+                    "namespace": "match-eu-1",
+                    "spec": {
+                        "cell": "eu-1",
+                        "image": "matchengine-perp-ledger:mvp-v1",
+                        "replicas": 1,
+                        "storage": { "className": "local-path", "size": "1Gi" },
+                        "apiPort": 7200,
+                        "instancePrefix": "perp",
+                        "spotLedger": "ledger-ha",
+                        "escrowUser": 18446744073709551615u64,
+                        "asset": "USDT",
+                        "walSync": false,
+                        "markets": [{
+                            "symbol": "btcusdt",
+                            "target": 1,
+                            "instrument": 1,
+                            "maxLeverage": 20,
+                            "takerFee": "0.0004"
+                        }],
+                        "workers": {
+                            "dispatcher": true,
+                            "ingestor": true,
+                            "bridge": true,
+                            "pollMs": 100,
+                            "pageLimit": 128,
+                            "startAtOldest": true
+                        }
+                    }
+                }))
+                .unwrap();
+                catalog.perp_ledger_services.insert(perp.name.clone(), perp);
+                let options: OptionLedgerService = serde_json::from_value(json!({
+                    "name": "options-qqq",
+                    "namespace": "match-eu-1",
+                    "spec": {
+                        "cell": "eu-1",
+                        "image": "matchengine-options-ledger:v1",
+                        "replicas": 1,
+                        "storage": { "className": "local-path", "size": "1Gi" },
+                        "apiPort": 7400,
+                        "instancePrefix": "options",
+                        "spotLedger": "ledger-ha",
+                        "escrowUser": 18446744073709551615u64,
+                        "asset": "USD",
+                        "walSync": false,
+                        "riskPolicy": "qqq-policy",
+                        "contracts": [{
+                            "contract": 1,
+                            "target": 31,
+                            "series": "qqq-261225-500-c",
+                            "engineId": 1
+                        }],
+                        "workers": {
+                            "dispatcher": true,
+                            "ingestor": true,
+                            "bridge": true,
+                            "expiry": true,
+                            "risk": true,
+                            "pollMs": 100,
+                            "pageLimit": 128,
+                            "riskIntervalMs": 1000,
+                            "riskMaxDecisions": 8
+                        }
+                    }
+                }))
+                .unwrap();
+                catalog
+                    .option_ledger_services
+                    .insert(options.name.clone(), options);
+                Ok(())
+            })
+            .await
+            .unwrap();
+        store
+    }
+
+    async fn console_proxy_for(upstream: std::net::SocketAddr) -> Router {
+        let store = store_with_console_services().await;
+        router_with_options(
+            store,
+            ConsoleOptions {
+                host: None,
+                ledger_host: Some("127.0.0.1".to_string()),
+                ledger_port: Some(upstream.port()),
+            },
+        )
+    }
+
+    #[tokio::test]
+    async fn console_proxy_rewrites_spot_console_urls_and_forwards_order_search() {
+        let upstream = spawn_mock_console(SPOT_CONSOLE_HTML, SPOT_CONSOLE_JS).await;
+        let app = console_proxy_for(upstream).await;
+        let base = "/api/v1/ledger-services/ledger-ha/console";
+
+        for suffix in ["", "/"] {
+            let (status, html) =
+                request_text(app.clone(), "GET", &format!("{base}{suffix}"), &[], "").await;
+            assert_eq!(status, StatusCode::OK, "{html}");
+            assert!(
+                html.contains(&format!(r#"href="{base}/app.css""#)),
+                "{html}"
+            );
+            assert!(html.contains(&format!(r#"src="{base}/app.js""#)), "{html}");
+        }
+
+        let (status, js) =
+            request_text(app.clone(), "GET", &format!("{base}/app.js"), &[], "").await;
+        assert_eq!(status, StatusCode::OK);
+        for needle in [
+            format!(r#"fetchJSON("{base}/api/node")"#),
+            format!(r#"fetchJSON("{base}/api/cluster")"#),
+            format!(r#"fetchJSON("{base}/api/ledger")"#),
+            format!(r#"fetchJSON("{base}/api/actions")"#),
+            format!(r#"fetchJSON(`{base}/api/ledger/order?${{params.toString()}}`)"#),
+            format!(r#""{base}/api/ledger/rebind""#),
+            format!(r#""{base}/api/actions/transfer-leader""#),
+        ] {
+            assert!(js.contains(&needle), "missing {needle} in rewritten app.js");
+        }
+        for raw in ["\"/console/", "'/console/", "`/console/"] {
+            assert!(!js.contains(raw), "unrewritten URL prefix {raw}");
+        }
+
+        // The URL form used by the Orders tab search now reaches the upstream
+        // console through the manager proxy with its query intact.
+        let (status, search) = get_json_from(
+            app.clone(),
+            &format!("{base}/api/ledger/order?target=1&sequence=131694"),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{search}");
+        assert_eq!(search["path"], "/console/api/ledger/order");
+        assert_eq!(search["query"], "target=1&sequence=131694");
+        assert_eq!(search["method"], "GET");
+
+        for path in [
+            "api/node",
+            "api/cluster",
+            "api/ledger",
+            "api/actions",
+            "api/ledger/order?target=1&sequence=7",
+        ] {
+            let (status, body) = get_json_from(app.clone(), &format!("{base}/{path}")).await;
+            assert_eq!(status, StatusCode::OK, "{path}: {body}");
+            assert_eq!(
+                body["path"].as_str().unwrap(),
+                format!("/console/{}", path.split('?').next().unwrap())
+            );
+            assert_eq!(body["method"], "GET");
+        }
+        for path in [
+            "api/actions/transfer-leader",
+            "api/actions/snapshot",
+            "api/actions/purge-log",
+            "api/ledger/rebind",
+            "api/ledger/cancel-intent",
+            "api/ledger/target-status",
+            "api/ledger/prune-quarantined",
+        ] {
+            let (status, text) = request_text(
+                app.clone(),
+                "POST",
+                &format!("{base}/{path}"),
+                &[
+                    ("content-type", "application/json"),
+                    ("x-console-action", "1"),
+                ],
+                "{}",
+            )
+            .await;
+            assert_eq!(status, StatusCode::OK, "{path}: {text}");
+            let body: Value = serde_json::from_str(&text).unwrap();
+            assert_eq!(body["path"].as_str().unwrap(), format!("/console/{path}"));
+            assert_eq!(body["method"], "POST");
+            assert_eq!(body["xConsoleAction"], "1");
+            assert_eq!(body["body"], "{}");
+        }
+        let (status, health) = request_text(app, "GET", &format!("{base}/health"), &[], "").await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(health, "ok\n");
+    }
+
+    #[tokio::test]
+    async fn console_proxy_rewrites_lite_console_urls_and_forwards_lookup_for_perp_and_options() {
+        let upstream = spawn_mock_console(LITE_CONSOLE_HTML, LITE_CONSOLE_JS).await;
+        for base in [
+            "/api/v1/perp-ledger-services/perp-btcusdt/console",
+            "/api/v1/option-ledger-services/options-qqq/console",
+        ] {
+            let app = console_proxy_for(upstream).await;
+            let (status, html) =
+                request_text(app.clone(), "GET", &format!("{base}/"), &[], "").await;
+            assert_eq!(status, StatusCode::OK, "{html}");
+            assert!(
+                html.contains(&format!(r#"href="{base}/app.css""#)),
+                "{html}"
+            );
+            assert!(html.contains(&format!(r#"src="{base}/app.js""#)), "{html}");
+
+            let (status, js) =
+                request_text(app.clone(), "GET", &format!("{base}/app.js"), &[], "").await;
+            assert_eq!(status, StatusCode::OK);
+            assert!(
+                js.contains(&format!(r#"fetchJSON("{base}/api/summary")"#)),
+                "summary URL not rewritten for {base}"
+            );
+            assert!(
+                js.contains(&format!(
+                    r#"fetchJSON(`{base}/api/lookup?key=${{encodeURIComponent(key)}}`)"#
+                )),
+                "lookup URL not rewritten for {base}"
+            );
+            for raw in ["\"/console/", "'/console/", "`/console/"] {
+                assert!(!js.contains(raw), "unrewritten URL prefix {raw} for {base}");
+            }
+
+            let (status, summary) =
+                get_json_from(app.clone(), &format!("{base}/api/summary")).await;
+            assert_eq!(status, StatusCode::OK, "{summary}");
+            assert_eq!(summary["path"], "/console/api/summary");
+            assert_eq!(summary["method"], "GET");
+
+            for (encoded, raw) in [
+                ("order%3A1", "order:1"),
+                ("positions%3A1", "positions:1"),
+                ("account%3A1%3AUSD", "account:1:USD"),
+            ] {
+                let (status, lookup) =
+                    get_json_from(app.clone(), &format!("{base}/api/lookup?key={encoded}")).await;
+                assert_eq!(status, StatusCode::OK, "{raw}: {lookup}");
+                assert_eq!(lookup["path"], "/console/api/lookup");
+                assert_eq!(lookup["query"].as_str().unwrap(), format!("key={encoded}"));
+            }
+        }
     }
 
     #[tokio::test]
@@ -6245,7 +9934,37 @@ mod tests {
     #[tokio::test]
     async fn drop_endpoint_defaults_to_retaining_storage() {
         let store = Arc::new(Store::in_memory(true));
+        store
+            .mutate(|catalog| {
+                catalog
+                    .shards
+                    .get_mut("fx-eu-02")
+                    .unwrap()
+                    .spec
+                    .packing
+                    .mode = crate::model::PackingMode::Supervisor;
+                Ok(())
+            })
+            .await
+            .unwrap();
         let app = router(store);
+        let (status, manifest) = get_json_from(
+            app.clone(),
+            "/api/v1/shards/fx-eu-02/manifests?profile=local",
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{manifest}");
+        let kinds: Vec<&str> = manifest["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|item| item["kind"].as_str().unwrap())
+            .collect();
+        assert_eq!(
+            kinds,
+            vec!["ConfigMap", "PodDisruptionBudget", "NetworkPolicy"]
+        );
+
         let (status, body) =
             post_json_to(app.clone(), "/api/v1/shards/fx-eu-02/drop", json!({})).await;
         assert_eq!(status, StatusCode::OK, "{body}");
@@ -6254,6 +9973,21 @@ mod tests {
         assert_eq!(drop["retainStorage"], true);
         assert_eq!(drop["mode"], "reserved");
         assert_eq!(drop["removedDeployments"].as_array().unwrap().len(), 0);
+        assert!(
+            drop["pvcs"].as_array().unwrap().is_empty(),
+            "reserved drop must not report materialized PVCs: {drop}"
+        );
+        assert!(
+            !drop["steps"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|step| matches!(
+                    step["action"].as_str(),
+                    Some("keep-storage" | "delete-storage" | "prune-workload")
+                )),
+            "reserved drop must not emit workload/storage steps: {drop}"
+        );
 
         let (status, list) = get_json_from(app.clone(), "/api/v1/shards").await;
         assert_eq!(status, StatusCode::OK);
@@ -6436,6 +10170,15 @@ mod tests {
         .await;
         assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
 
+        let (status, error) = post_json_to(
+            app.clone(),
+            "/api/v1/ledger-services/ledger-ha/rollback",
+            json!({}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CONFLICT, "{error}");
+        assert_eq!(error["error"], "no_previous_image");
+
         let (status, body) = post_json_to(
             app.clone(),
             "/api/v1/ledger-services/ledger-ha/upgrade",
@@ -6444,7 +10187,15 @@ mod tests {
         .await;
         assert_eq!(status, StatusCode::OK, "{body}");
         assert_eq!(body["previousImage"], "matchengine-ledger:arm64-v10");
-        let (_, detail) = get_json_from(app, "/api/v1/ledger-services/ledger-ha").await;
+        let (status, noop) = post_json_to(
+            app.clone(),
+            "/api/v1/ledger-services/ledger-ha/upgrade",
+            json!({ "image": "matchengine-ledger:arm64-v11" }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{noop}");
+        assert_eq!(noop["changed"], false);
+        let (_, detail) = get_json_from(app.clone(), "/api/v1/ledger-services/ledger-ha").await;
         assert_eq!(
             detail["ledgerService"]["spec"]["image"],
             "matchengine-ledger:arm64-v11"
@@ -6452,6 +10203,48 @@ mod tests {
         assert_eq!(
             detail["ledgerService"]["status"]["previousImage"],
             "matchengine-ledger:arm64-v10"
+        );
+        let (status, rolled) = post_json_to(
+            app.clone(),
+            "/api/v1/ledger-services/ledger-ha/rollback",
+            json!({}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{rolled}");
+        assert_eq!(rolled["image"], "matchengine-ledger:arm64-v10");
+        assert_eq!(rolled["previousImage"], "matchengine-ledger:arm64-v11");
+        let (_, detail) = get_json_from(app.clone(), "/api/v1/ledger-services/ledger-ha").await;
+        assert_eq!(
+            detail["ledgerService"]["spec"]["image"],
+            "matchengine-ledger:arm64-v10"
+        );
+        let (_, audit) = get_json_from(app, "/api/v1/audit?limit=50").await;
+        let actions: Vec<&str> = audit["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|entry| entry["action"].as_str())
+            .collect();
+        assert!(actions.contains(&"create-ledger-service"), "{audit}");
+        assert!(actions.contains(&"scale-ledger-service"), "{audit}");
+        assert!(actions.contains(&"rollback-ledger-service"), "{audit}");
+        assert_eq!(
+            actions
+                .iter()
+                .filter(|action| **action == "upgrade-ledger-service")
+                .count(),
+            2,
+            "{audit}"
+        );
+        let created = audit["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|entry| entry["action"] == "create-ledger-service")
+            .unwrap();
+        assert_eq!(
+            created["diff"]["added"][0]["entity"],
+            "ledgerServices/ledger-ha"
         );
     }
 
@@ -6851,6 +10644,62 @@ mod tests {
                 .image,
             "matchengine-options-ledger:v1"
         );
+        let (status, noop) = post_json_to(
+            app.clone(),
+            "/api/v1/option-ledger-services/options-qqq/upgrade",
+            json!({ "image": "matchengine-options-ledger:v1" }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{noop}");
+        assert_eq!(noop["changed"], false);
+
+        let mut update = created["optionLedgerService"].clone();
+        update["spec"]["image"] = json!("matchengine-options-ledger:v1b");
+        update["spec"]["paused"] = json!(true);
+        let (status, updated) = put_json_to(
+            app.clone(),
+            "/api/v1/option-ledger-services/options-qqq",
+            update,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{updated}");
+        let response = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("DELETE")
+                    .uri("/api/v1/option-ledger-services/options-qqq?confirm=options-qqq&acknowledgeBackup=true")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let (_, audit) = get_json_from(app, "/api/v1/audit?limit=100").await;
+        let actions: Vec<&str> = audit["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|entry| entry["action"].as_str())
+            .collect();
+        for expected in [
+            "create-option-ledger-service",
+            "update-option-ledger-service",
+            "scale-option-ledger-service",
+            "upgrade-option-ledger-service",
+            "rollback-option-ledger-service",
+            "delete-option-ledger-service",
+        ] {
+            assert!(actions.contains(&expected), "missing {expected}: {audit}");
+        }
+        assert_eq!(
+            actions
+                .iter()
+                .filter(|action| **action == "upgrade-option-ledger-service")
+                .count(),
+            2,
+            "{audit}"
+        );
     }
 
     #[tokio::test]
@@ -6978,6 +10827,15 @@ mod tests {
         assert_eq!(instruments[0]["base"], "BTC");
         assert_eq!(instruments[0]["quote"], "USDT");
 
+        let (status, error) = post_json_to(
+            app.clone(),
+            "/api/v1/perp-ledger-services/perp-btcusdt/rollback",
+            json!({}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CONFLICT, "{error}");
+        assert_eq!(error["error"], "no_previous_image");
+
         let (status, body) = post_json_to(
             app.clone(),
             "/api/v1/perp-ledger-services/perp-btcusdt/upgrade",
@@ -6986,10 +10844,51 @@ mod tests {
         .await;
         assert_eq!(status, StatusCode::OK, "{body}");
         assert_eq!(body["previousImage"], "matchengine-perp-ledger:mvp-v1");
-        let (_, detail) = get_json_from(app, "/api/v1/perp-ledger-services/perp-btcusdt").await;
+        let (status, noop) = post_json_to(
+            app.clone(),
+            "/api/v1/perp-ledger-services/perp-btcusdt/upgrade",
+            json!({ "image": "matchengine-perp-ledger:mvp-v2" }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{noop}");
+        assert_eq!(noop["changed"], false);
+        let (_, detail) =
+            get_json_from(app.clone(), "/api/v1/perp-ledger-services/perp-btcusdt").await;
         assert_eq!(
             detail["perpLedgerService"]["status"]["previousImage"],
             "matchengine-perp-ledger:mvp-v1"
+        );
+        let (status, rolled) = post_json_to(
+            app.clone(),
+            "/api/v1/perp-ledger-services/perp-btcusdt/rollback",
+            json!({}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{rolled}");
+        assert_eq!(rolled["image"], "matchengine-perp-ledger:mvp-v1");
+        assert_eq!(rolled["previousImage"], "matchengine-perp-ledger:mvp-v2");
+        let (_, detail) =
+            get_json_from(app.clone(), "/api/v1/perp-ledger-services/perp-btcusdt").await;
+        assert_eq!(
+            detail["perpLedgerService"]["spec"]["image"],
+            "matchengine-perp-ledger:mvp-v1"
+        );
+        let (_, audit) = get_json_from(app, "/api/v1/audit?limit=50").await;
+        let actions: Vec<&str> = audit["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|entry| entry["action"].as_str())
+            .collect();
+        assert!(actions.contains(&"create-perp-ledger-service"), "{audit}");
+        assert!(actions.contains(&"rollback-perp-ledger-service"), "{audit}");
+        assert_eq!(
+            actions
+                .iter()
+                .filter(|action| **action == "upgrade-perp-ledger-service")
+                .count(),
+            2,
+            "{audit}"
         );
     }
 
@@ -7024,5 +10923,709 @@ mod tests {
             .body(Body::empty())
             .unwrap();
         assert!(origin_allowed(&cli));
+    }
+
+    #[tokio::test]
+    async fn audit_log_is_durable_filterable_paginated_and_exportable() {
+        let dir = std::env::temp_dir().join(format!(
+            "k8s-control-plane-api-audit-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let catalog_path = dir.join("catalog.json");
+        let audit_path = dir.join("audit.jsonl");
+        let store = Arc::new(
+            Store::open_with_audit(Some(catalog_path.clone()), true, Some(audit_path.clone()))
+                .unwrap(),
+        );
+        let app = router(store.clone());
+        let mut bundle = crate::bundle::demo_bundles().remove(0);
+        bundle.symbols[0].spec.owner = "audit-alice".to_string();
+        let shard_name = bundle.shard.name.clone();
+        let symbol_name = bundle.symbols[0].name.clone();
+        let headers = [
+            ("content-type", "application/json"),
+            ("x-request-id", "trace-audit-full-1"),
+            ("x-actor", "alice"),
+            ("x-audit-reason", "ticket OPS-77 rotation"),
+            ("x-operation-id", "op-77"),
+            ("x-approval-id", "CHG-77"),
+        ];
+        let (status, text) = request_text(
+            app.clone(),
+            "POST",
+            "/api/v1/bundles",
+            &headers,
+            &serde_json::to_string(&bundle).unwrap(),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{text}");
+        let (status, text) = request_text(
+            app.clone(),
+            "POST",
+            "/api/v1/shards/fx-eu-01/simulate?scenario=ready",
+            &[
+                ("content-type", "application/json"),
+                ("x-request-id", "trace-audit-full-2"),
+                ("x-actor", "bob"),
+            ],
+            "{}",
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{text}");
+
+        let (status, filtered) =
+            get_json_from(app.clone(), "/api/v1/audit?requestId=trace-audit-full-1").await;
+        assert_eq!(status, StatusCode::OK, "{filtered}");
+        assert_eq!(filtered["persistent"], true);
+        assert_eq!(filtered["total"], 1);
+        let entry = &filtered["items"][0];
+        assert_eq!(entry["action"], "upsert-bundle");
+        assert_eq!(entry["target"], shard_name);
+        assert_eq!(entry["actor"], "alice");
+        assert_eq!(entry["source"], "manager");
+        assert_eq!(entry["requestId"], "trace-audit-full-1");
+        assert_eq!(entry["reason"], "ticket OPS-77 rotation");
+        assert_eq!(entry["operationId"], "op-77");
+        assert_eq!(entry["approvalId"], "CHG-77");
+        assert!(entry["atMs"].as_u64().unwrap() > 0);
+        let changes = entry["diff"]["changed"].as_array().unwrap();
+        let symbol_entity = format!("symbols/{symbol_name}");
+        assert!(
+            changes.iter().any(|change| {
+                change["entity"] == symbol_entity
+                    && change["changes"].as_array().is_some_and(|fields| {
+                        fields.iter().any(|field| {
+                            field["path"] == "spec.owner"
+                                && field["before"] == "fx-team"
+                                && field["after"] == "audit-alice"
+                        })
+                    })
+            }),
+            "missing symbol owner diff: {entry}"
+        );
+        assert_eq!(entry["before"][&symbol_entity]["spec"]["owner"], "fx-team");
+        assert_eq!(
+            entry["after"][&symbol_entity]["spec"]["owner"],
+            "audit-alice"
+        );
+
+        for (query, expected_total) in [
+            ("actor=alice", 1),
+            ("action=simulate", 1),
+            ("target=fx-eu-01&action=upsert-bundle", 1),
+            ("operationId=op-77", 1),
+            ("approvalId=CHG-77", 1),
+            ("q=audit-alice", 1),
+            ("requestId=trace-audit-full-2", 1),
+        ] {
+            let (status, body) =
+                get_json_from(app.clone(), &format!("/api/v1/audit?{query}")).await;
+            assert_eq!(status, StatusCode::OK, "{query}: {body}");
+            assert_eq!(body["total"], expected_total, "{query}: {body}");
+        }
+        let at = entry["at"].as_u64().unwrap();
+        let (_, same_second) = get_json_from(
+            app.clone(),
+            &format!("/api/v1/audit?actor=alice&from={at}&to={at}"),
+        )
+        .await;
+        assert_eq!(same_second["total"], 1);
+        let (_, before_window) = get_json_from(
+            app.clone(),
+            &format!("/api/v1/audit?actor=alice&to={}", at.saturating_sub(1)),
+        )
+        .await;
+        assert_eq!(before_window["total"], 0);
+        let (_, after_window) = get_json_from(
+            app.clone(),
+            &format!("/api/v1/audit?actor=alice&from={}", at + 1),
+        )
+        .await;
+        assert_eq!(after_window["total"], 0);
+
+        let (_, page) = get_json_from(app.clone(), "/api/v1/audit?limit=1&offset=0").await;
+        assert_eq!(page["limit"], 1);
+        assert_eq!(page["offset"], 0);
+        assert_eq!(page["items"].as_array().unwrap().len(), 1);
+        assert!(page["total"].as_u64().unwrap() >= 3);
+        assert_eq!(page["hasMore"], true);
+        assert_eq!(page["nextOffset"], 1);
+        let (_, next) = get_json_from(app.clone(), "/api/v1/audit?limit=1&offset=1").await;
+        assert_eq!(next["offset"], 1);
+        assert_eq!(next["items"].as_array().unwrap().len(), 1);
+        assert_ne!(next["items"][0]["id"], page["items"][0]["id"]);
+
+        let response = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/v1/audit/export?format=csv&actor=alice")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        assert!(
+            response
+                .headers()
+                .get(header::CONTENT_TYPE)
+                .unwrap()
+                .to_str()
+                .unwrap()
+                .starts_with("text/csv")
+        );
+        assert!(
+            response
+                .headers()
+                .get(header::CONTENT_DISPOSITION)
+                .unwrap()
+                .to_str()
+                .unwrap()
+                .contains("control-plane-audit.csv")
+        );
+        let csv = String::from_utf8(
+            response
+                .into_body()
+                .collect()
+                .await
+                .unwrap()
+                .to_bytes()
+                .to_vec(),
+        )
+        .unwrap();
+        assert!(
+            csv.starts_with("id,at,atMs,actor,source,action,target"),
+            "{csv}"
+        );
+        assert_eq!(csv.lines().count(), 2, "{csv}");
+        assert!(csv.contains("alice") && csv.contains("upsert-bundle"));
+        assert!(!csv.contains("bob"));
+
+        let response = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/v1/audit/export?format=jsonl&actor=alice")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        assert!(
+            response
+                .headers()
+                .get(header::CONTENT_TYPE)
+                .unwrap()
+                .to_str()
+                .unwrap()
+                .starts_with("application/x-ndjson")
+        );
+        let bytes = response.into_body().collect().await.unwrap().to_bytes();
+        let lines: Vec<&str> = std::str::from_utf8(&bytes).unwrap().lines().collect();
+        assert_eq!(lines.len(), 1);
+        let exported: Value = serde_json::from_str(lines[0]).unwrap();
+        assert_eq!(exported["actor"], "alice");
+        assert_eq!(exported["approvalId"], "CHG-77");
+
+        let response = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/v1/audit/export?format=json&actor=alice")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let bytes = response.into_body().collect().await.unwrap().to_bytes();
+        let exported: Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(exported.as_array().unwrap().len(), 1);
+        assert_eq!(exported[0]["operationId"], "op-77");
+
+        let (status, bad) = get_json_from(app.clone(), "/api/v1/audit/export?format=xml").await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{bad}");
+        assert_eq!(bad["error"], "audit_format");
+
+        drop(app);
+        let lines: Vec<Value> = std::fs::read_to_string(&audit_path)
+            .unwrap()
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect();
+        assert_eq!(lines.len(), 2, "{lines:?}");
+        let reopened = Arc::new(
+            Store::open_with_audit(Some(catalog_path.clone()), false, Some(audit_path.clone()))
+                .unwrap(),
+        );
+        assert!(
+            reopened
+                .snapshot()
+                .audit
+                .iter()
+                .any(|entry| entry.request_id == "trace-audit-full-1" && entry.actor == "alice")
+        );
+        let app = router(reopened);
+        let (status, text) = request_text(
+            app.clone(),
+            "POST",
+            "/api/v1/shards/fx-eu-01/simulate?scenario=ready",
+            &[
+                ("content-type", "application/json"),
+                ("x-request-id", "trace-audit-full-3"),
+                ("x-actor", "carol"),
+            ],
+            "{}",
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{text}");
+        let (_, carol) = get_json_from(app, "/api/v1/audit?actor=carol").await;
+        assert_eq!(carol["total"], 1, "{carol}");
+        assert!(carol["items"][0]["id"].as_u64().unwrap() > entry["id"].as_u64().unwrap());
+        assert_eq!(
+            std::fs::read_to_string(&audit_path)
+                .unwrap()
+                .lines()
+                .count(),
+            3
+        );
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn audit_records_console_actions_but_not_console_reads() {
+        let upstream = spawn_mock_console(SPOT_CONSOLE_HTML, SPOT_CONSOLE_JS).await;
+        let store = store_with_console_services().await;
+        let port = upstream.port();
+        store
+            .mutate(|catalog| {
+                let deployment = catalog
+                    .deployments
+                    .values_mut()
+                    .find(|deployment| {
+                        deployment.spec.shard_ref == "fx-eu-01"
+                            && deployment.spec.symbol_ref == "eurusd"
+                    })
+                    .expect("eurusd deployment");
+                deployment.spec.placement.http_port = port;
+                Ok(())
+            })
+            .await
+            .unwrap();
+        let app = router_with_options(
+            store.clone(),
+            ConsoleOptions {
+                host: Some("127.0.0.1".to_string()),
+                ledger_host: Some("127.0.0.1".to_string()),
+                ledger_port: Some(port),
+            },
+        );
+
+        let audit_len = store.snapshot().audit.len();
+        let (status, body) = request_text(
+            app.clone(),
+            "GET",
+            "/api/v1/ledger-services/ledger-ha/console/api/node",
+            &[],
+            "",
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(
+            store.snapshot().audit.len(),
+            audit_len,
+            "console reads must not create audit rows"
+        );
+
+        let ledger_headers = [
+            ("content-type", "application/json"),
+            ("x-console-action", "1"),
+            ("x-actor", "alice"),
+            ("x-audit-reason", "snapshot for upgrade"),
+            ("x-operation-id", "op-console-1"),
+            ("x-approval-id", "CHG-console-1"),
+            ("x-request-id", "trace-console-ledger-1"),
+        ];
+        let (status, body) = request_text(
+            app.clone(),
+            "POST",
+            "/api/v1/ledger-services/ledger-ha/console/api/actions/snapshot",
+            &ledger_headers,
+            "{}",
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let entry = store.snapshot().audit.last().cloned().expect("audit row");
+        assert_eq!(entry.action, "console-spot-ledger-api-actions-snapshot");
+        assert_eq!(entry.target, "spot-ledger/ledger-ha");
+        assert_eq!(entry.actor, "alice");
+        assert_eq!(entry.source, "console");
+        assert_eq!(entry.reason, "snapshot for upgrade");
+        assert_eq!(entry.operation_id, "op-console-1");
+        assert_eq!(entry.approval_id, "CHG-console-1");
+        assert_eq!(entry.request_id, "trace-console-ledger-1");
+        assert_eq!(entry.before["method"], "POST");
+        assert_eq!(entry.before["path"], "/console/api/actions/snapshot");
+        assert_eq!(entry.before["request"], json!({}));
+        assert_eq!(entry.after["status"], 200);
+        assert_eq!(entry.after["response"]["mock"], true);
+        assert_eq!(entry.diff["remote"], true);
+        assert_eq!(entry.diff["response"]["body"], "{}");
+
+        let audit_len = store.snapshot().audit.len();
+        let (status, body) = request_text(
+            app.clone(),
+            "GET",
+            "/api/v1/shards/fx-eu-01/processes/eurusd/pods/0/console/api/node",
+            &[],
+            "",
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(store.snapshot().audit.len(), audit_len);
+
+        let engine_headers = [
+            ("content-type", "application/json"),
+            ("x-console-action", "1"),
+            ("x-actor", "bob"),
+            ("x-request-id", "trace-console-engine-1"),
+        ];
+        let (status, body) = request_text(
+            app,
+            "POST",
+            "/api/v1/shards/fx-eu-01/processes/eurusd/pods/0/console/api/actions/snapshot",
+            &engine_headers,
+            "{\"force\":true}",
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let entry = store.snapshot().audit.last().cloned().expect("audit row");
+        assert_eq!(entry.action, "console-engine-api-actions-snapshot");
+        assert_eq!(entry.target, "fx-eu-01/eurusd/pod-0");
+        assert_eq!(entry.actor, "bob");
+        assert_eq!(entry.source, "console");
+        assert_eq!(entry.request_id, "trace-console-engine-1");
+        assert_eq!(entry.before["request"], json!({"force": true}));
+        assert_eq!(entry.after["status"], 200);
+        assert_eq!(entry.diff["remote"], true);
+    }
+
+    #[test]
+    fn simulation_is_refused_in_crd_mode() {
+        let error = simulation_allowed_in_store("crd").unwrap_err();
+        assert_eq!(error.code, "simulate_live_mode");
+        assert_eq!(error.status, StatusCode::CONFLICT);
+        assert!(simulation_allowed_in_store("json").is_ok());
+        assert!(simulation_allowed_in_store("memory").is_ok());
+    }
+
+    #[test]
+    fn option_ledger_address_matching_understands_cluster_dns_and_schemes() {
+        for address in [
+            "options-qqq:7400",
+            "options-qqq.match-eu-1:7400",
+            "options-qqq.match-eu-1.svc:7400",
+            "options-qqq.match-eu-1.svc.cluster.local:7400",
+            "http://options-qqq.match-eu-1.svc.cluster.local:7400/",
+            "https://OPTIONS-QQQ.match-eu-1.svc.cluster.local:7400",
+        ] {
+            assert!(
+                option_ledger_matches_address(address, "options-qqq", "match-eu-1", 7400),
+                "{address}"
+            );
+        }
+        for address in [
+            "",
+            "options-other.match-eu-1.svc.cluster.local:7400",
+            "options-qqq.match-eu-1.svc.cluster.local:7401",
+            "http://127.0.0.1:7400",
+        ] {
+            assert!(
+                !option_ledger_matches_address(address, "options-qqq", "match-eu-1", 7400),
+                "{address}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn option_ledger_delete_requires_confirm_pause_dependencies_and_backup_ack() {
+        let store = Arc::new(Store::in_memory(true));
+        store
+            .mutate(|catalog| {
+                use crate::model::{
+                    LedgerService, OptionExpiry, OptionSeries, OptionUnderlying, OptionsRiskPolicy,
+                };
+                let spot: LedgerService = serde_json::from_value(json!({
+                    "name": "ledger-ha",
+                    "namespace": "match-eu-1",
+                    "spec": {
+                        "cell": "eu-1",
+                        "image": "matchengine-ledger:arm64-v40",
+                        "replicas": 3,
+                        "storage": { "className": "local-path", "size": "1Gi" },
+                        "apiPort": 7100,
+                        "instancePrefix": "ledger",
+                        "targets": [],
+                        "workers": { "ingestor": false, "dispatcher": false }
+                    }
+                }))
+                .unwrap();
+                catalog.ledger_services.insert(spot.name.clone(), spot);
+                let underlying: OptionUnderlying = serde_json::from_value(json!({
+                    "name": "qqq",
+                    "namespace": "match-eu-1",
+                    "spec": { "code": "QQQ", "quote": "USD", "settlement": "USD" }
+                }))
+                .unwrap();
+                catalog
+                    .option_underlyings
+                    .insert(underlying.name.clone(), underlying);
+                let expiry: OptionExpiry = serde_json::from_value(json!({
+                    "name": "qqq-261225",
+                    "namespace": "match-eu-1",
+                    "spec": {
+                        "expiryTs": 1798156800000_u64,
+                        "lastTradeTs": 1798070400000_u64,
+                        "settlementTs": 1798243200000_u64,
+                        "settlementPrice": "600",
+                        "minSources": 1
+                    }
+                }))
+                .unwrap();
+                catalog.option_expiries.insert(expiry.name.clone(), expiry);
+                let series: OptionSeries = serde_json::from_value(json!({
+                    "name": "qqq-261225-500-c",
+                    "namespace": "match-eu-1",
+                    "spec": {
+                        "underlying": "qqq",
+                        "expiry": "qqq-261225",
+                        "symbol": "btcusdt",
+                        "strike": "500",
+                        "right": "call",
+                        "priceTick": "0.01",
+                        "qtyStep": "1"
+                    }
+                }))
+                .unwrap();
+                catalog.option_series.insert(series.name.clone(), series);
+                let policy: OptionsRiskPolicy = serde_json::from_value(json!({
+                    "name": "qqq-policy",
+                    "namespace": "match-eu-1",
+                    "spec": { "underlying": "QQQ" }
+                }))
+                .unwrap();
+                catalog
+                    .options_risk_policies
+                    .insert(policy.name.clone(), policy);
+                Ok(())
+            })
+            .await
+            .unwrap();
+        let app = router(store.clone());
+        let body = json!({
+            "name": "options-qqq",
+            "namespace": "match-eu-1",
+            "spec": {
+                "cell": "eu-1",
+                "image": "matchengine-options-ledger:v1",
+                "replicas": 1,
+                "storage": { "className": "local-path", "size": "1Gi" },
+                "apiPort": 7400,
+                "instancePrefix": "options",
+                "spotLedger": "ledger-ha",
+                "escrowUser": 18446744073709551615u64,
+                "asset": "USD",
+                "walSync": false,
+                "riskPolicy": "qqq-policy",
+                "contracts": [{
+                    "contract": 1,
+                    "target": 31,
+                    "series": "qqq-261225-500-c",
+                    "engineId": 1
+                }],
+                "workers": {
+                    "dispatcher": true,
+                    "ingestor": true,
+                    "bridge": true,
+                    "expiry": true,
+                    "risk": true,
+                    "pollMs": 100,
+                    "pageLimit": 128,
+                    "riskIntervalMs": 1000,
+                    "riskMaxDecisions": 8
+                }
+            }
+        });
+        let (status, created) =
+            post_json_to(app.clone(), "/api/v1/option-ledger-services", body).await;
+        assert_eq!(status, StatusCode::OK, "{created}");
+
+        async fn delete(app: Router, uri: &str, headers: &[(&str, &str)]) -> (StatusCode, Value) {
+            let mut builder = Request::builder().method("DELETE").uri(uri);
+            for (name, value) in headers {
+                builder = builder.header(*name, *value);
+            }
+            let response = app
+                .oneshot(builder.body(Body::empty()).unwrap())
+                .await
+                .unwrap();
+            let status = response.status();
+            let bytes = response.into_body().collect().await.unwrap().to_bytes();
+            (
+                status,
+                serde_json::from_slice(&bytes).unwrap_or(Value::Null),
+            )
+        }
+
+        let base = "/api/v1/option-ledger-services/options-qqq";
+        let (status, error) = delete(app.clone(), base, &[]).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{error}");
+        assert_eq!(error["error"], "confirmation_required");
+        let (status, error) = delete(
+            app.clone(),
+            &format!("{base}?confirm=wrong&acknowledgeBackup=true"),
+            &[],
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{error}");
+        assert_eq!(error["error"], "confirmation_required");
+        let (status, error) = delete(
+            app.clone(),
+            &format!("{base}?confirm=options-qqq&acknowledgeBackup=true"),
+            &[],
+        )
+        .await;
+        assert_eq!(status, StatusCode::CONFLICT, "{error}");
+        assert_eq!(error["error"], "option_ledger_not_paused");
+
+        let (status, paused) = post_json_to(app.clone(), &format!("{base}/pause"), json!({})).await;
+        assert_eq!(status, StatusCode::OK, "{paused}");
+        assert_eq!(paused["paused"], true);
+        assert_eq!(paused["changed"], true);
+        assert!(
+            store.snapshot().option_ledger_services["options-qqq"]
+                .spec
+                .paused
+        );
+        let (status, again) = post_json_to(app.clone(), &format!("{base}/pause"), json!({})).await;
+        assert_eq!(status, StatusCode::OK, "{again}");
+        assert_eq!(again["changed"], false);
+        let (status, resumed) =
+            post_json_to(app.clone(), &format!("{base}/resume"), json!({})).await;
+        assert_eq!(status, StatusCode::OK, "{resumed}");
+        assert_eq!(resumed["paused"], false);
+        assert_eq!(resumed["changed"], true);
+        let (status, paused) = post_json_to(app.clone(), &format!("{base}/pause"), json!({})).await;
+        assert_eq!(status, StatusCode::OK, "{paused}");
+        assert!(
+            store.snapshot().option_ledger_services["options-qqq"]
+                .spec
+                .paused
+        );
+
+        store
+            .mutate(|catalog| {
+                let system: crate::model::OrderSystem = serde_json::from_value(json!({
+                    "name": "orders-options",
+                    "namespace": "match-eu-1",
+                    "spec": {
+                        "cell": "eu-1",
+                        "image": "matchengine-order-system:test",
+                        "replicas": 1,
+                        "port": 24300,
+                        "ingress": "orders.match-eu-1.example",
+                        "shards": [{"name": "users-0", "userIdMin": 0, "userIdMax": 999}],
+                        "targets": [{
+                            "symbol": "btcusdt",
+                            "label": "BTC option",
+                            "product": "options",
+                            "optionsLedgerAddr": "http://options-qqq.match-eu-1.svc.cluster.local:7400",
+                            "optionsContract": 1,
+                            "optionsTarget": 31
+                        }]
+                    }
+                }))
+                .unwrap();
+                catalog.order_systems.insert(system.name.clone(), system);
+                Ok(())
+            })
+            .await
+            .unwrap();
+        let (status, error) = delete(
+            app.clone(),
+            &format!("{base}?confirm=options-qqq&acknowledgeBackup=true"),
+            &[],
+        )
+        .await;
+        assert_eq!(status, StatusCode::CONFLICT, "{error}");
+        assert_eq!(error["error"], "option_ledger_referenced");
+        assert!(
+            error["message"]
+                .as_str()
+                .unwrap()
+                .contains("orders-options")
+        );
+        store
+            .mutate(|catalog| {
+                catalog.order_systems.remove("orders-options");
+                Ok(())
+            })
+            .await
+            .unwrap();
+
+        let (status, error) =
+            delete(app.clone(), &format!("{base}?confirm=options-qqq"), &[]).await;
+        assert_eq!(status, StatusCode::CONFLICT, "{error}");
+        assert_eq!(error["error"], "backup_required");
+        let (status, deleted) = delete(
+            app.clone(),
+            &format!("{base}?confirm=options-qqq&acknowledgeBackup=true"),
+            &[("x-approval-id", "CHG-delete-1")],
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{deleted}");
+        assert_eq!(deleted["deleted"], "options-qqq");
+        assert_eq!(deleted["backupAcknowledged"], true);
+        assert!(
+            !store
+                .snapshot()
+                .option_ledger_services
+                .contains_key("options-qqq")
+        );
+
+        let (_, audit) = get_json_from(app, "/api/v1/audit?limit=100").await;
+        let actions: Vec<&str> = audit["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|entry| entry["action"].as_str())
+            .collect();
+        for expected in [
+            "create-option-ledger-service",
+            "pause-option-ledger-service",
+            "resume-option-ledger-service",
+            "delete-option-ledger-service",
+        ] {
+            assert!(actions.contains(&expected), "missing {expected}: {audit}");
+        }
+        let deleted_entry = audit["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|entry| entry["action"] == "delete-option-ledger-service")
+            .unwrap();
+        assert_eq!(deleted_entry["approvalId"], "CHG-delete-1");
+        assert!(
+            deleted_entry["detail"]
+                .as_str()
+                .unwrap()
+                .contains("acknowledged")
+        );
     }
 }

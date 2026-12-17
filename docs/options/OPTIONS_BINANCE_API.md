@@ -753,8 +753,9 @@ payloads.
 | `<symbol>@kline_<interval>` | 1 s | engine bars / TDengine | kline event |
 | `!optionSymbol` | phase change | discovery registration phase | symbol phase event |
 | `<symbol>@optionTicker` | per trade/BBO | engine rolling 24 h state | ticker event |
-| `<underlying>@optionOpenInterest@<expirationDate>` | 60 s | BFF `/eapi/v1/openInterest` poll | open interest |
-| `<underlying>@optionMarkPrice` | 1 s | pricer mark view | mark/IV/Greeks |
+| `<underlying>@optionOpenInterest@<expirationDate>` | 60 s | BFF `/eapi/v1/openInterest` poll | open interest (cached latest batch replays on subscribe) |
+| `<underlying>@optionMarkPrice` | 1 s | pricer mark view | mark/IV/Greeks (one frame per contract; legacy fan-out) |
+| `<underlying>@optionMarkPrice@batch` | 1 s | pricer mark view | additive batched frame carrying every contract mark; preferred by the terminal when advertised |
 
 Current `optionMarkPrice` payload:
 
@@ -766,6 +767,10 @@ Current `optionMarkPrice` payload:
  "bo":"9.90","ao":"10.10","bq":"10","aq":"20",
  "im":"4000.00","mm":"3000.00","epoch":42,"h":true}
 ```
+
+The additive `optionMarkPrice@batch` frame moves the shared `E`/`i`/`u`/`epoch`/`h`/`reason`
+fields to the envelope and puts the per-contract fields in `marks: [...]`, reducing a 500-strike
+chain from ~500 frames/s to one frame per tick.
 
 > **Compatibility gap:** Binance's SDK uses short fields in this stream (`e:"markPrice"`,
 > `b`/`a` for bid/ask IV, `d`/`t`/`g`/`v` for delta/theta/gamma/vega, and `hl`/`ll`/`vo`/`rf`/`P`
@@ -927,12 +932,13 @@ These are not Binance endpoints. They expose the options product without pretend
 |---|---|
 | `GET /options/v1/chain?symbol=…&limit=…&offset=…&expiry_ts=…&right=…` | bounded chain snapshot: strikes, BBO, last, mark, IV, Greeks, OI, volume, per-row `tradingStatus`/expiry/cutoff/terms/precision, page `revision`/`updatedSince`, `ETag` and `If-None-Match` → `304` |
 | `GET /options/v1/contract?symbol=…` | contract metadata with internal ids, tick/lot, fees and API symbol mapping |
+| `GET /options/v1/contracts?underlying=…` | retained contract metadata for historical order/exercise labels, including retired contracts no longer in the live target catalog; `symbol=`/`target=` scopes one contract |
 | `GET /options/v1/mark?symbol=…` | mark/IV/Greeks/limits plus additive `underlyingPrice`, `underlyingTsMs` and `healthy` |
 | `GET /options/v1/state?symbol=…&user_id=…` | one contract's account/position context (compatibility and focused reads) |
 | `GET /options/v1/overview?user_id=…` | **one ledger-wide snapshot**: account, every position, orders, transfers, settlements and aggregate risk; the terminal uses this instead of a per-target state fan-out |
 | `GET /options/v1/account?user_id=…&underlying=QQQ` / `GET /options/v1/positions?user_id=…&underlying=QQQ` | underlying-wide account/aggregate margin and positions across contracts without selecting a target; `symbol=`/`target=` keeps the focused per-contract projection |
 | `GET /options/v1/margin/quote?symbol=…&user_id=…&side=…&price=…&volume=…&leverage=…&margin_mode=…` | premium/IM/MM, effective leverage, max contracts, required hold and risk epoch |
-| `GET /options/v1/orders?user_id=…&open=…&symbol=…&underlying=…&group=…&side=…&expiry_ts=…&limit=…&before=…` | scoped order history or open orders; filters intersect, `limit` 1–512, cursor (`before`/`cursor`) with `X-Options-Next-Before`/`X-Options-Has-More` |
+| `GET /options/v1/orders?user_id=…&open=…&symbol=…&underlying=…&group=…&side=…&expiry_ts=…&limit=…&before=…` | scoped order history or open orders; filters intersect, `limit` 1–512, cursor (`before`/`cursor`) with `X-Options-Next-Before`/`X-Options-Has-More`; `underlying=` includes retained contracts after their live target retires |
 | `POST /options/v1/orders` | durable `PlaceOptionIntent`; `202` with the intent status URL |
 | `GET /options/v1/orders/{id}?symbol=…` | order/intent state, outbox state and engine sequence |
 | `DELETE /options/v1/orders/{id}?symbol=…` | replicated `CancelOptionIntent`; `202` |

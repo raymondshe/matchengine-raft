@@ -487,12 +487,13 @@ The pricer publishes `<prefix>.mark.<underlying>`:
 - Merge the pricer `mark`/IV/Greeks with the hub's latest BBO for `bo/ao/bq/aq` and the local
   24 h high/low/volume where available. `rf` is an additive `riskFreeRate` field on the pricer
   view (49c-3) or is omitted in the first mark slice.
-- Emit one `optionMarkPrice` per contract per tick (1 s), sequenced; do not conflate the per-contract frames into one.
+- Emit one `optionMarkPrice` per contract per tick (1 s), sequenced; do not conflate the per-contract frames into one. Also publish the additive `optionMarkPrice@batch` stream (one frame per tick carrying `marks: [...]`) and cache its latest frame for replay to late subscribers; the terminal prefers the batch stream when advertised.
 - On a stale/unhealthy pricer, publish the last observation with `healthy:false` (the
   `optionMarkPrice` payload adds a native `h` field; Binance clients ignore it) rather than
   freezing a healthy-looking mark.
 - A subscribe-time snapshot returns the latest view; a cold cache requests no engine snapshot
-  (marks are off-ledger).
+  (marks are off-ledger). The batch mark frame and open-interest rows replay their cached latest
+  batch on subscribe so a late subscriber does not wait a full tick or the 60 s OI poll.
 
 No new pod: the task lives in the existing market-data service. The config gains an options mark
 source (NATS subject and/or HTTP URL); the control plane renders it from
@@ -506,7 +507,8 @@ does not need a ledger client or term matching. The source republishes the last 
 
 `optionOpenInterest` is implemented with the low-risk cross-service option: market-data polls the
 BFF's public `/eapi/v1/openInterest` once per minute (`MarketDataService.spec.optionsMark.oiUrl`)
-and publishes one `<underlying>@optionOpenInterest@<exp>` frame per contract. The BFF read is
+and publishes one `<underlying>@optionOpenInterest@<exp>` frame per contract, caching the last
+complete batch per expiry so a late subscriber receives it immediately. The BFF read is
 cached to one pricer mark per underlying so a 146-contract chain does not make 146 upstream mark
 requests. `optionTicker` is derived locally from the service's per-symbol 24 h rolling trade
 window (open/high/low/last/volume/quote-volume/trade count) plus the live BBO; it is emitted on

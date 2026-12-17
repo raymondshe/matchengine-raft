@@ -10,6 +10,7 @@ import { transferOptionCollateral } from "../src/lib/options";
 import {
   deepLinkedOptionRow,
   optionCloseSeed,
+  optionSelectionBlocked,
   parseOptionDeepLink,
   snapToTick,
 } from "../src/lib/optionTicket";
@@ -113,6 +114,19 @@ test("a deep-linked contract cannot override an explicit expiry", () => {
   assert.equal(deepLinkedOptionRow(rows, 9, null)?.expiryTs, dec25);
   assert.equal(deepLinkedOptionRow(rows, 685209108, "all")?.expiryTs, dec16);
   assert.equal(deepLinkedOptionRow(rows, null, dec25), null);
+});
+
+test("an explicit selection of a missing contract stays blocked instead of retargeting", () => {
+  const rows = [chainRow(9, 1_798_156_800_000)];
+  // A rotated/expired contract is not in the live rows: keep it blocked.
+  assert.equal(optionSelectionBlocked(rows, 685_209_127, false), true);
+  // The same contract still exists (e.g. under another expiry filter): allow
+  // the expiry-switch fallback to pick the nearest row.
+  assert.equal(optionSelectionBlocked(rows, 9, false), false);
+  // A visible selected row is never considered blocked.
+  assert.equal(optionSelectionBlocked(rows, 685_209_127, true), false);
+  // No selection: normal first-paint/default selection.
+  assert.equal(optionSelectionBlocked(rows, null, false), false);
 });
 
 test("Close seeds a reduce-only opposite-side ticket", () => {

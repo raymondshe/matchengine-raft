@@ -16,6 +16,7 @@ use serde::de::DeserializeOwned;
 use serde_json::Value;
 use serde_json::json;
 use tokio::sync::Mutex as AsyncMutex;
+use tokio::sync::Notify;
 
 use matchengine_ledger::client::ClientError as LedgerClientError;
 use matchengine_ledger::types::LedgerCommand;
@@ -33,6 +34,7 @@ use matchengine_perp_ledger::types::TriggerKind;
 use matchengine_raft::match_result::EventId;
 use matchengine_raft::match_result::MatchEvent;
 use matchengine_raft::match_result::MatchEventKind;
+use matchengine_raft::network::api::EventsStatus;
 use matchengine_raft::network::api::OrderCounts;
 use matchengine_raft::network::api::OrderPage;
 use matchengine_raft::network::grpc::app::EngineWriteResult;
@@ -369,6 +371,10 @@ pub struct TargetsFile {
 /// target. Refreshed at most once per second per user/depth view.
 struct CachedState {
     fetched_at: Instant,
+    /// Engine event cursor the snapshot was built from. Out-of-process
+    /// dispatcher binds/cancels/amends advance it and invalidate the cache even
+    /// inside the 1 s TTL.
+    version: Option<EventId>,
     state: EngineState,
 }
 
@@ -376,6 +382,7 @@ struct CachedState {
 /// this snapshot instead of issuing an engine read per user.
 struct FullBookCache {
     fetched_at: Instant,
+    version: Option<EventId>,
     orders: Arc<Vec<Order>>,
     stops: Arc<Vec<Order>>,
 }
@@ -722,10 +729,24 @@ impl EngineBackend {
         )
     }
 
+    #[cfg(test)]
     fn new_with_config(
         target: TargetSpec,
         default_mode: OrderEntryMode,
         order_wait: Duration,
+    ) -> Self {
+        let mut options_clients = HashMap::new();
+        Self::new_with_config_and_clients(target, default_mode, order_wait, &mut options_clients)
+    }
+
+    fn new_with_config_and_clients(
+        target: TargetSpec,
+        default_mode: OrderEntryMode,
+        order_wait: Duration,
+        options_clients: &mut HashMap<
+            String,
+            matchengine_options_ledger::client::OptionLedgerClient,
+        >,
     ) -> Self {
         let engine = normalize_engine_addr(&target.engine);
         // When the renderer supplies the full Raft member set, enable
@@ -763,8 +784,18 @@ impl EngineBackend {
             target.options_ledger_addr.as_deref().map(|addr| {
                 let options_target = target.options_target.unwrap_or(ledger_target);
                 let contract = target.options_contract.unwrap_or(1);
-                OptionsEnforcement::new(
+                let client = options_clients
+                    .entry(addr.to_string())
+                    .or_insert_with(|| {
+                        matchengine_options_ledger::client::OptionLedgerClient::connect_lazy_uri(
+                            addr,
+                        )
+                        .expect("options ledger endpoint address is valid")
+                    })
+                    .clone();
+                OptionsEnforcement::new_with_client(
                     addr,
+                    client,
                     target.options_pricer_addr.as_deref(),
                     options_target,
                     contract,
@@ -926,6 +957,21 @@ impl EngineBackend {
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .phase
             .clone()
+    }
+
+    /// True when this target has a ledger gate whose cached phase is older
+    /// than the TTL (or was never probed).
+    fn phase_needs_refresh(&self) -> bool {
+        if self.ledger.is_none() && self.perp.is_none() && self.options.is_none() {
+            return false;
+        }
+        let guard = self
+            .effective_phase
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        guard
+            .checked_at
+            .is_none_or(|at| at.elapsed() >= LEDGER_PHASE_TTL)
     }
 
     /// Refreshes the effective lifecycle phase from the replicated ledger
@@ -1621,9 +1667,10 @@ impl EngineBackend {
             .insert(sequence, leverage);
     }
 
-    /// Called after every accepted write so the desk never shows a stale own
-    /// order for longer than the engine's own read-after-write visibility.
-    async fn invalidate_caches(&self) {
+    /// Called after every accepted engine or ledger write so the desk never
+    /// shows a stale own order for longer than the engine's own
+    /// read-after-write visibility.
+    pub(crate) async fn invalidate_caches(&self) {
         self.state_cache.lock().await.clear();
         *self.full_book_cache.lock().await = None;
         if let Some(perp) = &self.perp {
@@ -1661,41 +1708,59 @@ impl EngineBackend {
     }
 
     /// Returns a cached bounded snapshot for one user (or the legacy all-user
-    /// view). Each user/depth view refreshes at most once per second; the state
-    /// cache is capped so per-client polling cannot grow without bound.
-    async fn state(&self, depth: usize, user_id: Option<u64>) -> Result<EngineState, ApiError> {
+    /// view), gated by the engine event cursor. A cached snapshot is reused
+    /// only while the cursor and TTL still match; an out-of-process dispatcher
+    /// bind/cancel/amend advances the cursor and forces a fresh state read.
+    /// `fresh` bypasses and repopulates both the state and full-book caches.
+    /// Returns `(state, freshly_fetched)` so the caller can also refresh
+    /// per-user ledger views.
+    async fn state(
+        &self,
+        depth: usize,
+        user_id: Option<u64>,
+        fresh: bool,
+    ) -> Result<(EngineState, bool), ApiError> {
         let depth = depth.clamp(1, 200);
         let key = (depth, user_id);
-        let state = {
-            // Held across the fetch so concurrent pollers for the same view
-            // queue behind one refresh.
-            let mut cache = self.state_cache.lock().await;
-            if let Some(cached) = cache.get(&key)
-                && cached.fetched_at.elapsed() < STATE_CACHE_TTL
-            {
-                cached.state.clone()
-            } else {
-                let state = self.fetch_state(depth, user_id).await?;
-                cache.insert(
-                    key,
-                    CachedState {
-                        fetched_at: Instant::now(),
-                        state: state.clone(),
-                    },
-                );
-                if cache.len() > MAX_STATE_CACHE_ENTRIES {
-                    let oldest = cache
-                        .iter()
-                        .min_by_key(|(_, cached)| cached.fetched_at)
-                        .map(|(key, _)| *key);
-                    if let Some(key) = oldest {
-                        cache.remove(&key);
-                    }
+        // Held across the fetch so concurrent pollers for the same view queue
+        // behind one refresh.
+        let mut cache = self.state_cache.lock().await;
+        let mut prefetched = None;
+        if !fresh
+            && let Some(cached) = cache.get(&key)
+            && cached.fetched_at.elapsed() < STATE_CACHE_TTL
+        {
+            match self.client.events_status().await {
+                Ok(status) if status.last_event_id == cached.version => {
+                    return Ok((cached.state.clone(), false));
                 }
-                state
+                Ok(status) => prefetched = Some(status),
+                Err(_) => {
+                    // Keep serving the last good snapshot while the engine
+                    // status RPC is unavailable; the TTL still expires.
+                    return Ok((cached.state.clone(), false));
+                }
             }
-        };
-        Ok(state)
+        }
+        let state = self.fetch_state(depth, user_id, prefetched, fresh).await?;
+        cache.insert(
+            key,
+            CachedState {
+                fetched_at: Instant::now(),
+                version: state.events.last_event_id,
+                state: state.clone(),
+            },
+        );
+        if cache.len() > MAX_STATE_CACHE_ENTRIES {
+            let oldest = cache
+                .iter()
+                .min_by_key(|(_, cached)| cached.fetched_at)
+                .map(|(key, _)| *key);
+            if let Some(key) = oldest {
+                cache.remove(&key);
+            }
+        }
+        Ok((state, true))
     }
 
     /// Ledger-backed balances for the terminal wallet. A target without a
@@ -1924,7 +1989,10 @@ impl EngineBackend {
         };
         let symbol: SymbolConfig = self.read_json("symbol_config").await?;
         let asset = matchengine_ledger::types::asset_id(&symbol.quote_asset.code);
-        let view = perp.user_state(user_id, asset).await?;
+        // /state is the authoritative desk snapshot: bypass the 1 s poll cache
+        // so an out-of-process ledger mutation (conditional cancel, fill,
+        // bind) is reflected as soon as the engine event cursor advances.
+        let view = perp.user_state_now(user_id, asset).await?;
         Ok(Some(PerpStateView {
             instrument: perp.instrument_id(),
             account: view.account,
@@ -1934,6 +2002,7 @@ impl EngineBackend {
             account_risk: view.account_risk,
             conditionals: view.conditionals,
             transfers: view.transfers,
+            seq: view.seq,
         }))
     }
 
@@ -1974,9 +2043,22 @@ impl EngineBackend {
     /// Return the shared full-book snapshot, refreshing it at most once per
     /// TTL. The async lock coalesces concurrent callers behind one engine read.
     async fn full_book(&self) -> Result<(Arc<Vec<Order>>, Arc<Vec<Order>>), ApiError> {
+        self.full_book_at(false, None).await
+    }
+
+    /// `version` is the engine event cursor the caller expects; when it differs
+    /// from the cached snapshot's cursor the book is re-read even within the
+    /// TTL so an out-of-process bind/cancel/amend cannot leak through.
+    async fn full_book_at(
+        &self,
+        fresh: bool,
+        version: Option<EventId>,
+    ) -> Result<(Arc<Vec<Order>>, Arc<Vec<Order>>), ApiError> {
         let mut cache = self.full_book_cache.lock().await;
         if let Some(snapshot) = cache.as_ref()
+            && !fresh
             && snapshot.fetched_at.elapsed() < FULL_BOOK_CACHE_TTL
+            && version.is_none_or(|expected| snapshot.version == Some(expected))
         {
             return Ok((snapshot.orders.clone(), snapshot.stops.clone()));
         }
@@ -1984,6 +2066,7 @@ impl EngineBackend {
         let stops: Arc<Vec<Order>> = Arc::new(self.read_json("orderbook_stops").await?);
         *cache = Some(FullBookCache {
             fetched_at: Instant::now(),
+            version,
             orders: orders.clone(),
             stops: stops.clone(),
         });
@@ -2025,8 +2108,14 @@ impl EngineBackend {
         Ok(rows)
     }
 
-    async fn state_page(&self, book: StateBook, owner: Option<u64>) -> Result<OrderPage, ApiError> {
-        let (orders, stops) = self.full_book().await?;
+    async fn state_page(
+        &self,
+        book: StateBook,
+        owner: Option<u64>,
+        fresh_book: bool,
+        version: Option<EventId>,
+    ) -> Result<OrderPage, ApiError> {
+        let (orders, stops) = self.full_book_at(fresh_book, version).await?;
         Ok(page_from_book(
             orders.as_slice(),
             stops.as_slice(),
@@ -2039,10 +2128,20 @@ impl EngineBackend {
         &self,
         depth: usize,
         user_id: Option<u64>,
+        events: Option<EventsStatus>,
+        fresh_book: bool,
     ) -> Result<EngineState, ApiError> {
         let symbol: SymbolConfig = self.read_json("symbol_config").await?;
-        let order_page = self.state_page(StateBook::Orders, user_id).await?;
-        let stop_page = self.state_page(StateBook::Stops, user_id).await?;
+        let events = match events {
+            Some(events) => events,
+            None => self.client.events_status().await?,
+        };
+        let order_page = self
+            .state_page(StateBook::Orders, user_id, fresh_book, events.last_event_id)
+            .await?;
+        let stop_page = self
+            .state_page(StateBook::Stops, user_id, fresh_book, events.last_event_id)
+            .await?;
         let depth_state: BookDepth = self.read_json(&format!("orderbook_depth:{depth}")).await?;
         let sequence: u64 = self
             .read_text("orderbook_sequence")
@@ -2053,7 +2152,6 @@ impl EngineBackend {
         let last_trade_price = self
             .read_optional_fixed("orderbook_last_trade_price")
             .await?;
-        let events = self.client.events_status().await?;
         let status = self.client.node_status().await?;
         let market_data = self
             .read_json::<Value>("marketdata_status")
@@ -2383,6 +2481,7 @@ impl EngineBackend {
             commands.push(command);
         }
         let responses = ledger.place_intents(&commands).await?;
+        self.invalidate_caches().await;
 
         let mut ready = Vec::with_capacity(responses.len());
         let mut first_error = None;
@@ -2672,6 +2771,7 @@ impl EngineBackend {
                 ticket.reduce_only,
             )
             .await?;
+        self.invalidate_caches().await;
         Ok(PerpConditionalOutcome {
             schema_version: SCHEMA_VERSION,
             target: self.public_id(),
@@ -2774,6 +2874,7 @@ impl EngineBackend {
                 ticket.reduce_only,
             )
             .await?;
+        self.invalidate_caches().await;
 
         // Idempotent retry: the durable intent already exists. Never write the
         // engine twice for the same client key. When the intent is already
@@ -2993,6 +3094,7 @@ impl EngineBackend {
                 product,
             )
             .await?;
+        self.invalidate_caches().await;
 
         // `PlaceIntent` is idempotent by client key. If this key already
         // produced an intent, never write to the engine again: the order may
@@ -3449,6 +3551,7 @@ impl EngineBackend {
                         .min(MAX_ORDER_WAIT_MS),
                 );
                 ledger.cancel_intent(intent.id).await?;
+                self.invalidate_caches().await;
                 let view = match ledger.wait_for_cancel(intent.id, wait).await {
                     Ok(view) => view,
                     Err(error) => {
@@ -3487,6 +3590,7 @@ impl EngineBackend {
                 return Ok(result);
             }
             ledger.cancel_intent(intent.id).await?;
+            self.invalidate_caches().await;
             ledger_intent = Some(intent.id);
         }
         let client_request_id = match ledger_intent {
@@ -3546,6 +3650,7 @@ impl EngineBackend {
                 .min(MAX_ORDER_WAIT_MS),
         );
         perp.cancel_intent(view.order.id).await?;
+        self.invalidate_caches().await;
         if self.order_entry == OrderEntryMode::Ledger {
             let settled = match perp.wait_for_cancel(view.order.id, wait).await {
                 Ok(view) => view,
@@ -3668,6 +3773,7 @@ impl EngineBackend {
         let new_hold = perp.amended_hold(&view.order, new_price, new_open).await?;
         perp.amend_intent(view.order.id, new_price, new_open, new_hold)
             .await?;
+        self.invalidate_caches().await;
         let wait = Duration::from_millis(
             request
                 .wait_ms
@@ -3747,6 +3853,7 @@ impl EngineBackend {
         }
         let intent_ids: Vec<u128> = intents.iter().map(|intent| intent.id).collect();
         let responses = ledger.cancel_intents(&intent_ids).await?;
+        self.invalidate_caches().await;
         let mut results = Vec::with_capacity(intents.len());
         for (intent, response) in intents.into_iter().zip(responses) {
             response?;
@@ -3811,6 +3918,7 @@ impl EngineBackend {
             ledger
                 .amend_intent(intent.id, new_price, new_open, new_hold)
                 .await?;
+            self.invalidate_caches().await;
             // Ledger-only entry: the dispatcher performs the engine amend and
             // commits AckAmendDispatch/RejectAmend; the ingestor's ordered
             // Amended event confirms the pending terms and binds the new
@@ -4050,6 +4158,11 @@ pub struct DemoApp {
     catalog_revision: AtomicU64,
     /// Shared per-identity REST rate-limit counters (#63l).
     rate_limiter: crate::rate_limit::RateLimiter,
+    /// Wakes the background phase refresher; request paths never await the
+    /// ledger fan-out.
+    phase_refresh: Notify,
+    /// Atomic target count/readiness shared with the dedicated health server.
+    health: Arc<crate::health::HealthState>,
 }
 
 /// Asset codes known to the spot wallet: every spot pair contributes both
@@ -4114,23 +4227,55 @@ impl DemoApp {
             !targets.is_empty(),
             "at least one engine target is required"
         );
+        let backends = Self::build_backends(targets, default_mode, order_wait);
+        let health = crate::health::HealthState::new(backends.len());
         Self {
-            targets: std::sync::RwLock::new(
-                targets
-                    .into_iter()
-                    .map(|target| {
-                        Arc::new(EngineBackend::new_with_config(
-                            target,
-                            default_mode,
-                            order_wait,
-                        ))
-                    })
-                    .collect(),
-            ),
+            targets: std::sync::RwLock::new(backends),
             default_mode,
             order_wait,
             catalog_revision: AtomicU64::new(0),
             rate_limiter: crate::rate_limit::RateLimiter::shared_default(),
+            phase_refresh: Notify::new(),
+            health,
+        }
+    }
+
+    /// Builds one backend per target, sharing one lazy options-ledger client
+    /// per ledger address across the whole option chain.
+    fn build_backends(
+        targets: Vec<TargetSpec>,
+        default_mode: OrderEntryMode,
+        order_wait: Duration,
+    ) -> Vec<Arc<EngineBackend>> {
+        let mut options_clients = HashMap::new();
+        targets
+            .into_iter()
+            .map(|target| {
+                Arc::new(EngineBackend::new_with_config_and_clients(
+                    target,
+                    default_mode,
+                    order_wait,
+                    &mut options_clients,
+                ))
+            })
+            .collect()
+    }
+
+    pub fn target_count(&self) -> usize {
+        self.health.targets()
+    }
+
+    pub fn health_state(&self) -> Arc<crate::health::HealthState> {
+        self.health.clone()
+    }
+
+    pub fn ready_payload(&self) -> (bool, serde_json::Value) {
+        let ready = self.health.ready();
+        let targets = self.target_count();
+        if ready {
+            (true, json!({"ready": true, "targets": targets}))
+        } else {
+            (false, json!({"ready": false}))
         }
     }
 
@@ -4170,41 +4315,75 @@ impl DemoApp {
                 ));
             }
         }
-        let next: Vec<Arc<EngineBackend>> = targets
-            .into_iter()
-            .map(|target| {
-                Arc::new(EngineBackend::new_with_config(
-                    target,
-                    self.default_mode,
-                    self.order_wait,
-                ))
-            })
-            .collect();
+        let next = Self::build_backends(targets, self.default_mode, self.order_wait);
         *self
             .targets
             .write()
             .unwrap_or_else(|poisoned| poisoned.into_inner()) = next;
+        self.health.set_targets(self.targets().len());
         if revision > previous {
             self.catalog_revision.store(revision, Ordering::Release);
         }
+        self.trigger_phase_refresh();
         Ok(())
     }
 
-    /// Refreshes every target whose effective phase depends on a replicated
-    /// ledger gate. Targets without a ledger are skipped without I/O.
-    pub async fn refresh_effective_phases(&self) {
-        for target in self.targets() {
-            target.refresh_effective_phase(false).await;
+    /// True while any ledger-backed target needs a phase refresh.
+    pub fn phase_refresh_needed(&self) -> bool {
+        self.targets
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .iter()
+            .any(|target| target.phase_needs_refresh())
+    }
+
+    /// Schedules a background phase refresh when a target's cached phase is
+    /// stale. Request handlers call this instead of awaiting a fan-out over
+    /// every target ledger, so a slow or unreachable ledger cannot stall
+    /// `/api/v1/backends`, `/api/v1/state` or the exchange-info catalogue.
+    pub fn trigger_phase_refresh(&self) {
+        if self.phase_refresh_needed() {
+            self.phase_refresh.notify_one();
         }
+    }
+
+    /// Background worker for ledger phase overlays. Started by `main`; tests
+    /// drive `refresh_effective_phases_forced` directly.
+    pub async fn run_phase_refresher(self: Arc<Self>) {
+        loop {
+            self.phase_refresh.notified().await;
+            while self.phase_refresh_needed() {
+                self.refresh_effective_phases().await;
+            }
+        }
+    }
+
+    /// Refreshes every target whose effective phase depends on a replicated
+    /// ledger gate, with bounded concurrency. Targets without a ledger are
+    /// skipped without I/O.
+    pub async fn refresh_effective_phases(&self) {
+        use futures::StreamExt;
+        let targets = self.targets();
+        let refresh = futures::stream::iter(targets.into_iter().map(|target| async move {
+            target.refresh_effective_phase(false).await;
+        }))
+        .buffer_unordered(16);
+        futures::pin_mut!(refresh);
+        while refresh.next().await.is_some() {}
     }
 
     /// Test helper that bypasses the phase-probe TTL so gate transitions are
     /// deterministic without sleeps.
     #[cfg(test)]
     pub async fn refresh_effective_phases_forced(&self) {
-        for target in self.targets() {
+        use futures::StreamExt;
+        let targets = self.targets();
+        let refresh = futures::stream::iter(targets.into_iter().map(|target| async move {
             target.refresh_effective_phase(true).await;
-        }
+        }))
+        .buffer_unordered(16);
+        futures::pin_mut!(refresh);
+        while refresh.next().await.is_some() {}
     }
 
     fn backends_from_targets(targets: Vec<BackendInfo>) -> BackendsState {
@@ -4235,11 +4414,15 @@ impl DemoApp {
     /// replicated symbol config or option contract when the target file
     /// omitted them (#63g).
     pub async fn backends_resolved(&self) -> BackendsState {
-        let current = self.targets();
-        let mut targets = Vec::with_capacity(current.len());
-        for target in &current {
-            targets.push(target.info_resolved().await);
-        }
+        use futures::StreamExt;
+        let targets: Vec<BackendInfo> = futures::stream::iter(
+            self.targets()
+                .into_iter()
+                .map(|target| async move { target.info_resolved().await }),
+        )
+        .buffered(16)
+        .collect()
+        .await;
         Self::backends_from_targets(targets)
     }
 
@@ -4393,15 +4576,31 @@ impl DemoApp {
         user_id: Option<u64>,
         include_backends: bool,
     ) -> Result<StateResponse, ApiError> {
-        self.refresh_effective_phases().await;
+        self.state_with_fresh(target, depth, user_id, include_backends, false)
+            .await
+    }
+
+    /// Read one desk snapshot. `fresh` bypasses and repopulates the cached
+    /// state/book snapshots for post-write reconciliation (`?fresh=1`).
+    pub async fn state_with_fresh(
+        &self,
+        target: &str,
+        depth: usize,
+        user_id: Option<u64>,
+        include_backends: bool,
+        fresh: bool,
+    ) -> Result<StateResponse, ApiError> {
+        self.trigger_phase_refresh();
         let backend = self.backend(target)?;
-        let state = backend.state(depth, user_id).await?;
+        let (state, _freshly_fetched) = backend.state(depth, user_id, fresh).await?;
         let backend_info = backend.info_resolved().await;
         let backends = if include_backends {
             Some(self.backends_resolved().await)
         } else {
             None
         };
+        let perp = backend.perp_view(user_id.unwrap_or(0)).await?;
+        let ledger_seq = perp.as_ref().map(|view| view.seq);
         Ok(StateResponse {
             schema_version: SCHEMA_VERSION,
             target: backend.public_id(),
@@ -4409,6 +4608,8 @@ impl DemoApp {
             product: backend.product,
             backend: backend_info,
             backends,
+            state_version: state.events.last_event_id,
+            ledger_seq,
             node: state.node,
             symbol: state.symbol,
             book: state.book,
@@ -4417,7 +4618,7 @@ impl DemoApp {
             freeze: state.freeze,
             events: state.events,
             market_data: state.market_data,
-            perp: backend.perp_view(user_id.unwrap_or(0)).await?,
+            perp,
         })
     }
 
@@ -4871,6 +5072,7 @@ impl DemoApp {
             ));
         }
         perp.cancel_conditional(order_id).await?;
+        backend.invalidate_caches().await;
         perp.conditional(order_id)
             .await?
             .ok_or_else(|| ApiError::decode("perp conditional disappeared after cancellation"))
@@ -5638,6 +5840,13 @@ pub struct StateResponse {
     pub freeze: FreezeState,
     pub events: EventsState,
     pub market_data: MarketDataState,
+    /// Monotonic snapshot cursor (engine event log id). Clients drop a state
+    /// response whose cursor is older than the latest private execution report.
+    #[serde(default)]
+    pub state_version: Option<EventId>,
+    /// Applied ledger sequence for the perp/options-derived view, when present.
+    #[serde(default)]
+    pub ledger_seq: Option<u64>,
     pub perp: Option<PerpStateView>,
 }
 
@@ -5657,6 +5866,8 @@ pub struct PerpStateView {
     pub conditionals: Vec<ConditionalOrderView>,
     /// Newest-first collateral bridge transfers for the user.
     pub transfers: Vec<BridgeTransferView>,
+    /// Ledger applied sequence for this per-user view.
+    pub seq: u64,
 }
 
 /// The terminal's ledger-backed balance view for one user and target. A
@@ -7081,6 +7292,93 @@ mod tests {
         assert_eq!("perpetual", perpetual.id);
         assert_eq!(2, perpetual.engine_id);
         assert_eq!("127.0.0.1:24402", perpetual.http_addr);
+    }
+
+    #[test]
+    fn ready_payload_is_o1_and_tracks_target_reloads() {
+        let app = DemoApp::new(vec![target("spot", Product::Spot, 1, "127.0.0.1:24401")]);
+        assert_eq!(1, app.target_count());
+        let (ready, body) = app.ready_payload();
+        assert!(ready);
+        assert_eq!(1, body["targets"]);
+        assert_eq!(true, body["ready"]);
+        app.reload_targets(vec![
+            target("spot", Product::Spot, 1, "127.0.0.1:24401"),
+            target("qqq-261225-600-c", Product::Options, 2, "127.0.0.1:24402"),
+        ])
+        .unwrap();
+        assert_eq!(2, app.target_count());
+        let (ready, body) = app.ready_payload();
+        assert!(ready);
+        assert_eq!(2, body["targets"]);
+        assert!(app.health_state().ready());
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn ledger_phase_refresh_never_blocks_catalog_reads() {
+        // A listening socket that never accepts/responds makes each ledger
+        // phase probe wait for its 750ms timeout.
+        let blackhole = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = blackhole.local_addr().unwrap();
+        let mut targets = Vec::new();
+        for index in 0..8u32 {
+            let mut option = target(
+                &format!("qqq-261225-{}-c", 600 + index),
+                Product::Options,
+                10 + u64::from(index),
+                "127.0.0.1:24403",
+            );
+            option.options_ledger_addr = Some(format!("http://{addr}"));
+            option.options_contract = Some(index + 1);
+            option.options_target = Some(u64::from(index + 1));
+            option.options_underlying = Some("QQQ".to_string());
+            option.options_expiry_ts = Some(1_798_156_800_000);
+            option.options_strike = Some((600 + index).to_string());
+            option.options_right = Some("call".to_string());
+            option.options_multiplier = Some("100".to_string());
+            option.options_last_trade_ts = Some(1_798_070_400_000);
+            option.options_settlement_ts = Some(1_798_243_200_000);
+            option.options_cutoff_time = Some(1_798_070_400_000);
+            option.price_decimals = Some(2);
+            option.price_tick = Some("0.01".to_string());
+            option.quantity_decimals = Some(0);
+            option.quantity_step = Some("1".to_string());
+            option.quote_decimals = Some(2);
+            option.phase = "trading".to_string();
+            targets.push(option);
+        }
+        let app = Arc::new(DemoApp::new_with_config(
+            targets,
+            OrderEntryMode::Ledger,
+            Duration::ZERO,
+        ));
+        assert_eq!(8, app.target_count());
+        assert!(app.phase_refresh_needed());
+        let refresher = tokio::spawn(app.clone().run_phase_refresher());
+        app.trigger_phase_refresh();
+        let started = Instant::now();
+        let backends = app.backends_resolved().await;
+        assert_eq!(8, backends.targets.len());
+        assert!(
+            started.elapsed() < Duration::from_millis(200),
+            "catalog read waited for ledger phase probes: {:?}",
+            started.elapsed()
+        );
+        // The background pass marks the unreachable ledger unavailable.
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(4);
+        loop {
+            let phase = app.backends().options.expect("options").phase;
+            if phase == "unavailable" {
+                break;
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "phase refresh never completed; phase={phase:?}"
+            );
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        refresher.abort();
+        drop(blackhole);
     }
 
     #[tokio::test]

@@ -33,8 +33,11 @@ orders, account, positions, mark, instrument risk and account risk in place with
 `/api/v1/state` read (state is read on session start, writes and socket reconnects only). For a
 perp target the pushed asset frame includes the shared spot escrow balances as `spot_balances`, so
 the collateral bridge does not poll `/api/v1/assets` either. The options `SNAPSHOT` carries a
-bounded recent-order window and the history tab loads older rows from `/options/v1/orders` on
-demand. Private sockets share a per-user connection cap and close a slow consumer with `1013`.
+bounded 50-order recent window; opening the history tab exhausts the underlying-wide
+`/options/v1/orders?underlying=…` cursor pages, shows loaded/total/recent labels with
+loading/error/retry states, exports every loaded row to CSV, and resolves retired contracts'
+symbols/terms through `/options/v1/contracts?underlying=…`. Private sockets share a per-user
+connection cap and close a slow consumer with `1013`.
 
 **First-run star gate.** The SPA opens with a dialog that invites the visitor to star
 [`raymondshe/matchengine-raft`](https://github.com/raymondshe/matchengine-raft) on GitHub, but it is
@@ -46,7 +49,18 @@ rather than a server-side check.
 **Trader UX and accessibility (2026-12-17).** The header has a notification centre (fills,
 partial fills, cancels, rejects, expiries, triggers, transfers, options orders/transfers) with
 unread count, history, clear and optional sound; the ticket result banner follows live private
-order state. The Orders panel includes per-user Trade/Order History sourced from the BFF history
+order state. Notifications are partitioned by `(userId, account)` (`spot`/`perp`/`options`/`wallet`):
+switching user or product hides other buckets without destroying them, every row/panel carries
+its user and account label, and mark-read/Clear act only on the active account bucket. Repeated
+amend broadcasts coalesce into one row per client order id (even across sequence changes),
+partial fills coalesce and upgrade into one fill row per order, duplicate fills are ignored, and
+transfer updates advance one row per transfer id. Internal target ids never leak into notification
+copy: spot/perp use display labels (`GBP/USD`, `BTC/USDT Perp`), options use the public contract
+symbol, and cancel/reject reasons map to typed copy (`fok_unfillable`, `post_only_would_cross`,
+`stop_would_trigger`, `amend_would_cross`, `self_trade_prevented`, `invalid_order`,
+`insufficient_collateral`); a reasonless cancel says `Order cancelled` without the perp
+mark-band phrase, and the options page emits one fill notification per order instead of a
+duplicate "submitted" + "filled" pair. The Orders panel includes per-user Trade/Order History sourced from the BFF history
 endpoints (role, fee asset/amount, realized PnL, symbol, filters, cursor pagination, CSV) and keeps
 the raw engine stream as a collapsed debug disclosure. History is request-based, not live: it loads
 on opening the History view or changing target/tab/date filters, and otherwise refreshes only when
@@ -143,21 +157,29 @@ reinvented:
 - `src/hooks/useLiveTab.tsx` — the cross-tab 2 s lease; only the visible/interacted tab keeps the
   public and private feeds, with a 6 s stale-claim takeover.
 - `src/hooks/` — the desk state sync (initial/after-write/reconnect; no 1 s poll), debounced
-  freeze preview (250 ms), options catalog chain built from exchangeInfo terms with one bounded
-  fallback snapshot for older target files, selected-contract market feed (shared `/md/ws` or
-  REST fallback), and the 3 s `/options/v1/mark` fallback used only when the public mark stream
-  is unavailable. The legacy 1.2 s `useOptionsOrders` hook is not mounted; the options history
-  comes from the private-stream overview and on-demand `/options/v1/orders` reads. The options
-  chain re-seeds only when the target structure or the BFF `chain_revision` (LiveContract family
-  revision) changes; a `close_only`/`settling` target shows a banner and blocks new risk.
-  `MarketFeedProvider` loads the three Binance-style `exchangeInfo` discovery documents once
-  (and on tab visibility / after a `target_closed` rejection) and shares targets plus feed
-  symbols with `useDesk`; there is no periodic `/md/info`, `/md/ready` or a target-phase endpoint
-  poll. Live per-symbol readiness comes from the public `/md/ws` `status` frame. `feed_pending`
-  is allowed alongside `trading`/`listed`/`ready` to match the BFF. A blocked spot market
-  disables the Buy/Sell side
-  tabs and ticket with a “Trading unavailable / close-only” banner, and `target_closed` rejections
-  refresh the catalog and show humanized copy (`src/lib/marketPhase.ts`, `src/lib/deskErrors.ts`).
+  freeze preview (250 ms), options catalog chain built from exchangeInfo terms with one bulk
+  snapshot per underlying (capped legacy per-target fallback, bounded 1→2→5→15→30 s jittered
+  retry/circuit breaker, last-good rows and a degraded chip/banner; the REST BBO/mark/IV/Greeks/
+  stress/volume/OI projection is merged into catalog rows and WebSocket marks are live overrides),
+  selected-contract market feed (shared `/md/ws` keyed by stable feed/contract identity, coalesced
+  wanted-set diffs, and `/eapi/v1/depth`+`/trades` fallback after 1.8 s without a depth frame), and
+  the 3 s `/options/v1/mark` fallback used only when the public mark stream is unavailable. The
+  terminal consumes `optionMarkPrice@batch` when advertised (one frame per tick) and falls back to
+  the legacy per-contract stream; open-interest frames accept both payload spellings and replay
+  the cached expiry batch. `bookTicker` without an `e` field is recognized for both spot/perp and
+  options, and the ladder distinguishes waiting depth, BBO-only, empty and stale states. The legacy
+  1.2 s `useOptionsOrders` hook is not mounted; the options history comes from the private-stream
+  overview and on-demand `/options/v1/orders` reads. The options chain re-seeds only when the target
+  structure or the BFF `chain_revision` (LiveContract family revision) changes; a
+  `close_only`/`settling` target shows a banner and blocks new risk. `MarketFeedProvider` loads the
+  three Binance-style `exchangeInfo` discovery documents once (and on tab visibility / after a
+  `target_closed` rejection) and shares targets plus feed symbols with `useDesk`; there is no
+  periodic `/md/info`, `/md/ready` or a target-phase endpoint poll. Live per-symbol readiness comes
+  from the public `/md/ws` `status` frame (and requires a depth snapshot when no status frame is
+  present). `feed_pending` is allowed alongside `trading`/`listed`/`ready` to match the BFF. A
+  blocked spot market disables the Buy/Sell side tabs and ticket with a “Trading unavailable /
+  close-only” banner, and `target_closed` rejections refresh the catalog and show humanized copy
+  (`src/lib/marketPhase.ts`, `src/lib/deskErrors.ts`).
 
 The terminal uses the Binance trade-page layout (book+tape left, chart over
 order tabs center, ticket right), cumulative depth bars on a ladder anchored
@@ -286,8 +308,10 @@ engine/CR symbol is internal and the manager displays the same canonical label:
   the book/tape use the selected contract's streams on the shared `/md/ws`.
   `/mdopt/ws` is used only when the global feed does not advertise the
   contract; otherwise the page reads the public BFF `/eapi/v1/depth|trades`
-  until discovery catches up. The selected chain row is patched from the live
-  BBO so the ticket reacts before the next chain poll.
+  until discovery catches up. The same REST reads take over after 1.8 s without
+  a WebSocket depth snapshot and yield back once one arrives. The selected
+  chain row is patched from the live BBO so the ticket reacts before any chain
+  read.
 - the **Strategy & IV** tab adds preset multi-leg structures (long call/put,
   bull/bear spreads, straddle, strangle, iron condor) and a manual leg picker.
   Legs are editable, can be sent one at a time to the ordinary ticket, and feed
@@ -300,15 +324,23 @@ engine/CR symbol is internal and the manager displays the same canonical label:
   the options-ledger bridge; the Positions tab computes per-position leverage
   and opens the same panel. A position keeps its opening leverage, so the
   panel's lower-leverage choices apply to new orders and extra collateral
-  raises account health.
+  raises account health. Historical/rotated positions resolve their symbol,
+  terms and lifecycle state (`Trading`/`CloseOnly`/`ExpiryHalt`/`Settling`/
+  `Settled`/`Expired`/`Delisted`) from the embedded ledger contract spec plus
+  the target catalog, show settlement progress, and replace blocked actions
+  with the state/reason. Add margin requires a live trading/close-only/listed
+  contract; Close requires a reduction-permitting state and a live quote.
+  Selecting an unavailable contract keeps it selected and shows a blocking
+  banner/ticket (with Clear selection when unlisted) instead of retargeting to
+  another ATM contract; a deep link to an unavailable contract does the same.
 - below 768 px the ticket becomes a floating **Trade** bottom sheet; the chain
   keeps its sticky header/strike column and the expiry row scrolls
   horizontally.
 
 With one pricer-backed target, `/options/v1/chain` returns all configured
 strikes; when the BFF only maps some contracts to engine targets the UI keeps
-only the tradeable rows. Without a pricer the ledger fallback still renders
-the selected contract with ledger marks. The chain body is windowed: a
+only the tradeable rows. Without a pricer the capped legacy per-target fallback
+still renders ledger marks. The chain body is windowed: a
 500-strike surface renders ~31 rows and updates every second without a long
 task over 50 ms in Chromium, with the full scroll height preserved by spacer
 rows.

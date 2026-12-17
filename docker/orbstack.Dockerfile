@@ -51,6 +51,9 @@ COPY shared/Cargo.toml shared/Cargo.lock ./shared/
 COPY shared/service ./shared/service
 COPY shared/ledger-kit ./shared/ledger-kit
 
+# The manager embeds the backup/restore runbook and recovery guide.
+COPY docs/RUNBOOK.md docs/RAFT_BACKUP_RESTORE.md ./docs/
+
 # Core crates and their build/embed inputs. Cargo validates explicit bench
 # targets in Cargo.toml at manifest load, so benches/ is copied too.
 COPY match_engine/Cargo.toml match_engine/Cargo.lock match_engine/build.rs ./match_engine/

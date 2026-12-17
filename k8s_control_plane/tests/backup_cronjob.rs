@@ -42,6 +42,7 @@ fn backup_manifest_has_the_expected_cronjobs_and_scripts() {
     let docs = documents("backup.yaml");
     let config = named(&docs, "ConfigMap", "match-backup-config");
     assert_eq!(config["data"]["BACKUP_MODE"].as_str(), Some("crd-only"));
+    assert_eq!(config["data"]["BACKUP_KIND"].as_str(), Some("shard"));
     assert_eq!(config["data"]["BACKUP_RETENTION"].as_str(), Some("720h"));
     assert!(
         config["data"]["RCLONE_REMOTE"]
@@ -54,6 +55,7 @@ fn backup_manifest_has_the_expected_cronjobs_and_scripts() {
     let backup = scripts["data"]["backup.sh"].as_str().unwrap();
     let status = scripts["data"]["status.sh"].as_str().unwrap();
     assert!(backup.contains("kc \"$@\""));
+    assert!(backup.contains("--kind \"$BACKUP_KIND\""));
     assert!(backup.contains("kc restore --input \"$OUT\" --drill"));
     assert!(backup.contains("--attest-key"));
     assert!(backup.contains("--attest-out"));
@@ -176,6 +178,7 @@ fn backup_script_drills_uploads_prunes_and_checks_freshness() {
     let calls = fs::read_to_string(&log).unwrap();
     for expected in [
         "K8S backup fx-eu-01",
+        "--kind shard",
         "--id fx-eu-01-",
         "--crd-only",
         "K8S backup-verify --input",

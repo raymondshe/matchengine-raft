@@ -1,16 +1,16 @@
 // Selected-contract market data for the options page.
 //
-// The chain REST poll carries the full surface; this hook owns the faster
+// The chain REST snapshot carries the full surface; this hook owns the faster
 // book/tape/chart slice for one contract. It uses the market-data WebSocket
 // when the terminal's `/md` upstream advertises the contract feed (the
 // Binance-style path) and falls back to the BFF's public `/eapi/v1` reads when
-// the options feed is served by a different market-data deployment. Both paths
-// feed one `DepthBook`/`BarStore` pair, so the chart and ladder do not care
-// which transport is active.
+// the feed has no frame for the contract within a short window. Both paths feed
+// one `DepthBook`/`BarStore` pair, so the chart and ladder do not care which
+// transport is active.
 
 import { useCallback, useEffect, useRef, useState } from "react";
 import { BarStore, type Bar, type BarInterval } from "../lib/bars";
-import { DepthBook, mergeBbo, type Bbo, type BookView } from "../lib/book";
+import { DepthBook, isBookTickerFrame, mergeBbo, type Bbo, type BookView } from "../lib/book";
 import type { FeedStatus } from "../lib/feed";
 import { isTransientFeedError } from "../lib/feedErrors";
 import { formatUtcDateTime, formatUtcTime } from "../lib/time";
@@ -37,6 +37,7 @@ const DEPTH_ROWS = 12;
 const FLUSH_MS = 120;
 const REST_DEPTH_MS = 700;
 const REST_TRADES_MS = 1_200;
+const WS_FALLBACK_MS = 1_800;
 const MAX_TRADES = 60;
 const MAX_TRADE_IDS = 600;
 
@@ -135,24 +136,36 @@ export function useOptionsMarket(
   // opening a second socket. `/mdopt` stays as a fallback for a deployment
   // whose global feed does not cover options.
   const sharedFeed = useMarketFeed();
+  const advertisedRef = useRef(sharedFeed.advertised);
+  advertisedRef.current = sharedFeed.advertised;
+  const sharedStatusRef = useRef(sharedFeed.status);
+  sharedStatusRef.current = sharedFeed.status;
+  const forceFallbackRef = useRef<(() => void) | null>(null);
 
   // REST reads use the contract symbol, not the engine feed symbol.
-  const contractSymbol = row?.symbol ?? "";
+  const contractSymbol =
+    row?.symbol?.trim() ||
+    target?.options_symbol?.trim() ||
+    contract?.symbol?.trim() ||
+    "";
   // The feed topic is the engine/registration name; never show it in the UI.
-  const displaySymbol = contractSymbol || target?.id || "";
+  const targetId = target?.id ?? "";
+  const displaySymbol = contractSymbol || targetId;
   // Stress rows are synthetic and have no backend book.
   const synthetic = contractSymbol.includes("STRESS");
-  const targetId = target?.id ?? "";
+  const hasTarget = target !== null;
   // The target carries the ledger contract id before the contract spec request
   // finishes; use it so a contract switch subscribes the new feed symbol
   // immediately instead of briefly re-subscribing the previous contract.
   const feedIdentity = optionFeedIdentity(target, contract, row);
   const contractId = feedIdentity.contractId;
   const feedSymbolHint = target?.market_data_symbol?.trim() ?? "";
-  const feedExpiry = feedIdentity.expiryTs;
-  const feedStrike = feedIdentity.strike ?? "";
-  const feedRight = feedIdentity.right ?? "";
-  const feedUnderlying = feedIdentity.underlying ?? "";
+  const sharedSymbol = resolveOptionFeedSymbol(
+    sharedFeed.symbols,
+    feedIdentity,
+    feedSymbolHint,
+  );
+  const feedCatalogReady = sharedFeed.symbols.length > 0;
 
   const subscribeBars = useCallback(
     (interval: BarInterval, handler: (bars: Bar[]) => void) => {
@@ -189,16 +202,28 @@ export function useOptionsMarket(
   }, []);
 
   // ---- pick a transport for this contract feed ----
+  // Dependencies are stable contract/feed identities only: a streaming mark
+  // tick that replaces `row`/`target` objects must not tear down the socket
+  // subscription, reset the book or replay tape snapshots.
   useEffect(() => {
     let cancelled = false;
     let unsubscribe: (() => void) | null = null;
     let flushTimer: ReturnType<typeof setInterval> | null = null;
     let depthTimer: ReturnType<typeof setInterval> | null = null;
     let tradesTimer: ReturnType<typeof setInterval> | null = null;
+    let fallbackTimer: ReturnType<typeof setTimeout> | null = null;
+    let restStarted = false;
+    let restFallback = false;
+    let restEpoch = 0;
+    let depthSeen = false;
     sharedRef.current = false;
 
-    if (!target || !contractSymbol || synthetic) {
-      reset(synthetic ? "Synthetic stress row; no live book." : "Select a contract to load its book.");
+    if (!hasTarget || !contractSymbol || synthetic) {
+      reset(
+        synthetic
+          ? "Synthetic stress row; no live book."
+          : "Select a contract to load its book.",
+      );
       return;
     }
     reset("Checking the contract feed…");
@@ -226,11 +251,130 @@ export function useOptionsMarket(
       }
     };
 
+    const ensureFlushTimer = () => {
+      if (!flushTimer) flushTimer = setInterval(flush, FLUSH_MS);
+    };
+
+    const restNote = () =>
+      restFallback
+        ? `REST fallback ${contractSymbol} · depth 700ms`
+        : `REST ${contractSymbol} · depth 700ms`;
+
+    const stopRestPollers = () => {
+      restStarted = false;
+      restEpoch += 1;
+      if (depthTimer) {
+        clearInterval(depthTimer);
+        depthTimer = null;
+      }
+      if (tradesTimer) {
+        clearInterval(tradesTimer);
+        tradesTimer = null;
+      }
+    };
+
+    const startRestPollers = () => {
+      if (restStarted) return;
+      restStarted = true;
+      restEpoch += 1;
+      const epoch = restEpoch;
+      let depthBusy = false;
+      let tradesBusy = false;
+
+      const pollDepth = async () => {
+        if (depthBusy || document.hidden) return;
+        depthBusy = true;
+        try {
+          const depth = await getOptionDepth(contractSymbol, 20);
+          if (cancelled || epoch !== restEpoch) return;
+          restFailures.current = 0;
+          restStale.current = false;
+          bookRef.current.reset();
+          bookRef.current.applySnapshot({
+            e: "depthSnapshot",
+            E: Date.now(),
+            s: contractSymbol,
+            lastUpdateId: depth.lastUpdateId,
+            bids: depth.bids.map(([price, size]) => [price, size, 1]),
+            asks: depth.asks.map(([price, size]) => [price, size, 1]),
+          });
+          bboRef.current = bookRef.current.best();
+          noteRef.current = restNote();
+        } catch {
+          if (cancelled || epoch !== restEpoch) return;
+          restFailures.current += 1;
+          if (restFailures.current >= 3) restStale.current = true;
+          noteRef.current = `REST depth unavailable (${restFailures.current})`;
+        } finally {
+          depthBusy = false;
+        }
+      };
+
+      const pollTrades = async () => {
+        if (tradesBusy || document.hidden) return;
+        tradesBusy = true;
+        try {
+          const rows = await getOptionTrades(contractSymbol, 50);
+          if (cancelled || epoch !== restEpoch) return;
+          for (const row of rows) {
+            acceptTrade(
+              tapeEntry({
+                id: row.id,
+                price: row.price,
+                qty: row.qty,
+                time: row.time,
+                side: row.side === -1 ? "SELL" : "BUY",
+              }),
+            );
+            if (!Number.isFinite(Number(row.price)) || Number(row.price) <= 0) continue;
+            barsRef.current.addTrade(row.time, Number(row.price), Number(row.qty));
+          }
+          if (rows.length > 0) {
+            noteRef.current = `${restNote()} · tape 1.2s`;
+          }
+        } catch {
+          if (!cancelled && epoch === restEpoch && restFailures.current >= 3) {
+            noteRef.current = `REST tape unavailable`;
+          }
+        } finally {
+          tradesBusy = false;
+        }
+      };
+
+      void pollDepth();
+      void pollTrades();
+      depthTimer = setInterval(pollDepth, REST_DEPTH_MS);
+      tradesTimer = setInterval(pollTrades, REST_TRADES_MS);
+    };
+
+    const activateRestFallback = (force = false) => {
+      if (cancelled || (!force && depthSeen) || restFallback) return;
+      restFallback = true;
+      startRestPollers();
+      ensureFlushTimer();
+      setSource("rest");
+      setStatus("polling");
+      noteRef.current = `Waiting for WebSocket depth — ${restNote()}`;
+    };
+    const forceRestFallback = () => activateRestFallback(true);
+    forceFallbackRef.current = forceRestFallback;
+
+    const stopRestFallback = () => {
+      if (!restFallback) return;
+      restFallback = false;
+      stopRestPollers();
+      restFailures.current = 0;
+      restStale.current = false;
+      if (sharedRef.current) {
+        setSource("ws");
+        setStatus(sharedStatusRef.current);
+        noteRef.current = `WebSocket ${displaySymbol} · depth 100ms`;
+      }
+    };
+
     const handleFrame = (data: Record<string, unknown>) => {
       if (cancelled) return;
-      const kind = String(data.e ?? "");
-
-      if (kind === "bookTicker") {
+      if (isBookTickerFrame(data)) {
         bboRef.current = mergeBbo(bboRef.current, {
           b: String(data.b ?? ""),
           B: String(data.B ?? ""),
@@ -239,7 +383,14 @@ export function useOptionsMarket(
         });
         return;
       }
+      const kind = String(data.e ?? "");
       if (kind === "depthSnapshot") {
+        depthSeen = true;
+        if (fallbackTimer) {
+          clearTimeout(fallbackTimer);
+          fallbackTimer = null;
+        }
+        stopRestFallback();
         const outcome = bookRef.current.applySnapshot(data as never);
         noteRef.current = outcome.note;
         return;
@@ -284,112 +435,51 @@ export function useOptionsMarket(
         if ([tick.time, tick.open, tick.high, tick.low, tick.close].every(Number.isFinite)) {
           barsRef.current.applyServerBar(String(k.i ?? ""), tick);
         }
+        return;
+      }
+      if (kind === "resync") {
+        const outcome = bookRef.current.markStale(String(data.reason ?? "gap"));
+        noteRef.current = outcome.note;
       }
     };
 
     const startShared = (feedSymbol: string) => {
       sharedRef.current = true;
       setSource("ws");
-      setStatus(sharedFeed.status);
-      noteRef.current = `WebSocket ${displaySymbol} · depth 100ms`;
+      setStatus(sharedStatusRef.current);
+      noteRef.current = `Waiting for WebSocket depth (${displaySymbol})…`;
       const wanted = WS_STREAMS.filter(
-        (stream) => !sharedFeed.advertised.length || sharedFeed.advertised.includes(stream),
+        (stream) =>
+          !advertisedRef.current.length || advertisedRef.current.includes(stream),
       );
       unsubscribe = sharedFeed.subscribeFeed(feedSymbol, wanted, handleFrame);
-      flushTimer = setInterval(flush, FLUSH_MS);
+      ensureFlushTimer();
+      depthSeen = false;
+      fallbackTimer = setTimeout(() => {
+        fallbackTimer = null;
+        if (cancelled || depthSeen) return;
+        activateRestFallback();
+      }, WS_FALLBACK_MS);
     };
 
     const startRest = () => {
       sharedRef.current = false;
       setSource("rest");
       setStatus("polling");
-      noteRef.current = `REST ${contractSymbol} · depth 700ms`;
-      let depthBusy = false;
-      let tradesBusy = false;
-
-      const pollDepth = async () => {
-        if (depthBusy || document.hidden) return;
-        depthBusy = true;
-        try {
-          const depth = await getOptionDepth(contractSymbol, 20);
-          if (cancelled) return;
-          restFailures.current = 0;
-          restStale.current = false;
-          bookRef.current.reset();
-          bookRef.current.applySnapshot({
-            e: "depthSnapshot",
-            E: Date.now(),
-            s: contractSymbol,
-            lastUpdateId: depth.lastUpdateId,
-            bids: depth.bids.map(([price, size]) => [price, size, 1]),
-            asks: depth.asks.map(([price, size]) => [price, size, 1]),
-          });
-          bboRef.current = bookRef.current.best();
-          noteRef.current = `REST ${contractSymbol} · depth 700ms`;
-        } catch {
-          if (cancelled) return;
-          restFailures.current += 1;
-          if (restFailures.current >= 3) restStale.current = true;
-          noteRef.current = `REST depth unavailable (${restFailures.current})`;
-        } finally {
-          depthBusy = false;
-        }
-      };
-
-      const pollTrades = async () => {
-        if (tradesBusy || document.hidden) return;
-        tradesBusy = true;
-        try {
-          const rows = await getOptionTrades(contractSymbol, 50);
-          if (cancelled) return;
-          for (const row of rows) {
-            acceptTrade(
-              tapeEntry({
-                id: row.id,
-                price: row.price,
-                qty: row.qty,
-                time: row.time,
-                side: row.side === -1 ? "SELL" : "BUY",
-              }),
-            );
-            if (!Number.isFinite(Number(row.price)) || Number(row.price) <= 0) continue;
-            barsRef.current.addTrade(row.time, Number(row.price), Number(row.qty));
-          }
-          if (rows.length > 0) {
-            noteRef.current = `REST ${contractSymbol} · depth 700ms · tape 1.2s`;
-          }
-        } catch {
-          if (!cancelled && restFailures.current >= 3) {
-            noteRef.current = `REST tape unavailable`;
-          }
-        } finally {
-          tradesBusy = false;
-        }
-      };
-
-      void pollDepth();
-      void pollTrades();
-      depthTimer = setInterval(pollDepth, REST_DEPTH_MS);
-      tradesTimer = setInterval(pollTrades, REST_TRADES_MS);
-      flushTimer = setInterval(flush, FLUSH_MS);
+      noteRef.current = restNote();
+      startRestPollers();
+      ensureFlushTimer();
     };
 
     // The market-data registry names an option feed from its registration /
     // TradingSymbol, not the ledger contract id or the allocation-order
-    // symbol_id. Prefer exchangeInfo's marketDataSymbol, then resolve from
+    // symbol_id. Prefer exchangeInfo's marketDataSymbol, then resolve from the
     // `/md/info` registration metadata. The app already owns one `/md/ws`;
     // reuse it and only fall back to `/mdopt` when the global feed does not
     // advertise this contract.
-    const identity = optionFeedIdentity(target, contract, row);
-    const feedHint = target?.market_data_symbol?.trim() ?? "";
-    const sharedSymbol = resolveOptionFeedSymbol(
-      sharedFeed.symbols,
-      identity,
-      feedHint,
-    );
     if (sharedSymbol) {
       startShared(sharedSymbol);
-    } else if (contractId === 0 || sharedFeed.symbols.length === 0) {
+    } else if (contractId === 0 || !feedCatalogReady) {
       // The exchangeInfo catalog or contract spec is still loading; this
       // effect reruns when either lands. Poll the BFF meanwhile.
       startRest();
@@ -405,26 +495,19 @@ export function useOptionsMarket(
       if (flushTimer) clearInterval(flushTimer);
       if (depthTimer) clearInterval(depthTimer);
       if (tradesTimer) clearInterval(tradesTimer);
+      if (fallbackTimer) clearTimeout(fallbackTimer);
+      if (forceFallbackRef.current === forceRestFallback) forceFallbackRef.current = null;
       unsubscribe?.();
     };
   }, [
-    target,
+    sharedSymbol,
+    feedCatalogReady,
+    hasTarget,
     targetId,
     contractId,
     contractSymbol,
-    feedSymbolHint,
-    feedExpiry,
-    feedStrike,
-    feedRight,
-    feedUnderlying,
-    row?.contract,
-    row?.expiryTs,
-    row?.strike,
-    row?.right,
     synthetic,
     reset,
-    sharedFeed.symbols,
-    sharedFeed.advertised,
     sharedFeed.subscribeFeed,
   ]);
 
@@ -434,9 +517,20 @@ export function useOptionsMarket(
     setStatus(sharedFeed.status);
   }, [source, sharedFeed.status]);
 
+  // If the shared socket is not connected, fall back to REST after the same
+  // short guard window even when an earlier depth snapshot existed. The
+  // fallback yields back as soon as a WebSocket depth snapshot arrives.
+  useEffect(() => {
+    if (!sharedRef.current || source !== "ws" || sharedFeed.status === "connected") {
+      return;
+    }
+    const timer = setTimeout(() => forceFallbackRef.current?.(), WS_FALLBACK_MS);
+    return () => clearTimeout(timer);
+  }, [sharedFeed.status, source]);
+
   // ---- seed the contract chart from the BFF kline proxy when available ----
   useEffect(() => {
-    if (!target || !contractSymbol || synthetic) return;
+    if (!contractSymbol || synthetic) return;
     let cancelled = false;
     (async () => {
       try {
@@ -472,7 +566,7 @@ export function useOptionsMarket(
     return () => {
       cancelled = true;
     };
-  }, [target, targetId, contractSymbol, synthetic]);
+  }, [contractSymbol, synthetic]);
 
   return {
     source,

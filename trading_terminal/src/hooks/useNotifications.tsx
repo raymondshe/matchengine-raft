@@ -1,5 +1,6 @@
 // Header notification centre store: order lifecycle, transfers and system
-// alerts. Optional sound is a short WebAudio tone; no external assets.
+// alerts, partitioned by `(userId, account)`. Optional sound is a short
+// WebAudio tone; no external assets.
 
 import {
   createContext,
@@ -11,11 +12,20 @@ import {
   type ReactNode,
 } from "react";
 import {
-  appendNotification,
+  clearScope,
+  markScopeRead,
   notificationFromOrderReport,
   notificationFromTransfer,
   notificationFromTransferResult,
+  notificationScopeKey,
+  notificationsForScope,
+  pushNotificationToStore,
+  shouldBeepNotification,
+  unreadForScope,
+  type NotificationAccount,
   type NotificationDraft,
+  type NotificationScope,
+  type NotificationStore,
   type TerminalNotification,
 } from "../lib/notifications";
 import type {
@@ -27,15 +37,27 @@ import type {
 const SOUND_KEY = "matchengine-terminal-notification-sound";
 
 interface NotificationContextValue {
-  notifications: TerminalNotification[];
-  unread: number;
+  notificationsFor: (scope: NotificationScope) => TerminalNotification[];
+  unreadFor: (scope: NotificationScope) => number;
   soundEnabled: boolean;
   toggleSound: () => void;
-  markAllRead: () => void;
-  clear: () => void;
-  notify: (draft: NotificationDraft, symbolLabel?: string) => void;
-  notifyOrderReport: (report: DeskOrderReport, symbolLabel?: string) => void;
-  notifyTransfer: (entry: Pick<DeskWalletTransfer, "transfer_id" | "direction" | "state" | "amount" | "reason" | "account" | "from" | "to">, asset?: string) => void;
+  markAllRead: (scope: NotificationScope) => void;
+  clear: (scope: NotificationScope) => void;
+  setActiveScope: (scope: NotificationScope) => void;
+  notify: (draft: NotificationDraft, scope: NotificationScope) => void;
+  notifyOrderReport: (
+    report: DeskOrderReport,
+    scope: NotificationScope,
+    symbolLabel?: string,
+  ) => void;
+  notifyTransfer: (
+    entry: Pick<
+      DeskWalletTransfer,
+      "transfer_id" | "direction" | "state" | "amount" | "reason" | "account" | "from" | "to"
+    >,
+    scope: NotificationScope,
+    asset?: string,
+  ) => void;
   notifyTransferResult: (
     result: {
       transfer_id: string;
@@ -44,6 +66,7 @@ interface NotificationContextValue {
       message?: string;
       route?: DeskTransferAccount[];
     },
+    scope: NotificationScope,
     asset?: string,
   ) => void;
 }
@@ -74,7 +97,9 @@ function beep(enabled: boolean) {
 }
 
 export function NotificationProvider({ children }: { children: ReactNode }) {
-  const [notifications, setNotifications] = useState<TerminalNotification[]>([]);
+  const [storeState, setStoreState] = useState<NotificationStore>({});
+  const storeRef = useRef(storeState);
+  const activeScopeRef = useRef<NotificationScope | null>(null);
   const [soundEnabled, setSoundEnabled] = useState<boolean>(() => {
     try {
       return window.localStorage.getItem(SOUND_KEY) === "1";
@@ -86,29 +111,81 @@ export function NotificationProvider({ children }: { children: ReactNode }) {
   const soundRef = useRef(soundEnabled);
   soundRef.current = soundEnabled;
 
-  const push = useCallback((draft: NotificationDraft) => {
-    counter.current += 1;
-    const id = `n-${Date.now()}-${counter.current}`;
-    setNotifications((current) => appendNotification(current, draft, id));
-    if (draft.kind !== "system") beep(soundRef.current);
+  const storeNotificationState = useCallback(
+    (next: NotificationStore) => {
+      storeRef.current = next;
+      setStoreState(next);
+    },
+    [],
+  );
+
+  const push = useCallback(
+    (draft: NotificationDraft, scope: NotificationScope) => {
+      if (!scope || !Number.isFinite(scope.userId)) return;
+      counter.current += 1;
+      const id = `n-${Date.now()}-${counter.current}`;
+      const result = pushNotificationToStore(
+        storeRef.current,
+        draft,
+        id,
+        Date.now(),
+        100,
+        scope,
+      );
+      if (result.effect === "duplicate" || result.store === storeRef.current) return;
+      storeNotificationState(result.store);
+      const active = activeScopeRef.current;
+      if (
+        (!active ||
+          notificationScopeKey(active) === notificationScopeKey(scope)) &&
+        shouldBeepNotification(draft, result.effect)
+      ) {
+        beep(soundRef.current);
+      }
+    },
+    [storeNotificationState],
+  );
+
+  const notificationsFor = useCallback(
+    (scope: NotificationScope): TerminalNotification[] =>
+      notificationsForScope(storeState, scope),
+    [storeState],
+  );
+
+  const unreadFor = useCallback(
+    (scope: NotificationScope): number => unreadForScope(storeState, scope),
+    [storeState],
+  );
+
+  const setActiveScope = useCallback((scope: NotificationScope) => {
+    activeScopeRef.current = scope;
   }, []);
 
-  const notify = useCallback((draft: NotificationDraft) => push(draft), [push]);
+  const notify = useCallback(
+    (draft: NotificationDraft, scope: NotificationScope) => push(draft, scope),
+    [push],
+  );
   const notifyOrderReport = useCallback(
-    (report: DeskOrderReport, symbolLabel?: string) => {
+    (report: DeskOrderReport, scope: NotificationScope, symbolLabel?: string) => {
       const draft = notificationFromOrderReport(report, symbolLabel);
-      if (draft) push(draft);
+      if (draft) push(draft, scope);
     },
     [push],
   );
   const notifyTransfer = useCallback(
-    (entry: Parameters<typeof notificationFromTransfer>[0], asset?: string) =>
-      push(notificationFromTransfer(entry, asset)),
+    (
+      entry: Parameters<typeof notificationFromTransfer>[0],
+      scope: NotificationScope,
+      asset?: string,
+    ) => push(notificationFromTransfer(entry, asset), scope),
     [push],
   );
   const notifyTransferResult = useCallback(
-    (result: Parameters<typeof notificationFromTransferResult>[0], asset?: string) =>
-      push(notificationFromTransferResult(result, asset)),
+    (
+      result: Parameters<typeof notificationFromTransferResult>[0],
+      scope: NotificationScope,
+      asset?: string,
+    ) => push(notificationFromTransferResult(result, asset), scope),
     [push],
   );
   const toggleSound = useCallback(() => {
@@ -122,34 +199,43 @@ export function NotificationProvider({ children }: { children: ReactNode }) {
       return next;
     });
   }, []);
-  const markAllRead = useCallback(() => {
-    setNotifications((current) =>
-      current.some((item) => !item.read)
-        ? current.map((item) => ({ ...item, read: true }))
-        : current,
-    );
-  }, []);
-  const clear = useCallback(() => setNotifications([]), []);
+  const markAllRead = useCallback(
+    (scope: NotificationScope) => {
+      const next = markScopeRead(storeRef.current, scope);
+      if (next !== storeRef.current) storeNotificationState(next);
+    },
+    [storeNotificationState],
+  );
+  const clear = useCallback(
+    (scope: NotificationScope) => {
+      const next = clearScope(storeRef.current, scope);
+      if (next !== storeRef.current) storeNotificationState(next);
+    },
+    [storeNotificationState],
+  );
 
   const value = useMemo<NotificationContextValue>(() => {
     return {
-      notifications,
-      unread: notifications.reduce((sum, item) => sum + (item.read ? 0 : 1), 0),
+      notificationsFor,
+      unreadFor,
       soundEnabled,
       toggleSound,
       markAllRead,
       clear,
+      setActiveScope,
       notify,
       notifyOrderReport,
       notifyTransfer,
       notifyTransferResult,
     };
   }, [
-    notifications,
+    notificationsFor,
+    unreadFor,
     soundEnabled,
     toggleSound,
     markAllRead,
     clear,
+    setActiveScope,
     notify,
     notifyOrderReport,
     notifyTransfer,
@@ -170,3 +256,5 @@ export function useNotifications(): NotificationContextValue {
   }
   return value;
 }
+
+export type { NotificationAccount, NotificationScope };

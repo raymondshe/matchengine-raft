@@ -12,7 +12,7 @@ import { perpPriceBandError } from "../lib/orderValidation";
 import { tpSlPrice, type TpSlTriggerKind } from "../lib/positionTpsl";
 import type { PendingDeskOrder } from "../lib/orderTracking";
 import { DeskHistoryPanel } from "./DeskHistoryPanel";
-import type { DeskSnapshot } from "../hooks/useDesk";
+import type { DeskSnapshot, PendingAmendOverlay } from "../hooks/useDesk";
 import type {
   DeskConditionalOrder,
   DeskConditionalResult,
@@ -79,21 +79,19 @@ export function OrdersPanel({ desk, userId }: { desk: DeskSnapshot; userId: numb
   };
   const ocoPartner = (id: string): string | null => ocoPairs[ocoKey(id)] ?? null;
   const cancelConditional = async (entry: DeskConditionalOrder) => {
-    await desk.cancelConditional(entry);
-    const partner = ocoPartner(entry.id);
-    if (partner) {
-      const partnerEntry = conditionals.find((row) => row.id === partner);
-      if (partnerEntry?.state === "pending") {
-        await desk.cancelConditional(partnerEntry).catch(() => undefined);
-      }
-      setOcoPairs((current) => {
-        const next = { ...current };
-        delete next[ocoKey(entry.id)];
-        delete next[ocoKey(partner)];
-        writeOcoPairs(next);
-        return next;
-      });
-    }
+    const partnerId = ocoPartner(entry.id);
+    const partnerEntry = partnerId
+      ? conditionals.find((row) => row.id === partnerId) ?? null
+      : null;
+    const targets = [entry];
+    if (partnerEntry?.state === "pending") targets.push(partnerEntry);
+    // Mark and submit both OCO legs together; the pair mapping is only removed
+    // by the effect below once both legs are terminal, so the OCO badge stays
+    // visible while either leg is still pending/cancel-pending.
+    const results = await Promise.allSettled(
+      targets.map((target) => desk.cancelConditional(target)),
+    );
+    if (results[0].status === "rejected") throw results[0].reason;
   };
   const replaceConditional = async (
     entry: DeskConditionalOrder,
@@ -214,6 +212,8 @@ export function OrdersPanel({ desk, userId }: { desk: DeskSnapshot; userId: numb
         <OrdersTable
           entries={orders}
           pendingOrders={desk.pendingOrders}
+          pendingCancels={desk.pendingCancelSequences}
+          pendingAmends={desk.pendingAmendOrders}
           display={display}
           onCancel={desk.cancelOrder}
           onAmend={setAmendEntry}
@@ -223,6 +223,8 @@ export function OrdersPanel({ desk, userId }: { desk: DeskSnapshot; userId: numb
       {tab === "stops" ? (
         <OrdersTable
           entries={stops}
+          pendingCancels={desk.pendingCancelSequences}
+          pendingAmends={desk.pendingAmendOrders}
           display={display}
           onCancel={desk.cancelOrder}
           onAmend={setAmendEntry}
@@ -327,6 +329,8 @@ export function OrdersPanel({ desk, userId }: { desk: DeskSnapshot; userId: numb
 function OrdersTable({
   entries,
   pendingOrders = [],
+  pendingCancels,
+  pendingAmends,
   display,
   onCancel,
   onAmend,
@@ -335,6 +339,8 @@ function OrdersTable({
 }: {
   entries: DeskOrderEntry[];
   pendingOrders?: PendingDeskOrder[];
+  pendingCancels?: Set<number>;
+  pendingAmends?: Record<number, PendingAmendOverlay>;
   display: SymbolDisplay;
   onCancel: (entry: DeskOrderEntry) => Promise<unknown>;
   onAmend: (entry: DeskOrderEntry) => void;
@@ -378,34 +384,44 @@ function OrdersTable({
             const order = entry.order;
             const freeze = entry.economics?.freeze;
             const amendable = order.live === "Limit";
+            const canceling = pendingCancels?.has(order.sequence) ?? false;
+            const pendingAmend = pendingAmends?.[order.sequence];
+            const displayedPrice = pendingAmend?.price || order.price;
+            const displayedVolume = pendingAmend?.volume || order.volume;
             return (
               <tr key={`${order.side}-${order.sequence}`} title={typeLabel(order)}>
                 <td className="mono">{order.sequence}</td>
                 <td className={order.side === "Sell" ? "sell" : "buy"}>{order.side}</td>
-                <td className="num mono">{formatSymbolPrice(stops ? order.stop_price : order.price, display)}</td>
-                <td className="num mono">{formatSymbolQuantity(order.volume, display)}</td>
+                <td className="num mono">{formatSymbolPrice(stops ? order.stop_price : displayedPrice, display)}</td>
+                <td className="num mono">{formatSymbolQuantity(displayedVolume, display)}</td>
                 <td className="num mono">{freeze ? `${formatAmount(freeze.amount)} ${freeze.asset}` : "—"}</td>
                 <td className="actions-cell">
-                  <div className="actions">
-                    <button
-                      type="button"
-                      className="ghost"
-                      disabled={pending === order.sequence}
-                      onClick={async () => {
-                        setPending(order.sequence);
-                        try {
-                          await onCancel(entry);
-                        } catch {
-                          // The desk hook surfaces the rejection in the warning banner.
-                        } finally {
-                          setPending(null);
-                        }
-                      }}
-                    >
-                      {pending === order.sequence ? "…" : "Cancel"}
-                    </button>
-                    {amendable ? <button type="button" onClick={() => onAmend(entry)}>Amend</button> : null}
-                  </div>
+                  {canceling ? (
+                    <span className="badge warn" title="Cancel submitted; waiting for the terminal state">Cancel pending</span>
+                  ) : pendingAmend ? (
+                    <span className="badge warn" title="Amend submitted; waiting for the new sequence/terms">Amend pending</span>
+                  ) : (
+                    <div className="actions">
+                      <button
+                        type="button"
+                        className="ghost"
+                        disabled={pending === order.sequence}
+                        onClick={async () => {
+                          setPending(order.sequence);
+                          try {
+                            await onCancel(entry);
+                          } catch {
+                            // The desk hook surfaces the rejection in the warning banner.
+                          } finally {
+                            setPending(null);
+                          }
+                        }}
+                      >
+                        {pending === order.sequence ? "…" : "Cancel"}
+                      </button>
+                      {amendable ? <button type="button" onClick={() => onAmend(entry)}>Amend</button> : null}
+                    </div>
+                  )}
                 </td>
               </tr>
             );
@@ -710,10 +726,14 @@ function ConditionalsTable({
                   <td>
                     <span
                       className={`badge ${
-                        entry.state === "pending" ? "warn" : entry.state === "triggered" ? "good" : "neutral"
+                        entry.state === "pending" || entry.state === "cancel_pending"
+                          ? "warn"
+                          : entry.state === "triggered"
+                            ? "good"
+                            : "neutral"
                       }`}
                     >
-                      {entry.state}
+                      {entry.state.replaceAll("_", " ")}
                     </span>
                   </td>
                   <td className="actions-cell">

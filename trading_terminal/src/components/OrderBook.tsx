@@ -11,7 +11,12 @@
 // spread outward, and clicking a level fills the ticket price.
 
 import { useMemo, useState } from "react";
-import type { BookView, Bbo } from "../lib/book";
+import {
+  bookBadgeLabel,
+  bookEmptyMessage,
+  type BookView,
+  type Bbo,
+} from "../lib/book";
 import {
   addDecimalStrings,
   floorDecimalToStep,
@@ -135,14 +140,13 @@ export function OrderBook({
     0,
   );
   const hasLevels = bidsRaw.length > 0 || asksRaw.length > 0;
-  const badgeLabel = book.stale
-    ? "stale"
-    : !hasLevels
-      ? book.source
-        ? "empty"
-        : "no data"
-      : "live";
-  const badgeTone = book.stale ? "warn" : !hasLevels ? "neutral" : "good";
+  const badgeLabel = bookBadgeLabel(book, bbo);
+  const badgeTone =
+    badgeLabel === "live"
+      ? "good"
+      : badgeLabel === "stale"
+        ? "warn"
+        : "neutral";
 
   const levelRow = (row: Row, side: "bid" | "ask") => (
     <tr
@@ -240,9 +244,7 @@ export function OrderBook({
       </div>
       {!hasLevels ? (
         <div className={`book-empty${book.stale ? " warn" : ""}`}>
-          {book.stale
-            ? "Depth is stale — waiting for a fresh snapshot."
-            : "Book is empty — no resting orders right now."}
+          {bookEmptyMessage(book, bbo)}
         </div>
       ) : null}
       {debug ? (

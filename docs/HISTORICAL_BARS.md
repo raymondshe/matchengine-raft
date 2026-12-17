@@ -25,7 +25,7 @@ scales `DURATION` so TDengine's `KEEP >= 3 * DURATION` rule does not reject a sh
 duplicate-timestamp replacement versus the monotonic audit allocator, `REPLICA 3`/`VGROUPS 3`
 placement across three dnodes (a K8s HA profile also forms three mnodes and serves REST through its
 IPv4 bridge), and UTC `INTERVAL(24h)`/`INTERVAL(72h)` windows on a non-UTC server. Named live tests
-are in `market_data_system/tests/history.rs`; see TODO #2 History and
+are in `market_data_system/tests/history.rs`; see [`HISTORY.md`](./HISTORY.md) and
 [`docs/RUNBOOK.md`](./RUNBOOK.md) for the commands.
 
 **Lab deployment ownership (2026-11-25):** the global terminal service is a **read-only querier**

@@ -198,7 +198,8 @@ pub struct DropShardResult {
     pub removed_deployments: Vec<String>,
     pub removed_routes: Vec<String>,
     pub removed_symbols: Vec<String>,
-    /// PVC names predicted from the StatefulSet volume claim template.
+    /// PVC names predicted from the StatefulSet volume claim template; empty
+    /// for a reserved shard that never materialized.
     pub pvcs: Vec<String>,
     pub steps: Vec<LifecycleStep>,
     pub notes: Vec<String>,
@@ -341,6 +342,15 @@ pub fn upgrade_shard(
         "containers"
     };
     if !changed {
+        catalog.audit(
+            "api",
+            "upgrade-shard",
+            shard_name,
+            format!(
+                "unchanged; shard {shard_name} already has image {image} and release wire v{} snapshot v{}",
+                release.wire_version, release.snapshot_version
+            ),
+        );
         return Ok(UpgradeShardResult {
             shard: shard.name,
             image,
@@ -546,6 +556,15 @@ fn apply_market_data_image(
 
     let changed = service.spec.image != image || service.spec.release != release;
     if !changed {
+        catalog.audit(
+            "api",
+            action,
+            service_name,
+            format!(
+                "unchanged; market-data service {service_name} already has image {image} and release wire v{} snapshot v{}",
+                release.wire_version, release.snapshot_version
+            ),
+        );
         return Ok(UpgradeMarketDataResult {
             service: service_name.to_string(),
             image,
@@ -1107,6 +1126,15 @@ pub fn shutdown_symbol(
                 shard.name, symbol.name
             ),
         });
+        if active_others == 0 {
+            steps.push(LifecycleStep {
+                action: "remove-workload".to_string(),
+                detail: format!(
+                    "no other active engine remains in {}; prune the StatefulSet and pods after {} stops; PVC data is retained",
+                    shard.name, symbol.name
+                ),
+            });
+        }
     } else if active_others == 0 {
         steps.push(LifecycleStep {
             action: "remove-workload".to_string(),
@@ -1298,12 +1326,28 @@ pub fn start_symbol(
         ),
     }];
     if supervisor {
+        if active_others == 0 {
+            steps.push(LifecycleStep {
+                action: "materialize-workload".to_string(),
+                detail: format!(
+                    "apply the {} manifests; the StatefulSet and pods recreate and mount the retained PVCs",
+                    shard.name
+                ),
+            });
+        }
         steps.push(LifecycleStep {
             action: "start-process".to_string(),
-            detail: format!(
-                "apply the updated {}-shard ConfigMap; the supervisor starts {} on all four pods from its retained data directory; the other children keep running",
-                shard.name, symbol.name
-            ),
+            detail: if active_others == 0 {
+                format!(
+                    "apply the updated {}-shard ConfigMap; the supervisor starts {} on all four pods from its retained data directory",
+                    shard.name, symbol.name
+                )
+            } else {
+                format!(
+                    "apply the updated {}-shard ConfigMap; the supervisor starts {} on all four pods from its retained data directory; the other children keep running",
+                    shard.name, symbol.name
+                )
+            },
         });
     } else if active_others == 0 {
         steps.push(LifecycleStep {
@@ -1416,16 +1460,23 @@ pub fn drop_shard(
         ));
     }
 
-    let mode = if deployments.is_empty() {
+    let reserved = deployments.is_empty();
+    let mode = if reserved {
         "reserved"
     } else if shard.spec.packing.mode == PackingMode::Supervisor {
         "supervisor"
     } else {
         "containers"
     };
-    let pvcs: Vec<String> = (0..shard.spec.replicas)
-        .map(|pod| format!("data-{}-{pod}", shard.workload_name()))
-        .collect();
+    // A reserved shard never materialized a StatefulSet, pods or PVCs. Only a
+    // shard with at least one (disabled) deployment record has retained data.
+    let pvcs: Vec<String> = if reserved {
+        Vec::new()
+    } else {
+        (0..shard.spec.replicas)
+            .map(|pod| format!("data-{}-{pod}", shard.workload_name()))
+            .collect()
+    };
     let removed_deployments: Vec<String> = deployments
         .iter()
         .map(|deployment| deployment.name.clone())
@@ -1535,11 +1586,11 @@ pub fn drop_shard(
     );
 
     let mut steps = Vec::new();
-    if deployments.is_empty() {
+    if reserved {
         steps.push(LifecycleStep {
             action: "remove-catalog".to_string(),
             detail:
-                "no deployment is bound; the manager removed the reserved shard record; verify any prior StatefulSet and pods are gone"
+                "no deployment was ever bound; the manager removed the reserved shard record; no StatefulSet, pods or PVCs were materialized"
                     .to_string(),
         });
     } else {
@@ -1569,29 +1620,38 @@ pub fn drop_shard(
             ),
         });
     }
-    if retain_storage {
-        steps.push(LifecycleStep {
-            action: "keep-storage".to_string(),
-            detail: format!(
-                "keep the PVCs: {}; re-create a shard with the same name, replicas and storage class to rebind them",
-                pvcs.join(", ")
-            ),
-        });
-    } else {
-        steps.push(LifecycleStep {
-            action: "delete-storage".to_string(),
-            detail: format!(
-                "delete the PVCs: {}; this permanently deletes the retained WAL/snapshot data",
-                pvcs.join(", ")
-            ),
-        });
+    if !reserved {
+        if retain_storage {
+            steps.push(LifecycleStep {
+                action: "keep-storage".to_string(),
+                detail: format!(
+                    "keep the PVCs: {}; re-create a shard with the same name, replicas and storage class to rebind them",
+                    pvcs.join(", ")
+                ),
+            });
+        } else {
+            steps.push(LifecycleStep {
+                action: "delete-storage".to_string(),
+                detail: format!(
+                    "delete the PVCs: {}; this permanently deletes the retained WAL/snapshot data",
+                    pvcs.join(", ")
+                ),
+            });
+        }
     }
     steps.push(LifecycleStep {
         action: "verify".to_string(),
-        detail: format!(
-            "verify the {} pods and workloads are gone; the manager already removed the catalog records",
-            shard.name
-        ),
+        detail: if reserved {
+            format!(
+                "verify the {} catalog record is gone and no shard workload or PVC exists",
+                shard.name
+            )
+        } else {
+            format!(
+                "verify the {} pods and workloads are gone; the manager already removed the catalog records",
+                shard.name
+            )
+        },
     });
 
     let mut notes = vec![format!(
@@ -1601,11 +1661,11 @@ pub fn drop_shard(
         removed_routes.len(),
         removed_symbols.len()
     )];
-    if deployments.is_empty() {
-        notes.push(format!(
-            "reserved shard: no deployment is bound; the PVC names ({}) are the ones a previous workload with this name would have used",
-            pvcs.join(", ")
-        ));
+    if reserved {
+        notes.push(
+            "reserved shard: no deployment was ever bound, so no StatefulSet, pods or PVCs were materialized and no storage-retention step applies"
+                .to_string(),
+        );
     } else {
         notes.push(
             "all engines were already Disabled, so dropping the shard does not restart another engine"
@@ -2244,6 +2304,13 @@ mod tests {
             "the shard already has this image and release"
         );
         assert_eq!(catalog.shards["fx-eu-01"].status.phase, shard.status.phase);
+        let audit = catalog
+            .audit
+            .iter()
+            .find(|entry| entry.action == "upgrade-shard" && entry.target == "fx-eu-01")
+            .expect("no-op upgrade audit row");
+        assert!(audit.detail.contains("unchanged"), "{}", audit.detail);
+        assert!(audit.diff.is_null(), "no-op must not report a catalog diff");
     }
 
     #[test]
@@ -2478,33 +2545,98 @@ mod tests {
     }
 
     #[test]
-    fn drop_reserved_shard_removes_only_its_catalog_record() {
+    fn drop_reserved_supervisor_shard_removes_only_its_catalog_record() {
         let mut catalog = demo_catalog();
-        let result = drop_shard(&mut catalog, "fx-eu-02", true).unwrap();
-        assert_eq!(result.mode, "reserved");
-        assert!(result.zero_impact);
-        assert!(result.removed_deployments.is_empty());
-        assert_eq!(result.pvcs.len(), 4);
+        catalog
+            .shards
+            .get_mut("fx-eu-02")
+            .unwrap()
+            .spec
+            .packing
+            .mode = PackingMode::Supervisor;
+        for retain in [true, false] {
+            let mut candidate = catalog.clone();
+            let result = drop_shard(&mut candidate, "fx-eu-02", retain).unwrap();
+            assert_eq!(result.mode, "reserved");
+            assert!(result.zero_impact);
+            assert!(result.removed_deployments.is_empty());
+            assert!(
+                result.pvcs.is_empty(),
+                "never-materialized shard must not report PVCs"
+            );
+            assert!(
+                result
+                    .steps
+                    .iter()
+                    .any(|step| step.action == "remove-catalog")
+            );
+            assert!(
+                !result.steps.iter().any(|step| matches!(
+                    step.action.as_str(),
+                    "keep-storage" | "delete-storage" | "prune-workload"
+                )),
+                "reserved drop must not emit workload/storage retention steps: {:?}",
+                result.steps
+            );
+            assert!(
+                result
+                    .notes
+                    .iter()
+                    .any(|note| note.contains("no StatefulSet, pods or PVCs"))
+            );
+            assert!(!candidate.shards.contains_key("fx-eu-02"));
+            assert!(candidate.shards.contains_key("fx-eu-01"));
+            assert!(candidate.deployments.contains_key("eurusd-g1"));
+            assert!(
+                candidate
+                    .audit
+                    .iter()
+                    .any(|entry| entry.action == "drop-shard" && entry.target == "fx-eu-02")
+            );
+        }
+    }
+
+    #[test]
+    fn supervisor_last_child_stop_and_start_rematerializes_the_workload() {
+        let mut catalog = supervisor_catalog();
+        let stopped = shutdown_symbol(&mut catalog, "eurusd", false).unwrap();
         assert!(
-            result
+            stopped
                 .steps
                 .iter()
-                .any(|step| step.action == "remove-catalog")
+                .any(|step| step.action == "stop-process")
         );
         assert!(
-            result
+            !stopped
                 .steps
                 .iter()
-                .any(|step| step.action == "keep-storage")
+                .any(|step| step.action == "remove-workload"),
+            "other supervisor children still need the workload"
         );
-        assert!(!catalog.shards.contains_key("fx-eu-02"));
-        assert!(catalog.shards.contains_key("fx-eu-01"));
-        assert!(catalog.deployments.contains_key("eurusd-g1"));
+        let last = shutdown_symbol(&mut catalog, "gbpusd", false).unwrap();
         assert!(
-            catalog
-                .audit
+            last.steps
                 .iter()
-                .any(|entry| entry.action == "drop-shard" && entry.target == "fx-eu-02")
+                .any(|step| step.action == "remove-workload"),
+            "stopping the last supervisor child prunes the workload: {:?}",
+            last.steps
+        );
+
+        let started = start_symbol(&mut catalog, "eurusd", false).unwrap();
+        assert!(started.zero_impact);
+        assert!(
+            started
+                .steps
+                .iter()
+                .any(|step| step.action == "materialize-workload"),
+            "starting the first supervisor child must materialize the StatefulSet: {:?}",
+            started.steps
+        );
+        assert!(
+            started
+                .steps
+                .iter()
+                .any(|step| step.action == "start-process")
         );
     }
 

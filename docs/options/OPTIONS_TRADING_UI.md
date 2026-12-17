@@ -195,7 +195,13 @@ Tabs match Binance:
 
 Positions show `CALL`/`PUT` badges, long/short signed contracts and a health bar; a row click
 selects the contract in the chain/ticket. Pending 202 intents appear in Open Orders with a `Pending`
-badge until the dispatcher binds.
+badge until the dispatcher binds. Order history loads lazily when its tab opens by exhausting the
+underlying-wide `GET /options/v1/orders?underlying=…&open=false&limit=512` cursor pages
+(`X-Options-Next-Before`/`X-Options-Has-More`), merging the live 50-row snapshot over the loaded
+rows; the status line reports loaded/total and recent-snapshot counts with loading/error/retry
+states, and CSV export contains every loaded row. Historical order and exercise-history labels
+resolve retained ledger contract metadata (`GET /options/v1/contracts?underlying=…`) so retired
+contracts keep their public symbols, terms and lifecycle status.
 
 ### 3.7 Strategy builder and IV surface
 
@@ -253,17 +259,31 @@ part of the BFF target payload either.
 
 ### 4.3 Chain and account updates
 
-- Mark/IV/Greeks/BBO arrive at ~1 s from `@optionMarkPrice`; a 500 ms map patches every visible
-  chain row, the selected ticket and the header. Market data publishes every pricer mark (a
-  lagging discovery runtime only omits BBO, not the frame), so no REST mark poll runs while the
-  stream is connected; the BFF `/options/v1/mark` is only a fallback.
-- The chain **structure** (expiry/strike/right/contract ids) comes from the BFF target catalog;
-  the terminal does not poll `/options/v1/chain`. One snapshot at page load seeds last/OI/volume
-  for the first paint; it is not repeated. `symbol` names the ledger/pricer cell, so the response
-  is underlying-wide and does not change when another contract is selected.
+- Mark/IV/Greeks/BBO arrive at ~1 s from `@optionMarkPrice`; when the service advertises
+  `optionMarkPrice@batch` the terminal subscribes to one batched frame carrying every contract
+  per tick (falling back to the legacy per-contract fan-out on older services). A 500 ms map
+  patches every visible chain row, the selected ticket and the header. The BFF `/options/v1/mark`
+  remains the fallback only when the public stream is unavailable.
+- The chain **structure** (expiry/strike/right/contract ids) comes from the BFF target catalog.
+  One bulk chain snapshot at load seeds the full REST quote projection (bid/ask/mark/IV/Greeks/
+  stress/volume/OI) for the first paint and is merged into the catalog rows; live WebSocket
+  frames override those quotes. A failed read keeps the last good rows, shows a degraded status
+  chip plus retry banner and retries with bounded jittered backoff (1 s → 2 s → 5 s → 15 s → 30 s
+  max, with a circuit breaker after repeated failures). A pricer failure sends one request per
+  retry interval and never fans out across contract targets; legacy ledger-only deployments cap
+  the per-target fallback. `symbol` names the ledger/pricer cell, so the response is
+  underlying-wide and does not change when another contract is selected.
 - **Last/volume** then arrive in the `optionMarkPrice` frame; **open interest** arrives on the
   `<underlying>@optionOpenInterest@<expiry>` stream (one subscription per expiry, sequenced per
-  contract). The load-time chain snapshot is a seed, not a recurring poll.
+  contract; market data replays its cached latest batch to a late subscriber). The load-time
+  chain snapshot is a seed, not a recurring poll.
+- The selected contract's book/tape joins the single `/md/ws`; its subscription identity is keyed
+  by feed/contract id, and duplicate wanted-set changes are coalesced so selection does not churn
+  subscribe/unsubscribe pairs or replay snapshots. If no WebSocket depth frame arrives within
+  1.8 s, the page falls back to `/eapi/v1/depth` + `/eapi/v1/trades` while keeping the socket
+  subscribed, then returns to the WebSocket once a depth snapshot arrives. Binance `bookTicker`
+  frames without an `e` field are recognized, and the ladder distinguishes waiting for depth,
+  BBO-only, an empty book and a stale snapshot.
 - Account, positions, orders, transfers and settlements come from the private stream's full
   `SNAPSHOT` frame on connect/resync, then only changed sections in `OVERVIEW_PATCH` frames.
   The frame is the ledger-wide `UserOverviewView`; the request `symbol` only selected the cell, so
@@ -271,6 +291,21 @@ part of the BFF target payload either.
   is the first-paint/disconnected fallback, not a recurring poll. The stream also pushes
   `ORDER_TRADE_UPDATE`/`ACCOUNT_UPDATE` for Binance-compatible clients.
   The page never polls `/options/v1/state` once per contract target.
+- **Rotated/expired positions:** each overview position embeds its replicated
+  `OptionContractSpec`. The terminal resolves the historical symbol/expiry/strike/right from that
+  spec when the contract is no longer in the live chain or a pricer row is missing, showing the
+  ledger lifecycle state (`Trading`, `CloseOnly`, `ExpiryHalt`, `Settling`, `Settled`, `Expired`,
+  `Delisted`) and settlement progress ("Expiry halted — awaiting settlement", "Settlement pending —
+  past expected settlement time", "Settlement in progress", "Settlement complete"). Add margin is
+  enabled only for a live trading/close-only/listed target; Close is enabled only when the combined
+  contract/target state permits reduction and a live positive quote exists. Blocked rows show the
+  reason/state instead of action buttons. Selecting a rotated/expired contract keeps that contract
+  selected and blocks the ticket (with a Clear selection action when it has no BFF target); it
+  never auto-retargets to another live ATM contract. Clearing the selection shows an explicit
+  empty prompt and stays cleared until the user picks a contract (unlike an unavailable selection).
+  Deep links to unavailable contracts follow the
+  same no-fallback rule. `options_invalid_order` responses map to actionable contract/position
+  copy rather than the generic order-shape message.
 - The terminal owns **one** `/md/ws` across products. While the options view is active the active
   spot/perp base streams are suspended; leaving options unsubscribes the option-mark/OI/contract
   streams and closes `/private/stream`, then resubscribes the active spot/perp symbol. Selecting a
@@ -297,8 +332,8 @@ part of the BFF target payload either.
 | Underlying index/24 h | `@optionMarkPrice`/`!index@arr` from the market-data feed (`i`/`E`/`h`); the BFF `/options/v1/mark` is a fallback and returns the pricer index or, without a pricer, the replicated risk checkpoint's `underlyingPrice`/`underlyingTsMs` |
 | Expiry calendar | `GET /options/v1/expiries` / `GET /eapi/v1/exchangeInfo` |
 | Chain rows | `GET /options/v1/chain?symbol=QQQ-261225-600-C&expiry_ts=...` |
-| Mark/IV/Greeks | `@optionMarkPrice` (`underlying@optionMarkPrice`) and `GET /eapi/v1/mark` |
-| BBO/depth | `@bookTicker` / `@depth` for the selected contract |
+| Mark/IV/Greeks | `@optionMarkPrice` (`underlying@optionMarkPrice` or `@optionMarkPrice@batch`) and `GET /eapi/v1/mark` |
+| BBO/depth | `@bookTicker` / `@depth` for the selected contract (REST `/eapi/v1/depth` + `/trades` fallback after 1.8 s without depth) |
 | Contract spec | `GET /eapi/v1/exchangeInfo` (`unit=100`, tick/lot, filters) |
 | Account/positions/orders/transactions | `/private/stream` `SNAPSHOT` (full ledger-wide overview on connect) plus incremental `OVERVIEW_PATCH` (changed sections only), `ORDER_TRADE_UPDATE` and `ACCOUNT_UPDATE`; `GET /options/v1/overview?symbol=<selected-contract>&user_id=…` is the first-paint/disconnected fallback; the `/eapi/v1` account reads remain for Binance-compatible clients |
 | Margin quote | `GET /options/v1/margin/quote` |
@@ -306,11 +341,14 @@ part of the BFF target payload either.
 | Exercise/transactions | Overview settlements/transfers; `/eapi/v1/exerciseRecord`, `/bill` for Binance clients |
 | Private updates | `/private/stream` (`SNAPSHOT`, `OVERVIEW_PATCH`, `ORDER_TRADE_UPDATE`, `ACCOUNT_UPDATE`, `RISK_LEVEL_CHANGE`) |
 
-The chain endpoint is bounded: one expiry, a strike window and a row cap; the UI never requests the
-full chain or every position. The selected contract's book/tape and the
+The chain endpoint is bounded: one expiry, a strike window and a row cap. A page load issues one
+bulk snapshot read per underlying (pricer-backed) and retries failures with bounded backoff and a
+circuit breaker instead of fanning out over every contract target; legacy ledger-only targets cap
+the per-target fallback. The selected contract's book/tape and the
 `<underlying>@optionMarkPrice` stream ride the terminal's single market-data WebSocket (`/md/ws`);
-the contract feed is resolved from the exchangeInfo catalog by `marketDataSymbol`/contract id. `/mdopt/ws` remains a fallback
-only for a deployment whose global feed does not cover options; otherwise the page polls the public
+the contract feed is resolved from the exchangeInfo catalog by `marketDataSymbol`/contract id.
+`/mdopt/ws` remains a fallback only for a deployment whose global feed does not cover options;
+otherwise, and when WebSocket depth does not arrive within 1.8 s, the page falls back to the public
 BFF `/eapi/v1/depth` and `/eapi/v1/trades` endpoints. The contract chart uses
 `kline_1s`/`kline_1m` plus tape-derived bars; the underlying chart samples the pricer mark because
 the options ledger has no index history.

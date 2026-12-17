@@ -12,6 +12,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
 
 use crate::bundle::ShardBundle;
 use crate::error::ApiError;
@@ -29,6 +30,9 @@ pub struct AuditEntry {
     pub id: u64,
     /// Unix seconds; the GUI formats it.
     pub at: u64,
+    /// Unix milliseconds for precise ordering when several mutations land in one second.
+    #[serde(default)]
+    pub at_ms: u64,
     pub actor: String,
     pub action: String,
     pub target: String,
@@ -37,6 +41,24 @@ pub struct AuditEntry {
     /// Manager request that produced this entry; `system` for seed/background work.
     #[serde(default)]
     pub request_id: String,
+    /// Operator/gateway-supplied change reason (`X-Audit-Reason`).
+    #[serde(default)]
+    pub reason: String,
+    #[serde(default)]
+    pub operation_id: String,
+    #[serde(default)]
+    pub approval_id: String,
+    /// Origin of the action (`manager`, `console`, `system`).
+    #[serde(default)]
+    pub source: String,
+    /// Changed entity snapshots/field diffs; `null` for remote console actions
+    /// whose target state is not in the manager catalog.
+    #[serde(default)]
+    pub before: Value,
+    #[serde(default)]
+    pub after: Value,
+    #[serde(default)]
+    pub diff: Value,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -213,15 +235,57 @@ impl Catalog {
     }
 
     pub fn audit(&mut self, actor: &str, action: &str, target: &str, detail: impl Into<String>) {
+        let context = crate::request_id::current_context();
+        let request_id = context
+            .as_ref()
+            .map(|value| value.request_id.clone())
+            .filter(|value| !value.is_empty())
+            .unwrap_or_else(|| "system".to_string());
+        let actor = context
+            .as_ref()
+            .map(|value| value.actor.clone())
+            .filter(|value| !value.is_empty())
+            .unwrap_or_else(|| actor.to_string());
+        let reason = context
+            .as_ref()
+            .map(|value| value.reason.clone())
+            .unwrap_or_default();
+        let operation_id = context
+            .as_ref()
+            .map(|value| value.operation_id.clone())
+            .unwrap_or_default();
+        let approval_id = context
+            .as_ref()
+            .map(|value| value.approval_id.clone())
+            .unwrap_or_default();
+        let source = if action.starts_with("console") {
+            "console"
+        } else if context.is_some() {
+            "manager"
+        } else {
+            "system"
+        };
+        let at_ms = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|duration| duration.as_millis() as u64)
+            .unwrap_or(0);
         self.next_audit_id += 1;
         self.audit.push(AuditEntry {
             id: self.next_audit_id,
             at: now_epoch(),
-            actor: actor.to_string(),
+            at_ms,
+            actor,
             action: action.to_string(),
             target: target.to_string(),
             detail: detail.into(),
-            request_id: crate::request_id::current_or_system(),
+            request_id,
+            reason,
+            operation_id,
+            approval_id,
+            source: source.to_string(),
+            before: Value::Null,
+            after: Value::Null,
+            diff: Value::Null,
         });
     }
 
@@ -229,6 +293,13 @@ impl Catalog {
         let mut entries = self.audit.clone();
         entries.reverse();
         entries.truncate(limit);
+        entries
+    }
+
+    /// All audit entries in reverse chronological order (newest first).
+    pub fn audit_newest_first(&self) -> Vec<AuditEntry> {
+        let mut entries = self.audit.clone();
+        entries.reverse();
         entries
     }
 
@@ -306,6 +377,26 @@ pub trait CatalogStore: Send + Sync {
     ) -> Result<Option<crate::backup::PublishedBackupStatus>, ApiError> {
         Ok(None)
     }
+
+    /// Live shard observation (pods + engine probes). Offline stores return `None` so the
+    /// caller falls back to the CR-status observation.
+    async fn observe_shard(
+        &self,
+        _catalog: &Catalog,
+        _shard: &crate::model::SymbolShard,
+    ) -> Option<crate::observe::LiveObservation<crate::reconcile::ShardObservation>> {
+        None
+    }
+
+    /// Live market-data observation (Deployment/pods + `/ready`/`/metrics`). Offline stores
+    /// return `None` so the caller falls back to CR status.
+    async fn observe_market_data(
+        &self,
+        _catalog: &Catalog,
+        _service: &crate::model::MarketDataService,
+    ) -> Option<crate::observe::LiveObservation<crate::reconcile::MarketDataObservation>> {
+        None
+    }
 }
 
 /// No-op backend used by tests and the offline demo.
@@ -349,6 +440,20 @@ pub struct Store {
     state: Arc<RwLock<Catalog>>,
     backend: Arc<dyn CatalogStore>,
     mutation: tokio::sync::Mutex<()>,
+    audit_log: Option<Arc<crate::audit::AuditLog>>,
+}
+
+/// One audit row recorded outside the catalog mutation model, such as a
+/// proxied console action. The request context supplies request/actor/reason
+/// IDs when present.
+pub struct AuditRecord<'a> {
+    pub actor: &'a str,
+    pub action: &'a str,
+    pub target: &'a str,
+    pub detail: String,
+    pub before: Value,
+    pub after: Value,
+    pub diff: Value,
 }
 
 impl std::fmt::Debug for Store {
@@ -361,22 +466,46 @@ impl std::fmt::Debug for Store {
 
 impl Store {
     pub fn in_memory(seed_demo: bool) -> Self {
-        let catalog = if seed_demo {
+        Self::in_memory_with_audit(seed_demo, None).expect("in-memory audit log is optional")
+    }
+
+    pub fn in_memory_with_audit(
+        seed_demo: bool,
+        audit_log: Option<PathBuf>,
+    ) -> Result<Self, ApiError> {
+        let mut catalog = if seed_demo {
             demo_catalog()
         } else {
             Catalog::default()
         };
-        Self {
+        let audit_log = if let Some(path) = audit_log {
+            let (log, loaded) = crate::audit::AuditLog::open(&path)?;
+            crate::audit::merge_loaded_audit(&mut catalog, loaded);
+            Some(Arc::new(log))
+        } else {
+            None
+        };
+        Ok(Self {
             state: Arc::new(RwLock::new(catalog)),
             backend: Arc::new(MemoryCatalogStore),
             mutation: tokio::sync::Mutex::new(()),
-        }
+            audit_log,
+        })
     }
 
     /// Load a catalog from `path` when it exists; otherwise start from `seed_demo` and persist
     /// the seed so a restart is stable.
     pub fn open(path: Option<PathBuf>, seed_demo: bool) -> Result<Self, ApiError> {
-        let catalog = match &path {
+        Self::open_with_audit(path, seed_demo, None)
+    }
+
+    /// Like [`Store::open`], with an optional append-only JSONL audit log.
+    pub fn open_with_audit(
+        path: Option<PathBuf>,
+        seed_demo: bool,
+        audit_log: Option<PathBuf>,
+    ) -> Result<Self, ApiError> {
+        let mut catalog = match &path {
             Some(path) if path.exists() => {
                 let bytes = std::fs::read(path)
                     .map_err(|e| ApiError::internal(format!("read {}: {e}", path.display())))?;
@@ -395,6 +524,13 @@ impl Store {
             Some(path) => Arc::new(JsonCatalogStore { path: path.clone() }),
             None => Arc::new(MemoryCatalogStore),
         };
+        let audit_log = if let Some(path) = audit_log {
+            let (log, loaded) = crate::audit::AuditLog::open(&path)?;
+            crate::audit::merge_loaded_audit(&mut catalog, loaded);
+            Some(Arc::new(log))
+        } else {
+            None
+        };
         if seed_demo && let Some(path) = &path {
             persist_catalog(path, &catalog)?;
         }
@@ -402,6 +538,7 @@ impl Store {
             state: Arc::new(RwLock::new(catalog)),
             backend,
             mutation: tokio::sync::Mutex::new(()),
+            audit_log,
         })
     }
 
@@ -424,10 +561,33 @@ impl Store {
         backup_status_namespace: String,
         seed_demo: bool,
     ) -> Result<Self, ApiError> {
+        Self::crd_with_backup_status_and_audit(
+            default_namespace,
+            backup_status_namespace,
+            seed_demo,
+            None,
+        )
+        .await
+    }
+
+    pub async fn crd_with_backup_status_and_audit(
+        default_namespace: String,
+        backup_status_namespace: String,
+        seed_demo: bool,
+        audit_log: Option<PathBuf>,
+    ) -> Result<Self, ApiError> {
         let client = kube::Client::try_default()
             .await
             .map_err(|error| ApiError::internal(format!("load Kubernetes client: {error}")))?;
-        let state = Arc::new(RwLock::new(Catalog::default()));
+        let mut initial = Catalog::default();
+        let audit_log = if let Some(path) = audit_log {
+            let (log, loaded) = crate::audit::AuditLog::open(&path)?;
+            crate::audit::merge_loaded_audit(&mut initial, loaded);
+            Some(Arc::new(log))
+        } else {
+            None
+        };
+        let state = Arc::new(RwLock::new(initial));
         let backend = crate::crd::CrdCatalogStore::new(
             client,
             state.clone(),
@@ -440,6 +600,7 @@ impl Store {
             state,
             backend: Arc::new(backend),
             mutation: tokio::sync::Mutex::new(()),
+            audit_log,
         };
         let seedable = {
             let catalog = store.snapshot();
@@ -476,6 +637,32 @@ impl Store {
         shard: &str,
     ) -> Result<Option<crate::backup::PublishedBackupStatus>, ApiError> {
         self.backend.backup_status(shard).await
+    }
+
+    /// Live observation for one shard: Kubernetes pods + engine probes when the backend has a
+    /// Kubernetes client, otherwise the operator-written CR status.
+    pub async fn live_shard_observation(
+        &self,
+        catalog: &Catalog,
+        shard: &crate::model::SymbolShard,
+    ) -> crate::observe::LiveObservation<crate::reconcile::ShardObservation> {
+        match self.backend.observe_shard(catalog, shard).await {
+            Some(live) => live,
+            None => crate::observe::observe_shard(None, catalog, shard).await,
+        }
+    }
+
+    /// Live observation for one market-data service: Deployment/pods + HTTP probes when the
+    /// backend has a Kubernetes client, otherwise CR status.
+    pub async fn live_market_data_observation(
+        &self,
+        catalog: &Catalog,
+        service: &crate::model::MarketDataService,
+    ) -> crate::observe::LiveObservation<crate::reconcile::MarketDataObservation> {
+        match self.backend.observe_market_data(catalog, service).await {
+            Some(live) => live,
+            None => crate::observe::observe_market_data(None, catalog, service).await,
+        }
     }
 
     /// Engine images available for an upgrade: catalog references plus node-cached and running
@@ -684,7 +871,11 @@ impl Store {
         let before = self.snapshot();
         let mut candidate = before.clone();
         let result = f(&mut candidate)?;
+        let new_entries = stamp_audit_entries(&before, &mut candidate);
         self.backend.persist(&before, &candidate).await?;
+        if let Some(log) = &self.audit_log {
+            log.append(&new_entries)?;
+        }
         *self
             .state
             .write()
@@ -692,17 +883,76 @@ impl Store {
         Ok(result)
     }
 
+    /// Append one audit entry for work outside the catalog mutation model (for
+    /// example a console proxy action forwarded to an engine or ledger).
+    pub async fn record_audit(&self, record: AuditRecord<'_>) -> Result<(), ApiError> {
+        self.mutate(|catalog| {
+            catalog.audit(record.actor, record.action, record.target, record.detail);
+            if let Some(entry) = catalog.audit.last_mut() {
+                entry.before = record.before.clone();
+                entry.after = record.after.clone();
+                entry.diff = record.diff.clone();
+            }
+            Ok(())
+        })
+        .await
+    }
+
     /// Replace the whole catalog, used by CRD seeding and restore tooling.
-    pub async fn commit(&self, candidate: Catalog) -> Result<(), ApiError> {
+    pub async fn commit(&self, mut candidate: Catalog) -> Result<(), ApiError> {
         let _guard = self.mutation.lock().await;
         let before = self.snapshot();
+        let new_entries = stamp_audit_entries(&before, &mut candidate);
         self.backend.persist(&before, &candidate).await?;
+        if let Some(log) = &self.audit_log {
+            log.append(&new_entries)?;
+        }
         *self
             .state
             .write()
             .unwrap_or_else(|poisoned| poisoned.into_inner()) = candidate;
         Ok(())
     }
+
+    pub fn audit_log_path(&self) -> Option<&Path> {
+        self.audit_log.as_ref().map(|log| log.path())
+    }
+}
+
+/// Attach the computed catalog before/after diff to every audit row produced by
+/// this mutation. If a mutation changed desired state without calling
+/// `Catalog::audit`, add a fallback row so no mutation is silently unlogged.
+fn stamp_audit_entries(before: &Catalog, candidate: &mut Catalog) -> Vec<AuditEntry> {
+    let start_id = before.next_audit_id;
+    let diff = crate::audit::catalog_diff(before, candidate);
+    let has_entries = candidate.audit.iter().any(|entry| entry.id > start_id);
+    if !diff.is_empty() && !has_entries {
+        let context = crate::request_id::current_context();
+        let target = context
+            .as_ref()
+            .map(|value| value.path.clone())
+            .filter(|value| !value.is_empty())
+            .unwrap_or_else(|| "catalog".to_string());
+        candidate.audit(
+            "api",
+            "mutate-catalog",
+            &target,
+            format!("unclassified mutation: {}", diff.summary()),
+        );
+    }
+    for entry in &mut candidate.audit {
+        if entry.id > start_id && entry.diff.is_null() {
+            entry.before = diff.before.clone();
+            entry.after = diff.after.clone();
+            entry.diff = diff.diff.clone();
+        }
+    }
+    candidate
+        .audit
+        .iter()
+        .filter(|entry| entry.id > start_id)
+        .cloned()
+        .collect()
 }
 
 fn persist_catalog(path: &Path, catalog: &Catalog) -> Result<(), ApiError> {
@@ -987,5 +1237,125 @@ mod tests {
                 .any(|entry| entry.action == "async-json")
         );
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn durable_audit_log_survives_reopen_and_carries_request_context() {
+        let dir = std::env::temp_dir().join(format!(
+            "k8s-control-plane-durable-audit-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let catalog_path = dir.join("catalog.json");
+        let audit_path = dir.join("audit.jsonl");
+        let store =
+            Store::open_with_audit(Some(catalog_path.clone()), true, Some(audit_path.clone()))
+                .unwrap();
+        let context = crate::request_id::RequestContext {
+            request_id: "trace-store-1".to_string(),
+            actor: "alice".to_string(),
+            reason: "ticket OPS-77".to_string(),
+            operation_id: "op-77".to_string(),
+            approval_id: "CHG-77".to_string(),
+            method: "POST".to_string(),
+            path: "/api/v1/shards/fx-eu-02/upgrade".to_string(),
+        };
+        crate::request_id::scope_context(context, async {
+            store
+                .mutate(|catalog| {
+                    if let Some(shard) = catalog.shards.get_mut("fx-eu-02") {
+                        shard.spec.paused = true;
+                    }
+                    catalog.audit("api", "upgrade-shard", "fx-eu-02", "changed by test");
+                    Ok(())
+                })
+                .await
+                .unwrap();
+        })
+        .await;
+        let snapshot = store.snapshot();
+        let entry = snapshot
+            .audit
+            .iter()
+            .find(|entry| entry.action == "upgrade-shard")
+            .expect("upgrade audit entry");
+        assert_eq!(entry.request_id, "trace-store-1");
+        assert_eq!(entry.actor, "alice");
+        assert_eq!(entry.reason, "ticket OPS-77");
+        assert_eq!(entry.operation_id, "op-77");
+        assert_eq!(entry.approval_id, "CHG-77");
+        assert_eq!(entry.source, "manager");
+        assert!(entry.at_ms > 0);
+        assert_eq!(entry.diff["changed"][0]["entity"], "shards/fx-eu-02");
+        assert_eq!(entry.before["shards/fx-eu-02"]["spec"]["paused"], false);
+        assert_eq!(entry.after["shards/fx-eu-02"]["spec"]["paused"], true);
+        let first_id = entry.id;
+        assert_eq!(store.audit_log_path(), Some(audit_path.as_path()));
+        drop(store);
+
+        let reopened =
+            Store::open_with_audit(Some(catalog_path.clone()), false, Some(audit_path.clone()))
+                .unwrap();
+        assert!(
+            reopened
+                .snapshot()
+                .audit
+                .iter()
+                .any(|entry| entry.id == first_id && entry.actor == "alice")
+        );
+        reopened
+            .mutate(|catalog| {
+                catalog.audit("api", "upgrade-shard", "fx-eu-02", "second change");
+                Ok(())
+            })
+            .await
+            .unwrap();
+        let second = reopened
+            .snapshot()
+            .audit
+            .iter()
+            .find(|entry| entry.detail == "second change")
+            .cloned()
+            .unwrap();
+        assert!(second.id > first_id);
+        assert_eq!(second.request_id, "system");
+        drop(reopened);
+        let lines: Vec<Value> = std::fs::read_to_string(&audit_path)
+            .unwrap()
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect();
+        // Only the two mutation rows are appended; loaded history is not rewritten.
+        assert_eq!(lines.len(), 2, "{lines:?}");
+        assert_eq!(lines[0]["actor"], "alice");
+        assert_eq!(lines[1]["detail"], "second change");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn unclassified_mutation_gets_a_fallback_audit_row_with_diff() {
+        let mut cell = demo_catalog().cells.remove("eu-1").expect("demo cell");
+        cell.name = "c1".to_string();
+        cell.namespace = "ns".to_string();
+        let store = Store::in_memory(false);
+        store
+            .mutate(|catalog| {
+                catalog.cells.insert(cell.name.clone(), cell);
+                Ok(())
+            })
+            .await
+            .unwrap();
+        let snapshot = store.snapshot();
+        let entry = snapshot
+            .audit
+            .iter()
+            .find(|entry| entry.action == "mutate-catalog")
+            .expect("fallback audit row");
+        assert_eq!(entry.target, "catalog");
+        assert_eq!(entry.diff["added"][0]["entity"], "cells/c1");
+        assert_eq!(entry.diff["added"][0]["after"]["name"], "c1");
     }
 }

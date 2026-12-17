@@ -1,0 +1,4391 @@
+# Engineering history
+
+Completed work record moved out of [`TODO.md`](../TODO.md). Newest first; older entries are also available from `git log -- TODO.md`.
+
+- **2026-12-17 — #64e options order/exercise history pagination, status labels and historical contract metadata (complete, P1).**
+  - **BFF:** added `GET /options/v1/contracts?underlying=<code>` returning retained ledger
+    contract metadata (including retired/settled contracts no longer in the live target catalog)
+    for historical order/exercise labels; optional `symbol=`/`target=` scopes one contract.
+    Underlying-filtered `GET /options/v1/orders` now expands its ledger contract set to all
+    retained contracts for that underlying (honoring expiry/group filters) so retired contracts'
+    orders remain in history. `/eapi/v1/exerciseRecord` resolves retired settlement contracts
+    through their underlying's active target backend/quote asset. New
+    `history_contract_scope` unit test plus contract-metadata endpoint assertions cover QQQ vs
+    SPY scoping and retired-contract resolution.
+  - **Terminal:** new `trading_terminal/src/lib/optionsHistory.ts` exhausts
+    `/options/v1/orders?underlying=…&open=false&limit=512` pages via
+    `X-Options-Next-Before`/`X-Options-Has-More` (deduping by order id, guarding stalled
+    cursors, bounded at 128 pages), merges the live 50-row snapshot over loaded history newest
+    first, and builds per-tab/status labels (`50 recent` before load, `Loaded 200 of 200 orders
+    · recent snapshot 50`, loading/error/truncated copy). `OptionsPage` loads history lazily on
+    tab open with loading/error/retry state, keeps old-contract rows instead of filtering them
+    against current targets, exports every loaded row to CSV, and fetches retained metadata via
+    `getOptionContracts(underlying)` for historical labels/terms (merged with position-embedded
+    specs). `OptionsBottomTabs` shows the tab count and history status line (Retry on error).
+    `historicalOptionContractRecord`/`historicalOptionContracts` parse retained camelCase
+    metadata with an explicit `symbol` override.
+  - **Tests/docs:** new `trading_terminal/tests/optionsHistory.test.ts` covers multi-page
+    exhaustion, empty trailing pages, page truncation, stalled/missing cursor errors, live-over-
+    history merge, labels/status copy, retained metadata labels and BFF URL/header parsing;
+    `order_system` tests cover `/options/v1/contracts` and retained metadata. Updated
+    `docs/API_REFERENCE.md`, `docs/options/OPTIONS_BINANCE_API.md`, `docs/options/OPTIONS_TRADING_UI.md`,
+    `order_system/README.md` and `trading_terminal/README.md`.
+  - **Verification:** terminal `npm run check`, `npm test` (146 passed), `npm run build`;
+    `order_system` fmt/clippy `--locked`/full tests (156 passed); `scripts/check-docs.py`,
+    `scripts/check-pins.py` and `git diff --check` pass. Working tree only, not committed.
+
+- **2026-12-17 — #64f notification account scoping, coalescing, display symbols and rejection copy (complete, P1).**
+  - **Scoped store:** `useNotifications.tsx` now keeps immutable notification buckets keyed by
+    `(userId, account)` (`spot`, `perp`, `options`, `wallet`) via pure `notificationsForScope`/
+    `unreadForScope`/`pushNotificationToStore`/`markScopeRead`/`clearScope` helpers. Switching
+    user or product hides other buckets without losing them; returning shows the retained rows.
+    Bell unread counts, mark-read and Clear act only on the active account bucket, the panel
+    header and every row show the user/account label, and optional sound is suppressed for
+    non-active scopes. `App` publishes the active scope and `Header` selects the active bucket.
+  - **Coalescing:** `mergeNotification` coalesces amendments per client order id across
+    sequence changes (one row with latest terms), partial fills per order (updating one row and
+    upgrading it into a single fill row), ignores duplicate fills, dedupes terminal order
+    events per order+kind, and advances one transfer row per transfer id. OptionTicket no
+    longer emits a "submitted/filled" notification on success; the options overview watcher is
+    the single source of terminal options fills/cancels/rejections, coalesced with any
+    ticket-side rejection.
+  - **Symbols/copy:** notification symbols resolve to display labels (`GBP/USD`,
+    `BTC/USDT Perp`) or public option contract symbols instead of internal target ids/lowercase
+    ids; reasonless cancels say `Order cancelled` without the perp mark-band phrase. New
+    `trading_terminal/src/lib/orderReasons.ts` maps typed engine/ledger reasons
+    (`FokUnfillable`, `PostOnlyWouldCross`, `StopWouldTrigger`, `GtdAlreadyExpired`,
+    `AmendWouldCross`, `SelfTradePrevented`, `PegWouldCross`, `PegReferenceUnavailable`,
+    `UnsupportedOrder`, `InvalidOrder`, `InsufficientCollateral`, contract/close-only, etc.) to
+    specific trader copy; `deskErrors` and `Ticket.tsx` use the same mapping, and an untyped
+    pending rejection no longer blames tick/step/post-only alone (mentions FOK liquidity and
+    post-only crossing).
+  - **Tests/docs:** `notifications.test.ts` covers coalescing/upgrades/dedupe, scoped
+    retain/clear/read, account/view mapping, display symbols, transfer progression and beep
+    policy; `deskErrors.test.ts` covers camel/snake typed reasons. Updated
+    `trading_terminal/README.md`.
+  - **Verification:** terminal `npm run check`, `npm test` (140 passed), `npm run build`;
+    `scripts/check-docs.py`, `scripts/check-pins.py` and `git diff --check` pass. Working tree
+    only, not committed.
+
+- **2026-12-17 — #64d rotated/expired option position lifecycle, labels, action gating and settlement close-out (complete, P1).**
+  - **Root cause:** two calendar-only checks retired an old option date before the ledger
+    settled it. `k8s_control_plane/src/render.rs::order_system_options_targets` skipped the
+    dynamic BFF target whenever the calendar `OptionExpiry` phase was `Delisted`, even if the
+    operator's `LiveContract` still reported `Expired`/`Settling`/`Settled`; it now retires only
+    when the ledger-aware phase is `delisted` (or the calendar is `Delisted` with no LiveContract
+    projection). `k8s_control_plane/src/options_chain.rs::recover_generated_bindings` skipped
+    generated series once the calendar was `Settled`/`Delisted`, so a declarative
+    `OptionLedgerService` re-apply that reset `spec.contracts` dropped an old date's binding;
+    the expiry worker target list then lost the date and could not advance the ledger from
+    `ExpiryHalt` to `Settling`/`Settled`, stranding both the worker and historical UI metadata.
+    Recovery now keeps every generated binding whose objects still have an active deployment;
+    retirement deletes those objects only after the ledger reports `Delisted`.
+    The generated binding recovery test covers a calendar-delisted date, and the quickstart
+    render test proves dynamic target retention for `Expired`/`Settling` while calendar-delisted
+    and removal at ledger `Delisted`.
+  - **Terminal:** new pure `trading_terminal/src/lib/historicalOptions.ts` parses the embedded
+    snake_case `OptionContractSpec` on `OptionPositionView.contract`, derives historical
+    symbol/expiry/strike/right/multiplier/status, normalizes and ranks ledger/target lifecycle
+    states (`Trading`, `CloseOnly`, `ExpiryHalt`, `Settling`, `Settled`, `Expired`, `Delisted`),
+    and builds settlement-progress notes plus action-blocked reasons.
+    `OptionsPage` resolves every position row's symbol/status/settlement note, labels history and
+    settlement rows through the retained catalog/position metadata, renders lifecycle and
+    unavailable-selection banners (Clear selection when there is no BFF target), disables
+    blocked actions, and resolves an explicit selection strictly by contract id so a rotated/expired
+    contract never auto-retargets to another live ATM contract; clearing the selection keeps the
+    ticket empty (`data-options-selection="cleared"`) instead of auto-selecting, while expiry-tab
+    switching picks the new expiry's nearest row only when the selected contract remains in the
+    live chain, and deep links to unavailable contracts stay blocked. `OptionsBottomTabs` shows status badges and
+    settlement notes and disables Add margin/Close with reasons; `OptionTicket` shows the combined
+    lifecycle badge/notice, gates new risk and reduce-only by the combined state (ledger
+    `ExpiryHalt` still allows reduce-only close, `Settling`/`Settled`/`Expired`/`Delisted` block
+    it), disables Add margin outside trading/close-only/listed, and shows the unavailable notice
+    without rendering a stale ticket. `options_invalid_order` 400s map to actionable
+    contract/status/position copy in `deskErrors.ts`.
+  - **Tests/docs:** new `historicalOptions.test.ts` plus `options.test.ts` selection-safety and
+    `deskErrors.test.ts` mapping coverage; `order_system` overview/contract test asserts the
+    embedded `ExpiryHalt` contract spec/status read-back. Updated `docs/options/OPTIONS_TRADING_UI.md`,
+    `docs/options/OPTIONS_DAILY_EXPIRY.md` and `trading_terminal/README.md`.
+  - **Verification:** terminal `npm run check`, `npm test` (133 passed), `npm run build`;
+    `order_system` fmt/clippy `--locked`/full tests (155 passed); `k8s_control_plane`
+    fmt/clippy `--locked`/full tests (401 lib + 9 main + 4 backup_bundle + 4 backup_cronjob +
+    12 quickstart passed); `scripts/check-docs.py`, `scripts/check-pins.py` and
+    `git diff --check` pass. Working tree only, not committed.
+
+- **2026-12-17 — #64c options chain outage fallback, REST quote merge, WS resilience, batch marks and BBO stability (complete, P1).**
+  - **Chain loader:** `useOptionsChain` now issues one bulk chain snapshot per underlying
+    (pricer-backed); a failure never fans out over the configured targets and retries with
+    jittered bounded backoff 1 s → 2 s → 5 s → 15 s → 30 s max plus a circuit-breaker flag.
+    Legacy ledger-only targets use a capped per-target fallback only after the primary read
+    succeeds. Last-good rows stay visible with a degraded header chip, retry banner and
+    Retry-now action; the full REST BBO/mark/IV/Greeks/stress/volume/OI/ts projection is merged
+    into catalog rows and live WebSocket marks override it (zero BBO clears only when the frame
+    carries BBO). New pure helpers live in `trading_terminal/src/lib/optionsChain.ts`.
+  - **Selected-contract feed:** `useOptionsMarket` dependencies are stable feed/contract
+    identities; `MarketFeedProvider` coalesces wanted-set mutations and de-dupes identical
+    `setWanted` sets so selection does not churn subscribe/unsubscribe pairs or replay
+    snapshots. A 1.8 s no-depth watchdog falls back to `/eapi/v1/depth`+`/trades` while keeping
+    the WebSocket subscribed and yields back on the next depth snapshot; tape IDs are de-duped.
+    `bookTicker` payloads without an `e` field are recognized in spot/perp and options feeds;
+    the ladder badge/copy distinguishes waiting depth, BBO-only, empty and stale states, and
+    feed readiness requires a depth snapshot when no status frame is present.
+  - **Mark/OI scale:** market data adds the additive `<underlying>@optionMarkPrice@batch`
+    stream (one frame per tick carrying every contract, advertised in `/info` and cached for
+    late subscribers) while retaining the singular per-contract stream for legacy/Binance
+    clients (built only when subscribed). The terminal prefers the batch stream, handles both
+    mark payload shapes and accepts both OI payload conventions; open-interest rows publish as
+    cached latest batches replayed on subscribe, and perp ContractStats prefers the live
+    `markPriceUpdate.openInterest` with state fallback.
+  - **Tests:** new terminal `optionsChain.test.ts` (backoff sequence, mocked 503 one request per
+    interval, no pricer fanout, bulk/capped legacy reads, REST merge, WS override, filters,
+    degraded copy), `contractStats.test.ts`, extended `book.test.ts`/`optionsMarket.test.ts`;
+    market-data unit/integration tests cover batch mark framing/cache and late OI replay.
+    Verification: terminal `npm run check`/`npm test` (27 files, 124 tests)/`npm run build`;
+    `market_data_system` fmt/clippy/`--locked` tests (149 lib + 9 register + 5 main + integration
+    archive 1 + discovery 10/3 ignored + history 48 + parity 1 + ws 45), `scripts/check-docs.py`,
+    `scripts/check-pins.py` and `git diff --check` pass. Working tree only, not committed.
+
+- **2026-12-17 — #61i live observation-backed plans, dry-run diff and dynamic symbol counts (complete, OPS-03).**
+  - **Live observations:** new `observe.rs` assembles shard observations from Kubernetes pods
+    (actual container images, pod readiness, release annotations), engine `/health`+`/metrics`+
+    `/pretrade/status` probes (leaders, bootstrap state, voters, applied index, applied config) and
+    CR status, with the `match-backup-status` timestamp applied for shard plans; market-data
+    observations combine the Deployment/pods, `/ready`+`/metrics`+`/discovery/status` symbol
+    feed/quarantine state and CR status. `GET`/`POST` plan endpoints default to this live
+    observation and return `observationSource`/`observationOrigin` (`kubernetes` or
+    `catalog-status`)/`observationWarnings`/`observedAt`; `?scenario=…` and `scenario` remain an
+    explicit secondary simulator labeled `simulated`. Manager RBAC adds read-only
+    `apps/deployments` `get,list`.
+  - **Dry-run/diff:** `POST /api/v1/dry-run` (`kind`, `name`, `action` patch/upgrade/scale/
+    rollback/pause/resume/noop, `spec`/`patch`/`image`/`release`/`replicas`/`minReplicas`/
+    `maxReplicas`) validates a catalog clone, mirrors key endpoint guards, renders target manifests
+    and returns field-level `catalogDiff` + `manifestDiff`, `beforeSpec`/`afterSpec`, `rendered`,
+    per-pod `capacity` for shards, and the post-change live `livePlan` for shard/market-data
+    targets. It never mutates the catalog, applies objects or writes audit rows.
+  - **Dynamic market-data symbols:** discovery-enabled services now use the observed symbol set
+    (status/live `/ready`) instead of only static feed groups in market-data plans and synthetic
+    scenarios; the reserved-plan check no longer fires for discovery-only deployments, and notes/
+    verify-feed steps report the full observed ready/total counts (148-symbol regression test).
+  - **GUI:** plan tabs default to **live observation** (`live · cluster pods + probes` or
+    `live · CR status`) with per-process/feed observation details and probe warnings; synthetic
+    scenarios are grouped under a secondary simulator optgroup; **Dry-run change diff** buttons in
+    the shard and market-data plan tabs render validation errors, catalog/manifest field diffs and
+    the post-change live plan. Docs updated in README, KUBERNETES_CONTROL_PLANE and RUNBOOK.
+  - Verification: `k8s_control_plane` fmt/clippy/`--locked` tests (399 lib + 9 main + 4
+    backup_bundle + 4 backup_cronjob + 12 quickstart), inline GUI `node --check`,
+    `scripts/check-docs.py`, `scripts/check-pins.py` and `git diff --check` pass. Working tree
+    only, not committed.
+
+- **2026-12-17 — #61h backup/DR visibility for ledgers and quickstart (complete, OPS-08).**
+  - **Backup-status API by kind + name:** `GET /api/v1/backup-status` now accepts
+    `?kind=<shard|ledger|perp-ledger|option-ledger>&name=<target>` (legacy `?shard=<name>` kept)
+    and validates the target in the matching catalog map (`shard_not_found`,
+    `ledger_service_not_found`, `perp_ledger_service_not_found`,
+    `option_ledger_service_not_found`; invalid kinds/conflicts return `400`). Rows now carry
+    `kind`/`name` (with `shard` retained as the name alias), and `not-configured` responses
+    explicitly state that the quickstart overlay has no scheduled backup Jobs.
+  - **Ledger visibility:** spot/perpetual/options views seed backup status for every cell into a
+    `Backup` table column (cached 15s) showing verified/stale/not-configured plus bundle/drill
+    ages and stale-reason count; the shared **details** modal renders the full status, bundle,
+    signed drill, limits, reasons, and a read-only runbook/CLI block. The shard backup tab now
+    uses the same shared cards/details.
+  - **Quickstart warning and runbook:** not-configured backup views show a prominent
+    **no verified backup or restore drill is published** warning explaining that quickstart
+    ships without backup CronJobs; quickstart kustomization/docs state the same. Added
+    `GET /api/v1/backup/runbook` (`?doc=recovery` serves `docs/RAFT_BACKUP_RESTORE.md`) and
+    linked it with copyable `backup`, `backup-verify`, `restore --drill` and `backup-status`
+    commands. The manager remains read-only for backup execution (no trigger).
+  - **Scheduled backup kind:** `deploy/backup.yaml` adds `BACKUP_KIND` (default `shard`) and
+    passes `--kind "$BACKUP_KIND"` so the same CronJob template covers spot/perp/options ledger
+    cells; docs explain `BACKUP_SHARD` target-name + `BACKUP_KIND` usage and note that stateless
+    market-data/order-system/terminal services rely on catalog CRD backups.
+  - **Tests/docs:** API tests cover ledger kinds, legacy shard query, error codes and the runbook
+    route; backup view and CronJob manifest tests cover kind/name and `BACKUP_KIND`; GUI tests
+    assert the backup modal, ledger `Backup` columns, caching, quickstart warning and runbook
+    links; README, KUBERNETES_CONTROL_PLANE, RUNBOOK and quickstart docs updated.
+  - Verification: `k8s_control_plane` fmt/clippy/`--locked` tests (390 lib + 9 main + 4+4+12
+    integration), `scripts/check-docs.py`, `scripts/check-pins.py` and `git diff --check` pass.
+    Working tree only, not committed.
+
+- **2026-12-17 — #61g destructive-action guards and confirmations (complete, OPS-09).**
+  - **Unified guarded-action dialog:** the GUI now uses one modal for destructive/active actions
+    with target, action, impact text, current→target diff, typed resource-name confirmation,
+    optional change reason and approval ID (sent as `X-Audit-Reason`/`X-Approval-ID`), and
+    action-specific fields. Native `window.prompt`/`window.confirm` are gone. Order-system
+    pause/start, symbol stop/start (with rolling-restart checkbox), shard upgrade/simulate,
+    market-data/shard/ledger/terminal rollbacks, spot/perp/options upgrades (image picker +
+    options release fields) and option-ledger scale/pause/resume/delete all use it.
+  - **Option-ledger delete guard:** `DELETE /api/v1/option-ledger-services/{name}` requires typed
+    confirmation (`?confirm=<name>` or `X-Confirm-Name`), a paused cell (`spec.paused=true`), no
+    referencing `OrderSystem` options target (cluster DNS/name/port/URI matching), and either a
+    fresh verified backup status or `?acknowledgeBackup=true`; failures return typed
+    `confirmation_required`/`option_ledger_not_paused`/`option_ledger_referenced`/`backup_required`.
+    Added `POST .../pause` and `POST .../resume` (no-op rows audited; renderer scales voters and
+    workers to zero while paused) plus GUI pause/resume/delete buttons.
+  - **Simulate live-mode gate:** `POST /api/v1/shards/{name}/simulate` now returns `409
+    simulate_live_mode` when `store.mode() == "crd"`; the GUI hides **Apply simulated status** and
+    explains why, while JSON/memory demos retain the guarded demo action.
+  - **Rollback where supported:** added `POST /api/v1/ledger-services/{name}/rollback`, `POST
+    /api/v1/perp-ledger-services/{name}/rollback` and `POST /api/v1/trading-terminals/{name}/rollback`
+    (reversible previous-image swap, paused/pending guards, scoped validation, audit rows); GUI
+    rollback buttons respect `previousImage` availability, and option-ledger rollback now rejects
+    paused cells.
+  - **Tests/docs:** new API tests cover delete guard order (confirm → pause → dependency → backup →
+    delete), pause/resume, rollback for spot/perp/terminal and CRD simulate helper; GUI tests assert
+    the guarded modal, no native dialogs, new picker/rollback/delete controls and simulate hiding.
+    Updated README, KUBERNETES_CONTROL_PLANE and RUNBOOK.
+  - Verification: `k8s_control_plane` fmt/clippy/`--locked` tests (388 lib + 9 main + 4+4+12
+    integration), `scripts/check-docs.py`, `scripts/check-pins.py` and `git diff --check` pass.
+    Working tree only, not committed.
+
+- **2026-12-17 — #61f durable complete control-plane audit (complete, OPS-07).**
+  - **Durable append-only store:** `--audit-log` (`CONTROL_PLANE_AUDIT_LOG`) writes JSONL rows with
+    `fsync` per mutation; startup replays complete rows, truncates a torn trailing line and fails
+    closed on mid-file corruption. The CRD manager bootstraps the log independently of etcd/CRDs,
+    and the JSON catalog merges/continues IDs. The base manager and quickstart Deployments pass
+    `/data/audit.jsonl` and mount `1Gi` PVCs (`match-manager-audit`/`quickstart-manager-audit`);
+    the logger remains single-writer.
+  - **Attribution and diffs:** rows carry `actor`/`source`, request ID, action, target, detail,
+    reason, operation ID, approval ID, `atMs`, before/after entity snapshots and field-level
+    `added`/`removed`/`changed` diffs. Trusted gateway headers (`X-Actor`/`X-Forwarded-User`/
+    `X-Auth-Request-User`, `X-Audit-Reason`/`X-Operator-Reason`/`X-Reason`, `X-Operation-ID`,
+    `X-Approval-ID`) flow through a task-local request context (verified-identity auth remains
+    #61a); `Store::mutate` attaches diffs and logs a `mutate-catalog` fallback for unclassified
+    changes.
+  - **Complete coverage:** every mutating API path records an action row, including previously
+    missing option-ledger create/update/delete/scale/upgrade/rollback, spot/perp ledger
+    create/upgrade, perp create, order-system create/start/pause, market-data create and terminal
+    create, plus no-op lifecycle requests (`unchanged`). Non-GET engine/spot/perp/options console
+    proxy actions record `console-*` rows with request/response payload and status; reads do not.
+  - **API/UI:** `GET /api/v1/audit` filters by actor/action/target/q/requestId/operationId/
+    approvalId/from/to with `limit`/`offset`, `total`/`hasMore`/`nextOffset`/`persistent`;
+    `GET /api/v1/audit/export` exports filtered CSV, JSONL or JSON. A dedicated GUI **audit** view
+    adds the filters, paging, expandable before/after diffs, export links and sidebar shortcut.
+  - Verification: `k8s_control_plane` fmt/clippy/`--locked` tests (384 lib + 9 main + 4+4+12
+    integration), `python3 scripts/check-docs.py`, `python3 scripts/check-pins.py` and
+    `git diff --check` pass. Working tree only, not committed.
+
+- **2026-12-17 — #61b–#61e control-plane operator review fixes (complete).**
+  - **#61b (OPS-02)**: `GET /api/v1/shards/{name}` now derives the observation and
+    `engineConsoles` (`pod`, `podName`, `leaderAddr`, `url`, `proxyUrl`) from CR status
+    (`SymbolShard.status.symbols`, `SymbolDeployment.status`, `SymbolRoute.status`) by default
+    with `observationSource: "live"`; `?scenario=…` is explicit synthetic demo/preview mode
+    (`observationSource: "simulated"`). The GUI labels live CR status vs simulated scenarios and
+    keeps CRD mode live; tests assert console pods match CR leaders/fallback route addresses.
+  - **#61c (OPS-04)**: the console proxy rewriter handles double/single/backtick template-literal
+    URLs, `/health`, `/events` and relative `api/…`/`./api/…` fetches; `ConsoleOptions` gained
+    ledger host/port overrides; end-to-end proxy tests exercise the actual spot/lite assets,
+    forward spot order search, all spot action endpoints, perp/options `/api/summary` and
+    `/api/lookup`, and rewrite assertions.
+  - **#61d (OPS-05)**: reserved containers and supervisor shards render only ConfigMap/PDB/
+    NetworkPolicy (no Services, StatefulSet, pods or PVCs) until first placement; all-disabled
+    supervisor shards prune workload while retaining PVCs; last-child stop/start emits
+    remove/materialize workload steps; reserved drops report `pvcs: []` and no storage step;
+    `scripts/operator-acceptance.sh` `reserved` phase now creates a supervisor shard and checks
+    no STS/Services/pods/PVCs/retention markers before/after drop; GUI drop hint/toast updated.
+  - **#61e (OPS-06)**: live-symbols API now merges `/discovery/status`, `/ready` and `/metrics`,
+    labels synthetic/pseudo streams and excludes them from tradable denominators, fills
+    `streams`/`subscribers` (metrics fallback), returns enriched `quarantined` entries with
+    reason/attempts/retry/age, `counters`, `partialErrors` (failed endpoints, unhealthy tasks,
+    degraded history, disconnected discovery transport) and `summary`; quarantined rows no longer
+    report `history_ready: true`. `market_data_system` `/ready` (and `/metrics`) now emit
+    `synthetic`, `symbol_id`, `streams` and `subscribers`. The GUI live-symbols tab renders
+    quarantine cards/list, discovery counters, partial-error warnings, pseudo badges, subscriber
+    counts plus search/filter/page-size/prev-next pagination; tests cover merge/summary/partial
+    errors, ready fields and GUI controls.
+  - Verification: `k8s_control_plane` fmt/clippy/full tests (376 lib + 8 main + 4+4+11
+    integration), `market_data_system` fmt/clippy/full tests (148 lib + bins + all integration
+    suites), `order_system` fmt/clippy/full tests (153) and `check-docs.py`/`check-pins.py` pass.
+    Working tree only, not committed; the live OrbStack acceptance phase was not run here.
+
+- **2026-12-17 — Live terminal trader/market-maker reports triaged into #64 (#64a–#64o).**
+  Consolidated every file under `reports/` into TODO without source changes:
+  `2026-12-17-terminal-trader-experience.md` (3 P0/5 P1/12 P2 + enhancement backlog),
+  `2026-12-17-live-terminal-mm-trader-review.md` (TMR-01–TMR-12 + MM enhancements) and
+  `2026-12-17-options-terminal-rereview.md` (OPT2-01–OPT2-08 + roadmap). New pieces: P0 #64a
+  (order-state BFF cache/private-patch reconciliation, covering experience P0-1–P0-3/P1-5) and
+  #64b (pending/HALTED options lifecycle gating and tradingStatus consistency, TMR-01/OPT2-01/
+  P1-2 residual); P1 #64c (options chain fanout/backoff/REST fallback/WS churn/bookTicker),
+  #64d (rotated/expired option positions, Close gating and settlement close-out), #64e (options
+  order/exercise history adoption/pagination/labels) and #64f (notification account scoping/copy/
+  dedupe); P2 #64g (ticket seeding/ATM/All-expiry window/reduce-only close), #64h (responsive/
+  mobile/clipping/touch), #64i (Greeks/precision/risk/debug copy), #64j (session persistence/
+  multi-tab inactive state/build reload/query params), #64k (wallet/options polling and transfer/
+  margin status) and #64l (perp order freeze/economics); P3 #64m (accessibility/keyboard/tab semantics), #64n (spot/perp history chronological ordering)
+  and #64o (quickstart/liquidity-rs simulator user-ID isolation). Existing notes updated for
+  #60s/#63n enhancement backlogs, #62f/#62g/#62h roll/observability/fault-injection coverage and
+  #63d/#63e/#63h/#63k terminal-adoption residuals; #61b was in progress at triage time and is now
+  complete below; #62e stays complete in History (covers the TMR-08 pricer/index-feed incident).
+  At triage the ranked table was renumbered to 64 items: 2 P0 (lab-ranked), 20 P1 (18
+  active/partial, 2 blocked), 28 P2 (27 active/partial, 1 deferred) and 14 P3; closing #61b–#61e
+  later left 60 items (2 P0, 16 P1, 28 P2, 14 P3).
+
+- **2026-12-17 — #62e options pricer and index-feed dependency resilience (complete).**
+  `options-pricer` now starts its HTTP listener without waiting for the ledger/network: `/health`
+  is always 200 and reports `starting`/`ok`/`degraded`, while `/ready` waits for the first snapshot
+  and then stays 200 during a bounded degraded cache grace (`--degraded-max-age-ms`, default
+  300000 ms; 0 disables the grace), returning the underlying/mark age, `healthy`, `degraded`,
+  `sourceError`, `lastAttemptMs` and `lastSuccessMs`. Ledger contract verification, batched epoch
+  discovery and risk-policy publication run as background retry loops with bounded backoff
+  (500 ms → 10 s) instead of blocking startup; `verify_contracts`/`ledger_epoch` use one
+  `contracts`/`contract_risks` read. Failed source refreshes retain the last-good snapshot and
+  mark `mark_view`/chain/mark/surface degraded with the original timestamp and `source_error`
+  (previous code left `mark_view.healthy` true), while checkpoints stop until fresh data returns;
+  HTTP fetches retry `--source-retries` (default 1) with `--source-timeout-ms` (3000) and
+  `--source-retry-delay-ms` (150), and quote sources fall back across files/URLs when one fails.
+  Metrics add `source_recoveries`, `contract_reload_errors`, `last_attempt_ms`,
+  `last_success_ms`, `snapshot_age_ms`, `source_error`/`sourceError` and `nats_connected`; raw
+  refresh warnings throttle per error class. Contract reload now reads the file once and hashes
+  the same bytes it parses, skips verification/log/counters when the terms are unchanged, and
+  backs off rejected reloads 500 ms → 10 s. `options-risk` `RiskWorkerSet` aggregates failures
+  by error class (one warning per 60 s, `suppressed_errors` in stats) instead of one WARN per
+  contract per tick. The quickstart `feed.py` writes a seed fallback snapshot and a
+  `feed-heartbeat` before any network call, refreshes the heartbeat on its own thread, leaves
+  market-file timestamps unchanged during an outage so the pricer ages them out, and the
+  index-feed probe checks the heartbeat with `timeoutSeconds: 3`; `scripts/options-qqq-feed.py`
+  and `k8s_control_plane/deploy/options-qqq-pricer.yaml` return real underlying/quote timestamps
+  and keep `/health` live while `/ready` reflects freshness. The BFF mark payload passes through
+  `degraded`/`sourceError` additively. Tests cover transient HTTP retry, contract-reload dedupe,
+  risk-warning throttling, startup liveness/readiness, and an end-to-end
+  `upstream_outage_degrades_serves_cached_snapshot_and_recovers` outage → degraded cached chain
+  and readiness → cache expiry → recovery flow with `source_errors`/`source_recoveries`; full
+  options_ledger, order_system and k8s_control_plane fmt/clippy/tests pass.
+
+- **2026-12-17 — #62d order-BFF liveness hang and availability hardening (complete).**
+  Root-cause analysis found `/ready` rebuilt all 148 target infos on every probe and
+  `/api/v1/backends`, `/api/v1/state` and the exchange-info handlers awaited a sequential
+  `refresh_effective_phases` fan-out over every ledger-backed target (up to 146 options targets ×
+  750 ms on an unreachable ledger) on the shared Actix worker runtime, while `EventHub` watchers
+  (spawned from request handlers) ran on that same current-thread worker and the Actix listen
+  backlog was 1024; under 148-target/private-socket bursts `/health` could miss the 1 s probe
+  deadline and kubelet killed the BFF.
+  `order_system` now has `health::HealthServer`, a dedicated OS-thread listener (`--health-addr`,
+  rendered at `port + 1` with `health` container/Service ports) serving `/health` and `/ready`
+  from `HealthState` atomics; the main routes remain and `/ready` is O(1) (`ready_payload` reads
+  the atomic target count, updated on reload). The ledger close-only phase overlay is now a
+  coalesced background task (`run_phase_refresher`) with bounded concurrency (16) and one shared
+  lazy `OptionLedgerClient` per ledger address across the entire options chain; request paths
+  call non-blocking `trigger_phase_refresh()` and `backends_resolved` resolves targets with
+  bounded concurrency. `EventHub::spawn_watch` runs per-target watchers on the startup runtime
+  instead of the Actix worker; `LoadShed` middleware caps concurrent non-probe requests
+  (`--max-inflight-requests`, default 1024) and returns a retryable `503 overloaded`
+  envelope with `Retry-After: 1`, exempting `/health`, `/ready` and `/metrics`; the main listener
+  backlog is 4096 (`--backlog`). `/metrics` adds `order_targets`, `order_health_ready`,
+  `order_http_inflight_requests`, `order_http_peak_inflight_requests`,
+  `order_http_max_inflight_requests`, `order_http_admitted_requests_total` and
+  `order_http_shed_requests_total`. The renderer pins `--workers` to 2–8 from the CPU limit,
+  probes the dedicated `health` port (`startupProbe /health` 2 s period/timeout, `readinessProbe
+  /ready` 3 s period/2 s timeout/3 failures, `livenessProbe /health` 10 s period/3 s timeout/6
+  failures), and the quickstart `OrderSystem` now requests `100m` CPU with `maxReplicas: 3`.
+  Tests: `health::tests::dedicated_listener_answers_health_and_ready_from_atomics`,
+  `load_shed::tests::{limiter_tracks_admission_peak_release_and_rejection,middleware_sheds_excess_work_but_never_probe_paths}`,
+  `state::tests::{ready_payload_is_o1_and_tracks_target_reloads,ledger_phase_refresh_never_blocks_catalog_reads}`,
+  `error_contract_test::{health_and_ready_routes_are_cheap_and_report_targets,metrics_reports_targets_and_request_shedding_counters}`
+  and renderer `order_system_renders_hpa_and_rolling_shards` (health port/args/probes/Service
+  port); full `order_system` and `k8s_control_plane` fmt/clippy/tests pass. Standalone soak with
+  148 targets/148 private sockets and 4 catalog load workers: 148/148 connected, 0 drops, 0 probe
+  failures (81 probes, p50 3.83 ms, p99 7.63 ms), 3,680 catalog requests with 0 errors.
+
+- **2026-12-17 — #62b transient dependency quarantine recovery and readiness consistency (complete).**
+  `market_data_system` now retains retryable source/feed-start quarantine documents
+  (`source start failed`/`feed start failed`, including TDengine/history materialization) with
+  `attempts`, `first_seen_ms`, `next_retry_ms` and exponential backoff from `--discovery-retry-ms`
+  (default 500 ms) to `--discovery-retry-max-ms` (default 30000 ms); the discovery controller
+  retries due entries every tick, preserves authoritative file/K8s/NATS-KV membership, clears the
+  quarantine on success and increments `retry_attempts_total`/`quarantine_recovered_total`.
+  Validation/conflict/identity/limit failures stay non-retryable. Sticky feed semantic errors are
+  mirrored into the discovery live state (`state: "quarantined"` with `quarantine_reason`) and
+  clear on retire/new generation. `/ready` reports `quarantined`/`quarantine_reason` per symbol,
+  emits placeholders for runtime-less quarantined registrations, and exposes
+  `discovery.quarantined`/`quarantine_recovered_total` plus the record list; `/metrics` and
+  `/discovery/status` expose active `quarantined`/`feed_quarantined` counts, retry/recovery
+  counters and per-symbol fields. The manager `merge_live_symbols` requires both discovery and
+  runtime readiness, adds quarantine-only rows and the live-symbols tab renders quarantined
+  counts/badges/reasons/attempts; the operator feed gate rejects a quarantined discovered symbol.
+  Added `MarketDataDiscoveryQuarantined` and `MarketDataFeedQuarantined` Prometheus alerts.
+  Tests: discovery unit (`transient_feed_start_failure_retries_and_recovers`,
+  `feed_semantic_quarantine_is_visible_in_discovery_status_and_metrics`), integration
+  `tests/discovery.rs::transient_feed_start_failure_retries_with_backoff_and_recovers` (failure →
+  backoff without hammering → recovery → ready), manager merge/quarantine-only unit test and
+  operator quarantined-feed gate test.
+
+- **2026-12-17 — Options expiry tabs/chains restored.** Re-applying the quickstart
+  `OptionLedgerService` manifest had reset `spec.contracts` to the 20 static bindings while the
+  generated 12-17/12-18/12-21 chains kept running; the operator could no longer materialize them
+  because the planner re-centered the dates and hit immutable `TradingSymbol` conflicts, leaving
+  the BFF catalog at 20 contracts and the terminal with only the 12-25 expiry. `options_chain`
+  now recovers generated bindings from live `OptionSeries`/`TradingSymbol`/`SymbolDeployment` CRs
+  (skipping delisted/settled dates) before planning, so manifest re-applies self-heal; the
+  quickstart service was restored to 146/146 contracts and the terminal expiry strip shows
+  All/12-17/12-18/12-21/12-25. `defaultOptionExpiry` now defaults a fresh page to the nearest
+  expiry with a `trading` contract while keeping all listed expiries selectable. Added
+  `recovers_generated_bindings_after_binding_list_is_reset` and
+  `tests/optionLifecycle.test.ts`; rebuilt and rolled `quickstart-operator` and `quick-terminal`.
+
+- **2026-12-17 — Reports directory cleanup.** Removed three superseded reports: the 2026-12-16
+  BFF/market-data interface review (its #63a–#63m items are complete and the acceptance matrix
+  lives in `docs/BFF_MARKET_DATA_CONFORMANCE.md`), the 2026-12-17 publish-images build review (the
+  old per-target builder was replaced by `scripts/publish-images.sh`'s single-solve BuildKit
+  bake), and the 2026-12-17 terminal/BFF symbol-API audit (its polling/routing findings were
+  superseded by the #63g/#63h metadata landing, exchangeInfo catalog and quickstart ingress front
+  door). Kept the current live terminal reviews
+  `reports/2026-12-17-live-terminal-mm-trader-review.md` and
+  `reports/2026-12-17-terminal-trader-experience.md`; inbound links/TODO references updated.
+  A third report (`reports/2026-12-17-options-terminal-rereview.md`) was later added and all
+  three were triaged into #64 in the entry above.
+
+- **2026-12-17 — Quickstart 8080/8099/18081 ingress front door.** `deploy/quickstart/ingress.yaml`
+  (included by the kustomization) declares the three quickstart Ingress hosts
+  `terminal/console/orders.match-quickstart.example`. `scripts/quickstart-orbstack.sh` installs the
+  shared ingress-nginx controller when needed and starts the detached Docker container
+  `match-quickstart-frontdoor` (`--restart unless-stopped`) publishing loopback 8080 (terminal),
+  8099 (control plane) and 18081 (order BFF, service port 24300); each listener rewrites `Host`
+  and `Origin` so the manager/BFF same-origin checks accept browser mutations, and WebSocket
+  upgrades stay open. `status` reports the container, `down` removes it, `--no-forward`/`--no-ingress`
+  skips it, and `scripts/quickstart-port-forward.sh` is removed (legacy pids file cleanup kept).
+  Live OrbStack verification: terminal 200, manager health 200, order BFF health 200, manager/BFF
+  same-origin POSTs accepted (direct ingress loopback Origin refused with 403), `/md/ws` on 8080
+  returned `101 Switching Protocols`, and no `kubectl port-forward` shells remain. README/README_CN,
+  control-plane README, RUNBOOK and `tests/quickstart.rs` updated.
+
+- **2026-12-17 — #42 leader-read-offload close-out; terminal Binance API/history cleanup.**
+  #42's implementation (leader-anchored `ReadLinearizable`, follower `StreamEvents`, `min_applied_index`
+  reads, follower-preferred ledger reads, `Prefetch`/`min_seq` barriers) was already landed; the
+  remaining 1 Hz desk state-poll measurement was superseded by #59's event-driven terminal (one
+  initial state read, then private-stream patches; payload ceilings measured 2026-12-14), and the
+  follower-read benchmark row is recorded in `docs/PERFORMANCE.md` (2026-11-11). Closed #42.
+  Terminal/API cleanup landed: the three Binance `exchangeInfo` documents are the single catalog
+  source, `/demo/api/target-phases` and terminal `/md/info`/`/md/ready` calls are removed, BFF
+  native routes are under `/api/v1/*` (legacy `/demo/api/*` aliases retained), and terminal
+  Order/Trade history is request-based (manual **Refresh** button; no event-driven refetch). BFF
+  trade history now caches the full retained engine fill window with stable timestamps, so spot
+  `myTrades`/perp `userTrades` no longer drop fills older than the last 5k events. Quick image
+  builder replaced `scripts/publish-images.sh` with the single-solve BuildKit bake path and merged
+  `docker/orbstack.Dockerfile`; removed the quick-suffixed script/Dockerfile variants. The full
+  eight-image `./scripts/publish-images.sh` run completed successfully and all `:0.0.38` tags were
+  verified in the local Docker store.
+
+- **2026-12-17 — #60c–#60r trading-terminal trader-review follow-ups (complete; #60s partial).**
+  Completed the P1/P2/P3 terminal queue from `docs/TRADING_TERMINAL_REVIEW.md` (TERM-101/102/103/104,
+  TERM-201/202/203/204/205/206/207/208, TERM-301/302/303/304/305):
+  - **State/order isolation (#60c–#60e):** `useDesk` keys the snapshot and last report by
+    `(target,userId)`, drops stale responses with a request generation gate, clears per-user
+    resources immediately and fixes the `pendingRefresh` closure; 202 intents show an optimistic
+    pending row and poll `/demo/api/orders/{intent}` until bound/terminal, and normalized private
+    order frames (including nested perp `ORDER_TRADE_UPDATE.o`, now flattened) refresh/patch the
+    book and unknown sequences. Ticket form, confirmation summary and result banner reset per
+    product/target/user; spot Mid uses exact decimal helpers snapped to the tick (`#60q`); the
+    ticket shows a review-before-post summary (side/symbol/price/qty/notional/margin) and clears the
+    banner at submit start. Tests: `session`, `orderTracking`, `decimal`, `deskPatch` suites.
+  - **Wallet/transfers (#60f/#60j):** the BFF spot `assets` read aggregates every spot-ledger asset
+    advertised by the target catalog (including USDT/bridge collateral) through
+    `spot_wallet_asset_codes`/`asset_balances`; Wallet validates against the exact source balance,
+    floors Max to asset precision, maps plain-text 4xx and leg states, clears stale notices on
+    route change, adds route/direction/date filters, pagination and CSV export, and shows a live
+    mark/funding panel. Perp quick bridge gets Max spot/Max perp + validation; options Add margin
+    gets exact available balance, quick percentages, Max floor, inline validation/friendly errors
+    and live mark notifications. Tests: Rust `spot_wallet_asset_codes_include_perp_bridge_collateral`;
+    terminal `transfers` suite (including Spot→Perp USDT / Spot→Options USD validation).
+  - **Lifecycle/notifications/history (#60g/#60h):** header notification centre with unread count,
+    optional WebAudio sound, history and clear; normalized fills/partial/cancel/reject/expire/amend/
+    trigger and transfer notifications for spot/perp/options, live ticket banner transitions and
+    explicit cancel-reason copy (including reasonless backend cancels as possible mark-band sweeps);
+    documented the checkpoint band-sweep auto-cancel in `docs/perp/MARK_PRICE.md`. Orders panel now
+    has per-user Trade/Order History sourced from `/api/v3|/fapi/v1 allOrders|myTrades|userTrades`
+    with role, fee asset/amount, realized PnL, symbol, filters, cursor pagination and CSV; the raw
+    engine event stream is a collapsed debug disclosure. Rust/private tests cover event frames;
+    terminal `notifications`/`deskHistory` suites cover formatting/filtering/CSV.
+  - **Book/chart/tape and perp conditionals (#60i/#60k):** friendly empty-book state hides the green
+    badge and raw protocol note (debug only), precision defaults to the configured tick, `Book seq`
+    uses depth/STATUS sequence, chart has sparse/empty guidance and tape side/size filters; order
+    book Total toggles base/notional. Perp TP/SL/conditionals gained market-at-trigger vs limit
+    execution (BFF accepts a positive reference price for a zero-price Market engine order;
+    `ConditionalOrderView` exposes `order_type`), mark trigger reference with last-price explicitly
+    shown unsupported, %-move/ROE helpers, OCO pair persistence + automatic partner cancel on
+    trigger, conditional edit/replace, cancelled hidden by default and formatted tick/band
+    validation. Tests: perp-ledger `market_at_trigger_conditionals_keep_a_reference_price_and_market_engine_order`,
+    order-system perp entry test market conditional round trip, terminal `orderValidation`/
+    `positionTpsl` suites.
+  - **Options and marks/transfers consistency (#60l/#60m):** expiry filter scopes the ticket and
+    auto-selects the nearest contract; lifecycle phase drives the badge/admission banner; intrinsic
+    IV renders `n/a`; tiny leverage renders `<0.01x`; accepted orders force an overview refresh so
+    margin/health records load; transient chain/contract 503s retry with bounded backoff.
+    `ACCOUNT_UPDATE` preserves position marks and schedules reconciliation; Wallet keeps the
+    mark/funding stream active and shows `—` instead of a fake `0.0000%`. Tests:
+    `optionFormat`, `deskPatch`.
+  - **Responsive/accessibility/chrome (#60n/#60o/#60p/#60r):** removed the 980 px desktop floor with
+    a single-column narrow layout and mobile options bottom sheet, fixed wallet table clipping
+    with scroll/wrapping, added focus-visible/sr-only/skip link, page h1 landmarks, aria labels,
+    aria-live/status banners and visible focus; hotkeys (`?`, Alt+1–4, Alt+B/S, Esc) and cheat
+    sheet, 25/50/75/100% quick buttons on spot/perp/options margin, debug toggle hiding frames,
+    engine addresses, feed-source telemetry and raw notes, shared error/time formatters (UTC ISO
+    dates/times, consistent grouping) and corrected ledger-backed copy; the GitHub star gate now
+    has a persisted Skip/Continue-to-demo path. Terminal `npm run check`, `npm test` (all suites)
+    and `npm run build` pass; `order_system` and `perp_ledger` fmt/clippy/tests pass; `check-docs.py`
+    passes. The read-only symbol/API audit produced during this round was superseded by the
+    #63g/#63h metadata landing and terminal catalog cleanup (report removed). Quickstart image
+    version bumped to `0.0.38` for the terminal/order-system/perp-ledger rebuild. Working tree
+    only, not committed.
+
+- **2026-12-17 — #63n optional enhancement slice (partial, item stays open).**
+  Market-data now publishes the Binance all-market arrays `!miniTicker@arr` and
+  `!ticker@arr` from a periodic aggregator over every live non-synthetic symbol (sorted,
+  hydrated on subscribe, `--all-market-interval-ms` default 1000 ms, `0` disables); `/info`
+  advertises the configured `bar_intervals_ms` dynamically so wider live kline intervals such as
+  `5m`/`15m`/`1h` are accepted when enabled on both the engine and the service. BFF adds
+  read-only `GET /fapi/v1/positionRisk` projecting isolated position size/entry/mark/uPnL/
+  liquidation/margin plus additive `maintenanceMargin`/`equity`/`health`/`adlRank`. Tests cover
+  both all-market frames, configured kline subscription, `/info` filtering of synthetic owners
+  and the position-risk projection. Optional WebSocket trading API, OCO/order lists, MMP,
+  portfolio/SPAN margin views (D19), richer options risk analytics and full Binance SDK
+  auth/signing (postponed under #37g/#1b) remain open by design; docs and `check-docs.py`
+  updated.
+
+- **2026-12-17 — #63m BFF and market-data interface conformance matrix (complete).**
+  Mapped the interface review's ten acceptance checks to runnable lab evidence in
+  `docs/BFF_MARKET_DATA_CONFORMANCE.md` and added `scripts/bff-market-data-conformance.sh` (all
+  named tests pass without OrbStack). Market-data now serves REST `GET /api/v3/depth` and
+  `GET /fapi/v1/depth` from the same shadow book/`lastUpdateId` as WS snapshots (`503` while
+  depth is stale), with `rest_depth_matches_ws_snapshot_and_updates` and
+  `gap_notice_resyncs_and_recovers_with_fresh_depth` proving injection → resync → snapshot/
+  REST recovery. Added `fast_profile_delivers_non_conflated_depth_and_trades` and a fast
+  `optionMarkPrice` assertion. BFF conformance fixes/tests: perp duplicate placement now returns
+  the same bound accepted order/sequence instead of a 202 (spot/perp/options same-key retries
+  exercised through fresh apps/states); spot cancelReplace resolves `origClientOrderId`;
+  spot/perp mass-cancel reports persisted `clientOrderId`, proves symbol/side isolation and
+  missing/unknown-symbol envelopes; options close-only proves reduce-only placement and cancel
+  still succeed while new risk returns `-2010`; fill-history tests assert real timestamps equal
+  persisted order timestamps while retaining tradeId/maker-taker/fee/asset checks; spot
+  timed-out `PENDING_CANCEL` recovers to terminal after restarting a dispatcher; normalized
+  cancel/amend frames retain client id/event cursor. Full order_system and market_data_system
+  checks pass; docs synced (`order_system/README.md`, `market_data_system/README.md`,
+  `API_REFERENCE.md`, `BINANCE_TERMINAL_PARITY.md`) and `check-docs.py` passes.
+
+- **2026-12-17 — #63l unified rate-limit counters and order-count headers (complete).**
+  Added `order_system/src/rate_limit.rs`: one cloneable per-identity limiter with one-minute
+  request-weight (default 2,400), ten-second order (300) and one-minute order (1,200) windows.
+  Default handles share one process-wide registry so a mapped user's spot, perpetual and options
+  traffic accumulates into the same bucket (unsigned API-key traffic hashes the key; public
+  traffic uses the `public` bucket); isolated limiters keep unit/custom tests independent.
+  `DemoApp` owns the shared handle for `/api/v3/*`, `/fapi/v1/*` and public market-data REST;
+  `OptionsApiState` defaults to the same shared handle (custom `with_max_weight` isolates). Every
+  success/error response now carries `X-MBX-USED-WEIGHT-1M`, `X-MBX-ORDER-COUNT-10S` and
+  `X-MBX-ORDER-COUNT-1M`; order-mutating requests (place/cancelReplace/cancel/delete/all-open
+  cancel and eapi order/batch/allOpenOrders routes) charge the order counters, while public and
+  history endpoints charge weights (spot/perp/options hand-written weights, public market-data
+  read weights, history weights). First over-limit request returns `429` with the shared envelope
+  (`-1003` weight / `-1015` order limit), `Retry-After: 1` and `retryAfterMs: 1000`; the next
+  over-limit call in the same window escalates to `418` (`IM_A_TEAPOT`) with retry metadata;
+  `418`/`-1015` were added to the shared error mapping and Retry-After handling.
+  `GET /api/v3/rateLimit/order` and `/fapi/v1/rateLimit/order` return the current 10-second and
+  1-minute `ORDERS` rows (`rateLimitType`, `interval`, `intervalNum`, `limit`, `count`). Tests:
+  `rate_limit` unit coverage for windows/sharing/isolation/order-limit/429→418/headers,
+  `eapi::tests::rate_limit_returns_retry_after` 429→418 headers, and
+  `error_contract_test::unified_rate_headers_order_counts_and_rate_limit_visibility` exercises
+  `eapi` + spot/perp rate-limit visibility, per-user order count increments and shared headers.
+  Docs (`API_REFERENCE.md`, `OPTIONS_BINANCE_API.md`, `order_system/README.md`,
+  `BINANCE_TERMINAL_PARITY.md`) and `check-docs.py` updated.
+
+- **2026-12-17 — #63k order and fill history endpoint parity and pagination (complete).**
+  Added spot `/api/v3/allOrders` and `/api/v3/myTrades`, perp `/fapi/v1/allOrders`,
+  `/fapi/v1/userTrades` and `/fapi/v1/income`, all with `orderId` (exact), `fromId`, `startTime`/
+  `endTime`, `limit` (1..=1000), `cursor`/`before` and `X-Next-Cursor`/`X-Has-More` headers.
+  Spot order history lists retained ledger intents via the reconciliation projection plus batched
+  full views (durable `clientOrderId`/`intentId` and stamped placement timestamps); perp history
+  adds a read-only `orders`/`orders_before` ledger key over the retained order map (no snapshot or
+  wire change) and decodes JSON-safe views in the client. Fill history attributes each retained
+  engine fill to its ledger taker/maker order (client id, intent id, engine timestamp), derives
+  deterministic `(log_index, ordinal)` trade ids and fees from the event's real fee asset, and
+  replays per-user weighted-average position closes to produce per-fill realized PnL on perp
+  `userTrades`; `income` combines those realized PnL/commission rows with completed perp collateral
+  bridge transfers (`TRANSFER`) and filters/cursors on an opaque time:id key. Fixed spot/perp
+  `PlaceTicket` orders to stamp `Order.timestamp = now_ms()` and unified FULL/order-event trade ids
+  to include the event ordinal. Options `historyOrders` now cursor-pages `orders_filtered` with
+  time/fromId/orderId filters and headers; `userTrades` adds cursor/before paging over replicated
+  fill records; `bill` reads `bridges:user` once per user (deduped across contract targets) with
+  currency/asset, recordId, fromId, time, limit and opaque cursor filters; `exerciseRecord` reads
+  `settlements:<user>` once with real contract settlement timestamps/seq and symbol/time/cursor/
+  limit filters. Tests cover spot allOrders/myTrades + filters/cursor, perp allOrders/userTrades
+  realized PnL/income and HTTP headers/error envelopes, and options bill filtering/dedupe;
+  docs (`API_REFERENCE.md`, `OPTIONS_BINANCE_API.md`, `order_system/README.md`,
+  `BINANCE_TERMINAL_PARITY.md`) and `check-docs.py` updated.
+
+- **2026-12-17 — #63j fast market-data profile, REST parity and options chain delta (complete).**
+  Added `order_system/src/market_data_api.rs` and registered the spot/perp public REST projections:
+  `/api/v3/depth|trades|historicalTrades|aggTrades|klines|ticker/24hr|ticker/bookTicker` and
+  `/fapi/v1/depth|trades|historicalTrades|aggTrades|klines|ticker/24hr|ticker/bookTicker|
+  premiumIndex|fundingRate|openInterest`. Depth/trades/aggregates/tickers project from the
+  replicated engine book and retained event window (depth up to 200 engine levels; deterministic
+  trade ids; oldest-first trades/historicalTrades/aggregates; `priceChangePercent` in percentage
+  units); klines validate and proxy to the target's configured market-data `/klines` with the feed
+  symbol substituted; perp `premiumIndex`/`fundingRate`/`openInterest` prefer the configured mark
+  service, then market-data `/fapi/v1/premiumIndex`, then the replicated perp risk checkpoint
+  (`instrument_risk`/`MarkPoint`), reporting `503` shared-envelope errors when unavailable.
+  Added `GET /eapi/v1/historicalTrades` reading the retained engine event window with
+  `fromId`/`limit` oldest-first and the existing `/eapi/v1/trades` row shape. Documented the fast vs terminal public WS profile, control `id`
+  correlation and error codes (`0`/`2`), and the `resync` -> clear book -> REST depth snapshot /
+  `depthSnapshot` recovery path in `API_REFERENCE.md`, `order_system/README.md`,
+  `market_data_system/README.md` and `OPTIONS_BINANCE_API.md`; existing chain
+  `revision`/`updatedSince`/`ETag` and canonical feed identity (#63g/#63h) cover maker polling.
+  Tests in `order_system/src/market_data_contract_test.rs` cover both products' endpoints,
+  ticker/book/aggregate shapes, `fromId` filters, kline symbol rewrite and mark/funding/OI plus
+  market-data fallback; `options_order_entry_test` covers options `historicalTrades`. Docs and
+  `check-docs.py` updated.
+
+- **2026-12-17 — #63f unified private user-data stream and listen keys (complete).**
+  Shared `ListenKeyStore` (NATS JetStream KV when `--nats-url` is set, process-local fallback
+  otherwise) now backs the spot `POST/PUT/DELETE /api/v3/userDataStream`, perp
+  `POST/PUT/DELETE /fapi/v1/listenKey`, options `/eapi/v1/listenKey` and native
+  `/options/v1/private/listen-key` routes, with `userId`/`listenKey` query, form and JSON parsing,
+  live-key reuse, 60-minute keepalive and revocation hooks. `DeskKeyRegistry` and the options hub
+  hook into `ListenKeyStore::on_revoke`, so DELETE or expiry sends `listenKeyExpired` (with `u`
+  and reason) and closes every local socket carrying the key. `/private/stream`,
+  `/ws/<listenKey>` and `/demo/api/private/stream` now share one handler that resolves the
+  target/product alias to options or desk and defaults `/private/stream` to options when an
+  options target exists; both protocols accept a listen key, while legacy `user_id` remains for
+  the demo desk trust model. Options reconnects accept `afterSeq`/`cursor`, replay a bounded
+  512-frame per-user ring strictly after the cursor before the connect `SNAPSHOT`, dedupe replayed
+  and live frames by a connection-unique `fid`, and emit `RESYNC` when the cursor is out of
+  range; all option frames carry `seq`. Desk sockets send a connect `SNAPSHOT` (assets) and keep
+  exact-once `after_log_index`/`after_ordinal` EventHub backfill. Normalized
+  `executionReport`/`ORDER_TRADE_UPDATE`/`ACCOUNT_UPDATE` frames now carry explicit
+  `clientOrderId`, `intentId`, `eventId` and desk `logIndex`/`ordinal`, with real ledger intent
+  ids resolved for spot/perp orders. Tests cover shared listen-key create/keepalive/delete across
+  products, revocation hooks and desk socket close, option replay/dedupe/gap behavior, product
+  alias selection, enriched order frames and event-hub cursor backfill. Docs (`API_REFERENCE.md`,
+  `OPTIONS_WEBSOCKETS.md`, `OPTIONS_BINANCE_API.md`, `BINANCE_TERMINAL_PARITY.md`,
+  `order_system/README.md`) and `check-docs.py` updated.
+
+- **2026-12-17 — #63i shared BFF error envelope and numeric codes (complete).**
+  Added `order_system/src/error.rs` with one `{code,msg,kind,retryable,retryAfterMs,data}` envelope
+  and a shared Binance code/kind/retryability mapper. `/api/v3/*`, `/fapi/v1/*` and `/eapi/v1/*`
+  return it at the top level (eapi keeps `reason`), mapping previously unmapped perp/options and
+  timeout failures to correct statuses/codes (`429/-1003`, `503/-1001`, `504/-1007`, `-1121`,
+  `-1018/-2018`, `-2010`, etc.); `429`/`503` now emit `Retry-After: 1` and `retryAfterMs: 1000`
+  from every builder. Native `/options/v1/*` and `/demo/api/*` keep the legacy
+  `error: {kind,message,leader_id,leader_addr}` wrapper while also exposing the shared top-level
+  fields and enriched `error` fields; private WebSocket handshake failures keep their `error`
+  string plus the shared envelope and Retry-After. Ambiguous timeouts map to `timeout`/`-1007`/
+  `retryable: true` and never report `REJECTED`; options ledger transport failures now map to
+  `503/-1001` instead of `502`. Fixture tests (`error_contract_test`) cover spot/perp/options
+  routes, `/demo/api` compatibility, 429 admission headers, 503 dependency headers and timeout
+  envelopes; existing order timeout tests still return pending states. Docs/`check-docs.py`
+  updated.
+
+- **2026-12-17 — #63h explicit trading status, expiry/cutoff metadata and chain conditioning (complete).**
+  Added `tradingStatus` (`TRADING`/`CLOSE_ONLY`/`SETTLING`/`EXPIRED`/`HALTED`) with one shared
+  mapper over BFF effective phases, ledger contract status and expiry/cutoff timestamps; spot/perp
+  and options `exchangeInfo`, `/demo/api/backends`/`state`, native `/options/v1` contract/mark/
+  state and every `/options/v1/chain` row now carry it alongside `expiryDate`/`lastTradeTs`/
+  `settlementTs`/`cutoffTime` (`lastTradeTs - cutoffMs` when rendered from OptionExpiry),
+  `priceTick`/`stepSize`/`multiplier` and precision aliases. The control-plane target catalog
+  projects `optionsMultiplier`/`optionsLastTradeTs`/`optionsSettlementTs`/`optionsCutoffTime`; the
+  BFF fills them from the ledger contract when a target omits them. Not-trading, close-only,
+  settling or post-cutoff option placements return `options_contract_not_trading` /
+  `/eapi/v1` `-2010` (`reason: contract_not_trading`) while cancels/reduce-only remain ledger-gated;
+  draft contracts now use the same typed rejection. The BFF phase overlay now also covers the
+  replicated perp and options close-only gates. `/options/v1/chain` adds family `revision`,
+  newest-row `updatedSince`, and a hash `ETag` with `If-None-Match` → `304 Not Modified`. Tests:
+  spot/perp/options integration tests assert status/timestamps/stepSize, perp gate overlay,
+  close-only `-2010` rejection and chain ETag 304; state unit tests cover the status mapping matrix.
+  Docs and `check-docs.py` updated.
+
+- **2026-12-17 — #63g canonical symbol, feed identity and precision metadata (complete).**
+  Published one identity/precision contract across `/demo/api/backends`, `/demo/api/state`, all
+  three `exchangeInfo` documents, native `/options/v1` and market-data `/md/info`: `symbol`
+  (canonical public API symbol), `targetId` (internal BFF target id), `contractId` (options
+  contract id), `marketDataSymbol` (feed/topic key), option terms
+  (`underlying`/`underlyingCode`, `expiryDate`, `strikePrice`, `side`, `multiplier`) and camelCase
+  precision (`priceDecimals`/`priceTick`/`quantityDecimals`/`quantityStep`/`quoteDecimals`) with
+  Binance filters retaining `tickSize`/`stepSize`. `BackendInfo` resolves effective precision from
+  the replicated symbol config or option contract when a target file omits it; options targets
+  publish `marketDataSymbol` again (no longer omitted) and the renderer/target catalog carry
+  `optionsMultiplier`. `/eapi/v1/exchangeInfo` now reports the internal target id as `targetId`
+  (not the public symbol) and adds the shared metadata. `MarketDataRegistration` and `/md/info`
+  carry `target_id`/`contract_id`/`market_data_symbol`/`api_symbol` and `quote_decimals`;
+  `/md/info` keeps `symbol` as the WS topic key, adds `marketDataSymbol`/`apiSymbol`/`targetId`/
+  `contractId` plus flat terms/precision, and treats `symbol_id` as opaque. Terminal types and
+  option-feed resolution prefer explicit `contractId`/`marketDataSymbol`; `/demo/api/*` keeps
+  `id`/`target` and snake_case precision aliases and `/options/v1/contract` keeps
+  `qtyStep`/`stepSize`. Tests: order-system spot/perp/options integration tests assert every
+  surface; market-data discovery/info tests assert identity/precision metadata; control-plane
+  render tests assert registration/target metadata. Docs and `check-docs.py` pass.
+
+- **2026-12-17 — #63d options order/position/account query scoping and pagination (complete).**
+  Added `orders_filtered` (user, open flag, contract set, side, exclusive `created_seq` cursor,
+  limit) and `account_underlying` (underlying-wide account, positions and aggregate margin across
+  contracts) read keys/client methods to the options ledger. Native `/options/v1/orders` now
+  intersects `symbol`/`target`/`underlying`/`group`/`side`/`expiry_ts` filters, groups matched
+  targets by ledger endpoint, rejects limits outside 1–512 and pages with `before`/`cursor`
+  (`X-Options-Next-Before`/`X-Options-Has-More`). `/options/v1/positions?underlying=` and
+  `/options/v1/account?underlying=` work without a contract target; account returns
+  underlying-wide positions and summed initial/maintenance margin/health across all contracts.
+  `/eapi/v1/openOrders` cursor-walks every open order on the matched contracts instead of
+  per-target 128-row pages that duplicated ledger-wide rows. Tests: order-system mass-cancel
+  test asserts symbol/underlying/side/group/expiry isolation, 150-order cursor paging, eapi
+  openOrders 150 unique rows, and positions/account across two QQQ expiries while a SPY
+  position stays outside the scope. Docs updated.
+
+- **2026-12-17 — #63e real fill-level options trade history (complete).**
+  Added replicated user-side `OptionFillRecord` history to `options_ledger` state:
+  each engine fill records both the buyer and seller sides keyed by
+  `(log_index, ordinal, order_id)` with `trade_id`, order/counterparty ids, user, contract,
+  user side, price/volume/gross notional, signed fee + fee asset, `MAKER`/`TAKER` role, realized
+  PnL from the position leg, replicated taker timestamp and persisted `clientOrderId`; retention is
+  bounded by `FILL_RECORD_LIMIT = 200_000` and removed contracts prune their fills. Snapshot is
+  now **v5** (`CanonicalStateV4` and v3/v2 load with empty fill history); the read key
+  `fills:<user>:<contract>:<order_id>:<from_id>:<start_ms>:<end_ms>:<limit>` and client method
+  `fills` support orderId/fromId/startTime/endTime/limit filtering newest-first. `/eapi/v1/userTrades`
+  now returns real per-fill rows (`tradeId`, `orderId`, `intentId`, `clientOrderId`, price,
+  quantity, `quoteQty`, signed `fee`/`feeAsset`, `liquidity`, `realizedProfit`, replicated `time`)
+  and accepts `orderId`/`fromId`/`startTime`/`endTime`/`limit`; `/eapi/v1/historyOrders` no longer
+  drops non-terminal orders and filters by `orderId`/`startTime`/`endTime`/`limit`. Tests:
+  options-ledger `fill_records_capture_both_sides_filters_and_realized_pnl` and
+  `v4_snapshot_loads_without_fill_history`; order-system options BFF assertions cover real
+  maker/taker rows, client ids, tradeId/orderId separation, orderId/fromId/time/limit filters and
+  historyOrders filtering. Docs/version badges updated; full options-ledger and order-system
+  fmt/clippy/test checks pass.
+
+- **2026-12-16 — #63c scoped mass-cancel and batch completion (complete).**
+  Added cursor-based option order reads (`open_orders_before`/`orders_before` read keys and
+  client methods) and a shared mass-cancel scope resolver over symbol/target/underlying/group/
+  side/expiry, rejecting an empty filter. `OptionsEnforcement::cancel_open_orders` walks 128-row
+  pages until empty and returns `{cancelled,pending,errors}` per-order outcomes with persisted
+  client ids; `DELETE /options/v1/orders`, `POST /options/v1/orders/cancel-all`,
+  `/eapi/v1/allOpenOrders`, `/eapi/v1/allOpenOrdersByUnderlying` and `DELETE /eapi/v1/batchOrders`
+  use it, and the eapi batch cap rose to 100. Spot/perp `cancel_all_orders_inner` pages the
+  owner's open orders and cancels each with per-order outcomes; `/eapi/v1/batchOrders` and
+  `DELETE /eapi/v1/openOrders`-style all-open routes isolate other symbols/underlyings.
+  Tests: order-system `options_mass_cancel_is_scoped_and_paginates_past_128` (150 orders,
+  repeat pending outcomes, underlying+side, group/expiry, 11-order eapi batch); docs updated
+  (`docs/API_REFERENCE.md`, `docs/options/OPTIONS_BINANCE_API.md`, `order_system/README.md`).
+
+- **2026-12-16 — #63a durable clientOrderId lifecycle and origClientOrderId lookup (complete).**
+  Appended `PlaceIntentWithClientOrderId`/`PlacePerpIntentWithClientOrderId`/
+  `PlaceOptionIntentWithClientOrderId` command variants and per-ledger `client_order_ids`
+  maps (spot snapshot v8, perp v9, options v4; older snapshots load with empty maps) and
+  persisted the original client id on every order view/status/event projection. Same-parameter
+  retries return the existing intent/order, conflicting parameters return `409` (`-2010` in
+  eapi), and perp gained the JSON-safe `order_by_client_key` read key/client method. Query,
+  cancel and amend resolve by `orderId`/`intentId` or `origClientOrderId` across fresh BFF
+  replicas and restarts. Tests: spot/perp/options snapshot round-trips (v8/v9/v4), ledger-order
+  entry replica/conflict assertions, perp client-key lookup and options eapi/native persisted
+  client-id assertions; docs/version badges updated and `scripts/check-docs.py` passes.
+
+- **2026-12-16 — #63b ACK/RESULT/FULL responses, explicit lifecycle and bounded waits (complete).**
+  `/api/v3/order`, `/api/v3/order/cancelReplace`, `/fapi/v1/order` (POST/DELETE/GET) and the
+  options `/eapi/v1/order` surface now accept `newOrderRespType=ACK|RESULT|FULL` with bounded
+  `waitMs`/`wait_ms` capped at 2 s (`MAX_ORDER_WAIT_MS`; omitted response type keeps the
+  backend `--order-wait-ms` compatibility default, explicit RESULT/FULL defaults to 1 s).
+  Cancel/amend tickets and routes share the bounded wait and return `202`/`PENDING_NEW` or
+  `PENDING_CANCEL`/`PENDING_AMEND` only when unresolved; timeouts are never `REJECTED`. All
+  order surfaces project the explicit lifecycle enum (`PENDING_NEW`, `NEW`, `PARTIALLY_FILLED`,
+  `FILLED`, `PENDING_CANCEL`, `PENDING_AMEND`, `CANCELED`, `REJECTED`, `EXPIRED`). FULL returns
+  fill rows from engine events (tradeId, price, qty, fee/asset, maker) for spot/perp/options.
+  Added atomic `/api/v3/order/cancelReplace` (`STOP_ON_FAILURE` aborts before placement when the
+  cancel is not terminal; `ALLOW_FAILURE` proceeds). Appended options-ledger
+  `RejectCancelIntent`, which clears `cancel_pending` and retires the cancel outbox record
+  without closing the order when the engine rejects a cancel; spot/perp rejections already
+  clear pending state and BFF responses now surface `cancel_rejected`/`409` instead of a stuck
+  pending cancel. Tests: order-system ledger/perp/options entry tests cover explicit waits,
+  FULL fills, cancelReplace success/abort, pending cancel/amend and timeout-never-REJECTED;
+  options-ledger unit test covers `RejectCancelIntent`; full fmt/clippy/`cargo test` pass for
+  order-system, options-ledger (and the other ledgers where touched).
+
+- **2026-12-16 — BFF and market-data interface review folded into TODO (#63).** The read-only
+  maker/trader review compared `/demo/api/*`, `/options/v1/*`, the borrowed Binance-shaped
+  `/api/v3`, `/fapi/v1` and `/eapi/v1` REST surfaces, the split private streams and
+  `/md/ws`/REST market data. Its findings
+  are consolidated into #63a–#63n: P1 clientOrderId/lifecycle, scoped mass-cancel/batch,
+  order/position and real fill-history queries, unified private stream, canonical
+  symbol/feed/status/error contracts and fast market-data/REST parity; P2 history-endpoint parity,
+  rate-limit headers and conformance evidence; P3 optional API enhancements (full Binance SDK
+  auth/signing stays postponed under #37g/#1b). The ranked queue, priority counts, summaries and
+  round-sized work breakdown now track the new parent. No application code was changed by the
+  review.
+
+- **2026-12-16 — §2.6 cross-crate Rust duplication cleanup.** Added the lightweight `shared/`
+  Cargo workspace with two path-dependency crates: `matchengine-service`
+  (`shared/service/`: Kubernetes `Lease` client/manager shared by the ledger ingestor and
+  market-data history writer with dynamic symbol add/release; `now_ms`; shared
+  SIGINT/SIGTERM `shutdown_signal`/`shutdown_signal_io` used by the ledger/perp/options binaries,
+  market-data main and engine main; strict and optional-host action-header/Origin guards used by
+  the engine console, ledger console and order-system mutation routes) and
+  `matchengine-ledger-kit` (`shared/ledger-kit/`: versioned postcard `WireCodec` framing shared by
+  all three ledgers with their existing wire versions retained; generic Raft gRPC transport,
+  channel profiles, stream-append piping, snapshot chunking/staging and no-op network; the three
+  Raft proto packages kept under their existing names `matchengine.ledger.raft.v1`,
+  `matchengine.perp.raft.v1` and `matchengine.options.raft.v1`; generic submit coalescer/group
+  commit; shared `forward_status`/`api_addr_from_raft`; snapshot timer helper; generic
+  collateral-bridge worker state machine/CLI helpers with product hooks and a spot-ledger
+  `SpotBridgeClient` implemented once in `ledger`). Product command/response/snapshot/JSON types, wire/snapshot
+  versions, proto API packages and release trains are unchanged. `bridge.rs`/`lease.rs`/`submit.rs`/
+  `wire.rs`/`network/{mod,grpc}.rs` in the ledgers are now thin bindings/re-exports; perp/options
+  `bridge` and `perp-bridge`/`options-bridge` behavior kept (shared state machine still drives
+  both CLIs). Dockerfiles and `publish-images.sh` build engine/ledger/market-data/order-system
+  images from the repo root and copy `shared/`; the engine Dockerfiles now use the repo-root
+  context. CI gains shared-crate fmt/clippy/`--locked` test and MSRV checks; the supply-chain
+  workflow audits the additional `shared/Cargo.lock` (nine lockfiles). Focused shared unit tests
+  cover Lease renew/expiry/RFC3339/clock handling and manager handoff, wire framing edge cases,
+  submit coalescing/order/weights/errors, redirect metadata, bridge deposit/withdraw transitions
+  and failure paths, and snapshot-due/timer timing. Deliberately kept product-local for now:
+  `dispatch.rs`, `client.rs`, `api.rs`, `status.rs`, console schema/CSS, snapshot framing,
+  leader-aware clients, per-product test harnesses and fee estimates; the proposed
+  `matchengine-types`/`matchengine-marketdata-wire`/`matchengine-testkit` crates, a root virtual
+  workspace and per-product CLI arg-parser dedup remain follow-ups (see `docs/SHARED_COMPONENTS.md`).
+  Checks: shared fmt/clippy/`--locked` tests; ledger, perp/options ledgers, market-data system,
+  engine, order-system fmt/clippy/tests; `check-docs.py`, `check-pins.py`, `git diff --check`.
+
+- **2026-12-16 — §2.7 docs consolidation and non-adopted benchmark cleanup.** Condensed the
+  superseded design/review/audit documents while keeping durable decisions, migration contracts,
+  open items and links: `docs/spot/IN_MEMORY_ASSET_MANAGEMENT.md`, `docs/DEMO_ORDER_SYSTEM.md`,
+  `docs/THIRD_PARTY_INVESTIGATION.md`, `docs/perp/PERPETUAL_DESIGN.md`, `docs/AERON_SOLUTION.md`,
+  `docs/spot/LEDGER_RAFT_IMPLEMENTATION.md`, `docs/options/OPTIONS_SYSTEM_SURVEY.md`,
+  `docs/MARKET_DATA_SYSTEM_AUDIT_2026-11-30.md`, `docs/RAFT_REVIEW.md` and `docs/CODE_REVIEW.md`
+  (all current contracts remain in `ledger/README.md`, `perp_ledger/README.md`, `options_ledger/README.md`,
+  `order_system/README.md`, AGENTS and the product READMEs; status/version claims cross-checked and
+  stale statuses fixed in AGENTS/options_ledger README). Removed the two non-adopted book-layout
+  prototype benches plus their `[[bench]]` entries; measured conclusions remain in
+  `docs/PERFORMANCE.md` and the `apply_path`/`book_replay`/`replay_mix` gates are untouched.
+  Updated inbound/outbound links and descriptions across READMEs and product docs, kept all Chinese
+  documentation and synced `README_CN.md`, `docs/zh-CN/PERFORMANCE.md`, `docs/zh-CN/API.md`,
+  `docs/zh-CN/MATCH_RESULTS.md` and `docs/zh-CN/PROJECT_STRUCTURE.md`. Checks: no remaining
+  prototype references outside the audit report; Markdown relative-link scan clean across the
+  repository; `python3 scripts/check-docs.py` and `check-pins.py`; engine bench target check;
+  `git diff --check`.
+
+- **2026-12-16 — #60b TERM-002 options quote freshness and stale_risk recovery (complete).**
+  The options ledger now accepts a short's `expected_risk_epoch` inside a bounded
+  `RISK_EPOCH_ACCEPT_WINDOW` (5) behind the current replicated checkpoint epoch and continues
+  rejecting stale/future shorts with `stale_risk`; paid-in-full buys and reduce-only orders do not
+  depend on the checkpoint epoch, and the quote is recomputed at apply time with
+  `max_initial_margin`/close-only/mark gates still enforced. The terminal shows quote age, quietly
+  refreshes the priceable quote every 4 s, and on `options_stale_risk` re-quotes and retries the
+  submit exactly once before showing the “review and submit once more” copy
+  (`trading_terminal/src/lib/optionQuote.ts`, `OptionTicket.tsx`); actionable copy covers both the
+  typed envelope and legacy message errors. Tests: options-ledger
+  `risk_epoch_window_accepts_recent_quotes_and_rejects_stale_or_future`; order-system
+  `options_order_entry_test` waits >2 s across advancing checkpoints and submits the old epoch
+  successfully (then verifies the typed stale/future rejection); terminal
+  `optionQuote.test.ts` covers age formatting, detection and bounded retry-once; options-ledger
+  full fmt/clippy/tests (86 lib + 16 e2e + HA/pipeline/pricer/status/workers) and order-system
+  full fmt/clippy/tests (130) pass. Live OrbStack: checked `matchengine-order-system:0.0.42`
+  already carries the latest production order-system source (built after the last source edit) and
+  `matchengine-trading-terminal:0.0.51` carries the terminal changes; rolled
+  `matchengine-options-ledger:0.0.36` across the options-ledger CR, worker supervisor and pricer
+  (resource floor already `256Mi/1Gi`). Live probe: quote `risk_epoch=162912` at 7.5, waited 2.5 s,
+  submitted user 1 sell 1 `QQQ-261216-625-C` with the old epoch — accepted and bound at engine
+  sequence 312 with `risk_epoch=162915` (3 epochs inside the window), then cancelled to
+  `Cancelled` and released the hold.
+
+- **2026-12-16 — #62c spot ingestion retry, logging and metrics hardening (complete).**
+  Root cause: engine fills become visible before the dispatcher's separate ledger bind entry, so
+  a healthy high-rate stream intermittently sees `Rejected(UnknownSequence)` (live spot-sim
+  produced 13–21 WARNs per 30 s while the cursor advanced); the earlier >5 s close-only stall was
+  a fill racing a pending amend whose gate stayed latched after the late confirmation. The
+  ingestor now deduplicates `ledger ingest stalled` per error class at most once per
+  `--stall-log-interval-ms` (`INGESTOR_STALL_LOG_INTERVAL_MS`, default 30 s), logging structured
+  cursor/tail/lag/attempts/grace/suppressed/recovery/close-only fields; short bind races are
+  metric-only and >1 s stalls emit a recovery INFO. Close-only publication is properly throttled
+  (no longer reset on page fetch, which had re-submitted the gate every retry) and a late bind
+  never auto-clears the gate. `IngestStats` adds retry/grace/close-only/stall/recovery/standby/
+  cursor-lag counters, and `ingestor --status-addr` serves `/health`, `/ready` and
+  `ledger_ingest_*` Prometheus metrics; the dispatcher binds each coalesced engine `Batch` chunk
+  before sending the next, and the renderer gives spot ingestors `--status-addr
+  0.0.0.0:<apiPort+3>` (7103 in the lab), scrape annotations, probes and an observability policy
+  rule. Tests: ledger 83 lib tests (including bind-race/grace/close-only throttle/cursor-lag and
+  a 100-page/300-rejection soak asserting 1 WARN, 299 suppressed and 0 close-only),
+  `ingest_handoff` (Lease handoff + snapshot restart preserve the fail-closed gate and a late bind
+  does not reopen it), full integration/cluster/status/backup suites, fmt/clippy; operator 0.0.40
+  unit/render tests cover failed-container recovery and resource escalation. Live OrbStack:
+  rolled `matchengine-ledger:0.0.38` (voter/dispatcher/ingestor), `quickstart-operator` and
+  `quickstart-manager` `0.0.40`; operator logged `resource_recoveries=1`, persisted the options
+  voter floor `384Mi/96Mi → 1Gi/256Mi` to the CR and rolled the stale option voter (also left
+  `quick-perp-ledger` at its `512Mi/2Gi`). Spot ingestor live `/metrics`: `lease_held=1`,
+  `pages=547`, `events=305`, `applied=290`, `failures=27`, `unknown_sequence_retries=27`,
+  `grace_expired=0`, `close_only=0`, `stall_warnings=4`, `suppressed=23`, `recoveries=27`,
+  `cursor_lag=0`, cursor `129191→129474`; structured WARNs only every ~30 s with suppressed counts
+  (2 in ~60 s) versus 13–21/30 s before, standby polling observed during Lease handoff, and
+  `/health`/`/ready`/`/metrics` verified on the pod.
+
+- **2026-12-15 — #60a TERM-001 spot gate/phase consistency and live recovery (complete).**
+  The ledger now exposes the replicated close-only gate through `LedgerApi.GetTargetStatus`
+  (`TargetStatusRequest`/`TargetStatusResponse`, postcard `Option<TargetStatus>`); the BFF caches
+  it for 500 ms and overlays it onto `phase` for ledger-enforced spot targets: closed →
+  `close_only`, unreadable → `unavailable`, otherwise the configured phase. `/demo/api/backends`,
+  `/demo/api/target-phases`, `/demo/api/state` and `/api/v3/exchangeInfo` (`status: BREAK`,
+  `isSpotTradingAllowed: false`) agree. The terminal now refreshes the compact phases on Spot,
+  Perp and Options, shows a clear “Trading unavailable / close-only” banner, disables spot
+  Buy/Sell tabs, ticket fields and submit (perp keeps reduce-only closes), and maps
+  `409 ledger_rejected` `target_closed` to “This market is temporarily closed for new orders.
+  Existing orders can still be cancelled.” while refreshing phases. `order_system` and ledger
+  tests cover the RPC, phase surfaces, closed-order rejection and “phase=trading implies the
+  ledger accepts a minimum order”; terminal `deskErrors`/`marketPhase` tests, `tsc` and the Vite
+  build pass. Live OrbStack verification with ledger `0.0.36`, order-system `0.0.41` and terminal
+  `0.0.49`: closing target 1 via `ledger-cli close-target` made every phase surface report
+  `close_only`/`BREAK` and a minimum spot order return `409 target_closed`; reopening restored
+  `trading`/`TRADING`, two minimum orders rested (buy 1.20 / sell 1.30) beside the live ladder
+  (6 bids/6 asks), and the served bundle contains the new banner/error copy. Live verification
+  also exposed an engine dedupe-key collision when an order was reduced and then amended back to
+  a previously requested size at the same price/sequence: the duplicate response left
+  `pending_amend` unconfirmed and a queued cancel deferred forever. `engine_amend_key` now hashes
+  the previous open volume (`ledger` + inline BFF callers updated, unit test added); the stuck
+  live cancel was recovered by cancelling engine sequence 144102 and letting the ingestor settle
+  it, and ledger image `0.0.37` carries the fix. Rolling `0.0.37` also showed the BFF's ledger
+  gRPC channel hanging on the dead pod connection until `quick-orders` was restarted (tracked in
+  #62f); after that restart phases are `trading`/`TRADING`, `/demo/api/assets` responds, outbox is
+  clean (`pending=0`, lag `0`) and the live book is two-sided (5 bids / 5 asks). Working tree only,
+  not committed.
+
+- **2026-12-16 — #62a market-data history/TDengine resilience (complete) and historical-bar accuracy fix.**
+  `market_data_system` now bounds/paginates `bar_gaps` reconciliation and retention (ignoring ≤1 µs
+  watermark-drop artifacts and resuming durable history without a self-inflicted discovery gap on a
+  restart), compacts `bar_state` to one row per symbol, rejects non-positive OHLC/negative volumes in
+  `validate_bar`, and routes every TDengine query through a shared timeout/circuit-breaker/backoff
+  with retries. `/health` stays 200 with `status: degraded` and a `history` block while store/writer
+  problems exist; `/ready` is 503 during an outage and recovers; `/metrics` carries the same block;
+  pending/rewound windows recover from the spool. `/klines` and `/bars` no longer fabricate
+  zero-priced pre-listing synthetic candles (the source of the apparent negative/zero BTCUSDT perp
+  history before the first stored bar); the terminal also filters non-positive history OHLC and caps
+  an unconfigured observed-price fallback at 8 decimals. Precision is now carried by the billboard:
+  `LiveContract.terms.priceDecimals`/`quantityDecimals` (projected into `MarketDataRegistration`,
+  the order-system target catalog/BFF, `/info`, exchangeInfo, and resolved first by the terminal),
+  so BTCUSDT perp Mark/Index render at the symbol's 2-decimal accuracy (with volume/lot accuracy
+  carried alongside) instead of 18-digit wire values. Live evidence: `quickstart-marketdata`
+  `matchengine-marketdata:0.0.40` `/health` `ok`, `/ready` 200 with `input_incomplete_symbols=0`,
+  `lagging_symbols=0`, `max_seal_lag_ms=1500`; TDengine unavailable drill (scale TDengine 0→1)
+  showed `/health` 200 degraded + `/ready` 503, then breaker closed, pending rows flushed
+  (`pending_rows=0`), dropped/watermark counters 0; SQL checks found 0 non-positive bar/price rows;
+  `/klines?symbol=btcusdt-perp&interval=5m&limit=500` now starts at the first real bar with 0
+  zero/negative rows. Live precision rollout: control-plane `0.0.38` (operator/manager) projected
+  `priceDecimals=2`/`quantityDecimals=4` into `LiveContract/perp-btcusdt-perp`, all 148 live
+  `MarketDataRegistration` CRs and the `quick-orders` target ConfigMaps; order-system `0.0.42`
+  reports `pricePrecision=2`/`quantityPrecision=4`/`priceDecimals=2`/`priceTick=0.01`/`quantityStep=0.0001`
+  on `/fapi/v1/exchangeInfo` and `priceDecimals=5`/`quantityDecimals=2` on spot exchangeInfo/backends;
+  terminal `0.0.51` rendered `Mark Price 44,759.00` / `Index Price 44,773.05` in headless Chrome after
+  `/md/info` exposed the same registration precision for all 148 history symbols; marketdata
+  `health=ok`, `/ready=200`, zero quarantined discovery symbols. Focused tests: `market_data_system`
+  fmt/clippy/full tests (150 lib + 48 history + WS/etc), `order_system` fmt/clippy/tests (130),
+  `k8s_control_plane` tests (359), terminal tests/typecheck/build. Working tree only, not committed.
+
+- **2026-12-15 — OrbStack health sweep opened runtime resilience follow-ups (#62).** The live
+  `match-quickstart` sweep found all 40 pods running and manager health `ok` (0 errors, 16 expected
+  lab warnings), but exposed active degradation: historical bars stalled after TDengine
+  `Query memory exhausted` (bars latest 19:08Z, GBP/USD 13:19Z; ~694k dropped events, 102 lagging
+  symbols, ~4.46M `bar_gaps` rows), a symbol stuck quarantined after a transient TDengine
+  feed-start failure, repeated spot ingestor `Rejected(UnknownSequence)` warnings after an earlier
+  close-only incident, two `quick-orders` restarts from `/health` probe timeouts, and 38
+  `index-feed` restarts on stale external quotes. Added P0 #62a and P1 #62b–#62e plus P2
+  #62f–#62h to the ranked queue and Round-sized work breakdown. No application code was changed by
+  the sweep.
+
+- **2026-12-15 — UI-4 options strategy builder and IV surface (complete).** The chain-first
+  options terminal gained a **Strategy & IV** workspace tab. `src/lib/optionsStrategy.ts` holds the
+  pure preset/payoff/breakeven and IV-surface model: long call/put, bull call spread, bear put
+  spread, straddle, strangle and iron condor use the nearest ATM strike and next wing; custom legs
+  are editable and removable; `StrategyPayoffChart.tsx` renders the multi-leg expiry curve with net
+  debit/credit, bounded/unbounded max profit/loss and every breakeven; each leg's **Ticket**
+  action seeds the ordinary single-leg ticket (atomic combo execution/RFQ remain later work).
+  `OptionsIvSurface.tsx` renders a single-expiry call/put smile or a strike × expiry wireframe for
+  `All`, with calls/puts/both selection and the underlying marker, computed from the live
+  `@optionMarkPrice` chain (no extra BFF/pricer poll); sentinel deep-ITM/OTM IVs below `1e-4` are
+  ignored so they cannot flatten the surface. Deep links accept `tab=strategy`. Tests: the new
+  `optionsStrategy.test.ts` covers preset strikes/sides, long call/bull spread/short-call payoff,
+  breakevens, unlimited tails and IV grouping/filtering; terminal `npm test`, `npm run check` and
+  `npm run build` pass. Live validation on the 146-target quickstart cell (local Vite and the rolled
+  `matchengine-trading-terminal:0.0.42`) rendered a bull call spread and iron condor with 2/4 legs,
+  live net/max/breakeven values, and the 4-expiry/20-strike wireframe; the final live bundle was
+  `assets/index-BbxU0NLr.js` with no strategy/surface console errors. Working tree only; not
+  committed.
+
+- **2026-12-15 — #2 TDengine 3.3.6.13 live acceptance (complete).** Closed the four remaining
+  live checks against the pinned TDengine 3.3.6.13 and fixed the deployment issues they exposed.
+  `HistoryStore::ensure_schema` now scales `DURATION` down with `KEEP` (`8h` for a one-day KEEP,
+  capped at `10d`) so TDengine's `KEEP >= 3 * DURATION` rule no longer rejects a short retention;
+  `tdengine_shortened_keep_returns_410_and_rejects_a_longer_expectation` creates a `KEEP 3650`
+  database, seeds a sixty-day `first_ts`, `ALTER DATABASE … KEEP 30`, and asserts `/klines` and
+  `/bars` return `410` with `X-Bar-Retention-Days: 30` for a forty-day-old range, keeps an
+  older-than-listing range `200 []`, and proves a writer expecting `KEEP 3650` refuses to start.
+  A separate `tdengine_database_duration_allows_one_day_keep` live test creates a one-day KEEP
+  database (the scaled `DURATION` path).
+  `tdengine_duplicate_now_replaces_rows_while_audit_rows_stay_distinct` confirms a second insert at
+  the same microsecond replaces the row (the reason for the audit allocator) while rapidly written
+  `bar_state`/`bar_gaps`/`bar_revisions` rows remain four distinct durable rows.
+  `tdengine_replica_three_schema_spans_three_dnodes` (gated by `TDENGINE_HA_URL`) creates a fresh
+  `REPLICA 3`/`VGROUPS 3` database, asserts three vgroups × three replicas on three dnodes via
+  `SHOW VNODES`, and writes/reads a bar; it passed against both a three-dnode Docker cluster and a
+  disposable Kubernetes `tdengine-ha` namespace. `tdengine_non_utc_server_keeps_utc_interval_windows`
+  (gated by `TDENGINE_TZ_URL`, run against a `TZ=Asia/Shanghai` dnode) proves `INTERVAL(24h)` returns
+  one UTC-midnight window while a calendar `INTERVAL(1d)` splits at local midnight.
+  `k8s_control_plane/deploy/tdengine-ha.yaml` was repaired from the live failures: set
+  `TAOS_FQDN`/`TAOS_FIRST_EP` for every dnode, kept the image's default `/etc/taos` config (the old
+  init container erased `taosadapter.toml` and the image entrypoint needs root for `/etc/hosts` and
+  timezone), published unready headless endpoints, added the IPv4 `6041→6042` adapter bridge, and
+  introduced a retrying `tdengine-ha-bootstrap` Job that creates the two follower mnodes and is
+  admitted by the NetworkPolicy. Live K8s evidence: pods `3/3` at `2/2`, bootstrap Job Complete,
+  `SHOW DNODES`/`SHOW MNODES` each three ready rows, Service REST reachable through the bridge.
+  Verification: `TDENGINE_URL=http://127.0.0.1:16042 TDENGINE_HA_URL=http://127.0.0.1:16063
+  TDENGINE_TZ_URL=http://127.0.0.1:16061 cargo test --manifest-path
+  market_data_system/Cargo.toml --test history` → 43 passed; the HA and non-UTC tests also passed
+  separately against their live endpoints. Docs updated in
+  [`docs/HISTORICAL_BARS.md`](./HISTORICAL_BARS.md), [`docs/RUNBOOK.md`](./RUNBOOK.md) and
+  `market_data_system/README.md`; working tree only, not committed.
+
+- **2026-12-15 — chart price precision follows the order book tick (market-data full-path review).**
+  The Rust market-data path is exact end to end: the engine wire carries 18-scale `Fixed` integers,
+  JSON payloads/WS klines/`/fapi` price klines serialize canonical decimal strings, TDengine
+  `bars_*`/`price_ticks` use `DECIMAL(38,18)` with `CAST(... AS VARCHAR)` reads and exact
+  `to_wire`/`Fixed` arithmetic, and `/klines`/`/bars` emit exact strings. The terminal narrowed
+  values to JS `Number` for Lightweight Charts but left series `priceFormat` at the library default
+  (precision 2 / minMove 0.01), so the GBP/USD order book's 5-decimal tick (`0.00001`, from
+  `TradingSymbol.priceTick`) painted 2-decimal chart labels. `trading_terminal/src/lib/chartPrice.ts`
+  now derives `{ precision, minMove }` from `price_tick`/`price_decimals`; `Chart` uses the desk
+  `SymbolConfig.price_tick` plus `/md/info` fallback and `OptionsChart` uses the contract
+  `priceTick` (underlying line stays 2 decimals). `MarketDataRegistration`/`RegistrationMeta`/
+  `GET /info` now carry additive mutable `price_decimals`/`price_tick` (rendered from
+  `TradingSymbol`/`OptionSeries`; validation checks 0..=18/positive tick), the market-data test
+  page applies the same format with observed-price fallback for static `--symbol`, and docs cover
+  the wire/history precision contract. The terminal also hardened the target-phase merge against a
+  null/malformed `/demo/api/target-phases` payload (found while rolling the new bundle). Tests:
+  terminal `chartPrice.test.ts` + `npm test`/`tsc`/`build`; market_data_system fmt/clippy/tests
+  (including `/info` precision metadata and validation); k8s_control_plane fmt/clippy/`--locked`
+  tests (registration render assertions); `scripts/check-docs.py` and `git diff --check`. Live
+  quickstart rolled `quick-terminal` to `matchengine-trading-terminal:0.0.39`; the GBP/USD canvas
+  price-axis labels capture `1.25000`/`1.25200`/`1.25400` (5 decimals, matching the order book's
+  `0.00001` tick) instead of the old 2-decimal labels.
+
+- **2026-12-15 — one precision contract for every trading-symbol display (order-book size fix).**
+  The GBP/USD ladder showed `3.9699999999999998` because `OrderBook.aggregate` and
+  `withCumulative` converted feed strings through `Number`; spread/mid and the tape, orders,
+  positions and perp stats also hardcoded 2/4/6/8 decimals. `trading_terminal/src/lib/symbolFormat.ts`
+  now derives price (`price_tick`/`price_decimals`, observed-digit fallback for static symbols),
+  base quantity (`base_lot`/base asset decimals) and quote decimals from the desk `SymbolConfig`
+  or `/md/info`; `decimal.ts` adds exact signed add/subtract, midpoint, step floor/round and
+  fixed-decimal rendering over `BigInt`. The order book aggregates and sums exactly, renders
+  prices at tick precision and sizes/totals at lot precision; Header, Trades, OrdersPanel
+  (orders/stops/conditionals/fills/positions/TP-SL), Ticket quote totals and WalletPage positions
+  use the same helpers, and the option chain premiums/strikes, ticket mark/last/quotes, book/tape
+  and bottom positions/orders/settlements/transfers use `displayForOptionContract(contract)`
+  (price tick, contract qty step, USD quote decimals) instead of hardcoded 2/4 decimals.
+  `MarketDataRegistration`/`RegistrationMeta`/`GET /info` add additive mutable
+  `quantity_decimals`/`quantity_step` (rendered from `TradingSymbol.baseLot`/`OptionSeries.qtyStep`,
+  validated 0..=18/positive); the market-data test page formats book/BBO/tape from the same
+  metadata with observed-digit fallback and exact spread/mid arithmetic. Tests: terminal
+  `symbolFormat.test.ts` (`formatQuantity("3.9699999999999998","0.01") === "3.97"`, 5-decimal
+  price/bucket/mid cases including the odd-sum midpoint `midDecimalStrings("1.25272","1.25473")`,
+  contract `0.0001` tick and `1` qty step) plus `npm test`/`tsc`/`build`; market_data_system
+  fmt/clippy/tests (discovery validation and `/info` metadata); k8s_control_plane fmt/clippy/tests
+  (registration render assertions); `scripts/check-docs.py` and `git diff --check`. Live
+  quickstart rolled `quick-terminal` to `matchengine-trading-terminal:0.0.45` (bundle
+  `assets/index-CAOfuX7k.js`): the GBP/USD book renders 5-decimal prices (`1.25657`/`1.25268`),
+  2-decimal sizes and cumulative totals, spread `0.00201` and mid `1.25369` (the first live check
+  caught an odd-sum midpoint bug that was fixed), the tape shows 5-decimal prices and
+  2-decimal trimmed quantities with no `999999` artifacts, the `0.01` precision selector
+  aggregates exact size sums, and the options page renders contract-precision 2-decimal
+  premiums/mark/strikes (`45.15`/`1.45`/`590.00`) with no console errors. Working tree only, not
+  committed.
+
+- **2026-12-15 — historical engine-sequence resolution during perp fill ingestion (close-only
+  race fix).** Fast amends plus simulator fills hit `UnknownSequence` → `target_closed`: the
+  dispatcher committed `BindPerpOrder` for the amended sequence and `bind_order` removed the old
+  sequence from `sequence_orders` before the ingestor consumed an earlier fill on that old
+  sequence; `ApplyPerpEvents`/`ApplyPerpPostings` then rejected the page and the ingestor latched
+  the target close-only after the 5 s grace. `PerpState::resolve_sequence` now resolves current
+  sequences first and falls back to the retained replicated `RouterBinding` log (1,000,000 entries
+  vs the default 262,144-event engine window), and event/posting ingestion uses it for fills,
+  lifecycle and amend lookups. `record_binding` skips duplicate identical bindings, `bind_order`
+  preserves `PartiallyFilled`, and late fills that resolve to an order the dispatcher already
+  settled (e.g. `CancelPerpOrder` from a cancel/order-not-found response) apply volume/position
+  without reopening it, re-index `terminal_orders`, skip the already-released reduce-only
+  reservation, and become `Filled` if they complete it; lifecycle events for terminal/pruned
+  orders are idempotent no-ops and the `Amended` event on a terminal order still records the new
+  sequence binding. `CancelPerpIntent` after an acknowledged amend no longer confirms the new
+  terms early (which could lose a fill ordered before the `Amended` event); it keeps
+  `pending_amend`, and the dispatcher cancel request uses `pending_amend.new_price` with the
+  bound sequence until the ingestor's `Amended` event confirms. `ApplyPerpEvents` unbound-retry
+  behavior is unchanged for genuinely unknown sequences. Wire/snapshot versions are unchanged
+  (no new snapshot fields). Tests: new state regressions
+  `fill_on_superseded_sequence_applies_before_amend_confirms`,
+  `cross_cell_postings_resolve_a_superseded_sequence`,
+  `late_fills_after_an_early_cancel_settlement_apply_without_reopening`, updated
+  `cancel_supersedes_a_dispatched_amend_until_the_amended_event_confirms`, plus the dispatcher
+  `a_cancel_request_uses_the_pending_amended_price`; perp_ledger fmt/clippy, full lib+integration
+  suite (146 lib tests + perp_pipeline/e2e/HA/router/status) and order_system full suite pass.
+  Live quickstart rolled the perp-ledger StatefulSet plus dispatcher/ingestor/bridge (CR image
+  update) and the static mark/funding/liquidator Deployments to `matchengine-perp-ledger:0.0.36`;
+  the ingestor resumed from cursor `38119:0`, target 1 remains `close_only: false` under continued
+  live amends/fills, and no `UnknownSequence`/close-only transition appears after the roll.
+  Working tree only, not committed.
+
+- **2026-12-15 — terminal Fills & events not updating (perp binding JSON panic).** The desktop
+  terminal's Fills & events panel stayed frozen for user 1/user 2 while trades were visible on the
+  public tape. Root cause: the order-system private event hub resolves each engine sequence to its
+  order owner via `PerpEnforcement::order_for_sequence`, which falls back to the replicated
+  `binding:<target>:<sequence>` read key for superseded/terminal sequences; `perp_ledger`'s JSON
+  Read handler serialized `RouterBinding` through `serde_json::json!` with a full-width `u128`
+  `order_id`, which panics with `number out of range` (resetting the stream), and `stream_order`
+  swallowed the error. The `binding`, `bindings` and `bindings_page` read keys now return JSON-safe
+  `RouterBindingView`/`BindingPageView` records with `order_id` as a decimal string, `outbox` uses
+  `OutboxRecordView`, and `PerpLedgerClient::binding`/`bindings_since`/`binding_page` decode the
+  views back to `u128`; the BFF also retries a perp sequence lookup briefly so an engine event that
+  becomes visible just before `BindPerpOrder` commits still resolves its owner. Fills & events and
+  normalized order/account pushes now reach both maker and taker users, and fresh sockets hydrate
+  recent user events. Tests: `perp_e2e` asserts stringified binding/outbox reads and client
+  round-trips; `perp_ledger` full tests (146 lib + integration), `order_system` full tests, fmt and
+  clippy pass. Working tree only, not committed.
+
+- **2026-12-15 — trader and technical-operator review follow-ups opened (#60/#61).** Two live review
+  documents were produced: the 2026-12-15 terminal QA review (20 `TERM-*` findings covering spot
+  gate/phase, options `stale_risk`, user-switch/pending-order/ticket state races, wallet spot
+  balances, fills history, notifications, perp/options UX, layout and accessibility; the review
+  doc was removed after every finding closed) and
+  [`docs/CONTROL_PLANE_OPERATOR_REVIEW.md`](./CONTROL_PLANE_OPERATOR_REVIEW.md) (18 `OPS-*`
+  findings covering auth/RBAC/TLS, simulated leader/console targets, console proxy URL rewrite,
+  reserved supervisor shard materialization/PVC cleanup, market-data quarantine visibility,
+  durable audit, backup/DR visibility, destructive guards, live plan/diff, GUI lifecycle
+  completeness, API/error/concurrency and accessibility; now an open-items reference). Every
+  finding is mapped into #60/#61 in the Round-sized work breakdown and ranked in the authoritative
+  queue, and no application code was changed by the reviews. The
+  review subagents' temporary live test resources/transfers were cleaned up.
+
+- **2026-12-15 — options ledger audit #58 complete (#58g/#58h).** `positions_page` and
+  `positions_by_contract` now return `OptionPositionPage`: page-level `contracts` and `marks` maps
+  plus flat `Position` rows, so a 512-row risk page clones each contract spec once rather than per
+  row; the risk-close worker, `OptionLedgerClient`, status console/JS and tests are migrated
+  (`OptionPositionView` remains for single-position and user-state/overview reads). Removed the
+  unused `OptionPositionRisk`, `api.rs` decode helpers, `dispatch.rs::target_map`,
+  `ingest.rs::parse_target` and worker target `live_revision` field; serialized fields stay.
+  Options ledger fmt/clippy/full locked test suite (85 lib + integration) and order_system tests
+  pass. Working tree only, not committed.
+
+- **2026-12-15 — terminal desk state is event-driven (no regular or per-event REST state poll) and
+  ledger UI terms hidden.** Removed the `/demo/api/state` 30 s reconcile, disconnected 5 s fallback
+  and per-event debounced snapshot reader from `useDesk`; the state snapshot is now fetched only on
+  mount/target change, after own writes and on a real private-socket reconnect (initial-load failure
+  uses bounded exponential retry until first state). `patchDeskStateOrder` patches normalized
+  order/account frames locally and keeps a resting order on a rejected amend/cancel. The 5 s
+  `target-phases` refresh is now options-view-only, so spot/perp tabs make no periodic state or
+  phase REST requests while the public/private WebSockets drive books, trades, orders, fills and
+  balances. Removed user-visible ledger-service terminology from the terminal (BFF-only UI) and
+  removed direct ledger-console ingress links from the manager UI so consoles are reached only
+  through the manager proxy. Verified live on quickstart `quick-terminal`
+  `matchengine-trading-terminal:0.0.48`: one initial `/demo/api/state` pair (mount/target setup),
+  zero further state or target-phase requests over 10 s of active perp trades/amends, no visible
+  ledger terms, and Fills & events updating. Terminal tests/tsc/build and k8s-control-plane tests/
+  clippy/fmt pass. Working tree only, not committed.
+
+- **2026-12-15 — spot and options ledger amend/fill/cancel race audit and fixes.** The same
+  `UnknownSequence` → `target_closed` race found in the perpetual ledger existed in both spot and
+  options ledgers: the dispatcher/BFF confirmed and bound an amended sequence from the engine write
+  response before the ingestor applied an earlier fill on the old sequence, and spot
+  `settle_fill` also rejected fills while `AmendPending`. Spot: appended
+  `LedgerCommand::AckAmendDispatch` (wire envelope still 6, snapshot still 7) so an accepted amend
+  only closes the outbox record; the ordered engine `Amended` event confirms the pending terms and
+  binds the new sequence, while a fill ordered earlier settles against the old terms. `ConfirmAmend`
+  reconciles the actual hold to the amended target (including a top-up after a pre-amend fill
+  consumed part of the old hold) and sets `volume = filled_volume + new_volume`; a cancel leaves a
+  dispatched/claimed pending amend in place (only an undispatched amend is rejected and its delta
+  released), and the dispatcher defers the cancel until the `Amended` event confirms the new
+  identity; fills no longer fail with `amend_pending`. The inline BFF spot amend now submits only
+  `AckAmendDispatch` and waits for the ingestor's confirmation. Options: dispatcher amend success
+  only appends the existing `AckAmendDispatch` (no `BindOptionOrder`/early confirm), so the old
+  sequence remains in the derived `sequence_orders` index across snapshot rebuilds until the
+  ingestor's `Amended` event confirms `volume = filled_volume + new_volume`, reconciles the hold and
+  binds the new sequence; `AmendOptionIntent` treats `new_volume` as new open volume and accepts a
+  value below `filled_volume`; cancels wait while an amend may be dispatched (an unclaimed one is
+  rejected first); late fills after an early dispatcher `CancelOptionOrder` no longer reopen a
+  cancelled order or double-decrement reduce-only reservations, and short margin falls back to
+  available collateral when the dispatcher already released the hold. Tests: spot state/ingest/
+  dispatcher regressions (`fill_during_pending_amend_applies_old_terms`,
+  `fill_during_pending_amend_ingests_old_terms_and_advances`,
+  `fill_before_amend_event_settles_old_terms_then_rebinds_after_ack`,
+  `same_sequence_amend_with_earlier_fill_keeps_new_open_volume`,
+  `cancel_after_dispatched_amend_waits_for_amended_event_then_cancels_new_identity`), options state
+  regressions (`amend_with_partial_fill_before_event_keeps_new_open_volume`,
+  `late_fill_after_early_cancel_settlement_does_not_resurrect_and_takes_margin`,
+  `cancel_waits_for_amended_event_then_terminates_the_new_sequence`,
+  `cancel_before_amend_dispatch_releases_delta_and_queues_cancel`,
+  `snapshot_preserves_old_sequence_until_the_amended_event_confirms`) plus the order-system
+  ledger-order-entry test now runs a real ingestor. `ledger`, `options_ledger` and `order_system`
+  full suites, fmt and clippy pass. Spot's appended command variant needs workers off, every voter
+  upgraded, then workers started; options has no wire/snapshot change. Working tree only, not
+  committed.
+
+- **2026-12-15 — per-cell read budgets and bounded perp read pages (#46g P2 complete).**
+  `perp_ledger/src/read_budget.rs` adds a per-cell weighted read admission budget: every read RPC
+  (`GetAccount`/`GetUserState`/`GetOrder`/`GetOrderBySequence`/`GetCursor`/`Read`/`PendingOutbox`
+  and each `AwaitPending` preview scan) acquires a permit charged by its bounded page (`1 +
+  ceil(limit / 64)` units, point reads 1) against `--max-inflight-reads` (default 256),
+  `--max-inflight-read-units` (default 4096) and `--read-units-per-sec` (default 100000; each 0
+  disables rejection), returning `RESOURCE_EXHAUSTED` with `retry-after-ms` over budget. The
+  status listener exposes `perp_read_budget_{requests_limit,units_limit,units_per_sec,
+  inflight_reads,peak_reads,inflight_units,peak_units,window_units,admitted,rejected}` and the
+  console summary includes the snapshot; the order-system BFF maps exhaustion to `429
+  perp_read_budget`; `PerpLedgerService.spec.readBudget` renders the three flags and
+  `PerpLedgerReadBudgetSaturated` alerts on sustained rejects. Read pages were made budgeted:
+  `bindings_page` binary-seeks the retained binding log, `triggerable` falls back to a lazy
+  bounded trigger-key page when a mark crosses more than the exact scan allowance, bridge
+  complete/failed/all pages merge creation-ordered derived indexes, and console position/order
+  pages read the derived `(user, instrument)` and `(created_seq, order_id)` indexes; derived
+  indexes validate and rebuild on snapshot load. Tests: read-budget unit tests (request/unit/rate
+  limits, permit release, zero limits), `tests/status.rs` integration (point read admitted,
+  4096-row page and aggregate read rejected with `RESOURCE_EXHAUSTED`, `/metrics` + console
+  summary counters), state bounded-page/reload and 520-crossed-conditional tests, and
+  `cargo bench --bench read_budget`. Full perp fmt/clippy/test and control-plane/order-system
+  checks pass.
+
+- **2026-12-15 — #18a local soak source/read-deadline and #18b B7/B8 follow-ups (complete).**
+  `ws_soak` local mode now seeds a valid depth snapshot and emits every subscribed public stream
+  kind (`bookTicker`, `trade`, `depth@100ms`, `kline_1s`) instead of BBO only, with `--payload
+  mixed|bookTicker|trade|kline|depth-update|depth-snapshot|combined`, `--snapshot-levels`,
+  `--slow-fraction`, `--slow-pause-ms` and `--read-deadline-ms`. The producer runs until shutdown
+  (no source-ended stalls), client loops use a periodic read wake-up, the `slow` phase injects
+  pauses only in that phase, records close `1013` correctly and reconnects closed clients for a
+  resync snapshot, and local `--payload combined` drives `/stream?streams=...`. The soak wrapper
+  exposes the matching environment switches and validates local `source_losses`/decode/identity/
+  stream-mismatch counters. Evidence: local 64×16 mixed five-phase run (`steady 344,209` frames,
+  all four kinds delivered, zero errors/gaps/source losses; slow 16×`1013`; reconnect 64);
+  4,096 × 4 mixed aggregate 702,258 frames at 200/s with 16,384 subscriptions, zero rejects/
+  errors/gaps/`1013`, max frame 12,289 B; B7 4,096 × 4 200-level depth snapshots 99,646 frames
+  (combined 99,153 frames, max 12,329 B) with zero errors/gaps/`1013`; B8 32 × 4 slow depth
+  consumers at 64 KiB cap → 8 `1013` closes (all slow clients), 8 reconnects with fresh
+  snapshots, healthy peers contiguous and zero errors. Recorded in
+  [`PERFORMANCE.md`](./PERFORMANCE.md#local-soak-and-18b-large-frameslow-consumer-follow-ups-18a-2026-12-15)
+  and `MARKET_DATA_SOAK_DESIGN.md` §5.1. Verification: `market_data_system` fmt, Clippy,
+  `cargo test` (41 WebSocket tests) and the release `ws_soak` runs above.
+- **2026-12-15 — options rejected-event orphan fix (live quickstart).** An options order could stay
+  resting in the engine while the ledger marked it terminal and released its hold. The engine's
+  rejected amend event (`amend_would_cross`, seen live on sequence 194 for `QQQ-261216-625-C`)
+  carries the existing resting sequence while leaving the original order live; the ingestor's
+  `ApplyOptionEvents` `Rejected` branch terminated that order as `Rejected` (and skipped the user
+  event only if terminal), while the dispatcher's `RejectAmend` is the correct settlement. This
+  left 82 owner-1 resting engine orders across 45 live targets in the engine books with
+  `open orders 0` in the options table (ledger holds 0). The ingestor now skips `Rejected` events (place rejections are
+  handled by `RejectOptionOrder`, cancel misses by `CancelOptionOrder`, amend rejections by
+  `RejectAmend`); `emit_command_events` does not emit an order-change event for them.
+  `options-cli cancel-engine-order` cancels an orphan order over gRPC for `httpWrites: false`
+  recovery. Regression tests: `options_pipeline` drives a real engine through a clean reprice then
+  a crossing amend rejection and asserts the order stays `Open` at its confirmed price with its
+  hold intact; `state::rejected_event_does_not_terminate_the_resting_order` covers the ledger
+  event path. Live stale engine orders were cancelled after rolling the fixed options-ledger image.
+- **2026-12-15 — #53f Billboard consumer consistency (complete).** Closed the six consumer gaps
+  from `docs/options/OPTIONS_LEDGER_AUDIT.md`: (1) options `MarketDataRegistration.spec.family` is
+  now the expiry-scoped `option_family` (`QQQ-261225`), matching `LiveContract` and target files;
+  (2) `billboard.rs::spot_feed` passes the deployment slot to `contract_feed`, so nonzero
+  supervisor slots name the right per-slot NATS prefix/stream base; (3) `render.rs` populates
+  `engineMembers` for supervisor options BFF targets from the shard replicas and pod-headless slot
+  addresses, matching `LiveContract.engine.members`; (4) the BFF and terminal share the risk-phase
+  set (`""`, `trading`, `listed`, `ready`, `feed_pending`) via `riskPhaseAllowed`, and the new
+  compact `GET /demo/api/target-phases` route is polled every 5 s by `useDesk` while the options
+  view keeps the desk poll suspended (pure `mergeTargetPhases` updates only
+  `phase`/`chain_revision`/`group` and keeps the chain snapshot); (5) `status.history_ready`,
+  `status.risk`, `status.ledger_applied_seq` and spot/perp `spec.ledger` are documented as
+  explicitly reserved in `model.rs` and `docs/CONTRACT_BILLBOARD.md`, with no direct `LiveContract`
+  watcher; (6) `contract_hash` is the projection's terms-change gate in
+  `billboard.rs::spec_changed`, while non-term metadata still patches the spec. Tests:
+  `k8s_control_plane` quickstart adds expiry-scoped registration, supervisor slot feed,
+  supervisor `engineMembers` and terms/placement hash-gate cases; `billboard::tests` pins
+  `option_family`; `order_system` covers compact target phases serialization; terminal
+  `options.test.ts`/`targetPhases.test.ts` cover the phase set and merge. Verification:
+  `k8s_control_plane` fmt/clippy/`cargo test --locked`, `order_system` fmt/clippy/
+  `cargo test --locked`, terminal `npm run check`/`npm test`/`npm run build`,
+  `scripts/check-docs.py` and `git diff --check`.
+- **2026-12-15 — #59 terminal private push and bandwidth (complete), plus cancel supersedes pending
+  amend.** Desk and options private sockets share a per-user/global admission limiter with explicit
+  `429`/`503` rejection and slow-consumer `1013`; `AssetHub` backoff is adaptive (1→5 s) and wakes
+  on match events with `/metrics` gauges; `/demo/api/private/events` shares `EventHub` with tail
+  start, `next_after` burst draining and trim resync; 1,000-socket tests cover one watcher/poll per
+  target or account with no lost/duplicate burst events. Options private first paint is capped at
+  50 recent orders with REST history loaded lazily and a 4,096-byte `OVERVIEW_PATCH` regression test;
+  normal dispatch reads use per-contract `GetUserState` + batched `GetOrders` with overview fallback
+  only on gap. The match-event watcher emits Binance `executionReport` / `ORDER_TRADE_UPDATE` and
+  `ACCOUNT_UPDATE` frames per subscribed user, and the terminal patches orders/positions without a
+  `/demo/api/state` read for patched fills/cancels. Perp ledger `cancel_intent` now confirms a
+  dispatched pending amend or retires an undispatched one before queueing cancel (spot does the same
+  by rejecting the pending amend and releasing its delta), fixing the `cancel <seq>: amend_pending`
+  dead-end; perp ledger status console serializes order ids as strings too. Tests: order_system 124,
+  perp_ledger 134 lib, ledger 76 lib, options_ledger 78 lib; terminal check/test/build; fmt and
+  clippy clean.
+- **2026-12-14 — #23 market-data multi-instance parity and `/metrics` runbook (complete).** Added
+  `market_data_system/tests/parity.rs`: two service instances receive the same deterministic
+  channel frames and must emit identical `trade`, `bookTicker`, `depthSnapshot`, `depthUpdate` and
+  `kline` payloads. The test also compares the stable per-symbol `/metrics` fields (`ready`,
+  `snapshot_seen`, `source_ready`, `source_generation`, `last_ts_ms`, `event_watermark_ms`,
+  `streams`, `subscribers`). `market_data_system/README.md` now documents the `/health` vs `/ready`
+  distinction, a jq replica-diff procedure, the per-instance counters that must not be compared,
+  and the recovery/diagnosis signals (`source_generation`, gaps/resyncs, gated frames, slow
+  consumers, history lag). `docs/MARKET_DATA_PLAN.md` marks U14/FP-X1 complete and records the
+  test. No service behavior changed.
+
+
+- **2026-12-14 — #39b clearing-tier HPA drill (complete).** Added `scripts/ledger-hpa-drill.sh`,
+  which raises `LedgerService.spec.workers.ingestorMaxReplicas`, burns CPU in the active ingestor,
+  waits for the CPU HPA to scale, verifies exactly one Lease holder and `lease_held=false`
+  standbys, runs a spot-sim load plus a deterministic maker/taker cross, checks the ledger cursor
+  catches the engine tail, asserts every asset still sums to zero, and restores the original max.
+  Live quickstart evidence: ingestor replicas 1 → 3 under CPU load; Lease stayed on one pod with
+  two standbys; engine tail advanced 14968:0 → 14996:0; ledger cursor followed; ledger seq
+  377534 → 378045; three asset sums stayed zero; `ingestorMaxReplicas` restored 3 → 1 and the HPA
+  returned to one replica. The script was syntax-checked and run end-to-end against
+  `match-quickstart`; no engine/ledger code changed.
+
+
+- **2026-12-14 — #47 D4 discovery registry HA (complete).** The remaining discovery slice is
+  landed:
+  - **JetStream KV registry** for bare metal/non-Kubernetes: `--discovery-nats-kv-url`,
+    `--discovery-nats-kv-bucket` and `--discovery-nats-kv-replicas` watch a durable bucket keyed
+    `<cell>.<symbol>`. The service reloads every key on reconnect and watches from the captured
+    stream revision, coalesces a full-set reconcile for 100 ms, and keeps publishing the existing
+    NATS status subject. `market-data-register --nats-url … --nats-kv-bucket …` writes/deletes the
+    same key and runs the per-replica gate. The KV mode is exclusive with file/Kubernetes sets.
+  - **Generic feed gate quorum**: the operator now probes every `MarketDataService` pod and
+    aggregates per-symbol readiness with `discovery.readyQuorum`; static and spot/perp-discovered
+    symbols use the same distinct-replica count instead of one Service endpoint. Metrics are summed
+    across replicas and the oldest frame age is reported.
+  - **Restart/lease soak**: `--history-lease-endpoint` (with token/CA overrides) enables
+    out-of-cluster/mock Lease testing. `discovery_multi_replica_restart_hands_over_the_history_lease`
+    starts two discovery replicas, proves A holds the per-symbol writer Lease, shuts A down and
+    proves B takes over and writes the next bar. The manual
+    `multi_replica_discovery_restart_soak` keeps 100 discovered symbols live on replica A while a
+    second replica restarts three times; the 1,000-symbol add/remove soak remains.
+  - `tests/discovery.rs::nats_kv_registry_restart_and_retire` (manual, `NATS_URL`) writes a key,
+    restarts the service, proves the key reloads, deletes it and proves retirement. Live three-pod
+    NATS evidence: the KV stream was R3, the service became ready from the live GBP/USD feed, a
+    restart reloaded the key, and a KV delete retired the symbol. Tests:
+    `market_data_system` fmt/clippy/full suite (including the lease handover), `k8s_control_plane`
+    fmt/clippy/`cargo test --locked` (including the generic per-pod feed-gate tests), and the
+    manual 100-symbol/three-restart soak.
+
+- **2026-12-14 — #8 multi-node NATS (complete).** `k8s_control_plane/deploy/nats.yaml` and the
+  quickstart profile now run a three-pod NATS StatefulSet: a headless route Service, per-pod 1 Gi
+  PVCs, JetStream with a shared domain, routes to `nats-0/1/2`, a `minAvailable: 2` PDB, a startup
+  DNS gate and startup/readiness/liveness probes. The `nats` ClusterIP stays the client endpoint, so engines, market
+  data and the BFF reconnect across a pod loss. `scripts/nats-ha-drill.sh` (with
+  `scripts/nats_ha_probe.py`, a dependency-free NATS protocol probe) creates an R3 stream, retains
+  a message, deletes the pod hosting the stream leader, waits for the replacement and verifies the
+  message plus Core publish/subscribe through a surviving witness. Live quickstart evidence:
+  3/3 ready with zero restarts, and the drill passed against the live cluster
+  (`stream leader nats-2 -> nats-0` after pod deletion). Deleting every original NATS pod in
+  sequence kept `quickstart-marketdata` Ready for all symbols; its `source_generation` advanced
+  (9 -> 10) and `snapshot_seen`/`ready` stayed true. The operator acceptance `nats` phase now
+  requires three NATS replicas, restarts every original NATS pod once and re-checks market-data
+  readiness and snapshot recovery. TLS/credentials/NKey remain #1a; an external load balancer or
+  multi-address client URL is deployment plumbing, not a lab requirement. Tests: the
+  `k8s_control_plane` quickstart manifest assertions, fmt/clippy/`cargo test --locked`, and
+  `scripts/check-docs.py`.
+
+- **2026-12-14 — options shard names use `<target>-<expiry-date>`.** `per_expiry_shard_name` no
+  longer inserts the underlying between the placement target and the expiry suffix. Generated
+  date shards are `quick-options-261214` (the same convention as the legacy and static chain)
+  instead of `quick-options-qqq-261214`; `placement.templateShard` still names the clone template,
+  and existing date shards are reused by name. Updated the quickstart `SymbolShard`/`shardRef`
+  names to `quick-options-261225`, the unit/quickstart tests, and the README/README_CN/options
+  docs. The namespace is empty, so the catalog name change needs no workload migration.
+  A clean quickstart deploy also exposed the live-index anchor bootstrap cycle: the pricer is
+  created by the same `OptionLedgerService` render, but its missing mark used to mark the service
+  Failed before the render could create the pricer. The operator now defers chain materialization
+  with a warning and retries on the next reconcile, so the base ledger/pricer render first. The
+  clean deploy still does not reach `OptionLedgerService Ready`: the engine reports
+  `snapshots` incrementing while `frames` stays `0` (`/read marketdata_status` on the leader), so
+  the market-data service never advances `source_ready` and the chain stays `Progressing`. The
+  terminal (`http://127.0.0.1:8080`) and control plane (`http://127.0.0.1:8099`) are reachable;
+  the NATS snapshot/frame processor path needs a follow-up.
+
+- **2026-12-14 — #21 documentation synchronization and generated-doc gate.** Reconciled the CRD
+  count to **17 manifests** (15 desired-state kinds + operator-written `LiveContract` +
+  auxiliary `MarketDataRegistration`) across `README.md`/`README_CN.md`, `AGENTS.md`,
+  the control-plane docs and both runbooks; corrected the stateless `OrderSystem` layout
+  (one Deployment/Service/PDB/HPA, per-shard aliases are capacity metadata), the typed `503`
+  leader redirect and shared `client_order_id`/`client_request_id` dedupe, the TDengine
+  PVC/schema/finality text, the Prometheus `--web.enable-lifecycle` flag, wire v7/snapshot v11
+  and the `MARKET_DATA_PLAN` U7/U16 status and version drift. Added `scripts/check-docs.py` to
+  the CI `check` job: it derives CRD totals/kinds, engine/spot/perp/options wire and snapshot
+  versions, the EN/CN version badges and the Actix BFF route list, and fails when the docs drift
+  from them; the paired `README_CN.md`/runbook statements and BFF target metadata (`phase`,
+  `chain_revision`, `group`) are covered as well. The live `lab-s5` rollout then exposed a
+  `feed_pending`/close-only confusion in the BFF phase gate: a target whose market-data feed is
+  idle but whose engine/ledger are live was rejected with `options_contract_not_trading`. The gate
+  now blocks only the risk-terminal phases (`close_only`/`settling`/`expired`/`settled`/
+  `delisted`), with a regression test; the `lab-s5b` order-system image was rolled and a live
+  1-contract buy/cancel smoke passed. The quickstart cell now runs `lab-s5` for the
+  manager/operator, market-data, options-ledger/worker/pricer and terminal images, and `lab-s5b`
+  for the order BFF.
+
+- **2026-12-14 — #54-S5 live multi-expiry rotation, failure and rollback drills.** Added
+  `scripts/options-expiry-rotation-drills.sh` and ran it against the live quickstart cell. The
+  invalid-rotation phase set strike spacing to `0`, raised `liveExpiries`, proved the manager plan
+  reported `invalid_strike_spacing`, left the chain at 4 expiries, kept every existing expiry
+  ready and 18 pre-existing pods at their UID/restart count, then restored the spec. The add phase
+  raised `liveExpiries` 3 -> 4, materialized `qqq-261217` (42 contracts, shard
+  `quick-options-qqq-261217`), reached 42/42 ready, grew the BFF target catalog 4 -> 5 expiries and
+  kept all pre-existing pods un-restarted. The rollback phase removed the added date's bindings and
+  generated CRs/shard (`qqq-261217`), restored `liveExpiries` to 3, returned the chain and BFF to
+  4 expiries, removed the date's pods and kept the existing dates ready. The repeated
+  add/rollback cycles also exercised a retired-discovery edge: rapidly removing and re-adding the
+  same date IDs required a market-data restart to clear the stale retired identity before the final
+  clean run. The combined `all` phase (`failure -> add -> rollback -> status`) then passed live:
+  42/42 for the new date, 4 -> 5 -> 4 BFF expiries, zero pre-existing pod restarts and all existing
+  dates ready at the end. Checks: shell syntax, `git diff --check` and the pin gate pass.
+- **2026-12-14 — #54-S4 options family-shard readiness/add/remove/roll drills.** Added
+  `scripts/options-supervisor-drills.sh` and ran it against the live quickstart 3-pod
+  `quick-options-261214` family shard (42 contracts per pod). Readiness verified two sample
+  contracts with one child per pod, 3/3 reachable voters, a leader and a ready `LiveContract`.
+  The add phase created a temporary contract (`qqq-261214-999-c`, slot 42), proved the child
+  started on all three pods, its group elected/held 3/3 voters, the existing contracts stayed
+  quorate and the BFF target file hot-added it. Remove/drain proved the child disappeared from all
+  pods, the process count returned 43 -> 42, the BFF target dropped it and existing contracts
+  stayed ready. The roll phase replaced pods 2, 1 and 0 in turn; every sample kept a leader and
+  >=2 reachable voters while the victim was down, then returned to 3/3 and ready before the next
+  pod. The drill exposed a real bug: removing a discovered symbol stopped its feed task and the
+  critical-task guard failed the whole market-data process (the add had restarted the service and
+  made every symbol `feed_pending` for ~10 minutes). `TaskGuard::disarm` now marks a per-symbol
+  stop as a controlled drain, so a contract add/remove no longer restarts market data; the live
+  rerun passed with `restartCount=0`. The lab quickstart `MarketDataService` was temporarily
+  pointed at the local `matchengine-marketdata:s4tasks2` image for the rerun. Checks:
+  `scripts/options-supervisor-drills.sh add|remove|roll` all passed live; market-data task/feed
+  tests plus fmt/clippy.
+- **2026-12-14 — #53d settlement, close-only gates, tombstones and revision recovery.** The options
+  ledger console summary now exposes its immutable `ExpirySettlement` records; the operator parses
+  them into `LiveContract.status.settlement` (price, timestamp, epoch, parsed source labels, quorum
+  bps, evidence and ledger sequence). Once a settlement or tombstone exists the projection keeps
+  the first record and reports a settlement mismatch instead of replacing it. Delisted contracts
+  carry `status.tombstone` with the listing retention window; orphaned read models are tombstoned
+  and deleted after that window, leaving ledger settlement history untouched. `amend_intent` now
+  applies the same close-only/settling and last-trade gate as a new placement, and the BFF rejects
+  non-reduce-only placements from a close-only target before the ledger call. Market-data discovery
+  ignores a lower chain revision or a phase regression at the same revision; the BFF, dispatcher and
+  ingestor reject a reverted `catalogRevision`. Checks: k8s-control-plane (353 tests), market-data
+  (141 lib + suites), options-ledger (71 tests), order-system (115 tests) fmt/clippy/full test
+  passes, plus the terminal typecheck/build from the #53c slice.
+- **2026-12-14 — #53c group/chain revision and phase projection.** `OptionChainExpiry` now carries
+  a per-family `revision` that increments only when that family's contract set, readiness or phase
+  changes; `LiveContract.status.group` duplicates the compact family projection (phase, close-only,
+  revision, contract/ready counts) on each option contract. The reloadable `<cell>-targets` and
+  `<system>-options-targets` files add a `groups` array and per-target `group`/phase/revision, and
+  the dispatcher skips a reload when only the annotation changed. Market-data registrations now
+  carry `chain_revision` and the LiveContract phase; `phase`/`chain_revision` are mutable within a
+  generation, so a ledger close-only/settling transition re-announces without a retire or feed
+  restart and reaches `!optionSymbol`, `/discovery/status` and `/info`. The BFF forwards phase/group/
+  revision to the terminal; the chain snapshot re-seeds only when the family revision or structure
+  changes, and a close-only/settling banner disables new risk while reduce-only stays available.
+  Checks: k8s-control-plane, market-data, options-ledger and order-system fmt/clippy/full tests;
+  terminal typecheck/tests.
+- **2026-12-14 — #13d Aeron idle watchdog without restart loops.** The source now tracks a 15 s
+  activity deadline (`IdleWatchdog`): the first stall sends one `source_stalled` signal and rebuilds
+  the subscription/media driver once; if no frame arrives after that attempt, it logs a single
+  "still stalled" warning and stops restarting. Any received frame resets the episode, so a later
+  stall is eligible for one new restart. The stalled signal enters the #13c generation gate and
+  requests a snapshot; `/metrics` exposes `source_watchdog_trips`. New unit tests pin one restart per
+  episode and no restart before a frame. Checks: market-data fmt, Clippy and all tests, plus the
+  Aeron-feature watchdog tests.
+
+- **2026-12-14 — #13c readiness-gated market-data generations.** `SharedState` now carries a
+  `source_generation` and `source_ready`; readiness requires a snapshot for the current generation.
+  A transport loss/restart, source `Reconnect`, decode/loss signal, `GAP`, or newer engine Raft
+  epoch invalidates the generation and holds every non-snapshot frame (trades, BBO, bars,
+  heartbeats/status) until a snapshot covers the observed frontier. Held frames still advance the
+  frontier, so a delayed pre-loss snapshot is rejected; a RESET snapshot from a newer epoch clears
+  the old sequence boundary, while a same-epoch RESET from before a loss remains bound by it.
+  Frames from an older engine epoch are discarded. A benign `Reconnected` after a successful
+  resync is liveness-only (the preceding `Reconnect` owns invalidation) and does not re-gate
+  history. `/discovery/status` exposes `source_generation`/`source_ready` and `/metrics` adds
+  `source_generations`/`source_gated_frames`/`source_stale_frames`. New feed tests cover startup
+  gating, reconnect gating, old-epoch drops and fresh RESET acceptance; the history/WS harnesses
+  now start each synthetic source with a generation snapshot. Checks: market-data fmt, Clippy and
+  all tests (138 lib, 37 history, 41 WS, discovery/status/other suites) pass.
+
+- **2026-12-14 — #14a manager request correlation IDs.** The manager middleware accepts a
+  bounded `X-Request-ID` (or `X-Correlation-ID`), generates a `req-<32 hex>` ID when absent or
+  malformed, inserts it into the inbound headers so the engine/ledger console proxies forward it,
+  and echoes it on every response including 4xx/5xx and the cross-origin 403. Structured
+  `manager request` logs carry request ID, method, path, status and latency; health-success logs
+  stay at debug. `ApiError` envelopes include `requestId`; audit entries store `requestId`
+  (`system` outside an HTTP request) and the GUI shows a short ID on each audit row and appends the
+  ID to error toasts. Live check: a 400 `backup_status_query` returned `x-request-id:
+  trace-curl-1` and `"requestId":"trace-curl-1"`; an ID-less health request returned a generated
+  `req-…`. Checks: control-plane clippy, 351 lib tests and the integration suites pass.
+
+- **2026-12-13 — #7a supply-chain pins, advisory scan and SPDX SBOM.** Every GitHub Action in
+  `.github/workflows/` is pinned to a 40-hex commit SHA (checkout v5 `fbc6f399`, rust-toolchain
+  stable/nightly/1.89 `e3de266d`/`433b3478`/`e7034d06`, rust-cache v2 `d1527c8f`, upload-artifact v4
+  `ea165f8d`), with explicit `toolchain:` inputs so a SHA pin still selects the intended release.
+  Every workflow now grants only `contents: read`, and all Dockerfile base images carry manifest
+  digests (`rust:1.93-bookworm`, `debian:bookworm-slim`, `node:22-alpine`, and
+  `nginx-unprivileged:1.27-alpine`; the terminal base moved to `ghcr.io` for digest-retrievable
+  pulls). `scripts/check-pins.py` enforces the SHA/digest/permissions rules and runs in the main CI
+  `check` job. New `.github/workflows/security.yml` runs `cargo audit` over all eight lockfiles
+  (including `match_engine/fuzz`) nightly/on lockfile changes and publishes one SPDX 2.3 SBOM per
+  lockfile with `cargo sbom` as a 90-day artifact. Cargo-graph cleanup removed both open RustSec
+  vulnerabilities without an ignore: `actix-web` now disables its default `http2` and `cookies`
+  features (`h2 0.3`/`cookie 0.16` leave the lockfiles; gRPC keeps `h2 0.4`), and `kube` is built
+  rustls-only so its `openssl-tls` backend is not enabled. RUSTSEC-2026-0600 remains as a
+  documented ignore in `k8s_control_plane/.cargo/audit.toml` for kube 5.0 (the 5.2+ fix needs Rust 1.95, above the 1.89 MSRV); the
+  advisory job asserts every other lockfile is clean. Checks: all eight lockfile audits exit 0,
+  `cargo check --locked`/clippy/test for engine, order system, control plane, spot/perp/options
+  ledgers and market data, plus the Rust 1.89 MSRV check. The pin gate reports 5 workflows and 11
+  Dockerfiles clean.
+
+- **2026-12-13 — terminal socket singleton: one private desk stream plus one public feed.**
+  After spot→perp→options the page could show separate assets and event sockets for several
+  products. The desk now uses one BFF `/demo/api/private/stream?target=…&user_id=…` socket that
+  multiplexes `{type:"assets"}`, `{type:"events"}` and `{type:"resync"}` frames (one task for the
+  one-second balance read, one for the engine long-poll). `usePrivateFeed` replaces the separate
+  assets/events hooks, so a target switch closes the old socket and opens exactly one new desk
+  socket. The wallet reuses the desk socket when its perp target matches the active market. On the
+  options view the desk socket is closed and the Binance-style `/private/stream` listen-key socket
+  is the only private connection; leaving options closes it and reopens the desk socket. Live
+  instrumented switch spot→perp→options→wallet→spot: at each stable view exactly **1** private
+  socket (perp desk stream → options listen-key stream → wallet perp assets → spot desk stream),
+  with no perp or gbpusd assets/events sockets left behind, plus one public `/md/ws`. The options
+  stream remains a distinct protocol, but the private sockets are mutually exclusive. The desk and
+  public base feeds are also suspended on wallet/options views, so a hidden view does not keep
+  streaming.
+  A cross-browser-tab `LiveTabProvider` is now a **lease**, not a one-shot broadcast: a tab writes
+  `{id, at}` to localStorage, reads it back, and stays live only when it sees its own claim; a 2 s
+  heartbeat refreshes the lease and notices a newer claim, and a claim older than 6 s can be taken
+  over (a crashed tab cannot strand the terminal). BroadcastChannel and storage events are wake-ups
+  for that same check, so a missed message cannot leave two tabs live. Claims are ordered by
+  timestamp then tab id. Background tabs release and disconnect both the private and public feeds;
+  the options page is inert while not live. Three open Spots/Perpetuals/Options tabs resolve to one
+  `data-live-tab=true` tab and one active desk/options private socket.
+  The per-switch growth had four causes, all fixed: `MarketFeed`'s close handler unconditionally
+  nulled `this.ws` and scheduled a reconnect even when the closing socket had already been replaced
+  (stale close → duplicate `/md/ws` per switch); `useOptionsMarket` could open a second global
+  `/md/ws` as a fallback instead of using REST until discovery caught up; `useOptionsPrivateStream`
+  could open a socket from a stale listen-key fetch after its effect was cleaned up; and
+  `close()` on a socket still in CONNECTING can leave Chrome in CLOSING and hold the server
+  connection until timeout. `src/lib/socket.ts` now defers that close until `open`, the public feed
+  debounces its live-tab disconnect by 250 ms so a handover does not churn the socket, and every
+  private hook (desk, wallet assets, options listen key) uses the same close path. The same module
+  enforces a page-wide **single private socket**: registering the desk/wallet/options socket closes
+  the previous one, a superseded socket does not reconnect, `pagehide`/`hidden` closes it, and
+  `data-private-sockets` exposes `1`/`0` for diagnostics. An 11-switch Spots → Perpetuals → Options
+  → Wallet soak kept `data-private-sockets="1"` throughout, a 12-switch soak left the live tab with
+  exactly one `/md/ws` plus one private socket and non-live tabs with **zero**, and a direct BFF
+  probe (open 10 desk sockets and 3 options listen-key sockets, close them) dropped back to one
+  established connection, so the server does not leak either. `Chart`/`OptionsChart` now guard every
+  post-dispose series/time-scale call (and wrap `remove()`), fixing the `Object is disposed`
+  console error during view switches. Checks: order_system 110 tests + fmt/clippy, terminal
+  tsc/build and 20 tests. Images: BFF `singlews57v`, terminal `livetab57w13`.
+- **2026-12-13 — product-switch WebSocket audit: suspend the inactive product's streams.**
+  Instrumented `WebSocket.prototype.send/close` while switching Spots → Perpetuals → Options →
+  Perpetuals. Private product sockets closed correctly (spot/perp `/demo/api/private/assets` and
+  `/events`; options `/private/stream`), and spot↔perp swapped `/md/ws` subscriptions with matching
+  `UNSUBSCRIBE`/`SUBSCRIBE`. The leak was options view: the app-wide `/md/ws` kept the last
+  spot/perp symbol's `bookTicker`/`depth`/`trade`/`markPrice`/`kline` streams subscribed alongside
+  the option streams. Added `baseActive`/`setBaseActive` to `MarketFeedProvider`; App sets it false
+  for the options view, so `syncWanted` removes the spot/perp streams while the same `/md/ws`
+  socket carries `optionMarkPrice`, option OI and the contract book/tape. Base book/tape/bars are
+  reset and the TDengine history seed is skipped while suspended. Live logs now show
+  `UNSUBSCRIBE btcusdt-perp@…` when entering options, option `UNSUBSCRIBE` plus `/private/stream`
+  close when leaving, and one `/md/ws` (no `/mdopt`). Also scoped option OI subscriptions to the
+  displayed expiry (12-14→12-25 swaps one stream instead of keeping all four) and made a contract
+  switch use the target contract id, so it is a clean old-contract `UNSUBSCRIBE`/new-contract
+  `SUBSCRIBE` rather than briefly re-subscribing the old contract while its spec request finishes.
+  Checks: terminal tsc/build and 16 tests. Image: terminal `wsaudit57u3` (BFF unchanged
+  `privsnap57s2`).
+- **2026-12-13 — options chart Contract/Underlying tabs use the shared tab style.** The
+  `options-view-tabs` buttons had no CSS rule, so the browser rendered raw default buttons
+  (`Arial 13.3px`, gray outset border). Grouped `.options-view-tabs` with the existing
+  `.options-workspace-tabs` rules: mono 600 10.5px, muted inactive color, accent text/border/tint
+  for the active tab, matching the Chain/Chart & book switch. Live computed style: active
+  `Contract` is `rgb(240,185,11)` with the accent tint; `Underlying` is `rgb(132,142,156)`.
+  Image: terminal `styletabs57t` (BFF unchanged `privsnap57s2`). Checks: terminal build.
+- **2026-12-13 — options overview moves to the private SNAPSHOT push.** The terminal still read
+  `/options/v1/overview` on private-stream bursts (coalesced to 2 s), which was a 210 KB ledger-wide
+  pull per refresh. The BFF now pushes the full `UserOverviewView` as a `SNAPSHOT` frame on connect
+  and after user events, coalesced to at most one per user per 2 s by a snapshot task; events only
+  mark the user dirty, so a trailing event is still delivered after the interval. The terminal
+  applies `SNAPSHOT` directly as its account/position/order source; REST is only the first-paint or
+  disconnected fallback (5 s fallback, 30 s reconciliation while disconnected). Live on the exact
+  deep link over 12 s: **0** `/options/v1/overview` HTTP calls and **1** `/private/stream` socket;
+  a direct socket received `SNAPSHOT` + order/account updates for a placed/cancelled order (539
+  frames during the active lab burst). Checks: order_system 110 tests + fmt/clippy, terminal
+  tsc/build and 16 tests. Images: BFF `privsnap57s2`, terminal `privsnap57s`.
+- **2026-12-13 — options overview is addressed by the selected contract.** The page always called
+  `/options/v1/overview?symbol=QQQ-261225-600-C`, the first pricer target in the family, because
+  `useOptionsPortfolio` was wired to `source` rather than `selectedTarget`. The overview is
+  ledger-wide: `symbol` selects the ledger/cell, and 600C, 640C and 261214-640-C all returned the
+  identical 210,868-byte snapshot. The portfolio now uses `selectedTarget` (deep-link contract first,
+  then the chain selection), so the deep link above calls
+  `symbol=QQQ-261214-640-C`; the mark/chain seed still uses the first pricer source because those
+  are cell-scoped. A selection change within the same underlying keeps the visible snapshot while
+  the refetch runs, and private-stream bursts are coalesced to at most one overview read per 2 s
+  (plus the 30 s reconciliation). Live deep-link check over 12 s: every overview call used
+  `QQQ-261214-640-C`, the chain seed remained `QQQ-261225-600-C` (underlying-wide cell selector),
+  and the ticket still showed `QQQ-261214-640-C`. Checks: terminal tsc/build and 16 tests. Image:
+  terminal `overviewsym57r2` (BFF unchanged `eventspush57q2`).
+- **2026-12-13 — match events move from a 700 ms REST cursor poll to a private push socket.** The
+  terminal re-issued `/demo/api/events?after_log_index=…&after_ordinal=0&limit=500` every 700 ms
+  while the target was idle, repeating the same page. The BFF now serves
+  `/demo/api/private/events?target=…&limit=500`: a fresh connection starts at the retained **tail**
+  and sends a `resync` frame instead of replaying the whole window, live pages are sent only when
+  events exist, and a reconnect cursor outside retention resyncs to the tail. The terminal's
+  `usePrivateEvents` hook replaces the poll loop, keeps the last cursor across reconnects, pauses
+  with the desk, and clears/sorts/dedupes pages with the same 5,000-event soft cap. `GET
+  /demo/api/events` now accepts `wait_ms` (≤1000) and remains the snapshot/fallback read. Live
+  evidence: the perp page over 12 s made **0** `/demo/api/events` HTTP calls and opened **1**
+  private events socket; a direct socket test received the tail `resync` and then `rested` +
+  `cancelled` events for a placed/cancelled order (sequence 51282); the terminal tab showed
+  `Fills & events 2` after the same order/cancel. Checks: order_system 110 tests + fmt/clippy,
+  terminal tsc/build and 16 tests. Images: BFF `eventspush57q2`, terminal `eventspush57q2`.
+- **2026-12-13 — perp assets move from REST polling to a private push socket.** The perp desk polled
+  `/demo/api/assets?target=btcusdt-perp&user_id=1` once per second and the Wallet page polled it
+  every three seconds. The BFF now serves a same-origin
+  `/demo/api/private/assets?target=…&user_id=…` WebSocket: it sends the `AssetsState` snapshot on
+  connect and then only when the balance changes (one server-side read per second; the perp target
+  reuses the existing one-second `GetUserState` cache). The terminal uses a new `usePrivateAssets`
+  hook with reconnect/backoff, visibility pause/resume and a REST fallback after a 2 s handshake
+  grace; `useDesk` and `useWallet` stop polling perp assets while the socket is healthy. Live on
+  the perp page over 10 s: **0** `/demo/api/assets` requests and **1** private socket; on the
+  Wallet page the perp `/assets` request is **0** while the pushed collateral still displays
+  (`93,853.846758 USDT` free). A direct socket test received the initial snapshot and subsequent
+  balance deltas. Spot/options wallet cards still poll `/demo/api/assets` (next slice if wanted).
+  Checks: order_system 110 tests + fmt/clippy, terminal tsc/build and 16 tests. Images: BFF
+  `assetspush57p`, terminal `assetspush57p4`.
+- **2026-12-13 — spot ticket rejects off-step price/quantity before the ledger hold.** A GBP/USD
+  order for `0.00001 GBP` returned the durable `202`, reserved funds, reached the spot dispatcher,
+  and the engine rejected it as `invalid_order`; the reported intent `213283003389065406877271659117956137909`
+  is that order (price `1.3091`, engine sequence `72286`, `log_index 19728`). The GBP/USD
+  `base_lot` is `0.01`, so the volume was below one step. The BFF now validates the engine symbol
+  `price_tick`/`base_lot` for base-volume spot placements, batches and amends before the ledger
+  hold, returning `400` with the step. The ticket applies the same check (exact BigInt decimals;
+  quote-volume spot orders skip the base-lot check) and the spot dispatcher now logs the engine
+  `RejectReason` for any future engine rejection. Live checks: the invalid body returns
+  `400 spot volume 0.00001 is below the 0.01 minimum quantity step`; the ticket shows
+  `Invalid ticket · Amount must be a multiple of the 0.01 GBP step` with zero `/demo/api/orders`
+  requests; a valid `0.01 GBP` buy at `1.30000` went `202 → open` at sequence 78508 and cancelled
+  cleanly; an amend to `0.001` returned the same `400` and left the original order open (sequence
+  78712, then cancelled). Checks: order_system 110 tests + fmt/clippy, ledger 75 lib tests +
+  fmt/clippy, terminal tsc/build and 16 tests. Images: BFF `spotstep57o`, terminal `spotstep57o`.
+- **2026-12-13 — perp ticket rejects off-step price/quantity before reserving margin.** A
+  `BTC/USDT` perp order for `0.00001 BTC` returned a durable `202` from the BFF, reserved its
+  margin, reached the dispatcher, and the engine rejected it as `invalid_order`; the reported
+  `7718697888078150770331` is that order (`log_index 7896`, engine sequence 33489). The instrument
+  `qty_step` is `0.0001 BTC`, so the volume was below one step. The BFF now checks the instrument
+  `price_tick`/`qty_step` before `PlacePerpIntent`, conditional placement and amend, returning
+  `400` with the step before any hold or intent. The ticket applies the same check (exact BigInt
+  decimal arithmetic) and shows the step without a request. The dispatcher also logs the engine's
+  `RejectReason` for any future engine rejection. Live checks: the invalid body now returns
+  `400 perp volume 0.00001 is below the 0.0001 minimum quantity step`; the ticket shows
+  `Invalid ticket · Amount must be a multiple of the 0.0001 BTC step` with zero
+  `/demo/api/orders` requests; a valid `0.0001 BTC` order went `202 → open` at sequence 41415 and
+  cancelled cleanly (a second check on the rebuilt BFF opened 41417 and cancelled). Checks:
+  order_system 106 tests + fmt/clippy, perp_ledger 132 lib + integration tests + fmt/clippy,
+  terminal tsc/build and 16 tests. Images: BFF `perpstep57o2`, terminal `perpstep57o2`.
+- **2026-12-13 — options page traffic: one overview snapshot + websocket pushes.** The page was
+  polling `/options/v1/state` once for the selected target (1 s) and once per portfolio target (up
+  to 64 targets every 2 s), plus `/options/v1/orders` (1.2 s), a 1 s chain read and the hidden
+  spot/perp desk state/assets/events poll. Every state response is ledger-wide, so the portfolio
+  fan-out was pure duplication. Added `/options/v1/overview` (the ledger's `user_overview` in one
+  read: account, every position, orders, transfers, settlements, aggregate risk); the terminal
+  fetches it on load, on a private `/private/stream` event (250 ms debounce) and every 30 s as
+  reconciliation. `useOptionsAccount` now only resolves the contract; orders/transfers/settlements
+  come from the overview. The static chain now comes from the BFF target catalog
+  (`optionsExpiryTs`/`optionsStrike`/`optionsRight`), not a chain poll. One `/options/v1/chain`
+  snapshot at page load seeds last/OI/volume; it is not repeated. The public
+  `<underlying>@optionMarkPrice` stream then patches every chain row's mark/IV/Greeks/stress/BBO,
+  last and volume at 500 ms, and `<underlying>@optionOpenInterest@<expiry>` supplies OI (one
+  subscription per expiry). The market-data terminal profile was conflating `optionMarkPrice` as
+  latest-value and delivered only the newest contract per window; the stream is now sequenced
+  (`StreamKind::OptionMark`) and all 146 pricer contracts arrive. OI is sequenced too, so one
+  expiry subscription covers every contract. The per-contract `/options/v1/mark` hook remains only
+  as a startup/stream-unavailable fallback: it waits 5 s for the socket map to populate and then
+  makes no calls when the stream is healthy. The spot/perp desk poll is paused on the options view
+  and `/md/ready` moved from 2 s to 10 s.
+  Live on the reported `QQQ-261214-640-C` page over 10 s: `/options/v1/state` **0**,
+  `/options/v1/orders` **0**, `/options/v1/mark` **0**, overview **2**, chain **1** (one-shot
+  seed, not polled), desk state/assets/events **0**, zero `/mdopt`, one `/md/ws`; chip `mark
+  live`, ticket not stale (last **4.33** from the seed, mark 4.325 from the socket), 22 chain rows,
+  order history and transactions from the overview. The `qqq@optionMarkPrice` subscription
+  delivered **146 distinct contracts** (584 frames in 4 s). A live place/cancel through the private
+  stream moved open orders 0→1→0 and order history 6→7 while overview moved 2→5→6 and
+  `/options/v1/state` stayed 0. Checks: `order_system` 102 tests, fmt/clippy; terminal
+  check/build/6 tests; market-data fmt/clippy and 135 lib + WS tests. Images: BFF
+  `chainfields57n`, terminal `chainstream57n5`, market data `chainfields57n`.
+- **2026-12-13 — one market-data WebSocket for the options page.** The options page opened
+  `/md/ws` (the app-wide `MarketFeedProvider`) plus `/mdopt/ws`: `useOptionsMarket` built its own
+  `MarketFeed` for the contract book/tape and `useOptionUnderlyingMark` built another for
+  `<underlying>@optionMarkPrice`. The global `/md/info` already carried every options feed, so the
+  two were pure duplication. `MarketFeedProvider` now exposes `subscribeFeed` (extra symbol on the
+  shared socket, dispatched by frame `s`) and `subscribeStream` (fully-qualified streams whose
+  frames are keyed differently); both are reference-counted into the provider's single wanted set.
+  `useOptionsMarket` resolves the contract feed from `/md/info` by engine `symbolId` and rides the
+  shared socket; `useOptionUnderlyingMark` subscribes to `<underlying>@optionMarkPrice` on the same
+  socket and filters the per-contract frames by `u` (the publisher keys `s` by contract, not by the
+  subscribed underlying). `/mdopt` remains only the fallback when the global feed does not cover
+  options. `/md/info` is now refreshed every 30 s and compared on its routing fields, so dynamic
+  discovery or a feed restart reaches the shared subscriptions without a page reload. Live terminal
+  `onesock57i4`: a fresh options tab made **one** WebSocket request (`ws://…/md/ws`), **zero**
+  `/mdopt/ws` and **zero** `/mdopt/info`; mark chip `mark live`, underlying moving, chain 22, BFF
+  mark poll stayed at 6 across 8 s. The service's connection gauge can retain a socket from a
+  closed tab until its session drains; the per-tab network list is the authoritative count.
+- **2026-12-13 — options targets are addressed by contract symbol, not the internal id.** The
+  per-contract target id (`qqq-600c`) is a control-plane/engine `TradingSymbol` name, but the
+  terminal was sending it as `?target=…` to every native `/options/v1` read and it appeared in
+  response `target` fields, transfer legs, the assets response and the order status URL. Fixed by
+  deriving the public id (`QQQ-261225-600-C`) from the catalog terms in the BFF target file:
+  `BackendInfo.id`/`label` and every response/status URL/transfer/assets path now use the symbol;
+  `DemoApp::options_backend`/`options_backend_by_symbol` resolve both the symbol and the internal
+  id, and the native routes accept `symbol=` first (`target=` stays for operator scripts and older
+  target files). The terminal client sends `symbol=` for chain/contract/mark/state/orders/margin,
+  places with `symbol`, and resolves the options market-data feed from `/info` by the contract's
+  engine `symbolId` so `market_data_symbol` is omitted from the options target payload. The
+  `BackendInfo` label is the canonical symbol, and the chart note shows the contract symbol rather
+  than the feed topic.
+  Live `symbol57h3`: `/demo/api/backends` options id/label `QQQ-261225-600-C` with **0** lowercase
+  `qqq-` strings; `/options/v1/state?symbol=…` 200 (`target`/`symbol` = canonical), old
+  `?target=qqq-600c` still 200; a live 1-lot place returned `202` with
+  `status_url=/options/v1/orders/…?symbol=QQQ-261225-600-C`, bound/open at sequence 6, and the
+  symbol cancel reached `Cancelled` with the hold released. Browser: 221 options XHRs, **0**
+  `target=` and **0** internal ids; mark poll stayed at 6 across 8 s, chip `mark live`, chain 22,
+  WS source active, no errors. Checks: `order_system` 102 tests, fmt/clippy; terminal check/build/6
+  tests. Images: BFF + terminal `symbol57h3`.
+- **2026-12-13 — options mark travel path: push instead of a 1.5 s BFF poll.** Trace: `options-pricer`
+  publishes a `MarkView` every 1 s (`--refresh-ms 1000`) on NATS `<prefix>.mark.<underlying>` and
+  HTTP `/v1/mark/{underlying}`; `market_data_system` `options_mark` maps each contract to its
+  discovered feed symbol, merges the live BBO and publishes `<underlying>@optionMarkPrice` and
+  `!index@arr` on the WS. The terminal header/chart instead polled the BFF
+  `/options/v1/mark?target=…` every 1.5 s; each call read the contract spec (ledger, 1 s cache), the
+  pricer HTTP and the replicated ledger mark. Fixed by `useOptionUnderlyingMark`, which subscribes
+  to the published `<underlying>@optionMarkPrice` stream (sampled at 500 ms) and makes the BFF poll
+  fallback-only while the stream is unavailable. `mark_json` now reads the ledger mark only when the
+  pricer has no entry, and `PricerClient` caches the pricer mark for 750 ms. Market-data `/info`
+  advertises `optionMarkPrice`/`optionTicker`/`optionOpenInterest` (market-data `markpath` image
+  built for the next feed roll; the terminal subscription already works on the current build).
+  Live: terminal `markstream2` + BFF `markcache`; after a reload the `/options/v1/mark` resource
+  count stayed at **6** across an 8 s window (previously +5), the chip showed **mark live**,
+  underlying **640.39**, the chain rendered 22 rows and the BFF mark endpoint returned the pricer
+  mark/limits.
+- **2026-12-13 — #57g O(1) LiveContract target lookup.** `render_option_ledger_service_with_live`
+  and the BFF `optionsDiscovery` renderer build one `HashMap<(contract, target), &LiveContract>`
+  (`live_option_targets`) and use O(1) lookups; the previous per-binding
+  `live_contracts.values().find(...)` scan is gone. The rendered `targets.json` and
+  `options-targets.json` are unchanged (the quickstart phase/chain-revision assertions pass), so
+  this is a pure control-plane CPU win on the 146-contract/148-LiveContract reconcile. Live
+  control plane `target57g2` (operator + manager): both target ConfigMaps stayed **byte-identical**
+  (`quick-options-ledger-targets` `41b54a1f…`, `quick-orders-options-targets` `eff84c90…`,
+  revision 425, 146 targets each), the options chain stayed **146/146** and the operator logged no
+  warnings/errors.
+- **2026-12-13 — #57f copy-on-write snapshots and indexed history pages.** `Inner.state` is now
+  `Arc<OptionState>`: a snapshot takes an O(1) Arc under the lock and encodes the immutable view in
+  `spawn_blocking`; a write that overlaps the encode pays one state copy (recorded as
+  `options_apply_cow_clones`). The status `/metrics` exposes
+  `options_snapshot_{count,last_duration_ms,last_clone_us,last_encode_ms,last_write_ms,last_bytes}`
+  and `options_apply_cow_{clones,last_us}`. The history/console reads now use derived indexes:
+  newest-first per-user liquidations, a global newest-first order index, a global oldest-first
+  pending-outbox index, a per-user settlement set, and a `BTreeMap` account page. Measured at 100k
+  positions: **2 µs** Arc clone, 130 ms encode, 38 ms write, 6.28 MB, 170 ms total; the worst-case
+  overlapping-write copy is **8.1 ms**. A 1M-position rerun uses the same measurement with more
+  memory; the checked-in test uses 100k to keep `cargo test` fast. Tests cover the index ordering/
+  bounds, the large snapshot metrics, and the status metric names. Live `snap57f`: `/metrics`
+  exposed the new lines, a temporary 5 s snapshot interval built 8 snapshots on the live ledger
+  (last 21 ms total: 2 µs clone, 10 ms encode, 10 ms write, 3.03 MB) and the next restart loaded
+  the v3 snapshot with stats/positions intact; the worker supervisor stayed **5/5** and the options
+  chain **146/146**. The interval was restored to 1800000 ms after the check.
+- **2026-12-13 — #53b spot/perp `MarketDataRegistration` and discovery-first feeds.**
+  `k8s_control_plane/src/feed.rs` is now the single derivation for the engine publisher args, the
+  `LiveContract.feed` block and the `MarketDataRegistration` CR: a declared feed group wins over a
+  shard-pinned prefix, then a discovery-only service gets a unique `md.<cell>.<service>.<symbol>`
+  subject prefix. A feed group's stream base is an eight-id stride per symbol so two symbols in
+  one group cannot overlap. `render_shard` writes one registration per active spot/perp deployment
+  (product-classified; options stay with the options-ledger renderer), applied before the engine
+  StatefulSet; `MarketDataService.spec.discovery.k8s` services render no static
+  `--symbol`/`--nats-subject-prefix`/`--nats-stream-base` args, so a new spot/perp contract needs no
+  market-data rollout. The operator's feed status now uses the live `/ready` symbol map for
+  discovery services, and a configured mark source waits for its discovered symbol runtime instead
+  of being dropped at startup. Tests cover the registration/engine feed match, the discovery-only
+  Deployment args, the per-symbol stream-base stride, the discovery fallback prefix and the
+  product-scoped registration names. Live: control plane `final53b`, market data `final53b`,
+  options ledger `batched57e`; **148 registrations** (146 options + `spot-gbpusd` +
+  `perp-btcusdt-perp`), market-data `Ready` with "148 symbols ready", no static `--symbol` args,
+  spot/perp `bookTicker` and perp `markPrice` WebSocket frames, both `LiveContract`s `trading`
+  with `feedReady=true`, and the options chain **146/146 ready** (the discovery-state gate also
+  fixed the idle-chain `ready: 0`). Market-data startup still re-adds the full set sequentially
+  (~10 min on the loaded lab TDengine); the old pod served until the new set converged on this
+  roll, but a startup-complete readiness gate is a follow-up.
+- **2026-12-13 — #57e batched options workers and bounded rollouts.** `options-risk` and
+  `options-expiry` now accept a repeated `--contract` list and drive every contract in one process;
+  `options-expiry` reads per-contract terms from the rendered `expiry-N.json`
+  (`--contracts-file`), and its child name carries the file fingerprint so a listing rotation
+  replaces that child instead of leaving stale terms. The supervisor renders one batched expiry and
+  one batched risk child per cell (5 children for the 146-contract quickstart instead of 295),
+  starts/stops at most `workers.rolloutBatch` (default 8) changed children per reconcile tick, and
+  `spec.workers.contractsPerWorker` (default `0` = per cell) optionally shards a huge chain.
+  `supervisor` is now the default `OptionLedgerWorkers.mode`; the per-contract Deployment mode
+  remains for isolation/diagnostics. The 1,024-child cap is a pathological-config safety net
+  rather than the ~500-contract operating limit. Tests cover multi-contract risk/expiry sets,
+  unknown-contract isolation, per-contract expiry terms, chunking and the bounded start batch.
+  Live (`batched57e`): the supervisor converged to **5/5 children** (`dispatcher`, `ingestor`,
+  `bridge`, `expiry-0-96ecb19d`, `risk-0`); the risk child carried all 146 `--contract` ids and
+  the expiry child read 146 entries from `expiry-0.json`; supervisor CPU fell from ~155m to ~26m
+  in the same 60 s window; `options-risk --once --contract 11 --contract 12` scanned two contracts
+  against the live ledger, and the options chain reached 146/146 ready.
+- **2026-12-12/13 — options ledger #57a–#57d and #50c.** **#57a** added the derived
+  `(contract,user)` position index and `positions_by_contract`; the risk worker pages only its
+  contract (supervisor idle ~31–35 mCPU after the change). **#57b** added the incremental
+  per-contract OI/position counter; `contract_risk(s)` no longer scans positions. **#57c** added
+  follower-preferred postcard reads (`ReadRequest.binary`) with the `min_seq` barrier, leader
+  fallback and a JSON mixed-version fallback; a three-voter HA test covers a follower member read.
+  **#57d** added `optionsExpiryTs`/`optionsStrike`/`optionsRight` to the dynamic target file so
+  the BFF resolves an option symbol from the catalog without probing every backend. **#50c** now
+  charges the liquidation penalty from collateral left after cost/fee, credits the paid amount to
+  the insurance pool and folds the unpaid remainder into the close deficit; wire/snapshot are
+  **v3** (v2 snapshots migrate with `penalty: 0`). Live: options ledger/BFF `penalty50c`, pricer
+  `penalty50c`, 295/295 children, 146/146 chain; OI, chain, ticker/depth and the existing v2
+  liquidation record read back healthy with `penalty: 0`.
+- **2026-12-12 — TODO queue consolidation.** Removed completed ranked rows **#53a**, **#54-S3**
+  and **#49c** from the active queue; their evidence stays in the entries below. Added **#57a–#57g**
+  from the options ledger performance/scale review and re-ranked the remaining work into one queue
+  (**18 P1 and 9 P2**). Also corrected the stale two-worker-pod and static-target-file notes in #54.
+- **2026-12-12 — spot `gbpusd` close-only incident.**
+  Target 1 (`gbpusd`) was closed at 10:25:50 with reason `ledger rejected ingest: amend_pending`.
+  The page was a fill racing a pending amend; the amend confirmed and the ingestor later applied
+  the page (cursor 38), but the close-only gate stayed because only an operator can reopen it.
+  `ledger-cli reconcile --target 1` was clean (1 engine order, 1 ledger intent, no mismatches), so
+  the target was reopened at seq 4636; a post-only GBP/USD buy bound at engine sequence 46 and a
+  cancel completed, and the book/ledger match again. Root fix: the ingestor now retries an
+  `AmendPending` rejection for the same 5 s grace as an unknown sequence before closing the target
+  (`ConfirmAmend` lands just after the engine write; a stuck amend still closes after the grace).
+  Unit test `amend_pending_waits_for_confirm_grace_then_closes` covers it; the live ingestor rolled
+  to `matchengine-ledger:amend-grace`, target status is open, `ledger_targets_close_only=0`, and a
+  follow-up spot order dispatched and cancelled normally.
+- **2026-12-12 — local terminal private-stream 403.**
+  The terminal nginx forwarded `Host: $host`, which drops the port; behind the `127.0.0.1:8080`
+  port-forward the BFF's same-origin check saw `Origin: http://127.0.0.1:8080` against host
+  `127.0.0.1` and rejected `/private/stream` with 403. The BFF locations now send
+  `Host: $http_host`; the handshake reaches the key check and the options page private stream
+  connects with no console errors.
+- **2026-12-12 — spot terminal `!index` 400s.**
+  `/md/info` lists the synthetic option streams `!index` and `!optionSymbol` before tradeable
+  symbols. The shared feed seeded from the first entry, the spot selector classified unknown
+  symbols as spot, and `?view=spot` therefore polled `/demo/api/state|assets|events` and
+  `/md/klines` with `target=!index`; the BFF and history service rejected each with 400. The feed
+  now seeds from the first non-synthetic symbol, the spot/perp selectors only list symbols with a
+  matching desk target, and the App switches to a valid target when the active view's symbol has
+  none. Live terminal `spot-target`: a fresh `?view=spot` load has zero failed requests and the
+  GBP/USD book/trades render.
+- **2026-12-12 — options worker-supervisor idle CPU.**
+  Root cause was not the supervisor process (about 1m): the combined 295-child pod ran one expiry
+  child per contract at 250 ms and one risk child per contract at 1 s, all against one 1-core
+  cgroup. The 146 risk children each read the contract, the contract risk row and a **global**
+  `positions_page` on every tick (~438 ledger reads/s); the expiry children woke 4x/s even though
+  the spec cache skipped the ledger read; the ingestor re-issued 146 engine event long-polls every
+  250 ms. The pod averaged ~117m CPU and showed cgroup throttling during aligned bursts. Fix: idle
+  defaults are now `pollMs: 1000` (event long-polls still return as soon as the event log advances,
+  so fill delivery is unchanged) and `riskIntervalMs: 2000`; the risk child caches the immutable
+  contract spec for 30 s; the supervisor now replaces a running child when its args/binary change
+  instead of waiting for a pod restart. Live: 146 contracts / 295 children dropped from ~117m to
+  ~47m CPU (60 s cgroup average; top samples 46-63m) with 295/295 children ready and the ledger
+  chain 146/146. The risk child also caches the contract spec for 30 s (risk CPU ~27m → ~21m). A
+  live `riskIntervalMs` 2000 → 2500 → 2000 edit replaced only the 146 risk children with the
+  supervisor pod UID unchanged (15 s and 75 s ConfigMap propagation), proving the changed-spec
+  restart. Follow-up: a contract-scoped `positions_by_contract` read/index so a risk child
+  does not page the global position table (latent cost at 1M positions), and an optional batched
+  risk process.
+- **2026-12-12 — #54-S3 LiveContract-driven dynamic target catalog.**
+  The operator now renders the reloadable options target files from the `LiveContract`
+  projection: `<cell>-targets` (`targets.json`) and `<system>-options-targets`
+  (`options-targets.json`) carry a root `catalogRevision` plus per-target `phase`, `chainRevision`
+  and `liveRevision`. `LiveContract.status.chain_revision` is sourced from
+  `OptionLedgerService.status.chain.revision`, and `status.family_shard`
+  (name/phase/ready/replicas/children) exposes the supervisor shard. `LiveContractEngine` and each
+  engine member carry the numeric `raft_id`. The BFF, `options-dispatcher` and `options-ingestor`
+  parse the revision and log it on reload while still swapping the target set only on a content
+  hash, so a new strike or expiry hot-adds without a rollout and an unchanged revision costs no
+  reload. Tests cover the projection fields, the annotated cell/system target files and the
+  revision parsing in both workers. Live: 146/146 targets annotated at `catalogRevision` 364,
+  `LiveContract.status.chain_revision` 364, family shards `quick-options-qqq-261225` +
+  `quick-options-261214/15/16`; the BFF, dispatcher and ingestor each logged one revision-364
+  reload and no idle reload; a post-only 600C buy bound and cancelled with the hold released.
+- **2026-12-12 — #53a `LiveContract` read-model projection.**
+  Added the namespaced `LiveContract` CRD (`livecontracts.matching.io`, status subresource) and an
+  operator-only projector that joins the catalog and engine/market-data/ledger observations into
+  one document per contract. Spot, perpetual and options contracts are named
+  `<product>-<contract_id>`; `spec` holds terms, engine placement/member set, feed identity, the
+  options ledger reference, grouping and the audit source list; `status` holds the phase,
+  readiness, leader, contract-applied flag and a monotonic per-contract `revision`. The projector
+  writes only changed documents; unchanged reconciles leave `status.revision` and timestamps alone.
+  Options phase follows the replicated ledger status when present and the listing calendar
+  otherwise. B1 left `risk`, `settlement`, `chain_revision` and spot/perp ledger status for
+  #53d; the #53b feed slice, #53c group projection and #53d settlement/tombstone slice are
+  landed. The operator loads existing objects during `load_view`, and the manager's CRD
+  catalog store ignores the derived kind.
+  Live quickstart evidence: the CRD/RBAC were applied, then the `live-contract3` operator image
+  created **148 objects** (146 option + spot GBP/USD + perp BTC/USDT) with
+  `live_contracts=148` on the first reconcile and `live_contracts=0` on idle reconciles; the
+  static 261225 call is `phase=trading`, a generated 261214 call is `phase=ready`, and
+  spot/perp are `phase=trading`. `status.revision` stayed 1 with an unchanged `updatedAtMs` across
+  idle reconciles. A follow-up projection fix for the static spot/perp feed prefix rewrote only
+  those two objects (`live_contracts=2`, revision 2) while every option stayed at revision 1,
+  demonstrating the per-contract diff path. The projected documents carry terms, the
+  supervisor/dedicated engine and member set, feed registration/prefix/readiness, the options
+  ledger ref, grouping and status.
+  Tests: `k8s_control_plane` fmt/clippy/`cargo test --locked`, including the CRD round trip and a
+  quickstart projection/revision test (23 contracts, stable no-op, one revision bump on a ledger
+  phase change). Design:
+  [`docs/CONTRACT_BILLBOARD.md`](./CONTRACT_BILLBOARD.md) §7.1.1.
+- **2026-12-12 — one options worker-supervisor pod per cell.**
+  `options-risk`, `options-expiry`, `options-dispatcher`, `options-ingestor` and `options-bridge` now
+  run as children of one `options-worker-supervisor` pod per options cell. The supervisor's
+  `workers.json` entries carry an optional per-worker `binary`, so the renderer emits one
+  `<name>-workers` ConfigMap and one `<name>-worker-supervisor` Deployment instead of two
+  per-component supervisor pods plus three singleton Deployments. The child count is
+  `2 × contracts + 3`; the cap is 1,024 and cells above it are rejected instead of truncated. The
+  pod template and child cap do not change on daily rotation, shutdown signals all children in
+  parallel under a 60 s grace period, and the combined `workers` role is admitted to the options
+  ledger API while the spot ledger policy admits the options-bridge child to the escrow API. The
+  quickstart sizes the pod at 200m/512Mi requests and 1 CPU/1Gi limits; the 82-contract reference
+  uses 100m/256Mi and 1 CPU/2Gi. The pod allocation scheme is in
+  [`docs/options/OPTIONS_SYSTEM_DESIGN.md`](./options/OPTIONS_SYSTEM_DESIGN.md#worker-supervisors-and-pod-allocation).
+  Live quickstart evidence: the five worker pods became one
+  `quick-options-ledger-worker-supervisor` pod with **295/295 children and 0 rejected**, measuring
+  **~150m CPU / ~390Mi memory** (request budget fell from 430m/1120Mi to 200m/512Mi); `status.chain`
+  stayed **146/146** after the operator's worker selector learned the `workers` role, and a
+  post-only buy bound at engine sequence 4 and cancelled through the combined dispatcher/ingestor
+  with the hold released. The pricer index-feed memory limit was raised from 32Mi to 128Mi: its
+  OOM crash-loop left the pricer Service endpoint-less and blocked the operator's chain-anchor
+  lookup, which in turn skipped the options render. Tests: `options_ledger` fmt/clippy/test;
+  `k8s_control_plane` fmt/clippy/`cargo test --locked`, including combined-supervisor ConfigMap,
+  NetworkPolicy and quickstart assertions.
+- **2026-12-12 — options shard naming with underlying/expiry and state-preserving rename (#56 follow-up).**
+  Generated date shards are named `<prefix>-<underlying>-<YYMMDD>`
+  (`quick-options-qqq-261225`), and `OptionListingPlacement.templateShard` lets the static chain keep
+  that name while `placement.shard` stays the generated-shard prefix. Renaming the live static
+  `quick-options` shard would normally recreate its StatefulSet/PVCs and discard 20 per-contract
+  engine logs, so `SymbolShard.spec.workloadName` pins the previous Kubernetes workload name: the
+  catalog name is `quick-options-qqq-261225`, but the StatefulSet `quick-options`, headless/slot
+  Services, pod DNS, labels, `data-quick-options-N` PVCs and retention selectors are adopted in
+  place. The renderer, operator observation/actuation/rollout/status, reconcile plans, console
+  proxy, image inventory, backup PVC selector and migration plans resolve Raft/DNS names through
+  the pinned workload; validation requires a DNS label ≤45 characters, unique across shards and not
+  shadowing another catalog shard. Generated date shards never inherit the pin. Retirement now
+  deletes each contract's generated `TradingSymbol` (previously left orphaned) and finds date
+  shards by their `matching.io/options-chain`/`-date` labels, so a date shard is still removed when
+  an earlier reconcile already pruned its deployments.
+  Live quickstart evidence: `quick-options-261211` finished with **42 `Delisted` contracts and 42
+  settlements** (`contracts_settled: 42`, `settlements: 42`, zero pending outbox), then its 42
+  `TradingSymbol` CRs, empty shard and 3 pods were removed (the PVCs were re-marked for deletion
+  after a 7-day window, now the lab operator default).
+  The rename of `quick-options` → `quick-options-qqq-261225` (operator paused, CR swapped, 20
+  `shardRef`s and `templateShard` updated) reconciled with `applied=384 pruned=0`: the StatefulSet
+  UID, all three pod UIDs, PVC UIDs and restart counts stayed identical, the shard reports
+  `Ready 20/20`, and a cancel intent on a pre-rename order (engine sequence 2) settled through the
+  ledger outbox → dispatcher → engine → ingestor with the hold released. The generated
+  `quick-options-261214/15/16` shards remained `3/3` Ready throughout. Operator/manager image:
+  `matchengine-k8s-control-plane:operator-workload2` (the image picker maps pinned workloads back to
+  catalog shard names). Tests: `k8s_control_plane` fmt, Clippy,
+  `cargo test --locked` (342 lib + integration), including the pinned-workload render and
+  validation cases and the quickstart manifest assertion. Design:
+  [`docs/options/OPTIONS_DAILY_EXPIRY.md`](./options/OPTIONS_DAILY_EXPIRY.md) §11.1.
+- **2026-12-12 — expiry supervisor idle CPU (contract-spec cache and settled short-circuit).**
+  The quickstart expiry supervisor ran 146 children at a 250 ms cadence, and each child read the
+  full replicated `OptionContractSpec` on every tick (~584 ledger reads/s) even when its contract
+  was days from the cutoff. The measured pod CPU was ~115m, with the options ledger at ~131m.
+  `options-expiry` now caches the spec for 30 s with an `Arc`, invalidates it on every local status
+  write, returns immediately for a `Settled` contract (so it no longer submits an empty
+  `SettleExpiryBatch` every poll when delisting is disabled), and logs only phase
+  changes/cancels/settles instead of every tick. After the
+  `matchengine-options-ledger:options-expiry-cache` rollout, the expiry supervisor measured ~34m
+  and the options ledger ~36m averaged over 60 s, with `Ready 146/146` and all children running;
+  the risk supervisor is now the largest worker at ~74m and is the next CPU target. Tests:
+  `options_ledger` fmt/clippy/full suite; the settled-worker case now asserts no extra settlement
+  page while still adopting the replicated price.
+- **2026-12-11 — options lifecycle/ticker/OI, private Greeks/risk and NATS-KV listen keys (#49c-3/49c-4/49c-5).**
+  Public market-data now serves `!optionSymbol` (time-derived registration phase, full refresh
+  every 30 s), a 24 h rolling `<symbol>@optionTicker` emitted on BBO/trade updates, and
+  `<underlying>@optionOpenInterest@<exp>` from a once-per-minute BFF `/eapi/v1/openInterest` poll
+  on a separate task. The BFF reads the ledger's new bulk `contracts`/`contract_risks` keys and one
+  pricer mark per underlying, so a chain-wide OI read no longer makes 146 per-contract reads. The
+  private hub emits aggregate `GREEK_UPDATE` for held contracts and transition-only
+  `RISK_LEVEL_CHANGE` from the new `UserOverviewView.risk`; the terminal keeps its REST mark poll.
+  Listen keys moved to a shared NATS JetStream KV bucket (`quickstart-options-listenkeys`,
+  60-minute max age) with a process-local fallback, `<bucket>.revoked` cross-replica close and an
+  8,192-connection per-replica admission cap. The quickstart NATS config enables JetStream and the
+  control plane renders the bucket/URL, the OI URL and the pricer/BFF NetworkPolicy egress.
+  Lab evidence: `!optionSymbol` returned a `LISTED` contract; `qqq-261211-635-c@optionTicker`
+  reported `o/h/l/c=1`, `v=2`, `n=2`; a `GREEK_UPDATE` carried delta/gamma/theta/vega and a
+  `RISK_LEVEL_CHANGE` carried `health=1000`, `level=NORMAL`; OI returned
+  `QQQ-261211-580-C`/`261211`; a key created on one BFF replica opened a socket on another; the
+  `optionsMark`/`!index@arr` mark frames, private order pushes and `Ready 146/146` chain stayed
+  live. 49c-5 evidence: a graceful ledger restart sent `1012` and the client reconnected; a BFF
+  replica restart kept the NATS-KV key; a 5,000-connection burst returned 5,000 snapshots with zero
+  errors in 9.9 s; cross-replica `DELETE` closed the socket on the other replica. A 10k capacity
+  run and terminal mark adoption are optional follow-ups.
+- **2026-12-11 — options mark/index public streams (#49c-3 mark/index).** The pricer `MarkView`
+  entries now carry the canonical public contract `symbol` (rendered from the options control
+  plane's `contracts.json`), and `MarketDataService.spec.optionsMark`
+  (`underlying`/`underlyingId`/`pricerUrl`/`natsSubject`/`pollMs`) starts a market-data options
+  mark source. The source subscribes to the pricer NATS subject (HTTP `/v1/mark/<id>` fallback),
+  maps each mark to its discovered runtime symbol, merges the live BBO and publishes
+  `<underlying>@optionMarkPrice` as one latest-value frame per contract (mark, IV, bid/ask IV,
+  Greeks, stress IM/MM, `bo/ao/bq/aq`, `h`, epoch) plus `!index@arr` as the Binance index array.
+  A quiet source republishes the last view with `h:false`. Synthetic stream owners (`qqq`,
+  `!index`) are excluded from `/ready` so they cannot block the cell. The quickstart renders
+  `optionsMark` for QQQ and the control-plane network policy admits the pricer port. Lab evidence
+  on OrbStack: the pricer served 146 marks with `symbol`, and a `/market/stream` subscription to
+  `qqq@optionMarkPrice`/`!index@arr` returned the contract mark frame and the index array. Tests:
+  pricer symbol propagation, options mark decode/stale/payload, option stream parsing, the
+  combined alias, and the control-plane render/validation. The lifecycle/ticker/OI,
+  Greeks/risk and NATS-KV listen-key follow-up is the entry above.
+- **2026-12-11 — options public aliases and private user-data WebSocket (#49c-1/#49c-2).**
+  Market-data added `/market/stream` and `/public/stream` as bare control sockets or `?streams=`
+  combined streams. `optionTrade`, `optionBookTicker` and `optionDepth…` normalize onto the
+  engine feed names (`trade`/`bookTicker`/`depth…`); the combined wrapper keeps the client's
+  subscribed spelling while the registry uses one canonical key. The options ledger added the
+  additive server-streaming `StreamUserEvents` RPC (ordered per-user `OrderChanged`/`Fill`/
+  `RiskChanged`/`TransferChanged` events derived from the existing apply loop, with a local
+  bounded broadcast and a `resync` marker after lag) and `GetUserOverview` (one atomic all-contract
+  account/positions/orders/transfers/settlements read). The BFF added `options_private.rs`
+  (`OptionsWsHub`, a 60-minute process-local `ListenKeyStore`, one ledger feed per replica, and
+  the Binance `SNAPSHOT`/`ORDER_TRADE_UPDATE`/`ACCOUNT_UPDATE`/`BALANCE_POSITION_UPDATE`
+  projector), `/private/stream`, a native `/ws/<listenKey>` alias, and
+  `POST/PUT/DELETE /options/v1/private/listen-key`; `/eapi/v1/listenKey` shares the same store.
+  The terminal added `useOptionsPrivateStream`: it creates/keepalives a key, opens the same-origin
+  socket, refreshes the account/orders/portfolio hooks on pushes, shows `private live` vs
+  `polling`, and keeps the 1 s REST polls as the reconnect fallback. nginx proxies
+  `/private/stream` with the WebSocket upgrade. Lab evidence (OrbStack quickstart, 146 options
+  contracts): a native `SNAPSHOT` arrived immediately, a 1-lot QQQ buy pushed
+  `ORDER_TRADE_UPDATE x=NEW`, amend pushed `x=AMENDMENT` with the new price, and cancel pushed
+  `x=CANCELED` on the same socket with no poll in between; a combined
+  `/market/stream?streams=…@optionBookTicker` subscription returned the wrapper with the alias
+  name. Tests: ledger user-event/overview e2e, listen-key lifecycle/hub fan-out, combined alias
+  and option-name normalization, and the existing 101 order-system tests. The follow-up lifecycle/
+  ticker/OI, Greeks/risk and NATS-KV work is the entry above. No new pod, CRD or controller was
+  added.
+- **2026-12-11 — live-index 21-strike ladders and one supervisor per expiry chain.** The listing
+  policy now runs `strike.anchor: live_index`, wants at least 20 strikes (`minStrikes`, default 20;
+  `eachSide` default 10) and freezes a date's ladder once it has a consistent binding, so a moving
+  index cannot shift contract ids across strikes. `placement.shardPerExpiry` clones the placement
+  supervisor template to `<shard>-<YYMMDD>`; each clone gets its own NATS subject suffix and stream
+  range, and the operator creates the generated `SymbolShard` before its deployments (RBAC now
+  allows shard create/delete). The live-index resolver also accepts an `OrderSystem.spec.
+  optionsDiscovery` pricer entry, so a discovery-only BFF no longer needs a static options target.
+  The OrbStack quickstart materialized 12-11/12-14/12-15 as 21-strike ladders (580–680 at 5-point
+  spacing, centered on the live QQQ index 627.92) in three new 3-pod supervisor shards:
+  `quick-options-261211`, `quick-options-261214`, `quick-options-261215`, each running 42 children
+  per pod. Together with the 20 static 12-25 contracts the BFF/terminal served 146 contracts/4
+  expiries, `status.chain` reached 146/146 ready and `ChainReady=True`, and a 12-11 630 call trade
+  filled at engine sequence 177. Old 585M contracts from the pre-enhancement ladder remain unbound
+  ledger history; the new block is 685M. Tests: live-index ladder centering/minimum, frozen
+  ladder, per-expiry shard/stream isolation, materialization idempotence, discovery anchor and
+  quickstart rendering.
+- **2026-12-11 — operator stops reconciling on its own status writes.** The CRD watches now keep a
+  per-stream `metadata.generation` map and only wake the reconciler for spec changes, deletes or
+  the initial sync; status-only updates no longer self-trigger. `OptionChainStatus.lastReconcileMs`
+  was removed because it changed on every pass, making the operator's own status write a wake-up
+  source. On the 26-contract lab the operator went from ~189m CPU and 27 reconciles/10s to ~1m and
+  the 5s resync cadence. The 146-contract/384-workload expansion briefly raised idle CPU to ~61m
+  because every resync applied all objects and reconnected to all 438 engine probe endpoints. An
+  apply cache (only changed objects; periodic full apply every 5 min), one shared keep-alive HTTP
+  probe pool and a 60s quickstart resync brought the measured idle average from ~41m (30s resync)
+  to ~15.5m with 2 reconciles/120s, while `status.chain` stayed 146/146 and idle resyncs reported
+  `desired_objects=384 applied=0`. Spec changes still wake the operator immediately through the CRD
+  watches. Tests: apply-cache skip/eviction, generation-filter status update and stable
+  chain-status projection. Deployed as `matchengine-k8s-control-plane:operator-cache3` with
+  `--resync-seconds 60` in the quickstart manifest.
+- **2026-12-11 — quickstart daily-chain experience profile (26 contracts/4 expiries).** The
+  checked-in `quickstart/platform.yaml` now enables three daily dates at one 650 strike each
+  (`openTime: "00:00"`, `liveExpiries: 3`, `eachSide: 0`, `firstContractId: 500000000`) under
+  `packing.maxProcessesPerPod: 64`. The operator materialized 12-11, 12-14 and 12-15 alongside the
+  20 static 2026-12-25 contracts: 26 contracts/4 expiries, `status.chain` 26/26 ready and
+  `ChainReady=True`, with 26 engine children per pod on the three ready supervisor pods (78
+  processes total) and zero child restarts. Only 12-11 was `Trading`; 12-14/12-15 stayed `Listed`
+  behind their `openTs` gate.
+  Generated `OptionContractBinding.engineId` is `0` (a valid BFF leader hint and the
+  dispatcher/ingestor cursor namespace), while the replicated `target`/`contract` ids carry routing
+  identity; the generated BFF targets resolved through `<system>-options-targets`, and a 12-11 650
+  call buy bound at engine sequence 0. The discovery-only market-data service was restarted once to
+  drop stale symbol ids from the earlier 30-contract block; it then served 26/26 live symbols, and
+  the pricer quoted 26/26 contracts. The terminal, ledger and BFF ran the `0.0.35` images; the
+  terminal was rolled from `0.0.34` to `0.0.35`. No code changed in this pass; the manifest and
+  evidence are the source of the counts.
+- **2026-12-11 — #56 daily options expiry and next-date chain rotation (complete).** D1b added
+  `status.chain` (revision, next listing, per-expiry ready/phase) and the
+  `ListingPartial`/`ChainReady`/`SettlementPending` gate over engine/market-data/ledger/worker
+  observations, the `<cell>-pricer` projection and the `previous_close` `previousCloseUrl` source.
+  D2 added the ledger bootstrap hot reload (128-command batches), the atomic BFF dynamic target
+  merge, dispatcher/ingestor target-file reconciliation and the rendered `<cell>-targets` /
+  `<system>-options-targets` projections. D3 added ledger-aware settlement phases (no false
+  `Settled`), a multi-shape settlement adapter (`{price}`, `{close}`, kline arrays), retention-gated
+  CR/binding retirement and the supervisor `--data-retention-days` data-dir prune. R1 bounds the
+  ledger's terminal state (10k contracts, 500k settlement records, 100k decisions/transfers, 1,024
+  insurance pools) with deterministic sorted-key pruning; R2 ignores stale/terminal checkpoint
+  marks; R3 archives pruned rows to `--archive-dir` JSONL; R4 guards the reduce-only fill race. The
+  quickstart lab (images `0.0.35`) reached `status.chain` **40/40 ready, revision 23** and a BFF
+  chain of **40 contracts / 11 expiries**; `scripts/options-daily-rotation.sh live` raised
+  `liveExpiries` from 2 to 10 with **no pod restart or UID change** (engine 3×0, ledger/workers 0,
+  BFF 0, manager/operator 0; the bridge and pricer kept their pre-existing counts of 1), and a buy on the
+  operator-rendered dynamic target `qqq-650c` bound at engine sequence 2 (`state=open`,
+  `held=100`). Tests: planner/materializer, readiness/revision, dynamic target files, 30-day
+  deterministic rotation, retention caps/archive, mark filtering, reduce-only guard, settlement
+  adapter, retirement predicate and the supervisor data-retention case. Design and evidence:
+  [`docs/options/OPTIONS_DAILY_EXPIRY.md`](./options/OPTIONS_DAILY_EXPIRY.md).
+- **2026-12-11 — TODO cleanup.** Removed the completed active sections for #45, #47 D0–D3, #48,
+  #49a/#49b, #50a/#50b, #51/#52, #55 and #56 R0/D0/D1a, plus the finished perp performance audit;
+  their detailed entries remain in the 2026-12-03 through 2026-12-11 History entries and git
+  history. The active roadmap now keeps only open follow-ups: #47 D4, #50c, #53, #54 S3–S5,
+  #56 D1b–D4/R1–R4 (completed later on 2026-12-11) and the platform/backlog items. No code
+  changes.
+- **2026-12-11 — #56 D1a daily-chain materialization.** Added deterministic supervisor slot/HTTP
+  port allocation to the planner (date ring × ladder, capacity/occupied-slot checks) and a pure
+  `options_chain::materialize` that builds the expiry, series, symbol, deployment and route CRs,
+  verifies immutable terms, appends the binding union and reports conflicts. The operator applies
+  the generated objects with chain labels, patches the service bindings and reloads the catalog in
+  the same reconcile; materialization failures skip that service instead of pruning it. `openTs`
+  now flows through `OptionExpiry`/`BootstrapContract` (future dates bootstrap `Listed`), the
+  expiry worker accepts `--open-ts` and promotes at the open, the operator phase reports `Listed`,
+  and the one-expiry-per-supervisor guard is removed. Tests: planner slots/ports, idempotent
+  materialization, two live dates in one shard, slot/capacity/underlying conflicts, bootstrap and
+  worker openTs promotion. The live ledger/pricer/BFF projections and readiness gate (D1b) and
+  zero-restart pickup (D2) remain.
+- **2026-12-11 — #49c WebSocket design.** Wrote
+  [`OPTIONS_WEBSOCKETS.md`](./options/OPTIONS_WEBSOCKETS.md). The design keeps the existing
+  deployment count: the options ledger adds an ordered `StreamUserEvents` feed derived from its
+  apply loop plus a one-call `GetUserOverview`; the BFF adds an `OptionsWsHub`, a NATS JetStream KV listen-key
+  store and the Binance event projector; market-data adds `/market/stream` and
+  `/public/stream` aliases plus an options mark/symbol projection; the terminal adds a
+  private-stream hook with the current 1 s polls as fallback. A JetStream KV bucket on the existing NATS
+  deployment (JetStream enabled) and WebSocket ingress/nginx routes are the only new infrastructure
+  pieces. Slices
+  49c-1 (public aliases) through 49c-5 (HA/soak); public OI/ticker and one-active-key semantics are
+  explicit later decisions. The 49c-1/49c-2 implementation is recorded in the entry above.
+- **2026-12-11 — #56 R0/D0 deployed to the OrbStack quickstart.** Built the control-plane and
+  options-ledger `0.0.34` images (unchanged quickstart images re-tagged to the same version) and
+  rolled the `match-quickstart` manager/operator and options cell only, leaving the other products
+  on their existing pods. The single-voter options ledger replayed its WAL, trimmed the closed
+  position (digest counts `positions` 2→1), stayed `Ready 1/1` with 20 contracts and
+  `discoveryReady=true`, and the static chain still serves 20 contracts through
+  `/options/v1/chain`. `GET /api/v1/option-ledger-services/quick-options-ledger/plan?anchor=630.35`
+  returns 200 with the Dec 11/Dec 14 dates, deterministic 650-call IDs and
+  `capacity_exceeded` (20 live + 36 planned vs `maxProcessesPerPod: 20`) without writing. The
+  quickstart manifests now pin `0.0.34`, add the `listing` block and the generated-kind
+  `create/delete` RBAC rule. D1–D4 remain; the lab shard must grow before a two-date plan can fit.
+- **2026-12-11 — #56 audit hardening.** Reviewed R0/D0 line by line. Fixed: `Settled`/`Delisted`
+  now reject live orders as well as open positions; a stale target gate cannot be recreated after
+  delist; a zero-size position with residual margin now fails `validate` instead of lingering as
+  unclaimed `held`; the planner rejects non-positive anchors, impossible dates, invalid underlying
+  names, oversized live-expiry/lead/each-side policies, and reports a missing placement shard.
+  Settlement (`Settling`) now refuses even reduce-only orders, `SettleExpiryBatch` refuses to
+  start/continue with a live order, and liquidation is refused from `Settling` onward, so no
+  order or forced close can race settlement pages. Learner snapshot install now applies the same
+  closed-position trim as a local restart. New tests cover
+  the order guards, post-delist gate write, dust validation, settlement-start refusal, planner
+  caps/date checks and the shard-missing API conflict. Residual finding tracked as **#56/R4**: a
+  reduce-only order can still open the opposite side if another order closes the position before
+  its fill. `cargo test --locked`, Clippy and fmt pass for both crates.
+- **2026-12-11 — options daily-chain schema and read-only planner (#56/D0).** Added the additive
+  `OptionLedgerService.spec.listing` block (underlying, session/calendar, strike ladder, contract
+  terms, settlement, placement, retention), `status.chain` and
+  `OrderSystem.spec.optionsDiscovery`; existing CRs serialize unchanged and a listing-enabled
+  cell may start with no contracts. The pure planner in
+  `k8s_control_plane/src/options_plan.rs` resolves UTC/`America/New_York` civil time with US DST,
+  holidays and early closes, applies `listingLeadTradingDays`, rounds/dedupes the anchored strike
+  ladder, derives deterministic contract/target/symbol ids
+  (`firstContractId + dayIndex*block + strikeIndex*2 + rightBit`) and reports binding, overflow,
+  series and shard-capacity conflicts. `GET
+  /api/v1/option-ledger-services/{name}/plan?nowMs=&anchor=&underlying=` previews the plan and
+  writes nothing, and the operator RBAC now grants `create/delete` on the five generated catalog
+  kinds. Tests cover the worked 650-call id (185200908), exact DST/UTC instants, holiday and
+  early-close listing shifts, zero lead, rounding/limits, the invalid-schedule matrix, capacity
+  boundaries, idempotent bindings, exact next-listing/due times and the no-write API path with
+  anchor/underlying overrides and 404. `cargo test --locked`, Clippy and fmt pass.
+- **2026-12-11 — options ledger R0 dead-state removal (#56/R0).** Implemented the retention
+  first slice from [`OPTIONS_DAILY_EXPIRY.md`](./options/OPTIONS_DAILY_EXPIRY.md) §13. A full
+  close, liquidation or settlement now deletes the position and its per-user index entry instead
+  of retaining a zero-size `Closed` row (margin dust is kept so `validate` still fails loudly).
+  Settlement completion removes `settlement_cursor`; delist removes `target_status` and
+  `reduce_reserved` but keeps `engine_cursors` until terminal pruning. `trim_terminal_on_load`
+  converges an older snapshot. Terminal transitions are now fail-closed: `Settled` requires a
+  replicated settlement record and no open positions, `Delisted` only follows `Settled` with no
+  open positions, a delisted contract never regresses, and a duplicate `SettleExpiryBatch` is an
+  idempotent `done`. A late fill for a settled/delisted contract and a target-status write for a
+  pruned target are ignored. No wire command or snapshot shape changed; replay semantics did, so
+  every options voter must run the same release or the group must be stopped. New coverage:
+  `state::tests` full-close/trim/delist/late-fill/old-snapshot-hash/unknown-target cases, an
+  `options_e2e` full-close read/snapshot round trip (positions page and `contract_risk`) and the
+  delisted settlement replay. `cargo test --locked`, Clippy and fmt pass.
+- **2026-12-11 — options liquidation review and daily-expiry design.** Audited
+  `OptionState::liquidate_position` and the `options-risk` worker against the documented
+  insurance/shortfall waterfall; extended the e2e liquidation test with long-position,
+  stale-epoch, wrong-position-sequence and out-of-band-price guards, added a
+  cancel-working-orders-before-liquidation worker test, and verified a live forced close (margin
+  release, fee, insurance draw, recorded shortfall, frozen decision persisted through a pricer
+  restart). The audit found the documented `liquidation_penalty` is never charged; recorded it as
+  P1 **#50c** (no policy currently sets a nonzero value). Wrote
+  [`OPTIONS_DAILY_EXPIRY.md`](./options/OPTIONS_DAILY_EXPIRY.md): a daily listing/next-date
+  workflow planned inside the existing Lease-elected `match-operator`, one long-lived packed
+  supervisor shard, deterministic IDs, zero-restart pickup, fail-closed readiness/settlement and a
+  ledger retention audit with bounded-terminal-state slices. Merged the implementation plan into
+  the ranked queue as P1 **#56** (D0–D4, R0–R3), then placed R0/D0–D2 at rank 9 ahead of the
+  `LiveContract` billboard (#53a) and D3–D4 after #53a/#54-S3, because the billboard is a read
+  model and daily rotation is its producer. No new Kubernetes workload or CRD, and no
+  production code change beyond the liquidation guard tests.
+- **2026-12-10 — roadmap priority review.** Added the P0–P3 rubric, aligned parent/child priorities,
+  made untagged P1 pieces explicit, moved the deferred gateway (#12) to P2 (P1 on its trigger),
+  marked #53a implementation-ready, set #54 S4/S5 to P2 after S3, and clarified that P0/P1
+  security/feed/rollout gates run before the options close-out while options remains the top
+  product track. No code changes.
+
+- **2026-12-10 — options integration coverage (#55a–#55j).** Added end-to-end tests for reduce-only
+  side/reservation gates (`options_e2e`), nonzero maker/taker/settlement fees and partial fills,
+  policy caps/stale epoch/max margin/open-interest and bridge-backed gates, OTM/empty-contract
+  settlement, worker delist/source-failure/replica-price adoption, engine rejection and
+  superseded-amend/cancel-after-fill races (`options_pipeline`), expired-cursor close-only, a
+  pending-outbox claim after a leader kill and late-learner snapshot install (`options_ha`), the
+  terminal-facing native BFF reads and the remaining eapi order/OI/bill/exercise endpoints.
+  Production fixes found by these tests: a wrong-side reduce-only order is now refused, open
+  interest counts the larger side instead of double-counting matched longs and shorts, a late amend
+  cannot rewrite an already-filled order, and the perp console serializes `u128` order IDs as
+  strings. The pricer now has HTTP-source quorum and checkpoint-outage tests plus a NATS publish
+  test; the market-data mark NATS test runs against an in-test broker; the control plane checks the
+  expiry-calendar boundaries and options alerts, and the terminal gained pure helper tests for deep
+  links, tick snapping, reduce-only Close and Add margin. The HA suite now also proves quorum-loss
+  fail-closed writes and truncation of an isolated leader’s uncommitted tail on rejoin.
+
+- **2026-12-09 — options family supervisor, discovery gate and listing lifecycle (#51b/#51c).**
+  The operator now derives one `MarketDataRegistration` per option contract, keeps a
+  discovery-only market-data service at one replica, supports a shard-pinned dynamic NATS
+  prefix/stream base, validates `DiscoveryRegistered`/`DiscoveryReady` in
+  `OptionLedgerService.status`, observes dynamically discovered symbols when the service has no
+  static symbol list (so a discovery-only `MarketDataService` reports `Ready` instead of
+  `feed not ready`), filters StatefulSet-owned pods for one-at-a-time voter rolls, and keeps
+  worker pods out of the voter Service selector. `OptionExpiry`/`OptionSeries` status moves
+  through `Trading → CloseOnly → Expired → Settling → Settled → Delisted`, with
+  `OptionLedgerService.status.listings`. The options-ledger status adds contract-state counters,
+  Prometheus adds `OptionsContractCloseOnly`/`OptionsContractUnsettled`, and option-ledger PVCs
+  carry the selector labels used by `backup --kind option-ledger`. Live OrbStack validation:
+  3/3 voters ready, the discovery-only market-data service reporting `Ready`, dynamic symbol `1/1`
+  ready, registration recreate, voter restart, pause/resume, `Trading`/`CloseOnly`/`Settled`
+  calendar statuses, a checksum-verified crd-only option backup (52 objects) and the five options
+  Prometheus alerts. The chain-first terminal also placed an order through the live options cell.
+- **2026-12-09 — options terminal polish (#52c).** Added the chain/chart workspace tabs, a
+  contract candle chart and a live underlying-price line sampled from the pricer mark, a
+  WebSocket contract book/tape (`/mdopt/ws`) with public BFF `/eapi/v1/depth|trades` fallback,
+  and selected-row BBO patching. The chain is now windowed with a sticky header/strike column and
+  ATM auto-scroll; a 500-strike surface updating each second stayed under the long-task threshold.
+  The ticket gained an add-margin/collateral panel backed by the options-ledger bridge and the
+  BFF `wallet_transfer` options branch, the Positions tab computes per-position leverage and
+  offers Add margin, and the <768 px layout uses a floating Trade button plus a bottom sheet.
+  The options ledger gained the read-only `risk_checkpoint:<underlying>` key (no wire/snapshot
+  change) and the BFF mark fallback now uses its underlying price/`underlyingTsMs` when no pricer
+  is configured, so the ledger-only QQQ cell drives the underlying tab. Live images: options
+  ledger `arm64-v3`, BFF `arm64-v49`, terminal `arm64-v52`. `npm run build`, both Rust suites and
+  the live QQQ/USD cell validate the slice.
+- **2026-12-09 — chain-first options terminal (#52a/#52b).** Added the **Options** page to the
+  React terminal: underlying/ATM-IV strip, expiry tabs, Around-ATM/strike-range filters, a
+  two-sided call/put chain with ATM marker and tradeable-contract filtering, a contract/mark strip,
+  Buy and Sell/Write limit ticket with TIF/post-only/reduce-only, margin mode/leverage,
+  debounced `margin_quote`, account health, expiry payoff, durable 202 intent polling and
+  positions/open orders/order history/exercise/settlement/transactions panels. Close pre-fills a
+  reduce-only opposite side; cancel writes a replicated intent. The page is deep-linkable
+  (`?view=options&underlying=…&expiry=…&contract=…`), nginx/Vite proxy `/options/v1/*`, and the BFF
+  mark payload adds `underlyingPrice`/`underlyingTsMs`/`healthy`. At this point #52c (chart/book,
+  500-strike virtualization, mobile sheet and the live QQQ/USD walkthrough) remained; it landed in
+  the next entry.
+- **2026-12-09 — options control-plane CRDs and `OptionLedgerService` (#51a).** Added
+  `OptionUnderlying`, `OptionExpiry`, `OptionSeries`, `OptionsRiskPolicy` and
+  `OptionLedgerService` to the `matching.io/v1` catalog (15 catalog CRDs), CRD YAML, RBAC, store,
+  backup object export and manager API/GUI. The renderer resolves each `OptionSeries` through its
+  expiry/underlying and a dedicated `TradingSymbol`/`SymbolShard`, validates unique
+  contract/target/series and active single-symbol shards, writes `contracts.json` and
+  `risk-policy.json`, and renders the options-ledger StatefulSet/Services/PDB/NetworkPolicy plus
+  dispatcher/ingestor/bridge and per-contract expiry/risk workers. `options-ledger` gained
+  `--bootstrap-risk-policy` and `bootstrap::BootstrapRiskPolicy`; `backup --kind option-ledger`
+  selects the new cell labels. The manager exposes list/create/edit/delete/scale/upgrade/rollback,
+  detail/manifests and `GET /api/v1/images?optionLedgerService=...`; the GUI has an **options**
+  view. `deploy/options-qqq.yaml` is the QQQ/USD reference cell. Tests: renderer structure and
+  reference-manifest parsing, CRD/catalog/backup selectors, API create/scale/upgrade/rollback and
+  the GUI view; `k8s_control_plane` has 284 library tests and 8 CLI tests passing. At this point
+  #51b (live family init/readiness, discovery-ready gate and drain/restart) and #51c
+  (listing/expiry lifecycle statuses and alerts) remained; both landed in the next entry.
+- **2026-12-09 — options expiry and risk-close workers (#50).** Added `options_ledger/src/expiry.rs`
+  and the `options-expiry` binary: close-only cutoff, expiry halt, working-order cancellation,
+  source-quorum settlement price with exact evidence, paged `SettleExpiryBatch` and optional
+  delisting, driven from replicated contract status/settlement so a restart at any phase is
+  idempotent. Added `src/risk_close.rs` and the `options-risk` binary: bounded `positions_page`
+  sweep, current checkpoint-stress account health, stale-mark skip, working-order cancellation and
+  a deterministic `LiquidateOptionPosition` decision. The ledger gained the frozen
+  `OptionLiquidation` decision log, the `LiquidateOptionPosition` command, mark-to-market short PnL
+  in `OptionAccountRisk`, an account-level close-only gate for new short risk, `positions_page` /
+  `open_orders_by_contract` / liquidation reads, and the insurance/shortfall forced-close
+  waterfall. The full-fill `filled_volume` terminal bug remains fixed; **wire and snapshot are now
+  v2** (all options voters must upgrade together). Tests: `tests/workers.rs` covers close-only →
+  halt/cancel → settlement across worker restarts and the stale-mark/one-shot risk close;
+  `options_e2e` covers the exact waterfall, replay idempotence and snapshot persistence;
+  `options_ledger` now has 41 library tests and 63 total tests. Docs/TODO/AGENTS updated; no commit.
+- **2026-12-09 — options BFF and Binance-compatible REST API (#49).** Added the `order_system`
+  options target (`product: "options"`, `optionsLedgerAddr`, `optionsContract`, `optionsTarget`,
+  `optionsPricerAddr`, `marketDataAddr`, `optionsUnderlying`) with `options_flow.rs` reserving
+  premium/stress IM through `PlaceOptionIntent` and returning the durable `202` handoff;
+  `options_api.rs` serves native `/options/v1` contract/chain/mark/order/state/account/position/
+  margin/quote/settlement/cancel-all reads and `eapi.rs` serves the signed `/eapi/v1` REST subset
+  (`exchangeInfo`, depth/trades/klines/ticker/mark/index/openInterest/exerciseHistory,
+  marginAccount/account, position, order POST-DELETE-GET, openOrders, historyOrders, userTrades,
+  batchOrders, allOpenOrders, allOpenOrdersByUnderlying, commission, exerciseRecord, bill and
+  listenKey) with HMAC-SHA256 auth, `recvWindow`, typed Binance errors and a per-minute
+  request-weight budget (`X-MBX-USED-WEIGHT-1M`, `429` + `Retry-After`). Kline history delegates to
+  the market-data service; mark/index use the pricer; depth/trades/ticker are projected from the
+  engine's replicated book/event window. The options ledger gained a derived per-user order index
+  (`orders:<user>:<limit>`, `open_orders:<user>:<limit>`) and JSON-safe 128-bit id strings (postcard
+  unchanged). Fixed a full-fill accounting bug: the terminal transition re-read the pre-increment
+  order and reset `filled_volume` to zero; `fill_order` now persists the incremented copy first.
+  `options_order_entry_test` drives the real ledger → dispatcher → engine → ingestor round trip
+  (sell→buy fill preserves premium/IM, a rejected amend keeps its hold, native and signed Binance
+  routes agree); `order_system` has 93 tests passing. Remaining: #49c private user-data WebSocket;
+  public `/market`/`/public` stream aliases belong to the market-data service.
+- **2026-12-09 — off-ledger options pricer/risk service (#48).** Added `options_ledger/src/pricing.rs`
+  (European Black-Scholes, bisection IV with discounted no-arbitrage bounds, Greeks) and
+  `src/risk.rs` (contract terms/quotes, mid → IV → mark/Greeks, the QQQ/USD stress grid
+  `spot ×{1−20%,1−10%,1,1+10%,1+20%}` × `vol +{0,10}pt` × `T/{T−1d}`, raw per-contract stress
+  IM/MM, checkpoint builder, chain/surface models, underlying quorum/outlier/staleness and move
+  guards). The `options-pricer` binary reads underlying/quote files or HTTP sources, verifies each
+  contract against the ledger, publishes `SetRiskCheckpoint` with a monotonic epoch (refreshed at
+  least every `--checkpoint-refresh-ms`/risk-age window), publishes `<prefix>.mark.<underlying>` on
+  NATS, and serves `/v1/chain` (sorted by expiry/right/strike, bounded 1–500 rows with
+  offset), `/v1/surface`, `/v1/mark/{underlying}`, `/health`, `/ready` and `/metrics`. Bid/ask IV
+  are solved separately and exposed on the chain; a rewritten contract file is reloaded and
+  re-verified on the next tick; an optional `--risk-policy-file` publishes the replicated
+  `OptionRiskPolicy` (5× standard / 8× market maker) before checkpoints; NATS reconnects after a
+  failed publish. The Docker image builds/copies `options-pricer`. Tests: six pricing unit tests
+  (reference values, parity, IV round-trip, finite-difference Greeks, expiry, impossible prices),
+  nine risk tests (IV/bid/ask stress evaluation, puts and calls, deep OTM stress, quote
+  validation/staleness, checkpoint, chain paging/surfaces, quorum/outliers, move guard), seven
+  binary tests (contract/policy files, file snapshot/checkpoint, stale-quote skipping, move-guard
+  confirmation, HTTP chain/mark/surface filters and contract-file hashing) and `tests/pricer.rs` (ledger
+  `OptionState` margin-quote parity, market-maker 8× eligibility and the stale-short block).
+  `cargo test --locked`, fmt and Clippy pass.
+
+- **2026-12-09 — market-data dynamic symbol discovery D0–D3 (#47a–#47d).** Added
+  `market_data_system/src/discovery.rs` and `discovery_k8s.rs`: a versioned registration document
+  with fail-closed validation and quarantine reasons; watched-file, NATS
+  `md.discovery.<cell>.announce/probe/status` and Kubernetes `MarketDataRegistration` CR transports
+  (CRs live in etcd and are listed read-only through the API server); a mutable symbol map with
+  live feed/runtime creation, per-symbol cancellation and global-stop propagation; discovered
+  symbols in the WS catalogue, `/info`, `/ready`, `/metrics` and `GET /discovery/status`. Static
+  `--symbol` behaviour is unchanged; a discovery-only deployment is allowed and becomes ready after
+  its first accepted registration. Dynamic TDengine history uses
+  `HistoryControl::AddSymbol/RemoveSymbol`: child tables, per-symbol Lease add/release, seeding from
+  `bar_state`/latest rows, a `bar_gaps` notice for the discovery window and retired-symbol reads in
+  `/klines`/`/bars`. The `market-data-register` binary writes the CR and gates activation on
+  `ready`/`history_ready` across every listed instance (`--retire` waits for retirement). The
+  manager exposes `GET /api/v1/market-data-services/{name}/symbols` and a **live symbols** console
+  tab. `k8s_control_plane` adds the CRD, the `spec.discovery.k8s` renderer (flags, token, RBAC,
+  API-server egress), the shared lab Role and the console view. Tests:
+  `market_data_system/tests/discovery.rs` covers file add/ready/stream/retire and re-register,
+  duplicate/wire-version/identity-change quarantine, generation restarts, malformed-file retention,
+  static/discovered coexistence, disabled status, symbol-limit enforcement and the Kubernetes list
+  path against a mock API server;
+  `tests/history.rs` covers dynamic add/bar materialization/retire and a full discovery-file →
+  feed → TDengine → `/klines` path including retired reads; the lease module tests cover dynamic
+  lease add/release/reacquire; the discovery module tests stale/grace retirement and history-ack
+  refresh; the CLI tests cover CR update/version preservation and ready/retire gate polling. D4
+  (durable/HA registry and ready quorum) remains.
+
+- **2026-12-09 — WebSocket aggregate tier and byte budget (#18b).** Added cap tests for connection
+  and per-connection stream limits and a large-frame test; extended `ws_soak` with configurable
+  connection/subscription/queue limits, connect retry/stagger, service lifetime and chunked
+  subscriptions. Results: 4,096 connections × 4 streams = 16,384 subscriptions, 1,141,186 frames,
+  0 rejects/errors, 1,593,128 B queue peak at 6.5 cores; 16 × 1,024 = 16,384 subscriptions, 87,665
+  frames, 425,184 B queue peak at 1.6 cores. 200-level depth frame 12,278 B; combined envelope
+  12,317 B. The 4,096 × 1,024 product remains rejected by the 16,384 receiver budget. Recorded in
+  [`docs/PERFORMANCE.md`](./PERFORMANCE.md#websocket-aggregate-tier-and-frame-byte-budget-18b-2026-12-09);
+  the large-frame aggregate and slow-consumer `1013` stress follow-ups were closed by #18a on
+  2026-12-15.
+
+- **2026-12-09 — 1M-account gRPC soak (#41d).** Added `ledger/benches/grpc_accounts.rs` (feature
+  `bench-support`), which restores the 1M-user / 2M-account-row / 1M-hold fixture into a fresh
+  one-voter ledger and measures the gRPC read/write paths. Results: 1M `GetAccount` reads at
+  p50 42.25 µs/p99 139.58 µs (one client, ~19.1k RPS) and p50 255.75 µs/p99 456.83 µs (eight
+  clients, ~30.3k RPS); 100k sequential `Deposit` writes at p50 98-104 µs/p99 318-394 µs
+  (~8.1k RPS). Snapshot 55.2 MiB; startup 0.57-0.95 s. Recorded in
+  [`docs/ORDER_SYSTEM_BENCH.md`](./ORDER_SYSTEM_BENCH.md#1m-account-ledger-grpc-soak-41d-2026-12-09).
+
+- **2026-12-09 — 1M-account restart and soak (#43d).** Added `ledger/benches/accounts.rs` (feature
+  `bench-support`) and `LedgerStateMachine` benchmark helpers. The fixture creates 1,000,000 users,
+  2,000,001 account rows, 1,000,000 holds and 2,000,000 applied commands, then writes a canonical
+  snapshot, drops the state, and reopens it through `LedgerStateMachine::open` before a read/write
+  soak. Results: 55.2 MiB snapshot, 287–363 ms encode+write+fsync, **381.8–420.8 ms restart**
+  (read+CRC+decode+validate), 200k reads at p50 208 ns/p99 375–459 ns and 200k reserve/release
+  writes at p50 208 ns/p99 459–625 ns; peak RSS 786 MiB after setup, 924–927 MiB during snapshot,
+  and 1,025–1,177 MiB after restart. Post-restart/post-soak state is unchanged. Recorded in
+  [`docs/PERFORMANCE.md`](./PERFORMANCE.md#ledger-1m-account-restart-and-soak-43d).
+
+- **2026-12-08 — allocation-bounded console/read paths (#43b).** Added the 200-row read family:
+  newest-first `orderbook_orders_page`/`..._by_owner`, stop pages, best-price
+  `orderbook_bids`/`orderbook_asks`, `orderbook_order:<sequence>` for ownership checks,
+  `orderbook_counts`, and the existing capped `orderbook_depth:N`. Each page clones at most 200
+  orders; the full legacy reads remain diagnostic-only. The order BFF now fetches per-user pages
+  for `/demo/api/state` (cache capped at 256 user/depth views) and side pages for
+  `/demo/api/book` instead of cloning the full book; cancel/amend ownership uses the single-order
+  read. `p0_bench read-page` on the 100k-order fixture measured p50 11.95 ms / p99 16.38 ms and
+  308,766 bytes/poll for six bounded reads versus a 4.8 MB full response and 1.49 GiB peak RSS.
+  The 1M-account fixture/soak followed as #43d (completed 2026-12-09); the engine page test covers
+  a 500-order book.
+
+- **2026-12-08 — perp router/ingestor scale (#46p).** `PerpIngestorSet` and `RouterSet` now run one
+  tick loop per target behind a shared `--max-inflight` semaphore, so one target in its 5 s unbound
+  grace holds one permit instead of stalling the 256-target chunk. The router honors
+  `--page-limit` up to 1,000 (the 64-page clamp is gone), applies independent cells with
+  `--cell-concurrency` (default 16), and reads one `bindings_page:<after>:<limit>` per cell to get
+  both the retained binding page and its replicated watermark; local sequence→cell entries at or
+  below the watermark are pruned in per-cell append order. `ApplyPerpEvents` carries
+  `Arc<Vec<PerpEvent>>` and the single-cell ingestor builds one command per page, so unbound
+  retries reuse the page; the postcard sequence shape is unchanged and a compatibility test pins
+  it. Tests: the 100-target × 500-event routing fixture reports sub-millisecond p99 (about
+  0.3–0.4 ms) at both 1 and 10 cells, and a 250 ms stalled target no longer delays later targets.
+  All perp tests, clippy and fmt pass.
+
+- **2026-12-08 — rollout invariants and acceptance automation (#11).** Extracted the shard rollout
+  candidate decision from `rollout_shards` into the pure `decide_shard_rollout` over a
+  `RolloutPod` view. Unit tests pin the terminating-pod gate, replacement-ready gate (with the
+  new-container exception), non-running → non-leader → leader ordering, unsafe-pod skip without
+  ending the roll, and the release-block/empty-stale cases. The acceptance harness now prunes the
+  acceptance feed groups the manager adds to every market-data service during cleanup, probes the
+  NATS MarketDataService through a Service port-forward (so the distroless history image does not
+  need `curl`), sizes acceptance processes at 32Mi/25m for a shared single-node lab, and defaults to
+  the current engine/history images. Added `.github/workflows/operator-acceptance.yml`, a nightly
+  (and manual) `render` + full-matrix run on a self-hosted OrbStack runner. Live on OrbStack:
+  `render` passed, and the full nine-phase matrix passed in 705s on `operator-v141`/engine
+  `k8s-nats-arm64-v12` after the two harness fixes; all paused demo services were restored.
+
+- **2026-12-08 — live 202-handoff and ledger zero-sum probe (#37c).** Added the `ledger-probe`
+  binary and the per-request `wait_ms` placement override. The probe places a tiny far-from-market
+  `eurusd` buy through the BFF with `wait_ms: 0` (the immediate 202 handoff), polls the durable
+  intent until open, cancels it, and sums every user plus internal/clearing account row from
+  `ledger-ha-console` to assert `Σ user + clearing = 0` per asset. It exposes
+  `ledger_probe_handoff_ok`, `ledger_probe_zero_sum_ok`, `ledger_probe_asset_imbalance{asset}`,
+  `ledger_probe_handoff_latency_ms`, `ledger_probe_last_run_timestamp_seconds` and related counters;
+  `/live` is liveness and `/health` fails readiness until both checks pass. The
+  `deploy/ledger-probe.yaml` Deployment/Service runs in `match-observability`, the `ledger-probe`
+  Prometheus job scrapes it, and `LedgerProbeDown` (2 m), `LedgerHandoffProbeFailed` (5 m),
+  `LedgerClearingImbalance` (1 m) and `LedgerProbeStale` (5 m) alert on failures. The
+  ledger-order-entry test forces the positive timeout branch with `wait_ms: 50` and the dispatcher
+  stopped. Live OrbStack: BFF `arm64-v45`, probe `arm64-v48`, handoff 202 + bind in 5 ms with the
+  cancel verified, seven assets all zero, Prometheus target `up`, and the four new alerts loaded; a
+  bad BFF/console `--once` run exits 1 with `handoffOk`/`zeroSumOk` false.
+
+- **2026-12-08 — perp status/metrics, HTTP probes and SIGTERM drain (#46o).** `perp-ledger
+  --status-addr` (env `PERP_STATUS_ADDR`) now serves read-only `/health`, `/ready` and `/metrics`:
+  Raft term/log/local-and-cluster-committed/applied/snapshot/purged/leader/voters, quorum-ack and
+  leader-contact age, state `seq`, accounts/holds/instruments/positions/orders/conditionals/
+  decisions/bindings, pending outbox/leases, funding sweeps, insurance pools, liquidations, bridge
+  pending/complete/failed, and the `SUBMIT_*`/`AWAIT_PENDING_*` counters. `/ready` requires a running
+  core, a known leader and an applied state machine, so a leaderless or stopped node returns 503.
+  Every perp binary now drains on SIGTERM as well as SIGINT; `perp-ledger` bounds the status/API/
+  Raft-transport waits and logs its drain time. The renderer adds the status port (`apiPort + 2`),
+  HTTP startup/readiness/liveness probes, Prometheus scrape annotations and the observability
+  NetworkPolicy rule; the `match-perp-ledger` Prometheus job and six provisioned Grafana panels
+  cover leader/readiness, pending outbox, positions, bridge pending, submit rate and state/outbox.
+  The BFF read path already carries the client's observed sequence as `min_seq`, so the old
+  `min_seq: 0` note was stale. Evidence: `perp_ledger/tests/status.rs` (health/ready/metrics,
+  stopped-node 503, real-binary SIGTERM) and the renderer probe/annotation test. Live on OrbStack:
+  operator `v141` rolled the three voters to `arm64-v23`; all three `/health` and `/ready` returned
+  200, Prometheus scraped all three `up`, a follower delete logged `perp-ledger stopped in 252ms
+  (raft 0ms)`, the replacement was Ready in 2s, and the v23 roll completed in ~31s. #46p is now
+  complete; #46g product depth is the next perp slice.
+
+- **2026-12-08 — perp HA stale-redirect fallback.** CI's `perp_ha` runs failed at the first write
+  after a three-voter leader kill with a metadata-less `FailedPrecondition: not leader`. The cause
+  was the client's one-shot redirect: a cached or hinted leader could lose leadership between the
+  hint and the follow-up call, and `PerpLedgerClient::with_leader` returned that rejection instead
+  of retrying the member set. It now clears the stale cache, falls back to the configured members,
+  and retries both `FailedPrecondition` and transport errors for a 5 s election window with
+  25→800 ms backoff. `cargo test --test perp_ha` passed 12 consecutive local runs; `perp_router_ha`
+  passed three.
+
+- **2026-12-08 — per-target ingestor Lease/HPA closed (#37b) and top-10 re-rank.** The spot-ledger
+  ingestor owns a Kubernetes `coordination.k8s.io/v1` Lease (`ledger/src/lease.rs`: acquire, renew,
+  release and takeover tests) and `LeasedLedger` gates event reads/cursor writes on it; the renderer
+  emits the per-ingestor ServiceAccount/Role/RoleBinding and HPA (`ingestorMaxReplicas` default 3,
+  CPU `ingestorCpuPercent` default 70). The live #37d matrix replaced a deleted ingestor at cursor
+  `9407:0` with zero duplicate engine calls. The CPU-driven HPA scale evidence stays under #39b.
+  The 2026-12-08 re-rank promotes #46o (perp status/metrics/SIGTERM), #37c (live 202-timeout and
+  clearing-balance probes), #14a, #11, #20a, #7a-#7c, #46p and #13a into the top 10.
+
+- **2026-12-08 — backup/verify/restore drill for all three Raft services (#45d).** One portable
+  node-directory bundle in `match_engine::store::backup` (`raft-backup
+  create|verify|restore`) now covers the engine, spot ledger and perp ledger because all three
+  share the `log/` + `snapshot/` layout. The bundle records SHA-256 for `backup.json` and every data
+  file; verification requires `SHA256SUMS` to cover exactly the manifest and data tree, and restore
+  re-verifies before copying into a missing/empty scratch directory. Each service exposes the same
+  logical digest JSON (`{hash,seq,counts}`): engine `/read state_hash` (Blake3 over postcard
+  `StateMachineData`), spot `GetStateDigest` RPC / `ledger-cli state-digest`, perp `state_hash` read
+  / `perp-cli state-digest`. Drill tests stop a populated node, capture the digest, create/verify the
+  bundle, restore into a scratch root, boot a new node and assert full digest equality:
+  `backup_and_restore_preserve_the_engine_state_digest` (engine, also checks
+  `orderbook_sequence`), `backup_and_restore_preserve_the_ledger_state_digest` (deposit + intent +
+  quarantined outbox + engine cursor; accounts/holds/outbox/cursor/sequence) and
+  `backup_and_restore_preserve_the_perp_state_digest` (instrument + collateral + intent;
+  accounts/positions/outbox/sequence). The control-plane `backup` command accepts
+  `--kind shard|ledger|perp-ledger`, selects PVCs by the renderer labels
+  (`matching.io/shard`, `app.kubernetes.io/name=match-ledger|match-perp-ledger` +
+  `app.kubernetes.io/instance`), records `--state-digest @source.json`, and
+  `backup-verify --state-digest @restored.json` compares it after a scratch boot. The shard bundle
+  format and drill attestation stay compatible; the lab has no CSI snapshot driver, so the
+  executable evidence is the file-level drill. See `docs/RAFT_BACKUP_RESTORE.md`.
+
+- **2026-12-07 — perp services performance audit baseline.** Measured on this host with
+  `cargo bench --bench positions` (1M positions, 122.1 MiB fixture) and a live empty-cell
+  dispatcher probe: fill apply p50 **0.79 µs**, 10k-position funding chunk **7.2–7.6 ms**, bounded
+  liquidation query **10.4 µs/100**, full `PerpState` clone **180 ms**, canonical encode **~197 ms**,
+  derived-index rebuild **404–425 ms**, per-user `positions_view` **10.5 ms**, and **139 replicated
+  dispatcher entries in 5 s** while idle. The apply math was not the bottleneck; the follow-ups
+  became #46h–#46p (entries below) and the #46g product-depth residual is P2. Numbers are
+  single-host and exclude the audit-time one-voter `walSync: false` profile.
+- **2026-12-07 — roadmap cleanup and top-10 re-rank.** Moved every completed row/piece out of
+  the active roadmap into History: #14b/#14c, #37a/#37e/#37f, #39a/#39d/#39e,
+  #41b/#41e/#41f/#41g, #43a, #45c/#45e/#45f/#45g, #46b–#46e and #46h–#46k. The ranked queue
+  held ten rows at that point (#14a, #11, #7a, #37d, #46g, #46f, #41a, #7b, #20a, #7c);
+  #46f was completed later the same day and left the queue; #46l was promoted into the vacancy.
+  The #46o–#46p audit follow-ups were promoted in later rounds and #46p closed on 2026-12-08.
+
+- **2026-12-07 — engine-order ADL, bankruptcy-price auction, 100k drill and latency SLO (#46f).**
+  `perp-liquidator` now submits `StartLiquidationAuction`. The ledger validates the same
+  mark/sequence/health/volume contract, then creates reduce-only engine ADL counterparties at the
+  bankruptcy price from a derived `(instrument, position side)` leveraged-PnL index before the
+  liquidation IOC; any residual is paired with an insurance-vault backstop order owned by
+  `BACKSTOP_USER`. The counterparty foregone profit absorbs the deficit, so a matched auction
+  settles at current equity with no insurance draw. The liquidator sweeps unfilled auction orders
+  through `risk_orders` + `CancelPerpIntent` after `--risk-order-ttl-ms` (default 60 s), and
+  `perp-cli` exposes `liquidate --auction`, `risk-orders` and `backstop`. The simple
+  `StartLiquidation` path remains the compatibility/test fallback. Perp wire/snapshot are **v8**;
+  v7 snapshots load and every voter plus the dispatcher/ingestor/workers/BFF must upgrade together. Evidence:
+  `liquidation_auction_pairs_engine_adl_before_the_book` runs the full dispatcher/ingestor path;
+  `state::tests` cover long/short ADL pairing, backstop funding/cancel and the vault fill. The
+  100k drill accepts 50,000 mixed auction decisions plus 50,000 ADL orders in ~0.24-0.29 s
+  (p99 ~12-18 µs), or 100,000 all-long decisions with no counterparties in ~0.25 s (p99 ~6 µs); `PERP_SLO_CHECK=1 cargo bench
+  --bench positions -- --check` enforces p99 ≤ 50 µs and drain ≤ 2 s.
+
+- **2026-12-08 — live #37d matrix on OrbStack (HTTP-write guard, leader kill, ingestor restart).**
+  Rolled ledger `arm64-v45` (then `arm64-v46` with the reconcile scheme fix), BFF `arm64-v43` and
+  operator `operator-v140`, then set
+  `SymbolShard.spec.httpWrites: false` on the four ledger-enforced shards (`fx-eu-01`, `fx-sup-01`,
+  `me-btcusdt`, `me-perp-btcusdt`). Every engine container carries `MATCHENGINE_HTTP_WRITES=0`;
+  JSON `/write` returns `403` on all three `me-btcusdt` pods while gRPC order entry still commits.
+  A BFF place/fill/cancel on `btcusdt` moved 0.04 BTC and released the exact remaining hold. A
+  graceful `ledger-ha-1` delete and a hard `ledger-ha-2` force-delete both preserved in-flight
+  `PlaceIntent`s (a 0.02 BTC fill and a new resting maker), with `ledger-cli reconcile` clean and
+  zero BFF/dispatcher/ingestor restarts. Deleting `ledger-ha-ingestor-11` plus two engine voters
+  exercised reconnect: the new ingestor resumed at cursor 9407:0, stalled and reconnected through
+  quorum loss, applied a 0.01 BTC fill and advanced to 9411:0; the earlier image roll logged the
+  initial `EventsStatus` retry attempts 1 and 2 before starting at the tail. The matrix also found
+  that `ledger-cli reconcile --engine http://...` dropped the scheme in `raft_addr_from_http`; the
+  helper now strips `http://`/`https://` and one trailing slash, with unit coverage; the v46 roll
+  re-ran `reconcile --engine http://...` against the live cell and it reported clean.
+
+- **2026-12-08 — perp HA client rides out a slow post-election leader (#46g).**
+  `PerpLedgerClient::with_leader` extended the metadata-less `FailedPrecondition`/`not leader`
+  retry from five fixed passes (~250 ms) to a 2 s deadline with 25→800 ms backoff, and
+  `perp_ha::wait_leader` now requires the leader to observe itself before the test writes. This
+  removes the CI flake where the first write after a three-voter leader kill reached the newly
+  elected leader before it was writable; `cargo test --test perp_ha` passed ten consecutive local
+  runs.
+
+- **2026-12-08 — live three-voter perp HA and graceful leader kill (#46g).**
+  Added `add_learner`, `change_membership`, `transfer_leader` and a local `cluster` read to
+  `PerpLedgerClient` and `perp-cli`. Scaled the OrbStack perp ledger from one voter to three with
+  `AddLearner`/`ChangeMembership`, verified the replicated membership on every pod, and rebuilt the
+  cell fresh with `walSync: true`, `startAtOldest: false` and a matching fresh perp engine shard so
+  no stale engine events hit the empty ledger. A **graceful** delete of the elected leader took the
+  full 30 s PID-1 grace, the remaining voters elected a new leader, the replacement rejoined and
+  became leader again, and the post-failover plus final smokes passed with `pending_outbox=0`,
+  `holds=0` and no WAL errors. A force delete of a StatefulSet voter on the same local-path PVC is
+  unsafe: the replacement starts before the old PID-1 process exits, two writers corrupt the WAL
+  (`log record length changed`), so the lab uses graceful deletes. The live perp ledger is
+  `arm64-v20` (wire 8, `walSync: true`, three voters) and the BFF is `arm64-v44`. Residual
+  product-depth/scale: user-range shard routing, per-cell read budgets, D19 portfolio margin and
+  compliance.
+
+- **2026-12-08 — perp worker batching and publisher cadence (#46n).**
+  `perp-funding` now defaults to a 10k-position chunk (the measured 10k chunk was 7.2-7.6 ms;
+  the old 500 default made 2,000 entries per 1M-position epoch). `perp-liquidator` collects up
+  to 128 `StartLiquidationAuction` decisions into one ledger `Batch` submission, reserving each
+  decision's notional before the write and refunding it on a rejection, so the
+  per-instrument/cell/notional caps stay exact. `trigger_once` batches up to 128
+  `TriggerPerpConditional` commands per entry, caches one position read per user, and pages the
+  triggerable sweep up to eight pages per pass. `perp-mark` splits the 1 s publisher from the
+  trigger/checkpoint worker and the risk-snapshot task, so a slow ledger RPC or a
+  256-conditional burst cannot delay the next mark tick. No wire/snapshot change. Evidence:
+  the new 256-conditional pipeline test drains in two 128-command batches; the 100k-position drill
+  reports decision p99 38.7 µs and drain 418.7 ms (limits 50 µs/2 s); the live v19 cell passed the
+  smoke and published marks every second with `pending_outbox=0`.
+
+- **2026-12-08 — perp ledger v18 recovery and stale cancel outbox (#46g).**
+  The live perp cell was crash-looping on `arm64-v13` because operator v140 rendered
+  `--snapshot-interval-ms`/`--max-snapshot-bytes`, which that image did not support. Built and
+  applied `arm64-v14` (wire/snapshot 8), replayed the durable snapshot and restored
+  `PerpLedgerService/perp-btcusdt` to Ready; the BFF smoke (deposit, limit/market fill, reduce-only
+  close, withdraw) passed after a voter kill and force-delete/restart. The recovery check found a
+  stuck Cancel outbox record with ~52M attempts: a full fill left `cancel_pending` set, the
+  ingestor ignored a terminal `Rejected`, and the dispatcher ignored an engine
+  `Rejected(OrderNotFound)`. Fixed all three (full fills retire Cancel/Amend records and release
+  a pending amend's reserved delta, terminal rejections retire a pending cancel, terminal cancels
+  are idempotent), added `perp-cli pending-outbox`/`order`/`cancel`, deployed `arm64-v19` and
+  cleared the live record
+  (`pending_outbox=0`, `outbox_leases=0`). `perp-mvp-k8s-smoke.sh` now accepts `PRICE`/`RUN_ID` so
+  the smoke stays inside the live mark band and cannot reuse client keys. Remaining: live
+  multi-voter scaling (`AddLearner`/`ChangeMembership`) and user-range/read budgets.
+
+- **2026-12-08 — per-cell liquidation decision and notional budgets (#46g slice).**
+  `perp-liquidator` keeps `--budget` as the per-instrument cap and adds `--cell-budget` for the
+  whole scan plus `--notional-budget` for accepted quote notional. A rejected or illiquid
+  candidate does not consume the notional budget; dry-run decisions do. The worker logs the
+  per-scan decision/notional usage, and `notional_budget_is_optional_and_exact` covers the budget
+  arithmetic.
+
+- **2026-12-08 — dispatcher batch intent reads and concurrent target groups (#46m).**
+  Added grpc `GetOrders` (1..=256 order ids, one state-lock acquisition) and used it for a claimed
+  dispatcher page instead of one `GetOrder` per record. Engine `Batch` writes now run per target
+  through `buffer_unordered(--target-concurrency, default 8)`; chunks for the same target remain
+  sequential, so a dead target does not reorder that target's batches. A test with three
+  accepted-but-silent targets and one live target binds the live order in one 5 s timeout instead
+  of the ~15 s serial tail. `GetOrders` is an additive RPC; wire/snapshot versions are unchanged.
+
+- **2026-12-08 — journaled batch apply removes the full-state clone (#41a).**
+  `SettleBatch` and `ApplyEngineEvents` now apply in place with an undo journal of touched
+  accounts, holds, orders, outbox records/leases, sequence bindings, terminal-index keys and
+  seen-fill entries. Terminal/outbox pruning is deferred to commit, so a failed page rolls back
+  every mutation without restoring arbitrary pruned history. A rollback test covers a terminal
+  fill followed by an invalid event and asserts the canonical state and apply journal are clean;
+  the new `apply_batch` bench at 445,002 orders/outbox allocates 15/12 allocations and 7.4/6.1 KiB
+  for one `ApplyEngineEvents`/`SettleBatch` fill (~0.77-0.79 ms), replacing the ~1 GB clone.
+
+- **2026-12-07 — per-user read path and BFF poll coalescing (#46l).**
+  Added derived newest-first `(created_seq, id)` conditional and `(created_ms, id)` transfer
+  indexes, rebuilt on snapshot load and pruned with the terminal windows. `GetUserState` returns
+  account, positions, conditionals, transfers, mark and risk under one state lock in a single
+  postcard RPC; `GetUserState` is additive (wire/snapshot stays v8). The BFF caches one user view
+  for the 1 s poll interval and invalidates it when the client sees a newer ledger sequence, while
+  `/state` now carries conditionals/transfers and the terminal's state poll no longer duplicates
+  `/perp/positions`, `/wallet/transfers` or `/conditionals` (the wallet page uses the same state).
+  At 1M positions `positions_view` measured ~2 µs, `user_state_view` sub-3 µs warm and 100
+  sequential user-state polls ~70-90 µs (well under 1% of a one-second apply window); `/demo/api/wallet/transfers`
+  returns the user's newest rows from the per-user index.
+
+- **2026-12-07 — ingestor EventsStatus backoff and shard HTTP-write guard (#37d slice).**
+  `GrpcEventSource::tail` retries the initial `EventsStatus` lookup with 100 ms → 2 s exponential
+  backoff under `--events-status-timeout-ms` (default 10000), so a clearing ingestor started during
+  an election or rolling Service does not exit. `SymbolShard.spec.httpWrites: false` renders
+  `MATCHENGINE_HTTP_WRITES=0` on engine pods; the standalone perp shard sets it. Unit tests cover
+  the retry helper, the renderer test covers the env, and `test_http_writes.rs` spawns the engine to
+  prove HTTP Place is `403` while gRPC Place still commits.
+
+- **2026-12-07 — cross-cell router survives a perp-cell leader kill (#46g slice).**
+  `tests/perp_router_ha.rs` runs the D21 router over a single-voter maker cell and a three-voter
+  taker cell, forces the router client to cache the taker leader through a follower redirect, then
+  kills that leader after the taker binds. The router follows the new leader, applies both
+  cross-cell clearing postings, continues with a second fill through the same client and leaves
+  both cell cursors equal.
+
+- **2026-12-07 — perp leader-aware client and three-voter leader-kill test (#46g slice).**
+  `PerpLedgerClient` now caches a follower's `leader-addr` redirect, falls back across a member
+  set (`connect_lazy_uris`), and sends the last applied sequence as `min_seq` so a lagging follower
+  redirects instead of serving stale state. `tests/perp_ha.rs` starts three voters, kills the
+  elected leader, and proves account reads, writes, `ClaimOutbox` and `SubmitBatch` continue
+  through the new leader. A follower can briefly report `not leader` without leader metadata; the
+  member loop retries the next voter.
+
+- **2026-12-07 — bounded perp retention, dedupe and claims (#46i).** Terminal orders, conditionals
+  and bridge transfers are capped at 100,000 each. Pruning an order removes its client key,
+  engine-sequence binding, outbox records/leases and any shared triggered conditional; the highest
+  pruned sequence is persisted as the snapshot **v7** `terminal_watermark`. v6 snapshots load
+  through an explicit canonical shape and are pruned on open, so every perp voter must be upgraded
+  together (the spot ledger is untouched). `seen_fills` is now a 262,144-event insertion ring plus a
+  per-target cursor skip, and a derived per-target pending-outbox index serves claim/preview pages
+  without collecting or sorting the whole outbox. Evidence: the new `benches/retention.rs` retains
+  100k of 1M terminal orders (watermark 900k) and 262,144 of 1M seen fills, encoding 11.4 MiB;
+  the retained reload is 26 ms while the 1M-cell upgrade load/trim is 0.85 s; a 100k pending backlog
+  claims 128 records in 23.8 µs versus a 2.53 ms legacy scan/sort. `state::tests` cover the caps,
+  client-key reuse after the window, the seen-fill ring and the v6 migration.
+
+- **2026-12-07 — single-clone snapshots with time/cap policy (#46j).** `build_snapshot_inner` cloned
+  the whole `PerpState` under the apply lock and then cloned it again before the blocking encoder;
+  the second clone doubled snapshot CPU and peak memory. The state now moves into the encoder
+  directly. The perp-ledger binary adds a periodic snapshot timer (`--snapshot-interval-ms`, default
+  30 minutes, 0 disables; it skips nodes with no newly applied entries) and a configurable
+  received-snapshot cap (`--max-snapshot-bytes`, default 256 MiB), exposed as
+  `PerpLedgerService.spec.snapshotIntervalMs`/`maxSnapshotBytes` and passed to every voter. The
+  1M-position bench now reports a 66 ms single clone (apply-lock hold), 190 ms canonical encode and a
+  49.6 MiB body against the 256 MiB cap; a live 200 ms-interval probe wrote `snapshot/current.snap`
+  after one applied instrument. The first clone remains the lock bound; COW/incremental snapshots are
+  the next step if a lower stall is required. No wire/snapshot schema change.
+
+- **2026-12-07 — idle dispatcher `AwaitPending` (#46k).** The perp dispatcher previously committed a
+  replicated `ClaimOutbox` every 25 ms poll, even with an empty outbox (139 entries in a 5-second
+  probe, roughly one snapshot per hour at 100k logs). `PerpLedgerClient::await_pending` now exposes
+  the ledger's applied-sequence watch, and `PerpDispatcher` waits for a non-empty claimable preview
+  before committing the lease (`--await-pending-ms`, default 1000, 0 disables; the server caps one
+  wait at 5 s). An older ledger without the RPC disables the watch and falls back to the fixed poll.
+  The dispatcher reports `await_waits`/`await_ready`/`await_timeouts`/`await_errors` at shutdown.
+  Evidence: the same 5-second live probe now commits **0** entries (`await_waits=5`,
+  `await_timeouts=4`), and `perp_e2e::idle_dispatcher_awaits_without_replicating_claims` runs three
+  idle waits with an unchanged sequence, then places one intent and observes the watch wake the
+  dispatcher and claim exactly one entry. No wire or snapshot change.
+
+- **2026-12-07 — reduce-only reservation index (#46h).** Placement and amend previously called
+  `reserved_reduce_volume`, which scanned every `OrderIntent` under the apply lock; because terminal
+  orders are retained, the cost grew with lifetime orders (a comparable 1M-entry scan measures
+  ~10.5 ms). The ledger now maintains a derived `reduce_reserved` map keyed by
+  `(user, instrument, side)` over non-terminal reduce-only open volume. It is updated on place,
+  conditional trigger, confirmed amend, fill and terminal, rebuilt on snapshot load and never
+  serialized. Risk-increasing orders skip the reservation check entirely; reduce-only orders get an
+  O(1) lookup with the amended order excluded. A rejected reduce-only fill is now validated before
+  the order is mutated, so it cannot consume filled volume or change the reservation.
+  `benches/reservations.rs` loads 1M orders and measures ~0.3 µs for a new reduce-only place and
+  ~0.2 µs for an amend (200k: ~0.2/0.1 µs), i.e. no linear growth; `state::tests` cross-checks the index
+  against the old scan after place/amend/fill/cancel/trigger and covers the atomic reject plus a late
+  amend confirm after a full fill. No wire or snapshot change.
+
+- **2026-12-07 — quarantined outbox bulk cleanup (#41e).** Terminal orders were already capped at
+  100,000 by #43a, but a quarantined `Unknown` intent is non-terminal and held its full `OrderIntent`
+  and hold forever; the only cleanup was a per-order console cancel or a cell wipe. The leader console
+  now exposes `POST /console/api/ledger/prune-quarantined` (plus the **Prune** button in the ledger
+  GUI): after the operator explicitly sets `engineAbsent: true`, it scans up to `maxOrders` (1..=10,000)
+  unbound Submit quarantines, rejects them in batches of 128 via the existing `RejectOrder` command,
+  releases their holds, and lets the terminal retention cap prune the rejected intents. The response
+  returns `rejected`, `remainingUnbound`, `remainingBound` and `terminalOrders` so a script can loop
+  until zero. Bound Submit/Cancel/Amend quarantines still require per-order rebind/cancel because the
+  engine may hold the order. `/metrics` adds `ledger_outbox_quarantined_unbound` and
+  `ledger_outbox_quarantined_bound`; `tests/status.rs` covers the refusal without `engineAbsent`, the
+  bulk rejection, hold release and the rejected order view, and `state::tests` covers the terminal
+  retry window. No wire or snapshot change: the action uses existing commands and state.
+
+- **2026-12-07 — same-host follower redirect (#39e).** The ledger's Raft membership stores Raft
+  addresses while the API/status listeners use separate ports. A follower redirect previously put
+  the serving node's uniform API port on the leader's host, so a bare-metal 3-node cluster with API
+  7100/7101/7102 and Raft 7200/7201/7202 redirected back to itself (`not leader`). Both ledgers now
+  derive the leader API port as `raft_port - --api-port-offset`, defaulting to the local
+  `raft - api` difference (1 Kubernetes 7101→7100, 100 for bare-metal 7200→7100; explicit 0 keeps the
+  uniform fallback). The spot ledger console also derives the leader status port as
+  `raft_port + --status-port-offset`, defaulting to the local status/Raft difference (1 Kubernetes,
+  100 bare-metal 7200→7300).
+  `cluster::same_host_follower_redirect_uses_per_node_api_ports` starts the same-host 3-voter layout,
+  checks the raw redirect metadata names the leader's own API port, and proves `LedgerClient` follows
+  it and commits. With offset 0 the test fails by advertising the follower's port. No wire or snapshot
+  change; Kubernetes keeps the defaults.
+
+- **2026-12-07 — ledger read-policy, group-commit and pipeline evidence (#39d/#41f/#41g).**
+  `read_e2e` measured `read_index` at 6,419 reads/s (152/259 µs p50/p99) versus `local_lease`
+  at 12,564 reads/s (78/97 µs) for leader reads, and follower reads at 5,856 versus 22,365
+  reads/s; the binary defaults to `local_lease` with `read_index` as the documented clock-drift
+  fallback. WAL group commit (`SubmitBatcher` plus `Raft::client_write_many`, up to 128
+  commands per `Batch` entry and eight entries per write) measured 26.5–27.7k intents/s at
+  C=512, 34.2k/s at C=1,024 and 46.8k/s at C=2,048 with every-append fsync, and `/metrics`
+  exposes `ledger_submit_writes`/`_max_entries`/`_max_write_commands`. The applied-sequence
+  watch cut in-process placement p50/p99 from ~41–43/47 ms to ~17–22/23–27 ms and fill p99
+  from ~62–72 to ~42–46 ms; the first ingestor retry is 10 ms and the persistent event stream
+  stays opt-in. See `docs/spot/LEDGER_PIPELINE_LATENCY.md`.
+
+- **2026-12-07 — engine/ledger reconciliation (#45c).** Added the read-only `ListOrders` RPC
+  (a compact `ReconcileOrder` projection with hold remaining), `ledger-cli reconcile --target
+  <t> --engine <addr>`, and a pure deterministic `ledger::reconcile` report. It compares engine
+  `orderbook_orders`/`orderbook_stops` with non-terminal intents by engine sequence, reporting
+  orphan engine orders/stops, missing engine orders/stops, side/price/volume/stop/owner differences,
+  hold mismatches and unbound intents; the CLI exits `1` when not clean. Tests cover a clean book,
+  all seeded mismatch classes, deterministic JSON, the state projection and the follower redirect.
+  The CLI reads the engine over the trusted gRPC API (port + 1000), so it also works inside a ledger
+  pod whose NetworkPolicy admits engine gRPC but not engine HTTP. Live OrbStack check on target 12
+  returned a clean report at `ledger_seq 98653`. Also fixed the ingestor standby busy-spin: a replica
+  without the per-target Lease now sleeps for `idle_wait_ms` instead of returning immediately, which
+  was burning ~430m CPU per standby pod; after rolling `arm64-v44` all six HPAs settled at one
+  replica and ~1-4m CPU.
+
+- **2026-12-07 — terminal-order retention cap (#43a).** The spot ledger now retains at most
+  100,000 terminal orders. Terminal transitions feed a runtime `(updated_seq, order_id)` index;
+  when it exceeds the cap by a 1,000-order slack batch, the oldest terminal orders are removed and
+  their client-key, sequence and outbox bindings are dropped. The persisted `terminal_watermark`
+  records the highest pruned sequence. Snapshot **v7** adds that field (v6/v5/v4 still load; a v6
+  load prunes), `/metrics` exposes terminal count/watermark, and `state::tests` plus the v6 decoder
+  test cover pruning, restart and migration. A retry after the retention window is a new intent;
+  in-window retries still return the retained terminal order. Rolled `matchengine-ledger:arm64-v41`
+  across the three-voter OrbStack cell; all voters are Ready and the leader's `current.snap` reports
+  version 7 (`ledger_terminal_orders=48,847`, watermark 0 at that point).
+
+- **2026-12-07 — `/events` long-poll admission (#14b).** Added a separate per-node
+  `AdmissionControl` for `/events` long-polls (`--max-inflight-event-waits`, env
+  `MATCHENGINE_MAX_INFLIGHT_EVENT_WAITS`, default 1024, 0 disables). Excess waiters get `429`;
+  non-waiting pages never take a slot. `GET /events/admission` reports limit/in-flight/peak/
+  admitted/rejected. The cluster test uses a one-slot node, proves the second waiter is rejected,
+  a normal page still succeeds, and the admitted wait finishes.
+
+- **2026-12-07 — manager CSP and cross-origin mutation guard (#14c).** The embedded GUI now
+  renders a fresh `script-src` nonce and a strict CSP plus `nosniff`/`DENY`/`no-referrer`/
+  `Permissions-Policy` headers. Manager mutations require an `Origin` matching `Host` (or no
+  browser fetch metadata for CLI/probe clients); cross-site requests get `403`. The last inline
+  `onclick` was replaced with a delegated listener. Tests cover the nonce/CSP body, the absence of
+  inline handlers, and same-origin/cross-origin/CLI mutations.
+
+- **2026-12-07 — perp hardening and conditional product path.** The mark trigger worker now
+  reads JSON-safe `triggerable`/`decision` views, so a BFF-generated 128-bit conditional id no
+  longer makes the read handler panic and the live TP/SL pass runs every tick. Position reservations
+  block concurrent reduce-only over-close, a fill-side guard rejects a flip, a mark checkpoint
+  sweeps out-of-band risk-increasing resting orders (never reduce-only), and an O(1) active
+  liquidation index makes the 10k mass-crash drill practical. The BFF exposes conditional
+  placement/list/cancel and `account_risk`; the terminal adds a conditional ticket, TP/SL editor,
+  conditional tab and wallet funding/insurance/OI/margin-ratio/ADL panels; the public mark stream
+  carries `openInterest`/`insuranceBalance`/`fundingEpoch`.
+
+- **2026-12-07 — live perp mark and host-proxy egress.** `perp-mark` now selects live venues
+  with `--venues` (`binance`, `okx`, `bybit`, `gate`) and routes Binance/OKX/Bybit through
+  `--proxy`; Gate.io uses a direct client so it remains a fallback. The OrbStack perp manifest runs
+  `--live --venues binance,gate --proxy http://host.docker.internal:11003`, with a small host relay
+  bridging QuickQ's loopback proxy. The mark moved from the constant 60k mock to live ~46–47k with
+  sources `[binance, gate]`; funding, checkpoints and the BFF gate follow. The demo book was repriced
+  to 47k (user 2 crossed the spread once), and the terminal chart now autoscales to include the mark
+  line and trims mark/index to two decimals. The liquidator gained `--retry-ms` (default 60s) after
+  the live mark exposed a leftover mass-drill position at 52k: without book liquidity its IOC
+  retried every second and produced ~565 decisions. The worker now runs `arm64-v11` with a 60s
+  retry (one submission, then skips); this was the motivation for the #46f backstop/auction slice.
+
+- **2026-12-07 — mark/index fan-out over NATS and public price history.** `perp-mark` now publishes
+  the latest `MarkView` on `<prefix>.mark.<instrument>` (`--nats-url` + `--nats-subject-prefix`) on
+  every tick; the HTTP `/v1/mark/{instrument}` API remains the synchronous fallback for the BFF,
+  funding and liquidation workers. `market_data_system` subscribes with `--mark-nats` (HTTP `--mark-url` after three quiet poll intervals, then a `healthy=false` stale frame when neither
+  transport is available), keeps the Binance `markPriceUpdate` `p`/`i` shape and the
+  subscribe-time snapshot, and projects `/fapi/v1/premiumIndex`,
+  `/fapi/v1/indexPriceKlines` (Binance `pair` parameter) and `/fapi/v1/markPriceKlines` (Binance `symbol`
+  parameter). With `--history`, healthy ticks are
+  written to the additive TDengine `price_ticks` super table (`mark`, `idx`, tag `symbol`) and
+  aggregated at read time. The CRD `MarketDataMarkSource` gains `natsSubject`; a NATS-only source
+  renders `--mark-nats` and no HTTP fallback. Tests cover the payload shape, REST projection,
+  renderer args/policy, and exact 18-decimal OHLC from TDengine (skipped unless `TDENGINE_URL`).
+  Live OrbStack check (2026-12-07): the shared terminal's `/md/ws` emitted `markPriceUpdate`
+  `p=47306.6`, `i=47329.65`, `P=47329.65`; `/md/fapi/v1/premiumIndex` returned the same mark/index;
+  `/fapi/v1/indexPriceKlines?pair=BTCUSDT` and `/fapi/v1/markPriceKlines` served bars from
+  `price_ticks`, which recorded about one healthy tick per second.
+
+- **2026-12-07 — perpetual order-flow simulator.** Added `scripts/perp-sim.py`, a host-side
+  BFF client that reads the live mark from `/md/ready` (or `/v1/mark/1`), keeps a two-sided maker
+  ladder around it and sends market orders from a taker user. Prices are quantized to 0.01 and stay
+  inside the 5% band; the taker opens to `--max-position` then closes in `--size` steps, so the
+  terminal shows a moving book with depth, a trade tape and maker/taker positions. It tops up perp
+  collateral from spot via the BFF wallet transfer and cancels stale maker orders at startup. The
+  first live run used two quotes; the depth run uses eight levels per side (16 resting orders) and
+  refills only the filled top level.
+
+- **2026-12-07 — full-close margin dust.** A live ledger rollout exposed an exact invariant failure on
+  restart: a full close set the position margin to zero but released the proportional
+  `margin * close_qty / old_abs`, whose intermediate truncation can be one or more raw units smaller
+  than the claim. The remainder stayed in the user's `held` bucket with no hold or position margin to
+  claim it. `apply_fill_to_order` now releases the whole `margin_after_funding` when `new_size` is
+  zero, and `full_close_releases_the_entire_position_margin` reproduces the 18-decimal case. The lab
+  snapshot was repaired offline (the dust was added back to the open position margins) before the
+  fixed image rolled. This changes the state produced by a full-close entry, so it is not a
+  mixed-version-safe roll: upgrade every perp-ledger voter together (or stop the group first).
+
+- **2026-12-06 — #46c index/mark service and pre-trade gate.** Added
+  `perp_ledger/src/mark.rs` (three-reference mark, source quorum/outlier/staleness/deviation guards,
+  exact exchange parsers, deterministic trigger pass) and `perp-mark` (live Binance/OKX/Bybit or
+  file/mock source, `/v1/mark/{instrument}`, coarse checkpoint, live `TriggerPerpConditional`
+  worker). The BFF now reads `perpMarkAddr` and rejects risk-increasing perp placements on an
+  unhealthy/stale mark or an out-of-band limit price before the ledger or engine write; reduce-only
+  orders skip the gate. The mark stays off-ledger and normal placements/fills write no mark. The
+  control-plane `OrderSystemTarget` carries the new field, the OrbStack perp manifest adds the
+  `perp-btcusdt-mark` Deployment/Service, and `docs/perp/MARK_PRICE.md` records the formula, worked
+  example and evidence.
+
+- **2026-12-06 — #46f funding + liquidation/insurance/ADL MVP.** Added `perp-funding` (venue-rate
+  funding with `8/N` normalization and a bounded resumable sweep) and `perp-liquidator` (mark-price
+  partial-first proposals with deterministic decision ids). The ledger now accepts `StartLiquidation`
+  (validated mark epoch/position sequence/health/volume, bankruptcy price, reduce-only IOC order and
+  outbox in one apply) and `FundInsurance`; a liquidation fill settles at current equity (the
+  decision-time bankruptcy adjusted for funding/margin changes before the fill) and runs the
+  grouped insurance → ADL (profitable margin clawback ranked by leveraged PnL) → pro-rata socialized
+  loss waterfall. Funding sweeps cover a margin-capped payer shortfall from the same waterfall at
+  End. The demo starts both workers and the smoke settles a funding epoch; the risk pipeline test
+  covers open → funding → mark drop → liquidation → ADL through the real dispatcher/ingestor. Wire is
+  v7, snapshot is v7 (v6 snapshots load and prune terminal history). Evidence: funding/liquidation
+  math tests, state tests (idempotency/conflicts, stale mark/sequence, bankruptcy surplus/deficit,
+  insurance depletion → ADL, funding shortfall), the live pipeline waterfall test, `MVP_SMOKE=1`
+  (limit+market+funding+reduce-only close) and the OrbStack drill (funding epochs 1–5; mark
+  60000→54000; users 101/107 liquidated at a 52000 bid; user 102 ADL; insurance balanced; BFF
+  price-band rejection at 60000 and acceptance at 54000).
+
+- **2026-12-05 — perp dispatcher/ingestor vertical slice.** `perp-dispatcher` is now the sole
+  engine writer for perp intents; `perp-ingestor` consumes the engine event log and applies ordered
+  fills to the perp ledger. The BFF defaults perp targets to durable pending intents, and a new
+  pipeline test proves place→dispatch→engine→ingest→long/short positions. The inline perp write
+  remains only as the `orderEntry: "inline"` migration fallback. Next: position/margin core.
+- **2026-12-05 — perpetual is the top build priority.** The ranked queue now starts with the
+  perpetual critical path: #46e dispatcher/ingestor, #46d position/margin core, #46b spot
+  escrow/bridge, #46c index/mark, #46f funding/liquidation, #46g perp product/control plane. The
+  spot/ledger platform queue follows. Foundation and BFF dual-ledger work are landed; #46f stays
+  gated by D4/D6/D8.
+- **2026-12-06 — PerpLedgerService control plane + OrbStack integration.** Added the
+  `PerpLedgerService` CRD/model/renderer/operator path: it references a dedicated perp
+  `TradingSymbol`/`SymbolShard` and a spot `LedgerService`, renders the perp-ledger
+  StatefulSet/Services/PDB/NetworkPolicy, an instrument bootstrap ConfigMap and
+  dispatcher/ingestor/bridge Deployments, and rolls stale voters one at a time. The perp-ledger
+  binary applies `--bootstrap-instruments` on the elected leader; the engine NetworkPolicy admits
+  `match-perp-ledger` workers on gRPC, and the spot ledger policy admits the perp bridge. The
+  manager exposes `/api/v1/perp-ledger-services` (+ detail/manifests/upgrade/images) and a
+  **perpetual** GUI view. `k8s_control_plane/deploy/perp-btcusdt.yaml` deploys the full market
+  (engine shard, NATS market data, perp ledger, BFF, terminal) in OrbStack; the live smoke
+  (`USER_A=103 USER_B=104 SEED=1 scripts/perp-mvp-k8s-smoke.sh http://127.0.0.1:24310`) passed
+  limit + market + reduce-only close + deposit/withdraw. The market-data NATS source now ignores
+  the engine's pre-configuration symbol-0 reset, matching the JSONL feed.
+- **2026-12-06 — perpetual trading terminal.** The React terminal now selects a
+  `product: "perpetual"` target as a real perp UI: `PERP`/isolated header, 1–20x
+  leverage, base-volume limit/market orders, reduce-only, a collateral wallet
+  with deposit/withdraw and transfer states, a positions tab (size/entry/
+  mark/margin/liq/uPnL), and pending-intent polling through
+  `/demo/api/orders/{id}`. `vite.config.ts` accepts local upstream overrides; the
+  MVP script starts a market-data WebSocket service so the terminal can run
+  against the local stack. A pre-configuration symbol-0 reset snapshot is now
+  ignored by the market-data feed instead of quarantining the symbol.
+- **2026-12-06 — V1 order placing path.** Completed the demo order path: perp
+  market orders now carry a reference price for the hold while the engine order
+  has no price; the ticket has a Reduce-only toggle that closes/reduces without
+  reserving new initial margin and refuses a flip; quote-volume perp tickets are
+  rejected with a clear error (base volume only); stop/iceberg shapes are
+  rejected before the dispatcher. The MVP smoke now covers limit buy/sell,
+  market fill and a reduce-only flat close end to end.
+- **2026-12-06 — perpetual V1 MVP.** Added `scripts/demo-perp-mvp.sh` and
+  `docs/perp/PERPETUAL_MVP.md`: one command starts the spot ledger, perp ledger, BTC/USDT
+  engine, perp dispatcher, ingestor, bridge worker and demo BFF. `MVP_SMOKE=1` drives
+  the real APIs through spot funding → bridge deposit → resting/crossing perp orders →
+  positions → bridge withdrawal. The BFF now exposes `/demo/api/wallet/transfer`,
+  `/demo/api/wallet/transfers` and `/demo/api/perp/positions`; the order desk has a
+  collateral wallet and perp positions panel. Added `perp-cli` for idempotent demo
+  instrument configuration and account/position reads. Also fixed bridge transfer JSON
+  reads to carry the u128 transfer id as a string (browser-safe).
+- **2026-12-06 — spot escrow + collateral bridge worker (#46b).** Added a replicated
+  `BridgeTransfer` table to the perp ledger (snapshot/wire v6): direction, staged progress,
+  failure reason, timestamps and a pending index. `perp-bridge` runs the worker and an admin CLI
+  (`deposit`/`withdraw`/`status`/`list`/`reconcile`); the spot side uses the existing
+  `Withdraw`/`Deposit` commands against a reserved escrow user, with bridge external refs
+  namespaced under the high bit so the spot ledger image/version is untouched. Every leg is
+  idempotent (`DuplicateExternalRef` and repeated perp credit/debit are success), so a crash
+  between the two spot commands or before the perp credit resumes without double-moving funds.
+  Reconciliation records `spot_escrow`/`liability`/`backed`, logs stuck/failed transfers, and
+  gates new non-reduce-only placements/amends/conditional triggers with `bridge_not_backed`
+  until the escrow covers perp user collateral. `perp_bridge.rs` covers a full deposit/withdraw
+  round trip, crash recovery after each spot leg, duplicate completion, a failed over-sized
+  withdrawal and the under-backed risk gate.
+- **2026-12-06 — perp TP/SL decisions and D21 router (#46e).** Added mark-triggered
+  `PlacePerpConditional`/`CancelPerpConditional` with a per-instrument ordered trigger index,
+  bounded `TriggerPerpConditional` decisions carrying `mark_epoch`/`mark`/`position_seq`, stale
+  mark/position/not-crossed rejection, idempotent `decision_id` and a decision-driven outbox
+  submit. Added target close-only gates, an append-only sequence→cell binding log and
+  `ApplyPerpPostings` with a page-aligned cursor. `PerpRouter` consumes an engine stream once,
+  keeps same-cell fills atomic and splits cross-cell fills into one idempotent posting per cell;
+  its CLI is `perp-ingestor --cell id=ledger_addr`. Snapshot/wire bumped to v5. Tests cover
+  place/trigger/cancel, duplicate decisions, stale inputs, snapshot round-trip, a dispatcher TP/SL
+  e2e, a two-cell split with duplicate-posting skip, amend routing through the re-priced binding,
+  expired-cursor close-only and unbound close-only. The live mark-trigger worker waits for #46c.
+- **2026-12-06 — perp amend (#46e).** Added `AmendPerpIntent`/`ConfirmAmend`/`RejectAmend`, pending
+  amend state, hold delta reserve/release, snapshot/wire v4 and the BFF ledger-only amend route.
+  The dispatcher writes the engine amend and binds a re-priced sequence but deliberately leaves
+  confirmation to the ingestor's replicated `Amended` event; that preserves old terms for a fill
+  ordered before the event. Tests cover reserve/confirm/reject, event confirmation/sequence rebind,
+  a dispatcher→engine→ingestor amend pipeline and the BFF pending amend. The next #46e remainder is
+  TP/SL decisions and the D21 router.
+- **2026-12-06 — perp dispatcher/ingestor hardening (#46e).** Added replicated perp outbox leases
+  (`ClaimOutbox`, snapshot/wire v3, lease owner/expiry/attempts, target-filtered claim pages,
+  renewal and expiry tests). The dispatcher now claims a page, groups records by engine target,
+  coalesces each target group into one engine `Batch` (≤128 requests) and commits the resulting
+  binds/rejects/cancels in one ledger `Batch`; duplicate replicas are safe. Rejected cancels now
+  keep the resting order open and retire the cancel record. Added `PerpIngestorSet` and repeated
+  `--ingest target=addr=engine_id=instrument` mappings so one process can poll many targets.
+  Evidence: a two-target/two-engine pipeline runs through one dispatcher and one ingestor set
+  (one engine batch per target), and `target_scale.rs` claims/binds 1,000 targets with 1,000
+  per-target cursors in ~1 ms (debug). Next #46e remainder: perp amend, TP/SL decisions, D21 router.
+- **2026-12-06 — amend confirm/ingest ordering (#45g).** `ConfirmAmend` is idempotent, so the
+  dispatcher and the ingestor can both confirm one amend (or a delayed dispatcher retry can
+  confirm after the event). The ingestor only confirms a `pending_amend` whose terms match the
+  `Amended` event; if the dispatcher/BFF already confirmed that amend or a later one, the event is
+  treated as already applied and only an engine identity change is bound. A rapid same-sequence
+  amend burst therefore advances the cursor without `amend_mismatch` or a close-only gate. Unit
+  tests cover two rapid same-sequence reductions, a newer confirmed reprice with a delayed bind,
+  duplicate confirm, target status and cursor advancement. The replay driver's 0.6 s amend pause is
+  no longer required for correctness (it remains harmless).
+- **2026-12-06 — perp position/margin core (#46d).** The perp ledger moved to wire/snapshot v2
+  and landed the isolated-margin lifecycle (hold→position margin, proportional release on partial
+  close, flip/margin reset), entry/realized/unrealized PnL, liquidation price from the maintenance
+  tier, separate long/short per-instrument liquidation indexes with nearest-first candidates,
+  incremental OI/position counts, grouped insurance-pool registration and price-weighted funding
+  sweeps (`BeginFundingSweep`/`SettleFundingChunk`/`EndFundingSweep`, deterministic user cursor,
+  `chunk_id` idempotence, stale-epoch rejection, delta-only accrual). The BFF read surface adds
+  risk, instrument risk, liquidation candidates, funding, funding-sweep and insurance keys. The
+  new `cargo bench --bench positions` measured 1M positions: 301 ms index restore, 0.75 µs fill
+  apply p50 / 1.13 µs p99, 5.18 ms per 10k-position funding chunk, 128 B/position. Next is #46e
+  hardening; #46f owns liquidation execution, the funding schedule/premium producer and ADL.
+- **2026-12-05 — order BFF serves spot and perp ledgers.** The BFF target schema gained
+  `perpLedgerAddr`/`perpInstrument`/`perpTarget`; a perpetual target reserves perp margin via
+  `PlacePerpIntent`, binds/rejects the engine sequence, and exposes the perp account, positions,
+  mark and USDT collateral in the existing state/assets APIs. The spot path is unchanged. An e2e
+  test runs a real perp ledger and engine through the BFF. The perp dispatcher/ingestor, TP/SL
+  decisions, wallet transfer and control-plane renderer landed in later entries.
+- **2026-12-05 — perp ledger foundation.** `perp_ledger/` now boots a separate OpenRaft
+  `matchengine-perp-ledger` with wire/snapshot v1 (superseded by v2 on 2026-12-06), instruments,
+  USDT collateral accounts/holds,
+  idempotent bridge credit/debit, perp intents/outbox, ordered engine-event apply, mark
+  checkpoints, gRPC write/read, snapshots/restart and CI coverage. Funding, liquidation/ADL and the control-plane CRD
+  remain; the dispatcher/ingestor and bridge landed in later entries.
+- **2026-12-05 — perpetual competitive review.** Binance, OKX, Bybit, Hyperliquid, dYdX and
+  Deribit practices are recorded in [`docs/perp/PERPETUAL_INDUSTRY_NOTES.md`](./perp/PERPETUAL_INDUSTRY_NOTES.md):
+  three-reference mark with price bands, `8/N` funding intervals, incremental liquidation with a
+  bankruptcy/insurance/ADL waterfall, grouped insurance pools, notional risk tiers, and the
+  portfolio-margin gap (D19). The transferable parts are folded into `PERPETUAL_DESIGN.md`.
+- **2026-12-05 — D1 decided: separate perp ledger + bridge.** For a perp-first product with
+  independent releases, the perp Raft group owns perp collateral, positions, orders/outbox,
+  funding and insurance; the spot ledger is untouched and a reconciled bridge moves USDT. The
+  unified ledger is the fallback only if D19 requires a unified spot+perp margin account. D11 is
+  also decided: the perp ledger scales by user-ID range, aligned with the spot/order-system shards;
+  the engine stays per symbol. Design: [`docs/perp/PERPETUAL_DESIGN.md`](./perp/PERPETUAL_DESIGN.md).
+- **2026-12-05 — component version bump to `0.0.16`.** The engine, fuzz crate, market-data
+  system, ledger, order system, control plane and trading terminal (Rust and npm) are all
+  `0.0.16`; every `Cargo.lock` and `package-lock.json` was refreshed to match.
+- **2026-12-04 — ledger submit coalescing and placement throughput (#41b).**
+  The ledger API `Submit` handler now enqueues into a bounded 4,096-slot `mpsc`; one writer task
+  drains up to 128 already-queued commands into a single `client_write(LedgerCommand::Batch)`, so
+  one WAL append/fsync covers every write that arrived behind the in-flight one. Apply recurses
+  through `LedgerState::apply`, so each sub-command keeps its own sequence and response and the
+  gRPC server returns the sub-response. Wire envelope 6 appends `Batch` (snapshot 6 unchanged);
+  only a new leader writes a `Batch`, so a followers-first roll is safe. `/metrics` exposes
+  `ledger_submit_batches`/`ledger_submit_commands`; `tests/submit_batch.rs` proves 64 concurrent
+  placements coalesce into <16 entries with per-caller sequence/response, and
+  `state::tests::batch_applies_each_command_with_its_own_sequence` covers apply. Live gRPC
+  `PlaceIntent` on the lab leader with every-append fsync: 61.6 / 1,889 / 5,047 / 8,010 intents/s
+  at C=1/8/32/64 (C=64 +15% over one write per entry) and 16,258/s at C=256. In-cluster BFF
+  placement (fortio, direct Service, IOC): 220/844/2,795/4,244/6,752 orders/s at C=1/8/32/64/128,
+  8,907/s with two BFF replicas. The earlier 465 orders/s baseline was bounded by the starved
+  single ingress controller (100m CPU request, ~800 rps on a trivial endpoint) plus the
+  per-append fsync. Rolled ledger `arm64-v38`; design and measurements in
+  `docs/QUEUE_OF_QUEUES.md` and `docs/ORDER_SYSTEM_BENCH.md`.
+
+- **2026-12-04 — outbox quarantine gate, ledger readiness and cell reset.**
+  A 128-concurrency placement burst exposed three faults. (1) The dispatcher quarantined any
+  Pending record 100k ledger sequences behind the head, which destroyed ~325k healthy queued
+  intents that no dispatcher had ever written; quarantine now requires a prior replicated claim
+  (`ClaimOutbox` increments `OutboxRecord.attempts`, returned as the pre-claim count) and a
+  never-claimed stale record is dispatched normally. (2) `/ready` required
+  `applied >= last_log`, so a voter flapped unready whenever a write was in flight and the API
+  Service and operator roll gate flapped with it; readiness is now a known leader plus an applied
+  state machine (reads keep the `min_seq` barrier). (3) `Raft::new` replays the retained WAL
+  before the status listener binds, and the 1 s liveness probe killed a voter mid-replay; voters
+  now carry a 10-minute `/health` startup probe. The renderer/API also reject a whitespace-joined
+  image reference, after a `LedgerService.spec.image` corrupted into three newline-joined
+  digests produced `InvalidImageName` voters. The 445k-order / 325k-quarantined state made every
+  `ApplyEngineEvents` page clone ~1 GB and pinned the apply lock, so the disposable cell was reset
+  (StatefulSet + PVCs under a paused operator), reseeded (users 0-2 six assets, 9001 EUR/USD) and
+  the BFF restarted to clear its pre-wipe `last_seq` read barrier. Rolled ledger `arm64-v39`,
+  operator `v125`/`v126`; place → dispatch → cancel smoke test passes, 3/3 ready, 0 pending, 0
+  quarantined. Follow-ups: #41a (copy-on-write batch apply), #41e (prune terminal/quarantined
+  records), #41b (dispatcher batching). The dispatcher batching slice then rolled ledger
+  `arm64-v40` and operator `v127` with `dispatcherBatchMax: 128`; the live drain measurements are
+  in [`docs/ORDER_SYSTEM_BENCH.md`](./ORDER_SYSTEM_BENCH.md).
+
+- **2026-12-04 — per-target ingestor Lease and HPA (#39a).**
+  Added a Kubernetes `coordination.k8s.io/v1` Lease guard to the ingestor: each target's Deployment
+  acquires `<cell>-ingestor-<target>` before reading pages, renews it every 5 s with a 15 s TTL,
+  and a losing worker pauses instead of duplicating cursor work. The operator renders a per-cell
+  ServiceAccount/Role/RoleBinding (`leases` get/create/update/patch), mounts the token only on
+  ingestors, and renders one HPA per target Deployment (`minReplicas: 1`, `maxReplicas` from
+  `ingestorMaxReplicas`, default 3; CPU `ingestorCpuPercent`, default 70). Ingestor Deployments omit
+  `spec.replicas` so the HPA owns the scale. Rolled operator/manager `operator-v123` and ledger
+  `arm64-v33`; all six targets show a Lease and HPA. Manual gbpusd scale to 2 left one holder and
+  one paused standby; deleting the holder moved the Lease to the standby. Ledger and
+  k8s-control-plane suites, clippy and fmt pass.
+
+- **2026-12-04 — fleet archive coverage (#45f).**
+  Deployed `k8s_control_plane/deploy/event-archives.yaml`: six per-target PVC/Deployment pairs and
+  the additive engine NetworkPolicy, image `matchengine-events-bridge:arm64-v2`. All six archives
+  report `lag_events 0` / `retention_gap 0` on `/metrics` and `/ready` 200. Prometheus now discovers
+  six `match-events-archive` targets (all `up`) and loads the four archive alerts
+  (`Down`, `RetentionGap`, `CursorLag`, `LineGrowthStalled`). A `gbpusd` pod restart resumed from
+  the saved cursor (`6,892,891 -> 6,893,193`, 136 events, no gap); a live GBPUSD market buy was
+  observed in the archive. The old `event-archive-eurusd` v1 Deployment was upgraded in place on
+  the retained PVC.
+
+- **2026-12-04 — borrowed exchange-style REST subset.**
+  The order BFF now serves an unsigned, local Binance-style `/api/v3/*` subset (`order`,
+  `openOrders`, `account`, `exchangeInfo`, `time`). It is a parameter/response adapter over the
+  ledger-only path, not a Binance client: no outbound Binance calls, credentials or SDK. Query and
+  cancel accept `orderId` or `origClientOrderId`; placement accepts the usual `newClientOrderId`,
+  `quantity`/`quoteOrderQty`, stop/iceberg fields and `newOrderRespType=FULL`. Signed auth is
+  tracked as #37g. The end-to-end test exercises place/query/cancel through this surface.
+
+- **2026-12-04 — ledger-only order entry (#37f).**
+  The order BFF now defaults to ledger-only mutation for targets with `ledgerAddr`: `place`,
+  `cancel`, `amend` and batch reserve through the ledger, wait for the replicated bind/terminal
+  state, and never submit the engine themselves. `--order-entry inline` (env
+  `ORDER_ENTRY_MODE=inline`, or per-target `"orderEntry":"inline"`) is the migration fallback.
+  The dispatcher now defaults to `--grace-ms 0` / `--poll-ms 25` and checks the local pending page
+  before appending a replicated `ClaimOutbox`, so ledger-only entry is prompt without an idle Raft
+  write stream. Added `order_system/src/ledger_order_entry_test.rs`, an end-to-end test with a real
+  ledger, dispatcher and engine: one placement produces exactly one engine order, a duplicate
+  client key returns the bound sequence without a second write, a same-price amend stays on the
+  resting sequence, and a cancel is dispatched by the worker. It also covers the borrowed
+  `/api/v3/*` place/query/cancel path. `order_system` 70 tests, ledger suite, clippy and fmt pass.
+  Rolled `matchengine-ledger:arm64-v32` (voters 3/3, dispatcher `grace=0 poll=25ms`) and
+  `matchengine-order-system:arm64-v33` (all six startup targets report `[ledger]`). Live GBPUSD:
+  a borrowed `POST /api/v3/order` filled at 1.122, a resting 1.00 buy appeared in `openOrders`, and
+  `DELETE /api/v3/order?origClientOrderId=live-2` removed it.
+
+- **2026-12-04 — engine-write ownership decision (#37e).**
+  Added `docs/ENGINE_WRITE_OWNERSHIP.md`: the order BFF will call only the ledger for mutations
+  (`PlaceIntent`/`CancelIntent`/`AmendIntent`), the ledger outbox/dispatcher is the sole engine
+  writer, and the BFF waits for the bound/terminal state or returns `202` with the intent location.
+  The document records the handoff sequence, failure rules, rejected alternatives and the #37f
+  implementation/acceptance plan. The existing inline BFF mutation path is migration-only; no BFF
+  behavior changed in this decision step.
+
+- **2026-12-04 — crash/eviction recovery matrix (#45e).**
+  Added `docs/spot/LEDGER_RECOVERY_MATRIX.md` mapping each required case to its test and invariants.
+  Extended `single_node` with a close-only/quarantine/lease restart test: after a snapshot and
+  reopen, the gate, quarantined outbox, `Unknown` intent, hold, pending intent and replicated lease
+  survive; another worker cannot claim the live lease and the owner can renew it. Strengthened
+  `resync_e2e` with a second archive replay that leaves the cursor and state hash unchanged, and
+  made the dispatcher recovery test explicitly simulate a crash after the engine write but before
+  the bind (retained `intent:60` lookup, original sequence bound, no second engine order). The
+  existing quarantine test now documents the engine-submission-eviction lookup-miss path. Ledger
+  suite 48 lib + 7 single-node + dispatch/resync/ingest tests, clippy and fmt pass. No runtime
+  rollout was needed.
+
+- **2026-12-04 — durable/replicated outbox claim lease (#37a).**
+  `ClaimOutbox` is now a Raft `LedgerCommand` instead of a leader-local mutation. The claim returns
+  `LedgerOutcome::OutboxClaimed` plus the claimed records; outbox leases are part of
+  `CanonicalState` and persist in snapshot v6, so a leader change or restart cannot hand the same
+  record to another dispatcher before expiry. The internal wire envelope is now 5; v5 and v4
+  snapshots still decode (with empty leases). Added a v6 snapshot lease round-trip test, a v5
+  compatibility test, and a leader-transfer test proving another worker cannot reclaim a live lease
+  while the owner can renew. Also recorded the engine-write ownership follow-ups (#37e/#37f) from the
+  BFF-versus-outbox discussion. Ledger suite 48 lib tests plus integration tests, clippy and fmt
+  pass. Built and rolled ledger `arm64-v31` and order-system `arm64-v31`: order entry was paused,
+  ledger workers were drained, all three voters rolled to wire 5/snapshot 6, the BFF rolled, and
+  workers were re-enabled; one full replay pass then completed with `http_errors=0` and no closed
+  targets.
+
+- **2026-12-04 — replay `target_closed` fix and ledger `arm64-v30` roll.**
+  The continuous replay was failing because target 13 was close-only after an `UnknownSequence`
+  ingest and because the BFF's engine-write/ledger-bind race could close an otherwise healthy
+  target. `IngestConfig` now gives `UnknownSequence` a 5 s bind grace (CLI
+  `--unknown-sequence-grace-ms`) before writing the close-only gate; a regression test proves the
+  first rejection keeps the target open and an expired grace closes it. Built and rolled ledger
+  `arm64-v30` across all three voters, six ingestors and the dispatcher. The replay driver now
+  tracks each order id's real engine sequence from the BFF `Amended` event (not the amend request
+  sequence) and pauses 0.6 s after amends so the ingestor does not lag a rapid amend burst. Three
+  consecutive `replay-continuous.sh` passes completed with `http_errors=0` and target 13 stayed
+  open. Targets 12 and 13 were repaired from their stale cursors and reopened; the residual
+  confirm/ingest ordering gap for rapid amends is tracked as #45g.
+
+- **2026-12-04 — roadmap cleanup and lab-first re-rank.**
+  Removed the completed `#19`/`#19a` rows from the unsplit backlog and the completed `#45a`/`#45b`
+  pieces from the active breakdown; their detail remains in History and git. Re-ranked the top 10 to
+  contain only fully lab-verifiable (`Lab=yes`) pieces: `#37a`, `#45e`, `#45f`, `#39a`, `#11`,
+  `#7a`, `#14a`, `#20a`, `#13a` and `#18a`. Demoted `#1a`–`#1e`, `#45c`, `#43a`, `#45d`, `#38a`
+  and `#40a` to the production-gate tier with their P0/P1 severity unchanged; `#2`, `#8` and the
+  blocked `#9`/`#10` are also gates. Next lab pieces: `#7b`, `#7c`, `#14c`, `#20b`,
+  `#13b`, `#37b`, `#39b`, `#39d` and `#43b`.
+
+- **2026-12-04 — OrbStack rollout of the trade-tape replay.**
+  Built and loaded `matchengine-marketdata:history-arm64-v25` and
+  `matchengine-trading-terminal:arm64-v12` (tarballs under `dist/images/`). Rolled all five
+  `MarketDataService` CRs one at a time (`global-marketdata` first, then the four fast services) and
+  the legacy terminal Deployment; every pod reports the new image and all five CRs are `Ready`.
+  Verified end-to-end through the terminal proxy: `eurusd@trade` replayed 50 cached prints in
+  ascending order with `snapshot:true`, a subsequent generated fill arrived as a live frame without
+  the flag, and the temporary test orders left the book empty. `docs/RUNBOOK.md`,
+  `trading_terminal/README.md` and `market_data_system/README.md` now reference the rolled tags.
+
+- **2026-12-04 — terminal trade-tape replay on subscribe.**
+  The market-data feed now keeps the last 50 fills per symbol in `SharedState`. A terminal-profile
+  `<symbol>@trade` subscription replays them oldest first before live prints, using the normal
+  public Binance trade shape plus `snapshot:true`; the fast single-symbol profile stays live-only,
+  matching Binance's `@trade` stream. Binance exposes the equivalent recent-trades list through
+  `trades.recent`/`GET /api/v3/trades` (oldest first, default 500, max 1000); the replay keeps that
+  record shape and order with a fixed 50-print limit. The trading terminal and the test page now
+  key each print by the stable Binance id `t`, so a replay/live overlap at the subscription
+  boundary is shown once; the terminal also skips replayed prints when folding trades into its
+  chart bars, because the chart is already seeded from history and live klines. New WS tests cover
+  the 50-trade replay order, the live print after it, and the fast live-only path. Market-data
+  104 lib + 33 history + 33 WS tests, clippy and fmt pass.
+
+- **2026-12-04 — #19 review fixes and residual follow-ups.**
+  The review in `docs/CODE_REVIEW.md` Part III found two important regressions in the #19 work and
+  fixed them: pipelined `/klines`/`/bars` could exceed the `--max-history-queries` query
+  admission bound (now every read-query future holds a `history_query_slots` permit), and
+  default-range `last_ts` reused the 500 ms source cache, which could hide the newest bar while
+  `X-Bar-Sealed-Through` was already fresh (now a fresh point lookup). It also fixed the unused
+  global source probe on explicit ranges and the 500 ms empty-miss cache; the reuse test was split
+  so cache reuse is deterministic. The #19a follow-up then closed the accepted low findings: held
+  latest-value bytes reserve against `QueueBudget` and release on replacement, removal or abort;
+  unsubscribe drops the receiver and held value before its control ack; cold retention probes are
+  single-flight; the page/previous-close pair uses `try_join!`; and the deferred-vs-dropped metric
+  meaning is documented in code and the README. The 60 s KEEP cache remains an accepted migration
+  trade-off. New regressions cover held-value accounting, unsubscribe-with-pending,
+  superseded-value release, cold-retention single-flight, and the final-value tests now avoid the
+  1 s read gap. Market-data 104 lib + 33 history + 33 WS tests, clippy and fmt pass.
+
+- **2026-12-03 — WebSocket final-value flush and history read-path coalescing (#19).**
+  The terminal forwarder now holds one pending latest-value frame per subscription and flushes the
+  newest payload at the conflation deadline or the next per-connection frame-budget refill instead
+  of dropping it; a monotonic pending sequence prevents budget starvation across streams. Raw
+  frames are written as `bytestring::ByteString` over the shared `Bytes` (no write copy), and
+  subscribe-time depth/BBO/kline inputs are cloned under `SharedState` and JSON-encoded after the
+  lock is released. `/klines` pipelines independent TDengine probes and reuses a short-lived
+  `HistoryCatalog` snapshot (newest bar per interval, 500 ms, for source selection; empty miss,
+  50 ms; verified retention, 60 s) with per-key single-flight for source probes; default-range
+  `last_ts` remains a fresh point lookup so a newly written bar is not hidden. The range source
+  probe lost its redundant `has_bars` call, and every read-query future takes a
+  `--max-history-queries` slot so pipelining does not widen the TDengine bound. Regression tests
+  cover the quiet-window flush, the budget-refill flush, two streams sharing a one-frame budget,
+  concurrent subscribe/diff boundary, catalog coalescing/reuse/empty-miss expiry, and default-range
+  freshness after a warm source probe.
+
+- **2026-12-03 — OrbStack engine `v11` roll.**
+  Built `matchengine-raft:k8s-nats-arm64-v11` with `market-data-nats` and rolled `fx-eu-01`,
+  `fx-sup-01` and `me-btcusdt` one pod at a time (`fx-eu-02` remains Reserved). All nine engine
+  pods are Ready on v11; the six desks report healthy engine state, ledger `v29` cursors are
+  preserved (`12:53,952`, `13:6,728,197`), outbox pending/quarantine/lag are zero, and the eurusd
+  archive remains live. v11 carries live-order submission pinning/terminal event-window retention,
+  the `submission:<client_order_id>` read key and the follower-linearizer membership retry.
+
+- **2026-12-03 — Retention metrics/alerts and fatal-ingest close-only (#45b).**
+  Added `ledger_targets_close_only` to the ledger metrics and Prometheus scrape annotations to the
+  `LedgerService` renderer/static manifests. Added a pod-discovered `match-ledger` scrape job and
+  `LedgerNoLeader`/`LedgerTargetCloseOnly`/`LedgerOutboxQuarantined`/`LedgerOutboxLag` alert rules.
+  Rolled operator `operator-v122` (annotations) and ledger `arm64-v29`, restored Prometheus, and
+  verified all three `match-ledger` targets up. Live drill: closing EUR/USD fired
+  `LedgerTargetCloseOnly` and reopening resolved it. The drill also exposed a real target-13 stall
+  on an unbound legacy `Amended` event: v29 now ignores unbound lifecycle events (fills still
+  block), and any fatal page error closes the target. Target 13 caught up to engine tail
+  `6,728,197:0`, was reopened, and the alert resolved; outbox pending/lag returned to zero.
+
+- **2026-12-03 — Durable event archive and `ledger-cli resync` (#45a).**
+  Added `ledger/src/archive.rs`, a JSONL reader for the `events_bridge` archive that skips the
+  ledger cursor and duplicate lines and converts through the live-ingestor validation. Added
+  `ledger-cli resync --archive ... --target ... --engine-id ... [--after] [--batch] [--dry-run]`,
+  which submits `ApplyEngineEvents` pages and stops on the first rejection. Added
+  `match_engine/docker/events_bridge.Dockerfile` and
+  `k8s_control_plane/deploy/event-archives.yaml` (PVC, `Recreate` Deployment, additive engine
+  NetworkPolicy) plus runbook/README instructions. Tests: archive cursor/dedup/batch reader and a
+  real ledger API resync through the CLI binary, and a forced-gap e2e: a real engine with a
+  three-event window evicts the first archived event after the ledger applied it, then
+  `ledger-cli resync` advances the cursor through the JSONL archive. Lab: deployed
+  `event-archive-eurusd` (2 Gi PVC, one Running replica) and it caught up to eurusd `53,952:0`
+  (15.9 MB JSONL); ledger `v29` carries `resync` and a dry-run parsed the live archive without
+  moving the cursor. Fleet archive copies/continuity are tracked as #45f.
+
+- **2026-12-03 — Queue reorganized into top-10 round-sized pieces.**
+  Large parents `#1/#7/#13/#14/#18/#20/#37/#38/#39/#40/#41/#43/#45` were split into
+  `#<parent><letter>` pieces with explicit completion criteria. The ranked queue now shows only the
+  current top 10 pieces; already-round-sized items sit in the unsplit backlog and the full piece
+  breakdown follows. `#45a` (archive resync) and `#45b` (retention metrics/alerts) are done;
+  `#45c` is next. Re-rank after each round and close a parent only when all its pieces close.
+
+- **2026-12-03 — Dispatcher retention monitor (#45).**
+  The dispatcher now compares each target's replicated ledger cursor with the engine's
+  `EventsStatus.oldest_event_id` every `--retention-interval-ms` (default 5 s; 0 disables) and
+  submits a replicated close-only gate when the cursor is older. It re-publishes after 30 s if an
+  operator reopens the target before the cursor is repaired. This covers a stopped ingestor that
+  cannot observe `CursorExpired`. A real-engine/ledger e2e forces cursor `0:0`, asserts the target
+  becomes close-only, and keeps the existing place/cancel/recovery paths green. Ledger suite 44
+  lib + integration tests, fmt/clippy clean.
+
+- **2026-12-03 — Engine submission retention and dispatcher auto-recovery (#45).**
+  The engine now pins `SubmissionRecord`s for orders still resting in the book or parked as stops;
+  only dead records are evicted once the map exceeds `MAX_SUBMISSIONS` plus 1/8 slack. Added
+  `/read submission:<client_order_id>` returning the retained record or `null`. Before quarantining
+  a stale Submit, the dispatcher performs a linearizable engine lookup and binds the original
+  sequence without a second engine write; lookup errors remain retryable, and only a definite miss
+  quarantines. Terminal records are also retained while their entry is still in the event window,
+  so the lookup remains valid exactly while the terminal event can still be replayed; after that
+  they follow the normal bounded eviction path. Tests: live-vs-dead eviction, terminal
+  event-window retention and the new read key; a real-engine dispatch e2e recovers a stale Submit
+  with exactly one engine order; engine 241 lib + 120 integration and the full ledger suite pass.
+
+- **2026-12-03 — Active queue compacted; completed portions moved to History.**
+  The ranked table now lists only remaining work. Completed detail already lives in the existing
+  entries: #2 historical-bar live validation (`history-arm64-v23`), #37 gRPC enforcement and lab
+  integration, #39 transport/HA/CRD work, #41 benchmark/tuning, #42 follower reads and #45
+  gate/quarantine. Also consolidated here: generic Prometheus metric emission (#15); local PVC,
+  `docker save`/`load` and signed-CRD backup validation (#9); E08 forced fallback (#10); the 4,096
+  done-outbox cap and 1,000-event ingestor page (#43); and the decision that the Aeron Raft
+  transport is not adopted (#30; `docs/TRANSPORTS.md` is historical).
+
+- **2026-12-03 — Ingestor/dispatcher retention boundaries (#45, first slice).**
+  Added a replicated close-only target gate (`SetTargetStatus`/`TargetClosed`) that the ingestor
+  writes when `CursorExpired` proves the engine event window moved past its cursor; new
+  `PlaceIntent`/`AmendIntent` commands reject while cancels continue. Added stale-outbox
+  quarantine (`QuarantineOutbox`, `OutboxState::Quarantined`, order state `Unknown`, hold retained)
+  at `--quarantine-after-seqs` (default 100,000, below the engine's 262,144-entry dedupe window),
+  plus `ledger_outbox_pending`/`_quarantined`/`_oldest_lag_seqs` metrics and console target rows and
+  actions. Snapshot v5 uses an explicit v4 decoder (postcard has no field defaults); the wire
+  envelope stays 4 with appended command/outcome variants. Operator paths: `ledger-cli
+  close-target/open-target`, console `target-status`, and rebind/cancel-intent for quarantined
+  orders. Tests: state close-only/quarantine cases, ingestor cursor-expiry gate, gRPC target-status
+  command, and dispatcher quarantine e2e. Live OrbStack: workers off, voters rolled followers-first
+  from `arm64-v26` to `arm64-v27`, workers and BFF `arm64-v30` restarted; all six targets ingest,
+  cursors 12 `53,952:0` and 13 `6,727,858:0` preserved, user 9001 balances exact. A live EUR/USD
+  close-only attempt returned `409 target_closed` with no hold; after `open-target`, a 0.9 USD hold
+  placed and released on cancel. A forced v5 snapshot then a leader pod delete restored from it
+  (term 11, seq 73,408, all three voters ready) with the same cursors and balances. Quarantine is
+  fail-closed, not automatic exactly-once: a durable engine client-order lookup and event
+  archive/resync remain open.
+
+- **2026-12-03 — Dispatcher rejection parity (#44) fixed.**
+  The inline BFF already treated an application `Rejected` event as a failure, but the outbox
+  dispatcher only checked `response.error`, which is unset for FOK/post-only place rejections and
+  `amend_would_cross`. `dispatch::submit` now rejects a place when the response assigns a sequence
+  and carries a `Rejected` event for it, and `dispatch::amend` rejects any rejected amend event
+  before `ConfirmAmend`/bind. Added a unit test for the event predicates and extended
+  `ledger/tests/dispatch_e2e.rs` with a FOK place and a crossing amend against the real
+  engine/ledger; both intents finish rejected/unchanged with holds released and the outbox clean.
+  Built and rolled ledger `arm64-v26`; BFF `arm64-v29` is unchanged.
+
+- **2026-12-03 — Order-system placement benchmark and tuning.**
+  Benchmarked every ticket shape through the ledger-enforced BFF on EUR/USD:
+  single-order placement peaked around 335-420 orders/s at concurrency 8, with
+  two synchronous ledger Raft writes (`PlaceIntent` + `BindOrder`) plus one
+  engine entry per order; amend was the slowest shape and the standalone
+  dispatcher added a duplicate engine entry on ~0.3 orders/order. The run also
+  exposed a terminal-event/bind race for no-fill market/IOC orders (the ingestor
+  ignored a `cancelled` event for a not-yet-bound sequence and the hold stuck).
+  Implemented: no-fill terminal intents use `BindAndFinish` to record the engine
+  sequence and release the hold in one ledger entry, and a retry that reaches an
+  existing non-`PendingSubmit` intent returns the stored ledger state without a
+  second engine write. The dispatcher defers new outbox records for 2 s and
+  re-checks the outbox state, the ledger has a `BindOrders` batch command and the BFF a 64-order
+  `POST /demo/api/orders/batch`, completed outbox history is capped at 4,096,
+  the ingestor page default is 1,000, and `--wal-sync`/`--workers` are available
+  as explicit knobs. Rolled ledger `arm64-v24`/`arm64-v25` (voters then
+  workers) and BFF `arm64-v28`/`arm64-v29`. Post-tuning single-order C=32 moved from 157 to 213 orders/s
+  (+36%) and p99 from 783 to 556 ms while engine entries/order fell from 1.31 to
+  1.03; batch entry reached 2,745 orders/s at 4 concurrent batches and 4,326
+  orders/s at 8, with no bind errors and no stuck holds after 4,000 single IOC
+  plus 1,152 batch orders. Report and harness: `docs/ORDER_SYSTEM_BENCH.md`,
+  `scripts/bench_order_system.py`.
+
+- **2026-12-03 — OpenRaft 0.10.2 rolled out to the OrbStack lab.**
+  Stop-the-world, because mixed 0.10.0/0.10.2 peers are unsupported: paused
+  `OrderSystem/orders`, shut down all six symbols, paused `LedgerService/ledger-ha`
+  (voters and workers to zero), scaled the operator to zero and patched the images
+  while no engine was running. Engine shards moved to
+  `matchengine-raft:k8s-nats-arm64-v10`, the ledger voters/ingestor/dispatcher to
+  `matchengine-ledger:arm64-v21` and the BFF to
+  `matchengine-order-system:arm64-v24`; `fx-eu-02` remains `Reserved` and only had
+  its image metadata patched. The supervisor shard (`fx-sup-01`) keeps its pods
+  after its last child symbol stops, so it was scaled to zero explicitly before the
+  swap. Restored the operator, unpaused the ledger (`3/3` voters, leader elected),
+  started all six symbols and unpaused the order system. Every shard is `Ready`, the
+  ledger is `Ready 3/3` and the BFF is `Ready 1/1`; the books reopened at the
+  pre-upgrade sequences (eurusd 23715, gbpusd 2860287, eurgbp 211, nzdusd 6, eurchf
+  9, btcusdt 8832). A eurusd place/cancel smoke test settled end to end (rested
+  23715, cancelled 23716, intent `cancelled` with the hold released). The
+  pre-existing target-13 stall at `InsufficientHold` (event 6350755:1) was
+  repaired later the same day; see the target-13 entry above.
+
+- **2026-12-03 — Target-13 ledger stall repaired.**
+  Two defects combined. A market buy reserved only at the last-trade protection
+  price, so fills at 1.1/1.111 exceeded the hold; the ledger now funds a fill-time
+  shortfall from the owner's available balance and rejects only when that balance
+  is also short. Separately, the BFF and the outbox dispatcher bound an amended
+  order to the amend request's own sequence instead of the identity in the
+  engine's `Amended` event, so four buy-5-at-1.1 makers (2859947, 2860045,
+  2860143, 2860241) had no ledger sequence for their fills. Fixed both binders
+  to follow the `Amended` event (a same-price reduction keeps the resting
+  sequence; a price move binds the new one) and rebound the four existing
+  intents through the console action. Rolled the ledger from `arm64-v21` to
+  `arm64-v22` (shortfall top-up) then `arm64-v23` (dispatcher amend identity)
+  and the BFF to `arm64-v26`; target 13 caught up from `6350755:0` to the tail,
+  all four makers and the original taker settled, and a depth-priced market-buy
+  sweep plus a same-price amend/cancel test settled with the cursor current.
+  The events after the catch-up were deduped cancel retries, not skipped fills.
+
+- **2026-12-03 — OpenRaft 0.10.2 migration.**
+  Upgraded the engine, ledger, order system, market-data service and fuzz crate from `0.10.0` to
+  `0.10.2`, pinning `openraft`, `openraft-rt`, `openraft-rt-tokio` and the new `openraft-legacy`
+  dependency exactly. The unary gRPC append mirror now uses the serde
+  `openraft_legacy::network_v1::AppendEntriesResponse`; follower reads carry the separate no-op and
+  committed log IDs required by the 0.10.2 linearizer. Updated the snapshot-cursor test to accept a
+  follower that installs the snapshot and immediately applies the post-snapshot tail. Engine 359,
+  ledger 55, order-system 58, market-data 162 and control-plane 270 tests pass, plus the 1.89 MSRV
+  checks and the nightly fuzz check. A 0.10.0 release binary's snapshot + WAL re-opened under 0.10.2
+  and served the recovered book. This is a coordinated cluster upgrade; mixed 0.10.0/0.10.2
+  followers are not supported.
+
+- **2026-12-03 — Archify diagrams refreshed at HEAD.**
+  Updated the five tracked `docs/*.html` Archify artifacts against revision
+  `8ed6108`: the Kubernetes diagram now covers LedgerService, the embedded
+  ledger console, six ledger targets and order-system start/pause; the
+  order/clearing diagram records all six ledger-enforced targets while keeping
+  clearing/projector design-only; the engine and thread diagrams record wire
+  v7, follower-linearizable reads and EventService; the historical-bars diagram
+  was regenerated at the current revision. The runtime topology was rebuilt from the
+  older four-node candidate as a three-voter cluster (quorum 2/3, fsync-every-append)
+  and checked in as `docs/matchengine-raft-runtime.html`, replacing the four-voter
+  `docs/matchengine-raft-runtime.png`. The matching PNG exports were regenerated
+  from the final HTML through the Viewer's own PNG export; the architecture export is
+  `docs/matchengine-raft-architecture.png`. All finalize validate/deliver/check/
+  browser-check gates passed; visual route review remains advisory.
+
+- **2026-12-03 — Order-system start/pause in the control plane.**
+  Added `POST /api/v1/order-systems/{name}/start` and `/pause`. Pause scales
+  the stateless order shards to zero and drops the HPA; start clears
+  `spec.paused`, restores the configured replica floor/HPA and is reflected as
+  `OrderSystem.status.phase=Disabled` or `Ready`. Upgrades remain refused while
+  paused. The **order systems** GUI rows now show **start**/**pause** next to
+  **upgrade** (upgrade disabled while paused). Live `operator-v121`; the orders
+  cell was started from the new action and is `Ready 1/1`, the ledger console
+  is 200, and the external Python load client has stopped (0 order POSTs).
+  Control-plane suite 270 tests.
+
+- **2026-12-03 — Ledger scaling design and #43.**
+  Added `docs/LEDGER_SCALING.md`, comparing TiKV's disk-backed Regions,
+  RocksDB/raftdb, PD scheduling, MVCC/2PC and SST snapshots with the current
+  in-memory maps and full-state snapshots. It documents the durable-state
+  options (RocksDB under the existing Raft vs TiKV/TiDB as the system of record
+  with a stateless ledger), cross-Region 2PC and hot-account tradeoffs,
+  retention/admission, snapshot/WAL guardrails and a phased migration. Tracked
+  as P1 #43 at rank 7; related work remains #41 (apply/RPC performance) and
+  #38/#39 (projection and HA).
+
+- **2026-12-03 — Ledger OOM/503 recovery and memory floor.**
+  A sustained `Python-urllib/3.9` order-entry client drove the ledger past
+  ~210k replicated commands. The 512 MiB voter limit OOMed during startup WAL
+  replay; all three voters entered `CrashLoopBackOff`, the pinned console
+  Service had no ready endpoint, and the console returned 503. The lab cell was
+  reset (disposable state), the `LedgerService` voter budget was raised to
+  1 GiB request / 4 GiB limit (also the renderer and manifest default), the
+  recovery steps were added to `docs/RUNBOOK.md`, and `ledger/README.md` now
+  explains snapshot+WAL startup memory sizing. The ledger cell was reset to a
+  clean disposable state (`seq 9`, no orders or holds, user 1 reseeded); the
+  console is back at 200 with `3/3` voters. The order desk is intentionally
+  paused (`OrderSystem` paused) because the external Python load client was
+  still issuing ~6 orders/s; the client must be stopped before unpausing the
+  BFF or it will flood the fresh cell again. Control plane is
+  `operator-v120`.
+
+- **2026-12-02 — Ledger operational console and amend-rejection repair.**
+  The ledger status listener now serves an embedded `/console/` WebUI and JSON
+  API alongside `/health`, `/ready` and `/metrics`: node and cluster snapshots
+  with peer status, Raft term/log/applied/snapshot/replication, account rows,
+  order intents, holds, outbox records and per-target ingestion cursors.
+  Guarded actions cover leadership transfer (forwarded to the current leader),
+  local snapshot, local log purge, order-sequence rebind and ledger-hold
+  release. `LedgerService.spec.consoleHost` renders an Ingress to a pinned
+  `ledger-ha-console` Service (pod 0) so consecutive browser requests describe
+  the same node; the service also exposes the status port, and the
+  NetworkPolicy admits `ingress-nginx`. The live lab console is
+  `http://ledger.match-eu-1.example/console/`. The Ledger and Orders tabs had
+  been missing their checked-tab panel rules, so they rendered nothing; the
+  selectors and asset no-store headers were added in v17. The Accounts panel
+  now hides `external`/`fee`/`suspense` rows by default behind an **Internal
+  accounts** toggle and documents that `external` is the deposit/withdrawal
+  boundary, not a user. The console's rebind action
+  repaired the order intent corrupted by the earlier rejected-amend path
+  (target 13, sequence 2711963 -> 2711962), after which a direct engine cancel
+  released its 1 GBP hold. The BFF now detects a rejected amend event instead
+  of confirming the amended terms, so a rejected amend leaves the live order
+  and hold untouched. The ingestor now ignores unbound cancelled/expired
+  lifecycle events, which let the last BTC/USDT legacy book (20 pre-intent
+  orders) be cleared without stalling target 11, and the console released the
+  final dangling 0.5006 USDT hold. Live ledger `arm64-v20`, BFF `arm64-v23`,
+  control plane `operator-v121`; ledger suite 55 tests, order-system suite 58
+  tests, control-plane suite 269 tests.
+
+- **2026-12-02 — All desk symbols ledger-enforced and cancel dispatch deduped.**
+  The live OrbStack `OrderSystem/orders` now sets `requireLedger: true` and
+  carries `ledgerAddr`/`ledgerTarget` on every target: btcusdt 11, eurusd 12,
+  gbpusd 13, eurgbp 14, nzdusd 15 and eurchf 16. The disabled audusd/usdjpy
+  deployments were removed from the target list until their engines exist.
+  `scripts/cancel-engine-orders.py` cleared the pre-intent books (11,031
+  eurusd, 3,862 gbpusd and the smaller books) before each ingestor started at
+  the engine tail; user 1 was seeded with every desk asset and all six targets
+  now reject insufficient funds before the engine write. Cancel and amend
+  dedupe keys are shared by the inline BFF and the standalone outbox
+  dispatcher, so the recovery worker's duplicate attempt is deduped by the
+  engine instead of emitting a second cancel. The ledger ingestor
+  treats a rejection for an already-terminal order as a no-op instead of
+  stalling the target forever, keeps a live order open when the engine rejects
+  a cancel/amend, and resolves an amended event by its new sequence when the
+  inline BFF has already moved the mapping. The BFF uses the ledger intent's
+  current terms for cancels and amends, so a stale UI price cannot poison the
+  engine key, and a rejected placement releases its hold without binding the
+  sequence. Live BFF `arm64-v21`/ledger `arm64-v13`; order-system suite 58
+  tests, ledger suite 54 tests, control-plane suite 269 tests.
+
+- **2026-12-02 — Trading-terminal cancel/amend correctness.**
+  Cancel and amend dedupe keys now include the order identity the caller is
+  acting on. A prior cancel at a stale price used `cancel:<sequence>` and the
+  engine replayed that rejection forever; the key now includes side and raw
+  price. Amend now includes side, current price, sequence, ledger intent and
+  the requested terms, so a corrected retry after a stale-price rejection is a
+  new request while an identical retry still dedupes. The BFF state display is
+  newest-sequence-first before the 200-row cap; a price/volume-increasing amend
+  re-inserts under a new sequence and previously disappeared from the first-200
+  window. The terminal surfaces rejected cancel/amend events in the warning
+  banner instead of closing silently. Live: BFF `arm64-v18`, terminal
+  `arm64-v10`; a wrong-price amend rejected, the corrected retry amended, and
+  the new sequence appeared at the top; a BTC/USDT ledger amend moved the hold
+  and cancelled cleanly. Order-system suite 58 tests, terminal type-check
+  clean.
+
+- **2026-12-02 — LedgerService CRD and control-plane management.**
+  Added the ninth `matching.io/v1` kind, `LedgerService`, with the manager API
+  (`GET/POST /api/v1/ledger-services`, detail, manifests, scale, upgrade and
+  `GET /api/v1/images?ledgerService=`), a **ledger** GUI view, CRD/backup/RBAC plumbing and a
+  deterministic renderer. The operator applies the voter StatefulSet (one PVC per voter), API and
+  headless Services, PDB, production-safe NetworkPolicy, one ingestor per target and one dispatcher;
+  it writes phase/ready/leader/term/seq status and rolls stale voters one at a time, followers
+  first. The adopted OrbStack cell is `ledger-ha` (`ledger-service.yaml`, `instancePrefix: ledger`):
+  status Ready 3/3, leader `ledger-ha-0`, seq 95, account `BTC 16.00001` preserved; the manual
+  ingestor/dispatcher were removed and the duplicate dispatcher churn from the first adoption pass
+  was fixed by scoping rollout pods to the StatefulSet owner. Control-plane tests 266, fmt/clippy
+  clean; manager/operator image `operator-v115`.
+
+- **2026-12-02 — Engine #42 leader read offload and follower reads.**
+  Added gRPC `ReadLinearizable` and a leader-only `GetLinearizer`; a follower fetches the leader's
+  linearizer, waits for its local applied state, then serves the value without a leader data read.
+  The same anchor lets a follower serve `EventService.StreamEvents` from its local event window.
+  gRPC `Read` now accepts `min_applied_index` and serializes JSON after releasing the state-machine
+  lock. The order BFF prefers a non-leader `engineMembers` address for periodic state/book polls
+  and passes its last successful write index; a follower that cannot apply the barrier in 2s is
+  bypassed in favour of the leader. The ledger ingestor may point at a follower (an older node's
+  `failed_precondition` still triggers the leader reconnect). Tests: 3-voter gRPC follower read,
+  follower event stream and leader-anchor counters; 3-voter BFF read-member write/barrier test.
+  The same policy is implemented on the ledger service: every query RPC accepts `min_seq`, the
+  client tracks the `seq` watermark from writes/account views, and `LedgerReadMode::PreferFollower`
+  lets the BFF serve balances from the configured voter with a leader redirect only on a barrier
+  miss; order status and cancel/amend sequence resolution stay leader-pinned. A 3-voter test reads a
+  follower after the leader and another voter stop. Ledger suite 50 tests. Live OrbStack: engine
+  `k8s-nats-arm64-v9` (all active shards), ledger `arm64-v10` (3/3 plus workers) and BFF `arm64-v15`
+  rolled; a BTC/USDT buy placed and cancelled through the BFF moved the ledger hold and released it,
+  and the BFF held a follower engine gRPC connection plus a separate ledger Service read
+  connection. Benchmarking the state-poll load remains open.
+
+- **2026-12-02 — Ledger #37 dispatcher claim/lease and leader-aware ingestion.**
+  Added a leader-only `ClaimOutbox` RPC and a `LedgerClient` redirect path. The dispatcher claims a
+  page with a short advisory lease (`--worker-id`, `--lease-ms`), renews its own claim, and leaves a
+  crashed replica's records reclaimable after expiry; leases are process-local and excluded from the
+  canonical snapshot so a failover never carries a stale claim. The claim is scoped to the worker's
+  `--engine` targets and falls back to `PendingOutbox` during a rolling upgrade. Two dispatcher
+  replicas now share one pending record exactly once in `dispatch_e2e`, and the single-node suite
+  covers exclusivity, renewal, target scoping and expiry. The gRPC ingestor now asks the engine's
+  `NodeStatus` for the new leader on `failed_precondition`/`unavailable` and reconnects before
+  retrying a page. Ledger suite 48 tests, fmt/clippy clean. Built `matchengine-ledger:arm64-v9` and
+  rolled all three voters (OnDelete, waiting for each replacement) plus the ingestor/dispatcher;
+  `BTC 16.00001`, `seq 90` survived, and the dispatcher recovered from a cached deleted leader by
+  falling back to the Service.
+
+- **2026-12-02 — Ledger #39 production NetworkPolicy and rolling restart.**
+  Split the ledger cell NetworkPolicy into a production-safe base with no broad node CIDR and an
+  OrbStack-only `ledger-ha-lab.yaml` overlay; the base now admits the monitoring namespace to the
+  status listener (7102). Applied both live and kept all three `/ready` probes green. Added
+  `rolling_restart_keeps_the_cluster_writable` and
+  `partitioned_leader_steps_down_and_rejoins` to `ledger/tests/cluster.rs`: the first restarts both
+  followers and the leader on their old Raft addresses, writes through every window and asserts all
+  voters converge; the second isolates the leader in both directions, has the two followers elect
+  and commit, then heals the partition and requires the old leader to rejoin as a follower and catch
+  up. Ledger suite: 46 tests, fmt/clippy clean. Remaining #39: stateless-tier HPA
+  (the dispatcher now has #37's advisory claim/lease; the ingestor needs a per-target lease) and DB
+  failover (needs the #38 projector).
+
+- **2026-12-02 — Ledger #39 admin RPCs, status listener, 5-voter and quorum evidence.**
+  Added gRPC `Init`/`AddLearner`/`ChangeMembership`/`TransferLeader` (plus the peer
+  `TransferLeader` RPC) and the matching `ledger-cli` commands; added the optional `--status-addr`
+  listener with `/health`, `/ready` and `/metrics` (Raft term/log/applied/snapshot/leader/voters/
+  state plus `ledger_seq` and balance-row/hold/order/outbox counts) and switched the `ledger-ha`
+  probes from TCP to HTTP. Added the `min_seq` read barrier and a follower→leader client redirect
+  test. Built `matchengine-ledger:arm64-v5` and rolled all three `ledger-ha` voters one at a time
+  with `OnDelete`; every voter reported ready and the account survived (`BTC 16`, `seq 8`).
+  Added `k8s_control_plane/deploy/ledger-ha5.yaml` (five voters, ports 7200/7201/7202, PDB 3) and
+  validated 5/5 bootstrap and a live `transfer-leader` from voter 0 to 3; the optional cell was then
+  removed to save lab resources. Added cluster tests for quorum-loss
+  fail-closed/recovery and an injected uncommitted WAL tail that must be truncated by the committed
+  entry. Ledger suite: 44 tests, fmt/clippy clean. The OrbStack lab then moved to 3-voter groups to
+  save resources: every `SymbolShard` is `spec.replicas: 3` (members 3, Ready, `walFsync: every`),
+  the 5-voter ledger cell and its PVCs were deleted, and the 3-voter `ledger-ha` was rolled to
+  `arm64-v6` with the status counters while preserving `BTC 16`, `seq 8`. Rebuilt the BFF as
+  `matchengine-order-system:arm64-v14`, moved the `btcusdt` target to
+  `ledger-ha.match-eu-1.svc.cluster.local:7100`, and moved the ingestor/dispatcher into
+  `ledger-ha.yaml`; verified ledger-backed place/cancel holds and a fresh maker/taker fill, then
+  deleted the single-voter `ledger` Deployment, Service, PVC and `ledger.yaml`.
+  Remaining #39 at that point: the production node/CNI NetworkPolicy overlay, HPA on stateless tiers
+  and partition/rolling-restart/DB-failover drills; the first two were closed in the next entry.
+
+- **2026-12-02 — Three-voter ledger HA StatefulSet and leader-aware redirects (#39).**
+  Added `k8s_control_plane/deploy/ledger-ha.yaml`: a three-voter `ledger-ha` StatefulSet on ports
+  7100/7101 with one PVC per voter, `podManagementPolicy: Parallel`, retained PVCs, a headless
+  Service with `publishNotReadyAddresses`, an API Service selecting every voter, a PDB
+  `minAvailable: 2`, preferred anti-affinity/topology spread and a NetworkPolicy. Only ordinal 0
+  calls `--init`; the other voters receive the initial membership from the leader. Added the
+  leader-aware `LedgerClient` and API-address redirect: the API server maps the leader's Raft host
+  to the cell's uniform API port, and the client re-dials and caches the leader for writes and
+  reads. Tests: mock follower → leader redirect and cache (1), plus the existing 3-voter cluster
+  suite. Live OrbStack: seed through the multi-voter Service; deleted the leader pod, which
+  recreated on its PVC and all three voters became Ready; a direct follower deposit redirected to
+  the leader and replicated to all three (`BTC 10 -> 16`, `seq 6 -> 8`); PDB allowed one voluntary
+  disruption. The lab NetworkPolicy allows the OrbStack `192.168.194.0/24` node/pod CIDR for
+  kubelet probes and same-node traffic; production must replace it. The single-voter `ledger`
+  cell was still the order-system integration target at that point; it has since been removed in
+  favor of `ledger-ha`. Remaining #39: 5-voter profile, read
+  policy/`min_seq`, membership/bootstrap RPCs, `TransferLeader`, transport metrics/health and
+  quorum-loss/log-reversion evidence.
+
+- **2026-12-02 — Ledger Raft streaming transport and role-specific channels (#39).**
+  Added bidirectional `AppendStream` to the ledger Raft proto/client/server
+  (`RaftNetworkV2::stream_append` + `Raft::stream_append`) with an in-flight counter so an idle
+  heartbeat does not time out. Added role-specific replication/heartbeat/snapshot channels and
+  profiles, server HTTP/2 stream/connection windows and keepalive, 64 MiB message limits,
+  `RPCOption`-driven snapshot chunk sizing (8 MiB cap), and a 5 s bounded gRPC drain followed by
+  abort so a long-lived stream cannot hold shutdown. The 3-voter test config moved to production
+  500/1500 timings; leader-kill, place/fill/cancel and learner snapshot-install tests pass.
+  Ledger 27 lib + 3 cluster + 1 ingest + 1 dispatch + 5 single-node tests pass; fmt/clippy clean.
+  Remaining #39: read policy/`min_seq`, membership/bootstrap RPCs, `TransferLeader`, transport
+  metrics/health, quorum-loss/log-reversion evidence and the 3/5-voter StatefulSet.
+
+- **2026-12-02 — Terminal ledger wallet with Binance `Avbl`/`Max` (#37).**
+  Added `GET /demo/api/assets?target=&user_id=` to the order BFF. It reads the ledger
+  `GetAccount` for the target's base/quote assets and returns Binance-shaped balances
+  (`{ asset, free, locked }`, with `free` = ledger available and `locked` = held) as exact
+  `Fixed` decimal strings. A target without `ledgerAddr` reads the selected pair's base/quote
+  through the first ledger-enabled target's client and merges in that target's pair, so the wallet
+  can show GBP/USD and BTC/USDT together; `enforced` stays false for that symbol.
+  The trading terminal polls it with the 1 s desk state and renders a Wallet panel
+  (Total/Free/Locked) plus the ticket `Avbl` line for the spend asset (quote on a buy, base on a
+  sell) and a `Max` button that floors to `base_lot` for base-volume orders or the quote precision
+  for quote-volume orders. Also fixed the post-write state refresh to pass `user_id`, so a write no
+  longer briefly replaces the per-user view with the all-user snapshot. Live-verified on OrbStack
+  with user 1 on BTC/USDT (`9 BTC`, `1,050,005 USDT`): a `Max` buy of `20.998 BTC` at `50,005`
+  froze `1,050,004.99 USDT`, the wallet showed it under Locked while free dropped to `0.01`, and the
+  cancel released it. The lab ledger was seeded with GBP/USD (`10,000` each for users 0-999), and
+  the default GBP/USD screen showed GBP/USD alongside BTC/USDT. Deployed as
+  `matchengine-order-system:arm64-v13` and `matchengine-trading-terminal:arm64-v8`; screenshots
+  `docs/trading-terminal-wallet.png` and `docs/trading-terminal-wallet-gbpusd.png`.
+  Order-system 54 and ledger 37 tests pass, with fmt/clippy clean.
+
+- **2026-12-02 — OrbStack #37 integration test, gRPC-only fixes and ledger lab cell.**
+  Deployed the enforcement stack to OrbStack: engine shards `fx-eu-01`, `fx-sup-01` and
+  `me-btcusdt` on `matchengine-raft:k8s-nats-arm64-v8` (`fx-eu-02` remains Reserved), ledger
+  `matchengine-ledger:arm64-v3`, order BFF `matchengine-order-system:arm64-v9`, manager/operator
+  `operator-v110`. The operator reconciled the dedicated `me-btcusdt-leader` Service with the gRPC
+  port (`21001` + `22001`) and the shard NetworkPolicy admitting `match-ledger` on `22001`. The
+  ledger was seeded with 1,000 users × 10 BTC / 1,000,000 USDT (2,000 deposits, idempotent on
+  re-run), the ingestor bootstrapped at the engine tail `8820:0` and the `btcusdt` target ran with
+  `ledgerTarget: 11`. Live evidence: a 1 BTC buy at 50,005 froze exactly 50,005 USDT; a crossing
+  sell at 50,000 filled at 50,005 and moved user 0 to 11 BTC / 949,995 USDT and user 1 to 9 BTC /
+  1,050,005 USDT with the hold released; a 0.5 BTC cancel released its hold; the cursor advanced
+  `8822 → 8823 → 8825`. After the ledger v3 restart the cursor and balances were unchanged and the
+  ingestor restored `8825:0` (no tail jump); a second 0.1 BTC round-trip settled 5,000.5 and moved
+  the cursor to `8827:0`, matching the engine tail. Two defects were found and fixed: the order
+  BFF gRPC client used tonic's 4 MiB decode default, so the 4.8 MB eurusd full-book read failed
+  (`order_system/src/engine_grpc.rs` and the ledger clients now use 64 MiB); and
+  `ingestor --start-at-tail` called the engine's HTTP `/events/status` even though the shard
+  policy only admits the gRPC port, so `GrpcEventSource::tail` now uses
+  `MatchEngineApi.EventsStatus` for the default transport. The BFF made zero HTTP `/write` or
+  `/events` calls; the only engine HTTP event log was the operator's own tail probe. Verification:
+  engine `fmt` and 358 tests, order-system 54, ledger 37, control-plane 247 lib plus integration
+  tests, and all four fmt checks pass. Lab caveats: the ledger is a single voter outside the
+  renderer, `fx-eu-02` is Reserved so `audusd`/`usdjpy` return `503`, the live 202-timeout and
+  `Σ user + clearing = 0` probes were not forced (unit/cluster coverage only), and the ingestor's
+  leader Service channel follows pod restarts but can pin a demoted leader until the connection
+  resets. No commit or push.
+
+- **2026-12-02 — Ledger scale-out investigation: user-range cells, not asset/symbol shards.**
+  Clarified `docs/spot/IN_MEMORY_ASSET_MANAGEMENT.md` §5.4.1/§6.2/§11.5 and
+  `docs/spot/LEDGER_RAFT_IMPLEMENTATION.md`: the v1 ledger stays one Raft cell; the scale-out key is a
+  contiguous user range (D7), with pre-trade holds, per-cell clearing accounts and projector
+  reconciliation. Per-asset sharding is for custody/treasury, per-symbol for derivative
+  positions/margin, not for spot balances. Open: a `SettleBatch` throughput benchmark, a stored
+  user→cell mapping, and a durable match-event bus before running many cells.
+
+- **2026-12-02 — Order-system and clearing enforcement integration, gRPC internal APIs (#37, partial).**
+  Added the trusted-service `MatchEngineApi` on the engine gRPC listener (`Write`, `Read`, `Events`,
+  `EventsStatus`, `NodeStatus`) with the same edge validation, symbol guard, intake timestamp and
+  admission limit as the JSON routes. The order desk now uses a leader-aware gRPC engine client and,
+  when a target has `ledgerAddr`/`--ledger-addr`, reserves spot funds with `PlaceIntent`, binds the
+  engine sequence and leaves ordered event application to the ledger ingestor; a rejected amend
+  releases its delta, while a cancel stays pending until a terminal event. The `dispatcher` binary
+  drains committed intents after a BFF crash. `MATCHENGINE_HTTP_WRITES=0`
+  refuses order mutations on JSON `/write`/`/write_batch` while keeping `ConfigureSymbol`; the ledger
+  `ingestor` remains the stateless clearing worker over gRPC `StreamEvents` and `LedgerApi`. The
+  intent now carries the complete engine order (`wire`/snapshot v4). Tests: engine gRPC service (2), order-system gRPC client
+  (1), order-system ledger intent flow (1), dispatcher recovery e2e (1) and the full
+  engine/order/ledger suites. The `202` unknown-outcome response and
+  `GET /demo/api/orders/{intent_id}` status polling are implemented; the ledger parks a fill that
+  races a pending amend (`fill_during_pending_amend_is_parked`), and
+  `three_voters_accept_place_fill_and_cancel_across_failover` proves the intent lifecycle spans a
+  leader kill. Remaining: dispatcher claim/lease, per-target clearing leases/HPA and network identity
+  enforcement.
+
+- **2026-12-02 — Ledger fill ingestion, settlement and clearing (#36).**
+  Added `ApplyEngineEvents` and `SettleBatch`; a replicated `(target, engine_id)` cursor, a
+  `(target, engine_sequence)` order index, and settlement-id dedupe. `SettleBatch` stages a clone so
+  all fills post or none do. The ingestor reads gRPC `StreamEvents` (postcard pages) or JSON
+  `/events`, validates exact notional/fees, converts to compact `EngineEvent`s and submits one
+  atomic page command. Unknown fill sequences, `notional_overflow`/fee overflows and an expired cursor
+  stop the page without advancing the cursor; the worker logs and retries. CL1 runs in the ledger
+  process (`--engine-addr`, `--engine-id`, `--target`), and the standalone `ingestor` binary covers
+  CL2/clearing-side submission; `GetOrderBySequence`/`GetCursor` expose the state. Wire/snapshot
+  version 3. Tests: 27 unit (ingestion/batch/cursor/lifecycle), 5 single-node/API, 1 real-engine→gRPC
+  `StreamEvents`→ledger e2e, 2 cluster. Not implemented: a separate clearing policy service, a
+  dead-letter/quarantine store (current behavior is blocking retry), dispatcher and PostgreSQL
+  projector.
+
+- **2026-12-01 — Ledger order intents, holds and lifecycle (#35).**
+  Added atomic `PlaceIntent` (reserve + `OrderIntent` + submit outbox in one Raft entry), scoped
+  `(user, target, client_key)` idempotency, `CancelIntent`/`AmendIntent` with delta reserve and
+  `ConfirmAmend`/`RejectAmend`, `BindOrder`/`RejectOrder`/`CancelOrder`/`ExpireOrder`, and
+  `SettleFill` for both maker and taker with fee/rebate postings, partial fills, price-improvement
+  release and `(engine_id, log_index, ordinal)` dedupe with a payload hash. Added `GetOrder` and
+  `PendingOutbox` gRPC queries; wire/snapshot versions move to 2 because the command enum and
+  canonical snapshot changed. Tests: 10 state/lifecycle tests including a 500-step randomized
+  invariant run, 4 single-node/API tests including a fill + snapshot restart, and the existing
+  three-voter cluster test. Not yet wired: engine event ingestion, dispatcher, PostgreSQL projector
+  and an asset registry.
+
+- **2026-12-01 — Ledger service foundation: Raft, gRPC, snapshots and binary (#35–#41 opened).**
+  Added the standalone `ledger/` crate and design/implementation docs. The implemented slice includes
+  OpenRaft 0.10 `LedgerTypeConfig`, fixed-width `Copy` commands/responses, a double-entry
+  `LedgerState` with deposits, withdrawals, reserves, releases and transfers, `FxHashMap` apply and
+  canonical snapshots, direct reuse of `matchengine_raft::store::LogStore`, persistent state-machine
+  snapshots, gRPC `Submit`/`GetAccount`, unary Raft AppendEntries/Vote/PreVote, chunked
+  `InstallSnapshot`, a 3-voter leader-kill test, a forced-snapshot late-learner test and a node
+  binary. The postcard wire benchmark is 33 B / 17.2 ns encode / 16.5 ns decode versus JSON 98 B /
+  110.6 ns / 243.2 ns. Tests: 2 unit + 3 single-node/API + 2 cluster; fmt/clippy pass. Not yet wired:
+  intents/outbox, engine/clearing ingestion, dispatcher, PostgreSQL projector/reconciler,
+  control-plane rendering, authorization and batched/streaming RPC. Commit `f93f461`.
+
+- **2026-12-01 — Production history schema, HA and network contract (#6).**
+  `--tdengine-auto-create=false` now runs a read-only verification path instead of DDL: database
+  precision/KEEP/replica/vgroups/cache, required columns/tags on every stable and symbol child table,
+  and `bar_meta.schema_version`. `MarketDataHistory` gained `replica`, `vgroups`, `keepDays`,
+  `autoCreate`, `leaseApiCidr` and `leaseApiPorts`; the renderer emits the TDengine flags and adds
+  `matching.io/role: market-data` to history pods so the HA NetworkPolicy selects them, and its
+  TDengine egress rule matches both the lab `app: tdengine` pods and the HA
+  `matching.io/role: market-data-history` StatefulSet. Lease writer egress can be pinned to an API
+  CIDR/ports, with the lab fallback retained when unset. UTC `1d`/`3d` rollups now use fixed
+  `INTERVAL(24h)`/`INTERVAL(72h)` instead of calendar units, open gap notices are re-appended daily
+  so they outlive `KEEP`, and database/symbol identifiers reject leading digits and reserved TDengine
+  words. Verified live against TDengine 3.3.6.13: the gated exactness test, a read-only verification
+  against the lab `market_bars` schema, `/klines` 24h windows and both TDengine gated tests pass;
+  service suite (102 lib + 28 history + 27 WS) and control-plane tests (247 lib + integration) pass,
+  as do fmt/clippy. Deployed as `matchengine-marketdata:history-arm64-v24` and
+  `matchengine-k8s-control-plane:operator-v108`; all five services reconciled with the new flags and
+  role labels. A live writer test with `autoCreate: false`, `vgroups: 1`, `replica: 1`,
+  `keepDays: 3650` and a scoped Lease API rule verified the existing schema without DDL, acquired
+  its Lease and kept writing exact bars; `/ready` stayed `200`, WS depth updates and Ping/Pong
+  worked, and subscription metrics returned to zero. The lab CR was then restored to its permissive
+  defaults (`autoCreate: true`, fallback egress) so a future database reinstall still bootstraps.
+  Remaining: production CRs must set `replica: 3`, `autoCreate: false` and explicit API
+  CIDR/ports; the lab keeps the fallback.
+
+- **2026-12-01 — `history-arm64-v23` deployed to the OrbStack lab for integration testing.**
+  All five `MarketDataService` CRs (`fx-eu-01`, `fx-eu-02`, `fx-sup-01`, `me-btcusdt`,
+  `global`) now run v23 and report `Ready`/1 replica. The v21 deployment exposed two integration
+  defects that the unit suite missed, both fixed before v23:
+  `decode_nats_frame` compared the NATS subject number directly with the canonical wire stream, so
+  feeds with `stream_base=2011` (nzdusd/eurusd status and depth frames) were rejected as semantic
+  mismatches; it now maps `subject = base + (canonical - 2001)`. The per-connection `StreamMap`
+  forwarder also dropped its guard before its receivers on abort, leaving zero-receiver registry
+  keys; stream drop order and a `try_subscribe` prune now make `streams`/`subscriptions` return to
+  zero after close.
+  Integration checks: all CRs Ready; nzdusd frames accepted on base 2011; gbpusd and btcusdt
+  `/klines`/`/bars` serve exact values with `seq`/`rev`/`f`/`L`; live WS depth, Ping/Pong and
+  subscribe/unsubscribe pass; a close returns both registry metrics to zero; `bar_gaps` has
+  `i`/`reason`/`detail`. `fx-eu-01` had a pre-existing 7.3 MB stale gbpusd spool that exceeded the
+  120 s startup probe and crashlooped; the files were archived under
+  `/tmp/market-data-spool/archive-gbpusd-*` (local backup in `/tmp/fx1-spool`) and the pod then
+  started and served gbpusd. Full service suite (100 lib + 27 WS + 25 history), fmt and clippy pass.
+  The CRs remain on v23; no commit was made.
+
+- **2026-12-01 — WebSocket/API abuse bounds before the 4,096 tier (#4).**
+  Connection admission now reserves a slot with a CAS permit before the handshake and records
+  accepted/rejected counters. Session writes, pings, pongs and closes are bounded by a configurable
+  timeout; a full/byte-heavy outbound queue waits for a slot to enqueue `1013` instead of silently
+  leaking the session. All inbound frames count toward the 5/s limiter; client Ping gets Pong and
+  binary/continuation frames close with `1003`. The registry enforces a process-wide receiver budget,
+  kline subscriptions are limited to configured intervals, and one multiplexed forward task now
+  serves every subscription on a connection. The snapshot requester uses a bounded 64-entry queue
+  with per-symbol client debounce (startup/recovery requests bypass it). Per-connection and global
+  queued-byte budgets cover forwarders, control responses and kline snapshots. `/bars` clamps an
+  explicit range to `limit`, gap lookups query only overlapping rows, every TDengine REST response is
+  capped at 32 MiB, and history flushes are `batch_rows`-chunked. Tests cover atomic admission, byte
+  budgets, all-frame limiting, the global subscription cap, Ping/Pong, binary rejection and snapshot
+  coalescing. A 4,096-client exact fan-out run delivered 409,600/409,600 frames (31.4 ms feed,
+  194.6 ms drain, zero errors/EOFs/closes). The 4,096 × 1,024 stream combination is intentionally
+  rejected by the global receiver cap; broader capacity remains #18. Working tree only; not
+  committed.
+
+- **2026-12-01 — Feed semantic identity and critical-task supervision (#5).** Startup now rejects
+  duplicate symbol ids, duplicate or mismatched sources and unsafe NATS subject prefixes. Every
+  decoded frame is checked before dedupe/apply: a frame for another configured symbol is ignored as
+  shared-transport traffic, while an unconfigured `symbol_id` or a stream/body mismatch increments
+  a metric, marks the symbol's `semantic_error` and makes `/ready` fail until restart. Feed tasks,
+  the history writer/spool/REST tail and the HTTP task register drop guards; a task that exits or
+  panics while the service is running makes `/health` return `503`, `/ready` include the failed
+  task, and the binary exit so Kubernetes restarts the pod. `/ready` now exposes task health and
+  per-symbol semantic state. Tests cover unconfigured/foreign ids, stream/body mismatch, feed-task
+  exit, panic supervision, duplicate/mismatched startup and NATS prefix validation. Full service
+  suite (95 lib + 24 WS + 25 history), fmt and clippy pass. Working tree only; not committed.
+
+- **2026-12-01 — Historical provenance, repair and query contract (#16) completed.** Rollups keep
+  row-coherent first/last trade pairs; the writer publishes a persisted repair floor and
+  `/bars?since=` returns `410`/`X-Bar-Oldest-Seq` below it. `bar_gaps` now carries interval, reason
+  and detail (idempotent `ALTER STABLE` upgrade; legacy rows decode as feed-wide), so a 1s hole no
+  longer blocks a 1m/5m read, while feed-wide losses still block every interval. Native `/bars`
+  fails closed with `409` and `X-Bar-Open-Gaps`; `/klines` deliberately keeps the Binance-shaped
+  dense array and exposes the same overlap in that header. Live and replayed kline frames carry
+  additive `k.seq` (engine `market_seq`) and `k.rev` (history revision). Regression coverage adds
+  interval-scoped gap reads, Binance `/klines` header behavior, live payload provenance, the
+  legacy-gap read fallback and a real TDengine 3.3.6.13 gap-schema migration test. Full service
+  suite (90 lib + 25 history + 19 WS) and fmt/clippy pass; image rollout remains part of #2.
+  Working tree only; not committed.
+
+- **2026-12-01 — History writer fence and exact recovery (#3) implemented.** `bar_state` gained a
+  monotonic `fence BIGINT` (existing stables are upgraded with `ALTER STABLE`), startup allocates
+  `max(fence)+1`, and every bar upsert runs `upsert_fenced` with a pre/post durable-fence check. A
+  stale writer gets `PermissionDenied`, clears pending/blocked work through `fence_out`, holds
+  finality non-authoritative and requires a restart. Writable history is rendered as one replica
+  with `strategy: Recreate` and an HPA capped at one. The REST tail returns
+  `BackfillOutcome { written, complete, resume_from_us }`, follows Binance `/api/v3/klines`
+  inclusive-`endTime`/short-page pagination, and tracks a cursor per `(symbol, interval)` so a page
+  cap resumes at the first unprocessed window. REST and live writes share a per-symbol merge lock
+  across the existing-row read and upsert; spool replay streams day files and repairs a complete
+  unterminated record or truncates a torn tail; audit/gap/revision rows use a strictly increasing
+  process-wide microsecond allocator. Regressions: `page_cap_reports_the_first_unprocessed_window`,
+  `rest_waits_for_the_symbol_merge_lock_before_touching_the_store`,
+  `spool_repairs_a_torn_tail_on_open`, `spool_replay_ignores_a_torn_tail_without_startup_repair`,
+  `spool_repair_keeps_a_complete_unterminated_record`, `audit_timestamps_are_strictly_increasing`,
+  `stale_writer_fence_is_rejected`, `stale_writer_fence_is_rejected_before_the_insert` and
+  `fencing_clears_pending_and_holds_finality`. Service 85 lib + 3 main + 1 archive + 19 history +
+  19 WS tests pass; k8s-control-plane 247 tests, fmt and clippy pass. Live validation on OrbStack
+  (`matchengine-marketdata:history-arm64-v18`, `me-btcusdt-marketdata`): `ensure_schema` added
+  `bar_state.fence`; the writer started at fence 1 and reported authoritative finality; inserting a
+  higher fence 99 made the next upsert log `history writer fenced; restart required` and
+  `/history/status` immediately held finality (`input_incomplete=true`); a pod restart read fence 99,
+  allocated 100, and returned `authoritative_finality=true`. A subsequent fill advanced the durable
+  cursor from 8814 to 8816 and served its kline. That first pass ran on the older `operator-v105`,
+  so `/tmp` was an emptyDir and the intermediate fill at log 8815 could not be replayed. The operator
+  was then rolled to `operator-v106`, the `TradingTerminal` CRD was applied, and the matching RBAC
+  (including PVC create/update) was applied: all four writable services were rolled to
+  `history-arm64-v18` and now run one `Recreate` replica with HPA max 1 and bound 1 Gi
+  `ReadWriteOnce` history-spool PVCs; `global` stays read-only. On btcusdt, the writer created
+  `/tmp/market-data-spool/btcusdt/<writer>.trades` on the PVC; deleting the pod immediately after a
+  fill replayed it from the spool, stored the bar and advanced the durable cursor to 8818 with
+  `authoritative_finality=true`. Fence, PVC and spool replay are live-validated; a true two-writer
+  split-brain drill remains. Working tree only; not committed.
+
+- **2026-12-01 — Queue re-prioritized for OrbStack-lab validation.** Stable IDs retained; added
+  `Rank`, `Class` and `Lab` columns and reordered the active queue around lab-validatable
+  functional/data-integrity defects, then WebSocket performance/DoS and security depth, then
+  rollout/evidence. #1 stays rank 1 as the only P0 security gate. #16 was promoted to P1 and
+  #31/#33 to P2; #8 is now lab-ready for a 3-pod NATS test instead of blocked. Blocked
+  production gates (#9/#10), deferred gateway (#12) and docs/optional work moved below the
+  lab-validatable items. #22 left the active table (done; details above). The new "First OrbStack
+  passes" section records the concrete validation route for the top items. No code changes;
+  working tree only; not committed.
+
+- **2026-12-01 — Engine feed completeness (#22, U9 residual) implemented.** `BarAgg` now seeds
+  `last_live_ms=0`, so the first fill of a window publishes a live BAR immediately and a
+  single-fill window no longer waits for a later fill; the 1 Hz live-bar gate is unchanged and
+  the feed still has no timer. `StateMachineStore` now emits one tap frame for every mutating
+  market request, including parked stops and no-op purges that produce no event and no depth
+  journal entry, and the processor always publishes exactly one `DEPTH_DELTA` per frame (empty
+  when no visible level changed). `market_data_system`'s `DepthWindow` advances its sequence
+  range on an empty delta without marking the window changed, so no empty WS frame is emitted
+  and the next `(U, u)` remains contiguous. Regressions: `first_fill_of_a_window_publishes_a_live_bar`,
+  `every_frame_publishes_a_depth_delta_even_without_depth_changes`,
+  `parked_stop_publishes_an_empty_market_frame`,
+  `empty_depth_updates_keep_the_range_without_a_frame` and
+  `empty_depth_messages_advance_contiguity_without_a_frame`; the wire round-trip and byte
+  assertions now cover an empty `DepthDelta`. Engine 239 lib + 106 cluster tests,
+  service 75 lib + 3 main + 1 archive + 19 history + 19 WS tests, fmt and clippy pass. No wire
+  bump; bar `q` remains #34. Working tree only; not committed.
+
+- **2026-12-01 — `MARKET_DATA_PLAN` reviewed against code; residuals queued, no code changes.**
+  Confirmed done: U8 deterministic keys/wire v7, U10 lazy Aeron publications with periodic snapshot
+  and heartbeat, U11–U13 service assembly/WS/protocol, U14 health/metrics/shutdown, U15
+  engine→service→WS test and `ws_fanout` numbers. Found: `DepthDelta` is emitted only when visible
+  depth changes, so event-only entries are absent from the depth stream (the service derives `U`/`u`
+  itself); `BarRecord` has no `quote_volume` and the wire is already v7, so adding `q` would be a v8
+  break; `BarAgg::new` seeds `last_live_ms` with the trade time and suppresses the first live BAR;
+  Aeron publications never close on leadership loss; there is no two-instance payload-parity test;
+  and the plan's version/status banner is stale. Queued as #22, #23, #33 and #34, with docs in #21
+  and the Linux pinned fan-out run in #18. Working tree only; not committed.
+
+- **2026-12-01 — Historical bars deployed and live-validated (OrbStack, TDengine 3.3.6.13).** Rolled
+  `matchengine-marketdata:history-arm64-v17` to four writer services and the read-only global in
+  `match-eu-1`. Live checks: `sealed_through = event_watermark - 1500 ms`; btcusdt
+  `authoritative_finality=true` with its durable cursor on the last applied fill; the global mirrors
+  the same cursor and reports `writer=null`; gbpusd held 104,464 legacy durable gaps, stayed
+  `input_incomplete=true`/non-final, `/bars` returned `X-Bar-Open-Gaps` plus synthetic windows, and
+  its persisted `last_ord=i32::MAX` remained readable; `/klines`/`/bars` matched TDengine's exact
+  18-decimal values; `/bars?since=` returned `seq`/`rev` repair rows. Deleting the TDengine pod
+  produced an immediate `503` (no silent empty fallback) and the same query recovered with the
+  stored bar. Two live-only defects were fixed: TDengine 3.3 reserves `keep` (now backtick-quoted in
+  the retention probe, with a regression test) and legacy `bar_state.first_ts` could sit ahead of
+  the stored bars, making pre-restart `/klines` ranges look pre-listing (startup now reconciles and
+  persists the earliest stored time). `410`, `REPLICA 3`/VGROUP and non-UTC `INTERVAL` remain
+  unverified. Working tree only; not committed.
+
+- **2026-12-01** — Historical correctness and event-time finality implemented. Every TDengine
+  TIMESTAMP column now uses one strict decoder (exact microseconds or RFC3339 with a timezone) and
+  `bar_gaps.open` requires a JSON boolean. The feed publishes a deterministic event-time watermark
+  only for trade/depth/bar/status events; idle heartbeats, reset snapshots and GAP frames cannot
+  advance it. The builder seals only from that watermark plus the configured lag, `seal_due` reads
+  no clock, and `/klines`/`/bars` derive finality from durable `bar_state` with a lagging floor.
+  Late-window identity now re-derives every prior fill and compares all aggregate/provenance fields,
+  and every independent blocked window stays protected. Rollup selection uses tri-state range
+  probes and returns `503` on query failure; verified KEEP returns `410` for wholly expired ranges
+  while pre-listing ranges stay empty; typed DECIMAL/TIMESTAMP/INT validation quarantines a poison
+  row and persists valid siblings. `/history/status` and `/ready` expose watermark, lag, blocked
+  windows and `authoritative_finality`. A verifier pass then closed four follow-ups: trade-log
+  adjacency no longer fabricates gaps (non-trade Raft entries are normal), plain writer lag no
+  longer writes durable gaps, only exact sealed-window rewrites close repairable local gaps while
+  input-loss ranges stay open, `/history/status` reads durable open gaps even on read-only
+  replicas, a benign `Reconnected` signal no longer poisons finality, and tap drops are attributed
+  per symbol. Follow-up hardening gives every independent source loss its own durable range, bounds
+  the `bar_last_ord` cursor to TDengine `INT` so a blocked `(1,0)` window cannot corrupt
+  `bar_state`, and queues a failed REST gap close for retry on the next poll (MDS-I08, partial).
+  Market-data 74 lib + 19 history + 18 WebSocket tests, fmt and clippy pass. Working
+  tree only; not committed. Live TDengine 3.3.6.13 validation is recorded in the deployment entry
+  above.
+
+- **2026-11-30** — Market-data audit blockers remediated. `docs/MARKET_DATA_SYSTEM_AUDIT_2026-11-30.md`
+  now keeps MDS-B01–B04, MDS-I18 and MDS-SQL05 in its remediated-history section rather than the
+  active findings. The fixes reject zero/unsupported historical intervals, force boundary-checked
+  resync after source loss, re-derive late history windows from exact retained fills, and prevent
+  durable cursors advancing beyond successful per-interval writes. Writer spools use a bounded 1 Gi
+  RWX PVC; operator pruning is scoped to market-data claims so shard PVCs are untouched. Malformed
+  or non-2xx TDengine responses no longer acknowledge writes. Market-data, control-plane and Aeron
+  tests, fmt and clippy pass. Committed in `eedf9e1`; live TDengine remains unrun and the changes are
+  not deployed.
+
+Completed work is summarised here; detailed evidence, measurements and implementation notes remain
+in git history and the linked docs. For the full history, check out `TODO.md` from an earlier commit
+(`git log -- TODO.md`).
+
+- **2026-11-28** — Production-overlay terminal patch cleanup (`717f1f8`): removed the stale
+  `match-terminal` Deployment image patch after the `TradingTerminal` CRD took over rendering.
+  The terminal digest now belongs in `TradingTerminal.spec.image`; all three Kustomize builds pass.
+- **2026-11-28** — Quorum-loss test flake fixed: the write that verifies recovery was pinned to the
+  first elected survivor, which could step down before the write landed and return `NoLeader`. It
+  now goes through a member-aware client across nodes 2 and 3. Six full-suite runs (two default, four
+  with `MATCHENGINE_TEST_TIMEOUT_SCALE=2`) pass with 106 cluster tests.
+- **2026-11-28** — Interrupted-membership test flake fixed: after killing the leader it pinned the
+  first agreeing survivor for `add_learner` and the follow-up write, which could step down before
+  those calls and return `NoLeader`. Both now go through a member-aware client. Five full-suite runs
+  (three default, two with `MATCHENGINE_TEST_TIMEOUT_SCALE=2`) pass with 106 cluster tests.
+- **2026-11-28** — `test_partition::restarted_former_leader_with_stale_log_cannot_disrupt_quorum`
+  flaked on CI with `NoLeader`: after killing the leader it pinned the first agreeing survivor id,
+  which stepped down before the next write burst. The test now waits for a *stable* leader (two
+  agreeing samples 500 ms apart), performs post-failover writes through a member-aware client that
+  follows the current leader, and re-confirms the leader before capturing the term used by the
+  PreVote proof. All final writes also use the member-aware client. Three consecutive CI-setting
+  full-suite runs pass (106 cluster tests).
+- **2026-11-28** — CI cluster-test flakes fixed. GitHub runners are ~2.5x slower than a dev laptop;
+  short fixed deadlines failed on five tests (including the supervisor's `children did not start`).
+  Cluster wait deadlines now go through `common::wait_secs`, scaled only in CI by
+  `MATCHENGINE_TEST_TIMEOUT_SCALE=2`; sleeps and Raft election/heartbeat timeouts stay fixed. The
+  two process-wide test hooks without a target filter (`MATCHENGINE_TEST_LEASE_SKEW_MS` and the
+  reversion watcher overrides) gained `_TARGET` HTTP-address filters so parallel tests cannot
+  affect each other. The fsync-failure test no longer requires observing a transient 503 (a fast
+  recovery legitimately goes straight to ready). Local runs pass with CI settings and with the
+  `async-wal` feature; fmt and clippy clean.
+- **2026-11-27** — P2 Raft edge cases E13–E20 from `docs/RAFT_EDGE_CASE_TEST_MATRIX.md` implemented,
+  closing all 20 cases. `test_quorum.rs` covers five voters losing quorum and a whole-cluster
+  no-fsync restart with different tails; `test_determinism.rs` compares identical event tapes across
+  failover, snapshot/truncation and a Day close during transfer; `test_transport.rs` injects tonic
+  statuses into unary and stream append; `test_client.rs`, `test_membership.rs` and `test_async_wal.rs`
+  cover exhausted discovery, read auto-forward, concurrent learners and pending-tail loss. Engine
+  suite: 236 lib + 106 cluster tests, plus 3 async-WAL tests, fmt and clippy pass.
+- **2026-11-27** — Trading terminal CRD integration (#17) shipped. `TradingTerminal` is the eighth
+  `matching.io/v1` CRD, with model/catalog/CRD plumbing, a renderer emitting the nginx Deployment,
+  Service, Ingress, PDB, HPA and both NetworkPolicies (inline `DNS_UPSTREAM` resolver, pinned md/desk
+  upstreams, `maxUnavailable:0`), operator observe/status/prune wiring, backup/reconcile/CLI support,
+  manager create/list/detail/manifests/upgrade endpoints with an image picker, validation, and a
+  fourth manager view linking to the WebUI. The browser still reaches order entry only through the
+  order-system BFF and market data only through the market-data service — never engine `/write`.
+  `deploy/terminal.yaml` is now a legacy fallback and the production overlay no longer includes it.
+  Control-plane suite: 245 lib + 7 bin + 8 integration tests, fmt and clippy pass.
+- **2026-11-27** — P1 Raft edge cases E06–E12 from `docs/RAFT_EDGE_CASE_TEST_MATRIX.md` implemented.
+  `test_min_voters.rs` rejects a live shrink below four voters while writes keep committing;
+  `test_leadership.rs` transfers leadership through both the console action and `Raft::trigger()`
+  under continuous write-batch load; `test_read_policy.rs` drives the real `ReadIndex` fallback from
+  `local_lease` with a debug clock-skew hook; `test_snapshot.rs` covers a follower's pre-install event
+  cursor contract and snapshot-stream cancellation with retry; `test_concurrent.rs` proves 800 keyed
+  writes across a leader kill produce contiguous unique sequences with no duplicates and identical
+  tapes; `test_failure.rs` injects an fsync failure at the commit marker and verifies no false ack
+  plus a `/ready` gate until recovery. All hooks are debug-only/inert by default. Engine suite: 236
+  lib + 98 cluster tests, fmt and clippy pass. E13–E20 were completed the same day (see above).
+
+- **2026-11-26** — Stop and GTD index refactor (#21) shipped. Parked stops moved from a scanned
+  `Vec` to a sequence-keyed `BTreeMap` with a trigger-ordered index and an elected set; election
+  keeps admission order via the sequence-ordered elected set, `observe_trade` walks only trailing
+  stops, and cancel/amend lookup is by sequence. GTD/Day deadlines moved to expiry-keyed maps
+  (`match_engine/src/order_book/indexes.rs`), so purges split off only due entries and no longer
+  rescan bids, asks and stops; the legacy purge output order is preserved by sorting the due set.
+  Derived indexes are `#[serde(skip)]` and rebuilt after snapshot install; `StateMachineData` and
+  snapshot v11 are unchanged. Added five conformance cases (cascade election order, deadline
+  advancement past cancelled/parked orders, Day/GTD purge ordering, expiry bookkeeping across
+  fills/amends, multi-stop trailing updates) plus a test-only index consistency assertion after
+  every randomized operation. Full engine `cargo test`, Clippy and fmt pass. A paired `replay_mix`
+  A/B measured ~5x (170 ms → 33.6 ms warm p50); remaining order-book opportunities are in
+  `docs/ORDER_BOOK_PERFORMANCE_REVIEW.md`, with measurements in `docs/PERFORMANCE.md`.
+- **2026-11-26** — Order-book review findings implemented (measurements in `docs/PERFORMANCE.md`;
+  `SymbolConfig` is borrowed instead of cloned on every apply (rest 3.17 → 1.17 allocs/entry and the
+  `apply_path --check` ceilings were tightened); `PegIndex` replaces the full-ladder peg discovery
+  scan (zero-peg apply 19 µs → ~0.5 µs, 32-peg apply ~16 µs → 4.3 µs) and `peg_target` computes only
+  the BBO each peg needs; `observe_trade` reuses a trailing-stop sequence buffer (3.00 → 2.00
+  allocs/entry); `depth`/FOK preflight no longer box their iterators. Two informational harness modes
+  (`apply_path --peg`, `--trail`) and a peg-index conformance test were added. Full engine tests,
+  Clippy, fmt and all three CI bench gates pass. F4b depth aggregates and F6–F8 remain open.
+- **2026-11-26** — Apply-path review findings implemented (measurements in `docs/PERFORMANCE.md`;
+  Responses are built only when openraft supplies a responder (follower/replay entries now pay no
+  sequence string or event copy), batch events are published with one sink call and incremental
+  growth, and the market-data frame's event copy happens after the state-machine lock is released.
+  `apply_path` rest/cancel/fill/batch-rest allocations fell from 1.17/1.00/2.00/1.19 to
+  0.17/0.00/1.00/0.21 per entry and the ceilings were tightened; batch-rest bytes fell from 1,875 to
+  1,141 per entry. New `--sink` and `--tap` modes close the sink/tap measurement gaps, and
+  `batch_publishes_one_market_frame_per_sub_request` plus
+  `configured_symbol_id_mirror_follows_apply_and_restore` pin the frame and symbol-mirror semantics.
+  The HTTP leader symbol guard also reads a lock-free mirror instead of taking the state-machine
+  lock. Full engine tests and all three CI bench gates pass.
+- **2026-11-26** — Apply-path follow-ups: idempotency keys are shared as `Arc<str>` with
+  `Arc<SubmissionRecord>` in both dedupe collections (`apply_path --ids` 3.32 → 2.32 allocs/entry),
+  and snapshot `to_content()` reserves the order vector once instead of building two temporary
+  Vecs. New `apply_path --ids` and `--batch-peg` modes close two more measurement gaps: a
+  128-request batch over 32 pegged orders costs 2.21 µs/entry against 0.22 µs/entry without pegs.
+  A4 stays open — removing the per-sub-request peg pass changes which response owns the peg events.
+- **2026-11-26** — OrbStack validation of the index/apply-path changes. Docker Hub was unreachable
+  from the development host, so the engine was cross-compiled for `aarch64-unknown-linux-musl` with
+  `cargo zigbuild` and the static binaries were layered onto the cached runtime image
+  (`matchengine-raft@sha256:eb561d18…`). The manager upgrade API rolled all four shards
+  (`fx-sup-01`, `fx-eu-01`, `fx-eu-02`, `me-btcusdt`) one at a time; every shard returned to Ready
+  with 4/4 updated pods and zero restarts. A live smoke test on `fx-sup-01` verified idempotent
+  `Place` retry, a 2-request `/write_batch` with continuous ordinals, `/read`, `/events`,
+  `/admission/status` and a gap-free market-data feed; terminal and manager still return 200.
+  Inside an OrbStack Linux container the cross-compiled test binaries passed 230 lib + 84 cluster
+  tests, `replay_mix --check` and `book_replay --check`. `apply_path --check` passes on Linux and
+  macOS. A cold-process blank-row allocation flake on Linux CI (1 call / 15 bytes) is now covered
+  by a second uncounted warm-up and a fixed 4-call/128-byte harness allowance; the engine rows keep
+  their tight ceilings.
+- **2026-11-26** — Safe retries for Cancel/Amend and typed leader redirect (#7). `client_request_id`
+  on `Cancel` and `Amend` shares the replicated 262,144-record dedupe namespace with
+  `Place.client_order_id`, so a retry returns the original sequence and events without a second
+  mutation. Follower `/write` and `/write_batch` now return `503` with a typed JSON body carrying
+  `leader_id`, `leader_addr` and the forward reason; `MatchEngineClient` follows it through
+  `/metrics` discovery, preserving the `NoLeader` contract before initialization. Edge validation
+  bounds all three key fields and rejects duplicate keys across a batch. New unit and cluster
+  tests cover the keys and the raw follower redirect.
+- **2026-11-26** — OrbStack rollout of the request-key/typed-redirect engine and the order desk.
+  Engine `matchengine-raft@sha256:b67b54a3…` and order-system `matchengine-order-system:arm64-v7`
+  are live; all four shards and the desk are Ready. The roll briefly stalled because the driver
+  shell exited mid-loop, rolling several shards at once: one replica per affected Raft group kept a
+  WAL behind the leader's commit while the leader's stale replication match index prevented log
+  re-replication, so `/ready` (and therefore the operator's one-pod-at-a-time gate) stayed false.
+  Recovery used OpenRaft's own snapshot path only: trigger a snapshot on the lagging group's leader
+  and the intended next leader, purge both logs to that index, then transfer leadership — the new
+  leader's empty progress selects snapshot replication and the lagging node installs it over gRPC.
+  No custom snapshot pull was added. Live checks: follower `/write` returns 503 with
+  `leader_addr`; a Cancel retried with `client_request_id` returns the same sequence and events.
+  Terminal, desk and market-data feed remain healthy with zero gaps.
+- **2026-11-26** — Leader-side automatic recovery for a reverted follower log. `src/log_reversion.rs`
+  samples each peer's `/console/api/node` log tail every 5 s on the leader; two consecutive samples
+  below the leader's replication match index call OpenRaft's one-shot
+  `Raft::trigger().allow_next_revert(peer, true)` and a probe heartbeat. OpenRaft then resets that
+  peer's progress and repairs it with normal append/snapshot replication — no custom pull endpoint,
+  no manual install and no membership change. Opt out with `MATCHENGINE_AUTO_RECOVER_REVERSION=0`.
+  Unit tests cover the detection predicate; full engine tests, fmt and clippy pass. Live pod deletion
+  and forced restarts on `fx-sup-01` recovered through the normal path without triggering a reset.
+- **2026-11-26** — Race hardening for the leader-side reversion watcher. The first version sampled the leader's `matched` before probing peers and compared it to a peer's later view, which is subject to cross-node read skew. It now probes first and re-reads matched, leadership and membership from a single fresh metrics read after the round-trip, re-checks leadership just before the one-shot trigger, and requires two *identical* consecutive observations so a catching-up follower is never treated as reverted. `matched` only moves forward, so a stale leader read is conservative; the action itself is a speculative one-shot hint that OpenRaft consumes only on a real conflict, so a false arm is a no-op and cannot lose data. Four unit tests cover detection and the repeat-count rule; full engine suite, fmt and clippy pass.
+- **2026-11-26** — Lab TDengine moved from `emptyDir` to an 8 Gi `local-path` PVC in
+  `k8s_control_plane/deploy/tdengine.yaml`. Host disk reached 99%, the node raised DiskPressure and
+  evicted the TDengine pod 192 times in 35 s; because its data was on `emptyDir`, every eviction
+  wiped `market_bars`, and the already-running market-data services kept logging "Database not
+  exist" / "Table does not exist". Recovered by pruning 3.4 GiB of Docker build cache, deleting the
+  evicted pods, and restarting each writer so `ensure_schema` recreated the database, 7 super tables
+  and 57 per-symbol child tables. The PVC change was verified by deleting the TDengine pod again:
+  `bars_1s` stayed at 38 -> 57 (grew, did not reset) and no service logged a missing-table error.
+- **2026-11-27** — P0 Raft edge cases from `docs/RAFT_EDGE_CASE_TEST_MATRIX.md` implemented.
+  `test_quorum.rs` proves a 3→1 cluster rejects writes and recovers without divergence;
+  `test_partition.rs` proves a restarted former leader with a stale log cannot disrupt the healthy
+  quorum (PreVote-on-rejoin); `test_log_reversion.rs` drives the `log_reversion::spawn()` watcher end
+  to end using test-only env overrides (5 s / 2 samples by default, 50 ms / 1 in the test) and
+  verifies only the lagging peer is reset; `test_storage.rs` injects a pure middle WAL frame gap;
+  `test_membership.rs` interrupts a membership change and requires convergence to one valid voter
+  set. Engine suite: 236 lib + 91 cluster tests, fmt and clippy pass.
+- **2026-11-27** — Late-join cluster coverage. `tests/cluster/test_late_join.rs` now reads the
+  stopped node's WAL segments directly (`read_wal_file`, extracting `WalRecord::Entry.log_id.index`
+  rather than the byte offset) and asserts the index lag against the leader's commit. The new
+  `late_started_voter_with_persistent_wal_joins_quorum` case keeps the node in the three-voter
+  membership while it is down, restarts the same id on its old snapshot/WAL, verifies its live log
+  and applied index close the observed lag, and proves it is a voting quorum member by committing a
+  further write with a third voter stopped. Full engine suite (236 lib + 86 cluster), fmt and
+  clippy pass.
+- **2026-11-27** — Market-data manager controls (#9) completed. New endpoints: `PUT
+  /api/v1/market-data-services/{name}` (edit, image/release preserved), `POST .../scale` (replicas
+  and HPA bounds), `POST .../rollback` (restores the image/release saved by the last update), and
+  read-only `GET,POST .../plan` mirroring the shard preview plan. `MarketDataServiceStatus` now
+  records `previousImage`/`previousRelease`, written by every image update and preserved by the
+  operator's status reconcile; rollback swaps them so the action is reversible. The GUI adds
+  create/edit and scale modals, row edit/scale/rollback buttons and a third "preview plan" tab with
+  scenario select. Verified with 229 lib + 9 other control-plane tests, clippy/fmt, inline JS syntax
+  check and a local file-backed manager smoke test covering create/edit/scale, plan scenarios,
+  upgrade→rollback→rollback and invalid-scale rejection.
+- **2026-11-26** — Historical bars P1 completed and validated. `--history-lease-prefix` creates one
+  Kubernetes Lease per symbol (`<prefix>-<symbol>`) and gates flushes, `bar_state` writes and REST
+  backfill per symbol; `--history-rest-tail` backfills missing closed windows from a Binance-compatible
+  `/api/v3/klines` endpoint with a 750 weight/min budget, `Retry-After`/`418` handling, `source=rest`
+  rows and open/closed `bar_gaps` brackets, while feed-position jumps record gaps that `/bars`
+  surfaces as `X-Bar-Open-Gaps`. Added `history/lease.rs`, `history/rest.rs`, CLI and renderer flags
+  (`spec.history.leasePrefix`), a service-account/Role for writer pods, metrics and unit coverage.
+  Rolled to OrbStack with fast writers on `matchengine-marketdata:aeron-arm64-v14`, global read-only
+  querier on `history-arm64-v9` and operator/manager on `matchengine-k8s-control-plane:operator-v104`
+  (superseding the earlier `aeron-arm64-v11`/`history-arm64-v8` foundation roll). The rollout fixed
+  three deployment bugs: a service-account token only on writer pods, an unqualified API-server
+  egress rule because this CNI evaluates NetworkPolicy after service DNAT, and six fractional digits
+  in Lease timestamps for Kubernetes `metav1.Time`. Exit criteria exercised live: pausing `fx-eu-02`
+  moved `historical-bars-eurchf` to `me-btcusdt` within one renewal tick and the returned writer
+  stayed paused; deleting a `1m` bar and pointing a writer at a mock klines endpoint restored it with
+  exact values and `source=2` while closing the gap. The mock and test row were removed; all five
+  pods are Ready with zero restarts, eight Leases held, `/md/bars` and `/klines` 200.
+- **2026-11-25** — Fan-out and slow-consumer soak shipped: `market_data_system/benches/ws_soak.rs`
+  and `scripts/market-data-soak.sh` drive local and deployed phases (steady, churn, snapshot storm,
+  slow consumers, reconnect) with per-second service/engine metric sampling. Added queue-depth/peak,
+  encode CPU, broadcast-lag and close-reason counters to `/metrics`. The deployed run (32 clients ×
+  16 streams, 8 symbols) passed all phases: 0 depth gaps, 0 driver errors, `queue_peak` 444 < 1,024,
+  no engine tap drops and no restarts. Design in `docs/MARKET_DATA_SOAK_DESIGN.md`, results in
+  `docs/PERFORMANCE.md`.
+- **2026-11-25** — Review fix pass and OrbStack rollout: all concrete bugs and performance defects
+  from `docs/CODE_REVIEW.md` were fixed and the report reduced to two unresolved documentation/security
+  items. Highlights: postcard `StreamEvents` pages with an explicit wire mirror, 1 Hz full-book cache
+  in the order system with per-user filtering, binary-search event paging, bounded console-proxy body
+  and snapshot streams, zero-interval/overflow guards, terminal event/leverage/closed-bar fixes,
+  portable `DNS_UPSTREAM`, single-source bridge ConfigMap, bundle/drill pairing, and TDengine debug/
+  monitor/INFO log suppression. All six images were rebuilt and rolled on OrbStack; verification
+  passed (`VERIFY_OK`): 4 shards / 8 symbols / 5 market-data services, 43 acceptance-render checks,
+  observability checks, market feed across 8 symbols and per-user BFF filtering. All Rust and npm
+  components were bumped to `0.0.15`. The global market-data service was switched to a read-only
+  history querier (`--history-read-only`) and the per-symbol fast services now own the TDengine bar
+  writers, removing duplicate upserts from the terminal-facing replica. All remaining review findings are folded into the single list
+  in **Top priorities**.
+- **2026-11-24** — Manager packaging and image supply (#2 closed): checked in a Kustomize base
+  (`k8s_control_plane/deploy/kustomization.yaml`) with CRDs, RBAC, the scheduled backup path,
+  ingress and observability, plus `overlays/lab` (single-node TDengine, NATS, terminal, local
+  tags) and `overlays/production` (three-dnode `deploy/tdengine-ha.yaml` with per-dnode PVCs,
+  REPLICA 3, PDB and NetworkPolicy, restricted Pod Security and digest-pinned images). The manager
+  now has a checked-in Deployment/Service/NetworkPolicy with probes, Pod Security and the `http`
+  Service port the Ingress expects. `scripts/install-control-plane.sh` applies either overlay and
+  wires the templated backup Secrets; `scripts/publish-images.sh` builds all five images with
+  version `0.0.14`, writes `docker save` tarballs for the image-GC failure mode, or pushes to a
+  registry and renders the production digest patch. CI validates all three builds. Production
+  evidence (real registry, object-storage backup cycle, CSI snapshot drill) remains gated.
+- **2026-11-24** — Observability and HPA metrics (Top priorities #3 closed):
+  `k8s_control_plane/deploy/metrics-server.yaml` registers `metrics.k8s.io` so the five market-data
+  HPAs and the one order-system HPA report CPU and scale (verified by driving the order-system
+  Deployment to two replicas at a 1% target and back to the floor at 70%). A small Prometheus
+  server scrapes the JSON→text bridge for engine/market-data `/metrics`, the operator's per-pod
+  reconcile/rollout counters and seven alert rules; Grafana has a provisioned dashboard and
+  Promtail ships container logs to single-node Loki. Screenshots live in
+  `docs/grafana-observability.png`, `docs/prometheus-targets.png` and `docs/prometheus-alerts.png`;
+  install and verification are in `docs/OBSERVABILITY.md` and `scripts/check-observability.sh`.
+  Production HA, Secrets and retention remain in the production gates.
+- **2026-11-23** — Terminal history, 5m/30m rollups and replay evidence (Top priorities #18 closed):
+  the pure-React terminal seeds 500 bars from TDengine `/md/klines` and was deployed as
+  `matchengine-trading-terminal:arm64-v4`. `market_data_system` materialises `5m` bars and rolls
+  `30m` from `5m` children with a `1m` fallback, checked field-by-field in unit tests and live via
+  `scripts/check-30m-rollup.py` (18/18 traded windows). The open `30m` bar's `x` now comes only
+  from the event-time watermark. `scripts/replay-continuous.sh` drove a continuous GBPUSD tape
+  through the BFF, and the lab seeder gave each symbol its own price scale. The historical-bar P0
+  checklist item is closed here; its remaining phases stay in Top priorities #9 (ranked #8 at the
+  time of that entry).
+
+- **2026-11-22** — Market-data lifecycle/topology work: `place_symbol` now attaches a new symbol
+  to every non-paused `MarketDataService` in its cell (per-symbol NATS group or shard-scoped
+  multicast group), with unit tests for both transports. Migration plans carry a
+  `wait-for-market-data-feed` step and the operator blocks cutover completion until every
+  declaring service reports the symbol ready. NATS 4222 egress is scoped to the NATS pods in both
+  engine and service NetworkPolicies, and market-data Deployments spread across hostname/zone.
+  The wildcard subscriber bind means no one-per-group-per-node restriction is needed. Live
+  validation on OrbStack: `eurchf` (EUR/CHF, id 8) was created through the manager GUI onto
+  supervisor shard `fx-sup-01`, all five cell services picked it up, the fast/global feeds
+  reported it ready after the one-shot rollout, and
+  `ws://fast-ws-fx-sup-01…/ws/eurchf@bookTicker` delivered a real bookTicker frame from the
+  seeded book. The test exposed a latent defect — a NATS service declaring plain `symbols` (one
+  implicit group) would have had its existing symbols silently dropped by the attachment — fixed
+  by expanding the implicit group into per-symbol groups first (`operator-v87`). Remaining
+  production gates: multi-node NATS + credentials/NKey + JetStream, and multi-node Aeron validation.
+- **2026-11-21** — Added [zzxscodes/pitlane](https://github.com/zzxscodes/pitlane) (`ece9c8a`,
+  MIT, single commit) to `docs/THIRD_PARTY_INVESTIGATION.md` as Part VI. Verified against source:
+  the `FanRing` fail-closed single-producer/64-reader ring, `ReplicaLog` (a capped in-memory quorum
+  match-index log with host-driven leadership — not consensus), and `PreTradeGuard` (ordered
+  first-failure-wins rule pipeline with typed codes and fail-closed cover). Three findings entered
+  the actionable queue: test/live mode isolation and one-permission-bit-per-route in the P1 security
+  workstream, an edge/gateway pre-trade rule pipeline as P2, and a generated-docs diff guard in the
+  P2 docs-sync item. No code was copied; no latency claims were reproduced.
+- **2026-11-20** — Stateless order system (solution G): removed user-range enforcement from the
+  BFF (`--user-id-min/--user-id-max` and `DemoApp::require_user` are gone) and collapsed the four
+  order-system shards into one Deployment/Service/PDB/HPA. The renderer emits a base-host Ingress
+  (`orders.<ingress>`) plus per-shard alias Ingresses, all targeting that Service; the operator
+  reports one observation, the manager API/GUI link to the base host, and the stale static
+  `orders-index` redirect was removed from `web-ingress.yaml`. Clients now use one order-desk URL
+  with plain Ingress load balancing; the public gateway is deferred (decision matrix and full A/F
+  design in `docs/GATEWAY_ROUTING.md`).
+- **2026-11-20** — Bounded gRPC drain on shutdown: the live roll exposed engine pods stuck in
+  `Terminating` past the 60 s grace period. Instrumentation traced it to `grpc_task.await` —
+  tonic's graceful shutdown waits for every HTTP/2 connection to close, and peer `AppendStream`
+  replication connections stay open on a live cluster. `MatchEngineNode::stop_background` now caps
+  the drain at 5 s and aborts the server task on expiry (safe: the node is leaving the cluster and
+  peers retry against the remaining voters). A four-voter roll-under-load regression test failed
+  before the fix and passes after; live on OrbStack each pod now terminates in ~6 s and the whole
+  roll completes in ~1 minute with every order served.
+- **2026-11-20** — Raft-native leader discovery and failover: `MatchEngineClient::with_members`
+  re-discovers the current leader from `GET /metrics` on transport failure (the cached leader is a
+  hint, not a pin); `TargetSpec.engineMembers` and the control-plane renderer wire the full member
+  set into order-system `targets.json`. Validated live on OrbStack: a hard leader kill recovered
+  after the election with no client restart, and 1,480/1,480 orders succeeded through a full
+  one-pod-at-a-time rolling upgrade. The same live roll exposed the graceful-shutdown defect now
+  tracked as P1 #2. Design, alternatives and results are in `docs/LEADER_ENDPOINT_ROUTING.md`.
+- **2026-11-19** — Backup view in the control plane: the scheduled jobs publish the verified
+  result to the `match-backup-status` ConfigMap, the manager serves
+  `GET /api/v1/backup-status?shard={name}`, and the shard page gained a **backup** tab showing the
+  newest bundle id/age/checksum, the signed drill kind/age/signer, the configured age limits and
+  the exact stale reasons (`not configured` until a record exists). The upgrade gate's
+  `lastBackupAt` now uses the real published bundle timestamp in CRD mode. A live run against
+  OrbStack exercised the whole path: the daily Job created/verified/drilled/signed a 32-object
+  `fx-eu-01` bundle, uploaded it, pruned and published; the hourly status Job re-downloaded,
+  re-verified the signature and republished; a synthetic old timestamp produced the `stale` state
+  with human-readable reasons. `scripts/backup-local-lab.sh` wires both CronJobs to a shared PVC
+  (rclone local path) for labs without object storage, and `deploy/rbac.yaml` gained the two
+  namespaced Roles for the publish/read path.
+- **2026-11-19** — Scheduled backups and signed drills: `deploy/backup.yaml` adds a daily
+  `match-backup` CronJob that creates and verifies a bundle, runs `restore --drill`, signs the
+  result, uploads the bundle and drill through `rclone`, prunes objects older than
+  `BACKUP_RETENTION`, and fails when the newest bundle or drill is stale. An hourly
+  `match-backup-status` CronJob repeats the freshness check from object storage. `restore --drill
+  --attest-key/--attest-out` writes an HMAC-SHA256 `<bundle-id>.drill.json` + `.drill.sig`, and the
+  new `backup-status` command verifies the signature, shard/namespace, bundle checksums and age
+  limits. `deploy/backup-alerts.yaml` covers failed and stale jobs; the control-plane runtime image
+  now includes `rclone`. The CronJob script was exercised against the live `fx-eu-01` CRDs with a
+  local rclone sink: it created a 32-object CRD-only bundle, drilled and signed it, and
+  `backup-status` verified the catalog and signature. The manifest defaults to `BACKUP_MODE:
+  crd-only` because the local lab has no CSI snapshot driver; the CSI volume drill remains blocked.
+- **2026-11-18** — Order-system image inventory and demo replay:
+  `GET /api/v1/images?orderSystem={name}` scopes the picker to the system's repository and merges
+  node-cached, running and catalog images; the GUI uses an upgrade modal instead of
+  `window.prompt`, and the same current-image selection applies to the market-data picker.
+  `scripts/replay-order-system.py` translates the checked-in replay fixtures into demo tickets and
+  drives the BFF, user-ID shard routing, leader forwarding and the engine together (`--dry-run`,
+  `--keep-book`). README/RUNBOOK examples use the OrbStack ingress hosts and the screenshots were
+  refreshed.
+- **2026-11-18** — Market-data symbol lifecycle: stopping a `SymbolDeployment` removes it from
+  every `MarketDataService` that declares it (rendered args, ConfigMap and per-symbol status);
+  starting it re-adds the symbol and rolls the service, and a service with no active symbols scales
+  to zero and drops its HPA.
+- **2026-11-18** — New-symbol rollout fix and NATS acceptance: adding a symbol to an existing
+  containers-mode shard no longer deadlocks the operator. A new Raft group has no leader or ready
+  replica until every pod carries its container, so the rollout now treats a zero-ready/no-leader
+  deployment as unformed, continues while its new containers are running, and skips its quorum
+  gate until it has something to protect. A crash-looping new container still blocks the roll.
+  `eurusd-g1` was re-enabled and rolled onto all four `fx-eu-01` pods; `eurusd` and `gbpusd` are
+  both Ready and the shard rollout is complete. The acceptance harness gained a `nats` phase
+  (containers+nats passed in 248s) and the acceptance engine image default moved to
+  `matchengine-raft:k8s-nats-arm64-v1`.
+- **2026-11-18** — Profile N direct NATS market-data transport: the engine has a `NatsSink`
+  (`market-data-nats` feature, `--market-data-nats-url`/`--market-data-nats-subject-prefix`/
+  `--market-data-nats-stream-base`), `market_data_system` has a `NatsSource` (`--nats-url`,
+  repeatable `--nats-subject-prefix`/`--nats-stream-base`), and the control plane renders
+  `transport.mode: nats` with a canonical `md.<cell>.<feed-group>` subject shared by every service
+  that covers a symbol. Snapshot requests use `<prefix>.snapshot.request`; Core NATS plus reset
+  snapshots is the lab contract. `k8s_control_plane/deploy/nats.yaml` runs a single-node NATS Core
+  server. The local engine/service NATS round-trip and the OrbStack deployment are validated; TLS,
+  auth, multi-node NATS and JetStream retention remain production follow-ups.
+- **2026-11-17** — Market-data feed hardening and supervisor child restart: the source requests a
+  snapshot at startup and retries until `snapshot_seen`; each symbol owns an embedded media driver
+  and restarts its driver/client after an idle period; the supervisor now restarts a child when
+  only its `marketData` configuration changes (new integration test). The market-data images v5/v6
+  were rolled and reverted: on the single-node lab the fast and global subscribers still flip the
+  Aeron image, so the services are back on v4 and the fast `fx-sup-01` row can still show waiting
+  until a relay/dual-publish or one-subscriber-per-group placement is implemented. nzdusd was
+  re-added to both market-data service specs and uses its own group `239.1.2.69:24032`.
+- **2026-11-17** — Market-data WebUI links and gateway reachability: the market-data tables
+  now link to `spec.websocket.ingress` (for example
+  `http://fast-ws-fx-eu-01.match-eu-1.example/`) instead of `http://127.0.0.1:<port>`, and use
+  `ws://`/`wss://` consistently. The front door labels the `ingress-nginx` namespace
+  `matching.io/role=gateway` so the rendered market-data and engine NetworkPolicies admit the
+  controller, and the demo terminal service keeps `websocket.tlsSecret` empty because the front
+  door publishes HTTP only. Manager `operator-v80`.
+- **2026-11-17** — Control-plane, engine-console and order-selector domains:
+  `k8s_control_plane/deploy/web-ingress.yaml` publishes `console.match-eu-1.example` (manager GUI,
+  API and per-pod engine-console proxy), `engine.match-eu-1.example` (stable engine-console origin;
+  the root redirects to `console.match-eu-1.example/?view=engine`) and
+  `orders.match-eu-1.example` (order-system selector; the root redirects to
+  `?view=ordersystem`), while each order shard keeps its `users-<n>.orders.match-eu-1.example`
+  WebUI. The GUI accepts `?view=engine|ordersystem|marketdata-terminal|marketdata-fast`, so the
+  redirects open the intended view. Manager and operator are on `operator-v79`.
+- **2026-11-17** — Repeatable operator acceptance harness:
+  `scripts/operator-acceptance.sh` drives `run`/`render`/`cleanup` against the live OrbStack fleet
+  and asserts rendered templates, readiness, order write/read, explicit leadership transfer,
+  digest-pinned image roll and rollback (one-pod-at-a-time replacements plus manager rollout
+  percentages), stop/start PVC and book continuity, supervisor zero-impact add/stop/start PID
+  continuity, reserved create/drop, cross-shard migration with a non-overlapping `raftIdOffset` and
+  rollback, and brownfield adoption without recreating the StatefulSet, PVCs or pods. `render` also
+  checks the order-system Deployments/HPAs (one-replica floor, 70% CPU target, `maxUnavailable: 0`
+  one-surge rollout and no Deployment `spec.replicas`). The full eight-phase run passed in 889s on
+  `operator-v78`; `cleanup` also removes retained acceptance PVCs after the catalog record is gone.
+  The harness found and fixed two rollout defects: terminating pods still counted as healthy, so the
+  operator could delete a second voter before the first replacement was ready, and the
+  `currentRevision == updateRevision` fast path could skip a rollback after an `OnDelete` template
+  change. The operator now serializes deletions on the in-flight pod and its Ready replacement, and
+  decides from pod revisions/images rather than the status fast path. The control-plane Dockerfile
+  fetches dependencies in a cached layer.
+
+- **2026-11-17** — Local ingress path for the demo hosts: `k8s_control_plane/deploy/ingress-nginx.yaml`
+  installs one class-less ingress-nginx controller so the rendered order-system and market-data
+  Ingresses get an address, and `scripts/ingress-frontdoor.sh` publishes its ClusterIP on the Mac's
+  port 80 through an `nginx:alpine` Docker front door (macOS needs root to bind 80; NodePorts are not
+  host-reachable). The four **Demo order desk** links, shard health and market-data hosts now load
+  directly; the controller is plaintext demo plumbing, not a production gateway.
+- **2026-11-17** — Executable shard backup and restore: `backup` captures a `VolumeGroupSnapshot`
+  or per-PVC `VolumeSnapshot`s, writes `catalog.json`/`backup.json`/`SHA256SUMS` plus an optional
+  etcd snapshot, verifies by restoring and hashing every file, and `restore --drill` repeats the
+  check. `restore --apply-crds` performs dependency-aware selective CRD merge without deleting
+  unrelated objects; `--restore-volumes` creates prefixed PVCs and verifies checksums. Adds the
+  `match-backup` RBAC and runbook.
+- **2026-11-17** — Order-system multi-target/user sharding: one arm64 image, `--targets` JSON for
+  every engine/symbol, user-ID ranges, `OrderSystem` CRD/renderer/operator/status, four live
+  `users-*` shards in Kubernetes, control-plane **order systems** tab, and verified cross-symbol
+  orders plus cross-shard rejection and owner checks.
+- **2026-11-17** — Order-system HPA and rolling updates: per-shard `autoscaling/v2` HPA with a
+  one-replica floor, Deployment replica count left to the HPA, paused scale-to-zero,
+  `POST /api/v1/order-systems/{name}/upgrade` with a GUI **upgrade** action, `maxUnavailable: 0`
+  one-surge shard rolls, per-shard links to the order-system WebUI (order entry stays in the order
+  system; the manager no longer proxies orders), and an architecture diagram that includes the
+  order-system tier.
+- **2026-11-17** — Native arm64 engine and market-data images; four fast-only shard services plus
+  a global terminal service spanning every shard feed; per-feed-group channels and wildcard
+  market-data receiver binds; one **market data** GUI view with **terminal** and **fast** sub-tabs;
+  stateless `POST /api/v1/market-data-services/{name}/upgrade` with source-shard wire-version
+  validation and `GET /api/v1/images?marketDataService={name}`; 5-30 s Aeron re-subscribe watchdog;
+  control-plane `operator-v61`, market-data `aeron-arm64-v4`, all services Ready.
+- **2026-11-16** — Cluster image inventory and upgrade picker (`GET /api/v1/images`), read-only
+  nodes/pods RBAC, simplified **upgrade** tab and separate read-only **preview plan** tab,
+  `checked_div` rollout percentage, control-plane CI/MSRV checks, `operator-v35` deployment, and
+  the Apex-Matching-Engine review in `docs/THIRD_PARTY_INVESTIGATION.md`.
+- **2026-11-14/15** — CRD-backed manager and Lease-elected operator; `match-eu-1` adopted with
+  digest-pinned images; containers/supervisor/reserved shards; bootstrap, symbol config and
+  membership; one-pod-at-a-time rollouts with leader transfer and per-child quorum; release and
+  capacity gates; PVC retention; cross-shard cutover/rollback; live GUI and operational console.
+- **2026-11-09/10** — Schema-v11 order types (market-to-limit, trailing, peg, STP), snapshot v11 and
+  wire v7; OpenRaft 0.10.0 stable; benchmark regression gate; public conformance/property suites;
+  event-cursor and restart coverage.
+- **2026-11-06/08** — Dedicated Raft runtime (`RAFT_CORE_WORKERS`), WAL fsync modes and byte-bounded
+  appends, async-WAL prototype, local-lease reads as default, write admission control, transport
+  metrics, production-configuration decision record.
+- **2026-10-29/11-04** — Exact 18-scale `Fixed` migration end-to-end; segmented WAL and snapshot
+  storage; gRPC-only Raft transport with PreVote; replicated event log, client dedupe and market-data
+  feed/Aeron egress; fee/asset model and third-party review.
+- **Earlier 2026** — Order book and matching lifecycle, conformance and randomized tests, fee and
+  asset semantics, benchmark baselines, demos (order system, market-data service, Kubernetes control
+  plane) and documentation.
+
+Design decisions held: one 18-decimal `Fixed` scale; one symbol per process; plaintext internal
+HTTP/gRPC behind a trusted private network, with gateway TLS/user authentication deferred until a
+secured public edge and user management exist; event order by `(log_index, ordinal)` only; no arena
+allocator on the apply path.

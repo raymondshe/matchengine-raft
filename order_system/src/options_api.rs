@@ -38,6 +38,7 @@ use matchengine_raft::order_book::TimeInForce;
 use crate::api::api_error;
 use crate::options_flow::OptionsCancelOutcome;
 use crate::options_flow::OptionsCancelReport;
+use crate::options_flow::ledger_error;
 use crate::options_flow::now_ms;
 use crate::options_flow::option_api_symbol;
 use crate::options_flow::option_group;
@@ -119,6 +120,18 @@ pub struct OrdersQuery {
     pub before: Option<u64>,
     #[serde(default)]
     pub cursor: Option<u64>,
+}
+
+#[derive(Deserialize, Default)]
+pub struct ContractsQuery {
+    #[serde(default)]
+    pub target: Option<String>,
+    /// Public option symbol; preferred over the internal target id.
+    #[serde(default)]
+    pub symbol: Option<String>,
+    /// Underlying scope for retained contract metadata.
+    #[serde(default)]
+    pub underlying: Option<String>,
 }
 
 #[derive(Deserialize, Default)]
@@ -349,6 +362,55 @@ fn ledger_contract_groups(
         .collect())
 }
 
+/// Expand a matched target contract set to every contract retained by that
+/// ledger for the same underlying (unless a single symbol/target scoped the
+/// request). Retired contracts keep their historical order/position rows.
+pub(crate) fn history_contract_scope(
+    specs: &[OptionContractSpec],
+    matched: &[u32],
+    expiry_filter: Option<u64>,
+    group_scoped: bool,
+) -> Vec<u32> {
+    if matched.is_empty() {
+        return Vec::new();
+    }
+    let matched_set: BTreeSet<u32> = matched.iter().copied().collect();
+    let matched_specs: Vec<&OptionContractSpec> = specs
+        .iter()
+        .filter(|spec| matched_set.contains(&spec.contract_id))
+        .collect();
+    if matched_specs.is_empty() {
+        return matched.to_vec();
+    }
+    let underlying_ids: BTreeSet<u32> = matched_specs
+        .iter()
+        .map(|spec| spec.underlying_id)
+        .collect();
+    let group_expiries: BTreeSet<u64> = matched_specs.iter().map(|spec| spec.expiry_ts).collect();
+    let scope: Vec<u32> = specs
+        .iter()
+        .filter(|spec| {
+            if !underlying_ids.contains(&spec.underlying_id) {
+                return false;
+            }
+            if let Some(expiry) = expiry_filter {
+                if spec.expiry_ts != expiry {
+                    return false;
+                }
+            } else if group_scoped && !group_expiries.contains(&spec.expiry_ts) {
+                return false;
+            }
+            true
+        })
+        .map(|spec| spec.contract_id)
+        .collect();
+    if scope.is_empty() {
+        matched.to_vec()
+    } else {
+        scope
+    }
+}
+
 /// Scoped newest-first order page across one or more option ledgers (#63d).
 /// Returns the rows plus an optional `created_seq` cursor for the next page.
 pub(crate) async fn scoped_orders_page(
@@ -359,13 +421,31 @@ pub(crate) async fn scoped_orders_page(
     before: u64,
     limit: usize,
 ) -> Result<(Vec<OrderView>, Option<u64>), ApiError> {
+    let scoped_single = filters
+        .symbol
+        .as_deref()
+        .is_some_and(|value| !value.trim().is_empty())
+        || filters
+            .target
+            .as_deref()
+            .is_some_and(|value| !value.trim().is_empty());
+    let group_scoped = filters
+        .group
+        .as_deref()
+        .is_some_and(|value| !value.trim().is_empty());
     let (backends, side) = resolve_option_backends(app, filters).await?;
     let groups = ledger_contract_groups(backends)?;
     let mut rows = Vec::new();
     for (backend, contracts) in groups {
         let options = backend.options_required()?;
+        let contract_ids = if scoped_single {
+            contracts
+        } else {
+            let specs = options.client().contracts().await.map_err(ledger_error)?;
+            history_contract_scope(&specs, &contracts, filters.expiry_ts, group_scoped)
+        };
         let mut page = options
-            .orders_filtered(user, open_only, Some(&contracts), side, before, limit)
+            .orders_filtered(user, open_only, Some(&contract_ids), side, before, limit)
             .await?;
         rows.append(&mut page);
     }
@@ -548,6 +628,98 @@ pub struct OptionsPending {
     pub held: Fixed,
     pub status_url: String,
     pub message: String,
+}
+
+#[get("/options/v1/contracts")]
+pub async fn contracts_handler(app: Data<DemoApp>, query: Query<ContractsQuery>) -> HttpResponse {
+    let filters = CancelFilters {
+        target: query.target.clone(),
+        symbol: query.symbol.clone(),
+        underlying: query.underlying.clone(),
+        ..Default::default()
+    };
+    match retained_option_contracts(&app, &filters).await {
+        Ok(rows) => HttpResponse::Ok().json(rows),
+        Err(error) => api_error(error),
+    }
+}
+
+async fn retained_option_contracts(
+    app: &DemoApp,
+    filters: &CancelFilters,
+) -> Result<Vec<serde_json::Value>, ApiError> {
+    let scoped_single = filters
+        .symbol
+        .as_deref()
+        .is_some_and(|value| !value.trim().is_empty())
+        || filters
+            .target
+            .as_deref()
+            .is_some_and(|value| !value.trim().is_empty());
+    let (backends, _) = resolve_option_backends(app, filters).await?;
+    let mut by_ledger: Vec<(String, Vec<std::sync::Arc<EngineBackend>>)> = Vec::new();
+    for backend in backends {
+        let Some(options) = backend.options() else {
+            continue;
+        };
+        let addr = options.ledger_addr().to_string();
+        if let Some((_, group)) = by_ledger.iter_mut().find(|(key, _)| *key == addr) {
+            group.push(backend);
+        } else {
+            by_ledger.push((addr, vec![backend]));
+        }
+    }
+    let mut rows = std::collections::BTreeMap::<u32, serde_json::Value>::new();
+    for (_, group) in by_ledger {
+        let Some(first) = group.first() else { continue };
+        let options = first.options_required()?;
+        let specs = options.client().contracts().await.map_err(ledger_error)?;
+        let matched: Vec<u32> = group
+            .iter()
+            .filter_map(|backend| backend.options().map(|options| options.contract_id()))
+            .collect();
+        let scope: BTreeSet<u32> = if scoped_single {
+            matched.into_iter().collect()
+        } else {
+            history_contract_scope(&specs, &matched, None, false)
+                .into_iter()
+                .collect()
+        };
+        let mut underlying_by_id: HashMap<u32, String> = HashMap::new();
+        for backend in &group {
+            if let Some(options) = backend.options() {
+                let contract_id = options.contract_id();
+                if let Some(spec) = specs.iter().find(|spec| spec.contract_id == contract_id) {
+                    underlying_by_id
+                        .entry(spec.underlying_id)
+                        .or_insert_with(|| backend.options_underlying().to_string());
+                }
+            }
+        }
+        for spec in &specs {
+            if !scope.contains(&spec.contract_id) {
+                continue;
+            }
+            let underlying = underlying_by_id
+                .get(&spec.underlying_id)
+                .map(String::as_str)
+                .or_else(|| {
+                    group
+                        .iter()
+                        .find(|backend| {
+                            backend
+                                .options()
+                                .is_some_and(|options| options.contract_id() == spec.contract_id)
+                        })
+                        .map(|backend| backend.options_underlying())
+                })
+                .or(filters.underlying.as_deref())
+                .unwrap_or("");
+            rows.entry(spec.contract_id)
+                .or_insert_with(|| historical_contract_json(underlying, spec));
+        }
+    }
+    Ok(rows.into_values().collect())
 }
 
 #[get("/options/v1/contract")]
@@ -1363,6 +1535,43 @@ fn merge_identity(value: &mut serde_json::Value, identity: &serde_json::Value) {
     }
 }
 
+fn historical_contract_json(underlying: &str, spec: &OptionContractSpec) -> serde_json::Value {
+    serde_json::json!({
+        "contractId": spec.contract_id,
+        "target": spec.target,
+        "symbolId": spec.symbol_id,
+        "symbol": option_api_symbol(underlying, spec),
+        "underlying": crate::options_flow::api_underlying(underlying),
+        "underlyingCode": underlying_base(underlying),
+        "underlyingId": spec.underlying_id,
+        "strike": spec.strike,
+        "strikePrice": spec.strike,
+        "right": spec.right.as_str(),
+        "side": match spec.right {
+            OptionRight::Call => "CALL",
+            OptionRight::Put => "PUT",
+        },
+        "expiryTs": spec.expiry_ts,
+        "expiryDate": spec.expiry_ts,
+        "lastTradeTs": spec.last_trade_ts,
+        "settlementTs": spec.settlement_ts,
+        "multiplier": spec.contract_multiplier,
+        "priceDecimals": price_scale(spec.price_tick) as u8,
+        "priceTick": spec.price_tick,
+        "quantityDecimals": quantity_scale(spec.qty_step) as u8,
+        "quantityStep": spec.qty_step,
+        "qtyStep": spec.qty_step,
+        "status": spec.status.as_str(),
+        "autoExercise": spec.auto_exercise,
+        "priceBandBps": spec.price_band_bps,
+        "maxLeverage": spec.max_leverage,
+        "makerFeeRate": spec.maker_fee_rate,
+        "takerFeeRate": spec.taker_fee_rate,
+        "settlementAsset": spec.settlement_asset,
+        "quoteAsset": spec.quote_asset,
+    })
+}
+
 fn contract_json(backend: &EngineBackend, spec: &OptionContractSpec) -> serde_json::Value {
     let mut value = serde_json::json!({
         "contractId": spec.contract_id,
@@ -1655,6 +1864,12 @@ pub(crate) async fn mark_json(backend: &EngineBackend) -> Result<serde_json::Val
         "healthy": pricer_mark
             .as_ref()
             .map_or_else(|| checkpoint.as_ref().is_some_and(|checkpoint| checkpoint.underlying_price > Fixed::ZERO), |snapshot| snapshot.healthy),
+        "degraded": pricer_mark
+            .as_ref()
+            .is_some_and(|snapshot| snapshot.degraded || !snapshot.healthy),
+        "sourceError": pricer_mark
+            .as_ref()
+            .and_then(|snapshot| snapshot.source_error.clone()),
         "tsMs": now_ms(),
     });
     merge_identity(&mut value, &option_identity_fields(backend, &spec));
@@ -2047,6 +2262,36 @@ mod tests {
             settlement_fee_rate: Fixed::ZERO,
             insurance_pool: 1,
         }
+    }
+
+    #[test]
+    fn history_contract_scope_includes_retired_same_underlying_contracts() {
+        let mut first = spec();
+        first.contract_id = 1;
+        first.underlying_id = 11;
+        first.expiry_ts = 100;
+        let mut second = spec();
+        second.contract_id = 2;
+        second.underlying_id = 11;
+        second.expiry_ts = 200;
+        let mut other = spec();
+        other.contract_id = 3;
+        other.underlying_id = 22;
+        other.expiry_ts = 100;
+        let specs = vec![first, second, other];
+        // No target for contract 1 remains: matching contract 2 on the same
+        // underlying still reaches the retired contract's retained orders.
+        assert_eq!(
+            history_contract_scope(&specs, &[2], None, false),
+            vec![1, 2]
+        );
+        assert_eq!(
+            history_contract_scope(&specs, &[2], Some(100), false),
+            vec![1]
+        );
+        assert_eq!(history_contract_scope(&specs, &[2], None, true), vec![2]);
+        assert_eq!(history_contract_scope(&specs, &[3], None, false), vec![3]);
+        assert!(history_contract_scope(&specs, &[], None, false).is_empty());
     }
 
     #[test]

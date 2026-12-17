@@ -3010,29 +3010,33 @@ pub async fn exercise_record(
         .into_iter()
         .map(|spec| (spec.contract_id, spec))
         .collect();
-    let mut targets: HashMap<
+    // Resolve retired contracts' underlying from any active target on the
+    // same underlying so old exercise history keeps its symbol/quote asset.
+    let mut underlying_backends: HashMap<
         u32,
-        (
-            std::sync::Arc<crate::state::EngineBackend>,
-            OptionContractSpec,
-        ),
+        (std::sync::Arc<crate::state::EngineBackend>, String),
     > = HashMap::new();
     for backend in app.targets() {
         let Some(options) = backend.options() else {
             continue;
         };
         let contract = options.contract_id();
-        if let Some(spec) = contract_map.get(&contract).cloned() {
-            targets.entry(contract).or_insert((backend.clone(), spec));
+        if let Some(spec) = contract_map.get(&contract) {
+            underlying_backends
+                .entry(spec.underlying_id)
+                .or_insert_with(|| (backend.clone(), backend.options_underlying().to_string()));
         }
     }
     let mut settlement_times: HashMap<u32, u64> = HashMap::new();
     let mut selected: Vec<(u64, u64, u32, serde_json::Value)> = Vec::new();
     for record in settlements {
-        let Some((backend, spec)) = targets.get(&record.contract) else {
+        let Some(spec) = contract_map.get(&record.contract) else {
             continue;
         };
-        let symbol = option_api_symbol(backend.options_underlying(), spec);
+        let Some((backend, underlying)) = underlying_backends.get(&spec.underlying_id) else {
+            continue;
+        };
+        let symbol = option_api_symbol(underlying, spec);
         if wanted_symbol
             .as_deref()
             .is_some_and(|wanted| !wanted.eq_ignore_ascii_case(&symbol))

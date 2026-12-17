@@ -851,11 +851,10 @@ data:
   `SymbolDeployment.spec.placement`. The operator validates uniqueness and rejects a deployment
   with no slot/port. Slots are not reused while the old symbol's data is retained.
 - A shard with no bound `SymbolDeployment` is a **reserved shard**. It owns its four pods'
-  capacity, port range, image and storage settings. In containers mode it renders only the derived
-  ConfigMap, PDB and NetworkPolicy; the Services, leader Service and StatefulSet materialize when
-  the first deployment is bound. In supervisor mode it also renders the supervisor StatefulSet
-  with an empty `processes.json`, so the pods are pre-warmed and the first placement starts a
-  child without recreating a pod.
+  capacity, port range, image and storage settings. In both containers and supervisor mode it
+  renders only the derived ConfigMap, PDB and NetworkPolicy; Services, the StatefulSet, pods and
+  PVCs materialize when the first deployment is bound. No idle supervisor pods or PVCs are
+  pre-warmed, and a reserved shard that is dropped reports no `pvcs` and emits no retention step.
 - **Zero-impact additions.** A pod's container list is immutable. Adding a container in
   containers mode therefore requires recreating every pod in the shard, which restarts every
   engine one voter at a time. That is quorum-safe and the PVC retains data, but it is not a
@@ -1592,10 +1591,11 @@ metadata or the release catalog, not from the tag.
 The **upgrade** tab's **Target image** dropdown is populated by read-only
 `GET /api/v1/images?shard=<name>`, which merges the images Kubernetes nodes already cache
 (`Node.status.images`) with the images running engine pods use, and marks the shard's configured
-(`current`) and actually running (`runningHere`) image. The manager needs `nodes`/`pods` `get,list`
-(see `deploy/rbac.yaml`); it never mutates workloads. A failed cluster listing returns the catalog
-references plus a `warning`, and an image not present in the cache can still be typed into the
-reference field.
+(`current`) and actually running (`runningHere`) image. The manager needs `nodes`/`pods` plus
+`apps/deployments` `get,list` (see `deploy/rbac.yaml`); it never mutates workloads. The same
+read-only pods/Deployments feed live plan observations and probes. A failed cluster listing falls
+back to catalog references/CR status plus a warning, and an image not present in the cache can
+still be typed into the reference field.
 
 Stop-the-world procedure:
 
@@ -1647,20 +1647,30 @@ Details:
   up. Test restores monthly and alert when the last drill is stale.
 - The reference scheduled path (`deploy/backup.yaml`) runs a daily bundle/drill/sign/upload with
   `rclone`, prunes objects by retention and fails when the newest bundle or signed drill is stale;
-  an hourly status CronJob repeats the check independently. `restore --drill --attest-key/
-  --attest-out` writes HMAC-SHA256 `<bundle-id>.drill.json` + `.drill.sig` records, and
-  `backup-status` verifies the signature, shard/namespace, checksums and age limits.
+  an hourly status CronJob repeats the check independently. `BACKUP_SHARD` names the target and
+  `BACKUP_KIND` selects `shard`, `ledger`, `perp-ledger` or `option-ledger`, so the same template
+  covers ledger cells. `restore --drill --attest-key/ --attest-out` writes HMAC-SHA256
+  `<bundle-id>.drill.json` + `.drill.sig` records, and `backup-status` verifies the signature,
+  target/namespace, checksums and age limits.
   `deploy/backup-alerts.yaml` provides the matching failed/stale alerts. The manifest defaults to
   `BACKUP_MODE: crd-only` until a CSI snapshot driver is available. Object storage holds the
   checksummed bundle and signed drill records, not the CSI snapshot data; cross-cluster recovery
   still relies on the storage backend's snapshot replication until a logical exporter exists.
 - Both Jobs republish the verified result into the `match-backup-status` ConfigMap
-  (`data[<shard>]`), and the manager serves it at `GET /api/v1/backup-status?shard=<name>` for the
-  shard **backup** tab: newest bundle/age/checksum, signed drill kind/age/signer, limits and stale
-  reasons. The shard detail's upgrade gate uses the same record for `lastBackupAt`, so the
+  (`data[<target>]`), and the manager serves it at
+  `GET /api/v1/backup-status?kind=<shard|ledger|perp-ledger|option-ledger>&name=<target>`
+  (legacy `?shard=<name>` accepted). The shard **backup** tab and the spot/perpetual/options
+  **Backup** columns + details modal show newest bundle/age/checksum, signed drill
+  kind/age/signer, limits and stale reasons for every target. The modal also links to the
+  read-only `/api/v1/backup/runbook` (`?doc=recovery` for `docs/RAFT_BACKUP_RESTORE.md`) and
+  prints copyable backup/verify/drill/status CLI commands; the manager does not trigger backup
+  Jobs. The shard detail's upgrade gate uses the same record for `lastBackupAt`, so the
   "backup newer than 24 hours" requirement reflects the last real verified bundle. Offline/demo
-  backends keep the simulated timestamp. Labs without object storage run
-  `scripts/backup-local-lab.sh`, which points `RCLONE_REMOTE` at a shared PVC.
+  backends return `not-configured` with an explicit quickstart warning: the quickstart overlay
+  deliberately renders no backup CronJobs or status ConfigMap. Stateless market-data /
+  order-system / terminal services have no per-PVC backup target; their CRDs are included in
+  every catalog bundle. Labs without object storage run `scripts/backup-local-lab.sh`, which
+  points `RCLONE_REMOTE` at a shared PVC.
 - Cap snapshot concurrency (one or two processes at a time) so a large cold symbol cannot stall
   the shard. The CLI snapshots a shard as one group or one claim per PVC; a per-process scheduler
   remains an operator follow-up.
@@ -1848,8 +1858,10 @@ Recommendation: **Rust + Axum** (same language as the engine), **kube-rs** for t
 approvals/audit/operations and read models, **OpenAPI** for the typed client, and **SSE/WebSocket**
 for live status. Deploy 2–3 replicas behind a Service; writes use a PostgreSQL advisory lock or a
 Kubernetes `Lease` so only one replica performs a mutation at a time. Reads can be served by all.
-Postgres is not required: the live reference manager runs with no database and keeps audit in
-memory. Never open an etcd client and never put engine WAL/snapshot, order-book, match-event or
+Postgres is not required: the live reference manager runs with no database. Its implemented audit
+store is a local append-only JSONL file (`--audit-log`, `/data/audit.jsonl` on a manager PVC),
+fsynced per mutation and loaded on startup; without the flag (CLI demos/tests) audit is in memory
+only. Never open an etcd client and never put engine WAL/snapshot, order-book, match-event or
 market-data payloads in etcd.
 
 The manager does not proxy trading traffic. It is a control plane only.
@@ -1860,7 +1872,7 @@ The manager does not proxy trading traffic. It is a control plane only.
 |---|---|
 | `TradingSymbol`, `SymbolShard`, `SymbolDeployment`, `SymbolRoute`, `Cell` | CRDs through the Kubernetes API server (etcd underneath) |
 | Status, conditions, leader address | CRD `/status` subresource; rate-limit updates |
-| Approvals/audit/operations/read models | Postgres, object storage or an append-only log — not etcd |
+| Approvals/audit/operations/read models | Append-only JSONL audit file on a PVC in the reference manager (`--audit-log`); Postgres/object storage or an external append-only log for multi-replica/HA deployments — never etcd |
 | Engine WAL/snapshot/order book/events/market data | Engine PVC and feed — never etcd |
 
 The manager writes compact CRs and rebuilds its cache from informers. It must not use a direct etcd
@@ -1886,17 +1898,36 @@ the no-direct-etcd rule) are in [`CONTRACT_BILLBOARD.md`](./CONTRACT_BILLBOARD.m
   `/metrics`, `/events/status` and all admin actions are on a separate internal listener or
   namespace and are never routed from the public edge.
 - The manager's engine-console proxy (`/api/v1/shards/{shard}/processes/{symbol}/pods/{pod}/console/`)
-  is an operator-only path. It forwards only the console assets, its JSON APIs and the five guarded
-  console actions; it never exposes `/init`, `/write`, `/read`, `/change-membership` or Raft RPCs.
-  It must sit behind the same OIDC/RBAC and CSRF protection as the rest of the manager and never on
-  the public trading edge.
+  and ledger console proxies (`/api/v1/{ledger-services,perp-ledger-services,option-ledger-services}/{name}/console/*`)
+  are operator-only paths. They forward only the console assets and API/action paths in the proxy
+  allowlist; engine consoles never expose `/init`, `/write`, `/read`, `/change-membership` or Raft
+  RPCs. Console URLs in HTML/JS responses are rewritten onto the proxy prefix (all quote forms and
+  relative `api/…` fetches). They must sit behind the same OIDC/RBAC and CSRF protection as the
+  rest of the manager and never on the public trading edge.
 - The operator uses a Kubernetes `Lease` for leader election, so two replicas never reconcile the
   same shard. The manager uses a PostgreSQL advisory lock for its own writes. Both stamp the
   cell's `clusterId` on every object, metric and audit row to prevent cross-cell confusion.
 - The manager's Kubernetes service account can CRUD only the match-engine CRDs and read
   pods/services/events in registered namespaces. It cannot create arbitrary pods or secrets.
-- Every mutation writes an audit row: actor, request ID, shard/symbol, before/after diff, reason,
-  approval ID and operation ID.
+- Every mutation writes an audit row: actor, request ID, shard/symbol (or service/ledger target),
+  before/after entity snapshots and field-level diff, reason, approval ID and operation ID. The
+  reference manager records trusted attribution headers (`X-Actor`/`X-Forwarded-User`/
+  `X-Auth-Request-User`, `X-Audit-Reason`, `X-Operation-ID`, `X-Approval-ID`), falls back to
+  `api`/`demo` without them, includes no-op mutations as `unchanged`, and audits forwarded non-GET
+  engine/ledger console proxy actions (including upstream errors) with request/response
+  payloads. OIDC/RBAC (#61a) remains the gate that turns these trusted headers into verified
+  identity.
+- Destructive/active-changing actions use one guarded-action dialog in the reference GUI: target,
+  action, impact, current→target diff, typed resource-name confirmation, optional reason/approval
+  ID (forwarded as `X-Audit-Reason`/`X-Approval-ID`), plus action-specific image picker, release,
+  voter-count or rolling-restart inputs. No native browser `prompt`/`confirm` remains. Server-side
+  guards back the UI: `POST /api/v1/shards/{name}/simulate` returns `409 simulate_live_mode` when
+  the manager uses live CRDs (the GUI hides **Apply simulated status**); deleting an
+  `OptionLedgerService` requires typed confirmation (`?confirm=<name>` or `X-Confirm-Name`),
+  `spec.paused=true` (voters/workers scaled to zero), no referencing `OrderSystem` options target,
+  and either a fresh verified backup status or `?acknowledgeBackup=true`; pause/resume endpoints
+  update the pending state; spot/perp ledgers and terminals expose previous-image
+  `POST .../rollback` alongside option-ledger/market-data rollback (reversible image swap).
 
 ### 8.3 API sketch
 
@@ -1936,7 +1967,13 @@ GET    /api/v1/order-systems/{name}
 GET    /api/v1/order-systems/{name}/manifests
 POST   /api/v1/order-systems/{name}/upgrade
 POST   /api/v1/dry-run                     validate, place, render manifests, no apply
-GET    /api/v1/audit?actor=&shard=&symbol=&from=&to=
+GET    /api/v1/audit?actor=&action=&target=&q=&requestId=&operationId=&approvalId=&from=&to=&limit=&offset=
+GET    /api/v1/audit/export?format=csv|jsonl|json  same filters; CSV default
+POST   /api/v1/ledger-services/{name}/rollback
+POST   /api/v1/perp-ledger-services/{name}/rollback
+POST   /api/v1/option-ledger-services/{name}/pause|resume
+DELETE /api/v1/option-ledger-services/{name}?confirm={name}&acknowledgeBackup=true
+POST   /api/v1/trading-terminals/{name}/rollback
 GET    /api/v1/stream                      SSE: shard/symbol status, operations, alerts
 GET    /api/v1/health, /metrics
 ```
@@ -1950,10 +1987,11 @@ defaults to a read-only plan unless `--apply-crds` or `--restore-volumes` is pas
 The reference demo implements the local workflow subset: `POST /api/v1/shards`,
 `POST /api/v1/shards/{shard}/drop`, `POST /api/v1/symbols`,
 `POST /api/v1/symbols/{symbol}/migrate`, `POST /api/v1/symbols/{symbol}/shutdown`,
-`POST /api/v1/symbols/{symbol}/start`, the market-data service lifecycle and the order-system
-lifecycle (create, detail, manifests, image upgrade and per-shard WebUI links). It
-resolves the namespace from the cell/shard and does not implement approvals, pagination,
-operations or a Kubernetes client.
+`POST /api/v1/symbols/{symbol}/start`, the market-data service lifecycle, the order-system
+lifecycle (create, detail, manifests, image upgrade and per-shard WebUI links), live
+observation-backed plans and `POST /api/v1/dry-run`. It resolves the namespace from the
+cell/shard; the manager reads pods/Deployments and backup status read-only for observations and
+does not implement approvals, operations tracking or direct writes to Kubernetes workloads.
 
 ### 8.4 GUI
 
@@ -2020,8 +2058,15 @@ Before creating a shard or placing a symbol, the manager validates:
 - Networking: gateway route slot, DNS name length, port assignment (Raft is always `httpPort+1000`).
 - Policy: tenant quota, maintenance window, approval requirement, blast-radius class.
 
-`POST /dry-run` renders the CRs and manifests and returns a diff plus a capacity report. The GUI
-shows the diff before apply.
+`POST /api/v1/dry-run` is implemented read-only: it validates the candidate change against a
+catalog clone, renders the affected CRs/manifests, returns field-level `catalogDiff` and
+`manifestDiff` entries plus `beforeSpec`/`afterSpec`/`rendered` and a per-pod `capacity` report,
+and for shard/market-data targets includes the post-change live reconcile plan. It never writes
+CRDs, applies objects or records an audit row. The GUI shows the diff before apply; shard and
+market-data plan endpoints default to live observations (pods/leaders/config/image, engine
+probes, `/ready` feed status and backup timestamp) while synthetic scenarios remain an explicit
+secondary simulator. Market-data plans count observed dynamic discovery symbols rather than only
+static feed groups.
 
 ### 8.6 GitOps and audit
 
@@ -2038,6 +2083,25 @@ in the structured `manager request` log (with method, path, status and latency),
 ledger console proxies. Audit rows written outside an HTTP request (`seed`, operator-side catalog
 updates) use `system`. The GUI prints a short ID beside each audit row and includes the ID in error
 toasts.
+
+**Implemented audit store and contract.** The reference manager has an append-only JSONL audit log
+(`--audit-log`, `CONTROL_PLANE_AUDIT_LOG`) mounted on a `1Gi` PVC in the bundled deployments. Each
+mutation appends its new rows under the store mutation mutex and `fsync`s before returning; startup
+replays complete rows, truncates only an incomplete trailing line and fails closed on a malformed
+mid-file row. The JSON demo catalog keeps its own audit array as a fallback/history source and the
+loader merges both by ID. Rows carry `id`, `at`/`atMs`, `actor`, `source` (`manager`/`console`/
+`system`), `action`, `target`, `detail`, `requestId`, `reason`, `operationId`, `approvalId`,
+`before`, `after` and a structured `diff` (`added`/`removed`/`changed` entities with field paths).
+Manager mutations get the diff automatically from the pre/post catalog; every mutating API
+handler (shards, symbols, market-data, order systems, spot/perp/options ledgers, terminals,
+bundles and lifecycle no-ops) emits an action row, and `Store::mutate` adds a `mutate-catalog`
+fallback row if a future handler forgets. Non-GET console proxy calls (engine/spot/perp/options)
+emit `console-*` rows with the remote request/response payload and status. `GET /api/v1/audit`
+filters by actor/action/target/free-text/request/operation/approval/time with `limit` (1–500) and
+`offset` pagination plus `total`/`hasMore`/`nextOffset`/`persistent`; `/api/v1/audit/export`
+supports filtered CSV, JSONL and JSON. The GUI has a dedicated **audit** view with the same
+filters, paging, diff detail and export links. Single-writer assumption: one manager replica;
+multi-replica serialization/rotation/shipping remains part of #61n/#61p.
 
 ## 9. Scaling to thousands of symbols
 

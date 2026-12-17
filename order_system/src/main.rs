@@ -7,7 +7,9 @@ mod error;
 mod event_hub;
 mod exchange_api;
 mod freeze;
+mod health;
 mod ledger_flow;
+mod load_shed;
 mod market_data_api;
 mod metrics;
 mod options_api;
@@ -41,6 +43,7 @@ use std::time::Duration;
 use actix_web::App;
 use actix_web::HttpServer;
 use actix_web::middleware::Logger;
+use actix_web::middleware::from_fn;
 use actix_web::web;
 use clap::Parser;
 
@@ -62,6 +65,27 @@ struct Opt {
     /// CPU-limited pod pin this to the limit to avoid oversubscription.
     #[arg(long, env = "ORDER_SYSTEM_WORKERS", default_value_t = 0)]
     workers: usize,
+
+    /// Dedicated health/readiness listener (for example `0.0.0.0:24301`).
+    /// Serves `/health` and `/ready` from an isolated thread so kubelet probes
+    /// never wait behind API handlers, event hubs or target reloads. When
+    /// unset the main listener still serves both probes.
+    #[arg(long, env = "ORDER_HEALTH_ADDR")]
+    health_addr: Option<String>,
+
+    /// Main HTTP listener TCP backlog.
+    #[arg(long, env = "ORDER_BACKLOG", default_value_t = 4096)]
+    backlog: u32,
+
+    /// Maximum concurrent non-probe requests before shedding with a retryable
+    /// `503 overloaded`; `/health`, `/ready` and `/metrics` are exempt. `0`
+    /// disables shedding.
+    #[arg(
+        long,
+        env = "ORDER_MAX_INFLIGHT_REQUESTS",
+        default_value_t = load_shed::DEFAULT_MAX_INFLIGHT_REQUESTS
+    )]
+    max_inflight_requests: usize,
 
     /// JSON file with one target per engine/symbol. When omitted, the legacy
     /// --engine/--perp-engine flags build `spot` and `perpetual` targets.
@@ -468,6 +492,23 @@ async fn main() -> anyhow::Result<()> {
         order_entry,
         Duration::from_millis(opt.order_wait_ms),
     ));
+    {
+        let phase_app = app.clone();
+        tokio::spawn(async move {
+            phase_app.run_phase_refresher().await;
+        });
+    }
+    let health_server = opt
+        .health_addr
+        .as_deref()
+        .map(|addr| health::HealthServer::start(addr, app.health_state()))
+        .transpose()?;
+    if let Some(server) = &health_server {
+        println!(
+            "order system: isolated health listener http://{}/health /ready",
+            server.local_addr()
+        );
+    }
     if let Some(path) = opt.options_targets.clone() {
         let app = app.clone();
         let static_targets = static_targets.clone();
@@ -598,6 +639,7 @@ async fn main() -> anyhow::Result<()> {
     let event_hub: web::Data<event_hub::EventHub> =
         web::Data::from(event_hub::EventHub::new(app.clone(), Some(asset_hub_arc)));
     let api_state = web::Data::new(api_state);
+    let load_shed = web::Data::from(load_shed::LoadShed::new(opt.max_inflight_requests));
     // One private ledger feed per BFF replica. The feed starts only when an
     // options target is configured; the REST/poll paths are unchanged.
     let private_state = options_private::OptionsPrivateState::start(
@@ -610,6 +652,8 @@ async fn main() -> anyhow::Result<()> {
     let builder = HttpServer::new(move || {
         App::new()
             .wrap(Logger::default())
+            .wrap(from_fn(load_shed::load_shed_middleware))
+            .app_data(load_shed.clone())
             .app_data(app.clone())
             .app_data(asset_hub.clone())
             .app_data(event_hub.clone())
@@ -690,6 +734,7 @@ async fn main() -> anyhow::Result<()> {
             .service(market_data_api::perp_funding_rate)
             .service(market_data_api::perp_open_interest)
             .service(options_api::contract_handler)
+            .service(options_api::contracts_handler)
             .service(options_api::chain_handler)
             .service(options_api::mark_handler)
             .service(options_api::orders_handler)
@@ -754,12 +799,13 @@ async fn main() -> anyhow::Result<()> {
     } else {
         builder
     };
-    let server = builder.bind(&opt.addr)?;
+    let server = builder.backlog(opt.backlog.max(1_024)).bind(&opt.addr)?;
 
     println!(
         "demo order desk: http://{}/demo/ (all users; targets {}; legacy spot engine {})",
         opt.addr, target_summary, opt.engine
     );
+    let _health_server = health_server;
     server.run().await?;
     Ok(())
 }

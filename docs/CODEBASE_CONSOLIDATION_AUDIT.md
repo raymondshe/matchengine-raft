@@ -10,6 +10,14 @@ review and crate-extraction proposal. This report refreshes its measurements for
 eight-crate repository and adds the larger generated/asset, manifest, docs, script and dead-code
 findings. [`PROJECT_STRUCTURE.md`](./PROJECT_STRUCTURE.md) describes the crate layout.
 
+> **Status (2026-12-17):** partly executed since the audit. `matchengine-service` and
+> `matchengine-ledger-kit` now live in `shared/` (#4/#5 first slices), the non-adopted
+> `level_book`/`sorted_book` benches were removed (#7), and several superseded design/review docs
+> were condensed or removed (#8). Remaining priorities: Archify export deduplication (#1), root
+> Cargo workspace/lockfile (#2), fixture generation (#3), generic ledger layers (#6), testkit
+> adoption (#9), script/frontend dedup (#10) and the remaining docs consolidation. Measurements
+> below are the 2026-12-16 baseline.
+
 ## 1. Executive summary
 
 The ">500k lines" impression is real but mostly not handwritten production logic. A raw

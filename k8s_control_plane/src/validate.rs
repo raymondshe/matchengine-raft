@@ -1119,6 +1119,12 @@ fn validate_order_systems(catalog: &Catalog, report: &mut Report) {
                 object,
                 "port must be greater than zero",
             );
+        } else if system.spec.port == u16::MAX {
+            report.error(
+                "order_system_port",
+                object,
+                "port must be below 65535 so the dedicated health port (port + 1) is valid",
+            );
         } else if let Some(previous) =
             ports.insert((system.namespace.as_str(), system.spec.port), object)
         {

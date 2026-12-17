@@ -8,6 +8,10 @@ import {
   resolveOptionFeedSymbol,
   type OptionFeedIdentity,
 } from "../src/lib/optionsMarket";
+import {
+  parseOptionMarkFrame,
+  parseOptionOpenInterestFrame,
+} from "../src/lib/optionMarkStream";
 import type { DeskTarget, SymbolInfo } from "../src/lib/types";
 
 const DEC25 = 1_798_156_800_000;
@@ -158,4 +162,108 @@ test("optionFeedIdentity uses the ledger contract id and target terms", () => {
     right: "call",
     underlying: "QQQ",
   });
+});
+
+test("option mark frames normalize both the singular and batch payloads", () => {
+  const single = parseOptionMarkFrame({
+    e: "optionMarkPrice",
+    E: 1_000,
+    s: "qqq-261225-640-c",
+    contract: 9,
+    mp: "11.25",
+    i: "640.5",
+    u: "QQQ",
+    iv: "0.25",
+    bo: "11.20",
+    ao: "11.30",
+    bidIv: "0.24",
+    askIv: "0.26",
+    delta: "0.55",
+    last: "11.1",
+    volume: "4",
+    im: "4100",
+    mm: "3100",
+    h: true,
+  });
+  assert.ok(single);
+  assert.equal(single?.index, "640.5");
+  assert.equal(single?.ticks.length, 1);
+  assert.equal(single?.ticks[0].contract, 9);
+  assert.equal(single?.ticks[0].hasBbo, true);
+  assert.equal(single?.ticks[0].bid, "11.20");
+  assert.equal(single?.ticks[0].ask, "11.30");
+
+  const batch = parseOptionMarkFrame({
+    e: "optionMarkPriceBatch",
+    E: 2_000,
+    i: "641",
+    u: "QQQ",
+    epoch: 7,
+    h: false,
+    reason: "stale_mark",
+    marks: [
+      {
+        s: "qqq-261225-640-c",
+        contract: 9,
+        mp: "12",
+        iv: "0.3",
+        bo: "0",
+        ao: "0",
+        delta: "0.6",
+      },
+      {
+        s: "qqq-261225-650-c",
+        contract: 11,
+        mp: "8",
+        iv: "0.32",
+        delta: "0.4",
+      },
+    ],
+  });
+  assert.ok(batch);
+  assert.equal(batch?.ticks.length, 2);
+  assert.equal(batch?.healthy, false);
+  assert.equal(batch?.reason, "stale_mark");
+  assert.equal(batch?.ticks[0].contract, 9);
+  assert.equal(batch?.ticks[0].bid, null);
+  assert.equal(batch?.ticks[0].ask, null);
+  assert.equal(batch?.ticks[0].hasBbo, true);
+  assert.equal(batch?.ticks[0].tsMs, 2_000);
+  assert.equal(batch?.ticks[1].contract, 11);
+  assert.equal(batch?.ticks[1].hasBbo, false);
+  assert.equal(parseOptionMarkFrame({ e: "depthUpdate" }), null);
+});
+
+test("option open-interest frames normalize our payload and Binance aliases", () => {
+  assert.deepEqual(
+    parseOptionOpenInterestFrame({
+      e: "optionOpenInterest",
+      s: "QQQ-261225-640-C",
+      expiration: "261225",
+      sumOpenInterest: "12",
+      sumOpenInterestUsd: "7560",
+    }),
+    {
+      symbol: "QQQ-261225-640-C",
+      openInterest: "12",
+      openInterestUsd: "7560",
+      expiration: "261225",
+    },
+  );
+  assert.deepEqual(
+    parseOptionOpenInterestFrame({
+      e: "openInterest",
+      s: "qqq-261225-650-c",
+      o: "9",
+      h: "5000",
+    }),
+    {
+      symbol: "QQQ-261225-650-C",
+      openInterest: "9",
+      openInterestUsd: "5000",
+      expiration: "261225",
+    },
+  );
+  assert.equal(parseOptionOpenInterestFrame({ e: "optionOpenInterest", s: "X" }), null);
+  assert.equal(parseOptionOpenInterestFrame({ e: "trade", s: "X", o: "1" }), null);
 });

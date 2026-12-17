@@ -87,7 +87,11 @@ engines; an explicit `DEMO_PAIR_DATA_DIR` is reused rather than wiped.
 Open <http://127.0.0.1:24400/demo/>.
 
 The minimal OrbStack quickstart (`./scripts/quickstart-orbstack.sh`) publishes this BFF's
-demo UI at `http://127.0.0.1:18081/demo/` through the shared ingress front door.
+demo UI at `http://127.0.0.1:18081/demo/` through the shared ingress front door. The quickstart
+`OrderSystem` allows up to three replicas (`autoscaling.maxReplicas: 3`, CPU request `100m`),
+and `python3 scripts/order-system-soak.py --base-url http://127.0.0.1:18081 --health-url
+http://127.0.0.1:24301 --sockets 148 --duration 30` soaks 148 private sockets across all targets
+while probing `/health` and `/ready` and loading the catalog (port-forward `24301:24301` first).
 
 For the complete laptop spot+perp stack (both ledgers, engines, market data, terminal and the
 spot/perp simulators), see
@@ -124,6 +128,17 @@ Open <http://127.0.0.1:24300/demo/>: the tabs cover the order ticket, the full o
   `REJECTED`, and `/api/v1/*`/`/options/v1/*` keep the legacy `error` wrapper alongside the
   shared top-level fields.
 - `--addr`: demo WebUI/BFF address.
+- `--health-addr <addr>`: optional dedicated health/readiness listener (for example
+  `0.0.0.0:24301`). It runs on its own OS thread and answers `/health` and `/ready` from atomics,
+  isolated from Actix workers, the private push hubs and the dynamic-target reloader; the main
+  listener keeps both routes for local compatibility. The operator renders it on `port + 1`
+  and exposes a `health` container/Service port for kubelet probes and port-forwarding.
+- `--workers <n>`: Actix worker threads (`0` = default). The operator pins `2..8` from the CPU
+  limit so a one-vCPU quota does not leave a single event loop for every API request and push hub.
+- `--backlog <n>`: main HTTP listener TCP backlog (default 4096; the Actix default is 1024).
+- `--max-inflight-requests <n>`: process-wide cap for concurrent non-probe requests (default
+  1024; `0` disables). Excess requests get a retryable `503` shared envelope with
+  `kind: "overloaded"` and `Retry-After: 1`; `/health`, `/ready` and `/metrics` are exempt.
 - `--targets <file>`: JSON file with one target per engine/symbol. Every instance serves every
   user and can select every target; Kubernetes load-balances across identical replicas.
 - `--engine`: HTTP/member address of the legacy Spot engine target; the gRPC port is derived as
@@ -204,7 +219,11 @@ contract when a target file omits it. All three `exchangeInfo` documents expose 
 identity and precision plus `tradingStatus` (`TRADING`/`CLOSE_ONLY`/`SETTLING`/`EXPIRED`/`HALTED`)
 and, for options, `expiryDate`/`lastTradeTs`/`settlementTs`/`cutoffTime` (from `optionsExpiryTs`/
 `optionsLastTradeTs`/`optionsSettlementTs`/`optionsCutoffTime`). `/eapi/v1/exchangeInfo`'s
-`targetId` is the internal target id, not the public contract symbol. The BFF overlays the
+`targetId` is the internal target id, not the public contract symbol. The phase overlay is refreshed in a
+background coalesced task (bounded concurrency, one shared lazy options-ledger client per ledger
+address across the whole chain), so `/api/v1/backends`, `/api/v1/state` and exchangeInfo never
+await a 146-contract ledger fan-out; per-target event watchers also run off the Actix worker
+runtime. `GET /ready` reads the atomic target count and returns immediately. The BFF overlays the
 replicated ledger close-only gate for spot, perp and options onto `phase`/`tradingStatus`; an
 option contract not trading (or past its last-trade cutoff) rejects new risk with `-2010`
 (`reason: contract_not_trading`). Native `/options/v1/chain` rows carry per-contract status,
@@ -472,12 +491,13 @@ Native reads and mutations:
 | Method/path | Purpose |
 |---|---|
 | `GET /options/v1/contract` | Contract terms, API symbol, tick/lot/status/leverage. |
+| `GET /options/v1/contracts` | Retained ledger contract metadata for historical order/exercise labels, including retired contracts absent from the live target catalog (`underlying=` required; `symbol=`/`target=` scopes one). |
 | `GET /options/v1/chain` | Pricer chain page with mark/IV/Greeks; falls back to the replicated contract/mark. |
 | `GET /options/v1/mark` | Mark, bid/ask IV, Greeks, stress IM/MM and price limits; the pre-existing ledger-only fallback also carries the risk checkpoint's underlying price/`underlyingTsMs` when no pricer is configured. |
 | `POST /options/v1/orders` | Durable premium/IM intent; `202` + status URL. |
 | `GET/DELETE /options/v1/orders/{id}` | Intent/engine-order projection and idempotent cancel. |
 | `POST /options/v1/orders/{id}/amend` | Ledger-side amend and hold delta. |
-| `GET /options/v1/orders` | Scoped user order history (`open=true` for open orders); `symbol`/`target`/`underlying`/`group`/`side`/`expiry_ts` filters intersect, `limit` is 1–512 and `before`/`cursor` page via `X-Options-Next-Before`/`X-Options-Has-More`. |
+| `GET /options/v1/orders` | Scoped user order history (`open=true` for open orders); `symbol`/`target`/`underlying`/`group`/`side`/`expiry_ts` filters intersect, `limit` is 1–512 and `before`/`cursor` page via `X-Options-Next-Before`/`X-Options-Has-More`. An `underlying=` query expands to every contract retained on that ledger for the underlying, including retired contracts whose target left the catalog. |
 | `DELETE /options/v1/orders` | Scoped mass cancel over `symbol`/`target`/`underlying`/`group`/`side`/`expiry_ts` (at least one filter), returning `{cancelled,pending,errors}` per-order outcomes. |
 | `POST /options/v1/orders/cancel-all` | Scoped mass cancel over the same query filters; `202` with the same outcome object. |
 | `GET /options/v1/state` | One contract's account/position context (compatibility and focused reads). |
@@ -526,7 +546,10 @@ keeps exact-once `after_log_index`/`after_ordinal` event backfill; normalized
 replay over a bounded per-user ring (`seq`/`fid` dedupe; `RESYNC` + `SNAPSHOT` when the cursor is
 out of range). Every desk and options private socket shares a per-replica limiter (default 8,192
 total, 16 per user; `429` per-user, `503` global, `1013` slow-consumer close), and `GET /metrics`
-exposes shared-poll/event-hub/subscriber/rejection gauges. The terminal keeps `/api/v1/assets`
+exposes shared-poll/event-hub/subscriber/rejection gauges plus `order_targets`,
+`order_health_ready`, `order_http_inflight_requests`, `order_http_peak_inflight_requests`,
+`order_http_max_inflight_requests`, `order_http_admitted_requests_total` and
+`order_http_shed_requests_total`. The terminal keeps `/api/v1/assets`
 plus `/api/v1/events` as fallbacks. The options add-margin panel and Transactions tab continue
 to use the same transfer record; the read is the `transfers` list in `GET /options/v1/state`.
 

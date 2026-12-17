@@ -1452,6 +1452,22 @@ impl CatalogStore for CrdCatalogStore {
             .await
             .map_err(|error| ApiError::internal(format!("read backup status: {error:#}")))
     }
+
+    async fn observe_shard(
+        &self,
+        catalog: &Catalog,
+        shard: &crate::model::SymbolShard,
+    ) -> Option<crate::observe::LiveObservation<crate::reconcile::ShardObservation>> {
+        Some(crate::observe::observe_shard(Some(&self.client), catalog, shard).await)
+    }
+
+    async fn observe_market_data(
+        &self,
+        catalog: &Catalog,
+        service: &crate::model::MarketDataService,
+    ) -> Option<crate::observe::LiveObservation<crate::reconcile::MarketDataObservation>> {
+        Some(crate::observe::observe_market_data(Some(&self.client), catalog, service).await)
+    }
 }
 
 fn apply_watch_object(

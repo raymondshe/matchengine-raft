@@ -58,6 +58,8 @@ spec:
             - --no-seed
             - --crd-namespace
             - match-eu-1
+            - --audit-log
+            - /data/audit.jsonl
           ports:
             - name: http
               containerPort: 8099
@@ -92,9 +94,27 @@ spec:
               mountPath: /tmp
       volumes:
         - name: data
-          emptyDir: {}
+          persistentVolumeClaim:
+            claimName: match-manager-audit
         - name: tmp
           emptyDir: {}
+---
+# Append-only manager audit history (JSONL, fsynced per mutation). It lives
+# outside CRDs/etcd so desired-state restore never rewrites audit rows.
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: match-manager-audit
+  namespace: match-control
+  labels:
+    app.kubernetes.io/name: match-manager
+    app.kubernetes.io/component: audit
+spec:
+  accessModes:
+    - ReadWriteOnce
+  resources:
+    requests:
+      storage: 1Gi
 ---
 apiVersion: v1
 kind: Service

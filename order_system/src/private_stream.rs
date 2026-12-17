@@ -224,11 +224,7 @@ async fn serve_desk_stream(
         ctx.events
             .subscribe(target.clone(), user_id, after, limit, tx.clone());
     if start_watcher {
-        let event_hub = ctx.events.clone();
-        let watched = event_key.clone();
-        tokio::spawn(async move {
-            crate::event_hub::watch(event_hub, watched).await;
-        });
+        crate::event_hub::EventHub::spawn_watch(ctx.events.clone(), event_key.clone());
     }
     drop(tx);
     let DeskSocketInbox {

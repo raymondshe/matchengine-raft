@@ -430,6 +430,19 @@ async fn serves_snapshots_streams_and_conflated_depth() {
             .any(|frame| frame["e"] == "depthSnapshot" && frame["bids"][0][0] == "1.085"),
         "missing depth snapshot: {frames:?}"
     );
+    let (_, ready_body) = http_get(&running.addr, "/ready").await;
+    let ready: Value = serde_json::from_str(&ready_body).expect("ready JSON");
+    let symbol = &ready["symbols"]["eurusd"];
+    assert_eq!(false, symbol["synthetic"]);
+    assert!(symbol.get("symbol_id").is_some());
+    assert!(
+        symbol["subscribers"].as_u64().unwrap_or(0) >= 1,
+        "ready must expose active subscribers: {symbol}"
+    );
+    assert!(
+        symbol["streams"].as_u64().unwrap_or(0) >= 1,
+        "ready must expose active streams: {symbol}"
+    );
 
     // A depth delta is conflated into one depthUpdate within ~100 ms.
     tx.send(Ok(delta(2, "1.084", "3"))).await.unwrap();
@@ -2633,6 +2646,28 @@ async fn options_mark_and_index_streams_follow_the_pricer() {
         }
     });
 
+    let oi_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let oi_addr = oi_listener.local_addr().unwrap();
+    let oi_requests = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let oi_count = oi_requests.clone();
+    tokio::spawn(async move {
+        loop {
+            let Ok((mut stream, _)) = oi_listener.accept().await else {
+                return;
+            };
+            let mut buffer = [0u8; 1024];
+            let _ = stream.read(&mut buffer).await;
+            oi_count.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let body = r#"[{"symbol":"QQQ-261211-630-C","sumOpenInterest":"12","sumOpenInterestUsd":"7560","timestamp":"1000"}]"#;
+            let response = format!(
+                "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            let _ = stream.write_all(response.as_bytes()).await;
+        }
+    });
+
     let mut config = Config::for_test("127.0.0.1:0");
     config.symbols = vec![SymbolSpec {
         symbol: "qqq-261211-630-c".to_string(),
@@ -2646,7 +2681,7 @@ async fn options_mark_and_index_streams_follow_the_pricer() {
         underlying_id: 7,
         url: format!("http://{pricer}"),
         nats_subject: None,
-        oi_url: String::new(),
+        oi_url: format!("http://{oi_addr}/eapi/v1/openInterest?underlyingAsset=QQQ"),
         poll_ms: 100,
     });
     let (_tx, source) = channel_source(8);
@@ -2686,6 +2721,14 @@ async fn options_mark_and_index_streams_follow_the_pricer() {
             .any(|stream| stream == "optionMarkPrice"),
         "option marks must be advertised in /info: {info:?}"
     );
+    assert!(
+        info["streams"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|stream| stream == "optionMarkPrice@batch"),
+        "batched option marks must be advertised in /info: {info:?}"
+    );
 
     let mark = mark.expect("option mark frame");
     assert_eq!("qqq@optionMarkPrice", mark_stream);
@@ -2718,6 +2761,66 @@ async fn options_mark_and_index_streams_follow_the_pricer() {
         }
     }
     assert!(saw_mark, "fast optionMarkPrice stream did not emit a mark");
+
+    // The additive batch stream emits one frame carrying every contract mark,
+    // and a late subscriber receives the cached batch immediately.
+    let (mut batch, _) = tokio_tungstenite::connect_async(format!(
+        "ws://{}/ws/qqq@optionMarkPrice@batch",
+        running.addr
+    ))
+    .await
+    .expect("batch option mark connect");
+    let mut saw_batch = false;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    while tokio::time::Instant::now() < deadline {
+        let frame = next_json(&mut batch).await;
+        if frame["e"] == "optionMarkPriceBatch" {
+            assert_eq!("QQQ", frame["u"]);
+            assert_eq!("630.12", frame["i"]);
+            let marks = frame["marks"].as_array().expect("batch marks");
+            assert_eq!(1, marks.len());
+            assert_eq!("qqq-261211-630-c", marks[0]["s"]);
+            assert_eq!("12", marks[0]["mp"]);
+            saw_batch = true;
+            break;
+        }
+    }
+    assert!(saw_batch, "batch option mark stream did not emit a frame");
+
+    // Open interest is optional but a late subscriber should get the cached
+    // batch immediately instead of waiting for the 60 s poll cadence.
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    while oi_requests.load(std::sync::atomic::Ordering::Relaxed) == 0
+        && tokio::time::Instant::now() < deadline
+    {
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert!(
+        oi_requests.load(std::sync::atomic::Ordering::Relaxed) > 0,
+        "options open-interest poll never reached the BFF mock"
+    );
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    let (mut oi, _) = tokio_tungstenite::connect_async(format!(
+        "ws://{}/ws/qqq@optionOpenInterest@261211",
+        running.addr
+    ))
+    .await
+    .expect("option open interest connect");
+    let mut saw_oi = false;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+    while tokio::time::Instant::now() < deadline {
+        let frame = next_json(&mut oi).await;
+        if frame["e"] == "optionOpenInterest" {
+            assert_eq!("QQQ-261211-630-C", frame["s"]);
+            assert_eq!("12", frame["sumOpenInterest"]);
+            saw_oi = true;
+            break;
+        }
+    }
+    assert!(
+        saw_oi,
+        "late subscriber did not receive cached open interest"
+    );
 
     running.shutdown().await;
 }

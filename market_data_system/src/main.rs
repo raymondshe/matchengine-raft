@@ -116,6 +116,19 @@ struct Opt {
     #[clap(long, default_value_t = 256)]
     discovery_max_symbols: usize,
 
+    /// Initial backoff before retrying a transient discovered-feed start
+    /// failure, in milliseconds.
+    #[clap(long, default_value_t = 500, env = "MARKET_DATA_DISCOVERY_RETRY_MS")]
+    discovery_retry_ms: u64,
+
+    /// Maximum exponential backoff for discovered-feed retries, in milliseconds.
+    #[clap(
+        long,
+        default_value_t = 30000,
+        env = "MARKET_DATA_DISCOVERY_RETRY_MAX_MS"
+    )]
+    discovery_retry_max_ms: u64,
+
     /// Perpetual mark source `symbol:instrument:base-url`, repeatable. The
     /// service polls `<base-url>/v1/mark/<instrument>` as the synchronous
     /// fallback and serves `<symbol>@markPrice` / `@markPrice@1s`.
@@ -746,6 +759,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         probe_ms: 5_000,
         file_poll_ms: 250,
         max_symbols: opt.discovery_max_symbols.max(1),
+        retry_ms: opt.discovery_retry_ms.max(10),
+        retry_max_ms: opt
+            .discovery_retry_max_ms
+            .max(opt.discovery_retry_ms.max(10)),
         source_factory: None,
     };
     if opt.discovery_k8s {

@@ -187,7 +187,20 @@ NATS announcement, a file-based bootstrap and a Kubernetes-derived adapter.
 - one live registration per `symbol`, `symbol_id` and `registration_id`.
 
 A rejected document is quarantined with a reason and a metric; it never creates a partial runtime
-or partially updates an existing one.
+or partially updates an existing one. Validation, conflict, identity and symbol-limit failures are
+**non-retryable** and require a corrected document (or `retire` + a new registration). Transient
+dependency failures — source creation or feed start (`admin.add`, for example TDengine/history
+materialization or an unavailable feed) — are **retryable**: the document is retained with
+`retryable: true`, `attempts`, `first_seen_ms`, `ts_ms` and `next_retry_ms`, and the controller
+retries it on the normal 100 ms tick with exponential backoff from `--discovery-retry-ms`
+(default 500 ms) to `--discovery-retry-max-ms` (default 30000 ms). A successful retry removes the
+quarantine, increments `counters.retry_attempts_total` on each attempt and
+`counters.quarantine_recovered_total` on recovery, and emits the normal status transition.
+Re-announcements that arrive before the backoff deadline refresh the document without hammering
+the dependency; removal from an authoritative file/Kubernetes/NATS-KV set drops its quarantine
+record. A sticky feed-level semantic identity violation is mirrored into discovery state as
+`quarantined` with its `quarantine_reason`, and clears when the symbol is retired or replaced by a
+new generation.
 
 ## 4. Discovery transports
 
@@ -514,15 +527,29 @@ control channel that owns add/remove.
 - `GET /ready` keeps failing only for configured symbols; a discovered symbol that is stale or
   waiting for its first snapshot is reported per symbol and does not take down the process.
   A discovery-only deployment is ready when the discovery transport is connected and at least one
-  registration is accepted (or the static set is ready).
+  registration is accepted (or the static set is ready). Per-symbol entries carry `quarantined` and
+  `quarantine_reason`; a quarantined registration that has no runtime yet is emitted as a
+  `state: "quarantined"` placeholder so the symbol is visible in the readiness map, and the payload
+  includes `discovery.quarantined`, `discovery.quarantine_recovered_total` and the
+  `quarantined` record list (reason, attempts, retryability, `next_retry_ms`). A feed-level
+  semantic error always reports `ready: false` and `quarantined: true`.
 - `GET /discovery/status` reports the registry snapshot, per-symbol state, last-heartbeat age, feed
-  coordinates, retired identities and quarantine reasons. The manager console mirrors it at
-  `GET /api/v1/market-data-services/{name}/symbols` (live symbols, feed-ready and history-ready
-  counts, quarantine reasons) and its **live symbols** tab.
-- `GET /metrics` adds a `discovery` block: live symbols, per-state counts and the registered,
-  heartbeat, retired, rejected, stale and parse-error totals. The per-symbol entry carries
-  `discovered`, `state` and `registration_id`. The JSON-to-Prometheus bridge exposes the block; the
-  named series above are the target contract for a native exporter.
+  coordinates, retired identities and active/retryable quarantine records with reasons, attempts
+  and retry deadlines (`quarantined`, `quarantined_count`, `feed_quarantined_count`, plus
+  `quarantined`/`quarantine_reason` on live symbols and retry/recovery counters). The manager
+  console mirrors it at `GET /api/v1/market-data-services/{name}/symbols` (live symbols,
+  feed-ready, history-ready and quarantined counts, quarantine reasons/attempts/retry state). The
+  manager merge requires both discovery and runtime readiness, so a symbol that discovery considers
+  ready but `/ready` reports quarantined is shown as quarantined and not ready, and quarantine-only
+  registrations appear as their own rows.
+- `GET /metrics` adds a `discovery` block: live symbols, per-state counts, active `quarantined` and
+  `feed_quarantined` counts, retry/recovery counters and the registered, heartbeat, retired,
+  rejected, stale and parse-error totals. The per-symbol entry carries `discovered`, `state`,
+  `quarantined`, `quarantine_reason` and `registration_id`. The JSON-to-Prometheus bridge exposes
+  the block (`marketdata_discovery_quarantined`, `marketdata_discovery_feed_quarantined`,
+  `marketdata_discovery_retry_attempts_total`, `marketdata_discovery_quarantine_recovered_total`);
+  the named series above are the target contract for a native exporter and
+  `MarketDataDiscoveryQuarantined`/`MarketDataFeedQuarantined` alert on them.
 - Logs include `symbol`, `registration_id`, `generation`, `cell` and the reject reason; never log
   the full document at info level.
 
@@ -543,6 +570,8 @@ control channel that owns add/remove.
 | Retire during an active page | Feed stops; open bars seal; history query remains; live subscriptions get a status/close |
 | History Lease held by a dead writer | Lease expiry, then a surviving candidate acquires and replays its spool |
 | Discovery document flood | `--max-discovered-symbols` and a per-interval rate limit; excess quarantined |
+| TDengine/feed unavailable at feed start | Retryable quarantine with exponential backoff (`--discovery-retry-ms`..`--discovery-retry-max-ms`); controller retries, auto-clears on success, increments recovery counters; `/ready`, `/discovery/status`, manager and alerts agree on the quarantined symbol |
+| Feed semantic identity violation | Sticky `quarantined` state with reason in `/ready` and `/discovery/status`; clears on retire/new generation |
 
 ## 10. Rollout and compatibility
 
@@ -593,7 +622,7 @@ Compatibility rules:
 | Retire | `file_discovery_adds_serves_and_retires_a_symbol` asserts live removal, retired history and re-register; dynamic history retirement is covered in `tests/history.rs`; KV delete is exercised by `market-data-register --retire`. |
 | Scale | `--max-discovered-symbols` is enforced; the manual `thousand_symbol_discovery_soak` adds and retires 1,000 symbols in one service (36 s in the lab); the manual `multi_replica_discovery_restart_soak` keeps 100 symbols live on replica A while a second replica restarts three times. |
 | NATS KV | `tests/discovery.rs::nats_kv_registry_restart_and_retire` (manual, `NATS_URL`) writes a key, restarts the service, proves the key reloads and deletes it to retire the symbol. Live three-pod NATS evidence also covered an R3 KV entry from `market-data-register`. `market-data-register` unit tests cover the cell-scoped key. |
-| Failure | File parse failure keeps the last set; missing CRD is reported; stale/grace retirement and history-ack refresh are unit-tested |
+| Failure | File parse failure keeps the last set; missing CRD is reported; stale/grace retirement and history-ack refresh are unit-tested; `discovery::tests::transient_feed_start_failure_retries_and_recovers`, `feed_semantic_quarantine_is_visible_in_discovery_status_and_metrics` and `tests/discovery.rs::transient_feed_start_failure_retries_with_backoff_and_recovers` cover quarantine visibility, backoff, auto-recovery and counter increments |
 
 ## 12. Open decisions
 

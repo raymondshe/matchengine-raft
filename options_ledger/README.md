@@ -322,6 +322,30 @@ publishing a checkpoint. A rewritten contract file is reloaded at the next tick 
 against the ledger), so a new strike can be added without a pricer restart. `--risk-policy-file`
 optionally publishes the replicated `OptionRiskPolicy` (5× standard / 8× market maker, stress and
 freshness fields) before the first checkpoint; `--risk-max-age-ms` controls the refresh half-life.
+The pricer starts its HTTP listener immediately: `/health` is always 200 (liveness; it reports
+`starting`, `ok` or `degraded`), while `/ready` is 503 only until the first snapshot or after the
+bounded last-good cache grace expires. Ledger contract verification, epoch discovery (one batched
+`contracts`/`contract_risks` read) and risk-policy publication retry in the background with
+bounded backoff, so a rolling or temporarily unavailable ledger/index source does not kill the pod
+or make the BFF lose its chain read model. When a source refresh fails, the last-good snapshot is
+kept and served with `healthy: false`, `degraded: true`, `sourceError` and the original `tsMs`
+(`/ready` stays 200 for `--degraded-max-age-ms`, default 300000 ms, then turns 503; `/health`
+stays 200 and chain/mark remain available as degraded). HTTP source fetches use
+`--source-timeout-ms` (default 3000), `--source-retries` (default 1) and
+`--source-retry-delay-ms` (default 150); quote sources that fail are skipped when another
+file/URL source supplies quotes. Contract reloads parse the same bytes they hash, so an unchanged
+tick period never re-verifies or increments `contract_reloads`; a changed file is verified once
+and a rejected reload backs off 500 ms → 10 s (`contract_reload_errors`). Metrics add
+`source_recoveries`, `contract_reload_errors`, `last_attempt_ms`, `last_success_ms`,
+`snapshot_age_ms`, `source_error`/`sourceError` and `nats_connected`; repeated snapshot-refresh
+warnings are throttled per error class. The `options-risk` worker likewise aggregates missing-mark
+and other contract failures into one warning per error class per 60 s and reports
+`suppressed_errors` in its stats. The quickstart index-feed sidecar writes a seed
+fallback snapshot and a `feed-heartbeat` file before any external HTTP call, refreshes the
+heartbeat on an independent thread, and leaves the previous market files' `tsMs` untouched while
+upstream is down so the pricer can age them out and report degraded; `scripts/options-qqq-feed.py`
+returns the real `underlying`/quote timestamps and keeps `/health` 200 while `/ready` reflects
+freshness.
 
 For the lab, `scripts/options-qqq-feed.py` serves real (delayed) Nasdaq QQQ
 option quotes and the QQQ spot price on `/quotes` and `/underlying`, and

@@ -3,8 +3,66 @@
 
 import type {
   DeskOrderReport,
+  DeskTarget,
   DeskWalletTransfer,
 } from "./types";
+import { cancelReasonText, orderReasonText, rejectedOrderCopy } from "./orderReasons";
+
+export type NotificationAccount = "spot" | "perp" | "options" | "wallet";
+
+export interface NotificationScope {
+  userId: number;
+  account: NotificationAccount;
+}
+
+export function notificationAccountForView(view: string | null | undefined): NotificationAccount {
+  const normalized = (view ?? "").trim().toLowerCase();
+  if (normalized === "perp" || normalized === "perpetual" || normalized === "perpetuals") {
+    return "perp";
+  }
+  if (normalized === "options") return "options";
+  if (normalized === "wallet") return "wallet";
+  return "spot";
+}
+
+export function notificationAccountLabel(account: NotificationAccount): string {
+  switch (account) {
+    case "perp":
+      return "Perp";
+    case "options":
+      return "Options";
+    case "wallet":
+      return "Wallet";
+    default:
+      return "Spot";
+  }
+}
+
+export function notificationScopeKey(scope: NotificationScope): string {
+  return `${scope.userId}:${scope.account}`;
+}
+
+/** Convert an internal target id (`gbpusd`, `btcusdt-perp`) into display text. */
+export function normalizeNotificationSymbol(raw: string | null | undefined): string {
+  const text = (raw ?? "").trim();
+  if (!text) return "";
+  if (/[A-Z/ ]/.test(text)) return text;
+  if (text.toLowerCase().endsWith("-perp")) {
+    return `${text.slice(0, -5).toUpperCase()} PERP`;
+  }
+  return text.toUpperCase();
+}
+
+export function notificationSymbolForTarget(
+  target: Pick<DeskTarget, "id" | "label" | "options_symbol"> | null | undefined,
+  fallback?: string,
+): string {
+  const optionsSymbol = target?.options_symbol?.trim();
+  if (optionsSymbol) return optionsSymbol;
+  const label = target?.label?.trim();
+  if (label) return label;
+  return normalizeNotificationSymbol(fallback ?? target?.id ?? "");
+}
 
 export type NotificationKind =
   | "fill"
@@ -22,6 +80,8 @@ export interface NotificationDraft {
   title: string;
   message: string;
   symbol?: string;
+  /** Persistent client order id when the frame carries one. */
+  clientOrderId?: string;
   side?: string;
   price?: string;
   qty?: string;
@@ -35,33 +95,12 @@ export interface TerminalNotification extends NotificationDraft {
   id: string;
   ts: number;
   read: boolean;
-}
-
-export function cancelReasonText(reason: string | null | undefined): string {
-  const key = (reason ?? "").trim().toLowerCase();
-  if (!key) {
-    return "Cancelled by the backend (no explicit reason; a perp mark-band sweep cancels resting orders outside the band).";
-  }
-  const known: Record<string, string> = {
-    self_trade_prevented: "Self-trade prevention cancelled the order.",
-    target_closed: "The market is closed for new orders.",
-    perp_price_band: "The price was outside the allowed perp price band.",
-    price_band: "The price was outside the allowed price band.",
-    expired: "The order reached its expiry time.",
-    insufficient_collateral: "There was not enough collateral for the order.",
-    insufficient_funds: "There was not enough available balance for the order.",
-    rejected: "The engine rejected the order.",
-    post_only_would_cross: "Post-only refused to cross the book.",
-    stop_would_trigger: "The stop price was already crossed by the last trade.",
-    amend_would_cross: "The amended price would cross the book.",
-    order_not_found: "The order was no longer resting.",
-  };
-  if (known[key]) return known[key];
-  return `${key.replaceAll("_", " ")}.`;
+  userId: number;
+  account: NotificationAccount;
 }
 
 function reportReason(report: DeskOrderReport): string {
-  return report.r?.trim() ? cancelReasonText(report.r) : "";
+  return report.r?.trim() ? orderReasonText(report.r) : "";
 }
 
 /** Convert a normalized private-stream order frame into a user notification. */
@@ -70,10 +109,20 @@ export function notificationFromOrderReport(
   symbolLabel?: string,
 ): NotificationDraft | null {
   const side = report.S === "BUY" ? "Buy" : "Sell";
-  const symbol = symbolLabel || report.s || undefined;
+  const symbol =
+    symbolLabel?.trim() || normalizeNotificationSymbol(report.s) || undefined;
   const qty = report.l && Number(report.l) > 0 ? report.l : report.q;
   const price = report.L && Number(report.L) > 0 ? report.L : report.p;
-  const base = { symbol, side, price, qty, orderId: report.i, reason: report.r };
+  const clientOrderId = report.c?.trim() || undefined;
+  const base = {
+    symbol,
+    clientOrderId,
+    side,
+    price,
+    qty,
+    orderId: report.i,
+    reason: report.r,
+  };
   if (report.k === "triggered") {
     return {
       ...base,
@@ -100,11 +149,13 @@ export function notificationFromOrderReport(
       kind: "canceled",
       tone: "warn",
       title: "Order cancelled",
-      message: `${side} ${qty} ${symbol ?? ""} at ${price}${reason ? ` · ${reason}` : ""}`,
+      message: `${side} ${qty} ${symbol ?? ""} at ${price} · ${reason}`,
     };
   }
   if (report.x === "REJECTED" || report.X === "REJECTED") {
-    const reason = reportReason(report) || "The engine rejected the order.";
+    const reason = report.r?.trim()
+      ? rejectedOrderCopy(report.r)
+      : "The engine rejected the order.";
     return {
       ...base,
       kind: "rejected",
@@ -182,6 +233,208 @@ export function notificationFromTransferResult(
   };
 }
 
+export interface MergeNotificationResult {
+  items: TerminalNotification[];
+  effect: "added" | "updated" | "duplicate";
+}
+
+function sameOrder(item: TerminalNotification, draft: NotificationDraft): boolean {
+  if (
+    draft.orderId !== undefined &&
+    draft.orderId !== null &&
+    String(draft.orderId).trim() !== "" &&
+    item.orderId !== undefined &&
+    item.orderId !== null &&
+    String(item.orderId) === String(draft.orderId)
+  ) {
+    return true;
+  }
+  return Boolean(
+    draft.clientOrderId &&
+      item.clientOrderId &&
+      draft.clientOrderId === item.clientOrderId,
+  );
+}
+
+function coalesceTarget(
+  current: TerminalNotification[],
+  draft: NotificationDraft,
+): { index: number; duplicate: boolean } {
+  if (draft.orderId !== undefined || draft.clientOrderId) {
+    if (draft.kind === "partial_fill") {
+      if (current.some((item) => sameOrder(item, draft) && item.kind === "fill")) {
+        return { index: -1, duplicate: true };
+      }
+      return {
+        index: current.findIndex(
+          (item) => sameOrder(item, draft) && item.kind === "partial_fill",
+        ),
+        duplicate: false,
+      };
+    }
+    if (draft.kind === "fill") {
+      if (current.some((item) => sameOrder(item, draft) && item.kind === "fill")) {
+        return { index: -1, duplicate: true };
+      }
+      return {
+        index: current.findIndex(
+          (item) => sameOrder(item, draft) && item.kind === "partial_fill",
+        ),
+        duplicate: false,
+      };
+    }
+    if (draft.kind === "amended") {
+      return {
+        index: current.findIndex(
+          (item) => sameOrder(item, draft) && item.kind === "amended",
+        ),
+        duplicate: false,
+      };
+    }
+    if (
+      draft.kind === "canceled" ||
+      draft.kind === "rejected" ||
+      draft.kind === "expired" ||
+      draft.kind === "triggered"
+    ) {
+      return {
+        index: current.findIndex(
+          (item) => sameOrder(item, draft) && item.kind === draft.kind,
+        ),
+        duplicate: false,
+      };
+    }
+  }
+  if (draft.kind === "transfer" && draft.intentId) {
+    return {
+      index: current.findIndex(
+        (item) => item.kind === "transfer" && item.intentId === draft.intentId,
+      ),
+      duplicate: false,
+    };
+  }
+  return { index: -1, duplicate: false };
+}
+
+/**
+ * Insert or coalesce one scoped notification:
+ * - amended rows coalesce per order/client id (one row, latest terms);
+ * - partial fills coalesce per order and upgrade into a single fill row;
+ * - duplicate fill frames are ignored;
+ * - terminal order rows dedupe per order + kind;
+ * - transfer rows advance one row per transfer id.
+ */
+export function mergeNotification(
+  current: TerminalNotification[],
+  draft: NotificationDraft,
+  id: string,
+  ts = Date.now(),
+  limit = 100,
+  scope: NotificationScope = { userId: 0, account: "spot" },
+): MergeNotificationResult {
+  const target = coalesceTarget(current, draft);
+  if (target.duplicate) {
+    return { items: current, effect: "duplicate" };
+  }
+  if (target.index >= 0) {
+    const existing = current[target.index];
+    const updated: TerminalNotification = {
+      ...draft,
+      id: existing.id,
+      ts,
+      read: false,
+      userId: scope.userId,
+      account: scope.account,
+    };
+    const items = [
+      updated,
+      ...current.filter((_, index) => index !== target.index),
+    ].slice(0, Math.max(1, limit));
+    return { items, effect: "updated" };
+  }
+  const entry: TerminalNotification = {
+    ...draft,
+    id,
+    ts,
+    read: false,
+    userId: scope.userId,
+    account: scope.account,
+  };
+  return {
+    items: [entry, ...current].slice(0, Math.max(1, limit)),
+    effect: "added",
+  };
+}
+
+export type NotificationStore = Record<string, TerminalNotification[]>;
+
+export function notificationsForScope(
+  store: NotificationStore,
+  scope: NotificationScope,
+): TerminalNotification[] {
+  return store[notificationScopeKey(scope)] ?? [];
+}
+
+export function unreadForScope(
+  store: NotificationStore,
+  scope: NotificationScope,
+): number {
+  return notificationsForScope(store, scope).reduce(
+    (sum, item) => sum + (item.read ? 0 : 1),
+    0,
+  );
+}
+
+export function pushNotificationToStore(
+  store: NotificationStore,
+  draft: NotificationDraft,
+  id: string,
+  ts = Date.now(),
+  limit = 100,
+  scope: NotificationScope = { userId: 0, account: "spot" },
+): { store: NotificationStore; effect: MergeNotificationResult["effect"] } {
+  const key = notificationScopeKey(scope);
+  const result = mergeNotification(
+    store[key] ?? [],
+    draft,
+    id,
+    ts,
+    limit,
+    scope,
+  );
+  if (result.effect === "duplicate") {
+    return { store, effect: result.effect };
+  }
+  return {
+    store: { ...store, [key]: result.items },
+    effect: result.effect,
+  };
+}
+
+export function markScopeRead(
+  store: NotificationStore,
+  scope: NotificationScope,
+): NotificationStore {
+  const key = notificationScopeKey(scope);
+  const current = store[key];
+  if (!current?.some((item) => !item.read)) return store;
+  return {
+    ...store,
+    [key]: current.map((item) => (item.read ? item : { ...item, read: true })),
+  };
+}
+
+export function clearScope(
+  store: NotificationStore,
+  scope: NotificationScope,
+): NotificationStore {
+  const key = notificationScopeKey(scope);
+  if (!store[key]) return store;
+  const next = { ...store };
+  delete next[key];
+  return next;
+}
+
 export function appendNotification(
   current: TerminalNotification[],
   draft: NotificationDraft,
@@ -189,10 +442,21 @@ export function appendNotification(
   ts = Date.now(),
   limit = 100,
 ): TerminalNotification[] {
-  const next: TerminalNotification = { ...draft, id, ts, read: false };
-  return [next, ...current].slice(0, limit);
+  return mergeNotification(current, draft, id, ts, limit).items;
+}
+
+/** Coalesced amend/partial updates stay visual; new alerts or a fill upgrade can beep. */
+export function shouldBeepNotification(
+  draft: NotificationDraft,
+  effect: MergeNotificationResult["effect"],
+): boolean {
+  if (draft.kind === "system" || effect === "duplicate") return false;
+  if (effect === "updated") return draft.kind === "fill";
+  return true;
 }
 
 export function unreadCount(items: TerminalNotification[]): number {
   return items.reduce((count, item) => count + (item.read ? 0 : 1), 0);
 }
+
+export { cancelReasonText };

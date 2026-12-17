@@ -655,11 +655,35 @@ async fn bff_serves_a_perp_target_and_binds_the_perp_intent() {
         .unwrap();
     assert_eq!(triggerable.len(), 1);
     assert_eq!(triggerable[0].id, conditional.order_id);
+    // Warm the per-user state cache with the pending conditional, then cancel
+    // it and immediately read /state: the cache must be invalidated so the
+    // terminal stops showing the conditional as pending (#64a).
+    let warm_conditional_state = app
+        .state("btcusdt", 10, Some(7), false)
+        .await
+        .unwrap()
+        .perp
+        .expect("perp state");
+    assert_eq!(warm_conditional_state.conditionals.len(), 1);
+    assert_eq!(warm_conditional_state.conditionals[0].state, "pending");
     let cancelled = app
         .cancel_perp_conditional("btcusdt", 7, conditional_id)
         .await
         .unwrap();
     assert_eq!(cancelled.state, "cancelled");
+    let cancelled_state = app
+        .state("btcusdt", 10, Some(7), false)
+        .await
+        .unwrap()
+        .perp
+        .expect("perp state");
+    let cancelled_row = cancelled_state
+        .conditionals
+        .iter()
+        .find(|entry| entry.id == conditional.order_id)
+        .expect("cancelled conditional remains visible in history");
+    assert_eq!(cancelled_row.state, "cancelled");
+    assert!(cancelled_state.seq >= warm_conditional_state.seq);
     assert_eq!(perp.account(7, quote).await.unwrap().held, Fixed::ZERO);
 
     // Market-at-trigger conditional: the BFF accepts a positive reference

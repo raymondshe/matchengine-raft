@@ -1,0 +1,17 @@
+{
+  "schemaVersion": 1,
+  "receiptId": "b6013039-fee2-4aee-8099-28864f2142f6",
+  "status": "current",
+  "command": "deliver",
+  "type": "architecture",
+  "input": "/Users/raymond/src/matchengine-raft/.archify/architecture-ledger-user-sharding-20261217-160718/candidate.json",
+  "output": "/Users/raymond/src/matchengine-raft/docs/LEDGER_USER_SHARDING_ARCHITECTURE.html",
+  "specification": {
+    "sha256": "7425eae7b714431f6875dcdea26cd621265645712f49addf4b01a1aafe2cd570",
+    "bytes": 51367
+  },
+  "artifact": {
+    "sha256": "bbadd7112f16c865069ba1fa5557b95c4280b16e4a78f36ac3f9f5b7063625d0",
+    "bytes": 1059816
+  }
+}

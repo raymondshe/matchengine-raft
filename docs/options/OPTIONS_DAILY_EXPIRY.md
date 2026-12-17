@@ -942,6 +942,16 @@ replicated ledger status (implemented):
   configured window **only while the contract is not yet delisted/archived**. Once the CR is
   `Delisted` and its retention has elapsed, a missing ledger contract/settlement means the terminal
   ring archived it; project `Delisted`/archived, never regress to `Settling`.
+- The dynamic `options-targets.json` projection uses the ledger-aware `LiveContract` phase to
+  decide retirement: a calendar-delisted date whose ledger contract is still
+  `ExpiryHalt`/`Settling`/`Settled` stays in the BFF catalog (so historical position, order and
+  settlement metadata resolves and the expiry worker keeps its binding) and is omitted only when
+  the LiveContract reports `Delisted` (or no LiveContract exists and the calendar is `Delisted`).
+- Planner binding recovery keeps every generated binding whose `OptionSeries`/`TradingSymbol`
+  objects still have an active deployment, including dates whose calendar phase is already
+  `Settled`/`Delisted`. A declarative re-apply that resets `OptionLedgerService.spec.contracts`
+  therefore cannot orphan an unsettled old date's expiry worker; generated objects are deleted
+  only by the ledger-gated retirement path.
 
 The operator can reach the options ledger status listener in-cluster; use
 `/console/api/summary` (contract statuses) and `/console/api/lookup?key=settlement:<id>` (immutable

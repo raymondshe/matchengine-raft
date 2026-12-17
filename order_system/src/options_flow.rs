@@ -154,9 +154,27 @@ pub struct OptionsEnforcement {
 }
 
 impl OptionsEnforcement {
+    #[cfg(test)]
     #[allow(clippy::too_many_arguments)]
     pub fn new(
         addr: &str,
+        pricer_addr: Option<&str>,
+        target: u64,
+        contract: u32,
+        phase: String,
+    ) -> Result<Self, ApiError> {
+        let client = OptionLedgerClient::connect_lazy_uri(addr)
+            .map_err(|error| ApiError::decode(format!("options ledger client: {error}")))?;
+        Self::new_with_client(addr, client, pricer_addr, target, contract, phase)
+    }
+
+    /// Builds an options target around a client shared with the other
+    /// contracts on the same options ledger. One shared gRPC channel replaces
+    /// one channel per contract on a 146-contract chain.
+    #[allow(clippy::too_many_arguments)]
+    pub fn new_with_client(
+        addr: &str,
+        client: OptionLedgerClient,
         pricer_addr: Option<&str>,
         target: u64,
         contract: u32,
@@ -167,8 +185,6 @@ impl OptionsEnforcement {
                 "an options target needs a positive optionsContract id",
             ));
         }
-        let client = OptionLedgerClient::connect_lazy_uri(addr)
-            .map_err(|error| ApiError::decode(format!("options ledger client: {error}")))?;
         let pricer = pricer_addr.map(PricerClient::new).transpose()?;
         Ok(Self {
             client,
@@ -1001,6 +1017,10 @@ pub struct PricerMark {
     pub underlying_price: Fixed,
     pub ts_ms: u64,
     pub healthy: bool,
+    #[serde(default)]
+    pub degraded: bool,
+    #[serde(default)]
+    pub source_error: Option<String>,
     #[serde(default)]
     pub marks: Vec<PricerMarkEntry>,
 }

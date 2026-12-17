@@ -45,6 +45,8 @@ spec:
             - match-quickstart
             - --backup-status-namespace
             - match-quickstart
+            - --audit-log
+            - /data/audit.jsonl
           ports:
             - name: http
               containerPort: 8099
@@ -79,9 +81,28 @@ spec:
               mountPath: /tmp
       volumes:
         - name: data
-          emptyDir: {}
+          persistentVolumeClaim:
+            claimName: quickstart-manager-audit
         - name: tmp
           emptyDir: {}
+---
+# Append-only JSONL audit log survives manager pod restarts and reschedules.
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: quickstart-manager-audit
+  namespace: match-quickstart
+  labels:
+    app.kubernetes.io/name: quickstart-manager
+    app.kubernetes.io/component: audit
+    app.kubernetes.io/part-of: matchengine-quickstart
+spec:
+  accessModes:
+    - ReadWriteOnce
+  storageClassName: local-path
+  resources:
+    requests:
+      storage: 1Gi
 ---
 apiVersion: v1
 kind: Service

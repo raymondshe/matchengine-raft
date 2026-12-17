@@ -15,7 +15,9 @@ import { OptionsPage } from "./components/options/OptionsPage";
 import { useDesk } from "./hooks/useDesk";
 import { useMarketFeed } from "./hooks/useMarketFeed";
 import { useLiveTab } from "./hooks/useLiveTab";
+import { useNotifications } from "./hooks/useNotifications";
 import { humanizeDeskError } from "./lib/deskErrors";
+import { notificationAccountForView } from "./lib/notifications";
 import { displayForConfig, displayForInfo, displayForTarget, mergeDisplay } from "./lib/symbolFormat";
 
 // Binance spot-trade-page arrangement:
@@ -42,8 +44,13 @@ function initialView(): TerminalView {
 export function App() {
   const live = useLiveTab();
   const feed = useMarketFeed();
+  const { setActiveScope } = useNotifications();
   const [userId, setUserId] = useState(1);
   const [view, setView] = useState<TerminalView>(initialView);
+  const notificationAccount = notificationAccountForView(view);
+  useEffect(() => {
+    setActiveScope({ userId, account: notificationAccount });
+  }, [userId, notificationAccount, setActiveScope]);
   // The options and wallet pages own their data feeds; keeping the desk poll
   // (and its private socket) alive while hidden only duplicates traffic.
   const tradingView = view === "spot" || view === "perp";

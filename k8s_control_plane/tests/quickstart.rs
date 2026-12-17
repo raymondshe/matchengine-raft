@@ -20,7 +20,7 @@ use matchengine_k8s_control_plane::operator::{
 use matchengine_k8s_control_plane::reconcile::MarketDataObservation;
 use matchengine_k8s_control_plane::render::{
     render_ledger_service, render_market_data_service, render_option_ledger_service,
-    render_order_system, render_perp_ledger_service, render_shard,
+    render_order_system, render_order_system_with_live, render_perp_ledger_service, render_shard,
 };
 use matchengine_k8s_control_plane::store::Catalog;
 use matchengine_k8s_control_plane::validate::decimal_places;
@@ -786,6 +786,18 @@ fn quickstart_option_pricer_uses_the_external_index_feed() {
         feed.contains("os.replace"),
         "the index feed should publish atomically"
     );
+    assert!(
+        feed.contains("feed-heartbeat") && feed.contains("heartbeat_loop"),
+        "the index feed must refresh a liveness heartbeat independently of external HTTP"
+    );
+    assert!(
+        feed.contains("timeoutSeconds: 3"),
+        "probe timeouts must tolerate a CPU-throttled Python sidecar"
+    );
+    assert!(
+        feed.contains("write_market(args, contracts, last") && feed.contains("tsMs"),
+        "the index feed must seed fallback files before the first network call"
+    );
 }
 
 #[test]
@@ -1393,5 +1405,117 @@ fn live_contract_projection_covers_terms_engine_feed_and_revisions() {
             .iter()
             .all(|update| update.contract.name != delisted_contract.name),
         "unchanged tombstone/settlement must not rewrite: {replay:?}"
+    );
+
+    // #64d: the dynamic BFF options catalog stays ledger-aware. A calendar
+    // Delisted date whose ledger contract is still Expired (ledger
+    // `ExpiryHalt`) or Settling retains its target so historical positions,
+    // orders and settlements resolve metadata; only a ledger `Delisted`
+    // phase retires it.
+    let dynamic_contracts =
+        |cat: &Catalog,
+         live: &BTreeMap<String, matchengine_k8s_control_plane::model::LiveContract>|
+         -> Vec<Value> {
+            render_order_system_with_live(cat, "quick-orders", None, live)
+                .unwrap()
+                .into_iter()
+                .find(|object| {
+                    object["kind"] == "ConfigMap"
+                        && object["metadata"]["name"] == "quick-orders-options-targets"
+                })
+                .and_then(|object| {
+                    object["data"]["options-targets.json"]
+                        .as_str()
+                        .map(str::to_owned)
+                })
+                .map(|body| {
+                    let value: Value = serde_json::from_str(&body).unwrap();
+                    value["targets"].as_array().unwrap().clone()
+                })
+                .expect("dynamic options targets")
+        };
+    for phase in [LiveContractPhase::Expired, LiveContractPhase::Settling] {
+        let mut retaining = existing.clone();
+        for live in retaining.values_mut() {
+            if live.spec.product == LiveProduct::Option {
+                live.status.phase = phase;
+            }
+        }
+        let mut calendar_delisted = catalog.clone();
+        for expiry in calendar_delisted.option_expiries.values_mut() {
+            expiry.spec.open_ts = 1_000;
+            expiry.spec.last_trade_ts = 2_000;
+            expiry.spec.expiry_ts = 3_000;
+            expiry.spec.settlement_ts = 4_000;
+        }
+        let rows = dynamic_contracts(&calendar_delisted, &retaining);
+        let row = rows
+            .iter()
+            .find(|row| row["optionsContract"] == 1)
+            .expect("historical contract target retained until ledger Delisted");
+        assert_eq!(row["phase"], phase.as_str());
+        assert_eq!(rows.len(), 20);
+    }
+    let delisted_rows = dynamic_contracts(&catalog, &delisted_existing);
+    assert!(
+        delisted_rows.iter().all(|row| row["optionsContract"] != 1),
+        "ledger Delisted retires the dynamic target: {delisted_rows:?}"
+    );
+    assert_eq!(delisted_rows.len(), 19);
+}
+
+#[test]
+fn quickstart_manager_persists_the_audit_log_on_a_pvc() {
+    let docs = yaml_documents(include_str!("../deploy/quickstart/control-plane.yaml"));
+    let pvc = docs
+        .iter()
+        .find(|doc| {
+            doc["kind"] == "PersistentVolumeClaim"
+                && doc["metadata"]["name"] == "quickstart-manager-audit"
+        })
+        .expect("quickstart-manager-audit PVC");
+    assert_eq!(pvc["metadata"]["namespace"], "match-quickstart");
+    assert_eq!(pvc["spec"]["storageClassName"], "local-path");
+    let manager = docs
+        .iter()
+        .find(|doc| doc["kind"] == "Deployment" && doc["metadata"]["name"] == "quickstart-manager")
+        .expect("quickstart-manager Deployment");
+    let pod = &manager["spec"]["template"]["spec"];
+    let container = &pod["containers"][0];
+    let args: Vec<&str> = container["args"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(Value::as_str)
+        .collect();
+    let audit_flag = args
+        .iter()
+        .position(|arg| *arg == "--audit-log")
+        .expect("--audit-log manager arg");
+    assert_eq!(args.get(audit_flag + 1).copied(), Some("/data/audit.jsonl"));
+    assert!(
+        pod["volumes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|volume| volume["name"] == "data"
+                && volume["persistentVolumeClaim"]["claimName"] == "quickstart-manager-audit"),
+        "{pod}"
+    );
+    assert!(
+        container["volumeMounts"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|mount| mount["name"] == "data" && mount["mountPath"] == "/data")
+    );
+
+    let manager_base = yaml_documents(include_str!("../deploy/manager.yaml"));
+    assert!(
+        manager_base.iter().any(|doc| {
+            doc["kind"] == "PersistentVolumeClaim"
+                && doc["metadata"]["name"] == "match-manager-audit"
+        }),
+        "base manager deployment must persist its audit log"
     );
 }

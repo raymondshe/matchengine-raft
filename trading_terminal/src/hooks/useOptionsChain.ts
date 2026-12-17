@@ -1,13 +1,23 @@
-// Chain polling with request-generation guarding.
+// Chain snapshot loading with request-generation guarding and bounded retry.
 //
 // A pricer-backed target returns the whole underlying chain (all configured
 // strikes) from one call. Without a pricer the ledger fallback returns only
-// the target's own contract, so a multi-target demo merges those per-target
-// pages and dedupes by contract id.
+// the target's own contract, so a capped legacy path merges a few per-target
+// pages after the primary read succeeds. A failed read keeps the last good
+// snapshot, surfaces a degraded state and retries with bounded backoff/jitter;
+// it never fans out across every configured option target.
 
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { getOptionChain, type OptionChainRow, type OptionMarkTick } from "../lib/options";
-import { isTransientFeedError } from "../lib/feedErrors";
+import { type OptionChainRow, type OptionMarkTick } from "../lib/options";
+import {
+  OptionChainRetry,
+  applyLiveMarkOverrides,
+  fetchOptionChainRows,
+  filterMappedChainRows,
+  isTransientChainError,
+  mergeChainProjection,
+  runOptionChainLoop,
+} from "../lib/optionsChain";
 import { listedOptionTarget } from "../lib/optionLifecycle";
 import { stressChainRows } from "../lib/optionsStress";
 import type { DeskTarget } from "../lib/types";
@@ -23,6 +33,14 @@ export interface OptionsChainState {
   loading: boolean;
   warning: string | null;
   refresh: () => void;
+  /** True when the last chain read failed and rows are last-good/catalog. */
+  degraded: boolean;
+  /** Delay before the next automatic retry (milliseconds), if known. */
+  retryInMs: number | null;
+  /** True once repeated failures pause automatic probes until refresh. */
+  circuitOpen: boolean;
+  /** Timestamp of the last successful chain snapshot (or catalog seed). */
+  lastGoodAt: number | null;
 }
 
 export function useOptionsChain(
@@ -34,9 +52,15 @@ export function useOptionsChain(
   const [rawRows, setRawRows] = useState<OptionChainRow[]>([]);
   const [loading, setLoading] = useState(true);
   const [warning, setWarning] = useState<string | null>(null);
+  const [degraded, setDegraded] = useState(false);
+  const [retryInMs, setRetryInMs] = useState<number | null>(null);
+  const [circuitOpen, setCircuitOpen] = useState(false);
+  const [lastGoodAt, setLastGoodAt] = useState<number | null>(null);
   const [revision, setRevision] = useState(0);
   const generation = useRef(0);
-  const busy = useRef(false);
+  const retryRef = useRef(new OptionChainRetry());
+  const chainKeyRef = useRef("");
+  const lastGoodRef = useRef<number | null>(null);
 
   // Structure and the LiveContract family revision decide when to re-seed.
   // A phase/readiness poll that leaves the chain unchanged must not tear down
@@ -65,8 +89,8 @@ export function useOptionsChain(
   const sourceId = source?.id ?? null;
 
   // The catalog already carries every tradeable contract's terms. Build the
-  // static chain from it instead of reading the pricer chain: last/volume and
-  // marks arrive on the public socket, so no REST snapshot is needed.
+  // static chain from it; the REST snapshot seeds quote fields and the
+  // websocket owns subsequent live overrides.
   const catalogRows = useMemo<OptionChainRow[]>(() => {
     const rows: OptionChainRow[] = [];
     const now = Date.now();
@@ -110,14 +134,29 @@ export function useOptionsChain(
   useEffect(() => {
     generation.current += 1;
     const request = generation.current;
-    setRawRows([]);
-    setLoading(true);
-    setWarning(null);
+    const key = `${underlying ?? ""}|${sourceId ?? ""}|${structureKey}`;
+    const keyChanged = chainKeyRef.current !== key;
+    if (keyChanged) {
+      chainKeyRef.current = key;
+      retryRef.current = new OptionChainRetry();
+      const seededAt = catalogRows.length > 0 ? Date.now() : null;
+      lastGoodRef.current = seededAt;
+      setRawRows(catalogRows);
+      setLoading(catalogRows.length === 0);
+      setWarning(null);
+      setDegraded(false);
+      setRetryInMs(null);
+      setCircuitOpen(false);
+      setLastGoodAt(seededAt);
+    } else {
+      // Manual refresh keeps the last good rows visible while re-reading.
+      setLoading(lastGoodRef.current === null);
+    }
     if (import.meta.env.DEV) {
       const params = new URLSearchParams(window.location.search);
       const stress = Number(params.get("optionsStress") ?? 0);
       if (Number.isFinite(stress) && stress >= 10) {
-        let tick = 0;
+        let tick = 642;
         const emit = () => {
           tick += 1;
           setRawRows(stressChainRows(stress, underlying ?? "QQQ", tick));
@@ -128,139 +167,88 @@ export function useOptionsChain(
         return () => clearInterval(timer);
       }
     }
-    const hasCatalog = catalogRows.length > 0;
-    if (hasCatalog) {
-      setRawRows(catalogRows);
+    if (!source) {
       setLoading(false);
+      return;
     }
-    if (!source) return;
 
     let cancelled = false;
     let retryTimer: ReturnType<typeof setTimeout> | undefined;
-    const tick = async () => {
-      if (busy.current || document.hidden) return;
-      busy.current = true;
-      try {
-        let pages;
-        if (source.options_pricer) {
-          try {
-            pages = [await getOptionChain(source.id, undefined, 500)];
-          } catch {
-            // The pricer is optional; fall back to the per-target ledger
-            // chain so a degraded cell still shows its own contract.
-            pages = await Promise.all(
-              targets.map((target) => getOptionChain(target.id, undefined, 500)),
-            );
-          }
-        } else {
-          pages = await Promise.all(
-            targets.map((target) => getOptionChain(target.id, undefined, 500)),
-          );
-        }
-        if (cancelled || request !== generation.current) return;
-        const seen = new Set<number>();
-        const merged: OptionChainRow[] = [];
-        // A pricer chain can contain contracts the BFF has not mapped to an
-        // engine target. Showing one would let the ticket reserve collateral
-        // for a contract no dispatcher can write, so keep only tradeable rows
-        // when the target list advertises contract ids.
-        const mapped = new Set(
-          targets
-            .map((target) => target.options_contract)
-            .filter((value): value is number => typeof value === "number" && value > 0),
-        );
-        const now = Date.now();
-        for (const page of pages) {
-          for (const row of page.contracts) {
-            if (row.expiryTs <= now) continue;
-            if (seen.has(row.contract)) continue;
-            if (mapped.size > 0 && !mapped.has(row.contract)) continue;
-            seen.add(row.contract);
-            merged.push(row);
-          }
-        }
-        merged.sort(
-          (a, b) =>
-            a.expiryTs - b.expiryTs ||
-            a.strike.localeCompare(b.strike, undefined, { numeric: true }) ||
-            a.option_side.localeCompare(b.option_side),
-        );
-        if (hasCatalog) {
-          // Seed last/OI/volume from one snapshot; the catalog owns structure
-          // and the websocket owns subsequent marks/last/volume/OI.
-          const byContract = new Map(merged.map((row) => [row.contract, row]));
-          setRawRows(
-            catalogRows.map((row) => {
-              const live = byContract.get(row.contract);
-              if (!live) return row;
-              return {
-                ...row,
-                last: live.last || row.last,
-                volume: live.volume || row.volume,
-                openInterest: live.openInterest || row.openInterest,
-              };
-            }),
-          );
-        } else {
-          setRawRows(merged);
-        }
-        setWarning(null);
-      } catch (error) {
-        if (!cancelled && request === generation.current) {
-          if (!isTransientFeedError(error)) {
-            setWarning(error instanceof Error ? error.message : String(error));
-          }
-          // Retry a transient 503/network chain failure with a bounded backoff.
-          if (retryTimer === undefined) {
-            retryTimer = setTimeout(() => {
-              retryTimer = undefined;
-              if (!cancelled && request === generation.current) void tick();
-            }, 1_000);
-          }
-        }
-      } finally {
-        busy.current = false;
-        if (!cancelled && request === generation.current) setLoading(false);
-      }
-    };
+    let retryResolver: (() => void) | undefined;
+    const hasCatalog = catalogRows.length > 0;
+    const wait = (delayMs: number) =>
+      new Promise<void>((resolve) => {
+        retryResolver = resolve;
+        retryTimer = setTimeout(() => {
+          retryTimer = undefined;
+          retryResolver = undefined;
+          resolve();
+        }, delayMs);
+      });
 
-    void tick();
+    void runOptionChainLoop<OptionChainRow[]>({
+      retry: retryRef.current,
+      wait,
+      isCancelled: () => cancelled || request !== generation.current,
+      load: async () => {
+        const rows = await fetchOptionChainRows({ source, targets });
+        return filterMappedChainRows(rows, targets, Date.now());
+      },
+      onSuccess: (rows) => {
+        if (cancelled || request !== generation.current) return;
+        const merged = hasCatalog ? mergeChainProjection(catalogRows, rows) : rows;
+        const at = Date.now();
+        lastGoodRef.current = at;
+        setRawRows(merged);
+        setLoading(false);
+        setWarning(null);
+        setDegraded(false);
+        setRetryInMs(null);
+        setCircuitOpen(false);
+        setLastGoodAt(at);
+      },
+      onFailure: (error, outcome) => {
+        if (cancelled || request !== generation.current) return;
+        setLoading(false);
+        setDegraded(true);
+        setRetryInMs(outcome.delayMs);
+        setCircuitOpen(outcome.circuitOpen);
+        if (!isTransientChainError(error)) {
+          setWarning(error instanceof Error ? error.message : String(error));
+        }
+      },
+    });
+
     return () => {
       cancelled = true;
       if (retryTimer !== undefined) clearTimeout(retryTimer);
+      retryResolver?.();
     };
     // The catalog rows are derived from `structureKey`; the source id and
     // family revision are the only external refresh triggers.
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [structureKey, sourceId, underlying, revision, chainRevision]);
 
-  // Patch the live public mark/IV/Greeks/stress/BBO into the snapshot rows.
-  const rows = useMemo(() => {
-    if (marks.size === 0) return rawRows;
-    return rawRows.map((row) => {
-      const tick = marks.get(row.contract);
-      if (!tick) return row;
-      return {
-        ...row,
-        mark: tick.mark || row.mark,
-        iv: tick.iv || row.iv,
-        last: tick.last && tick.last !== "0" ? tick.last : row.last,
-        volume: tick.volume && tick.volume !== "0" ? tick.volume : row.volume,
-        bidIv: tick.bid ? tick.bidIv : null,
-        askIv: tick.ask ? tick.askIv : null,
-        greeks: tick.greeks,
-        stressImPerContract: tick.stressIm,
-        stressMmPerContract: tick.stressMm,
-        // The engine BBO is authoritative for the book columns. A zero side
-        // clears any REST/pricer fallback instead of showing a synthetic quote.
-        bid: tick.bid ?? "0",
-        ask: tick.ask ?? "0",
-        tsMs: tick.tsMs || row.tsMs,
-      };
-    });
-  }, [rawRows, marks]);
+  // Patch the live public mark/IV/Greeks/stress/BBO over the REST/catalog rows.
+  const rows = useMemo(
+    () => applyLiveMarkOverrides(rawRows, marks),
+    [rawRows, marks],
+  );
 
-  const refresh = useCallback(() => setRevision((value) => value + 1), []);
+  const refresh = useCallback(() => {
+    retryRef.current = new OptionChainRetry();
+    setRevision((value) => value + 1);
+  }, []);
 
-  return { rows, source, loading, warning, refresh };
+  return {
+    rows,
+    source,
+    loading,
+    warning,
+    refresh,
+    degraded,
+    retryInMs,
+    circuitOpen,
+    lastGoodAt,
+  };
 }

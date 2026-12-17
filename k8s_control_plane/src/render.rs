@@ -403,7 +403,7 @@ pub fn render_shard(
     };
 
     let mut objects = vec![config_map(&ctx)];
-    if !empty || supervisor {
+    if !empty {
         objects.push(headless_service(&ctx));
         objects.push(metrics_service(&ctx));
         if shard.spec.class == ShardClass::Dedicated && ctx.deployments.len() == 1 {
@@ -417,7 +417,10 @@ pub fn render_shard(
     }
     objects.push(pod_disruption_budget(&ctx));
     objects.push(network_policy(&ctx));
-    if !empty || supervisor {
+    // A reserved shard (containers or supervisor) has no StatefulSet/pods/PVCs
+    // until its first active deployment. Supervisor mode still keeps its pod
+    // template stable once materialized.
+    if !empty {
         objects.push(stateful_set(&ctx));
     }
     objects.extend(market_data_registrations(catalog, &ctx));
@@ -2984,6 +2987,19 @@ fn order_system_config(ctx: &OrderSystemCtx<'_>) -> Value {
     json!({ "targets": targets })
 }
 
+/// Whether an explicit options-discovery target is retired from the BFF
+/// catalog. The ledger-aware LiveContract phase is authoritative: a calendar
+/// Delisted date whose contract is still `ExpiryHalt`/`Settling`/`Settled` in
+/// the ledger must remain visible so positions, orders and settlements can
+/// resolve their historical metadata until the ledger reports `Delisted`.
+fn option_target_retired(calendar: Phase, live_phase: Option<&str>) -> bool {
+    match live_phase.map(|phase| phase.trim().to_ascii_lowercase()) {
+        Some(phase) if phase == "delisted" => true,
+        Some(_) => false,
+        None => calendar == Phase::Delisted,
+    }
+}
+
 /// One-shot `(ledger service, contract, target)` index over the operator's
 /// LiveContract projection. Only options contracts participate; the service
 /// name is part of the key because contract/target ids are cell-scoped, not
@@ -3063,7 +3079,10 @@ fn order_system_options_targets(
                 )
             })?;
             let (phase, _) = option_expiry_phase(&expiry.spec, crate::store::now_epoch() * 1_000);
-            if phase == Phase::Delisted {
+            let live = live_by_target
+                .get(&(service.name.as_str(), binding.contract, binding.target))
+                .copied();
+            if option_target_retired(phase, live.map(|live| live.status.phase.as_str())) {
                 continue;
             }
             let underlying = catalog
@@ -3150,9 +3169,6 @@ fn order_system_options_targets(
                     )
                 })
                 .collect();
-            let live = live_by_target
-                .get(&(service.name.as_str(), binding.contract, binding.target))
-                .copied();
             targets.push(OrderSystemTargetResolved {
                 id: symbol.name.clone(),
                 label: format!(
@@ -3412,6 +3428,20 @@ fn order_system_resources(ctx: &OrderSystemCtx<'_>) -> Resources {
         .unwrap_or_else(|| Resources::new("100m", "128Mi", "1000m", "512Mi"))
 }
 
+/// Actix worker count for the order BFF. A CPU-limited pod reports a small
+/// `available_parallelism` (often 1); a second worker keeps request handling
+/// from sharing a single event loop with the push hubs and target reloader
+/// while staying within the container CPU budget.
+fn order_system_workers(resources: &Resources) -> usize {
+    let cpu = if !resources.limits.cpu.trim().is_empty() {
+        resources.limits.cpu.as_str()
+    } else {
+        resources.requests.cpu.as_str()
+    };
+    let millis = crate::validate::parse_cpu_millis(cpu).unwrap_or(500);
+    ((millis.saturating_add(499) / 500).clamp(2, 8)) as usize
+}
+
 fn order_system_deployment(
     ctx: &OrderSystemCtx<'_>,
     config: &Value,
@@ -3422,9 +3452,15 @@ fn order_system_deployment(
     let labels = order_system_labels(ctx, None);
     let meta_labels = order_system_meta_labels(ctx, None);
     let resources = order_system_resources(ctx);
+    let health_port = spec.port.saturating_add(1);
+    let workers = order_system_workers(&resources);
     let mut args = vec![
         json!("--addr"),
         json!(format!("0.0.0.0:{}", spec.port)),
+        json!("--health-addr"),
+        json!(format!("0.0.0.0:{health_port}")),
+        json!("--workers"),
+        json!(workers.to_string()),
         json!("--targets"),
         json!("/etc/order-system/targets.json"),
     ];
@@ -3473,21 +3509,27 @@ fn order_system_deployment(
                             { "name": "POD_NAME", "valueFrom": { "fieldRef": { "fieldPath": "metadata.name" } } },
                             { "name": "POD_NAMESPACE", "valueFrom": { "fieldRef": { "fieldPath": "metadata.namespace" } } },
                         ],
-                        "ports": [{ "name": "http", "containerPort": spec.port, "protocol": "TCP" }],
+                        "ports": [
+                            { "name": "http", "containerPort": spec.port, "protocol": "TCP" },
+                            { "name": "health", "containerPort": health_port, "protocol": "TCP" },
+                        ],
                         "resources": resources_json(&resources),
                         "startupProbe": {
-                            "httpGet": { "path": "/health", "port": "http" },
-                            "periodSeconds": 3,
+                            "httpGet": { "path": "/health", "port": "health" },
+                            "periodSeconds": 2,
+                            "timeoutSeconds": 2,
                             "failureThreshold": 30,
                         },
                         "readinessProbe": {
-                            "httpGet": { "path": "/health", "port": "http" },
+                            "httpGet": { "path": "/ready", "port": "health" },
                             "periodSeconds": 3,
+                            "timeoutSeconds": 2,
                             "failureThreshold": 3,
                         },
                         "livenessProbe": {
-                            "httpGet": { "path": "/health", "port": "http" },
+                            "httpGet": { "path": "/health", "port": "health" },
                             "periodSeconds": 10,
+                            "timeoutSeconds": 3,
                             "failureThreshold": 6,
                         },
                         "securityContext": {
@@ -3552,13 +3594,21 @@ fn order_system_service(ctx: &OrderSystemCtx<'_>) -> Value {
         "spec": {
             "type": "ClusterIP",
             "selector": labels_value(&labels),
-            "ports": [{
-                "name": "http",
-                "port": ctx.system.spec.port,
-                "targetPort": "http",
-                "protocol": "TCP",
-                "appProtocol": "http",
-            }],
+            "ports": [
+                {
+                    "name": "http",
+                    "port": ctx.system.spec.port,
+                    "targetPort": "http",
+                    "protocol": "TCP",
+                    "appProtocol": "http",
+                },
+                {
+                    "name": "health",
+                    "port": ctx.system.spec.port.saturating_add(1),
+                    "targetPort": "health",
+                    "protocol": "TCP",
+                },
+            ],
         },
     })
 }
@@ -8613,20 +8663,64 @@ mod tests {
 
     #[test]
     fn reserved_shard_renders_without_a_statefulset() {
-        let catalog = demo_catalog();
-        let objects = render_shard(&catalog, "fx-eu-02", &RenderOptions::default()).unwrap();
+        for mode in [PackingMode::Containers, PackingMode::Supervisor] {
+            let mut catalog = demo_catalog();
+            catalog
+                .shards
+                .get_mut("fx-eu-02")
+                .expect("reserved shard")
+                .spec
+                .packing
+                .mode = mode;
+            let objects = render_shard(&catalog, "fx-eu-02", &RenderOptions::default()).unwrap();
+            let kinds: Vec<&str> = objects
+                .iter()
+                .map(|object| object["kind"].as_str().unwrap())
+                .collect();
+            assert_eq!(
+                kinds,
+                vec!["ConfigMap", "PodDisruptionBudget", "NetworkPolicy"],
+                "reserved {mode:?} shard must not materialize workloads or services"
+            );
+            let config = object(&objects, "ConfigMap");
+            let slots: Value =
+                serde_json::from_str(config["data"]["slots.json"].as_str().unwrap()).unwrap();
+            assert!(slots["processes"].as_array().unwrap().is_empty());
+            let processes: Value =
+                serde_json::from_str(config["data"]["processes.json"].as_str().unwrap()).unwrap();
+            assert!(processes["processes"].as_array().unwrap().is_empty());
+        }
+    }
+
+    #[test]
+    fn all_disabled_supervisor_shard_renders_without_a_workload() {
+        let mut catalog = demo_catalog();
+        {
+            let shard = catalog.shards.get_mut("fx-eu-01").expect("fx-eu-01");
+            shard.spec.packing.mode = PackingMode::Supervisor;
+        }
+        for deployment in catalog.deployments.values_mut() {
+            if deployment.spec.shard_ref == "fx-eu-01" {
+                deployment.spec.desired_state = DeploymentState::Disabled;
+            }
+        }
+        let objects = render_shard(&catalog, "fx-eu-01", &RenderOptions::default()).unwrap();
         let kinds: Vec<&str> = objects
             .iter()
             .map(|object| object["kind"].as_str().unwrap())
             .collect();
         assert_eq!(
             kinds,
-            vec!["ConfigMap", "PodDisruptionBudget", "NetworkPolicy"]
+            vec!["ConfigMap", "PodDisruptionBudget", "NetworkPolicy"],
+            "a supervisor shard with no active children must not keep idle pods/PVCs"
         );
-        let config = object(&objects, "ConfigMap");
-        let slots: Value =
-            serde_json::from_str(config["data"]["slots.json"].as_str().unwrap()).unwrap();
-        assert!(slots["processes"].as_array().unwrap().is_empty());
+        let processes: Value = serde_json::from_str(
+            object(&objects, "ConfigMap")["data"]["processes.json"]
+                .as_str()
+                .unwrap(),
+        )
+        .unwrap();
+        assert!(processes["processes"].as_array().unwrap().is_empty());
     }
 
     #[test]
@@ -8636,21 +8730,65 @@ mod tests {
             let shard = catalog.shards.get_mut("fx-eu-02").expect("reserved shard");
             shard.spec.packing.mode = PackingMode::Supervisor;
         }
-        let before = render_shard(&catalog, "fx-eu-02", &RenderOptions::default()).unwrap();
-        let before_sts = object(&before, "StatefulSet");
-        let before_template = before_sts["spec"]["template"].clone();
-        let before_processes: Value = serde_json::from_str(
-            object(&before, "ConfigMap")["data"]["processes.json"]
+        // Reserved supervisor shard: no StatefulSet until the first process.
+        let reserved = render_shard(&catalog, "fx-eu-02", &RenderOptions::default()).unwrap();
+        assert!(
+            !reserved
+                .iter()
+                .any(|object| object["kind"] == "StatefulSet" || object["kind"] == "Service")
+        );
+        let reserved_config = object(&reserved, "ConfigMap");
+        let reserved_processes: Value = serde_json::from_str(
+            reserved_config["data"]["processes.json"]
                 .as_str()
                 .expect("supervisor process list"),
         )
         .unwrap();
-        assert!(before_processes["processes"].as_array().unwrap().is_empty());
+        assert!(
+            reserved_processes["processes"]
+                .as_array()
+                .unwrap()
+                .is_empty()
+        );
+
+        fn add_symbol(
+            catalog: &mut Catalog,
+            name: &str,
+            symbol_id: u32,
+            slot: u16,
+            http_port: u16,
+        ) {
+            let mut symbol = catalog.symbols.get("eurusd").expect("demo symbol").clone();
+            symbol.name = name.to_string();
+            symbol.spec.symbol_id = symbol_id;
+            catalog.symbols.insert(symbol.name.clone(), symbol);
+            let mut deployment = catalog
+                .deployments
+                .get("eurusd-g1")
+                .expect("demo deployment")
+                .clone();
+            deployment.name = format!("{name}-g1");
+            deployment.spec.symbol_ref = name.to_string();
+            deployment.spec.shard_ref = "fx-eu-02".to_string();
+            deployment.spec.placement = crate::model::Placement { slot, http_port };
+            catalog
+                .deployments
+                .insert(deployment.name.clone(), deployment);
+            let mut route = catalog.routes.get("eurusd").expect("demo route").clone();
+            route.name = name.to_string();
+            route.spec.symbol_ref = name.to_string();
+            route.spec.active_deployment_ref = format!("{name}-g1");
+            catalog.routes.insert(route.name.clone(), route);
+        }
+        add_symbol(&mut catalog, "sup1", 9, 0, 21041);
+        let first = render_shard(&catalog, "fx-eu-02", &RenderOptions::default()).unwrap();
+        let first_sts = object(&first, "StatefulSet");
+        let first_template = first_sts["spec"]["template"].clone();
         assert_eq!(
-            before_sts["spec"]["template"]["spec"]["containers"][0]["name"],
+            first_sts["spec"]["template"]["spec"]["containers"][0]["name"],
             "supervisor"
         );
-        let args = before_sts["spec"]["template"]["spec"]["containers"][0]["args"]
+        let args = first_sts["spec"]["template"]["spec"]["containers"][0]["args"]
             .as_array()
             .unwrap();
         assert!(
@@ -8658,39 +8796,23 @@ mod tests {
                 .any(|pair| pair[0] == "--max-processes" && pair[1] == "4")
         );
         assert_eq!(
-            before_sts["spec"]["template"]["spec"]["containers"][0]["resources"]["requests"]["cpu"],
+            first_sts["spec"]["template"]["spec"]["containers"][0]["resources"]["requests"]["cpu"],
             "250m"
         );
+        let first_processes: Value = serde_json::from_str(
+            object(&first, "ConfigMap")["data"]["processes.json"]
+                .as_str()
+                .expect("supervisor process list"),
+        )
+        .unwrap();
+        assert_eq!(first_processes["processes"].as_array().unwrap().len(), 1);
+        assert_eq!(first_processes["processes"][0]["name"], "sup1");
 
-        let mut symbol = catalog.symbols.get("eurusd").expect("demo symbol").clone();
-        symbol.name = "sup1".to_string();
-        symbol.spec.symbol_id = 9;
-        catalog.symbols.insert(symbol.name.clone(), symbol);
-        let mut deployment = catalog
-            .deployments
-            .get("eurusd-g1")
-            .expect("demo deployment")
-            .clone();
-        deployment.name = "sup1-g1".to_string();
-        deployment.spec.symbol_ref = "sup1".to_string();
-        deployment.spec.shard_ref = "fx-eu-02".to_string();
-        deployment.spec.placement = crate::model::Placement {
-            slot: 0,
-            http_port: 21041,
-        };
-        catalog
-            .deployments
-            .insert(deployment.name.clone(), deployment);
-        let mut route = catalog.routes.get("eurusd").expect("demo route").clone();
-        route.name = "sup1".to_string();
-        route.spec.symbol_ref = "sup1".to_string();
-        route.spec.active_deployment_ref = "sup1-g1".to_string();
-        catalog.routes.insert(route.name.clone(), route);
-
+        add_symbol(&mut catalog, "sup2", 10, 1, 21042);
         let after = render_shard(&catalog, "fx-eu-02", &RenderOptions::default()).unwrap();
         let after_sts = object(&after, "StatefulSet");
         assert_eq!(
-            before_template, after_sts["spec"]["template"],
+            first_template, after_sts["spec"]["template"],
             "adding a process must not change the supervisor pod template"
         );
         let after_processes: Value = serde_json::from_str(
@@ -8699,15 +8821,14 @@ mod tests {
                 .expect("supervisor process list"),
         )
         .unwrap();
-        assert_eq!(after_processes["processes"].as_array().unwrap().len(), 1);
-        assert_eq!(after_processes["processes"][0]["name"], "sup1");
+        assert_eq!(after_processes["processes"].as_array().unwrap().len(), 2);
     }
 
     #[test]
     fn supervisor_render_passes_isolation_and_log_flags() {
         let mut catalog = demo_catalog();
         {
-            let shard = catalog.shards.get_mut("fx-eu-02").expect("reserved shard");
+            let shard = catalog.shards.get_mut("fx-eu-01").expect("packed shard");
             shard.spec.packing.mode = PackingMode::Supervisor;
             shard.spec.packing.cgroup_root = Some("/sys/fs/cgroup/match".to_string());
             shard.spec.packing.child_memory_max = Some("268435456".to_string());
@@ -8716,7 +8837,7 @@ mod tests {
             shard.spec.packing.log_max_bytes = 1024;
             shard.spec.packing.log_max_files = 3;
         }
-        let objects = render_shard(&catalog, "fx-eu-02", &RenderOptions::default()).unwrap();
+        let objects = render_shard(&catalog, "fx-eu-01", &RenderOptions::default()).unwrap();
         let stateful_set = object(&objects, "StatefulSet");
         let args = stateful_set["spec"]["template"]["spec"]["containers"][0]["args"]
             .as_array()
@@ -10295,11 +10416,49 @@ mod tests {
             deployments[0]["spec"]["strategy"]["rollingUpdate"]["maxSurge"]
         );
         // One stateless deployment: no user-range flags; every user is served.
-        let args = deployments[0]["spec"]["template"]["spec"]["containers"][0]["args"]
-            .as_array()
-            .unwrap();
+        let container = &deployments[0]["spec"]["template"]["spec"]["containers"][0];
+        let args = container["args"].as_array().unwrap();
         assert!(args.iter().all(|arg| arg.as_str() != Some("--user-id-min")));
         assert!(args.iter().all(|arg| arg.as_str() != Some("--user-id-max")));
+        // Probes run on a dedicated health listener; readiness is cheap and
+        // never shares the API worker/event-hub path.
+        assert!(
+            args.windows(2)
+                .any(|pair| pair[0] == "--health-addr" && pair[1] == "0.0.0.0:24301"),
+            "{args:?}"
+        );
+        assert!(
+            args.windows(2)
+                .any(|pair| pair[0] == "--workers" && pair[1] == "2"),
+            "{args:?}"
+        );
+        assert!(
+            container["ports"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|port| port["name"] == "health"
+                    && port["containerPort"] == 24301
+                    && port["protocol"] == "TCP"),
+            "{container:?}"
+        );
+        assert_eq!("/ready", container["readinessProbe"]["httpGet"]["path"]);
+        assert_eq!("health", container["readinessProbe"]["httpGet"]["port"]);
+        assert_eq!(2, container["readinessProbe"]["timeoutSeconds"]);
+        assert_eq!("/health", container["livenessProbe"]["httpGet"]["path"]);
+        assert_eq!("health", container["livenessProbe"]["httpGet"]["port"]);
+        assert_eq!(3, container["livenessProbe"]["timeoutSeconds"]);
+        let service = object(&objects, "Service");
+        assert!(
+            service["spec"]["ports"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|port| port["name"] == "health"
+                    && port["port"] == 24301
+                    && port["targetPort"] == "health"),
+            "{service:?}"
+        );
 
         let config = object(&objects, "ConfigMap");
         let targets: Value =
@@ -11475,6 +11634,23 @@ mod tests {
         let error = render_ledger_service(&broken, "ledger-ha", None).unwrap_err();
         assert_eq!(error.issues[0].code, "ledger_service_image");
         assert!(error.issues[0].message.contains("whitespace"));
+    }
+
+    #[test]
+    fn options_target_retirement_follows_the_ledger_phase() {
+        // A calendar-delisted date with an unsettled ledger contract stays in
+        // the dynamic BFF catalog so historical positions resolve metadata.
+        for phase in ["expired", "settling", "settled"] {
+            assert!(
+                !option_target_retired(Phase::Delisted, Some(phase)),
+                "{phase} must not be retired"
+            );
+        }
+        assert!(option_target_retired(Phase::Delisted, Some("delisted")));
+        assert!(option_target_retired(Phase::Expired, Some("delisted")));
+        // With no LiveContract projection the calendar remains the fallback.
+        assert!(option_target_retired(Phase::Delisted, None));
+        assert!(!option_target_retired(Phase::Expired, None));
     }
 
     #[test]

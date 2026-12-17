@@ -12,13 +12,32 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 pub const HEADER: &str = "x-request-id";
 
+/// Attribution carried with one manager request into audit entries.
+#[derive(Clone, Debug, Default)]
+pub struct RequestContext {
+    pub request_id: String,
+    /// Trusted gateway-supplied actor (for example `X-Actor`/`X-Forwarded-User`).
+    pub actor: String,
+    /// Operator-supplied change reason (`X-Audit-Reason`).
+    pub reason: String,
+    pub operation_id: String,
+    pub approval_id: String,
+    pub method: String,
+    pub path: String,
+}
+
 tokio::task_local! {
-    static CURRENT: String;
+    static CONTEXT: RequestContext;
+}
+
+/// The attribution context for the current task, if this is an HTTP request.
+pub fn current_context() -> Option<RequestContext> {
+    CONTEXT.try_with(Clone::clone).ok()
 }
 
 /// The request ID for the current task, if this is an HTTP request.
 pub fn current() -> Option<String> {
-    CURRENT.try_with(Clone::clone).ok()
+    current_context().map(|context| context.request_id)
 }
 
 /// Audit fallback for work that is not tied to an HTTP request.
@@ -26,9 +45,30 @@ pub fn current_or_system() -> String {
     current().unwrap_or_else(|| "system".to_string())
 }
 
+/// Run `future` with `context` as the task-local request context.
+pub async fn scope_context<F: Future>(context: RequestContext, future: F) -> F::Output {
+    CONTEXT.scope(context, future).await
+}
+
 /// Run `future` with `id` as the task-local correlation ID.
 pub async fn scope<F: Future>(id: String, future: F) -> F::Output {
-    CURRENT.scope(id, future).await
+    scope_context(
+        RequestContext {
+            request_id: id,
+            ..Default::default()
+        },
+        future,
+    )
+    .await
+}
+
+/// Accept bounded, printable attribution text (actor names, reasons, IDs) from a
+/// trusted gateway/operator without allowing control characters into logs or audit rows.
+pub fn valid_text(value: &str, max_len: usize) -> bool {
+    let trimmed = value.trim();
+    !trimmed.is_empty()
+        && trimmed.len() <= max_len
+        && !trimmed.chars().any(|character| character.is_control())
 }
 
 /// Generate a compact, collision-resistant request ID.

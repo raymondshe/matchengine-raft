@@ -1,4 +1,8 @@
 # Minimal single-node OrbStack quickstart.
+# This overlay intentionally renders no backup CronJobs or match-backup-status
+# ConfigMap: the manager surfaces an explicit no-verified-backup warning for
+# quickstart shards/ledgers; run deploy/backup.yaml (BACKUP_KIND/BACKUP_SHARD)
+# or the k8s-control-plane backup/restore CLI before relying on DR.
 #
 # CRDs are installed separately (they are cluster-scoped and shared with any
 # other control plane on the cluster):

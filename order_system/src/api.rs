@@ -93,27 +93,43 @@ pub struct StateQuery {
     /// and sends `include_backends=false` on the one-second state poll, so the
     /// ~100 KB catalog is not serialized on every poll.
     pub include_backends: Option<bool>,
+    /// Bypass and repopulate the BFF state/book snapshots (`fresh=1`, alias
+    /// `no_cache=1`). Used for post-write reconciliation.
+    #[serde(default, alias = "no_cache", alias = "noCache", alias = "nocache")]
+    pub fresh: Option<String>,
+}
+
+fn query_truthy(value: Option<&str>) -> bool {
+    value.is_some_and(|value| {
+        matches!(
+            value.trim().to_ascii_lowercase().as_str(),
+            "1" | "true" | "yes" | "on"
+        )
+    })
 }
 
 #[get("/health")]
 pub async fn health() -> HttpResponse {
-    HttpResponse::Ok().json(serde_json::json!({"status": "ok"}))
+    HttpResponse::Ok()
+        .content_type("application/json")
+        .body("{\"status\":\"ok\"}")
 }
 
 #[get("/ready")]
 pub async fn ready(app: Data<DemoApp>) -> HttpResponse {
-    let configured = app.backends();
-    if configured.targets.is_empty() {
-        return HttpResponse::ServiceUnavailable().json(serde_json::json!({"ready": false}));
+    let (ready, body) = app.ready_payload();
+    if ready {
+        HttpResponse::Ok().json(body)
+    } else {
+        HttpResponse::ServiceUnavailable().json(body)
     }
-    HttpResponse::Ok().json(serde_json::json!({"ready": true, "targets": configured.targets.len()}))
 }
 
 #[routes]
 #[get("/demo/api/backends")]
 #[get("/api/v1/backends")]
 pub async fn backends(app: Data<DemoApp>) -> HttpResponse {
-    app.refresh_effective_phases().await;
+    app.trigger_phase_refresh();
     HttpResponse::Ok().json(app.backends_resolved().await)
 }
 
@@ -123,11 +139,12 @@ pub async fn backends(app: Data<DemoApp>) -> HttpResponse {
 pub async fn state(app: Data<DemoApp>, query: Query<StateQuery>) -> HttpResponse {
     let target = query.product.as_deref().unwrap_or("");
     match app
-        .state(
+        .state_with_fresh(
             target,
             query.depth.unwrap_or(20),
             query.user_id,
             query.include_backends.unwrap_or(true),
+            query_truthy(query.fresh.as_deref()),
         )
         .await
     {
@@ -609,4 +626,27 @@ fn asset(content_type: &'static str, body: &'static str) -> HttpResponse {
         .insert_header(("Referrer-Policy", "no-referrer"))
         .insert_header(("Cache-Control", "no-cache"))
         .body(body)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{StateQuery, query_truthy};
+
+    #[test]
+    fn state_query_accepts_fresh_and_no_cache_aliases() {
+        for query in ["fresh=1", "fresh=true", "no_cache=1", "noCache=true"] {
+            let parsed: StateQuery = serde_urlencoded::from_str(query).unwrap();
+            assert!(
+                query_truthy(parsed.fresh.as_deref()),
+                "expected {query} to request a fresh state"
+            );
+        }
+        for query in ["fresh=0", "fresh=false", "no_cache=off", "depth=20"] {
+            let parsed: StateQuery = serde_urlencoded::from_str(query).unwrap();
+            assert!(
+                !query_truthy(parsed.fresh.as_deref()),
+                "expected {query} to keep the cached state"
+            );
+        }
+    }
 }

@@ -369,6 +369,17 @@ impl SymbolAdmin for DynamicSymbolAdmin {
             .map(|flag| flag.load(Ordering::Acquire))
     }
 
+    fn semantic_error(&self, symbol: &str) -> Option<String> {
+        let runtime = self
+            .symbols
+            .read()
+            .expect("symbol map lock")
+            .get(symbol)
+            .cloned()?;
+        let shared = runtime.shared.lock().expect("state lock");
+        shared.semantic_error.clone()
+    }
+
     fn bootstrap_active(&self) -> bool {
         self.bootstrap.load(Ordering::Acquire)
     }
@@ -1057,8 +1068,15 @@ fn info_payload(state: &AppState) -> serde_json::Value {
         // Per-underlying option marks / index / OI projections. The terminal
         // uses the advertised list to decide whether to subscribe to the
         // published mark instead of polling the BFF.
-        streams
-            .extend(["optionMarkPrice", "optionTicker", "optionOpenInterest"].map(str::to_string));
+        streams.extend(
+            [
+                "optionMarkPrice",
+                "optionMarkPrice@batch",
+                "optionTicker",
+                "optionOpenInterest",
+            ]
+            .map(str::to_string),
+        );
     }
     if state.config.extensions {
         streams.extend(["sweep", "status"].map(str::to_string));
@@ -1342,6 +1360,28 @@ async fn health(state: Data<AppState>) -> HttpResponse {
 fn ready_payload(state: &AppState) -> (StatusCode, serde_json::Value) {
     let tasks = state.task_health.snapshot();
     let tasks_healthy = state.task_health.healthy();
+    let names: Vec<String> = state
+        .symbols
+        .read()
+        .expect("symbol map lock")
+        .keys()
+        .cloned()
+        .collect();
+    let registry_counts: HashMap<String, (u64, u64)> = {
+        let registry = state.registry.lock().expect("registry lock");
+        names
+            .iter()
+            .map(|name| {
+                (
+                    name.clone(),
+                    (
+                        registry.symbol_streams(name),
+                        registry.symbol_subscriptions(name),
+                    ),
+                )
+            })
+            .collect()
+    };
     let mut symbols = serde_json::Map::new();
     let mut configured_ready = tasks_healthy;
     let history_progress = state
@@ -1374,14 +1414,29 @@ fn ready_payload(state: &AppState) -> (StatusCode, serde_json::Value) {
                 .discovery
                 .as_ref()
                 .and_then(|discovery| discovery.history_ready(&runtime.spec.symbol));
+            let discovery_reason = state
+                .discovery
+                .as_ref()
+                .and_then(|discovery| discovery.feed_quarantine_reason(&runtime.spec.symbol));
+            let semantic_error = shared.semantic_error.clone();
+            let quarantine_reason = semantic_error.clone().or(discovery_reason);
+            let quarantined = matches!(
+                discovery_state,
+                Some(crate::discovery::SymbolState::Quarantined)
+            ) || semantic_error.is_some();
             let progress = history_progress.get(name);
+            let (streams, subscribers) = registry_counts.get(name).copied().unwrap_or((0, 0));
             symbols.insert(
                 name.clone(),
                 json!({
-                    "ready": symbol_ready,
+                    "symbol_id": runtime.spec.symbol_id,
+                    "synthetic": runtime.synthetic,
+                    "ready": symbol_ready && !quarantined,
                     "discovered": discovered,
                     "state": discovery_state,
-                    "history_ready": history_ready,
+                    "quarantined": quarantined,
+                    "quarantine_reason": quarantine_reason,
+                    "history_ready": if quarantined { Some(false) } else { history_ready },
                     "snapshot_seen": shared.snapshot_seen,
                     "source_generation": shared.source_generation,
                     "source_ready": shared.source_ready,
@@ -1392,6 +1447,8 @@ fn ready_payload(state: &AppState) -> (StatusCode, serde_json::Value) {
                         .is_some_and(|deadline| std::time::Instant::now() <= deadline),
                     "last_ts_ms": shared.last_ts_ms,
                     "event_watermark_ms": shared.event_watermark_ms,
+                    "streams": streams,
+                    "subscribers": subscribers,
                     "history": progress,
                     "mark": shared.mark_price.as_ref().map(|mark| json!({
                         "healthy": mark.healthy,
@@ -1405,6 +1462,54 @@ fn ready_payload(state: &AppState) -> (StatusCode, serde_json::Value) {
             );
         }
     }
+    let quarantine_records = state
+        .discovery
+        .as_ref()
+        .map(|discovery| discovery.quarantine_records())
+        .unwrap_or_default();
+    let quarantine_placeholders: Vec<Value> = quarantine_records
+        .iter()
+        .filter(|record| !symbols.contains_key(&record.symbol))
+        .map(|record| {
+            json!({
+                "symbol": record.symbol,
+                "ready": false,
+                "discovered": true,
+                "synthetic": false,
+                "state": "quarantined",
+                "quarantined": true,
+                "quarantine_reason": record.reason,
+                "quarantine_attempts": record.attempts,
+                "quarantine_retryable": record.retryable,
+                "next_retry_ms": record.next_retry_ms,
+                "history_ready": false,
+                "registration_id": record.registration_id,
+                "symbol_id": record.symbol_id,
+                "family": record.family,
+                "product": record.product.label(),
+                "snapshot_seen": false,
+                "source_generation": 0,
+                "source_ready": false,
+                "depth_stale": true,
+                "semantic_error": Value::Null,
+                "heartbeat_fresh": false,
+                "last_ts_ms": 0,
+                "event_watermark_ms": 0,
+                "streams": 0,
+                "subscribers": 0,
+                "history": Value::Null,
+                "mark": Value::Null,
+                "epoch": 0,
+                "leader_id": Value::Null,
+            })
+        })
+        .collect();
+    for placeholder in quarantine_placeholders {
+        if let Some(symbol) = placeholder["symbol"].as_str() {
+            symbols.insert(symbol.to_string(), placeholder);
+        }
+    }
+    let quarantine_count = quarantine_records.len();
     // A discovery-only deployment is ready once a transport is connected and
     // at least one registration has been accepted. Static deployments ignore
     // per-symbol discovery state.
@@ -1430,7 +1535,10 @@ fn ready_payload(state: &AppState) -> (StatusCode, serde_json::Value) {
             "enabled": discovery.enabled(),
             "transport_ready": discovery.transport_ready(),
             "live": discovery.live_count(),
+            "quarantined": quarantine_count,
+            "quarantine_recovered_total": discovery.quarantine_recovered_total(),
         })),
+        "quarantined": quarantine_records,
         "symbols": symbols,
     });
     if let Some(history) = history {
@@ -1627,12 +1735,25 @@ async fn metrics(state: Data<AppState>) -> HttpResponse {
             .as_ref()
             .and_then(|discovery| discovery.symbol_state(&runtime.spec.symbol))
             .map(|(state, _)| state);
+        let discovery_reason = state
+            .discovery
+            .as_ref()
+            .and_then(|discovery| discovery.feed_quarantine_reason(&runtime.spec.symbol));
+        let quarantine_reason = shared.semantic_error.clone().or(discovery_reason);
+        let quarantined = matches!(
+            discovery_state,
+            Some(crate::discovery::SymbolState::Quarantined)
+        ) || shared.semantic_error.is_some();
         symbols.insert(
             name.clone(),
             json!({
-                "ready": shared.ready(),
+                "symbol_id": runtime.spec.symbol_id,
+                "synthetic": runtime.synthetic,
+                "ready": shared.ready() && !quarantined,
                 "discovered": runtime.registration.is_some(),
                 "state": discovery_state,
+                "quarantined": quarantined,
+                "quarantine_reason": quarantine_reason,
                 "registration_id": runtime.registration.as_ref().map(|meta| &meta.registration_id),
                 "snapshot_seen": shared.snapshot_seen,
                 "source_generation": shared.source_generation,
@@ -1653,6 +1774,35 @@ async fn metrics(state: Data<AppState>) -> HttpResponse {
                 "subscribers": subscribers,
             }),
         );
+    }
+    if let Some(discovery) = state.discovery.as_ref() {
+        for record in discovery.quarantine_records() {
+            symbols.entry(record.symbol.clone()).or_insert_with(|| {
+                json!({
+                    "symbol_id": record.symbol_id,
+                    "synthetic": false,
+                    "ready": false,
+                    "discovered": true,
+                    "state": "quarantined",
+                    "quarantined": true,
+                    "quarantine_reason": record.reason,
+                    "quarantine_attempts": record.attempts,
+                    "quarantine_retryable": record.retryable,
+                    "next_retry_ms": record.next_retry_ms,
+                    "registration_id": record.registration_id,
+                    "family": record.family,
+                    "product": record.product.label(),
+                    "snapshot_seen": false,
+                    "source_generation": 0,
+                    "source_ready": false,
+                    "depth_stale": true,
+                    "last_ts_ms": 0,
+                    "event_watermark_ms": 0,
+                    "streams": 0,
+                    "subscribers": 0,
+                })
+            });
+        }
     }
     body["symbols"] = Value::Object(symbols);
     HttpResponse::Ok().json(body)

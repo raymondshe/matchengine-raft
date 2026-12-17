@@ -65,6 +65,9 @@ pub enum StreamKind {
     MarkPrice,
     /// Options mark/IV/Greeks update (`<underlying>@optionMarkPrice`).
     OptionMark,
+    /// Batched options marks (`<underlying>@optionMarkPrice@batch`): one frame
+    /// per pricer tick carrying every contract mark.
+    OptionMarkBatch,
     /// Options underlying index array (`!index@arr`).
     IndexArray,
     /// Options contract listing/lifecycle event (`!optionSymbol`).
@@ -212,6 +215,7 @@ fn parse_stream_kind(config: &Config, rest: &str) -> Result<StreamKind, Protocol
         "bookTicker" => Ok(StreamKind::BookTicker),
         "markPrice" | "markPrice@1s" => Ok(StreamKind::MarkPrice),
         "optionMarkPrice" => Ok(StreamKind::OptionMark),
+        "optionMarkPrice@batch" => Ok(StreamKind::OptionMarkBatch),
         "optionTicker" => Ok(StreamKind::OptionTicker),
         rest if rest.starts_with("optionOpenInterest@") => Ok(StreamKind::OptionOpenInterest),
         "arr" => Ok(StreamKind::IndexArray),
@@ -598,6 +602,47 @@ pub struct OptionMarkRecord {
     pub volume: Fixed,
 }
 
+fn option_mark_fields(
+    record: &OptionMarkRecord,
+    bbo: Option<&matchengine_raft::market_data::BboRecord>,
+) -> serde_json::Map<String, serde_json::Value> {
+    let mut map = serde_json::Map::new();
+    map.insert("s".to_string(), json!(record.symbol));
+    map.insert("contract".to_string(), json!(record.contract));
+    map.insert("mp".to_string(), json!(record.mark));
+    // Additive alias for clients that call the field `mark`.
+    map.insert("mark".to_string(), json!(record.mark));
+    map.insert("last".to_string(), json!(record.last));
+    map.insert("volume".to_string(), json!(record.volume));
+    map.insert("iv".to_string(), json!(record.iv));
+    map.insert("bidIv".to_string(), json!(record.bid_iv));
+    map.insert("askIv".to_string(), json!(record.ask_iv));
+    map.insert("delta".to_string(), json!(record.delta));
+    map.insert("gamma".to_string(), json!(record.gamma));
+    map.insert("vega".to_string(), json!(record.vega));
+    map.insert("theta".to_string(), json!(record.theta));
+    map.insert("rho".to_string(), json!(record.rho));
+    map.insert(
+        "bo".to_string(),
+        json!(bbo.map_or(Fixed::ZERO, |bbo| bbo.bid)),
+    );
+    map.insert(
+        "ao".to_string(),
+        json!(bbo.map_or(Fixed::ZERO, |bbo| bbo.ask)),
+    );
+    map.insert(
+        "bq".to_string(),
+        json!(bbo.map_or(Fixed::ZERO, |bbo| bbo.bid_volume)),
+    );
+    map.insert(
+        "aq".to_string(),
+        json!(bbo.map_or(Fixed::ZERO, |bbo| bbo.ask_volume)),
+    );
+    map.insert("im".to_string(), json!(record.stress_im_per_contract));
+    map.insert("mm".to_string(), json!(record.stress_mm_per_contract));
+    map
+}
+
 /// Binance-style options mark payload. One frame per contract on
 /// `<underlying>@optionMarkPrice`; `bo/ao/bq/aq` are merged from the live BBO.
 #[allow(clippy::too_many_arguments)]
@@ -611,35 +656,47 @@ pub fn option_mark_payload(
     healthy: bool,
     reason: &str,
 ) -> Vec<u8> {
+    let mut map = option_mark_fields(record, bbo);
+    map.insert("e".to_string(), json!("optionMarkPrice"));
+    map.insert("E".to_string(), json!(ts_ms));
+    map.insert("i".to_string(), json!(index));
+    map.insert("u".to_string(), json!(underlying));
+    map.insert("epoch".to_string(), json!(epoch));
+    map.insert("h".to_string(), json!(healthy));
+    map.insert("reason".to_string(), json!(reason));
+    serde_json::Value::Object(map).to_string().into_bytes()
+}
+
+/// Batched options mark payload for `<underlying>@optionMarkPrice@batch`. One
+/// frame per pricer tick carries every contract mark, avoiding a frame burst
+/// proportional to the chain width while the singular stream remains
+/// compatible for Binance-style/legacy clients.
+#[allow(clippy::too_many_arguments)]
+pub fn option_mark_batch_payload(
+    underlying: &str,
+    index: Fixed,
+    records: &[(
+        OptionMarkRecord,
+        Option<matchengine_raft::market_data::BboRecord>,
+    )],
+    epoch: u64,
+    ts_ms: u64,
+    healthy: bool,
+    reason: &str,
+) -> Vec<u8> {
+    let marks: Vec<serde_json::Value> = records
+        .iter()
+        .map(|(record, bbo)| serde_json::Value::Object(option_mark_fields(record, bbo.as_ref())))
+        .collect();
     json!({
-        "e": "optionMarkPrice",
+        "e": "optionMarkPriceBatch",
         "E": ts_ms,
-        "s": record.symbol,
-        "contract": record.contract,
-        "mp": record.mark,
-        // Additive alias for clients that call the field `mark`.
-        "mark": record.mark,
-        "last": record.last,
-        "volume": record.volume,
         "i": index,
         "u": underlying,
-        "iv": record.iv,
-        "bidIv": record.bid_iv,
-        "askIv": record.ask_iv,
-        "delta": record.delta,
-        "gamma": record.gamma,
-        "vega": record.vega,
-        "theta": record.theta,
-        "rho": record.rho,
-        "bo": bbo.map_or(Fixed::ZERO, |bbo| bbo.bid),
-        "ao": bbo.map_or(Fixed::ZERO, |bbo| bbo.ask),
-        "bq": bbo.map_or(Fixed::ZERO, |bbo| bbo.bid_volume),
-        "aq": bbo.map_or(Fixed::ZERO, |bbo| bbo.ask_volume),
-        "im": record.stress_im_per_contract,
-        "mm": record.stress_mm_per_contract,
         "epoch": epoch,
         "h": healthy,
         "reason": reason,
+        "marks": marks,
     })
     .to_string()
     .into_bytes()
@@ -1062,6 +1119,10 @@ mod tests {
         assert_eq!(StreamKind::OptionMark, mark.kind);
         assert_eq!("qqq@optionMarkPrice", mark.key);
         assert!(!mark.is_latest_value());
+        let batch = parse_stream_with_symbol(&config, "qqq", "qqq@optionMarkPrice@batch").unwrap();
+        assert_eq!(StreamKind::OptionMarkBatch, batch.kind);
+        assert_eq!("qqq@optionMarkPrice@batch", batch.key);
+        assert!(!batch.is_latest_value());
         let index = parse_stream_with_symbol(&config, "!index", "!index@arr").unwrap();
         assert_eq!(StreamKind::IndexArray, index.kind);
         assert_eq!("!index@arr", index.key);

@@ -417,6 +417,7 @@ async fn options_bff_native_and_binance_surfaces_round_trip() {
             .service(crate::options_api::cancel_handler)
             .service(crate::options_api::amend_handler)
             .service(crate::options_api::contract_handler)
+            .service(crate::options_api::contracts_handler)
             .service(crate::options_api::chain_handler)
             .service(crate::options_api::mark_handler)
             .service(crate::options_api::orders_handler)
@@ -592,6 +593,25 @@ async fn options_bff_native_and_binance_surfaces_round_trip() {
 
     // The terminal addresses the contract by its public symbol; the internal
     // target id still works for operator scripts.
+    // Retained contract metadata is addressable by underlying for historical
+    // labels, including contracts without a current target.
+    let response = actix_web::test::call_service(
+        &app,
+        actix_web::test::TestRequest::get()
+            .uri("/options/v1/contracts?underlying=QQQ")
+            .to_request(),
+    )
+    .await;
+    assert_eq!(actix_web::http::StatusCode::OK, response.status());
+    let contracts: serde_json::Value = actix_web::test::read_body_json(response).await;
+    let contract_rows = contracts.as_array().unwrap();
+    assert_eq!(contract_rows.len(), 1);
+    assert_eq!(contract_rows[0]["contractId"], CONTRACT);
+    assert_eq!(contract_rows[0]["symbol"], contract_symbol);
+    assert_eq!(contract_rows[0]["strike"], "500");
+    assert_eq!(contract_rows[0]["right"], "call");
+    assert_eq!(contract_rows[0]["status"], "trading");
+
     let response = actix_web::test::call_service(
         &app,
         actix_web::test::TestRequest::get()
@@ -1828,9 +1848,22 @@ async fn options_bff_native_and_binance_surfaces_round_trip() {
     let overview: serde_json::Value = actix_web::test::read_body_json(response).await;
     let overview = &overview["overview"];
     assert_eq!(overview["user"], 7);
+    // Background order events can settle between the earlier state read and
+    // the overview read; compare against a fresh state snapshot.
+    let response = actix_web::test::call_service(
+        &app,
+        actix_web::test::TestRequest::get()
+            .uri(&format!(
+                "/options/v1/state?symbol={contract_symbol}&user_id=7"
+            ))
+            .to_request(),
+    )
+    .await;
+    assert_eq!(actix_web::http::StatusCode::OK, response.status());
+    let fresh_state: serde_json::Value = actix_web::test::read_body_json(response).await;
     assert_eq!(
         overview["account"]["available"],
-        state["state"]["account"]["available"]
+        fresh_state["state"]["account"]["available"]
     );
     assert!(
         overview["positions"]
@@ -2001,6 +2034,65 @@ async fn options_bff_native_and_binance_surfaces_round_trip() {
     })
     .await;
     // Restore Trading for any later cleanup in this shared fixture.
+    assert!(
+        option
+            .submit(&OptionCommand::SetContractStatus {
+                contract: CONTRACT,
+                status: matchengine_options_ledger::types::ContractStatus::Trading,
+            })
+            .await
+            .unwrap()
+            .is_ok()
+    );
+
+    // #64d: overview position rows embed the full replicated contract spec so
+    // the terminal can label and classify historical/rotated contracts.
+    assert!(
+        option
+            .submit(&OptionCommand::SetContractStatus {
+                contract: CONTRACT,
+                status: matchengine_options_ledger::types::ContractStatus::ExpiryHalt,
+            })
+            .await
+            .unwrap()
+            .is_ok()
+    );
+    let halted_overview: serde_json::Value = actix_web::test::read_body_json(
+        actix_web::test::call_service(
+            &app,
+            actix_web::test::TestRequest::get()
+                .uri("/options/v1/overview?user_id=7")
+                .to_request(),
+        )
+        .await,
+    )
+    .await;
+    let halted_position = halted_overview["overview"]["positions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| row["position"]["contract"] == CONTRACT)
+        .expect("overview position carries its contract spec");
+    assert_eq!(halted_position["contract"]["contract_id"], CONTRACT);
+    assert_eq!(
+        halted_position["contract"]["expiry_ts"],
+        1_800_000_000_000u64
+    );
+    assert_eq!(halted_position["contract"]["strike"], "500");
+    assert_eq!(halted_position["contract"]["right"], "Call");
+    assert_eq!(halted_position["contract"]["status"], "ExpiryHalt");
+    let halted_contract: serde_json::Value = actix_web::test::read_body_json(
+        actix_web::test::call_service(
+            &app,
+            actix_web::test::TestRequest::get()
+                .uri(&format!("/options/v1/contract?symbol={contract_symbol}"))
+                .to_request(),
+        )
+        .await,
+    )
+    .await;
+    assert_eq!(halted_contract["status"], "expiry_halt");
+    assert_eq!(halted_contract["tradingStatus"], "HALTED");
     assert!(
         option
             .submit(&OptionCommand::SetContractStatus {
@@ -2437,6 +2529,7 @@ async fn options_mass_cancel_is_scoped_and_paginates_past_128() {
             .service(crate::options_api::cancel_all_handler)
             .service(crate::options_api::delete_orders_handler)
             .service(crate::options_api::orders_handler)
+            .service(crate::options_api::contracts_handler)
             .service(crate::options_api::positions_handler)
             .service(crate::options_api::account_handler)
             .service(crate::eapi::all_open_orders)
@@ -2445,6 +2538,30 @@ async fn options_mass_cancel_is_scoped_and_paginates_past_128() {
             .service(crate::eapi::batch_orders),
     )
     .await;
+
+    // #63d/#64e: retained contract metadata is underlying-scoped and keeps
+    // every configured contract on that underlying (QQQ 1..=3, never SPY 4).
+    let response = actix_web::test::call_service(
+        &app,
+        actix_web::test::TestRequest::get()
+            .uri("/options/v1/contracts?underlying=QQQ")
+            .to_request(),
+    )
+    .await;
+    assert_eq!(actix_web::http::StatusCode::OK, response.status());
+    let contracts: serde_json::Value = actix_web::test::read_body_json(response).await;
+    let contract_rows = contracts.as_array().unwrap();
+    assert_eq!(contract_rows.len(), 3);
+    let contract_ids: std::collections::HashSet<u32> = contract_rows
+        .iter()
+        .map(|row| row["contractId"].as_u64().unwrap() as u32)
+        .collect();
+    assert_eq!(contract_ids, std::collections::HashSet::from([1u32, 2, 3]));
+    assert!(
+        contract_rows
+            .iter()
+            .any(|row| row["symbol"] == "QQQ-270116-500-C")
+    );
 
     // #63d: order list filtering scopes by symbol/underlying/side/group/expiry
     // and cursor-pages past 128 without leaking another contract.

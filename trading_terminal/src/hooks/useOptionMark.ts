@@ -9,6 +9,10 @@ import {
   type OptionMark,
   type OptionMarkTick,
 } from "../lib/options";
+import {
+  parseOptionMarkFrame,
+  parseOptionOpenInterestFrame,
+} from "../lib/optionMarkStream";
 import type { DeskTarget } from "../lib/types";
 import { useMarketFeed } from "./useMarketFeed";
 
@@ -45,9 +49,10 @@ export function useOptionMark(target: DeskTarget | null): OptionMark | null {
  * Underlying mark published by the market-data options projection.
  *
  * The pricer publishes one `MarkView` per underlying; market data maps each
- * contract to its discovered symbol and fans out `<underlying>@optionMarkPrice`
- * at the pricer cadence. The options header/chart consume that stream, so the
- * BFF `/options/v1/mark` poll is only a fallback when the feed is unavailable.
+ * contract to its discovered symbol and serves `<underlying>@optionMarkPrice`
+ * (per-contract frames) and `<underlying>@optionMarkPrice@batch` (one frame
+ * per tick). The options header/chart consume that stream, so the BFF
+ * `/options/v1/mark` poll is only a fallback when the feed is unavailable.
  */
 export interface OptionUnderlyingMark {
   underlyingPrice: string;
@@ -64,41 +69,44 @@ export function useOptionUnderlyingMark(
   // Ride the terminal's single `/md/ws`; the option mark projection is one
   // more subscription on that socket, not another connection.
   const sharedFeed = useMarketFeed();
+  const batch = sharedFeed.advertised.includes("optionMarkPrice@batch");
 
   useEffect(() => {
     setMark(null);
     if (!underlying) return;
     let cancelled = false;
-    let lastSample = 0;
-    // The publisher keys `optionMarkPrice` frames by contract (`s`), while the
-    // subscription is per underlying. Subscribe by stream and filter on the
-    // `u` underlying code.
-    const unsubscribe = sharedFeed.subscribeStream(
-      [`${underlying}@optionMarkPrice`],
-      (data) => {
-        if (cancelled || String(data.e ?? "") !== "optionMarkPrice") return;
-        const frameUnderlying = String(data.u ?? "").toLowerCase();
-        if (frameUnderlying && frameUnderlying !== underlying) return;
-        // One stream carries every contract for the underlying; every frame
-        // repeats the same index/health/timestamp. Sampling once per 500 ms
-        // avoids 146 React updates per pricer tick.
-        const now = Date.now();
-        if (now - lastSample < 500) return;
-        lastSample = now;
-        setMark({
-          underlyingPrice: String(data.i ?? "0"),
-          tsMs: Number(data.E ?? 0),
-          healthy: data.h !== false,
-          status: "connected",
-        });
-      },
-    );
+    let lastSampleAt = 0;
+    let lastFrameTs = 0;
+    // Subscribe to the additive batch frame when advertised; older market-data
+    // deployments still emit one frame per contract on the singular stream.
+    const stream = `${underlying}@${batch ? "optionMarkPrice@batch" : "optionMarkPrice"}`;
+    const unsubscribe = sharedFeed.subscribeStream([stream], (data) => {
+      if (cancelled) return;
+      const frame = parseOptionMarkFrame(data);
+      if (!frame) return;
+      const frameUnderlying = frame.underlying.toLowerCase();
+      if (frameUnderlying && frameUnderlying !== underlying) return;
+      if (frame.tsMs > 0 && frame.tsMs <= lastFrameTs) return;
+      // A legacy single-contract stream repeats the same index/health on every
+      // frame. Sampling once per 500 ms avoids hundreds of React updates per
+      // pricer tick; the batch frame arrives once per tick anyway.
+      const now = Date.now();
+      if (!batch && now - lastSampleAt < 500) return;
+      lastFrameTs = frame.tsMs || lastFrameTs;
+      lastSampleAt = now;
+      setMark({
+        underlyingPrice: frame.index,
+        tsMs: frame.tsMs,
+        healthy: frame.healthy,
+        status: "connected",
+      });
+    });
 
     return () => {
       cancelled = true;
       unsubscribe();
     };
-  }, [underlying, sharedFeed.subscribeStream]);
+  }, [underlying, batch, sharedFeed.subscribeStream]);
 
   useEffect(() => {
     setMark((current) => (current ? { ...current, status: sharedFeed.status } : current));
@@ -108,10 +116,8 @@ export function useOptionUnderlyingMark(
 }
 
 /**
- * Latest per-contract mark from `<underlying>@optionMarkPrice`.
- *
- * The options publisher fans one frame out per contract on the underlying
- * stream. The chain keeps this map and patches rows at a 500 ms cadence, so
+ * Latest per-contract marks from `<underlying>@optionMarkPrice` or its batch
+ * frame. The chain keeps this map and patches rows at a 500 ms cadence, so
  * marks/IV/Greeks/stress/BBO stay live without a REST chain poll per second.
  */
 export function useOptionMarkMap(
@@ -119,6 +125,7 @@ export function useOptionMarkMap(
 ): Map<number, OptionMarkTick> {
   const underlying = target?.options_underlying?.trim().toLowerCase() ?? "";
   const sharedFeed = useMarketFeed();
+  const batch = sharedFeed.advertised.includes("optionMarkPrice@batch");
   const marksRef = useRef(new Map<number, OptionMarkTick>());
   const [marks, setMarks] = useState<Map<number, OptionMarkTick>>(new Map());
 
@@ -128,43 +135,18 @@ export function useOptionMarkMap(
     if (!underlying) return;
     let cancelled = false;
     let dirty = false;
-
-    const optional = (value: unknown): string | null =>
-      value === null || value === undefined || value === "" ? null : String(value);
-
-    const unsubscribe = sharedFeed.subscribeStream(
-      [`${underlying}@optionMarkPrice`],
-      (data) => {
-        if (cancelled || String(data.e ?? "") !== "optionMarkPrice") return;
-        const frameUnderlying = String(data.u ?? "").toLowerCase();
-        if (frameUnderlying && frameUnderlying !== underlying) return;
-        const contract = Number(data.contract ?? 0);
-        if (!contract) return;
-        marksRef.current.set(contract, {
-          contract,
-          symbol: String(data.s ?? ""),
-          mark: String(data.mp ?? data.mark ?? "0"),
-          iv: String(data.iv ?? ""),
-          bidIv: optional(data.bidIv),
-          askIv: optional(data.askIv),
-          greeks: {
-            delta: String(data.delta ?? ""),
-            gamma: String(data.gamma ?? ""),
-            vega: String(data.vega ?? ""),
-            theta: String(data.theta ?? ""),
-            rho: String(data.rho ?? ""),
-          },
-          stressIm: String(data.im ?? "0"),
-          stressMm: String(data.mm ?? "0"),
-          bid: Number(data.bo ?? 0) > 0 ? String(data.bo) : null,
-          ask: Number(data.ao ?? 0) > 0 ? String(data.ao) : null,
-          last: String(data.last ?? "0"),
-          volume: String(data.volume ?? "0"),
-          tsMs: Number(data.E ?? 0),
-        });
+    const stream = `${underlying}@${batch ? "optionMarkPrice@batch" : "optionMarkPrice"}`;
+    const unsubscribe = sharedFeed.subscribeStream([stream], (data) => {
+      if (cancelled) return;
+      const frame = parseOptionMarkFrame(data);
+      if (!frame) return;
+      const frameUnderlying = frame.underlying.toLowerCase();
+      if (frameUnderlying && frameUnderlying !== underlying) return;
+      for (const tick of frame.ticks) {
+        marksRef.current.set(tick.contract, tick);
         dirty = true;
-      },
-    );
+      }
+    });
 
     const timer = setInterval(() => {
       if (cancelled || !dirty) return;
@@ -177,7 +159,7 @@ export function useOptionMarkMap(
       unsubscribe();
       clearInterval(timer);
     };
-  }, [underlying, sharedFeed.subscribeStream]);
+  }, [underlying, batch, sharedFeed.subscribeStream]);
 
   return marks;
 }
@@ -213,11 +195,10 @@ export function useOptionOpenInterestMap(
     let cancelled = false;
     let dirty = false;
     const unsubscribe = sharedFeed.subscribeStream(keys, (data) => {
-      if (cancelled || String(data.e ?? "") !== "optionOpenInterest") return;
-      const symbol = String(data.s ?? "");
-      const value = String(data.sumOpenInterest ?? "");
-      if (!symbol || !value) return;
-      valuesRef.current.set(symbol, value);
+      if (cancelled) return;
+      const update = parseOptionOpenInterestFrame(data);
+      if (!update) return;
+      valuesRef.current.set(update.symbol, update.openInterest);
       dirty = true;
     });
     const timer = setInterval(() => {

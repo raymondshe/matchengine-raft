@@ -176,3 +176,39 @@ export function mergeBbo(previous: Bbo, frame: { b: string; B: string; a: string
           : null;
   return { bid, bidSize, ask, askSize };
 }
+
+/**
+ * Binance `bookTicker` payloads carry `b/B/a/A/s/u` without an `e` field.
+ * Recognize both the shape-only payload and the extension-tagged form so BBO
+ * updates are never dropped when depth is the only other stream.
+ */
+export function isBookTickerFrame(data: Record<string, unknown>): boolean {
+  if (data.e === "bookTicker") return true;
+  if (data.e !== undefined && data.e !== null && data.e !== "") return false;
+  return (
+    "b" in data &&
+    "B" in data &&
+    "a" in data &&
+    "A" in data
+  );
+}
+
+/** Order-book badge label distinguishing waiting/BBO-only from an empty book. */
+export function bookBadgeLabel(book: BookView, bbo: Bbo): string {
+  if (book.stale) return "stale";
+  const hasLevels = book.asks.length > 0 || book.bids.length > 0;
+  if (hasLevels) return "live";
+  if (book.source) return "empty";
+  if (bbo.bid !== null || bbo.ask !== null) return "bbo only";
+  return "no data";
+}
+
+/** Order-book empty copy: waiting for depth is distinct from an empty book. */
+export function bookEmptyMessage(book: BookView, bbo: Bbo): string {
+  if (book.stale) return "Depth is stale — waiting for a fresh snapshot.";
+  if (book.source) return "Book is empty — no resting orders right now.";
+  if (bbo.bid !== null || bbo.ask !== null) {
+    return "Waiting for the depth snapshot — best bid/ask shown above.";
+  }
+  return "Waiting for depth and best bid/ask…";
+}

@@ -7,6 +7,8 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::sync::Mutex;
+use std::sync::atomic::AtomicUsize;
+use std::sync::atomic::Ordering;
 use std::time::Duration;
 
 use futures_util::StreamExt;
@@ -55,6 +57,8 @@ const SYMBOL_ID: u32 = 77;
 #[derive(Default)]
 struct TestFactory {
     senders: Mutex<HashMap<String, mpsc::Sender<Item>>>,
+    failures_remaining: AtomicUsize,
+    creates: AtomicUsize,
 }
 
 impl TestFactory {
@@ -66,6 +70,14 @@ impl TestFactory {
             .cloned()
             .expect("no source for symbol")
     }
+
+    fn fail_next(&self, count: usize) {
+        self.failures_remaining.store(count, Ordering::Release);
+    }
+
+    fn creates(&self) -> usize {
+        self.creates.load(Ordering::Acquire)
+    }
 }
 
 impl DiscoverySourceFactory for TestFactory {
@@ -73,6 +85,16 @@ impl DiscoverySourceFactory for TestFactory {
         &self,
         doc: matchengine_marketdata::RegistrationDoc,
     ) -> BoxFuture<'static, std::io::Result<DiscoveredSource>> {
+        self.creates.fetch_add(1, Ordering::AcqRel);
+        if self
+            .failures_remaining
+            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |remaining| {
+                remaining.checked_sub(1)
+            })
+            .is_ok()
+        {
+            return Box::pin(async { Err(std::io::Error::other("TDengine unavailable")) });
+        }
         let (tx, frames): (mpsc::Sender<Item>, BoxedSource) = channel_source(32);
         self.senders
             .lock()
@@ -1132,6 +1154,122 @@ async fn the_discovered_symbol_limit_is_enforced() {
     })
     .await;
     assert!(!info_has_symbol(&running, "other").await);
+    running.shutdown().await;
+    std::fs::remove_dir_all(dir).ok();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn transient_feed_start_failure_retries_with_backoff_and_recovers() {
+    let dir = temp_dir("retry-recover");
+    let path = dir.join("registrations.json");
+    let factory = Arc::new(TestFactory::default());
+    factory.fail_next(2);
+    let mut config = Config::for_discovery_test("127.0.0.1:0");
+    config.discovery = DiscoveryConfig {
+        enabled: true,
+        cell: CELL.to_string(),
+        file: Some(path.clone()),
+        source_factory: Some(factory.clone()),
+        ttl_ms: 500,
+        grace_ms: 1_000,
+        file_poll_ms: 50,
+        max_symbols: 8,
+        retry_ms: 60,
+        retry_max_ms: 120,
+        ..DiscoveryConfig::default()
+    };
+    let running = start(config, Vec::new()).await.expect("start service");
+    std::fs::write(
+        &path,
+        serde_json::to_vec(&vec![registration(SYMBOL, SYMBOL_ID, "reg-dynusd")]).unwrap(),
+    )
+    .unwrap();
+
+    wait_until("the retryable quarantine", || async {
+        let (_, body) = http_get(&running.addr, "/discovery/status").await;
+        let value: Value = serde_json::from_str(&body).unwrap_or(Value::Null);
+        value["quarantined"].as_array().is_some_and(|records| {
+            records.iter().any(|record| {
+                record["symbol"] == SYMBOL
+                    && record["reason"]
+                        .as_str()
+                        .is_some_and(|reason| reason.contains("source start failed"))
+            })
+        })
+    })
+    .await;
+    let (_, body) = http_get(&running.addr, "/discovery/status").await;
+    let discovery: Value = serde_json::from_str(&body).unwrap();
+    let record = discovery["quarantined"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|record| record["symbol"] == SYMBOL)
+        .expect("quarantine record");
+    assert_eq!(true, record["retryable"]);
+    assert!(record["attempts"].as_u64().unwrap_or(0) >= 1);
+    assert!(record["next_retry_ms"].is_u64());
+    assert_eq!(1, discovery["quarantined_count"]);
+
+    // /ready exposes the same quarantined symbol as not ready instead of
+    // leaving it invisible while the discovery view reports it.
+    let (status, body) = http_get(&running.addr, "/ready").await;
+    assert_eq!(503, status);
+    let ready: Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(false, ready["ready"]);
+    assert_eq!(1, ready["discovery"]["quarantined"]);
+    assert_eq!(1, ready["quarantined"].as_array().unwrap().len());
+    let entry = &ready["symbols"][SYMBOL];
+    assert_eq!(false, entry["ready"]);
+    assert_eq!(true, entry["quarantined"]);
+    assert_eq!("quarantined", entry["state"]);
+    assert!(
+        entry["quarantine_reason"]
+            .as_str()
+            .is_some_and(|reason| reason.contains("source start failed"))
+    );
+    let (_, body) = http_get(&running.addr, "/metrics").await;
+    let metrics: Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(1, metrics["discovery"]["quarantined"]);
+    assert_eq!(false, metrics["symbols"][SYMBOL]["ready"]);
+    assert_eq!(true, metrics["symbols"][SYMBOL]["quarantined"]);
+
+    wait_until("the recovered live symbol", || async {
+        let (_, status_body) = http_get(&running.addr, "/discovery/status").await;
+        let status: Value = serde_json::from_str(&status_body).unwrap_or(Value::Null);
+        status["quarantined"].as_array().is_some_and(Vec::is_empty)
+            && status["counters"]["quarantine_recovered_total"].as_u64() == Some(1)
+            && info_has_symbol(&running, SYMBOL).await
+    })
+    .await;
+    let (_, body) = http_get(&running.addr, "/discovery/status").await;
+    let discovery: Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(0, discovery["quarantined_count"]);
+    assert!(
+        discovery["counters"]["retry_attempts_total"]
+            .as_u64()
+            .unwrap()
+            >= 2
+    );
+    assert!(discovery["counters"]["rejected_total"].as_u64().unwrap() >= 2);
+    let (_, body) = http_get(&running.addr, "/ready").await;
+    let ready: Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(0, ready["discovery"]["quarantined"]);
+    assert!(ready["quarantined"].as_array().unwrap().is_empty());
+    assert_eq!(false, ready["symbols"][SYMBOL]["quarantined"]);
+
+    let tx = factory.sender(SYMBOL);
+    tx.send(Ok(snapshot())).await.unwrap();
+    tx.send(Ok(heartbeat(2))).await.unwrap();
+    wait_until("the recovered symbol ready", || async {
+        let (_, body) = http_get(&running.addr, "/ready").await;
+        let ready: Value = serde_json::from_str(&body).unwrap_or(Value::Null);
+        ready["symbols"][SYMBOL]["ready"] == true
+            && ready["symbols"][SYMBOL]["quarantined"] == false
+    })
+    .await;
+    assert!(factory.creates() >= 3);
+
     running.shutdown().await;
     std::fs::remove_dir_all(dir).ok();
 }

@@ -1,6 +1,11 @@
 import { useState } from "react";
 import { useMarketFeed } from "../hooks/useMarketFeed";
 import { useNotifications } from "../hooks/useNotifications";
+import {
+  notificationAccountForView,
+  notificationAccountLabel,
+  type NotificationScope,
+} from "../lib/notifications";
 import { formatUtcDateTime } from "../lib/time";
 import { midDecimalStrings, subtractDecimalStrings } from "../lib/decimal";
 import { listedOptionTarget } from "../lib/optionLifecycle";
@@ -30,9 +35,22 @@ export function Header({
 }) {
   const { symbols, symbol, setSymbol, status, connDetail, bbo, frameCount, statusFrame, trades, book } =
     useMarketFeed();
-  const { notifications, unread, soundEnabled, toggleSound, markAllRead, clear } =
-    useNotifications();
+  const {
+    notificationsFor,
+    unreadFor,
+    soundEnabled,
+    toggleSound,
+    markAllRead,
+    clear,
+  } = useNotifications();
   const [notificationsOpen, setNotificationsOpen] = useState(false);
+  const notificationAccount = notificationAccountForView(view);
+  const notificationScope: NotificationScope = {
+    userId,
+    account: notificationAccount,
+  };
+  const notifications = notificationsFor(notificationScope);
+  const unread = unreadFor(notificationScope);
 
   const info = symbols.find((entry) => entry.symbol === symbol);
   const targetById = new Map(targets.map((target) => [target.id, target]));
@@ -61,9 +79,7 @@ export function Header({
   // delivered its first snapshot/frame. No REST `/ready` poll is used.
   const symbolReady =
     statusFrame?.ready ??
-    (status === "connected" &&
-      Boolean(symbol) &&
-      (book.lastUpdateId !== null || frameCount > 0));
+    (status === "connected" && Boolean(symbol) && book.lastUpdateId !== null);
   const spread =
     bbo.bid !== null && bbo.ask !== null ? subtractDecimalStrings(bbo.ask, bbo.bid) : null;
   const mid =
@@ -257,13 +273,12 @@ export function Header({
           type="button"
           className={`chip-button notification-bell ${unread > 0 ? "has-unread" : ""}`}
           onClick={() => {
-            setNotificationsOpen((open) => {
-              if (!open) markAllRead();
-              return !open;
-            });
+            if (!notificationsOpen) markAllRead(notificationScope);
+            setNotificationsOpen((open) => !open);
           }}
           aria-expanded={notificationsOpen}
-          aria-label={`Notifications${unread > 0 ? `, ${unread} unread` : ""}`}
+          aria-label={`Notifications for user ${userId} (${notificationAccountLabel(notificationAccount)})${unread > 0 ? `, ${unread} unread` : ""}`}
+          title={`User ${userId} · ${notificationAccountLabel(notificationAccount)} notifications`}
         >
           Notifications{unread > 0 ? ` (${unread})` : ""}
         </button>
@@ -277,27 +292,56 @@ export function Header({
           {debug ? "Hide debug" : "Debug"}
         </button>
         {notificationsOpen ? (
-          <section className="notification-panel panel" role="dialog" aria-label="Notification centre">
+          <section
+            className="notification-panel panel"
+            role="dialog"
+            aria-label={`${notificationAccountLabel(notificationAccount)} notifications for user ${userId}`}
+            data-notification-user={userId}
+            data-notification-account={notificationAccount}
+          >
             <div className="panel-head">
-              <h2>Notifications</h2>
+              <h2>
+                Notifications{" "}
+                <span className="muted small">
+                  user {userId} · {notificationAccountLabel(notificationAccount)}
+                </span>
+              </h2>
               <div className="notification-tools">
                 <button type="button" className="ghost" onClick={toggleSound}>
                   Sound {soundEnabled ? "on" : "off"}
                 </button>
-                <button type="button" className="ghost" onClick={clear}>
+                <button
+                  type="button"
+                  className="ghost"
+                  onClick={() => clear(notificationScope)}
+                  title={`Clear ${notificationAccountLabel(notificationAccount)} notifications for user ${userId}`}
+                >
                   Clear
                 </button>
               </div>
             </div>
             <div className="notification-list">
               {notifications.length === 0 ? (
-                <div className="empty small">No notifications yet.</div>
+                <div className="empty small">
+                  No {notificationAccountLabel(notificationAccount).toLowerCase()} notifications
+                  for user {userId} yet.
+                </div>
               ) : (
                 notifications.map((item) => (
                   <div key={item.id} className={`notification-row ${item.tone ?? "neutral"}`}>
-                    <strong>{item.title}</strong>
+                    <div className="notification-row-head">
+                      <strong>{item.title}</strong>
+                      <span
+                        className="badge neutral notification-account"
+                        title={`Account: ${notificationAccountLabel(item.account)} · user ${item.userId}`}
+                      >
+                        {notificationAccountLabel(item.account)}
+                      </span>
+                    </div>
                     <span>{item.message}</span>
-                    <span className="muted small">{formatUtcDateTime(item.ts)}</span>
+                    <span className="muted small">
+                      user {item.userId} · {formatUtcDateTime(item.ts)}
+                    </span>
                   </div>
                 ))
               )}

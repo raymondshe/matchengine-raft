@@ -876,6 +876,7 @@ are in [`docs/OBSERVABILITY.md`](./docs/OBSERVABILITY.md).
 - [Spot ledger design](./docs/spot/IN_MEMORY_ASSET_MANAGEMENT.md) — condensed design decisions, holds/double-entry rationale, cross-cell and database-projection contracts and open items (current contract: [`ledger/README.md`](./ledger/README.md)).
 - [Ledger Raft implementation](./docs/spot/LEDGER_RAFT_IMPLEMENTATION.md) — historical blueprint and architecture/reuse decisions (current contract: [`ledger/README.md`](./ledger/README.md)).
 - [Ledger scale design](./docs/LEDGER_SCALE_DESIGN.md) — shared spot/perp #43 storage and partitioning design, sizing, cross-cell settlement and the Archify diagram; implementation deferred.
+- [Ledger user-ID sharding and migration](./docs/LEDGER_USER_SHARDING_DESIGN.md) — unified spot/perpetual/options catalog routing, fenced shadow migration (split/carve/merge), cross-shard clearing/transfers/funding/expiry/risk and rollout gates.
 - [Backup and restore](./docs/RAFT_BACKUP_RESTORE.md) — the shared drill contract and per-service state digests.
 
 **Shared platform**

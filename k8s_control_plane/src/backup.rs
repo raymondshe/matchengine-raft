@@ -84,6 +84,19 @@ impl BackupTargetKind {
             Self::OptionLedger => "option-ledger",
         }
     }
+
+    /// Parse the API/CLI `kind` spelling accepted by the manager and backup-status query.
+    pub fn from_query(value: &str) -> Option<Self> {
+        match value.trim().to_ascii_lowercase().as_str() {
+            "shard" | "engine" | "engine-shard" => Some(Self::Shard),
+            "ledger" | "spot" | "spot-ledger" => Some(Self::Ledger),
+            "perp-ledger" | "perp_ledger" | "perp" | "perpetual" => Some(Self::PerpLedger),
+            "option-ledger" | "option_ledger" | "options" | "options-ledger" => {
+                Some(Self::OptionLedger)
+            }
+            _ => None,
+        }
+    }
 }
 
 /// PVC label selector for a target. Engine shards use `matching.io/shard`;
@@ -797,6 +810,11 @@ pub struct BackupDrillView {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct BackupStatusView {
+    /// Canonical backup target kind (`shard`, `ledger`, `perp-ledger`,
+    /// `option-ledger`). `shard` is retained as the target name alias for
+    /// older clients.
+    pub kind: String,
+    pub name: String,
     pub shard: String,
     pub configured: bool,
     pub status: String,
@@ -818,15 +836,28 @@ pub fn view_backup_status(
     record: Option<&PublishedBackupStatus>,
     now: u64,
 ) -> BackupStatusView {
-    let source = format!("{BACKUP_STATUS_NAMESPACE}/{BACKUP_STATUS_CONFIGMAP}#{shard}");
+    view_backup_status_for("shard", shard, record, now)
+}
+
+/// Build the manager-facing backup view for a specific backup target kind.
+pub fn view_backup_status_for(
+    kind: &str,
+    name: &str,
+    record: Option<&PublishedBackupStatus>,
+    now: u64,
+) -> BackupStatusView {
+    let source = format!("{BACKUP_STATUS_NAMESPACE}/{BACKUP_STATUS_CONFIGMAP}#{name}");
     let Some(record) = record else {
         return BackupStatusView {
-            shard: shard.to_string(),
+            kind: kind.to_string(),
+            name: name.to_string(),
+            shard: name.to_string(),
             configured: false,
             status: "not-configured".to_string(),
             ok: false,
-            message: "No backup status has been published. Apply deploy/backup.yaml and run the match-backup Job."
-                .to_string(),
+            message: format!(
+                "No backup status has been published for {kind} {name}. Apply deploy/backup.yaml and run the match-backup Job, or run the CLI backup/backup-status flow. The quickstart overlay does not include scheduled backup Jobs."
+            ),
             published_at: None,
             checked_age_secs: None,
             max_backup_age_secs: None,
@@ -862,15 +893,17 @@ pub fn view_backup_status(
             human_age(checked_age_secs)
         ));
     }
-    if report.bundle_shard != shard {
+    if report.bundle_shard != name {
         reasons.push(format!(
-            "published bundle is for shard {}, not {shard}",
+            "published bundle is for target {}, not {name}",
             report.bundle_shard
         ));
     }
     let ok = reasons.is_empty();
     BackupStatusView {
-        shard: shard.to_string(),
+        kind: kind.to_string(),
+        name: name.to_string(),
+        shard: name.to_string(),
         configured: true,
         status: if ok { "ok" } else { "stale" }.to_string(),
         ok,
@@ -2914,7 +2947,19 @@ mod tests {
         let missing = view_backup_status("fx-eu-01", None, 1_000);
         assert!(!missing.configured);
         assert_eq!(missing.status, "not-configured");
+        assert_eq!(missing.kind, "shard");
+        assert_eq!(missing.name, "fx-eu-01");
         assert!(missing.bundle.is_none());
+        assert!(missing.message.contains("quickstart"));
+
+        let ledger = view_backup_status_for("option-ledger", "options-qqq", None, 1_000);
+        assert_eq!(ledger.kind, "option-ledger");
+        assert_eq!(ledger.name, "options-qqq");
+        assert_eq!(ledger.shard, "options-qqq");
+        assert_eq!(
+            ledger.source,
+            "match-control/match-backup-status#options-qqq"
+        );
 
         let report = FreshnessReport {
             ok: true,

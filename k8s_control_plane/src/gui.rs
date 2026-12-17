@@ -121,7 +121,7 @@ mod tests {
         assert!(INDEX.contains("progress.percent"));
         assert!(INDEX.contains("id=\"tab-plan\""));
         assert!(INDEX.contains(">preview plan</button>"));
-        assert!(INDEX.contains("Uses the selected synthetic observation"));
+        assert!(INDEX.contains("The default plan uses the live observation"));
         assert!(INDEX.contains("advanced-note"));
         assert!(INDEX.contains("Apply simulated status"));
         assert!(INDEX.contains("does not change desired state"));
@@ -139,6 +139,78 @@ mod tests {
         assert!(INDEX.contains("function syncUpgradeTargets"));
         assert!(INDEX.contains("field.value === field.dataset.autoValue"));
         assert!(!INDEX.contains("$(\"targetImage\").value = detail.shard.spec.image;"));
+    }
+
+    #[test]
+    fn plan_views_default_to_live_observations_with_secondary_scenarios() {
+        assert!(INDEX.contains("id=\"scenario\""));
+        assert!(INDEX.contains("<option value=\"live\" selected>live observation"));
+        assert!(INDEX.contains("<optgroup label=\"Secondary — synthetic simulator\">"));
+        assert!(INDEX.contains("id=\"planObservation\""));
+        assert!(INDEX.contains("id=\"mdPlanScenario\""));
+        assert!(INDEX.contains("<option value=\"live\" selected>live observation"));
+        assert!(INDEX.contains("id=\"mdPlanObservation\""));
+        assert!(INDEX.contains("function observationSourceBadge"));
+        assert!(INDEX.contains("cluster pods + probes"));
+        assert!(INDEX.contains("function shardObservationHtml"));
+        assert!(INDEX.contains("function marketDataObservationHtml"));
+        assert!(INDEX.contains("function epochLabel"));
+        assert!(INDEX.contains("function renderDryRunInto"));
+        assert!(INDEX.contains("id=\"planDiffBtn\""));
+        assert!(INDEX.contains("id=\"planDiffCard\""));
+        assert!(INDEX.contains("id=\"mdPlanTargetImage\""));
+        assert!(INDEX.contains("id=\"mdPlanDiffBtn\""));
+        assert!(INDEX.contains("id=\"mdPlanDiffCard\""));
+        assert!(INDEX.contains("function runShardDryRun"));
+        assert!(INDEX.contains("function runMarketDataDryRun"));
+        assert!(INDEX.contains("/api/v1/dry-run"));
+        assert!(INDEX.contains("if (scenario !== \"live\") params.set(\"scenario\", scenario);"));
+        assert!(INDEX.contains("scenario !== \"live\""));
+        assert!(INDEX.contains("Dry-run only — no CRD or Kubernetes object was modified"));
+        assert!(INDEX.contains("symbols <b>${ready}/${symbols.length}</b>"));
+    }
+
+    #[test]
+    fn market_data_live_view_renders_quarantines_counters_and_filtering() {
+        assert!(INDEX.contains("id=\"mdLivePartialErrors\""));
+        assert!(INDEX.contains("id=\"mdLiveCounters\""));
+        assert!(INDEX.contains("id=\"mdLiveQuarantineList\""));
+        assert!(INDEX.contains("id=\"mdLiveSearch\""));
+        assert!(INDEX.contains("id=\"mdLiveFilter\""));
+        assert!(INDEX.contains("id=\"mdLivePageSize\""));
+        assert!(INDEX.contains("id=\"mdLivePageInfo\""));
+        assert!(INDEX.contains("id=\"mdLivePrev\""));
+        assert!(INDEX.contains("id=\"mdLiveNext\""));
+        assert!(INDEX.contains("function formatAgeMs"));
+        assert!(INDEX.contains("function quarantineAgeMs"));
+        assert!(INDEX.contains("partialErrors"));
+        assert!(INDEX.contains("tradable feed-ready"));
+        assert!(INDEX.contains("pseudo/synthetic excluded"));
+        assert!(INDEX.contains("parse errors"));
+        assert!(INDEX.contains("Synthetic stream owner; excluded from tradable-symbol counts"));
+        assert!(INDEX.contains("Quarantined registrations"));
+        assert!(INDEX.contains("discovery?.quarantined"));
+    }
+
+    #[test]
+    fn reserved_shard_drop_explains_no_workload_or_pvcs() {
+        assert!(INDEX.contains(
+            "Reserved shard: no workload or PVCs exist; dropping removes only the catalog record."
+        ));
+        assert!(INDEX.contains("\"no workloads or PVCs\""));
+        assert!(INDEX.contains("reserved shard: no StatefulSet until a symbol is bound"));
+    }
+
+    #[test]
+    fn leader_table_distinguishes_live_status_from_simulated_scenarios() {
+        assert!(INDEX.contains("id=\"leaderHeading\""));
+        assert!(INDEX.contains("observationSource"));
+        assert!(INDEX.contains("live CR status"));
+        assert!(INDEX.contains("simulated ·"));
+        assert!(INDEX.contains("storeMode !== \"crd\""));
+        assert!(INDEX.contains("entry?.leaderAddr"));
+        assert!(INDEX.contains("entry?.podName"));
+        assert!(!INDEX.contains("/api/v1/shards/${encodeURIComponent(selected)}?scenario="));
     }
 
     #[test]
@@ -301,7 +373,11 @@ mod tests {
         assert!(INDEX.contains("id=\"mdPlanSteps\""));
         assert!(INDEX.contains("function loadMarketDataPlan"));
         assert!(INDEX.contains("function renderMarketDataPlan"));
-        assert!(INDEX.contains("/plan?scenario="));
+        assert!(
+            INDEX
+                .contains("/api/v1/market-data-services/${encodeURIComponent(name)}/plan${suffix}")
+        );
+        assert!(INDEX.contains("if (scenario !== \"live\") params.set(\"scenario\", scenario);"));
         assert!(INDEX.contains("marketdata-plan"));
     }
 
@@ -500,5 +576,137 @@ mod tests {
         assert!(INDEX.contains("setInterval(refreshLive, LIVE_REFRESH_MS)"));
         assert!(INDEX.contains("document.querySelector(\".modal.open\")"));
         assert!(INDEX.contains("document.visibilityState !== \"visible\""));
+    }
+
+    #[test]
+    fn audit_view_has_filters_pagination_export_and_diff_details() {
+        assert!(INDEX.contains("data-view=\"audit\""));
+        assert!(INDEX.contains("id=\"auditView\""));
+        assert!(INDEX.contains("id=\"auditAllBtn\""));
+        assert!(INDEX.contains("id=\"auditFilterForm\""));
+        for id in [
+            "auditActor",
+            "auditAction",
+            "auditTarget",
+            "auditRequest",
+            "auditOperation",
+            "auditApproval",
+            "auditQ",
+            "auditFrom",
+            "auditTo",
+            "auditLimit",
+            "auditPrev",
+            "auditNext",
+            "auditPageInfo",
+            "auditSummary",
+            "auditRows",
+            "auditExportCsv",
+            "auditExportJsonl",
+            "auditExportJson",
+        ] {
+            assert!(INDEX.contains(&format!("id=\"{id}\"")), "missing {id}");
+        }
+        assert!(INDEX.contains("function loadAuditPage()"));
+        assert!(INDEX.contains("function applyAuditFilters()"));
+        assert!(INDEX.contains("function resetAuditFilters()"));
+        assert!(INDEX.contains("function updateAuditExportLinks()"));
+        assert!(INDEX.contains("/api/v1/audit/export?"));
+        assert!(INDEX.contains("JSON.stringify({ before: entry.before"));
+        assert!(INDEX.contains("requestId"));
+        assert!(INDEX.contains("operationId"));
+        assert!(INDEX.contains("approvalId"));
+        assert!(INDEX.contains("view === \"audit\""));
+        assert!(INDEX.contains("location.hash === \"#audit\""));
+        assert!(INDEX.contains("currentView === \"audit\""));
+        assert!(INDEX.contains("durable JSONL log"));
+    }
+
+    #[test]
+    fn guarded_action_modal_replaces_native_dialogs_and_covers_ledgers() {
+        assert!(INDEX.contains("id=\"guardModal\""));
+        for id in [
+            "guardForm",
+            "guardTitle",
+            "guardIntro",
+            "guardTarget",
+            "guardAction",
+            "guardImpact",
+            "guardDiff",
+            "guardWarning",
+            "guardFields",
+            "guardReason",
+            "guardApproval",
+            "guardConfirmName",
+            "guardConfirmInput",
+            "guardStatus",
+            "guardSubmit",
+            "adoptDisabled",
+        ] {
+            assert!(INDEX.contains(&format!("id=\"{id}\"")), "missing {id}");
+        }
+        assert!(INDEX.contains("function openGuardedAction("));
+        assert!(INDEX.contains("function submitGuardedAction("));
+        assert!(INDEX.contains("function guardedAuditHeaders("));
+        assert!(INDEX.contains("function updateGuardSubmit("));
+        assert!(!INDEX.contains("window.prompt("));
+        assert!(!INDEX.contains("window.confirm("));
+        assert!(!INDEX.contains("= confirm("));
+        assert!(INDEX.contains("x-audit-reason"));
+        assert!(INDEX.contains("x-approval-id"));
+        assert!(INDEX.contains("function syncSimulateAvailability()"));
+        assert!(INDEX.contains("simulate_live_mode"));
+        assert!(INDEX.contains("function openLedgerUpgrade("));
+        assert!(INDEX.contains("function openLedgerRollback("));
+        assert!(INDEX.contains("function openOptionLedgerDelete("));
+        assert!(INDEX.contains("function toggleOptionLedgerPaused("));
+        assert!(INDEX.contains("function rollbackTradingTerminal("));
+        assert!(INDEX.contains("guardImageSelect"));
+        assert!(INDEX.contains("guardReleaseWire"));
+        assert!(INDEX.contains("guardAckBackup"));
+        assert!(INDEX.contains("acknowledgeBackup"));
+        assert!(INDEX.contains("data-ledger-rollback"));
+        assert!(INDEX.contains("data-perp-rollback"));
+        assert!(INDEX.contains("data-option-pause"));
+        assert!(INDEX.contains("data-option-delete"));
+        assert!(INDEX.contains("data-terminal-rollback"));
+        assert!(INDEX.contains("/rollback"));
+        assert!(INDEX.contains("Pause order system"));
+        assert!(INDEX.contains("scale stateless order shards to zero"));
+        assert!(INDEX.contains("rollbackTradingTerminal"));
+        assert!(INDEX.contains("/rollback"));
+        assert!(INDEX.contains("rollbackLedgerService"));
+        assert!(INDEX.contains("rollbackPerpLedgerService"));
+    }
+
+    #[test]
+    fn ledger_backup_visibility_and_quickstart_warning() {
+        assert!(INDEX.contains("id=\"backupModal\""));
+        for id in [
+            "backupModalTitle",
+            "backupModalSummary",
+            "backupModalCards",
+            "backupModalDetails",
+        ] {
+            assert!(INDEX.contains(&format!("id=\"{id}\"")), "missing {id}");
+        }
+        assert!(INDEX.contains("/api/v1/backup-status?kind="));
+        assert!(INDEX.contains("function ensureBackupStatuses("));
+        assert!(INDEX.contains("function backupCellHtml("));
+        assert!(INDEX.contains("function backupRunbookHtml("));
+        assert!(INDEX.contains("function openBackupStatus("));
+        assert!(INDEX.contains("data-backup-kind"));
+        assert!(INDEX.matches("<th>Backup</th>").count() >= 3);
+        assert!(INDEX.contains("ensureBackupStatuses(\"ledger\""));
+        assert!(INDEX.contains("ensureBackupStatuses(\"perp-ledger\""));
+        assert!(INDEX.contains("ensureBackupStatuses(\"option-ledger\""));
+        assert!(INDEX.contains("No verified backup or restore drill is published for this target"));
+        assert!(INDEX.contains("The quickstart overlay ships without scheduled backup Jobs"));
+        assert!(INDEX.contains("/api/v1/backup/runbook"));
+        assert!(INDEX.contains("/api/v1/backup/runbook?doc=recovery"));
+        assert!(INDEX.contains("k8s-control-plane backup"));
+        assert!(INDEX.contains("backup-verify --input"));
+        assert!(INDEX.contains("restore --input"));
+        assert!(INDEX.contains("backup-status --bundle-dir"));
+        assert!(INDEX.contains("BACKUP_KIND"));
     }
 }

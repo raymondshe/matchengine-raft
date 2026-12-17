@@ -315,6 +315,9 @@ class Feed:
             quotes = quote_rows(rows, self.contracts, self.target_day)
             if not quotes:
                 raise RuntimeError("no option quotes matched the contracts")
+            now_ms = int(time.time() * 1000)
+            for quote in quotes:
+                quote["tsMs"] = now_ms
             with self.lock:
                 self.quotes = quotes
                 self.quotes_ts = time.time()
@@ -366,6 +369,7 @@ class Feed:
                 "quote_age_ms": quote_age,
                 "underlying": underlying,
                 "underlying_age_ms": underlying_age,
+                "underlying_ts_ms": int(self.underlying_ts * 1000) if self.underlying_ts else 0,
                 "options_error": self.options_error,
                 "underlying_error": self.underlying_error,
             }
@@ -401,7 +405,11 @@ class Handler(BaseHTTPRequestHandler):
                 )
                 return
             self.send_json(
-                200, {"price": snap["underlying"], "tsMs": 0}
+                200,
+                {
+                    "price": snap["underlying"],
+                    "tsMs": int(snap["underlying_ts_ms"] or 0),
+                },
             )
             return
         if path == "/quotes":
@@ -432,19 +440,22 @@ class Handler(BaseHTTPRequestHandler):
                 and not quote_stale
                 and not underlying_stale
             )
-            status = 200 if healthy else 503
-            self.send_json(
-                status,
-                {
-                    "ready": healthy,
-                    "quotes": len(snap["quotes"]),
-                    "quote_age_ms": snap["quote_age_ms"],
-                    "underlying": snap["underlying"],
-                    "underlying_age_ms": snap["underlying_age_ms"],
-                    "options_error": snap["options_error"],
-                    "underlying_error": snap["underlying_error"],
-                },
-            )
+            body = {
+                "live": True,
+                "ready": healthy,
+                "healthy": healthy,
+                "degraded": not healthy,
+                "quotes": len(snap["quotes"]),
+                "quote_age_ms": snap["quote_age_ms"],
+                "underlying": snap["underlying"],
+                "underlying_age_ms": snap["underlying_age_ms"],
+                "options_error": snap["options_error"],
+                "underlying_error": snap["underlying_error"],
+            }
+            # Liveness stays 200 while the process is serving; readiness
+            # reports whether the cached upstream data is still fresh.
+            status = 200 if (path == "/health" or healthy) else 503
+            self.send_json(status, body)
             return
         if path == "/metrics":
             self.send_json(

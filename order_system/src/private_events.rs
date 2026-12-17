@@ -97,11 +97,7 @@ pub async fn private_events(
     let (event_key, event_id, start_watcher) =
         event_hub.subscribe(target, user_id, after, limit, tx);
     if start_watcher {
-        let event_hub = event_hub.clone();
-        let watched = event_key.clone();
-        tokio::spawn(async move {
-            crate::event_hub::watch(event_hub, watched).await;
-        });
+        crate::event_hub::EventHub::spawn_watch(event_hub.clone(), event_key.clone());
     }
     let DeskSocketInbox {
         mut frames,

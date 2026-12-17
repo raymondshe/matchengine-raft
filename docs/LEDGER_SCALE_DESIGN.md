@@ -10,6 +10,12 @@ roadmap schedules the implementation phase.
 cross-cell settlement and migration contracts are common; the two ledgers keep separate state
 schemas, Raft groups, wire/snapshot versions and release trains.
 
+**User-ID sharding and migration companion:** [`LEDGER_USER_SHARDING_DESIGN.md`](./LEDGER_USER_SHARDING_DESIGN.md)
+is the unified spot/perpetual/options specification for routing by user ID and migrating user data
+between shards: range splits/carves/merges, fenced shadow cutover, per-product state ownership,
+cross-shard operations, and wire/rollout gates. It reuses and extends this design; where this
+document leaves details open, that document owns them.
+
 **Related:** [`LEDGER_SCALING.md`](./LEDGER_SCALING.md) (earlier investigation),
 [`IN_MEMORY_ASSET_MANAGEMENT.md`](./spot/IN_MEMORY_ASSET_MANAGEMENT.md) (condensed design record: D6/D7 cell model),
 [`LEDGER_RAFT_IMPLEMENTATION.md`](./spot/LEDGER_RAFT_IMPLEMENTATION.md) (historical blueprint),

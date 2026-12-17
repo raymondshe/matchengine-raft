@@ -24,6 +24,11 @@ interface Props {
   markHealthy: boolean;
   markAgeMs: number | null;
   privateLive: boolean;
+  /** True while the chain snapshot is last-good after a failed refresh. */
+  chainDegraded?: boolean;
+  chainRetryInMs?: number | null;
+  chainCircuitOpen?: boolean;
+  chainLastGoodAt?: number | null;
   now: number;
 }
 
@@ -46,6 +51,10 @@ export function OptionsHeader({
   markHealthy,
   markAgeMs,
   privateLive,
+  chainDegraded = false,
+  chainRetryInMs = null,
+  chainCircuitOpen = false,
+  chainLastGoodAt = null,
   now,
 }: Props) {
   const activeExpiry = expiry === "all" ? null : expiry;
@@ -54,6 +63,24 @@ export function OptionsHeader({
     [activeExpiry, now],
   );
   const price = Number(underlyingPrice ?? 0);
+  const chainRetrySeconds =
+    chainRetryInMs !== null && Number.isFinite(chainRetryInMs)
+      ? Math.max(1, Math.ceil(chainRetryInMs / 1_000))
+      : null;
+  const chainTitle = chainDegraded
+    ? [
+        chainLastGoodAt !== null
+          ? `Showing last good chain snapshot from ${new Date(chainLastGoodAt).toISOString()}`
+          : "Waiting for a chain snapshot",
+        chainCircuitOpen
+          ? "automatic retries backed off to 30s"
+          : chainRetrySeconds !== null
+            ? `next retry in ${chainRetrySeconds}s`
+            : "",
+      ]
+        .filter(Boolean)
+        .join("; ")
+    : undefined;
 
   return (
     <div className="options-header panel">
@@ -92,6 +119,20 @@ export function OptionsHeader({
               </option>
             ))}
           </select>
+        ) : null}
+        {chainDegraded ? (
+          <span
+            className={`chip ${chainCircuitOpen ? "bad" : "warn"} options-mark-chip`}
+            title={chainTitle}
+            data-options-chain-chip="degraded"
+          >
+            <span className={`dot ${chainCircuitOpen ? "bad" : "warn"}`} />
+            {chainRetrySeconds !== null
+              ? `chain degraded · retry ${chainRetrySeconds}s`
+              : chainCircuitOpen
+                ? "chain degraded · backoff 30s"
+                : "chain degraded"}
+          </span>
         ) : null}
         <span className={`chip ${markHealthy ? "good" : "warn"} options-mark-chip`}>
           <span className={`dot ${markHealthy ? "good" : "warn"}`} />

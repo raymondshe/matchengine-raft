@@ -97,6 +97,23 @@ struct Opt {
     #[clap(long, default_value_t = 0.0)]
     underlying_max_move_bps: f64,
 
+    /// Per-attempt timeout for HTTP underlying/quote source requests, in ms.
+    #[clap(long, default_value_t = 3_000)]
+    source_timeout_ms: u64,
+
+    /// Additional attempts per HTTP source after a transient failure (0 = one attempt).
+    #[clap(long, default_value_t = 1)]
+    source_retries: usize,
+
+    /// Delay between bounded source retries, in ms.
+    #[clap(long, default_value_t = 150)]
+    source_retry_delay_ms: u64,
+
+    /// Keep serving the last-good cached snapshot as degraded (and keep `/ready`
+    /// green) for this long after a source failure; 0 disables the degraded grace.
+    #[clap(long, default_value_t = 300_000)]
+    degraded_max_age_ms: u64,
+
     /// Continuously compounded risk-free rate.
     #[clap(long, default_value_t = 0.0)]
     risk_free_rate: f64,
@@ -226,6 +243,8 @@ struct MarkView {
     epoch: u64,
     ts_ms: u64,
     healthy: bool,
+    /// True while serving a last-good cached snapshot after a source failure.
+    degraded: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     source_error: Option<String>,
     marks: Vec<MarkEntry>,
@@ -259,12 +278,27 @@ struct Snapshot {
     underlying: u32,
     underlying_price: Fixed,
     epoch: u64,
+    /// Timestamp of the last successful underlying evaluation.
     ts_ms: u64,
+    /// Timestamp of the most recent refresh attempt (success or failure).
+    last_attempt_ms: u64,
     healthy: bool,
     source_error: Option<String>,
     evaluated: Vec<EvaluatedOption>,
     rows: Vec<ChainRow>,
     mark_view: MarkView,
+}
+
+impl Snapshot {
+    /// Marks the retained last-good snapshot degraded after a failed refresh.
+    fn mark_degraded(&mut self, error: String, now_ms: u64) {
+        self.healthy = false;
+        self.source_error = Some(error.clone());
+        self.last_attempt_ms = now_ms;
+        self.mark_view.healthy = false;
+        self.mark_view.degraded = true;
+        self.mark_view.source_error = Some(error);
+    }
 }
 
 impl Snapshot {
@@ -288,8 +322,15 @@ struct Metrics {
     quoted_contracts: AtomicU64,
     evaluated_contracts: AtomicU64,
     source_errors: AtomicU64,
+    source_recoveries: AtomicU64,
     contract_reloads: AtomicU64,
+    contract_reload_errors: AtomicU64,
     last_checkpoint_ms: AtomicU64,
+    last_attempt_ms: AtomicU64,
+    last_success_ms: AtomicU64,
+    /// Most recent source/refresh error, retained even before the first snapshot.
+    last_error: std::sync::Mutex<Option<String>>,
+    nats_connected: std::sync::atomic::AtomicBool,
 }
 
 #[derive(Clone)]
@@ -297,6 +338,7 @@ struct HttpState {
     latest: Arc<RwLock<Option<Snapshot>>>,
     ledger_epoch: Arc<AtomicU64>,
     metrics: Arc<Metrics>,
+    degraded_max_age_ms: u64,
 }
 
 #[derive(Debug, Deserialize)]
@@ -347,32 +389,28 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let ledger = if opt.ledger_addrs.is_empty() {
         None
     } else {
-        Some(connect_ledger(&opt.ledger_addrs, &contracts, opt.underlying_id).await?)
+        Some(connect_ledger(&opt.ledger_addrs)?)
     };
     let policy = match &opt.risk_policy_file {
         Some(path) => Some(load_policy(path, opt.underlying_id)?),
         None => None,
     };
-    if !opt.once
-        && let (Some(client), Some(policy)) = (&ledger, &policy)
-    {
-        publish_policy(client, policy)
-            .await
-            .map_err(|error| format!("publish risk policy: {error}"))?;
-    }
     let metrics = Arc::new(Metrics::default());
-    let epoch = match &ledger {
-        Some(client) => ledger_epoch(client, &contracts).await,
-        None => 1,
-    };
-    let epoch = Arc::new(AtomicU64::new(epoch));
+    let epoch = Arc::new(AtomicU64::new(1));
     let latest = Arc::new(RwLock::new(None::<Snapshot>));
     let http = HttpState {
         latest: latest.clone(),
         ledger_epoch: epoch.clone(),
         metrics: metrics.clone(),
+        degraded_max_age_ms: opt.degraded_max_age_ms,
     };
     if opt.once {
+        if let Some(client) = &ledger {
+            verify_contracts(client, &contracts, opt.underlying_id)
+                .await
+                .map_err(|error| format!("verify ledger contracts: {error}"))?;
+            epoch.store(ledger_epoch(client, &contracts).await, Ordering::Release);
+        }
         let mut previous = None;
         let mut pending = None;
         let snapshot = build_snapshot(
@@ -406,6 +444,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         contracts,
         symbols,
         ledger,
+        policy,
         latest,
         epoch,
         metrics,
@@ -500,8 +539,16 @@ fn load_contracts_with_symbols(
     underlying: u32,
 ) -> Result<(Vec<RiskContract>, BTreeMap<u32, String>), String> {
     let bytes = std::fs::read(path).map_err(|error| format!("{}: {error}", path.display()))?;
+    parse_contracts_bytes(&bytes, &path.display().to_string(), underlying)
+}
+
+fn parse_contracts_bytes(
+    bytes: &[u8],
+    label: &str,
+    underlying: u32,
+) -> Result<(Vec<RiskContract>, BTreeMap<u32, String>), String> {
     let files: Vec<ContractFile> =
-        serde_json::from_slice(&bytes).map_err(|error| format!("{}: {error}", path.display()))?;
+        serde_json::from_slice(bytes).map_err(|error| format!("{label}: {error}"))?;
     let mut contracts = Vec::new();
     let mut symbols = BTreeMap::new();
     let mut seen = BTreeSet::new();
@@ -524,24 +571,12 @@ fn load_contracts_with_symbols(
     Ok((contracts, symbols))
 }
 
-async fn connect_ledger(
-    addrs: &[String],
-    contracts: &[RiskContract],
-    underlying: u32,
-) -> Result<OptionLedgerClient, Box<dyn std::error::Error>> {
-    let client = OptionLedgerClient::connect_lazy_uris(addrs)
-        .map_err(|error| format!("connect options ledger: {error}"))?;
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
-    loop {
-        match verify_contracts(&client, contracts, underlying).await {
-            Ok(()) => return Ok(client),
-            Err(error) if tokio::time::Instant::now() < deadline => {
-                tracing::warn!(%error, "options ledger contracts not ready; retrying");
-                tokio::time::sleep(Duration::from_millis(500)).await;
-            }
-            Err(error) => return Err(format!("verify ledger contracts: {error}").into()),
-        }
-    }
+/// Builds a lazy ledger client. Contract verification, epoch discovery and
+/// policy publication retry inside the run loop so a rolling/unavailable
+/// ledger never prevents the pricer from starting or serving cached marks.
+fn connect_ledger(addrs: &[String]) -> Result<OptionLedgerClient, Box<dyn std::error::Error>> {
+    OptionLedgerClient::connect_lazy_uris(addrs)
+        .map_err(|error| format!("connect options ledger: {error}").into())
 }
 
 async fn verify_contracts(
@@ -549,11 +584,16 @@ async fn verify_contracts(
     contracts: &[RiskContract],
     underlying: u32,
 ) -> Result<(), String> {
+    let specs = client
+        .contracts()
+        .await
+        .map_err(|error| format!("read ledger contracts: {error}"))?;
+    let by_id: BTreeMap<u32, &matchengine_options_ledger::types::OptionContractSpec> =
+        specs.iter().map(|spec| (spec.contract_id, spec)).collect();
     for contract in contracts {
-        let spec = client
-            .contract(contract.contract)
-            .await
-            .map_err(|error| format!("read contract {}: {error}", contract.contract))?
+        let spec = by_id
+            .get(&contract.contract)
+            .copied()
             .ok_or_else(|| format!("ledger has no contract {}", contract.contract))?;
         if spec.underlying_id != underlying
             || spec.strike != contract.strike
@@ -571,12 +611,16 @@ async fn verify_contracts(
 }
 
 async fn ledger_epoch(client: &OptionLedgerClient, contracts: &[RiskContract]) -> u64 {
-    let mut max = 0u64;
-    for contract in contracts {
-        if let Ok(Some(view)) = client.contract_risk(contract.contract).await {
-            max = max.max(view.risk_epoch);
-        }
-    }
+    let wanted: BTreeSet<u32> = contracts.iter().map(|contract| contract.contract).collect();
+    let max = match client.contract_risks().await {
+        Ok(views) => views
+            .iter()
+            .filter(|view| wanted.contains(&view.contract))
+            .map(|view| view.risk_epoch)
+            .max()
+            .unwrap_or(0),
+        Err(_) => 0,
+    };
     max.saturating_add(1).max(1)
 }
 
@@ -587,30 +631,38 @@ async fn run_loop(
     mut contracts: Vec<RiskContract>,
     mut symbols: BTreeMap<u32, String>,
     ledger: Option<OptionLedgerClient>,
+    policy: Option<OptionRiskPolicy>,
     latest: Arc<RwLock<Option<Snapshot>>>,
     epoch: Arc<AtomicU64>,
     metrics: Arc<Metrics>,
     mut stop: watch::Receiver<bool>,
 ) {
-    let client = reqwest::Client::builder()
-        .timeout(Duration::from_secs(3))
-        .build()
-        .unwrap_or_else(|_| reqwest::Client::new());
+    const CONTRACT_RETRY_INITIAL: Duration = Duration::from_millis(500);
+    const CONTRACT_RETRY_MAX: Duration = Duration::from_secs(10);
+    const SOURCE_WARN_INTERVAL_MS: u64 = 30_000;
+    let client = http_client(&opt);
     let mut previous_price: Option<f64> = None;
     let mut pending_move: Option<f64> = None;
     let mut last_checkpoint: Option<tokio::time::Instant> = None;
+    let mut ledger_ready = ledger.is_none();
+    let mut next_ledger_attempt = tokio::time::Instant::now();
+    let mut ledger_backoff = Duration::from_millis(500);
+    let mut policy_published = policy.is_none();
+    let mut next_policy_attempt = tokio::time::Instant::now();
+    let mut policy_backoff = Duration::from_millis(500);
     let mut last_hash: Option<u64> = None;
-    // `main` loaded and verified the file before entering the loop. Start
-    // unknown so the first tick reconciles a file that changed in between
-    // (or a ledger that was still catching up) instead of pinning a hash for
-    // contracts that were never adopted.
-    let mut contracts_hash = None;
-    // A ConfigMap symlink can swap between the hash read and the body read,
-    // so also reconcile the contract set periodically even when the hash looks
-    // unchanged. This is a cheap idempotent verification (one read/contract).
-    let mut last_contract_reconcile = tokio::time::Instant::now() - Duration::from_secs(5);
+    // Start unknown so the first tick compares the file bytes against the
+    // contract set loaded by `main` without re-verifying an unchanged file.
+    let mut contracts_hash: Option<u64> = None;
+    let mut next_contract_attempt = tokio::time::Instant::now();
+    let mut contract_retry_backoff = CONTRACT_RETRY_INITIAL;
+    let mut last_contract_error: Option<String> = None;
     let mut nats: Option<async_nats::Client> = None;
     let mut next_nats_attempt = tokio::time::Instant::now();
+    let mut nats_backoff = Duration::from_secs(1);
+    let mut last_source_warn_at = 0u64;
+    let mut last_source_warn_error: Option<String> = None;
+    let mut suppressed_source_warns = 0u64;
     let refresh = Duration::from_millis(opt.refresh_ms.max(100));
     let mut tick = tokio::time::interval(refresh);
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
@@ -620,54 +672,237 @@ async fn run_loop(
             _ = stop.changed() => break,
             _ = tick.tick() => {
                 metrics.refreshes.fetch_add(1, Ordering::Relaxed);
-                if let Some(hash) = file_hash(&opt.contracts_file)
-                    && (contracts_hash != Some(hash)
-                        || last_contract_reconcile.elapsed() >= Duration::from_secs(5))
-                {
-                    match load_contracts_with_symbols(&opt.contracts_file, opt.underlying_id) {
-                        Ok((next, next_symbols)) if !next.is_empty() => {
-                            let verified = match &ledger {
-                                Some(client) => {
-                                    verify_contracts(client, &next, opt.underlying_id).await
-                                }
-                                None => Ok(()),
-                            };
-                            if let Err(error) = verified {
-                                // Leave the hash unset so the next refresh
-                                // retries: the ledger bootstrap may still be
-                                // applying a just-listed date.
-                                tracing::warn!(%error, "contract reload rejected; retrying");
+                let now_instant = tokio::time::Instant::now();
+                if now_instant >= next_contract_attempt {
+                    match std::fs::read(&opt.contracts_file) {
+                        Ok(bytes) => {
+                            let hash = hash_bytes(&bytes);
+                            if contracts_hash == Some(hash) {
+                                next_contract_attempt = now_instant;
                             } else {
-                                contracts = next;
-                                symbols = next_symbols;
-                                last_hash = None;
-                                // Re-read after the load: the ConfigMap symlink
-                                // can swap between the pre-load hash and the
-                                // actual read. Pinning the post-load hash makes
-                                // a racing update visible on the next tick.
-                                contracts_hash = file_hash(&opt.contracts_file);
-                                last_contract_reconcile = tokio::time::Instant::now();
-                                metrics.contract_reloads.fetch_add(1, Ordering::Relaxed);
-                                tracing::info!(count = contracts.len(), "contract terms reloaded");
+                                let parsed = parse_contracts_bytes(
+                                    &bytes,
+                                    &opt.contracts_file.to_string_lossy(),
+                                    opt.underlying_id,
+                                );
+                                match parsed {
+                                    Ok((next, next_symbols)) if !next.is_empty() => {
+                                        if next == contracts && next_symbols == symbols {
+                                            // Same terms with a new hash (whitespace
+                                            // or rewritten ConfigMap): dedupe the
+                                            // reload and do not re-verify.
+                                            contracts_hash = Some(hash);
+                                            next_contract_attempt = now_instant;
+                                            contract_retry_backoff = CONTRACT_RETRY_INITIAL;
+                                            last_contract_error = None;
+                                        } else {
+                                            let verified = match &ledger {
+                                                Some(client) => {
+                                                    verify_contracts(client, &next, opt.underlying_id).await
+                                                }
+                                                None => Ok(()),
+                                            };
+                                            match verified {
+                                                Ok(()) => {
+                                                    contracts = next;
+                                                    symbols = next_symbols;
+                                                    contracts_hash = Some(hash);
+                                                    last_hash = None;
+                                                    next_contract_attempt = now_instant;
+                                                    contract_retry_backoff = CONTRACT_RETRY_INITIAL;
+                                                    last_contract_error = None;
+                                                    metrics
+                                                        .contract_reloads
+                                                        .fetch_add(1, Ordering::Relaxed);
+                                                    tracing::info!(
+                                                        count = contracts.len(),
+                                                        "contract terms reloaded"
+                                                    );
+                                                }
+                                                Err(error) => {
+                                                    metrics
+                                                        .contract_reload_errors
+                                                        .fetch_add(1, Ordering::Relaxed);
+                                                    if last_contract_error.as_deref()
+                                                        != Some(error.as_str())
+                                                    {
+                                                        tracing::warn!(
+                                                            %error,
+                                                            "contract reload rejected; retrying with backoff"
+                                                        );
+                                                        last_contract_error = Some(error);
+                                                    } else {
+                                                        tracing::debug!(
+                                                            %error,
+                                                            "contract reload still rejected"
+                                                        );
+                                                    }
+                                                    next_contract_attempt =
+                                                        now_instant + contract_retry_backoff;
+                                                    contract_retry_backoff = (contract_retry_backoff * 2)
+                                                        .min(CONTRACT_RETRY_MAX);
+                                                }
+                                            }
+                                        }
+                                    }
+                                    Ok((_, _)) => {
+                                        metrics
+                                            .contract_reload_errors
+                                            .fetch_add(1, Ordering::Relaxed);
+                                        if last_contract_error.as_deref()
+                                            != Some("contract reload produced no contracts")
+                                        {
+                                            tracing::warn!(
+                                                "contract reload produced no contracts; retrying with backoff"
+                                            );
+                                            last_contract_error =
+                                                Some("contract reload produced no contracts".to_string());
+                                        }
+                                        next_contract_attempt =
+                                            now_instant + contract_retry_backoff;
+                                        contract_retry_backoff = (contract_retry_backoff * 2)
+                                            .min(CONTRACT_RETRY_MAX);
+                                    }
+                                    Err(error) => {
+                                        metrics
+                                            .contract_reload_errors
+                                            .fetch_add(1, Ordering::Relaxed);
+                                        if last_contract_error.as_deref()
+                                            != Some(error.as_str())
+                                        {
+                                            tracing::warn!(
+                                                %error,
+                                                "contract reload failed; retrying with backoff"
+                                            );
+                                            last_contract_error = Some(error);
+                                        } else {
+                                            tracing::debug!(
+                                                %error,
+                                                "contract reload still failing"
+                                            );
+                                        }
+                                        next_contract_attempt =
+                                            now_instant + contract_retry_backoff;
+                                        contract_retry_backoff = (contract_retry_backoff * 2)
+                                            .min(CONTRACT_RETRY_MAX);
+                                    }
+                                }
                             }
                         }
-                        Ok((_, _)) => tracing::warn!("contract reload produced no contracts"),
-                        Err(error) => tracing::warn!(%error, "contract reload failed; retrying"),
+                        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                        Err(error) => {
+                            // Keep the already verified contracts; retry with
+                            // bounded backoff instead of hammering the mount.
+                            if last_contract_error.as_deref() != Some(error.to_string().as_str()) {
+                                tracing::warn!(
+                                    path = %opt.contracts_file.display(),
+                                    %error,
+                                    "cannot read contracts file; keeping current terms"
+                                );
+                                last_contract_error = Some(error.to_string());
+                            }
+                            next_contract_attempt =
+                                now_instant + contract_retry_backoff;
+                            contract_retry_backoff =
+                                (contract_retry_backoff * 2).min(CONTRACT_RETRY_MAX);
+                        }
+                    }
+                }
+                if let Some(client) = &ledger {
+                    if !ledger_ready && now_instant >= next_ledger_attempt {
+                        let result = tokio::time::timeout(
+                            Duration::from_secs(3),
+                            verify_contracts(client, &contracts, opt.underlying_id),
+                        )
+                        .await;
+                        match result {
+                            Ok(Ok(())) => {
+                                ledger_ready = true;
+                                ledger_backoff = Duration::from_millis(500);
+                                if let Ok(next_epoch) = tokio::time::timeout(
+                                    Duration::from_secs(3),
+                                    ledger_epoch(client, &contracts),
+                                )
+                                .await
+                                {
+                                    epoch.store(next_epoch, Ordering::Release);
+                                }
+                                tracing::info!(
+                                    contracts = contracts.len(),
+                                    "options ledger contracts verified"
+                                );
+                            }
+                            Ok(Err(error)) => {
+                                tracing::warn!(
+                                    %error,
+                                    "options ledger contracts not ready; retrying with backoff"
+                                );
+                                next_ledger_attempt = now_instant + ledger_backoff;
+                                ledger_backoff = (ledger_backoff * 2)
+                                    .min(Duration::from_secs(10));
+                            }
+                            Err(_) => {
+                                tracing::warn!(
+                                    "options ledger contract verification timed out; retrying with backoff"
+                                );
+                                next_ledger_attempt = now_instant + ledger_backoff;
+                                ledger_backoff = (ledger_backoff * 2)
+                                    .min(Duration::from_secs(10));
+                            }
+                        }
+                    }
+                    if ledger_ready
+                        && !policy_published
+                        && let Some(policy) = &policy
+                        && now_instant >= next_policy_attempt
+                    {
+                        let result = tokio::time::timeout(
+                            Duration::from_secs(3),
+                            publish_policy(client, policy),
+                        )
+                        .await;
+                        match result {
+                            Ok(Ok(())) => {
+                                policy_published = true;
+                                policy_backoff = Duration::from_millis(500);
+                                tracing::info!("risk policy published");
+                            }
+                            Ok(Err(error)) => {
+                                tracing::warn!(
+                                    %error,
+                                    "risk policy publish failed; retrying with backoff"
+                                );
+                                next_policy_attempt = now_instant + policy_backoff;
+                                policy_backoff = (policy_backoff * 2)
+                                    .min(Duration::from_secs(10));
+                            }
+                            Err(_) => {
+                                tracing::warn!(
+                                    "risk policy publish timed out; retrying with backoff"
+                                );
+                                next_policy_attempt = now_instant + policy_backoff;
+                                policy_backoff = (policy_backoff * 2)
+                                    .min(Duration::from_secs(10));
+                            }
+                        }
                     }
                 }
                 if nats.is_none()
                     && let Some(url) = opt.nats_url.as_deref()
-                    && tokio::time::Instant::now() >= next_nats_attempt
+                    && now_instant >= next_nats_attempt
                 {
                     match async_nats::connect(url).await {
                         Ok(client) => {
                             tracing::info!(%url, "NATS connected");
+                            metrics.nats_connected.store(true, Ordering::Release);
+                            nats_backoff = Duration::from_secs(1);
                             nats = Some(client);
                         }
                         Err(error) => {
                             tracing::warn!(%url, %error, "NATS connect failed; retrying");
-                            next_nats_attempt =
-                                tokio::time::Instant::now() + Duration::from_secs(5);
+                            metrics.nats_connected.store(false, Ordering::Release);
+                            next_nats_attempt = now_instant + nats_backoff;
+                            nats_backoff = (nats_backoff * 2).min(Duration::from_secs(30));
                         }
                     }
                 }
@@ -686,24 +921,62 @@ async fn run_loop(
                     Ok(snapshot) => snapshot,
                     Err(error) => {
                         metrics.source_errors.fetch_add(1, Ordering::Relaxed);
-                        tracing::warn!(%error, "snapshot refresh failed");
-                        let mut guard = latest.write().await;
-                        if let Some(existing) = guard.as_mut() {
-                            existing.healthy = false;
-                            existing.source_error = Some(error);
+                        metrics.last_attempt_ms.store(now, Ordering::Relaxed);
+                        *metrics.last_error.lock().unwrap_or_else(|p| p.into_inner()) =
+                            Some(error.clone());
+                        let should_warn = last_source_warn_error.as_deref()
+                            != Some(error.as_str())
+                            || now.saturating_sub(last_source_warn_at)
+                                >= SOURCE_WARN_INTERVAL_MS;
+                        if should_warn {
+                            tracing::warn!(
+                                %error,
+                                suppressed = suppressed_source_warns,
+                                "snapshot refresh failed; serving last-good cache degraded"
+                            );
+                            last_source_warn_error = Some(error.clone());
+                            last_source_warn_at = now;
+                            suppressed_source_warns = 0;
+                        } else {
+                            suppressed_source_warns = suppressed_source_warns.saturating_add(1);
+                            tracing::debug!(%error, "snapshot refresh failed (throttled)");
+                        }
+                        {
+                            let mut guard = latest.write().await;
+                            if let Some(existing) = guard.as_mut() {
+                                existing.mark_degraded(error, now);
+                            }
                         }
                         continue;
                     }
                 };
+                let recovered = {
+                    let guard = latest.read().await;
+                    guard.as_ref().is_some_and(|existing| !existing.healthy)
+                };
+                if recovered {
+                    metrics.source_recoveries.fetch_add(1, Ordering::Relaxed);
+                }
                 snapshot.epoch = epoch.load(Ordering::Acquire);
                 snapshot.mark_view.epoch = snapshot.epoch;
+                snapshot.last_attempt_ms = now;
+                snapshot.healthy = true;
+                snapshot.mark_view.healthy = true;
+                snapshot.mark_view.degraded = false;
+                snapshot.mark_view.source_error = snapshot.source_error.clone();
+                metrics.last_attempt_ms.store(now, Ordering::Relaxed);
+                metrics.last_success_ms.store(now, Ordering::Relaxed);
+                *metrics.last_error.lock().unwrap_or_else(|p| p.into_inner()) = None;
                 metrics
                     .quoted_contracts
                     .store(snapshot.evaluated.len() as u64, Ordering::Relaxed);
                 metrics
                     .evaluated_contracts
                     .store(snapshot.evaluated.len() as u64, Ordering::Relaxed);
-                if let Some(client) = &ledger {
+                if let Some(client) = &ledger
+                    && ledger_ready
+                    && policy_published
+                {
                     let hash = snapshot_hash(&snapshot);
                     let age = last_checkpoint.map_or(Duration::MAX, |at| at.elapsed());
                     let due = last_hash != Some(hash)
@@ -759,8 +1032,10 @@ async fn run_loop(
                     let payload = serde_json::to_vec(&snapshot.mark_view).unwrap_or_default();
                     if let Err(error) = publisher.publish(subject, payload.into()).await {
                         tracing::warn!(%error, "NATS mark publish failed; reconnecting");
+                        metrics.nats_connected.store(false, Ordering::Release);
                         nats = None;
-                        next_nats_attempt = tokio::time::Instant::now() + Duration::from_secs(5);
+                        next_nats_attempt = tokio::time::Instant::now() + Duration::from_secs(1);
+                        nats_backoff = Duration::from_secs(2);
                     }
                 }
                 *latest.write().await = Some(snapshot);
@@ -854,6 +1129,7 @@ async fn build_snapshot(
         underlying_price: underlying.price,
         epoch: 0,
         ts_ms: now,
+        last_attempt_ms: now,
         healthy: true,
         source_error: source_error.clone(),
         evaluated,
@@ -862,10 +1138,11 @@ async fn build_snapshot(
             schema: 1,
             underlying: params.underlying_id,
             underlying_price: underlying.price,
-            underlying_ts_ms: now,
+            underlying_ts_ms: underlying.ts_ms,
             epoch: 0,
             ts_ms: now,
             healthy: true,
+            degraded: false,
             source_error: source_error.clone(),
             marks,
         },
@@ -875,6 +1152,73 @@ async fn build_snapshot(
 #[derive(Debug)]
 struct UnderlyingResult {
     price: Fixed,
+    ts_ms: u64,
+}
+
+fn http_client(opt: &Opt) -> reqwest::Client {
+    reqwest::Client::builder()
+        .timeout(Duration::from_millis(opt.source_timeout_ms.max(100)))
+        .build()
+        .unwrap_or_else(|_| reqwest::Client::new())
+}
+
+async fn fetch_json_retry(
+    client: &reqwest::Client,
+    url: &str,
+    retries: usize,
+    retry_delay_ms: u64,
+) -> Result<Value, String> {
+    let attempts = retries.min(4).saturating_add(1);
+    let mut last_error = format!("{url}: fetch failed");
+    for attempt in 0..attempts {
+        let result = async {
+            let response = client
+                .get(url)
+                .send()
+                .await
+                .map_err(|error| format!("{url}: {error}"))?;
+            let status = response.status();
+            if !status.is_success() {
+                return Err(format!("{url}: HTTP {status}"));
+            }
+            response
+                .json::<Value>()
+                .await
+                .map_err(|error| format!("{url}: {error}"))
+        }
+        .await;
+        match result {
+            Ok(value) => return Ok(value),
+            Err(error) => {
+                last_error = error;
+                if attempt + 1 < attempts && retry_delay_ms > 0 {
+                    tokio::time::sleep(Duration::from_millis(retry_delay_ms)).await;
+                }
+            }
+        }
+    }
+    Err(last_error)
+}
+
+fn selected_source_ts(
+    samples: &[SourceSample],
+    now: u64,
+    max_age_ms: u64,
+    quorum_bps: f64,
+    selected: f64,
+) -> u64 {
+    samples
+        .iter()
+        .filter(|sample| {
+            sample.price.is_finite()
+                && sample.price > 0.0
+                && now.saturating_sub(sample.ts_ms) <= max_age_ms
+                && selected > 0.0
+                && ((sample.price - selected).abs() / selected) * 10_000.0 <= quorum_bps
+        })
+        .map(|sample| sample.ts_ms)
+        .max()
+        .unwrap_or(now)
 }
 
 async fn fetch_underlying(
@@ -910,20 +1254,14 @@ async fn fetch_underlying(
             Err(error) => errors.push(format!("{}: {error}", path.display())),
         }
     }
-    let client = client.cloned().unwrap_or_else(reqwest::Client::new);
+    let client = client.cloned().unwrap_or_else(|| http_client(opt));
     let urls = opt.underlying_urls.clone();
     let fetches = urls.into_iter().map(|url| {
         let client = client.clone();
         async move {
-            let response = client
-                .get(&url)
-                .send()
-                .await
-                .map_err(|error| format!("{url}: {error}"))?;
-            let value: Value = response
-                .json()
-                .await
-                .map_err(|error| format!("{url}: {error}"))?;
+            let value: Value =
+                fetch_json_retry(&client, &url, opt.source_retries, opt.source_retry_delay_ms)
+                    .await?;
             let price_key = if value.get("price").is_some() {
                 "price"
             } else if value.get("indexPrice").is_some() {
@@ -967,6 +1305,13 @@ async fn fetch_underlying(
             errors.join("; ")
         )
     })?;
+    let selected_ts = selected_source_ts(
+        &samples,
+        now,
+        opt.underlying_max_age_ms,
+        opt.underlying_quorum_bps,
+        selected,
+    );
     if let Some(prev) = *previous
         && opt.underlying_max_move_bps > 0.0
         && !move_allowed(prev, selected, opt.underlying_max_move_bps)
@@ -985,6 +1330,7 @@ async fn fetch_underlying(
     *pending = None;
     Ok(UnderlyingResult {
         price: Fixed::from(selected),
+        ts_ms: selected_ts,
     })
 }
 
@@ -994,24 +1340,38 @@ async fn fetch_quotes(
     now: u64,
 ) -> Result<Vec<OptionQuote>, String> {
     let mut quotes = Vec::new();
+    let mut errors = Vec::new();
     if let Some(path) = &opt.quotes_file {
-        let bytes = std::fs::read(path).map_err(|error| format!("{}: {error}", path.display()))?;
-        let file: Vec<OptionQuote> = serde_json::from_slice(&bytes)
-            .map_err(|error| format!("{}: {error}", path.display()))?;
-        quotes.extend(file);
+        match std::fs::read(path) {
+            Ok(bytes) => match serde_json::from_slice::<Vec<OptionQuote>>(&bytes) {
+                Ok(file) => quotes.extend(file),
+                Err(error) => errors.push(format!("{}: {error}", path.display())),
+            },
+            Err(error) => errors.push(format!("{}: {error}", path.display())),
+        }
     }
-    let client = client.cloned().unwrap_or_else(reqwest::Client::new);
-    for url in &opt.quotes_urls {
-        let response = client
-            .get(url)
-            .send()
-            .await
-            .map_err(|error| format!("{url}: {error}"))?;
-        let file: Vec<OptionQuote> = response
-            .json()
-            .await
-            .map_err(|error| format!("{url}: {error}"))?;
-        quotes.extend(file);
+    let client = client.cloned().unwrap_or_else(|| http_client(opt));
+    let urls = opt.quotes_urls.clone();
+    let fetches = urls.into_iter().map(|url| {
+        let client = client.clone();
+        async move {
+            let value =
+                fetch_json_retry(&client, &url, opt.source_retries, opt.source_retry_delay_ms)
+                    .await?;
+            serde_json::from_value::<Vec<OptionQuote>>(value)
+                .map_err(|error| format!("{url}: {error}"))
+        }
+    });
+    for result in futures::future::join_all(fetches).await {
+        match result {
+            Ok(file) => quotes.extend(file),
+            Err(error) => errors.push(error),
+        }
+    }
+    if quotes.is_empty()
+        && let Some(error) = errors.into_iter().next()
+    {
+        return Err(error);
     }
     let mut merged: BTreeMap<u32, OptionQuote> = BTreeMap::new();
     for mut quote in quotes {
@@ -1030,36 +1390,105 @@ async fn fetch_quotes(
     Ok(merged.into_values().collect())
 }
 
+fn last_error_text(metrics: &Metrics) -> Option<String> {
+    metrics
+        .last_error
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .clone()
+}
+
+fn readiness_for(
+    snapshot: Option<&Snapshot>,
+    degraded_max_age_ms: u64,
+    now_ms: u64,
+) -> (bool, Option<u64>) {
+    match snapshot {
+        None => (false, None),
+        Some(snapshot) => {
+            let age = now_ms.saturating_sub(snapshot.ts_ms);
+            let ready = snapshot.healthy || (degraded_max_age_ms > 0 && age <= degraded_max_age_ms);
+            (ready, Some(age))
+        }
+    }
+}
+
 async fn health(State(state): State<HttpState>) -> impl IntoResponse {
     let guard = state.latest.read().await;
-    match guard.as_ref() {
-        Some(_) => (StatusCode::OK, Json(json!({"status": "ok"}))),
-        None => (
-            StatusCode::SERVICE_UNAVAILABLE,
-            Json(json!({"status": "starting"})),
+    let metrics = &state.metrics;
+    let (status, healthy, degraded, source_error) = match guard.as_ref() {
+        None => ("starting", false, false, last_error_text(metrics)),
+        Some(snapshot) if snapshot.healthy => ("ok", true, false, snapshot.source_error.clone()),
+        Some(snapshot) => (
+            "degraded",
+            false,
+            true,
+            snapshot
+                .source_error
+                .clone()
+                .or_else(|| last_error_text(metrics)),
         ),
-    }
+    };
+    (
+        StatusCode::OK,
+        Json(json!({
+            "status": status,
+            "healthy": healthy,
+            "degraded": degraded,
+            "sourceError": source_error,
+            "lastAttemptMs": metrics.last_attempt_ms.load(Ordering::Relaxed),
+            "lastSuccessMs": metrics.last_success_ms.load(Ordering::Relaxed),
+        })),
+    )
 }
 
 async fn ready(State(state): State<HttpState>) -> impl IntoResponse {
     let guard = state.latest.read().await;
-    let healthy = guard.as_ref().is_some_and(|snapshot| snapshot.healthy);
-    let status = if healthy {
+    let now = now_ms();
+    let last_error = last_error_text(&state.metrics);
+    let (ready, age) = readiness_for(guard.as_ref(), state.degraded_max_age_ms, now);
+    let status = if ready {
         StatusCode::OK
     } else {
         StatusCode::SERVICE_UNAVAILABLE
     };
     let body = guard.as_ref().map_or_else(
-        || json!({"ready": false, "reason": "no snapshot"}),
-        |snapshot| {
+        || {
             json!({
-                "ready": snapshot.healthy,
+                "ready": false,
+                "healthy": false,
+                "degraded": false,
+                "reason": "no snapshot",
+                "sourceError": last_error.clone(),
+                "lastAttemptMs": state.metrics.last_attempt_ms.load(Ordering::Relaxed),
+                "lastSuccessMs": state.metrics.last_success_ms.load(Ordering::Relaxed),
+                "degradedMaxAgeMs": state.degraded_max_age_ms,
+            })
+        },
+        |snapshot| {
+            let reason = if snapshot.healthy {
+                None
+            } else if ready {
+                Some("degraded cached snapshot")
+            } else {
+                Some("degraded cache expired")
+            };
+            json!({
+                "ready": ready,
+                "healthy": snapshot.healthy,
+                "degraded": !snapshot.healthy,
+                "reason": reason,
                 "underlying": snapshot.underlying,
                 "underlyingPrice": snapshot.underlying_price,
+                "underlyingTsMs": snapshot.mark_view.underlying_ts_ms,
                 "epoch": snapshot.epoch,
                 "tsMs": snapshot.ts_ms,
+                "lastAttemptMs": snapshot.last_attempt_ms,
+                "lastSuccessMs": state.metrics.last_success_ms.load(Ordering::Relaxed),
+                "ageMs": age.unwrap_or_default(),
+                "degradedMaxAgeMs": state.degraded_max_age_ms,
                 "marks": snapshot.evaluated.len(),
-                "sourceError": snapshot.source_error,
+                "sourceError": snapshot.source_error.clone().or(last_error.clone()),
             })
         },
     );
@@ -1069,10 +1498,16 @@ async fn ready(State(state): State<HttpState>) -> impl IntoResponse {
 async fn metrics_handler(State(state): State<HttpState>) -> impl IntoResponse {
     let guard = state.latest.read().await;
     let metrics = &state.metrics;
+    let now = now_ms();
+    let (ready, age) = readiness_for(guard.as_ref(), state.degraded_max_age_ms, now);
+    let source_error = last_error_text(metrics);
     Json(json!({
         "healthy": guard.as_ref().is_some_and(|snapshot| snapshot.healthy),
+        "ready": ready,
+        "degraded": guard.as_ref().is_some_and(|snapshot| !snapshot.healthy),
         "underlying": guard.as_ref().map(|snapshot| snapshot.underlying),
         "underlying_price": guard.as_ref().map(|snapshot| snapshot.underlying_price),
+        "underlying_ts_ms": guard.as_ref().map(|snapshot| snapshot.mark_view.underlying_ts_ms),
         "epoch": state.ledger_epoch.load(Ordering::Relaxed),
         "contracts": guard.as_ref().map_or(0, |snapshot| snapshot.rows.len()),
         "refreshes": metrics.refreshes.load(Ordering::Relaxed),
@@ -1081,8 +1516,17 @@ async fn metrics_handler(State(state): State<HttpState>) -> impl IntoResponse {
         "quoted_contracts": metrics.quoted_contracts.load(Ordering::Relaxed),
         "evaluated_contracts": metrics.evaluated_contracts.load(Ordering::Relaxed),
         "source_errors": metrics.source_errors.load(Ordering::Relaxed),
+        "source_recoveries": metrics.source_recoveries.load(Ordering::Relaxed),
+        "source_error": source_error,
+        "sourceError": source_error,
         "contract_reloads": metrics.contract_reloads.load(Ordering::Relaxed),
+        "contract_reload_errors": metrics.contract_reload_errors.load(Ordering::Relaxed),
         "last_checkpoint_ms": metrics.last_checkpoint_ms.load(Ordering::Relaxed),
+        "last_attempt_ms": metrics.last_attempt_ms.load(Ordering::Relaxed),
+        "last_success_ms": metrics.last_success_ms.load(Ordering::Relaxed),
+        "snapshot_age_ms": age,
+        "degraded_max_age_ms": state.degraded_max_age_ms,
+        "nats_connected": metrics.nats_connected.load(Ordering::Relaxed),
         "chain": guard.as_ref().map_or(0, |snapshot| snapshot.rows.len()),
     }))
 }
@@ -1149,9 +1593,13 @@ async fn chain_handler(
         Json(json!({
             "underlying": snapshot.underlying,
             "underlyingPrice": snapshot.underlying_price,
+            "underlyingTsMs": snapshot.mark_view.underlying_ts_ms,
             "tsMs": snapshot.ts_ms,
+            "lastAttemptMs": snapshot.last_attempt_ms,
             "epoch": snapshot.epoch,
             "healthy": snapshot.healthy,
+            "degraded": !snapshot.healthy,
+            "sourceError": snapshot.source_error,
             "chain": page,
         })),
     )
@@ -1190,19 +1638,26 @@ async fn surface_handler(
         Json(json!({
             "underlying": snapshot.underlying,
             "tsMs": snapshot.ts_ms,
+            "healthy": snapshot.healthy,
+            "degraded": !snapshot.healthy,
+            "sourceError": snapshot.source_error,
             "surfaces": values,
         })),
     )
 }
 
-fn file_hash(path: &PathBuf) -> Option<u64> {
-    let bytes = std::fs::read(path).ok()?;
+fn hash_bytes(bytes: &[u8]) -> u64 {
     let mut hash = 0xcbf2_9ce4_8422_2325u64;
-    for byte in bytes {
+    for &byte in bytes {
         hash ^= u64::from(byte);
         hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
     }
-    Some(hash)
+    hash
+}
+
+#[cfg(test)]
+fn file_hash(path: &PathBuf) -> Option<u64> {
+    std::fs::read(path).ok().map(|bytes| hash_bytes(&bytes))
 }
 
 fn now_ms() -> u64 {
@@ -1241,6 +1696,10 @@ mod tests {
             underlying_quorum_bps: 50.0,
             underlying_max_age_ms: 5_000,
             underlying_max_move_bps: 0.0,
+            source_timeout_ms: 3_000,
+            source_retries: 1,
+            source_retry_delay_ms: 150,
+            degraded_max_age_ms: 300_000,
             risk_free_rate: 0.0,
             dividend_yield: 0.0,
             stress_spot: 0.20,
@@ -1380,6 +1839,9 @@ mod tests {
             Some("qqq-261225-100-c"),
             snapshot.mark_view.marks[0].symbol.as_deref()
         );
+        assert!(snapshot.mark_view.healthy);
+        assert!(!snapshot.mark_view.degraded);
+        assert_eq!(now, snapshot.mark_view.underlying_ts_ms);
         let checkpoint = snapshot.checkpoint(&params(), 3).unwrap();
         assert_eq!(3, checkpoint.epoch);
         assert_eq!(1, checkpoint.marks.len());
@@ -1491,9 +1953,49 @@ mod tests {
         assert!(error.contains("stale_underlying"), "{error}");
     }
 
+    fn checkpoint_test_spec(
+        id: u32,
+        now: u64,
+    ) -> matchengine_options_ledger::types::OptionContractSpec {
+        matchengine_options_ledger::types::OptionContractSpec {
+            contract_id: id,
+            target: 1,
+            symbol_id: 1,
+            underlying_id: 1,
+            contract_multiplier: Fixed::from_units(100),
+            quote_asset: 2,
+            settlement_asset: 2,
+            premium_asset: 2,
+            expiry_ts: now + 30 * 86_400_000,
+            last_trade_ts: now + 30 * 86_400_000,
+            settlement_ts: now + 31 * 86_400_000,
+            strike: Fixed::from_units(100),
+            right: OptionRight::Call,
+            exercise_style: matchengine_options_ledger::types::ExerciseStyle::European,
+            settlement_style: matchengine_options_ledger::types::SettlementStyle::Cash,
+            price_tick: Fixed::from_units(1),
+            qty_step: Fixed::from_units(1),
+            min_order: Fixed::from_units(1),
+            max_order: Fixed::from_units(100),
+            max_position: Fixed::from_units(1_000),
+            max_exercise: Fixed::from_units(1_000),
+            status: matchengine_options_ledger::types::ContractStatus::Trading,
+            auto_exercise: true,
+            price_band_bps: 0,
+            max_leverage: 8,
+            margin_tiers: Vec::new(),
+            maker_fee_rate: Fixed::ZERO,
+            taker_fee_rate: Fixed::ZERO,
+            exercise_fee_rate: Fixed::ZERO,
+            settlement_fee_rate: Fixed::ZERO,
+            insurance_pool: 1,
+        }
+    }
+
     struct FakeCheckpointLedger {
         failures: usize,
         calls: Arc<std::sync::atomic::AtomicUsize>,
+        now: u64,
     }
 
     #[tonic::async_trait]
@@ -1638,10 +2140,25 @@ mod tests {
 
         async fn read(
             &self,
-            _: tonic::Request<matchengine_options_ledger::api::pb::ReadRequest>,
+            request: tonic::Request<matchengine_options_ledger::api::pb::ReadRequest>,
         ) -> Result<tonic::Response<matchengine_options_ledger::api::pb::ReadResponse>, tonic::Status>
         {
-            Err(tonic::Status::unimplemented("test ledger"))
+            let key = request.into_inner().key;
+            let payload = if key == "contract_risks" {
+                b"[]".to_vec()
+            } else if key == "contracts" {
+                postcard::to_allocvec(&vec![checkpoint_test_spec(1, self.now)])
+                    .map_err(|error| tonic::Status::internal(error.to_string()))?
+            } else if let Some(contract) = key.strip_prefix("contract:") {
+                let id: u32 = contract.parse().unwrap_or(0);
+                postcard::to_allocvec(&Some(checkpoint_test_spec(id, self.now)))
+                    .map_err(|error| tonic::Status::internal(error.to_string()))?
+            } else {
+                b"null".to_vec()
+            };
+            Ok(tonic::Response::new(
+                matchengine_options_ledger::api::pb::ReadResponse { seq: 0, payload },
+            ))
         }
 
         async fn pending_outbox(
@@ -1709,6 +2226,7 @@ mod tests {
 
     async fn spawn_fake_checkpoint_ledger(
         failures: usize,
+        now: u64,
     ) -> (std::net::SocketAddr, Arc<std::sync::atomic::AtomicUsize>) {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
@@ -1716,6 +2234,7 @@ mod tests {
         let service = FakeCheckpointLedger {
             failures,
             calls: calls.clone(),
+            now,
         };
         tokio::spawn(async move {
             let _ = tonic::transport::Server::builder()
@@ -1803,6 +2322,7 @@ mod tests {
             load_contracts(&contracts, 1).unwrap(),
             BTreeMap::new(),
             None,
+            None,
             latest,
             Arc::new(AtomicU64::new(1)),
             metrics,
@@ -1853,7 +2373,7 @@ mod tests {
         opt.refresh_ms = 100;
         opt.checkpoint_refresh_ms = 100;
         opt.risk_max_age_ms = 10_000;
-        let (addr, calls) = spawn_fake_checkpoint_ledger(2).await;
+        let (addr, calls) = spawn_fake_checkpoint_ledger(2, now).await;
         let client = OptionLedgerClient::connect_lazy_uris(&[addr.to_string()]).unwrap();
         let epoch = Arc::new(AtomicU64::new(1));
         let metrics = Arc::new(Metrics::default());
@@ -1865,6 +2385,7 @@ mod tests {
             load_contracts(&opt.contracts_file, 1).unwrap(),
             BTreeMap::new(),
             Some(client),
+            None,
             latest.clone(),
             epoch.clone(),
             metrics.clone(),
@@ -1883,6 +2404,131 @@ mod tests {
         assert_eq!(epoch.load(Ordering::Acquire), 2);
         let snapshot = latest.read().await.clone().expect("snapshot");
         assert!(snapshot.healthy);
+        let _ = stop_tx.send(true);
+        task.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn transient_http_source_failure_is_retried_within_the_tick() {
+        use axum::routing::get;
+        use std::sync::atomic::AtomicUsize;
+        use std::sync::atomic::Ordering;
+
+        let calls = Arc::new(AtomicUsize::new(0));
+        let handler_calls = calls.clone();
+        let now = now_ms();
+        let app = Router::new().route(
+            "/underlying",
+            get(move || {
+                let calls = handler_calls.clone();
+                async move {
+                    let call = calls.fetch_add(1, Ordering::AcqRel);
+                    if call == 0 {
+                        return (
+                            StatusCode::SERVICE_UNAVAILABLE,
+                            Json(json!({"error": "busy"})),
+                        );
+                    }
+                    (StatusCode::OK, Json(json!({"price": "100", "tsMs": now})))
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+        let contracts = temp_file("contracts.json", &json!([contract_json(now)]));
+        let quotes = temp_file("quotes.json", &quote_json(now));
+        let mut opt = test_opt(contracts, quotes, "100");
+        opt.underlying_price = None;
+        opt.underlying_urls = vec![format!("http://{addr}/underlying")];
+        opt.source_timeout_ms = 500;
+        opt.source_retries = 1;
+        opt.source_retry_delay_ms = 10;
+        let mut previous = None;
+        let mut pending = None;
+        let source = fetch_underlying(&opt, None, &mut previous, &mut pending, now)
+            .await
+            .expect("retry succeeds on the second attempt");
+        assert!((source.price.to_f64() - 100.0).abs() < 1e-9);
+        assert_eq!(2, calls.load(Ordering::Acquire));
+    }
+
+    #[tokio::test]
+    async fn contract_reload_dedupes_unchanged_files() {
+        let now = now_ms();
+        let mut contracts_json = vec![contract_json(now)];
+        let contracts = temp_file("contracts.json", &json!(contracts_json));
+        let mut second = quote_json(now);
+        let mut extra_quote = quote_json(now)[0].clone();
+        extra_quote["contract"] = json!(2);
+        second.as_array_mut().unwrap().push(extra_quote);
+        let quotes = temp_file("quotes.json", &json!(second));
+        let mut opt = test_opt(contracts.clone(), quotes, "100");
+        opt.refresh_ms = 100;
+        let metrics = Arc::new(Metrics::default());
+        let latest = Arc::new(RwLock::new(None));
+        let (stop_tx, stop_rx) = watch::channel(false);
+        let (loaded_contracts, loaded_symbols) =
+            load_contracts_with_symbols(&opt.contracts_file, 1).unwrap();
+        let task = tokio::spawn(run_loop(
+            opt.clone(),
+            params(),
+            loaded_contracts,
+            loaded_symbols,
+            None,
+            None,
+            latest.clone(),
+            Arc::new(AtomicU64::new(1)),
+            metrics.clone(),
+            stop_rx,
+        ));
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+        while metrics.refreshes.load(Ordering::Acquire) < 4 {
+            assert!(tokio::time::Instant::now() < deadline);
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        assert_eq!(0, metrics.contract_reloads.load(Ordering::Acquire));
+
+        let mut second_contract = contract_json(now);
+        second_contract["contract"] = json!(2);
+        contracts_json.push(second_contract);
+        std::fs::write(
+            &contracts,
+            serde_json::to_vec(&json!(contracts_json)).unwrap(),
+        )
+        .unwrap();
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+        while metrics.contract_reloads.load(Ordering::Acquire) == 0 {
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "contract change was not adopted"
+            );
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+        while latest
+            .read()
+            .await
+            .as_ref()
+            .is_none_or(|snapshot| snapshot.rows.len() < 2)
+        {
+            assert!(tokio::time::Instant::now() < deadline);
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        assert_eq!(1, metrics.contract_reloads.load(Ordering::Acquire));
+
+        // Same contracts, different file bytes (whitespace/hash): no reload.
+        let pretty = serde_json::to_vec_pretty(&json!(contracts_json)).unwrap();
+        std::fs::write(&contracts, pretty).unwrap();
+        let before = metrics.refreshes.load(Ordering::Acquire);
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+        while metrics.refreshes.load(Ordering::Acquire) < before + 4 {
+            assert!(tokio::time::Instant::now() < deadline);
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        assert_eq!(1, metrics.contract_reloads.load(Ordering::Acquire));
         let _ = stop_tx.send(true);
         task.await.unwrap();
     }
@@ -1938,6 +2584,7 @@ mod http_tests {
             latest: Arc::new(RwLock::new(Some(snapshot))),
             ledger_epoch: Arc::new(AtomicU64::new(1)),
             metrics: Arc::new(Metrics::default()),
+            degraded_max_age_ms: 300_000,
         };
         let app = Router::new()
             .route("/v1/chain", get(chain_handler))
@@ -1995,6 +2642,257 @@ mod http_tests {
             .await
             .unwrap();
         assert!(offset["chain"]["contracts"].as_array().unwrap().is_empty());
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn upstream_outage_degrades_serves_cached_snapshot_and_recovers() {
+        use axum::routing::get;
+        use std::sync::atomic::AtomicBool;
+        use std::sync::atomic::Ordering;
+
+        #[derive(Clone)]
+        struct SourceState {
+            fail: Arc<AtomicBool>,
+        }
+        async fn underlying(State(source): State<SourceState>) -> impl IntoResponse {
+            if source.fail.load(Ordering::Acquire) {
+                return (
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    Json(json!({"error": "upstream unavailable"})),
+                );
+            }
+            (
+                StatusCode::OK,
+                Json(json!({"price": "100", "tsMs": now_ms()})),
+            )
+        }
+        async fn quotes() -> impl IntoResponse {
+            Json(quote_json(now_ms()))
+        }
+        let source = SourceState {
+            fail: Arc::new(AtomicBool::new(false)),
+        };
+        let source_app = Router::new()
+            .route("/underlying", get(underlying))
+            .route("/quotes", get(quotes))
+            .with_state(source.clone());
+        let source_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let source_addr = source_listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let _ = axum::serve(source_listener, source_app).await;
+        });
+
+        let now = now_ms();
+        let contracts = temp_file("contracts.json", &json!([contract_json(now)]));
+        let mut opt = test_opt(contracts.clone(), contracts, "100");
+        opt.quotes_file = None;
+        opt.underlying_price = None;
+        opt.underlying_urls = vec![format!("http://{source_addr}/underlying")];
+        opt.quotes_urls = vec![format!("http://{source_addr}/quotes")];
+        opt.source_timeout_ms = 250;
+        opt.source_retries = 0;
+        opt.source_retry_delay_ms = 0;
+        opt.underlying_max_age_ms = 300;
+        opt.quote_max_age_ms = 300;
+        opt.refresh_ms = 100;
+        opt.degraded_max_age_ms = 800;
+        opt.once = false;
+
+        let latest = Arc::new(RwLock::new(None));
+        let metrics = Arc::new(Metrics::default());
+        let epoch = Arc::new(AtomicU64::new(1));
+        let (stop_tx, stop_rx) = watch::channel(false);
+        let loop_task = tokio::spawn(run_loop(
+            opt.clone(),
+            params(),
+            load_contracts(&opt.contracts_file, 1).unwrap(),
+            BTreeMap::new(),
+            None,
+            None,
+            latest.clone(),
+            epoch.clone(),
+            metrics.clone(),
+            stop_rx,
+        ));
+        let state = HttpState {
+            latest: latest.clone(),
+            ledger_epoch: epoch,
+            metrics: metrics.clone(),
+            degraded_max_age_ms: opt.degraded_max_age_ms,
+        };
+        let app = Router::new()
+            .route("/health", get(health))
+            .route("/ready", get(ready))
+            .route("/metrics", get(metrics_handler))
+            .route("/v1/chain", get(chain_handler))
+            .route("/v1/mark/{underlying}", get(mark_handler))
+            .with_state(state);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+        let client = reqwest::Client::new();
+
+        // Startup: liveness is always 200, readiness waits for the first snapshot.
+        let health: Value = client
+            .get(format!("http://{addr}/health"))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert!(matches!(health["status"].as_str(), Some("starting" | "ok")));
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(4);
+        loop {
+            let response = client
+                .get(format!("http://{addr}/ready"))
+                .send()
+                .await
+                .unwrap();
+            let status = response.status();
+            let body: Value = response.json().await.unwrap();
+            if status == StatusCode::OK && body["healthy"] == true {
+                break;
+            }
+            assert!(tokio::time::Instant::now() < deadline, "never became ready");
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+
+        // Upstream outage: last-good chain/mark stay served as degraded, and
+        // readiness stays green while the bounded cache grace holds.
+        source.fail.store(true, Ordering::Release);
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(4);
+        loop {
+            let body: Value = client
+                .get(format!("http://{addr}/ready"))
+                .send()
+                .await
+                .unwrap()
+                .json()
+                .await
+                .unwrap();
+            if body["degraded"] == true && body["healthy"] == false {
+                assert_eq!(true, body["ready"]);
+                assert!(body["sourceError"].as_str().is_some());
+                break;
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "never entered degraded mode"
+            );
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        let chain_response = client
+            .get(format!("http://{addr}/v1/chain?limit=10"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(StatusCode::OK, chain_response.status());
+        let chain: Value = chain_response.json().await.unwrap();
+        assert_eq!(false, chain["healthy"]);
+        assert_eq!(true, chain["degraded"]);
+        assert!(chain["sourceError"].as_str().is_some());
+        assert_eq!(1, chain["chain"]["contracts"].as_array().unwrap().len());
+        let mark: Value = client
+            .get(format!("http://{addr}/v1/mark/1"))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(false, mark["healthy"]);
+        assert_eq!(true, mark["degraded"]);
+        assert!(
+            mark["marks"]
+                .as_array()
+                .is_some_and(|rows| !rows.is_empty())
+        );
+        let health_response = client
+            .get(format!("http://{addr}/health"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(StatusCode::OK, health_response.status());
+        let health: Value = health_response.json().await.unwrap();
+        assert_eq!("degraded", health["status"]);
+        assert!(metrics.source_errors.load(Ordering::Acquire) > 0);
+        let metrics_body: Value = client
+            .get(format!("http://{addr}/metrics"))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(false, metrics_body["healthy"]);
+        assert_eq!(true, metrics_body["degraded"]);
+        assert!(metrics_body["sourceError"].as_str().is_some());
+
+        // After the bounded cache grace, readiness turns 503 while liveness
+        // and the degraded cached chain remain available.
+        tokio::time::sleep(Duration::from_millis(1_000)).await;
+        let ready_response = client
+            .get(format!("http://{addr}/ready"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(StatusCode::SERVICE_UNAVAILABLE, ready_response.status());
+        let ready: Value = ready_response.json().await.unwrap();
+        assert_eq!(false, ready["ready"]);
+        assert_eq!(true, ready["degraded"]);
+        assert_eq!("degraded cache expired", ready["reason"]);
+        assert_eq!(
+            StatusCode::OK,
+            client
+                .get(format!("http://{addr}/health"))
+                .send()
+                .await
+                .unwrap()
+                .status()
+        );
+        let chain_response = client
+            .get(format!("http://{addr}/v1/chain?limit=10"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(StatusCode::OK, chain_response.status());
+
+        // Recovery: the next fresh snapshot clears degraded and restores ready.
+        source.fail.store(false, Ordering::Release);
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(4);
+        loop {
+            let response = client
+                .get(format!("http://{addr}/ready"))
+                .send()
+                .await
+                .unwrap();
+            let status = response.status();
+            let body: Value = response.json().await.unwrap();
+            if status == StatusCode::OK && body["healthy"] == true && body["degraded"] == false {
+                break;
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "did not recover after upstream returned"
+            );
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        assert!(metrics.source_recoveries.load(Ordering::Acquire) >= 1);
+        let mark: Value = client
+            .get(format!("http://{addr}/v1/mark/1"))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(true, mark["healthy"]);
+        assert_eq!(false, mark["degraded"]);
+        let _ = stop_tx.send(true);
+        loop_task.await.unwrap();
     }
 
     #[test]

@@ -8,15 +8,13 @@ stream are [`OPTIONS_BINANCE_API.md`](./OPTIONS_BINANCE_API.md) and
 market-data discovery, the order-entry BFF with its native `/options/v1` and Binance-compatible
 `/eapi/v1` REST surface, the `options-expiry`/`options-risk` workers, the options CRDs and
 `OptionLedgerService` cell renderer/API/GUI, the family discovery/ready gate and listing lifecycle,
-and the chain-first terminal. The dynamic target catalog (#54 S3) and the #49c
-WebSocket surface are complete; the strategy/IV builder (UI-4) is implemented and
-discovery registry HA (#47 D4) remains. The `LiveContract`
+and the chain-first terminal. The dynamic target catalog (#54 S3), the #49c WebSocket surface,
+the strategy/IV builder (UI-4) and discovery registry HA (#47 D4) are complete. The `LiveContract`
 settlement/tombstone slice (#53d) is complete. The #57 performance/scale slices are landed;
-only the 1M-position/snapshot acceptance rerun remains. The 2026-12-14 audit (#58) landed its
-index/read/snapshot cleanups and the 2026-12-15 follow-ups landed #58a–#58f (open-order indexes,
-amend gates, batched `GetOrders` dispatcher reads, background archive writer, bridge counters and
-snapshot-overlap/cap tests), and the `LiveContract` consumer review (#53f) is complete. Only the
-P3 #58g/#58h cleanup remains in [`OPTIONS_LEDGER_AUDIT.md`](./OPTIONS_LEDGER_AUDIT.md). The
+only the 1M-position/snapshot acceptance rerun remains. The 2026-12-14 audit (#58), its
+2026-12-15 follow-ups (#58a–#58f: open-order indexes, amend gates, batched `GetOrders` dispatcher
+reads, background archive writer, bridge counters and snapshot-overlap/cap tests), its P3
+cleanup (#58g/#58h) and the `LiveContract` consumer review (#53f) are complete. The
 daily-expiry/next-date chain automation is implemented; see
 [`OPTIONS_DAILY_EXPIRY.md`](./OPTIONS_DAILY_EXPIRY.md). It reuses the operator and the existing
 supervisor shard and adds no new deployment or CRD. Its ledger-retention slice R0 removes a full
@@ -82,7 +80,7 @@ The live QQQ reference cell lists the full **82-contract** `qqq-261225` chain (s
   shards are supported (the live 82-contract chain uses one), as are dedicated shards.
   The dynamic target catalog (S3) and the `LiveContract` settlement/tombstone slice
   (#53d), the S4 readiness/add/remove/one-pod roll drills and the S5 rotation/failure/rollback
-  drills are live; discovery registry HA (#47 D4) remains ([design](OPTIONS_SYSTEM_DESIGN.md) §2.2, [grouping](OPTIONS_ENGINE_GROUPING.md)).
+  drills are live; discovery registry HA (#47 D4) is complete ([design](OPTIONS_SYSTEM_DESIGN.md) §2.2, [grouping](OPTIONS_ENGINE_GROUPING.md)).
 - [Options terminal](../../trading_terminal/README.md#options-mode) — chain-first
   workspace: underlying/expiry strip, filters, windowed two-sided chain, contract/underlying chart,
   WebSocket book/tape with BFF fallback, margin/leverage ticket, add-margin panel, payoff,
@@ -115,12 +113,12 @@ The live QQQ reference cell lists the full **82-contract** `qqq-261225` chain (s
 - [Options margin and writing leverage](OPTIONS_MARGIN_AND_LEVERAGE.md) — cash-secured/margin
   writing, stress IM/MM, 5×/8× leverage caps, worked QQQ/USD examples, health/liquidation/backstop and
   the insurance pool.
-- [Options ledger audit and Billboard review](OPTIONS_LEDGER_AUDIT.md) — the 2026-12-14
-  performance/duplication audit and 2026-12-15 follow-ups: verified cleanup tables, the remaining
-  P3 #58 backlog and the completed `LiveContract` consumer-consistency review (#53f).
 - [Market-data dynamic symbol discovery](../MARKET_DATA_DISCOVERY.md) — the register/heartbeat/
   retire protocol that adds a new contract engine's feed, WebSocket streams and TDengine history
   without a market-data restart.
+- [Ledger user-ID sharding and migration](../LEDGER_USER_SHARDING_DESIGN.md) — unified
+  spot/perpetual/options family/catalog routing, per-product state ownership, fenced shadow
+  migration (split/carve/merge) and cross-shard operations.
 
 Platform-wide design and the reusable spot/perp infrastructure remain in the common documentation
 tree one level up in [`docs/`](../).

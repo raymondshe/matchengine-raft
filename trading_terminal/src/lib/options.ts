@@ -196,6 +196,8 @@ export interface OptionMarkTick {
   last: string;
   volume: string;
   tsMs: number;
+  /** Whether the mark frame carried BBO fields (zero BBO clears a REST quote). */
+  hasBbo?: boolean;
 }
 
 export interface OptionOverview {
@@ -461,7 +463,10 @@ export class OptionsError extends Error {
   }
 }
 
-async function optionsFetch<T>(url: string, options: RequestInit = {}): Promise<T> {
+async function optionsFetchWithHeaders<T>(
+  url: string,
+  options: RequestInit = {},
+): Promise<{ body: T; headers: Headers }> {
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), TIMEOUT_MS);
   try {
@@ -477,10 +482,14 @@ async function optionsFetch<T>(url: string, options: RequestInit = {}): Promise<
       const message = body?.error?.message ?? `${response.status} ${response.statusText}`;
       throw new OptionsError(message, response.status, body);
     }
-    return body as T;
+    return { body: body as T, headers: response.headers };
   } finally {
     clearTimeout(timer);
   }
+}
+
+async function optionsFetch<T>(url: string, options: RequestInit = {}): Promise<T> {
+  return (await optionsFetchWithHeaders<T>(url, options)).body;
 }
 
 function post<T>(url: string, body: unknown): Promise<T> {
@@ -532,6 +541,12 @@ export function getOptionState(target: string, userId: number): Promise<OptionSt
   );
 }
 
+export interface OptionOrderHistoryPage {
+  orders: OptionOrderView[];
+  nextBefore: string | null;
+  hasMore: boolean;
+}
+
 export function getOptionOrders(
   target: string,
   userId: number,
@@ -540,6 +555,38 @@ export function getOptionOrders(
 ): Promise<OptionOrderView[]> {
   return optionsFetch<OptionOrderView[]>(
     `/options/v1/orders?${query(target, { user_id: userId, open, limit })}`,
+  );
+}
+
+/** One underlying-wide history page (no single target `symbol` filter). */
+export async function fetchOptionOrderHistoryPage(args: {
+  underlying: string;
+  userId: number;
+  before?: string | null;
+  open?: boolean;
+  limit?: number;
+}): Promise<OptionOrderHistoryPage> {
+  const params = new URLSearchParams({
+    underlying: args.underlying,
+    user_id: String(args.userId),
+    open: String(args.open ?? false),
+    limit: String(args.limit ?? 512),
+  });
+  if (args.before) params.set("before", args.before);
+  const { body, headers } = await optionsFetchWithHeaders<OptionOrderView[]>(
+    `/options/v1/orders?${params.toString()}`,
+  );
+  const hasMore = headers.get("X-Options-Has-More") === "true";
+  const nextBefore = hasMore ? headers.get("X-Options-Next-Before") : null;
+  return { orders: body, nextBefore, hasMore };
+}
+
+/** Retained ledger contract metadata for historical order/exercise labels. */
+export function getOptionContracts(
+  underlying: string,
+): Promise<Array<Record<string, unknown>>> {
+  return optionsFetch<Array<Record<string, unknown>>>(
+    `/options/v1/contracts?${new URLSearchParams({ underlying }).toString()}`,
   );
 }
 

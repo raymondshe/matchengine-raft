@@ -26,7 +26,9 @@ metadata:
   labels:
     app.kubernetes.io/name: match-backup
 data:
+  # Target name and kind (shard, ledger, perp-ledger or option-ledger).
   BACKUP_SHARD: fx-eu-01
+  BACKUP_KIND: shard
   BACKUP_NAMESPACE: match-eu-1
   BACKUP_MODE: crd-only
   # s3:<bucket>/<prefix>; the scripts append /<shard> so several shards can share a bucket.
@@ -58,6 +60,7 @@ data:
     fail() { log "ERROR: $*" >&2; exit 1; }
 
     : "${BACKUP_SHARD:?set BACKUP_SHARD}"
+    : "${BACKUP_KIND:=shard}"
     : "${BACKUP_NAMESPACE:?set BACKUP_NAMESPACE}"
     : "${RCLONE_REMOTE:?set RCLONE_REMOTE, for example s3:my-bucket/matchengine}"
     : "${WORK_DIR:=/work}"
@@ -94,6 +97,7 @@ data:
     command -v "$RCLONE_BIN" >/dev/null 2>&1 || fail "rclone is not installed (RCLONE_BIN=$RCLONE_BIN)"
 
     set -- backup "$BACKUP_SHARD" \
+      --kind "$BACKUP_KIND" \
       --namespace "$BACKUP_NAMESPACE" \
       --id "$ID" \
       --out "$OUT" \

@@ -3,7 +3,13 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 
-import { mergeBbo } from "../src/lib/book";
+import {
+  bookBadgeLabel,
+  bookEmptyMessage,
+  isBookTickerFrame,
+  mergeBbo,
+  type BookView,
+} from "../src/lib/book";
 
 const EMPTY = { bid: null, bidSize: null, ask: null, askSize: null };
 
@@ -27,4 +33,37 @@ test("zero sides clear the cached quote instead of keeping stale levels", () => 
     ask: null,
     askSize: null,
   });
+});
+
+test("e-less Binance bookTicker payloads are recognized", () => {
+  // Live market-data bookTicker frames carry no `e` field.
+  assert.equal(
+    isBookTickerFrame({ A: "0.01", B: "1.1", a: "1.26015", b: "1.25814", s: "gbpusd", u: 138186 }),
+    true,
+  );
+  assert.equal(isBookTickerFrame({ e: "bookTicker", b: "1", B: "1", a: "2", A: "1" }), true);
+  assert.equal(isBookTickerFrame({ e: "depthUpdate", b: [], a: [], U: 1, u: 2 }), false);
+  assert.equal(isBookTickerFrame({ e: "trade", b: "1", B: "1", a: "2", A: "1" }), false);
+  assert.equal(isBookTickerFrame({ s: "gbpusd" }), false);
+});
+
+test("book badge and empty copy separate waiting depth from an empty book", () => {
+  const empty: BookView = {
+    bids: [],
+    asks: [],
+    lastUpdateId: null,
+    stale: false,
+    source: null,
+  };
+  assert.equal(bookBadgeLabel(empty, EMPTY), "no data");
+  assert.match(bookEmptyMessage(empty, EMPTY), /Waiting for depth/);
+  const bbo = mergeBbo(EMPTY, { b: "1.258", B: "2", a: "1.26", A: "3" });
+  assert.equal(bookBadgeLabel(empty, bbo), "bbo only");
+  assert.match(bookEmptyMessage(empty, bbo), /Waiting for the depth snapshot/);
+  const snapshotEmpty: BookView = { ...empty, lastUpdateId: 12, source: "snapshot" };
+  assert.equal(bookBadgeLabel(snapshotEmpty, bbo), "empty");
+  assert.match(bookEmptyMessage(snapshotEmpty, bbo), /Book is empty/);
+  const stale: BookView = { ...snapshotEmpty, stale: true };
+  assert.equal(bookBadgeLabel(stale, bbo), "stale");
+  assert.match(bookEmptyMessage(stale, bbo), /Depth is stale/);
 });

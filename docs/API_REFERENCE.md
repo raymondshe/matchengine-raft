@@ -530,6 +530,7 @@ and `status_url` carry the symbol.
 | Method | Path | Purpose |
 |---|---|---|
 | `GET` | `/options/v1/contract?symbol=…` | Contract terms, symbol, tick/lot, fees, settlement and leverage |
+| `GET` | `/options/v1/contracts?underlying=…` | Retained ledger contract metadata (including retired/settled contracts without a live target) for historical order and exercise labels; optional `symbol=`/`target=` scopes one contract |
 | `GET` | `/options/v1/chain?symbol=…&expiry_ts=…&right=…&limit=…&offset=…` | Bounded pricer chain page with marks/IV/Greeks/OI/volume, `revision`, `updatedSince`, per-row `tradingStatus`/terms/precision and an `ETag` (`If-None-Match` → `304`). `symbol` selects the ledger/pricer cell; the page is underlying-wide and does not change when another contract is selected. When the target catalog carries `optionsExpiryTs`/`optionsStrike`/`optionsRight`, the terminal builds the chain locally and calls this only once at page load to seed last/OI/volume; it is not polled. |
 | `GET` | `/options/v1/mark?symbol=…` | Mark/IV/Greeks/stress IM/MM and price limits; pricer first, replicated ledger fallback |
 | `GET` | `/options/v1/overview?user_id=…[&symbol=…]` | One ledger-wide snapshot: account, positions, orders, transfers, settlements, aggregate risk; `symbol` selects the cell when several are configured |
@@ -539,7 +540,7 @@ and `status_url` carry the symbol.
 | `GET` | `/options/v1/margin?symbol=…&user_id=…` | Account risk/margin view |
 | `GET` | `/options/v1/margin/quote?symbol=…&user_id=…&side=…&price=…&volume=…&leverage=…&margin_mode=…` | Exact stress-margin/premium quote and risk epoch |
 | `GET` | `/options/v1/settlement?symbol=…&user_id=…` | Contract settlement record |
-| `GET` | `/options/v1/orders?user_id=…&open=…&symbol=…&underlying=…&group=…&side=…&expiry_ts=…&limit=…&before=…` | Scoped order history/open orders; intersects filters, cursor-pages up to 512 rows (headers `X-Options-Next-Before`/`X-Options-Has-More`), rejects `limit` outside 1..=512 |
+| `GET` | `/options/v1/orders?user_id=…&open=…&symbol=…&underlying=…&group=…&side=…&expiry_ts=…&limit=…&before=…` | Scoped order history/open orders; intersects filters, cursor-pages up to 512 rows (headers `X-Options-Next-Before`/`X-Options-Has-More`), rejects `limit` outside 1..=512. An `underlying=` query includes retained contracts on that underlying even after their live target retires. |
 | `POST` | `/options/v1/orders` | Durable premium/IM intent; `202` + status URL |
 | `GET` | `/options/v1/orders/{id}?symbol=…` | Intent/engine-order projection |
 | `DELETE` | `/options/v1/orders/{id}?symbol=…` | Replicated cancel intent; `202` |
@@ -734,10 +735,11 @@ Perp example:
 | Stream | Payload highlights |
 |---|---|
 | `<underlying>@optionMarkPrice` | one frame per contract: `e`, `E`, `s` (contract), `mp`/`mark`, `last`, `volume`, `i` (index), `iv`, `bidIv`/`askIv`, Greeks, `im`/`mm`, `bo`/`ao`/`bq`/`aq`, `epoch`, `h` |
+| `<underlying>@optionMarkPrice@batch` | additive batched form: `e:"optionMarkPriceBatch"`, `E`, `i` (index), `u`, `epoch`, `h`, `reason`, `marks:[{s, contract, mp/mark, last, volume, iv, bidIv, askIv, Greeks, im/mm, bo/ao/bq/aq}]`; one frame per pricer tick, cached for replay to late subscribers |
 | `!index@arr` | `[{"e":"indexPriceUpdate","E","s","i","p"}]` |
 | `!optionSymbol` | contract phase (`ps`: `LISTED`/`TRADING`/`CLOSE_ONLY`/`EXPIRED`/…) |
 | `<symbol>@optionTicker` | 24h rolling `b/B/a/A`, `o/h/l/c`, `v/q`, `n`, `w` |
-| `<underlying>@optionOpenInterest@<exp>` | `s`, `expiration`, `sumOpenInterest`, `sumOpenInterestUsd`; sequenced per contract (not conflated), so one expiry subscription covers every contract |
+| `<underlying>@optionOpenInterest@<exp>` | `s`, `expiration`, `sumOpenInterest`, `sumOpenInterestUsd`; sequenced per contract (not conflated), so one expiry subscription covers every contract; the latest complete batch is cached and replayed on subscribe |
 | `!miniTicker@arr`, `!ticker@arr` | All-market 24 h mini-ticker/ticker arrays over live non-synthetic symbols, sorted by symbol and refreshed every `--all-market-interval-ms` (default 1000 ms; `0` disables); the latest array is hydrated on subscribe |
 
 ```json
@@ -764,8 +766,10 @@ Perp example:
 ```
 
 `optionMarkPrice` is a per-contract fan-out on the underlying stream; do **not** treat it as one
-latest value per connection. The terminal's mark map filters by `contract` and patches the selected
-ticket and every visible chain row.
+latest value per connection. Clients that advertise `optionMarkPrice@batch` (the terminal prefers
+it when advertised) receive one frame per tick carrying every contract mark, avoiding a frame burst
+proportional to the chain width. The terminal's mark map normalizes both payloads, filters by
+`contract` and patches the selected ticket and every visible chain row.
 
 Public REST companions:
 

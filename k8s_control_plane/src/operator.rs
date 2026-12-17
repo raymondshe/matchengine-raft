@@ -59,8 +59,9 @@ const FIELD_MANAGER: &str = "match-engine-operator";
 const LEADER_LABEL: &str = "matching.io/role";
 const RETAIN_UNTIL_ANNOTATION: &str = "matching.io/retain-until";
 const RETAINED_AT_ANNOTATION: &str = "matching.io/retained-at";
-const RELEASE_WIRE_ANNOTATION: &str = "matching.io/release-wire";
-const RELEASE_SNAPSHOT_ANNOTATION: &str = "matching.io/release-snapshot";
+pub(crate) const RELEASE_WIRE_ANNOTATION: &str = "matching.io/release-wire";
+pub(crate) const RELEASE_SNAPSHOT_ANNOTATION: &str = "matching.io/release-snapshot";
+pub(crate) const RELEASE_MIXED_SAFE_ANNOTATION: &str = "matching.io/release-mixed-safe";
 /// Maximum applied-index gap tolerated before promoting new voters.
 const MEMBERSHIP_CATCH_UP_LAG: u64 = 128;
 
@@ -2329,8 +2330,15 @@ fn aggregate_market_data_symbols(
                 .get("discovered")
                 .and_then(Value::as_bool)
                 .unwrap_or(false);
+            let quarantined = ready_symbol
+                .get("quarantined")
+                .and_then(Value::as_bool)
+                .unwrap_or(false)
+                || ready_symbol
+                    .get("semantic_error")
+                    .is_some_and(Value::is_string);
             let pod_ready = if discovered {
-                ready_symbol.get("state").and_then(Value::as_str) == Some("ready")
+                ready_symbol.get("state").and_then(Value::as_str) == Some("ready") && !quarantined
             } else {
                 ready_symbol
                     .get("ready")
@@ -2581,7 +2589,7 @@ async fn observe_market_data(
     observations
 }
 
-fn desired_symbol_config(symbol: &TradingSymbol) -> Value {
+pub(crate) fn desired_symbol_config(symbol: &TradingSymbol) -> Value {
     json!({
         "symbol_id": symbol.spec.symbol_id,
         "base_asset": symbol.spec.base,
@@ -2626,7 +2634,7 @@ fn membership_nodes(value: &Value) -> Vec<u64> {
         .unwrap_or_default()
 }
 
-async fn observe_pod(
+pub(crate) async fn observe_pod(
     http: &reqwest::Client,
     shard: &SymbolShard,
     deployment: &SymbolDeployment,
@@ -7677,6 +7685,21 @@ mod tests {
         let (symbols, not_ready) = aggregate_market_data_symbols(&names, &probes, 2, 2_000);
         assert!(!symbols[0].ready);
         assert_eq!(vec!["qqq-261225-600-c (1/2)"], not_ready);
+
+        let quarantined = market_data_probe(
+            serde_json::json!({"symbols": {
+                "qqq-261225-600-c": {
+                    "discovered": true,
+                    "state": "quarantined",
+                    "quarantined": true,
+                    "semantic_error": "feed semantic identity violated; symbol quarantined"
+                }
+            }}),
+            serde_json::json!({}),
+        );
+        let (symbols, not_ready) = aggregate_market_data_symbols(&names, &[quarantined], 1, 2_000);
+        assert!(!symbols[0].ready);
+        assert_eq!(vec!["qqq-261225-600-c (0/1)"], not_ready);
     }
 
     use crate::store::demo_catalog;

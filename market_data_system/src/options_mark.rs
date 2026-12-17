@@ -221,7 +221,8 @@ fn publish_open_interest(
     registry: &Arc<Mutex<Registry>>,
     rows: Vec<OpenInterestRow>,
 ) {
-    let mut frames: Vec<(String, Bytes)> = Vec::with_capacity(rows.len());
+    let mut grouped: std::collections::BTreeMap<String, Vec<Bytes>> =
+        std::collections::BTreeMap::new();
     for row in rows {
         let Some(expiration) = row.symbol.split('-').nth(1) else {
             continue;
@@ -235,8 +236,8 @@ fn publish_open_interest(
                     .or_else(|| value.as_str().and_then(|text| text.parse().ok()))
             })
             .unwrap_or_else(now_ms);
-        frames.push((
-            format!("{underlying}@optionOpenInterest@{expiration}"),
+        let key = format!("{underlying}@optionOpenInterest@{expiration}");
+        grouped.entry(key).or_default().push(
             protocol::option_open_interest_payload(
                 &row.symbol,
                 expiration,
@@ -245,14 +246,14 @@ fn publish_open_interest(
                 ts,
             )
             .into(),
-        ));
+        );
     }
-    if frames.is_empty() {
+    if grouped.is_empty() {
         return;
     }
     let mut registry = registry.lock().expect("registry lock");
-    for (key, payload) in frames {
-        registry.publish(&key, payload);
+    for (key, payloads) in grouped {
+        registry.publish_latest_frames(&key, payloads);
     }
 }
 
@@ -294,7 +295,10 @@ fn publish(
     symbols: &SymbolMap,
     registry: &Arc<Mutex<Registry>>,
 ) {
-    let mut frames: Vec<(String, Bytes)> = Vec::with_capacity(view.marks.len() + 1);
+    let mut records: Vec<(
+        OptionMarkRecord,
+        Option<matchengine_raft::market_data::BboRecord>,
+    )> = Vec::with_capacity(view.marks.len());
     let map = symbols.read().expect("symbol map lock");
     for entry in &view.marks {
         let Some(symbol) = entry
@@ -340,31 +344,48 @@ fn publish(
             last,
             volume,
         };
-        frames.push((
-            format!("{}@optionMarkPrice", spec.underlying),
-            protocol::option_mark_payload(
-                &spec.underlying_code,
-                view.underlying_price,
-                &record,
-                bbo.as_ref(),
-                view.epoch,
-                view.ts_ms,
-                view.healthy,
-                view.source_error.as_deref().unwrap_or(""),
-            )
-            .into(),
-        ));
+        records.push((record, bbo));
     }
-    frames.push((
-        "!index@arr".to_string(),
+    drop(map);
+    let reason = view.source_error.as_deref().unwrap_or("");
+    let mark_key = format!("{}@optionMarkPrice", spec.underlying);
+    let batch_key = format!("{}@optionMarkPrice@batch", spec.underlying);
+    let mut registry = registry.lock().expect("registry lock");
+    // The legacy per-contract fan-out is built only when a client actually
+    // subscribes to it; batch subscribers receive one frame per tick.
+    if registry.has_subscribers(&mark_key) {
+        for (record, bbo) in &records {
+            registry.publish(
+                &mark_key,
+                protocol::option_mark_payload(
+                    &spec.underlying_code,
+                    view.underlying_price,
+                    record,
+                    bbo.as_ref(),
+                    view.epoch,
+                    view.ts_ms,
+                    view.healthy,
+                    reason,
+                )
+                .into(),
+            );
+        }
+    }
+    let batch = protocol::option_mark_batch_payload(
+        &spec.underlying_code,
+        view.underlying_price,
+        &records,
+        view.epoch,
+        view.ts_ms,
+        view.healthy,
+        reason,
+    );
+    registry.publish_latest_frames(&batch_key, vec![Bytes::from(batch)]);
+    registry.publish(
+        "!index@arr",
         protocol::option_index_payload(&spec.underlying_code, view.underlying_price, view.ts_ms)
             .into(),
-    ));
-    drop(map);
-    let mut registry = registry.lock().expect("registry lock");
-    for (key, payload) in frames {
-        registry.publish(&key, payload);
-    }
+    );
 }
 
 async fn nats_loop(
@@ -552,6 +573,67 @@ mod tests {
         assert_eq!("261211", value["expiration"]);
         assert_eq!("12", value["sumOpenInterest"]);
         assert_eq!("7560", value["sumOpenInterestUsd"]);
+        let cached = registry
+            .lock()
+            .unwrap()
+            .cached_latest_frames("qqq@optionOpenInterest@261211");
+        assert_eq!(1, cached.len());
+        assert_eq!(payload, cached[0]);
+    }
+
+    #[test]
+    fn publishes_one_batch_mark_frame_and_caches_it() {
+        let registry = Arc::new(Mutex::new(Registry::default()));
+        let mut individual = registry
+            .lock()
+            .unwrap()
+            .try_subscribe("qqq@optionMarkPrice", 8, 8)
+            .unwrap();
+        let mut batch = registry
+            .lock()
+            .unwrap()
+            .try_subscribe("qqq@optionMarkPrice@batch", 8, 8)
+            .unwrap();
+        let spec = OptionMarkSpec {
+            underlying: "qqq".to_string(),
+            underlying_code: "QQQ".to_string(),
+            underlying_id: 7,
+            url: String::new(),
+            nats_subject: None,
+            oi_url: String::new(),
+            poll_ms: 1000,
+        };
+        let view = MarkView {
+            underlying_price: Fixed::from_units(630),
+            epoch: 9,
+            ts_ms: 2_000,
+            healthy: true,
+            source_error: None,
+            marks: vec![entry("qqq-261214-645-c"), entry("qqq-261214-650-c")],
+        };
+        let symbols: SymbolMap = Arc::new(RwLock::new(HashMap::new()));
+        publish(&spec, &view, &symbols, &registry);
+        // Singular compatibility fan-out still emits one frame per contract.
+        assert!(individual.try_recv().is_ok());
+        assert!(individual.try_recv().is_ok());
+        // Batch subscribers get exactly one frame carrying every contract.
+        let payload = batch.try_recv().expect("batch mark frame");
+        let value: serde_json::Value = serde_json::from_slice(&payload).unwrap();
+        assert_eq!("optionMarkPriceBatch", value["e"]);
+        assert_eq!("QQQ", value["u"]);
+        assert_eq!("630", value["i"]);
+        assert_eq!(9, value["epoch"]);
+        assert_eq!(true, value["h"]);
+        let marks = value["marks"].as_array().expect("batch marks");
+        assert_eq!(2, marks.len());
+        assert_eq!("qqq-261214-645-c", marks[0]["s"]);
+        assert_eq!("12", marks[0]["mp"]);
+        assert_eq!("0", marks[0]["bo"]);
+        let cached = registry
+            .lock()
+            .unwrap()
+            .cached_latest_frames("qqq@optionMarkPrice@batch");
+        assert_eq!(1, cached.len());
     }
 
     #[test]

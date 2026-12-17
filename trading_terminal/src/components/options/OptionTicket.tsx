@@ -44,7 +44,14 @@ import {
   formatSymbolPrice,
   formatSymbolQuantity,
 } from "../../lib/symbolFormat";
-import { riskPhaseAllowed } from "../../lib/optionLifecycle";
+import {
+  combineOptionStatus,
+  lifecycleBlockingNotice,
+  optionStatusAllowsNewRisk,
+  optionStatusAllowsReduction,
+  optionStatusLabel,
+  optionStatusTone,
+} from "../../lib/historicalOptions";
 import {
   formatQuoteAge,
   placeWithStaleRiskRetry,
@@ -80,12 +87,14 @@ interface Props {
   spotBalance?: string | null;
   onPlaced: () => void;
   onMarginDone?: () => void;
+  /** Shown when an explicit selection no longer maps to a listed target. */
+  blockedNotice?: string | null;
 }
 
 const SETTLE_TIF = ["GTC", "IOC", "FOK"] as const;
 
-function allowedRisk(status: string | undefined): boolean {
-  return status === "trading" || status === "listed";
+function allowedRisk(status: Parameters<typeof optionStatusAllowsNewRisk>[0]): boolean {
+  return optionStatusAllowsNewRisk(status);
 }
 
 export function OptionTicket({
@@ -104,6 +113,7 @@ export function OptionTicket({
   spotBalance = null,
   onPlaced,
   onMarginDone,
+  blockedNotice = null,
 }: Props) {
   const { notify } = useNotifications();
   const [side, setSide] = useState<OptionSide>("Buy");
@@ -134,6 +144,11 @@ export function OptionTicket({
 
   const right = contract?.right ?? (row?.option_side === "PUT" ? "put" : "call");
   const display = displayForOptionContract(contract);
+  const displaySymbol =
+    row?.symbol?.trim() ||
+    contract?.symbol?.trim() ||
+    target?.options_symbol?.trim() ||
+    "options contract";
   const multiplier = Number(contract?.multiplier ?? 100);
   const markTs = mark?.underlyingTsMs || mark?.tsMs || row?.tsMs || 0;
   const stale = markTs > 0 && Date.now() - markTs > 5000;
@@ -141,13 +156,22 @@ export function OptionTicket({
   const risk = state?.margin ?? null;
   const available = Number(account?.available ?? 0);
   const closeOnly = risk?.close_only === true;
-  // The BFF target carries the family/lifecycle phase from the LiveContract
-  // projection. Treat expired/settling/delisted like close-only so a stale
-  // per-contract read cannot enable new risk; the badge uses the same source.
+  // The BFF/LiveContract phase and the replicated contract status together
+  // determine the lifecycle state. Terminal states (ExpiryHalt/Settling/
+  // Settled/Expired/Delisted) block new risk and reductions; CloseOnly and
+  // ExpiryHalt keep reduce-only available only while a live quote exists.
   const lifecyclePhase = target?.phase?.trim().toLowerCase() ?? "";
-  const lifecycleClosed =
-    lifecyclePhase !== "" && !riskPhaseAllowed(lifecyclePhase);
-  const status = lifecycleClosed ? lifecyclePhase : contract?.status ?? "";
+  const status = combineOptionStatus(lifecyclePhase, contract?.status);
+  const statusLabel = optionStatusLabel(status);
+  const statusTone = optionStatusTone(status);
+  const lifecycleNotice = lifecycleBlockingNotice(status);
+  const reductionAllowed = optionStatusAllowsReduction(status);
+  const canAddMargin =
+    target !== null &&
+    (status === "trading" || status === "close_only" || status === "listed");
+  const marginDisabledReason = canAddMargin
+    ? undefined
+    : `Margin changes unavailable — contract is ${statusLabel}`;
   const maxLeverage = Math.max(1, contract?.maxLeverage ?? 5);
   const minOrder = Number(contract?.minOrder ?? 1);
   const maxOrder = Number(contract?.maxOrder ?? 1_000_000);
@@ -191,9 +215,17 @@ export function OptionTicket({
 
   useEffect(() => {
     if (!marginSeed) return;
+    if (!canAddMargin) {
+      setShowMargin(false);
+      return;
+    }
     setShowMargin(true);
     setResult(null);
-  }, [marginSeed?.nonce]);
+  }, [marginSeed?.nonce, canAddMargin]);
+
+  useEffect(() => {
+    if (!canAddMargin) setShowMargin(false);
+  }, [canAddMargin]);
 
   // The ticket sits in a scrollable right column; bring the margin panel into
   // view after it renders instead of leaving it below the fold.
@@ -271,7 +303,11 @@ export function OptionTicket({
       return;
     }
     if (!reduceOnly && !allowedRisk(status)) {
-      setQuoteError(`contract ${status ?? "unknown"} is not accepting new risk`);
+      setQuoteError(`contract ${statusLabel} is not accepting new risk`);
+      return;
+    }
+    if (reduceOnly && !reductionAllowed) {
+      setQuoteError(`contract ${statusLabel} cannot be reduced during settlement`);
       return;
     }
     const timer = setTimeout(() => {
@@ -307,6 +343,8 @@ export function OptionTicket({
     leverage,
     validShape,
     status,
+    statusLabel,
+    reductionAllowed,
   ]);
 
   const hasQuote = quote !== null;
@@ -315,6 +353,7 @@ export function OptionTicket({
   useEffect(() => {
     if (!hasQuote || !target || !contract || !validShape || userId < 0) return;
     if (!reduceOnly && !allowedRisk(status)) return;
+    if (reduceOnly && !reductionAllowed) return;
     const generation = quoteGeneration.current;
     const timer = setInterval(() => {
       requestQuote()
@@ -343,6 +382,7 @@ export function OptionTicket({
     leverage,
     validShape,
     status,
+    reductionAllowed,
   ]);
 
   // Tick the displayed quote age while a quote is on screen.
@@ -357,11 +397,13 @@ export function OptionTicket({
     if (!target) return "no options target";
     if (!contract) return "no contract selected";
     if (!validShape) return "enter a valid price and contract quantity";
-    if (!allowedRisk(status) && !reduceOnly) return "contract is not trading";
-    if (closeOnly && !reduceOnly) return "account is close-only; reduce-only is allowed";
-    if (lifecycleClosed && !reduceOnly) {
-      return `contract is ${target?.phase?.replaceAll("_", " ")}; reduce-only is allowed`;
+    if (reduceOnly && !reductionAllowed) {
+      return `contract is ${statusLabel}; reduce-only is unavailable`;
     }
+    if (!allowedRisk(status) && !reduceOnly) {
+      return `contract is ${statusLabel}; new risk is unavailable`;
+    }
+    if (closeOnly && !reduceOnly) return "account is close-only; reduce-only is allowed";
     if (quoting) return "quoting margin…";
     if (quoteError) return quoteError;
     if (!quote) return "margin quote unavailable";
@@ -378,9 +420,9 @@ export function OptionTicket({
     contract,
     validShape,
     status,
+    statusLabel,
+    reductionAllowed,
     closeOnly,
-    lifecycleClosed,
-    target?.phase,
     quoting,
     quoteError,
     quote,
@@ -470,17 +512,26 @@ export function OptionTicket({
         orderId,
       };
       setResult(nextResult);
-      notify({
-        kind: rejected ? "rejected" : "system",
-        tone: rejected ? "bad" : "good",
-        title: rejected ? "Options order rejected" : "Options order submitted",
-        message: `${side} ${volume} ${right.toUpperCase()} ${target.id} · ${orderStateLabel(finalState)}`,
-        symbol: target.id,
-        orderId: orderId,
-        side,
-        price: snappedPrice,
-        qty: volume,
-      });
+      // Successful submissions/fills are notified by the page's overview
+      // watcher (one fill notification per order). Only a rejection resolved
+      // here is emitted, coalesced by the store with any overview rejection.
+      if (rejected) {
+        notify(
+          {
+            kind: "rejected",
+            tone: "bad",
+            title: "Options order rejected",
+            message: `${side} ${volume} ${right.toUpperCase()} ${displaySymbol} · ${orderStateLabel(finalState)}`,
+            symbol: displaySymbol,
+            orderId,
+            clientOrderId: orderId,
+            side,
+            price: snappedPrice,
+            qty: volume,
+          },
+          { userId, account: "options" },
+        );
+      }
       setSeedNote(null);
       onPlaced();
     } catch (error) {
@@ -490,13 +541,16 @@ export function OptionTicket({
         title: "Order rejected",
         text: message,
       });
-      notify({
-        kind: "rejected",
-        tone: "bad",
-        title: "Options order rejected",
-        message: message,
-        symbol: target?.id,
-      });
+      notify(
+        {
+          kind: "rejected",
+          tone: "bad",
+          title: "Options order rejected",
+          message: `${displaySymbol} · ${message}`,
+          symbol: displaySymbol,
+        },
+        { userId, account: "options" },
+      );
     } finally {
       setSubmitting(false);
     }
@@ -547,6 +601,25 @@ export function OptionTicket({
   const health = Number(risk?.health ?? 0);
   const healthTone = health <= 0 ? "" : health < 1.1 ? "sell" : health < 1.3 ? "warn" : "buy";
 
+  if (blockedNotice && !target) {
+    return (
+      <aside className={`panel options-ticket ${sheetOpen ? "sheet-open" : ""}`}>
+        <div className="option-stale" role="alert" data-options-selection="unavailable">
+          {blockedNotice}
+        </div>
+      </aside>
+    );
+  }
+  if (!target && !contract && !row) {
+    return (
+      <aside className={`panel options-ticket ${sheetOpen ? "sheet-open" : ""}`}>
+        <div className="option-stale" role="status" data-options-selection="cleared">
+          No contract selected. Choose a strike or position from the chain to trade.
+        </div>
+      </aside>
+    );
+  }
+
   return (
     <aside className={`panel options-ticket ${sheetOpen ? "sheet-open" : ""}`}>
       <div className="option-contract-head">
@@ -563,8 +636,8 @@ export function OptionTicket({
                 ? `strike ${formatSymbolPrice(contract.strike, display)} · ${new Date(contract.expiryTs).toISOString().slice(0, 10)} · ×${contract.multiplier}`
                 : "click a chain row to select"}
             </span>
-            <span className={`badge ${allowedRisk(status) ? "good" : "warn"}`}>
-              {status ?? "—"}
+            <span className={`badge ${statusTone}`} data-option-status={status}>
+              {statusLabel}
             </span>
           </div>
         </div>
@@ -619,6 +692,11 @@ export function OptionTicket({
         </div>
       </div>
       {stale ? <div className="option-stale">Mark is stale; new risk is disabled until a fresh checkpoint.</div> : null}
+      {lifecycleNotice ? (
+        <div className="option-stale" role="status" data-options-lifecycle={status}>
+          {lifecycleNotice}
+        </div>
+      ) : null}
 
       <div className="ticket-account">
         <span className="muted small">user {userId}</span>
@@ -712,7 +790,13 @@ export function OptionTicket({
             <strong className={`mono ${healthTone}`}>{risk ? ratio(risk.health) : "—"}</strong>
           </div>
           <div className="option-account-actions">
-            <button type="button" className="ghost" onClick={() => setShowMargin((value) => !value)}>
+            <button
+              type="button"
+              className="ghost"
+              disabled={!canAddMargin}
+              title={marginDisabledReason}
+              onClick={() => setShowMargin((value) => !value)}
+            >
               {showMargin ? "Hide margin" : "Add margin"}
             </button>
             <span className="muted small">USD collateral</span>
@@ -977,6 +1061,7 @@ function OptionMarginPanel({
           amount: validation.normalized,
           route: direction === "deposit" ? ["spot", "options"] : ["options", "spot"],
         },
+        { userId, account: "options" },
         "USD",
       );
       // The bridge worker usually completes in under a second; refresh the

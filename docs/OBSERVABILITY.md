@@ -5,7 +5,8 @@ concerns deliberately:
 
 - **HPA CPU metrics come from `metrics-server`** (`metrics.k8s.io/v1beta1`).
   All five market-data HPAs and the one order-system HPA immediately report
-  `cpu: N%/70%` and scale between their 1-replica floor and 2-replica ceiling.
+  `cpu: N%/70%` and scale between their configured floor and ceiling (the quickstart order BFF
+  allows up to three replicas with a `100m` CPU request so a burst can shed across replicas).
 - **Prometheus, Grafana and Loki are the evidence plane.** They scrape metrics,
   evaluate alerts and ship container logs; they are not on the HPA control
   path, so a Prometheus restart cannot freeze autoscaling.
@@ -214,15 +215,38 @@ the read-only status listener. Metrics include `options_raft_has_leader`,
 `options_await_pending_*`. `/ready` is 503 without a known leader or an applied state machine, and
 every options binary drains on SIGTERM.
 
+### Order BFF probes and shedding
+
+Every rendered order-system Deployment carries a dedicated health container port (`spec.port + 1`,
+also exposed as a Service `health` port) and starts the BFF with `--health-addr 0.0.0.0:<port+1>`
+and `--workers 2..8` derived from the CPU limit. The dedicated listener runs on its own OS thread
+and answers `/health` and `/ready` from atomics, so kubelet probes are isolated from the Actix API
+workers, the event/asset push hubs, the dynamic options-target reloader and the background
+per-target ledger phase refresher. Probes use `startupProbe /health` (2 s period/timeout, 30
+failures), `readinessProbe /ready` (3 s period, 2 s timeout, 3 failures) and `livenessProbe
+/health` (10 s period, 3 s timeout, 6 failures). The main listener's `GET /ready` is O(1), and
+non-probe requests above `--max-inflight-requests` (default 1024) get a retryable
+`503 overloaded` envelope with `Retry-After: 1`; `/metrics` exposes
+`order_http_inflight_requests`, `order_http_peak_inflight_requests`,
+`order_http_admitted_requests_total`, `order_http_shed_requests_total` and
+`order_health_ready` for diagnosis. `scripts/order-system-soak.py` opens many private sockets
+across the target catalog while probing both listeners; see `order_system/README.md`.
+
 ### Alerts and dashboard
 
 `prometheus-rules` ConfigMap defines `BridgeScrapeFailed`, `MarketDataGap`,
-`MarketDataSymbolNotReady`, `OperatorLeaderless`, `OperatorReconcileFailures`,
+`MarketDataSymbolNotReady`, `MarketDataDiscoveryQuarantined`, `MarketDataFeedQuarantined`,
+`OperatorLeaderless`, `OperatorReconcileFailures`,
 `OperatorSlowReconcile`, `EngineLeaderMissing`, `LedgerNoLeader`, `LedgerTargetCloseOnly`,
 `LedgerOutboxQuarantined`, `LedgerOutboxLag`, `LedgerHandoffProbeFailed`,
 `LedgerClearingImbalance`, `LedgerProbeStale`, `PerpLedgerNoLeader`,
 `PerpLedgerOutboxBacklog`, `OptionsLedgerNoLeader`, `OptionsLedgerOutboxBacklog`,
 `OptionsLedgerBridgeBacklog`, `OptionsContractCloseOnly` and `OptionsContractUnsettled`.
+`MarketDataDiscoveryQuarantined` fires on `marketdata_discovery_quarantined > 0` (a registration
+that failed validation or a retryable feed/dependency start and may still be retrying) and
+`MarketDataFeedQuarantined` on `marketdata_discovery_feed_quarantined > 0` (a live feed that
+latched a sticky semantic identity violation); the same counters are exposed in
+`/discovery/status`, `/ready` and the manager live-symbols view.
 `LedgerTargetCloseOnly` aggregates across voters so a replicated close-only gate produces one alert,
 not one per replica. HPA health itself has no Prometheus rule here: it is checked directly with
 `kubectl get hpa` because `metrics-server` does not expose HPA status as Prometheus samples in this

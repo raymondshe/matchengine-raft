@@ -17,16 +17,19 @@
 //! The engine remains single-symbol per process. Packing is N engine containers per pod.
 
 pub mod api;
+pub mod audit;
 pub mod backup;
 pub mod billboard;
 pub mod bundle;
 pub mod crd;
+pub mod dryrun;
 pub mod error;
 pub mod feed;
 pub mod gui;
 pub mod images;
 pub mod metrics;
 pub mod model;
+pub mod observe;
 pub mod operator;
 pub mod options_chain;
 pub mod options_plan;

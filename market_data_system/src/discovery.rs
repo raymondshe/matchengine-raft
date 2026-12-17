@@ -235,6 +235,9 @@ pub enum SymbolState {
     Ready,
     /// Heartbeat lapsed; the last cache is retained.
     Stale,
+    /// The feed reported a semantic identity violation; it is not ready until
+    /// the runtime is restarted (for example a generation bump or retire).
+    Quarantined,
     /// Explicitly retired or stale beyond the grace window.
     Retired,
 }
@@ -245,6 +248,7 @@ impl SymbolState {
             Self::Subscribed => "subscribed",
             Self::Ready => "ready",
             Self::Stale => "stale",
+            Self::Quarantined => "quarantined",
             Self::Retired => "retired",
         }
     }
@@ -326,6 +330,13 @@ pub trait SymbolAdmin: Send + Sync {
     /// Whether the symbol's bars are materialized. `None` means no opinion
     /// (history disabled); `false` makes a supervisor wait for a writer.
     fn history_ready(&self, symbol: &str) -> Option<bool>;
+
+    /// Sticky semantic identity violation reported by the feed runtime, if
+    /// any. Discovery mirrors this into `/discovery/status` so readiness views
+    /// agree on the quarantined symbol.
+    fn semantic_error(&self, _symbol: &str) -> Option<String> {
+        None
+    }
 
     /// True while the first authoritative registration set is being applied
     /// after process start. Symbols added in this window resume durable
@@ -416,6 +427,10 @@ pub struct DiscoveryConfig {
     pub file_poll_ms: u64,
     /// Maximum live discovered symbols.
     pub max_symbols: usize,
+    /// Initial delay before retrying a transient feed-start failure.
+    pub retry_ms: u64,
+    /// Maximum exponential backoff delay for transient feed-start retries.
+    pub retry_max_ms: u64,
     /// Transport adapter; `None` uses the built-in NATS/Aeron factory.
     pub source_factory: Option<Arc<dyn DiscoverySourceFactory>>,
 }
@@ -435,6 +450,8 @@ impl fmt::Debug for DiscoveryConfig {
             .field("grace_ms", &self.grace_ms)
             .field("probe_ms", &self.probe_ms)
             .field("max_symbols", &self.max_symbols)
+            .field("retry_ms", &self.retry_ms)
+            .field("retry_max_ms", &self.retry_max_ms)
             .finish_non_exhaustive()
     }
 }
@@ -459,6 +476,8 @@ impl Default for DiscoveryConfig {
             probe_ms: 5_000,
             file_poll_ms: 250,
             max_symbols: 256,
+            retry_ms: 500,
+            retry_max_ms: 30_000,
             source_factory: None,
         }
     }
@@ -584,12 +603,28 @@ struct LiveRegistration {
 }
 
 #[derive(Clone, Debug, Serialize)]
-struct QuarantineRecord {
-    ts_ms: u64,
-    registration_id: String,
-    symbol: String,
-    symbol_id: u32,
-    reason: String,
+pub struct QuarantineRecord {
+    pub ts_ms: u64,
+    pub first_seen_ms: u64,
+    pub registration_id: String,
+    pub symbol: String,
+    pub symbol_id: u32,
+    pub family: String,
+    pub product: Product,
+    pub reason: String,
+    pub retryable: bool,
+    pub attempts: u32,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub next_retry_ms: Option<u64>,
+}
+
+#[derive(Clone)]
+struct QuarantineEntry {
+    record: QuarantineRecord,
+    doc: RegistrationDoc,
+    ingress: Ingress,
+    next_retry: Option<Instant>,
+    last_seen: Instant,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -606,7 +641,10 @@ struct Inner {
     by_id: HashMap<u32, String>,
     by_registration: HashMap<String, String>,
     retired: HashMap<String, RetiredRecord>,
-    quarantined: Vec<QuarantineRecord>,
+    quarantined: BTreeMap<String, QuarantineEntry>,
+    /// Sticky feed-level semantic quarantine reasons (runtime stays live but
+    /// its discovery state is `quarantined` and readiness is false).
+    feed_quarantines: BTreeMap<String, String>,
     counters: DiscoveryCounters,
     connected: bool,
 }
@@ -619,6 +657,8 @@ struct DiscoveryCounters {
     rejected_total: u64,
     stale_total: u64,
     parse_errors_total: u64,
+    retry_attempts_total: u64,
+    quarantine_recovered_total: u64,
 }
 
 /// Shared discovery registry read by the HTTP endpoints.
@@ -686,6 +726,47 @@ impl DiscoveryState {
             .map(|live| live.history_ready)
     }
 
+    /// Active quarantined registration documents, newest first.
+    pub fn quarantine_records(&self) -> Vec<QuarantineRecord> {
+        let inner = self.inner.read().expect("discovery lock");
+        let mut records: Vec<QuarantineRecord> = inner
+            .quarantined
+            .values()
+            .map(|entry| entry.record.clone())
+            .collect();
+        records.sort_by(|left, right| {
+            right
+                .ts_ms
+                .cmp(&left.ts_ms)
+                .then_with(|| right.registration_id.cmp(&left.registration_id))
+        });
+        records
+    }
+
+    /// Number of active quarantined registrations.
+    pub fn quarantine_count(&self) -> usize {
+        self.inner.read().expect("discovery lock").quarantined.len()
+    }
+
+    /// Total transient quarantines that recovered into live runtimes.
+    pub fn quarantine_recovered_total(&self) -> u64 {
+        self.inner
+            .read()
+            .expect("discovery lock")
+            .counters
+            .quarantine_recovered_total
+    }
+
+    /// Sticky feed-level semantic quarantine reason for a live runtime.
+    pub fn feed_quarantine_reason(&self, symbol: &str) -> Option<String> {
+        self.inner
+            .read()
+            .expect("discovery lock")
+            .feed_quarantines
+            .get(symbol)
+            .cloned()
+    }
+
     /// Refreshes a live symbol's history-writer acknowledgement.
     fn set_history_ready(&self, symbol: &str, ready: bool) -> bool {
         let mut inner = self.inner.write().expect("discovery lock");
@@ -711,6 +792,8 @@ impl DiscoveryState {
                     "generation": live.doc.generation,
                     "state": live.state,
                     "ready": live.state == SymbolState::Ready,
+                    "quarantined": live.state == SymbolState::Quarantined,
+                    "quarantine_reason": inner.feed_quarantines.get(symbol),
                     "history_ready": live.history_ready,
                     "last_seen_ms": live.last_seen_ms,
                     "age_ms": live.last_seen.elapsed().as_millis() as u64,
@@ -787,6 +870,17 @@ impl DiscoveryState {
         for (symbol, value) in &inner.retired {
             retired.insert(symbol.clone(), json!(value));
         }
+        let mut quarantined: Vec<&QuarantineRecord> = inner
+            .quarantined
+            .values()
+            .map(|entry| &entry.record)
+            .collect();
+        quarantined.sort_by(|left, right| {
+            right
+                .ts_ms
+                .cmp(&left.ts_ms)
+                .then_with(|| right.registration_id.cmp(&left.registration_id))
+        });
         json!({
             "enabled": self.config.enabled,
             "cell": self.config.cell,
@@ -810,7 +904,9 @@ impl DiscoveryState {
             "symbols": symbols,
             "groups": groups,
             "retired": retired,
-            "quarantined": inner.quarantined.iter().rev().take(32).collect::<Vec<_>>(),
+            "quarantined": quarantined,
+            "quarantined_count": inner.quarantined.len(),
+            "feed_quarantined_count": inner.feed_quarantines.len(),
             "counters": inner.counters,
         })
     }
@@ -833,31 +929,250 @@ impl DiscoveryState {
             "rejected_total": inner.counters.rejected_total,
             "stale_total": inner.counters.stale_total,
             "parse_errors_total": inner.counters.parse_errors_total,
+            "quarantined": inner.quarantined.len(),
+            "feed_quarantined": inner.feed_quarantines.len(),
+            "retry_attempts_total": inner.counters.retry_attempts_total,
+            "quarantine_recovered_total": inner.counters.quarantine_recovered_total,
         })
     }
 
-    fn quarantine(&self, doc: &RegistrationDoc, reason: impl Into<String>) {
-        let reason = reason.into();
+    fn retry_delay_ms(&self, attempts: u32) -> u64 {
+        let initial = self.config.retry_ms.max(10);
+        let cap = self.config.retry_max_ms.max(initial);
+        let shift = attempts.saturating_sub(1).min(20);
+        initial.saturating_mul(1u64 << shift).min(cap)
+    }
+
+    fn quarantine(&self, doc: &RegistrationDoc, ingress: Ingress, reason: impl Into<String>) {
+        self.record_quarantine(doc, reason.into(), false, ingress);
+    }
+
+    fn quarantine_retryable(
+        &self,
+        doc: &RegistrationDoc,
+        ingress: Ingress,
+        reason: impl Into<String>,
+    ) {
+        self.record_quarantine(doc, reason.into(), true, ingress);
+    }
+
+    fn record_quarantine(
+        &self,
+        doc: &RegistrationDoc,
+        reason: String,
+        retryable: bool,
+        ingress: Ingress,
+    ) {
+        let ts_ms = now_ms();
+        let now = Instant::now();
         let mut inner = self.inner.write().expect("discovery lock");
         inner.counters.rejected_total += 1;
-        inner.quarantined.push(QuarantineRecord {
-            ts_ms: now_ms(),
-            registration_id: doc.registration_id.clone(),
-            symbol: doc.symbol.clone(),
-            symbol_id: doc.symbol_id,
-            reason: reason.clone(),
-        });
-        if inner.quarantined.len() > 128 {
-            inner.quarantined.remove(0);
+        let (new_entry, reason_changed, attempts, first_seen_ms) = {
+            if let Some(entry) = inner.quarantined.get_mut(&doc.registration_id) {
+                let changed = entry.record.reason != reason;
+                entry.record.ts_ms = ts_ms;
+                entry.record.reason = reason.clone();
+                entry.record.retryable = retryable;
+                entry.record.attempts = entry.record.attempts.saturating_add(1);
+                entry.record.family = doc.family.clone();
+                entry.record.product = doc.product;
+                entry.doc = doc.clone();
+                entry.ingress = ingress;
+                entry.last_seen = now;
+                (
+                    false,
+                    changed,
+                    entry.record.attempts,
+                    entry.record.first_seen_ms,
+                )
+            } else {
+                let record = QuarantineRecord {
+                    ts_ms,
+                    first_seen_ms: ts_ms,
+                    registration_id: doc.registration_id.clone(),
+                    symbol: doc.symbol.clone(),
+                    symbol_id: doc.symbol_id,
+                    family: doc.family.clone(),
+                    product: doc.product,
+                    reason: reason.clone(),
+                    retryable,
+                    attempts: 1,
+                    next_retry_ms: None,
+                };
+                inner.quarantined.insert(
+                    doc.registration_id.clone(),
+                    QuarantineEntry {
+                        record,
+                        doc: doc.clone(),
+                        ingress,
+                        next_retry: None,
+                        last_seen: now,
+                    },
+                );
+                (true, true, 1, ts_ms)
+            }
+        };
+        let next_retry_ms = if retryable {
+            let delay = self.retry_delay_ms(attempts);
+            let delay = Duration::from_millis(delay);
+            if let Some(entry) = inner.quarantined.get_mut(&doc.registration_id) {
+                entry.next_retry = Some(now + delay);
+                entry.record.next_retry_ms = Some(ts_ms.saturating_add(delay.as_millis() as u64));
+                entry.record.next_retry_ms
+            } else {
+                None
+            }
+        } else {
+            if let Some(entry) = inner.quarantined.get_mut(&doc.registration_id) {
+                entry.next_retry = None;
+                entry.record.next_retry_ms = None;
+            }
+            None
+        };
+        while inner.quarantined.len() > 128 {
+            let Some(oldest) = inner
+                .quarantined
+                .values()
+                .min_by_key(|entry| entry.record.first_seen_ms)
+                .map(|entry| entry.record.registration_id.clone())
+            else {
+                break;
+            };
+            inner.quarantined.remove(&oldest);
         }
         drop(inner);
+        if new_entry || reason_changed {
+            tracing::warn!(
+                registration_id = %doc.registration_id,
+                symbol = %doc.symbol,
+                symbol_id = doc.symbol_id,
+                %reason,
+                retryable,
+                attempts,
+                first_seen_ms,
+                ?next_retry_ms,
+                "market-data registration quarantined"
+            );
+        } else {
+            tracing::debug!(
+                registration_id = %doc.registration_id,
+                symbol = %doc.symbol,
+                %reason,
+                retryable,
+                attempts,
+                ?next_retry_ms,
+                "market-data registration quarantine attempt failed"
+            );
+        }
+    }
+
+    /// Returns a deterministic quarantine entry that should be retried now and
+    /// marks its next retry as in-flight. A concurrent reconcile sees the
+    /// deferral until `handle_document` records the new outcome.
+    fn take_due_retries(&self, now: Instant) -> Vec<(String, RegistrationDoc, Ingress)> {
+        let mut inner = self.inner.write().expect("discovery lock");
+        let mut due = Vec::new();
+        for entry in inner.quarantined.values_mut() {
+            if entry.record.retryable && entry.next_retry.is_some_and(|at| at <= now) {
+                entry.next_retry = None;
+                due.push((
+                    entry.record.registration_id.clone(),
+                    entry.doc.clone(),
+                    entry.ingress,
+                ));
+            }
+        }
+        inner.counters.retry_attempts_total += due.len() as u64;
+        due
+    }
+
+    /// True when a retryable quarantine is waiting for its backoff deadline.
+    fn retry_deferred(&self, registration_id: &str) -> bool {
+        let inner = self.inner.read().expect("discovery lock");
+        inner.quarantined.get(registration_id).is_some_and(|entry| {
+            entry.record.retryable && entry.next_retry.is_some_and(|at| at > Instant::now())
+        })
+    }
+
+    fn touch_quarantine(&self, doc: &RegistrationDoc, ingress: Ingress) {
+        let mut inner = self.inner.write().expect("discovery lock");
+        if let Some(entry) = inner.quarantined.get_mut(&doc.registration_id) {
+            entry.last_seen = Instant::now();
+            entry.record.family = doc.family.clone();
+            entry.record.product = doc.product;
+            entry.doc = doc.clone();
+            if persistent_ingress(ingress) {
+                entry.ingress = ingress;
+            }
+        }
+    }
+
+    fn clear_quarantine(&self, doc: &RegistrationDoc) {
+        let removed = {
+            let mut inner = self.inner.write().expect("discovery lock");
+            let removed = inner.quarantined.remove(&doc.registration_id);
+            if let Some(entry) = &removed {
+                inner.counters.quarantine_recovered_total += 1;
+                if entry.record.retryable {
+                    tracing::info!(
+                        registration_id = %entry.record.registration_id,
+                        symbol = %entry.record.symbol,
+                        attempts = entry.record.attempts,
+                        recovered_total = inner.counters.quarantine_recovered_total,
+                        "market-data registration recovered from quarantine"
+                    );
+                }
+            }
+            removed
+        };
+        drop(removed);
+    }
+
+    /// Drop quarantined registrations that disappeared from an authoritative
+    /// full-set transport (file, Kubernetes CRs or NATS KV).
+    fn retain_quarantines(&self, ingress: Ingress, desired: &HashSet<String>) {
+        if !persistent_ingress(ingress) {
+            return;
+        }
+        let mut inner = self.inner.write().expect("discovery lock");
+        inner.quarantined.retain(|_, entry| {
+            entry.ingress != ingress || desired.contains(&entry.record.registration_id)
+        });
+    }
+
+    fn prune_expired_quarantines(&self, max_age: Duration) {
+        let mut inner = self.inner.write().expect("discovery lock");
+        inner.quarantined.retain(|_, entry| {
+            persistent_ingress(entry.ingress) || entry.last_seen.elapsed() <= max_age
+        });
+    }
+
+    fn mark_feed_quarantined(&self, symbol: &str, reason: String) -> bool {
+        let mut inner = self.inner.write().expect("discovery lock");
+        match inner.live.get(symbol) {
+            None => return false,
+            Some(live) if live.state == SymbolState::Retired => return false,
+            Some(live)
+                if live.state == SymbolState::Quarantined
+                    && inner.feed_quarantines.get(symbol) == Some(&reason) =>
+            {
+                return false;
+            }
+            Some(_) => {}
+        }
+        if let Some(live) = inner.live.get_mut(symbol) {
+            live.state = SymbolState::Quarantined;
+        }
+        inner
+            .feed_quarantines
+            .insert(symbol.to_string(), reason.clone());
+        drop(inner);
         tracing::warn!(
-            registration_id = %doc.registration_id,
-            symbol = %doc.symbol,
-            symbol_id = doc.symbol_id,
+            %symbol,
             %reason,
-            "market-data registration quarantined"
+            "feed semantic quarantine; discovery state is quarantined and readiness is false"
         );
+        true
     }
 
     pub(crate) fn note_parse_error(&self) {
@@ -906,6 +1221,7 @@ impl DiscoveryState {
         inner
             .by_registration
             .insert(registration_id, symbol.clone());
+        inner.feed_quarantines.remove(&symbol);
         inner.counters.registered_total += 1;
         // Re-registering the same identity after a stale/retire transition is
         // allowed; the reservation is only released by a new registration.
@@ -975,7 +1291,10 @@ impl DiscoveryState {
         let Some(live) = inner.live.get_mut(symbol) else {
             return false;
         };
-        if matches!(live.state, SymbolState::Stale | SymbolState::Retired) {
+        if matches!(
+            live.state,
+            SymbolState::Stale | SymbolState::Quarantined | SymbolState::Retired
+        ) {
             return false;
         }
         live.state = SymbolState::Stale;
@@ -986,6 +1305,10 @@ impl DiscoveryState {
     fn remove(&self, symbol: &str, reason: &str) -> Option<RegistrationDoc> {
         let mut inner = self.inner.write().expect("discovery lock");
         let live = inner.live.remove(symbol)?;
+        inner.feed_quarantines.remove(symbol);
+        inner
+            .quarantined
+            .retain(|_, entry| entry.record.symbol != symbol);
         // Keep the id and registration reserved so they cannot be reused for a
         // different symbol; the design requires a new identity after retire.
         inner.retired.insert(
@@ -1606,6 +1929,16 @@ async fn run_controller(
                 if admin.bootstrap_active() && tokio::time::Instant::now() >= bootstrap_deadline {
                     admin.bootstrap_complete();
                 }
+                retry_quarantined(
+                    &config,
+                    &state,
+                    &admin,
+                    &status_tx,
+                    &mut file_ids,
+                    &mut k8s_ids,
+                    &mut nats_kv_ids,
+                )
+                .await;
                 check_liveness(&state, &admin, ttl, grace, &status_tx).await;
             }
             command = commands.recv() => {
@@ -1661,12 +1994,12 @@ async fn handle_document(
             state.remove(&doc.symbol, "retired");
             publish_status(state, status_tx, &doc, SymbolState::Retired, false);
         } else {
-            state.quarantine(&doc, "retire does not match a live registration");
+            state.quarantine(&doc, ingress, "retire does not match a live registration");
         }
         return;
     }
     if let Err(reason) = state.validate(&doc) {
-        state.quarantine(&doc, reason);
+        state.quarantine(&doc, ingress, reason);
         return;
     }
     let symbol = doc.symbol.clone();
@@ -1681,16 +2014,22 @@ async fn handle_document(
         if !unchanged {
             state.quarantine(
                 &doc,
+                ingress,
                 "identity/feed changes require retire + a new registration",
             );
             return;
         }
         // Heartbeat or duplicate register for the same live generation.
         state.refresh(&doc, kind == RegistrationKind::Heartbeat);
+        state.clear_quarantine(&doc);
         if persistent_ingress(ingress) {
             state.mark_persistent(&symbol);
             persistent_ids.insert(doc.registration_id.clone());
         }
+        return;
+    }
+    if state.retry_deferred(&doc.registration_id) {
+        state.touch_quarantine(&doc, ingress);
         return;
     }
     let replacing = existing
@@ -1706,30 +2045,32 @@ async fn handle_document(
     if live >= config.max_symbols {
         state.quarantine(
             &doc,
+            ingress,
             format!("discovered symbol limit {} reached", config.max_symbols),
         );
         return;
     }
     let Some(factory) = config.source_factory.clone() else {
-        state.quarantine(&doc, "no discovery source factory configured");
+        state.quarantine(&doc, ingress, "no discovery source factory configured");
         return;
     };
     let spec = doc.symbol_spec();
     let source = match factory.create(doc.clone()).await {
         Ok(source) => source,
         Err(error) => {
-            state.quarantine(&doc, format!("source start failed: {error}"));
+            state.quarantine_retryable(&doc, ingress, format!("source start failed: {error}"));
             return;
         }
     };
     if let Err(error) = admin.add(spec, source, RegistrationMeta::from(&doc)).await {
-        state.quarantine(&doc, format!("feed start failed: {error}"));
+        state.quarantine_retryable(&doc, ingress, format!("feed start failed: {error}"));
         return;
     }
     // File/K8s/NATS-KV sets are authoritative and survive TTL; announcements
     // and the startup snapshot are refreshed or age out through liveness.
     let persistent = persistent_ingress(ingress);
     state.insert(doc.clone(), persistent);
+    state.clear_quarantine(&doc);
     if persistent {
         persistent_ids.insert(doc.registration_id.clone());
     }
@@ -1759,12 +2100,12 @@ async fn reconcile_set(
                 state.remove(&doc.symbol, "retired");
                 publish_status(state, status_tx, &doc, SymbolState::Retired, false);
             } else {
-                state.quarantine(&doc, "retire does not match a live registration");
+                state.quarantine(&doc, ingress, "retire does not match a live registration");
             }
             continue;
         }
         if !seen.insert(doc.registration_id.clone()) {
-            state.quarantine(&doc, "duplicate registration in discovery set");
+            state.quarantine(&doc, ingress, "duplicate registration in discovery set");
             continue;
         }
         handle_document(
@@ -1799,7 +2140,43 @@ async fn reconcile_set(
             state.remove(&symbol, "removed from discovery set");
         }
     }
+    state.retain_quarantines(ingress, &desired);
     *persistent_ids = desired;
+}
+
+/// Retry quarantined feed-start failures whose exponential backoff elapsed.
+/// Each retry reuses the normal document handler so validation, source
+/// creation and history materialization stay identical to a fresh
+/// registration.
+async fn retry_quarantined(
+    config: &DiscoveryConfig,
+    state: &Arc<DiscoveryState>,
+    admin: &Arc<dyn SymbolAdmin>,
+    status_tx: &mpsc::Sender<StatusMessage>,
+    file_ids: &mut HashSet<String>,
+    k8s_ids: &mut HashSet<String>,
+    nats_kv_ids: &mut HashSet<String>,
+) {
+    let due = state.take_due_retries(Instant::now());
+    for (_, doc, ingress) in due {
+        let mut local_ids = HashSet::new();
+        let persistent_ids = match ingress {
+            Ingress::File => &mut *file_ids,
+            Ingress::K8s => &mut *k8s_ids,
+            Ingress::NatsKv => &mut *nats_kv_ids,
+            _ => &mut local_ids,
+        };
+        handle_document(
+            config,
+            state,
+            admin,
+            doc,
+            ingress,
+            persistent_ids,
+            status_tx,
+        )
+        .await;
+    }
 }
 
 async fn check_liveness(
@@ -1809,6 +2186,7 @@ async fn check_liveness(
     grace: Duration,
     status_tx: &mpsc::Sender<StatusMessage>,
 ) {
+    state.prune_expired_quarantines(ttl + grace);
     let (states, ready_symbols) = {
         let inner = state.inner.read().expect("discovery lock");
         let states: Vec<(String, RegistrationDoc, SymbolState, Instant, bool)> = inner
@@ -1832,6 +2210,19 @@ async fn check_liveness(
             .collect();
         (states, ready)
     };
+    // Mirror sticky feed semantic violations into the discovery state before
+    // computing ready transitions, so `/discovery/status`, `/ready`, metrics
+    // and manager views all report the same quarantined symbol.
+    for (symbol, doc, current, _, _) in &states {
+        if *current == SymbolState::Retired {
+            continue;
+        }
+        if let Some(reason) = admin.semantic_error(symbol)
+            && state.mark_feed_quarantined(symbol, reason)
+        {
+            publish_status(state, status_tx, doc, SymbolState::Quarantined, false);
+        }
+    }
     for symbol in ready_symbols {
         let history_ready = admin.history_ready(&symbol).unwrap_or(true);
         if admin.is_ready(&symbol)
@@ -1847,6 +2238,9 @@ async fn check_liveness(
     // never enables a contract without a bar writer.
     for (symbol, doc, current, _, _) in &states {
         if !matches!(current, SymbolState::Subscribed | SymbolState::Ready) {
+            continue;
+        }
+        if state.feed_quarantine_reason(symbol).is_some() {
             continue;
         }
         let history_ready = admin.history_ready(symbol).unwrap_or(true);
@@ -2299,6 +2693,9 @@ mod tests {
         ready: AtomicBool,
         history: AtomicBool,
         removed: Arc<Mutex<Vec<String>>>,
+        fail_adds: std::sync::atomic::AtomicUsize,
+        add_calls: std::sync::atomic::AtomicUsize,
+        semantic: Mutex<Option<String>>,
     }
 
     impl Default for MockAdmin {
@@ -2307,6 +2704,9 @@ mod tests {
                 ready: AtomicBool::new(false),
                 history: AtomicBool::new(true),
                 removed: Arc::new(Mutex::new(Vec::new())),
+                fail_adds: std::sync::atomic::AtomicUsize::new(0),
+                add_calls: std::sync::atomic::AtomicUsize::new(0),
+                semantic: Mutex::new(None),
             }
         }
     }
@@ -2318,6 +2718,12 @@ mod tests {
             _source: DiscoveredSource,
             _meta: RegistrationMeta,
         ) -> BoxFuture<'static, io::Result<()>> {
+            self.add_calls.fetch_add(1, Ordering::AcqRel);
+            let remaining = self.fail_adds.load(Ordering::Acquire);
+            if remaining > 0 {
+                self.fail_adds.fetch_sub(1, Ordering::AcqRel);
+                return Box::pin(async { Err(io::Error::other("TDengine unavailable")) });
+            }
             Box::pin(async { Ok(()) })
         }
 
@@ -2335,6 +2741,27 @@ mod tests {
 
         fn history_ready(&self, _symbol: &str) -> Option<bool> {
             Some(self.history.load(Ordering::Acquire))
+        }
+
+        fn semantic_error(&self, _symbol: &str) -> Option<String> {
+            self.semantic.lock().expect("semantic lock").clone()
+        }
+    }
+
+    struct MockFactory;
+
+    impl DiscoverySourceFactory for MockFactory {
+        fn create(
+            &self,
+            _doc: RegistrationDoc,
+        ) -> BoxFuture<'static, io::Result<DiscoveredSource>> {
+            Box::pin(async {
+                let (_tx, frames) = crate::channel_source(1);
+                Ok(DiscoveredSource {
+                    frames,
+                    requester: None,
+                })
+            })
         }
     }
 
@@ -2853,5 +3280,137 @@ mod tests {
         )
         .await;
         assert_eq!(Some(true), state.history_ready("btcusdt-261225-100000-c"));
+    }
+    #[tokio::test]
+    async fn transient_feed_start_failure_retries_and_recovers() {
+        let admin = Arc::new(MockAdmin::default());
+        admin.fail_adds.store(1, Ordering::Release);
+        let admin_ref: Arc<dyn SymbolAdmin> = admin.clone();
+        let config = DiscoveryConfig {
+            source_factory: Some(Arc::new(MockFactory)),
+            retry_ms: 20,
+            retry_max_ms: 80,
+            ..config()
+        };
+        let state = Arc::new(DiscoveryState::new(config.clone(), "test".to_string()));
+        let (status_tx, _status_rx) = mpsc::channel(16);
+
+        let mut persistent = HashSet::new();
+        handle_document(
+            &config,
+            &state,
+            &admin_ref,
+            doc(),
+            Ingress::File,
+            &mut persistent,
+            &status_tx,
+        )
+        .await;
+        let status = state.status_json();
+        assert_eq!(1, status["quarantined_count"]);
+        let record = &status["quarantined"][0];
+        assert_eq!("btcusdt-261225-100000-c", record["symbol"]);
+        assert_eq!(true, record["retryable"]);
+        assert_eq!(1, record["attempts"]);
+        assert!(record["next_retry_ms"].is_u64());
+        assert!(
+            record["reason"]
+                .as_str()
+                .is_some_and(|reason| reason.contains("feed start failed: TDengine unavailable"))
+        );
+        assert_eq!(1, admin.add_calls.load(Ordering::Acquire));
+
+        // A reconcile pass before the backoff deadline must not hammer the
+        // failing dependency again.
+        handle_document(
+            &config,
+            &state,
+            &admin_ref,
+            doc(),
+            Ingress::File,
+            &mut persistent,
+            &status_tx,
+        )
+        .await;
+        assert_eq!(1, admin.add_calls.load(Ordering::Acquire));
+
+        tokio::time::sleep(Duration::from_millis(35)).await;
+        let mut file_ids = HashSet::new();
+        let mut k8s_ids = HashSet::new();
+        let mut nats_kv_ids = HashSet::new();
+        retry_quarantined(
+            &config,
+            &state,
+            &admin_ref,
+            &status_tx,
+            &mut file_ids,
+            &mut k8s_ids,
+            &mut nats_kv_ids,
+        )
+        .await;
+        assert!(k8s_ids.is_empty() && nats_kv_ids.is_empty());
+        assert!(file_ids.contains("me-btcusdt-261225-100000-c"));
+        assert_eq!(2, admin.add_calls.load(Ordering::Acquire));
+        assert_eq!(0, state.quarantine_count());
+        assert!(state.symbol_state("btcusdt-261225-100000-c").is_some());
+        assert_eq!(1, state.quarantine_recovered_total());
+        let status = state.status_json();
+        assert_eq!(0, status["quarantined_count"]);
+        assert_eq!(1, status["counters"]["retry_attempts_total"]);
+        assert_eq!(1, status["counters"]["quarantine_recovered_total"]);
+        assert_eq!(
+            false,
+            status["symbols"]["btcusdt-261225-100000-c"]["quarantined"]
+        );
+    }
+
+    #[tokio::test]
+    async fn feed_semantic_quarantine_is_visible_in_discovery_status_and_metrics() {
+        let admin = Arc::new(MockAdmin::default());
+        admin.ready.store(true, Ordering::Release);
+        *admin.semantic.lock().expect("semantic lock") = Some("unmapped symbol_id 9".to_string());
+        let admin_ref: Arc<dyn SymbolAdmin> = admin;
+        let state = Arc::new(DiscoveryState::new(config(), "test".to_string()));
+        state.insert(doc(), false);
+        let (status_tx, _status_rx) = mpsc::channel(16);
+
+        check_liveness(
+            &state,
+            &admin_ref,
+            Duration::from_secs(3),
+            Duration::from_secs(30),
+            &status_tx,
+        )
+        .await;
+        assert_eq!(
+            SymbolState::Quarantined,
+            state
+                .symbol_state("btcusdt-261225-100000-c")
+                .expect("live")
+                .0
+        );
+        let status = state.status_json();
+        let entry = &status["symbols"]["btcusdt-261225-100000-c"];
+        assert_eq!("quarantined", entry["state"]);
+        assert_eq!(false, entry["ready"]);
+        assert_eq!(true, entry["quarantined"]);
+        assert_eq!("unmapped symbol_id 9", entry["quarantine_reason"]);
+        let metrics = state.metrics_json();
+        assert_eq!(1, metrics["states"]["quarantined"]);
+        assert_eq!(1, metrics["feed_quarantined"]);
+
+        state.remove("btcusdt-261225-100000-c", "restart");
+        state.insert(doc(), false);
+        assert_eq!(
+            None,
+            state.feed_quarantine_reason("btcusdt-261225-100000-c")
+        );
+        assert_eq!(
+            SymbolState::Subscribed,
+            state
+                .symbol_state("btcusdt-261225-100000-c")
+                .expect("live")
+                .0
+        );
     }
 }

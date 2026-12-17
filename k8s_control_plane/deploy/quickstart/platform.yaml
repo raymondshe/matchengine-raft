@@ -2502,14 +2502,14 @@ spec:
       userIdMax: 999
   resources:
     requests:
-      cpu: 25m
-      memory: 64Mi
+      cpu: 100m
+      memory: 96Mi
     limits:
       cpu: 500m
       memory: 256Mi
   autoscaling:
     minReplicas: 1
-    maxReplicas: 1
+    maxReplicas: 3
     targetCpuUtilization: 70
   targets:
     - product: spot
@@ -2899,6 +2899,7 @@ data:
     import math
     import os
     import re
+    import threading
     import time
     import urllib.request
     from decimal import Decimal
@@ -3005,22 +3006,75 @@ data:
         os.replace(tmp, path)
 
 
+    def write_market(args, contracts, last: Decimal, now_ms: int) -> None:
+        write_json(args.output, {"price": f"{last:.2f}", "tsMs": now_ms})
+        spot = float(last)
+        quotes = []
+        for contract in contracts:
+            mark = black_scholes(
+                spot,
+                contract["strike"],
+                contract["expiry_ms"],
+                contract["right"],
+                now_ms,
+                args.volatility,
+            )
+            bid = max(0.01, mark * 0.985)
+            ask = max(bid + 0.01, mark * 1.015)
+            quotes.append(
+                {
+                    "contract": contract["contract"],
+                    "bid": f"{bid:.2f}",
+                    "ask": f"{ask:.2f}",
+                    "last": f"{mark:.2f}",
+                    "volume": "0",
+                    "openInterest": "0",
+                    "tsMs": now_ms,
+                }
+            )
+        write_json(args.quotes_output, quotes)
+
+
+    def heartbeat_loop(path: str, interval: float) -> None:
+        while True:
+            try:
+                write_json(path, {"tsMs": int(time.time() * 1000)})
+            except Exception:
+                pass
+            time.sleep(max(0.25, interval))
+
+
     def main() -> None:
         parser = argparse.ArgumentParser()
         parser.add_argument("--output", default="/tmp/underlying.json")
         parser.add_argument("--quotes-output", default="/tmp/quotes.json")
         parser.add_argument("--contracts", default="/etc/options/contracts.json")
         parser.add_argument("--interval", type=float, default=5.0)
-        parser.add_argument("--timeout", type=float, default=8.0)
+        parser.add_argument("--timeout", type=float, default=4.0)
         parser.add_argument("--volatility", type=float, default=0.25)
+        parser.add_argument("--heartbeat", default="/tmp/feed-heartbeat")
+        parser.add_argument("--heartbeat-interval", type=float, default=1.0)
         args = parser.parse_args()
         os.makedirs(os.path.dirname(args.output) or ".", exist_ok=True)
+        os.makedirs(os.path.dirname(args.quotes_output) or ".", exist_ok=True)
+        os.makedirs(os.path.dirname(args.heartbeat) or ".", exist_ok=True)
         contracts = load_contracts(args.contracts)
         # The lab must stay readable when the public index feed is unreachable.
         # Keep the last network price, or this deterministic fallback, so the
         # pricer always receives a fresh underlying/quotes pair.
         fallback = Decimal(os.environ.get("QQQ_FALLBACK_PRICE", "633.90"))
         last = fallback
+        # Write a seed snapshot and an independent heartbeat before any network
+        # call: the liveness probe checks the heartbeat (never blocked behind a
+        # slow external HTTP request), while the pricer's underlying age guard
+        # decides when market data is stale.
+        write_json(args.heartbeat, {"tsMs": int(time.time() * 1000)})
+        threading.Thread(
+            target=heartbeat_loop,
+            args=(args.heartbeat, args.heartbeat_interval),
+            daemon=True,
+        ).start()
+        write_market(args, contracts, last, int(time.time() * 1000))
         while True:
             # A daily listing rewrites the pricer projection; reload it so the
             # demo quote feed covers the new date without a sidecar restart.
@@ -3040,37 +3094,10 @@ data:
                     price = None
             if price is not None:
                 last = price
-            if last is not None:
-                now_ms = int(time.time() * 1000)
-                write_json(
-                    args.output,
-                    {"price": f"{last:.2f}", "tsMs": now_ms},
-                )
-                spot = float(last)
-                quotes = []
-                for contract in contracts:
-                    mark = black_scholes(
-                        spot,
-                        contract["strike"],
-                        contract["expiry_ms"],
-                        contract["right"],
-                        now_ms,
-                        args.volatility,
-                    )
-                    bid = max(0.01, mark * 0.985)
-                    ask = max(bid + 0.01, mark * 1.015)
-                    quotes.append(
-                        {
-                            "contract": contract["contract"],
-                            "bid": f"{bid:.2f}",
-                            "ask": f"{ask:.2f}",
-                            "last": f"{mark:.2f}",
-                            "volume": "0",
-                            "openInterest": "0",
-                            "tsMs": now_ms,
-                        }
-                    )
-                write_json(args.quotes_output, quotes)
+                write_market(args, contracts, last, int(time.time() * 1000))
+            # On failure keep the previous snapshot and its tsMs untouched so
+            # options-pricer ages it out and serves degraded last-good data
+            # instead of publishing a fresh timestamp for a stale price.
             time.sleep(max(0.5, args.interval))
 
 
@@ -3154,6 +3181,7 @@ spec:
               port: http
             initialDelaySeconds: 5
             periodSeconds: 5
+            timeoutSeconds: 3
             failureThreshold: 6
           livenessProbe:
             httpGet:
@@ -3161,6 +3189,8 @@ spec:
               port: http
             initialDelaySeconds: 5
             periodSeconds: 15
+            timeoutSeconds: 3
+            failureThreshold: 4
           resources:
             requests:
               cpu: 10m
@@ -3212,9 +3242,11 @@ spec:
               command:
                 - python
                 - -c
-                - "import os,sys,time; paths=['/tmp/underlying.json','/tmp/quotes.json']; sys.exit(0 if all(os.path.exists(p) and time.time()-os.path.getmtime(p) < 15 for p in paths) else 1)"
-            initialDelaySeconds: 10
+                - "import os,sys,time; p='/tmp/feed-heartbeat'; sys.exit(0 if os.path.exists(p) and time.time()-os.path.getmtime(p) < 15 else 1)"
+            initialDelaySeconds: 5
             periodSeconds: 15
+            timeoutSeconds: 3
+            failureThreshold: 4
           volumeMounts:
             - name: index-feed
               mountPath: /app

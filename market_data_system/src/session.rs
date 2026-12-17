@@ -719,8 +719,22 @@ fn subscribe(
     }
 
     // Push the cached snapshot(s) for stateful streams. Kline subscriptions get
-    // the recent bar history so a freshly loaded chart is not blank.
-    let snapshots = render_snapshot(&runtime.spec, snapshot);
+    // the recent bar history so a freshly loaded chart is not blank. Cached
+    // latest batches (option open interest, batched option marks) replay the
+    // most recent published frame so a late subscriber does not wait a full
+    // poll interval for the first update.
+    let mut snapshots = render_snapshot(&runtime.spec, snapshot);
+    if matches!(
+        spec.kind,
+        StreamKind::OptionOpenInterest | StreamKind::OptionMarkBatch
+    ) {
+        let cached = ctx
+            .registry
+            .lock()
+            .expect("registry lock")
+            .cached_latest_frames(&spec.key);
+        snapshots.extend(cached.into_iter().map(|payload| payload.to_vec()));
+    }
     for payload in snapshots {
         // Best-effort: a long history never fails the subscription, it just
         // stops seeding once the session queue/byte budget is full and live
@@ -1174,6 +1188,7 @@ fn snapshot_input(
             StreamKind::BookTicker
                 | StreamKind::MarkPrice
                 | StreamKind::OptionMark
+                | StreamKind::OptionMarkBatch
                 | StreamKind::IndexArray
                 | StreamKind::OptionSymbol
                 | StreamKind::OptionTicker
@@ -1259,6 +1274,7 @@ fn snapshot_input(
         | StreamKind::Status
         | StreamKind::Lifecycle
         | StreamKind::OptionMark
+        | StreamKind::OptionMarkBatch
         | StreamKind::IndexArray
         | StreamKind::OptionSymbol
         | StreamKind::OptionOpenInterest => SnapshotBatch::Empty,

@@ -150,7 +150,14 @@ export class MarketFeed {
 
   /** Set the exact set of stream names the socket should carry. */
   setWanted(names: Iterable<string>): void {
-    this.wanted = new Set(names);
+    const next = new Set(names);
+    if (
+      next.size === this.wanted.size &&
+      [...next].every((name) => this.wanted.has(name))
+    ) {
+      return;
+    }
+    this.wanted = next;
     this.sync();
   }
 

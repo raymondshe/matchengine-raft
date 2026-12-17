@@ -225,7 +225,7 @@ export function useWallet(
       for (const entry of nextTransfers) {
         const previous = transferStates.current.get(entry.transfer_id);
         if (previous && previous !== entry.state) {
-          notifyTransfer(entry);
+          notifyTransfer(entry, { userId, account: "wallet" });
         }
         transferStates.current.set(entry.transfer_id, entry.state);
       }
@@ -321,7 +321,7 @@ export function useWallet(
       pendingRoute.current = result.resume
         ? { key, clientId: clientTransferId }
         : null;
-      notifyTransferResult(result);
+      notifyTransferResult(result, { userId, account: "wallet" });
       await load();
       return result;
     },
