@@ -11,6 +11,20 @@ surface: a NATS JetStream KV bucket (the NATS broker already exists) and WebSock
 existing ingress/nginx. Strict one-active-key semantics and the terminal's public-mark adoption
 remain later polish.
 
+**#63f update (2026-12-17).** The listen-key store and private stream are unified across
+products. `/api/v3/userDataStream`, `/fapi/v1/listenKey`, `/eapi/v1/listenKey` and the native
+`/options/v1/private/listen-key` all create/keepalive/delete in the same `ListenKeyStore`
+(shared NATS JetStream KV when `--nats-url` is set, process-local fallback otherwise), and every
+store revocation runs local hooks that close matching options and desk sockets with
+`listenKeyExpired`. `/private/stream`, `/ws/<listenKey>` and `/demo/api/private/stream` resolve
+the target/product alias to the options or desk protocol; spot/perp sockets also accept a shared
+listen key (legacy `user_id` remains for the demo trust model). Options reconnects accept
+`afterSeq`/`cursor` and replay a bounded 512-frame per-user ring strictly after the cursor
+(`seq`/`fid` dedupe, `RESYNC` on a gap/out-of-range cursor) before the connect `SNAPSHOT`; desk
+reconnects keep the exact-once `after_log_index`/`after_ordinal` event-ring backfill and gain a
+connect `SNAPSHOT`. Normalized `executionReport`/`ORDER_TRADE_UPDATE`/`ACCOUNT_UPDATE` frames
+carry explicit `clientOrderId`/`intentId`/`eventId` (and desk `logIndex`/`ordinal`) identifiers.
+
 **Implementation (2026-12-11).** `/market/stream` and `/public/stream` accept the existing hub
 protocol and the `optionTrade`/`optionBookTicker`/`optionDepth…` aliases (normalized onto the
 engine feed names). The options ledger has `StreamUserEvents` (ordered per-user order/fill/risk/
@@ -40,7 +54,7 @@ Related: [`OPTIONS_BINANCE_API.md`](./OPTIONS_BINANCE_API.md) §7–§8 (wire co
 
 | In scope | Out of scope |
 |---|---|
-| `/private/stream?listenKey=...` user-data WebSocket for orders, fills, positions, collateral/margin, Greeks and risk-level changes | Changing spot/perp private data (they remain BFF REST reads in this build) |
+| `/private/stream?listenKey=...` user-data WebSocket for orders, fills, positions, collateral/margin, Greeks and risk-level changes | Replacing the spot/perp desk protocol (the same alias resolves product targets to the desk or options worker) |
 | `/market/stream` and `/public/stream` Binance options stream names, combined streams and aliases | A new web framework, message broker or database |
 | listen-key `POST`/`PUT`/`DELETE` lifecycle and expiry | Storing listen keys in etcd/CRDs |
 | One BFF→ledger ordered event feed so private pushes are not per-user polling | Replicated user-event history in snapshots |
@@ -49,8 +63,10 @@ Related: [`OPTIONS_BINANCE_API.md`](./OPTIONS_BINANCE_API.md) §7–§8 (wire co
 | Existing `/ws` and `/ws/<stream>` behavior unchanged | Breaking changes to the market-data payloads |
 
 The private stream is **push after commit**, not a client poll: the BFF subscribes once to the
-ledger's applied-event feed and fans out locally. A reconnect does not replay history; the
-client resyncs from the REST reads, exactly as the Binance user-data stream does.
+ledger's applied-event feed and fans out locally. A reconnect with `afterSeq`/`cursor` replays
+the bounded per-user ring strictly after the cursor (frames carry `seq`/`fid` and the socket
+drops duplicates); a cursor outside the retained window emits `RESYNC` and falls back to a fresh
+`SNAPSHOT`, with the REST reads as the complete resync source.
 
 ---
 
@@ -62,7 +78,7 @@ client resyncs from the REST reads, exactly as the Binance user-data stream does
 | Public option book/trade feed | Engine depth/trade/bookTicker/kline through discovery registration and NATS | Yes |
 | Options marks/Greeks | `options-pricer` publishes one `MarkView` per underlying on `<prefix>.mark.<underlying>` (NATS) and `/v1/mark/{underlying}`; fields include mark, IV, bid/ask IV, Greeks, stress IM/MM | Yes — market-data projects per-contract `optionMarkPrice` |
 | Private REST state | BFF `/options/v1/state`, `/account`, `/positions`, `/orders`, `/eapi/v1/marginAccount`, `position`, `openOrders`; ledger `GetUserState` (per contract) | Yes — snapshot/resync source |
-| Listen key REST | `order_system/src/eapi.rs` `POST/PUT/DELETE /eapi/v1/listenKey`; currently process-local `Mutex<HashMap<key, ListenKey>>` | Extend for WS validation; replace local map for multi-replica |
+| Listen key REST | Shared `ListenKeyStore` behind `/api/v3/userDataStream`, `/fapi/v1/listenKey`, `/eapi/v1/listenKey` and `/options/v1/private/listen-key`; NATS JetStream KV when `--nats-url` is set, process-local fallback otherwise | Reused by the options and desk private sockets with local revocation hooks (#63f) |
 | Ledger applied clock | `OptionStateMachine` has `subscribe_state()` (watch of the applied `seq`); every voter applies the same ordered log | Yes — the event feed is derived from the same apply loop |
 | Ledger reads | `GetUserState` per contract; `positions_view(user)` uses the derived `user_positions` index; `user_orders` is derived | Add one `GetUserOverview` instead of N per-target reads |
 | BFF targets | Each options target has `optionsLedgerAddr`, `optionsContract`, `optionsTarget`, `optionsPricerAddr`, `marketDataAddr`, `optionsUnderlying` | Route per-contract fills to the right symbol |
@@ -194,11 +210,14 @@ The private and public paths are deliberately separate:
 
 ### 5.1 Listen key
 
-The REST endpoints already exist, but the current `OptionsApiState` keeps a process-local
-`Mutex<HashMap<key, ListenKey>>`. A load balancer can create a key on one BFF replica and route
-the socket to another, so the WS handshake needs a shared store.
+The listen-key REST endpoints for all products now share `ListenKeyStore`: the spot
+`/api/v3/userDataStream`, perp `/fapi/v1/listenKey`, options `/eapi/v1/listenKey` and native
+`/options/v1/private/listen-key` routes create, extend and delete the same keys, and a deletion
+runs local hooks that revoke matching sockets on both the options and desk private streams.
+A load balancer can create a key on one BFF replica and route the socket to another, so the
+WS handshake uses a shared store.
 
-**Recommended: a NATS KV bucket on the existing NATS deployment.**
+**Implemented: a NATS KV bucket on the existing NATS deployment.**
 
 ```text
 bucket: quickstart-options-listenkeys   (the lab) or <cell>-options-listenkeys
@@ -217,15 +236,18 @@ bucket max_age: 60 minutes (each put resets the entry age)
   emptyDir, production a PVC. Without JetStream the KV bucket cannot be created. A single-replica
   BFF can use the process-local fallback; multi-replica key validation is the only reason #49c
   needs JetStream, and HA of that store depends on #8 (multi-node NATS).
-- `DELETE /eapi/v1/listenKey` deletes both entries and publishes
-  `<cell>-options-listenkeys.revoked` with the key; every BFF replica closes its local sockets for
-  that key. The same socket path also revalidates periodically (e.g. every 60 s) so a missed
-  event cannot keep a deleted key alive.
+- `DELETE /api/v3/userDataStream` / `/fapi/v1/listenKey` / `/eapi/v1/listenKey` /
+  `/options/v1/private/listen-key` deletes the entries, publishes
+  `<cell>-options-listenkeys.revoked` with the key, and runs local revocation hooks; every BFF
+  replica closes its local options and desk sockets for that key with `listenKeyExpired`. The
+  socket path also revalidates periodically (every 60 s) so a missed event cannot keep a deleted
+  key alive. Spot/perp demo routes identify the user with `userId`/`listenKey` query, form or
+  JSON parameters.
 - Any replica validates the handshake with one KV `get`; no sticky sessions, no new pod.
 - TTL is 60 minutes; the BFF sends `{"e":"listenKeyExpired"}` and closes on expiry.
 - The NATS URL is passed to the BFF (`--nats-url` or `NATS_URL`). The quickstart and production
   NATS deployments already exist for market data, so this adds no broker.
-- **Fallback:** with no NATS URL or without JetStream, the BFF keeps the current process-local map
+- **Fallback:** with no NATS URL or without JetStream, the BFF keeps the shared process-local map
   with a warning. That is correct only for one BFF replica and must not be used behind a load
   balancer. **Implemented:** the BFF connects to the bucket on startup, treats a create failure as
   a warning and falls back locally; `DELETE` publishes `<bucket>.revoked` so every replica closes
@@ -355,22 +377,29 @@ Mapping:
 | Listen key expiry/delete | `listenKeyExpired` then close | Code 1000 after the event |
 
 The BFF sends a native `SNAPSHOT` event on connect (and after a resync) with the `seq`, account,
-positions and open orders. Afterwards it sends `OVERVIEW_PATCH` frames carrying only changed
-sections (`account`, `risk`, position/order/transfer/settlement upserts and removed ids), so a
-fill does not resend the whole order list. Binance clients ignore unknown `e` values; the terminal
-applies the patch locally. The REST reads remain the authoritative resync path.
+positions and open orders, after replaying any retained frames strictly after a supplied
+`afterSeq`/`cursor`. Afterwards it sends `OVERVIEW_PATCH` frames carrying only changed sections
+(`account`, `risk`, position/order/transfer/settlement upserts and removed ids), so a fill does
+not resend the whole order list. Every emitted frame carries the ledger `seq` (and desktop-style
+`u` where relevant) and a connection-unique `fid`; replayed and live duplicates are dropped by
+`fid` on the socket. A cursor below the ring floor or ahead of the latest sequence emits `RESYNC`
+and then a fresh `SNAPSHOT`. Binance clients ignore unknown `e` values; the terminal applies the
+patch locally. The REST reads remain the authoritative full resync path.
 
 ### 5.4 Connection lifecycle
 
 ```text
-POST /eapi/v1/listenKey  ->  key
-ws /private/stream?listenKey=key
+POST /eapi/v1/listenKey  ->  key        (also /api/v3/userDataStream, /fapi/v1/listenKey,
+                                         /options/v1/private/listen-key: one shared store)
+ws /private/stream?listenKey=key[&afterSeq=N]
+  <- replayed frames strictly after afterSeq (seq/fid; bounded ring)
   <- SNAPSHOT {seq, account, positions, orders}
   <- OVERVIEW_PATCH / ORDER_TRADE_UPDATE / ACCOUNT_UPDATE / GREEK_UPDATE / RISK_LEVEL_CHANGE
+  <- RESYNC when afterSeq is outside the retained ring, followed by SNAPSHOT
   -> ping / pong
   <- listenKeyExpired, close
 PUT /eapi/v1/listenKey every <= 60 min
-DELETE /eapi/v1/listenKey -> local sockets close
+DELETE /eapi/v1/listenKey -> local options and desk sockets carrying the key close
 ```
 
 - One socket per user is the normal case; multiple sockets are allowed and all receive the same

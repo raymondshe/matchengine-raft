@@ -3,7 +3,7 @@
 // remains in the ticket.
 
 import { useMemo } from "react";
-import { countdown, expiryLabel, expiryTabLabel, percent, usd } from "../../lib/optionFormat";
+import { countdown, expiryLabel, expiryTabLabel, ivLabel, usd } from "../../lib/optionFormat";
 
 interface Props {
   underlying: string;
@@ -57,6 +57,7 @@ export function OptionsHeader({
 
   return (
     <div className="options-header panel">
+      <h1 className="sr-only">Options trading workspace</h1>
       <div className="options-underlying">
         <div className="options-underlying-main">
           <span className="options-underlying-pair">
@@ -69,7 +70,7 @@ export function OptionsHeader({
         </div>
         <div className="options-underlying-meta">
           <span>
-            ATM IV <strong className="mono">{percent(atmIv)}</strong>
+            ATM IV <strong className="mono">{atmIv ? ivLabel(atmIv) : "—"}</strong>
           </span>
           <span>
             Expiry <strong className="mono">{activeExpiry ? expiryLabel(activeExpiry) : "all"}</strong>
@@ -110,6 +111,8 @@ export function OptionsHeader({
         <div className="options-expiry-tabs" role="tablist" aria-label="Expiry">
           <button
             type="button"
+            role="tab"
+            aria-selected={expiry === "all"}
             className={expiry === "all" ? "active" : ""}
             onClick={() => onExpiry("all")}
           >
@@ -119,6 +122,8 @@ export function OptionsHeader({
             <button
               key={ts}
               type="button"
+              role="tab"
+              aria-selected={expiry === ts}
               className={expiry === ts ? "active" : ""}
               onClick={() => onExpiry(ts)}
               title={expiryLabel(ts)}

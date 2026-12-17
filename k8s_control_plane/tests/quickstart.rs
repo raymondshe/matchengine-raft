@@ -192,6 +192,56 @@ fn assert_nats_cluster(manifest: &str, namespace: &str) {
 }
 
 #[test]
+fn quickstart_ingresses_publish_terminal_console_and_orders() {
+    let docs = yaml_documents(include_str!("../deploy/quickstart/ingress.yaml"));
+    assert_eq!(docs.len(), 3);
+    let expected = [
+        (
+            "quick-terminal",
+            "terminal.match-quickstart.example",
+            "quick-terminal",
+            80,
+        ),
+        (
+            "quickstart-manager",
+            "console.match-quickstart.example",
+            "quickstart-manager",
+            8099,
+        ),
+        (
+            "quick-orders",
+            "orders.match-quickstart.example",
+            "quick-orders",
+            24300,
+        ),
+    ];
+    for (name, host, service, port) in expected {
+        let ingress = docs
+            .iter()
+            .find(|doc| doc["kind"] == "Ingress" && doc["metadata"]["name"] == name)
+            .unwrap_or_else(|| panic!("missing Ingress {name}"));
+        assert_eq!(ingress["metadata"]["namespace"], "match-quickstart");
+        assert_eq!(ingress["spec"]["ingressClassName"], "nginx");
+        let rule = &ingress["spec"]["rules"][0];
+        assert_eq!(rule["host"], host);
+        let path = &rule["http"]["paths"][0];
+        assert_eq!(path["path"], "/");
+        let backend = &path["backend"]["service"];
+        assert_eq!(backend["name"], service);
+        assert_eq!(backend["port"]["number"], port);
+        assert_eq!(
+            ingress["metadata"]["annotations"]["nginx.ingress.kubernetes.io/proxy-read-timeout"],
+            "3600"
+        );
+    }
+    let kustomization = include_str!("../deploy/quickstart/kustomization.yaml");
+    assert!(kustomization.contains("- ingress.yaml"));
+    let script = include_str!("../../scripts/quickstart-orbstack.sh");
+    assert!(script.contains("start_frontdoor"));
+    assert!(!script.contains("scripts/quickstart-port-forward.sh"));
+}
+
+#[test]
 fn nats_manifests_run_a_three_pod_jetstream_cluster() {
     assert_nats_cluster(include_str!("../deploy/nats.yaml"), "match-eu-1");
     assert_nats_cluster(

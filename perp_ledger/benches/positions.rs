@@ -170,6 +170,7 @@ fn canonical(count: usize, all_long: bool) -> CanonicalState {
             (20, order(20, 2, OrderSide::Sell, 22, 2)),
         ],
         client_keys: Vec::new(),
+        client_order_ids: Vec::new(),
         sequence_orders: vec![((1, 1), 10), ((1, 2), 20)],
         outbox: Vec::new(),
         seen_transfers: Vec::new(),

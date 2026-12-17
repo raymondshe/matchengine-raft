@@ -1,6 +1,7 @@
 // Display helpers for option Fixed decimals, IVs, Greeks and expiry times.
 
 import { formatAmount, formatAmountCompact } from "./format";
+import { formatUtcDate, formatUtcDateTime } from "./time";
 
 export function numberValue(value: string | number | null | undefined): number {
   if (value === null || value === undefined) return Number.NaN;
@@ -28,7 +29,7 @@ function trimFraction(value: string, fraction: number): string {
 export function usd(value: string | number | null | undefined, fraction = 2): string {
   const parsed = numberValue(value);
   if (!Number.isFinite(parsed)) return "—";
-  return parsed.toLocaleString(undefined, {
+  return parsed.toLocaleString("en-US", {
     minimumFractionDigits: fraction,
     maximumFractionDigits: fraction,
   });
@@ -41,7 +42,7 @@ export function usdCompact(value: string | number | null | undefined): string {
   if (magnitude >= 1_000_000_000) return `${(parsed / 1_000_000_000).toFixed(2)}B`;
   if (magnitude >= 1_000_000) return `${(parsed / 1_000_000).toFixed(2)}M`;
   if (magnitude >= 1_000) return `${(parsed / 1_000).toFixed(2)}K`;
-  return parsed.toLocaleString(undefined, { maximumFractionDigits: 2 });
+  return parsed.toLocaleString("en-US", { maximumFractionDigits: 2 });
 }
 
 /** IV/premium rates are decimal fractions (`0.25` → `25.00%`). */
@@ -83,13 +84,7 @@ export function greek(value: string | null | undefined): string {
 
 export function expiryLabel(ts: number): string {
   if (!ts) return "—";
-  const date = new Date(ts);
-  return date.toLocaleDateString([], {
-    month: "2-digit",
-    day: "2-digit",
-    year: "2-digit",
-    timeZone: "UTC",
-  });
+  return formatUtcDate(ts);
 }
 
 export function expiryTabLabel(ts: number): string {
@@ -112,15 +107,7 @@ export function countdown(target: number, now = Date.now()): string {
 
 export function timestamp(ms: number | null | undefined): string {
   if (!ms || !Number.isFinite(ms) || ms <= 0) return "—";
-  return new Date(ms).toLocaleString([], {
-    month: "2-digit",
-    day: "2-digit",
-    hour: "2-digit",
-    minute: "2-digit",
-    second: "2-digit",
-    hourCycle: "h23",
-    timeZone: "UTC",
-  });
+  return formatUtcDateTime(ms);
 }
 
 export function orderStateLabel(state: string): string {
@@ -138,4 +125,22 @@ export function signed(value: string | number, fraction = 2): string {
   const parsed = numberValue(value);
   if (!Number.isFinite(parsed)) return "—";
   return `${parsed >= 0 ? "+" : ""}${parsed.toFixed(fraction)}`;
+}
+
+
+/** IV display: intrinsic-fallback rows have no meaningful implied vol. */
+export function ivLabel(value: string | number | null | undefined, delta?: string | number | null): string {
+  const parsed = numberValue(value);
+  if (!Number.isFinite(parsed) || parsed <= 0) return "n/a";
+  const d = numberValue(delta);
+  if (Number.isFinite(d) && Math.abs(d) >= 0.999 && parsed < 0.001) return "n/a";
+  return percent(parsed);
+}
+
+/** Effective leverage: very small ratios are informative only as <0.01x. */
+export function leverageLabel(value: string | number | null | undefined): string {
+  const parsed = numberValue(value);
+  if (!Number.isFinite(parsed) || parsed <= 0) return "—";
+  if (parsed < 0.01) return "<0.01x";
+  return `${parsed.toFixed(2)}x`;
 }

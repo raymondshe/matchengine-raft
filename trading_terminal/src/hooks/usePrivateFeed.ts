@@ -1,11 +1,12 @@
 // One private WebSocket for the spot/perp desk: assets + match events.
 //
-// The BFF multiplexes both feeds on `/demo/api/private/stream`. A target change
+// The BFF multiplexes both feeds on `/api/v1/private/stream`. A target change
 // or product switch closes this socket before opening the next one; the
 // options listen-key stream is a separate, mutually exclusive private socket.
 
 import { useCallback, useEffect, useRef, useState } from "react";
 import { getAssets } from "../lib/desk";
+import { normalizeOrderReport } from "../lib/deskPatch";
 import { registerPrivateSocket, releasePrivateSocket, wasSuperseded } from "../lib/socket";
 import type {
   DeskAccountUpdate,
@@ -78,7 +79,7 @@ function socketUrl(target: string, userId: number, cursor: EventId | null): stri
     params.set("after_log_index", String(cursor.log_index));
     params.set("after_ordinal", String(cursor.ordinal));
   }
-  return `${scheme}://${window.location.host}/demo/api/private/stream?${params.toString()}`;
+  return `${scheme}://${window.location.host}/api/v1/private/stream?${params.toString()}`;
 }
 
 export function usePrivateFeed(
@@ -96,6 +97,8 @@ export function usePrivateFeed(
   const [connected, setConnected] = useState(false);
   const [warning, setWarning] = useState<string | null>(null);
   const [generation, setGeneration] = useState(0);
+  const sessionKey = `${target}:${userId}`;
+  const [dataSession, setDataSession] = useState(sessionKey);
   const eventsRef = useRef(new Map<string, DeskEvent>());
   const cursorRef = useRef<EventId | null>(null);
 
@@ -110,13 +113,14 @@ export function usePrivateFeed(
 
   // A target/user change is a new desk session; never show the previous
   // target's balances or retained events.
-  const sessionRef = useRef(`${target}:${userId}`);
+  const sessionRef = useRef(sessionKey);
   useEffect(() => {
     const next = `${target}:${userId}`;
     if (sessionRef.current === next) return;
     sessionRef.current = next;
     eventsRef.current.clear();
     cursorRef.current = null;
+    setDataSession(next);
     setAssets(null);
     setEvents([]);
     setCursor(null);
@@ -161,7 +165,9 @@ export function usePrivateFeed(
     };
     const applyFrame = (frame: Frame) => {
       if (frame.e === "executionReport" || frame.e === "ORDER_TRADE_UPDATE") {
-        handlersRef.current.onOrder?.(frame as unknown as DeskOrderReport);
+        handlersRef.current.onOrder?.(
+          normalizeOrderReport(frame as unknown as Record<string, unknown>),
+        );
         return;
       }
       if (frame.e === "ACCOUNT_UPDATE") {
@@ -304,5 +310,13 @@ export function usePrivateFeed(
     };
   }, [target, userId, enabled, connected]);
 
-  return { assets, events, cursor, connected, warning, reset };
+  const sameSession = dataSession === sessionKey;
+  return {
+    assets: sameSession ? assets : null,
+    events: sameSession ? events : [],
+    cursor: sameSession ? cursor : null,
+    connected: sameSession ? connected : false,
+    warning: sameSession ? warning : null,
+    reset,
+  };
 }

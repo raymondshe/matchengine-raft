@@ -4,13 +4,20 @@
 // estimate, then the action button. Orders go through the order-system BFF;
 // the engine is never called from the browser.
 
-import { useEffect, useMemo, useState } from "react";
-import { isMultipleOfStep } from "../lib/decimal";
+import { useEffect, useMemo, useRef, useState } from "react";
+import { isMultipleOfStep, midSnappedToTick } from "../lib/decimal";
 import { getOrderStatus, newClientId } from "../lib/desk";
 import { humanizeDeskError, isTargetClosedError } from "../lib/deskErrors";
+import { cancelReasonText } from "../lib/notifications";
+import { perpPriceBandError } from "../lib/orderValidation";
+import { deskSessionKey } from "../lib/session";
 import { phaseBlockedBanner, phaseBlocksTrading } from "../lib/marketPhase";
 import { formatAmount } from "../lib/format";
-import { displayForConfig, formatSymbolQuote } from "../lib/symbolFormat";
+import {
+  displayForConfig,
+  formatSymbolPrice,
+  formatSymbolQuote,
+} from "../lib/symbolFormat";
 import { useFreezePreview } from "../hooks/useFreezePreview";
 import { useMarketFeed } from "../hooks/useMarketFeed";
 import type { DeskSnapshot } from "../hooks/useDesk";
@@ -34,6 +41,29 @@ interface Props {
   userId: number;
   pendingPrice: string | null;
   onConsumePrice: () => void;
+  debug?: boolean;
+}
+
+interface TicketConfirmation {
+  kind: "order" | "conditional";
+  lines: Array<[string, string]>;
+  body?: PlaceBody;
+  conditional?: {
+    side: Side;
+    leverage: number;
+    type: "Limit" | "Market";
+    tif: Tif;
+    price: string;
+    volume: string;
+    trigger_price: string;
+    trigger_kind: "take_profit" | "stop_loss";
+    reduce_only: boolean;
+    maker_fee_rate: string;
+    taker_fee_rate: string;
+    client_order_id: string;
+  };
+  side: Side;
+  symbol: string;
 }
 
 const DEFAULT_FORM: TicketForm = {
@@ -164,8 +194,8 @@ function formatStep(value: number, decimals: number): string {
   return value.toFixed(decimals).replace(/(\.\d*?)0+$/, "$1").replace(/\.$/, "");
 }
 
-export function Ticket({ desk, userId, pendingPrice, onConsumePrice }: Props) {
-  const { bbo, symbol } = useMarketFeed();
+export function Ticket({ desk, userId, pendingPrice, onConsumePrice, debug = false }: Props) {
+  const { bbo, markPrice, symbol } = useMarketFeed();
   const [form, setForm] = useState<TicketForm>(DEFAULT_FORM);
 
   const config = desk.state?.symbol.config ?? null;
@@ -183,11 +213,46 @@ export function Ticket({ desk, userId, pendingPrice, onConsumePrice }: Props) {
   const marketPhase = activeTarget?.phase;
   const phaseBlocksRisk = phaseBlocksTrading(marketPhase);
   const phaseBanner = phaseBlockedBanner(marketPhase, isPerp);
+  const sessionKey = `${deskSessionKey(target, userId)}:${isPerp ? "perp" : "spot"}`;
+  const sessionRef = useRef(sessionKey);
+
+  const [submitting, setSubmitting] = useState(false);
+  const [result, setResult] = useState<{
+    ok: boolean;
+    title: string;
+    text: string;
+    sequence?: number | null;
+    intentId?: string | null;
+    clientOrderId?: string | null;
+  } | null>(null);
+  const [confirmation, setConfirmation] = useState<TicketConfirmation | null>(null);
+
+  // Reset the form and result when product/target/user changes; a spot ticket
+  // value or old error must never carry into a leveraged or different market.
+  useEffect(() => {
+    if (sessionRef.current === sessionKey) return;
+    sessionRef.current = sessionKey;
+    setForm(DEFAULT_FORM);
+    setResult(null);
+    setConfirmation(null);
+    setSubmitting(false);
+  }, [sessionKey]);
+
+  // Escape dismisses an open confirmation summary so the trader can edit.
+  useEffect(() => {
+    if (confirmation === null) return;
+    const onKey = (event: KeyboardEvent) => {
+      if (event.key === "Escape") setConfirmation(null);
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [confirmation]);
 
   // Clicking a book level fills the limit price.
   useEffect(() => {
     if (pendingPrice === null) return;
     setForm((previous) => ({ ...previous, type: previous.type === "Market" ? "Limit" : previous.type, price: pendingPrice }));
+    setConfirmation(null);
     onConsumePrice();
   }, [pendingPrice, onConsumePrice]);
 
@@ -202,8 +267,73 @@ export function Ticket({ desk, userId, pendingPrice, onConsumePrice }: Props) {
     );
   }, [isPerp]);
 
-  const update = <K extends keyof TicketForm>(key: K, value: TicketForm[K]) =>
+  const update = <K extends keyof TicketForm>(key: K, value: TicketForm[K]) => {
+    setConfirmation(null);
     setForm((previous) => ({ ...previous, [key]: value }));
+  };
+
+  useEffect(() => {
+    const onSide = (event: Event) => {
+      const side = (event as CustomEvent<string>).detail;
+      if (side === "Buy" || side === "Sell") {
+        setConfirmation(null);
+        setForm((previous) => ({ ...previous, side }));
+      }
+    };
+    window.addEventListener("terminal:side", onSide);
+    return () => window.removeEventListener("terminal:side", onSide);
+  }, []);
+
+  // Keep the result banner live from private stream events even after the
+  // initial intent poll finished (for example a resting order later cancelled).
+  useEffect(() => {
+    const report = desk.lastOrderReport;
+    if (!report) return;
+    setResult((current) => {
+      if (!current) return current;
+      const matches =
+        (current.sequence !== undefined &&
+          current.sequence !== null &&
+          Number(report.i) === current.sequence) ||
+        (current.clientOrderId !== undefined &&
+          current.clientOrderId !== null &&
+          report.c === current.clientOrderId);
+      if (!matches) return current;
+      const side = report.S === "BUY" ? "Buy" : "Sell";
+      if (report.k === "triggered") {
+        return {
+          ...current,
+          ok: true,
+          title: "Triggered",
+          text: `${side} ${report.q} @ ${report.p} · seq ${report.i}`,
+        };
+      }
+      if (report.x === "TRADE" || report.X === "FILLED" || report.X === "PARTIALLY_FILLED") {
+        const filled = report.X === "FILLED";
+        return {
+          ...current,
+          ok: true,
+          title: filled ? "Filled" : "Partially filled",
+          text: `${side} ${report.z || report.l} @ ${report.L || report.p} · seq ${report.i}`,
+        };
+      }
+      if (report.x === "CANCELED" || report.x === "CANCELLED" || report.X === "CANCELED") {
+        return {
+          ...current,
+          ok: false,
+          title: "Cancelled",
+          text: `seq ${report.i} · ${cancelReasonText(report.r)}`,
+        };
+      }
+      if (report.x === "REJECTED" || report.X === "REJECTED") {
+        return { ...current, ok: false, title: "Rejected", text: report.r?.replaceAll("_", " ") ?? current.text };
+      }
+      if (report.x === "EXPIRED" || report.X === "EXPIRED") {
+        return { ...current, ok: false, title: "Expired", text: `seq ${report.i}` };
+      }
+      return current;
+    });
+  }, [desk.lastOrderReport]);
 
   const previewBody = useMemo(() => {
     if (!target || !userId || userId < 0) return null;
@@ -213,15 +343,18 @@ export function Ticket({ desk, userId, pendingPrice, onConsumePrice }: Props) {
 
   const preview = useFreezePreview(previewBody, Boolean(config));
 
-  const [submitting, setSubmitting] = useState(false);
-  const [result, setResult] = useState<{ ok: boolean; title: string; text: string } | null>(null);
   const reduceOnlyException = isPerp && form.reduceOnly;
   const tradingBlocked = phaseBlocksRisk && !reduceOnlyException;
   const spotGateClosed = phaseBlocksRisk && !isPerp;
 
-  const submit = async (event: React.FormEvent) => {
+  const symbolLabel =
+    config ? `${config.base_asset.code}/${config.quote_asset.code}` : target.toUpperCase();
+
+  const prepare = (event: React.FormEvent) => {
     event.preventDefault();
     if (!target) return;
+    setResult(null);
+    setConfirmation(null);
     if (tradingBlocked) {
       setResult({
         ok: false,
@@ -234,44 +367,114 @@ export function Ticket({ desk, userId, pendingPrice, onConsumePrice }: Props) {
       const volume = form.volume.trim();
       const price = form.price.trim();
       const trigger = form.triggerPrice.trim();
-      if (!volume || !price || !trigger) {
+      const marketConditional = form.type === "Market";
+      if (!volume || !trigger || (!marketConditional && !price)) {
         setResult({
           ok: false,
           title: "Invalid conditional",
-          text: "Volume, limit price and trigger price are required",
+          text: marketConditional
+            ? "Volume and trigger price are required"
+            : "Volume, limit price and trigger price are required",
         });
         return;
       }
-      setSubmitting(true);
-      try {
-        const response = await desk.placeConditional({
-          side: form.side,
-          leverage: form.leverage,
-          type: "Limit",
-          tif: form.tif,
-          price,
-          volume,
-          trigger_price: trigger,
-          trigger_kind: form.triggerKind,
-          reduce_only: form.reduceOnly,
-          maker_fee_rate: form.makerFeeRate.trim() || "0",
-          taker_fee_rate: form.takerFeeRate.trim() || "0",
-          client_order_id: newClientId(),
-        });
-        setResult({
-          ok: true,
-          title: `Conditional ${response.state} · ${response.order_id}`,
-          text: response.message,
-        });
-      } catch (error) {
+      if (!/^\d+(?:\.\d+)?$/.test(trigger) || !(Number(trigger) > 0)) {
         setResult({
           ok: false,
-          title: "Conditional rejected",
-          text: error instanceof Error ? error.message : String(error),
+          title: "Invalid conditional",
+          text: "Enter a positive trigger price",
         });
-      } finally {
-        setSubmitting(false);
+        return;
       }
+      if (steps && !isMultipleOfStep(volume, steps.baseLot)) {
+        setResult({
+          ok: false,
+          title: "Invalid conditional",
+          text: `Amount must be a multiple of the ${steps.baseLot} ${steps.baseCode} step`,
+        });
+        return;
+      }
+      if (steps && !isMultipleOfStep(trigger, steps.priceTick)) {
+        setResult({
+          ok: false,
+          title: "Invalid conditional",
+          text: `Trigger price must be a multiple of the ${steps.priceTick} tick`,
+        });
+        return;
+      }
+      const mark =
+        desk.state?.perp?.risk?.mark?.mark ??
+        desk.state?.perp?.mark?.mark ??
+        markPrice?.p ??
+        null;
+      const markPositive = mark !== null && Number(mark) > 0;
+      if (marketConditional && !markPositive) {
+        setResult({
+          ok: false,
+          title: "Invalid conditional",
+          text: "A live mark is required to size a market-at-trigger order",
+        });
+        return;
+      }
+      if (!marketConditional) {
+        if (steps && !isMultipleOfStep(price, steps.priceTick)) {
+          setResult({
+            ok: false,
+            title: "Invalid conditional",
+            text: `Limit price must be a multiple of the ${steps.priceTick} tick`,
+          });
+          return;
+        }
+        const bandError = perpPriceBandError(price, mark, 500, config?.price_tick);
+        if (bandError) {
+          setResult({ ok: false, title: "Invalid conditional", text: bandError });
+          return;
+        }
+      }
+      const referencePrice = marketConditional ? String(mark) : price;
+      const conditional = {
+        side: form.side,
+        leverage: form.leverage,
+        type: (marketConditional ? "Market" : "Limit") as "Limit" | "Market",
+        tif: (marketConditional ? "IOC" : form.tif) as Tif,
+        price: referencePrice,
+        volume,
+        trigger_price: trigger,
+        trigger_kind: form.triggerKind,
+        reduce_only: form.reduceOnly,
+        maker_fee_rate: form.makerFeeRate.trim() || "0",
+        taker_fee_rate: form.takerFeeRate.trim() || "0",
+        client_order_id: newClientId(),
+      };
+      const cross =
+        (form.side === "Buy") === (form.triggerKind === "stop_loss") ? "≥" : "≤";
+      setConfirmation({
+        kind: "conditional",
+        conditional,
+        side: form.side,
+        symbol: symbolLabel,
+        lines: [
+          ["Side", form.side],
+          ["Symbol", symbolLabel],
+          ["Conditional", form.triggerKind === "take_profit" ? "Take profit" : "Stop loss"],
+          ["Execution", marketConditional ? `Market at mark ${cross} trigger` : "Limit at trigger"],
+          ["Trigger (mark)", `${formatSymbolPrice(trigger, display)} ${quote}`],
+          [
+            marketConditional ? "Reference (mark)" : "Limit price",
+            `${formatSymbolPrice(referencePrice, display)} ${quote}`,
+          ],
+          ["Amount", `${volume} ${base}`],
+          [
+            "Notional",
+            `${formatSymbolQuote(
+              String(Number(referencePrice) * Number(volume)),
+              display,
+            )} ${quote}`,
+          ],
+          ["Leverage", `${form.leverage}x`],
+          ["Reduce-only", form.reduceOnly ? "Yes" : "No"],
+        ],
+      });
       return;
     }
     const built = buildPlaceBody(form, userId, target, true, isPerp, steps);
@@ -279,17 +482,83 @@ export function Ticket({ desk, userId, pendingPrice, onConsumePrice }: Props) {
       setResult({ ok: false, title: "Invalid ticket", text: built.error ?? "invalid ticket" });
       return;
     }
+    if (isPerp && form.type === "Limit") {
+      const mark =
+        desk.state?.perp?.risk?.mark?.mark ??
+        desk.state?.perp?.mark?.mark ??
+        markPrice?.p ??
+        null;
+      const bandError = perpPriceBandError(
+        built.body.price ?? "",
+        mark,
+        500,
+        config?.price_tick,
+      );
+      if (bandError) {
+        setResult({ ok: false, title: "Invalid ticket", text: bandError });
+        return;
+      }
+    }
+    const lines: Array<[string, string]> = [
+      ["Side", form.side],
+      ["Symbol", symbolLabel],
+      ["Type", `${form.type}${form.type === "Limit" ? ` · ${form.tif}` : ""}`],
+      [
+        "Price",
+        form.type === "Market" ? "Market" : `${formatSymbolPrice(form.price, display)} ${quote}`,
+      ],
+      ["Amount", `${formatAmount(form.volume)} ${effectiveUnit === "quote" ? quote : base}`],
+    ];
+    if (total !== null && Number.isFinite(total)) {
+      lines.push(["Notional", `${formatSymbolQuote(String(total), display)} ${quote}`]);
+    }
+    if (isPerp) {
+      lines.push(["Leverage", `${form.leverage}x`]);
+      lines.push(["Reduce-only", form.reduceOnly ? "Yes" : "No"]);
+    }
+    if (preview.freeze) {
+      lines.push([
+        isPerp ? (form.reduceOnly ? "Est. fee" : "Est. margin + fee") : "Est. freeze",
+        `${formatAmount(form.reduceOnly && preview.perpetual ? preview.perpetual.fee.amount : preview.freeze.amount)} ${
+          form.reduceOnly && preview.perpetual
+            ? preview.perpetual.fee.asset
+            : preview.freeze.asset
+        }`,
+      ]);
+    }
+    setConfirmation({
+      kind: "order",
+      body: built.body,
+      side: form.side,
+      symbol: symbolLabel,
+      lines,
+    });
+  };
+
+  const executeConfirmation = async () => {
+    if (!confirmation || !target) return;
     setSubmitting(true);
+    setResult(null);
     try {
-      const response = await desk.place(built.body);
+      if (confirmation.kind === "conditional" && confirmation.conditional) {
+        const response = await desk.placeConditional(confirmation.conditional);
+        setConfirmation(null);
+        setResult({
+          ok: true,
+          title: `Conditional ${response.state} · ${response.order_id}`,
+          text: response.message,
+          clientOrderId: confirmation.conditional.client_order_id,
+        });
+        return;
+      }
+      if (!confirmation.body) return;
+      const response = await desk.place(confirmation.body);
+      setConfirmation(null);
       const intentId = response.intent_id;
       if (intentId && (!response.sequence || response.state?.startsWith("pending"))) {
-        // The perp and ledger paths return 202: the engine write is performed
-        // by the dispatcher. Poll the durable intent so the ticket reports the
-        // real final state instead of "accepted" with no sequence.
         let finalState = response.state ?? "pending_submit";
         let engineSequence: number | null = null;
-        for (let attempt = 0; attempt < 60; attempt += 1) {
+        for (let attempt = 0; attempt < 80; attempt += 1) {
           await new Promise((resolve) => setTimeout(resolve, 250));
           try {
             const status = await getOrderStatus(target, intentId);
@@ -309,18 +578,24 @@ export function Ticket({ desk, userId, pendingPrice, onConsumePrice }: Props) {
             : engineSequence !== null
               ? `engine sequence ${engineSequence} · ${finalState.replaceAll("_", " ")}`
               : response.message ?? finalState.replaceAll("_", " "),
+          sequence: engineSequence,
+          intentId,
+          clientOrderId: confirmation.body.client_order_id ?? null,
         });
       } else {
         const rejected = (response.events ?? []).some((event) => event.kind === "rejected");
-        const sequence = response.sequence ?? "—";
+        const sequence = response.sequence ?? null;
         const detail =
           response.error ??
           (response.events ?? []).find((event) => event.kind === "rejected")?.reason ??
           `${response.events?.length ?? 0} event(s) · log_index ${response.log_index ?? "—"}`;
         setResult({
           ok: !rejected && !response.error,
-          title: `${rejected || response.error ? "Rejected" : "Accepted"} · sequence ${sequence}`,
+          title: `${rejected || response.error ? "Rejected" : "Accepted"} · sequence ${sequence ?? "—"}`,
           text: detail,
+          sequence,
+          intentId: response.intent_id ?? null,
+          clientOrderId: confirmation.body.client_order_id ?? null,
         });
       }
     } catch (error) {
@@ -389,28 +664,29 @@ export function Ticket({ desk, userId, pendingPrice, onConsumePrice }: Props) {
       !(referencePrice > 0) ||
       (form.side === "Sell" && form.volumeUnit === "quote" && !(referencePrice > 0));
 
-  const fillMax = () => {
-    if (maxDisabled) return;
+  const fillFraction = (fraction: number) => {
+    if (maxDisabled || fraction <= 0) return;
     if (isPerp) {
       const raw = form.reduceOnly
-        ? Math.abs(Number(reducePosition?.position.size ?? 0))
-        : (spendFree * Math.max(1, Math.floor(form.leverage))) / referencePrice;
+        ? Math.abs(Number(reducePosition?.position.size ?? 0)) * fraction
+        : (spendFree * Math.max(1, Math.floor(form.leverage)) * fraction) / referencePrice;
       const amount = floorToStep(raw, config?.base_lot);
       if (amount > 0) update("volume", formatStep(amount, stepDecimals(config?.base_lot)));
       return;
     }
     if (!spendBalance) return;
     if (form.volumeUnit === "base") {
-      const raw = form.side === "Buy" ? spendFree / referencePrice : spendFree;
+      const raw = (form.side === "Buy" ? spendFree / referencePrice : spendFree) * fraction;
       const amount = floorToStep(raw, config?.base_lot);
       if (amount > 0) update("volume", formatStep(amount, stepDecimals(config?.base_lot)));
     } else {
-      const raw = form.side === "Buy" ? spendFree : spendFree * referencePrice;
+      const raw = (form.side === "Buy" ? spendFree : spendFree * referencePrice) * fraction;
       const decimals = config?.quote_asset.decimals ?? 2;
       const amount = floorToDecimals(raw, decimals);
       if (amount > 0) update("volume", formatStep(amount, decimals));
     }
   };
+  const fillMax = () => fillFraction(1);
 
   return (
     <div className="panel ticket-panel">
@@ -471,16 +747,16 @@ export function Ticket({ desk, userId, pendingPrice, onConsumePrice }: Props) {
         </button>
       </div>
 
-      <form onSubmit={submit} className="ticket-form">
+      <form onSubmit={prepare} className="ticket-form">
         <fieldset className="ticket-fieldset" disabled={spotGateClosed}>
         <div className="type-row">
           <select
             value={form.type}
-            disabled={isPerp && form.conditional}
+            aria-label="Order type"
             onChange={(event) => update("type", event.target.value as OrderType)}
           >
             <option value="Limit">Limit</option>
-            <option value="Market">Market</option>
+            <option value="Market">{isPerp && form.conditional ? "Market at trigger" : "Market"}</option>
           </select>
           <span className="type-hint">{isPerp ? `${form.leverage}x` : "Spot"}</span>
         </div>
@@ -490,14 +766,7 @@ export function Ticket({ desk, userId, pendingPrice, onConsumePrice }: Props) {
             <input
               type="checkbox"
               checked={form.conditional}
-              onChange={(event) => {
-                const conditional = event.target.checked;
-                setForm((previous) => ({
-                  ...previous,
-                  conditional,
-                  type: conditional ? "Limit" : previous.type,
-                }));
-              }}
+              onChange={(event) => update("conditional", event.target.checked)}
             />
             Conditional (mark trigger)
           </label>
@@ -529,10 +798,13 @@ export function Ticket({ desk, userId, pendingPrice, onConsumePrice }: Props) {
             </label>
             <div className="muted small">
               {form.triggerPrice
-                ? `Submits the ${form.type.toLowerCase()} order when mark ${
+                ? `Submits a ${form.type === "Market" ? "market" : "limit"} order when mark ${
                     (form.side === "Buy") === (form.triggerKind === "stop_loss") ? "≥" : "≤"
                   } ${form.triggerPrice}.`
-                : "The mark trigger worker submits the limit order when the condition crosses."}
+                : "The mark trigger worker submits the order when the condition crosses."}
+            </div>
+            <div className="muted small">
+              Mark-price triggers only; last-price stops are not yet supported by the ledger conditional path.
             </div>
           </>
         ) : null}
@@ -568,7 +840,9 @@ export function Ticket({ desk, userId, pendingPrice, onConsumePrice }: Props) {
 
         {market ? (
           <div className="market-note muted small">
-            Executes immediately against the book; the unfilled remainder is cancelled.
+            {isPerp && form.conditional
+              ? "Executes at market when the mark trigger crosses; the live mark sizes the margin hold."
+              : "Executes immediately against the book; the unfilled remainder is cancelled."}
           </div>
         ) : (
           <label className="line-field">
@@ -589,7 +863,7 @@ export function Ticket({ desk, userId, pendingPrice, onConsumePrice }: Props) {
             <button
               type="button"
               disabled={!bbo.bid || !bbo.ask}
-              onClick={() => update("price", String((Number(bbo.bid) + Number(bbo.ask)) / 2))}
+              onClick={() => update("price", midSnappedToTick(bbo.bid ?? "0", bbo.ask ?? "0", config?.price_tick))}
             >
               Mid
             </button>
@@ -615,6 +889,18 @@ export function Ticket({ desk, userId, pendingPrice, onConsumePrice }: Props) {
             </select>
           </span>
         </label>
+        <div className="quick-percent" role="group" aria-label="Order amount percentage">
+          {[0.25, 0.5, 0.75, 1].map((fraction) => (
+            <button
+              key={fraction}
+              type="button"
+              disabled={maxDisabled}
+              onClick={() => fillFraction(fraction)}
+            >
+              {fraction * 100}%
+            </button>
+          ))}
+        </div>
         <div className="balance-row">
           <span className="muted small">
             Avbl{" "}
@@ -673,22 +959,26 @@ export function Ticket({ desk, userId, pendingPrice, onConsumePrice }: Props) {
         <details className="advanced">
           <summary className="muted small">{isPerp ? "Advanced — TIF, post-only, fees" : "Advanced — TIF, post-only, iceberg, stop, fees"}</summary>
           <div className="advanced-body">
-            <label className="line-field">
-              <span className="line-label">TIF</span>
-              <select value={form.tif} onChange={(event) => update("tif", event.target.value as Tif)}>
-                <option value="GTC">GTC</option>
-                <option value="IOC">IOC</option>
-                <option value="FOK">FOK</option>
-                <option value="GTD">GTD</option>
-              </select>
-              <span className="line-unit" />
-            </label>
-            {form.tif === "GTD" ? (
-              <label className="line-field">
-                <span className="line-label">GTD expiry</span>
-                <input type="datetime-local" value={form.expiry} onChange={(event) => update("expiry", event.target.value)} />
-                <span className="line-unit" />
-              </label>
+            {!(isPerp && form.conditional && form.type === "Market") ? (
+              <>
+                <label className="line-field">
+                  <span className="line-label">TIF</span>
+                  <select value={form.tif} onChange={(event) => update("tif", event.target.value as Tif)}>
+                    <option value="GTC">GTC</option>
+                    <option value="IOC">IOC</option>
+                    <option value="FOK">FOK</option>
+                    <option value="GTD">GTD</option>
+                  </select>
+                  <span className="line-unit" />
+                </label>
+                {form.tif === "GTD" ? (
+                  <label className="line-field">
+                    <span className="line-label">GTD expiry</span>
+                    <input type="datetime-local" value={form.expiry} onChange={(event) => update("expiry", event.target.value)} />
+                    <span className="line-unit" />
+                  </label>
+                ) : null}
+              </>
             ) : null}
             {form.type === "Limit" ? (
               <>
@@ -754,22 +1044,73 @@ export function Ticket({ desk, userId, pendingPrice, onConsumePrice }: Props) {
             </span>
           </div>
           <div className="muted small">
-            {preview.error ??
-              (preview.freeze
-                ? `${preview.maker ? "worst-case maker" : "taker"} · ${preview.freeze.basis} · fee ${percent(preview.freeze.fee_rate)} · ref ${preview.freeze.reference_price}`
-                : "Fill the ticket to preview the order-system freeze.")}
+            {preview.error
+              ? humanizeDeskError(preview.error)
+              : preview.freeze
+                ? debug
+                  ? `${preview.maker ? "worst-case maker" : "taker"} · ${preview.freeze.basis} · fee ${percent(preview.freeze.fee_rate)} · ref ${preview.freeze.reference_price}`
+                  : `${preview.maker ? "worst-case maker" : "taker"} estimate from the current book`
+                : "Fill the ticket to preview the order-system freeze."}
           </div>
-          <div className="muted small">{isPerp ? "isolated margin" : "demo estimate · engine holds no balances"}</div>
+          <div className="muted small">
+            {isPerp
+              ? "isolated margin · held by the perp ledger"
+              : desk.assets?.ledger
+                ? "ledger-backed · funds reserved by the spot ledger"
+                : "demo estimate · engine holds no balances"}
+          </div>
         </div>
 
-        <button type="submit" className={`submit ${form.side === "Buy" ? "buy" : "sell"}`} disabled={submitting || tradingBlocked}>
-          {submitting ? "Submitting…" : `${form.side === "Buy" ? "Buy" : "Sell"} ${base}${isPerp ? ` · ${form.leverage}x` : ""}`}
+        <button
+          type="submit"
+          className={`submit ${form.side === "Buy" ? "buy" : "sell"}`}
+          disabled={submitting || tradingBlocked || confirmation !== null}
+        >
+          {submitting ? "Submitting…" : `Review ${form.side === "Buy" ? "Buy" : "Sell"} ${base}${isPerp ? ` · ${form.leverage}x` : ""}`}
         </button>
         </fieldset>
+        {confirmation ? (
+          <section className="order-confirm" aria-label="Order confirmation">
+            <div className="order-confirm-head">
+              <strong>Confirm {confirmation.kind === "conditional" ? "conditional order" : "order"}</strong>
+              <span className="muted small">Review the exact terms before posting</span>
+            </div>
+            <dl className="order-confirm-lines">
+              {confirmation.lines.map(([label, value]) => (
+                <div key={label}>
+                  <dt>{label}</dt>
+                  <dd className="mono">{value}</dd>
+                </div>
+              ))}
+            </dl>
+            <div className="order-confirm-actions">
+              <button
+                type="button"
+                className="ghost"
+                disabled={submitting}
+                onClick={() => setConfirmation(null)}
+              >
+                Edit
+              </button>
+              <button
+                type="button"
+                className={`submit ${confirmation.side === "Buy" ? "buy" : "sell"}`}
+                disabled={submitting}
+                onClick={() => void executeConfirmation()}
+              >
+                {submitting ? "Submitting…" : `Confirm ${confirmation.side} ${confirmation.symbol}`}
+              </button>
+            </div>
+          </section>
+        ) : null}
       </form>
 
       {result ? (
-        <div className={`result-banner ${result.ok ? "good" : "bad"}`}>
+        <div
+          className={`result-banner ${result.ok ? "good" : "bad"}`}
+          role="status"
+          aria-live="polite"
+        >
           <strong>{result.title}</strong>
           <span>{result.text}</span>
         </div>

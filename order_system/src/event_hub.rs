@@ -574,6 +574,7 @@ pub async fn watch(hub: web::Data<EventHub>, target: String) {
                             send_to_user(state, user, &frame);
                         }
                     }
+                    let page_event_id = page.events.last().map(|event| event.event_id);
                     drop(inner);
                     for user in perp_users {
                         let hub = hub.clone();
@@ -589,7 +590,9 @@ pub async fn watch(hub: web::Data<EventHub>, target: String) {
                             let Ok(backend) = app.backend(&target) else {
                                 return;
                             };
-                            let Some(account) = backend.stream_perp_account_update(user).await
+                            let Some(account) = backend
+                                .stream_perp_account_update(user, page_event_id)
+                                .await
                             else {
                                 return;
                             };
@@ -746,6 +749,18 @@ fn tif_label(tif: TimeInForce) -> &'static str {
     }
 }
 
+fn event_kind_label(kind: MatchEventKind) -> &'static str {
+    match kind {
+        MatchEventKind::Fill => "fill",
+        MatchEventKind::Rested => "rested",
+        MatchEventKind::Cancelled => "cancelled",
+        MatchEventKind::Expired => "expired",
+        MatchEventKind::Rejected => "rejected",
+        MatchEventKind::Amended => "amended",
+        MatchEventKind::Triggered => "triggered",
+    }
+}
+
 fn execution_and_status(
     product: Product,
     event: &MatchEvent,
@@ -813,9 +828,20 @@ fn order_update_frame(
         .reason
         .map(|reason| format!("{reason:?}"))
         .unwrap_or_default();
+    let client_order_id = order
+        .client_order_id
+        .clone()
+        .unwrap_or_else(|| order.client_key.to_string());
+    let intent_id = order.intent_id.map(|id| id.to_string()).unwrap_or_default();
+    let event_id = format!("{}:{}", event.event_id.log_index, event.event_id.ordinal);
     let desc = json!({
         "s": symbol,
-        "c": order.client_key.to_string(),
+        "c": client_order_id,
+        "clientOrderId": client_order_id,
+        "intentId": intent_id,
+        "eventId": event_id,
+        "logIndex": event.event_id.log_index,
+        "ordinal": event.event_id.ordinal,
         "S": side_label(side),
         "o": order_type_label(order),
         "f": tif_label(order.engine_order.tif),
@@ -825,6 +851,7 @@ fn order_update_frame(
         "sp": order.engine_order.stop_price,
         "x": execution,
         "X": status,
+        "k": event_kind_label(event.kind),
         "r": reason,
         "i": sequence,
         "l": fill_qty,
@@ -848,6 +875,11 @@ fn order_update_frame(
             "e": "ORDER_TRADE_UPDATE",
             "E": now,
             "T": now,
+            "eventId": event_id,
+            "logIndex": event.event_id.log_index,
+            "ordinal": event.event_id.ordinal,
+            "clientOrderId": desc["clientOrderId"].clone(),
+            "intentId": desc["intentId"].clone(),
             "o": desc,
         }),
         _ => {
@@ -1057,6 +1089,7 @@ mod tests {
     use std::sync::atomic::AtomicUsize;
 
     use matchengine_raft::order_book::MatchErrors;
+    use matchengine_raft::order_book::Order;
     use matchengine_raft::order_book::VolumeUnit;
 
     use crate::freeze::Product;
@@ -1413,6 +1446,129 @@ mod tests {
             .map(|event| event["event_id"]["log_index"].as_u64().unwrap())
             .collect();
         assert_eq!(other_ids, vec![2, 3]);
+    }
+
+    #[test]
+    fn normalized_order_frames_carry_client_intent_and_event_ids() {
+        let mut engine_order = Order::new(
+            OrderSide::Buy,
+            Fixed::from_units(100),
+            Fixed::from_units(1),
+            1,
+        );
+        engine_order.sequence = 5;
+        let order = StreamOrder {
+            user: 7,
+            client_key: 99,
+            intent_id: Some(12345),
+            client_order_id: Some("cid-1".to_string()),
+            engine_order,
+            price: Fixed::from_units(100),
+            volume: Fixed::from_units(1),
+            filled_volume: Fixed::ZERO,
+            remaining: Fixed::from_units(1),
+            reduce_only: false,
+        };
+        let mut fill = event(4, 5);
+        fill.kind = MatchEventKind::Fill;
+        fill.volume = Fixed::from_units(1);
+        let spot = order_update_frame(
+            Product::Spot,
+            "BTCUSDT",
+            &fill,
+            &order,
+            5,
+            OrderSide::Buy,
+            false,
+            "BTC",
+            "USDT",
+            123,
+        );
+        assert_eq!(spot["e"], "executionReport");
+        assert_eq!(spot["c"], "cid-1");
+        assert_eq!(spot["clientOrderId"], "cid-1");
+        assert_eq!(spot["intentId"], "12345");
+        assert_eq!(spot["eventId"], "4:0");
+        assert_eq!(spot["logIndex"], 4);
+        assert_eq!(spot["ordinal"], 0);
+
+        let perp = order_update_frame(
+            Product::Perpetual,
+            "BTCUSDT",
+            &fill,
+            &order,
+            5,
+            OrderSide::Buy,
+            false,
+            "BTC",
+            "USDT",
+            123,
+        );
+        assert_eq!(perp["e"], "ORDER_TRADE_UPDATE");
+        assert_eq!(perp["clientOrderId"], "cid-1");
+        assert_eq!(perp["intentId"], "12345");
+        assert_eq!(perp["eventId"], "4:0");
+        assert_eq!(perp["o"]["c"], "cid-1");
+        assert_eq!(perp["o"]["clientOrderId"], "cid-1");
+        assert_eq!(perp["o"]["intentId"], "12345");
+        assert_eq!(perp["o"]["eventId"], "4:0");
+        assert_eq!(perp["o"]["k"], "fill");
+        let mut triggered_event = fill;
+        triggered_event.kind = MatchEventKind::Triggered;
+        let triggered = order_update_frame(
+            Product::Spot,
+            "BTCUSDT",
+            &triggered_event,
+            &order,
+            5,
+            OrderSide::Buy,
+            false,
+            "BTC",
+            "USDT",
+            126,
+        );
+        assert_eq!(triggered["k"], "triggered");
+
+        // Terminal cancel/amend frames retain the same persisted client id and
+        // event cursor so a reconnecting listener can resolve the lifecycle.
+        let mut cancelled = event(5, 5);
+        cancelled.kind = MatchEventKind::Cancelled;
+        let cancel_frame = order_update_frame(
+            Product::Spot,
+            "BTCUSDT",
+            &cancelled,
+            &order,
+            5,
+            OrderSide::Buy,
+            false,
+            "BTC",
+            "USDT",
+            124,
+        );
+        assert_eq!(cancel_frame["e"], "executionReport");
+        assert_eq!(cancel_frame["x"], "CANCELED");
+        assert_eq!(cancel_frame["X"], "CANCELED");
+        assert_eq!(cancel_frame["clientOrderId"], "cid-1");
+        assert_eq!(cancel_frame["eventId"], "5:0");
+        let mut amended = event(6, 5);
+        amended.kind = MatchEventKind::Amended;
+        amended.previous_sequence = Some(5);
+        let amend_frame = order_update_frame(
+            Product::Perpetual,
+            "BTCUSDT",
+            &amended,
+            &order,
+            5,
+            OrderSide::Buy,
+            false,
+            "BTC",
+            "USDT",
+            125,
+        );
+        assert_eq!(amend_frame["e"], "ORDER_TRADE_UPDATE");
+        assert_eq!(amend_frame["o"]["x"], "AMENDMENT");
+        assert_eq!(amend_frame["clientOrderId"], "cid-1");
+        assert_eq!(amend_frame["eventId"], "6:0");
     }
 
     #[test]

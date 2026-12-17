@@ -377,6 +377,9 @@ pub struct Config {
     pub symbols: Vec<SymbolSpec>,
     /// Kline intervals to accept and to quote-volume-accumulate.
     pub bar_intervals_ms: Vec<u64>,
+    /// Cadence for the all-market `!miniTicker@arr` / `!ticker@arr` arrays.
+    /// `0` disables publication.
+    pub all_market_interval_ms: u64,
     /// Maximum concurrent WebSocket connections.
     pub max_connections: usize,
     /// Maximum live stream subscriptions across the whole process.
@@ -440,6 +443,7 @@ impl Config {
             addr: addr.into(),
             symbols,
             bar_intervals_ms: DEFAULT_BAR_INTERVALS_MS.to_vec(),
+            all_market_interval_ms: 1_000,
             max_connections: 256,
             // A 4,096-connection tier must not create millions of receivers.
             max_subscriptions: 16_384,

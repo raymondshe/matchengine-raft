@@ -17,7 +17,7 @@ order entry, the BFF talks to the ledger only:
    The dispatcher's engine write and the ingestor's settlement are **execution**, not placement;
    a client that needs the engine sequence synchronously opts into waiting with
    `--order-wait-ms`. A single placement may override it with the optional `wait_ms` body field
-   (0..=300000); the synthetic `ledger-probe` uses `wait_ms: 0` for the live 202 path; the
+   (0..=2000, capped at 2 s); the synthetic `ledger-probe` uses `wait_ms: 0` for the live 202 path; the
    ledger-order-entry test uses `wait_ms: 50` with the dispatcher stopped to force the positive
    timeout branch.
 

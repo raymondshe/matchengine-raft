@@ -1345,6 +1345,11 @@ Service is recreated (its ClusterIP changes); `status` checks the container and 
 and `stop` removes it. If port 80 is already taken, pass another port:
 `./scripts/ingress-frontdoor.sh start 8080`.
 
+The minimal `match-quickstart` lab uses the same controller but runs its own multi-port Docker front
+door (`match-quickstart-frontdoor`) on loopback ports 8080 (terminal), 8099 (control plane) and
+18081 (order BFF); `scripts/quickstart-orbstack.sh` manages it from
+`deploy/quickstart/ingress.yaml` and rewrites `Host`/`Origin` per listener.
+
 The front door publishes only plaintext HTTP. For the local demo, leave a market-data service's
 `spec.websocket.tlsSecret` empty; otherwise ingress-nginx redirects HTTP to HTTPS and the front
 door does not publish 443. The manager's **web ui** link uses `spec.websocket.ingress` (for example

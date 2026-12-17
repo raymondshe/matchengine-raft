@@ -29,6 +29,7 @@ use tokio::sync::watch;
 use crate::PerpTypeConfig;
 use crate::state::CanonicalState;
 use crate::state::CanonicalStateV6;
+use crate::state::CanonicalStateV8;
 use crate::state::PerpState;
 use crate::types::AccountView;
 use crate::types::BindingPage;
@@ -55,10 +56,12 @@ use crate::types::TargetStatus;
 const SNAPSHOT_FILE: &str = "current.snap";
 const SNAPSHOT_MAGIC: &[u8; 8] = b"MRPPSNAP";
 /// Perp ledger snapshot schema v8 adds the engine-order ADL/backstop auction
-/// semantics. The body shape is unchanged from v7, which still loads; v6
+/// semantics. v9 adds the durable `order_id -> clientOrderId` mapping; v8
 /// bodies use their explicit canonical shape because postcard has no field
-/// defaults, and the migration prunes terminal history on open.
-const SNAPSHOT_VERSION: u32 = 8;
+/// defaults, and v6 bodies migrate through their own shape and prune terminal
+/// history on open.
+const SNAPSHOT_VERSION: u32 = 9;
+const SNAPSHOT_VERSION_V8: u32 = 8;
 const SNAPSHOT_VERSION_V7: u32 = 7;
 const SNAPSHOT_VERSION_V6: u32 = 6;
 const SNAPSHOT_HEADER_LEN: usize = SNAPSHOT_MAGIC.len() + 4 + 4;
@@ -91,6 +94,13 @@ pub struct PerpStateMachine {
 struct SnapshotFile<C: RaftTypeConfig> {
     meta: SnapshotMetaOf<C>,
     state: CanonicalState,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(bound = "")]
+struct SnapshotFileV8<C: RaftTypeConfig> {
+    meta: SnapshotMetaOf<C>,
+    state: CanonicalStateV8,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -203,6 +213,14 @@ impl PerpStateMachine {
             .order_by_sequence(target, sequence)
     }
 
+    pub async fn order_by_client_key(&self, user: u64, client_key: u128) -> Option<OrderView> {
+        self.inner
+            .lock()
+            .await
+            .state
+            .order_by_client_key(user, client_key)
+    }
+
     pub async fn engine_cursor(
         &self,
         target: TargetId,
@@ -251,6 +269,19 @@ impl PerpStateMachine {
 
     pub async fn orders_page(&self, limit: usize) -> Vec<OrderView> {
         self.inner.lock().await.state.orders_page(limit)
+    }
+
+    pub async fn orders_for_user_before(
+        &self,
+        user: u64,
+        before_seq: u64,
+        limit: usize,
+    ) -> Vec<OrderView> {
+        self.inner
+            .lock()
+            .await
+            .state
+            .orders_for_user_before(user, before_seq, limit)
     }
 
     pub async fn instruments_view(&self) -> Vec<InstrumentSpec> {
@@ -694,6 +725,7 @@ fn read_snapshot<C: RaftTypeConfig>(dir: &Path) -> io::Result<Option<SnapshotRec
             .expect("slice length checked"),
     );
     if version != SNAPSHOT_VERSION
+        && version != SNAPSHOT_VERSION_V8
         && version != SNAPSHOT_VERSION_V7
         && version != SNAPSHOT_VERSION_V6
     {
@@ -718,10 +750,15 @@ fn read_snapshot<C: RaftTypeConfig>(dir: &Path) -> io::Result<Option<SnapshotRec
     }
 
     let (meta, canonical) = match version {
-        SNAPSHOT_VERSION | SNAPSHOT_VERSION_V7 => {
+        SNAPSHOT_VERSION => {
             let payload: SnapshotFile<C> = postcard::from_bytes(body)
                 .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
             (payload.meta, payload.state)
+        }
+        SNAPSHOT_VERSION_V8 | SNAPSHOT_VERSION_V7 => {
+            let payload: SnapshotFileV8<C> = postcard::from_bytes(body)
+                .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
+            (payload.meta, CanonicalState::from(payload.state))
         }
         SNAPSHOT_VERSION_V6 => {
             let payload: SnapshotFileV6<C> = postcard::from_bytes(body)
@@ -745,6 +782,7 @@ fn sync_dir(dir: &Path) -> io::Result<()> {
 mod tests {
     use super::*;
     use matchengine_raft::order_book::Fixed;
+    use matchengine_raft::order_book::Order;
 
     use crate::types::OrderSide;
     use crate::types::PerpCommand;
@@ -1013,6 +1051,74 @@ mod tests {
         let backing = loaded.bridge_backing(2).unwrap();
         assert!(backing.backed);
         assert_eq!(backing.spot_escrow, Fixed::from_units(50));
+        loaded.validate().unwrap();
+    }
+
+    #[test]
+    fn v9_snapshot_preserves_client_order_ids() {
+        let mut state = PerpState::default();
+        assert!(
+            state
+                .apply(&PerpCommand::ConfigureInstrument { spec: spec() })
+                .is_ok()
+        );
+        assert!(
+            state
+                .apply(&PerpCommand::CreditCollateral {
+                    transfer_id: 1,
+                    user: 7,
+                    asset: 2,
+                    amount: Fixed::from_units(1_000),
+                })
+                .is_ok()
+        );
+        let engine_order = {
+            let mut order = Order::new(
+                matchengine_raft::order_book::OrderSide::Buy,
+                Fixed::from_units(100),
+                Fixed::from_units(1),
+                0,
+            );
+            order.symbol_id = 1;
+            order
+        };
+        assert!(
+            state
+                .apply(&PerpCommand::PlacePerpIntentWithClientOrderId {
+                    order_id: 10,
+                    client_key: 900,
+                    user: 7,
+                    instrument: 1,
+                    side: OrderSide::Buy,
+                    price: Fixed::from_units(100),
+                    volume: Fixed::from_units(1),
+                    leverage: 10,
+                    reduce_only: false,
+                    hold_id: 12,
+                    hold_amount: Fixed::from_units(10),
+                    client_order_id: "perp-client-1".to_string(),
+                    engine_order,
+                })
+                .is_ok()
+        );
+        assert_eq!(
+            state.order_view(10).unwrap().client_order_id.as_deref(),
+            Some("perp-client-1")
+        );
+        assert_eq!(
+            state
+                .order_by_client_key(7, 900)
+                .unwrap()
+                .client_order_id
+                .as_deref(),
+            Some("perp-client-1")
+        );
+        let body = encode_snapshot(&meta(), &state).unwrap();
+        let loaded = decode_snapshot::<PerpTypeConfig>(&body).unwrap();
+        assert_eq!(
+            loaded.order_view(10).unwrap().client_order_id.as_deref(),
+            Some("perp-client-1")
+        );
         loaded.validate().unwrap();
     }
 

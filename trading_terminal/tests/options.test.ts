@@ -170,7 +170,7 @@ test("Add margin posts a deposit or withdraw to the options wallet route", async
     });
     assert.equal(result.state, "Pending");
     assert.equal(calls.length, 1);
-    assert.equal(calls[0].url, "/demo/api/wallet/transfer");
+    assert.equal(calls[0].url, "/api/v1/wallet/transfer");
     assert.deepEqual(calls[0].body, {
       user_id: 7,
       target: "qqq-options",

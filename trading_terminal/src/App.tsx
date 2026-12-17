@@ -4,9 +4,10 @@ import { Chart } from "./components/Chart";
 import { ContractStats } from "./components/ContractStats";
 import { Header } from "./components/Header";
 import type { TerminalView } from "./components/Header";
+import { HotkeyHelp } from "./components/HotkeyHelp";
 import { OrderBook } from "./components/OrderBook";
 import { OrdersPanel } from "./components/OrdersPanel";
-import { StarGate, hasStarred, rememberStarred } from "./components/StarGate";
+import { StarGate, hasStarred, rememberSkipped, rememberStarred } from "./components/StarGate";
 import { Ticket } from "./components/Ticket";
 import { Trades } from "./components/Trades";
 import { WalletPage } from "./components/WalletPage";
@@ -14,6 +15,7 @@ import { OptionsPage } from "./components/options/OptionsPage";
 import { useDesk } from "./hooks/useDesk";
 import { useMarketFeed } from "./hooks/useMarketFeed";
 import { useLiveTab } from "./hooks/useLiveTab";
+import { humanizeDeskError } from "./lib/deskErrors";
 import { displayForConfig, displayForInfo, displayForTarget, mergeDisplay } from "./lib/symbolFormat";
 
 // Binance spot-trade-page arrangement:
@@ -45,12 +47,16 @@ export function App() {
   // The options and wallet pages own their data feeds; keeping the desk poll
   // (and its private socket) alive while hidden only duplicates traffic.
   const tradingView = view === "spot" || view === "perp";
-  // Spot/perp and options both need the compact lifecycle refresh so a
-  // closed ledger gate disables new risk before submission. Desk state remains
-  // event-driven with no periodic `/demo/api/state` poll.
-  const desk = useDesk(feed.symbol, userId, tradingView && live, live && (tradingView || view === "options"));
+  // Desk state is event-driven; discovery/lifecycle metadata is shared from
+  // the Binance-style exchangeInfo catalog in `MarketFeedProvider`.
+  const desk = useDesk(feed.symbol, userId, tradingView && live);
   const [pendingPrice, setPendingPrice] = useState<string | null>(null);
   const [starred, setStarred] = useState(hasStarred);
+  const [debug, setDebug] = useState(() => {
+    const params = new URLSearchParams(window.location.search);
+    return params.get("debug") === "1" || params.has("debug");
+  });
+  const [helpOpen, setHelpOpen] = useState(false);
   // `useDesk` receives a fresh backends object from the state poll every
   // second. Key the target list by content so the options hooks (which reset
   // on a target-list identity change) do not tear down their intervals.
@@ -109,6 +115,65 @@ export function App() {
     rememberStarred();
     setStarred(true);
   }, []);
+  const onSkipped = useCallback(() => {
+    rememberSkipped();
+    setStarred(true);
+  }, []);
+  const toggleDebug = useCallback(() => {
+    setDebug((current) => {
+      const next = !current;
+      const url = new URL(window.location.href);
+      if (next) url.searchParams.set("debug", "1");
+      else url.searchParams.delete("debug");
+      window.history.replaceState(null, "", url);
+      return next;
+    });
+  }, []);
+
+  // Global hotkeys: `?` opens the shortcut sheet, Alt+1..4 switches views and
+  // Alt+B/S selects the buy/sell side on the active ticket.
+  useEffect(() => {
+    const onKeyDown = (event: KeyboardEvent) => {
+      const targetEl = event.target as HTMLElement | null;
+      const typing =
+        targetEl &&
+        (targetEl.tagName === "INPUT" ||
+          targetEl.tagName === "TEXTAREA" ||
+          targetEl.tagName === "SELECT" ||
+          targetEl.isContentEditable);
+      if (event.key === "?" && !typing) {
+        event.preventDefault();
+        setHelpOpen((open) => !open);
+        return;
+      }
+      if (event.key === "Escape" && helpOpen) {
+        setHelpOpen(false);
+        return;
+      }
+      if (!event.altKey) return;
+      if (event.key === "1") {
+        event.preventDefault();
+        setView("spot");
+      } else if (event.key === "2") {
+        event.preventDefault();
+        setView("perp");
+      } else if (event.key === "3") {
+        event.preventDefault();
+        setView("options");
+      } else if (event.key === "4") {
+        event.preventDefault();
+        setView("wallet");
+      } else if (event.key.toLowerCase() === "b") {
+        event.preventDefault();
+        window.dispatchEvent(new CustomEvent("terminal:side", { detail: "Buy" }));
+      } else if (event.key.toLowerCase() === "s") {
+        event.preventDefault();
+        window.dispatchEvent(new CustomEvent("terminal:side", { detail: "Sell" }));
+      }
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [helpOpen]);
 
   const config = desk.state?.symbol.config ?? null;
   const feedSpec = feed.symbols.find((entry) => entry.symbol === feed.symbol);
@@ -130,6 +195,9 @@ export function App() {
 
   return (
     <>
+      <a className="skip-link" href="#terminal-main">
+        Skip to trading workspace
+      </a>
       <div className="terminal" aria-hidden={starred ? undefined : true}>
         <Header
           targets={targets}
@@ -137,9 +205,14 @@ export function App() {
           onView={setView}
           userId={userId}
           onUserId={setUserId}
+          debug={debug}
+          onToggleDebug={toggleDebug}
+          onHelp={() => setHelpOpen(true)}
         />
         {desk.warning && view !== "options" ? (
-          <div className="warning-banner">{desk.warning}</div>
+          <div className="warning-banner" role="status">
+            {humanizeDeskError(desk.warning)}
+          </div>
         ) : null}
         {desk.catalogError ? (
           <div className="warning-banner">
@@ -147,7 +220,7 @@ export function App() {
           </div>
         ) : null}
         {view === "perp" ? (
-          <ContractStats openInterest={desk.state?.perp?.risk?.open_interest ?? null} display={display} />
+          <ContractStats openInterest={desk.state?.perp?.risk?.open_interest ?? null} display={display} debug={debug} />
         ) : null}
         {view === "wallet" ? (
           <WalletPage
@@ -164,6 +237,7 @@ export function App() {
               ready={desk.backends !== null}
               catalogError={desk.catalogError}
               userId={userId}
+              debug={debug}
             />
           ) : (
             <main className="terminal-inactive">
@@ -171,9 +245,13 @@ export function App() {
             </main>
           )
         ) : (
-          <main className="terminal-grid">
+          <main className="terminal-grid" id="terminal-main">
+            <h1 className="sr-only">
+              {view === "perp" ? "Perpetual" : "Spot"} trading workspace
+            </h1>
             <section className="col market-column">
               <OrderBook
+                debug={debug}
                 book={feed.book}
                 bbo={feed.bbo}
                 note={feed.bookNote}
@@ -190,7 +268,7 @@ export function App() {
                 priceTick={display.priceTick}
                 priceDecimals={display.priceDecimals}
               />
-              <OrdersPanel desk={desk} />
+              <OrdersPanel desk={desk} userId={userId} />
             </section>
             <section className="col ticket-column">
               <AssetsPanel desk={desk} userId={userId} />
@@ -199,6 +277,7 @@ export function App() {
                 userId={userId}
                 pendingPrice={pendingPrice}
                 onConsumePrice={consumePrice}
+                debug={debug}
               />
             </section>
           </main>
@@ -212,13 +291,14 @@ export function App() {
                 ? "wallet · spot, perpetual and options collateral"
                 : desk.reconnecting
                   ? "order desk reconnecting…"
-                  : desk.state?.node
+                  : debug && desk.state?.node
                     ? `engine ${desk.state.node.http_addr} · ${desk.state.node.ready ? "ready" : "not ready"}${desk.state.node.is_leader ? "" : ` · follower of ${desk.state.node.leader_addr ?? desk.state.node.leader_id}`}`
-                    : "connecting to the order desk…"}
+                    : "order desk connected"}
           </span>
         </footer>
       </div>
-      {starred ? null : <StarGate onConfirm={onStarred} />}
+      <HotkeyHelp open={helpOpen} onClose={() => setHelpOpen(false)} />
+      {starred ? null : <StarGate onConfirm={onStarred} onSkip={onSkipped} />}
     </>
   );
 }

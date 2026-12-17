@@ -11,7 +11,7 @@
 // the three exchangeInfo surfaces yet.
 
 import { fetchJSON, getBackends } from "./desk";
-import type { DeskBackends, DeskTarget } from "./types";
+import type { DeskBackends, DeskTarget, MdInfo, SymbolInfo } from "./types";
 
 // The discovery document is static catalog data but the BFF may still resolve
 // option contracts on a cold start, so give it more room than a desk poll.
@@ -30,6 +30,9 @@ interface ExchangeSymbol {
   ledger?: boolean;
   baseAsset?: string;
   quoteAsset?: string;
+  underlying?: string;
+  underlyingCode?: string;
+  multiplier?: string;
   /** Symbol-level billboard accuracy for spot/perp discovery. */
   priceDecimals?: number | null;
   priceTick?: string | null;
@@ -40,7 +43,6 @@ interface ExchangeSymbol {
   contractId?: number;
   optionsTarget?: number;
   pricer?: boolean;
-  underlyingCode?: string;
   side?: string;
   strikePrice?: string;
   expiryDate?: number;
@@ -51,9 +53,115 @@ interface ExchangeInfo {
   optionSymbols?: ExchangeSymbol[];
 }
 
+export interface ExchangeCatalog extends DeskBackends {
+  info: MdInfo;
+}
+
 export interface CatalogLoad {
   backends: DeskBackends;
+  info: MdInfo;
   source: "exchangeInfo" | "backends";
+}
+
+function splitLabel(label: string | undefined): { base: string; quote: string } {
+  const pair = (label ?? "").split("/");
+  if (pair.length < 2) return { base: "", quote: "" };
+  return {
+    base: pair[0].trim(),
+    quote: pair[1].trim().split(/\s+/)[0] ?? "",
+  };
+}
+
+export function symbolFromExchange(
+  raw: ExchangeSymbol,
+  target: DeskTarget,
+  product: "spot" | "perpetual" | "options",
+): SymbolInfo {
+  const feedSymbol =
+    target.market_data_symbol?.trim() ||
+    raw.marketDataSymbol?.trim() ||
+    target.id;
+  const fallbackPair = splitLabel(target.label ?? raw.label);
+  const baseAsset =
+    raw.baseAsset?.trim() ||
+    (product === "options"
+      ? raw.underlyingCode?.trim() ||
+        target.options_underlying?.trim() ||
+        raw.underlying?.trim() ||
+        ""
+      : fallbackPair.base);
+  const quoteAsset =
+    raw.quoteAsset?.trim() ||
+    (product === "options" ? "USD" : fallbackPair.quote);
+  const priceDecimals = raw.priceDecimals ?? target.price_decimals ?? null;
+  const priceTick = raw.priceTick ?? target.price_tick ?? null;
+  const quantityDecimals =
+    raw.quantityDecimals ?? target.quantity_decimals ?? null;
+  const quantityStep = raw.quantityStep ?? target.quantity_step ?? null;
+  const quoteDecimals = raw.quoteDecimals ?? target.quote_decimals ?? null;
+  return {
+    symbol: feedSymbol,
+    symbol_id: 0,
+    marketDataSymbol: feedSymbol,
+    targetId: raw.targetId?.trim() || target.id,
+    apiSymbol: raw.symbol,
+    contractId: target.options_contract ?? raw.contractId ?? null,
+    base_asset: baseAsset,
+    quote_asset: quoteAsset,
+    priceDecimals,
+    priceTick,
+    quantityDecimals,
+    quantityStep,
+    quoteDecimals,
+    price_decimals: priceDecimals,
+    price_tick: priceTick,
+    quantity_decimals: quantityDecimals,
+    quantity_step: quantityStep,
+    quote_decimals: quoteDecimals,
+    underlying: raw.underlying?.trim() || target.options_underlying?.trim() || undefined,
+    expiryDate: raw.expiryDate ?? target.options_expiry_ts ?? undefined,
+    strikePrice: raw.strikePrice ?? target.options_strike ?? undefined,
+    side: raw.side ?? target.options_right ?? undefined,
+    multiplier: raw.multiplier,
+    phase: target.phase,
+    chainRevision: target.chain_revision,
+    registration: null,
+  };
+}
+
+export function infoFromTargets(targets: DeskTarget[]): MdInfo {
+  const symbols: SymbolInfo[] = targets.map((target) => {
+    const pair = splitLabel(target.label);
+    const feedSymbol =
+      target.market_data_symbol?.trim() || target.id;
+    return {
+      symbol: feedSymbol,
+      symbol_id: 0,
+      marketDataSymbol: feedSymbol,
+      targetId: target.id,
+      apiSymbol: target.options_symbol?.trim() || target.id.toUpperCase(),
+      contractId: target.options_contract ?? null,
+      base_asset: target.options_underlying?.trim() || pair.base,
+      quote_asset: target.product === "options" ? "USD" : pair.quote,
+      priceDecimals: target.price_decimals ?? null,
+      priceTick: target.price_tick ?? null,
+      quantityDecimals: target.quantity_decimals ?? null,
+      quantityStep: target.quantity_step ?? null,
+      quoteDecimals: target.quote_decimals ?? null,
+      price_decimals: target.price_decimals ?? null,
+      price_tick: target.price_tick ?? null,
+      quantity_decimals: target.quantity_decimals ?? null,
+      quantity_step: target.quantity_step ?? null,
+      quote_decimals: target.quote_decimals ?? null,
+      expiryDate: target.options_expiry_ts ?? undefined,
+      strikePrice: target.options_strike ?? undefined,
+      side: target.options_right ?? undefined,
+      phase: target.phase,
+      chainRevision: target.chain_revision,
+      registration: null,
+    };
+  });
+  return { symbols, fast_only: false, streams: [] };
 }
 
 export function targetIdFor(symbol: ExchangeSymbol, fallback: string): string {
@@ -141,10 +249,19 @@ export function catalogFromExchangeInfo(
   spot: ExchangeSymbol[],
   perp: ExchangeSymbol[],
   options: ExchangeSymbol[],
-): DeskBackends | null {
+): ExchangeCatalog | null {
   const targets: DeskTarget[] = [];
-  for (const symbol of spot) targets.push(spotTarget(symbol));
-  for (const symbol of perp) targets.push(perpTarget(symbol));
+  const symbols: SymbolInfo[] = [];
+  for (const symbol of spot) {
+    const target = spotTarget(symbol);
+    targets.push(target);
+    symbols.push(symbolFromExchange(symbol, target, "spot"));
+  }
+  for (const symbol of perp) {
+    const target = perpTarget(symbol);
+    targets.push(target);
+    symbols.push(symbolFromExchange(symbol, target, "perpetual"));
+  }
   for (const symbol of options) {
     const target = optionsTarget(symbol);
     // A BFF that predates the exchangeInfo extensions still returns option
@@ -152,8 +269,12 @@ export function catalogFromExchangeInfo(
     // trade them. Let the legacy catalog answer instead of half-listing them.
     if (!target || !target.options_contract || !target.market_data_symbol) return null;
     targets.push(target);
+    symbols.push(symbolFromExchange(symbol, target, "options"));
   }
-  return { targets };
+  return {
+    targets,
+    info: { symbols, fast_only: false, streams: [] },
+  };
 }
 
 export async function loadCatalog(): Promise<CatalogLoad> {
@@ -176,13 +297,17 @@ export async function loadCatalog(): Promise<CatalogLoad> {
         perp.value.symbols ?? [],
         options.value.optionSymbols ?? [],
       );
-      if (catalog) return { backends: catalog, source: "exchangeInfo" };
+      if (catalog) {
+        return { backends: catalog, info: catalog.info, source: "exchangeInfo" };
+      }
     } catch {
       // A malformed/older discovery document falls through to the BFF
       // catalog rather than blanking the page.
     }
   }
   // Older BFF, partial discovery, or a transient product error: the legacy
-  // catalog is still authoritative and includes every BFF target.
-  return { backends: await getBackends(), source: "backends" };
+  // catalog is still authoritative and includes every BFF target. Derive the
+  // feed symbol metadata locally so the terminal never needs `/md/info`.
+  const backends = await getBackends();
+  return { backends, info: infoFromTargets(backends.targets), source: "backends" };
 }

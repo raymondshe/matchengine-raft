@@ -41,6 +41,7 @@ use matchengine_raft::order_book::VolumeUnit;
 use openraft::async_runtime::WatchReceiver;
 
 use crate::exchange_api::CancelParams;
+use crate::exchange_api::CancelReplaceParams;
 use crate::exchange_api::PlaceParams;
 use crate::exchange_api::QueryOrderParams;
 use crate::freeze::Product;
@@ -182,6 +183,19 @@ async fn ledger_only_place_is_submitted_once_by_the_dispatcher() {
             .unwrap()
             .is_ok()
     );
+    let base = asset_id(&symbol.base_asset.code);
+    assert!(
+        ledger
+            .submit(&LedgerCommand::Deposit {
+                user: 7,
+                asset: base,
+                amount: Fixed::from_units(10),
+                external_ref: 2,
+            })
+            .await
+            .unwrap()
+            .is_ok()
+    );
 
     let engine = build_match_engine_node(
         ENGINE_ID,
@@ -278,6 +292,10 @@ async fn ledger_only_place_is_submitted_once_by_the_dispatcher() {
         options_expiry_ts: None,
         options_strike: None,
         options_right: None,
+        options_multiplier: None,
+        options_last_trade_ts: None,
+        options_settlement_ts: None,
+        options_cutoff_time: None,
         price_decimals: None,
         price_tick: None,
         quantity_decimals: None,
@@ -285,7 +303,11 @@ async fn ledger_only_place_is_submitted_once_by_the_dispatcher() {
         quote_decimals: None,
         order_entry: Some(OrderEntryMode::Ledger),
     }];
-    let app = DemoApp::new_with_config(targets, OrderEntryMode::Auto, Duration::from_secs(2));
+    let app = DemoApp::new_with_config(
+        targets.clone(),
+        OrderEntryMode::Auto,
+        Duration::from_secs(2),
+    );
 
     let first = accepted(app.place(ticket("flow-1")).await.unwrap());
     let sequence = first.sequence.expect("dispatcher-bound sequence");
@@ -323,6 +345,8 @@ async fn ledger_only_place_is_submitted_once_by_the_dispatcher() {
             sequence,
             new_price: None,
             new_volume: Some(Fixed::from_raw(500_000_000_000_000_000)),
+
+            wait_ms: None,
         })
         .await
         .unwrap();
@@ -353,6 +377,7 @@ async fn ledger_only_place_is_submitted_once_by_the_dispatcher() {
             iceberg_qty: None,
             new_client_order_id: Some("exchange-1".to_string()),
             new_order_resp_type: Some("FULL".to_string()),
+            wait_ms: None,
             good_till_date: None,
             user_id: Some(7),
         },
@@ -364,6 +389,100 @@ async fn ledger_only_place_is_submitted_once_by_the_dispatcher() {
     assert_eq!("NEW", exchange_order.status());
     assert!(exchange_order.order_id() > sequence);
     assert_eq!(2, engine_orders(&engine_client).await.len());
+    let exchange_intent_id = app
+        .backend_by_symbol("BTCUSDT")
+        .unwrap()
+        .ledger_intent_id_for(7, "exchange-1")
+        .unwrap();
+    assert_eq!(
+        ledger
+            .order(exchange_intent_id)
+            .await
+            .unwrap()
+            .unwrap()
+            .client_order_id
+            .as_deref(),
+        Some("exchange-1")
+    );
+
+    // A second BFF instance (fresh process state) resolves and echoes the
+    // durable clientOrderId from the ledger.
+    let replica = DemoApp::new_with_config(
+        targets.clone(),
+        OrderEntryMode::Auto,
+        Duration::from_secs(2),
+    );
+    let replica_order = crate::exchange_api::query_order_inner(
+        &replica,
+        QueryOrderParams {
+            symbol: "BTCUSDT".to_string(),
+            order_id: Some(exchange_order.order_id()),
+            orig_client_order_id: None,
+            user_id: Some(7),
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!("exchange-1", replica_order.client_order_id());
+    let engine_before_retry = engine_orders(&engine_client).await.len();
+    let retried_on_replica = crate::exchange_api::place_inner(
+        &replica,
+        PlaceParams {
+            symbol: "BTCUSDT".to_string(),
+            side: "BUY".to_string(),
+            order_type: "LIMIT".to_string(),
+            time_in_force: Some("GTC".to_string()),
+            quantity: Some("1".to_string()),
+            quote_order_qty: None,
+            price: Some("99".to_string()),
+            stop_price: None,
+            reduce_only: None,
+            iceberg_qty: None,
+            new_client_order_id: Some("exchange-1".to_string()),
+            new_order_resp_type: Some("FULL".to_string()),
+            wait_ms: None,
+            good_till_date: None,
+            user_id: Some(7),
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(exchange_order.order_id(), retried_on_replica.order_id());
+    assert_eq!("exchange-1", retried_on_replica.client_order_id());
+    assert_eq!(
+        engine_before_retry,
+        engine_orders(&engine_client).await.len(),
+        "retry after BFF restart must not place a duplicate engine order"
+    );
+
+    // Conflicting parameters with the same clientOrderId return 409.
+    let conflict = match crate::exchange_api::place_inner(
+        &app,
+        PlaceParams {
+            symbol: "BTCUSDT".to_string(),
+            side: "BUY".to_string(),
+            order_type: "LIMIT".to_string(),
+            time_in_force: Some("GTC".to_string()),
+            quantity: Some("1".to_string()),
+            quote_order_qty: None,
+            price: Some("98".to_string()),
+            stop_price: None,
+            reduce_only: None,
+            iceberg_qty: None,
+            new_client_order_id: Some("exchange-1".to_string()),
+            new_order_resp_type: None,
+            wait_ms: None,
+            good_till_date: None,
+            user_id: Some(7),
+        },
+    )
+    .await
+    {
+        Ok(_) => panic!("conflicting client order id must be rejected"),
+        Err(error) => error,
+    };
+    assert_eq!(409, conflict.status.as_u16());
+    assert_eq!(-2010, conflict.code);
 
     let queried = crate::exchange_api::query_order_inner(
         &app,
@@ -399,6 +518,7 @@ async fn ledger_only_place_is_submitted_once_by_the_dispatcher() {
             order_id: None,
             orig_client_order_id: Some("exchange-1".to_string()),
             new_client_order_id: Some("cancel-1".to_string()),
+            wait_ms: None,
             user_id: Some(7),
         },
     )
@@ -416,6 +536,8 @@ async fn ledger_only_place_is_submitted_once_by_the_dispatcher() {
             side: OrderSide::Buy,
             price: Fixed::from_units(100),
             sequence,
+
+            wait_ms: None,
         })
         .await
         .unwrap();
@@ -461,6 +583,8 @@ async fn ledger_only_place_is_submitted_once_by_the_dispatcher() {
                     side: OrderSide::Buy,
                     price: Fixed::from_units(100),
                     sequence: *sequence,
+
+                    wait_ms: None,
                 })
                 .collect(),
         })
@@ -482,7 +606,6 @@ async fn ledger_only_place_is_submitted_once_by_the_dispatcher() {
     // minimum order, and a closed gate must surface as close_only/BREAK in
     // every phase surface instead of advertising trading.
     app.refresh_effective_phases_forced().await;
-    assert_eq!(app.target_phases().targets[0].phase, "trading");
     assert_eq!(app.backends().spot.expect("spot target").phase, "trading");
     let open_info = serde_json::to_value(
         crate::exchange_api::exchange_info_inner(&app)
@@ -493,6 +616,35 @@ async fn ledger_only_place_is_submitted_once_by_the_dispatcher() {
     assert_eq!(open_info["symbols"][0]["status"], "TRADING");
     assert_eq!(open_info["symbols"][0]["phase"], "trading");
     assert_eq!(open_info["symbols"][0]["isSpotTradingAllowed"], true);
+    // #63g canonical symbol/feed/precision metadata across exchangeInfo,
+    // backends and state.
+    assert_eq!("BTCUSDT", open_info["symbols"][0]["symbol"]);
+    assert_eq!("btcusdt", open_info["symbols"][0]["targetId"]);
+    assert_eq!("btcusdt", open_info["symbols"][0]["marketDataSymbol"]);
+    assert_eq!("TRADING", open_info["symbols"][0]["tradingStatus"]);
+    assert!(open_info["symbols"][0]["expiryDate"].is_null());
+    assert!(open_info["symbols"][0]["lastTradeTs"].is_null());
+    assert!(open_info["symbols"][0]["settlementTs"].is_null());
+    assert!(open_info["symbols"][0]["cutoffTime"].is_null());
+    assert_eq!("0.0001", open_info["symbols"][0]["stepSize"]);
+    assert_eq!("0.01", open_info["symbols"][0]["priceTick"]);
+    assert_eq!(2, open_info["symbols"][0]["priceDecimals"]);
+    assert_eq!("0.0001", open_info["symbols"][0]["quantityStep"]);
+    assert_eq!(4, open_info["symbols"][0]["quantityDecimals"]);
+    assert_eq!(4, open_info["symbols"][0]["quoteDecimals"]);
+    let resolved = app.backends_resolved().await;
+    let spot_info = resolved.spot.expect("spot backend");
+    assert_eq!("BTCUSDT", spot_info.symbol);
+    assert_eq!("btcusdt", spot_info.target_id);
+    assert_eq!("btcusdt", spot_info.canonical_market_data_symbol);
+    assert_eq!("0.01", spot_info.canonical_price_tick.as_deref().unwrap());
+    assert_eq!(Some(2), spot_info.canonical_price_decimals);
+    assert_eq!(
+        "0.0001",
+        spot_info.canonical_quantity_step.as_deref().unwrap()
+    );
+    assert_eq!(Some(4), spot_info.canonical_quantity_decimals);
+    assert_eq!(Some(4), spot_info.canonical_quote_decimals);
 
     assert!(
         ledger
@@ -506,7 +658,6 @@ async fn ledger_only_place_is_submitted_once_by_the_dispatcher() {
             .is_ok()
     );
     app.refresh_effective_phases_forced().await;
-    assert_eq!(app.target_phases().targets[0].phase, "close_only");
     assert_eq!(
         app.backends().spot.expect("spot target").phase,
         "close_only"
@@ -519,9 +670,23 @@ async fn ledger_only_place_is_submitted_once_by_the_dispatcher() {
     .unwrap();
     assert_eq!(closed_info["symbols"][0]["status"], "BREAK");
     assert_eq!(closed_info["symbols"][0]["phase"], "close_only");
+    assert_eq!(closed_info["symbols"][0]["tradingStatus"], "CLOSE_ONLY");
     assert_eq!(closed_info["symbols"][0]["isSpotTradingAllowed"], false);
     let closed_state = app.state("btcusdt", 1, None, false).await.unwrap();
     assert_eq!(closed_state.backend.phase, "close_only");
+    assert_eq!(closed_state.target_id, "btcusdt");
+    assert_eq!(closed_state.backend.symbol, "BTCUSDT");
+    assert_eq!(closed_state.backend.target_id, "btcusdt");
+    assert_eq!(closed_state.backend.trading_status, "CLOSE_ONLY");
+    assert_eq!(
+        closed_state.backend.canonical_step_size.as_deref(),
+        Some("0.0001")
+    );
+    assert_eq!(closed_state.backend.canonical_market_data_symbol, "btcusdt");
+    assert_eq!(
+        closed_state.backend.canonical_price_tick.as_deref(),
+        Some("0.01")
+    );
     let closed_error = match app.place(ticket("closed-gate-order")).await {
         Err(error) => error,
         Ok(_) => panic!("a closed ledger gate must reject new orders"),
@@ -543,7 +708,6 @@ async fn ledger_only_place_is_submitted_once_by_the_dispatcher() {
             .is_ok()
     );
     app.refresh_effective_phases_forced().await;
-    assert_eq!(app.target_phases().targets[0].phase, "trading");
     let mut minimum = ticket("phase-minimum-order");
     minimum.volume = symbol.base_lot;
     minimum.price = Some(Fixed::from_units(100));
@@ -557,6 +721,8 @@ async fn ledger_only_place_is_submitted_once_by_the_dispatcher() {
             side: OrderSide::Buy,
             price: Fixed::from_units(100),
             sequence: minimum_sequence,
+
+            wait_ms: None,
         })
         .await
         .unwrap();
@@ -573,8 +739,529 @@ async fn ledger_only_place_is_submitted_once_by_the_dispatcher() {
     }
     assert!(engine_orders(&engine_client).await.is_empty());
 
+    // #63b: FULL fills returns the exact engine fill and a terminal status.
+    let sell = crate::exchange_api::place_inner(
+        &app,
+        PlaceParams {
+            symbol: "BTCUSDT".to_string(),
+            side: "SELL".to_string(),
+            order_type: "LIMIT".to_string(),
+            time_in_force: Some("GTC".to_string()),
+            quantity: Some("1".to_string()),
+            quote_order_qty: None,
+            price: Some("100".to_string()),
+            stop_price: None,
+            reduce_only: None,
+            iceberg_qty: None,
+            new_client_order_id: Some("full-sell".to_string()),
+            new_order_resp_type: Some("RESULT".to_string()),
+            wait_ms: Some(2_000),
+            good_till_date: None,
+            user_id: Some(7),
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!("NEW", sell.status());
+    let buy_full = crate::exchange_api::place_inner(
+        &app,
+        PlaceParams {
+            symbol: "BTCUSDT".to_string(),
+            side: "BUY".to_string(),
+            order_type: "LIMIT".to_string(),
+            time_in_force: Some("GTC".to_string()),
+            quantity: Some("1".to_string()),
+            quote_order_qty: None,
+            price: Some("100".to_string()),
+            stop_price: None,
+            reduce_only: None,
+            iceberg_qty: None,
+            new_client_order_id: Some("full-buy".to_string()),
+            new_order_resp_type: Some("FULL".to_string()),
+            wait_ms: Some(2_000),
+            good_till_date: None,
+            user_id: Some(7),
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!("FILLED", buy_full.status());
+    let buy_json = serde_json::to_value(&buy_full).unwrap();
+    let fills = buy_json["fills"].as_array().expect("FULL fills array");
+    assert_eq!(1, fills.len(), "{buy_json}");
+    assert!(fills[0]["tradeId"].as_u64().is_some(), "{buy_json}");
+    assert_eq!(
+        serde_json::to_value(Fixed::from_units(1)).unwrap(),
+        fills[0]["qty"]
+    );
+    assert_eq!(
+        serde_json::to_value(Fixed::from_units(100)).unwrap(),
+        fills[0]["price"]
+    );
+
+    // #63k: wait for the ingestor to apply both fills to the ledger, then
+    // verify spot order/fill history exposes real durable orders/fills with
+    // timestamps, client ids, fees and orderId/fromId/time/cursor filters.
+    let history_backend = app.backend_by_symbol("BTCUSDT").unwrap();
+    for _ in 0..200 {
+        let buy = history_backend
+            .exchange_summary_by_client_id(7, "full-buy")
+            .await
+            .unwrap();
+        let sell = history_backend
+            .exchange_summary_by_client_id(7, "full-sell")
+            .await
+            .unwrap();
+        if buy.is_some_and(|view| view.status == "FILLED")
+            && sell.is_some_and(|view| view.status == "FILLED")
+        {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    let history_params = || crate::exchange_api::HistoryOrdersParams {
+        symbol: "BTCUSDT".to_string(),
+        order_id: None,
+        from_id: None,
+        start_time: None,
+        end_time: None,
+        limit: Some(100),
+        cursor: None,
+        before: None,
+        user_id: Some(7),
+    };
+    let (all_orders, _) = crate::exchange_api::all_orders_inner(&app, history_params(), false)
+        .await
+        .unwrap();
+    let all_json: Vec<serde_json::Value> = all_orders
+        .iter()
+        .map(|order| serde_json::to_value(order).unwrap())
+        .collect();
+    let found_sell = all_json
+        .iter()
+        .any(|order| order["clientOrderId"] == "full-sell" && order["status"] == "FILLED");
+    let found_buy = all_json.iter().any(|order| {
+        order["clientOrderId"] == "full-buy"
+            && order["status"] == "FILLED"
+            && order["time"].as_u64().unwrap_or(0) > 0
+    });
+    assert!(found_sell, "sell order absent: {all_json:?}");
+    assert!(found_buy, "buy order absent: {all_json:?}");
+    let mut exact_params = history_params();
+    exact_params.order_id = Some(buy_full.order_id());
+    exact_params.limit = Some(1);
+    let (exact, _) = crate::exchange_api::all_orders_inner(&app, exact_params, false)
+        .await
+        .unwrap();
+    assert_eq!(1, exact.len());
+    assert_eq!("full-buy", exact[0].client_order_id());
+    let mut page_params = history_params();
+    page_params.limit = Some(1);
+    let (page, next_cursor) = crate::exchange_api::all_orders_inner(&app, page_params, false)
+        .await
+        .unwrap();
+    assert_eq!(1, page.len());
+    assert!(next_cursor.is_some(), "cursor expected when paging orders");
+    let mut older_params = history_params();
+    older_params.cursor = next_cursor;
+    older_params.limit = Some(1);
+    let (older, _) = crate::exchange_api::all_orders_inner(&app, older_params, false)
+        .await
+        .unwrap();
+    assert_eq!(1, older.len());
+    assert_ne!(page[0].client_order_id(), older[0].client_order_id());
+
+    let trade_params = || crate::exchange_api::TradeHistoryParams {
+        symbol: "BTCUSDT".to_string(),
+        order_id: None,
+        from_id: None,
+        start_time: None,
+        end_time: None,
+        limit: Some(100),
+        cursor: None,
+        before: None,
+        user_id: Some(7),
+    };
+    let (trades, _) = crate::exchange_api::trades_history_inner(&app, trade_params(), false)
+        .await
+        .unwrap();
+    let buy_order_time = all_json
+        .iter()
+        .find(|order| order["clientOrderId"] == "full-buy")
+        .and_then(|order| order["time"].as_u64())
+        .expect("buy order timestamp");
+    let buy_trade = trades
+        .iter()
+        .find(|row| row["clientOrderId"] == "full-buy")
+        .expect("taker buy fill in myTrades");
+    assert_eq!(buy_order_time, buy_trade["time"].as_u64().unwrap());
+    assert!(!buy_trade["isMaker"].as_bool().unwrap());
+    assert!(buy_trade["isBuyer"].as_bool().unwrap());
+    assert_eq!("100", buy_trade["price"]);
+    assert_eq!("1", buy_trade["qty"]);
+    assert!(buy_trade["id"].as_u64().unwrap() > 0);
+    assert!(buy_trade["time"].as_u64().unwrap() > 0);
+    assert!(buy_trade["intentId"].as_str().is_some());
+    assert!(
+        !buy_trade["commissionAsset"]
+            .as_str()
+            .unwrap_or_default()
+            .is_empty(),
+        "{buy_trade}"
+    );
+    let sell_trade = trades
+        .iter()
+        .find(|row| row["clientOrderId"] == "full-sell")
+        .expect("maker sell fill in myTrades");
+    assert_eq!(buy_order_time, sell_trade["time"].as_u64().unwrap());
+    assert!(sell_trade["isMaker"].as_bool().unwrap());
+    assert!(!sell_trade["isBuyer"].as_bool().unwrap());
+    let mut by_order = trade_params();
+    by_order.order_id = Some(buy_full.order_id());
+    let (filtered, _) = crate::exchange_api::trades_history_inner(&app, by_order, false)
+        .await
+        .unwrap();
+    assert_eq!(1, filtered.len());
+    assert_eq!("full-buy", filtered[0]["clientOrderId"]);
+    let mut from_id = trade_params();
+    from_id.from_id = Some(buy_trade["id"].as_u64().unwrap());
+    let (filtered, _) = crate::exchange_api::trades_history_inner(&app, from_id, false)
+        .await
+        .unwrap();
+    assert!(filtered.iter().any(|row| row["id"] == buy_trade["id"]));
+    let mut future = trade_params();
+    future.start_time = Some(crate::options_flow::now_ms() + 86_400_000);
+    let (filtered, _) = crate::exchange_api::trades_history_inner(&app, future, false)
+        .await
+        .unwrap();
+    assert!(filtered.is_empty());
+
+    // #63b: cancelReplace cancels the old order and places the replacement;
+    // STOP_ON_FAILURE refuses to place when the cancel fails.
+    let replace_source = crate::exchange_api::place_inner(
+        &app,
+        PlaceParams {
+            symbol: "BTCUSDT".to_string(),
+            side: "BUY".to_string(),
+            order_type: "LIMIT".to_string(),
+            time_in_force: Some("GTC".to_string()),
+            quantity: Some("1".to_string()),
+            quote_order_qty: None,
+            price: Some("96".to_string()),
+            stop_price: None,
+            reduce_only: None,
+            iceberg_qty: None,
+            new_client_order_id: Some("replace-old".to_string()),
+            new_order_resp_type: Some("RESULT".to_string()),
+            wait_ms: Some(2_000),
+            good_till_date: None,
+            user_id: Some(7),
+        },
+    )
+    .await
+    .unwrap();
+    let replaced = crate::exchange_api::cancel_replace_inner(
+        &app,
+        CancelReplaceParams {
+            symbol: "BTCUSDT".to_string(),
+            side: "BUY".to_string(),
+            order_type: "LIMIT".to_string(),
+            time_in_force: Some("GTC".to_string()),
+            quantity: Some("1".to_string()),
+            quote_order_qty: None,
+            price: Some("95".to_string()),
+            new_client_order_id: Some("replace-new".to_string()),
+            new_order_resp_type: Some("RESULT".to_string()),
+            cancel_replace_mode: Some("STOP_ON_FAILURE".to_string()),
+            cancel_order_id: Some(replace_source.order_id()),
+            orig_client_order_id: None,
+            cancel_new_client_order_id: Some("replace-cancel".to_string()),
+            wait_ms: Some(2_000),
+            user_id: Some(7),
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!("replace-new", replaced.client_order_id());
+    assert_eq!("NEW", replaced.status());
+    assert_ne!(replace_source.order_id(), replaced.order_id());
+    let after_replace = engine_orders(&engine_client).await;
+    assert!(
+        after_replace
+            .iter()
+            .any(|order| order.price == Fixed::from_units(95))
+    );
+    assert!(
+        !after_replace
+            .iter()
+            .any(|order| order.price == Fixed::from_units(96))
+    );
+
+    let before_failed_replace = after_replace.len();
+    let failed_replace = crate::exchange_api::cancel_replace_inner(
+        &app,
+        CancelReplaceParams {
+            symbol: "BTCUSDT".to_string(),
+            side: "BUY".to_string(),
+            order_type: "LIMIT".to_string(),
+            time_in_force: Some("GTC".to_string()),
+            quantity: Some("1".to_string()),
+            quote_order_qty: None,
+            price: Some("94".to_string()),
+            new_client_order_id: Some("replace-should-not-exist".to_string()),
+            new_order_resp_type: Some("RESULT".to_string()),
+            cancel_replace_mode: Some("STOP_ON_FAILURE".to_string()),
+            cancel_order_id: Some(u64::MAX),
+            orig_client_order_id: None,
+            cancel_new_client_order_id: None,
+            wait_ms: Some(100),
+            user_id: Some(7),
+        },
+    )
+    .await;
+    assert!(
+        failed_replace.is_err(),
+        "cancelReplace must stop on failure"
+    );
+    assert_eq!(
+        before_failed_replace,
+        engine_orders(&engine_client).await.len()
+    );
+
+    // Cancel-replace also resolves the resting order by origClientOrderId and
+    // carries the persisted client id through the replacement.
+    let replaced_by_client = crate::exchange_api::cancel_replace_inner(
+        &app,
+        CancelReplaceParams {
+            symbol: "BTCUSDT".to_string(),
+            side: "BUY".to_string(),
+            order_type: "LIMIT".to_string(),
+            time_in_force: Some("GTC".to_string()),
+            quantity: Some("1".to_string()),
+            quote_order_qty: None,
+            price: Some("94".to_string()),
+            new_client_order_id: Some("replace-by-orig".to_string()),
+            new_order_resp_type: Some("RESULT".to_string()),
+            cancel_replace_mode: Some("STOP_ON_FAILURE".to_string()),
+            cancel_order_id: None,
+            orig_client_order_id: Some("replace-new".to_string()),
+            cancel_new_client_order_id: None,
+            wait_ms: Some(2_000),
+            user_id: Some(7),
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!("replace-by-orig", replaced_by_client.client_order_id());
+    assert_eq!("NEW", replaced_by_client.status());
+    let after_by_orig = engine_orders(&engine_client).await;
+    assert!(
+        after_by_orig
+            .iter()
+            .any(|order| order.price == Fixed::from_units(94))
+    );
+    assert!(
+        !after_by_orig
+            .iter()
+            .any(|order| order.price == Fixed::from_units(95))
+    );
+
+    // Spot mass-cancel is scoped to the requested symbol and side: cancel all
+    // BUY orders leaves a SELL order on the same symbol untouched, and missing
+    // or unknown symbols fail before touching the engine.
+    let mut scope_buy = ticket("scope-cancel-buy");
+    scope_buy.price = Some(Fixed::from_units(92));
+    let scope_buy = accepted(app.place(scope_buy).await.unwrap());
+    let scope_buy_sequence = scope_buy.sequence.expect("scope buy sequence");
+    let scope_sell = crate::exchange_api::place_inner(
+        &app,
+        PlaceParams {
+            symbol: "BTCUSDT".to_string(),
+            side: "SELL".to_string(),
+            order_type: "LIMIT".to_string(),
+            time_in_force: Some("GTC".to_string()),
+            quantity: Some("1".to_string()),
+            quote_order_qty: None,
+            price: Some("110".to_string()),
+            stop_price: None,
+            reduce_only: None,
+            iceberg_qty: None,
+            new_client_order_id: Some("scope-cancel-sell".to_string()),
+            new_order_resp_type: Some("RESULT".to_string()),
+            wait_ms: Some(2_000),
+            good_till_date: None,
+            user_id: Some(7),
+        },
+    )
+    .await
+    .unwrap();
+    let scope_sell_sequence = scope_sell.order_id();
+    let scope_report = crate::exchange_api::cancel_open_orders_inner(
+        &app,
+        crate::exchange_api::CancelAllOrdersParams {
+            symbol: Some("BTCUSDT".to_string()),
+            user_id: Some(7),
+            side: Some("BUY".to_string()),
+        },
+    )
+    .await
+    .unwrap();
+    assert!(
+        scope_report["cancelled"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|entry| entry["orderId"].as_u64() == Some(scope_buy_sequence)),
+        "scope_buy={scope_buy_sequence} report={scope_report}"
+    );
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+    loop {
+        let orders = engine_orders(&engine_client).await;
+        if !orders
+            .iter()
+            .any(|order| order.sequence == scope_buy_sequence)
+        {
+            assert!(
+                orders
+                    .iter()
+                    .any(|order| order.sequence == scope_sell_sequence),
+                "SELL order was cancelled by a BUY-side mass cancel"
+            );
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "scoped mass cancel did not reach the engine"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert_eq!(
+        -1102,
+        crate::exchange_api::cancel_open_orders_inner(
+            &app,
+            crate::exchange_api::CancelAllOrdersParams {
+                symbol: None,
+                user_id: Some(7),
+                side: None,
+            }
+        )
+        .await
+        .unwrap_err()
+        .code
+    );
+    assert_eq!(
+        -1121,
+        crate::exchange_api::cancel_open_orders_inner(
+            &app,
+            crate::exchange_api::CancelAllOrdersParams {
+                symbol: Some("NOPE".to_string()),
+                user_id: Some(7),
+                side: None,
+            }
+        )
+        .await
+        .unwrap_err()
+        .code
+    );
+    let scope_sell_canceled = crate::exchange_api::cancel_inner(
+        &app,
+        CancelParams {
+            symbol: "BTCUSDT".to_string(),
+            order_id: Some(scope_sell_sequence),
+            orig_client_order_id: None,
+            new_client_order_id: None,
+            wait_ms: Some(2_000),
+            user_id: Some(7),
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!("CANCELED", scope_sell_canceled.status());
+
+    // Keep one resting order to exercise a timed-out cancel after the
+    // dispatcher stops: unresolved after the wait is PENDING_CANCEL, never
+    // CANCELED/REJECTED.
+    let pending_cancel_order = crate::exchange_api::place_inner(
+        &app,
+        PlaceParams {
+            symbol: "BTCUSDT".to_string(),
+            side: "BUY".to_string(),
+            order_type: "LIMIT".to_string(),
+            time_in_force: Some("GTC".to_string()),
+            quantity: Some("1".to_string()),
+            quote_order_qty: None,
+            price: Some("93".to_string()),
+            stop_price: None,
+            reduce_only: None,
+            iceberg_qty: None,
+            new_client_order_id: Some("cancel-timeout-order".to_string()),
+            new_order_resp_type: Some("RESULT".to_string()),
+            wait_ms: Some(2_000),
+            good_till_date: None,
+            user_id: Some(7),
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!("NEW", pending_cancel_order.status());
+
     let _ = shutdown_tx.send(());
     dispatcher_task.await.unwrap();
+
+    // #63b regression: a timeout is never reported as REJECTED. With the
+    // dispatcher stopped, place and cancel return explicit pending states.
+    let timeout_place = crate::exchange_api::place_inner(
+        &app,
+        PlaceParams {
+            symbol: "BTCUSDT".to_string(),
+            side: "BUY".to_string(),
+            order_type: "LIMIT".to_string(),
+            time_in_force: Some("GTC".to_string()),
+            quantity: Some("1".to_string()),
+            quote_order_qty: None,
+            price: Some("92".to_string()),
+            stop_price: None,
+            reduce_only: None,
+            iceberg_qty: None,
+            new_client_order_id: Some("flow-202-http".to_string()),
+            new_order_resp_type: Some("FULL".to_string()),
+            wait_ms: Some(50),
+            good_till_date: None,
+            user_id: Some(7),
+        },
+    )
+    .await
+    .unwrap();
+    assert!(timeout_place.pending());
+    assert_eq!("PENDING_NEW", timeout_place.status());
+    let timeout_json = serde_json::to_value(&timeout_place).unwrap();
+    assert_eq!("PENDING_NEW", timeout_json["status"]);
+    assert!(timeout_json["fills"].is_array());
+
+    let started = std::time::Instant::now();
+    let timeout_cancel = crate::exchange_api::cancel_inner(
+        &app,
+        CancelParams {
+            symbol: "BTCUSDT".to_string(),
+            order_id: Some(pending_cancel_order.order_id()),
+            orig_client_order_id: None,
+            new_client_order_id: Some("cancel-timeout-ack".to_string()),
+            wait_ms: Some(50),
+            user_id: Some(7),
+        },
+    )
+    .await
+    .unwrap();
+    assert!(started.elapsed() >= Duration::from_millis(50));
+    assert_eq!("PENDING_CANCEL", timeout_cancel.status());
+    let ledger_view = app
+        .backend_by_symbol("BTCUSDT")
+        .unwrap()
+        .ledger_view_by_sequence(pending_cancel_order.order_id())
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(ledger_view.order.cancel_pending);
 
     // A per-request `wait_ms` forces the 202 handoff timeout branch: the
     // intent is durable, the dispatcher is stopped, and the BFF returns the
@@ -588,7 +1275,7 @@ async fn ledger_only_place_is_submitted_once_by_the_dispatcher() {
         PlaceOutcome::Pending(pending) => {
             assert_eq!(pending.state, "pending_submit");
             assert!(
-                pending.status_url.contains("/demo/api/orders/"),
+                pending.status_url.contains("/api/v1/orders/"),
                 "{}",
                 pending.status_url
             );
@@ -602,6 +1289,100 @@ async fn ledger_only_place_is_submitted_once_by_the_dispatcher() {
             result.state, result.sequence
         ),
     }
+
+    // Restart the dispatcher: the timed-out PENDING_CANCEL is no longer
+    // stranded; it reaches the engine and the terminal ledger event.
+    let recovery_client = LedgerClient::connect(api.addr).await.unwrap();
+    let mut recovery_dispatcher = Dispatcher::new(
+        recovery_client,
+        HashMap::from([(
+            LEDGER_TARGET,
+            EngineTarget {
+                http_addr: ENGINE_ADDR.to_string(),
+                engine_id: ENGINE_ID,
+            },
+        )]),
+        128,
+        Duration::from_millis(10),
+    )
+    .unwrap()
+    .with_grace(0);
+    let (recovery_shutdown_tx, recovery_shutdown_rx) = tokio::sync::oneshot::channel::<()>();
+    let recovery_task = tokio::spawn(async move {
+        recovery_dispatcher
+            .run_until(async {
+                let _ = recovery_shutdown_rx.await;
+            })
+            .await;
+    });
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        let view = app
+            .backend_by_symbol("BTCUSDT")
+            .unwrap()
+            .ledger_view_by_sequence(pending_cancel_order.order_id())
+            .await
+            .unwrap();
+        let terminal = view.as_ref().is_some_and(|view| {
+            matches!(
+                view.order.state,
+                matchengine_ledger::types::OrderState::Cancelled
+            )
+        });
+        if terminal
+            && !engine_orders(&engine_client)
+                .await
+                .iter()
+                .any(|order| order.sequence == pending_cancel_order.order_id())
+        {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "PENDING_CANCEL never reached terminal state after dispatcher recovery: {view:?}"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let _ = recovery_shutdown_tx.send(());
+    recovery_task.await.unwrap();
+
+    // #60f: the spot wallet lists every known spot-ledger asset, including a
+    // bridge collateral code advertised by another target (here USD from a
+    // GBP/USD perpetual target). The extra asset is queried on the shared spot
+    // ledger instead of being omitted by the pair-only balance view.
+    let mut wallet_targets = targets.clone();
+    let mut bridge_target = targets[0].clone();
+    bridge_target.id = "gbpusd-perp".to_string();
+    bridge_target.label = "GBP/USD Perp".to_string();
+    bridge_target.product = Product::Perpetual;
+    bridge_target.engine = "127.0.0.1:1".to_string();
+    bridge_target.engine_id = 2;
+    bridge_target.ledger_addr = None;
+    bridge_target.ledger_target = None;
+    wallet_targets.push(bridge_target);
+    let wallet_app =
+        DemoApp::new_with_config(wallet_targets, OrderEntryMode::Auto, Duration::from_secs(2));
+    let wallet_assets = wallet_app.assets("btcusdt", 7).await.unwrap();
+    assert!(
+        wallet_assets
+            .balances
+            .iter()
+            .any(|balance| balance.asset == "USD"),
+        "spot wallet must include assets advertised by other targets: {:?}",
+        wallet_assets.balances
+    );
+    assert!(
+        wallet_assets
+            .balances
+            .iter()
+            .any(|balance| balance.asset == "BTC")
+    );
+    assert!(
+        wallet_assets
+            .balances
+            .iter()
+            .any(|balance| balance.asset == "USDT")
+    );
 
     let _ = ingest_shutdown_tx.send(());
     ingestor_task.await.unwrap();

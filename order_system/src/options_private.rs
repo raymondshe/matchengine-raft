@@ -9,6 +9,7 @@
 
 use std::collections::HashMap;
 use std::collections::HashSet;
+use std::collections::VecDeque;
 use std::sync::Arc;
 use std::sync::Mutex;
 use std::sync::atomic::AtomicU64;
@@ -19,7 +20,6 @@ use std::time::Instant;
 use actix_web::HttpRequest;
 use actix_web::HttpResponse;
 use actix_web::delete;
-use actix_web::get;
 use actix_web::post;
 use actix_web::put;
 use actix_web::web;
@@ -63,6 +63,16 @@ const PRIVATE_MAX_QUEUE: usize = 256;
 /// Full history stays behind the REST `/options/v1/orders` read.
 const PRIVATE_OVERVIEW_ORDER_LIMIT: usize = 50;
 const PRIVATE_OVERVIEW_TRANSFER_LIMIT: usize = 64;
+const REPLAY_FRAME_LIMIT: usize = 512;
+const REPLAY_USER_LIMIT: usize = 1_024;
+
+#[derive(Default)]
+struct ReplayRing {
+    /// A reconnect cursor below this sequence cannot be replayed completely.
+    floor_seq: u64,
+    latest_seq: u64,
+    frames: VecDeque<(u64, String)>,
+}
 
 struct ListenEntry {
     user: u64,
@@ -71,11 +81,16 @@ struct ListenEntry {
 
 /// Process-local listen-key map. Key strings are bearer tokens and are never
 /// logged. The lock is synchronous: every operation is a small map update.
+type RevokeHook = Arc<dyn Fn(&str) + Send + Sync>;
+type RevokeHooks = Vec<RevokeHook>;
+
 pub struct ListenKeyStore {
     inner: Mutex<ListenStoreInner>,
     /// Shared NATS JetStream KV backend. `None` keeps the single-replica
     /// process-local fallback.
     backend: Option<NatsKeyBackend>,
+    /// Local revocation hooks shared by every product's private sockets.
+    hooks: Mutex<RevokeHooks>,
     next: AtomicU64,
 }
 
@@ -107,6 +122,7 @@ impl ListenKeyStore {
         Self {
             inner: Mutex::new(ListenStoreInner::default()),
             backend: None,
+            hooks: Mutex::new(Vec::new()),
             next: AtomicU64::new(1),
         }
     }
@@ -135,8 +151,29 @@ impl ListenKeyStore {
                 client,
                 bucket: bucket.to_string(),
             }),
+            hooks: Mutex::new(Vec::new()),
             next: AtomicU64::new(1),
         })
+    }
+
+    /// Registers a local revocation callback invoked for every key deleted
+    /// through this store (local delete or replicated KV revocation).
+    pub fn on_revoke(&self, hook: RevokeHook) {
+        self.hooks
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .push(hook);
+    }
+
+    fn notify_revoked(&self, key: &str) {
+        let hooks = self
+            .hooks
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone();
+        for hook in hooks {
+            hook(key);
+        }
     }
 
     /// Revocation subject publisher/subscriber pair for cross-replica deletes.
@@ -188,6 +225,7 @@ impl ListenKeyStore {
             if entry.expires_ms <= now_ms() {
                 let _ = backend.kv.delete(key).await;
                 let _ = backend.kv.delete(user_index(entry.user)).await;
+                self.notify_revoked(key);
                 return None;
             }
             return Some(entry.user);
@@ -219,10 +257,10 @@ impl ListenKeyStore {
         self.local_extend(user)
     }
 
-    /// `DELETE /listenKey`: removes the key and returns it so the hub can
-    /// close that key's local sockets.
+    /// `DELETE /listenKey`: removes the key and notifies every product's
+    /// local sockets so they receive `listenKeyExpired` and close.
     pub async fn delete(&self, user: u64) -> Option<String> {
-        if let Some(backend) = &self.backend {
+        let key = if let Some(backend) = &self.backend {
             let key = backend
                 .kv
                 .get(user_index(user))
@@ -240,10 +278,17 @@ impl ListenKeyStore {
                         bytes::Bytes::from(key.clone()),
                     )
                     .await;
-                return Some(key);
+                Some(key)
+            } else {
+                self.local_delete(user)
             }
+        } else {
+            self.local_delete(user)
+        };
+        if let Some(key) = &key {
+            self.notify_revoked(key);
         }
-        self.local_delete(user)
+        key
     }
 
     pub async fn delete_by_key(&self, key: &str) -> bool {
@@ -262,6 +307,7 @@ impl ListenKeyStore {
                 .await;
         }
         self.local_remove(key);
+        self.notify_revoked(key);
         true
     }
 
@@ -394,6 +440,7 @@ impl ListenStoreInner {
 }
 
 /// One outbound instruction for a private socket.
+#[derive(Debug)]
 pub enum WsOut {
     Text(String),
     Close(u16, String),
@@ -493,9 +540,18 @@ impl OptionsWsHub {
 
     pub fn close_key(&self, key: &str, code: u16, reason: &str) {
         let mut inner = self.inner.lock().unwrap_or_else(|p| p.into_inner());
-        for list in inner.by_user.values_mut() {
+        for (user, list) in inner.by_user.iter_mut() {
             list.retain(|connection| {
                 if connection.key == key {
+                    let _ = connection.tx.try_send(WsOut::Text(
+                        json!({
+                            "e": "listenKeyExpired",
+                            "E": now_ms(),
+                            "u": *user,
+                            "reason": reason,
+                        })
+                        .to_string(),
+                    ));
                     let _ = connection
                         .tx
                         .try_send(WsOut::Close(code, reason.to_string()));
@@ -543,6 +599,9 @@ pub struct OptionsPrivateState {
     /// changed sections against this state; a reconnect gets a full
     /// `SNAPSHOT`. This replaces the old periodic full-snapshot task.
     last_overview: Mutex<HashMap<u64, UserOverviewView>>,
+    /// Bounded per-user recent frames for reconnect cursor replay (#63f).
+    replay: Mutex<HashMap<u64, ReplayRing>>,
+    next_frame: AtomicU64,
     max_connections: usize,
 }
 
@@ -590,8 +649,16 @@ impl OptionsPrivateState {
             default_contract,
             risk_levels: Mutex::new(HashMap::new()),
             last_overview: Mutex::new(HashMap::new()),
+            replay: Mutex::new(HashMap::new()),
+            next_frame: AtomicU64::new(1),
             max_connections: max_connections.max(1),
         });
+        {
+            let hub = state.hub.clone();
+            state.listen_keys.on_revoke(Arc::new(move |key| {
+                hub.close_key(key, 1000, "listen key deleted");
+            }));
+        }
         if let Some((client, subject)) = state.listen_keys.revocation_watch() {
             let hub = state.hub.clone();
             tokio::spawn(async move {
@@ -614,6 +681,87 @@ impl OptionsPrivateState {
         state
     }
 
+    fn note_replay_floor(&self, user: u64, seq: u64) {
+        let mut replay = self
+            .replay
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if replay.len() >= REPLAY_USER_LIMIT && !replay.contains_key(&user) {
+            let active: HashSet<u64> = replay
+                .keys()
+                .copied()
+                .filter(|candidate| self.hub.has_user(*candidate))
+                .collect();
+            if let Some(candidate) = replay
+                .keys()
+                .copied()
+                .find(|candidate| !active.contains(candidate))
+            {
+                replay.remove(&candidate);
+            }
+        }
+        let ring = replay.entry(user).or_insert_with(|| ReplayRing {
+            floor_seq: seq,
+            latest_seq: seq,
+            frames: VecDeque::new(),
+        });
+        ring.floor_seq = ring.floor_seq.min(seq);
+        ring.latest_seq = ring.latest_seq.max(seq);
+    }
+
+    fn reset_replay(&self, user: u64, seq: u64) {
+        let mut replay = self
+            .replay
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        replay.insert(
+            user,
+            ReplayRing {
+                floor_seq: seq,
+                latest_seq: seq,
+                frames: VecDeque::new(),
+            },
+        );
+    }
+
+    fn record_replay_frame(&self, user: u64, seq: u64, frame: &str) {
+        let mut replay = self
+            .replay
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let ring = replay.entry(user).or_insert_with(|| ReplayRing {
+            floor_seq: seq,
+            latest_seq: seq,
+            frames: VecDeque::new(),
+        });
+        ring.latest_seq = ring.latest_seq.max(seq);
+        ring.frames.push_back((seq, frame.to_string()));
+        while ring.frames.len() > REPLAY_FRAME_LIMIT {
+            if let Some((dropped_seq, _)) = ring.frames.pop_front() {
+                ring.floor_seq = ring.floor_seq.max(dropped_seq);
+            }
+        }
+    }
+
+    fn replay_frames(&self, user: u64, cursor: u64, snapshot_seq: u64) -> Result<Vec<String>, ()> {
+        let replay = self
+            .replay
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let Some(ring) = replay.get(&user) else {
+            return Err(());
+        };
+        if cursor < ring.floor_seq || cursor > ring.latest_seq {
+            return Err(());
+        }
+        Ok(ring
+            .frames
+            .iter()
+            .filter(|(seq, _)| *seq > cursor && *seq <= snapshot_seq)
+            .map(|(_, frame)| frame.clone())
+            .collect())
+    }
+
     fn risk_level(&self, overview: &UserOverviewView) -> String {
         match overview.risk.as_ref() {
             Some(risk)
@@ -632,6 +780,7 @@ impl OptionsPrivateState {
         user: u64,
         overview: &UserOverviewView,
         mark: &PricerMark,
+        seq: u64,
     ) -> Option<Value> {
         let mut delta = Fixed::ZERO;
         let mut gamma = Fixed::ZERO;
@@ -662,6 +811,7 @@ impl OptionsPrivateState {
             "e": "GREEK_UPDATE",
             "E": now_ms(),
             "u": user,
+            "seq": seq,
             "underlying": self.underlying_code,
             "delta": delta,
             "gamma": gamma,
@@ -897,7 +1047,12 @@ impl OptionsPrivateState {
         Some(Value::Object(patch))
     }
 
-    fn account_update(&self, overview: &UserOverviewView, changed: &HashSet<u32>) -> Value {
+    fn account_update(
+        &self,
+        overview: &UserOverviewView,
+        changed: &HashSet<u32>,
+        seq: u64,
+    ) -> Value {
         let total = overview.account.available + overview.account.held;
         let balances = vec![json!({
             "a": "USD",
@@ -936,6 +1091,8 @@ impl OptionsPrivateState {
             "e": "ACCOUNT_UPDATE",
             "E": now_ms(),
             "T": now_ms(),
+            "u": overview.user,
+            "seq": seq,
             "a": {
                 "m": "ORDER",
                 "B": balances,
@@ -957,6 +1114,7 @@ impl OptionsPrivateState {
         event: &OptionUserEvent,
         overview: &UserOverviewView,
         fetched: &HashMap<u128, OrderView>,
+        seq: u64,
     ) -> Option<Value> {
         let order_id = event.order_id?;
         let view = match overview
@@ -972,7 +1130,8 @@ impl OptionsPrivateState {
         let backend = self.backend_for_contract(event.contract)?;
         let options = backend.options()?;
         let spec: OptionContractSpec = options.contract().await.ok()?;
-        let mut order = order_projection(&view, &spec, backend.as_ref(), None);
+        let mut order =
+            order_projection(&view, &spec, backend.as_ref(), view.client_order_id.clone());
         let state = view.order.state;
         let (execution, status) = match event.kind {
             OptionUserEventKind::Fill => (
@@ -1041,11 +1200,28 @@ impl OptionsPrivateState {
                 })),
             );
             object.insert("T".to_string(), json!(now_ms()));
+            object.insert("seq".to_string(), json!(seq));
         }
+        let intent_id = order
+            .get("intentId")
+            .cloned()
+            .unwrap_or_else(|| json!(order_id.to_string()));
+        let client_order_id = order
+            .get("clientOrderId")
+            .cloned()
+            .unwrap_or_else(|| json!(String::new()));
+        let event_id = fill
+            .map(|fill| format!("{}:{}", fill.event_id.log_index, fill.event_id.ordinal))
+            .unwrap_or_else(|| format!("seq:{seq}"));
         Some(json!({
             "e": "ORDER_TRADE_UPDATE",
             "E": now_ms(),
             "T": now_ms(),
+            "u": event.user,
+            "seq": seq,
+            "clientOrderId": client_order_id,
+            "intentId": intent_id,
+            "eventId": event_id,
             "o": order,
         }))
     }
@@ -1151,9 +1327,16 @@ async fn dispatch_batch(
     events: Vec<OptionUserEvent>,
     seq: u64,
 ) {
+    let replay_users: HashSet<u64> = state
+        .replay
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .keys()
+        .copied()
+        .collect();
     let mut by_user: HashMap<u64, Vec<OptionUserEvent>> = HashMap::new();
     for event in events {
-        if state.hub.has_user(event.user) {
+        if state.hub.has_user(event.user) || replay_users.contains(&event.user) {
             by_user.entry(event.user).or_default().push(event);
         }
     }
@@ -1302,8 +1485,9 @@ async fn dispatch_batch(
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .insert(user, overview.clone());
+        state.note_replay_floor(user, seq);
         if let Some(frame) = frame {
-            state.hub.send(user, WsOut::Text(frame.to_string()));
+            send_user_frame(state, user, seq, frame.to_string());
         }
 
         let changed_contracts: HashSet<u32> = events.iter().map(|event| event.contract).collect();
@@ -1314,24 +1498,24 @@ async fn dispatch_batch(
                     OptionUserEventKind::OrderChanged | OptionUserEventKind::Fill
                 )
                 && let Some(message) = state
-                    .order_trade_update(event, &overview, &fetched_orders)
+                    .order_trade_update(event, &overview, &fetched_orders, seq)
                     .await
             {
-                state.hub.send(user, WsOut::Text(message.to_string()));
+                send_user_frame(state, user, seq, message.to_string());
             }
         }
-        state.hub.send(
+        send_user_frame(
+            state,
             user,
-            WsOut::Text(
-                state
-                    .account_update(&overview, &changed_contracts)
-                    .to_string(),
-            ),
+            seq,
+            state
+                .account_update(&overview, &changed_contracts, seq)
+                .to_string(),
         );
         if let Some(mark) = &mark
-            && let Some(update) = state.greek_update(user, &overview, mark)
+            && let Some(update) = state.greek_update(user, &overview, mark, seq)
         {
-            state.hub.send(user, WsOut::Text(update.to_string()));
+            send_user_frame(state, user, seq, update.to_string());
         }
         let level = state.risk_level(&overview);
         let changed = {
@@ -1348,37 +1532,60 @@ async fn dispatch_batch(
         };
         if changed {
             let risk = overview.risk.as_ref();
-            state.hub.send(
+            send_user_frame(
+                state,
                 user,
-                WsOut::Text(
-                    json!({
-                        "e": "RISK_LEVEL_CHANGE",
-                        "E": now_ms(),
-                        "u": user,
-                        "level": level,
-                        "health": risk.map_or(Fixed::ZERO, |risk| risk.health),
-                        "marginEquity": risk.map_or(Fixed::ZERO, |risk| risk.margin_equity),
-                        "initialMargin": risk.map_or(Fixed::ZERO, |risk| risk.initial_margin),
-                        "maintenanceMargin": risk.map_or(Fixed::ZERO, |risk| risk.maintenance_margin),
-                        "closeOnly": risk.is_some_and(|risk| risk.close_only),
-                    })
-                    .to_string(),
-                ),
+                seq,
+                json!({
+                    "e": "RISK_LEVEL_CHANGE",
+                    "E": now_ms(),
+                    "u": user,
+                    "seq": seq,
+                    "level": level,
+                    "health": risk.map_or(Fixed::ZERO, |risk| risk.health),
+                    "marginEquity": risk.map_or(Fixed::ZERO, |risk| risk.margin_equity),
+                    "initialMargin": risk.map_or(Fixed::ZERO, |risk| risk.initial_margin),
+                    "maintenanceMargin": risk.map_or(Fixed::ZERO, |risk| risk.maintenance_margin),
+                    "closeOnly": risk.is_some_and(|risk| risk.close_only),
+                })
+                .to_string(),
             );
         }
     }
+}
+
+fn frame_fid(frame: &str) -> Option<u64> {
+    serde_json::from_str::<Value>(frame)
+        .ok()
+        .and_then(|value| value.get("fid").and_then(Value::as_u64))
+}
+
+impl OptionsPrivateState {
+    fn send_user_frame(&self, user: u64, seq: u64, frame: String) {
+        let fid = self.next_frame.fetch_add(1, Ordering::Relaxed);
+        let text = match serde_json::from_str::<Value>(&frame) {
+            Ok(mut value) => {
+                if let Some(object) = value.as_object_mut() {
+                    object.insert("seq".to_string(), json!(seq));
+                    object.insert("fid".to_string(), json!(fid));
+                }
+                serde_json::to_string(&value).unwrap_or(frame)
+            }
+            Err(_) => frame,
+        };
+        self.record_replay_frame(user, seq, &text);
+        self.hub.send(user, WsOut::Text(text));
+    }
+}
+
+fn send_user_frame(state: &OptionsPrivateState, user: u64, seq: u64, frame: String) {
+    state.send_user_frame(user, seq, frame);
 }
 
 fn now_ms() -> u64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |value| value.as_millis() as u64)
-}
-
-#[derive(Deserialize)]
-pub struct StreamQuery {
-    #[serde(rename = "listenKey")]
-    pub listen_key: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -1403,59 +1610,65 @@ pub(crate) fn same_origin(request: &HttpRequest) -> bool {
     matchengine_service::origin_matches_host(origin, request.connection_info().host())
 }
 
-#[get("/private/stream")]
-pub async fn private_stream(
-    request: HttpRequest,
-    body: web::Payload,
-    state: web::Data<OptionsPrivateState>,
-    limiter: web::Data<PrivateSocketLimiter>,
-    query: web::Query<StreamQuery>,
-) -> Result<HttpResponse, actix_web::Error> {
-    private_stream_inner(request, body, state, limiter, query.listen_key.clone()).await
-}
-
-/// Native `/ws/<listenKey>` alias used by clients that already hold a key.
-#[get("/ws/{listenKey}")]
-pub async fn private_stream_alias(
-    request: HttpRequest,
-    body: web::Payload,
-    state: web::Data<OptionsPrivateState>,
-    limiter: web::Data<PrivateSocketLimiter>,
-    path: web::Path<String>,
-) -> Result<HttpResponse, actix_web::Error> {
-    private_stream_inner(request, body, state, limiter, Some(path.into_inner())).await
-}
-
-async fn private_stream_inner(
+/// Shared options private stream worker used by both product aliases
+/// (`/private/stream` and `/demo/api/private/stream?target=<option>`).
+pub(crate) async fn serve_options_stream(
     request: HttpRequest,
     body: web::Payload,
     state: web::Data<OptionsPrivateState>,
     limiter: web::Data<PrivateSocketLimiter>,
     listen_key: Option<String>,
+    after_seq: Option<u64>,
 ) -> Result<HttpResponse, actix_web::Error> {
     if !same_origin(&request) {
-        return Ok(HttpResponse::Forbidden().json(json!({"error": "cross-origin socket"})));
+        return Ok(crate::error::simple_error_response(
+            actix_web::http::StatusCode::FORBIDDEN,
+            -1000,
+            "forbidden",
+            "cross-origin socket",
+        ));
     }
     let Some(key) = listen_key else {
-        return Ok(HttpResponse::BadRequest().json(json!({"error": "listenKey is required"})));
+        return Ok(crate::error::simple_error_response(
+            actix_web::http::StatusCode::BAD_REQUEST,
+            -1100,
+            "bad_request",
+            "listenKey is required",
+        ));
     };
     let Some(user) = state.listen_keys.validate(&key).await else {
-        return Ok(HttpResponse::Unauthorized().json(json!({"error": "invalid listen key"})));
+        return Ok(crate::error::simple_error_response(
+            actix_web::http::StatusCode::UNAUTHORIZED,
+            -1125,
+            "invalid_listen_key",
+            "invalid listen key",
+        ));
     };
     if state.hub.connection_count() >= state.max_connections {
-        return Ok(HttpResponse::ServiceUnavailable()
-            .json(json!({"error": "private stream connection limit reached"})));
+        return Ok(crate::error::simple_error_response(
+            actix_web::http::StatusCode::SERVICE_UNAVAILABLE,
+            -1001,
+            "unavailable",
+            "private stream connection limit reached",
+        ));
     }
     let lease = match limiter.acquire(user) {
         Ok(lease) => lease,
         Err(LimitReject::PerUser) => {
-            return Ok(HttpResponse::TooManyRequests()
-                .insert_header(("Retry-After", "1"))
-                .json(json!({"error": "per-user private stream connection limit reached"})));
+            return Ok(crate::error::simple_error_response(
+                actix_web::http::StatusCode::TOO_MANY_REQUESTS,
+                -1003,
+                "admission",
+                "per-user private stream connection limit reached",
+            ));
         }
         Err(LimitReject::Global) => {
-            return Ok(HttpResponse::ServiceUnavailable()
-                .json(json!({"error": "private stream connection limit reached"})));
+            return Ok(crate::error::simple_error_response(
+                actix_web::http::StatusCode::SERVICE_UNAVAILABLE,
+                -1001,
+                "unavailable",
+                "private stream connection limit reached",
+            ));
         }
     };
     let (response, mut session, mut stream) = actix_ws::handle(&request, body)?;
@@ -1465,9 +1678,51 @@ async fn private_stream_inner(
     let worker_key = key.clone();
     actix_web::rt::spawn(async move {
         let _lease = lease;
+        let mut seen_fids: HashSet<u64> = HashSet::new();
         if let Some(overview) = worker.overview(user).await {
+            let snapshot_seq = overview.seq;
             worker.remember_overview(user, &overview);
-            let _ = session.text(worker.snapshot(&overview).to_string()).await;
+            let mut resync = false;
+            let mut replay = Vec::new();
+            if let Some(cursor) = after_seq {
+                match worker.replay_frames(user, cursor, snapshot_seq) {
+                    Ok(frames) => replay = frames,
+                    Err(()) => {
+                        resync = true;
+                        worker.reset_replay(user, snapshot_seq);
+                    }
+                }
+            }
+            worker.note_replay_floor(user, snapshot_seq);
+            if resync {
+                let _ = session
+                    .text(
+                        json!({
+                            "e": "RESYNC",
+                            "E": now_ms(),
+                            "u": user,
+                            "seq": snapshot_seq,
+                            "reason": "cursor_out_of_range",
+                        })
+                        .to_string(),
+                    )
+                    .await;
+            }
+            let mut failed = false;
+            for frame in replay {
+                if let Some(fid) = frame_fid(&frame)
+                    && !seen_fids.insert(fid)
+                {
+                    continue;
+                }
+                if session.text(frame).await.is_err() {
+                    failed = true;
+                    break;
+                }
+            }
+            if !failed {
+                let _ = session.text(worker.snapshot(&overview).to_string()).await;
+            }
         }
         let mut ping = tokio::time::interval(Duration::from_secs(180));
         let mut expiry = tokio::time::interval(Duration::from_secs(60));
@@ -1486,6 +1741,11 @@ async fn private_stream_inner(
                 },
                 outbound = rx.recv() => match outbound {
                     Some(WsOut::Text(text)) => {
+                        if let Some(fid) = frame_fid(&text)
+                            && !seen_fids.insert(fid)
+                        {
+                            continue;
+                        }
                         if session.text(text).await.is_err() {
                             break;
                         }
@@ -1513,7 +1773,13 @@ async fn private_stream_inner(
                     if worker.listen_keys.validate(&worker_key).await.is_none() {
                         let _ = session
                             .text(
-                                json!({"e": "listenKeyExpired", "E": now_ms()}).to_string(),
+                                json!({
+                                    "e": "listenKeyExpired",
+                                    "E": now_ms(),
+                                    "u": user,
+                                    "reason": "listen key expired",
+                                })
+                                .to_string(),
                             )
                             .await;
                         let _ = session.close(None).await;
@@ -1535,7 +1801,12 @@ pub async fn create_native_key(
     body: web::Json<CreateKeyBody>,
 ) -> HttpResponse {
     if body.user_id == 0 {
-        return HttpResponse::BadRequest().json(json!({"error": "userId is required"}));
+        return crate::error::simple_error_response(
+            actix_web::http::StatusCode::BAD_REQUEST,
+            -1100,
+            "bad_request",
+            "userId is required",
+        );
     }
     HttpResponse::Ok().json(json!({"listenKey": state.listen_keys.create(body.user_id).await}))
 }
@@ -1549,7 +1820,12 @@ pub async fn keepalive_native_key(
         Some(user) if user != 0 => {
             HttpResponse::Ok().json(json!({"listenKey": state.listen_keys.keepalive(user).await}))
         }
-        _ => HttpResponse::BadRequest().json(json!({"error": "userId is required"})),
+        _ => crate::error::simple_error_response(
+            actix_web::http::StatusCode::BAD_REQUEST,
+            -1100,
+            "bad_request",
+            "userId is required",
+        ),
     }
 }
 
@@ -1683,6 +1959,7 @@ mod tests {
                 submit: OutboxState::Done,
                 cancel: (order_state == OrderState::Cancelled).then_some(OutboxState::Done),
                 amend: None,
+                client_order_id: None,
             }],
             transfers: Vec::new(),
             settlements: Vec::new(),
@@ -1733,11 +2010,113 @@ mod tests {
         hub.send(7, WsOut::Text("one".to_string()));
         assert!(matches!(rx.recv().await, Some(WsOut::Text(text)) if text == "one"));
         hub.close_key("key-a", 1012, "resync");
+        let expired = match rx.recv().await {
+            Some(WsOut::Text(text)) => text,
+            other => panic!("expected listenKeyExpired text, got {other:?}"),
+        };
+        let expired: Value = serde_json::from_str(&expired).unwrap();
+        assert_eq!(expired["e"], "listenKeyExpired");
+        assert_eq!(expired["u"], 7);
         assert!(matches!(
             rx.recv().await,
             Some(WsOut::Close(1012, reason)) if reason == "resync"
         ));
         assert!(!hub.has_user(7));
         hub.unregister(7, id);
+    }
+
+    fn dummy_app() -> web::Data<DemoApp> {
+        use crate::freeze::Product;
+        use crate::state::TargetSpec;
+        web::Data::new(DemoApp::new(vec![TargetSpec {
+            id: "test".to_string(),
+            label: "Test".to_string(),
+            engine: "127.0.0.1:1".to_string(),
+            engine_id: 1,
+            product: Product::Spot,
+            phase: "trading".to_string(),
+            chain_revision: 0,
+            group: String::new(),
+            engine_members: Vec::new(),
+            ledger_addr: None,
+            ledger_target: None,
+            order_entry: None,
+            perp_ledger_addr: None,
+            perp_instrument: None,
+            perp_target: None,
+            perp_mark_addr: None,
+            options_ledger_addr: None,
+            options_contract: None,
+            options_target: None,
+            options_pricer_addr: None,
+            market_data_addr: None,
+            market_data_symbol: None,
+            options_underlying: None,
+            options_expiry_ts: None,
+            options_strike: None,
+            options_right: None,
+            options_multiplier: None,
+            options_last_trade_ts: None,
+            options_settlement_ts: None,
+            options_cutoff_time: None,
+            price_decimals: None,
+            price_tick: None,
+            quantity_decimals: None,
+            quantity_step: None,
+            quote_decimals: None,
+        }]))
+    }
+
+    #[tokio::test]
+    async fn replay_ring_replays_after_cursor_and_resyncs_out_of_range() {
+        let state = OptionsPrivateState {
+            app: dummy_app(),
+            listen_keys: Arc::new(ListenKeyStore::new()),
+            hub: Arc::new(OptionsWsHub::new()),
+            ledger: None,
+            pricer: None,
+            underlying_id: 0,
+            underlying_code: "QQQ".to_string(),
+            default_contract: 0,
+            risk_levels: Mutex::new(HashMap::new()),
+            last_overview: Mutex::new(HashMap::new()),
+            replay: Mutex::new(HashMap::new()),
+            next_frame: AtomicU64::new(1),
+            max_connections: 8,
+        };
+        state.note_replay_floor(7, 10);
+        let (id, mut rx) = state.hub.register(7, "key".to_string());
+        state.send_user_frame(7, 11, json!({"e": "ORDER_TRADE_UPDATE"}).to_string());
+        state.send_user_frame(7, 11, json!({"e": "ACCOUNT_UPDATE"}).to_string());
+        state.send_user_frame(7, 12, json!({"e": "OVERVIEW_PATCH"}).to_string());
+
+        // Every emitted frame carries seq/fid; two frames in one batch keep
+        // distinct fids even when seq matches.
+        let mut fids = Vec::new();
+        for expected_seq in [11, 11, 12] {
+            let WsOut::Text(text) = rx.recv().await.unwrap() else {
+                panic!("expected frame text");
+            };
+            let value: Value = serde_json::from_str(&text).unwrap();
+            assert_eq!(value["seq"], expected_seq);
+            fids.push(value["fid"].as_u64().unwrap());
+        }
+        fids.sort_unstable();
+        fids.dedup();
+        assert_eq!(fids.len(), 3);
+
+        // Reconnect cursor 10 replays the whole window once; cursor 11 only
+        // replays batches after 11; a cursor below the retained floor resyncs.
+        let replay = state.replay_frames(7, 10, 12).unwrap();
+        assert_eq!(replay.len(), 3);
+        assert_eq!(state.replay_frames(7, 11, 12).unwrap().len(), 1);
+        assert_eq!(state.replay_frames(7, 12, 12).unwrap().len(), 0);
+        assert!(state.replay_frames(7, 9, 12).is_err());
+        assert!(state.replay_frames(7, 13, 13).is_err());
+
+        state.reset_replay(7, 20);
+        assert!(state.replay_frames(7, 10, 20).is_err());
+        assert_eq!(state.replay_frames(7, 20, 20).unwrap().len(), 0);
+        state.hub.unregister(7, id);
     }
 }

@@ -83,7 +83,7 @@ below were landed as **#53f** (P2) on 2026-12-15.
 **Resolution (2026-12-15):** all six consumer gaps below were fixed by **#53f** (see
 `TODO.md` History): expiry-scoped option registration families, the deployment slot in
 `spot_feed`, real supervisor `engine_members` in BFF targets, one BFF/terminal risk-phase set
-with the compact `GET /demo/api/target-phases` refresh, explicit reserved-field documentation,
+with the Binance-style `exchangeInfo` catalog refresh, explicit reserved-field documentation,
 and `contract_hash` as the projection's terms-change gate. No product service watches
 `livecontracts` directly; the direct-etcd B5 service remains deferred (#53e).
 

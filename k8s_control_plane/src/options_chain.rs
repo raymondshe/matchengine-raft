@@ -20,6 +20,7 @@ use crate::model::OptionExpirySpec;
 use crate::model::OptionLedgerService;
 use crate::model::OptionSeries;
 use crate::model::OptionSeriesSpec;
+use crate::model::Phase;
 use crate::model::Placement;
 use crate::model::RouteSpec;
 use crate::model::RouteState;
@@ -29,6 +30,7 @@ use crate::model::SymbolRoute;
 use crate::model::SymbolShard;
 use crate::model::TradingSymbol;
 use crate::model::TradingSymbolSpec;
+use crate::model::option_expiry_phase;
 use crate::options_plan;
 use crate::options_plan::ChainPlan;
 use crate::options_plan::PlanContext;
@@ -96,6 +98,13 @@ pub fn materialize(
         })
         .collect();
     let existing_series: BTreeSet<String> = catalog.option_series.keys().cloned().collect();
+    // Reapplying the checked-in OptionLedgerService manifest replaces its
+    // operator-maintained `spec.contracts` with only the static bindings.
+    // Recover generated bindings from the live OptionSeries/TradingSymbol CRs
+    // so the planner still freezes already-created dates instead of shifting
+    // their ladder/contract ids and failing immutable-term validation.
+    let recovered_bindings = recover_generated_bindings(catalog, service, now_ms);
+    let bindings_recovered = recovered_bindings != service.spec.contracts;
     // In per-expiry mode each date gets its own shard, so the planner's
     // single-shard capacity/slot context would be wrong. Allocate per shard
     // below after the date list and the shard templates are known.
@@ -114,7 +123,7 @@ pub fn materialize(
             now_ms,
             underlying: &listing.underlying,
             anchor,
-            bindings: &service.spec.contracts,
+            bindings: &recovered_bindings,
             existing_series: &existing_series,
             shard_capacity,
             http_base_port,
@@ -140,8 +149,8 @@ pub fn materialize(
     let mut shards = Vec::new();
     let mut deployments = Vec::new();
     let mut routes = Vec::new();
-    let mut bindings = service.spec.contracts.clone();
-    let mut changed = false;
+    let mut bindings = recovered_bindings;
+    let mut changed = bindings_recovered;
     let mut per_expiry_index = 0u16;
 
     for planned_expiry in &plan.expiries {
@@ -513,6 +522,70 @@ pub fn materialize(
     })
 }
 
+/// Restore generated bindings that are present as live `OptionSeries` and
+/// `TradingSymbol` CRs but missing from `service.spec.contracts` (for example
+/// after a declarative manifest re-apply reset the binding union).
+fn recover_generated_bindings(
+    catalog: &Catalog,
+    service: &OptionLedgerService,
+    now_ms: u64,
+) -> Vec<OptionContractBinding> {
+    let mut bindings = service.spec.contracts.clone();
+    let Some(listing) = service.spec.listing.as_ref() else {
+        return bindings;
+    };
+    let mut inferred = Vec::new();
+    for series in catalog.option_series.values() {
+        if series.spec.underlying != listing.underlying {
+            continue;
+        }
+        let Some(symbol) = catalog.symbols.get(&series.spec.symbol) else {
+            continue;
+        };
+        // Generated chain symbols are owned by this OptionLedgerService;
+        // static manifest contracts have their own bindings already.
+        if symbol.spec.owner != service.name {
+            continue;
+        }
+        let Some(expiry) = catalog.option_expiry(&series.spec.expiry) else {
+            continue;
+        };
+        let (phase, _) = option_expiry_phase(&expiry.spec, now_ms);
+        if matches!(phase, Phase::Delisted | Phase::Settled) {
+            continue;
+        }
+        let active_deployment = catalog.deployments.values().any(|deployment| {
+            deployment.spec.symbol_ref == series.name
+                && deployment.spec.desired_state != DeploymentState::Disabled
+        });
+        if !active_deployment {
+            continue;
+        }
+        let contract = symbol.spec.symbol_id;
+        let target = u64::from(contract);
+        if bindings.iter().any(|binding| {
+            binding.series == series.name
+                || binding.contract == contract
+                || binding.target == target
+        }) || inferred.iter().any(|binding: &OptionContractBinding| {
+            binding.series == series.name
+                || binding.contract == contract
+                || binding.target == target
+        }) {
+            continue;
+        }
+        inferred.push(OptionContractBinding {
+            contract,
+            target,
+            series: series.name.clone(),
+            // Generated daily bindings use the supervisor leader hint 0.
+            engine_id: 0,
+        });
+    }
+    bindings.extend(inferred);
+    bindings
+}
+
 fn service_namespace(catalog: &Catalog, service: &OptionLedgerService) -> String {
     if !service.namespace.is_empty() {
         return service.namespace.clone();
@@ -772,6 +845,50 @@ mod tests {
         assert!(second.series.is_empty());
         assert!(second.deployments.is_empty());
         assert_eq!(second.bindings, first.bindings);
+    }
+
+    #[test]
+    fn recovers_generated_bindings_after_binding_list_is_reset() {
+        let service = service();
+        let first = materialize(&test_catalog(), &service, now(), Some("650")).unwrap();
+        let mut catalog = test_catalog();
+        for expiry in &first.expiries {
+            catalog
+                .option_expiries
+                .insert(expiry.name.clone(), expiry.clone());
+        }
+        for series in &first.series {
+            catalog
+                .option_series
+                .insert(series.name.clone(), series.clone());
+        }
+        for symbol in &first.symbols {
+            catalog.symbols.insert(symbol.name.clone(), symbol.clone());
+        }
+        for deployment in &first.deployments {
+            catalog
+                .deployments
+                .insert(deployment.name.clone(), deployment.clone());
+        }
+        for route in &first.routes {
+            catalog.routes.insert(route.name.clone(), route.clone());
+        }
+        // Simulate a declarative manifest re-apply resetting spec.contracts to
+        // the static bindings while the generated CRs still run.
+        let mut reset = service.clone();
+        reset.spec.contracts.clear();
+        let recovered = materialize(&catalog, &reset, now(), Some("650")).unwrap();
+        assert!(recovered.changed);
+        assert!(recovered.expiries.is_empty());
+        assert!(recovered.series.is_empty());
+        assert!(recovered.symbols.is_empty());
+        assert_eq!(recovered.bindings, first.bindings);
+
+        let mut restored = reset;
+        restored.spec.contracts = recovered.bindings.clone();
+        let again = materialize(&catalog, &restored, now(), Some("650")).unwrap();
+        assert!(!again.changed);
+        assert_eq!(again.bindings, recovered.bindings);
     }
 
     #[test]

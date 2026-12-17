@@ -57,6 +57,7 @@ use crate::types::MarginMode;
 use crate::types::OptionAccountRisk;
 use crate::types::OptionCommand;
 use crate::types::OptionContractSpec;
+use crate::types::OptionFillRecord;
 use crate::types::OptionMarginQuote;
 use crate::types::OptionMark;
 use crate::types::OptionPositionPage;
@@ -751,6 +752,100 @@ impl OptionLedgerClient {
         serde_json::from_value(value).map_err(|error| ClientError::Decode(format!("{error:?}")))
     }
 
+    /// Newest-first cursor page over one user's orders. `before_seq` is the
+    /// exclusive `created_seq` upper bound from the previous page's last row.
+    pub async fn orders_before(
+        &self,
+        user: UserId,
+        open_only: bool,
+        before_seq: u64,
+        limit: usize,
+    ) -> Result<Vec<OrderView>, ClientError> {
+        let key = if open_only {
+            format!("open_orders_before:{user}:{before_seq}:{limit}")
+        } else {
+            format!("orders_before:{user}:{before_seq}:{limit}")
+        };
+        let value = self.read_json(&key).await?;
+        serde_json::from_value(value).map_err(|error| ClientError::Decode(format!("{error:?}")))
+    }
+
+    /// Scoped newest-first order page for one user, contract set, side and
+    /// exclusive `created_seq` cursor (#63d).
+    #[allow(clippy::too_many_arguments)]
+    pub async fn orders_filtered(
+        &self,
+        user: UserId,
+        open_only: bool,
+        contracts: Option<&[ContractId]>,
+        side: Option<OrderSide>,
+        before_seq: u64,
+        limit: usize,
+    ) -> Result<Vec<OrderView>, ClientError> {
+        let contracts = match contracts {
+            Some(contracts) if !contracts.is_empty() => contracts
+                .iter()
+                .map(u32::to_string)
+                .collect::<Vec<_>>()
+                .join(","),
+            _ => "*".to_string(),
+        };
+        let side = match side {
+            Some(OrderSide::Buy) => "buy",
+            Some(OrderSide::Sell) => "sell",
+            None => "all",
+        };
+        let key = format!(
+            "orders_filtered:{user}:{}:{side}:{contracts}:{before_seq}:{}",
+            u8::from(open_only),
+            limit.clamp(1, 512)
+        );
+        let value = self.read_json(&key).await?;
+        serde_json::from_value(value).map_err(|error| ClientError::Decode(format!("{error:?}")))
+    }
+
+    /// Underlying-wide account/positions/aggregate margin snapshot (#63d).
+    pub async fn account_underlying(
+        &self,
+        user: UserId,
+        underlying: UnderlyingId,
+    ) -> Result<Option<crate::types::OptionUnderlyingAccountView>, ClientError> {
+        let value = self
+            .read_json(&format!("account_underlying:{user}:{underlying}"))
+            .await?;
+        if value.is_null() {
+            return Ok(None);
+        }
+        serde_json::from_value(value)
+            .map(Some)
+            .map_err(|error| ClientError::Decode(format!("{error:?}")))
+    }
+
+    /// Replicated fill history for one user and contract. Optional filters
+    /// are omitted with `None`; `from_id` is an inclusive public trade id.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn fills(
+        &self,
+        user: UserId,
+        contract: ContractId,
+        order_id: Option<OrderId>,
+        from_id: Option<u64>,
+        start_time: Option<u64>,
+        end_time: Option<u64>,
+        limit: usize,
+    ) -> Result<Vec<OptionFillRecord>, ClientError> {
+        let key = format!(
+            "fills:{user}:{contract}:{}:{}:{}:{}:{}",
+            order_id.unwrap_or(0),
+            from_id.unwrap_or(0),
+            start_time.unwrap_or(0),
+            end_time.unwrap_or(0),
+            limit.clamp(1, 1_000)
+        );
+        let value = self.read_json(&key).await?;
+        serde_json::from_value(value).map_err(|error| ClientError::Decode(format!("{error:?}")))
+    }
+
     pub async fn pending_outbox(&self, limit: usize) -> Result<Vec<OutboxRecord>, ClientError> {
         let response = self
             .with_leader(|mut client| {
@@ -1256,6 +1351,24 @@ impl OptionLedgerClient {
         let value = self.read_json(&format!("bridges:{state}:{limit}")).await?;
         let views: Vec<BridgeTransferView> = serde_json::from_value(value)
             .map_err(|error| ClientError::Decode(format!("{error:?}")))?;
+        views
+            .into_iter()
+            .map(BridgeTransferView::into_transfer)
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|error| ClientError::Decode(format!("{error:?}")))
+    }
+
+    /// Newest-first collateral bridge transfers for one user.
+    pub async fn bridge_transfers_for_user(
+        &self,
+        user: UserId,
+        limit: usize,
+    ) -> Result<Vec<BridgeTransfer>, ClientError> {
+        let value = self
+            .read_json(&format!("bridges:user:{user}:{}", limit.clamp(1, 4096)))
+            .await?;
+        let views: Vec<BridgeTransferView> = serde_json::from_value(value)
+            .map_err(|error| ClientError::Decode(error.to_string()))?;
         views
             .into_iter()
             .map(BridgeTransferView::into_transfer)

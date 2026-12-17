@@ -667,6 +667,57 @@ impl LedgerApi for LedgerApiService {
                     .map_err(|_| Status::invalid_argument("invalid target"))?;
                 serde_json::json!(self.state_machine.target_status(target).await)
             }
+            ["orders", user, limit] | ["history_orders", user, limit] => {
+                let user = user
+                    .parse::<u64>()
+                    .map_err(|_| Status::invalid_argument("invalid user"))?;
+                let limit = limit
+                    .parse::<usize>()
+                    .map_err(|_| Status::invalid_argument("invalid limit"))?
+                    .clamp(1, 1_000);
+                let rows: Vec<crate::types::OrderViewJson> = self
+                    .state_machine
+                    .orders_for_user_before(user, u64::MAX, limit)
+                    .await
+                    .iter()
+                    .map(crate::types::OrderViewJson::from)
+                    .collect();
+                serde_json::json!(rows)
+            }
+            ["orders_before", user, before, limit] => {
+                let user = user
+                    .parse::<u64>()
+                    .map_err(|_| Status::invalid_argument("invalid user"))?;
+                let before = before
+                    .parse::<u64>()
+                    .map_err(|_| Status::invalid_argument("invalid cursor"))?;
+                let limit = limit
+                    .parse::<usize>()
+                    .map_err(|_| Status::invalid_argument("invalid limit"))?
+                    .clamp(1, 1_000);
+                let rows: Vec<crate::types::OrderViewJson> = self
+                    .state_machine
+                    .orders_for_user_before(user, before, limit)
+                    .await
+                    .iter()
+                    .map(crate::types::OrderViewJson::from)
+                    .collect();
+                serde_json::json!(rows)
+            }
+            ["order_by_client_key", user, client_key] => {
+                let user = user
+                    .parse::<u64>()
+                    .map_err(|_| Status::invalid_argument("invalid user"))?;
+                let client_key = client_key
+                    .parse::<u128>()
+                    .map_err(|_| Status::invalid_argument("invalid client key"))?;
+                let view = self
+                    .state_machine
+                    .order_by_client_key(user, client_key)
+                    .await
+                    .map(|view| crate::types::OrderViewJson::from(&view));
+                serde_json::json!(view)
+            }
             ["binding", target, sequence] => {
                 let target = target
                     .parse::<TargetId>()

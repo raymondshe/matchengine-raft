@@ -224,11 +224,16 @@ Static `--symbol` remains the compatible bare-metal/bootstrap path; in
 Kubernetes with `discovery.k8s`, the rendered service is registration-only
 (no static `--symbol` args), so spot/perp and option symbols all arrive
 through `MarketDataRegistration` and a new contract needs no market-data
-rollout (#53b). Registrations also carry additive `price_decimals`/`price_tick`
-and `quantity_decimals`/`quantity_step` from `TradingSymbol`/`OptionSeries`;
-`/info` exposes them per symbol so charting, order-book size and tape clients
-can render with the engine's advertised precision (the market-data wire and
-TDengine history themselves carry exact decimal strings). An option
+rollout (#53b). Registrations also carry additive `price_decimals`/`price_tick`,
+`quantity_decimals`/`quantity_step`/`quote_decimals` and identity metadata
+(`target_id`, `contract_id`, `market_data_symbol`, `api_symbol`) from
+`TradingSymbol`/`OptionSeries`; `/info` exposes canonical camelCase
+`priceDecimals`/`priceTick`/`quantityDecimals`/`quantityStep`/`quoteDecimals`
+plus the snake_case aliases, flat option terms and `symbol`/`marketDataSymbol`/
+`apiSymbol`/`targetId`/`contractId` per symbol so charting, order-book size,
+tape and maker clients can render with the engine's advertised precision and
+bind the exchange symbol to its feed without using the opaque `symbol_id` (the
+market-data wire and TDengine history themselves carry exact decimal strings). An option
 registration also carries the mutable
 `contract.phase` and `contract.chain_revision` from the operator's
 `LiveContract` group projection (#53c); a close-only/settling re-announcement
@@ -441,6 +446,9 @@ the same deterministic content. Use these signals:
   trade events or seal lag beyond `--history-max-seal-lag-secs`. The response includes the same
   `history` readiness block. A `503` pod must be drained from the load balancer; the other
   replicas keep serving.
+- `GET /info` and `GET /ready` remain service/ops and discovery endpoints. The terminal reads
+  product metadata from the BFF `exchangeInfo` documents and per-symbol readiness from the
+  `/md/ws` `status` frame; it does not poll `/md/info` or `/md/ready`.
 - `GET /metrics` — JSON. The global counters are per-instance; the `symbols.<symbol>` object is
   the replica-comparable state:
   - `ready`, `snapshot_seen`, `source_ready`, `depth_stale`, `source_generation`;
@@ -581,6 +589,8 @@ restarts.
 | `!optionSymbol` | options contract phase event: `e`, `E`, `s`, `ps` (`LISTED`/`TRADING`/`CLOSE_ONLY`/`EXPIRED`/…) |
 | `<symbol>@optionTicker` | options 24 h rolling ticker: `b/B/a/A`, `o/h/l/c`, `v/q`, `n`, `w` |
 | `<underlying>@optionOpenInterest@<exp>` | options open interest: `s`, `expiration`, `sumOpenInterest`, `sumOpenInterestUsd`; sequenced per contract, not conflated |
+| `!miniTicker@arr` | all-market 24 h mini-ticker array (`24hrMiniTicker`: `E`, `s`, `c`, `o`, `h`, `l`, `v`, `q`), refreshed every `--all-market-interval-ms` |
+| `!ticker@arr` | all-market 24 h ticker array (`24hrTicker`: adds `p`, `P`, `w`, `x`, `b/B/a/A`, `O`, `C`, `n`), same cadence |
 | `<symbol>@sweep` | one taker with all fills (engine extension) |
 | `<symbol>@status` | engine watermark, epoch, leader (engine extension) |
 | `<symbol>@lifecycle` | visible order lifecycle, no fees/errors (engine extension; `--no-lifecycle` hides it) |
@@ -617,7 +627,10 @@ through the separate `trades.recent` WebSocket request (default 500, maximum
 This service matches that record shape and order, with a fixed 50-print cache.
 The fast single-symbol `/ws/<symbol>@trade` profile stays live-only, like
 Binance's stream. If a replay and a live print overlap at the subscription
-boundary, deduplicate by `t` (the terminal and test page do).
+boundary, deduplicate by `t` (the terminal and test page do). The aggregated
+`!miniTicker@arr` and `!ticker@arr` streams publish a fresh sorted array of
+every live non-synthetic symbol on the configured cadence and keep the latest
+array for an immediate subscribe-time snapshot.
 
 Subscribe with Binance control messages:
 
@@ -638,7 +651,11 @@ remain internal to the engine.
 Raw URLs (`/ws/<stream>`), combined streams (`/stream?streams=a/b`, wrapped in
 `{"stream":...,"data":...}`), subscribe-time snapshots for `bookTicker`,
 `depth` and `kline`, ping/pong, a 24-hour connection lifetime, a 1024-stream
-cap, a 1024-message FIFO and close code 1013 for slow consumers.
+cap, a 1024-message FIFO and close code 1013 for slow consumers. Every
+`SUBSCRIBE`/`UNSUBSCRIBE`/`LIST_SUBSCRIPTIONS` control frame echoes its request
+`id` (`{"result":null,"id":…}` or `{"result":[...],"id":…}`); errors carry
+`{code,msg,id}` with `0` for unknown/invalid streams and `2` for fast-profile
+symbol mismatch or subscription-limit rejection.
 
 ### Two WebSocket profiles
 
@@ -696,6 +713,19 @@ The Dockerfile installs CMake 3.31 and builds `--features aeron`. The
 `aeron-precompiled` feature remains available for macOS and Linux x86_64.
 
 ## 🧭 Depth synchronization
+
+For REST fallback after a `resync`, the market-data service itself serves
+`GET /api/v3/depth` and `GET /fapi/v1/depth` from the same shadow book and
+`lastUpdateId` boundary as WS snapshots (`503` while depth is stale), and the BFF
+exposes public snapshots that share the same replicated book/event window: `GET /api/v3/depth`, `/api/v3/trades`,
+`/api/v3/historicalTrades`, `/api/v3/aggTrades`, `/api/v3/klines` and
+`/api/v3/ticker/24hr|bookTicker` for spot; `/fapi/v1/depth`, `/fapi/v1/trades`,
+`/fapi/v1/aggTrades`, `/fapi/v1/klines`, `/fapi/v1/ticker/24hr|bookTicker`,
+`/fapi/v1/premiumIndex`, `/fapi/v1/fundingRate` and `/fapi/v1/openInterest` for
+perps; `/eapi/v1/depth`, `/eapi/v1/trades`, `/eapi/v1/historicalTrades` and
+`/eapi/v1/klines` for options. On `resync`, clear the local book, take a REST
+depth snapshot (or wait for the next `depthSnapshot`) and resume with the
+`lastUpdateId`/`U`/`u` rules below.
 
 Depth payloads use a 1-based update id (`market_seq + 1`). A subscribe-time
 `depthSnapshot` carries `lastUpdateId`; clients apply Binance rules: drop
@@ -839,7 +869,8 @@ the chart header):
 | `--aeron-dir` | `AERON_DIR` | media-driver directory; repeat per symbol |
 | `--aeron-embedded-driver` | off | embed one driver per symbol (demos/tests) |
 | `--symbol` | required | `name:id:base:quote`, repeatable (e.g. `eurusd:0:EUR:USD`) |
-| `--bar-intervals-ms` | `1000,60000` | kline intervals (match the engines) |
+| `--bar-intervals-ms` | `1000,60000` | kline intervals (match the engines); `/info` advertises this configured list, and wider intervals such as `300000,900000,3600000` are accepted when enabled on both the engine and service |
+| `--all-market-interval-ms` | `1000` | cadence of the `!miniTicker@arr` / `!ticker@arr` aggregate arrays (`0` disables publication) |
 | `--max-connections` | `256` | per instance |
 | `--max-streams` | `1024` | terminal multi-symbol connection (Binance parity) |
 | `--fast-max-streams` | `32` | fast single-symbol connection |

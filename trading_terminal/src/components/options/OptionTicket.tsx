@@ -18,15 +18,27 @@ import {
   type OptionChainRow,
   type OptionStateView,
   type OptionMark,
+  type OptionOrderView,
 } from "../../lib/options";
 import type { DeskTarget } from "../../lib/types";
+import { useNotifications } from "../../hooks/useNotifications";
+import { humanizeDeskError } from "../../lib/deskErrors";
+import { floorDecimal } from "../../lib/decimal";
 import {
   greek,
+  ivLabel,
+  leverageLabel,
   orderStateLabel,
-  percent,
   ratio,
   usd,
 } from "../../lib/optionFormat";
+import {
+  floorMaxAmount,
+  friendlyTransferError,
+  legStateLabel,
+  transferStateTone,
+  validateTransferAmount,
+} from "../../lib/transfers";
 import {
   displayForOptionContract,
   formatSymbolPrice,
@@ -57,6 +69,7 @@ interface Props {
   contract: OptionContract | null;
   row: OptionChainRow | null;
   state: OptionStateView | null;
+  orders?: OptionOrderView[];
   mark: OptionMark | null;
   userId: number;
   seed: TicketSeed | null;
@@ -64,6 +77,7 @@ interface Props {
   sheetOpen?: boolean;
   onSheetClose?: () => void;
   underlyingPrice: number | null;
+  spotBalance?: string | null;
   onPlaced: () => void;
   onMarginDone?: () => void;
 }
@@ -79,6 +93,7 @@ export function OptionTicket({
   contract,
   row,
   state,
+  orders = [],
   mark,
   userId,
   seed,
@@ -86,9 +101,11 @@ export function OptionTicket({
   sheetOpen,
   onSheetClose,
   underlyingPrice,
+  spotBalance = null,
   onPlaced,
   onMarginDone,
 }: Props) {
+  const { notify } = useNotifications();
   const [side, setSide] = useState<OptionSide>("Buy");
   const [price, setPrice] = useState("");
   const [volume, setVolume] = useState("1");
@@ -103,7 +120,12 @@ export function OptionTicket({
   const [quoteError, setQuoteError] = useState<string | null>(null);
   const [quoting, setQuoting] = useState(false);
   const [submitting, setSubmitting] = useState(false);
-  const [result, setResult] = useState<{ ok: boolean; title: string; text: string } | null>(null);
+  const [result, setResult] = useState<{
+    ok: boolean;
+    title: string;
+    text: string;
+    orderId?: string;
+  } | null>(null);
   const [showMargin, setShowMargin] = useState(false);
   const [seedNote, setSeedNote] = useState<string | null>(null);
   const lastContract = useRef<number | null>(null);
@@ -113,7 +135,6 @@ export function OptionTicket({
   const right = contract?.right ?? (row?.option_side === "PUT" ? "put" : "call");
   const display = displayForOptionContract(contract);
   const multiplier = Number(contract?.multiplier ?? 100);
-  const status = contract?.status;
   const markTs = mark?.underlyingTsMs || mark?.tsMs || row?.tsMs || 0;
   const stale = markTs > 0 && Date.now() - markTs > 5000;
   const account = state?.account ?? null;
@@ -122,11 +143,11 @@ export function OptionTicket({
   const closeOnly = risk?.close_only === true;
   // The BFF target carries the family/lifecycle phase from the LiveContract
   // projection. Treat expired/settling/delisted like close-only so a stale
-  // per-contract read cannot enable new risk.
+  // per-contract read cannot enable new risk; the badge uses the same source.
+  const lifecyclePhase = target?.phase?.trim().toLowerCase() ?? "";
   const lifecycleClosed =
-    target?.phase !== undefined &&
-    target.phase.trim() !== "" &&
-    !riskPhaseAllowed(target.phase);
+    lifecyclePhase !== "" && !riskPhaseAllowed(lifecyclePhase);
+  const status = lifecycleClosed ? lifecyclePhase : contract?.status ?? "";
   const maxLeverage = Math.max(1, contract?.maxLeverage ?? 5);
   const minOrder = Number(contract?.minOrder ?? 1);
   const maxOrder = Number(contract?.maxOrder ?? 1_000_000);
@@ -267,7 +288,7 @@ export function OptionTicket({
           if (generation !== quoteGeneration.current) return;
           setQuote(null);
           setQuoteFetchedAt(null);
-          setQuoteError(error instanceof Error ? error.message : String(error));
+          setQuoteError(humanizeDeskError(error));
         })
         .finally(() => {
           if (generation === quoteGeneration.current) setQuoting(false);
@@ -421,6 +442,10 @@ export function OptionTicket({
       let finalState = response.state;
       let engineSequence = response.engine_sequence;
       const orderId = response.order_id || response.intent_id;
+      // Refresh the ledger-wide overview as soon as the ledger accepts the
+      // order so the account/margin record appears without waiting for the
+      // intent bind (and again after the terminal state below).
+      onPlaced();
       for (let attempt = 0; attempt < 40; attempt += 1) {
         if (!finalState.startsWith("pending")) break;
         await new Promise((resolve) => setTimeout(resolve, 250));
@@ -438,30 +463,85 @@ export function OptionTicket({
         engineSequence !== null && engineSequence !== undefined
           ? `engine sequence ${engineSequence}`
           : response.message;
-      setResult({
+      const nextResult = {
         ok: !rejected,
         title: `${orderStateLabel(finalState)} · ${orderId}`,
         text: retried ? `${detail} · ${STALE_RISK_RETRIED_COPY}` : detail,
+        orderId,
+      };
+      setResult(nextResult);
+      notify({
+        kind: rejected ? "rejected" : "system",
+        tone: rejected ? "bad" : "good",
+        title: rejected ? "Options order rejected" : "Options order submitted",
+        message: `${side} ${volume} ${right.toUpperCase()} ${target.id} · ${orderStateLabel(finalState)}`,
+        symbol: target.id,
+        orderId: orderId,
+        side,
+        price: snappedPrice,
+        qty: volume,
       });
       setSeedNote(null);
       onPlaced();
     } catch (error) {
+      const message = humanizeDeskError(error);
       setResult({
         ok: false,
         title: "Order rejected",
-        text: error instanceof Error ? error.message : String(error),
+        text: message,
+      });
+      notify({
+        kind: "rejected",
+        tone: "bad",
+        title: "Options order rejected",
+        message: message,
+        symbol: target?.id,
       });
     } finally {
       setSubmitting(false);
     }
   };
 
-  const fillMax = () => {
+  const fillFraction = (fraction: number) => {
     if (!quote) return;
     const max = Number(quote.max_contracts);
     if (!Number.isFinite(max) || max <= 0) return;
-    setVolume(String(Math.floor(max)));
+    const next = Math.floor(max * fraction);
+    if (next > 0) setVolume(String(next));
   };
+  const fillMax = () => fillFraction(1);
+
+  // Reflect later private overview updates (fill/cancel/expire) in the ticket
+  // banner for the order it submitted (TERM-206).
+  useEffect(() => {
+    if (!result?.orderId) return;
+    const row = orders.find((order) => String(order.order.id) === result.orderId);
+    if (!row) return;
+    const label = orderStateLabel(row.order.state);
+    setResult((current) => {
+      if (!current || current.orderId !== result.orderId) return current;
+      if (current.title.startsWith(label)) return current;
+      return {
+        ...current,
+        ok: !["Rejected", "Cancelled", "Expired"].includes(label),
+        title: `${label} · ${current.orderId}`,
+        text:
+          row.order.engine_sequence != null
+            ? `engine sequence ${row.order.engine_sequence}`
+            : current.text,
+      };
+    });
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [orders, result?.orderId]);
+
+  useEffect(() => {
+    const onSide = (event: Event) => {
+      const side = (event as CustomEvent<string>).detail;
+      if (side === "Buy" || side === "Sell") setSide(side);
+    };
+    window.addEventListener("terminal:side", onSide);
+    return () => window.removeEventListener("terminal:side", onSide);
+  }, []);
 
   const maxContracts = quote ? Number(quote.max_contracts) : null;
   const health = Number(risk?.health ?? 0);
@@ -483,7 +563,7 @@ export function OptionTicket({
                 ? `strike ${formatSymbolPrice(contract.strike, display)} · ${new Date(contract.expiryTs).toISOString().slice(0, 10)} · ×${contract.multiplier}`
                 : "click a chain row to select"}
             </span>
-            <span className={`badge ${status === "trading" ? "good" : "warn"}`}>
+            <span className={`badge ${allowedRisk(status) ? "good" : "warn"}`}>
               {status ?? "—"}
             </span>
           </div>
@@ -513,7 +593,13 @@ export function OptionTicket({
         </div>
         <div>
           <span className="muted small">IV</span>
-          <strong className="mono">{mark ? percent(mark.markIV) : row ? percent(row.iv) : "—"}</strong>
+          <strong className="mono">
+            {mark
+              ? ivLabel(mark.markIV, mark.delta)
+              : row
+                ? ivLabel(row.iv, row.greeks.delta)
+                : "—"}
+          </strong>
         </div>
         <div>
           <span className="muted small">Δ</span>
@@ -595,6 +681,18 @@ export function OptionTicket({
             </button>
           </span>
         </label>
+        <div className="quick-percent" role="group" aria-label="Contract quantity percentage">
+          {[0.25, 0.5, 0.75, 1].map((fraction) => (
+            <button
+              key={fraction}
+              type="button"
+              disabled={!quote || maxContracts === null || maxContracts <= 0}
+              onClick={() => fillFraction(fraction)}
+            >
+              {fraction * 100}%
+            </button>
+          ))}
+        </div>
 
         <div className="option-account-strip">
           <div>
@@ -628,6 +726,8 @@ export function OptionTicket({
             target={target}
             userId={userId}
             available={available}
+            availableExact={state?.account?.available ?? null}
+            spotBalance={spotBalance}
             directionLabel={side}
             maxLeverage={maxLeverage}
             onUseLeverage={(value) => setLeverage(Math.max(1, Math.min(maxLeverage, value)))}
@@ -727,7 +827,7 @@ export function OptionTicket({
                 </div>
                 <div>
                   <span className="muted small">Effective leverage</span>
-                  <strong className="mono">{ratio(quote.effective_leverage)}x</strong>
+                  <strong className="mono">{leverageLabel(quote.effective_leverage)}</strong>
                 </div>
               </>
             ) : null}
@@ -789,7 +889,7 @@ export function OptionTicket({
       </form>
 
       {result ? (
-        <div className={`result-banner ${result.ok ? "good" : "bad"}`} aria-live="polite">
+        <div className={`result-banner ${result.ok ? "good" : "bad"}`} role="status" aria-live="polite">
           <strong>{result.title}</strong>
           <span>{result.text}</span>
         </div>
@@ -808,6 +908,8 @@ function OptionMarginPanel({
   target,
   userId,
   available,
+  availableExact = null,
+  spotBalance,
   directionLabel,
   maxLeverage,
   onUseLeverage,
@@ -817,29 +919,42 @@ function OptionMarginPanel({
   target: DeskTarget | null;
   userId: number;
   available: number;
+  availableExact?: string | null;
+  spotBalance?: string | null;
   directionLabel: OptionSide;
   maxLeverage: number;
   onUseLeverage: (leverage: number) => void;
   onClose: () => void;
   onDone: () => void;
 }) {
+  const { notifyTransferResult } = useNotifications();
   const [direction, setDirection] = useState<"deposit" | "withdraw">("deposit");
   const [amount, setAmount] = useState("1000");
   const [busy, setBusy] = useState(false);
   const [result, setResult] = useState<OptionCollateralResult | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [leverSet, setLeverSet] = useState<number | null>(null);
-  const amountValue = Number(amount);
-  const valid = Number.isFinite(amountValue) && amountValue > 0;
+  const sourceBalance =
+    direction === "deposit"
+      ? spotBalance ?? "0"
+      : availableExact ?? String(available);
+  const sourceLabel = direction === "deposit" ? "Spot" : "Options";
+  const maxAmount = floorMaxAmount(sourceBalance, 2);
+  const validation = validateTransferAmount(amount, sourceBalance, "USD", 2);
   const leverChoices = [1, 2, 5, 8].filter((value) => value <= Math.max(1, maxLeverage));
+
+  useEffect(() => {
+    setResult(null);
+    setError(null);
+  }, [target?.id]);
 
   const submit = async () => {
     if (!target) {
       setError("no options target");
       return;
     }
-    if (!valid) {
-      setError("enter a positive USD amount");
+    if (!validation.valid || !validation.normalized) {
+      setError(validation.error ?? "Enter a valid amount.");
       return;
     }
     setBusy(true);
@@ -850,16 +965,25 @@ function OptionMarginPanel({
         target: target.id,
         userId,
         direction,
-        amount,
+        amount: validation.normalized,
         clientTransferId: newOptionClientId(),
       });
       setResult(next);
       setError(null);
+      notifyTransferResult(
+        {
+          transfer_id: next.transfer_id,
+          state: next.state,
+          amount: validation.normalized,
+          route: direction === "deposit" ? ["spot", "options"] : ["options", "spot"],
+        },
+        "USD",
+      );
       // The bridge worker usually completes in under a second; refresh the
       // account/portfolio a moment later so the Transactions tab catches up.
       window.setTimeout(onDone, 1_200);
     } catch (submitError) {
-      setError(submitError instanceof Error ? submitError.message : String(submitError));
+      setError(friendlyTransferError(submitError));
     } finally {
       setBusy(false);
     }
@@ -882,14 +1006,22 @@ function OptionMarginPanel({
         <button
           type="button"
           className={direction === "deposit" ? "active" : ""}
-          onClick={() => setDirection("deposit")}
+          onClick={() => {
+            setDirection("deposit");
+            setError(null);
+            setResult(null);
+          }}
         >
           Deposit
         </button>
         <button
           type="button"
           className={direction === "withdraw" ? "active" : ""}
-          onClick={() => setDirection("withdraw")}
+          onClick={() => {
+            setDirection("withdraw");
+            setError(null);
+            setResult(null);
+          }}
         >
           Withdraw
         </button>
@@ -899,19 +1031,46 @@ function OptionMarginPanel({
         <input
           value={amount}
           inputMode="decimal"
-          onChange={(event) => setAmount(event.target.value)}
+          aria-label="Margin transfer amount"
+          onChange={(event) => {
+            setAmount(event.target.value);
+            setError(null);
+          }}
           placeholder="1000"
         />
         <span className="line-unit">USD</span>
       </label>
+      <div className="quick-percent" role="group" aria-label="Margin amount percentage">
+        {[0.25, 0.5, 0.75, 1].map((fraction) => (
+          <button
+            key={fraction}
+            type="button"
+            disabled={maxAmount === "0"}
+            onClick={() => {
+              const next = floorDecimal(String(Number(maxAmount) * fraction), 2);
+              if (next && next !== "0") {
+                setAmount(next);
+                setError(null);
+              }
+            }}
+          >
+            {fraction * 100}%
+          </button>
+        ))}
+      </div>
       <div className="option-margin-meta muted small">
-        <span>Options available {usd(available)} USD</span>
+        <span>
+          {sourceLabel} available {usd(Number(sourceBalance || 0))} USD
+        </span>
         <span>Fee 0 · bridge settlement</span>
       </div>
+      {amount.trim() !== "" && !validation.valid ? (
+        <div className="muted small" role="status" aria-live="polite">{validation.error}</div>
+      ) : null}
       <button
         type="button"
         className={`submit ${direction === "deposit" ? "buy" : "sell"}`}
-        disabled={busy || !valid || !target}
+        disabled={busy || !validation.valid || !target}
         onClick={() => void submit()}
       >
         {busy ? "Submitting…" : direction === "deposit" ? "Deposit USD" : "Withdraw USD"}
@@ -938,17 +1097,18 @@ function OptionMarginPanel({
         </span>
       </div>
       {result ? (
-        <div className="option-margin-result">
-          <span className={`badge ${result.state === "complete" ? "good" : "warn"}`}>
-            {result.state}
+        <div className="option-margin-result" role="status" aria-live="polite">
+          <span className={`badge ${transferStateTone(result.state)}`}>
+            {legStateLabel(result.state)}
           </span>
           <span className="mono small">{result.transfer_id}</span>
           <span className="muted small">
-            {result.direction} · asset {result.asset} · the Transactions tab follows the bridge.
+            {result.direction === "deposit" ? "Spot → Options" : "Options → Spot"} · the
+            Transactions tab follows the bridge.
           </span>
         </div>
       ) : null}
-      {error ? <div className="option-quote-placeholder bad">{error}</div> : null}
+      {error ? <div className="option-quote-placeholder bad" role="alert">{error}</div> : null}
     </div>
   );
 }

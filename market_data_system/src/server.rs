@@ -68,6 +68,8 @@ use crate::session::SessionCtx;
 use crate::source::BoxedSource;
 use crate::source::SnapshotRequester;
 use crate::task::TaskHealth;
+use matchengine_raft::order_book::Fixed;
+use matchengine_raft::order_book::OrderSide;
 
 const TEST_PAGE: &str = include_str!("../web/index.html");
 const TEST_JS: &str = include_str!("../web/app.js");
@@ -494,6 +496,102 @@ pub async fn start(
 /// The requester is cloned into each [`SymbolRuntime`] so a WebSocket session
 /// that subscribes to depth while the cache is empty/stale can ask the engine
 /// for a fresh snapshot.
+fn all_market_now_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |value| value.as_millis() as u64)
+}
+
+/// Periodically aggregates every live non-synthetic symbol into the
+/// all-market 24 h mini-ticker and ticker arrays. The same frame is stored on
+/// the synthetic runtime so a new subscriber gets an immediate snapshot.
+fn spawn_all_market_task(
+    symbols: SymbolMap,
+    registry: Arc<Mutex<Registry>>,
+    interval_ms: u64,
+    mut stop: watch::Receiver<bool>,
+    task_health: Arc<TaskHealth>,
+) {
+    if interval_ms == 0 {
+        return;
+    }
+    tokio::spawn(async move {
+        let _guard = task_health.guard("all-market");
+        let mut tick = tokio::time::interval(Duration::from_millis(interval_ms.max(1)));
+        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        loop {
+            tokio::select! {
+                changed = stop.changed() => {
+                    if changed.is_err() || *stop.borrow() {
+                        break;
+                    }
+                }
+                _ = tick.tick() => {
+                    let now = all_market_now_ms();
+                    let snapshots: Vec<(
+                        SymbolSpec,
+                        protocol::RollingTradeStats,
+                        Option<matchengine_raft::market_data::BboRecord>,
+                    )> = {
+                        let map = symbols.read().expect("symbol map lock");
+                        let mut rows = Vec::new();
+                        for runtime in map.values().filter(|runtime| !runtime.synthetic) {
+                            let shared = runtime.shared.lock().expect("state lock");
+                            rows.push((runtime.spec.clone(), shared.rolling, shared.bbo.clone()));
+                        }
+                        rows.sort_by(|left, right| left.0.symbol.cmp(&right.0.symbol));
+                        rows
+                    };
+                    if snapshots.is_empty() {
+                        continue;
+                    }
+                    let mini = Value::Array(
+                        snapshots
+                            .iter()
+                            .map(|(spec, stats, _)| {
+                                protocol::all_market_mini_ticker_row(spec, stats, now)
+                            })
+                            .collect(),
+                    );
+                    let full = Value::Array(
+                        snapshots
+                            .iter()
+                            .map(|(spec, stats, bbo)| {
+                                protocol::all_market_ticker_row(spec, stats, bbo.as_ref(), now)
+                            })
+                            .collect(),
+                    );
+                    let (Ok(mini_payload), Ok(full_payload)) =
+                        (serde_json::to_vec(&mini), serde_json::to_vec(&full))
+                    else {
+                        continue;
+                    };
+                    {
+                        let map = symbols.read().expect("symbol map lock");
+                        if let Some(runtime) = map.get("!miniticker") {
+                            runtime.shared.lock().expect("state lock").all_market_frame =
+                                Some(mini_payload.clone());
+                        }
+                        if let Some(runtime) = map.get("!ticker") {
+                            runtime.shared.lock().expect("state lock").all_market_frame =
+                                Some(full_payload.clone());
+                        }
+                    }
+                    let mut registry = registry.lock().expect("registry lock");
+                    registry.publish(
+                        "!miniticker@arr",
+                        bytes::Bytes::from(mini_payload),
+                    );
+                    registry.publish(
+                        "!ticker@arr",
+                        bytes::Bytes::from(full_payload),
+                    );
+                }
+            }
+        }
+    });
+}
+
 pub async fn start_with_snapshot_requesters(
     mut config: Config,
     sources: Vec<(SymbolSpec, BoxedSource)>,
@@ -694,6 +792,35 @@ pub async fn start_with_snapshot_requesters(
         });
     }
 
+    // All-market synthetic stream owners (`!miniTicker@arr`, `!ticker@arr`)
+    // aggregate every non-synthetic runtime once per interval.
+    {
+        let mut map = symbols.write().expect("symbol map lock");
+        for (key, symbol) in [("!miniticker", "!miniticker"), ("!ticker", "!ticker")] {
+            map.entry(key.to_string()).or_insert_with(|| {
+                Arc::new(SymbolRuntime {
+                    spec: SymbolSpec {
+                        symbol: symbol.to_string(),
+                        symbol_id: 0,
+                        base_asset: String::new(),
+                        quote_asset: String::new(),
+                    },
+                    shared: Arc::new(Mutex::new(SharedState::default())),
+                    snapshot_requester: None,
+                    registration: None,
+                    synthetic: true,
+                })
+            });
+        }
+    }
+    spawn_all_market_task(
+        symbols.clone(),
+        registry.clone(),
+        config.all_market_interval_ms,
+        stop_rx.clone(),
+        task_health.clone(),
+    );
+
     // Optional perpetual index/mark sources. They are independent of the
     // engine feed: NATS is the primary fan-out, HTTP the synchronous fallback,
     // and one task per symbol writes the latest view and fans out
@@ -834,6 +961,8 @@ pub async fn start_with_snapshot_requesters(
             .service(index_price_klines)
             .service(mark_price_klines)
             .service(premium_index)
+            .service(rest_depth_v3)
+            .service(rest_depth_fapi)
             .service(ws_bare)
             .service(ws_single)
             .service(ws_combined)
@@ -894,9 +1023,16 @@ async fn lightweight_charts() -> HttpResponse {
     asset("application/javascript; charset=utf-8", LIGHTWEIGHT_CHARTS)
 }
 
-#[get("/info")]
-async fn info(state: Data<AppState>) -> HttpResponse {
-    let mut streams = vec![
+fn option_side_label(right: &str) -> Option<&'static str> {
+    match right.trim().to_ascii_lowercase().as_str() {
+        "call" | "c" => Some("CALL"),
+        "put" | "p" => Some("PUT"),
+        _ => None,
+    }
+}
+
+fn info_payload(state: &AppState) -> serde_json::Value {
+    let mut streams: Vec<String> = [
         "bookTicker",
         "trade",
         "depth@100ms",
@@ -904,23 +1040,31 @@ async fn info(state: Data<AppState>) -> HttpResponse {
         "depth5@100ms",
         "depth10@100ms",
         "depth20@1000ms",
-        "kline_1s",
-        "kline_1m",
-    ];
+    ]
+    .into_iter()
+    .map(str::to_string)
+    .collect();
+    for interval in &state.config.bar_intervals_ms {
+        streams.push(format!("kline_{}", protocol::kline_label(*interval)));
+    }
+    if state.config.all_market_interval_ms > 0 {
+        streams.extend(["!miniTicker@arr", "!ticker@arr"].map(str::to_string));
+    }
     if !state.config.mark_sources.is_empty() {
-        streams.extend(["markPrice", "markPrice@1s"]);
+        streams.extend(["markPrice", "markPrice@1s"].map(str::to_string));
     }
     if state.config.options_mark.is_some() {
         // Per-underlying option marks / index / OI projections. The terminal
         // uses the advertised list to decide whether to subscribe to the
         // published mark instead of polling the BFF.
-        streams.extend(["optionMarkPrice", "optionTicker", "optionOpenInterest"]);
+        streams
+            .extend(["optionMarkPrice", "optionTicker", "optionOpenInterest"].map(str::to_string));
     }
     if state.config.extensions {
-        streams.extend(["sweep", "status"]);
+        streams.extend(["sweep", "status"].map(str::to_string));
     }
     if state.config.lifecycle {
-        streams.push("lifecycle");
+        streams.push("lifecycle".to_string());
     }
     let symbols: Vec<serde_json::Value> = {
         let map = state.symbols.read().expect("symbol map lock");
@@ -930,6 +1074,9 @@ async fn info(state: Data<AppState>) -> HttpResponse {
             .into_iter()
             .filter_map(|name| {
                 let runtime = map.get(name)?;
+                if matches!(runtime.spec.symbol.as_str(), "!miniticker" | "!ticker") {
+                    return None;
+                }
                 let (discovery_state, history_ready, registration) = state
                     .discovery
                     .as_ref()
@@ -953,15 +1100,63 @@ async fn info(state: Data<AppState>) -> HttpResponse {
                 let quantity_step = registration
                     .as_ref()
                     .and_then(|meta| meta.quantity_step.clone());
+                let quote_decimals = registration.as_ref().and_then(|meta| meta.quote_decimals);
+                // Feed identity (#63g): `symbol` stays the stream/topic key;
+                // `marketDataSymbol` mirrors it, `apiSymbol` maps to the BFF
+                // exchangeInfo canonical symbol, `targetId` to the BFF target
+                // and `contractId` to the options ledger contract (not the
+                // opaque `symbol_id`).
+                let feed_symbol = runtime.spec.symbol.clone();
+                let target_id = registration
+                    .as_ref()
+                    .and_then(|meta| meta.target_id.clone())
+                    .unwrap_or_else(|| feed_symbol.clone());
+                let market_data_symbol = registration
+                    .as_ref()
+                    .and_then(|meta| meta.market_data_symbol.clone())
+                    .unwrap_or_else(|| feed_symbol.clone());
+                let api_symbol = registration
+                    .as_ref()
+                    .and_then(|meta| meta.api_symbol.clone())
+                    .or_else(|| {
+                        (!runtime.synthetic
+                            && registration.as_ref().is_none_or(|meta| {
+                                meta.product != crate::discovery::Product::Option
+                            }))
+                        .then(|| feed_symbol.to_ascii_uppercase())
+                    });
+                let contract_id = registration.as_ref().and_then(|meta| meta.contract_id);
+                let contract = registration
+                    .as_ref()
+                    .and_then(|meta| meta.contract.as_ref());
                 Some(json!({
                     "symbol": runtime.spec.symbol,
                     "symbol_id": runtime.spec.symbol_id,
+                    "marketDataSymbol": market_data_symbol,
+                    "targetId": target_id,
+                    "apiSymbol": api_symbol,
+                    "contractId": contract_id,
                     "base_asset": runtime.spec.base_asset,
                     "quote_asset": runtime.spec.quote_asset,
+                    "priceDecimals": price_decimals,
                     "price_decimals": price_decimals,
+                    "priceTick": price_tick,
                     "price_tick": price_tick,
+                    "quantityDecimals": quantity_decimals,
                     "quantity_decimals": quantity_decimals,
+                    "quantityStep": quantity_step,
                     "quantity_step": quantity_step,
+                    "quoteDecimals": quote_decimals,
+                    "quote_decimals": quote_decimals,
+                    "underlying": contract.map(|contract| contract.underlying.clone()),
+                    "expiryDate": contract.map(|contract| contract.expiry_ts),
+                    "strikePrice": contract.and_then(|contract| contract.strike.clone()),
+                    "side": contract
+                        .and_then(|contract| contract.right.as_deref())
+                        .and_then(option_side_label),
+                    "multiplier": contract.and_then(|contract| contract.multiplier.clone()),
+                    "phase": contract.map(|contract| contract.phase.clone()),
+                    "chainRevision": contract.map(|contract| contract.chain_revision),
                     "discovered": registration.is_some(),
                     "state": discovery_state,
                     "history_ready": history_ready,
@@ -970,7 +1165,7 @@ async fn info(state: Data<AppState>) -> HttpResponse {
             })
             .collect()
     };
-    HttpResponse::Ok().json(json!({
+    json!({
         "symbols": symbols,
         "bar_intervals_ms": state.config.bar_intervals_ms,
         "extensions": state.config.extensions,
@@ -988,7 +1183,12 @@ async fn info(state: Data<AppState>) -> HttpResponse {
             "cell": discovery.cell(),
             "live": discovery.live_count(),
         })),
-    }))
+    })
+}
+
+#[get("/info")]
+async fn info(state: Data<AppState>) -> HttpResponse {
+    HttpResponse::Ok().json(info_payload(&state))
 }
 
 #[get("/discovery/status")]
@@ -1139,8 +1339,7 @@ async fn health(state: Data<AppState>) -> HttpResponse {
     HttpResponse::build(status).json(body)
 }
 
-#[get("/ready")]
-async fn ready(state: Data<AppState>) -> HttpResponse {
+fn ready_payload(state: &AppState) -> (StatusCode, serde_json::Value) {
     let tasks = state.task_health.snapshot();
     let tasks_healthy = state.task_health.healthy();
     let mut symbols = serde_json::Map::new();
@@ -1155,7 +1354,7 @@ async fn ready(state: Data<AppState>) -> HttpResponse {
         let map = state.symbols.read().expect("symbol map lock");
         for (name, runtime) in map.iter() {
             let shared = runtime.shared.lock().expect("state lock");
-            let ready = shared.ready();
+            let symbol_ready = shared.ready();
             let discovered = runtime.registration.is_some();
             if discovered {
                 discovered_count += 1;
@@ -1164,7 +1363,7 @@ async fn ready(state: Data<AppState>) -> HttpResponse {
                 // symbol is reported per symbol and never fails the process.
                 // Synthetic stream owners (options underlying, `!index`) have
                 // no engine feed and must not gate readiness.
-                configured_ready &= ready;
+                configured_ready &= symbol_ready;
             }
             let discovery_state = state
                 .discovery
@@ -1179,7 +1378,7 @@ async fn ready(state: Data<AppState>) -> HttpResponse {
             symbols.insert(
                 name.clone(),
                 json!({
-                    "ready": ready,
+                    "ready": symbol_ready,
                     "discovered": discovered,
                     "state": discovery_state,
                     "history_ready": history_ready,
@@ -1215,7 +1414,7 @@ async fn ready(state: Data<AppState>) -> HttpResponse {
         }
         _ => true,
     };
-    let history = history_health(state.get_ref());
+    let history = history_health(state);
     let history_ready = history.as_ref().is_none_or(|view| view.ready);
     let all_ready = configured_ready && discovery_ready && history_ready;
     let status = if all_ready {
@@ -1237,6 +1436,12 @@ async fn ready(state: Data<AppState>) -> HttpResponse {
     if let Some(history) = history {
         body["history"] = history.json;
     }
+    (status, body)
+}
+
+#[get("/ready")]
+async fn ready(state: Data<AppState>) -> HttpResponse {
+    let (status, body) = ready_payload(&state);
     HttpResponse::build(status).json(body)
 }
 
@@ -2117,6 +2322,63 @@ fn gap_conflict(gaps: &[(u64, u64)]) -> HttpResponse {
 
 /// Native bar API: exact microseconds, trade ids, `rev`, `seq` and `since`
 /// repair. This is the internal counterpart to the Binance-shaped `/klines`.
+#[derive(Debug, Deserialize)]
+struct RestDepthQuery {
+    symbol: String,
+    limit: Option<usize>,
+}
+
+/// REST depth snapshot for gap recovery (spot `/api/v3/depth` and futures
+/// `/fapi/v1/depth`). Mirrors the subscribe-time `depthSnapshot` frame and the
+/// latest `lastUpdateId` maintained by the same shadow book.
+#[get("/api/v3/depth")]
+async fn rest_depth_v3(state: Data<AppState>, params: web::Query<RestDepthQuery>) -> HttpResponse {
+    rest_depth(state.get_ref(), params.into_inner())
+}
+
+#[get("/fapi/v1/depth")]
+async fn rest_depth_fapi(
+    state: Data<AppState>,
+    params: web::Query<RestDepthQuery>,
+) -> HttpResponse {
+    rest_depth(state.get_ref(), params.into_inner())
+}
+
+fn rest_depth(state: &AppState, params: RestDepthQuery) -> HttpResponse {
+    let Some(spec) = state
+        .symbols
+        .read()
+        .expect("symbol map lock")
+        .get(&params.symbol.to_ascii_lowercase())
+        .cloned()
+    else {
+        return HttpResponse::BadRequest().json(json!({"error": -1121, "msg": "invalid symbol"}));
+    };
+    let limit = params.limit.unwrap_or(100).clamp(1, 5_000);
+    let runtime = spec.clone();
+    let shared = runtime.shared.lock().expect("state lock");
+    if shared.depth_stale {
+        return HttpResponse::ServiceUnavailable()
+            .json(json!({"error": -1001, "msg": "depth unavailable"}));
+    }
+    let convert = |levels: Vec<(Fixed, Fixed, u32)>| -> Vec<[String; 2]> {
+        levels
+            .into_iter()
+            .map(|(price, volume, _)| [price.to_string(), volume.to_string()])
+            .collect()
+    };
+    let bids = convert(shared.depth.top(OrderSide::Buy, limit));
+    let asks = convert(shared.depth.top(OrderSide::Sell, limit));
+    HttpResponse::Ok().json(json!({
+        "lastUpdateId": shared.last_update_id,
+        "bids": bids,
+        "asks": asks,
+        "E": shared.last_ts_ms,
+        "T": shared.last_ts_ms,
+        "s": runtime.spec.symbol,
+    }))
+}
+
 #[get("/bars")]
 async fn bars(state: Data<AppState>, params: web::Query<BarsQuery>) -> HttpResponse {
     let Some(spec) = resolve_history_symbol(state.get_ref(), &params.symbol) else {

@@ -102,6 +102,11 @@ curl -s -o /dev/null -w '%{http_code}\n' http://console.match-eu-1.example/
 
 主机名和限制详见英文 runbook 的 “Reach the demo ingress hosts”。
 
+最小 `match-quickstart` 实验室复用同一个 controller，但由 `scripts/quickstart-orbstack.sh`
+基于 `deploy/quickstart/ingress.yaml` 启动独立的多端口 Docker front door
+（`match-quickstart-frontdoor`），在本机回环 `8080`（终端）、`8099`（控制平面）和 `18081`
+（下单 BFF）发布；前门按监听端口同时重写 `Host` 和 `Origin`，无需保持端口转发 shell。
+
 ### 6. 消息总线与历史存储
 
 ```sh

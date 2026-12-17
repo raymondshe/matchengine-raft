@@ -14,7 +14,6 @@ import type {
   DeskEventPage,
   DeskOrderStatus,
   DeskPerpPosition,
-  DeskTargetPhases,
   DeskState,
   DeskTransferAccount,
   DeskWalletTransfer,
@@ -71,12 +70,7 @@ function postJSON<T>(url: string, body: unknown): Promise<T> {
 }
 
 export function getBackends(): Promise<DeskBackends> {
-  return fetchJSON<DeskBackends>("/demo/api/backends");
-}
-
-/** Compact lifecycle metadata polled while the terminal is live (#53f). */
-export function getTargetPhases(): Promise<DeskTargetPhases> {
-  return fetchJSON<DeskTargetPhases>("/demo/api/target-phases");
+  return fetchJSON<DeskBackends>("/api/v1/backends");
 }
 
 export function getState(target: string, depth = 20, userId?: number): Promise<DeskState> {
@@ -84,20 +78,20 @@ export function getState(target: string, depth = 20, userId?: number): Promise<D
   // The target catalog is fetched once by `useDesk` and refreshed slowly; do
   // not repeat the full catalog in this one-second poll.
   return fetchJSON<DeskState>(
-    `/demo/api/state?depth=${depth}&target=${encodeURIComponent(target)}${user}&include_backends=false`,
+    `/api/v1/state?depth=${depth}&target=${encodeURIComponent(target)}${user}&include_backends=false`,
   );
 }
 
 /** Ledger-backed balances for the terminal wallet and ticket `Avbl` line. */
 export function getAssets(target: string, userId: number): Promise<DeskAssets> {
   return fetchJSON<DeskAssets>(
-    `/demo/api/assets?target=${encodeURIComponent(target)}&user_id=${encodeURIComponent(String(userId))}`,
+    `/api/v1/assets?target=${encodeURIComponent(target)}&user_id=${encodeURIComponent(String(userId))}`,
   );
 }
 
 export function getPerpPositions(target: string, userId: number): Promise<DeskPerpPosition[]> {
   return fetchJSON<DeskPerpPosition[]>(
-    `/demo/api/perp/positions?target=${encodeURIComponent(target)}&user_id=${encodeURIComponent(String(userId))}`,
+    `/api/v1/perp/positions?target=${encodeURIComponent(target)}&user_id=${encodeURIComponent(String(userId))}`,
   );
 }
 
@@ -106,7 +100,7 @@ export function getWalletTransfers(
   limit = 16,
 ): Promise<DeskWalletTransfer[]> {
   return fetchJSON<DeskWalletTransfer[]>(
-    `/demo/api/wallet/transfers?user_id=${encodeURIComponent(String(userId))}&limit=${limit}`,
+    `/api/v1/wallet/transfers?user_id=${encodeURIComponent(String(userId))}&limit=${limit}`,
   );
 }
 
@@ -119,12 +113,12 @@ export function walletTransfer(body: {
   target?: string;
   direction?: "deposit" | "withdraw";
 }): Promise<DeskWalletTransferResult> {
-  return postJSON<DeskWalletTransferResult>("/demo/api/wallet/transfer", body);
+  return postJSON<DeskWalletTransferResult>("/api/v1/wallet/transfer", body);
 }
 
 export function getOrderStatus(target: string, intentId: string): Promise<DeskOrderStatus> {
   return fetchJSON<DeskOrderStatus>(
-    `/demo/api/orders/${encodeURIComponent(intentId)}?target=${encodeURIComponent(target)}`,
+    `/api/v1/orders/${encodeURIComponent(intentId)}?target=${encodeURIComponent(target)}`,
   );
 }
 
@@ -136,11 +130,11 @@ export function getEvents(
   const query = after
     ? `after_log_index=${after.log_index}&after_ordinal=${after.ordinal}&limit=${limit}&target=${encodeURIComponent(target)}`
     : `limit=${limit}&target=${encodeURIComponent(target)}`;
-  return fetchJSON<DeskEventPage>(`/demo/api/events?${query}`);
+  return fetchJSON<DeskEventPage>(`/api/v1/events?${query}`);
 }
 
 export function place(body: PlaceBody): Promise<DeskWriteResult> {
-  return postJSON<DeskWriteResult>("/demo/api/orders", body);
+  return postJSON<DeskWriteResult>("/api/v1/orders", body);
 }
 
 export function getConditionals(
@@ -149,12 +143,12 @@ export function getConditionals(
   limit = 64,
 ): Promise<DeskConditionalOrder[]> {
   return fetchJSON<DeskConditionalOrder[]>(
-    `/demo/api/perp/conditionals?target=${encodeURIComponent(target)}&user_id=${encodeURIComponent(String(userId))}&limit=${limit}`,
+    `/api/v1/perp/conditionals?target=${encodeURIComponent(target)}&user_id=${encodeURIComponent(String(userId))}&limit=${limit}`,
   );
 }
 
 export function placeConditional(body: ConditionalBody): Promise<DeskConditionalResult> {
-  return postJSON<DeskConditionalResult>("/demo/api/perp/conditional", body);
+  return postJSON<DeskConditionalResult>("/api/v1/perp/conditional", body);
 }
 
 export function cancelConditional(
@@ -163,7 +157,7 @@ export function cancelConditional(
   orderId: string,
 ): Promise<DeskConditionalOrder> {
   return postJSON<DeskConditionalOrder>(
-    `/demo/api/perp/conditionals/${encodeURIComponent(orderId)}/cancel?target=${encodeURIComponent(target)}&user_id=${encodeURIComponent(String(userId))}`,
+    `/api/v1/perp/conditionals/${encodeURIComponent(orderId)}/cancel?target=${encodeURIComponent(target)}&user_id=${encodeURIComponent(String(userId))}`,
     {},
   );
 }
@@ -175,7 +169,7 @@ export function cancel(body: {
   price: string;
   sequence: number;
 }): Promise<DeskWriteResult> {
-  return postJSON<DeskWriteResult>("/demo/api/orders/cancel", body);
+  return postJSON<DeskWriteResult>("/api/v1/orders/cancel", body);
 }
 
 export function amend(body: {
@@ -187,7 +181,7 @@ export function amend(body: {
   new_price?: string;
   new_volume?: string;
 }): Promise<DeskWriteResult> {
-  return postJSON<DeskWriteResult>("/demo/api/orders/amend", body);
+  return postJSON<DeskWriteResult>("/api/v1/orders/amend", body);
 }
 
 export function freezePreview(body: PlaceBody): Promise<{
@@ -199,7 +193,7 @@ export function freezePreview(body: PlaceBody): Promise<{
   };
   reason?: string;
 }> {
-  return postJSON("/demo/api/freeze", body);
+  return postJSON("/api/v1/freeze", body);
 }
 
 export function newClientId(): string {

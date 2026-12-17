@@ -731,6 +731,15 @@ fn apply_response(
                     order_id: item.intent.id,
                 });
                 applied.cancelled = 1;
+            } else if response.error.is_some() || has_rejected(response) {
+                // The engine refused the cancel for another reason (for
+                // example an amended sequence mismatch). Keep the order open,
+                // clear `cancel_pending` and retire the outbox record instead
+                // of re-sending the cancel forever.
+                commands.push(crate::types::OptionCommand::RejectCancelIntent {
+                    order_id: item.intent.id,
+                });
+                applied.rejected = 1;
             }
         }
         OutboxKind::Amend => {

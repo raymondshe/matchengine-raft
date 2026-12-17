@@ -9,6 +9,9 @@
 //! extension parameter `userId` (default 0). All mutations go through the same
 //! ledger-only path as `/demo/api/*`.
 
+#![allow(clippy::result_large_err)]
+
+use std::collections::HashMap;
 use std::time::SystemTime;
 use std::time::UNIX_EPOCH;
 
@@ -67,7 +70,42 @@ pub struct PlaceParams {
     #[serde(default)]
     pub new_order_resp_type: Option<String>,
     #[serde(default)]
+    pub wait_ms: Option<u64>,
+    #[serde(default)]
     pub good_till_date: Option<u64>,
+    #[serde(default)]
+    pub user_id: Option<u64>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CancelReplaceParams {
+    pub symbol: String,
+    pub side: String,
+    #[serde(rename = "type")]
+    pub order_type: String,
+    #[serde(default)]
+    pub time_in_force: Option<String>,
+    #[serde(default)]
+    pub quantity: Option<String>,
+    #[serde(default)]
+    pub quote_order_qty: Option<String>,
+    #[serde(default)]
+    pub price: Option<String>,
+    #[serde(default)]
+    pub new_client_order_id: Option<String>,
+    #[serde(default)]
+    pub new_order_resp_type: Option<String>,
+    #[serde(default)]
+    pub cancel_replace_mode: Option<String>,
+    #[serde(default)]
+    pub cancel_order_id: Option<u64>,
+    #[serde(default)]
+    pub orig_client_order_id: Option<String>,
+    #[serde(default)]
+    pub cancel_new_client_order_id: Option<String>,
+    #[serde(default)]
+    pub wait_ms: Option<u64>,
     #[serde(default)]
     pub user_id: Option<u64>,
 }
@@ -82,6 +120,8 @@ pub struct CancelParams {
     pub orig_client_order_id: Option<String>,
     #[serde(default)]
     pub new_client_order_id: Option<String>,
+    #[serde(default)]
+    pub wait_ms: Option<u64>,
     #[serde(default)]
     pub user_id: Option<u64>,
 }
@@ -109,6 +149,17 @@ pub struct OpenOrdersParams {
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
+pub struct CancelAllOrdersParams {
+    #[serde(default)]
+    pub symbol: Option<String>,
+    #[serde(default)]
+    pub user_id: Option<u64>,
+    #[serde(default)]
+    pub side: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct AccountParams {
     #[serde(default)]
     pub symbol: Option<String>,
@@ -121,15 +172,8 @@ pub struct ExchangeError {
     pub status: StatusCode,
     pub code: i64,
     pub msg: String,
+    pub kind: String,
     pub data: Option<serde_json::Value>,
-}
-
-#[derive(Serialize)]
-struct ExchangeErrorBody {
-    code: i64,
-    msg: String,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    data: Option<serde_json::Value>,
 }
 
 impl ExchangeError {
@@ -138,64 +182,82 @@ impl ExchangeError {
             status: StatusCode::from_u16(status).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR),
             code,
             msg: msg.into(),
+            kind: crate::error::binance_kind_for_code(code).to_string(),
             data: None,
         }
     }
 
-    fn with_data(mut self, data: serde_json::Value) -> Self {
-        self.data = Some(data);
-        self
-    }
-
     fn response(self) -> HttpResponse {
-        // The borrowed API returns its error object with a non-2xx status; the
-        // demo keeps that shape for every failure.
-        HttpResponse::build(self.status).json(ExchangeErrorBody {
-            code: self.code,
-            msg: self.msg,
-            data: self.data,
-        })
+        let mut envelope =
+            crate::error::ErrorEnvelope::new(self.status, self.code, self.msg, self.kind);
+        envelope.data = self.data;
+        envelope.response()
     }
 }
 
 impl From<ApiError> for ExchangeError {
     fn from(error: ApiError) -> Self {
-        let kind = if error.kind == "ledger_rejected" {
+        let effective_kind = if error.kind == "ledger_rejected" {
             error.message.clone()
         } else {
             error.kind.to_string()
         };
-        let message = error.message;
-        let (status, code, msg) = match kind.as_str() {
+        let message = error.message.clone();
+        let code = crate::error::binance_code_for_api(&error);
+        let (status, msg) = match effective_kind.as_str() {
             "insufficient_funds" | "insufficient_hold" => (
                 400,
-                -2010,
                 "Account has insufficient balance for requested action.".to_string(),
             ),
-            "target_closed" => (400, -2010, "Market is closed.".to_string()),
-            "duplicate_client_key" | "order_already_exists" | "hold_already_exists" => {
-                (400, -2010, "Duplicate order id.".to_string())
-            }
-            "order_not_found" | "hold_not_found" => (400, -2011, "Unknown order sent.".to_string()),
-            "not_order_owner" => (
-                400,
-                -2010,
-                "Order does not belong to this account.".to_string(),
+            "target_closed" => (400, "Market is closed.".to_string()),
+            "duplicate_client_key" => (
+                409,
+                "Duplicate client order id for different order parameters.".to_string(),
             ),
-            "invalid_symbol" => (400, -1121, "Invalid symbol.".to_string()),
-            "not_configured" => (400, -1121, "Invalid symbol.".to_string()),
-            "bad_request" => (400, -1100, message),
-            "conflict" => (400, -2010, message),
-            "admission" => (429, -1003, "Too many requests.".to_string()),
+            "order_already_exists" | "hold_already_exists" => {
+                (409, "Duplicate order id.".to_string())
+            }
+            "order_not_found" | "hold_not_found" => (400, "Unknown order sent.".to_string()),
+            "not_order_owner" => (400, "Order does not belong to this account.".to_string()),
+            "invalid_symbol" | "not_configured" => (400, "Invalid symbol.".to_string()),
+            "admission" => (429, "Too many requests.".to_string()),
             "unavailable" | "transport" => (
                 503,
-                -1001,
                 "Internal error; unable to process your request. Please try again.".to_string(),
             ),
-            "decode" => (502, -1001, message),
-            _ => (500, -1000, message),
+            "timeout" => (
+                504,
+                "Timeout waiting for response from backend server. Send status unknown; execution status unknown.".to_string(),
+            ),
+            "perp_read_budget" => (429, message),
+            "perp_mark_stale" | "perp_mark_unhealthy" | "perp_mark_unavailable" => {
+                (503, message)
+            }
+            "perp_ledger_error" => (503, message),
+            "perp_price_band" => (400, message),
+            "perp_target_mismatch"
+            | "perp_instrument_missing"
+            | "unknown_instrument"
+            | "ledger_not_enabled"
+            | "perp_order_not_found" => (error.status.as_u16(), message),
+            "perp_conflict" => (409, message),
+            "insufficient_collateral" | "options_insufficient_collateral" => (400, message),
+            "bridge_not_backed" => (503, message),
+            "bad_request" => (400, message),
+            "conflict" => (409, message),
+            "decode" => (502, message),
+            _ => {
+                let status = if error.status.is_success() {
+                    500
+                } else {
+                    error.status.as_u16()
+                };
+                (status, message)
+            }
         };
-        Self::new(status, code, msg)
+        let mut out = Self::new(status, code, msg);
+        out.kind = effective_kind;
+        out
     }
 }
 
@@ -245,6 +307,13 @@ pub(crate) struct ExchangeOrder {
     orig_quote_order_qty: Fixed,
     #[serde(skip_serializing_if = "Option::is_none")]
     fills: Option<Vec<ExchangeFill>>,
+    /// Durable BFF intent id for ledger-mode orders.
+    #[serde(rename = "intentId", skip_serializing_if = "Option::is_none")]
+    intent_id: Option<String>,
+    /// True when the bounded wait elapsed with the intent still unresolved;
+    /// the route returns 202 and the status is PENDING_NEW, never REJECTED.
+    #[serde(skip)]
+    pending: bool,
 }
 
 #[cfg(test)]
@@ -263,6 +332,10 @@ impl ExchangeOrder {
 
     pub(crate) fn status(&self) -> &str {
         &self.status
+    }
+
+    pub(crate) fn pending(&self) -> bool {
+        self.pending
     }
 }
 
@@ -370,6 +443,21 @@ struct ExchangeSymbol {
     quantity_step: Option<String>,
     #[serde(rename = "quoteDecimals", skip_serializing_if = "Option::is_none")]
     quote_decimals: Option<u8>,
+    /// Explicit canonical trading status (#63h).
+    #[serde(rename = "tradingStatus")]
+    trading_status: String,
+    #[serde(rename = "expiryDate")]
+    expiry_date: Option<u64>,
+    #[serde(rename = "lastTradeTs")]
+    last_trade_ts: Option<u64>,
+    #[serde(rename = "settlementTs")]
+    settlement_ts: Option<u64>,
+    #[serde(rename = "cutoffTime")]
+    cutoff_time: Option<u64>,
+    #[serde(rename = "stepSize", skip_serializing_if = "Option::is_none")]
+    step_size: Option<String>,
+    #[serde(rename = "multiplier", skip_serializing_if = "Option::is_none")]
+    multiplier: Option<String>,
     /// BFF target id; the terminal uses it instead of the uppercase Binance
     /// symbol so `/demo/api/state` and the ledger routes keep their lowercase
     /// ids (`gbpusd`).
@@ -389,72 +477,427 @@ struct ExchangeSymbol {
     ledger: bool,
 }
 
+fn rate_key(request: &actix_web::HttpRequest, user: Option<u64>) -> String {
+    let api_key = request
+        .headers()
+        .get("X-MBX-APIKEY")
+        .and_then(|value| value.to_str().ok());
+    crate::rate_limit::request_key(api_key, None, user)
+}
+
+fn rate_charge(
+    app: &DemoApp,
+    request: &actix_web::HttpRequest,
+    user: Option<u64>,
+    weight: u64,
+    orders: u64,
+) -> Result<crate::rate_limit::RateUsage, HttpResponse> {
+    app.rate_limiter()
+        .charge(&rate_key(request, user), weight, orders)
+        .map_err(|error| error.into_response())
+}
+
+fn finish_rate(usage: crate::rate_limit::RateUsage, mut response: HttpResponse) -> HttpResponse {
+    usage.apply_headers(&mut response);
+    response
+}
+
 #[post("/api/v3/order")]
-pub async fn place_order(app: web::Data<DemoApp>, form: web::Form<PlaceParams>) -> HttpResponse {
-    match place_inner(&app, form.into_inner()).await {
-        Ok(order) => HttpResponse::Ok().json(order),
+pub async fn place_order(
+    app: web::Data<DemoApp>,
+    request: actix_web::HttpRequest,
+    form: web::Form<PlaceParams>,
+) -> HttpResponse {
+    let params = form.into_inner();
+    let usage = match rate_charge(&app, &request, params.user_id, 1, 1) {
+        Ok(usage) => usage,
+        Err(response) => return response,
+    };
+    let response = match place_inner(&app, params).await {
+        Ok(order) => {
+            if order.pending {
+                HttpResponse::Accepted()
+                    .insert_header(("Retry-After", "1"))
+                    .insert_header((
+                        "Location",
+                        format!(
+                            "/api/v3/order?symbol={}&intentId={}",
+                            order.symbol,
+                            order.intent_id.clone().unwrap_or_default()
+                        ),
+                    ))
+                    .json(order)
+            } else {
+                HttpResponse::Ok().json(order)
+            }
+        }
         Err(error) => error.response(),
-    }
+    };
+    finish_rate(usage, response)
+}
+
+#[post("/api/v3/order/cancelReplace")]
+pub async fn cancel_replace(
+    app: web::Data<DemoApp>,
+    request: actix_web::HttpRequest,
+    form: web::Form<CancelReplaceParams>,
+) -> HttpResponse {
+    let params = form.into_inner();
+    let usage = match rate_charge(&app, &request, params.user_id, 1, 1) {
+        Ok(usage) => usage,
+        Err(response) => return response,
+    };
+    let response = match cancel_replace_inner(&app, params).await {
+        Ok(order) => {
+            if order.pending {
+                HttpResponse::Accepted()
+                    .insert_header(("Retry-After", "1"))
+                    .json(order)
+            } else {
+                HttpResponse::Ok().json(order)
+            }
+        }
+        Err(error) => error.response(),
+    };
+    finish_rate(usage, response)
+}
+
+#[post("/fapi/v1/order")]
+pub async fn perp_place_order(
+    app: web::Data<DemoApp>,
+    request: actix_web::HttpRequest,
+    form: web::Form<PlaceParams>,
+) -> HttpResponse {
+    let params = form.into_inner();
+    let usage = match rate_charge(&app, &request, params.user_id, 1, 1) {
+        Ok(usage) => usage,
+        Err(response) => return response,
+    };
+    let response = match perp_place_inner(&app, params).await {
+        Ok(order) => {
+            if order.pending {
+                HttpResponse::Accepted()
+                    .insert_header(("Retry-After", "1"))
+                    .insert_header((
+                        "Location",
+                        format!(
+                            "/fapi/v1/order?symbol={}&intentId={}",
+                            order.symbol,
+                            order.intent_id.clone().unwrap_or_default()
+                        ),
+                    ))
+                    .json(order)
+            } else {
+                HttpResponse::Ok().json(order)
+            }
+        }
+        Err(error) => error.response(),
+    };
+    finish_rate(usage, response)
 }
 
 #[delete("/api/v3/order")]
 pub async fn cancel_order(
     app: web::Data<DemoApp>,
+    request: actix_web::HttpRequest,
     query: web::Query<CancelParams>,
 ) -> HttpResponse {
-    match cancel_inner(&app, query.into_inner()).await {
-        Ok(order) => HttpResponse::Ok().json(order),
+    let params = query.into_inner();
+    let usage = match rate_charge(&app, &request, params.user_id, 1, 1) {
+        Ok(usage) => usage,
+        Err(response) => return response,
+    };
+    let response = match cancel_inner(&app, params).await {
+        Ok(order) => {
+            if order.status == "PENDING_CANCEL" {
+                HttpResponse::Accepted()
+                    .insert_header(("Retry-After", "1"))
+                    .json(order)
+            } else {
+                HttpResponse::Ok().json(order)
+            }
+        }
         Err(error) => error.response(),
-    }
+    };
+    finish_rate(usage, response)
+}
+
+#[delete("/fapi/v1/order")]
+pub async fn perp_cancel_order(
+    app: web::Data<DemoApp>,
+    request: actix_web::HttpRequest,
+    query: web::Query<CancelParams>,
+) -> HttpResponse {
+    let params = query.into_inner();
+    let usage = match rate_charge(&app, &request, params.user_id, 1, 1) {
+        Ok(usage) => usage,
+        Err(response) => return response,
+    };
+    let response = match perp_cancel_inner(&app, params).await {
+        Ok(order) => {
+            if order.status == "PENDING_CANCEL" {
+                HttpResponse::Accepted()
+                    .insert_header(("Retry-After", "1"))
+                    .json(order)
+            } else {
+                HttpResponse::Ok().json(order)
+            }
+        }
+        Err(error) => error.response(),
+    };
+    finish_rate(usage, response)
 }
 
 #[get("/api/v3/order")]
 pub async fn query_order(
     app: web::Data<DemoApp>,
+    request: actix_web::HttpRequest,
     query: web::Query<QueryOrderParams>,
 ) -> HttpResponse {
-    match query_order_inner(&app, query.into_inner()).await {
+    let params = query.into_inner();
+    let usage = match rate_charge(&app, &request, params.user_id, 2, 0) {
+        Ok(usage) => usage,
+        Err(response) => return response,
+    };
+    let response = match query_order_inner(&app, params).await {
         Ok(order) => HttpResponse::Ok().json(order),
         Err(error) => error.response(),
-    }
+    };
+    finish_rate(usage, response)
+}
+
+#[get("/fapi/v1/order")]
+pub async fn perp_query_order(
+    app: web::Data<DemoApp>,
+    request: actix_web::HttpRequest,
+    query: web::Query<QueryOrderParams>,
+) -> HttpResponse {
+    let params = query.into_inner();
+    let usage = match rate_charge(&app, &request, params.user_id, 1, 0) {
+        Ok(usage) => usage,
+        Err(response) => return response,
+    };
+    let response = match perp_query_order_inner(&app, params).await {
+        Ok(order) => HttpResponse::Ok().json(order),
+        Err(error) => error.response(),
+    };
+    finish_rate(usage, response)
 }
 
 #[get("/api/v3/openOrders")]
 pub async fn open_orders(
     app: web::Data<DemoApp>,
+    request: actix_web::HttpRequest,
     query: web::Query<OpenOrdersParams>,
 ) -> HttpResponse {
-    match open_orders_inner(&app, query.into_inner()).await {
+    let params = query.into_inner();
+    let weight = if params
+        .symbol
+        .as_deref()
+        .is_some_and(|s| !s.trim().is_empty())
+    {
+        3
+    } else {
+        40
+    };
+    let usage = match rate_charge(&app, &request, params.user_id, weight, 0) {
+        Ok(usage) => usage,
+        Err(response) => return response,
+    };
+    let response = match open_orders_inner(&app, params).await {
         Ok(orders) => HttpResponse::Ok().json(orders),
         Err(error) => error.response(),
-    }
+    };
+    finish_rate(usage, response)
+}
+
+#[actix_web::delete("/api/v3/openOrders")]
+pub async fn cancel_open_orders(
+    app: web::Data<DemoApp>,
+    request: actix_web::HttpRequest,
+    query: web::Query<CancelAllOrdersParams>,
+) -> HttpResponse {
+    let params = query.into_inner();
+    let usage = match rate_charge(&app, &request, params.user_id, 1, 1) {
+        Ok(usage) => usage,
+        Err(response) => return response,
+    };
+    let response = match cancel_open_orders_inner(&app, params).await {
+        Ok(result) => HttpResponse::Ok().json(result),
+        Err(error) => error.response(),
+    };
+    finish_rate(usage, response)
+}
+
+#[actix_web::delete("/fapi/v1/allOpenOrders")]
+pub async fn perp_all_open_orders(
+    app: web::Data<DemoApp>,
+    request: actix_web::HttpRequest,
+    query: web::Query<CancelAllOrdersParams>,
+) -> HttpResponse {
+    let params = query.into_inner();
+    let usage = match rate_charge(&app, &request, params.user_id, 1, 1) {
+        Ok(usage) => usage,
+        Err(response) => return response,
+    };
+    let response = match perp_cancel_open_orders_inner(&app, params).await {
+        Ok(result) => HttpResponse::Ok().json(result),
+        Err(error) => error.response(),
+    };
+    finish_rate(usage, response)
 }
 
 #[get("/api/v3/account")]
-pub async fn account(app: web::Data<DemoApp>, query: web::Query<AccountParams>) -> HttpResponse {
-    match account_inner(&app, query.into_inner()).await {
+pub async fn account(
+    app: web::Data<DemoApp>,
+    request: actix_web::HttpRequest,
+    query: web::Query<AccountParams>,
+) -> HttpResponse {
+    let params = query.into_inner();
+    let usage = match rate_charge(&app, &request, params.user_id, 10, 0) {
+        Ok(usage) => usage,
+        Err(response) => return response,
+    };
+    let response = match account_inner(&app, params).await {
         Ok(account) => HttpResponse::Ok().json(account),
         Err(error) => error.response(),
-    }
+    };
+    finish_rate(usage, response)
+}
+
+#[get("/fapi/v1/positionRisk")]
+pub async fn perp_position_risk(
+    app: web::Data<DemoApp>,
+    request: actix_web::HttpRequest,
+    query: web::Query<AccountParams>,
+) -> HttpResponse {
+    let params = query.into_inner();
+    let usage = match rate_charge(&app, &request, params.user_id, 5, 0) {
+        Ok(usage) => usage,
+        Err(response) => return response,
+    };
+    let response = match perp_position_risk_inner(&app, params).await {
+        Ok(rows) => HttpResponse::Ok().json(rows),
+        Err(error) => error.response(),
+    };
+    finish_rate(usage, response)
+}
+
+pub(crate) async fn perp_position_risk_inner(
+    app: &DemoApp,
+    params: AccountParams,
+) -> Result<serde_json::Value, ExchangeError> {
+    let symbol = params
+        .symbol
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .ok_or_else(|| {
+            ExchangeError::new(
+                400,
+                -1102,
+                "Mandatory parameter 'symbol' was not sent, was empty/null, or malformed.",
+            )
+        })?;
+    let backend = perp_backend_by_symbol(app, symbol)?;
+    let perp = backend.perp().ok_or_else(|| {
+        ExchangeError::new(400, -1100, "positionRisk requires a perpetual target")
+    })?;
+    let config = backend.symbol_config().await?;
+    let quote = matchengine_ledger::types::asset_id(&config.quote_asset.code);
+    let view = perp
+        .user_state_now(params.user_id.unwrap_or(0), quote)
+        .await?;
+    Ok(crate::exchange_api::position_risk_rows(
+        &symbol_name(&backend.id),
+        &config.quote_asset.code,
+        &view,
+    ))
+}
+
+/// Pure projection so the risk fields can be unit-tested without a live
+/// ledger; the HTTP handler supplies one coherent user-state view.
+pub(crate) fn position_risk_rows(
+    symbol: &str,
+    margin_asset: &str,
+    view: &matchengine_perp_ledger::types::UserStateView,
+) -> serde_json::Value {
+    let mark = view
+        .mark
+        .map(|point| point.mark)
+        .or_else(|| view.account_risk.map(|risk| risk.mark))
+        .unwrap_or(Fixed::ZERO);
+    let risk = view.account_risk;
+    let rows: Vec<serde_json::Value> = view
+        .positions
+        .iter()
+        .filter(|row| row.position.size != Fixed::ZERO)
+        .map(|row| {
+            let position = row.position;
+            let row_risk = risk.filter(|risk| risk.instrument == position.instrument);
+            let unrealized = row_risk.map_or((mark - position.entry_price) * position.size, |risk| {
+                risk.unrealized_pnl
+            });
+            let mut value = serde_json::json!({
+                "symbol": symbol,
+                "positionSide": "BOTH",
+                "positionAmt": position.size,
+                "entryPrice": position.entry_price,
+                "breakEvenPrice": position.entry_price,
+                "markPrice": mark,
+                "unRealizedProfit": unrealized,
+                "liquidationPrice": row_risk.map_or(position.liquidation_price, |risk| risk.liquidation_price),
+                "isolatedWallet": position.margin,
+                "notional": mark * position.size,
+                "isolatedMargin": position.margin,
+                "marginAsset": margin_asset,
+                "updateTime": crate::options_flow::now_ms(),
+            });
+            if let Some(risk) = row_risk {
+                value["maintenanceMargin"] = serde_json::json!(risk.maintenance_margin);
+                value["equity"] = serde_json::json!(risk.equity);
+                value["health"] = serde_json::json!(risk.health);
+                value["adlRank"] = serde_json::json!(risk.adl_rank);
+            }
+            value
+        })
+        .collect();
+    serde_json::Value::Array(rows)
 }
 
 #[get("/api/v3/exchangeInfo")]
-pub async fn exchange_info(app: web::Data<DemoApp>) -> HttpResponse {
-    match exchange_info_inner(&app).await {
+pub async fn exchange_info(
+    app: web::Data<DemoApp>,
+    request: actix_web::HttpRequest,
+) -> HttpResponse {
+    let usage = match rate_charge(&app, &request, None, 10, 0) {
+        Ok(usage) => usage,
+        Err(response) => return response,
+    };
+    let response = match exchange_info_inner(&app).await {
         Ok(info) => HttpResponse::Ok().json(info),
         Err(error) => error.response(),
-    }
+    };
+    finish_rate(usage, response)
 }
 
 /// Binance USDⓈ-M futures discovery. The lab BFF serves the public subset the
 /// terminal needs (symbols, contract type, status, filters and the BFF target
 /// extensions); the order/account surface remains `/demo/api/*`.
 #[get("/fapi/v1/exchangeInfo")]
-pub async fn perp_exchange_info(app: web::Data<DemoApp>) -> HttpResponse {
-    match perp_exchange_info_inner(&app).await {
+pub async fn perp_exchange_info(
+    app: web::Data<DemoApp>,
+    request: actix_web::HttpRequest,
+) -> HttpResponse {
+    let usage = match rate_charge(&app, &request, None, 1, 0) {
+        Ok(usage) => usage,
+        Err(response) => return response,
+    };
+    let response = match perp_exchange_info_inner(&app).await {
         Ok(info) => HttpResponse::Ok().json(info),
         Err(error) => error.response(),
-    }
+    };
+    finish_rate(usage, response)
 }
 
 fn fixed_decimal_places(value: Fixed) -> u8 {
@@ -473,9 +916,7 @@ pub(crate) async fn perp_exchange_info_inner(
             continue;
         }
         let config = backend.symbol_config().await?;
-        let info = backend.info();
-        // Symbol-level precision projected from the LiveContract billboard via
-        // the target file, falling back to the replicated engine config.
+        let info = backend.info_resolved().await;
         let price_decimals = info.price_decimals.unwrap_or(config.price_decimals);
         let quantity_decimals = info
             .quantity_decimals
@@ -488,6 +929,7 @@ pub(crate) async fn perp_exchange_info_inner(
             .quantity_step
             .clone()
             .unwrap_or_else(|| config.base_lot.to_string());
+        let quote_decimals = info.quote_decimals.unwrap_or(config.quote_asset.decimals);
         let phase = info.phase.trim().to_ascii_lowercase();
         let trading = phase.is_empty()
             || matches!(
@@ -495,7 +937,7 @@ pub(crate) async fn perp_exchange_info_inner(
                 "trading" | "listed" | "ready" | "feed_pending"
             );
         symbols.push(serde_json::json!({
-            "symbol": symbol_name(&info.id),
+            "symbol": info.symbol,
             "pair": format!("{}{}", config.base_asset.code, config.quote_asset.code),
             "contractType": "PERPETUAL",
             "status": if trading { "TRADING" } else { "BREAK" },
@@ -510,7 +952,7 @@ pub(crate) async fn perp_exchange_info_inner(
             "quantityDecimals": quantity_decimals,
             "priceTick": price_tick,
             "quantityStep": quantity_step,
-            "quoteDecimals": config.quote_asset.decimals,
+            "quoteDecimals": quote_decimals,
             "underlyingType": "COIN",
             "underlyingSubType": [],
             "orderTypes": [
@@ -538,13 +980,20 @@ pub(crate) async fn perp_exchange_info_inner(
                     "avgPriceMins": 5,
                 },
             ],
-            "targetId": info.id,
+            "targetId": info.target_id,
             "label": info.label,
             "phase": info.phase,
+            "tradingStatus": info.trading_status,
+            "expiryDate": info.expiry_date,
+            "lastTradeTs": info.last_trade_ts,
+            "settlementTs": info.settlement_ts,
+            "cutoffTime": info.cutoff_time,
+            "stepSize": quantity_step,
+            "multiplier": info.multiplier,
             "chainRevision": info.chain_revision,
             "group": info.group,
             "marketData": info.market_data,
-            "marketDataSymbol": info.market_data_symbol,
+            "marketDataSymbol": info.canonical_market_data_symbol,
             "ledger": info.perp_ledger,
             "instrument": info.perp_instrument,
             "perpTarget": info.perp_target,
@@ -560,15 +1009,109 @@ pub(crate) async fn perp_exchange_info_inner(
 }
 
 #[get("/api/v3/time")]
-pub async fn server_time() -> HttpResponse {
-    HttpResponse::Ok().json(serde_json::json!({ "serverTime": now_ms() }))
+pub async fn server_time(app: web::Data<DemoApp>, request: actix_web::HttpRequest) -> HttpResponse {
+    let usage = match rate_charge(&app, &request, None, 1, 0) {
+        Ok(usage) => usage,
+        Err(response) => return response,
+    };
+    finish_rate(
+        usage,
+        HttpResponse::Ok().json(serde_json::json!({ "serverTime": now_ms() })),
+    )
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RateLimitOrderParams {
+    #[serde(default, alias = "user_id")]
+    pub user_id: Option<u64>,
+}
+
+fn rate_limit_order_inner(
+    app: &DemoApp,
+    request: &actix_web::HttpRequest,
+    params: &RateLimitOrderParams,
+) -> Result<(serde_json::Value, crate::rate_limit::RateUsage), HttpResponse> {
+    let key = rate_key(request, params.user_id);
+    let usage = app
+        .rate_limiter()
+        .charge(&key, 1, 0)
+        .map_err(|error| error.into_response())?;
+    let rows = serde_json::json!([
+        {
+            "rateLimitType": "ORDERS",
+            "interval": "SECOND",
+            "intervalNum": 10,
+            "limit": usage.orders_10s_limit,
+            "count": usage.orders_10s,
+        },
+        {
+            "rateLimitType": "ORDERS",
+            "interval": "MINUTE",
+            "intervalNum": 1,
+            "limit": usage.orders_1m_limit,
+            "count": usage.orders_1m,
+        }
+    ]);
+    Ok((rows, usage))
+}
+
+#[get("/api/v3/rateLimit/order")]
+pub async fn spot_rate_limit_order(
+    app: web::Data<DemoApp>,
+    request: actix_web::HttpRequest,
+    query: web::Query<RateLimitOrderParams>,
+) -> HttpResponse {
+    match rate_limit_order_inner(&app, &request, &query) {
+        Ok((rows, usage)) => finish_rate(usage, HttpResponse::Ok().json(rows)),
+        Err(response) => response,
+    }
+}
+
+#[get("/fapi/v1/rateLimit/order")]
+pub async fn perp_rate_limit_order(
+    app: web::Data<DemoApp>,
+    request: actix_web::HttpRequest,
+    query: web::Query<RateLimitOrderParams>,
+) -> HttpResponse {
+    match rate_limit_order_inner(&app, &request, &query) {
+        Ok((rows, usage)) => finish_rate(usage, HttpResponse::Ok().json(rows)),
+        Err(response) => response,
+    }
 }
 
 pub(crate) async fn place_inner(
     app: &DemoApp,
     params: PlaceParams,
 ) -> Result<ExchangeOrder, ExchangeError> {
-    let backend = app.backend_by_symbol(&params.symbol)?;
+    place_inner_with(app, params, false).await
+}
+
+pub(crate) async fn perp_place_inner(
+    app: &DemoApp,
+    params: PlaceParams,
+) -> Result<ExchangeOrder, ExchangeError> {
+    place_inner_with(app, params, true).await
+}
+
+fn resolve_exchange_backend(
+    app: &DemoApp,
+    symbol: &str,
+    perp: bool,
+) -> Result<std::sync::Arc<crate::state::EngineBackend>, ExchangeError> {
+    if perp {
+        perp_backend_by_symbol(app, symbol)
+    } else {
+        Ok(app.backend_by_symbol(symbol)?)
+    }
+}
+
+async fn place_inner_with(
+    app: &DemoApp,
+    params: PlaceParams,
+    perp: bool,
+) -> Result<ExchangeOrder, ExchangeError> {
+    let backend = resolve_exchange_backend(app, &params.symbol, perp)?;
     let symbol = backend.symbol_config().await?;
     let user = params.user_id.unwrap_or(0);
     let side = parse_side(&params.side)?;
@@ -676,6 +1219,13 @@ pub(crate) async fn place_inner(
             "quoteOrderQty is only supported for MARKET orders.",
         ));
     }
+    if perp && volume_unit != VolumeUnit::Base {
+        return Err(ExchangeError::new(
+            400,
+            -1102,
+            "quoteOrderQty is not supported for perpetual orders; send quantity in base units.",
+        ));
+    }
     let display_volume = params
         .iceberg_qty
         .as_deref()
@@ -695,6 +1245,45 @@ pub(crate) async fn place_inner(
         }
         None => format!("web-{}-{}", now_ms(), next_client_id()),
     };
+    let explicit_response_type = params.new_order_resp_type.is_some();
+    let response_type = match params
+        .new_order_resp_type
+        .as_deref()
+        .unwrap_or("RESULT")
+        .to_ascii_uppercase()
+        .as_str()
+    {
+        "ACK" => "ACK",
+        "RESULT" => "RESULT",
+        "FULL" => "FULL",
+        other => {
+            return Err(ExchangeError::new(
+                400,
+                -1100,
+                format!("Invalid newOrderRespType {other}; expected ACK, RESULT or FULL."),
+            ));
+        }
+    };
+    // Compatibility default: an omitted newOrderRespType keeps the BFF
+    // `--order-wait-ms` behavior (0 = immediate 202). An explicit RESULT/FULL
+    // opts into a bounded wait (backend order_wait_ms, else 1 s).
+    let backend_wait = backend
+        .info()
+        .order_wait_ms
+        .min(crate::state::MAX_ORDER_WAIT_MS);
+    let default_wait = if response_type == "ACK" {
+        0
+    } else if backend.info().order_wait_ms > 0 {
+        backend_wait
+    } else if explicit_response_type {
+        1_000
+    } else {
+        0
+    };
+    let wait_ms = params
+        .wait_ms
+        .unwrap_or(default_wait)
+        .min(crate::state::MAX_ORDER_WAIT_MS);
     let ticket = PlaceTicket {
         side,
         user_id: user,
@@ -713,12 +1302,15 @@ pub(crate) async fn place_inner(
         maker_fee_rate: Fixed::ZERO,
         taker_fee_rate: Fixed::ZERO,
         client_order_id: Some(client_order_id.clone()),
-        wait_ms: None,
+        wait_ms: Some(wait_ms),
     };
     let outcome = app.place(ticket).await?;
     match outcome {
         PlaceOutcome::Accepted(result) => {
-            if result.state.as_deref() == Some("rejected") || result.error.is_some() {
+            if result.state.as_deref() == Some("rejected")
+                || result.status == "REJECTED"
+                || result.error.is_some()
+            {
                 return Err(ExchangeError::new(
                     400,
                     -2010,
@@ -730,24 +1322,71 @@ pub(crate) async fn place_inner(
             let sequence = result.sequence.ok_or_else(|| {
                 ExchangeError::new(500, -1000, "Order accepted without an engine sequence.")
             })?;
+            let mut fill_events: Vec<MatchEvent> = result
+                .events
+                .iter()
+                .filter(|event| {
+                    event.kind == MatchEventKind::Fill && event.order_sequence == sequence
+                })
+                .copied()
+                .collect();
+            if response_type == "FULL" && fill_events.is_empty() && result.events.is_empty() {
+                // Ledger-only responses carry no engine events. Read the
+                // retained engine window for this immediate order to populate
+                // FULL fills without blocking the hot path for ACK/RESULT.
+                if let Ok(events) = crate::options_api::recent_events(backend.as_ref()).await {
+                    fill_events = events
+                        .into_iter()
+                        .filter(|event| {
+                            event.kind == MatchEventKind::Fill && event.order_sequence == sequence
+                        })
+                        .collect();
+                }
+            }
             let mut executed = Fixed::ZERO;
             let mut quote = Fixed::ZERO;
             let mut fills = Vec::new();
-            for event in &result.events {
-                if event.kind != MatchEventKind::Fill || event.order_sequence != sequence {
-                    continue;
-                }
+            for event in &fill_events {
                 executed = executed.saturating_add(event.volume);
                 quote = quote.saturating_add(event.quote_volume);
-                if params.new_order_resp_type.as_deref() == Some("FULL") {
+                if response_type == "FULL" {
                     fills.push(fill_from_event(event, &symbol));
                 }
             }
-            let orig_qty = if volume_unit == VolumeUnit::Base {
-                volume
+            if let Some(executed_qty) = result.executed_qty
+                && (executed_qty > Fixed::ZERO || fill_events.is_empty())
+            {
+                executed = executed_qty;
+            }
+            if quote <= Fixed::ZERO && executed > Fixed::ZERO {
+                let fill_price = result.price.or(price).unwrap_or(Fixed::ZERO);
+                quote = Fixed::notional(fill_price, executed).unwrap_or(Fixed::ZERO);
+            }
+            let orig_qty = result
+                .orig_qty
+                .unwrap_or(if volume_unit == VolumeUnit::Base {
+                    volume
+                } else {
+                    executed
+                });
+            let mut status = if result.status.is_empty() {
+                result
+                    .state
+                    .as_deref()
+                    .map(exchange_status_from_str)
+                    .unwrap_or_else(|| "NEW".to_string())
             } else {
-                executed
+                result.status.clone()
             };
+            // A ledger read can trail the engine event that FULL fills saw.
+            // Keep the response coherent: a fill event advances the status.
+            if executed > Fixed::ZERO && matches!(status.as_str(), "PENDING_NEW" | "NEW") {
+                status = if orig_qty > Fixed::ZERO && executed >= orig_qty {
+                    "FILLED".to_string()
+                } else {
+                    "PARTIALLY_FILLED".to_string()
+                };
+            }
             Ok(ExchangeOrder {
                 symbol: symbol_name(&backend.id),
                 order_id: sequence,
@@ -755,15 +1394,11 @@ pub(crate) async fn place_inner(
                 client_order_id,
                 orig_client_order_id: None,
                 transact_time: now_ms(),
-                price: price.unwrap_or(Fixed::ZERO),
+                price: result.price.or(price).unwrap_or(Fixed::ZERO),
                 orig_qty,
                 executed_qty: executed,
                 cummulative_quote_qty: quote,
-                status: result
-                    .state
-                    .clone()
-                    .map(|state| exchange_status_from_str(&state))
-                    .unwrap_or_else(|| "NEW".to_string()),
+                status: status.clone(),
                 time_in_force: if tif.is_empty() {
                     "GTC".to_string()
                 } else {
@@ -776,8 +1411,8 @@ pub(crate) async fn place_inner(
                 time: now_ms(),
                 update_time: now_ms(),
                 is_working: matches!(
-                    result.state.as_deref(),
-                    Some("open") | Some("partially_filled")
+                    status.as_str(),
+                    "NEW" | "PARTIALLY_FILLED" | "PENDING_CANCEL" | "PENDING_AMEND"
                 ),
                 working_time: now_ms(),
                 self_trade_prevention_mode: "NONE".to_string(),
@@ -786,18 +1421,172 @@ pub(crate) async fn place_inner(
                 } else {
                     Fixed::ZERO
                 },
-                fills: (params.new_order_resp_type.as_deref() == Some("FULL")).then_some(fills),
+                fills: (response_type == "FULL").then_some(fills),
+                intent_id: result.intent_id.clone(),
+                pending: false,
             })
         }
-        PlaceOutcome::Pending(pending) => Err(ExchangeError::new(
-            503,
-            -1001,
-            "Order submission is still pending; retry with the same newClientOrderId.",
-        )
-        .with_data(serde_json::json!({
-            "intentId": pending.intent_id,
-            "state": pending.state,
-        }))),
+        PlaceOutcome::Pending(pending) => Ok(ExchangeOrder {
+            symbol: symbol_name(&backend.id),
+            order_id: pending.intent_id.parse::<u64>().unwrap_or(0),
+            order_list_id: ORDER_LIST_ID,
+            client_order_id,
+            orig_client_order_id: None,
+            transact_time: now_ms(),
+            price: price.unwrap_or(Fixed::ZERO),
+            orig_qty: volume,
+            executed_qty: Fixed::ZERO,
+            cummulative_quote_qty: Fixed::ZERO,
+            status: "PENDING_NEW".to_string(),
+            time_in_force: if tif.is_empty() {
+                "GTC".to_string()
+            } else {
+                tif
+            },
+            order_type: exchange_order_type(requested.as_str(), post_only),
+            side: exchange_side(side),
+            stop_price,
+            iceberg_qty: display_volume.unwrap_or(Fixed::ZERO),
+            time: now_ms(),
+            update_time: now_ms(),
+            is_working: false,
+            working_time: now_ms(),
+            self_trade_prevention_mode: "NONE".to_string(),
+            orig_quote_order_qty: if volume_unit == VolumeUnit::Quote {
+                volume
+            } else {
+                Fixed::ZERO
+            },
+            fills: (response_type == "FULL").then_some(Vec::new()),
+            intent_id: Some(pending.intent_id),
+            pending: true,
+        }),
+    }
+}
+
+/// Atomic cancel-replace surface. The old order is resolved by id/client id,
+/// canceled synchronously, and only then is the replacement placed; with
+/// `STOP_ON_FAILURE` a cancel that is not terminal aborts before placement.
+pub(crate) async fn cancel_replace_inner(
+    app: &DemoApp,
+    params: CancelReplaceParams,
+) -> Result<ExchangeOrder, ExchangeError> {
+    let mode = params
+        .cancel_replace_mode
+        .as_deref()
+        .unwrap_or("STOP_ON_FAILURE")
+        .to_ascii_uppercase();
+    if !matches!(mode.as_str(), "STOP_ON_FAILURE" | "ALLOW_FAILURE") {
+        return Err(ExchangeError::new(
+            400,
+            -1100,
+            "Invalid cancelReplaceMode; expected STOP_ON_FAILURE or ALLOW_FAILURE.",
+        ));
+    }
+    if params.cancel_order_id.is_none() && params.orig_client_order_id.is_none() {
+        return Err(ExchangeError::new(
+            400,
+            -1102,
+            "Either cancelOrderId or origClientOrderId must be sent.",
+        ));
+    }
+    let user = params.user_id.unwrap_or(0);
+    let canceled = cancel_inner(
+        app,
+        CancelParams {
+            symbol: params.symbol.clone(),
+            order_id: params.cancel_order_id,
+            orig_client_order_id: params.orig_client_order_id.clone(),
+            new_client_order_id: params.cancel_new_client_order_id.clone(),
+            wait_ms: params.wait_ms,
+            user_id: Some(user),
+        },
+    )
+    .await;
+    let failed_cancel = match &canceled {
+        Ok(order) => order.status != "CANCELED",
+        Err(_) => true,
+    };
+    if failed_cancel && mode == "STOP_ON_FAILURE" {
+        return canceled.and_then(|order| {
+            Err(ExchangeError::new(
+                409,
+                -2011,
+                format!(
+                    "Cancel-replace stopped before placement; order status is {}.",
+                    order.status
+                ),
+            ))
+        });
+    }
+    place_inner(
+        app,
+        PlaceParams {
+            symbol: params.symbol,
+            side: params.side,
+            order_type: params.order_type,
+            time_in_force: params.time_in_force,
+            quantity: params.quantity,
+            quote_order_qty: params.quote_order_qty,
+            price: params.price,
+            stop_price: None,
+            reduce_only: None,
+            iceberg_qty: None,
+            new_client_order_id: params.new_client_order_id,
+            new_order_resp_type: params.new_order_resp_type,
+            wait_ms: params.wait_ms,
+            good_till_date: None,
+            user_id: Some(user),
+        },
+    )
+    .await
+}
+
+fn exchange_order_from_summary(
+    target: &str,
+    summary: &crate::state::ExchangeOrderSummary,
+    orig_client_order_id: Option<String>,
+    client_order_id_override: Option<String>,
+) -> ExchangeOrder {
+    let engine_order = &summary.engine_order;
+    let client_order_id = client_order_id_override
+        .or_else(|| summary.client_order_id.clone())
+        .unwrap_or_else(|| format!("seq-{}", summary.engine_sequence.unwrap_or(0)));
+    let status = summary.status.clone();
+    ExchangeOrder {
+        symbol: symbol_name(target),
+        order_id: summary.engine_sequence.unwrap_or(0),
+        order_list_id: ORDER_LIST_ID,
+        client_order_id,
+        orig_client_order_id,
+        transact_time: engine_order.timestamp,
+        price: summary.price,
+        orig_qty: summary.volume,
+        executed_qty: summary.filled_volume,
+        cummulative_quote_qty: Fixed::notional(summary.price, summary.filled_volume)
+            .unwrap_or(Fixed::ZERO),
+        status: status.clone(),
+        time_in_force: exchange_tif(engine_order.tif),
+        order_type: exchange_order_type_from_order(engine_order),
+        side: if summary.side_buy { "BUY" } else { "SELL" }.to_string(),
+        stop_price: engine_order.stop_price,
+        iceberg_qty: engine_order.display_volume,
+        time: engine_order.timestamp,
+        update_time: engine_order.timestamp,
+        is_working: matches!(
+            status.as_str(),
+            "NEW" | "PARTIALLY_FILLED" | "PENDING_CANCEL" | "PENDING_AMEND"
+        ),
+        working_time: engine_order.timestamp,
+        self_trade_prevention_mode: "NONE".to_string(),
+        orig_quote_order_qty: if engine_order.volume_unit == VolumeUnit::Quote {
+            engine_order.requested_volume
+        } else {
+            Fixed::ZERO
+        },
+        fills: None,
+        intent_id: Some(summary.intent_id.to_string()),
+        pending: false,
     }
 }
 
@@ -805,26 +1594,42 @@ pub(crate) async fn cancel_inner(
     app: &DemoApp,
     params: CancelParams,
 ) -> Result<ExchangeOrder, ExchangeError> {
-    let backend = app.backend_by_symbol(&params.symbol)?;
+    cancel_inner_with(app, params, false).await
+}
+
+pub(crate) async fn perp_cancel_inner(
+    app: &DemoApp,
+    params: CancelParams,
+) -> Result<ExchangeOrder, ExchangeError> {
+    cancel_inner_with(app, params, true).await
+}
+
+async fn cancel_inner_with(
+    app: &DemoApp,
+    params: CancelParams,
+    perp: bool,
+) -> Result<ExchangeOrder, ExchangeError> {
+    let backend = resolve_exchange_backend(app, &params.symbol, perp)?;
     let user = params.user_id.unwrap_or(0);
-    let (sequence, orig_client_order_id) = if let Some(order_id) = params.order_id {
-        (order_id, params.orig_client_order_id.clone())
-    } else if let Some(client_id) = params.orig_client_order_id.as_deref() {
-        let intent_id = backend
-            .ledger_intent_id_for(user, client_id)
-            .ok_or_else(|| ExchangeError::new(400, -2011, "Unknown order sent."))?;
-        let view = backend
-            .ledger_order(intent_id)
+    let (sequence, summary, orig_client_order_id) = if let Some(order_id) = params.order_id {
+        let summary = backend
+            .exchange_summary_by_sequence(order_id)
             .await?
             .ok_or_else(|| ExchangeError::new(400, -2011, "Unknown order sent."))?;
-        let sequence = view.order.engine_sequence.ok_or_else(|| {
+        (order_id, summary, params.orig_client_order_id.clone())
+    } else if let Some(client_id) = params.orig_client_order_id.as_deref() {
+        let summary = backend
+            .exchange_summary_by_client_id(user, client_id)
+            .await?
+            .ok_or_else(|| ExchangeError::new(400, -2011, "Unknown order sent."))?;
+        let sequence = summary.engine_sequence.ok_or_else(|| {
             ExchangeError::new(
                 400,
                 -2011,
                 "Order has no engine sequence yet; retry after it is accepted.",
             )
         })?;
-        (sequence, Some(client_id.to_string()))
+        (sequence, summary, Some(client_id.to_string()))
     } else {
         return Err(ExchangeError::new(
             400,
@@ -836,26 +1641,47 @@ pub(crate) async fn cancel_inner(
         .cancel(CancelTicket {
             user_id: user,
             target: backend.id.clone(),
-            side: OrderSide::Buy,
-            price: Fixed::ZERO,
+            side: if summary.side_buy {
+                OrderSide::Buy
+            } else {
+                OrderSide::Sell
+            },
+            price: summary.price,
             sequence,
+            wait_ms: params.wait_ms,
         })
         .await?;
-    let intent = backend
-        .ledger_order_by_sequence(sequence)
+    if let Some(error) = result.error.clone() {
+        return Err(ExchangeError::new(400, -2010, error));
+    }
+    if result.status == "REJECTED" {
+        return Err(ExchangeError::new(400, -2011, "Unknown order sent."));
+    }
+    let latest = backend
+        .exchange_summary_by_sequence(sequence)
         .await?
-        .ok_or_else(|| ExchangeError::new(400, -2011, "Unknown order sent."))?;
-    let mut order =
-        exchange_order_from_intent(&backend.id, &intent, orig_client_order_id.as_deref());
-    if matches!(order.status.as_str(), "NEW" | "PARTIALLY_FILLED") {
-        order.status = "CANCELED".to_string();
+        .unwrap_or(summary);
+    let orig_client_order_id = orig_client_order_id.or_else(|| latest.client_order_id.clone());
+    let mut order = exchange_order_from_summary(
+        &backend.id,
+        &latest,
+        orig_client_order_id,
+        params.new_client_order_id,
+    );
+    let pending_cancel =
+        result.status == "PENDING_CANCEL" || result.state.as_deref() == Some("pending_cancel");
+    if pending_cancel {
+        order.status = "PENDING_CANCEL".to_string();
+        order.is_working = true;
+    } else if matches!(
+        result.status.as_str(),
+        "CANCELED" | "FILLED" | "EXPIRED" | "REJECTED"
+    ) {
+        order.status = result.status.clone();
         order.is_working = false;
     }
-    order.client_order_id = params.new_client_order_id.unwrap_or(order.client_order_id);
-    order.orig_client_order_id = orig_client_order_id;
     order.transact_time = now_ms();
     order.update_time = now_ms();
-    let _ = result;
     Ok(order)
 }
 
@@ -863,23 +1689,33 @@ pub(crate) async fn query_order_inner(
     app: &DemoApp,
     params: QueryOrderParams,
 ) -> Result<ExchangeOrder, ExchangeError> {
-    let backend = app.backend_by_symbol(&params.symbol)?;
+    query_order_inner_with(app, params, false).await
+}
+
+pub(crate) async fn perp_query_order_inner(
+    app: &DemoApp,
+    params: QueryOrderParams,
+) -> Result<ExchangeOrder, ExchangeError> {
+    query_order_inner_with(app, params, true).await
+}
+
+async fn query_order_inner_with(
+    app: &DemoApp,
+    params: QueryOrderParams,
+    perp: bool,
+) -> Result<ExchangeOrder, ExchangeError> {
+    let backend = resolve_exchange_backend(app, &params.symbol, perp)?;
     let user = params.user_id.unwrap_or(0);
-    let (intent, client_order_id) = if let Some(order_id) = params.order_id {
-        let intent = backend
-            .ledger_order_by_sequence(order_id)
+    let summary = if let Some(order_id) = params.order_id {
+        backend
+            .exchange_summary_by_sequence(order_id)
             .await?
-            .ok_or_else(|| ExchangeError::new(400, -2011, "Unknown order sent."))?;
-        (intent, params.orig_client_order_id)
-    } else if let Some(client_id) = params.orig_client_order_id {
-        let intent_id = backend
-            .ledger_intent_id_for(user, &client_id)
-            .ok_or_else(|| ExchangeError::new(400, -2011, "Unknown order sent."))?;
-        let view = backend
-            .ledger_order(intent_id)
+            .ok_or_else(|| ExchangeError::new(400, -2011, "Unknown order sent."))?
+    } else if let Some(client_id) = params.orig_client_order_id.as_deref() {
+        backend
+            .exchange_summary_by_client_id(user, client_id)
             .await?
-            .ok_or_else(|| ExchangeError::new(400, -2011, "Unknown order sent."))?;
-        (view.order, Some(client_id))
+            .ok_or_else(|| ExchangeError::new(400, -2011, "Unknown order sent."))?
     } else {
         return Err(ExchangeError::new(
             400,
@@ -887,11 +1723,168 @@ pub(crate) async fn query_order_inner(
             "Either orderId or origClientOrderId must be sent.",
         ));
     };
-    Ok(exchange_order_from_intent(
+    let mut order = exchange_order_from_summary(
         &backend.id,
-        &intent,
-        client_order_id.as_deref(),
-    ))
+        &summary,
+        params.orig_client_order_id.clone(),
+        None,
+    );
+    if order.orig_client_order_id.is_none() {
+        order.orig_client_order_id = summary.client_order_id.clone();
+    }
+    Ok(order)
+}
+
+async fn cancel_all_orders_inner(
+    backend: &std::sync::Arc<crate::state::EngineBackend>,
+    user: u64,
+    side: Option<OrderSide>,
+) -> Result<serde_json::Value, ExchangeError> {
+    let orders = backend
+        .open_orders_for_owner(user)
+        .await
+        .map_err(ExchangeError::from)?;
+    let mut report = crate::state::CancelOutcomeReport::default();
+    for order in orders {
+        if side.is_some_and(|wanted| wanted != order.side) {
+            continue;
+        }
+        match backend
+            .cancel(CancelTicket {
+                user_id: user,
+                target: backend.id.clone(),
+                side: order.side,
+                price: order.price,
+                sequence: order.sequence,
+
+                wait_ms: None,
+            })
+            .await
+        {
+            Ok(result) => {
+                if let Some(error) = result.error.clone() {
+                    report.errors.push(crate::state::CancelOutcomeEntry {
+                        order_id: order.sequence,
+                        client_order_id: result.client_order_id.clone(),
+                        intent_id: result.intent_id.clone(),
+                        status: "REJECTED".to_string(),
+                        code: -2010,
+                        msg: error,
+                    });
+                } else {
+                    let pending = result.state.as_deref() == Some("pending_cancel");
+                    report.cancelled.push(crate::state::CancelOutcomeEntry {
+                        order_id: order.sequence,
+                        client_order_id: result.client_order_id.clone(),
+                        intent_id: result.intent_id.clone(),
+                        status: if pending {
+                            "PENDING_CANCEL"
+                        } else {
+                            "CANCELED"
+                        }
+                        .to_string(),
+                        code: 0,
+                        msg: "cancel accepted".to_string(),
+                    });
+                }
+            }
+            Err(error) => {
+                let exchange = ExchangeError::from(error);
+                report.errors.push(crate::state::CancelOutcomeEntry {
+                    order_id: order.sequence,
+                    client_order_id: None,
+                    intent_id: None,
+                    status: "REJECTED".to_string(),
+                    code: exchange.code,
+                    msg: exchange.msg,
+                });
+            }
+        }
+    }
+    Ok(serde_json::json!({
+        "symbol": symbol_name(&backend.public_id()),
+        "cancelled": report.cancelled,
+        "pending": report.pending,
+        "errors": report.errors,
+    }))
+}
+
+fn parse_cancel_all_side(side: Option<&str>) -> Result<Option<OrderSide>, ExchangeError> {
+    match side.map(str::trim).filter(|value| !value.is_empty()) {
+        None => Ok(None),
+        Some(value) => parse_side(value).map(Some),
+    }
+}
+
+pub(crate) async fn cancel_open_orders_inner(
+    app: &DemoApp,
+    params: CancelAllOrdersParams,
+) -> Result<serde_json::Value, ExchangeError> {
+    let symbol = params
+        .symbol
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .ok_or_else(|| {
+            ExchangeError::new(
+                400,
+                -1102,
+                "Mandatory parameter 'symbol' was not sent, was empty/null, or malformed.",
+            )
+        })?;
+    let backend = app.backend_by_symbol(symbol)?;
+    let side = parse_cancel_all_side(params.side.as_deref())?;
+    cancel_all_orders_inner(&backend, params.user_id.unwrap_or(0), side).await
+}
+
+fn compact_symbol(value: &str) -> String {
+    value
+        .chars()
+        .filter(|character| character.is_ascii_alphanumeric())
+        .flat_map(char::to_lowercase)
+        .collect()
+}
+
+fn perp_backend_by_symbol(
+    app: &DemoApp,
+    symbol: &str,
+) -> Result<std::sync::Arc<crate::state::EngineBackend>, ExchangeError> {
+    let wanted = compact_symbol(symbol);
+    if wanted.is_empty() {
+        return Err(ExchangeError::new(400, -1121, "Invalid symbol."));
+    }
+    app.targets()
+        .into_iter()
+        .find(|backend| {
+            if backend.product != crate::freeze::Product::Perpetual {
+                return false;
+            }
+            let id = compact_symbol(&backend.id);
+            let label = compact_symbol(&backend.label);
+            id == wanted || id.strip_suffix("perp") == Some(wanted.as_str()) || label == wanted
+        })
+        .ok_or_else(|| ExchangeError::new(400, -1121, "Invalid symbol."))
+}
+
+pub(crate) async fn perp_cancel_open_orders_inner(
+    app: &DemoApp,
+    params: CancelAllOrdersParams,
+) -> Result<serde_json::Value, ExchangeError> {
+    let symbol = params
+        .symbol
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .ok_or_else(|| {
+            ExchangeError::new(
+                400,
+                -1102,
+                "Mandatory parameter 'symbol' was not sent, was empty/null, or malformed.",
+            )
+        })?;
+    let backend = perp_backend_by_symbol(app, symbol)?;
+    let side = parse_cancel_all_side(params.side.as_deref())?;
+    cancel_all_orders_inner(&backend, params.user_id.unwrap_or(0), side).await
 }
 
 pub(crate) async fn open_orders_inner(
@@ -908,9 +1901,13 @@ pub(crate) async fn open_orders_inner(
     for backend in backends {
         let state = app.state(&backend.id, 200, Some(user), false).await?;
         for entry in state.orders.items.iter().chain(state.stops.items.iter()) {
-            let query = backend.ledger_order_by_sequence(entry.order.sequence).await;
-            if let Ok(Some(intent)) = query {
-                orders.push(exchange_order_from_intent(&backend.id, &intent, None));
+            let query = backend.ledger_view_by_sequence(entry.order.sequence).await;
+            if let Ok(Some(view)) = query {
+                orders.push(exchange_order_from_intent(
+                    &backend.id,
+                    &view.order,
+                    view.client_order_id.as_deref(),
+                ));
             } else {
                 orders.push(exchange_order_from_engine(&backend.id, &entry.order));
             }
@@ -964,7 +1961,8 @@ pub(crate) async fn exchange_info_inner(app: &DemoApp) -> Result<ExchangeInfo, E
             continue;
         }
         let config = backend.symbol_config().await?;
-        symbols.push(exchange_symbol(&backend.info(), &config));
+        let info = backend.info_resolved().await;
+        symbols.push(exchange_symbol(&info, &config));
     }
     Ok(ExchangeInfo {
         timezone: "UTC".to_string(),
@@ -996,7 +1994,7 @@ fn exchange_symbol(info: &crate::state::BackendInfo, config: &SymbolConfig) -> E
         .unwrap_or_else(|| config.base_lot.to_string());
     let quote_decimals = info.quote_decimals.unwrap_or(config.quote_asset.decimals);
     ExchangeSymbol {
-        symbol: symbol_name(&info.id),
+        symbol: info.symbol.clone(),
         status: if trading { "TRADING" } else { "BREAK" }.to_string(),
         base_asset: config.base_asset.code.clone(),
         base_asset_precision: config.base_asset.decimals,
@@ -1045,15 +2043,22 @@ fn exchange_symbol(info: &crate::state::BackendInfo, config: &SymbolConfig) -> E
         price_decimals: Some(price_decimals),
         price_tick: Some(price_tick),
         quantity_decimals: Some(quantity_decimals),
-        quantity_step: Some(quantity_step),
+        quantity_step: Some(quantity_step.clone()),
         quote_decimals: Some(quote_decimals),
-        target_id: info.id.clone(),
+        trading_status: crate::state::trading_status_for_phase(&info.phase).to_string(),
+        expiry_date: info.expiry_date,
+        last_trade_ts: info.last_trade_ts,
+        settlement_ts: info.settlement_ts,
+        cutoff_time: info.cutoff_time,
+        step_size: Some(quantity_step),
+        multiplier: info.multiplier.clone(),
+        target_id: info.target_id.clone(),
         label: info.label.clone(),
         phase: info.phase.clone(),
         chain_revision: info.chain_revision,
         group: info.group.clone(),
         market_data: info.market_data,
-        market_data_symbol: info.market_data_symbol.clone(),
+        market_data_symbol: info.canonical_market_data_symbol.clone(),
         ledger: info.ledger_target > 0,
     }
 }
@@ -1078,7 +2083,11 @@ fn exchange_order_from_intent(
         executed_qty: intent.filled_volume,
         cummulative_quote_qty: Fixed::notional(intent.price, intent.filled_volume)
             .unwrap_or(Fixed::ZERO),
-        status: exchange_status(intent.state),
+        status: crate::state::lifecycle_status(
+            intent.state.as_str(),
+            intent.cancel_pending,
+            intent.pending_amend.is_some(),
+        ),
         time_in_force: exchange_tif(order.tif),
         order_type: exchange_order_type_from_order(order),
         side: exchange_side(engine_side(intent.side)),
@@ -1099,6 +2108,8 @@ fn exchange_order_from_intent(
             Fixed::ZERO
         },
         fills: None,
+        intent_id: None,
+        pending: false,
     }
 }
 
@@ -1131,6 +2142,8 @@ fn exchange_order_from_engine(target: &str, order: &Order) -> ExchangeOrder {
             Fixed::ZERO
         },
         fills: None,
+        intent_id: None,
+        pending: false,
     }
 }
 
@@ -1150,7 +2163,10 @@ fn fill_from_event(event: &MatchEvent, symbol: &SymbolConfig) -> ExchangeFill {
 }
 
 fn event_id_number(event_id: EventId) -> u64 {
-    event_id.log_index
+    event_id
+        .log_index
+        .saturating_mul(1_000)
+        .saturating_add(u64::from(event_id.ordinal))
 }
 
 fn parse_side(value: &str) -> Result<OrderSide, ExchangeError> {
@@ -1203,30 +2219,8 @@ fn validate_client_order_id(value: &str) -> Result<(), ExchangeError> {
     Ok(())
 }
 
-fn exchange_status(state: matchengine_ledger::types::OrderState) -> String {
-    use matchengine_ledger::types::OrderState as State;
-    match state {
-        State::PendingSubmit | State::Open | State::Unknown => "NEW",
-        State::PartiallyFilled => "PARTIALLY_FILLED",
-        State::Filled => "FILLED",
-        State::Cancelled => "CANCELED",
-        State::Rejected => "REJECTED",
-        State::Expired => "EXPIRED",
-    }
-    .to_string()
-}
-
 fn exchange_status_from_str(state: &str) -> String {
-    match state {
-        "pending_submit" | "open" | "unknown" => "NEW",
-        "partially_filled" => "PARTIALLY_FILLED",
-        "filled" => "FILLED",
-        "cancelled" => "CANCELED",
-        "rejected" => "REJECTED",
-        "expired" => "EXPIRED",
-        other => other,
-    }
-    .to_string()
+    crate::state::lifecycle_status(state, false, false)
 }
 
 fn exchange_side(side: OrderSide) -> String {
@@ -1297,6 +2291,773 @@ fn next_client_id() -> u64 {
     NEXT.fetch_add(1, Ordering::Relaxed)
 }
 
+// ---------------------------------------------------------------------------
+// Order/fill history endpoints (#63k)
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HistoryOrdersParams {
+    pub symbol: String,
+    #[serde(default)]
+    pub order_id: Option<u64>,
+    #[serde(default)]
+    pub from_id: Option<u64>,
+    #[serde(default)]
+    pub start_time: Option<u64>,
+    #[serde(default)]
+    pub end_time: Option<u64>,
+    #[serde(default)]
+    pub limit: Option<usize>,
+    #[serde(default)]
+    pub cursor: Option<u64>,
+    #[serde(default)]
+    pub before: Option<u64>,
+    #[serde(default, alias = "user_id")]
+    pub user_id: Option<u64>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TradeHistoryParams {
+    pub symbol: String,
+    #[serde(default)]
+    pub order_id: Option<u64>,
+    #[serde(default)]
+    pub from_id: Option<u64>,
+    #[serde(default)]
+    pub start_time: Option<u64>,
+    #[serde(default)]
+    pub end_time: Option<u64>,
+    #[serde(default)]
+    pub limit: Option<usize>,
+    #[serde(default)]
+    pub cursor: Option<u64>,
+    #[serde(default)]
+    pub before: Option<u64>,
+    #[serde(default, alias = "user_id")]
+    pub user_id: Option<u64>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct IncomeParams {
+    #[serde(default)]
+    pub symbol: Option<String>,
+    #[serde(default)]
+    pub income_type: Option<String>,
+    #[serde(default)]
+    pub start_time: Option<u64>,
+    #[serde(default)]
+    pub end_time: Option<u64>,
+    #[serde(default)]
+    pub limit: Option<usize>,
+    #[serde(default)]
+    pub cursor: Option<String>,
+    #[serde(default)]
+    pub before: Option<String>,
+    #[serde(default, alias = "user_id")]
+    pub user_id: Option<u64>,
+}
+
+fn history_limit(limit: Option<usize>, default: usize) -> Result<usize, ExchangeError> {
+    let limit = limit.unwrap_or(default);
+    if !(1..=1_000).contains(&limit) {
+        return Err(ExchangeError::new(
+            400,
+            -1130,
+            "Invalid limit; expected 1..=1000.",
+        ));
+    }
+    Ok(limit)
+}
+
+fn history_response(rows: Vec<ExchangeOrder>, next_cursor: Option<u64>) -> HttpResponse {
+    let mut response = HttpResponse::Ok();
+    if let Some(next) = next_cursor {
+        response.insert_header(("X-Next-Cursor", next.to_string()));
+        response.insert_header(("X-Has-More", "true"));
+    } else {
+        response.insert_header(("X-Has-More", "false"));
+    }
+    response.json(rows)
+}
+
+fn history_values_response(rows: Vec<serde_json::Value>, next_cursor: Option<u64>) -> HttpResponse {
+    let mut response = HttpResponse::Ok();
+    if let Some(next) = next_cursor {
+        response.insert_header(("X-Next-Cursor", next.to_string()));
+        response.insert_header(("X-Has-More", "true"));
+    } else {
+        response.insert_header(("X-Has-More", "false"));
+    }
+    response.json(rows)
+}
+
+#[get("/api/v3/allOrders")]
+pub async fn spot_all_orders(
+    app: web::Data<DemoApp>,
+    request: actix_web::HttpRequest,
+    query: web::Query<HistoryOrdersParams>,
+) -> HttpResponse {
+    let params = query.into_inner();
+    let usage = match rate_charge(&app, &request, params.user_id, 10, 0) {
+        Ok(usage) => usage,
+        Err(response) => return response,
+    };
+    let response = match all_orders_inner(&app, params, false).await {
+        Ok((rows, next)) => history_response(rows, next),
+        Err(error) => error.response(),
+    };
+    finish_rate(usage, response)
+}
+
+#[get("/fapi/v1/allOrders")]
+pub async fn perp_all_orders(
+    app: web::Data<DemoApp>,
+    request: actix_web::HttpRequest,
+    query: web::Query<HistoryOrdersParams>,
+) -> HttpResponse {
+    let params = query.into_inner();
+    let usage = match rate_charge(&app, &request, params.user_id, 5, 0) {
+        Ok(usage) => usage,
+        Err(response) => return response,
+    };
+    let response = match all_orders_inner(&app, params, true).await {
+        Ok((rows, next)) => history_response(rows, next),
+        Err(error) => error.response(),
+    };
+    finish_rate(usage, response)
+}
+
+pub(crate) async fn all_orders_inner(
+    app: &DemoApp,
+    params: HistoryOrdersParams,
+    perp: bool,
+) -> Result<(Vec<ExchangeOrder>, Option<u64>), ExchangeError> {
+    let backend = resolve_exchange_backend(app, &params.symbol, perp)?;
+    let user = params.user_id.unwrap_or(0);
+    let limit = history_limit(params.limit, 500)?;
+    let start_time = params.start_time;
+    let end_time = params.end_time;
+    let from_id = params.from_id;
+
+    if let Some(order_id) = params.order_id {
+        let Some(summary) = backend.exchange_summary_by_sequence(order_id).await? else {
+            return Ok((Vec::new(), None));
+        };
+        if summary.user != user {
+            return Ok((Vec::new(), None));
+        }
+        let time = summary.engine_order.timestamp;
+        let in_range = start_time.is_none_or(|start| time >= start)
+            && end_time.is_none_or(|end| time <= end)
+            && from_id.is_none_or(|floor| summary.engine_sequence.is_some_and(|seq| seq >= floor));
+        let rows = if in_range {
+            vec![exchange_order_from_summary(
+                &backend.id,
+                &summary,
+                None,
+                None,
+            )]
+        } else {
+            Vec::new()
+        };
+        return Ok((rows, None));
+    }
+
+    let mut before = params.before.or(params.cursor).unwrap_or(u64::MAX);
+    let mut matched: Vec<(ExchangeOrder, u64)> = Vec::new();
+    let mut scanned = 0usize;
+    while matched.len() <= limit && scanned < 10_000 {
+        let page = backend.history_summaries(user, before, 1_000).await?;
+        if page.is_empty() {
+            break;
+        }
+        let page_len = page.len();
+        let page_last_created = page.last().map(|summary| summary.created_seq);
+        let mut overflow = false;
+        for summary in page {
+            scanned += 1;
+            let time = summary.engine_order.timestamp;
+            let in_range = start_time.is_none_or(|start| time >= start)
+                && end_time.is_none_or(|end| time <= end)
+                && from_id
+                    .is_none_or(|floor| summary.engine_sequence.is_some_and(|seq| seq >= floor));
+            if !in_range {
+                continue;
+            }
+            let created_seq = summary.created_seq;
+            matched.push((
+                exchange_order_from_summary(&backend.id, &summary, None, None),
+                created_seq,
+            ));
+            if matched.len() > limit {
+                overflow = true;
+                break;
+            }
+        }
+        if overflow {
+            break;
+        }
+        let Some(last_created) = page_last_created else {
+            break;
+        };
+        if page_len < 1_000 || last_created == 0 {
+            break;
+        }
+        before = last_created;
+    }
+    let has_more = matched.len() > limit;
+    let next_cursor = if has_more {
+        matched.get(limit.saturating_sub(1)).map(|(_, seq)| *seq)
+    } else {
+        None
+    };
+    matched.truncate(limit);
+    Ok((
+        matched.into_iter().map(|(order, _)| order).collect(),
+        next_cursor,
+    ))
+}
+
+async fn resolve_history_order(
+    backend: &crate::state::EngineBackend,
+    perp: bool,
+    sequence: u64,
+    cache: &mut HashMap<u64, Option<crate::state::HistoryOrderRef>>,
+) -> Option<crate::state::HistoryOrderRef> {
+    if let Some(hit) = cache.get(&sequence) {
+        return hit.clone();
+    }
+    let resolved = if perp {
+        if let Some(perp) = backend.perp() {
+            perp.order_by_sequence(sequence)
+                .await
+                .ok()
+                .flatten()
+                .map(|view| crate::state::HistoryOrderRef {
+                    user: view.order.user,
+                    intent_id: view.order.id,
+                    client_order_id: view.client_order_id.clone(),
+                    time: view.order.engine_order.timestamp,
+                })
+        } else {
+            None
+        }
+    } else {
+        backend
+            .ledger_view_by_sequence(sequence)
+            .await
+            .ok()
+            .flatten()
+            .map(|view| crate::state::HistoryOrderRef {
+                user: view.order.user,
+                intent_id: view.order.id,
+                client_order_id: view.client_order_id.clone(),
+                time: view.order.engine_order.timestamp,
+            })
+    };
+    cache.insert(sequence, resolved.clone());
+    resolved
+}
+
+fn fee_asset_code(asset: Option<FeeAsset>, symbol: &SymbolConfig) -> String {
+    match asset {
+        Some(FeeAsset::Base) => symbol.base_asset.code.clone(),
+        Some(FeeAsset::Quote) => symbol.quote_asset.code.clone(),
+        None => symbol.quote_asset.code.clone(),
+    }
+}
+
+fn opposite_side(side: OrderSide) -> OrderSide {
+    match side {
+        OrderSide::Buy => OrderSide::Sell,
+        OrderSide::Sell => OrderSide::Buy,
+    }
+}
+
+fn side_upper(side: OrderSide) -> &'static str {
+    match side {
+        OrderSide::Buy => "BUY",
+        OrderSide::Sell => "SELL",
+    }
+}
+
+struct TradeHistoryRow {
+    symbol: String,
+    quote_asset: String,
+    trade_id: u64,
+    order_sequence: u64,
+    side: OrderSide,
+    price: Fixed,
+    qty: Fixed,
+    quote_qty: Fixed,
+    time: u64,
+    fee: Fixed,
+    fee_asset: String,
+    is_maker: bool,
+    intent_id: u128,
+    client_order_id: Option<String>,
+    realized_pnl: Fixed,
+}
+
+async fn collect_trade_rows(
+    backend: &crate::state::EngineBackend,
+    perp: bool,
+    user: u64,
+    now: u64,
+    order_filter: Option<u64>,
+) -> Result<Vec<TradeHistoryRow>, ExchangeError> {
+    let symbol_config: SymbolConfig = backend.symbol_config().await?;
+    let symbol = symbol_name(&backend.id);
+    let quote_asset = symbol_config.quote_asset.code.clone();
+    let user_orders = backend
+        .history_order_refs(user)
+        .await
+        .map_err(ExchangeError::from)?;
+    let fill_events = backend
+        .trade_fill_events()
+        .await
+        .map_err(ExchangeError::from)?;
+    let mut cache: HashMap<u64, Option<crate::state::HistoryOrderRef>> = HashMap::new();
+    let mut rows: Vec<TradeHistoryRow> = Vec::new();
+    for fill in fill_events.iter() {
+        if fill.kind != matchengine_raft::match_result::MatchEventKind::Fill {
+            continue;
+        }
+        let taker = if let Some(orders) = &user_orders {
+            match orders.get(&fill.order_sequence) {
+                Some(order) => Some(order.clone()),
+                None if order_filter == Some(fill.order_sequence) => {
+                    resolve_history_order(backend, perp, fill.order_sequence, &mut cache).await
+                }
+                None => None,
+            }
+        } else {
+            resolve_history_order(backend, perp, fill.order_sequence, &mut cache).await
+        };
+        let maker_seq = fill.counterparty_sequence;
+        let maker = match maker_seq {
+            Some(sequence) => {
+                if let Some(orders) = &user_orders {
+                    match orders.get(&sequence) {
+                        Some(order) => Some(order.clone()),
+                        None if order_filter == Some(sequence) => {
+                            resolve_history_order(backend, perp, sequence, &mut cache).await
+                        }
+                        None => None,
+                    }
+                } else {
+                    resolve_history_order(backend, perp, sequence, &mut cache).await
+                }
+            }
+            None => None,
+        };
+        // Order-intent timestamps are the trade clock (MatchEvent carries no
+        // wall time). Legacy/seeded orders can have 0; resolve the other side
+        // only in that rare case so the row keeps a stable timestamp instead
+        // of the read-time fallback.
+        let mut taker_time = taker.as_ref().map(|order| order.time).unwrap_or(0);
+        let mut maker_time = maker.as_ref().map(|order| order.time).unwrap_or(0);
+        if (taker.is_some() || maker.is_some())
+            && taker_time == 0
+            && maker_time == 0
+            && let Some(orders) = &user_orders
+        {
+            if !orders.contains_key(&fill.order_sequence)
+                && let Some(order) =
+                    resolve_history_order(backend, perp, fill.order_sequence, &mut cache).await
+            {
+                taker_time = order.time;
+            }
+            if let Some(sequence) = maker_seq
+                && !orders.contains_key(&sequence)
+                && maker_time == 0
+                && let Some(order) =
+                    resolve_history_order(backend, perp, sequence, &mut cache).await
+            {
+                maker_time = order.time;
+            }
+        }
+        let time = [taker_time, maker_time]
+            .into_iter()
+            .find(|time| *time > 0)
+            .unwrap_or(now);
+        let trade_id = crate::options_api::trade_id(fill);
+        if let Some(order) = &taker
+            && order.user == user
+        {
+            rows.push(TradeHistoryRow {
+                symbol: symbol.clone(),
+                quote_asset: quote_asset.clone(),
+                trade_id,
+                order_sequence: fill.order_sequence,
+                side: fill.side,
+                price: fill.price,
+                qty: fill.volume,
+                quote_qty: fill.quote_volume,
+                time,
+                fee: fill.taker_fee,
+                fee_asset: fee_asset_code(fill.taker_fee_asset, &symbol_config),
+                is_maker: false,
+                intent_id: order.intent_id,
+                client_order_id: order.client_order_id.clone(),
+                realized_pnl: Fixed::ZERO,
+            });
+        }
+        if let (Some(sequence), Some(order)) = (maker_seq, &maker)
+            && order.user == user
+        {
+            rows.push(TradeHistoryRow {
+                symbol: symbol.clone(),
+                quote_asset: quote_asset.clone(),
+                trade_id,
+                order_sequence: sequence,
+                side: opposite_side(fill.side),
+                price: fill.price,
+                qty: fill.volume,
+                quote_qty: fill.quote_volume,
+                time,
+                fee: fill.maker_fee,
+                fee_asset: fee_asset_code(fill.maker_fee_asset, &symbol_config),
+                is_maker: true,
+                intent_id: order.intent_id,
+                client_order_id: order.client_order_id.clone(),
+                realized_pnl: Fixed::ZERO,
+            });
+        }
+    }
+    if perp {
+        let mut position_size = Fixed::ZERO;
+        let mut entry_price = Fixed::ZERO;
+        for row in rows.iter_mut() {
+            let signed = if row.side == OrderSide::Buy {
+                row.qty
+            } else {
+                -row.qty
+            };
+            let mut realized = Fixed::ZERO;
+            if position_size == Fixed::ZERO {
+                position_size = signed;
+                entry_price = row.price;
+            } else if (position_size > Fixed::ZERO) == (signed > Fixed::ZERO) {
+                let open = position_size.abs();
+                let new_abs = open + row.qty;
+                entry_price = if new_abs > Fixed::ZERO {
+                    (entry_price * open + row.price * row.qty) / new_abs
+                } else {
+                    row.price
+                };
+                position_size += signed;
+            } else {
+                let open = position_size.abs();
+                let close = if open < row.qty { open } else { row.qty };
+                realized = if position_size > Fixed::ZERO {
+                    (row.price - entry_price) * close
+                } else {
+                    (entry_price - row.price) * close
+                };
+                if row.qty > open {
+                    let residual = row.qty - open;
+                    position_size = if signed > Fixed::ZERO {
+                        residual
+                    } else {
+                        -residual
+                    };
+                    entry_price = row.price;
+                } else if row.qty == open {
+                    position_size = Fixed::ZERO;
+                    entry_price = Fixed::ZERO;
+                } else {
+                    position_size += signed;
+                }
+            }
+            row.realized_pnl = realized;
+        }
+    }
+    Ok(rows)
+}
+
+#[get("/api/v3/myTrades")]
+pub async fn spot_my_trades(
+    app: web::Data<DemoApp>,
+    request: actix_web::HttpRequest,
+    query: web::Query<TradeHistoryParams>,
+) -> HttpResponse {
+    let params = query.into_inner();
+    let usage = match rate_charge(&app, &request, params.user_id, 10, 0) {
+        Ok(usage) => usage,
+        Err(response) => return response,
+    };
+    let response = match trades_history_inner(&app, params, false).await {
+        Ok((rows, next)) => history_values_response(rows, next),
+        Err(error) => error.response(),
+    };
+    finish_rate(usage, response)
+}
+
+#[get("/fapi/v1/userTrades")]
+pub async fn perp_user_trades(
+    app: web::Data<DemoApp>,
+    request: actix_web::HttpRequest,
+    query: web::Query<TradeHistoryParams>,
+) -> HttpResponse {
+    let params = query.into_inner();
+    let usage = match rate_charge(&app, &request, params.user_id, 5, 0) {
+        Ok(usage) => usage,
+        Err(response) => return response,
+    };
+    let response = match trades_history_inner(&app, params, true).await {
+        Ok((rows, next)) => history_values_response(rows, next),
+        Err(error) => error.response(),
+    };
+    finish_rate(usage, response)
+}
+
+pub(crate) async fn trades_history_inner(
+    app: &DemoApp,
+    params: TradeHistoryParams,
+    perp: bool,
+) -> Result<(Vec<serde_json::Value>, Option<u64>), ExchangeError> {
+    let backend = resolve_exchange_backend(app, &params.symbol, perp)?;
+    let user = params.user_id.unwrap_or(0);
+    let limit = history_limit(params.limit, 500)?;
+    let now = now_ms();
+    let rows = collect_trade_rows(&backend, perp, user, now, params.order_id).await?;
+    let cursor = params.cursor.or(params.before);
+    let mut filtered: Vec<TradeHistoryRow> = rows
+        .into_iter()
+        .filter(|row| {
+            params
+                .order_id
+                .is_none_or(|order_id| row.order_sequence == order_id)
+                && params.from_id.is_none_or(|from_id| row.trade_id >= from_id)
+                && cursor.is_none_or(|cursor| row.trade_id < cursor)
+                && params.start_time.is_none_or(|start| row.time >= start)
+                && params.end_time.is_none_or(|end| row.time <= end)
+        })
+        .collect();
+    filtered.sort_by(|left, right| {
+        right
+            .trade_id
+            .cmp(&left.trade_id)
+            .then_with(|| right.order_sequence.cmp(&left.order_sequence))
+    });
+    let has_more = filtered.len() > limit;
+    let next_cursor = if has_more {
+        filtered
+            .get(limit.saturating_sub(1))
+            .map(|row| row.trade_id)
+    } else {
+        None
+    };
+    filtered.truncate(limit);
+    let output = filtered
+        .into_iter()
+        .map(|row| {
+            if perp {
+                serde_json::json!({
+                    "symbol": row.symbol,
+                    "id": row.trade_id,
+                    "tradeId": row.trade_id,
+                    "orderId": row.order_sequence,
+                    "intentId": row.intent_id.to_string(),
+                    "clientOrderId": row.client_order_id.unwrap_or_default(),
+                    "side": side_upper(row.side),
+                    "buyer": row.side == OrderSide::Buy,
+                    "maker": row.is_maker,
+                    "price": row.price,
+                    "qty": row.qty,
+                    "quoteQty": row.quote_qty,
+                    "realizedPnl": row.realized_pnl,
+                    "commission": row.fee,
+                    "commissionAsset": row.fee_asset,
+                    "time": row.time,
+                    "positionSide": "BOTH",
+                    "marginAsset": row.quote_asset,
+                })
+            } else {
+                serde_json::json!({
+                    "symbol": row.symbol,
+                    "id": row.trade_id,
+                    "tradeId": row.trade_id,
+                    "orderId": row.order_sequence,
+                    "orderListId": ORDER_LIST_ID,
+                    "intentId": row.intent_id.to_string(),
+                    "clientOrderId": row.client_order_id.unwrap_or_default(),
+                    "price": row.price,
+                    "qty": row.qty,
+                    "quoteQty": row.quote_qty,
+                    "commission": row.fee,
+                    "commissionAsset": row.fee_asset,
+                    "time": row.time,
+                    "isBuyer": row.side == OrderSide::Buy,
+                    "isMaker": row.is_maker,
+                    "isBestMatch": true,
+                })
+            }
+        })
+        .collect();
+    Ok((output, next_cursor))
+}
+
+#[get("/fapi/v1/income")]
+pub async fn perp_income(
+    app: web::Data<DemoApp>,
+    request: actix_web::HttpRequest,
+    query: web::Query<IncomeParams>,
+) -> HttpResponse {
+    let params = query.into_inner();
+    let usage = match rate_charge(&app, &request, params.user_id, 5, 0) {
+        Ok(usage) => usage,
+        Err(response) => return response,
+    };
+    let response = match income_inner(&app, params).await {
+        Ok((rows, next_cursor)) => {
+            let mut response = HttpResponse::Ok();
+            if let Some(next) = next_cursor {
+                response.insert_header(("X-Next-Cursor", next));
+                response.insert_header(("X-Has-More", "true"));
+            } else {
+                response.insert_header(("X-Has-More", "false"));
+            }
+            response.json(rows)
+        }
+        Err(error) => error.response(),
+    };
+    finish_rate(usage, response)
+}
+
+pub(crate) async fn income_inner(
+    app: &DemoApp,
+    params: IncomeParams,
+) -> Result<(Vec<serde_json::Value>, Option<String>), ExchangeError> {
+    let backends: Vec<std::sync::Arc<crate::state::EngineBackend>> = match params.symbol.as_deref()
+    {
+        Some(symbol) => vec![perp_backend_by_symbol(app, symbol)?],
+        None => app
+            .targets()
+            .into_iter()
+            .filter(|backend| backend.product == crate::freeze::Product::Perpetual)
+            .collect(),
+    };
+    let user = params.user_id.unwrap_or(0);
+    let limit = history_limit(params.limit, 100)?;
+    let now = now_ms();
+    let mut rows: Vec<(serde_json::Value, String)> = Vec::new();
+    let mut seen_transfers = std::collections::HashSet::new();
+    for backend in backends {
+        let filled = collect_trade_rows(&backend, true, user, now, None).await?;
+        for row in filled {
+            if row.realized_pnl != Fixed::ZERO {
+                let value = serde_json::json!({
+                    "symbol": row.symbol,
+                    "incomeType": "REALIZED_PNL",
+                    "income": row.realized_pnl,
+                    "asset": row.quote_asset,
+                    "time": row.time,
+                    "tradeId": row.trade_id,
+                    "orderId": row.order_sequence,
+                    "intentId": row.intent_id.to_string(),
+                    "info": "fill",
+                });
+                rows.push((value, format!("{}:{:020}", row.time, row.trade_id)));
+            }
+            if row.fee != Fixed::ZERO {
+                let value = serde_json::json!({
+                    "symbol": row.symbol,
+                    "incomeType": "COMMISSION",
+                    "income": -row.fee,
+                    "asset": row.fee_asset,
+                    "time": row.time,
+                    "tradeId": row.trade_id,
+                    "orderId": row.order_sequence,
+                    "intentId": row.intent_id.to_string(),
+                    "info": "fill",
+                });
+                rows.push((value, format!("{}:{:020}", row.time, row.trade_id)));
+            }
+        }
+        if let Some(perp) = backend.perp() {
+            let symbol_config = backend.symbol_config().await?;
+            let quote_id = matchengine_ledger::types::asset_id(&symbol_config.quote_asset.code);
+            let base_id = matchengine_ledger::types::asset_id(&symbol_config.base_asset.code);
+            let quote_code = symbol_config.quote_asset.code.clone();
+            let base_code = symbol_config.base_asset.code.clone();
+            let symbol = symbol_name(&backend.id);
+            if let Ok(transfers) = perp.bridge_transfers_for_user(user, 4_096).await {
+                for transfer in transfers {
+                    if transfer.state != matchengine_perp_ledger::types::BridgeState::Complete {
+                        continue;
+                    }
+                    if !seen_transfers.insert(transfer.transfer_id) {
+                        continue;
+                    }
+                    let asset = if transfer.asset == quote_id {
+                        quote_code.clone()
+                    } else if transfer.asset == base_id {
+                        base_code.clone()
+                    } else {
+                        transfer.asset.to_string()
+                    };
+                    let signed = match transfer.direction {
+                        matchengine_perp_ledger::types::BridgeDirection::Deposit => transfer.amount,
+                        matchengine_perp_ledger::types::BridgeDirection::Withdraw => {
+                            -transfer.amount
+                        }
+                    };
+                    let value = serde_json::json!({
+                        "symbol": symbol,
+                        "incomeType": "TRANSFER",
+                        "income": signed,
+                        "asset": asset,
+                        "time": transfer.created_ms,
+                        "transactionId": transfer.transfer_id.to_string(),
+                        "info": transfer.state.as_str(),
+                        "reason": transfer.reason,
+                    });
+                    rows.push((
+                        value,
+                        format!("{}:{}", transfer.created_ms, transfer.transfer_id),
+                    ));
+                }
+            }
+        }
+    }
+    let wanted_types: Option<Vec<String>> = params.income_type.as_deref().map(|raw| {
+        raw.split(',')
+            .map(|part| part.trim().to_ascii_uppercase())
+            .filter(|part| !part.is_empty())
+            .collect()
+    });
+    let cursor = params.cursor.or(params.before);
+    rows.retain(|(value, key)| {
+        let income_type = value["incomeType"].as_str().unwrap_or_default();
+        let time = value["time"].as_u64().unwrap_or(0);
+        wanted_types.as_ref().is_none_or(|types| {
+            types.is_empty() || types.iter().any(|wanted| wanted == income_type)
+        }) && params.start_time.is_none_or(|start| time >= start)
+            && params.end_time.is_none_or(|end| time <= end)
+            && cursor
+                .as_ref()
+                .is_none_or(|cursor| key.as_str() < cursor.as_str())
+    });
+    rows.sort_by(|left, right| right.1.cmp(&left.1));
+    let has_more = rows.len() > limit;
+    let next_cursor = if has_more {
+        rows.get(limit.saturating_sub(1))
+            .map(|(_, key)| key.clone())
+    } else {
+        None
+    };
+    rows.truncate(limit);
+    Ok((
+        rows.into_iter().map(|(value, _)| value).collect(),
+        next_cursor,
+    ))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1351,12 +3112,35 @@ mod tests {
 
     #[test]
     fn status_mapping_matches_exchange_labels() {
-        use matchengine_ledger::types::OrderState as State;
-        assert_eq!("NEW", exchange_status(State::Open));
-        assert_eq!("PARTIALLY_FILLED", exchange_status(State::PartiallyFilled));
-        assert_eq!("CANCELED", exchange_status(State::Cancelled));
-        assert_eq!("REJECTED", exchange_status(State::Rejected));
-        assert_eq!("EXPIRED", exchange_status(State::Expired));
+        assert_eq!("NEW", crate::state::lifecycle_status("open", false, false));
+        assert_eq!(
+            "PARTIALLY_FILLED",
+            crate::state::lifecycle_status("partially_filled", false, false)
+        );
+        assert_eq!(
+            "CANCELED",
+            crate::state::lifecycle_status("cancelled", false, false)
+        );
+        assert_eq!(
+            "REJECTED",
+            crate::state::lifecycle_status("rejected", false, false)
+        );
+        assert_eq!(
+            "EXPIRED",
+            crate::state::lifecycle_status("expired", false, false)
+        );
+        assert_eq!(
+            "PENDING_CANCEL",
+            crate::state::lifecycle_status("open", true, false)
+        );
+        assert_eq!(
+            "PENDING_AMEND",
+            crate::state::lifecycle_status("open", false, true)
+        );
+        assert_eq!(
+            "PENDING_NEW",
+            crate::state::lifecycle_status("pending_submit", false, false)
+        );
     }
 
     #[test]
@@ -1364,6 +3148,81 @@ mod tests {
         assert!(validate_client_order_id("web-1").is_ok());
         assert!(validate_client_order_id("bad id").is_err());
         assert!(validate_client_order_id("").is_err());
+    }
+
+    #[test]
+    fn position_risk_rows_project_liquidation_and_adl_fields() {
+        use matchengine_perp_ledger::types::MarkPoint;
+        use matchengine_perp_ledger::types::Position;
+        use matchengine_perp_ledger::types::PositionRisk;
+        use matchengine_perp_ledger::types::PositionView;
+        use matchengine_perp_ledger::types::UserStateView;
+        let position = Position {
+            user: 7,
+            instrument: 1,
+            size: Fixed::from_units(1),
+            entry_price: Fixed::from_units(100),
+            margin: Fixed::from_units(10),
+            realized_pnl: Fixed::ZERO,
+            funding_index: Fixed::ZERO,
+            liquidation_price: Fixed::from_units(90),
+            state: matchengine_perp_ledger::types::PositionState::Open,
+            opened_seq: 1,
+            updated_seq: 2,
+        };
+        let risk = PositionRisk {
+            user: 7,
+            instrument: 1,
+            size: Fixed::from_units(1),
+            entry_price: Fixed::from_units(100),
+            margin: Fixed::from_units(10),
+            mark: Fixed::from_units(105),
+            equity: Fixed::from_units(15),
+            unrealized_pnl: Fixed::from_units(5),
+            maintenance_margin: Fixed::from_units(5),
+            health: Fixed::from_units(3),
+            liquidation_price: Fixed::from_units(91),
+            adl_rank: Fixed::from_units(2),
+        };
+        let view = UserStateView {
+            user: 7,
+            asset: 1,
+            instrument: 1,
+            account: matchengine_perp_ledger::types::AccountView {
+                available: Fixed::from_units(990),
+                held: Fixed::from_units(10),
+                seq: 2,
+            },
+            positions: vec![PositionView {
+                position,
+                mark: Some(MarkPoint {
+                    index: Fixed::from_units(104),
+                    mark: Fixed::from_units(105),
+                    timestamp_ms: 1,
+                }),
+            }],
+            conditionals: Vec::new(),
+            transfers: Vec::new(),
+            mark: Some(MarkPoint {
+                index: Fixed::from_units(104),
+                mark: Fixed::from_units(105),
+                timestamp_ms: 1,
+            }),
+            instrument_risk: None,
+            account_risk: Some(risk),
+            seq: 2,
+        };
+        let rows = position_risk_rows("BTCUSDT", "USDT", &view);
+        let row = &rows.as_array().unwrap()[0];
+        assert_eq!("BTCUSDT", row["symbol"]);
+        assert_eq!("1", row["positionAmt"]);
+        assert_eq!("100", row["entryPrice"]);
+        assert_eq!("105", row["markPrice"]);
+        assert_eq!("5", row["unRealizedProfit"]);
+        assert_eq!("91", row["liquidationPrice"]);
+        assert_eq!("2", row["adlRank"]);
+        assert_eq!("5", row["maintenanceMargin"]);
+        assert_eq!("USDT", row["marginAsset"]);
     }
 
     #[test]
@@ -1376,6 +3235,18 @@ mod tests {
             ExchangeError::from(ApiError::conflict("ledger_rejected", "insufficient_funds"));
         assert_eq!(-2010, error.code);
         assert!(error.msg.contains("insufficient balance"), "{}", error.msg);
+
+        // #63i: ambiguous timeout keeps 504/-1007/timeout/retryable and never
+        // reports REJECTED.
+        let timeout = ExchangeError::from(ApiError::new(
+            StatusCode::GATEWAY_TIMEOUT,
+            "timeout",
+            "engine read timed out",
+        ));
+        assert_eq!(504, timeout.status.as_u16());
+        assert_eq!(-1007, timeout.code);
+        assert_eq!("timeout", timeout.kind);
+        assert!(!timeout.msg.to_uppercase().contains("REJECTED"));
     }
 
     #[actix_web::test]
@@ -1406,6 +3277,10 @@ mod tests {
             options_expiry_ts: None,
             options_strike: None,
             options_right: None,
+            options_multiplier: None,
+            options_last_trade_ts: None,
+            options_settlement_ts: None,
+            options_cutoff_time: None,
             price_decimals: None,
             price_tick: None,
             quantity_decimals: None,

@@ -1,10 +1,14 @@
+#![recursion_limit = "256"]
+
 mod api;
 mod eapi;
 mod engine_grpc;
+mod error;
 mod event_hub;
 mod exchange_api;
 mod freeze;
 mod ledger_flow;
+mod market_data_api;
 mod metrics;
 mod options_api;
 mod options_flow;
@@ -14,10 +18,16 @@ mod private_assets;
 mod private_events;
 mod private_limits;
 mod private_stream;
+mod rate_limit;
 mod state;
+mod user_data;
 
 #[cfg(test)]
+mod error_contract_test;
+#[cfg(test)]
 mod ledger_order_entry_test;
+#[cfg(test)]
+mod market_data_contract_test;
 #[cfg(test)]
 mod options_order_entry_test;
 #[cfg(test)]
@@ -269,6 +279,10 @@ async fn main() -> anyhow::Result<()> {
             options_expiry_ts: None,
             options_strike: None,
             options_right: None,
+            options_multiplier: None,
+            options_last_trade_ts: None,
+            options_settlement_ts: None,
+            options_cutoff_time: None,
             price_decimals: None,
             price_tick: None,
             quantity_decimals: None,
@@ -303,6 +317,10 @@ async fn main() -> anyhow::Result<()> {
                 options_expiry_ts: None,
                 options_strike: None,
                 options_right: None,
+                options_multiplier: None,
+                options_last_trade_ts: None,
+                options_settlement_ts: None,
+                options_cutoff_time: None,
                 price_decimals: None,
                 price_tick: None,
                 quantity_decimals: None,
@@ -338,6 +356,10 @@ async fn main() -> anyhow::Result<()> {
                 options_expiry_ts: None,
                 options_strike: None,
                 options_right: None,
+                options_multiplier: None,
+                options_last_trade_ts: None,
+                options_settlement_ts: None,
+                options_cutoff_time: None,
                 price_decimals: None,
                 price_tick: None,
                 quantity_decimals: None,
@@ -539,6 +561,7 @@ async fn main() -> anyhow::Result<()> {
         }
         None => options_private::ListenKeyStore::new(),
     });
+    let user_data_state = web::Data::new(user_data::UserDataState::new(listen_keys.clone()));
     let api_state = eapi::OptionsApiState::new(&opt.options_api_key, opt.options_api_allow_user_id)
         .map_err(|error| anyhow::anyhow!(error))?
         .with_max_weight(opt.options_api_max_weight)
@@ -593,6 +616,7 @@ async fn main() -> anyhow::Result<()> {
             .app_data(private_limits.clone())
             .app_data(api_state.clone())
             .app_data(web::Data::from(private_state.clone()))
+            .app_data(user_data_state.clone())
             .app_data(web::JsonConfig::default().limit(1024 * 1024))
             .app_data(web::PayloadConfig::new(1024 * 1024))
             .service(api::redirect)
@@ -604,7 +628,6 @@ async fn main() -> anyhow::Result<()> {
             .service(api::ready)
             .service(metrics::metrics)
             .service(api::backends)
-            .service(api::target_phases)
             .service(api::state)
             .service(api::assets)
             .service(private_assets::private_assets)
@@ -628,13 +651,44 @@ async fn main() -> anyhow::Result<()> {
             .service(api::amend)
             .service(api::configure_symbol)
             .service(exchange_api::place_order)
+            .service(exchange_api::cancel_replace)
             .service(exchange_api::cancel_order)
             .service(exchange_api::query_order)
+            .service(exchange_api::perp_place_order)
+            .service(exchange_api::perp_cancel_order)
+            .service(exchange_api::perp_query_order)
             .service(exchange_api::open_orders)
+            .service(exchange_api::cancel_open_orders)
+            .service(exchange_api::perp_all_open_orders)
             .service(exchange_api::account)
             .service(exchange_api::exchange_info)
             .service(exchange_api::perp_exchange_info)
             .service(exchange_api::server_time)
+            .service(exchange_api::spot_rate_limit_order)
+            .service(exchange_api::perp_rate_limit_order)
+            .service(exchange_api::spot_all_orders)
+            .service(exchange_api::perp_all_orders)
+            .service(exchange_api::spot_my_trades)
+            .service(exchange_api::perp_user_trades)
+            .service(exchange_api::perp_income)
+            .service(exchange_api::perp_position_risk)
+            .service(market_data_api::spot_depth)
+            .service(market_data_api::spot_trades)
+            .service(market_data_api::spot_historical_trades)
+            .service(market_data_api::spot_agg_trades)
+            .service(market_data_api::spot_klines)
+            .service(market_data_api::spot_ticker_24hr)
+            .service(market_data_api::spot_ticker_book)
+            .service(market_data_api::perp_depth)
+            .service(market_data_api::perp_trades)
+            .service(market_data_api::perp_historical_trades)
+            .service(market_data_api::perp_agg_trades)
+            .service(market_data_api::perp_klines)
+            .service(market_data_api::perp_ticker_24hr)
+            .service(market_data_api::perp_ticker_book)
+            .service(market_data_api::perp_premium_index)
+            .service(market_data_api::perp_funding_rate)
+            .service(market_data_api::perp_open_interest)
             .service(options_api::contract_handler)
             .service(options_api::chain_handler)
             .service(options_api::mark_handler)
@@ -651,11 +705,19 @@ async fn main() -> anyhow::Result<()> {
             .service(options_api::margin_quote_handler)
             .service(options_api::settlement_handler)
             .service(options_api::cancel_all_handler)
+            .service(options_api::delete_orders_handler)
+            .service(user_data::create_spot_stream_key)
+            .service(user_data::keepalive_spot_stream_key)
+            .service(user_data::delete_spot_stream_key)
+            .service(user_data::create_perp_listen_key)
+            .service(user_data::keepalive_perp_listen_key)
+            .service(user_data::delete_perp_listen_key)
             .service(eapi::ping)
             .service(eapi::time)
             .service(eapi::exchange_info_handler)
             .service(eapi::depth_handler)
             .service(eapi::trades_handler)
+            .service(eapi::historical_trades_handler)
             .service(eapi::klines_handler)
             .service(eapi::mark_handler)
             .service(eapi::ticker_handler)
@@ -681,8 +743,8 @@ async fn main() -> anyhow::Result<()> {
             .service(eapi::create_listen_key)
             .service(eapi::keepalive_listen_key)
             .service(eapi::close_listen_key)
-            .service(options_private::private_stream)
-            .service(options_private::private_stream_alias)
+            .service(private_stream::unified_private_stream)
+            .service(private_stream::unified_stream_alias)
             .service(options_private::create_native_key)
             .service(options_private::keepalive_native_key)
             .service(options_private::delete_native_key)

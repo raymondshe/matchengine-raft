@@ -19,7 +19,6 @@ use tokio::sync::Mutex as AsyncMutex;
 
 use matchengine_ledger::client::ClientError as LedgerClientError;
 use matchengine_ledger::types::LedgerCommand;
-use matchengine_ledger::types::OrderIntent;
 use matchengine_ledger::types::OrderState;
 use matchengine_ledger::types::OrderView;
 use matchengine_ledger::types::OutboxState;
@@ -48,6 +47,7 @@ use matchengine_raft::order_book::SymbolConfig;
 use matchengine_raft::order_book::TimeInForce;
 use matchengine_raft::order_book::VolumeUnit;
 use matchengine_raft::store::MatchEngineRequest;
+use matchengine_raft::store::MatchEngineResponse;
 
 use crate::engine_grpc::EngineGrpcClient;
 use crate::freeze::AssetFreeze;
@@ -73,6 +73,39 @@ pub const MAX_STATE_ORDERS: usize = matchengine_raft::network::api::MAX_ORDER_RE
 const MAX_STATE_CACHE_ENTRIES: usize = 256;
 pub const DEFAULT_EVENTS_LIMIT: usize = 500;
 pub const SCHEMA_VERSION: u8 = 3;
+/// Hard cap for a synchronous order wait (`wait_ms`/`waitMs`). Older clients
+/// keep the compatibility default (0 = immediate, or RESULT/FULL 1000 ms).
+pub const MAX_ORDER_WAIT_MS: u64 = 2_000;
+
+/// Normalize an internal intent state plus pending flags to the public
+/// lifecycle enum shared by the BFF and Binance-shaped routes (#63b).
+pub(crate) fn lifecycle_status(state: &str, cancel_pending: bool, amend_pending: bool) -> String {
+    let normalized = state.trim().to_ascii_lowercase();
+    let terminal = matches!(
+        normalized.as_str(),
+        "filled" | "cancelled" | "canceled" | "rejected" | "expired" | "unknown"
+    );
+    if !terminal {
+        if cancel_pending || normalized == "pending_cancel" {
+            return "PENDING_CANCEL".to_string();
+        }
+        if amend_pending || normalized == "pending_amend" {
+            return "PENDING_AMEND".to_string();
+        }
+    }
+    match normalized.as_str() {
+        "pending_submit" | "pending_new" | "unknown" => "PENDING_NEW",
+        "open" | "new" | "accepted" => "NEW",
+        "partially_filled" => "PARTIALLY_FILLED",
+        "filled" => "FILLED",
+        "cancelled" | "canceled" | "pending_cancel" => "CANCELED",
+        "rejected" => "REJECTED",
+        "expired" => "EXPIRED",
+        "pending_amend" => "PENDING_AMEND",
+        _ => "PENDING_NEW",
+    }
+    .to_string()
+}
 static NEXT_WALLET_REF: AtomicU64 = AtomicU64::new(1);
 /// Default BFF wait after a ledger intent. `0` returns as soon as
 /// `PlaceIntent`/`CancelIntent`/`AmendIntent` is durable: placement is the
@@ -97,6 +130,22 @@ const LEDGER_PHASE_TTL: Duration = Duration::from_millis(500);
 /// Bound the phase probe so a slow/unreachable ledger cannot stall the phase
 /// and catalog endpoints.
 const LEDGER_PHASE_PROBE_TIMEOUT: Duration = Duration::from_millis(750);
+
+/// Product-neutral order projection used by the Binance-shaped order routes.
+#[derive(Debug, Clone)]
+pub(crate) struct ExchangeOrderSummary {
+    pub intent_id: u128,
+    pub user: u64,
+    pub created_seq: u64,
+    pub engine_sequence: Option<u64>,
+    pub price: Fixed,
+    pub volume: Fixed,
+    pub filled_volume: Fixed,
+    pub status: String,
+    pub client_order_id: Option<String>,
+    pub engine_order: Order,
+    pub side_buy: bool,
+}
 
 #[derive(Debug, Clone)]
 struct EffectivePhase {
@@ -214,6 +263,19 @@ pub struct TargetSpec {
     pub options_strike: Option<String>,
     #[serde(default)]
     pub options_right: Option<String>,
+    /// Option contract multiplier (`100` shares per contract for QQQ/USD).
+    /// Additive catalog metadata (#63g).
+    #[serde(default)]
+    pub options_multiplier: Option<String>,
+    /// Option expiry/cutoff window projected from the OptionExpiry/LiveContract
+    /// catalog (#63h): last trade timestamp, settlement timestamp and the
+    /// close-only cutoff timestamp (`lastTradeTs - cutoffMs`).
+    #[serde(default)]
+    pub options_last_trade_ts: Option<u64>,
+    #[serde(default)]
+    pub options_settlement_ts: Option<u64>,
+    #[serde(default)]
+    pub options_cutoff_time: Option<u64>,
     /// Symbol-level display/acceptance accuracy projected from the
     /// LiveContract billboard (prices).
     #[serde(default)]
@@ -475,6 +537,81 @@ async fn wait_for_options_state(
     }
 }
 
+/// Decimal display precision derived from an exact 18-scale value.
+fn fixed_decimal_places(value: Fixed) -> u8 {
+    value
+        .to_string()
+        .split_once('.')
+        .map_or(0, |(_, fraction)| fraction.len() as u8)
+}
+
+/// Canonical trading status for a BFF phase (#63h). The allowed trading
+/// phases stay aligned with the BFF risk gate (`target_accepts_new_risk`).
+pub(crate) fn trading_status_for_phase(phase: &str) -> &'static str {
+    match phase.trim().to_ascii_lowercase().as_str() {
+        "" | "trading" | "listed" | "ready" | "feed_pending" | "active" | "open" => "TRADING",
+        "close_only" | "close-only" | "closeonly" => "CLOSE_ONLY",
+        "settling" => "SETTLING",
+        "expired" | "settled" | "delisted" => "EXPIRED",
+        _ => "HALTED",
+    }
+}
+
+/// Effective option trading status combining the replicated contract status,
+/// LiveContract phase and expiry/cutoff timestamps.
+pub(crate) fn option_trading_status(
+    contract_status: Option<matchengine_options_ledger::types::ContractStatus>,
+    phase: &str,
+    expiry_ts: u64,
+    last_trade_ts: Option<u64>,
+    now_ms: u64,
+) -> &'static str {
+    use matchengine_options_ledger::types::ContractStatus;
+    if let Some(status) = contract_status {
+        match status {
+            ContractStatus::Draft | ContractStatus::Listed | ContractStatus::ExpiryHalt => {
+                return "HALTED";
+            }
+            ContractStatus::Settling => return "SETTLING",
+            ContractStatus::Settled | ContractStatus::Delisted => return "EXPIRED",
+            ContractStatus::CloseOnly => return "CLOSE_ONLY",
+            ContractStatus::Trading => {}
+        }
+    }
+    let phase_status = trading_status_for_phase(phase);
+    match phase_status {
+        "SETTLING" => return "SETTLING",
+        "EXPIRED" => return "EXPIRED",
+        "HALTED" => return "HALTED",
+        "CLOSE_ONLY" => return "CLOSE_ONLY",
+        _ => {}
+    }
+    if expiry_ts > 0 {
+        if now_ms >= expiry_ts {
+            return "EXPIRED";
+        }
+        if last_trade_ts.is_some_and(|last| now_ms >= last) {
+            return "CLOSE_ONLY";
+        }
+    }
+    "TRADING"
+}
+
+fn now_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |duration| duration.as_millis() as u64)
+}
+
+/// Normalize an option right (`call`/`put`/`c`/`p`) to the Binance side label.
+fn option_side_label(right: &str) -> Option<String> {
+    match right.trim().to_ascii_lowercase().as_str() {
+        "call" | "c" => Some("CALL".to_string()),
+        "put" | "p" => Some("PUT".to_string()),
+        _ => None,
+    }
+}
+
 fn default_ledger_target(id: &str) -> u64 {
     let mut hash = 0xcbf2_9ce4_8422_2325u64;
     for byte in id.bytes() {
@@ -488,6 +625,29 @@ fn default_ledger_target(id: &str) -> u64 {
 /// whose own orderbook that engine serves. Different targets/symbols are
 /// separate processes/clusters, so an order sequence is only unique within a
 /// target.
+/// Durable order identity resolved for Binance trade history rows.
+#[derive(Clone)]
+pub(crate) struct HistoryOrderRef {
+    pub user: u64,
+    pub intent_id: u128,
+    pub client_order_id: Option<String>,
+    pub time: u64,
+}
+
+/// Per-target retained fill cache for trade history. The engine retains a
+/// bounded event window; scanning only its newest ~5k event tail dropped older
+/// fills from `myTrades`/`userTrades` while orders were still listed. This
+/// caches the fill events across the retained window and advances them with
+/// the engine's event cursor, so the first history read scans once and later
+/// reads are incremental.
+#[derive(Default)]
+struct TradeFillCache {
+    initialized: bool,
+    oldest: Option<EventId>,
+    cursor: Option<EventId>,
+    fills: Arc<Vec<MatchEvent>>,
+}
+
 pub struct EngineBackend {
     pub id: String,
     pub label: String,
@@ -522,6 +682,10 @@ pub struct EngineBackend {
     options_expiry_ts: Option<u64>,
     options_strike: Option<String>,
     options_right: Option<String>,
+    options_multiplier: Option<String>,
+    options_last_trade_ts: Option<u64>,
+    options_settlement_ts: Option<u64>,
+    options_cutoff_time: Option<u64>,
     /// Symbol-level accuracy from the LiveContract billboard target file.
     price_decimals: Option<u8>,
     price_tick: Option<String>,
@@ -544,6 +708,8 @@ pub struct EngineBackend {
     /// Highest write log index this BFF observed. Reads from a follower wait
     /// for this index so the post-write refresh is not served from stale state.
     min_applied: AtomicU64,
+    /// Incremental retained fill-event cache for trade history endpoints.
+    trade_fills: AsyncMutex<TradeFillCache>,
 }
 
 impl EngineBackend {
@@ -635,6 +801,10 @@ impl EngineBackend {
         let options_expiry_ts = target.options_expiry_ts;
         let options_strike = target.options_strike.clone();
         let options_right = target.options_right.clone();
+        let options_multiplier = target.options_multiplier.clone();
+        let options_last_trade_ts = target.options_last_trade_ts;
+        let options_settlement_ts = target.options_settlement_ts;
+        let options_cutoff_time = target.options_cutoff_time;
         let price_decimals = target.price_decimals;
         let price_tick = target.price_tick.clone();
         let quantity_decimals = target.quantity_decimals;
@@ -690,6 +860,10 @@ impl EngineBackend {
             options_expiry_ts,
             options_strike,
             options_right,
+            options_multiplier,
+            options_last_trade_ts,
+            options_settlement_ts,
+            options_cutoff_time,
             price_decimals,
             price_tick,
             quantity_decimals,
@@ -701,6 +875,7 @@ impl EngineBackend {
             state_cache: AsyncMutex::new(HashMap::new()),
             full_book_cache: AsyncMutex::new(None),
             min_applied: AtomicU64::new(0),
+            trade_fills: AsyncMutex::new(TradeFillCache::default()),
         }
     }
 
@@ -714,6 +889,23 @@ impl EngineBackend {
         } else {
             self.id.clone()
         }
+    }
+
+    /// Canonical public API symbol shared by backends, state, exchangeInfo
+    /// and `/options/v1` projections (#63g). Spot/perp use the uppercase
+    /// Binance symbol; options use the catalog `QQQ-YYMMDD-STRIKE-C|P` symbol.
+    pub fn public_symbol(&self) -> String {
+        if self.product == Product::Options {
+            self.public_id()
+        } else {
+            self.id.to_ascii_uppercase()
+        }
+    }
+
+    /// Internal target id (the lowercase engine/feed identifier). Unlike
+    /// `public_id`, this stays the raw target name for option contracts.
+    pub fn target_id(&self) -> &str {
+        &self.id
     }
 
     /// Display label. An options contract shows its public symbol instead of
@@ -743,9 +935,9 @@ impl EngineBackend {
     /// `unavailable` so the BFF never advertises `trading` when admission is
     /// not verified. TTL caching keeps these reads off the hot path.
     async fn refresh_effective_phase(&self, force: bool) {
-        let Some(ledger) = self.ledger.as_ref() else {
+        if self.ledger.is_none() && self.perp.is_none() && self.options.is_none() {
             return;
-        };
+        }
         if !force {
             let guard = self
                 .effective_phase
@@ -758,7 +950,7 @@ impl EngineBackend {
                 return;
             }
         }
-        let phase =
+        let phase = if let Some(ledger) = self.ledger.as_ref() {
             match tokio::time::timeout(LEDGER_PHASE_PROBE_TIMEOUT, ledger.target_status()).await {
                 Ok(Ok(Some(status))) if status.close_only => "close_only".to_string(),
                 Ok(Ok(_)) => self.phase.clone(),
@@ -770,7 +962,26 @@ impl EngineBackend {
                     self.phase.clone()
                 }
                 _ => "unavailable".to_string(),
-            };
+            }
+        } else if let Some(perp) = self.perp.as_ref() {
+            match tokio::time::timeout(LEDGER_PHASE_PROBE_TIMEOUT, perp.target_close_only()).await {
+                Ok(Ok(Some(true))) => "close_only".to_string(),
+                Ok(Ok(_)) => self.phase.clone(),
+                Ok(Err(tonic::Code::Unimplemented)) => self.phase.clone(),
+                _ => "unavailable".to_string(),
+            }
+        } else if let Some(options) = self.options.as_ref() {
+            match tokio::time::timeout(LEDGER_PHASE_PROBE_TIMEOUT, options.target_close_only())
+                .await
+            {
+                Ok(Ok(Some(true))) => "close_only".to_string(),
+                Ok(Ok(_)) => self.phase.clone(),
+                Ok(Err(tonic::Code::Unimplemented)) => self.phase.clone(),
+                _ => "unavailable".to_string(),
+            }
+        } else {
+            self.phase.clone()
+        };
         let mut guard = self
             .effective_phase
             .lock()
@@ -780,8 +991,27 @@ impl EngineBackend {
     }
 
     pub fn info(&self) -> BackendInfo {
-        BackendInfo {
+        let is_options = self.product == Product::Options;
+        let (underlying, underlying_code, expiry_date, strike_price, option_side) = if is_options {
+            (
+                Some(crate::options_flow::api_underlying(
+                    &self.options_underlying,
+                )),
+                Some(crate::options_flow::underlying_base(
+                    &self.options_underlying,
+                )),
+                self.options_expiry_ts,
+                self.options_strike.clone(),
+                self.options_right.as_deref().and_then(option_side_label),
+            )
+        } else {
+            (None, None, None, None, None)
+        };
+        let mut info = BackendInfo {
             id: self.public_id(),
+            symbol: self.public_symbol(),
+            target_id: self.id.clone(),
+            contract_id: self.options.as_ref().map(OptionsEnforcement::contract_id),
             label: self.public_label(),
             product: self.product,
             engine_id: self.engine_id,
@@ -811,14 +1041,132 @@ impl EngineBackend {
             chain_revision: self.chain_revision,
             group: self.group.clone(),
             market_data: self.market_data_addr.is_some(),
-            market_data_symbol: if self.product == Product::Options {
-                String::new()
-            } else {
-                self.market_data_symbol.clone()
-            },
+            market_data_symbol: self.market_data_symbol.clone(),
             order_entry: self.order_entry,
             order_wait_ms: self.order_wait.as_millis() as u64,
+            underlying,
+            underlying_code,
+            expiry_date,
+            strike_price,
+            option_side,
+            multiplier: self.options_multiplier.clone(),
+            last_trade_ts: self.options_last_trade_ts,
+            settlement_ts: self.options_settlement_ts,
+            cutoff_time: self.options_cutoff_time,
+            trading_status: String::new(),
+            canonical_step_size: None,
+            canonical_market_data_symbol: String::new(),
+            canonical_price_decimals: None,
+            canonical_price_tick: None,
+            canonical_quantity_decimals: None,
+            canonical_quantity_step: None,
+            canonical_quote_decimals: None,
+        };
+        info.trading_status = trading_status_for_phase(&info.phase).to_string();
+        if is_options && info.expiry_date.is_some() {
+            info.trading_status = option_trading_status(
+                None,
+                &info.phase,
+                info.expiry_date.unwrap_or(0),
+                info.last_trade_ts,
+                now_ms(),
+            )
+            .to_string();
         }
+        info.sync_canonical();
+        info
+    }
+
+    /// Backend projection with effective precision/terms filled from the
+    /// replicated symbol config (spot/perp) or contract spec (options) when
+    /// the target file omitted the LiveContract billboard accuracy.
+    pub async fn info_resolved(&self) -> BackendInfo {
+        let mut info = self.info();
+        match self.product {
+            Product::Options => {
+                let needs_contract = info.canonical_price_tick.is_none()
+                    || info.canonical_quantity_step.is_none()
+                    || info.canonical_quote_decimals.is_none()
+                    || info.expiry_date.is_none()
+                    || info.strike_price.is_none()
+                    || info.option_side.is_none()
+                    || info.options_symbol.is_none()
+                    || info.contract_id.is_none()
+                    || info.multiplier.is_none()
+                    || info.last_trade_ts.is_none()
+                    || info.settlement_ts.is_none()
+                    || info.cutoff_time.is_none();
+                if needs_contract
+                    && let Some(options) = self.options.as_ref()
+                    && let Ok(spec) = options.contract().await
+                {
+                    let symbol =
+                        crate::options_flow::option_api_symbol(&self.options_underlying, &spec);
+                    info.symbol = symbol.clone();
+                    info.options_symbol = Some(symbol);
+                    info.contract_id = Some(spec.contract_id);
+                    info.options_contract = Some(spec.contract_id);
+                    info.expiry_date = Some(spec.expiry_ts);
+                    info.options_expiry_ts = Some(spec.expiry_ts);
+                    info.strike_price = Some(spec.strike.to_string());
+                    info.options_strike = Some(spec.strike.to_string());
+                    info.option_side = Some(
+                        match spec.right {
+                            matchengine_options_ledger::types::OptionRight::Call => "CALL",
+                            matchengine_options_ledger::types::OptionRight::Put => "PUT",
+                        }
+                        .to_string(),
+                    );
+                    info.underlying = Some(crate::options_flow::api_underlying(
+                        &self.options_underlying,
+                    ));
+                    info.underlying_code = Some(crate::options_flow::underlying_base(
+                        &self.options_underlying,
+                    ));
+                    info.multiplier
+                        .get_or_insert_with(|| spec.contract_multiplier.to_string());
+                    info.last_trade_ts = Some(spec.last_trade_ts);
+                    info.settlement_ts = Some(spec.settlement_ts);
+                    info.cutoff_time.get_or_insert(spec.last_trade_ts);
+                    info.price_tick = Some(spec.price_tick.to_string());
+                    info.price_decimals = Some(fixed_decimal_places(spec.price_tick));
+                    info.quantity_step = Some(spec.qty_step.to_string());
+                    info.quantity_decimals = Some(fixed_decimal_places(spec.qty_step));
+                    info.quote_decimals = info.quote_decimals.or(Some(2));
+                    info.trading_status = option_trading_status(
+                        Some(spec.status),
+                        &info.phase,
+                        spec.expiry_ts,
+                        Some(spec.last_trade_ts),
+                        now_ms(),
+                    )
+                    .to_string();
+                    info.sync_canonical();
+                }
+            }
+            Product::Spot | Product::Perpetual => {
+                if let Ok(config) = self.symbol_config().await {
+                    if info.price_decimals.is_none() {
+                        info.price_decimals = Some(config.price_decimals);
+                    }
+                    if info.price_tick.is_none() {
+                        info.price_tick = Some(config.price_tick.to_string());
+                    }
+                    if info.quantity_decimals.is_none() {
+                        info.quantity_decimals = Some(fixed_decimal_places(config.base_lot));
+                    }
+                    if info.quantity_step.is_none() {
+                        info.quantity_step = Some(config.base_lot.to_string());
+                    }
+                    if info.quote_decimals.is_none() {
+                        info.quote_decimals = Some(config.quote_asset.decimals);
+                    }
+                    info.sync_canonical();
+                }
+            }
+        }
+        info.sync_canonical();
+        info
     }
 
     /// Replicated symbol configuration used by the Binance `exchangeInfo`
@@ -829,6 +1177,10 @@ impl EngineBackend {
 
     pub(crate) fn options(&self) -> Option<&OptionsEnforcement> {
         self.options.as_ref()
+    }
+
+    pub(crate) fn perp(&self) -> Option<&PerpEnforcement> {
+        self.perp.as_ref()
     }
 
     pub(crate) fn options_required(&self) -> Result<&OptionsEnforcement, ApiError> {
@@ -866,22 +1218,10 @@ impl EngineBackend {
         &self.client
     }
 
-    /// Ledger intent for the Binance query/cancel-by-client-id path.
-    pub(crate) async fn ledger_order(&self, order_id: u128) -> Result<Option<OrderView>, ApiError> {
-        let ledger = self.ledger.as_ref().ok_or_else(|| {
-            ApiError::new(
-                StatusCode::NOT_FOUND,
-                "ledger_not_enabled",
-                "ledger enforcement is not enabled for this target",
-            )
-        })?;
-        ledger.order(order_id).await
-    }
-
-    pub(crate) async fn ledger_order_by_sequence(
+    pub(crate) async fn ledger_view_by_sequence(
         &self,
         sequence: u64,
-    ) -> Result<Option<OrderIntent>, ApiError> {
+    ) -> Result<Option<OrderView>, ApiError> {
         let ledger = self.ledger.as_ref().ok_or_else(|| {
             ApiError::new(
                 StatusCode::NOT_FOUND,
@@ -889,7 +1229,7 @@ impl EngineBackend {
                 "ledger enforcement is not enabled for this target",
             )
         })?;
-        ledger.find_by_sequence(sequence).await
+        ledger.view_by_sequence(sequence).await
     }
 
     pub(crate) fn ledger_intent_id_for(&self, user: u64, client_order_id: &str) -> Option<u128> {
@@ -899,6 +1239,360 @@ impl EngineBackend {
             .map(|ledger| ledger.intent_id_for(user, client_order_id))
             .unwrap_or(0);
         (id != 0).then_some(id)
+    }
+
+    /// Product-neutral projection of a durable intent for the Binance-shaped
+    /// exchange routes (spot ledger or perp ledger).
+    pub(crate) async fn exchange_summary_by_sequence(
+        &self,
+        sequence: u64,
+    ) -> Result<Option<ExchangeOrderSummary>, ApiError> {
+        if let Some(perp) = &self.perp {
+            return Ok(perp.order_for_sequence(sequence).await?.map(|view| {
+                let order = view.order;
+                let state = order.state.as_str().to_string();
+                let status =
+                    lifecycle_status(&state, order.cancel_pending, order.pending_amend.is_some());
+                ExchangeOrderSummary {
+                    intent_id: order.id,
+                    user: order.user,
+                    created_seq: order.created_seq,
+                    engine_sequence: order.engine_sequence,
+                    price: order.price,
+                    volume: order.volume,
+                    filled_volume: order.filled_volume,
+                    status,
+                    client_order_id: view.client_order_id.clone(),
+                    engine_order: order.engine_order,
+                    side_buy: matches!(order.side, matchengine_perp_ledger::types::OrderSide::Buy),
+                }
+            }));
+        }
+        let Some(ledger) = &self.ledger else {
+            return Ok(None);
+        };
+        Ok(ledger.view_by_sequence(sequence).await?.map(|view| {
+            let order = view.order;
+            let state = order.state.as_str().to_string();
+            let status =
+                lifecycle_status(&state, order.cancel_pending, order.pending_amend.is_some());
+            ExchangeOrderSummary {
+                intent_id: order.id,
+                user: order.user,
+                created_seq: order.created_seq,
+                engine_sequence: order.engine_sequence,
+                price: order.price,
+                volume: order.volume,
+                filled_volume: order.filled_volume,
+                status,
+                client_order_id: view.client_order_id.clone(),
+                engine_order: order.engine_order,
+                side_buy: matches!(order.side, matchengine_ledger::types::OrderSide::Buy),
+            }
+        }))
+    }
+
+    pub(crate) async fn exchange_summary_by_intent(
+        &self,
+        intent_id: u128,
+    ) -> Result<Option<ExchangeOrderSummary>, ApiError> {
+        if let Some(perp) = &self.perp {
+            return Ok(perp.order(intent_id).await?.map(|view| {
+                let order = view.order;
+                let state = order.state.as_str().to_string();
+                let status =
+                    lifecycle_status(&state, order.cancel_pending, order.pending_amend.is_some());
+                ExchangeOrderSummary {
+                    intent_id: order.id,
+                    user: order.user,
+                    created_seq: order.created_seq,
+                    engine_sequence: order.engine_sequence,
+                    price: order.price,
+                    volume: order.volume,
+                    filled_volume: order.filled_volume,
+                    status,
+                    client_order_id: view.client_order_id.clone(),
+                    engine_order: order.engine_order,
+                    side_buy: matches!(order.side, matchengine_perp_ledger::types::OrderSide::Buy),
+                }
+            }));
+        }
+        let Some(ledger) = &self.ledger else {
+            return Ok(None);
+        };
+        Ok(ledger.order(intent_id).await?.map(|view| {
+            let order = view.order;
+            let state = order.state.as_str().to_string();
+            let status =
+                lifecycle_status(&state, order.cancel_pending, order.pending_amend.is_some());
+            ExchangeOrderSummary {
+                intent_id: order.id,
+                user: order.user,
+                created_seq: order.created_seq,
+                engine_sequence: order.engine_sequence,
+                price: order.price,
+                volume: order.volume,
+                filled_volume: order.filled_volume,
+                status,
+                client_order_id: view.client_order_id.clone(),
+                engine_order: order.engine_order,
+                side_buy: matches!(order.side, matchengine_ledger::types::OrderSide::Buy),
+            }
+        }))
+    }
+
+    pub(crate) async fn exchange_summary_by_client_id(
+        &self,
+        user: u64,
+        client_order_id: &str,
+    ) -> Result<Option<ExchangeOrderSummary>, ApiError> {
+        if let Some(perp) = &self.perp {
+            return Ok(perp
+                .find_by_client_key(user, client_order_id)
+                .await?
+                .map(|view| {
+                    let order = view.order;
+                    let state = order.state.as_str().to_string();
+                    let status = lifecycle_status(
+                        &state,
+                        order.cancel_pending,
+                        order.pending_amend.is_some(),
+                    );
+                    ExchangeOrderSummary {
+                        intent_id: order.id,
+                        user: order.user,
+                        created_seq: order.created_seq,
+                        engine_sequence: order.engine_sequence,
+                        price: order.price,
+                        volume: order.volume,
+                        filled_volume: order.filled_volume,
+                        status,
+                        client_order_id: view.client_order_id.clone(),
+                        engine_order: order.engine_order,
+                        side_buy: matches!(
+                            order.side,
+                            matchengine_perp_ledger::types::OrderSide::Buy
+                        ),
+                    }
+                }));
+        }
+        let Some(intent_id) = self.ledger_intent_id_for(user, client_order_id) else {
+            return Ok(None);
+        };
+        self.exchange_summary_by_intent(intent_id).await
+    }
+
+    fn summary_from_ledger_view(view: &OrderView) -> ExchangeOrderSummary {
+        let order = &view.order;
+        let state = order.state.as_str().to_string();
+        let status = lifecycle_status(&state, order.cancel_pending, order.pending_amend.is_some());
+        ExchangeOrderSummary {
+            intent_id: order.id,
+            user: order.user,
+            created_seq: order.created_seq,
+            engine_sequence: order.engine_sequence,
+            price: order.price,
+            volume: order.volume,
+            filled_volume: order.filled_volume,
+            status,
+            client_order_id: view.client_order_id.clone(),
+            engine_order: order.engine_order,
+            side_buy: matches!(order.side, matchengine_ledger::types::OrderSide::Buy),
+        }
+    }
+
+    fn summary_from_perp_view(
+        view: &matchengine_perp_ledger::types::OrderView,
+    ) -> ExchangeOrderSummary {
+        let order = &view.order;
+        let state = order.state.as_str().to_string();
+        let status = lifecycle_status(&state, order.cancel_pending, order.pending_amend.is_some());
+        ExchangeOrderSummary {
+            intent_id: order.id,
+            user: order.user,
+            created_seq: order.created_seq,
+            engine_sequence: order.engine_sequence,
+            price: order.price,
+            volume: order.volume,
+            filled_volume: order.filled_volume,
+            status,
+            client_order_id: view.client_order_id.clone(),
+            engine_order: order.engine_order,
+            side_buy: matches!(order.side, matchengine_perp_ledger::types::OrderSide::Buy),
+        }
+    }
+
+    /// Map the user's retained ledger/perp orders by current engine sequence.
+    /// Returns `None` for inline targets without a ledger (those fall back to
+    /// resolving each fill sequence directly).
+    pub(crate) async fn history_order_refs(
+        &self,
+        user: u64,
+    ) -> Result<Option<HashMap<u64, HistoryOrderRef>>, ApiError> {
+        let mut refs = HashMap::new();
+        if let Some(perp) = &self.perp {
+            let mut before = u64::MAX;
+            for _ in 0..20 {
+                let views = perp.orders_for_user(user, before, 1_000).await?;
+                let page_len = views.len();
+                let mut last_created = None;
+                for view in &views {
+                    let order = &view.order;
+                    if order.user != user {
+                        continue;
+                    }
+                    if let Some(sequence) = order.engine_sequence {
+                        refs.insert(
+                            sequence,
+                            HistoryOrderRef {
+                                user: order.user,
+                                intent_id: order.id,
+                                client_order_id: view.client_order_id.clone(),
+                                time: order.engine_order.timestamp,
+                            },
+                        );
+                    }
+                    last_created = Some(order.created_seq);
+                }
+                if page_len < 1_000 {
+                    break;
+                }
+                let Some(next) = last_created else {
+                    break;
+                };
+                if next == before {
+                    break;
+                }
+                before = next;
+            }
+            return Ok(Some(refs));
+        }
+        let Some(ledger) = &self.ledger else {
+            return Ok(None);
+        };
+        for view in ledger.orders_for_user(user).await? {
+            let order = &view.order;
+            if order.user != user {
+                continue;
+            }
+            if let Some(sequence) = order.engine_sequence {
+                refs.insert(
+                    sequence,
+                    HistoryOrderRef {
+                        user: order.user,
+                        intent_id: order.id,
+                        client_order_id: view.client_order_id.clone(),
+                        time: order.engine_order.timestamp,
+                    },
+                );
+            }
+        }
+        Ok(Some(refs))
+    }
+
+    /// Fill events across the engine's retained event window, cached per
+    /// target and advanced incrementally from the last scanned cursor.
+    pub(crate) async fn trade_fill_events(&self) -> Result<Arc<Vec<MatchEvent>>, ApiError> {
+        let status = self.client.events_status().await?;
+        let mut cache = self.trade_fills.lock().await;
+        if !cache.initialized {
+            cache.initialized = true;
+            cache.oldest = status.oldest_event_id;
+            cache.cursor = None;
+            cache.fills = Arc::new(Vec::new());
+        } else if cache.oldest != status.oldest_event_id {
+            cache.oldest = status.oldest_event_id;
+            match status.oldest_event_id {
+                Some(oldest) => {
+                    // A sliding max-events window advances oldest on nearly
+                    // every request. Keep the cached tail and prune only the
+                    // evicted prefix; a reset is needed only when our scan
+                    // cursor itself fell behind the retained window.
+                    if cache.cursor.is_none_or(|cursor| cursor < oldest) {
+                        cache.cursor = None;
+                        Arc::make_mut(&mut cache.fills).clear();
+                    } else {
+                        Arc::make_mut(&mut cache.fills).retain(|event| event.event_id >= oldest);
+                    }
+                }
+                None => {
+                    cache.cursor = None;
+                    Arc::make_mut(&mut cache.fills).clear();
+                }
+            }
+        }
+        if cache.cursor != status.last_event_id {
+            let mut after = cache.cursor;
+            let mut collected = Vec::new();
+            loop {
+                let page = self.client.events(after, 1_000, 0).await?;
+                for event in &page.events {
+                    if event.kind == MatchEventKind::Fill {
+                        collected.push(*event);
+                    }
+                }
+                let next = page.next_after;
+                if !page.has_more {
+                    cache.cursor = next.or(after);
+                    break;
+                }
+                match next {
+                    Some(next) if Some(next) != after => after = Some(next),
+                    _ => {
+                        cache.cursor = next.or(after);
+                        break;
+                    }
+                }
+            }
+            if !collected.is_empty() {
+                Arc::make_mut(&mut cache.fills).extend(collected);
+            }
+            // If the window was empty at status time, advance to the tail so
+            // we do not rescan an empty page on every request.
+            if cache.cursor.is_none() && status.last_event_id.is_none() {
+                cache.cursor = None;
+            }
+        }
+        Ok(cache.fills.clone())
+    }
+
+    /// Newest-first retained order history for one user. `before_seq` is an
+    /// exclusive ledger `created_seq` cursor. Spot uses the reconciliation
+    /// projection plus batched full views; perp reads the user-scoped retained
+    /// order key (JSON-safe ids decoded into views by the client).
+    pub(crate) async fn history_summaries(
+        &self,
+        user: u64,
+        before_seq: u64,
+        limit: usize,
+    ) -> Result<Vec<ExchangeOrderSummary>, ApiError> {
+        let limit = limit.clamp(1, 1_000);
+        if let Some(perp) = &self.perp {
+            let views = perp.orders_for_user(user, before_seq, limit).await?;
+            return Ok(views
+                .iter()
+                .filter(|view| view.order.user == user)
+                .map(Self::summary_from_perp_view)
+                .collect());
+        }
+        let Some(ledger) = &self.ledger else {
+            return Ok(Vec::new());
+        };
+        let mut views: Vec<OrderView> = ledger
+            .orders_for_user(user)
+            .await?
+            .into_iter()
+            .filter(|view| view.order.created_seq < before_seq)
+            .collect();
+        views.sort_by(|left, right| {
+            right
+                .order
+                .created_seq
+                .cmp(&left.order.created_seq)
+                .then_with(|| right.order.id.cmp(&left.order.id))
+        });
+        views.truncate(limit);
+        Ok(views.iter().map(Self::summary_from_ledger_view).collect())
     }
 
     fn remember_leverage(&self, sequence: Option<u64>, leverage: u32) {
@@ -1024,6 +1718,7 @@ impl EngineBackend {
                     free: view.available,
                     locked: view.held,
                 }],
+                spot_balances: None,
             });
         }
         // Options collateral lives in the options ledger, not the spot ledger.
@@ -1044,6 +1739,7 @@ impl EngineBackend {
                     free: view.account.available,
                     locked: view.account.held,
                 }],
+                spot_balances: None,
             });
         }
         let Some(ledger) = &self.ledger else {
@@ -1055,6 +1751,7 @@ impl EngineBackend {
                 ledger: false,
                 source_target: self.public_id(),
                 balances: Vec::new(),
+                spot_balances: None,
             });
         };
         let symbol: SymbolConfig = self.read_json("symbol_config").await?;
@@ -1067,6 +1764,7 @@ impl EngineBackend {
             ledger: true,
             source_target: self.public_id(),
             balances,
+            spot_balances: None,
         })
     }
 
@@ -1081,10 +1779,13 @@ impl EngineBackend {
             // its owner instead of being dropped from the private stream.
             for attempt in 0..4 {
                 if let Ok(Some(view)) = perp.order_for_sequence(sequence).await {
+                    let intent_id = Some(view.order.id);
                     let order = view.order;
                     return Some(StreamOrder {
                         user: order.user,
                         client_key: order.client_key,
+                        intent_id,
+                        client_order_id: view.client_order_id.clone(),
                         engine_order: order.engine_order,
                         price: order.price,
                         volume: order.volume,
@@ -1099,11 +1800,15 @@ impl EngineBackend {
             }
         }
         if let Some(ledger) = &self.ledger
-            && let Ok(Some(order)) = ledger.find_by_sequence(sequence).await
+            && let Ok(Some(view)) = ledger.view_by_sequence(sequence).await
         {
+            let intent_id = Some(view.order.id);
+            let order = view.order;
             return Some(StreamOrder {
                 user: order.user,
                 client_key: order.client_key,
+                intent_id,
+                client_order_id: view.client_order_id,
                 engine_order: order.engine_order,
                 price: order.price,
                 volume: order.volume,
@@ -1121,6 +1826,8 @@ impl EngineBackend {
         Some(StreamOrder {
             user,
             client_key: u128::from(order.id),
+            intent_id: Some(u128::from(order.id)),
+            client_order_id: None,
             engine_order: *order,
             price: order.price,
             volume: order.volume,
@@ -1137,7 +1844,11 @@ impl EngineBackend {
 
     /// Fresh futures `ACCOUNT_UPDATE` body for one perp user after a match
     /// event. Uses the uncached perp read so a fill is reflected immediately.
-    pub(crate) async fn stream_perp_account_update(&self, user_id: u64) -> Option<Value> {
+    pub(crate) async fn stream_perp_account_update(
+        &self,
+        user_id: u64,
+        event_id: Option<EventId>,
+    ) -> Option<Value> {
         let perp = self.perp.as_ref()?;
         let symbol: SymbolConfig = self.read_json("symbol_config").await.ok()?;
         let asset = matchengine_ledger::types::asset_id(&symbol.quote_asset.code);
@@ -1176,10 +1887,11 @@ impl EngineBackend {
                 })
             })
             .collect();
-        Some(json!({
+        let mut frame = json!({
             "e": "ACCOUNT_UPDATE",
             "E": now,
             "T": now,
+            "u": user_id,
             "a": {
                 "m": "ORDER",
                 "B": balances,
@@ -1189,7 +1901,18 @@ impl EngineBackend {
                 "available": view.account.available,
                 "held": view.account.held,
             },
-        }))
+            // Additive live risk/mark fields so the terminal patches the perp
+            // ticket/risk panels from the private socket without a state poll.
+            "mark": view.mark,
+            "instrument_risk": view.instrument_risk,
+            "account_risk": view.account_risk,
+        });
+        if let Some(event_id) = event_id {
+            frame["eventId"] = json!(format!("{}:{}", event_id.log_index, event_id.ordinal));
+            frame["logIndex"] = json!(event_id.log_index);
+            frame["ordinal"] = json!(event_id.ordinal);
+        }
+        Some(frame)
     }
 
     /// Per-user perp collateral/positions/mark for the state response. Spot
@@ -1235,6 +1958,19 @@ impl EngineBackend {
         }
     }
 
+    /// Balances for extra asset codes on one enforced ledger (wallet
+    /// aggregation across spot/perp/options targets).
+    async fn ledger_asset_balances(
+        &self,
+        user_id: u64,
+        codes: &[String],
+    ) -> Result<Vec<crate::ledger_flow::AssetBalance>, ApiError> {
+        match &self.ledger {
+            Some(ledger) => ledger.asset_balances(user_id, codes).await,
+            None => Ok(Vec::new()),
+        }
+    }
+
     /// Return the shared full-book snapshot, refreshing it at most once per
     /// TTL. The async lock coalesces concurrent callers behind one engine read.
     async fn full_book(&self) -> Result<(Arc<Vec<Order>>, Arc<Vec<Order>>), ApiError> {
@@ -1256,6 +1992,39 @@ impl EngineBackend {
 
     /// Build one bounded, newest-first page from the shared full-book cache.
     /// Owner filtering happens in the BFF, never as an engine query.
+    /// Complete newest-first owner order list across every engine page,
+    /// including parked stops. The cursor walks `sequence < before`, so a
+    /// caller can page through >200 open orders and cancel all of them without
+    /// a truncated display window.
+    pub(crate) async fn open_orders_for_owner(&self, user_id: u64) -> Result<Vec<Order>, ApiError> {
+        let mut seen = std::collections::HashSet::new();
+        let mut rows = Vec::new();
+        for prefix in ["orderbook_orders_by_owner", "orderbook_stops_by_owner"] {
+            let mut before = u64::MAX;
+            loop {
+                let page: OrderPage = self
+                    .read_json(&format!("{prefix}:{user_id}:{before}:200"))
+                    .await?;
+                let has_more = page.has_more;
+                let next_before = page.next_before;
+                for order in page.orders {
+                    if seen.insert(order.sequence) {
+                        rows.push(order);
+                    }
+                }
+                if !has_more {
+                    break;
+                }
+                match next_before {
+                    Some(next) if next < before => before = next,
+                    _ => break,
+                }
+            }
+        }
+        rows.sort_by_key(|order| order.sequence);
+        Ok(rows)
+    }
+
     async fn state_page(&self, book: StateBook, owner: Option<u64>) -> Result<OrderPage, ApiError> {
         let (orders, stops) = self.full_book().await?;
         Ok(page_from_book(
@@ -1701,7 +2470,7 @@ impl EngineBackend {
             }
             let bind_error = (!pending.is_empty()).then(|| {
                 format!(
-                    "{} intent(s) are still pending; poll /demo/api/orders/{{intent_id}}",
+                    "{} intent(s) are still pending; poll /api/v1/orders/{{intent_id}}",
                     pending.len()
                 )
             });
@@ -1745,7 +2514,7 @@ impl EngineBackend {
         let mut binds = Vec::new();
         let mut results = Vec::with_capacity(ready.len());
         let mut finish_error = None;
-        for ((_, intent), sub) in ready.into_iter().zip(sub_responses.drain(..)) {
+        for ((order, intent), sub) in ready.into_iter().zip(sub_responses.drain(..)) {
             let sequence = sub.sequence;
             let rejected = sequence.is_some_and(|sequence| {
                 sub.events.iter().any(|event| {
@@ -1782,6 +2551,12 @@ impl EngineBackend {
                 binds.push((intent.order_id, sequence));
                 item_state = Some(OrderState::Open);
             }
+            let status = engine_response_status(
+                WriteKind::Place {
+                    volume: order.volume,
+                },
+                &sub,
+            );
             let mut item = order_result(
                 EngineWriteResult {
                     log_index,
@@ -1789,6 +2564,7 @@ impl EngineBackend {
                 },
                 &self.id,
                 product,
+                status,
             );
             item.state = item_state.map(|state| state.as_str().to_string());
             results.push(BatchOrderResult {
@@ -1868,7 +2644,20 @@ impl EngineBackend {
             client_order_id: ticket.client_order_id.clone(),
             wait_ms: None,
         };
-        let order = order_ticket.build_order(symbol.symbol_id)?;
+        let mut order = order_ticket.build_order(symbol.symbol_id)?;
+        let reference_price = ticket.price;
+        if order.live == OrderType::Market {
+            // A market-at-trigger conditional has no engine limit price; the
+            // positive ticket price is the reference used only to size the
+            // isolated-margin hold at placement.
+            if reference_price <= Fixed::ZERO {
+                return Err(ApiError::bad_request(
+                    "market conditional requires a positive reference price",
+                ));
+            }
+            order.price = Fixed::ZERO;
+            order.tif = TimeInForce::Ioc;
+        }
         validate_order_shape(&spec, &order)?;
         perp.guard_order(&spec, &order, ticket.reduce_only).await?;
         let intent = perp
@@ -1876,6 +2665,7 @@ impl EngineBackend {
                 ticket.user_id,
                 ticket.client_order_id.as_deref(),
                 &order,
+                reference_price,
                 trigger_kind,
                 ticket.trigger_price,
                 leverage,
@@ -1889,7 +2679,7 @@ impl EngineBackend {
             order_id: intent.order_id.to_string(),
             state: intent.state.as_str().to_string(),
             status_url: format!(
-                "/demo/api/perp/conditionals/{}?target={}",
+                "/api/v1/perp/conditionals/{}?target={}",
                 intent.order_id, self.id
             ),
             message: "the conditional is durable; the mark trigger worker submits it when crossed"
@@ -1901,6 +2691,12 @@ impl EngineBackend {
     /// write inline, then bind or reject the durable intent. The perp outbox
     /// remains the recovery path when a dispatcher is deployed later.
     async fn place_perp(&self, ticket: PlaceTicket) -> Result<PlaceOutcome, ApiError> {
+        let order_wait = Duration::from_millis(
+            ticket
+                .wait_ms
+                .unwrap_or(self.order_wait.as_millis() as u64)
+                .min(MAX_ORDER_WAIT_MS),
+        );
         let perp = self.perp.as_ref().expect("perp checked");
         let Some(spec) = perp.instrument().await? else {
             return Err(ApiError::new(
@@ -1980,8 +2776,15 @@ impl EngineBackend {
             .await?;
 
         // Idempotent retry: the durable intent already exists. Never write the
-        // engine twice for the same client key.
+        // engine twice for the same client key. When the intent is already
+        // bound (or terminal), return the same accepted order and engine
+        // sequence; only a still-unbound key is a pending retry.
         if intent.state != matchengine_perp_ledger::types::OrderState::PendingSubmit {
+            if let Some(view) = perp.order(intent.order_id).await?
+                && (view.order.engine_sequence.is_some() || view.order.state.is_terminal())
+            {
+                return Ok(PlaceOutcome::Accepted(self.perp_result(&intent, &view)));
+            }
             return Ok(PlaceOutcome::Pending(PendingOrder {
                 schema_version: SCHEMA_VERSION,
                 target: self.public_id(),
@@ -1989,8 +2792,10 @@ impl EngineBackend {
                 intent_id: intent.order_id.to_string(),
                 state: intent.state.as_str().to_string(),
                 engine_sequence: None,
-                status_url: format!("/demo/api/orders/{}?target={}", intent.order_id, self.id),
-                message: "the perp intent already exists; poll its status".to_string(),
+                status_url: format!("/api/v1/orders/{}?target={}", intent.order_id, self.id),
+                message: "the perp intent is still pending bind; poll its status".to_string(),
+                status: "PENDING_NEW".to_string(),
+                client_order_id: ticket.client_order_id.clone(),
             }));
         }
 
@@ -1998,14 +2803,14 @@ impl EngineBackend {
         // engine writer. The BFF observes the replicated bind/terminal state
         // and never races it with an inline write.
         if self.order_entry == OrderEntryMode::Ledger {
-            if self.order_wait.is_zero() {
+            if order_wait.is_zero() {
                 return Ok(self.perp_pending_order(
                     &intent,
                     "pending_submit",
                     "the perp intent is durable; the dispatcher submits it asynchronously",
                 ));
             }
-            let deadline = Instant::now() + self.order_wait;
+            let deadline = Instant::now() + order_wait;
             loop {
                 if let Some(view) = perp.order(intent.order_id).await?
                     && (view.order.state.is_terminal() || view.order.engine_sequence.is_some())
@@ -2089,9 +2894,11 @@ impl EngineBackend {
             product: self.product,
             intent_id: intent.order_id.to_string(),
             state: state.to_string(),
+            status: lifecycle_status(state, false, false),
             engine_sequence: None,
-            status_url: format!("/demo/api/orders/{}?target={}", intent.order_id, self.id),
+            status_url: format!("/api/v1/orders/{}?target={}", intent.order_id, self.id),
             message: message.into(),
+            client_order_id: None,
         })
     }
 
@@ -2111,19 +2918,53 @@ impl EngineBackend {
             error: None,
             intent_id: Some(intent.order_id.to_string()),
             state: Some(view.order.state.as_str().to_string()),
+            status: lifecycle_status(
+                view.order.state.as_str(),
+                view.order.cancel_pending,
+                view.order.pending_amend.is_some(),
+            ),
+            client_order_id: view.client_order_id.clone(),
+            price: Some(view.order.price),
+            orig_qty: Some(view.order.volume),
+            executed_qty: Some(view.order.filled_volume),
+        }
+    }
+
+    /// Order result projected from a fresh perp ledger view.
+    fn perp_result_from_view(
+        &self,
+        view: &matchengine_perp_ledger::types::OrderView,
+    ) -> OrderResult {
+        OrderResult {
+            schema_version: SCHEMA_VERSION,
+            target: self.public_id(),
+            product: self.product,
+            sequence: view.order.engine_sequence,
+            log_index: 0,
+            events: Vec::new(),
+            events_truncated: false,
+            error: None,
+            intent_id: Some(view.order.id.to_string()),
+            state: Some(view.order.state.as_str().to_string()),
+            status: lifecycle_status(
+                view.order.state.as_str(),
+                view.order.cancel_pending,
+                view.order.pending_amend.is_some(),
+            ),
+            client_order_id: view.client_order_id.clone(),
+            price: Some(view.order.price),
+            orig_qty: Some(view.order.volume),
+            executed_qty: Some(view.order.filled_volume),
         }
     }
 
     async fn place_ledger(&self, ticket: PlaceTicket) -> Result<PlaceOutcome, ApiError> {
-        let order_wait = match ticket.wait_ms {
-            Some(ms) if ms <= 300_000 => Duration::from_millis(ms),
-            Some(_) => {
-                return Err(ApiError::bad_request(
-                    "wait_ms must be 0..=300000 milliseconds",
-                ));
-            }
-            None => self.order_wait,
-        };
+        let order_wait = Duration::from_millis(
+            ticket
+                .wait_ms
+                .unwrap_or(self.order_wait.as_millis() as u64)
+                .min(MAX_ORDER_WAIT_MS),
+        );
         let product = self.product;
         let leverage = ticket.leverage.unwrap_or(1);
         let symbol: SymbolConfig = self.read_json("symbol_config").await?;
@@ -2327,6 +3168,15 @@ impl EngineBackend {
             error: None,
             intent_id: Some(intent.order_id.to_string()),
             state: Some(view.order.state.as_str().to_string()),
+            status: lifecycle_status(
+                view.order.state.as_str(),
+                view.order.cancel_pending,
+                view.order.pending_amend.is_some(),
+            ),
+            client_order_id: view.client_order_id.clone(),
+            price: Some(view.order.price),
+            orig_qty: Some(view.order.volume),
+            executed_qty: Some(view.order.filled_volume),
         }
     }
 
@@ -2349,6 +3199,11 @@ impl EngineBackend {
             error: Some(message.into()),
             intent_id: Some(intent.order_id.to_string()),
             state: Some("unknown".to_string()),
+            status: "PENDING_NEW".to_string(),
+            client_order_id: None,
+            price: None,
+            orig_qty: None,
+            executed_qty: None,
         }
     }
 
@@ -2371,6 +3226,11 @@ impl EngineBackend {
             error: None,
             intent_id: Some(intent_id.to_string()),
             state: Some(state.to_string()),
+            status: lifecycle_status(state, false, false),
+            client_order_id: None,
+            price: None,
+            orig_qty: None,
+            executed_qty: None,
         }
     }
 
@@ -2432,9 +3292,11 @@ impl EngineBackend {
             // dispatcher has not committed the bind yet; the caller passes the
             // current durable state.
             state: state.to_string(),
+            status: lifecycle_status(state, false, false),
             engine_sequence,
-            status_url: format!("/demo/api/orders/{}?target={}", intent.order_id, self.id),
+            status_url: format!("/api/v1/orders/{}?target={}", intent.order_id, self.id),
             message: message.into(),
+            client_order_id: None,
         })
     }
 
@@ -2453,12 +3315,18 @@ impl EngineBackend {
                 product: self.product,
                 intent_id: view.order.id.to_string(),
                 state: view.order.state.as_str().to_string(),
+                status: lifecycle_status(
+                    view.order.state.as_str(),
+                    view.order.cancel_pending,
+                    view.order.pending_amend.is_some(),
+                ),
                 engine_sequence: view.order.engine_sequence,
                 cancel_pending: view.order.cancel_pending,
                 amend_pending: view.order.pending_amend.is_some(),
                 submit: view.submit.as_str().to_string(),
                 cancel: view.cancel.map(|state| state.as_str().to_string()),
                 amend: view.amend.map(|state| state.as_str().to_string()),
+                client_order_id: view.client_order_id.clone(),
             });
         }
         let ledger = self.ledger.as_ref().ok_or_else(|| {
@@ -2481,12 +3349,18 @@ impl EngineBackend {
             product: self.product,
             intent_id: view.order.id.to_string(),
             state: view.order.state.as_str().to_string(),
+            status: lifecycle_status(
+                view.order.state.as_str(),
+                view.order.cancel_pending,
+                view.order.pending_amend.is_some(),
+            ),
             engine_sequence: view.order.engine_sequence,
             cancel_pending: view.order.cancel_pending,
             amend_pending: view.order.pending_amend.is_some(),
             submit: view.submit.as_str().to_string(),
             cancel: view.cancel.map(|state| state.as_str().to_string()),
             amend: view.amend.map(|state| state.as_str().to_string()),
+            client_order_id: view.client_order_id.clone(),
         })
     }
 
@@ -2568,31 +3442,33 @@ impl EngineBackend {
             order.side = engine_order_side(intent.side);
             order.price = intent.price;
             if self.order_entry == OrderEntryMode::Ledger {
+                let wait = Duration::from_millis(
+                    request
+                        .wait_ms
+                        .unwrap_or(self.order_wait.as_millis() as u64)
+                        .min(MAX_ORDER_WAIT_MS),
+                );
                 ledger.cancel_intent(intent.id).await?;
-                if self.order_wait.is_zero() {
-                    return Ok(self.ledger_pending_result(
-                        intent.id,
-                        intent.engine_sequence,
-                        "pending_cancel",
-                    ));
-                }
-                let view = match ledger.wait_for_cancel(intent.id, self.order_wait).await {
+                let view = match ledger.wait_for_cancel(intent.id, wait).await {
                     Ok(view) => view,
-                    Err(_) => {
-                        return Ok(self.ledger_pending_result(
+                    Err(error) => {
+                        let mut result = self.ledger_pending_result(
                             intent.id,
                             intent.engine_sequence,
                             "pending_cancel",
-                        ));
+                        );
+                        result.error = Some(error.message);
+                        return Ok(result);
                     }
                 };
                 if matches!(
                     view.cancel,
                     Some(OutboxState::Dead | OutboxState::Quarantined)
-                ) {
+                ) && !view.order.state.is_terminal()
+                {
                     return Err(ApiError::conflict(
-                        "cancel_not_dispatched",
-                        "the dispatcher could not submit the cancel; reconcile the intent",
+                        "cancel_rejected",
+                        "the engine rejected the cancel or the dispatcher could not submit it; reconcile the intent",
                     ));
                 }
                 let intent_view = LedgerIntent {
@@ -2600,8 +3476,11 @@ impl EngineBackend {
                     state: view.order.state,
                 };
                 let mut result = self.ledger_result(&intent_view, &view);
-                if view.cancel == Some(OutboxState::Pending) && !view.order.state.is_terminal() {
+                if !view.order.state.is_terminal()
+                    && (view.order.cancel_pending || view.cancel == Some(OutboxState::Pending))
+                {
                     result.state = Some("pending_cancel".to_string());
+                    result.status = "PENDING_CANCEL".to_string();
                 } else {
                     self.take_leverage(sequence);
                 }
@@ -2660,13 +3539,46 @@ impl EngineBackend {
                 format!("order {} is already terminal", request.sequence),
             ));
         }
+        let wait = Duration::from_millis(
+            request
+                .wait_ms
+                .unwrap_or(self.order_wait.as_millis() as u64)
+                .min(MAX_ORDER_WAIT_MS),
+        );
         perp.cancel_intent(view.order.id).await?;
         if self.order_entry == OrderEntryMode::Ledger {
-            return Ok(self.ledger_pending_result(
-                view.order.id,
-                view.order.engine_sequence,
-                "pending_cancel",
-            ));
+            let settled = match perp.wait_for_cancel(view.order.id, wait).await {
+                Ok(view) => view,
+                Err(error) => {
+                    let mut result = self.ledger_pending_result(
+                        view.order.id,
+                        view.order.engine_sequence,
+                        "pending_cancel",
+                    );
+                    result.error = Some(error.message);
+                    return Ok(result);
+                }
+            };
+            if settled.cancel == Some(matchengine_perp_ledger::types::OutboxState::Dead)
+                && !settled.order.state.is_terminal()
+                && !settled.order.cancel_pending
+            {
+                return Err(ApiError::conflict(
+                    "cancel_rejected",
+                    "the engine rejected the perp cancel",
+                ));
+            }
+            let mut result = self.perp_result_from_view(&settled);
+            if !settled.order.state.is_terminal()
+                && (settled.order.cancel_pending
+                    || settled.cancel == Some(matchengine_perp_ledger::types::OutboxState::Pending))
+            {
+                result.state = Some("pending_cancel".to_string());
+                result.status = "PENDING_CANCEL".to_string();
+            } else {
+                self.take_leverage(request.sequence);
+            }
+            return Ok(result);
         }
         let mut order = Order::new(
             match view.order.side {
@@ -2756,7 +3668,38 @@ impl EngineBackend {
         let new_hold = perp.amended_hold(&view.order, new_price, new_open).await?;
         perp.amend_intent(view.order.id, new_price, new_open, new_hold)
             .await?;
-        Ok(self.ledger_pending_result(view.order.id, view.order.engine_sequence, "pending_amend"))
+        let wait = Duration::from_millis(
+            request
+                .wait_ms
+                .unwrap_or(self.order_wait.as_millis() as u64)
+                .min(MAX_ORDER_WAIT_MS),
+        );
+        let settled = match perp.wait_for_amend(view.order.id, wait).await {
+            Ok(view) => view,
+            Err(error) => {
+                let mut result = self.ledger_pending_result(
+                    view.order.id,
+                    view.order.engine_sequence,
+                    "pending_amend",
+                );
+                result.error = Some(error.message);
+                return Ok(result);
+            }
+        };
+        if settled.amend == Some(matchengine_perp_ledger::types::OutboxState::Dead)
+            && !settled.order.state.is_terminal()
+            && settled.order.pending_amend.is_none()
+        {
+            let mut result = self.perp_result_from_view(&settled);
+            result.error = Some("amend_rejected".to_string());
+            return Ok(result);
+        }
+        let mut result = self.perp_result_from_view(&settled);
+        if settled.order.pending_amend.is_some() && !settled.order.state.is_terminal() {
+            result.state = Some("pending_amend".to_string());
+            result.status = "PENDING_AMEND".to_string();
+        }
+        Ok(result)
     }
 
     /// Records several cancels in one ledger batch. Ledger mode returns a
@@ -2873,45 +3816,54 @@ impl EngineBackend {
             // Amended event confirms the pending terms and binds the new
             // sequence. The BFF only observes the durable result.
             if self.order_entry == OrderEntryMode::Ledger {
-                if self.order_wait.is_zero() {
-                    let result = self.ledger_pending_result(
-                        intent.id,
-                        intent.engine_sequence,
-                        "pending_amend",
-                    );
-                    return self.finish_amend(old_sequence, None, Ok(result));
-                }
-                let view = match ledger.wait_for_amend(intent.id, self.order_wait).await {
+                let wait = Duration::from_millis(
+                    request
+                        .wait_ms
+                        .unwrap_or(self.order_wait.as_millis() as u64)
+                        .min(MAX_ORDER_WAIT_MS),
+                );
+                let view = match ledger.wait_for_amend(intent.id, wait).await {
                     Ok(view) => view,
-                    Err(_) => {
-                        let result = self.ledger_pending_result(
+                    Err(error) => {
+                        let mut result = self.ledger_pending_result(
                             intent.id,
                             intent.engine_sequence,
                             "pending_amend",
                         );
+                        result.error = Some(error.message);
                         return self.finish_amend(old_sequence, None, Ok(result));
                     }
                 };
                 let rejected = matches!(
                     view.amend,
                     Some(OutboxState::Dead | OutboxState::Quarantined)
-                );
-                let settled = if rejected {
-                    view
-                } else {
-                    ledger.settle_amend(intent.id).await?
-                };
+                ) && !view.order.state.is_terminal();
+                if rejected || view.order.pending_amend.is_some() || view.order.state.is_terminal()
+                {
+                    let intent_view = LedgerIntent {
+                        order_id: intent.id,
+                        state: view.order.state,
+                    };
+                    let mut result = self.ledger_result(&intent_view, &view);
+                    if rejected {
+                        result.error = Some("amend_rejected".to_string());
+                        return self.finish_amend(old_sequence, None, Ok(result));
+                    }
+                    if view.order.pending_amend.is_some() && !view.order.state.is_terminal() {
+                        result.state = Some("pending_amend".to_string());
+                        result.status = "PENDING_AMEND".to_string();
+                    }
+                    return self.finish_amend(old_sequence, None, Ok(result));
+                }
+                let settled = ledger.settle_amend(intent.id).await?;
                 let intent_view = LedgerIntent {
                     order_id: intent.id,
                     state: settled.order.state,
                 };
                 let mut result = self.ledger_result(&intent_view, &settled);
-                if rejected {
-                    result.error = Some("amend_rejected".to_string());
-                    return self.finish_amend(old_sequence, None, Ok(result));
-                }
                 if settled.order.pending_amend.is_some() {
                     result.state = Some("pending_amend".to_string());
+                    result.status = "PENDING_AMEND".to_string();
                     return self.finish_amend(old_sequence, None, Ok(result));
                 }
                 let new_sequence = settled.order.engine_sequence;
@@ -3036,9 +3988,10 @@ impl EngineBackend {
     }
 
     async fn write(&self, request: MatchEngineRequest) -> Result<OrderResult, ApiError> {
-        self.write_raw(request)
-            .await
-            .map(|response| order_result(response, &self.id, self.product))
+        let kind = write_kind(&request);
+        let response = self.write_raw(request).await?;
+        let status = engine_response_status(kind, &response.response);
+        Ok(order_result(response, &self.id, self.product, status))
     }
 
     async fn symbol_id(&self) -> Result<u32, ApiError> {
@@ -3095,6 +4048,51 @@ pub struct DemoApp {
     /// Last applied dynamic catalog revision. A reverted ConfigMap cannot move
     /// the live target set backwards (#53d).
     catalog_revision: AtomicU64,
+    /// Shared per-identity REST rate-limit counters (#63l).
+    rate_limiter: crate::rate_limit::RateLimiter,
+}
+
+/// Asset codes known to the spot wallet: every spot pair contributes both
+/// legs; a perpetual target contributes its quote collateral (USDT); options
+/// targets use the quote asset of the shared spot/perp pair. Kept pure so the
+/// aggregation contract is unit-testable without a live ledger.
+pub(crate) fn spot_wallet_asset_codes(
+    targets: &[std::sync::Arc<EngineBackend>],
+    current: &[String],
+) -> Vec<String> {
+    let mut codes: Vec<String> = current
+        .iter()
+        .map(|code| code.trim().to_string())
+        .filter(|code| !code.is_empty())
+        .collect();
+    let mut add = |code: &str| {
+        let code = code.trim();
+        if !code.is_empty()
+            && !codes
+                .iter()
+                .any(|existing| existing.eq_ignore_ascii_case(code))
+        {
+            codes.push(code.to_string());
+        }
+    };
+    for target in targets {
+        let pair = target
+            .label
+            .split_whitespace()
+            .next()
+            .unwrap_or("")
+            .split_once('/');
+        let Some((base, quote)) = pair else { continue };
+        match target.product {
+            Product::Spot => {
+                add(base);
+                add(quote);
+            }
+            Product::Perpetual => add(quote),
+            Product::Options => {}
+        }
+    }
+    codes
 }
 
 impl DemoApp {
@@ -3132,7 +4130,12 @@ impl DemoApp {
             default_mode,
             order_wait,
             catalog_revision: AtomicU64::new(0),
+            rate_limiter: crate::rate_limit::RateLimiter::shared_default(),
         }
+    }
+
+    pub(crate) fn rate_limiter(&self) -> &crate::rate_limit::RateLimiter {
+        &self.rate_limiter
     }
 
     /// Builds a new target set and swaps it atomically only after every
@@ -3204,9 +4207,7 @@ impl DemoApp {
         }
     }
 
-    pub fn backends(&self) -> BackendsState {
-        let current = self.targets();
-        let targets: Vec<BackendInfo> = current.iter().map(|target| target.info()).collect();
+    fn backends_from_targets(targets: Vec<BackendInfo>) -> BackendsState {
         BackendsState {
             spot: targets
                 .iter()
@@ -3224,26 +4225,22 @@ impl DemoApp {
         }
     }
 
-    /// Lightweight target phase/revision snapshot for polling clients. The
-    /// options view keeps its desk poll suspended, so this is the compact
-    /// replacement for re-polling `/demo/api/backends` or exchangeInfo.
-    pub fn target_phases(&self) -> TargetPhasesState {
-        let targets = self
-            .targets()
-            .iter()
-            .map(|target| TargetPhaseInfo {
-                id: target.public_id(),
-                product: target.product,
-                phase: target.effective_phase(),
-                chain_revision: target.chain_revision,
-                group: target.group.clone(),
-            })
-            .collect();
-        TargetPhasesState {
-            schema_version: SCHEMA_VERSION,
-            catalog_revision: self.catalog_revision.load(Ordering::Acquire),
-            targets,
+    pub fn backends(&self) -> BackendsState {
+        let current = self.targets();
+        let targets: Vec<BackendInfo> = current.iter().map(|target| target.info()).collect();
+        Self::backends_from_targets(targets)
+    }
+
+    /// Async catalog read with effective precision/terms resolved from the
+    /// replicated symbol config or option contract when the target file
+    /// omitted them (#63g).
+    pub async fn backends_resolved(&self) -> BackendsState {
+        let current = self.targets();
+        let mut targets = Vec::with_capacity(current.len());
+        for target in &current {
+            targets.push(target.info_resolved().await);
         }
+        Self::backends_from_targets(targets)
     }
 
     pub(crate) fn targets(&self) -> Vec<Arc<EngineBackend>> {
@@ -3399,12 +4396,19 @@ impl DemoApp {
         self.refresh_effective_phases().await;
         let backend = self.backend(target)?;
         let state = backend.state(depth, user_id).await?;
+        let backend_info = backend.info_resolved().await;
+        let backends = if include_backends {
+            Some(self.backends_resolved().await)
+        } else {
+            None
+        };
         Ok(StateResponse {
             schema_version: SCHEMA_VERSION,
             target: backend.public_id(),
+            target_id: backend.target_id().to_string(),
             product: backend.product,
-            backend: backend.info(),
-            backends: include_backends.then(|| self.backends()),
+            backend: backend_info,
+            backends,
             node: state.node,
             symbol: state.symbol,
             book: state.book,
@@ -3965,10 +4969,71 @@ impl DemoApp {
         Ok(rows)
     }
 
+    /// Asset snapshot for one backend, enriching a spot wallet with the
+    /// shared ledger's other asset codes (for example bridge USDT/USD).
+    async fn wallet_assets(
+        &self,
+        backend: &Arc<EngineBackend>,
+        user_id: u64,
+    ) -> Result<AssetsState, ApiError> {
+        let mut state = backend.assets(user_id).await?;
+        if !state.ledger || backend.product != Product::Spot {
+            return Ok(state);
+        }
+        let current: Vec<String> = state
+            .balances
+            .iter()
+            .map(|balance| balance.asset.clone())
+            .collect();
+        let codes = spot_wallet_asset_codes(&self.targets(), &current);
+        let extra: Vec<String> = codes
+            .into_iter()
+            .filter(|code| {
+                !state
+                    .balances
+                    .iter()
+                    .any(|balance| balance.asset.eq_ignore_ascii_case(code))
+            })
+            .collect();
+        if !extra.is_empty() {
+            let balances = backend
+                .ledger_asset_balances(user_id, &extra)
+                .await
+                .unwrap_or_default();
+            for balance in balances {
+                if !state
+                    .balances
+                    .iter()
+                    .any(|existing| existing.asset.eq_ignore_ascii_case(&balance.asset))
+                {
+                    state.balances.push(balance);
+                }
+            }
+            state
+                .balances
+                .sort_by(|left, right| left.asset.cmp(&right.asset));
+        }
+        Ok(state)
+    }
+
     pub async fn assets(&self, target: &str, user_id: u64) -> Result<AssetsState, ApiError> {
         let backend = self.backend(target)?;
-        let mut state = backend.assets(user_id).await?;
+        let mut state = self.wallet_assets(&backend, user_id).await?;
         if state.ledger {
+            if backend.product == Product::Perpetual {
+                // The perp wallet bridge deposits from the shared spot
+                // escrow. Carry those balances on the same pushed asset frame
+                // so the terminal does not poll the spot target every 5 s.
+                let targets = self.targets();
+                if let Some(spot) = targets
+                    .into_iter()
+                    .find(|candidate| candidate.product == Product::Spot)
+                    && let Ok(spot_state) = self.wallet_assets(&spot, user_id).await
+                    && spot_state.ledger
+                {
+                    state.spot_balances = Some(spot_state.balances);
+                }
+            }
             return Ok(state);
         }
         // Binance shows the account wallet on every pair. When the selected
@@ -4317,7 +5382,92 @@ fn page_from_book(
     }
 }
 
-fn order_result(response: EngineWriteResult, target: &str, product: Product) -> OrderResult {
+#[derive(Debug, Clone, Copy)]
+enum WriteKind {
+    Place { volume: Fixed },
+    Cancel,
+    Amend,
+    Other,
+}
+
+fn write_kind(request: &MatchEngineRequest) -> WriteKind {
+    match request {
+        MatchEngineRequest::Place { order, .. } => WriteKind::Place {
+            volume: order.volume,
+        },
+        MatchEngineRequest::Cancel { .. } => WriteKind::Cancel,
+        MatchEngineRequest::Amend { .. } => WriteKind::Amend,
+        _ => WriteKind::Other,
+    }
+}
+
+/// Derives the explicit lifecycle status from one engine response. Never
+/// reports REJECTED for a committed request that produced no rejection event.
+fn engine_response_status(kind: WriteKind, response: &MatchEngineResponse) -> String {
+    if response.error.is_some()
+        || response
+            .events
+            .iter()
+            .any(|event| event.kind == MatchEventKind::Rejected)
+    {
+        return "REJECTED".to_string();
+    }
+    match kind {
+        WriteKind::Place { volume } => {
+            let sequence = response.sequence;
+            let mut filled = Fixed::ZERO;
+            let mut terminal = None;
+            for event in &response.events {
+                if sequence.is_some_and(|sequence| event.order_sequence != sequence) {
+                    continue;
+                }
+                match event.kind {
+                    MatchEventKind::Fill => {
+                        filled = filled.saturating_add(event.volume);
+                    }
+                    MatchEventKind::Cancelled => terminal = Some("CANCELED"),
+                    MatchEventKind::Expired => terminal = Some("EXPIRED"),
+                    _ => {}
+                }
+            }
+            if let Some(terminal) = terminal {
+                return terminal.to_string();
+            }
+            if volume > Fixed::ZERO && filled >= volume {
+                "FILLED".to_string()
+            } else if filled > Fixed::ZERO {
+                "PARTIALLY_FILLED".to_string()
+            } else {
+                "NEW".to_string()
+            }
+        }
+        WriteKind::Cancel => {
+            if response
+                .events
+                .iter()
+                .any(|event| event.kind == MatchEventKind::Cancelled)
+            {
+                "CANCELED".to_string()
+            } else if response
+                .events
+                .iter()
+                .any(|event| event.kind == MatchEventKind::Expired)
+            {
+                "EXPIRED".to_string()
+            } else {
+                "NEW".to_string()
+            }
+        }
+        WriteKind::Amend | WriteKind::Other => "NEW".to_string(),
+    }
+}
+
+fn order_result(
+    response: EngineWriteResult,
+    target: &str,
+    product: Product,
+    status: String,
+) -> OrderResult {
     OrderResult {
         schema_version: SCHEMA_VERSION,
         target: target.to_string(),
@@ -4329,6 +5479,11 @@ fn order_result(response: EngineWriteResult, target: &str, product: Product) -> 
         error: response.response.error,
         intent_id: None,
         state: None,
+        status,
+        client_order_id: None,
+        price: None,
+        orig_qty: None,
+        executed_qty: None,
     }
 }
 
@@ -4466,6 +5621,9 @@ impl EngineState {
 pub struct StateResponse {
     pub schema_version: u8,
     pub target: String,
+    /// Internal target id; `target` stays the public symbol alias.
+    #[serde(rename = "targetId")]
+    pub target_id: String,
     pub product: Product,
     pub backend: BackendInfo,
     /// Omitted when the caller sends `include_backends=false`; the terminal
@@ -4594,12 +5752,26 @@ pub struct AssetsState {
     /// selected (for example BTC/USDT balances on GBP/USD).
     pub source_target: String,
     pub balances: Vec<AssetBalance>,
+    /// Shared spot-ledger balances for a perp target's collateral bridge.
+    /// Additive; absent on spot/options and non-ledger responses.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub spot_balances: Option<Vec<AssetBalance>>,
 }
 
 /// One configured engine backend and the product whose orderbook it serves.
 #[derive(Serialize, Clone)]
 pub struct BackendInfo {
+    /// Public id alias (the contract symbol for options, the target id for
+    /// spot/perp). Kept for compatibility; `symbol` is the canonical key.
     pub id: String,
+    /// Canonical public API symbol (#63g).
+    pub symbol: String,
+    /// Internal target id (lowercase engine/feed identifier).
+    #[serde(rename = "targetId")]
+    pub target_id: String,
+    /// Options-ledger contract id (`None` for spot/perp).
+    #[serde(rename = "contractId", skip_serializing_if = "Option::is_none")]
+    pub contract_id: Option<u32>,
     pub label: String,
     pub product: Product,
     pub engine_id: u64,
@@ -4634,14 +5806,70 @@ pub struct BackendInfo {
     #[serde(skip_serializing_if = "String::is_empty")]
     pub group: String,
     pub market_data: bool,
-    /// Feed name for a spot/perp target. An options target omits it: the
-    /// terminal resolves the feed by the contract's engine symbol id from the
-    /// market-data `/info` registry, so the internal TradingSymbol name never
-    /// appears in the BFF target payload.
+    /// Legacy snake_case feed symbol alias. Every product (including options)
+    /// publishes its effective market-data symbol here (#63g).
     #[serde(skip_serializing_if = "String::is_empty")]
     pub market_data_symbol: String,
+    /// Canonical camelCase feed identity alias shared with exchangeInfo and
+    /// `/md/info`.
+    #[serde(rename = "marketDataSymbol")]
+    pub canonical_market_data_symbol: String,
+    /// Canonical camelCase precision metadata aliases. The snake_case fields
+    /// above stay for `/demo/api/*` compatibility.
+    #[serde(rename = "priceDecimals", skip_serializing_if = "Option::is_none")]
+    pub canonical_price_decimals: Option<u8>,
+    #[serde(rename = "priceTick", skip_serializing_if = "Option::is_none")]
+    pub canonical_price_tick: Option<String>,
+    #[serde(rename = "quantityDecimals", skip_serializing_if = "Option::is_none")]
+    pub canonical_quantity_decimals: Option<u8>,
+    #[serde(rename = "quantityStep", skip_serializing_if = "Option::is_none")]
+    pub canonical_quantity_step: Option<String>,
+    #[serde(rename = "quoteDecimals", skip_serializing_if = "Option::is_none")]
+    pub canonical_quote_decimals: Option<u8>,
+    /// Canonical option-contract terms (`None` for spot/perp).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub underlying: Option<String>,
+    #[serde(rename = "underlyingCode", skip_serializing_if = "Option::is_none")]
+    pub underlying_code: Option<String>,
+    #[serde(rename = "expiryDate", skip_serializing_if = "Option::is_none")]
+    pub expiry_date: Option<u64>,
+    #[serde(rename = "strikePrice", skip_serializing_if = "Option::is_none")]
+    pub strike_price: Option<String>,
+    #[serde(rename = "side", skip_serializing_if = "Option::is_none")]
+    pub option_side: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub multiplier: Option<String>,
+    /// Explicit canonical lifecycle status (#63h): `TRADING`, `CLOSE_ONLY`,
+    /// `SETTLING`, `EXPIRED` or `HALTED`.
+    #[serde(rename = "tradingStatus")]
+    pub trading_status: String,
+    #[serde(rename = "lastTradeTs", skip_serializing_if = "Option::is_none")]
+    pub last_trade_ts: Option<u64>,
+    #[serde(rename = "settlementTs", skip_serializing_if = "Option::is_none")]
+    pub settlement_ts: Option<u64>,
+    /// Close-only/new-risk cutoff timestamp (`lastTradeTs - cutoffMs` when the
+    /// catalog carries the expiry window).
+    #[serde(rename = "cutoffTime", skip_serializing_if = "Option::is_none")]
+    pub cutoff_time: Option<u64>,
+    /// Canonical `stepSize` alias equal to `quantityStep` (#63h).
+    #[serde(rename = "stepSize", skip_serializing_if = "Option::is_none")]
+    pub canonical_step_size: Option<String>,
     pub order_entry: OrderEntryMode,
     pub order_wait_ms: u64,
+}
+
+impl BackendInfo {
+    /// Keeps the canonical camelCase precision/feed aliases equal to the
+    /// legacy snake_case metadata fields.
+    fn sync_canonical(&mut self) {
+        self.canonical_market_data_symbol = self.market_data_symbol.clone();
+        self.canonical_price_decimals = self.price_decimals;
+        self.canonical_price_tick = self.price_tick.clone();
+        self.canonical_quantity_decimals = self.quantity_decimals;
+        self.canonical_quantity_step = self.quantity_step.clone();
+        self.canonical_step_size = self.quantity_step.clone();
+        self.canonical_quote_decimals = self.quote_decimals;
+    }
 }
 
 /// Both demo backends. `perpetual` is `null` when the demo was started without
@@ -4652,28 +5880,6 @@ pub struct BackendsState {
     pub perpetual: Option<BackendInfo>,
     pub options: Option<BackendInfo>,
     pub targets: Vec<BackendInfo>,
-}
-
-/// Compact lifecycle metadata for the terminal's target-phase refresh (#53f).
-/// It deliberately omits addresses, ledger keys and static terms; the full
-/// catalog stays on `/demo/api/backends` and the Binance-shaped exchangeInfo
-/// documents.
-#[derive(Serialize, Clone, Debug, PartialEq, Eq)]
-pub struct TargetPhaseInfo {
-    pub id: String,
-    pub product: Product,
-    /// Always serialized (empty when unprojected) so a phase/revision refresh
-    /// can clear a previous value instead of treating omission as "unchanged".
-    pub phase: String,
-    pub chain_revision: u64,
-    pub group: String,
-}
-
-#[derive(Serialize, Clone, Debug, PartialEq, Eq)]
-pub struct TargetPhasesState {
-    pub schema_version: u8,
-    pub catalog_revision: u64,
-    pub targets: Vec<TargetPhaseInfo>,
 }
 
 #[derive(Serialize, Clone)]
@@ -4732,6 +5938,8 @@ pub struct DeskOrder {
 pub(crate) struct StreamOrder {
     pub user: u64,
     pub client_key: u128,
+    pub intent_id: Option<u128>,
+    pub client_order_id: Option<String>,
     pub engine_order: Order,
     pub price: Fixed,
     pub volume: Fixed,
@@ -4821,9 +6029,12 @@ pub struct PendingOrder {
     pub product: Product,
     pub intent_id: String,
     pub state: String,
+    pub status: String,
     pub engine_sequence: Option<u64>,
     pub status_url: String,
     pub message: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub client_order_id: Option<String>,
 }
 
 #[derive(Serialize)]
@@ -4833,12 +6044,15 @@ pub struct OrderStatusResponse {
     pub product: Product,
     pub intent_id: String,
     pub state: String,
+    pub status: String,
     pub engine_sequence: Option<u64>,
     pub cancel_pending: bool,
     pub amend_pending: bool,
     pub submit: String,
     pub cancel: Option<String>,
     pub amend: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub client_order_id: Option<String>,
 }
 
 #[derive(Serialize)]
@@ -4858,6 +6072,20 @@ pub struct OrderResult {
     /// Ledger state when the request short-circuited to an existing intent.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub state: Option<String>,
+    /// Explicit public lifecycle enum (#63b).
+    pub status: String,
+    /// Durable client order id persisted with the ledger intent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub client_order_id: Option<String>,
+    /// Current limit price when known from a ledger view.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub price: Option<Fixed>,
+    /// Original order quantity when known from a ledger view.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub orig_qty: Option<Fixed>,
+    /// Executed quantity when known from a ledger view.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub executed_qty: Option<Fixed>,
 }
 
 /// One request to the batch entry point. All tickets must name the same target
@@ -4957,6 +6185,7 @@ impl PlaceTicket {
         order.display_volume = self.display_volume.unwrap_or(Fixed::ZERO);
         order.maker_fee_rate = maker_fee_rate;
         order.taker_fee_rate = taker_fee_rate;
+        order.timestamp = now_ms();
         Ok(order)
     }
 }
@@ -5018,6 +6247,28 @@ pub struct CancelTicket {
     pub side: OrderSide,
     pub price: Fixed,
     pub sequence: u64,
+    /// Optional bounded wait (`0..=2000` ms) for the cancel outcome.
+    #[serde(default)]
+    pub wait_ms: Option<u64>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CancelOutcomeEntry {
+    pub order_id: u64,
+    pub client_order_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub intent_id: Option<String>,
+    pub status: String,
+    pub code: i64,
+    pub msg: String,
+}
+
+#[derive(Debug, Clone, Default, Serialize)]
+pub struct CancelOutcomeReport {
+    pub cancelled: Vec<CancelOutcomeEntry>,
+    pub pending: Vec<CancelOutcomeEntry>,
+    pub errors: Vec<CancelOutcomeEntry>,
 }
 
 #[derive(Deserialize)]
@@ -5046,6 +6297,9 @@ pub struct AmendTicket {
     pub new_price: Option<Fixed>,
     #[serde(default)]
     pub new_volume: Option<Fixed>,
+    /// Optional bounded wait (`0..=2000` ms) for the amend outcome.
+    #[serde(default)]
+    pub wait_ms: Option<u64>,
 }
 
 #[cfg(test)]
@@ -5081,6 +6335,10 @@ mod tests {
             options_expiry_ts: None,
             options_strike: None,
             options_right: None,
+            options_multiplier: None,
+            options_last_trade_ts: None,
+            options_settlement_ts: None,
+            options_cutoff_time: None,
             price_decimals: None,
             price_tick: None,
             quantity_decimals: None,
@@ -5088,6 +6346,24 @@ mod tests {
             quote_decimals: None,
             order_entry: None,
         }
+    }
+
+    #[test]
+    fn spot_wallet_asset_codes_include_perp_bridge_collateral() {
+        let mut spot = target("gbpusd", Product::Spot, 1, "127.0.0.1:1");
+        spot.label = "GBP/USD".to_string();
+        let mut perp = target("btcusdt-perp", Product::Perpetual, 2, "127.0.0.1:2");
+        perp.label = "BTC/USDT Perp".to_string();
+        let backends = vec![
+            std::sync::Arc::new(EngineBackend::new(spot)),
+            std::sync::Arc::new(EngineBackend::new(perp)),
+        ];
+        let codes = spot_wallet_asset_codes(&backends, &["GBP".to_string(), "USD".to_string()]);
+        assert!(codes.iter().any(|code| code == "GBP"));
+        assert!(codes.iter().any(|code| code == "USD"));
+        assert!(codes.iter().any(|code| code == "USDT"));
+        assert_eq!(codes.iter().filter(|code| *code == "USDT").count(), 1);
+        assert_eq!(codes.iter().filter(|code| *code == "USD").count(), 1);
     }
 
     fn amended_event(previous: u64, current: u64) -> MatchEvent {
@@ -5227,7 +6503,7 @@ mod tests {
                 assert_eq!(pending.intent_id, "42");
                 assert_eq!(pending.state, "pending_submit");
                 assert_eq!(pending.engine_sequence, Some(7));
-                assert_eq!(pending.status_url, "/demo/api/orders/42?target=btcusdt");
+                assert_eq!(pending.status_url, "/api/v1/orders/42?target=btcusdt");
                 assert_eq!(pending.message, "engine outcome unknown");
             }
             PlaceOutcome::Accepted(_) => panic!("expected a pending outcome"),
@@ -5643,52 +6919,6 @@ mod tests {
     }
 
     #[test]
-    fn target_phases_exposes_compact_lifecycle_metadata() {
-        let spot = target("spot", Product::Spot, 1, "127.0.0.1:24401");
-        let mut option = target("qqq-261225-600-c", Product::Options, 1, "127.0.0.1:24403");
-        option.phase = "close_only".to_string();
-        option.chain_revision = 42;
-        option.group = "QQQ-261225".to_string();
-        option.options_contract = Some(1);
-        option.options_underlying = Some("QQQ".to_string());
-        option.options_expiry_ts = Some(1_798_156_800_000);
-        option.options_strike = Some("600".to_string());
-        option.options_right = Some("call".to_string());
-        let app = DemoApp::new(vec![spot.clone(), option.clone()]);
-        app.reload_targets_at(vec![spot, option], 9).unwrap();
-        let phases = app.target_phases();
-        assert_eq!(phases.catalog_revision, 9);
-        let option = phases
-            .targets
-            .iter()
-            .find(|entry| entry.id == "QQQ-261225-600-C")
-            .expect("option target phase");
-        assert_eq!(option.product, Product::Options);
-        assert_eq!(option.phase, "close_only");
-        assert_eq!(option.chain_revision, 42);
-        assert_eq!(option.group, "QQQ-261225");
-        let value = serde_json::to_value(&phases).unwrap();
-        let option_value = value["targets"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .find(|entry| entry["id"] == "QQQ-261225-600-C")
-            .expect("option target phase");
-        assert_eq!(option_value["product"], "options");
-        let spot = value["targets"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .find(|entry| entry["id"] == "spot")
-            .expect("spot target phase");
-        assert_eq!(spot["phase"], "");
-        assert_eq!(spot["chain_revision"], 0);
-        assert_eq!(spot["group"], "");
-        assert!(spot.get("engine").is_none());
-        assert!(spot.get("options_contract").is_none());
-    }
-
-    #[test]
     fn target_file_parses_the_live_contract_group_projection() {
         let file: TargetsFile = serde_json::from_str(
             r#"{
@@ -5728,6 +6958,91 @@ mod tests {
             app.backends().spot.expect("spot").http_addr
         );
         app.reload_targets_at(updated, 10).unwrap();
+    }
+
+    #[test]
+    fn trading_status_maps_phases_and_option_cutoff() {
+        use matchengine_options_ledger::types::ContractStatus;
+        for (phase, expected) in [
+            ("", "TRADING"),
+            ("trading", "TRADING"),
+            ("listed", "TRADING"),
+            ("ready", "TRADING"),
+            ("feed_pending", "TRADING"),
+            ("close_only", "CLOSE_ONLY"),
+            ("settling", "SETTLING"),
+            ("expired", "EXPIRED"),
+            ("settled", "EXPIRED"),
+            ("delisted", "EXPIRED"),
+            ("unavailable", "HALTED"),
+            ("halted", "HALTED"),
+        ] {
+            assert_eq!(expected, trading_status_for_phase(phase), "{phase}");
+        }
+        let expiry = 1_800_000_000_000u64;
+        let last = 1_799_999_000_000u64;
+        assert_eq!(
+            "TRADING",
+            option_trading_status(
+                Some(ContractStatus::Trading),
+                "trading",
+                expiry,
+                Some(last),
+                last - 1
+            )
+        );
+        assert_eq!(
+            "CLOSE_ONLY",
+            option_trading_status(
+                Some(ContractStatus::Trading),
+                "trading",
+                expiry,
+                Some(last),
+                last
+            )
+        );
+        assert_eq!(
+            "EXPIRED",
+            option_trading_status(
+                Some(ContractStatus::Trading),
+                "trading",
+                expiry,
+                Some(last),
+                expiry
+            )
+        );
+        assert_eq!(
+            "CLOSE_ONLY",
+            option_trading_status(Some(ContractStatus::CloseOnly), "", expiry, Some(last), 0)
+        );
+        assert_eq!(
+            "SETTLING",
+            option_trading_status(Some(ContractStatus::Settling), "", expiry, Some(last), last)
+        );
+        assert_eq!(
+            "EXPIRED",
+            option_trading_status(Some(ContractStatus::Settled), "", expiry, Some(last), 0)
+        );
+        assert_eq!(
+            "HALTED",
+            option_trading_status(Some(ContractStatus::Listed), "", expiry, Some(last), 0)
+        );
+        assert_eq!(
+            "HALTED",
+            option_trading_status(Some(ContractStatus::ExpiryHalt), "", expiry, Some(last), 0)
+        );
+        assert_eq!(
+            "CLOSE_ONLY",
+            option_trading_status(None, "trading", expiry, Some(last), last)
+        );
+        assert_eq!(
+            "EXPIRED",
+            option_trading_status(None, "trading", expiry, Some(last), expiry)
+        );
+        assert_eq!(
+            "HALTED",
+            option_trading_status(None, "unavailable", expiry, Some(last), 0)
+        );
     }
 
     #[test]
@@ -5960,6 +7275,11 @@ mod tests {
             error: None,
             intent_id: None,
             state: None,
+            status: "NEW".to_string(),
+            client_order_id: None,
+            price: None,
+            orig_qty: None,
+            executed_qty: None,
         };
         let amended = amended_sequence(&ok, 8);
         assert_eq!(Some(9), amended);
@@ -5986,6 +7306,11 @@ mod tests {
             error: None,
             intent_id: None,
             state: None,
+            status: "NEW".to_string(),
+            client_order_id: None,
+            price: None,
+            orig_qty: None,
+            executed_qty: None,
         };
         assert_eq!(Some(2_859_947), amended_sequence(&result, 2_859_947));
 
@@ -6001,6 +7326,11 @@ mod tests {
             error: None,
             intent_id: None,
             state: None,
+            status: "NEW".to_string(),
+            client_order_id: None,
+            price: None,
+            orig_qty: None,
+            executed_qty: None,
         };
         assert_eq!(Some(11), amended_sequence(&moved, 10));
     }

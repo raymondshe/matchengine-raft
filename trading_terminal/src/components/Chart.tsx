@@ -51,6 +51,7 @@ export function Chart({ priceTick = null, priceDecimals = null }: Props = {}) {
     symbols,
   } = useMarketFeed();
   const [hasBars, setHasBars] = useState(false);
+  const [sparse, setSparse] = useState(false);
   const feedSymbol = symbols.find((entry) => entry.symbol === symbol);
   const priceFormat = useMemo(
     () =>
@@ -227,6 +228,7 @@ export function Chart({ priceTick = null, priceDecimals = null }: Props = {}) {
       );
 
       setHasBars(bars.length > 0);
+      setSparse(bars.length > 0 && bars.length < 3);
       if (!bars.length) {
         painted = false;
         lastWindow = null;
@@ -258,14 +260,21 @@ export function Chart({ priceTick = null, priceDecimals = null }: Props = {}) {
           {historyCount > 0 ? (
             <span className="small muted"> · history {historyCount}</span>
           ) : historyError ? (
-            <span className="small muted"> · {historyError}</span>
+            <span className="small muted"> · history unavailable</span>
           ) : null}
         </h2>
         <IntervalToggle />
       </div>
       <div className="chart-wrap">
         <div ref={containerRef} className="chart-container" />
-        {hasBars ? null : (
+        {hasBars ? (
+          sparse ? (
+            <div className="chart-hint muted small">
+              Sparse live trades — switch to a shorter interval or wait for more prints for a fuller
+              candle series.
+            </div>
+          ) : null
+        ) : (
           <div className="chart-empty">
             <span className="muted">Waiting for candles…</span>
             <span className="small muted">

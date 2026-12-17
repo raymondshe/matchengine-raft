@@ -21,6 +21,7 @@ use std::sync::Arc;
 use matchengine_raft::match_result::EventId;
 use matchengine_raft::order_book::Fixed;
 use matchengine_raft::order_book::Order;
+use matchengine_raft::order_book::OrderType;
 use serde::Deserialize;
 use serde::Serialize;
 
@@ -407,6 +408,10 @@ pub struct ConditionalOrderView {
     pub trigger_kind: String,
     pub trigger_price: Fixed,
     pub trigger_source: String,
+    /// Engine execution shape when the trigger crosses: `"limit"` or
+    /// `"market"`. A market conditional carries `price` as its hold reference
+    /// while the stored engine order has no price.
+    pub order_type: String,
     pub state: String,
     pub decision_id: Option<String>,
     pub created_seq: u64,
@@ -431,6 +436,10 @@ impl From<ConditionalOrder> for ConditionalOrderView {
             trigger_kind: order.trigger_kind.as_str().to_string(),
             trigger_price: order.trigger_price,
             trigger_source: order.trigger_source.as_str().to_string(),
+            order_type: match order.engine_order.live {
+                OrderType::Market => "market".to_string(),
+                OrderType::Limit => "limit".to_string(),
+            },
             state: order.state.as_str().to_string(),
             decision_id: order.decision_id.map(|id| id.to_string()),
             created_seq: order.created_seq,
@@ -1218,6 +1227,24 @@ pub enum PerpCommand {
         reason: String,
         evidence: String,
     },
+    /// `PlacePerpIntent` with the original client order id persisted in the
+    /// ledger mapping. Appended last so existing postcard variant indices
+    /// stay stable.
+    PlacePerpIntentWithClientOrderId {
+        order_id: OrderId,
+        client_key: ClientKey,
+        user: UserId,
+        instrument: InstrumentId,
+        side: OrderSide,
+        price: Fixed,
+        volume: Fixed,
+        leverage: u32,
+        reduce_only: bool,
+        hold_id: HoldId,
+        hold_amount: Fixed,
+        client_order_id: String,
+        engine_order: Order,
+    },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -1433,6 +1460,135 @@ pub struct OrderView {
     pub submit: OutboxState,
     pub cancel: Option<OutboxState>,
     pub amend: Option<OutboxState>,
+    /// Durable client order id persisted with the ledger mapping (#63a).
+    #[serde(default)]
+    pub client_order_id: Option<String>,
+}
+
+/// JSON-safe wire mirror for order-read RPCs: 128-bit ids are decimal strings
+/// because JSON numbers cannot carry the full u128 range.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct OrderViewJson {
+    pub order: OrderIntentJson,
+    pub submit: OutboxState,
+    pub cancel: Option<OutboxState>,
+    pub amend: Option<OutboxState>,
+    pub client_order_id: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct OrderIntentJson {
+    pub id: String,
+    pub client_key: String,
+    pub user: UserId,
+    pub instrument: InstrumentId,
+    pub side: OrderSide,
+    pub price: Fixed,
+    pub volume: Fixed,
+    pub filled_volume: Fixed,
+    pub reduce_only: bool,
+    pub leverage: u32,
+    pub hold_id: String,
+    pub hold_asset: AssetId,
+    pub hold_amount: Fixed,
+    pub state: OrderState,
+    pub cancel_pending: bool,
+    pub pending_amend: Option<PendingAmend>,
+    pub engine_id: Option<u64>,
+    pub engine_sequence: Option<u64>,
+    pub cell: u32,
+    pub decision_id: Option<String>,
+    pub engine_order: Order,
+    pub created_seq: u64,
+    pub updated_seq: u64,
+}
+
+impl From<&OrderView> for OrderViewJson {
+    fn from(view: &OrderView) -> Self {
+        let order = &view.order;
+        Self {
+            order: OrderIntentJson {
+                id: order.id.to_string(),
+                client_key: order.client_key.to_string(),
+                user: order.user,
+                instrument: order.instrument,
+                side: order.side,
+                price: order.price,
+                volume: order.volume,
+                filled_volume: order.filled_volume,
+                reduce_only: order.reduce_only,
+                leverage: order.leverage,
+                hold_id: order.hold_id.to_string(),
+                hold_asset: order.hold_asset,
+                hold_amount: order.hold_amount,
+                state: order.state,
+                cancel_pending: order.cancel_pending,
+                pending_amend: order.pending_amend,
+                engine_id: order.engine_id,
+                engine_sequence: order.engine_sequence,
+                cell: order.cell,
+                decision_id: order.decision_id.map(|id| id.to_string()),
+                engine_order: order.engine_order,
+                created_seq: order.created_seq,
+                updated_seq: order.updated_seq,
+            },
+            submit: view.submit,
+            cancel: view.cancel,
+            amend: view.amend,
+            client_order_id: view.client_order_id.clone(),
+        }
+    }
+}
+
+impl TryFrom<OrderViewJson> for OrderView {
+    type Error = String;
+
+    fn try_from(view: OrderViewJson) -> Result<Self, Self::Error> {
+        let order = view.order;
+        Ok(Self {
+            order: OrderIntent {
+                id: order
+                    .id
+                    .parse()
+                    .map_err(|_| "invalid order id".to_string())?,
+                client_key: order
+                    .client_key
+                    .parse()
+                    .map_err(|_| "invalid client key".to_string())?,
+                user: order.user,
+                instrument: order.instrument,
+                side: order.side,
+                price: order.price,
+                volume: order.volume,
+                filled_volume: order.filled_volume,
+                reduce_only: order.reduce_only,
+                leverage: order.leverage,
+                hold_id: order
+                    .hold_id
+                    .parse()
+                    .map_err(|_| "invalid hold id".to_string())?,
+                hold_asset: order.hold_asset,
+                hold_amount: order.hold_amount,
+                state: order.state,
+                cancel_pending: order.cancel_pending,
+                pending_amend: order.pending_amend,
+                engine_id: order.engine_id,
+                engine_sequence: order.engine_sequence,
+                cell: order.cell,
+                decision_id: match order.decision_id {
+                    Some(id) => Some(id.parse().map_err(|_| "invalid decision id".to_string())?),
+                    None => None,
+                },
+                engine_order: order.engine_order,
+                created_seq: order.created_seq,
+                updated_seq: order.updated_seq,
+            },
+            submit: view.submit,
+            cancel: view.cancel,
+            amend: view.amend,
+            client_order_id: view.client_order_id,
+        })
+    }
 }
 
 /// JSON-safe view of an engine-order ADL/backstop auction order. Order and
@@ -1548,6 +1704,16 @@ impl std::fmt::Display for PerpCommand {
                 instrument,
                 ..
             } => write!(f, "place_perp({order_id},{user},{instrument})"),
+            Self::PlacePerpIntentWithClientOrderId {
+                order_id,
+                user,
+                instrument,
+                client_order_id,
+                ..
+            } => write!(
+                f,
+                "place_perp({order_id},{user},{instrument},client_order_id={client_order_id})"
+            ),
             Self::CancelPerpIntent { order_id } => write!(f, "cancel_perp({order_id})"),
             Self::AmendPerpIntent {
                 order_id,

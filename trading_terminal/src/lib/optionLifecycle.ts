@@ -29,6 +29,24 @@ export function riskPhaseAllowed(phase: string | undefined): boolean {
   return normalized === "" || RISK_ALLOWED_PHASES.has(normalized);
 }
 
+// All live expiries stay visible in the expiry strip. Prefer the nearest
+// expiry that actually contains a trading contract so a fresh page lands on a
+// tradeable chain instead of a pre-open/listed one, then fall back to the
+// nearest future expiry.
+export function defaultOptionExpiry(
+  expiries: number[],
+  tradingExpiries: Iterable<number>,
+  now: number,
+): number | null {
+  const trading = new Set(tradingExpiries);
+  return (
+    expiries.find((ts) => trading.has(ts)) ??
+    expiries.find((ts) => ts > now) ??
+    expiries[expiries.length - 1] ??
+    null
+  );
+}
+
 export function listedOptionTarget(target: DeskTarget, now: number): boolean {
   const phase = target.phase?.trim().toLowerCase() ?? "";
   if (HIDDEN_OPTION_PHASES.has(phase)) return false;

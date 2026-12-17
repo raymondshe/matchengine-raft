@@ -1,6 +1,8 @@
 # Minimal OrbStack quickstart namespace. Everything except the shared CRDs and
 # the optional metrics-server lives here, so `kubectl delete ns match-quickstart`
-# removes the whole demo.
+# removes the whole demo. The terminal, control plane and order BFF are
+# published by the quickstart script's ingress front door on loopback ports
+# 8080/8099/18081.
 apiVersion: v1
 kind: Namespace
 metadata:
@@ -10,6 +12,3 @@ metadata:
     # The rendered engine policy admits this role to the order API/init port,
     # which is how the namespace-scoped operator bootstraps each shard.
     matching.io/role: control-plane
----
-# The terminal and the manager are reached through kubectl port-forward, so no
-# ingress controller or host entries are required.

@@ -136,6 +136,7 @@ export function useOptionsChain(
     if (!source) return;
 
     let cancelled = false;
+    let retryTimer: ReturnType<typeof setTimeout> | undefined;
     const tick = async () => {
       if (busy.current || document.hidden) return;
       busy.current = true;
@@ -205,12 +206,17 @@ export function useOptionsChain(
         }
         setWarning(null);
       } catch (error) {
-        if (
-          !cancelled &&
-          request === generation.current &&
-          !isTransientFeedError(error)
-        ) {
-          setWarning(error instanceof Error ? error.message : String(error));
+        if (!cancelled && request === generation.current) {
+          if (!isTransientFeedError(error)) {
+            setWarning(error instanceof Error ? error.message : String(error));
+          }
+          // Retry a transient 503/network chain failure with a bounded backoff.
+          if (retryTimer === undefined) {
+            retryTimer = setTimeout(() => {
+              retryTimer = undefined;
+              if (!cancelled && request === generation.current) void tick();
+            }, 1_000);
+          }
         }
       } finally {
         busy.current = false;
@@ -221,6 +227,7 @@ export function useOptionsChain(
     void tick();
     return () => {
       cancelled = true;
+      if (retryTimer !== undefined) clearTimeout(retryTimer);
     };
     // The catalog rows are derived from `structureKey`; the source id and
     // family revision are the only external refresh triggers.

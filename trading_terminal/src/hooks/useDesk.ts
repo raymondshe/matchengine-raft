@@ -1,14 +1,28 @@
 // Order-desk state: the BFF REST loops from `order_system/web/app.js` ported
-// to React. `state` polls every second, the event feed follows the
-// `(log_index, ordinal)` cursor every 700 ms with the same reset-on-trim rule,
-// and write actions trigger an immediate refresh.
+// to React. State is event-driven (one read on session start, a write or a
+// private-socket reconnect), with a separate compact lifecycle refresh.
 
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useMarketFeed } from "./useMarketFeed";
+import { useNotifications } from "./useNotifications";
 import { usePrivateFeed } from "./usePrivateFeed";
-import { loadCatalog } from "../lib/catalog";
 import * as desk from "../lib/desk";
-import { patchDeskStateOrder } from "../lib/deskPatch";
-import { mergeTargetPhases } from "../lib/targetPhases";
+import {
+  patchDeskAccountState,
+  patchDeskConditionals,
+  patchDeskStateOrder,
+} from "../lib/deskPatch";
+import {
+  intentStatusResolved,
+  pendingOrderFromResponse,
+  pendingRowKey,
+  removePendingOrder,
+  type PendingDeskOrder,
+} from "../lib/orderTracking";
+import {
+  SessionRequestGate,
+  deskSessionKey,
+} from "../lib/session";
 import type {
   ConditionalBody,
   DeskAccountUpdate,
@@ -43,6 +57,10 @@ export interface DeskSnapshot {
   /** The target catalog could not be read and the page has nothing cached. */
   catalogError: string | null;
   warning: string | null;
+  /** Optimistic rows for 202 intents waiting on the dispatcher bind. */
+  pendingOrders: PendingDeskOrder[];
+  /** Latest normalized private order frame, used to update the live banner. */
+  lastOrderReport: DeskOrderReport | null;
   togglePause: () => void;
   resetEvents: () => void;
   /** Refresh the compact phase/revision snapshot immediately (for example
@@ -65,114 +83,121 @@ export interface DeskSnapshot {
   ) => Promise<DeskWalletTransferResult>;
 }
 
-// The desk state is event-driven: one initial read, one after each write and
-// one on a private-socket reconnect. There is no periodic `/demo/api/state`
-// poll, no disconnected fallback timer and no per-event snapshot read; public
-// book/trades come from `/md/ws` and orders/fills/balances from the private
-// socket's normalized frames.
 const STATE_RETRY_INITIAL_MS = 2_000;
 const STATE_RETRY_MAX_MS = 30_000;
-// The target catalog changes only on a listing/expiry roll. One initial read
-// (retried while the BFF is down) plus a slow refresh is enough.
-const CATALOG_REFRESH_MS = 60_000;
-const CATALOG_RETRY_MAX_MS = 10_000;
-// Lightweight lifecycle refresh; the full catalog stays on its 60 s cadence
-// and the options view does not need to re-enable the desk state poll (#53f).
-const TARGET_PHASE_REFRESH_MS = 5_000;
+const INTENT_POLL_MS = 250;
+const INTENT_POLL_ATTEMPTS = 120;
+
+interface DeskSessionSnapshot {
+  key: string;
+  state: DeskState;
+  positions: DeskPerpPosition[] | null;
+  transfers: DeskWalletTransfer[];
+  conditionals: DeskConditionalOrder[];
+}
 
 export function useDesk(
   symbol: string | null,
   userId: number,
   enabled = true,
-  refreshPhases = false,
 ): DeskSnapshot {
-  const [backends, setBackends] = useState<DeskBackends | null>(null);
-  const [catalogError, setCatalogError] = useState<string | null>(null);
-  const [state, setState] = useState<DeskState | null>(null);
-  const [positions, setPositions] = useState<DeskPerpPosition[] | null>(null);
-  const [transfers, setTransfers] = useState<DeskWalletTransfer[]>([]);
-  const [conditionals, setConditionals] = useState<DeskConditionalOrder[]>([]);
+  const {
+    backends,
+    catalogError,
+    refreshCatalog,
+  } = useMarketFeed();
+  const { notify, notifyOrderReport, notifyTransferResult } = useNotifications();
+  const [snapshot, setSnapshot] = useState<DeskSessionSnapshot | null>(null);
+  const [pendingOrdersRaw, setPendingOrders] = useState<PendingDeskOrder[]>([]);
+  const [lastReport, setLastReport] = useState<{
+    key: string;
+    report: DeskOrderReport;
+  } | null>(null);
   const [paused, setPaused] = useState(false);
   const [warning, setWarning] = useState<string | null>(null);
   const [reconnecting, setReconnecting] = useState(false);
   const stateFailures = useRef(0);
-  const loadingRef = useRef({ state: false });
+  const inFlight = useRef(false);
   const pendingRefresh = useRef(false);
-  const stateGeneration = useRef(0);
-  const stateLoadedRef = useRef(false);
-  const wasConnectedRef = useRef<boolean | null>(null);
+  const requestGate = useRef(new SessionRequestGate());
+  const stateLoadedKeyRef = useRef("");
+  const refreshStateRef = useRef<() => Promise<void>>(() => Promise.resolve());
+  const connectedKeyRef = useRef<string | null>(null);
   const retryTimer = useRef<number | undefined>(undefined);
+  const seenConditionals = useRef(new Map<string, string>());
 
-  // Target id: the BFF addresses engines by target id; the terminal picks the
-  // target whose id matches the market symbol, falling back to the symbol.
   const target = useMemo(() => {
     if (!symbol) return "";
     const targets = backends?.targets ?? [];
     const match = targets.find((entry) => entry.id === symbol);
     return match ? match.id : symbol;
   }, [symbol, backends]);
+  const activeKey = deskSessionKey(target, userId);
+  const activeKeyRef = useRef(activeKey);
+  activeKeyRef.current = activeKey;
+  const targetRef = useRef(target);
+  targetRef.current = target;
+  const userIdRef = useRef(userId);
+  userIdRef.current = userId;
 
-  const backendsRef = useRef<DeskBackends | null>(null);
-  backendsRef.current = backends;
+  const visibleSnapshot = snapshot && snapshot.key === activeKey ? snapshot : null;
+  const state = visibleSnapshot?.state ?? null;
+  const positions = visibleSnapshot?.positions ?? null;
+  const transfers = visibleSnapshot?.transfers ?? [];
+  const conditionals = visibleSnapshot?.conditionals ?? [];
+  const pendingOrders = pendingOrdersRaw.filter(
+    (entry) => entry.target === target && entry.userId === userId,
+  );
+  const lastOrderReport =
+    lastReport && lastReport.key === activeKey ? lastReport.report : null;
 
   const isPerp = useMemo(
-    () => (backends?.targets ?? []).some((entry) => entry.id === target && entry.product === "perpetual"),
+    () =>
+      (backends?.targets ?? []).some(
+        (entry) => entry.id === target && entry.product === "perpetual",
+      ),
     [backends, target],
   );
-  // Patch the open-order rows from a normalized execution report so a fill,
-  // cancel or amend never requires a full `/demo/api/state` read.
-  const applyOrderReport = useCallback((report: DeskOrderReport) => {
-    setState((current) => (current ? patchDeskStateOrder(current, report) : current));
-  }, []);
 
-  // ACCOUNT_UPDATE carries the fresh perp positions after a fill/cancel; patch
-  // the positions table and account balance without polling the state route.
-  const applyAccountUpdate = useCallback(
-    (update: DeskAccountUpdate) => {
-      const rows = update.a?.P;
-      if (Array.isArray(rows)) {
-        setPositions((current) => {
-          const byInstrument = new Map<number, DeskPerpPosition>();
-          for (const entry of current ?? []) {
-            byInstrument.set(entry.position.instrument, entry);
-          }
-          return rows.map((row) => {
-            const instrument = Number(row.i ?? 0);
-            const existing = byInstrument.get(instrument);
-            return {
-              position: {
-                user: existing?.position.user ?? userId,
-                instrument,
-                size: row.pa,
-                entry_price: row.ep,
-                margin: row.iw,
-                realized_pnl: row.pnl ?? existing?.position.realized_pnl ?? "0",
-                funding_index: row.fi ?? existing?.position.funding_index ?? "0",
-                liquidation_price:
-                  row.liq ?? existing?.position.liquidation_price ?? "0",
-                state: existing?.position.state ?? "open",
-                opened_seq: existing?.position.opened_seq ?? 0,
-                updated_seq: existing?.position.updated_seq ?? 0,
-              },
-              mark: existing?.mark ?? null,
-            };
-          });
-        });
-      }
-      if (update.acct) {
-        const account = update.acct;
-        setState((current) =>
-          current?.perp
-            ? { ...current, perp: { ...current.perp, account } }
-            : current,
-        );
-      }
+  const applyOrderReport = useCallback(
+    (report: DeskOrderReport) => {
+      const key = activeKeyRef.current;
+      notifyOrderReport(report);
+      setLastReport({ key, report });
+      setSnapshot((current) => {
+        if (!current || current.key !== activeKeyRef.current) return current;
+        const conditionals = patchDeskConditionals(current.conditionals, report);
+        const patched = patchDeskStateOrder(current.state, report);
+        const state =
+          conditionals !== current.conditionals && patched.perp
+            ? { ...patched, perp: { ...patched.perp, conditionals } }
+            : patched;
+        return conditionals === current.conditionals && state === current.state
+          ? current
+          : { ...current, state, conditionals };
+      });
     },
-    [userId],
+    [notifyOrderReport],
   );
 
-  // One private socket for the active target carries balances, match events
-  // and normalized Binance order/account patches.
+  // Private-stream ACCOUNT_UPDATE is the live source for perp balance,
+  // positions, mark/risk; patching here avoids full state polls on every fill.
+  const applyAccountUpdate = useCallback((update: DeskAccountUpdate) => {
+    const key = activeKeyRef.current;
+    setSnapshot((current) => {
+      if (!current || current.key !== key) return current;
+      const next = patchDeskAccountState(
+        current.state,
+        current.positions,
+        update,
+        userIdRef.current,
+      );
+      return next.state === current.state && next.positions === current.positions
+        ? current
+        : { ...current, state: next.state, positions: next.positions };
+    });
+  }, []);
+
   const privateFeed = usePrivateFeed(
     target,
     userId,
@@ -181,167 +206,223 @@ export function useDesk(
     { onOrder: applyOrderReport, onAccount: applyAccountUpdate },
   );
 
-  const applyState = useCallback((next: DeskState) => {
-    setState(next);
-    if (next.backends) setBackends(next.backends);
-    stateFailures.current = 0;
-    stateLoadedRef.current = true;
+  const clearRetry = useCallback(() => {
     if (retryTimer.current !== undefined) {
       window.clearTimeout(retryTimer.current);
       retryTimer.current = undefined;
     }
-    setReconnecting((current) => (current ? false : current));
-    setWarning(null);
   }, []);
 
-  // One authoritative per-user snapshot. It is called on mount/target change,
-  // after a write and on a reconnect; never on a periodic timer or a websocket
-  // event.
+  const applyState = useCallback(
+    (key: string, next: DeskState) => {
+      setSnapshot({
+        key,
+        state: next,
+        positions: next.perp?.positions ?? null,
+        transfers: next.perp?.transfers ?? [],
+        conditionals: next.perp?.conditionals ?? [],
+      });
+      stateLoadedKeyRef.current = key;
+      stateFailures.current = 0;
+      clearRetry();
+      setReconnecting((current) => (current ? false : current));
+      setWarning(null);
+    },
+    [clearRetry],
+  );
+
+  // Notify on pending -> triggered conditional transitions from either a
+  // pushed order frame or an authoritative state read (deduped by key/state).
+  useEffect(() => {
+    const liveIds = new Set<string>();
+    for (const entry of conditionals) {
+      const mapKey = `${activeKey}:${entry.id}`;
+      liveIds.add(mapKey);
+      const previous = seenConditionals.current.get(mapKey);
+      seenConditionals.current.set(mapKey, entry.state);
+      if (previous === "pending" && entry.state === "triggered") {
+        notify({
+          kind: "triggered",
+          tone: "good",
+          title: "Conditional order triggered",
+          message: `${entry.trigger_kind === "take_profit" ? "Take profit" : "Stop loss"} ${entry.side} ${entry.volume} triggered at ${entry.trigger_price}`,
+          symbol: activeKey.split(":")[0],
+          orderId: entry.id,
+          side: entry.side === "buy" ? "Buy" : "Sell",
+          price: entry.price,
+          qty: entry.volume,
+        });
+      }
+    }
+    if (seenConditionals.current.size > 2_000) {
+      for (const mapKey of [...seenConditionals.current.keys()]) {
+        if (mapKey.startsWith(`${activeKey}:`) && !liveIds.has(mapKey)) {
+          seenConditionals.current.delete(mapKey);
+        }
+      }
+    }
+  }, [conditionals, activeKey, notify]);
+
+  // One authoritative per-user snapshot. Every call begins a request
+  // generation; stale responses from an earlier target/user are ignored and a
+  // queued refresh always reruns with the latest target/user refs.
   const refreshState = useCallback(async () => {
     if (document.hidden) return;
-    if (loadingRef.current.state) {
+    const first = requestGate.current.begin(target, userId);
+    if (inFlight.current) {
       pendingRefresh.current = true;
       return;
     }
-    loadingRef.current.state = true;
-    const generation = ++stateGeneration.current;
+    inFlight.current = true;
+    let request = first;
+    let reqTarget = target;
+    let reqUser = userId;
     try {
-      const next = await desk.getState(target, 20, userId);
-      if (generation !== stateGeneration.current) return;
-      applyState(next);
-      setPositions(next.perp?.positions ?? null);
-      setTransfers(next.perp?.transfers ?? []);
-      setConditionals(next.perp?.conditionals ?? []);
-    } catch {
-      if (generation !== stateGeneration.current) return;
-      stateFailures.current += 1;
-      if (stateFailures.current >= 3) setReconnecting(true);
-      // Retry only until the first snapshot for this session is loaded; after
-      // that, reconnects/writes/events drive reconciliation instead of a
-      // background poll.
-      if (!stateLoadedRef.current && retryTimer.current === undefined) {
-        const delay = Math.min(
-          STATE_RETRY_MAX_MS,
-          STATE_RETRY_INITIAL_MS * 2 ** Math.min(stateFailures.current - 1, 4),
-        );
-        retryTimer.current = window.setTimeout(() => {
-          retryTimer.current = undefined;
-          void refreshState();
-        }, delay);
+      for (;;) {
+        try {
+          const next = await desk.getState(reqTarget, 20, reqUser);
+          if (
+            requestGate.current.isCurrent(request) &&
+            activeKeyRef.current === request.key
+          ) {
+            applyState(request.key, next);
+          }
+        } catch {
+          if (
+            requestGate.current.isCurrent(request) &&
+            activeKeyRef.current === request.key
+          ) {
+            stateFailures.current += 1;
+            if (stateFailures.current >= 3) setReconnecting(true);
+            if (
+              stateLoadedKeyRef.current !== request.key &&
+              retryTimer.current === undefined
+            ) {
+              const delay = Math.min(
+                STATE_RETRY_MAX_MS,
+                STATE_RETRY_INITIAL_MS * 2 ** Math.min(stateFailures.current - 1, 4),
+              );
+              retryTimer.current = window.setTimeout(() => {
+                retryTimer.current = undefined;
+                void refreshStateRef.current();
+              }, delay);
+            }
+          }
+        }
+        if (!pendingRefresh.current) break;
+        pendingRefresh.current = false;
+        reqTarget = targetRef.current;
+        reqUser = userIdRef.current;
+        request = requestGate.current.begin(reqTarget, reqUser);
       }
     } finally {
-      loadingRef.current.state = false;
-      if (pendingRefresh.current) {
-        pendingRefresh.current = false;
-        void refreshState();
-      }
+      inFlight.current = false;
     }
   }, [target, userId, applyState]);
+  refreshStateRef.current = refreshState;
 
-  // ---- target catalog: initial read, retry while the BFF is down, slow refresh ----
-  // The options and wallet pages disable the state poll, so this is the only
-  // target source there. It must not turn a transient BFF restart into a
-  // permanently blank page.
+  // A target or user change hides the old snapshot in the same render (via
+  // snapshot.key) and clears transient notices. In-flight requests are dropped
+  // by the request gate.
   useEffect(() => {
-    let cancelled = false;
-    let retry: number | undefined;
-    let attempt = 0;
-    const load = async () => {
-      try {
-        const next = await loadCatalog();
-        if (cancelled) return;
-        setBackends(next.backends);
-        setCatalogError(null);
-        attempt = 0;
-      } catch (error) {
-        if (cancelled) return;
-        // A previously loaded catalog stays usable; only surface the failure
-        // when the page has no targets at all.
-        if (backendsRef.current) return;
-        setCatalogError(error instanceof Error ? error.message : String(error));
-        const wait = Math.min(1000 * 2 ** attempt, CATALOG_RETRY_MAX_MS);
-        attempt += 1;
-        retry = window.setTimeout(() => void load(), wait);
-      }
-    };
-    void load();
-    const refresh = window.setInterval(() => void load(), CATALOG_REFRESH_MS);
-    return () => {
-      cancelled = true;
-      if (retry) window.clearTimeout(retry);
-      window.clearInterval(refresh);
-    };
-  }, []);
+    pendingRefresh.current = false;
+    stateFailures.current = 0;
+    clearRetry();
+    setReconnecting(false);
+    setWarning(null);
+  }, [activeKey, clearRetry]);
 
-  // ---- lightweight target phase/revision refresh ----
-  // The spot/perp and options views use this compact endpoint for real
-  // close-only/settling/feed-pending phases (including the replicated ledger
-  // gate) without re-reading the full exchangeInfo documents or desk state.
+  // The target catalog comes from the shared Binance exchangeInfo discovery
+  // in `MarketFeedProvider`; phases refresh on tab visibility or after a
+  // rejected order (`refreshPhases`), with no dedicated target-phase API.
   const refreshTargetPhases = useCallback(async () => {
-    if (document.hidden) return;
     try {
-      const snapshot = await desk.getTargetPhases();
-      if (!snapshot || !Array.isArray(snapshot.targets)) return;
-      setBackends((current) => mergeTargetPhases(current, snapshot));
+      await refreshCatalog();
     } catch {
-      // Keep the last phase snapshot through a transient BFF restart.
+      // Keep the last good catalog through a transient BFF restart.
     }
-  }, []);
-  const hasCatalog = backends !== null;
-  useEffect(() => {
-    if (!refreshPhases || !hasCatalog) return;
-    void refreshTargetPhases();
-    const interval = window.setInterval(() => void refreshTargetPhases(), TARGET_PHASE_REFRESH_MS);
-    const onVisibility = () => {
-      if (!document.hidden) void refreshTargetPhases();
-    };
-    document.addEventListener("visibilitychange", onVisibility);
-    return () => {
-      window.clearInterval(interval);
-      document.removeEventListener("visibilitychange", onVisibility);
-    };
-  }, [refreshPhases, hasCatalog, refreshTargetPhases]);
+  }, [refreshCatalog]);
 
-  // ---- initial snapshot (no periodic state poll) ----
+  // ---- initial snapshot on target/user/session change ----
   useEffect(() => {
     if (!symbol || !enabled) return;
+    connectedKeyRef.current = null;
     stateFailures.current = 0;
-    stateLoadedRef.current = false;
-    setReconnecting(false);
     void refreshState();
   }, [symbol, target, userId, enabled, refreshState]);
 
-  // A reconnect can have missed events; reconcile once on the real
-  // false->true transition (the first connect does not duplicate the mount
-  // snapshot).
+  // The first socket connect is covered by the initial snapshot read; only a
+  // real reconnect after a drop reconciles the per-user state.
   useEffect(() => {
-    if (privateFeed.connected && wasConnectedRef.current === false) {
+    if (!privateFeed.connected) return;
+    if (connectedKeyRef.current === activeKey) {
       void refreshState();
+    } else {
+      connectedKeyRef.current = activeKey;
     }
-    wasConnectedRef.current = privateFeed.connected;
-  }, [privateFeed.connected, refreshState]);
+  }, [privateFeed.connected, activeKey, refreshState]);
 
-  useEffect(
-    () => () => {
-      if (retryTimer.current !== undefined) {
-        window.clearTimeout(retryTimer.current);
-        retryTimer.current = undefined;
-      }
-    },
-    [],
-  );
+  useEffect(() => () => clearRetry(), [clearRetry]);
 
   const afterWrite = useCallback(() => {
     void refreshState();
   }, [refreshState]);
 
+  const trackIntent = useCallback(async (pending: PendingDeskOrder) => {
+    const key = deskSessionKey(pending.target, pending.userId);
+    for (let attempt = 0; attempt < INTENT_POLL_ATTEMPTS; attempt += 1) {
+      await new Promise((resolve) => setTimeout(resolve, INTENT_POLL_MS));
+      if (deskSessionKey(targetRef.current, userIdRef.current) !== key) {
+        setPendingOrders((current) =>
+          removePendingOrder(current, pending.target, pending.userId, pending.intentId),
+        );
+        return;
+      }
+      try {
+        const status = await desk.getOrderStatus(pending.target, pending.intentId);
+        if (deskSessionKey(targetRef.current, userIdRef.current) !== key) return;
+        setPendingOrders((current) =>
+          current.map((row) =>
+            pendingRowKey(row) === pendingRowKey(pending)
+              ? { ...row, status: status.state }
+              : row,
+          ),
+        );
+        if (intentStatusResolved(status)) {
+          await refreshStateRef.current();
+          if (deskSessionKey(targetRef.current, userIdRef.current) === key) {
+            setPendingOrders((current) =>
+              removePendingOrder(current, pending.target, pending.userId, pending.intentId),
+            );
+          }
+          return;
+        }
+      } catch {
+        // The next poll may observe the bind once the dispatcher commits it.
+      }
+    }
+    await refreshStateRef.current();
+    setPendingOrders((current) =>
+      removePendingOrder(current, pending.target, pending.userId, pending.intentId),
+    );
+  }, []);
+
   const place = useCallback(
     async (body: Omit<PlaceBody, "user_id" | "target">) => {
-      const result = await desk.place({ ...body, user_id: userId, target });
+      const payload = { ...body, user_id: userId, target };
+      const result = await desk.place(payload);
       afterWrite();
+      const pending = pendingOrderFromResponse(payload, result, target, userId);
+      if (pending) {
+        setPendingOrders((current) => [
+          pending,
+          ...current.filter((row) => pendingRowKey(row) !== pendingRowKey(pending)),
+        ]);
+        void trackIntent(pending);
+      }
       return result;
     },
-    [userId, target, afterWrite],
+    [userId, target, afterWrite, trackIntent],
   );
 
   const placeConditional = useCallback(
@@ -430,10 +511,11 @@ export function useDesk(
         amount,
         client_transfer_id: desk.newClientId(),
       });
+      notifyTransferResult(result);
       afterWrite();
       return result;
     },
-    [userId, target, afterWrite],
+    [userId, target, afterWrite, notifyTransferResult],
   );
 
   const togglePause = useCallback(() => {
@@ -454,6 +536,8 @@ export function useDesk(
     reconnecting,
     catalogError: backends ? null : catalogError,
     warning: warning ?? privateFeed.warning,
+    pendingOrders,
+    lastOrderReport,
     togglePause,
     resetEvents: privateFeed.reset,
     refreshPhases: refreshTargetPhases,

@@ -73,6 +73,10 @@ pub enum StreamKind {
     OptionTicker,
     /// Options open interest (`<underlying>@optionOpenInterest@<exp>`).
     OptionOpenInterest,
+    /// All-market 24 h mini ticker array (`!miniTicker@arr`).
+    AllMiniTicker,
+    /// All-market 24 h ticker array (`!ticker@arr`).
+    AllTicker,
 }
 
 /// A validated stream subscription.
@@ -156,7 +160,7 @@ pub fn parse_stream(config: &Config, name: &str) -> Result<StreamSpec, ProtocolE
     let spec = config
         .symbol(symbol)
         .ok_or_else(ProtocolError::unknown_stream)?;
-    let kind = parse_stream_kind(config, rest)?;
+    let kind = parse_stream_kind_for(config, &spec.symbol, rest)?;
     Ok(StreamSpec {
         // Canonical lowercase symbol, so `EURUSD@bookTicker` and
         // `eurusd@bookTicker` share one registry key.
@@ -173,16 +177,32 @@ pub fn parse_stream_with_symbol(
     symbol: &str,
     name: &str,
 ) -> Result<StreamSpec, ProtocolError> {
-    let (_given, rest) = name
+    let (given, rest) = name
         .split_once('@')
         .ok_or_else(ProtocolError::unknown_stream)?;
-    let kind = parse_stream_kind(config, rest)?;
+    let kind = parse_stream_kind_for(config, given, rest)?;
     Ok(StreamSpec {
         key: format!("{symbol}@{rest}"),
         display: format!("{symbol}@{rest}"),
         symbol: symbol.to_string(),
         kind,
     })
+}
+
+fn parse_stream_kind_for(
+    config: &Config,
+    symbol: &str,
+    rest: &str,
+) -> Result<StreamKind, ProtocolError> {
+    if rest == "arr" {
+        if symbol.eq_ignore_ascii_case("!miniticker") {
+            return Ok(StreamKind::AllMiniTicker);
+        }
+        if symbol.eq_ignore_ascii_case("!ticker") {
+            return Ok(StreamKind::AllTicker);
+        }
+    }
+    parse_stream_kind(config, rest)
 }
 
 fn parse_stream_kind(config: &Config, rest: &str) -> Result<StreamKind, ProtocolError> {
@@ -739,6 +759,70 @@ pub fn option_index_payload(underlying: &str, price: Fixed, ts_ms: u64) -> Vec<u
     }])
     .to_string()
     .into_bytes()
+}
+
+/// One row for the all-market `!miniTicker@arr` stream. Binance pushes the
+/// array once per interval; this shape matches `24hrMiniTicker` without the
+/// per-symbol bid/ask (use `!ticker@arr` for those).
+pub fn all_market_mini_ticker_row(
+    symbol: &SymbolSpec,
+    stats: &RollingTradeStats,
+    ts_ms: u64,
+) -> serde_json::Value {
+    json!({
+        "e": "24hrMiniTicker",
+        "E": ts_ms,
+        "s": symbol.symbol,
+        "c": stats.last,
+        "o": stats.open,
+        "h": stats.high,
+        "l": stats.low,
+        "v": stats.volume,
+        "q": stats.quote_volume,
+    })
+}
+
+/// One row for the all-market `!ticker@arr` stream (`24hrTicker` shape with
+/// the latest BBO and rolling 24 h trade statistics).
+pub fn all_market_ticker_row(
+    symbol: &SymbolSpec,
+    stats: &RollingTradeStats,
+    bbo: Option<&matchengine_raft::market_data::BboRecord>,
+    ts_ms: u64,
+) -> serde_json::Value {
+    let change = stats.last - stats.open;
+    let change_percent = if stats.open > Fixed::ZERO {
+        (change * Fixed::from_units(100)) / stats.open
+    } else {
+        Fixed::ZERO
+    };
+    let weighted_avg = if stats.volume > Fixed::ZERO {
+        stats.quote_volume / stats.volume
+    } else {
+        Fixed::ZERO
+    };
+    json!({
+        "e": "24hrTicker",
+        "E": ts_ms,
+        "s": symbol.symbol,
+        "p": change,
+        "P": change_percent,
+        "w": weighted_avg,
+        "x": stats.open,
+        "c": stats.last,
+        "b": bbo.map_or(Fixed::ZERO, |bbo| bbo.bid),
+        "B": bbo.map_or(Fixed::ZERO, |bbo| bbo.bid_volume),
+        "a": bbo.map_or(Fixed::ZERO, |bbo| bbo.ask),
+        "A": bbo.map_or(Fixed::ZERO, |bbo| bbo.ask_volume),
+        "o": stats.open,
+        "h": stats.high,
+        "l": stats.low,
+        "v": stats.volume,
+        "q": stats.quote_volume,
+        "O": stats.window_start_ms,
+        "C": ts_ms,
+        "n": stats.trades,
+    })
 }
 
 /// One OHLCV bar on `<symbol>@kline_<interval>`.

@@ -423,7 +423,7 @@ export function transferOptionCollateral(args: {
   amount: string;
   clientTransferId?: string;
 }): Promise<OptionCollateralResult> {
-  return post<OptionCollateralResult>("/demo/api/wallet/transfer", {
+  return post<OptionCollateralResult>("/api/v1/wallet/transfer", {
     user_id: args.userId,
     target: args.target,
     direction: args.direction,

@@ -2,13 +2,25 @@
 // so a target without `ledgerAddr` shows "ledger off" instead of the desk's
 // demo freeze estimate. `free` is available, `locked` is held for orders.
 
-import { useState } from "react";
+import { useMemo, useState } from "react";
 import type { DeskSnapshot } from "../hooks/useDesk";
+import { humanizeDeskError } from "../lib/deskErrors";
 import { addAmounts, formatAmount, formatAmountCompact } from "../lib/format";
+import {
+  floorMaxAmount,
+  friendlyTransferError,
+  legStateLabel,
+  transferStateTone,
+  validateTransferAmount,
+} from "../lib/transfers";
 
 interface Props {
   desk: DeskSnapshot;
   userId: number;
+}
+
+function shortId(id: string): string {
+  return id.length > 8 ? `…${id.slice(-8)}` : id;
 }
 
 export function AssetsPanel({ desk, userId }: Props) {
@@ -17,25 +29,53 @@ export function AssetsPanel({ desk, userId }: Props) {
   const ledger = assets?.ledger === true;
   const isPerp = desk.isPerp;
   const asset = balances[0]?.asset ?? "USDT";
+  const decimals = useMemo(
+    () =>
+      desk.backends?.targets.find((target) => target.product === "perpetual")
+        ?.quote_decimals ?? 2,
+    [desk.backends],
+  );
   const [amount, setAmount] = useState("");
   const [busy, setBusy] = useState(false);
   const [hint, setHint] = useState<string | null>(null);
+  // The BFF attaches the shared spot escrow balances to the perp asset frame,
+  // so the bridge source balance arrives over the private socket (no poll).
+  const spotBalances = isPerp ? (assets?.spot_balances ?? []) : [];
   const transfers = desk.transfers.slice(0, 8);
 
+  const sourceBalance = (direction: "deposit" | "withdraw"): string => {
+    if (direction === "withdraw") return balances[0]?.free ?? "0";
+    return (
+      spotBalances.find((balance) => balance.asset === asset)?.free ?? "0"
+    );
+  };
+  const maxFor = (direction: "deposit" | "withdraw") =>
+    floorMaxAmount(sourceBalance(direction), decimals);
+
   const transfer = async (direction: "deposit" | "withdraw") => {
-    const value = amount.trim();
-    if (!value) {
-      setHint("Enter an amount first.");
+    const validation = validateTransferAmount(
+      amount,
+      sourceBalance(direction),
+      asset,
+      decimals,
+    );
+    if (!validation.valid || !validation.normalized) {
+      setHint(validation.error ?? "Enter a valid amount.");
       return;
     }
     setBusy(true);
     setHint(null);
     try {
-      const result = await desk.walletTransfer(direction, value);
-      setHint(`Transfer ${result.transfer_id.slice(-8)} submitted; the state updates below.`);
+      const result = await desk.walletTransfer(direction, validation.normalized);
+      const label = legStateLabel(result.state);
+      setHint(
+        result.message
+          ? `${shortId(result.transfer_id)} · ${label} · ${humanizeDeskError(result.message)}`
+          : `${shortId(result.transfer_id)} · ${label}; the history below updates as the bridge settles.`,
+      );
       setAmount("");
     } catch (error) {
-      setHint(error instanceof Error ? error.message : String(error));
+      setHint(friendlyTransferError(error));
     } finally {
       setBusy(false);
     }
@@ -98,9 +138,37 @@ export function AssetsPanel({ desk, userId }: Props) {
               value={amount}
               inputMode="decimal"
               placeholder={`${asset} amount`}
+              aria-label="Collateral transfer amount"
               disabled={!ledger || busy}
-              onChange={(event) => setAmount(event.target.value)}
+              onChange={(event) => {
+                setAmount(event.target.value);
+                setHint(null);
+              }}
             />
+            <button
+              type="button"
+              className="ghost"
+              disabled={!ledger || busy || maxFor("deposit") === "0"}
+              title={`Max spot ${maxFor("deposit")} ${asset}`}
+              onClick={() => {
+                setAmount(maxFor("deposit"));
+                setHint(null);
+              }}
+            >
+              Max spot
+            </button>
+            <button
+              type="button"
+              className="ghost"
+              disabled={!ledger || busy || maxFor("withdraw") === "0"}
+              title={`Max perp ${maxFor("withdraw")} ${asset}`}
+              onClick={() => {
+                setAmount(maxFor("withdraw"));
+                setHint(null);
+              }}
+            >
+              Max perp
+            </button>
             <button type="button" disabled={!ledger || busy} onClick={() => void transfer("deposit")}>
               To Perp
             </button>
@@ -108,8 +176,9 @@ export function AssetsPanel({ desk, userId }: Props) {
               To Spot
             </button>
           </div>
-          <div className="muted small wallet-hint">
-            {hint ?? "Transfer USDT between the spot account and perp collateral."}
+          <div className="muted small wallet-hint" role="status" aria-live="polite">
+            {hint ??
+              `Spot ${asset} available ${formatAmountCompact(sourceBalance("deposit"), decimals)} · perp available ${formatAmountCompact(sourceBalance("withdraw"), decimals)}`}
           </div>
           <table className="data-table assets-table transfer-table">
             <thead>
@@ -118,12 +187,13 @@ export function AssetsPanel({ desk, userId }: Props) {
                 <th>Dir</th>
                 <th className="num">Amount</th>
                 <th>State</th>
+                <th>Reason</th>
               </tr>
             </thead>
             <tbody>
               {transfers.length === 0 ? (
                 <tr>
-                  <td colSpan={4} className="empty small">No transfers yet</td>
+                  <td colSpan={5} className="empty small">No transfers yet</td>
                 </tr>
               ) : (
                 transfers.map((entry) => (
@@ -131,12 +201,18 @@ export function AssetsPanel({ desk, userId }: Props) {
                     <td className="mono muted">{entry.transfer_id.slice(-8)}</td>
                     <td>{entry.direction}</td>
                     <td className="num mono" title={formatAmount(entry.amount)}>
-                      {formatAmountCompact(entry.amount)}
+                      {formatAmountCompact(entry.amount, decimals)}
                     </td>
                     <td>
-                      <span className={`badge ${entry.state === "complete" ? "good" : entry.state === "failed" ? "bad" : "warn"}`}>
-                        {entry.state}
+                      <span
+                        className={`badge ${transferStateTone(entry.state)}`}
+                        title={entry.state}
+                      >
+                        {legStateLabel(entry.state)}
                       </span>
+                    </td>
+                    <td className="small" title={entry.reason}>
+                      {entry.reason ? humanizeDeskError(entry.reason) : "—"}
                     </td>
                   </tr>
                 ))

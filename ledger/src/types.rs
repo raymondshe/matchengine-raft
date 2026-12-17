@@ -255,12 +255,15 @@ pub struct OutboxRecord {
 }
 
 /// Query view of an order intent and its outbox records.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct OrderView {
     pub order: OrderIntent,
     pub submit: OutboxState,
     pub cancel: Option<OutboxState>,
     pub amend: Option<OutboxState>,
+    /// Durable client order id persisted with the ledger mapping (#63a).
+    #[serde(default)]
+    pub client_order_id: Option<String>,
 }
 
 /// Which side of the pair a fee is charged in.
@@ -484,6 +487,25 @@ pub enum LedgerCommand {
     /// ingestor applies the replicated `Amended` event in engine order, so a
     /// fill ordered before that event still settles against the old terms.
     AckAmendDispatch { order_id: OrderId },
+    /// `PlaceIntent` with the original client order id persisted in the
+    /// ledger mapping. Appended last so existing postcard variant indices
+    /// stay stable; the intent and idempotency checks are identical.
+    PlaceIntentWithClientOrderId {
+        order_id: OrderId,
+        client_key: ClientKey,
+        user: UserId,
+        target: TargetId,
+        side: OrderSide,
+        base_asset: AssetId,
+        quote_asset: AssetId,
+        price: Fixed,
+        volume: Fixed,
+        hold_id: HoldId,
+        hold_asset: AssetId,
+        hold_amount: Fixed,
+        client_order_id: String,
+        engine_order: Order,
+    },
 }
 
 /// Replicated close-only gate for one engine target.
@@ -654,6 +676,15 @@ impl std::fmt::Display for LedgerCommand {
             Self::PlaceIntent { order_id, user, .. } => {
                 write!(f, "place_intent(order={order_id},user={user})")
             }
+            Self::PlaceIntentWithClientOrderId {
+                order_id,
+                user,
+                client_order_id,
+                ..
+            } => write!(
+                f,
+                "place_intent(order={order_id},user={user},client_order_id={client_order_id})"
+            ),
             Self::CancelIntent { order_id } => write!(f, "cancel_intent(order={order_id})"),
             Self::AmendIntent { order_id, .. } => write!(f, "amend_intent(order={order_id})"),
             Self::BindOrder { order_id, .. } => write!(f, "bind_order(order={order_id})"),

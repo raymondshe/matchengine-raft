@@ -13,8 +13,11 @@ import {
 import { useOptionsMarket } from "../../hooks/useOptionsMarket";
 import { useOptionsPortfolio } from "../../hooks/useOptionsPortfolio";
 import { useOptionsPrivateStream } from "../../hooks/useOptionsPrivateStream";
+import { useNotifications } from "../../hooks/useNotifications";
 import { useLiveTab } from "../../hooks/useLiveTab";
 import { useUnderlyingSamples } from "../../hooks/useUnderlyingSamples";
+import { getAssets } from "../../lib/desk";
+import { humanizeDeskError } from "../../lib/deskErrors";
 import {
   cancelOptionOrder,
   getOptionOrders,
@@ -23,13 +26,17 @@ import {
   type OptionSide,
   type OptionStateView,
 } from "../../lib/options";
-import { percent } from "../../lib/optionFormat";
+import { ivLabel, orderStateLabel } from "../../lib/optionFormat";
 import {
   deepLinkedOptionRow,
   optionCloseSeed,
   parseOptionDeepLink,
 } from "../../lib/optionTicket";
-import { listedOptionTarget, riskPhaseAllowed } from "../../lib/optionLifecycle";
+import {
+  defaultOptionExpiry,
+  listedOptionTarget,
+  riskPhaseAllowed,
+} from "../../lib/optionLifecycle";
 import { displayForOptionContract } from "../../lib/symbolFormat";
 import type { DeskTarget } from "../../lib/types";
 import { OrderBook } from "../OrderBook";
@@ -47,6 +54,7 @@ interface Props {
   /** Set while the BFF target catalog cannot be read and no list is cached. */
   catalogError?: string | null;
   userId: number;
+  debug?: boolean;
 }
 
 type Workspace = "chain" | "chart" | "strategy";
@@ -75,6 +83,10 @@ function underlyingOf(target: DeskTarget): string {
 
 function phaseLabel(phase: string): string {
   return phase.replaceAll("_", " ");
+}
+
+function normalizeOptionState(value: string): string {
+  return value.replace(/[A-Z]/g, (letter) => `_${letter.toLowerCase()}`).replace(/^_/, "").toLowerCase();
 }
 
 function medianStrike(rows: OptionChainRow[]): number {
@@ -129,7 +141,7 @@ function atmIv(rows: OptionChainRow[], expiry: number | "all", index: number): s
   return String(ivs.reduce((sum, value) => sum + value, 0) / ivs.length);
 }
 
-export function OptionsPage({ targets, ready, catalogError = null, userId }: Props) {
+export function OptionsPage({ targets, ready, catalogError = null, userId, debug = false }: Props) {
   const live = useLiveTab();
   const deepLink = useRef(parseOptionDeepLink(window.location.search)).current;
   // Give the public mark socket a moment to populate before starting the REST
@@ -211,9 +223,17 @@ export function OptionsPage({ targets, ready, catalogError = null, userId }: Pro
     [activeChainRows],
   );
   const [expiry, setExpiry] = useState<number | "all" | null>(() => deepLink.expiry);
+  const tradingExpiries = useMemo(
+    () =>
+      activeTargetsForUnderlying
+        .filter((target) => target.phase?.trim().toLowerCase() === "trading")
+        .map((target) => target.options_expiry_ts ?? 0)
+        .filter((ts) => ts > 0),
+    [activeTargetsForUnderlying],
+  );
   const nearestExpiry = useMemo(
-    () => expiries.find((ts) => ts > now) ?? expiries[expiries.length - 1] ?? null,
-    [expiries, now],
+    () => defaultOptionExpiry(expiries, tradingExpiries, now),
+    [expiries, tradingExpiries, now],
   );
   const activeExpiry: number | "all" = expiry ?? nearestExpiry ?? "all";
   // OI is sequenced per expiry; only subscribe the expiry that is displayed.
@@ -270,10 +290,14 @@ export function OptionsPage({ targets, ready, catalogError = null, userId }: Pro
   const [marginSeed, setMarginSeed] = useState<{ nonce: number } | null>(null);
   const marginCounter = useRef(0);
 
+  const selectedScope =
+    activeExpiry === "all"
+      ? activeChainRows
+      : activeChainRows.filter((row) => row.expiryTs === activeExpiry);
   const selectedRow =
     selection === null
       ? null
-      : activeChainRows.find((row) => row.contract === selection.contract) ?? null;
+      : selectedScope.find((row) => row.contract === selection.contract) ?? null;
   const deepLinkTarget = useMemo(() => {
     if (deepLink.contract === null) return null;
     return (
@@ -358,6 +382,30 @@ export function OptionsPage({ targets, ready, catalogError = null, userId }: Pro
 
   const privateStream = useOptionsPrivateStream(userId, ready && live);
   const account = useOptionsAccount(selectedTarget);
+  const spotTarget = useMemo(
+    () => targets.find((target) => target.product === "spot") ?? null,
+    [targets],
+  );
+  const [spotUsdFree, setSpotUsdFree] = useState<string | null>(null);
+  useEffect(() => {
+    if (!spotTarget || !live) return;
+    let cancelled = false;
+    const load = () => {
+      void getAssets(spotTarget.id, userId)
+        .then((assets) => {
+          if (cancelled) return;
+          const usd = assets.balances.find((balance) => balance.asset === "USD");
+          setSpotUsdFree(usd?.free ?? "0");
+        })
+        .catch(() => undefined);
+    };
+    load();
+    const timer = setInterval(load, 5_000);
+    return () => {
+      cancelled = true;
+      clearInterval(timer);
+    };
+  }, [spotTarget, userId, live]);
   const contractDisplay = useMemo(
     () => displayForOptionContract(account.contract),
     [account.contract],
@@ -373,6 +421,61 @@ export function OptionsPage({ targets, ready, catalogError = null, userId }: Pro
   );
   const overview = portfolio.overview;
   const market = useOptionsMarket(selectedTarget, selectedRow, account.contract);
+  const { notify, notifyTransfer } = useNotifications();
+  const seenOptionOrders = useRef(new Map<string, string>());
+  const seenOptionTransfers = useRef(new Map<string, string>());
+  useEffect(() => {
+    seenOptionOrders.current.clear();
+    seenOptionTransfers.current.clear();
+  }, [userId, source?.id]);
+  useEffect(() => {
+    if (!overview) return;
+    for (const row of overview.orders ?? []) {
+      const id = String(row.order.id);
+      const state = normalizeOptionState(row.order.state);
+      const previous = seenOptionOrders.current.get(id);
+      seenOptionOrders.current.set(id, state);
+      if (previous === undefined || previous === state) continue;
+      if (!["filled", "cancelled", "rejected", "expired"].includes(state)) continue;
+      const label = orderStateLabel(row.order.state);
+      const target = targetsForUnderlying.find(
+        (entry) => entry.options_contract === row.order.contract,
+      );
+      notify({
+        kind: state === "filled" ? "fill" : state === "rejected" ? "rejected" : state === "expired" ? "expired" : "canceled",
+        tone: state === "filled" ? "good" : state === "rejected" ? "bad" : "warn",
+        title: `Options order ${label.toLowerCase()}`,
+        message: `${row.order.side} ${row.order.volume} contracts · ${target?.options_symbol?.trim() || target?.label || target?.id || `contract ${row.order.contract}`} · ${label}`,
+        symbol: target?.options_symbol?.trim() || target?.id,
+        orderId: id,
+        side: row.order.side,
+        price: row.order.price,
+        qty: row.order.volume,
+      });
+    }
+    for (const transfer of overview.transfers ?? []) {
+      const previous = seenOptionTransfers.current.get(transfer.transfer_id);
+      if (previous !== undefined && previous !== transfer.state) {
+        notifyTransfer(
+          {
+            transfer_id: transfer.transfer_id,
+            direction: transfer.direction,
+            state: transfer.state,
+            amount: transfer.amount,
+            reason: transfer.reason,
+            account: "options",
+          },
+          "USD",
+        );
+      }
+      seenOptionTransfers.current.set(transfer.transfer_id, transfer.state);
+    }
+  }, [
+    overview,
+    notify,
+    notifyTransfer,
+    targetsForUnderlying,
+  ]);
 
   const underlyingMarkNum = useMemo(() => {
     const markPrice = Number(liveMark?.underlyingPrice ?? sourceMark?.underlyingPrice ?? 0);
@@ -728,13 +831,14 @@ export function OptionsPage({ targets, ready, catalogError = null, userId }: Pro
 
   if (!ready) {
     return (
-      <div className="options-page">
+      <div className="options-page" id="terminal-main" role="main">
         <div className="panel options-empty">
+          <h1 className="sr-only">Options trading workspace</h1>
           <h2>Loading options targets…</h2>
           <p className="muted">
             {catalogError
-              ? `Order desk unavailable (${catalogError}); retrying the target catalog.`
-              : "Reading the order BFF backend list."}
+              ? `Order desk unavailable (${humanizeDeskError(catalogError)}); retrying…`
+              : "Loading available option contracts. Please wait."}
           </p>
         </div>
       </div>
@@ -743,8 +847,9 @@ export function OptionsPage({ targets, ready, catalogError = null, userId }: Pro
 
   if (optionsTargets.length === 0) {
     return (
-      <div className="options-page">
+      <div className="options-page" id="terminal-main" role="main">
         <div className="panel options-empty">
+          <h1 className="sr-only">Options trading workspace</h1>
           <h2>Options unavailable</h2>
           <p className="muted">
             No options are available for this account right now. The chain-first page appears
@@ -756,7 +861,7 @@ export function OptionsPage({ targets, ready, catalogError = null, userId }: Pro
   }
 
   return (
-    <div className="options-page">
+    <div className="options-page" id="terminal-main" role="main">
       <OptionsHeader
         underlying={effectiveUnderlying ?? "OPTIONS"}
         quoteAsset={account.contract?.quoteAsset ?? "USD"}
@@ -778,9 +883,11 @@ export function OptionsPage({ targets, ready, catalogError = null, userId }: Pro
         privateLive={privateStream.connected}
         now={now}
       />
-      {warning ? <div className="warning-banner options-warning">{warning}</div> : null}
+      {warning ? (
+        <div className="warning-banner options-warning" role="alert">{humanizeDeskError(warning)}</div>
+      ) : null}
       {phaseBlocksRisk ? (
-        <div className="warning-banner options-warning" data-options-phase={selectedPhase}>
+        <div className="warning-banner options-warning" role="alert" data-options-phase={selectedPhase}>
           Contract is {selectedPhaseLabel}; new risk is disabled. Cancels and reduce-only
           orders remain available.
         </div>
@@ -813,11 +920,15 @@ export function OptionsPage({ targets, ready, catalogError = null, userId }: Pro
               <span className="muted small options-workspace-meta">
                 {workspace === "strategy"
                   ? "multi-leg payoff · live IV surface"
-                  : market.source === "ws"
-                    ? "contract WebSocket"
-                    : market.source === "rest"
-                      ? "REST book · 700ms"
-                      : "select a contract for its book"}
+                  : debug
+                    ? market.source === "ws"
+                      ? "contract WebSocket"
+                      : market.source === "rest"
+                        ? "REST book · 700ms"
+                        : "select a contract for its book"
+                    : market.source === "none"
+                      ? "select a contract for its book"
+                      : "live contract book"}
               </span>
             </div>
             <div className="options-workspace-body">
@@ -846,6 +957,7 @@ export function OptionsPage({ targets, ready, catalogError = null, userId }: Pro
                     indexAvailable={underlyingMarkNum > 0}
                     symbol={liveRow?.symbol ?? null}
                     priceTick={account.contract?.priceTick ?? null}
+                    debug={debug}
                   />
                   <div className="options-book-col">
                     <OrderBook
@@ -912,6 +1024,7 @@ export function OptionsPage({ targets, ready, catalogError = null, userId }: Pro
           contract={account.contract}
           row={liveRow}
           state={ticketState}
+          orders={relevantOrders}
           mark={selectedFallbackMark}
           userId={userId}
           seed={seed}
@@ -919,6 +1032,7 @@ export function OptionsPage({ targets, ready, catalogError = null, userId }: Pro
           sheetOpen={sheetOpen}
           onSheetClose={() => setSheetOpen(false)}
           underlyingPrice={underlyingPriceNum > 0 ? underlyingPriceNum : null}
+          spotBalance={spotUsdFree}
           onPlaced={refreshAll}
           onMarginDone={refreshAll}
         />
@@ -933,13 +1047,20 @@ export function OptionsPage({ targets, ready, catalogError = null, userId }: Pro
       ) : null}
       <div className="options-foot muted small">
         <span>
-          {activeChainRows.length} contract{activeChainRows.length === 1 ? "" : "s"} ·{" "}
-          {source?.options_pricer ? "pricer marks" : "reference marks"} ·{" "}
-          {market.source === "ws" ? "live book" : market.source === "rest" ? "REST book" : "no book"}
+          {activeChainRows.length} contract{activeChainRows.length === 1 ? "" : "s"}
+          {debug
+            ? ` · ${source?.options_pricer ? "pricer marks" : "reference marks"} · ${
+                market.source === "ws"
+                  ? "live book"
+                  : market.source === "rest"
+                    ? "REST book"
+                    : "no book"
+              }`
+            : ""}
         </span>
         <span>
-          ATM IV {percent(atm)} · index{" "}
-          {underlyingMarkNum > 0 ? underlyingMarkNum.toLocaleString() : "—"}
+          ATM IV {atm ? ivLabel(atm) : "—"} · index{" "}
+          {underlyingMarkNum > 0 ? underlyingMarkNum.toLocaleString("en-US", { maximumFractionDigits: 2 }) : "—"}
         </span>
       </div>
     </div>

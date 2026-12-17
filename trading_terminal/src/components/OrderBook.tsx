@@ -16,17 +16,20 @@ import {
   addDecimalStrings,
   floorDecimalToStep,
   midDecimalStrings,
+  multiplyDecimalStrings,
   subtractDecimalStrings,
 } from "../lib/decimal";
 import { formatAmount } from "../lib/format";
 import {
   formatSymbolPrice,
   formatSymbolQuantity,
+  formatSymbolQuote,
   priceBucketStep,
   type SymbolDisplay,
 } from "../lib/symbolFormat";
 
 interface Props {
+  debug?: boolean;
   book: BookView;
   bbo: Bbo;
   note: string;
@@ -42,6 +45,7 @@ interface Row {
   price: string;
   size: string;
   cumulative: string;
+  quoteCumulative: string;
 }
 
 /**
@@ -82,13 +86,19 @@ function aggregate(levels: [string, string][], bucket: string): [string, string]
 
 function withCumulative(levels: [string, string][]): Row[] {
   let running = "0";
+  let quoteRunning = "0";
   return levels.map(([price, size]) => {
     running = addDecimalStrings(running, size);
-    return { price, size, cumulative: running };
+    quoteRunning = addDecimalStrings(
+      quoteRunning,
+      multiplyDecimalStrings(price, size),
+    );
+    return { price, size, cumulative: running, quoteCumulative: quoteRunning };
   });
 }
 
 export function OrderBook({
+  debug = false,
   book,
   bbo,
   note,
@@ -100,6 +110,7 @@ export function OrderBook({
 }: Props) {
   const options = useMemo(() => precisionOptions(display), [display]);
   const [bucket, setBucket] = useState(() => options[0]?.value ?? "");
+  const [totalMode, setTotalMode] = useState<"base" | "quote">("base");
   const effectiveBucket = options.some((option) => option.value === bucket)
     ? bucket
     : options[0]?.value ?? "";
@@ -123,6 +134,15 @@ export function OrderBook({
     Number(askRows.at(-1)?.cumulative ?? 0),
     0,
   );
+  const hasLevels = bidsRaw.length > 0 || asksRaw.length > 0;
+  const badgeLabel = book.stale
+    ? "stale"
+    : !hasLevels
+      ? book.source
+        ? "empty"
+        : "no data"
+      : "live";
+  const badgeTone = book.stale ? "warn" : !hasLevels ? "neutral" : "good";
 
   const levelRow = (row: Row, side: "bid" | "ask") => (
     <tr
@@ -141,7 +161,9 @@ export function OrderBook({
           } as React.CSSProperties
         }
       >
-        {formatSymbolQuantity(row.cumulative, display)}
+        {totalMode === "base"
+          ? formatSymbolQuantity(row.cumulative, display)
+          : formatSymbolQuote(row.quoteCumulative, display)}
       </td>
     </tr>
   );
@@ -182,15 +204,23 @@ export function OrderBook({
               </select>
             </label>
           ) : null}
-          <span className={`badge ${book.stale ? "warn" : book.source ? "good" : "neutral"}`}>
-            {book.stale ? "stale" : book.source ?? "no data"}
-          </span>
+          <button
+            type="button"
+            className="chip-button book-total-toggle"
+            onClick={() => setTotalMode((mode) => (mode === "base" ? "quote" : "base"))}
+            title="Toggle cumulative Total between base size and quote notional"
+          >
+            Total: {totalMode === "base" ? baseAsset : quoteAsset}
+          </button>
+          <span className={`badge ${badgeTone}`}>{badgeLabel}</span>
         </div>
       </div>
       <div className="book-head">
         <span className="num">Price ({quoteAsset})</span>
         <span className="num">Size ({baseAsset})</span>
-        <span className="num">Total</span>
+        <span className="num">
+          {totalMode === "base" ? `Total (${baseAsset})` : `Notional (${quoteAsset})`}
+        </span>
       </div>
       <div className="book-body">
         {side(asks, "ask")}
@@ -208,12 +238,19 @@ export function OrderBook({
         </div>
         {side(bids, "bid")}
       </div>
-      {bids.length === 0 && asks.length === 0 ? (
+      {!hasLevels ? (
         <div className={`book-empty${book.stale ? " warn" : ""}`}>
-          {book.stale ? "Depth stale; waiting for a fresh snapshot." : note || "No resting levels."}
+          {book.stale
+            ? "Depth is stale — waiting for a fresh snapshot."
+            : "Book is empty — no resting orders right now."}
         </div>
       ) : null}
-      <div className={`book-note${book.stale ? " warn" : ""}`}>{note}</div>
+      {debug ? (
+        <div className={`book-note${book.stale ? " warn" : ""}`}>
+          {note} {book.source ? `source ${book.source}` : ""}{" "}
+          {book.lastUpdateId !== null ? `lastUpdateId ${book.lastUpdateId}` : ""}
+        </div>
+      ) : null}
     </div>
   );
 }

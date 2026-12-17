@@ -342,6 +342,80 @@ pub struct CanonicalState {
     /// Highest `updated_seq` removed by terminal-order retention (snapshot
     /// v7). A v6 snapshot loads with 0 and is pruned on open.
     pub terminal_watermark: u64,
+    /// Durable `order_id -> clientOrderId` mapping (snapshot v9). A v8
+    /// snapshot loads with an empty mapping.
+    pub client_order_ids: Vec<(OrderId, String)>,
+}
+
+/// Canonical state before the v9 client-order-id mapping. Only the snapshot
+/// decoder uses it: postcard is not self-describing, so a v8 body cannot be
+/// decoded into the extended `CanonicalState` without this shape.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub(crate) struct CanonicalStateV8 {
+    pub accounts: Vec<(AccountKey, Buckets)>,
+    pub holds: Vec<(HoldId, Hold)>,
+    pub instruments: Vec<(InstrumentId, InstrumentSpec)>,
+    pub positions: Vec<((UserId, InstrumentId), Position)>,
+    pub orders: Vec<(OrderId, OrderIntent)>,
+    pub client_keys: Vec<((UserId, ClientKey), OrderId)>,
+    pub sequence_orders: Vec<((TargetId, u64), OrderId)>,
+    pub outbox: Vec<((OrderId, OutboxKind), OutboxRecord)>,
+    pub seen_transfers: Vec<(TransferId, TransferRecord)>,
+    pub seen_fills: Vec<FillKey>,
+    pub engine_cursors: Vec<((TargetId, u64), EventId)>,
+    pub mark_checkpoint: Vec<(InstrumentId, MarkPoint)>,
+    pub funding: Vec<(InstrumentId, FundingState)>,
+    pub funding_sweeps: Vec<((InstrumentId, u64), FundingSweep)>,
+    pub insurance_pools: Vec<(u32, InsuranceFund)>,
+    pub mark_epoch: u64,
+    pub outbox_seq: u64,
+    pub seq: u64,
+    pub outbox_leases: Vec<((OrderId, OutboxKind), OutboxLease)>,
+    pub conditionals: Vec<(OrderId, ConditionalOrder)>,
+    pub conditional_client_keys: Vec<((UserId, ClientKey), OrderId)>,
+    pub decisions: Vec<DecisionRecord>,
+    pub target_status: Vec<(TargetId, TargetStatus)>,
+    pub bindings: Vec<RouterBinding>,
+    pub router_seq: u64,
+    pub bridge_transfers: Vec<(TransferId, BridgeTransfer)>,
+    pub bridge_backing: Vec<(AssetId, BridgeBacking)>,
+    pub terminal_watermark: u64,
+}
+
+impl From<CanonicalStateV8> for CanonicalState {
+    fn from(state: CanonicalStateV8) -> Self {
+        Self {
+            accounts: state.accounts,
+            holds: state.holds,
+            instruments: state.instruments,
+            positions: state.positions,
+            orders: state.orders,
+            client_keys: state.client_keys,
+            sequence_orders: state.sequence_orders,
+            outbox: state.outbox,
+            seen_transfers: state.seen_transfers,
+            seen_fills: state.seen_fills,
+            engine_cursors: state.engine_cursors,
+            mark_checkpoint: state.mark_checkpoint,
+            funding: state.funding,
+            funding_sweeps: state.funding_sweeps,
+            insurance_pools: state.insurance_pools,
+            mark_epoch: state.mark_epoch,
+            outbox_seq: state.outbox_seq,
+            seq: state.seq,
+            outbox_leases: state.outbox_leases,
+            conditionals: state.conditionals,
+            conditional_client_keys: state.conditional_client_keys,
+            decisions: state.decisions,
+            target_status: state.target_status,
+            bindings: state.bindings,
+            router_seq: state.router_seq,
+            bridge_transfers: state.bridge_transfers,
+            bridge_backing: state.bridge_backing,
+            terminal_watermark: state.terminal_watermark,
+            client_order_ids: Vec::new(),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -406,6 +480,43 @@ impl From<CanonicalStateV6> for CanonicalState {
             bridge_transfers: state.bridge_transfers,
             bridge_backing: state.bridge_backing,
             terminal_watermark: 0,
+            client_order_ids: Vec::new(),
+        }
+    }
+}
+
+#[cfg(test)]
+impl From<CanonicalState> for CanonicalStateV8 {
+    fn from(state: CanonicalState) -> Self {
+        Self {
+            accounts: state.accounts,
+            holds: state.holds,
+            instruments: state.instruments,
+            positions: state.positions,
+            orders: state.orders,
+            client_keys: state.client_keys,
+            sequence_orders: state.sequence_orders,
+            outbox: state.outbox,
+            seen_transfers: state.seen_transfers,
+            seen_fills: state.seen_fills,
+            engine_cursors: state.engine_cursors,
+            mark_checkpoint: state.mark_checkpoint,
+            funding: state.funding,
+            funding_sweeps: state.funding_sweeps,
+            insurance_pools: state.insurance_pools,
+            mark_epoch: state.mark_epoch,
+            outbox_seq: state.outbox_seq,
+            seq: state.seq,
+            outbox_leases: state.outbox_leases,
+            conditionals: state.conditionals,
+            conditional_client_keys: state.conditional_client_keys,
+            decisions: state.decisions,
+            target_status: state.target_status,
+            bindings: state.bindings,
+            router_seq: state.router_seq,
+            bridge_transfers: state.bridge_transfers,
+            bridge_backing: state.bridge_backing,
+            terminal_watermark: state.terminal_watermark,
         }
     }
 }
@@ -462,6 +573,8 @@ pub struct PerpState {
     user_positions: BTreeSet<(UserId, InstrumentId)>,
     orders: FxHashMap<OrderId, OrderIntent>,
     client_keys: FxHashMap<(UserId, ClientKey), OrderId>,
+    /// Durable `order_id -> original clientOrderId` mapping (snapshot v9).
+    client_order_ids: FxHashMap<OrderId, String>,
     conditionals: FxHashMap<OrderId, ConditionalOrder>,
     conditional_client_keys: FxHashMap<(UserId, ClientKey), OrderId>,
     conditional_index: FxHashMap<InstrumentId, BTreeSet<TriggerKey>>,
@@ -974,6 +1087,33 @@ impl PerpState {
             .collect()
     }
 
+    /// Newest-first retained order history for one user, strictly before
+    /// `before_seq` (pass `u64::MAX` for the first page). Filters the retained
+    /// order map so history works across restarts and snapshot retention
+    /// without a second derived index.
+    pub fn orders_for_user_before(
+        &self,
+        user: UserId,
+        before_seq: u64,
+        limit: usize,
+    ) -> Vec<OrderView> {
+        let mut rows: Vec<&OrderIntent> = self
+            .orders
+            .values()
+            .filter(|order| order.user == user && order.created_seq < before_seq)
+            .collect();
+        rows.sort_by(|left, right| {
+            right
+                .created_seq
+                .cmp(&left.created_seq)
+                .then_with(|| right.id.cmp(&left.id))
+        });
+        rows.truncate(limit.clamp(1, 1_000));
+        rows.into_iter()
+            .filter_map(|order| self.order_view(order.id))
+            .collect()
+    }
+
     /// All configured instruments, ordered by id.
     pub fn instruments_view(&self) -> Vec<InstrumentSpec> {
         let mut rows: Vec<InstrumentSpec> = self.instruments.values().cloned().collect();
@@ -1061,11 +1201,23 @@ impl PerpState {
                 .outbox
                 .get(&(order_id, OutboxKind::Amend))
                 .map(|record| record.state),
+            client_order_id: self.client_order_ids.get(&order_id).cloned(),
         })
+    }
+
+    /// Durable original client order id for an intent, when one was supplied.
+    pub fn client_order_id(&self, order_id: OrderId) -> Option<&str> {
+        self.client_order_ids.get(&order_id).map(String::as_str)
     }
 
     pub fn order_by_sequence(&self, target: TargetId, sequence: u64) -> Option<OrderView> {
         let order_id = *self.sequence_orders.get(&(target, sequence))?;
+        self.order_view(order_id)
+    }
+
+    /// Exact order lookup by the deterministic client key.
+    pub fn order_by_client_key(&self, user: UserId, client_key: ClientKey) -> Option<OrderView> {
+        let order_id = *self.client_keys.get(&(user, client_key))?;
         self.order_view(order_id)
     }
 
@@ -1713,6 +1865,37 @@ impl PerpState {
                 *hold_id,
                 *hold_amount,
                 *engine_order,
+                None,
+                seq,
+            ),
+            PerpCommand::PlacePerpIntentWithClientOrderId {
+                order_id,
+                client_key,
+                user,
+                instrument,
+                side,
+                price,
+                volume,
+                leverage,
+                reduce_only,
+                hold_id,
+                hold_amount,
+                client_order_id,
+                engine_order,
+            } => self.place_intent(
+                *order_id,
+                *client_key,
+                *user,
+                *instrument,
+                *side,
+                *price,
+                *volume,
+                *leverage,
+                *reduce_only,
+                *hold_id,
+                *hold_amount,
+                *engine_order,
+                Some(client_order_id.as_str()),
                 seq,
             ),
             PerpCommand::CancelPerpIntent { order_id } => self.cancel_intent(*order_id, seq),
@@ -2183,6 +2366,7 @@ impl PerpState {
         hold_id: HoldId,
         hold_amount: Fixed,
         engine_order: matchengine_raft::order_book::Order,
+        client_order_id: Option<&str>,
         seq: u64,
     ) -> Result<PerpOutcome, PerpErrorCode> {
         let spec = self
@@ -2213,8 +2397,21 @@ impl PerpState {
                 || existing.side != side
                 || existing.price != price
                 || existing.volume != volume
+                || existing.leverage != leverage
+                || existing.reduce_only != reduce_only
             {
                 return Err(PerpErrorCode::DuplicateClientKey);
+            }
+            if let Some(raw) = client_order_id.filter(|raw| !raw.is_empty()) {
+                match self.client_order_ids.get(&existing_id) {
+                    Some(stored) if stored != raw => {
+                        return Err(PerpErrorCode::DuplicateClientKey);
+                    }
+                    None => {
+                        self.client_order_ids.insert(existing_id, raw.to_string());
+                    }
+                    Some(_) => {}
+                }
             }
             let view = self.account_view(user, existing.hold_asset);
             return Ok(PerpOutcome::Intent {
@@ -2314,6 +2511,9 @@ impl PerpState {
         };
         self.insert_order(order);
         self.client_keys.insert((user, client_key), order_id);
+        if let Some(raw) = client_order_id.filter(|raw| !raw.is_empty()) {
+            self.client_order_ids.insert(order_id, raw.to_string());
+        }
         if reduce_only {
             self.adjust_reduce_reserved(user, instrument, side, volume);
         }
@@ -5916,6 +6116,12 @@ impl PerpState {
             .map(|(k, v)| (*k, v.clone()))
             .collect();
         bridge_backing.sort_by_key(|(key, _)| *key);
+        let mut client_order_ids: Vec<_> = self
+            .client_order_ids
+            .iter()
+            .map(|(order_id, client_order_id)| (*order_id, client_order_id.clone()))
+            .collect();
+        client_order_ids.sort_unstable_by_key(|(order_id, _)| *order_id);
         CanonicalState {
             accounts,
             holds,
@@ -5945,6 +6151,7 @@ impl PerpState {
             bridge_transfers,
             bridge_backing,
             terminal_watermark: self.terminal_watermark,
+            client_order_ids,
         }
     }
 
@@ -5981,6 +6188,7 @@ impl PerpState {
             user_positions: BTreeSet::new(),
             orders: state.orders.into_iter().collect(),
             client_keys: state.client_keys.into_iter().collect(),
+            client_order_ids: state.client_order_ids.into_iter().collect(),
             conditionals: state.conditionals.into_iter().collect(),
             conditional_client_keys: state.conditional_client_keys.into_iter().collect(),
             conditional_index: FxHashMap::default(),
@@ -6100,6 +6308,7 @@ impl PerpState {
             self.outbox_leases.remove(&(order_id, kind));
         }
         self.orders.remove(&order_id);
+        self.client_order_ids.remove(&order_id);
         self.terminal_orders.remove(&(order.updated_seq, order_id));
         if self.client_keys.get(&(order.user, order.client_key)) == Some(&order_id) {
             self.client_keys.remove(&(order.user, order.client_key));
@@ -6564,6 +6773,11 @@ impl PerpState {
             }
             if !self.order_created.contains(&(order.created_seq, *order_id)) {
                 return Err(format!("order {order_id} missing from created index"));
+            }
+            if let Some(client_order_id) = self.client_order_ids.get(order_id)
+                && (client_order_id.is_empty() || client_order_id.len() > 128)
+            {
+                return Err(format!("invalid client order id for order {order_id}"));
             }
             if order.open_volume() > Fixed::ZERO
                 && order.state.is_terminal()

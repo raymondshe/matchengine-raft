@@ -108,7 +108,7 @@ export function PayoffChart({
         />
         <path d={geometry.path} className={`payoff-line ${summary.long ? "buy" : "sell"}`} />
         <text x={Math.min(Math.max(geometry.strikeX, 18), 244)} y="114" className="payoff-label">
-          K {strike.toLocaleString(undefined, { maximumFractionDigits: 2 })}
+          K {strike.toLocaleString("en-US", { maximumFractionDigits: 2 })}
         </text>
       </svg>
       <div className="option-payoff-stats">

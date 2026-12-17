@@ -309,7 +309,7 @@ part of the BFF target payload either.
 The chain endpoint is bounded: one expiry, a strike window and a row cap; the UI never requests the
 full chain or every position. The selected contract's book/tape and the
 `<underlying>@optionMarkPrice` stream ride the terminal's single market-data WebSocket (`/md/ws`);
-the contract feed is resolved from `/md/info` by engine symbol id. `/mdopt/ws` remains a fallback
+the contract feed is resolved from the exchangeInfo catalog by `marketDataSymbol`/contract id. `/mdopt/ws` remains a fallback
 only for a deployment whose global feed does not cover options; otherwise the page polls the public
 BFF `/eapi/v1/depth` and `/eapi/v1/trades` endpoints. The contract chart uses
 `kline_1s`/`kline_1m` plus tape-derived bars; the underlying chart samples the pricer mark because

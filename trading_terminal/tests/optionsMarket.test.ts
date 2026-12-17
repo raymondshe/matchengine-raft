@@ -81,6 +81,34 @@ test("options feed resolution prefers the exchangeInfo marketDataSymbol", () => 
   );
 });
 
+test("options feed resolution prefers explicit /md/info contractId and marketDataSymbol", () => {
+  const symbols: SymbolInfo[] = [
+    {
+      ...registeredOption("qqq-630c", 9, "option-alias-a", "630"),
+      contractId: 7,
+      marketDataSymbol: "qqq-630c",
+    },
+    {
+      ...registeredOption("qqq-640c", 11, "option-alias-b", "999"),
+      contractId: 9,
+      marketDataSymbol: "qqq-640c",
+    },
+  ];
+  // Explicit contractId beats symmetric/legacy registration-id and term
+  // lookups; the returned value is the feed/topic symbol.
+  assert.equal(resolveOptionFeedSymbol(symbols, selected640C), "qqq-640c");
+  assert.equal(
+    resolveOptionFeedSymbol(
+      [
+        { symbol: "qqq-640c", symbol_id: 999, base_asset: "QQQ", quote_asset: "USD" },
+      ],
+      selected640C,
+      "qqq-640c",
+    ),
+    "qqq-640c",
+  );
+});
+
 test("options feed resolution matches contract terms without a contract-id registration suffix", () => {
   const symbols = [
     registeredOption("qqq-630c", 9, "option-cell-alias-a", "630"),

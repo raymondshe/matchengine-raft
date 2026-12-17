@@ -1,4 +1,7 @@
+import { useState } from "react";
 import { useMarketFeed } from "../hooks/useMarketFeed";
+import { useNotifications } from "../hooks/useNotifications";
+import { formatUtcDateTime } from "../lib/time";
 import { midDecimalStrings, subtractDecimalStrings } from "../lib/decimal";
 import { listedOptionTarget } from "../lib/optionLifecycle";
 import { displayForInfo, displayForTarget, formatSymbolPrice, mergeDisplay } from "../lib/symbolFormat";
@@ -12,15 +15,24 @@ export function Header({
   onView,
   userId,
   onUserId,
+  debug,
+  onToggleDebug,
+  onHelp,
 }: {
   targets: DeskTarget[];
   view: TerminalView;
   onView: (view: TerminalView) => void;
   userId: number;
   onUserId: (id: number) => void;
+  debug: boolean;
+  onToggleDebug: () => void;
+  onHelp: () => void;
 }) {
-  const { symbols, symbol, setSymbol, status, connDetail, bbo, ready, frameCount, statusFrame, trades } =
+  const { symbols, symbol, setSymbol, status, connDetail, bbo, frameCount, statusFrame, trades, book } =
     useMarketFeed();
+  const { notifications, unread, soundEnabled, toggleSound, markAllRead, clear } =
+    useNotifications();
+  const [notificationsOpen, setNotificationsOpen] = useState(false);
 
   const info = symbols.find((entry) => entry.symbol === symbol);
   const targetById = new Map(targets.map((target) => [target.id, target]));
@@ -44,7 +56,14 @@ export function Header({
     listedOptionTarget(target, Date.now()),
   );
   const optionsUnderlying = optionsTargets[0]?.options_underlying?.trim() || "OPTIONS";
-  const symbolReady = ready?.symbols?.[symbol ?? ""]?.ready ?? ready?.ready ?? false;
+  // Readiness comes from the live public `/md/ws` stream: the status frame
+  // when the service advertises it, otherwise an established socket that has
+  // delivered its first snapshot/frame. No REST `/ready` poll is used.
+  const symbolReady =
+    statusFrame?.ready ??
+    (status === "connected" &&
+      Boolean(symbol) &&
+      (book.lastUpdateId !== null || frameCount > 0));
   const spread =
     bbo.bid !== null && bbo.ask !== null ? subtractDecimalStrings(bbo.ask, bbo.bid) : null;
   const mid =
@@ -134,7 +153,13 @@ export function Header({
               ))}
             </select>
             <div className="pair-meta muted">
-              {info ? `id ${info.symbol_id}${isPerp ? " · isolated" : ""}` : ""}
+              {debug
+                ? info
+                  ? `id ${info.symbol_id}${isPerp ? " · isolated" : ""}`
+                  : ""
+                : isPerp
+                  ? "isolated"
+                  : ""}
             </div>
           </div>
           <div className="price-block">
@@ -160,7 +185,9 @@ export function Header({
             </div>
             <div className="stat">
               <span className="stat-label">Book seq</span>
-              <span className="stat-value">{statusFrame?.bookSequence ?? "—"}</span>
+              <span className="stat-value">
+                {book.lastUpdateId ?? statusFrame?.bookSequence ?? "—"}
+              </span>
             </div>
           </div>
         </>
@@ -199,8 +226,12 @@ export function Header({
               <span className={`dot ${symbolReady ? "good" : "warn"}`} />
               feed {symbolReady ? "ready" : "waiting"}
             </span>
-            <span className="chip neutral">{frameCount.toLocaleString()} frames</span>
-            {connDetail ? <span className="chip warn" title={connDetail}>detail</span> : null}
+            {debug ? (
+              <>
+                <span className="chip neutral">{frameCount.toLocaleString()} frames</span>
+                {connDetail ? <span className="chip warn" title={connDetail}>detail</span> : null}
+              </>
+            ) : null}
           </>
         ) : isOptions ? (
           <>
@@ -213,6 +244,66 @@ export function Header({
         ) : (
           <span className="chip neutral">demo account</span>
         )}
+        <button
+          type="button"
+          className="chip-button"
+          onClick={onHelp}
+          aria-label="Keyboard shortcuts"
+          title="Keyboard shortcuts (?)"
+        >
+          ?
+        </button>
+        <button
+          type="button"
+          className={`chip-button notification-bell ${unread > 0 ? "has-unread" : ""}`}
+          onClick={() => {
+            setNotificationsOpen((open) => {
+              if (!open) markAllRead();
+              return !open;
+            });
+          }}
+          aria-expanded={notificationsOpen}
+          aria-label={`Notifications${unread > 0 ? `, ${unread} unread` : ""}`}
+        >
+          Notifications{unread > 0 ? ` (${unread})` : ""}
+        </button>
+        <button
+          type="button"
+          className="chip-button"
+          onClick={onToggleDebug}
+          aria-pressed={debug}
+          title="Show operational telemetry"
+        >
+          {debug ? "Hide debug" : "Debug"}
+        </button>
+        {notificationsOpen ? (
+          <section className="notification-panel panel" role="dialog" aria-label="Notification centre">
+            <div className="panel-head">
+              <h2>Notifications</h2>
+              <div className="notification-tools">
+                <button type="button" className="ghost" onClick={toggleSound}>
+                  Sound {soundEnabled ? "on" : "off"}
+                </button>
+                <button type="button" className="ghost" onClick={clear}>
+                  Clear
+                </button>
+              </div>
+            </div>
+            <div className="notification-list">
+              {notifications.length === 0 ? (
+                <div className="empty small">No notifications yet.</div>
+              ) : (
+                notifications.map((item) => (
+                  <div key={item.id} className={`notification-row ${item.tone ?? "neutral"}`}>
+                    <strong>{item.title}</strong>
+                    <span>{item.message}</span>
+                    <span className="muted small">{formatUtcDateTime(item.ts)}</span>
+                  </div>
+                ))
+              )}
+            </div>
+          </section>
+        ) : null}
       </div>
     </header>
   );

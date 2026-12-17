@@ -87,7 +87,7 @@ export function use24hStats(symbol: string | null): DayStats {
       }
     };
     void load();
-    const timer = setInterval(load, 30_000);
+    const timer = setInterval(load, 60_000);
     return () => {
       cancelled = true;
       clearInterval(timer);

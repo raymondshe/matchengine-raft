@@ -1013,6 +1013,72 @@ pub struct OptionEvent {
     pub maker_fee: Fixed,
 }
 
+/// Liquidity role of one side of a replicated fill record.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum OptionLiquidity {
+    Maker,
+    Taker,
+}
+
+impl OptionLiquidity {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Maker => "MAKER",
+            Self::Taker => "TAKER",
+        }
+    }
+}
+
+/// Public trade id parity with `/eapi/v1/trades`: derive from the engine event
+/// `(log_index, ordinal)` so both endpoints agree.
+pub fn option_trade_id(event_id: EventId) -> u64 {
+    event_id
+        .log_index
+        .saturating_mul(1_000)
+        .saturating_add(u64::from(event_id.ordinal))
+}
+
+/// One replicated user-side fill record keyed by the engine event
+/// `(log_index, ordinal)` plus the user's order id. Both sides of an engine
+/// fill are recorded with the same `trade_id`; each side carries its own
+/// liquidity role, realized PnL and fee. The snapshot serializes these rows
+/// (v5); reads filter by user/contract/order/time/trade id.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OptionFillRecord {
+    pub log_index: u64,
+    pub ordinal: u32,
+    pub trade_id: u64,
+    #[serde(
+        serialize_with = "serialize_u128",
+        deserialize_with = "deserialize_u128"
+    )]
+    pub order_id: OrderId,
+    /// Counterparty order id, or 0 when the counterparty is a synthetic
+    /// clearing/stop side with no ledger order.
+    #[serde(
+        serialize_with = "serialize_u128",
+        deserialize_with = "deserialize_u128"
+    )]
+    pub counterparty_order_id: OrderId,
+    pub user: UserId,
+    pub contract: ContractId,
+    /// The user's own order side, not the engine taker side.
+    pub side: OrderSide,
+    pub price: Fixed,
+    pub volume: Fixed,
+    /// Gross quote notional (`price * volume * contract_multiplier`).
+    pub notional: Fixed,
+    /// Signed quote fee booked for this side (positive = charge).
+    pub fee: Fixed,
+    pub fee_asset: AssetId,
+    pub liquidity: OptionLiquidity,
+    /// Realized PnL contributed by this fill for this user's position.
+    pub realized_pnl: Fixed,
+    /// Replicated engine order timestamp of the taker/intake entry, ms.
+    pub time_ms: u64,
+    pub client_order_id: Option<String>,
+}
+
 /// One user-scoped change derived from an applied command. The private BFF
 /// stream uses this instead of polling every contract; it is not part of the
 /// replicated command or snapshot shape.
@@ -1238,6 +1304,35 @@ pub enum OptionCommand {
     /// sequences/responses.
     Batch {
         commands: Vec<OptionCommand>,
+    },
+    /// `PlaceOptionIntent` with the original client order id persisted in the
+    /// ledger mapping. Appended last so existing postcard variant indices
+    /// stay stable.
+    PlaceOptionIntentWithClientOrderId {
+        order_id: OrderId,
+        client_key: ClientKey,
+        user: UserId,
+        contract: ContractId,
+        side: OrderSide,
+        price: Fixed,
+        volume: Fixed,
+        margin_mode: MarginMode,
+        requested_leverage: u32,
+        expected_risk_epoch: u64,
+        max_initial_margin: Fixed,
+        reduce_only: bool,
+        hold_id: HoldId,
+        now_ms: u64,
+        client_order_id: String,
+        engine_order: Order,
+    },
+    /// The engine rejected a cancel request (not `OrderNotFound`, which is
+    /// settled as terminal). Clears the ledger `cancel_pending` flag and
+    /// retires the cancel outbox record so the order stays open without a
+    /// stuck pending cancel. Appended last so existing postcard variant
+    /// indices stay stable.
+    RejectCancelIntent {
+        order_id: OrderId,
     },
 }
 
@@ -1504,6 +1599,9 @@ pub struct OrderView {
     pub submit: OutboxState,
     pub cancel: Option<OutboxState>,
     pub amend: Option<OutboxState>,
+    /// Durable client order id persisted with the ledger mapping (#63a).
+    #[serde(default)]
+    pub client_order_id: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1562,6 +1660,20 @@ pub struct UserStateView {
 /// One atomic per-user read across every contract. The private WebSocket hub
 /// uses it for the connect/resync snapshot and for coalesced account updates;
 /// it is the N-contract replacement for N `GetUserState` calls.
+/// Underlying-wide account, positions and aggregate margin snapshot for one
+/// user (#63d). Used by `/options/v1/account?underlying=` during expiry
+/// rotation so the caller does not need to select a contract target.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OptionUnderlyingAccountView {
+    pub user: UserId,
+    pub underlying_id: UnderlyingId,
+    pub asset: AssetId,
+    pub account: AccountView,
+    pub positions: Vec<OptionPositionView>,
+    pub margin: Option<OptionAccountRisk>,
+    pub seq: u64,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct UserOverviewView {
     pub user: UserId,
@@ -1663,6 +1775,14 @@ impl std::fmt::Display for OptionCommand {
                 ..
             } => write!(f, "place_option({order_id},{user},{contract})"),
             Self::CancelOptionIntent { order_id } => write!(f, "cancel_option({order_id})"),
+            Self::PlaceOptionIntentWithClientOrderId {
+                order_id,
+                client_order_id,
+                ..
+            } => write!(
+                f,
+                "place_option({order_id},client_order_id={client_order_id})"
+            ),
             Self::AmendOptionIntent {
                 order_id,
                 new_price,
@@ -1681,6 +1801,7 @@ impl std::fmt::Display for OptionCommand {
             Self::ConfirmAmend { order_id } => write!(f, "confirm_amend({order_id})"),
             Self::RejectAmend { order_id } => write!(f, "reject_amend({order_id})"),
             Self::AckAmendDispatch { order_id } => write!(f, "ack_amend_dispatch({order_id})"),
+            Self::RejectCancelIntent { order_id } => write!(f, "reject_cancel_intent({order_id})"),
             Self::CancelOptionOrder { order_id } => write!(f, "cancel_option_order({order_id})"),
             Self::ExpireOptionOrder { order_id } => write!(f, "expire_option({order_id})"),
             Self::ApplyOptionEvents { target, events, .. } => {

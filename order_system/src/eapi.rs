@@ -10,11 +10,11 @@
 //! `timestamp`, `recvWindow`, `signature`). Raw `userId` is accepted only when
 //! the demo explicitly enables it.
 
+#![allow(clippy::result_large_err)]
+
 use std::collections::BTreeMap;
 use std::collections::BTreeSet;
 use std::collections::HashMap;
-use std::sync::Mutex;
-use std::time::Instant;
 
 use actix_web::HttpRequest;
 use actix_web::HttpResponse;
@@ -33,9 +33,11 @@ use matchengine_options_ledger::types::OptionRiskView;
 use matchengine_options_ledger::types::OrderView;
 use matchengine_raft::order_book::Fixed;
 
+use crate::options_api::CancelFilters;
 use crate::options_api::ClientOrderIds;
 use crate::options_api::account_risk_or_zero;
 use crate::options_api::book_sequence;
+use crate::options_api::cancel_report_json;
 use crate::options_api::engine_depth;
 use crate::options_api::fill_time;
 use crate::options_api::fills;
@@ -46,12 +48,17 @@ use crate::options_api::price_scale;
 use crate::options_api::project_position;
 use crate::options_api::quantity_scale;
 use crate::options_api::recent_events;
+use crate::options_api::resolve_cancel_backends;
+use crate::options_api::resolve_option_backends;
+use crate::options_api::scoped_orders_page;
 use crate::options_api::ticker_from;
 use crate::options_api::trade_id;
 use crate::options_api::wait_for_bound;
+use crate::options_api::wait_for_cancel_settled;
+use crate::options_flow::OptionsCancelReport;
 use crate::options_flow::api_underlying;
+use crate::options_flow::binance_lifecycle_status;
 use crate::options_flow::binance_order_side;
-use crate::options_flow::binance_order_status;
 use crate::options_flow::now_ms;
 use crate::options_flow::option_api_symbol;
 use crate::options_flow::parse_margin_mode;
@@ -66,6 +73,7 @@ type HmacSha256 = Hmac<Sha256>;
 const DEFAULT_RECV_WINDOW: u64 = 5_000;
 const MAX_RECV_WINDOW: u64 = 60_000;
 const MAX_RATE_WEIGHT: u64 = 2_400;
+const MAX_OPTIONS_BATCH: usize = 100;
 
 #[derive(Clone, Debug)]
 struct ApiKey {
@@ -80,17 +88,12 @@ struct Authorized {
     market_maker: bool,
 }
 
-struct RateWindow {
-    started: Instant,
-    used: u64,
-}
-
 /// Process-local auth/rate/session state for the compatibility surface.
 pub struct OptionsApiState {
     keys: HashMap<String, ApiKey>,
     allow_user_id: bool,
     max_weight: u64,
-    rate: Mutex<RateWindow>,
+    rate: crate::rate_limit::RateLimiter,
     listen_keys: std::sync::Arc<crate::options_private::ListenKeyStore>,
     client_ids: ClientOrderIds,
     http: reqwest::Client,
@@ -101,7 +104,9 @@ pub struct EapiError {
     pub status: actix_web::http::StatusCode,
     pub code: i32,
     pub msg: String,
+    pub kind: String,
     pub reason: Option<String>,
+    pub usage: Option<crate::rate_limit::RateUsage>,
 }
 
 impl EapiError {
@@ -111,11 +116,32 @@ impl EapiError {
         msg: impl Into<String>,
         reason: Option<&str>,
     ) -> Self {
+        let kind = reason
+            .map(ToOwned::to_owned)
+            .unwrap_or_else(|| crate::error::binance_kind_for_code(i64::from(code)).to_string());
         Self {
             status,
             code,
             msg: msg.into(),
+            kind,
             reason: reason.map(ToOwned::to_owned),
+            usage: None,
+        }
+    }
+
+    fn from_rate_limit(error: crate::rate_limit::RateLimitError) -> Self {
+        let kind = if error.code == -1015 {
+            "order_limit"
+        } else {
+            "admission"
+        };
+        Self {
+            status: error.status,
+            code: error.code.clamp(i64::from(i32::MIN), i64::from(i32::MAX)) as i32,
+            msg: error.msg,
+            kind: kind.to_string(),
+            reason: None,
+            usage: Some(error.usage),
         }
     }
 
@@ -130,39 +156,90 @@ impl EapiError {
     fn from_api(error: crate::state::ApiError) -> Self {
         let code = match error.kind {
             "options_unknown_order" => -2013,
-            "options_unknown_contract" | "options_unknown_target" | "options_contract_missing" => {
-                -1121
-            }
-            "options_contract_not_trading" => -2010,
+            "options_unknown_contract"
+            | "options_unknown_target"
+            | "options_contract_missing"
+            | "options_unknown_underlying"
+            | "invalid_symbol"
+            | "not_configured"
+            | "unknown_target"
+            | "ledger_not_enabled" => -1121,
             "options_invalid_order" => -1013,
-            "options_insufficient_collateral" => -2018,
-            "options_leverage_above_cap" | "options_position_limit" | "options_close_only" => -2010,
-            "options_stale_risk" | "options_risk_invalid" => -2010,
-            "options_bridge_not_backed" => -2010,
-            "options_quote_exceeded" => -2010,
+            "options_insufficient_collateral" | "insufficient_collateral" => -2018,
+            "options_contract_not_trading"
+            | "options_duplicate_client_key"
+            | "options_amend_pending"
+            | "options_amend_rejected"
+            | "options_cancel_rejected"
+            | "options_margin_top_up"
+            | "options_target_mismatch"
+            | "options_leverage_above_cap"
+            | "options_position_limit"
+            | "options_close_only"
+            | "options_stale_risk"
+            | "options_risk_invalid"
+            | "options_bridge_not_backed"
+            | "options_quote_exceeded"
+            | "options_settlement"
+            | "options_settlement_price"
+            | "options_rejected"
+            | "target_closed"
+            | "conflict"
+            | "insufficient_funds"
+            | "insufficient_hold"
+            | "duplicate_client_key"
+            | "order_already_exists"
+            | "hold_already_exists"
+            | "not_order_owner" => -2010,
+            "admission" | "perp_read_budget" => -1003,
+            "timeout" => -1007,
+            "options_pricer_unavailable"
+            | "pricer_unavailable"
+            | "unavailable"
+            | "transport"
+            | "decode" => -1001,
+            "bad_request" | "transfer_asset_mismatch" => -1100,
             _ => -1000,
         };
         let reason = match error.kind {
             "options_stale_risk" | "options_risk_invalid" => Some("risk_stale"),
-            "options_insufficient_collateral" => Some("insufficient_margin"),
+            "options_insufficient_collateral" | "insufficient_collateral" => {
+                Some("insufficient_margin")
+            }
             "options_leverage_above_cap" => Some("leverage_exceeds_cap"),
-            "options_close_only" => Some("close_only"),
+            "options_close_only" | "target_closed" => Some("close_only"),
             "options_position_limit" => Some("position_limit"),
-            "options_bridge_not_backed" => Some("bridge_not_backed"),
+            "options_bridge_not_backed" | "bridge_not_backed" => Some("bridge_not_backed"),
             "options_quote_exceeded" => Some("quote_exceeded"),
-            "options_contract_not_trading" => Some("contract_expired"),
-            "options_duplicate_client_key" => Some("duplicate_client_order_id"),
+            "options_contract_not_trading" => Some("contract_not_trading"),
+            "options_duplicate_client_key" | "duplicate_client_key" => {
+                Some("duplicate_client_order_id")
+            }
+            "perp_mark_stale" => Some("mark_stale"),
+            "perp_mark_unhealthy" => Some("mark_unhealthy"),
+            "perp_mark_unavailable" => Some("mark_unavailable"),
+            "perp_price_band" => Some("price_band"),
+            "perp_read_budget" => Some("read_budget"),
             _ => None,
         };
-        let status = if matches!(
-            error.kind,
-            "options_risk_invalid" | "options_pricer_unavailable"
-        ) {
-            actix_web::http::StatusCode::SERVICE_UNAVAILABLE
-        } else {
-            error.status
+        let status = match error.kind {
+            "options_duplicate_client_key" | "duplicate_client_key" => {
+                actix_web::http::StatusCode::CONFLICT
+            }
+            "options_risk_invalid"
+            | "options_pricer_unavailable"
+            | "unavailable"
+            | "transport"
+            | "perp_mark_stale"
+            | "perp_mark_unhealthy"
+            | "perp_mark_unavailable" => actix_web::http::StatusCode::SERVICE_UNAVAILABLE,
+            "timeout" => actix_web::http::StatusCode::GATEWAY_TIMEOUT,
+            "perp_read_budget" | "admission" => actix_web::http::StatusCode::TOO_MANY_REQUESTS,
+            _ => error.status,
         };
-        Self::new(status, code, error.message, reason)
+        let mut out = Self::new(status, code, error.message, reason);
+        out.kind = error.kind.to_string();
+        out
     }
 }
 
@@ -175,6 +252,11 @@ impl std::fmt::Display for EapiError {
 impl std::error::Error for EapiError {}
 
 impl OptionsApiState {
+    /// Shared HTTP client used for market-data/pricer proxies.
+    pub(crate) fn http(&self) -> &reqwest::Client {
+        &self.http
+    }
+
     /// Parse `user=secret[:mm]` entries from `--options-api-key`.
     pub fn new(entries: &[String], allow_user_id: bool) -> Result<Self, String> {
         let mut keys = HashMap::new();
@@ -222,10 +304,7 @@ impl OptionsApiState {
             keys,
             allow_user_id,
             max_weight: MAX_RATE_WEIGHT,
-            rate: Mutex::new(RateWindow {
-                started: Instant::now(),
-                used: 0,
-            }),
+            rate: crate::rate_limit::RateLimiter::shared_default(),
             listen_keys: std::sync::Arc::new(crate::options_private::ListenKeyStore::new()),
             client_ids: ClientOrderIds::default(),
             http,
@@ -234,7 +313,45 @@ impl OptionsApiState {
 
     pub fn with_max_weight(mut self, max_weight: u64) -> Self {
         self.max_weight = max_weight.max(1);
+        if self.max_weight != crate::rate_limit::DEFAULT_WEIGHT_LIMIT {
+            self.rate = crate::rate_limit::RateLimiter::isolated_with_max_weight(self.max_weight);
+        }
         self
+    }
+
+    fn rate_key(&self, request: &HttpRequest) -> String {
+        let api_key = request
+            .headers()
+            .get("X-MBX-APIKEY")
+            .and_then(|value| value.to_str().ok())
+            .map(str::trim)
+            .filter(|value| !value.is_empty());
+        let mapped = api_key.and_then(|key| self.keys.get(key).map(|entry| entry.user));
+        let query_user = if request.query_string().is_empty() {
+            None
+        } else {
+            serde_urlencoded::from_str::<std::collections::HashMap<String, String>>(
+                request.query_string(),
+            )
+            .ok()
+            .and_then(|values| {
+                values
+                    .get("userId")
+                    .or_else(|| values.get("user_id"))
+                    .and_then(|value| value.parse::<u64>().ok())
+            })
+        };
+        crate::rate_limit::request_key(api_key, mapped, query_user)
+    }
+
+    fn charge_public(
+        &self,
+        request: &HttpRequest,
+        weight: u64,
+    ) -> Result<crate::rate_limit::RateUsage, EapiError> {
+        self.rate
+            .charge(&self.rate_key(request), weight, 0)
+            .map_err(EapiError::from_rate_limit)
     }
 
     /// Shares the private-stream key store so a key created by either REST
@@ -245,24 +362,6 @@ impl OptionsApiState {
     ) -> Self {
         self.listen_keys = listen_keys;
         self
-    }
-
-    fn charge(&self, weight: u64) -> Result<u64, EapiError> {
-        let mut window = self.rate.lock().expect("rate window");
-        if window.started.elapsed().as_secs() >= 60 {
-            window.started = Instant::now();
-            window.used = 0;
-        }
-        window.used = window.used.saturating_add(weight);
-        if window.used > self.max_weight {
-            return Err(EapiError::new(
-                actix_web::http::StatusCode::TOO_MANY_REQUESTS,
-                -1003,
-                "Too many requests.",
-                None,
-            ));
-        }
-        Ok(window.used)
     }
 
     fn authorize(
@@ -322,11 +421,11 @@ impl OptionsApiState {
         })
     }
 
-    fn order_client_id(&self, order_id: u128) -> Option<String> {
+    pub(crate) fn order_client_id(&self, order_id: u128) -> Option<String> {
         self.client_ids.get(order_id)
     }
 
-    fn remember_client_id(&self, order_id: u128, client_order_id: Option<&str>) {
+    pub(crate) fn remember_client_id(&self, order_id: u128, client_order_id: Option<&str>) {
         if let Some(client_order_id) = client_order_id {
             self.client_ids.remember(order_id, client_order_id);
         }
@@ -358,34 +457,25 @@ impl OptionsApiState {
     }
 }
 
-fn eapi_error(error: EapiError, used: u64) -> HttpResponse {
-    let mut body = serde_json::json!({"code": error.code, "msg": error.msg});
+fn eapi_error(error: EapiError, used: impl Into<crate::rate_limit::RateUsage>) -> HttpResponse {
+    let usage = error.usage.unwrap_or_else(|| used.into());
+    let envelope = crate::error::ErrorEnvelope::new(
+        error.status,
+        i64::from(error.code),
+        error.msg,
+        error.kind,
+    );
+    let mut body = envelope.json();
     if let Some(reason) = error.reason {
         body["reason"] = serde_json::Value::String(reason);
     }
     let mut response = HttpResponse::build(error.status).json(body);
-    response.headers_mut().insert(
-        actix_web::http::header::HeaderName::from_static("x-mbx-used-weight-1m"),
-        actix_web::http::header::HeaderValue::from_str(&used.to_string())
-            .unwrap_or_else(|_| actix_web::http::header::HeaderValue::from_static("0")),
-    );
-    if error.status == actix_web::http::StatusCode::TOO_MANY_REQUESTS {
-        response.headers_mut().insert(
-            actix_web::http::header::RETRY_AFTER,
-            actix_web::http::header::HeaderValue::from_static("1"),
-        );
-    }
-    response
+    crate::error::apply_retry_headers(&mut response, error.status);
+    crate::rate_limit::RateUsage::attach(response, usage)
 }
 
-fn ok(response: HttpResponse, used: u64) -> HttpResponse {
-    let mut response = response;
-    response.headers_mut().insert(
-        actix_web::http::header::HeaderName::from_static("x-mbx-used-weight-1m"),
-        actix_web::http::header::HeaderValue::from_str(&used.to_string())
-            .unwrap_or_else(|_| actix_web::http::header::HeaderValue::from_static("0")),
-    );
-    response
+fn ok(response: HttpResponse, used: impl Into<crate::rate_limit::RateUsage>) -> HttpResponse {
+    crate::rate_limit::RateUsage::attach(response, used)
 }
 
 fn parse_bool(value: Option<&String>) -> bool {
@@ -546,6 +636,17 @@ async fn exchange_info(app: &DemoApp, now: u64) -> serde_json::Value {
             .first()
             .map_or(Fixed::ZERO, |tier| tier.maintenance_margin_rate);
         let info = backend.info();
+        let price_decimals = price_scale(spec.price_tick) as u8;
+        let quantity_decimals = quantity_scale(spec.qty_step) as u8;
+        let quote_decimals = info.quote_decimals.unwrap_or(2);
+        let trading_status = crate::state::option_trading_status(
+            Some(spec.status),
+            &info.phase,
+            spec.expiry_ts,
+            Some(spec.last_trade_ts),
+            now,
+        );
+        let cutoff_time = info.cutoff_time.unwrap_or(spec.last_trade_ts);
         symbols.push(serde_json::json!({
             "symbol": api_symbol,
             "side": option_side(&spec),
@@ -567,6 +668,10 @@ async fn exchange_info(app: &DemoApp, now: u64) -> serde_json::Value {
             "underlyingType": "ETF",
             "nakedSell": spec.status.accepts_new_risk(),
             "status": contract_status(spec.status),
+            "tradingStatus": trading_status,
+            "lastTradeTs": spec.last_trade_ts,
+            "settlementTs": spec.settlement_ts,
+            "cutoffTime": cutoff_time,
             "filters": [{
                 "filterType": "PRICE_FILTER",
                 "minPrice": spec.price_tick,
@@ -576,10 +681,19 @@ async fn exchange_info(app: &DemoApp, now: u64) -> serde_json::Value {
                 "maxQty": spec.max_order,
                 "stepSize": spec.qty_step,
             }],
+            // Canonical precision/terms metadata (#63g) shared with the other
+            // exchangeInfo documents, /demo/api/backends and /md/info.
+            "priceDecimals": price_decimals,
+            "priceTick": spec.price_tick,
+            "quantityDecimals": quantity_decimals,
+            "quantityStep": spec.qty_step,
+            "stepSize": spec.qty_step,
+            "quoteDecimals": quote_decimals,
+            "multiplier": spec.contract_multiplier,
             // BFF target extensions. The Binance fields above stay unchanged
             // for compatibility; the terminal reads these to address the BFF
             // and the market-data feed without the custom catalog payload.
-            "targetId": info.id,
+            "targetId": info.target_id,
             "label": info.label,
             "phase": info.phase,
             "chainRevision": info.chain_revision,
@@ -589,7 +703,7 @@ async fn exchange_info(app: &DemoApp, now: u64) -> serde_json::Value {
             "pricer": options.pricer().is_some(),
             "marketData": backend.market_data_addr().is_some(),
             "marketDataSymbol": backend.market_data_symbol(),
-            "underlyingCode": backend.options_underlying(),
+            "underlyingCode": underlying_base(backend.options_underlying()),
             "ledger": true,
         }));
     }
@@ -617,16 +731,16 @@ fn multiplier_units(multiplier: Fixed) -> u64 {
 // ---------------------------------------------------------------------------
 
 #[get("/eapi/v1/ping")]
-pub async fn ping(state: Data<OptionsApiState>) -> HttpResponse {
-    match state.charge(1) {
+pub async fn ping(state: Data<OptionsApiState>, request: HttpRequest) -> HttpResponse {
+    match state.charge_public(&request, 1) {
         Ok(used) => ok(HttpResponse::Ok().json(serde_json::json!({})), used),
         Err(error) => eapi_error(error, state.max_weight),
     }
 }
 
 #[get("/eapi/v1/time")]
-pub async fn time(state: Data<OptionsApiState>) -> HttpResponse {
-    match state.charge(1) {
+pub async fn time(state: Data<OptionsApiState>, request: HttpRequest) -> HttpResponse {
+    match state.charge_public(&request, 1) {
         Ok(used) => ok(
             HttpResponse::Ok().json(serde_json::json!({"serverTime": now_ms()})),
             used,
@@ -639,8 +753,9 @@ pub async fn time(state: Data<OptionsApiState>) -> HttpResponse {
 pub async fn exchange_info_handler(
     app: Data<DemoApp>,
     state: Data<OptionsApiState>,
+    request: HttpRequest,
 ) -> HttpResponse {
-    match state.charge(1) {
+    match state.charge_public(&request, 1) {
         Ok(used) => ok(
             HttpResponse::Ok().json(exchange_info(&app, now_ms()).await),
             used,
@@ -655,7 +770,7 @@ pub async fn depth_handler(
     state: Data<OptionsApiState>,
     request: HttpRequest,
 ) -> HttpResponse {
-    let used = match state.charge(5) {
+    let used = match state.charge_public(&request, 5) {
         Ok(used) => used,
         Err(error) => return eapi_error(error, state.max_weight),
     };
@@ -714,7 +829,7 @@ pub async fn trades_handler(
     state: Data<OptionsApiState>,
     request: HttpRequest,
 ) -> HttpResponse {
-    let used = match state.charge(5) {
+    let used = match state.charge_public(&request, 5) {
         Ok(used) => used,
         Err(error) => return eapi_error(error, state.max_weight),
     };
@@ -772,13 +887,90 @@ pub async fn trades_handler(
     }
 }
 
+/// Historical options trades from the retained engine event window.
+/// `fromId` filters to trade ids at or above that value; results are
+/// oldest-first and bounded by `limit`.
+#[get("/eapi/v1/historicalTrades")]
+pub async fn historical_trades_handler(
+    app: Data<DemoApp>,
+    state: Data<OptionsApiState>,
+    request: HttpRequest,
+) -> HttpResponse {
+    let used = match state.charge_public(&request, 5) {
+        Ok(used) => used,
+        Err(error) => return eapi_error(error, state.max_weight),
+    };
+    let (params, _) = match parse_params(&request, None) {
+        Ok(params) => params,
+        Err(error) => return eapi_error(error, used),
+    };
+    let symbol = match require_symbol(&params) {
+        Ok(symbol) => symbol,
+        Err(error) => return eapi_error(error, used),
+    };
+    let limit = params
+        .get("limit")
+        .and_then(|value| value.parse::<usize>().ok())
+        .unwrap_or(100)
+        .clamp(1, 1_000);
+    let from_id = match params.get("fromId") {
+        Some(value) => match value.parse::<u64>() {
+            Ok(from_id) => Some(from_id),
+            Err(_) => return eapi_error(EapiError::bad(-1100, "Invalid fromId."), used),
+        },
+        None => None,
+    };
+    let backend = match app.options_backend_by_symbol(symbol).await {
+        Ok(backend) => backend,
+        Err(error) => return eapi_error(EapiError::from_api(error), used),
+    };
+    let options = match backend.options_required() {
+        Ok(options) => options,
+        Err(error) => return eapi_error(EapiError::from_api(error), used),
+    };
+    let spec = match options.contract().await {
+        Ok(spec) => spec,
+        Err(error) => return eapi_error(EapiError::from_api(error), used),
+    };
+    match recent_events(backend.as_ref()).await {
+        Ok(events) => {
+            let mut fills = fills(&events);
+            if let Some(from_id) = from_id {
+                fills.retain(|fill| trade_id(fill) >= from_id);
+                fills.truncate(limit);
+            } else if fills.len() > limit {
+                let excess = fills.len() - limit;
+                fills.drain(..excess);
+            }
+            let rows: Vec<serde_json::Value> = fills
+                .into_iter()
+                .map(|fill| {
+                    serde_json::json!({
+                        "id": trade_id(fill),
+                        "tradeId": trade_id(fill),
+                        "symbol": symbol,
+                        "price": fill.price,
+                        "qty": fill.volume,
+                        "quoteQty": fill.quote_volume,
+                        "side": if fill.side == matchengine_raft::order_book::OrderSide::Buy { 1 } else { -1 },
+                        "time": fill_time(fill),
+                        "optionSide": option_side(&spec),
+                    })
+                })
+                .collect();
+            ok(HttpResponse::Ok().json(rows), used)
+        }
+        Err(error) => eapi_error(EapiError::from_api(error), used),
+    }
+}
+
 #[get("/eapi/v1/klines")]
 pub async fn klines_handler(
     app: Data<DemoApp>,
     state: Data<OptionsApiState>,
     request: HttpRequest,
 ) -> HttpResponse {
-    let used = match state.charge(1) {
+    let used = match state.charge_public(&request, 1) {
         Ok(used) => used,
         Err(error) => return eapi_error(error, state.max_weight),
     };
@@ -865,7 +1057,7 @@ pub async fn mark_handler(
     state: Data<OptionsApiState>,
     request: HttpRequest,
 ) -> HttpResponse {
-    let used = match state.charge(5) {
+    let used = match state.charge_public(&request, 5) {
         Ok(used) => used,
         Err(error) => return eapi_error(error, state.max_weight),
     };
@@ -903,7 +1095,7 @@ pub async fn ticker_handler(
     state: Data<OptionsApiState>,
     request: HttpRequest,
 ) -> HttpResponse {
-    let used = match state.charge(5) {
+    let used = match state.charge_public(&request, 5) {
         Ok(used) => used,
         Err(error) => return eapi_error(error, state.max_weight),
     };
@@ -984,7 +1176,7 @@ pub async fn index_handler(
     state: Data<OptionsApiState>,
     request: HttpRequest,
 ) -> HttpResponse {
-    let used = match state.charge(1) {
+    let used = match state.charge_public(&request, 1) {
         Ok(used) => used,
         Err(error) => return eapi_error(error, state.max_weight),
     };
@@ -1046,7 +1238,7 @@ pub async fn open_interest(
     state: Data<OptionsApiState>,
     request: HttpRequest,
 ) -> HttpResponse {
-    let used = match state.charge(1) {
+    let used = match state.charge_public(&request, 1) {
         Ok(used) => used,
         Err(error) => return eapi_error(error, state.max_weight),
     };
@@ -1206,7 +1398,7 @@ pub async fn exercise_history(
     state: Data<OptionsApiState>,
     request: HttpRequest,
 ) -> HttpResponse {
-    let used = match state.charge(3) {
+    let used = match state.charge_public(&request, 3) {
         Ok(used) => used,
         Err(error) => return eapi_error(error, state.max_weight),
     };
@@ -1262,15 +1454,47 @@ pub async fn exercise_history(
 // Private account and trading
 // ---------------------------------------------------------------------------
 
+fn order_count_for_request(request: &HttpRequest) -> u64 {
+    let method = request.method();
+    let mutating = matches!(
+        method,
+        &actix_web::http::Method::POST | &actix_web::http::Method::DELETE
+    );
+    if !mutating {
+        return 0;
+    }
+    match request.path() {
+        "/eapi/v1/order"
+        | "/eapi/v1/batchOrders"
+        | "/eapi/v1/allOpenOrders"
+        | "/eapi/v1/allOpenOrdersByUnderlying" => 1,
+        _ => 0,
+    }
+}
+
 fn private_request(
     state: &OptionsApiState,
     request: &HttpRequest,
     body: Option<&Bytes>,
     weight: u64,
-) -> Result<(Authorized, BTreeMap<String, String>, u64), EapiError> {
+) -> Result<
+    (
+        Authorized,
+        BTreeMap<String, String>,
+        crate::rate_limit::RateUsage,
+    ),
+    EapiError,
+> {
     let (params, raw) = parse_params(request, body)?;
     let auth = state.authorize(request, &params, &raw)?;
-    let used = state.charge(weight)?;
+    let used = state
+        .rate
+        .charge(
+            &crate::rate_limit::user_key(auth.user),
+            weight,
+            order_count_for_request(request),
+        )
+        .map_err(EapiError::from_rate_limit)?;
     Ok((auth, params, used))
 }
 
@@ -1539,14 +1763,27 @@ pub(crate) fn order_projection(
         "postOnly": order.engine_order.post_only,
         "createTime": created,
         "updateTime": created,
-        "status": binance_order_status(order.state),
+        "status": binance_lifecycle_status(
+            order.state,
+            order.cancel_pending,
+            order.pending_amend.is_some(),
+        ),
+        "isWorking": !order.state.is_terminal()
+            && !matches!(
+                order.state,
+                matchengine_options_ledger::types::OrderState::PendingSubmit
+            ),
         "avgPrice": if order.filled_volume > Fixed::ZERO {
             order.price
         } else {
             Fixed::ZERO
         },
         "source": "API",
-        "clientOrderId": client_order_id.unwrap_or_default(),
+        "clientOrderId": view
+            .client_order_id
+            .clone()
+            .or(client_order_id)
+            .unwrap_or_default(),
         "priceScale": price_scale(spec.price_tick),
         "quantityScale": quantity_scale(spec.qty_step),
         "optionSide": option_side(spec),
@@ -1700,16 +1937,37 @@ pub async fn place_order(
         Err(error) => return eapi_error(EapiError::from_api(error), used),
     };
     state.remember_client_id(intent.order_id, client_order_id);
+    let explicit_response_type = params.contains_key("newOrderRespType");
     let response_type = params
         .get("newOrderRespType")
         .map(String::as_str)
-        .unwrap_or("ACK");
-    let wait = if response_type.eq_ignore_ascii_case("RESULT") {
+        .unwrap_or("ACK")
+        .to_ascii_uppercase();
+    if !matches!(response_type.as_str(), "ACK" | "RESULT" | "FULL") {
+        return eapi_error(
+            EapiError::bad(
+                -1100,
+                "Invalid newOrderRespType; expected ACK, RESULT or FULL.",
+            ),
+            used,
+        );
+    }
+    let default_wait = if response_type == "ACK" {
+        0
+    } else if explicit_response_type {
         1_000
     } else {
         0
     };
-    let view = match wait_for_bound(options, intent.order_id, wait).await {
+    let wait = match params
+        .get("waitMs")
+        .or_else(|| params.get("wait_ms"))
+        .and_then(|value| value.parse::<u64>().ok())
+    {
+        Some(ms) => ms.min(crate::state::MAX_ORDER_WAIT_MS),
+        None => default_wait,
+    };
+    let wait_view = match wait_for_bound(options, intent.order_id, wait).await {
         Ok(view) => view,
         Err(error) => return eapi_error(EapiError::from_api(error), used),
     };
@@ -1717,7 +1975,7 @@ pub async fn place_order(
         Ok(spec) => spec,
         Err(error) => return eapi_error(EapiError::from_api(error), used),
     };
-    let Some(view) = view else {
+    let Some(view) = wait_view else {
         return eapi_error(
             EapiError::new(
                 actix_web::http::StatusCode::BAD_GATEWAY,
@@ -1728,19 +1986,68 @@ pub async fn place_order(
             used,
         );
     };
-    let body = order_projection(
+    let resolved = view.order.engine_sequence.is_some() || view.order.state.is_terminal();
+    let mut body = order_projection(
         &view,
         &spec,
         backend.as_ref(),
         state.order_client_id(intent.order_id),
     );
-    let mut response = ok(HttpResponse::Ok().json(body), used);
+    if response_type == "FULL" {
+        let fills = eapi_full_fills(backend.as_ref(), &view, &spec).await;
+        if let Some(object) = body.as_object_mut() {
+            object.insert("fills".to_string(), serde_json::Value::Array(fills));
+        }
+    }
+    let status = if wait > 0 && !resolved {
+        actix_web::http::StatusCode::ACCEPTED
+    } else {
+        actix_web::http::StatusCode::OK
+    };
+    let mut response = ok(HttpResponse::build(status).json(body), used);
     response.headers_mut().insert(
         actix_web::http::header::HeaderName::from_static("x-options-intent-id"),
         actix_web::http::header::HeaderValue::from_str(&intent.order_id.to_string())
             .unwrap_or_else(|_| actix_web::http::header::HeaderValue::from_static("0")),
     );
+    if status == actix_web::http::StatusCode::ACCEPTED {
+        response.headers_mut().insert(
+            actix_web::http::header::RETRY_AFTER,
+            actix_web::http::header::HeaderValue::from_static("1"),
+        );
+    }
     response
+}
+
+async fn eapi_full_fills(
+    backend: &EngineBackend,
+    view: &OrderView,
+    spec: &OptionContractSpec,
+) -> Vec<serde_json::Value> {
+    let Some(sequence) = view.order.engine_sequence else {
+        return Vec::new();
+    };
+    let Ok(events) = recent_events(backend).await else {
+        return Vec::new();
+    };
+    fills(&events)
+        .into_iter()
+        .filter(|fill| fill.order_sequence == sequence)
+        .map(|fill| {
+            let commission_asset = quote_asset(backend);
+            serde_json::json!({
+                "tradeId": trade_id(fill) as i64,
+                "price": fill.price,
+                "qty": fill.volume,
+                "commission": fill.taker_fee,
+                "commissionAsset": commission_asset,
+                "maker": false,
+                "time": fill_time(fill),
+                "priceScale": price_scale(spec.price_tick),
+                "quantityScale": quantity_scale(spec.qty_step),
+            })
+        })
+        .collect()
 }
 
 #[actix_web::delete("/eapi/v1/order")]
@@ -1779,27 +2086,61 @@ pub async fn cancel_order(
     if let Err(error) = options.cancel_intent(order_id).await {
         return eapi_error(EapiError::from_api(error), used);
     }
-    let _ = wait_for_bound(options, order_id, 1_000).await;
-    let view = match options.order(order_id).await {
+    let wait = params
+        .get("waitMs")
+        .or_else(|| params.get("wait_ms"))
+        .and_then(|value| value.parse::<u64>().ok())
+        .unwrap_or(1_000)
+        .min(crate::state::MAX_ORDER_WAIT_MS);
+    let view = match wait_for_cancel_settled(options, order_id, wait).await {
         Ok(Some(view)) => view,
         Ok(None) => return eapi_error(EapiError::bad(-2013, "Order does not exist."), used),
         Err(error) => return eapi_error(EapiError::from_api(error), used),
     };
+    let pending_cancel = !view.order.state.is_terminal()
+        && (view.order.cancel_pending
+            || matches!(
+                view.cancel,
+                Some(matchengine_options_ledger::types::OutboxState::Pending)
+            ));
+    if !view.order.state.is_terminal() && !pending_cancel {
+        return eapi_error(
+            EapiError::new(
+                actix_web::http::StatusCode::CONFLICT,
+                -2010,
+                "Cancel rejected; the order remains open.",
+                Some("cancel_rejected"),
+            ),
+            used,
+        );
+    }
     let spec = match options.contract().await {
         Ok(spec) => spec,
         Err(error) => return eapi_error(EapiError::from_api(error), used),
     };
-    ok(
-        HttpResponse::Ok().json(order_projection(
-            &view,
-            &spec,
-            backend.as_ref(),
-            state
-                .order_client_id(order_id)
-                .or_else(|| client_id.map(ToOwned::to_owned)),
-        )),
-        used,
-    )
+    let body = order_projection(
+        &view,
+        &spec,
+        backend.as_ref(),
+        state
+            .order_client_id(order_id)
+            .or_else(|| client_id.map(ToOwned::to_owned)),
+    );
+    if pending_cancel {
+        let mut response = ok(
+            HttpResponse::Accepted()
+                .insert_header((actix_web::http::header::RETRY_AFTER, "1"))
+                .json(body),
+            used,
+        );
+        response.headers_mut().insert(
+            actix_web::http::header::HeaderName::from_static("x-options-intent-id"),
+            actix_web::http::header::HeaderValue::from_str(&order_id.to_string())
+                .unwrap_or_else(|_| actix_web::http::header::HeaderValue::from_static("0")),
+        );
+        return response;
+    }
+    ok(HttpResponse::Ok().json(body), used)
 }
 
 #[get("/eapi/v1/order")]
@@ -1858,37 +2199,55 @@ pub async fn open_orders(
         Ok(result) => result,
         Err(error) => return eapi_error(error, state.max_weight),
     };
-    let mut rows = Vec::new();
-    let filter = params.get("symbol");
-    for backend in app
-        .targets()
-        .iter()
-        .filter(|target| target.product == crate::freeze::Product::Options)
-    {
-        let options = match backend.options_required() {
-            Ok(options) => options,
-            Err(_) => continue,
-        };
-        let spec = match options.contract().await {
-            Ok(spec) => spec,
-            Err(_) => continue,
-        };
-        let symbol = option_api_symbol(backend.options_underlying(), &spec);
-        if filter.is_some_and(|wanted| !wanted.eq_ignore_ascii_case(&symbol)) {
+    let filters = CancelFilters {
+        symbol: params.get("symbol").cloned(),
+        ..Default::default()
+    };
+    let (backends, _) = match resolve_option_backends(&app, &filters).await {
+        Ok(result) => result,
+        Err(error) => return eapi_error(EapiError::from_api(error), used),
+    };
+    let mut specs: HashMap<u32, (std::sync::Arc<EngineBackend>, OptionContractSpec)> =
+        HashMap::new();
+    for backend in backends {
+        let Ok(options) = backend.options_required() else {
             continue;
-        }
-        let orders = match options.orders(auth.user, true, 128).await {
-            Ok(orders) => orders,
-            Err(error) => return eapi_error(EapiError::from_api(error), used),
         };
-        for view in orders {
-            rows.push(order_projection(
-                &view,
-                &spec,
-                backend,
-                state.order_client_id(view.order.id),
-            ));
+        let Ok(spec) = options.contract().await else {
+            continue;
+        };
+        specs.insert(spec.contract_id, (backend.clone(), spec));
+    }
+    // Walk every cursor page; openOrders has no limit parameter and must not
+    // silently truncate a contract with >128 open orders (#63d).
+    let mut orders = Vec::new();
+    let mut before = u64::MAX;
+    loop {
+        let (page, next) =
+            match scoped_orders_page(&app, auth.user, true, &filters, before, 512).await {
+                Ok(result) => result,
+                Err(error) => return eapi_error(EapiError::from_api(error), used),
+            };
+        if page.is_empty() {
+            break;
         }
+        orders.extend(page);
+        match next {
+            Some(next) if next < before => before = next,
+            _ => break,
+        }
+    }
+    let mut rows = Vec::with_capacity(orders.len());
+    for view in orders {
+        let Some((backend, spec)) = specs.get(&view.order.contract) else {
+            continue;
+        };
+        rows.push(order_projection(
+            &view,
+            spec,
+            backend.as_ref(),
+            state.order_client_id(view.order.id),
+        ));
     }
     ok(HttpResponse::Ok().json(rows), used)
 }
@@ -1919,18 +2278,123 @@ pub async fn history_orders(
         Ok(spec) => spec,
         Err(error) => return eapi_error(EapiError::from_api(error), used),
     };
-    let limit = params
-        .get("limit")
-        .and_then(|value| value.parse::<usize>().ok())
-        .unwrap_or(100)
-        .clamp(1, 512);
-    let orders = match options.orders(auth.user, false, limit).await {
-        Ok(orders) => orders,
-        Err(error) => return eapi_error(EapiError::from_api(error), used),
+    let limit = match params.get("limit") {
+        Some(value) => match value.parse::<usize>() {
+            Ok(limit) if (1..=512).contains(&limit) => limit,
+            Ok(_) => {
+                return eapi_error(
+                    EapiError::bad(-1100, "Invalid limit; expected 1..=512."),
+                    used,
+                );
+            }
+            Err(_) => return eapi_error(EapiError::bad(-1100, "Invalid limit."), used),
+        },
+        None => 100,
     };
-    let rows: Vec<serde_json::Value> = orders
+    let parse_u64 = |name: &str| -> Result<Option<u64>, EapiError> {
+        match params.get(name) {
+            Some(value) => value
+                .parse::<u64>()
+                .map(Some)
+                .map_err(|_| EapiError::bad(-1100, format!("Invalid {name}."))),
+            None => Ok(None),
+        }
+    };
+    let order_id = match parse_u64("orderId") {
+        Ok(value) => value.map(u128::from),
+        Err(error) => return eapi_error(error, used),
+    };
+    let start_time = match parse_u64("startTime") {
+        Ok(value) => value,
+        Err(error) => return eapi_error(error, used),
+    };
+    let end_time = match parse_u64("endTime") {
+        Ok(value) => value,
+        Err(error) => return eapi_error(error, used),
+    };
+    let cursor = match parse_u64("cursor").or_else(|_| parse_u64("before")) {
+        Ok(value) => value,
+        Err(error) => return eapi_error(error, used),
+    };
+    let from_id = match parse_u64("fromId") {
+        Ok(value) => value,
+        Err(error) => return eapi_error(error, used),
+    };
+    let contract_id = options.contract_id();
+    let in_time = |ts: u64| {
+        start_time.is_none_or(|start| ts >= start) && end_time.is_none_or(|end| ts <= end)
+    };
+    if let Some(order_id) = order_id {
+        let rows: Vec<serde_json::Value> = match options.order(order_id).await {
+            Ok(Some(view))
+                if view.order.user == auth.user
+                    && view.order.contract == contract_id
+                    && in_time(view.order.engine_order.timestamp) =>
+            {
+                vec![order_projection(
+                    &view,
+                    &spec,
+                    backend.as_ref(),
+                    state.order_client_id(view.order.id),
+                )]
+            }
+            Ok(_) => Vec::new(),
+            Err(error) => return eapi_error(EapiError::from_api(error), used),
+        };
+        let mut response = HttpResponse::Ok();
+        response.insert_header(("X-Has-More", "false"));
+        return ok(response.json(rows), used);
+    }
+    let mut before = cursor.unwrap_or(u64::MAX);
+    let mut selected = Vec::new();
+    let mut has_more = false;
+    let mut next_cursor = None;
+    let mut pages = 0;
+    'pages: while pages < 10 {
+        pages += 1;
+        let page = match options
+            .orders_filtered(auth.user, false, Some(&[contract_id]), None, before, 512)
+            .await
+        {
+            Ok(rows) => rows,
+            Err(error) => return eapi_error(EapiError::from_api(error), used),
+        };
+        if page.is_empty() {
+            break;
+        }
+        let page_len = page.len();
+        let page_last = page.last().map(|view| view.order.created_seq);
+        for view in page {
+            let created_seq = view.order.created_seq;
+            let ts = view.order.engine_order.timestamp;
+            let cursor_ok = from_id.is_none_or(|floor| created_seq >= floor);
+            if !in_time(ts) || !cursor_ok {
+                continue;
+            }
+            if selected.len() >= limit {
+                has_more = true;
+                let last: &matchengine_options_ledger::types::OrderView =
+                    selected.last().expect("non-empty");
+                next_cursor = Some(last.order.created_seq);
+                break 'pages;
+            }
+            selected.push(view);
+        }
+        let Some(last) = page_last else {
+            break;
+        };
+        if page_len < 512 || last == 0 {
+            break;
+        }
+        before = last;
+    }
+    if has_more && next_cursor.is_none() {
+        next_cursor = selected
+            .last()
+            .map(|view: &matchengine_options_ledger::types::OrderView| view.order.created_seq);
+    }
+    let rows: Vec<serde_json::Value> = selected
         .into_iter()
-        .filter(|view| view.order.state.is_terminal())
         .map(|view| {
             order_projection(
                 &view,
@@ -1940,7 +2404,14 @@ pub async fn history_orders(
             )
         })
         .collect();
-    ok(HttpResponse::Ok().json(rows), used)
+    let mut response = HttpResponse::Ok();
+    if let Some(next) = next_cursor {
+        response.insert_header(("X-Next-Cursor", next.to_string()));
+        response.insert_header(("X-Has-More", "true"));
+    } else {
+        response.insert_header(("X-Has-More", "false"));
+    }
+    ok(response.json(rows), used)
 }
 
 #[get("/eapi/v1/userTrades")]
@@ -1969,42 +2440,99 @@ pub async fn user_trades(
         Ok(spec) => spec,
         Err(error) => return eapi_error(EapiError::from_api(error), used),
     };
-    let limit = params
-        .get("limit")
-        .and_then(|value| value.parse::<usize>().ok())
-        .unwrap_or(100)
-        .clamp(1, 500);
-    let orders = match options.orders(auth.user, false, limit).await {
-        Ok(orders) => orders,
+    let limit = match params.get("limit") {
+        Some(value) => match value.parse::<usize>() {
+            Ok(limit) => limit.clamp(1, 500),
+            Err(_) => return eapi_error(EapiError::bad(-1100, "Invalid limit."), used),
+        },
+        None => 100,
+    };
+    let order_id = match params.get("orderId") {
+        Some(value) => match value.parse::<u128>() {
+            Ok(order_id) => Some(order_id),
+            Err(_) => return eapi_error(EapiError::bad(-1100, "Invalid orderId."), used),
+        },
+        None => None,
+    };
+    let parse_u64 = |name: &str| -> Result<Option<u64>, EapiError> {
+        match params.get(name) {
+            Some(value) => value
+                .parse::<u64>()
+                .map(Some)
+                .map_err(|_| EapiError::bad(-1100, format!("Invalid {name}."))),
+            None => Ok(None),
+        }
+    };
+    let from_id = match parse_u64("fromId") {
+        Ok(value) => value,
+        Err(error) => return eapi_error(error, used),
+    };
+    let start_time = match parse_u64("startTime") {
+        Ok(value) => value,
+        Err(error) => return eapi_error(error, used),
+    };
+    let end_time = match parse_u64("endTime") {
+        Ok(value) => value,
+        Err(error) => return eapi_error(error, used),
+    };
+    let cursor = match parse_u64("cursor").or_else(|_| parse_u64("before")) {
+        Ok(value) => value,
+        Err(error) => return eapi_error(error, used),
+    };
+    let records = match options
+        .fills(auth.user, order_id, from_id, start_time, end_time, limit)
+        .await
+    {
+        Ok(records) => records,
         Err(error) => return eapi_error(EapiError::from_api(error), used),
     };
-    let rows: Vec<serde_json::Value> = orders
+    let records: Vec<_> = records
         .into_iter()
-        .filter(|view| view.order.filled_volume > Fixed::ZERO)
-        .map(|view| {
-            let order = view.order;
+        .filter(|record| cursor.is_none_or(|cursor| record.trade_id < cursor))
+        .collect();
+    let has_more = records.len() >= limit;
+    let next_cursor = if has_more {
+        records.last().map(|record| record.trade_id)
+    } else {
+        None
+    };
+    let fee_asset = quote_asset(backend.as_ref());
+    let rows: Vec<serde_json::Value> = records
+        .into_iter()
+        .map(|record| {
             serde_json::json!({
-                "id": u64::try_from(order.id).unwrap_or(u64::MAX),
-                "tradeId": u64::try_from(order.id).unwrap_or(u64::MAX),
-                "orderId": u64::try_from(order.id).unwrap_or(u64::MAX),
+                "id": record.trade_id,
+                "tradeId": record.trade_id,
+                "orderId": u64::try_from(record.order_id).unwrap_or(u64::MAX),
+                "intentId": record.order_id.to_string(),
+                "clientOrderId": record.client_order_id.clone().unwrap_or_default(),
                 "symbol": symbol,
-                "price": order.price,
-                "quantity": order.filled_volume,
-                "fee": Fixed::ZERO,
-                "realizedProfit": Fixed::ZERO,
-                "side": binance_order_side(order.side),
+                "price": record.price,
+                "quantity": record.volume,
+                "quoteQty": record.notional,
+                // Binance options convention: negative fee is a charge.
+                "fee": -record.fee,
+                "feeAsset": fee_asset,
+                "realizedProfit": record.realized_pnl,
+                "side": binance_order_side(record.side),
                 "type": "LIMIT",
-                "liquidity": "TAKER",
-                "time": now_ms(),
+                "liquidity": record.liquidity.as_str(),
+                "time": record.time_ms,
                 "priceScale": price_scale(spec.price_tick),
                 "quantityScale": quantity_scale(spec.qty_step),
                 "optionSide": option_side(&spec),
-                "quoteAsset": quote_asset(backend.as_ref()),
-                "aggregate": true,
+                "quoteAsset": fee_asset,
             })
         })
         .collect();
-    ok(HttpResponse::Ok().json(rows), used)
+    let mut response = HttpResponse::Ok();
+    if let Some(next) = next_cursor {
+        response.insert_header(("X-Next-Cursor", next.to_string()));
+        response.insert_header(("X-Has-More", "true"));
+    } else {
+        response.insert_header(("X-Has-More", "false"));
+    }
+    ok(response.json(rows), used)
 }
 
 #[post("/eapi/v1/batchOrders")]
@@ -2038,9 +2566,12 @@ pub async fn batch_orders(
             _ => return eapi_error(EapiError::bad(-1100, "Invalid batch body."), used),
         }
     };
-    if parsed.is_empty() || parsed.len() > 10 {
+    if parsed.is_empty() || parsed.len() > MAX_OPTIONS_BATCH {
         return eapi_error(
-            EapiError::bad(-1013, "batchOrders accepts 1 to 10 orders."),
+            EapiError::bad(
+                -1013,
+                format!("batchOrders accepts 1 to {MAX_OPTIONS_BATCH} orders."),
+            ),
             used,
         );
     }
@@ -2238,9 +2769,12 @@ pub async fn batch_cancel(
             }
         }
     }
-    if ids.is_empty() || ids.len() > 10 {
+    if ids.is_empty() || ids.len() > MAX_OPTIONS_BATCH {
         return eapi_error(
-            EapiError::bad(-1013, "batchOrders accepts 1 to 10 orders."),
+            EapiError::bad(
+                -1013,
+                format!("batchOrders accepts 1 to {MAX_OPTIONS_BATCH} orders."),
+            ),
             used,
         );
     }
@@ -2269,6 +2803,27 @@ pub async fn batch_cancel(
     ok(HttpResponse::Ok().json(rows), used)
 }
 
+async fn eapi_cancel_report(
+    app: &DemoApp,
+    state: &OptionsApiState,
+    filters: &CancelFilters,
+    user: u64,
+) -> Result<serde_json::Value, EapiError> {
+    let (backends, side) = resolve_cancel_backends(app, filters)
+        .await
+        .map_err(EapiError::from_api)?;
+    let mut report = OptionsCancelReport::default();
+    for backend in backends {
+        let options = backend.options_required().map_err(EapiError::from_api)?;
+        let part = options
+            .cancel_open_orders(user, side)
+            .await
+            .map_err(EapiError::from_api)?;
+        report.merge(part);
+    }
+    Ok(cancel_report_json(&report, state))
+}
+
 #[actix_web::delete("/eapi/v1/allOpenOrders")]
 pub async fn all_open_orders(
     app: Data<DemoApp>,
@@ -2280,27 +2835,16 @@ pub async fn all_open_orders(
         Err(error) => return eapi_error(error, state.max_weight),
     };
     let symbol = match require_symbol(&params) {
-        Ok(symbol) => symbol,
+        Ok(symbol) => symbol.to_string(),
         Err(error) => return eapi_error(error, used),
     };
-    let backend = match app.options_backend_by_symbol(symbol).await {
-        Ok(backend) => backend,
-        Err(error) => return eapi_error(EapiError::from_api(error), used),
+    let filters = CancelFilters {
+        symbol: Some(symbol),
+        ..Default::default()
     };
-    let options = match backend.options_required() {
-        Ok(options) => options,
-        Err(error) => return eapi_error(EapiError::from_api(error), used),
-    };
-    match options.cancel_all(auth.user, 128).await {
-        Ok(ids) => ok(
-            HttpResponse::Ok().json(
-                ids.iter()
-                    .map(|id| serde_json::json!({"orderId": u64::try_from(*id).unwrap_or(u64::MAX), "intentId": id.to_string()}))
-                    .collect::<Vec<_>>(),
-            ),
-            used,
-        ),
-        Err(error) => eapi_error(EapiError::from_api(error), used),
+    match eapi_cancel_report(&app, &state, &filters, auth.user).await {
+        Ok(report) => ok(HttpResponse::Ok().json(report), used),
+        Err(error) => eapi_error(error, used),
     }
 }
 
@@ -2310,40 +2854,38 @@ pub async fn all_open_orders_by_underlying(
     state: Data<OptionsApiState>,
     request: HttpRequest,
 ) -> HttpResponse {
-    let (auth, params, used) = match private_request(&state, &request, None, 3) {
+    let (auth, params, used) = match private_request(&state, &request, None, 5) {
         Ok(result) => result,
         Err(error) => return eapi_error(error, state.max_weight),
     };
     let underlying = match require(&params, "underlying", -1102) {
-        Ok(value) => value,
+        Ok(value) => value.to_string(),
         Err(error) => return eapi_error(error, used),
     };
-    let mut rows = Vec::new();
-    for backend in app
-        .targets()
-        .iter()
-        .filter(|target| target.product == crate::freeze::Product::Options)
+    let mut filters = CancelFilters {
+        underlying: Some(underlying),
+        ..Default::default()
+    };
+    if let Some(group) = params.get("group").filter(|value| !value.is_empty()) {
+        filters.group = Some(group.clone());
+    }
+    if let Some(side) = params.get("side").filter(|value| !value.is_empty()) {
+        filters.side = Some(side.clone());
+    }
+    if let Some(raw) = params
+        .get("expiryTs")
+        .or_else(|| params.get("expiry_ts"))
+        .filter(|value| !value.is_empty())
     {
-        if !api_underlying(backend.options_underlying()).eq_ignore_ascii_case(underlying) {
-            continue;
-        }
-        let options = match backend.options_required() {
-            Ok(options) => options,
-            Err(_) => continue,
-        };
-        match options.cancel_all(auth.user, 128).await {
-            Ok(ids) => {
-                rows.extend(ids.into_iter().map(|id| {
-                    serde_json::json!({
-                        "orderId": u64::try_from(id).unwrap_or(u64::MAX),
-                        "intentId": id.to_string(),
-                    })
-                }));
-            }
-            Err(error) => return eapi_error(EapiError::from_api(error), used),
+        match raw.parse::<u64>() {
+            Ok(expiry) => filters.expiry_ts = Some(expiry),
+            Err(_) => return eapi_error(EapiError::bad(-1100, "invalid expiryTs."), used),
         }
     }
-    ok(HttpResponse::Ok().json(rows), used)
+    match eapi_cancel_report(&app, &state, &filters, auth.user).await {
+        Ok(report) => ok(HttpResponse::Ok().json(report), used),
+        Err(error) => eapi_error(error, used),
+    }
 }
 
 #[get("/eapi/v1/commission")]
@@ -2392,50 +2934,182 @@ pub async fn exercise_record(
         Ok(result) => result,
         Err(error) => return eapi_error(error, state.max_weight),
     };
-    let mut rows = Vec::new();
-    for backend in app
+    let parse_u64 = |name: &str| -> Result<Option<u64>, EapiError> {
+        match params.get(name) {
+            Some(value) => value
+                .parse::<u64>()
+                .map(Some)
+                .map_err(|_| EapiError::bad(-1100, format!("Invalid {name}."))),
+            None => Ok(None),
+        }
+    };
+    let limit = match params.get("limit") {
+        Some(value) => match value.parse::<usize>() {
+            Ok(limit) if (1..=1_000).contains(&limit) => limit,
+            Ok(_) => {
+                return eapi_error(
+                    EapiError::bad(-1100, "Invalid limit; expected 1..=1000."),
+                    used,
+                );
+            }
+            Err(_) => return eapi_error(EapiError::bad(-1100, "Invalid limit."), used),
+        },
+        None => 100,
+    };
+    let start_time = match parse_u64("startTime") {
+        Ok(value) => value,
+        Err(error) => return eapi_error(error, used),
+    };
+    let end_time = match parse_u64("endTime") {
+        Ok(value) => value,
+        Err(error) => return eapi_error(error, used),
+    };
+    let cursor = match parse_u64("cursor").or_else(|_| parse_u64("before")) {
+        Ok(value) => value,
+        Err(error) => return eapi_error(error, used),
+    };
+    let from_id = match parse_u64("fromId") {
+        Ok(value) => value,
+        Err(error) => return eapi_error(error, used),
+    };
+    let record_id = params.get("recordId").filter(|value| !value.is_empty());
+    let wanted_symbol = params
+        .get("symbol")
+        .filter(|value| !value.trim().is_empty())
+        .map(|symbol| symbol.trim().to_string());
+    let shared = app
         .targets()
         .iter()
         .filter(|target| target.product == crate::freeze::Product::Options)
-    {
-        let options = match backend.options_required() {
-            Ok(options) => options,
-            Err(_) => continue,
+        .find_map(|target| target.options().map(|options| options.client().clone()));
+    let Some(shared) = shared else {
+        return ok(
+            HttpResponse::Ok().json(Vec::<serde_json::Value>::new()),
+            used,
+        );
+    };
+    let settlements = match shared.settlements_for_user(auth.user).await {
+        Ok(rows) => rows,
+        Err(error) => {
+            return eapi_error(
+                EapiError::from_api(crate::options_flow::ledger_error(error)),
+                used,
+            );
+        }
+    };
+    let contracts = match shared.contracts().await {
+        Ok(rows) => rows,
+        Err(error) => {
+            return eapi_error(
+                EapiError::from_api(crate::options_flow::ledger_error(error)),
+                used,
+            );
+        }
+    };
+    let contract_map: HashMap<u32, OptionContractSpec> = contracts
+        .into_iter()
+        .map(|spec| (spec.contract_id, spec))
+        .collect();
+    let mut targets: HashMap<
+        u32,
+        (
+            std::sync::Arc<crate::state::EngineBackend>,
+            OptionContractSpec,
+        ),
+    > = HashMap::new();
+    for backend in app.targets() {
+        let Some(options) = backend.options() else {
+            continue;
         };
-        let spec = match options.contract().await {
-            Ok(spec) => spec,
-            Err(_) => continue,
+        let contract = options.contract_id();
+        if let Some(spec) = contract_map.get(&contract).cloned() {
+            targets.entry(contract).or_insert((backend.clone(), spec));
+        }
+    }
+    let mut settlement_times: HashMap<u32, u64> = HashMap::new();
+    let mut selected: Vec<(u64, u64, u32, serde_json::Value)> = Vec::new();
+    for record in settlements {
+        let Some((backend, spec)) = targets.get(&record.contract) else {
+            continue;
         };
-        let symbol = option_api_symbol(backend.options_underlying(), &spec);
-        if params
-            .get("symbol")
+        let symbol = option_api_symbol(backend.options_underlying(), spec);
+        if wanted_symbol
+            .as_deref()
             .is_some_and(|wanted| !wanted.eq_ignore_ascii_case(&symbol))
         {
             continue;
         }
-        let view = match options.user_state(auth.user).await {
-            Ok(view) => view,
-            Err(error) => return eapi_error(EapiError::from_api(error), used),
-        };
-        if let Some(record) = view.settlement {
-            rows.push(serde_json::json!({
-                "id": format!("{}-{}", record.contract, record.user),
-                "currency": quote_asset(backend.as_ref()),
-                "symbol": symbol,
-                "exercisePrice": record.settlement_price,
-                "quantity": record.contracts,
-                "amount": record.value,
-                "fee": record.fee,
-                "createDate": now_ms(),
-                "priceScale": price_scale(spec.price_tick),
-                "quantityScale": quantity_scale(spec.qty_step),
-                "optionSide": option_side(&spec),
-                "positionSide": if record.long { "LONG" } else { "SHORT" },
-                "quoteAsset": quote_asset(backend.as_ref()),
-            }));
+        let record_id_value = format!("{}-{}", record.contract, record.user);
+        if record_id.is_some_and(|wanted| wanted != &record_id_value) {
+            continue;
         }
+        let settlement_ts = if let Some(ts) = settlement_times.get(&record.contract) {
+            *ts
+        } else {
+            let ts = match shared.settlement(record.contract).await {
+                Ok(Some(settlement)) => settlement.settlement_ts,
+                Ok(None) => spec.settlement_ts,
+                Err(error) => {
+                    return eapi_error(
+                        EapiError::from_api(crate::options_flow::ledger_error(error)),
+                        used,
+                    );
+                }
+            };
+            settlement_times.insert(record.contract, ts);
+            ts
+        };
+        if start_time.is_some_and(|start| settlement_ts < start)
+            || end_time.is_some_and(|end| settlement_ts > end)
+            || from_id.is_some_and(|floor| record.seq < floor)
+            || cursor.is_some_and(|cursor| record.seq >= cursor)
+        {
+            continue;
+        }
+        let value = serde_json::json!({
+            "id": record_id_value,
+            "recordId": record_id_value,
+            "currency": quote_asset(backend.as_ref()),
+            "symbol": symbol,
+            "exercisePrice": record.settlement_price,
+            "quantity": record.contracts,
+            "amount": record.value,
+            "fee": record.fee,
+            "shortfall": record.shortfall,
+            "createDate": settlement_ts,
+            "settlementTs": settlement_ts,
+            "seq": record.seq,
+            "priceScale": price_scale(spec.price_tick),
+            "quantityScale": quantity_scale(spec.qty_step),
+            "optionSide": option_side(spec),
+            "positionSide": if record.long { "LONG" } else { "SHORT" },
+            "quoteAsset": quote_asset(backend.as_ref()),
+        });
+        selected.push((settlement_ts, record.seq, record.contract, value));
     }
-    ok(HttpResponse::Ok().json(rows), used)
+    selected.sort_by(|left, right| {
+        right
+            .0
+            .cmp(&left.0)
+            .then_with(|| right.1.cmp(&left.1))
+            .then_with(|| right.2.cmp(&left.2))
+    });
+    let has_more = selected.len() > limit;
+    let next_cursor = if has_more {
+        selected.get(limit.saturating_sub(1)).map(|row| row.1)
+    } else {
+        None
+    };
+    selected.truncate(limit);
+    let rows: Vec<serde_json::Value> = selected.into_iter().map(|row| row.3).collect();
+    let mut response = HttpResponse::Ok();
+    if let Some(next) = next_cursor {
+        response.insert_header(("X-Next-Cursor", next.to_string()));
+        response.insert_header(("X-Has-More", "true"));
+    } else {
+        response.insert_header(("X-Has-More", "false"));
+    }
+    ok(response.json(rows), used)
 }
 
 #[get("/eapi/v1/bill")]
@@ -2444,47 +3118,176 @@ pub async fn bill_handler(
     state: Data<OptionsApiState>,
     request: HttpRequest,
 ) -> HttpResponse {
-    let (auth, _, used) = match private_request(&state, &request, None, 3) {
+    let (auth, params, used) = match private_request(&state, &request, None, 3) {
         Ok(result) => result,
         Err(error) => return eapi_error(error, state.max_weight),
     };
-    let mut rows = Vec::new();
-    for backend in app
-        .targets()
-        .iter()
-        .filter(|target| target.product == crate::freeze::Product::Options)
+    let parse_u64 = |name: &str| -> Result<Option<u64>, EapiError> {
+        match params.get(name) {
+            Some(value) => value
+                .parse::<u64>()
+                .map(Some)
+                .map_err(|_| EapiError::bad(-1100, format!("Invalid {name}."))),
+            None => Ok(None),
+        }
+    };
+    let limit = match params.get("limit") {
+        Some(value) => match value.parse::<usize>() {
+            Ok(limit) if (1..=1_000).contains(&limit) => limit,
+            Ok(_) => {
+                return eapi_error(
+                    EapiError::bad(-1100, "Invalid limit; expected 1..=1000."),
+                    used,
+                );
+            }
+            Err(_) => return eapi_error(EapiError::bad(-1100, "Invalid limit."), used),
+        },
+        None => 100,
+    };
+    let start_time = match parse_u64("startTime") {
+        Ok(value) => value,
+        Err(error) => return eapi_error(error, used),
+    };
+    let end_time = match parse_u64("endTime") {
+        Ok(value) => value,
+        Err(error) => return eapi_error(error, used),
+    };
+    let wanted_asset = params
+        .get("currency")
+        .or_else(|| params.get("asset"))
+        .filter(|value| !value.trim().is_empty())
+        .map(|value| value.trim().to_ascii_uppercase());
+    let record_id = params.get("recordId").filter(|value| !value.is_empty());
+    let cursor = params
+        .get("cursor")
+        .or_else(|| params.get("before"))
+        .filter(|value| !value.is_empty())
+        .cloned();
+    let from_transfer = match params
+        .get("fromId")
+        .or_else(|| params.get("fromTransferId"))
     {
-        let options = match backend.options_required() {
-            Ok(options) => options,
-            Err(_) => continue,
-        };
-        let spec = match options.contract().await {
-            Ok(spec) => spec,
-            Err(_) => continue,
-        };
-        let view = match options.user_state(auth.user).await {
-            Ok(view) => view,
-            Err(error) => return eapi_error(EapiError::from_api(error), used),
-        };
-        for transfer in view.transfers {
-            let signed = if transfer.direction == "deposit" {
-                transfer.amount
-            } else {
-                -transfer.amount
-            };
-            rows.push(serde_json::json!({
-                "id": transfer.transfer_id,
-                "asset": quote_asset(backend.as_ref()),
-                "amount": signed,
-                "symbol": option_api_symbol(backend.options_underlying(), &spec),
-                "type": transfer.direction.to_ascii_uppercase(),
-                "createDate": transfer.created_ms,
-                "state": transfer.state,
-                "reason": transfer.reason,
-            }));
+        Some(value) => match value.parse::<u128>() {
+            Ok(value) => Some(value),
+            Err(_) => return eapi_error(EapiError::bad(-1100, "Invalid fromId."), used),
+        },
+        None => None,
+    };
+    let options_targets: Vec<_> = app
+        .targets()
+        .into_iter()
+        .filter(|target| target.product == crate::freeze::Product::Options)
+        .collect();
+    let shared = options_targets
+        .iter()
+        .find_map(|target| target.options().map(|options| options.client().clone()));
+    let Some(shared) = shared else {
+        return ok(
+            HttpResponse::Ok().json(Vec::<serde_json::Value>::new()),
+            used,
+        );
+    };
+    let mut asset_codes: HashMap<u32, String> = HashMap::new();
+    let mut default_symbol = String::new();
+    for backend in &options_targets {
+        let code = quote_asset(backend.as_ref());
+        asset_codes
+            .entry(matchengine_options_ledger::types::asset_id(&code))
+            .or_insert_with(|| code.clone());
+        if let Ok(config) = backend.symbol_config().await {
+            asset_codes
+                .entry(matchengine_options_ledger::types::asset_id(
+                    &config.quote_asset.code,
+                ))
+                .or_insert_with(|| code.clone());
+        }
+        if default_symbol.is_empty() {
+            default_symbol = backend.public_symbol();
         }
     }
-    ok(HttpResponse::Ok().json(rows), used)
+    let transfers = match shared.bridge_transfers_for_user(auth.user, 4_096).await {
+        Ok(rows) => rows,
+        Err(error) => {
+            return eapi_error(
+                EapiError::from_api(crate::options_flow::ledger_error(error)),
+                used,
+            );
+        }
+    };
+    let mut selected: Vec<(String, serde_json::Value)> = Vec::new();
+    for transfer in transfers {
+        if let Some(record_id) = record_id
+            && transfer.transfer_id.to_string() != *record_id
+        {
+            continue;
+        }
+        if let Some(asset) = &wanted_asset {
+            let code = asset_codes
+                .get(&transfer.asset)
+                .cloned()
+                .unwrap_or_else(|| transfer.asset.to_string())
+                .to_ascii_uppercase();
+            if &code != asset {
+                continue;
+            }
+        }
+        if from_transfer.is_some_and(|floor| transfer.transfer_id < floor)
+            || start_time.is_some_and(|start| transfer.created_ms < start)
+            || end_time.is_some_and(|end| transfer.created_ms > end)
+        {
+            continue;
+        }
+        let key = format!("{:020}:{}", transfer.created_ms, transfer.transfer_id);
+        if cursor
+            .as_ref()
+            .is_some_and(|cursor| key.as_str() >= cursor.as_str())
+        {
+            continue;
+        }
+        let asset = asset_codes
+            .get(&transfer.asset)
+            .cloned()
+            .unwrap_or_else(|| transfer.asset.to_string());
+        let signed = match transfer.direction {
+            matchengine_options_ledger::types::BridgeDirection::Deposit => transfer.amount,
+            matchengine_options_ledger::types::BridgeDirection::Withdraw => -transfer.amount,
+        };
+        let value = serde_json::json!({
+            "id": transfer.transfer_id.to_string(),
+            "recordId": transfer.transfer_id.to_string(),
+            "asset": asset,
+            "currency": asset,
+            "amount": signed,
+            "symbol": default_symbol,
+            "type": transfer.direction.as_str().to_ascii_uppercase(),
+            "direction": transfer.direction.as_str(),
+            "createDate": transfer.created_ms,
+            "updateDate": transfer.updated_ms,
+            "state": transfer.state.as_str(),
+            "reason": transfer.reason,
+            "seq": transfer.updated_seq,
+        });
+        selected.push((key, value));
+    }
+    selected.sort_by(|left, right| right.0.cmp(&left.0));
+    let has_more = selected.len() > limit;
+    let next_cursor = if has_more {
+        selected
+            .get(limit.saturating_sub(1))
+            .map(|row| row.0.clone())
+    } else {
+        None
+    };
+    selected.truncate(limit);
+    let rows: Vec<serde_json::Value> = selected.into_iter().map(|row| row.1).collect();
+    let mut response = HttpResponse::Ok();
+    if let Some(next) = next_cursor {
+        response.insert_header(("X-Next-Cursor", next));
+        response.insert_header(("X-Has-More", "true"));
+    } else {
+        response.insert_header(("X-Has-More", "false"));
+    }
+    ok(response.json(rows), used)
 }
 
 #[post("/eapi/v1/listenKey")]
@@ -2669,6 +3472,27 @@ mod tests {
             actix_web::http::StatusCode::TOO_MANY_REQUESTS,
             response.status()
         );
+        assert_eq!(
+            "1",
+            response
+                .headers()
+                .get("Retry-After")
+                .unwrap()
+                .to_str()
+                .unwrap()
+        );
+        assert!(response.headers().get("x-mbx-used-weight-1m").is_some());
+        assert!(response.headers().get("x-mbx-order-count-10s").is_some());
+        assert!(response.headers().get("x-mbx-order-count-1m").is_some());
+        // Repeated violations while still over budget escalate to 418.
+        let response = actix_web::test::call_service(
+            &app,
+            actix_web::test::TestRequest::get()
+                .uri("/eapi/v1/ping")
+                .to_request(),
+        )
+        .await;
+        assert_eq!(actix_web::http::StatusCode::IM_A_TEAPOT, response.status());
         assert_eq!(
             "1",
             response

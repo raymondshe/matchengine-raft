@@ -158,6 +158,9 @@ pub struct SharedState {
     pub rolling: protocol::RollingTradeStats,
     /// Latest public mark/index observation from an optional mark source.
     pub mark_price: Option<MarkPriceView>,
+    /// Latest all-market array for the synthetic `!miniTicker`/`!ticker`
+    /// stream owners, hydrated on subscribe.
+    pub all_market_frame: Option<Vec<u8>>,
     /// Update id (= `market_seq + 1`) of the last applied diff depth.
     pub last_update_id: u64,
     pub last_ts_ms: u64,

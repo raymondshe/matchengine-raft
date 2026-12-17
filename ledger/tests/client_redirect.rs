@@ -584,7 +584,7 @@ async fn list_orders_follows_the_leader_redirect() {
     })
     .await;
 
-    let mut client = LedgerClient::connect_uri(&follower_addr.to_string())
+    let client = LedgerClient::connect_uri(&follower_addr.to_string())
         .await
         .unwrap();
     let (orders, seq) = client.list_orders(1, false, 0, 0).await.unwrap();

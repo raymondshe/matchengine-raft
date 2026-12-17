@@ -68,7 +68,7 @@ export class DepthBook {
     return {
       applied: true,
       stale: false,
-      note: `lastUpdateId ${this.lastUpdateId ?? "—"}; updates must be contiguous from here.`,
+      note: this.lastUpdateId === null ? "Depth snapshot loaded." : `Depth snapshot loaded · seq ${this.lastUpdateId}.`,
     };
   }
 
@@ -92,7 +92,7 @@ export class DepthBook {
       return {
         applied: true,
         stale: false,
-        note: `lastUpdateId ${last} · ${(frame.b ?? []).length + (frame.a ?? []).length} level change(s)`,
+        note: `Depth updated · seq ${last}.`,
       };
     }
     this.stale = true;

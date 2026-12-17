@@ -18,7 +18,7 @@ schema (see the
 **Status:** implemented and lab-exercised end to end — order intents/outbox, coalesced `Submit`
 batching, the claim/lease dispatcher as the sole engine writer, ordered engine-event ingestion and
 settlement, three-voter failover, follower reads, per-target ingestor Lease/HPA, reconciliation and
-the shared backup/restore drill (wire **v6**, snapshot **v7**).
+the shared backup/restore drill (wire **v6**, snapshot **v8**).
 
 ## 🗺️ Spot service map
 
@@ -627,8 +627,10 @@ soak; the measured p50/p99 is in
 
 ## 🔌 Compatibility
 
-The wire envelope is 6 and snapshots are v7 (v6/v5/v4 snapshots still load). A v7 snapshot is not
-readable by older voters: upgrade every voter before a v7 leader writes a snapshot.
+The wire envelope is 6 and snapshots are v8. Snapshot v8 adds the durable
+`order_id -> clientOrderId` mapping; v7/v6/v5/v4 snapshots still load with an
+empty mapping. A v8 snapshot is not readable by older voters: upgrade every
+voter before a v8 leader writes a snapshot.
 
 The `Batch` command/response is the API submit coalescer: the `Submit` handler enqueues a command
 and a writer task drains up to 128 already-queued commands into one entry, then up to

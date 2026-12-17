@@ -83,7 +83,9 @@ position + margin + entry/realized/unrealized PnL
 - **Liquidation:** partial-first auction at the mark band edge, engine-order ADL counterparties at the
   bankruptcy price, an insurance-vault backstop for residual, and an insurance → ADL → socialized-loss
   waterfall.
-- **TP/SL:** mark-triggered conditional orders with bounded, idempotent decisions carrying
+- **TP/SL:** mark-triggered conditional orders (limit or market-at-trigger; a market
+  conditional stores a positive reference price for its hold while the engine order has no price)
+  with bounded, idempotent decisions carrying
   `mark_epoch`/`mark`/`position_seq`.
 - **Bridge:** spot user → escrow → perp collateral (deposit) and the reverse (withdraw), every leg
   idempotent and crash-resumable.
@@ -91,7 +93,7 @@ position + margin + entry/realized/unrealized PnL
 ## ♾️ The perp ledger
 
 - **Raft/WAL/snapshot:** the optimized `matchengine-raft` `LogStore` plus a
-  perp state machine with its own snapshot schema (`MRPPSNAP`, v8), CRC,
+  perp state machine with its own snapshot schema (`MRPPSNAP`, v9), CRC,
   atomic temp-file rename and directory fsync. Snapshots use the log-count
   policy plus a periodic timer (`--snapshot-interval-ms`, default 30 min, 0
   disables; it skips a node with no newly applied entries), and each voter
@@ -102,12 +104,13 @@ position + margin + entry/realized/unrealized PnL
   conditionals and bridge transfers are capped at 100,000 each; `seen_fills` is
   a 262,144-event ring plus a cursor skip, and pending outbox records are
   indexed per target for claims.
-- **Wire schema v8 / snapshot v8:** versioned postcard commands/responses. It is
+- **Wire schema v8 / snapshot v9:** versioned postcard commands/responses. It is
   not the spot ledger's schema, and the perp and spot services roll independently.
   `StartLiquidationAuction` is an appended command variant, so existing log entry
-  indices stay stable; snapshot v8 keeps the v7 body and applies the engine-order
-  ADL/backstop auction semantics. v7/v6 snapshots load; older snapshots are rejected.
-  A v8 snapshot is not readable by older voters, so upgrade every perp voter together
+  indices stay stable; snapshot v9 preserves the v8 body and adds the durable
+  `order_id -> clientOrderId` mapping. Snapshot v8 keeps the v7 body and applies the engine-order
+  ADL/backstop auction semantics. v8/v7/v6 snapshots load; older snapshots are rejected.
+  A v9 snapshot is not readable by older voters, so upgrade every perp voter together
   or stop the group.
 - **Instruments:** `InstrumentSpec` with price/qty ticks, leverage/margin tiers,
   funding parameters, fees, position/order caps, price band and insurance pool.

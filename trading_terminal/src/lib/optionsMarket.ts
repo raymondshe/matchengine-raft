@@ -8,43 +8,9 @@
 
 import { decimalParts } from "./decimal";
 import type { OptionChainRow, OptionContract } from "./options";
-import type { DeskTarget, MdInfo, MdOptionContract, SymbolInfo } from "./types";
+import type { DeskTarget, MdOptionContract, SymbolInfo } from "./types";
 
 const TIMEOUT_MS = 8000;
-
-export interface MarketDataProbe {
-  info: MdInfo;
-  /** Same-origin WebSocket route, `/mdopt/ws` or `/md/ws`. */
-  wsUrl: string;
-}
-
-let mdInfo: Promise<MarketDataProbe | null> | null = null;
-
-/**
- * Cached feed probe. `/mdopt` is the optional options-cell feed route; when
- * the deployment does not proxy it, the global `/md` service is used. A failed
- * probe disables the WS path and the page falls back to the BFF reads.
- */
-export function loadMarketDataInfo(): Promise<MarketDataProbe | null> {
-  if (mdInfo === null) {
-    mdInfo = (async () => {
-      for (const [base, wsUrl] of [
-        ["/mdopt", "/mdopt/ws"],
-        ["/md", "/md/ws"],
-      ] as const) {
-        try {
-          const response = await fetch(`${base}/info`);
-          if (!response.ok) continue;
-          return { info: (await response.json()) as MdInfo, wsUrl };
-        } catch {
-          // Try the next route.
-        }
-      }
-      return null;
-    })();
-  }
-  return mdInfo;
-}
 
 /** Feed symbol for a target. Hand-written targets default to the target id. */
 export function marketDataSymbol(target: DeskTarget): string {
@@ -154,15 +120,48 @@ function registrationContractMatches(
   );
 }
 
+function symbolTermsMatch(
+  symbol: SymbolInfo,
+  identity: OptionFeedIdentity,
+): boolean {
+  if (
+    symbol.expiryDate === undefined &&
+    symbol.strikePrice === undefined &&
+    !symbol.side
+  ) {
+    return false;
+  }
+  if (
+    identity.expiryTs !== undefined &&
+    symbol.expiryDate !== identity.expiryTs
+  ) {
+    return false;
+  }
+  if (
+    identity.strike !== undefined &&
+    (symbol.strikePrice === undefined ||
+      !sameDecimalValue(identity.strike, symbol.strikePrice))
+  ) {
+    return false;
+  }
+  const right = normalizeRight(identity.right);
+  if (right && normalizeRight(symbol.side) !== right) return false;
+  const underlying = underlyingBase(identity.underlying);
+  const symbolUnderlying = underlyingBase(symbol.underlying);
+  if (underlying && symbolUnderlying && underlying !== symbolUnderlying) {
+    return false;
+  }
+  return true;
+}
+
+
 /**
  * Resolve the market-data feed symbol for an option contract.
  *
- * The `/md/info` `symbol_id` is an allocation-order id for dynamically
- * discovered options and is NOT interchangeable with the ledger contract id
- * (for example contract 9 is `qqq-640c` with `symbol_id` 11). Prefer the
- * exchangeInfo `marketDataSymbol`, then the `/md/info` registration id/contract
- * terms, and only use the legacy `symbol_id` fallback for registrations that
- * carry no discovery metadata.
+ * Binance-style discovery publishes the feed identity in the three
+ * `exchangeInfo` documents (`marketDataSymbol`/`contractId`/`targetId` plus
+ * the contract terms). Prefer that explicit identity, then contract terms, and
+ * only use the legacy `symbol_id` fallback for old registration rows.
  */
 export function resolveOptionFeedSymbol(
   symbols: readonly SymbolInfo[],
@@ -173,6 +172,20 @@ export function resolveOptionFeedSymbol(
   const explicit = explicitSymbol?.trim() ?? "";
   if (explicit && symbols.some((symbol) => symbol.symbol === explicit)) {
     return explicit;
+  }
+  if (identity.contractId > 0) {
+    const explicitContract = symbols.find(
+      (symbol) =>
+        symbol.contractId === identity.contractId ||
+        symbol.registration?.contract_id === identity.contractId,
+    );
+    if (explicitContract) {
+      return (
+        explicitContract.marketDataSymbol?.trim() ||
+        explicitContract.registration?.market_data_symbol?.trim() ||
+        explicitContract.symbol
+      );
+    }
   }
   const registered = symbols.filter((symbol) => {
     const registration = symbol.registration;
@@ -197,6 +210,12 @@ export function resolveOptionFeedSymbol(
     registrationContractMatches(symbol.registration?.contract, identity),
   );
   if (termMatches.length === 1) return termMatches[0].symbol;
+  // exchangeInfo-derived symbols carry canonical terms directly (no
+  // registration object), so match those too.
+  const directTermMatches = symbols.filter((symbol) =>
+    symbolTermsMatch(symbol, identity),
+  );
+  if (directTermMatches.length === 1) return directTermMatches[0].symbol;
   if (identity.contractId > 0) {
     const legacy = symbols.filter(
       (symbol) => !symbol.registration && symbol.symbol_id === identity.contractId,

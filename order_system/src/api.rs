@@ -1,7 +1,7 @@
 use actix_web::HttpRequest;
 use actix_web::HttpResponse;
 use actix_web::get;
-use actix_web::post;
+use actix_web::routes;
 use actix_web::web::Data;
 use actix_web::web::Json;
 use actix_web::web::Path;
@@ -109,19 +109,17 @@ pub async fn ready(app: Data<DemoApp>) -> HttpResponse {
     HttpResponse::Ok().json(serde_json::json!({"ready": true, "targets": configured.targets.len()}))
 }
 
+#[routes]
 #[get("/demo/api/backends")]
+#[get("/api/v1/backends")]
 pub async fn backends(app: Data<DemoApp>) -> HttpResponse {
     app.refresh_effective_phases().await;
-    HttpResponse::Ok().json(app.backends())
+    HttpResponse::Ok().json(app.backends_resolved().await)
 }
 
-#[get("/demo/api/target-phases")]
-pub async fn target_phases(app: Data<DemoApp>) -> HttpResponse {
-    app.refresh_effective_phases().await;
-    HttpResponse::Ok().json(app.target_phases())
-}
-
+#[routes]
 #[get("/demo/api/state")]
+#[get("/api/v1/state")]
 pub async fn state(app: Data<DemoApp>, query: Query<StateQuery>) -> HttpResponse {
     let target = query.product.as_deref().unwrap_or("");
     match app
@@ -147,7 +145,9 @@ pub struct AssetsQuery {
     pub user_id: Option<u64>,
 }
 
+#[routes]
 #[get("/demo/api/assets")]
+#[get("/api/v1/assets")]
 pub async fn assets(app: Data<DemoApp>, query: Query<AssetsQuery>) -> HttpResponse {
     match app
         .assets(
@@ -161,7 +161,9 @@ pub async fn assets(app: Data<DemoApp>, query: Query<AssetsQuery>) -> HttpRespon
     }
 }
 
+#[routes]
 #[post("/demo/api/wallet/transfer")]
+#[post("/api/v1/wallet/transfer")]
 pub async fn wallet_transfer(
     app: Data<DemoApp>,
     request: HttpRequest,
@@ -186,7 +188,9 @@ pub struct WalletTransfersQuery {
     pub limit: Option<usize>,
 }
 
+#[routes]
 #[get("/demo/api/wallet/transfers")]
+#[get("/api/v1/wallet/transfers")]
 pub async fn wallet_transfers(
     app: Data<DemoApp>,
     query: Query<WalletTransfersQuery>,
@@ -211,7 +215,9 @@ pub struct PerpPositionsQuery {
     pub user_id: Option<u64>,
 }
 
+#[routes]
 #[get("/demo/api/perp/positions")]
+#[get("/api/v1/perp/positions")]
 pub async fn perp_positions(app: Data<DemoApp>, query: Query<PerpPositionsQuery>) -> HttpResponse {
     match app
         .perp_positions(
@@ -225,7 +231,9 @@ pub async fn perp_positions(app: Data<DemoApp>, query: Query<PerpPositionsQuery>
     }
 }
 
+#[routes]
 #[post("/demo/api/perp/conditional")]
+#[post("/api/v1/perp/conditional")]
 pub async fn place_conditional(
     app: Data<DemoApp>,
     request: HttpRequest,
@@ -253,7 +261,9 @@ pub struct ConditionalQuery {
     pub limit: Option<usize>,
 }
 
+#[routes]
 #[get("/demo/api/perp/conditionals")]
+#[get("/api/v1/perp/conditionals")]
 pub async fn perp_conditionals(app: Data<DemoApp>, query: Query<ConditionalQuery>) -> HttpResponse {
     match app
         .perp_conditionals(
@@ -268,7 +278,9 @@ pub async fn perp_conditionals(app: Data<DemoApp>, query: Query<ConditionalQuery
     }
 }
 
+#[routes]
 #[get("/demo/api/perp/conditionals/{order_id}")]
+#[get("/api/v1/perp/conditionals/{order_id}")]
 pub async fn perp_conditional(
     app: Data<DemoApp>,
     order_id: Path<String>,
@@ -291,7 +303,9 @@ pub async fn perp_conditional(
     }
 }
 
+#[routes]
 #[post("/demo/api/perp/conditionals/{order_id}/cancel")]
+#[post("/api/v1/perp/conditionals/{order_id}/cancel")]
 pub async fn cancel_perp_conditional(
     app: Data<DemoApp>,
     request: HttpRequest,
@@ -325,7 +339,9 @@ pub struct BookQuery {
     pub limit: Option<usize>,
 }
 
+#[routes]
 #[get("/demo/api/book")]
+#[get("/api/v1/book")]
 pub async fn book(app: Data<DemoApp>, query: Query<BookQuery>) -> HttpResponse {
     // The demo serves at most MAX_STATE_ORDERS rows; the backend reads only
     // those bounded side/stop pages.
@@ -356,7 +372,9 @@ pub struct EventsQuery {
     pub wait_ms: Option<u64>,
 }
 
+#[routes]
 #[get("/demo/api/events")]
+#[get("/api/v1/events")]
 pub async fn events(app: Data<DemoApp>, query: Query<EventsQuery>) -> HttpResponse {
     let after = match (query.after_log_index, query.after_ordinal) {
         (None, None) => None,
@@ -391,7 +409,9 @@ pub async fn events(app: Data<DemoApp>, query: Query<EventsQuery>) -> HttpRespon
     }
 }
 
+#[routes]
 #[post("/demo/api/orders")]
+#[post("/api/v1/orders")]
 pub async fn place(
     app: Data<DemoApp>,
     request: HttpRequest,
@@ -412,7 +432,9 @@ pub async fn place(
     }
 }
 
+#[routes]
 #[post("/demo/api/orders/batch")]
+#[post("/api/v1/orders/batch")]
 pub async fn place_batch(
     app: Data<DemoApp>,
     request: HttpRequest,
@@ -432,7 +454,9 @@ pub async fn place_batch(
 /// Poll the durable ledger intent when a place returned `202`. The ledger is
 /// the authority, so this works even if the BFF that submitted the order is
 /// gone or the client reconnects to another replica.
+#[routes]
 #[get("/demo/api/orders/{intent_id}")]
+#[get("/api/v1/orders/{intent_id}")]
 pub async fn order_status(
     app: Data<DemoApp>,
     intent_id: Path<String>,
@@ -447,7 +471,9 @@ pub async fn order_status(
     }
 }
 
+#[routes]
 #[post("/demo/api/freeze")]
+#[post("/api/v1/freeze")]
 pub async fn freeze_preview(
     app: Data<DemoApp>,
     request: HttpRequest,
@@ -464,7 +490,9 @@ pub async fn freeze_preview(
     }
 }
 
+#[routes]
 #[post("/demo/api/orders/cancel")]
+#[post("/api/v1/orders/cancel")]
 pub async fn cancel(
     app: Data<DemoApp>,
     request: HttpRequest,
@@ -481,7 +509,9 @@ pub async fn cancel(
     }
 }
 
+#[routes]
 #[post("/demo/api/orders/cancel/batch")]
+#[post("/api/v1/orders/cancel/batch")]
 pub async fn cancel_batch(
     app: Data<DemoApp>,
     request: HttpRequest,
@@ -498,7 +528,9 @@ pub async fn cancel_batch(
     }
 }
 
+#[routes]
 #[post("/demo/api/orders/amend")]
+#[post("/api/v1/orders/amend")]
 pub async fn amend(
     app: Data<DemoApp>,
     request: HttpRequest,
@@ -515,7 +547,9 @@ pub async fn amend(
     }
 }
 
+#[routes]
 #[post("/demo/api/symbol")]
+#[post("/api/v1/symbol")]
 pub async fn configure_symbol(
     app: Data<DemoApp>,
     request: HttpRequest,
@@ -549,14 +583,22 @@ fn action_headers_ok(request: &HttpRequest) -> bool {
 }
 
 pub(crate) fn api_error(error: ApiError) -> HttpResponse {
-    HttpResponse::build(error.status).json(serde_json::json!({
-        "error": {
-            "kind": error.kind,
-            "message": error.message,
-            "leader_id": error.leader_id,
-            "leader_addr": error.leader_addr,
-        }
-    }))
+    let envelope = crate::error::ErrorEnvelope::from_api(&error);
+    let mut body = envelope.json();
+    if let Some(object) = body.as_object_mut() {
+        object.insert(
+            "error".to_string(),
+            envelope.legacy_error_json(
+                error.kind,
+                &error.message,
+                error.leader_id,
+                error.leader_addr.as_deref(),
+            ),
+        );
+    }
+    let mut response = HttpResponse::build(error.status).json(body);
+    crate::error::apply_retry_headers(&mut response, error.status);
+    response
 }
 
 fn asset(content_type: &'static str, body: &'static str) -> HttpResponse {

@@ -1,5 +1,10 @@
 # Trading Terminal QA Review — Live Quickstart Stack
 
+> **Implementation status (2026-12-17):** `#60c`–`#60r` address `TERM-101`–`TERM-208` and
+> `TERM-301`–`TERM-305`; the details and verification evidence are in `TODO.md` History. This
+> document remains the original 2026-12-15 review evidence; `#60s` (Phase 3 charting/analytics/
+> options combos/localization) remains partial/open.
+
 **Review date:** 2026-12-15 (22:00–22:30 CST / 14:00–14:30 UTC)
 **Reviewer:** trader-QA subagent (independent of the implementation; no code changed)
 **Target:** `http://127.0.0.1:8080` — `trading_terminal/` React terminal backed by the live OrbStack `match-quickstart` cell

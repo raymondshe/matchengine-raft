@@ -39,6 +39,8 @@ use crate::state::AccountKey;
 use crate::state::ArchiveRecord;
 use crate::state::Buckets;
 use crate::state::CanonicalState;
+use crate::state::CanonicalStateV3;
+use crate::state::CanonicalStateV4;
 use crate::state::Hold;
 use crate::state::MarginAdjustment;
 use crate::state::OptionState;
@@ -60,6 +62,7 @@ use crate::types::MarginMode;
 use crate::types::OptionAccountRisk;
 use crate::types::OptionContractSpec;
 use crate::types::OptionErrorCode;
+use crate::types::OptionFillRecord;
 use crate::types::OptionLiquidation;
 use crate::types::OptionMarginQuote;
 use crate::types::OptionMark;
@@ -92,7 +95,9 @@ const SNAPSHOT_FILE: &str = "current.snap";
 const SNAPSHOT_MAGIC: &[u8; 8] = b"MROPTSNP";
 /// Options-ledger snapshot schema. It starts at 1: the crate is a new release
 /// train and does not share the spot ledger's snapshot lineage.
-const SNAPSHOT_VERSION: u32 = 3;
+const SNAPSHOT_VERSION: u32 = 5;
+const SNAPSHOT_VERSION_V4: u32 = 4;
+const SNAPSHOT_VERSION_V3: u32 = 3;
 const SNAPSHOT_HEADER_LEN: usize = SNAPSHOT_MAGIC.len() + 4 + 4;
 
 #[derive(Debug)]
@@ -258,6 +263,24 @@ struct SnapshotFile<C: RaftTypeConfig> {
     state: CanonicalState,
 }
 
+/// Snapshot body from the v4 release. v5 appends replicated user-side fill
+/// records; a v4 body loads with an empty fill history.
+#[derive(Debug, Deserialize, Serialize)]
+#[serde(bound = "")]
+struct SnapshotFileV4<C: RaftTypeConfig> {
+    meta: SnapshotMetaOf<C>,
+    state: CanonicalStateV4,
+}
+
+/// Snapshot body from the v3 release. v4 appends the durable
+/// `order_id -> clientOrderId` mapping; a v3 body loads with an empty mapping.
+#[derive(Debug, Deserialize, Serialize)]
+#[serde(bound = "")]
+struct SnapshotFileV3<C: RaftTypeConfig> {
+    meta: SnapshotMetaOf<C>,
+    state: CanonicalStateV3,
+}
+
 /// Snapshot body from the v2 release. The only difference from v3 is the
 /// trailing `penalty` field on each frozen liquidation decision. Keeping a
 /// read-only mirror lets a new voter migrate a live v2 snapshot in place.
@@ -371,6 +394,8 @@ impl From<CanonicalStateV2> for CanonicalState {
             terminal_orders: value.terminal_orders,
             bridge_terminal: value.bridge_terminal,
             seq: value.seq,
+            client_order_ids: Vec::new(),
+            fill_records: Vec::new(),
         }
     }
 }
@@ -567,6 +592,64 @@ impl OptionStateMachine {
             .await
             .state
             .orders_for_user(user, open_only, limit)
+    }
+
+    pub async fn orders_for_user_before(
+        &self,
+        user: UserId,
+        open_only: bool,
+        before_seq: u64,
+        limit: usize,
+    ) -> Vec<OrderView> {
+        self.inner
+            .lock()
+            .await
+            .state
+            .orders_for_user_before(user, open_only, before_seq, limit)
+    }
+
+    pub async fn orders_for_user_filtered(
+        &self,
+        user: UserId,
+        open_only: bool,
+        contracts: Option<&std::collections::BTreeSet<ContractId>>,
+        side: Option<OrderSide>,
+        before_seq: u64,
+        limit: usize,
+    ) -> Vec<OrderView> {
+        self.inner
+            .lock()
+            .await
+            .state
+            .orders_for_user_filtered(user, open_only, contracts, side, before_seq, limit)
+    }
+
+    pub async fn underlying_account_view(
+        &self,
+        user: UserId,
+        underlying: UnderlyingId,
+    ) -> Option<crate::types::OptionUnderlyingAccountView> {
+        self.inner
+            .lock()
+            .await
+            .state
+            .underlying_account_view(user, underlying)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn fills_for_user_contract(
+        &self,
+        user: UserId,
+        contract: ContractId,
+        order_id: Option<OrderId>,
+        from_id: Option<u64>,
+        start_time: Option<u64>,
+        end_time: Option<u64>,
+        limit: usize,
+    ) -> Vec<OptionFillRecord> {
+        self.inner.lock().await.state.fills_for_user_contract(
+            user, contract, order_id, from_id, start_time, end_time, limit,
+        )
     }
 
     pub async fn engine_cursor(
@@ -1060,13 +1143,17 @@ fn encode_snapshot(
 fn decode_snapshot<C: RaftTypeConfig>(bytes: &[u8]) -> io::Result<OptionState> {
     let canonical = match postcard::from_bytes::<SnapshotFile<C>>(bytes) {
         Ok(payload) => payload.state,
-        // A leader still on the v2 release can send a v2 body during a
-        // same-group install; the trailing penalty defaults to zero.
-        Err(v3_error) => match postcard::from_bytes::<SnapshotFileV2<C>>(bytes) {
-            Ok(payload) => payload.state.into(),
-            Err(_) => {
-                return Err(io::Error::new(io::ErrorKind::InvalidData, v3_error));
-            }
+        Err(v5_error) => match postcard::from_bytes::<SnapshotFileV4<C>>(bytes) {
+            Ok(payload) => CanonicalState::from(payload.state),
+            Err(_) => match postcard::from_bytes::<SnapshotFileV3<C>>(bytes) {
+                Ok(payload) => CanonicalState::from(payload.state),
+                Err(_) => match postcard::from_bytes::<SnapshotFileV2<C>>(bytes) {
+                    Ok(payload) => payload.state.into(),
+                    Err(_) => {
+                        return Err(io::Error::new(io::ErrorKind::InvalidData, v5_error));
+                    }
+                },
+            },
         },
     };
     let mut state = OptionState::from_canonical_unindexed(canonical);
@@ -1123,10 +1210,14 @@ fn read_snapshot<C: RaftTypeConfig>(dir: &Path) -> io::Result<Option<SnapshotRec
             .try_into()
             .expect("slice length checked"),
     );
-    // v2 has no penalty field on a liquidation record; `OptionLiquidation`
-    // defaults it to zero, so the new binary can migrate the live snapshot in
-    // place and write v3 on the next snapshot.
-    if version != SNAPSHOT_VERSION && version != 2 {
+    // v2 has no penalty field on a liquidation record, v3 has no
+    // client-order-id mapping and v4 has no replicated fill history; all
+    // migrate with empty defaults.
+    if version != SNAPSHOT_VERSION
+        && version != SNAPSHOT_VERSION_V4
+        && version != SNAPSHOT_VERSION_V3
+        && version != 2
+    {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
             format!("unsupported option snapshot version {version}"),
@@ -1151,6 +1242,14 @@ fn read_snapshot<C: RaftTypeConfig>(dir: &Path) -> io::Result<Option<SnapshotRec
         let payload: SnapshotFileV2<C> = postcard::from_bytes(body)
             .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
         (payload.meta, payload.state.into())
+    } else if version == SNAPSHOT_VERSION_V3 {
+        let payload: SnapshotFileV3<C> = postcard::from_bytes(body)
+            .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
+        (payload.meta, CanonicalState::from(payload.state))
+    } else if version == SNAPSHOT_VERSION_V4 {
+        let payload: SnapshotFileV4<C> = postcard::from_bytes(body)
+            .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
+        (payload.meta, CanonicalState::from(payload.state))
     } else {
         let payload: SnapshotFile<C> = postcard::from_bytes(body)
             .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
@@ -1410,6 +1509,97 @@ mod tests {
             started.elapsed()
         );
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn v8_snapshot_preserves_client_order_ids() {
+        let mut state = OptionState::default();
+        assert!(
+            state
+                .apply(&OptionCommand::ConfigureContract { spec: spec() })
+                .is_ok()
+        );
+        assert!(
+            state
+                .apply(&OptionCommand::CreditCollateral {
+                    transfer_id: 1,
+                    user: 7,
+                    asset: 2,
+                    amount: Fixed::from_units(100_000),
+                })
+                .is_ok()
+        );
+        let OptionCommand::PlaceOptionIntent {
+            order_id,
+            client_key,
+            user,
+            contract,
+            side,
+            price,
+            volume,
+            margin_mode,
+            requested_leverage,
+            expected_risk_epoch,
+            max_initial_margin,
+            reduce_only,
+            hold_id,
+            now_ms,
+            engine_order,
+        } = place(10, 7, OrderSide::Buy, 12)
+        else {
+            unreachable!()
+        };
+        assert!(
+            state
+                .apply(&OptionCommand::PlaceOptionIntentWithClientOrderId {
+                    order_id,
+                    client_key,
+                    user,
+                    contract,
+                    side,
+                    price,
+                    volume,
+                    margin_mode,
+                    requested_leverage,
+                    expected_risk_epoch,
+                    max_initial_margin,
+                    reduce_only,
+                    hold_id,
+                    now_ms,
+                    client_order_id: "opt-client-1".to_string(),
+                    engine_order,
+                })
+                .is_ok()
+        );
+        assert_eq!(
+            state.order_view(10).unwrap().client_order_id.as_deref(),
+            Some("opt-client-1")
+        );
+        let body = encode_snapshot(&meta(), &state).unwrap();
+        let loaded = decode_snapshot::<OptionTypeConfig>(&body).unwrap();
+        assert_eq!(
+            loaded.order_view(10).unwrap().client_order_id.as_deref(),
+            Some("opt-client-1")
+        );
+        loaded.validate().unwrap();
+    }
+
+    #[test]
+    fn v4_snapshot_loads_without_fill_history() {
+        // A v4 snapshot body ends at client_order_ids and has no fill_records
+        // vector; it decodes with an empty replicated fill history.
+        let v4 = SnapshotFileV4::<OptionTypeConfig> {
+            meta: meta(),
+            state: CanonicalStateV4::default(),
+        };
+        let bytes = postcard::to_allocvec(&v4).unwrap();
+        let state = decode_snapshot::<OptionTypeConfig>(&bytes).expect("v4 snapshot decodes");
+        assert_eq!(state.seq(), 0);
+        assert!(
+            state
+                .fills_for_user_contract(7, 1, None, None, None, None, 10)
+                .is_empty()
+        );
     }
 
     #[test]

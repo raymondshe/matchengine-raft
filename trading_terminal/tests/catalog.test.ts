@@ -132,3 +132,31 @@ test("the merged catalog rejects an option without the feed mapping", () => {
   );
   assert.equal(catalog, null);
 });
+
+
+test("exchangeInfo symbol metadata becomes the feed catalog without /md/info", () => {
+  const catalog = catalogFromExchangeInfo(
+    [
+      {
+        symbol: "GBPUSD",
+        targetId: "gbpusd",
+        label: "GBP/USD",
+        marketDataSymbol: "gbpusd",
+        baseAsset: "GBP",
+        quoteAsset: "USD",
+        priceDecimals: 5,
+        priceTick: "0.00001",
+      },
+    ],
+    [],
+    [],
+  );
+  assert.ok(catalog);
+  const info = catalog?.info.symbols.find((entry) => entry.symbol === "gbpusd");
+  assert.equal(info?.apiSymbol, "GBPUSD");
+  assert.equal(info?.base_asset, "GBP");
+  assert.equal(info?.quote_asset, "USD");
+  assert.equal(info?.price_decimals, 5);
+  assert.equal(info?.price_tick, "0.00001");
+  assert.equal(catalog?.info.streams.length, 0);
+});

@@ -4,7 +4,7 @@
 // Binance-style public payloads); the order-desk shapes mirror the JSON the
 // order-system BFF returns (`order_system/src/api.rs` + `state.rs`).
 
-// ---------- market data: /info and /ready ----------
+// ---------- market data: exchangeInfo-derived catalog and WS status ----------
 
 export interface MdOptionContract {
   expiry_ts?: number;
@@ -23,20 +23,49 @@ export interface MdRegistration {
   product?: string;
   cell?: string;
   transport?: string;
+  /** Canonical BFF/feed identity metadata (#63g). */
+  target_id?: string | null;
+  contract_id?: number | null;
+  market_data_symbol?: string | null;
+  api_symbol?: string | null;
+  price_decimals?: number | null;
+  price_tick?: string | null;
+  quantity_decimals?: number | null;
+  quantity_step?: string | null;
+  quote_decimals?: number | null;
   contract?: MdOptionContract | null;
 }
 
 export interface SymbolInfo {
+  /** Feed/topic key (also `marketDataSymbol`); `symbol_id` stays opaque. */
   symbol: string;
   symbol_id: number;
+  marketDataSymbol?: string;
+  targetId?: string;
+  /** Canonical API symbol from exchangeInfo (uppercase or option symbol). */
+  apiSymbol?: string | null;
+  contractId?: number | null;
   base_asset: string;
   quote_asset: string;
-  /** Instrument tick precision when the registration carries it. */
+  /** Canonical camelCase precision metadata plus legacy snake_case aliases. */
+  priceDecimals?: number | null;
+  priceTick?: string | null;
+  quantityDecimals?: number | null;
+  quantityStep?: string | null;
+  quoteDecimals?: number | null;
   price_decimals?: number | null;
   price_tick?: string | null;
-  /** Base/contract quantity precision when the registration carries it. */
   quantity_decimals?: number | null;
   quantity_step?: string | null;
+  quote_decimals?: number | null;
+  /** Canonical option/feed terms from exchangeInfo (no `/md/info` needed). */
+  underlying?: string;
+  expiryDate?: number;
+  strikePrice?: string;
+  side?: string;
+  multiplier?: string;
+  phase?: string;
+  chainRevision?: number;
   /** Runtime discovery metadata for a dynamically registered option. */
   registration?: MdRegistration | null;
 }
@@ -452,6 +481,8 @@ export interface DeskAssets {
   ledger: boolean;
   source_target: string;
   balances: DeskBalance[];
+  /** Shared spot-ledger balances attached to a perp target for the bridge. */
+  spot_balances?: DeskBalance[] | null;
 }
 
 export interface DeskPerpMark {
@@ -490,6 +521,8 @@ export interface DeskConditionalOrder {
   trigger_kind: "take_profit" | "stop_loss";
   trigger_price: string;
   trigger_source: string;
+  /** Engine order shape when the trigger crosses (`limit` non-market rows). */
+  order_type?: "limit" | "market";
   state: "pending" | "triggered" | "cancelled";
   decision_id: string | null;
   created_seq: number;
@@ -511,8 +544,9 @@ export interface ConditionalBody {
   target: string;
   side: Side;
   leverage: number;
-  type: "Limit";
+  type: "Limit" | "Market";
   tif?: Tif;
+  /** Limit price, or the positive reference price for market-at-trigger. */
   price: string;
   volume: string;
   trigger_price: string;
@@ -620,6 +654,8 @@ export interface DeskOrderReport {
   sp?: string;
   x: string;
   X: string;
+  /** Normalized engine event kind (`triggered` is distinct from rested NEW). */
+  k?: string;
   r?: string;
   i: number;
   l: string;
@@ -662,6 +698,10 @@ export interface DeskAccountUpdate {
     P?: DeskAccountPositionUpdate[];
   };
   acct?: { available: string; held: string };
+  /** Additive push fields on the perp BFF account frame. */
+  mark?: DeskPerpMark | null;
+  instrument_risk?: DeskPerpRisk | null;
+  account_risk?: DeskPerpPositionRisk | null;
 }
 
 export interface DeskEventPage {

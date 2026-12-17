@@ -264,6 +264,70 @@ fn market_intents_use_a_reference_price_but_the_engine_order_has_none() {
 }
 
 #[test]
+fn market_at_trigger_conditionals_keep_a_reference_price_and_market_engine_order() {
+    let mut state = two_user_state();
+    let mut engine = engine_order(OrderSide::Buy, Fixed::ZERO, Fixed::from_units(1));
+    engine.live = matchengine_raft::order_book::OrderType::Market;
+    let reference = Fixed::from_units(100);
+    let command = PerpCommand::PlacePerpConditional {
+        order_id: 32,
+        client_key: 32,
+        user: 7,
+        instrument: 1,
+        side: OrderSide::Buy,
+        price: reference,
+        volume: Fixed::from_units(1),
+        leverage: 10,
+        reduce_only: false,
+        trigger_kind: TriggerKind::StopLoss,
+        trigger_price: Fixed::from_units(99),
+        trigger_source: TriggerSource::Mark,
+        engine_order: engine,
+    };
+    let placed = state.apply(&command);
+    assert!(matches!(
+        placed.outcome,
+        PerpOutcome::Conditional {
+            order_id: 32,
+            state: ConditionalState::Pending,
+            ..
+        }
+    ));
+    let view = state.conditional(32).expect("conditional");
+    assert_eq!(
+        view.engine_order.live,
+        matchengine_raft::order_book::OrderType::Market
+    );
+    assert_eq!(view.engine_order.price, Fixed::ZERO);
+    assert_eq!(view.price, reference);
+    let view = crate::types::ConditionalOrderView::from(view);
+    assert_eq!(view.order_type, "market");
+    assert!(matches!(
+        state
+            .apply(&PerpCommand::TriggerPerpConditional {
+                decision_id: 800,
+                order_id: 32,
+                trigger_kind: TriggerKind::StopLoss,
+                position_seq: 0,
+                mark_epoch: 1,
+                mark: Fixed::from_units(100),
+                reason: "mark_trigger".to_string(),
+                evidence: "test".to_string(),
+            })
+            .outcome,
+        PerpOutcome::Triggered { order_id: 32, .. }
+    ));
+    let order = state.order_view(32).expect("triggered order");
+    assert_eq!(order.order.price, reference);
+    assert_eq!(
+        order.order.engine_order.live,
+        matchengine_raft::order_book::OrderType::Market
+    );
+    assert_eq!(order.order.engine_order.price, Fixed::ZERO);
+    state.validate().unwrap();
+}
+
+#[test]
 fn close_only_blocks_risk_increasing_amends_but_allows_reductions() {
     let mut state = two_user_state();
     assert!(
@@ -1331,6 +1395,7 @@ fn canonical(positions: Vec<Position>, mut accounts: Vec<(AccountKey, Buckets)>)
             .collect(),
         orders: Vec::new(),
         client_keys: Vec::new(),
+        client_order_ids: Vec::new(),
         sequence_orders: Vec::new(),
         outbox: Vec::new(),
         seen_transfers: Vec::new(),

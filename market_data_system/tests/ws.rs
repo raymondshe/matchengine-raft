@@ -17,6 +17,7 @@ use matchengine_marketdata::start;
 use matchengine_marketdata::start_with_snapshot_requesters;
 use matchengine_raft::market_data::BboRecord;
 use matchengine_raft::market_data::DepthSnapshotRecord;
+use matchengine_raft::market_data::GapRecord;
 use matchengine_raft::market_data::HEARTBEAT_SUB_SEQ;
 use matchengine_raft::market_data::LevelUpdate;
 use matchengine_raft::market_data::MarketMessage;
@@ -158,6 +159,21 @@ fn bbo(seq: u64) -> MarketMessage {
             ask_volume: fixed("5"),
             mid: Some(fixed("1.0855")),
             spread: Some(fixed("0.001")),
+        }),
+    )
+}
+
+fn gap(seq: u64, dropped: u32) -> MarketMessage {
+    message(
+        STREAM_STATUS,
+        0,
+        seq,
+        0,
+        1_500,
+        MessageBody::Gap(GapRecord {
+            last_good_log_index: seq,
+            last_good_ordinal: 0,
+            dropped,
         }),
     )
 }
@@ -815,6 +831,14 @@ async fn serves_the_test_page_and_info() {
     assert_eq!(0, info["symbols"][0]["symbol_id"]);
     assert_eq!("EUR", info["symbols"][0]["base_asset"]);
     assert_eq!("USD", info["symbols"][0]["quote_asset"]);
+    // #63g canonical identity: `symbol` is the feed key, `apiSymbol` maps to
+    // exchangeInfo, and `symbol_id` stays opaque.
+    assert_eq!("eurusd", info["symbols"][0]["symbol"]);
+    assert_eq!("eurusd", info["symbols"][0]["marketDataSymbol"]);
+    assert_eq!("eurusd", info["symbols"][0]["targetId"]);
+    assert_eq!("EURUSD", info["symbols"][0]["apiSymbol"]);
+    assert!(info["symbols"][0]["priceTick"].is_null());
+    assert!(info["symbols"][0]["priceDecimals"].is_null());
     assert!(
         info["streams"]
             .as_array()
@@ -2676,6 +2700,25 @@ async fn options_mark_and_index_streams_follow_the_pricer() {
     assert_eq!("QQQ", index["s"]);
     assert_eq!("630.12", index["p"]);
 
+    // The rapid fast profile serves optionMarkPrice as well (the combined
+    // /market/stream connection above is the conflated terminal profile).
+    let (mut fast, _) =
+        tokio_tungstenite::connect_async(format!("ws://{}/ws/qqq@optionMarkPrice", running.addr))
+            .await
+            .expect("fast option mark connect");
+    let mut saw_mark = false;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    while tokio::time::Instant::now() < deadline {
+        let frame = next_json(&mut fast).await;
+        if frame["e"] == "optionMarkPrice" {
+            assert_eq!("12", frame["mp"]);
+            assert_eq!("0.5", frame["delta"]);
+            saw_mark = true;
+            break;
+        }
+    }
+    assert!(saw_mark, "fast optionMarkPrice stream did not emit a mark");
+
     running.shutdown().await;
 }
 
@@ -2710,5 +2753,287 @@ async fn option_ticker_tracks_the_rolling_trade_window() {
     assert_eq!("4", frame["v"]);
     assert_eq!("4.34", frame["q"]);
     assert_eq!(1, frame["n"]);
+    running.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn rest_depth_matches_ws_snapshot_and_updates() {
+    let config = Config::for_test("127.0.0.1:0");
+    let (tx, source) = channel_source(32);
+    tx.send(Ok(snapshot(0))).await.unwrap();
+    let running = start_single(config, source).await;
+    wait_ready(&running.addr).await;
+
+    let (mut ws, _) =
+        tokio_tungstenite::connect_async(format!("ws://{}/ws/eurusd@depth@100ms", running.addr))
+            .await
+            .expect("connect");
+    let snapshot = loop {
+        let frame = next_json(&mut ws).await;
+        if frame["e"] == "depthSnapshot" {
+            break frame;
+        }
+    };
+    let (status, body) = http_get(&running.addr, "/api/v3/depth?symbol=eurusd&limit=10").await;
+    assert_eq!(200, status, "{body}");
+    let rest: Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(snapshot["lastUpdateId"], rest["lastUpdateId"], "{rest}");
+    assert_eq!(snapshot["bids"][0][0], rest["bids"][0][0], "{rest}");
+    assert_eq!(snapshot["bids"][0][1], rest["bids"][0][1], "{rest}");
+    assert_eq!(snapshot["asks"][0][0], rest["asks"][0][0], "{rest}");
+    assert_eq!(snapshot["asks"][0][1], rest["asks"][0][1], "{rest}");
+
+    tx.send(Ok(delta(2, "1.084", "3"))).await.unwrap();
+    let update = loop {
+        let frame = next_json(&mut ws).await;
+        if frame["e"] == "depthUpdate" {
+            break frame;
+        }
+    };
+    let (status, body) = http_get(&running.addr, "/fapi/v1/depth?symbol=eurusd&limit=10").await;
+    assert_eq!(200, status, "{body}");
+    let rest: Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(update["u"], rest["lastUpdateId"], "{update} {rest}");
+    assert!(
+        rest["bids"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|level| level[0] == "1.084" && level[1] == "3"),
+        "{rest}"
+    );
+    running.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn fast_profile_delivers_non_conflated_depth_and_trades() {
+    let mut config = Config::for_test("127.0.0.1:0");
+    config.terminal_conflation_ms = 1_000;
+    let (tx, source) = channel_source(32);
+    tx.send(Ok(snapshot(0))).await.unwrap();
+    let running = start_single(config, source).await;
+    wait_ready(&running.addr).await;
+
+    let (mut trades, _) =
+        tokio_tungstenite::connect_async(format!("ws://{}/ws/eurusd@trade", running.addr))
+            .await
+            .expect("fast trade connect");
+    trades
+        .send(Message::text(r#"{"method":"LIST_SUBSCRIPTIONS","id":1}"#))
+        .await
+        .unwrap();
+    assert_eq!(1, wait_result(&mut trades, 1).await["id"]);
+    tx.send(Ok(trade(1))).await.unwrap();
+    tx.send(Ok(trade(2))).await.unwrap();
+    let first = next_json(&mut trades).await;
+    let second = next_json(&mut trades).await;
+    assert_eq!("trade", first["e"]);
+    assert_eq!("trade", second["e"]);
+    assert_eq!(2_000_000_000, first["t"].as_u64().unwrap());
+    assert_eq!(3_000_000_000, second["t"].as_u64().unwrap());
+
+    let (mut depth, _) =
+        tokio_tungstenite::connect_async(format!("ws://{}/ws/eurusd@depth@100ms", running.addr))
+            .await
+            .expect("fast depth connect");
+    assert_eq!("depthSnapshot", next_json(&mut depth).await["e"]);
+    // The feed batches depth into its 100ms publication window; wait for the
+    // first flushed update, then send another and assert the fast client sees
+    // it immediately rather than waiting on the terminal 1s conflation window.
+    tx.send(Ok(delta(3, "1.084", "3"))).await.unwrap();
+    let first = loop {
+        let frame = next_json(&mut depth).await;
+        if frame["e"] == "depthUpdate" {
+            break frame;
+        }
+    };
+    assert_eq!(4, first["u"].as_u64().unwrap());
+    let started = tokio::time::Instant::now();
+    tx.send(Ok(delta(4, "1.083", "2"))).await.unwrap();
+    let second = loop {
+        let frame = next_json(&mut depth).await;
+        if frame["e"] == "depthUpdate" {
+            break frame;
+        }
+    };
+    assert_eq!(5, second["u"].as_u64().unwrap());
+    assert!(
+        started.elapsed() < Duration::from_millis(800),
+        "fast depth update waited on terminal conflation"
+    );
+
+    running.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn gap_notice_resyncs_and_recovers_with_fresh_depth() {
+    let config = Config::for_test("127.0.0.1:0");
+    let spec = config.symbols[0].clone();
+    let (tx, source) = channel_source(64);
+    let (requester, mut requests) = SnapshotRequester::tokio_channel(spec.symbol_id);
+    let running = start_with_snapshot_requesters(
+        config,
+        vec![(spec, source)],
+        std::collections::HashMap::from([("eurusd".to_string(), requester)]),
+    )
+    .await
+    .unwrap();
+    tx.send(Ok(snapshot(0))).await.unwrap();
+    wait_ready(&running.addr).await;
+    while requests.try_recv().is_ok() {}
+
+    let (mut ws, _) =
+        tokio_tungstenite::connect_async(format!("ws://{}/ws/eurusd@depth@100ms", running.addr))
+            .await
+            .expect("connect");
+    assert_eq!("depthSnapshot", next_json(&mut ws).await["e"]);
+    tx.send(Ok(delta(1, "1.084", "3"))).await.unwrap();
+    let update = loop {
+        let frame = next_json(&mut ws).await;
+        if frame["e"] == "depthUpdate" {
+            break frame;
+        }
+    };
+    assert_eq!(2, update["u"].as_u64().unwrap());
+
+    // An injected sequence gap must invalidate the shadow book, broadcast a
+    // resync and ask the source for a fresh snapshot.
+    tx.send(Ok(gap(2, 2))).await.unwrap();
+    let resync = loop {
+        let frame = next_json(&mut ws).await;
+        if frame["e"] == "resync" {
+            break frame;
+        }
+    };
+    assert_eq!("eurusd", resync["s"]);
+    assert_eq!("gap", resync["reason"]);
+    assert_eq!(2, resync["dropped"].as_u64().unwrap());
+    tokio::time::timeout(Duration::from_secs(2), requests.recv())
+        .await
+        .expect("gap must request a fresh snapshot")
+        .expect("snapshot requester open");
+    let (status, body) = http_get(&running.addr, "/api/v3/depth?symbol=eurusd").await;
+    assert_eq!(503, status, "stale REST depth must fail closed: {body}");
+    let (status, body) = http_get(&running.addr, "/fapi/v1/depth?symbol=eurusd").await;
+    assert_eq!(
+        503, status,
+        "stale REST futures depth must fail closed: {body}"
+    );
+
+    tx.send(Ok(snapshot(2))).await.unwrap();
+    wait_ready(&running.addr).await;
+    let mut saw_reset = false;
+    let fresh = loop {
+        let frame = next_json(&mut ws).await;
+        match frame["e"].as_str().unwrap_or_default() {
+            "resync" if frame["reason"] == "reset" => saw_reset = true,
+            "depthSnapshot" => break frame,
+            _ => {}
+        }
+    };
+    assert!(saw_reset, "recovery must announce the reset boundary");
+    assert_eq!(2, fresh["lastUpdateId"].as_u64().unwrap());
+    let (status, body) = http_get(&running.addr, "/api/v3/depth?symbol=eurusd").await;
+    assert_eq!(200, status, "{body}");
+    let rest: Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(2, rest["lastUpdateId"].as_u64().unwrap());
+    assert_eq!("1.085", rest["bids"][0][0]);
+    running.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn all_market_ticker_arrays_and_configured_kline_intervals() {
+    let mut config = Config::for_test("127.0.0.1:0");
+    config.all_market_interval_ms = 50;
+    config.bar_intervals_ms = vec![1_000, 60_000, 300_000, 900_000, 3_600_000];
+    let (tx, source) = channel_source(32);
+    tx.send(Ok(snapshot(0))).await.unwrap();
+    let running = start_single(config, source).await;
+    wait_ready(&running.addr).await;
+    tx.send(Ok(bbo(1))).await.unwrap();
+    tx.send(Ok(trade(2))).await.unwrap();
+    tx.send(Ok(heartbeat(3))).await.unwrap();
+    wait_last_ts(&running.addr, "eurusd", 1_500).await;
+
+    let (_, info) = http_get(&running.addr, "/info").await;
+    let info: Value = serde_json::from_str(&info).unwrap();
+    let streams = info["streams"].as_array().unwrap();
+    for expected in [
+        "kline_5m",
+        "kline_15m",
+        "kline_1h",
+        "!miniTicker@arr",
+        "!ticker@arr",
+    ] {
+        assert!(
+            streams.iter().any(|stream| stream == expected),
+            "missing {expected} in {streams:?}"
+        );
+    }
+    assert!(
+        info["symbols"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|symbol| symbol["symbol"] != "!miniticker" && symbol["symbol"] != "!ticker"),
+        "synthetic all-market owners must not appear as instruments: {info}"
+    );
+
+    // Configured wider intervals are accepted on the WS parser and listed.
+    let (mut kline_ws, _) =
+        tokio_tungstenite::connect_async(format!("ws://{}/ws/eurusd@kline_5m", running.addr))
+            .await
+            .expect("connect 5m kline");
+    kline_ws
+        .send(Message::text(r#"{"method":"LIST_SUBSCRIPTIONS","id":4}"#))
+        .await
+        .unwrap();
+    let listed = wait_result(&mut kline_ws, 4).await;
+    assert_eq!(
+        vec!["eurusd@kline_5m"],
+        listed["result"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|value| value.as_str().unwrap())
+            .collect::<Vec<_>>()
+    );
+
+    let (mut ws, _) = tokio_tungstenite::connect_async(format!("ws://{}/ws", running.addr))
+        .await
+        .expect("connect terminal");
+    ws.send(Message::text(
+        r#"{"method":"SUBSCRIBE","params":["!miniTicker@arr","!ticker@arr"],"id":1}"#,
+    ))
+    .await
+    .unwrap();
+    assert_eq!(1, wait_result(&mut ws, 1).await["id"]);
+
+    let mut saw_mini = false;
+    let mut saw_full = false;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+    while (!saw_mini || !saw_full) && tokio::time::Instant::now() < deadline {
+        let frame = next_json(&mut ws).await;
+        let Some(rows) = frame.as_array() else {
+            continue;
+        };
+        for row in rows {
+            if row["e"] == "24hrMiniTicker" && row["s"] == "eurusd" {
+                assert_eq!("1.085", row["c"]);
+                assert_eq!("4", row["v"]);
+                assert_eq!("4.34", row["q"]);
+                saw_mini = true;
+            }
+            if row["e"] == "24hrTicker" && row["s"] == "eurusd" {
+                assert_eq!("1.085", row["c"]);
+                assert_eq!("1.085", row["b"]);
+                assert_eq!("1.086", row["a"]);
+                assert_eq!("4", row["v"]);
+                saw_full = true;
+            }
+        }
+    }
+    assert!(saw_mini, "did not receive !miniTicker@arr");
+    assert!(saw_full, "did not receive !ticker@arr");
     running.shutdown().await;
 }

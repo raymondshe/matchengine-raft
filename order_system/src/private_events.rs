@@ -6,7 +6,7 @@
 
 use actix_web::HttpRequest;
 use actix_web::HttpResponse;
-use actix_web::get;
+use actix_web::routes;
 use actix_web::web;
 use actix_ws::CloseCode;
 use actix_ws::CloseReason;
@@ -14,7 +14,6 @@ use actix_ws::Message;
 use futures::StreamExt;
 use matchengine_raft::match_result::EventId;
 use serde::Deserialize;
-use serde_json::json;
 
 use crate::event_hub::EventHub;
 use crate::options_private::same_origin;
@@ -38,7 +37,9 @@ pub struct PrivateEventsQuery {
     pub limit: Option<usize>,
 }
 
+#[routes]
 #[get("/demo/api/private/events")]
+#[get("/api/v1/private/events")]
 pub async fn private_events(
     request: HttpRequest,
     body: web::Payload,
@@ -47,15 +48,23 @@ pub async fn private_events(
     query: web::Query<PrivateEventsQuery>,
 ) -> Result<HttpResponse, actix_web::Error> {
     if !same_origin(&request) {
-        return Ok(HttpResponse::Forbidden().json(json!({"error": "cross-origin socket"})));
+        return Ok(crate::error::simple_error_response(
+            actix_web::http::StatusCode::FORBIDDEN,
+            -1000,
+            "forbidden",
+            "cross-origin socket",
+        ));
     }
     let after = match (query.after_log_index, query.after_ordinal) {
         (None, None) => None,
         (Some(log_index), Some(ordinal)) => Some(EventId { log_index, ordinal }),
         _ => {
-            return Ok(HttpResponse::BadRequest().json(json!({
-                "error": "after_log_index and after_ordinal must be provided together"
-            })));
+            return Ok(crate::error::simple_error_response(
+                actix_web::http::StatusCode::BAD_REQUEST,
+                -1100,
+                "bad_request",
+                "after_log_index and after_ordinal must be provided together",
+            ));
         }
     };
     let limit = query
@@ -67,13 +76,20 @@ pub async fn private_events(
     let lease = match limiter.acquire(user_id) {
         Ok(lease) => lease,
         Err(LimitReject::PerUser) => {
-            return Ok(HttpResponse::TooManyRequests()
-                .insert_header(("Retry-After", "1"))
-                .json(json!({"error": "per-user private stream connection limit reached"})));
+            return Ok(crate::error::simple_error_response(
+                actix_web::http::StatusCode::TOO_MANY_REQUESTS,
+                -1003,
+                "admission",
+                "per-user private stream connection limit reached",
+            ));
         }
         Err(LimitReject::Global) => {
-            return Ok(HttpResponse::ServiceUnavailable()
-                .json(json!({"error": "private stream connection limit reached"})));
+            return Ok(crate::error::simple_error_response(
+                actix_web::http::StatusCode::SERVICE_UNAVAILABLE,
+                -1001,
+                "unavailable",
+                "private stream connection limit reached",
+            ));
         }
     };
     let (response, mut session, mut stream) = actix_ws::handle(&request, body)?;

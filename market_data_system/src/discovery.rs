@@ -172,6 +172,20 @@ pub struct RegistrationDoc {
     pub symbol_id: u32,
     pub base_asset: String,
     pub quote_asset: String,
+    /// Canonical BFF target id (`qqq-261225-600-c`) when it differs from the
+    /// feed symbol. Additive (#63g); older registrations omit it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_id: Option<String>,
+    /// Options-ledger contract id. Additive (#63g); `/md/info.symbol_id` stays
+    /// opaque and is never used as the contract id.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub contract_id: Option<u32>,
+    /// Explicit feed/topic symbol alias (`/md/info` `marketDataSymbol`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub market_data_symbol: Option<String>,
+    /// Canonical public API symbol (the exchangeInfo `symbol`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub api_symbol: Option<String>,
     /// Display precision advertised to charting clients; additive and mutable
     /// on the same registration identity. Older registrations omit it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -187,6 +201,9 @@ pub struct RegistrationDoc {
     /// `0.01` for GBP or `1` for an option contract.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub quantity_step: Option<String>,
+    /// Quote/notional display precision. Additive (#63g).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub quote_decimals: Option<u8>,
     pub feed: FeedRegistration,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub engine: Option<EngineRegistration>,
@@ -242,10 +259,15 @@ pub struct RegistrationMeta {
     pub family: String,
     pub product: Product,
     pub transport: FeedTransport,
+    pub target_id: Option<String>,
+    pub contract_id: Option<u32>,
+    pub market_data_symbol: Option<String>,
+    pub api_symbol: Option<String>,
     pub price_decimals: Option<u8>,
     pub price_tick: Option<String>,
     pub quantity_decimals: Option<u8>,
     pub quantity_step: Option<String>,
+    pub quote_decimals: Option<u8>,
     pub contract: Option<ContractRegistration>,
     pub started_at_ms: u64,
 }
@@ -259,10 +281,15 @@ impl From<&RegistrationDoc> for RegistrationMeta {
             family: doc.family.clone(),
             product: doc.product,
             transport: doc.feed.transport,
+            target_id: doc.target_id.clone(),
+            contract_id: doc.contract_id,
+            market_data_symbol: doc.market_data_symbol.clone(),
+            api_symbol: doc.api_symbol.clone(),
             price_decimals: doc.price_decimals,
             price_tick: doc.price_tick.clone(),
             quantity_decimals: doc.quantity_decimals,
             quantity_step: doc.quantity_step.clone(),
+            quote_decimals: doc.quote_decimals,
             contract: doc.contract.clone(),
             started_at_ms: doc.started_at_ms,
         }
@@ -692,12 +719,17 @@ impl DiscoveryState {
                     "family": live.doc.family,
                     "product": live.doc.product,
                     "symbol_id": live.doc.symbol_id,
+                    "target_id": live.doc.target_id.clone().unwrap_or_else(|| live.doc.symbol.clone()),
+                    "contract_id": live.doc.contract_id,
+                    "market_data_symbol": live.doc.market_data_symbol.clone().unwrap_or_else(|| live.doc.symbol.clone()),
+                    "api_symbol": live.doc.api_symbol,
                     "base_asset": live.doc.base_asset,
                     "quote_asset": live.doc.quote_asset,
                     "price_decimals": live.doc.price_decimals,
                     "price_tick": live.doc.price_tick,
                     "quantity_decimals": live.doc.quantity_decimals,
                     "quantity_step": live.doc.quantity_step,
+                    "quote_decimals": live.doc.quote_decimals,
                     "feed": live.doc.feed,
                     "engine": live.doc.engine,
                     "contract": live.doc.contract,
@@ -1054,6 +1086,11 @@ fn validate_registration(
         if parsed <= Fixed::ZERO {
             return Err("quantity_step must be positive".to_string());
         }
+    }
+    if let Some(decimals) = doc.quote_decimals
+        && decimals > 18
+    {
+        return Err("quote_decimals must be between 0 and 18".to_string());
     }
     if !(100..=60_000).contains(&doc.heartbeat_ms) {
         return Err("heartbeat_ms must be between 100 and 60000".to_string());
@@ -2314,10 +2351,15 @@ mod tests {
             symbol_id: 101,
             base_asset: "BTC".to_string(),
             quote_asset: "USDT".to_string(),
+            target_id: Some("btcusdt-261225-100000-c".to_string()),
+            contract_id: Some(185200908),
+            market_data_symbol: Some("btcusdt-261225-100000-c".to_string()),
+            api_symbol: Some("BTC-261225-100000-C".to_string()),
             price_decimals: Some(2),
             price_tick: Some("0.01".to_string()),
             quantity_decimals: Some(1),
             quantity_step: Some("0.1".to_string()),
+            quote_decimals: Some(6),
             feed: FeedRegistration {
                 transport: FeedTransport::Nats,
                 subject_prefix: Some("md.match-eu-1.btc".to_string()),
@@ -2415,6 +2457,10 @@ mod tests {
         bad.quantity_step = Some("not-a-step".to_string());
         assert!(validate(&bad).unwrap_err().contains("quantity_step"));
 
+        let mut bad = doc();
+        bad.quote_decimals = Some(19);
+        assert!(validate(&bad).unwrap_err().contains("quote_decimals"));
+
         let mut good = doc();
         good.price_decimals = Some(5);
         good.price_tick = Some("0.00001".to_string());
@@ -2426,6 +2472,36 @@ mod tests {
         assert_eq!(meta.price_tick.as_deref(), Some("0.00001"));
         assert_eq!(meta.quantity_decimals, Some(2));
         assert_eq!(meta.quantity_step.as_deref(), Some("0.01"));
+        assert_eq!(meta.target_id.as_deref(), Some("btcusdt-261225-100000-c"));
+        assert_eq!(meta.contract_id, Some(185200908));
+        assert_eq!(
+            meta.market_data_symbol.as_deref(),
+            Some("btcusdt-261225-100000-c")
+        );
+        assert_eq!(meta.api_symbol.as_deref(), Some("BTC-261225-100000-C"));
+        assert_eq!(meta.quote_decimals, Some(6));
+
+        // Feed identity fields are additive metadata like precision: a
+        // heartbeat can fill them on the same generation without a restart.
+        let mut identity = doc();
+        identity.target_id = Some("new-target".to_string());
+        identity.contract_id = Some(999);
+        identity.api_symbol = Some("BTC-261225-100000-C".to_string());
+        assert!(same_registration_identity(&good, &identity));
+        assert_eq!(identity.target_id.as_deref(), Some("new-target"));
+    }
+
+    #[test]
+    fn status_json_carries_canonical_feed_identity() {
+        let state = Arc::new(DiscoveryState::new(config(), "test".to_string()));
+        state.insert(doc(), false);
+        let status = state.status_json();
+        let entry = &status["symbols"]["btcusdt-261225-100000-c"];
+        assert_eq!(entry["target_id"], "btcusdt-261225-100000-c");
+        assert_eq!(entry["contract_id"], 185200908);
+        assert_eq!(entry["market_data_symbol"], "btcusdt-261225-100000-c");
+        assert_eq!(entry["api_symbol"], "BTC-261225-100000-C");
+        assert_eq!(entry["quote_decimals"], 6);
     }
 
     #[test]

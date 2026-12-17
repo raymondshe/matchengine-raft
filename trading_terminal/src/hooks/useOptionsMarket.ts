@@ -11,14 +11,14 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { BarStore, type Bar, type BarInterval } from "../lib/bars";
 import { DepthBook, mergeBbo, type Bbo, type BookView } from "../lib/book";
-import { MarketFeed, type FeedStatus } from "../lib/feed";
+import type { FeedStatus } from "../lib/feed";
 import { isTransientFeedError } from "../lib/feedErrors";
+import { formatUtcDateTime, formatUtcTime } from "../lib/time";
 import type { OptionChainRow, OptionContract } from "../lib/options";
 import {
   getOptionDepth,
   getOptionKlines,
   getOptionTrades,
-  loadMarketDataInfo,
   optionFeedIdentity,
   resolveOptionFeedSymbol,
 } from "../lib/optionsMarket";
@@ -31,7 +31,6 @@ const WS_STREAMS = [
   "trade",
   "kline_1s",
   "kline_1m",
-  "status",
 ] as const;
 
 const DEPTH_ROWS = 12;
@@ -71,17 +70,10 @@ function tapeEntry(row: {
   time: number;
   side: "BUY" | "SELL";
 }): TapeEntry {
-  const stamp = new Date(row.time);
   return {
     id: row.id,
-    time: stamp.toLocaleTimeString([], {
-      hour: "2-digit",
-      minute: "2-digit",
-      second: "2-digit",
-      hourCycle: "h23",
-      timeZone: "UTC",
-    }),
-    title: `${stamp.toISOString()} (UTC)`,
+    time: formatUtcTime(row.time),
+    title: formatUtcDateTime(row.time),
     side: row.side,
     price: row.price,
     qty: row.qty,
@@ -199,7 +191,6 @@ export function useOptionsMarket(
   // ---- pick a transport for this contract feed ----
   useEffect(() => {
     let cancelled = false;
-    let feed: MarketFeed | null = null;
     let unsubscribe: (() => void) | null = null;
     let flushTimer: ReturnType<typeof setInterval> | null = null;
     let depthTimer: ReturnType<typeof setInterval> | null = null;
@@ -294,32 +285,6 @@ export function useOptionsMarket(
           barsRef.current.applyServerBar(String(k.i ?? ""), tick);
         }
       }
-    };
-
-    const startWs = (advertised: Set<string>, wsUrl: string, feedSymbol: string) => {
-      sharedRef.current = false;
-      setSource("ws");
-      setStatus("connecting");
-      noteRef.current = `WebSocket ${displaySymbol} · depth 100ms`;
-      feed = new MarketFeed(wsUrl);
-      feed.onStatus((next, detail) => {
-        if (cancelled) return;
-        setStatus(next);
-        if (next === "connected") noteRef.current = `WebSocket ${displaySymbol} · depth 100ms`;
-        else if (next === "closed" || next === "error") {
-          noteRef.current = `WebSocket ${next}${detail ? `: ${detail}` : ""}`;
-        }
-      });
-
-      feed.onFrame(({ data }) => {
-        const frameSymbol = typeof data.s === "string" ? data.s : null;
-        if (frameSymbol && frameSymbol !== feedSymbol) return;
-        handleFrame(data);
-      });
-      const wanted = WS_STREAMS.filter((stream) => !advertised.size || advertised.has(stream));
-      feed.setWanted(wanted.map((stream) => `${feedSymbol}@${stream}`));
-      feed.connect();
-      flushTimer = setInterval(flush, FLUSH_MS);
     };
 
     const startShared = (feedSymbol: string) => {
@@ -425,29 +390,14 @@ export function useOptionsMarket(
     if (sharedSymbol) {
       startShared(sharedSymbol);
     } else if (contractId === 0 || sharedFeed.symbols.length === 0) {
-      // `/md/info` or the contract spec is still loading; this effect reruns
-      // when either lands. Poll the BFF meanwhile instead of opening /mdopt.
+      // The exchangeInfo catalog or contract spec is still loading; this
+      // effect reruns when either lands. Poll the BFF meanwhile.
       startRest();
     } else {
-      (async () => {
-        const probe = await loadMarketDataInfo();
-        if (cancelled) return;
-        const advertised = new Set(probe?.info.streams ?? []);
-        const fallbackSymbol = resolveOptionFeedSymbol(
-          probe?.info.symbols ?? [],
-          identity,
-          feedHint,
-        );
-        // Never open a second global `/md/ws`: the app provider owns that
-        // socket. The dedicated `/mdopt/ws` cell is the only separate public
-        // feed; otherwise use the BFF REST fallback until discovery advertises
-        // the contract on the shared feed.
-        if (probe && fallbackSymbol && probe.wsUrl !== "/md/ws") {
-          startWs(advertised, probe.wsUrl, fallbackSymbol);
-        } else {
-          startRest();
-        }
-      })();
+      // No public feed symbol is advertised for this contract in the
+      // exchangeInfo catalog: use the BFF market-data REST projection rather
+      // than probing a separate `/info` endpoint.
+      startRest();
     }
 
     return () => {
@@ -456,7 +406,6 @@ export function useOptionsMarket(
       if (depthTimer) clearInterval(depthTimer);
       if (tradesTimer) clearInterval(tradesTimer);
       unsubscribe?.();
-      feed?.disconnect();
     };
   }, [
     target,

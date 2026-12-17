@@ -2410,7 +2410,7 @@ function tradingTerminalWebuiUrl(spec) {
 
 // Prefer a TradingTerminal CR's ingress; otherwise derive the shared
 // terminal host from the console host (`console.<domain>` -> `terminal.<domain>`),
-// or the local quickstart port-forward (`127.0.0.1:8099` -> `127.0.0.1:8080`).
+// or the local quickstart ingress front door (`127.0.0.1:8099` -> `127.0.0.1:8080`).
 // Quickstart runs the terminal as the static `quick-terminal` Deployment/Service
 // instead of a TradingTerminal CR, so it still needs a direct WebUI link.
 function tradingTerminalFallbackUrl() {
@@ -2491,7 +2491,7 @@ function renderTradingTerminals() {
         <h3>Shared terminal</h3>
         <p class="muted" style="margin:0 0 8px">No <span class="mono">TradingTerminal</span> objects are registered.
           The quickstart stack serves the terminal from the static <span class="mono">quick-terminal</span>
-          Deployment/Service through the local port-forward.</p>
+          Deployment/Service through the local ingress front door.</p>
         <a class="primary" href="${esc(fallbackUrl)}" target="_blank" rel="noreferrer" title="Open the quickstart trading terminal">Open trading terminal ↗</a>
         <div class="muted mono" style="margin-top:6px">${esc(fallbackUrl)}</div>
       </div>`

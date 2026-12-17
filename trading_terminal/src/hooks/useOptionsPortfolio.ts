@@ -50,6 +50,8 @@ export function useOptionsPortfolio(
   // The overview is ledger-wide. Re-addressing it by another contract in the
   // same underlying must not clear the visible snapshot while the refetch runs.
   const lastLedger = useRef<string | null>(null);
+  const forceTickRef = useRef<((force?: boolean) => Promise<void>) | null>(null);
+  const pendingForce = useRef(false);
 
   // A pushed SNAPSHOT is authoritative and replaces the old REST read.
   useEffect(() => {
@@ -76,10 +78,14 @@ export function useOptionsPortfolio(
       setOverview(null);
     }
     setWarning(null);
+    pendingForce.current = false;
     if (!source) return;
 
     const tick = async (force = false) => {
-      if (busy.current || document.hidden) return;
+      if (busy.current || document.hidden) {
+        if (force) pendingForce.current = true;
+        return;
+      }
       if (!force && connectedRef.current && pushedRef.current) {
         dirty.current = false;
         return;
@@ -105,9 +111,14 @@ export function useOptionsPortfolio(
         }
       } finally {
         busy.current = false;
+        if (!cancelled && pendingForce.current) {
+          pendingForce.current = false;
+          void tick(true);
+        }
       }
     };
 
+    forceTickRef.current = tick;
     const initial = window.setTimeout(() => {
       if (!pushedRef.current) void tick(true);
     }, SOCKET_GRACE_MS);
@@ -124,6 +135,8 @@ export function useOptionsPortfolio(
     }, PRIVATE_REFRESH_INTERVAL_MS);
     return () => {
       cancelled = true;
+      pendingForce.current = false;
+      if (forceTickRef.current === tick) forceTickRef.current = null;
       window.clearTimeout(initial);
       clearInterval(reconcile);
       clearInterval(fallback);
@@ -133,6 +146,9 @@ export function useOptionsPortfolio(
 
   const refresh = useCallback(() => {
     dirty.current = true;
+    // Writes need an authoritative read even while the private socket is
+    // connected, so a sell margin record appears without waiting for a push.
+    void forceTickRef.current?.(true);
   }, []);
 
   return { overview, source, warning, refresh };

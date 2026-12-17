@@ -5,7 +5,7 @@
 current Binance Options API onto the options BFF and market-data service so a client can use the familiar
 `/eapi/v1` REST paths and `/market`, `/public`, `/private` WebSocket streams, while the platform
 keeps its own options ledger, contract-family engines, pricing/risk and leverage extensions.
-Implemented: public `ping`/`time`/`exchangeInfo`/`depth`/`trades`/`klines`/`mark`/`ticker`/`index`/
+Implemented: public `ping`/`time`/`exchangeInfo`/`depth`/`trades`/`historicalTrades`/`klines`/`mark`/`ticker`/`index`/
 `openInterest`/`exerciseHistory` and private `marginAccount`/`account`/`position`/order
 POST-DELETE-GET/`openOrders`/`historyOrders`/`userTrades`/`batchOrders`/`allOpenOrders`/
 `allOpenOrdersByUnderlying`/`commission`/`exerciseRecord`/`bill`/`listenKey`. The
@@ -89,13 +89,31 @@ strike, `C`/`P`). Our internal contract id may be lowercase, e.g. `qqqusd-261225
 layer keeps an explicit mapping:
 
 ```text
-apiSymbol      = QQQ-261225-500-C
-apiUnderlying  = QQQUSD
-right          = CALL | PUT
-strikePrice    = "500"
-expiryDate     = 1798185600000  (ms)
-unit           = 100            (shares per contract)
+apiSymbol       = QQQ-261225-500-C   (symbol in every exchangeInfo document)
+apiUnderlying   = QQQUSD
+right           = CALL | PUT         (side in shared terms metadata)
+strikePrice     = "500"
+expiryDate      = 1798185600000  (ms)
+unit            = 100            (shares per contract)
+multiplier      = "100"
+priceTick       = "0.01"  priceDecimals = 2
+quantityStep    = "1"     quantityDecimals = 0   quoteDecimals = 2
+targetId        = qqq-261225-500-c   (internal BFF target id; never the public symbol)
+contractId      = 1                  (options-ledger contract id)
+marketDataSymbol = qqq-261225-500-c  (the /md/ws feed/topic key)
 ```
+
+The shared metadata names are the same across `/demo/api/backends`, `/demo/api/state`, all three
+`exchangeInfo` documents, the native `/options/v1` responses and market-data `/info`: `symbol`,
+`targetId`, `contractId`, `marketDataSymbol`, `priceDecimals`, `priceTick`, `quantityDecimals`,
+`quantityStep`/`stepSize`, `quoteDecimals` and `tradingStatus`, with option terms
+`underlying`/`underlyingCode`, `expiryDate`, `lastTradeTs`, `settlementTs`, `cutoffTime`,
+`strikePrice`, `side` and `multiplier`. Binance `filters` retain `tickSize`/`stepSize`; native
+`/options/v1/contract` also keeps `qtyStep`/`stepSize`, and `/eapi/v1/exchangeInfo` keeps
+`priceScale`/`quantityScale`. `/demo/api/*` keeps the legacy snake_case precision aliases.
+Market-data `/md/info` entries (service-internal; terminal discovery uses exchangeInfo) are keyed by their feed `symbol` (also `marketDataSymbol`) and publish
+`apiSymbol`, `targetId`, `contractId` and precision/terms so a client can bind the exchange symbol
+to the feed without guessing; `/md/info.symbol_id` is opaque and is **not** the contract id.
 
 QQQ/USD is an ETF/fiat pair: base `QQQ`, quote/settle `USD`, and **100 shares per contract**. API
 `quantity` is contracts; the ledger converts it to `quantity × unit` shares for the engine; `price`
@@ -144,21 +162,29 @@ compatibility surface.
 
 ### 3.3 Errors
 
-Error payload is Binance-shaped:
+Every error is the shared BFF envelope with a Binance numeric `code`, human `msg`, BFF `kind`,
+`retryable`, `retryAfterMs` and `data` (#63i); `429` and `503` responses also carry
+`Retry-After: 1`:
 
 ```json
-{"code": -1121, "msg": "Invalid symbol."}
+{"code": -1121, "msg": "Invalid symbol.", "kind": "invalid_symbol", "retryable": false, "retryAfterMs": null, "data": null}
 ```
 
 Additive `reason` is used for machine-readable margin/risk rejects:
 
 ```json
-{"code": -2010, "msg": "Order rejected: margin risk checkpoint is stale.", "reason": "risk_stale"}
+{"code": -2010, "msg": "Order rejected: margin risk checkpoint is stale.", "kind": "options_stale_risk", "retryable": false, "retryAfterMs": null, "data": null, "reason": "risk_stale"}
 ```
+
+Ambiguous timeouts use `504` / `-1007` / `kind: "timeout"` / `retryable: true` and never report
+`REJECTED`. Native `/demo/api/*` and `/options/v1/*` expose the shared envelope at the top level
+and keep the legacy `error: {kind,message,leader_id,leader_addr,code,msg,retryable,retryAfterMs,data}`
+compatibility object.
 
 | Code | Meaning | HTTP |
 |---:|---|---:|
 | `-1000` | Unknown error | 500 |
+| `-1001` | Service unavailable / dependency timeout | 503 |
 | `-1002` | Unauthorized | 401 |
 | `-1003` | Too many requests | 429 |
 | `-1006` | Unexpected response | 503 |
@@ -190,7 +216,11 @@ Additive `reason` is used for machine-readable margin/risk rejects:
 | `-6073` | Search window restricted | 400 |
 
 Extension reasons on `-2010`: `risk_stale`, `insufficient_margin`, `leverage_exceeds_cap`,
-`close_only`, `position_limit`, `open_interest_limit`, `price_band`, `contract_expired`.
+`close_only`, `position_limit`, `open_interest_limit`, `price_band`, `contract_not_trading`.
+A contract that is not trading (draft/listed/expiry-halted), a close-only/settling/expired
+contract, or a placement after the last-trade cutoff is rejected with `-2010`
+(`reason: "contract_not_trading"` or the applicable margin reason); cancels and reduce-only
+orders still follow the replicated ledger gate.
 
 ---
 
@@ -207,7 +237,15 @@ Extension reasons on `-2010`: `risk_stale`, `insufficient_margin`, `leverage_exc
 - Prices, quantities, margins and Greeks are **decimal strings**; never `f64` on the wire. Fees
   follow Binance's endpoint shape: the order response `fee` is an integer, while `userTrades` and
   `commission` use exact decimal strings.
-- `priceScale` and `quantityScale` tell clients how to display prices/quantities.
+- `priceScale` and `quantityScale` tell clients how to display prices/quantities; the additive
+  `priceDecimals`/`quantityDecimals`/`priceTick`/`quantityStep`/`stepSize`/`quoteDecimals`/
+  `multiplier` fields match the other discovery surfaces, `targetId` is the internal BFF target
+  id, and `marketDataSymbol` is the `/md/ws` feed key (`contractId` is the ledger contract id).
+- `status` is the raw replicated contract status (`PENDING`/`TRADING`/`CLOSE_ONLY`/`EXPIRY_HALT`/
+  `SETTLING`/`SETTLED`/`DELISTED`); the additive `tradingStatus` is the explicit canonical
+  lifecycle (`TRADING`/`CLOSE_ONLY`/`SETTLING`/`EXPIRED`/`HALTED`) combining ledger status, the
+  LiveContract phase and the expiry/cutoff window. `expiryDate`/`lastTradeTs`/`settlementTs` and
+  `cutoffTime` (close-only cutoff = `lastTradeTs - cutoffMs`) are explicit millisecond timestamps.
 - Order `quantity` is contracts; `price` is premium in the quote asset per contract; `unit` is the
   base quantity represented by one contract.
 - Pagination: `startTime`, `endTime`, `limit`, `fromId`, `orderId`; default/max limits follow
@@ -235,7 +273,7 @@ Extension reasons on `-2010`: `risk_stale`, `insufficient_margin`, `leverage_exc
 | `GET /eapi/v1/exchangeInfo` | BFF/options read model | yes | contracts, assets, symbols, filters, margins, rate limits |
 | `GET /eapi/v1/depth` | market-data | yes | `limit` 10/20/50/100/500/1000 |
 | `GET /eapi/v1/trades` | market-data | yes | recent trades; `limit` capped |
-| `GET /eapi/v1/historicalTrades` | — | no | older-trade lookup not implemented |
+| `GET /eapi/v1/historicalTrades` | BFF (engine event window) | yes | `fromId`/`limit`, oldest-first fills (retained window only) |
 | `GET /eapi/v1/klines` | market-data/TDengine | yes | Binance kline arrays; intervals below |
 | `GET /eapi/v1/mark` | market-data/pricer | yes | mark, bid/ask/mark IV, Greeks, limits |
 | `GET /eapi/v1/ticker` | market-data | yes | 24 h rolling ticker |
@@ -270,12 +308,26 @@ Extension reasons on `-2010`: `risk_stale`, `insufficient_margin`, `leverage_exc
       "minMaintenanceMargin": "0.08",
       "priceScale": 2,
       "quantityScale": 0,
+      "priceDecimals": 2,
+      "priceTick": "0.01",
+      "quantityDecimals": 0,
+      "quantityStep": "1",
+      "stepSize": "1",
+      "quoteDecimals": 2,
+      "multiplier": "100",
       "expiryDate": 1798185600000,
+      "lastTradeTs": 1798070400000,
+      "settlementTs": 1798243200000,
+      "cutoffTime": 1797771900000,
       "quoteAsset": "USD",
       "contractType": "ETF_OPTIONS",
       "underlyingType": "ETF",
       "nakedSell": true,
       "status": "TRADING",
+      "tradingStatus": "TRADING",
+      "targetId": "qqq-261225-500-c",
+      "marketDataSymbol": "qqq-261225-500-c",
+      "contractId": 1,
       "filters": [
         {"filterType": "PRICE_FILTER", "minPrice": "0.01", "maxPrice": "10000", "tickSize": "0.01", "minQty": "1", "maxQty": "1000", "stepSize": "1"}
       ]
@@ -291,7 +343,9 @@ Extension reasons on `-2010`: `risk_stale`, `insufficient_margin`, `leverage_exc
   the final stress requirement. The authoritative requirement is the margin quote and
   `/marginAccount`; this is a deliberate deviation because our margin is scenario-based. Clients
   that need exact size must use `/options/v1/margin/quote` or the additive account fields.
-- `status`: `TRADING`, `CLOSE_ONLY`, `EXPIRY_HALT`, `SETTLING`, `SETTLED`, `DELISTED`.
+- `status`: `PENDING`, `TRADING`, `CLOSE_ONLY`, `EXPIRY_HALT`, `SETTLING`, `SETTLED`, `DELISTED`;
+  `tradingStatus` collapses this with the LiveContract phase and cutoffs into
+  `TRADING`/`CLOSE_ONLY`/`SETTLING`/`EXPIRED`/`HALTED`.
 - `nakedSell` reflects whether margin writing is enabled for the contract; cash-secured puts may
   still be allowed.
 - `filters` follow the Binance `PRICE_FILTER` shape; tick/lot are enforced before the ledger
@@ -319,6 +373,11 @@ Extension reasons on `-2010`: `risk_stale`, `insufficient_margin`, `leverage_exc
 
 `side` is `1` for buy, `-1` for sell. `tradeId` is the deterministic public trade id derived from
 `(market_seq, sub_seq)`; it is stable across replicas and replay.
+
+`GET /eapi/v1/historicalTrades?symbol=...&fromId=...&limit=...` returns fills from the retained
+engine event window at or after `fromId` in oldest-first order (same row shape as `/trades`);
+`limit` defaults to 100 and is capped at 1,000. It is the REST snapshot/backfill fallback for the
+public/private options streams.
 
 `GET /eapi/v1/klines?symbol=...&interval=1m&startTime=...&endTime=...&limit=...` returns Binance
 arrays:
@@ -400,12 +459,12 @@ market-data history design applies.
 | `/eapi/v1/order` | DELETE | yes | `CancelOptionIntent` |
 | `/eapi/v1/order` | GET | yes | intent/order projection |
 | `/eapi/v1/openOrders` | GET | yes | open intents/orders |
-| `/eapi/v1/historyOrders` | GET | yes | terminal intents (retention window) |
-| `/eapi/v1/userTrades` | GET | yes | fills/settlements |
-| `/eapi/v1/batchOrders` | POST | yes | max 10 intents |
-| `/eapi/v1/batchOrders` | DELETE | yes | batch cancel |
-| `/eapi/v1/allOpenOrders` | DELETE | yes | cancel by symbol |
-| `/eapi/v1/allOpenOrdersByUnderlying` | DELETE | yes | cancel by underlying |
+| `/eapi/v1/historyOrders` | GET | yes | ledger order history (all lifecycle states in the retention window) |
+| `/eapi/v1/userTrades` | GET | yes | replicated fill records (keyed by `(log_index, ordinal)`), with realized PnL/fees |
+| `/eapi/v1/batchOrders` | POST | yes | up to 100 intents |
+| `/eapi/v1/batchOrders` | DELETE | yes | batch cancel (up to 100) |
+| `/eapi/v1/allOpenOrders` | DELETE | yes | cancel by symbol; `{cancelled,pending,errors}` per-order outcomes |
+| `/eapi/v1/allOpenOrdersByUnderlying` | DELETE | yes | cancel by underlying; `{cancelled,pending,errors}` per-order outcomes |
 | `/eapi/v1/commission` | GET | yes | fee schedule |
 | `/eapi/v1/exerciseRecord` | GET | yes | user exercises |
 | `/eapi/v1/listenKey` | POST/PUT/DELETE | yes | user stream session |
@@ -499,7 +558,8 @@ Additive extension fields: `marginMode`, `leverage`, `initialMargin`, `maintenan
 | `timeInForce` | LIMIT | `GTC`, `IOC`, `FOK`, `GTX` |
 | `reduceOnly` | no | close/reduce only |
 | `postOnly` | no | equivalent to GTX |
-| `newOrderRespType` | no | `ACK` or `RESULT` (default `ACK`) |
+| `newOrderRespType` | no | `ACK`, `RESULT` or `FULL` (default `ACK`) |
+| `waitMs` | no | Optional bounded wait for `RESULT`/`FULL`/cancel (`0..=2000`; default 0 for `ACK`, 1000 ms for `RESULT`/`FULL`) |
 | `newClientOrderId` | no | retry key; `clientOrderId` alias |
 | `isMmp` | no | later (MMP); `-1020` |
 | `selfTradePreventionMode` | no | `NONE`, `EXPIRE_TAKER`, `EXPIRE_MAKER`, `EXPIRE_BOTH` |
@@ -545,19 +605,30 @@ Order flow:
    checkpoint; reject with `-2010` + `reason` if stale/insufficient/over cap.
 3. Write `PlaceOptionIntent` + outbox; return HTTP `200` with the Binance-shaped order,
    `orderId` = ledger intent/order id, `status = NEW`/`ACCEPTED`.
-4. `ACK` returns after the intent is durable. `RESULT` waits for the dispatcher bind and first
-   engine response up to `--order-wait-ms` (default 1000 ms), then returns the current status; a
-   client that gets `NEW` follows the user stream. The native `202` intent-status URL and
-   `intentId` are additive headers/fields for clients that want the internal handoff.
-5. `cancel` writes `CancelOptionIntent`; `DELETE` is idempotent and returns the order projection.
-6. `clientOrderId` duplicates return the existing order; a different intent with the same key is
+4. `ACK` returns after the intent is durable (`PENDING_NEW` until bound). `RESULT`/`FULL` wait for
+   the dispatcher bind and first engine response up to `waitMs` (default 1000 ms, capped at 2 s);
+   if still unresolved after the wait the response is `202` with the explicit pending status.
+   `FULL` includes `fills` rows from engine events (`tradeId`, `price`, `qty`, `commission`,
+   `commissionAsset`, `maker`). The native `202` intent-status URL and `intentId` are additive
+   headers/fields for clients that want the internal handoff.
+5. `cancel` writes `CancelOptionIntent`; `DELETE` waits up to `waitMs` (default 1000 ms, capped at
+   2 s), returns `200` with the terminal projection, `202` with `PENDING_CANCEL` while unresolved,
+   or `409` if the engine rejected the cancel (the order stays open and `cancel_pending` is
+   cleared). `DELETE` is idempotent.
+6. Native `/options/v1/orders/{id}` amend waits up to `wait_ms` (cap 2 s): `200` with `NEW` when
+   the new terms are confirmed, `202` with `PENDING_AMEND` while unresolved, or `409` when the
+   engine rejects the amend and the previous terms remain.
+7. `clientOrderId` duplicates return the existing order; a different intent with the same key is
    rejected.
+8. Lifecycle statuses are explicit: `PENDING_NEW`, `NEW`, `PARTIALLY_FILLED`, `FILLED`,
+   `PENDING_CANCEL`, `PENDING_AMEND`, `CANCELED`, `REJECTED`, `EXPIRED`. Timeouts never report
+   `REJECTED`.
 
 **Deviations:** Binance's current enum is LIMIT-only; `MARKET` is our extension and is implemented
-as an IOC-style order at the price band edge. `leverage`/`marginMode` are extensions. Binance uses
-`ACCEPTED` for open orders in some docs and `NEW` in the SDK example; our API returns `NEW` for a
-durable intent and `ACCEPTED` for a bound engine order, and clients must treat both as open. The
-`RESULT` timeout is bounded instead of unbounded.
+as an IOC-style order at the price band edge. `leverage`/`marginMode` are extensions. Our lifecycle
+uses `PENDING_NEW` for a durable unbound intent and `NEW` for a bound open order (no separate
+`ACCEPTED` state); clients treat both as open/pending. The `RESULT`/`FULL` wait is bounded at 2 s
+instead of unbounded and an unresolved wait returns `202` with the explicit pending status.
 
 ### 6.5 Cancel and query
 
@@ -567,35 +638,49 @@ durable intent and `ACCEPTED` for a bound engine order, and clients must treat b
 - Cancel is idempotent: canceling a terminal order returns its terminal projection or `-2011`
   when the order never existed.
 - `DELETE /eapi/v1/allOpenOrders?symbol=...`
-- `DELETE /eapi/v1/allOpenOrdersByUnderlying?underlying=...`
-- `DELETE /eapi/v1/batchOrders?symbol=...&orderIds=[...]&clientOrderIds=[...]` (max 10)
+- `DELETE /eapi/v1/allOpenOrdersByUnderlying?underlying=...[&group=...&side=...&expiryTs=...]`
+- `DELETE /eapi/v1/batchOrders?symbol=...&orderIds=[...]&clientOrderIds=[...]` (max 100)
 - `GET /eapi/v1/order?symbol=...&orderId=...|origClientOrderId=...`
 - `GET /eapi/v1/openOrders` (optional symbol; status `NEW`/`ACCEPTED`/`PARTIALLY_FILLED`)
-- `GET /eapi/v1/historyOrders` (finished within the retention window; `FILLED`, `CANCELED`,
-  `REJECTED`, `EXPIRED`)
-- `GET /eapi/v1/userTrades` (fills/settlements; 3-month window by default)
+- `GET /eapi/v1/historyOrders` (all user orders on the symbol within the retention window,
+  including open/partially-filled lifecycle states; supports `orderId`, `startTime`, `endTime`
+  and `limit` filters)
+- `GET /eapi/v1/userTrades` (replicated fill-level records per user/contract: each engine fill
+  is stored once per side with `tradeId`/`orderId`/`intentId`/`clientOrderId`, price/quantity,
+  quote notional, signed `fee` + `feeAsset`, `liquidity` (`MAKER`/`TAKER`), `realizedProfit`
+  and replicated fill `time`; supports `orderId`, `fromId` (inclusive trade id floor),
+  `startTime`, `endTime` and `limit`)
 - `GET /eapi/v1/commission` (`underlying`, `makerFee`, `takerFee`)
-- `GET /eapi/v1/exerciseRecord`
-- `GET /eapi/v1/bill` (`asset`, `amount`, `symbol`, `type`, `createDate`)
+- `GET /eapi/v1/exerciseRecord` (one row per replicated `OptionSettlement` across all
+  contracts on the ledger, with the expiry settlement's real timestamp/seq; supports the filters
+  above and cursor pagination)
+- `GET /eapi/v1/bill` (`id`, `recordId`, `asset`, signed `amount`, `symbol`, `type`, `direction`,
+  `createDate`, `updateDate`, `state`, `reason`, `seq`; the BFF reads the ledger-wide transfer
+  table once per user and dedupes by transfer id rather than copying rows per contract target)
 
-`POST /eapi/v1/batchOrders` accepts at most **10** orders. Binance processes them concurrently and
+`POST /eapi/v1/batchOrders` accepts at most **100** orders. Binance processes them concurrently and
 does not guarantee response order; our BFF preserves request order and returns one result per
-order, which is a strict superset for clients that only read the array.
+order, which is a strict superset for clients that only read the array. Mass cancel (`allOpenOrders`,
+`allOpenOrdersByUnderlying`, native `DELETE /options/v1/orders`, `POST /options/v1/orders/cancel-all`)
+is strictly scoped and returns `{cancelled,pending,errors}` arrays of per-order
+`{code,msg,orderId,intentId,clientOrderId,status,engineSequence}` outcomes; it cursor-pages all
+matching open orders, so more than 128 open orders are fully processed without touching another
+symbol or underlying.
 
 Query parameters for the read endpoints:
 
 | Endpoint | Parameters |
 |---|---|
-| `openOrders` | `symbol?`, `orderId?`, `startTime?`, `endTime?`, `recvWindow?` |
-| `historyOrders` | `symbol` (required), `orderId?`, `startTime?`, `endTime?`, `limit?`, `recvWindow?` |
-| `userTrades` | `symbol` (required), `fromId?`, `startTime?`, `endTime?`, `limit?`, `recvWindow?` |
+| `openOrders` | `symbol?`, `orderId?`, `startTime?`, `endTime?`, `recvWindow?` (cursor-walks all matching open orders across contracts; no 128-row truncation) |
+| `historyOrders` | `symbol` (required), `orderId?`, `fromId?` (created-seq floor), `startTime?`, `endTime?`, `limit?` (1..=512), `cursor?`/`before?` (exclusive created-seq), `recvWindow?`; returns `X-Next-Cursor`/`X-Has-More` |
+| `userTrades` | `symbol` (required), `orderId?`, `fromId?` (inclusive trade-id floor), `startTime?`, `endTime?`, `limit?` (1..=1000), `cursor?`/`before?` (exclusive trade-id ceiling), `recvWindow?`; returns `X-Next-Cursor`/`X-Has-More` |
 | `order` GET | `symbol`, `orderId?` or `origClientOrderId?`, `recvWindow?` |
 | `batchOrders` DELETE | `symbol`, `orderIds?`, `clientOrderIds?`, `recvWindow?` |
 | `allOpenOrders` | `symbol`, `recvWindow?` |
 | `allOpenOrdersByUnderlying` | `underlying`, `recvWindow?` |
 | `commission` | `recvWindow?` |
-| `exerciseRecord` | `symbol?`, `startTime?`, `endTime?`, `limit?`, `recvWindow?` |
-| `bill` | `currency` (`USD`), `recordId?`, `startTime?`, `endTime?`, `limit?`, `recvWindow?` |
+| `exerciseRecord` | `symbol?`, `startTime?`, `endTime?`, `fromId?` (settlement seq floor), `cursor?`/`before?` (exclusive seq), `recordId?`, `limit?` (1..=1000), `recvWindow?`; returns `X-Next-Cursor`/`X-Has-More` |
+| `bill` | `currency`/`asset` (e.g. `USD`), `recordId?`, `fromId?` (transfer-id floor), `startTime?`, `endTime?`, `limit?` (1..=1000), opaque `cursor?`/`before?`, `recvWindow?`; returns `X-Next-Cursor`/`X-Has-More` |
 | `position` | `symbol?`, `recvWindow?` |
 | `marginAccount` | `recvWindow?` |
 
@@ -603,10 +688,10 @@ Field subsets returned by the read endpoints:
 
 | Endpoint | Fields |
 |---|---|
-| `userTrades` | `id, tradeId, orderId, symbol, price, quantity, fee, realizedProfit, side, type, liquidity, time, priceScale, quantityScale, optionSide, quoteAsset` |
+| `userTrades` | `id, tradeId, orderId, intentId, clientOrderId, symbol, price, quantity, quoteQty, fee, feeAsset, realizedProfit, side, type, liquidity, time, priceScale, quantityScale, optionSide, quoteAsset` |
 | `commission` | `commissions:[{underlying, makerFee, takerFee}]` |
-| `exerciseRecord` | `id, currency, symbol, exercisePrice, quantity, amount, fee, createDate, priceScale, quantityScale, optionSide, positionSide, quoteAsset` |
-| `bill` | `id, asset, amount, symbol, type, createDate` |
+| `exerciseRecord` | `id, recordId, currency, symbol, exercisePrice, quantity, amount, fee, shortfall, createDate, settlementTs, seq, priceScale, quantityScale, optionSide, positionSide, quoteAsset` |
+| `bill` | `id, recordId, asset, currency, amount, symbol, type, direction, createDate, updateDate, state, reason, seq` |
 
 `fee` is negative for a charge and positive for a rebate. `liquidity` is `MAKER` or `TAKER`.
 `realizedProfit` is the closing PnL for the fill, if any.
@@ -620,15 +705,20 @@ Field subsets returned by the read endpoints:
 `PUT /options/v1/private/listen-key?userId=7` (keepalive)
 `DELETE /options/v1/private/listen-key?listenKey=...` (or `?userId=...`)
 
+Spot and perp expose the same shared key lifecycle on `POST/PUT/DELETE /api/v3/userDataStream`
+and `POST/PUT/DELETE /fapi/v1/listenKey` (`userId`/`listenKey` query, form or JSON parameter).
+
 - `POST` returns `{"listenKey":"..."}`; `PUT`/`DELETE` return `{}` (the native keepalive echoes
   the key).
 - The key is valid for 60 minutes after creation/keepalive.
 - The private WS URL is `/private/stream` with `?listenKey=...` (and the native
-  `/ws/<listenKey>` alias).
-- Expiry sends `{"e":"listenKeyExpired","E":...}` and closes the socket.
-- Keys are stored in the BFF process-local `ListenKeyStore` in the current slice; a single BFF
-  replica is the supported quickstart topology. The shared NATS JetStream KV bucket (so any BFF
-  replica can validate) is the #49c-5 HA follow-up; trading state remains on the ledger.
+  `/ws/<listenKey>` alias), or `/demo/api/private/stream`; the target/product alias selects the
+  options or desk protocol. A shared key validates on every product's socket.
+- Expiry/delete sends `{"e":"listenKeyExpired","E":...,"u":<user>,"reason":...}` and closes the
+  socket; the same revocation hook closes matching desk sockets.
+- Keys live in the shared `ListenKeyStore`: a NATS JetStream KV bucket when `--nats-url` is set
+  (any BFF replica validates and cross-replica deletes publish a revocation notification), with a
+  process-local fallback for a single-replica lab. Trading state remains on the ledger.
 
 ---
 
@@ -805,14 +895,20 @@ duplicate `BALANCE_POSITION_UPDATE`; the native `OVERVIEW_PATCH` is the precise 
 
 ### 8.2 Listen-key lifecycle
 
-1. `POST /eapi/v1/listenKey` creates a key for the authenticated user; one active key per user.
-2. Connect to `/private/stream?listenKey=...` (or `/ws/<listenKey>`).
+1. `POST /eapi/v1/listenKey` (or the spot/perp/native routes, one shared store) creates a key for
+   the authenticated user; one active key per user.
+2. Connect to `/private/stream?listenKey=...` (or `/ws/<listenKey>`, or the unified
+   `/demo/api/private/stream` alias; pass `afterSeq=`/`cursor=` to replay a retained options
+   cursor).
 3. `PUT /eapi/v1/listenKey` every ≤60 min; the key expiry resets.
-4. `DELETE` closes; local sockets get a normal close and the next handshake fails. An expired key
-   receives `listenKeyExpired` and closes.
-5. The BFF maps ledger events to Binance events exactly once per key; a reconnect does not replay
-   old events. The client must call `/openOrders`, `/position`, `/marginAccount` after reconnect to
-   resync.
+4. `DELETE` closes; local options and desk sockets carrying the key receive `listenKeyExpired`
+   and a normal close, and the next handshake fails. An expired key also receives
+   `listenKeyExpired` and closes.
+5. The BFF maps ledger events to Binance events once per key with `seq`/`fid` dedupe. Options
+   reconnects replay a bounded per-user ring strictly after the cursor (512 frames, then
+   `SNAPSHOT`; a cursor outside the ring gets `RESYNC` + `SNAPSHOT`); desk reconnects backfill raw
+   events from `after_log_index`/`after_ordinal` with exact-once semantics. The REST reads remain
+   the authoritative full resync path when a cursor is stale.
 
 ### 8.3 Margin/leverage events
 
@@ -829,14 +925,14 @@ These are not Binance endpoints. They expose the options product without pretend
 
 | Endpoint | Purpose |
 |---|---|
-| `GET /options/v1/chain?symbol=…&limit=…&offset=…&expiry_ts=…&right=…` | bounded chain snapshot: strikes, BBO, last, mark, IV, Greeks, OI, volume |
+| `GET /options/v1/chain?symbol=…&limit=…&offset=…&expiry_ts=…&right=…` | bounded chain snapshot: strikes, BBO, last, mark, IV, Greeks, OI, volume, per-row `tradingStatus`/expiry/cutoff/terms/precision, page `revision`/`updatedSince`, `ETag` and `If-None-Match` → `304` |
 | `GET /options/v1/contract?symbol=…` | contract metadata with internal ids, tick/lot, fees and API symbol mapping |
 | `GET /options/v1/mark?symbol=…` | mark/IV/Greeks/limits plus additive `underlyingPrice`, `underlyingTsMs` and `healthy` |
 | `GET /options/v1/state?symbol=…&user_id=…` | one contract's account/position context (compatibility and focused reads) |
 | `GET /options/v1/overview?user_id=…` | **one ledger-wide snapshot**: account, every position, orders, transfers, settlements and aggregate risk; the terminal uses this instead of a per-target state fan-out |
-| `GET /options/v1/account`, `/positions`, `/margin`, `/settlement` | focused per-user projections |
+| `GET /options/v1/account?user_id=…&underlying=QQQ` / `GET /options/v1/positions?user_id=…&underlying=QQQ` | underlying-wide account/aggregate margin and positions across contracts without selecting a target; `symbol=`/`target=` keeps the focused per-contract projection |
 | `GET /options/v1/margin/quote?symbol=…&user_id=…&side=…&price=…&volume=…&leverage=…&margin_mode=…` | premium/IM/MM, effective leverage, max contracts, required hold and risk epoch |
-| `GET /options/v1/orders?symbol=…&user_id=…&open=…&limit=…` | ledger-wide order history or open orders |
+| `GET /options/v1/orders?user_id=…&open=…&symbol=…&underlying=…&group=…&side=…&expiry_ts=…&limit=…&before=…` | scoped order history or open orders; filters intersect, `limit` 1–512, cursor (`before`/`cursor`) with `X-Options-Next-Before`/`X-Options-Has-More` |
 | `POST /options/v1/orders` | durable `PlaceOptionIntent`; `202` with the intent status URL |
 | `GET /options/v1/orders/{id}?symbol=…` | order/intent state, outbox state and engine sequence |
 | `DELETE /options/v1/orders/{id}?symbol=…` | replicated `CancelOptionIntent`; `202` |
@@ -856,7 +952,10 @@ poll `/options/v1/state`, `/options/v1/orders` or `/options/v1/chain` per second
 All native reads are bounded and paginated; no endpoint clones the full chain or every position.
 The terminal uses the native chain/contract/mark/state/orders/margin-quote reads; exercise history
 and transactions come from `state.settlement` and `state.transfers` until the private user-data
-stream lands.
+stream lands. Order reads are contract-scoped by `symbol`/`target` and family-scoped by
+`underlying`/`group`/`expiry_ts`, with `side` filtering and cursor pagination; `/options/v1/account`
+and `/options/v1/positions` accept `underlying=` alone so expiry-rotation snapshots do not require
+selecting a contract target.
 
 ---
 
@@ -915,15 +1014,26 @@ need leverage/chain/health use the native extensions.
 
 ## 12. Rate limits and admission
 
-- `exchangeInfo.rateLimits` is authoritative. The Options profile is `REQUEST_WEIGHT`
-  2,400/minute; a `429` carries `Retry-After` and the used-weight headers.
+- `exchangeInfo.rateLimits` is authoritative for the Options profile (`REQUEST_WEIGHT`
+  2,400/minute). The BFF's unified per-identity limiter shares the same counters across spot
+  (`/api/v3/*`), perp (`/fapi/v1/*`), options (`/eapi/v1/*`) and public market-data REST: request
+  weight (2,400/min) and order counts (300/10 seconds, 1,200/minute). Every response (success and
+  error) carries `X-MBX-USED-WEIGHT-1M`, `X-MBX-ORDER-COUNT-10S` and `X-MBX-ORDER-COUNT-1M`.
+  The first over-limit request returns `429` (`-1003` weight or `-1015` order count) with
+  `Retry-After: 1` and `retryAfterMs: 1000`; repeated violations while still over limit escalate
+  to `418` with the same envelope/headers. `GET /api/v3/rateLimit/order` and
+  `/fapi/v1/rateLimit/order` expose the current 10-second/1-minute `ORDERS` counts and limits.
 - Per-key/IP weights use the table in §5.5. `ticker` without `symbol` is 40; `depth` depends on
-  `limit`; `openOrders` without `symbol` is 40.
+  `limit`; `openOrders` without `symbol` is 40. Order count covers order-mutating requests
+  (`POST`/`DELETE /eapi/v1/order`, `/eapi/v1/batchOrders`, `/allOpenOrders`,
+  `/allOpenOrdersByUnderlying`) and the equivalent spot/perp routes.
 - Private weights: `marginAccount` 3, `bill` 1, `position` 5, `order` POST 0, `order`
   GET/DELETE 1, `openOrders` 1/40, `historyOrders` 3, `userTrades` 5, `batchOrders` 5,
   `allOpenOrders` 1, `allOpenOrdersByUnderlying` 5, `commission` 5, `exerciseRecord` 5,
   `listenKey` 1.
-- Order rates are enforced per account/underlying; excess returns `-1015`.
+- Order rates are enforced per account/identity; excess returns `429`/`418` with `-1015` and the
+  order-count headers (the limiter counts order-mutating requests rather than decrementing on
+  fills).
 - The BFF admission gate (existing `--max-inflight-writes`) returns `429`/`-1003` before the
   ledger.
 - Public market-data reads are bounded by the existing history query semaphores and response caps.
@@ -937,7 +1047,7 @@ need leverage/chain/health use the native extensions.
 | Schema compatibility | Public/private responses validate against the official Options SDK models (or a pinned JSON schema) |
 | SDK smoke | `binance-sdk-derivatives-trading-options` can call ping/time/exchangeInfo/depth/trades/klines/mark/ticker/index against our test host |
 | Auth vectors | HMAC signature vectors, timestamp/replay, invalid key/signature, RSA/Ed25519 optional |
-| Order lifecycle | LIMIT GTC/IOC/FOK/GTX, cancel, amend (native), partial fill, reduce-only, STP; ACK/RESULT |
+| Order lifecycle | LIMIT GTC/IOC/FOK/GTX, cancel, amend (native), partial fill, reduce-only, STP; ACK/RESULT/FULL with bounded waits |
 | Margin extensions | `leverage`/`marginMode` quote/apply parity; `-2010` reasons; 5×/8× caps |
 | Batch | 1–10 orders, per-item results, no duplicate client keys |
 | User stream | listenKey create/keepalive/expire; order/account/position/Greek/risk events; reconnect resync |
@@ -953,10 +1063,10 @@ need leverage/chain/health use the native extensions.
 
 1. **`MARKET` extension** — keep it on `/eapi` or reserve it for the native endpoint; Binance
    currently exposes LIMIT only.
-2. **`ACCEPTED` vs `NEW`** — confirm the exact current Binance options status vocabulary and pin
-   the compatibility fixtures; our design treats both as open.
-3. **`RESULT` semantics** — bounded wait vs strict engine result; current design returns `NEW` on
-   timeout.
+2. **`ACCEPTED` vs `NEW`** — resolved for this BFF: explicit `PENDING_NEW`/`NEW` lifecycle (both
+   treated as open by clients); pin compatibility fixtures as needed.
+3. **`RESULT` semantics** — bounded wait (2 s cap); unresolved after the wait returns `202` with
+   the explicit pending status, never `REJECTED`.
 4. **Order IDs** — ledger id vs a dedicated int64 BFF order id; engine sequence in an extension.
 5. **Listen key store** — Postgres session table vs signed token vs control-plane store.
 6. **Fixed vs dynamic margin ratios in `exchangeInfo`** — floors vs current effective ratios.

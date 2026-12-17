@@ -31,6 +31,7 @@ use crate::state::CanonicalState;
 use crate::state::CanonicalStateV4;
 use crate::state::CanonicalStateV5;
 use crate::state::CanonicalStateV6;
+use crate::state::CanonicalStateV7;
 use crate::state::LedgerState;
 use crate::types::AccountView;
 use crate::types::LedgerResponse;
@@ -43,10 +44,12 @@ const SNAPSHOT_FILE: &str = "current.snap";
 const SNAPSHOT_MAGIC: &[u8; 8] = b"MRLGSNAP";
 /// v5 adds `OutboxState::Quarantined` and the replicated target close-only
 /// gate. v6 adds the replicated dispatcher outbox leases. v7 adds the
-/// terminal-order retention watermark. v4/v5/v6 bodies use their explicit
+/// terminal-order retention watermark. v8 adds the durable
+/// `order_id -> clientOrderId` mapping. v4/v5/v6/v7 bodies use their explicit
 /// canonical shapes because postcard has no field defaults; the migrations
 /// set the newer fields empty.
-const SNAPSHOT_VERSION: u32 = 7;
+const SNAPSHOT_VERSION: u32 = 8;
+const SNAPSHOT_VERSION_V7: u32 = 7;
 const SNAPSHOT_VERSION_V6: u32 = 6;
 const SNAPSHOT_VERSION_V5: u32 = 5;
 const SNAPSHOT_VERSION_V4: u32 = 4;
@@ -82,6 +85,13 @@ pub struct LedgerStateMachine {
 struct SnapshotFile<C: RaftTypeConfig> {
     meta: SnapshotMetaOf<C>,
     state: CanonicalState,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(bound = "")]
+struct SnapshotFileV7<C: RaftTypeConfig> {
+    meta: SnapshotMetaOf<C>,
+    state: CanonicalStateV7,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -539,6 +549,7 @@ fn read_snapshot<C: RaftTypeConfig>(dir: &Path) -> io::Result<Option<SnapshotRec
             .expect("slice length checked"),
     );
     if version != SNAPSHOT_VERSION
+        && version != SNAPSHOT_VERSION_V7
         && version != SNAPSHOT_VERSION_V6
         && version != SNAPSHOT_VERSION_V5
         && version != SNAPSHOT_VERSION_V4
@@ -565,6 +576,13 @@ fn read_snapshot<C: RaftTypeConfig>(dir: &Path) -> io::Result<Option<SnapshotRec
 
     let (meta, state) = if version == SNAPSHOT_VERSION_V4 {
         let payload: SnapshotFileV4<C> = postcard::from_bytes(body)
+            .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
+        (
+            payload.meta,
+            LedgerState::from_canonical(payload.state.into()),
+        )
+    } else if version == SNAPSHOT_VERSION_V7 {
+        let payload: SnapshotFileV7<C> = postcard::from_bytes(body)
             .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
         (
             payload.meta,
@@ -640,6 +658,59 @@ mod tests {
             last_log_id: None,
             last_membership: StoredMembership::default(),
         }
+    }
+
+    #[test]
+    fn v8_snapshot_preserves_client_order_ids() {
+        let mut state = LedgerState::default();
+        let mut order = Order::new(
+            OrderSide::Buy,
+            Fixed::from_units(100),
+            Fixed::from_units(1),
+            0,
+        );
+        order.symbol_id = 1;
+        assert!(
+            state
+                .apply(&LedgerCommand::Deposit {
+                    user: 7,
+                    asset: 2,
+                    amount: Fixed::from_units(1_000),
+                    external_ref: 1,
+                })
+                .is_ok()
+        );
+        assert!(
+            state
+                .apply(&LedgerCommand::PlaceIntentWithClientOrderId {
+                    order_id: 10,
+                    client_key: 11,
+                    user: 7,
+                    target: 1,
+                    side: crate::types::OrderSide::Buy,
+                    base_asset: 1,
+                    quote_asset: 2,
+                    price: Fixed::from_units(100),
+                    volume: Fixed::from_units(1),
+                    hold_id: 12,
+                    hold_asset: 2,
+                    hold_amount: Fixed::from_units(100),
+                    client_order_id: "spot-client-1".to_string(),
+                    engine_order: order,
+                })
+                .is_ok()
+        );
+        assert_eq!(
+            state.order_view(10).unwrap().client_order_id.as_deref(),
+            Some("spot-client-1")
+        );
+        let body = encode_snapshot(&meta(), &state).unwrap();
+        let loaded = decode_snapshot::<LedgerTypeConfig>(&body).unwrap();
+        assert_eq!(
+            loaded.order_view(10).unwrap().client_order_id.as_deref(),
+            Some("spot-client-1")
+        );
+        loaded.validate().unwrap();
     }
 
     #[test]

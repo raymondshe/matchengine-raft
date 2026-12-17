@@ -8,7 +8,8 @@ const STORAGE_KEY = "matchengine-terminal-starred";
  *  confirmation instead of pretending to check the GitHub account. */
 export function hasStarred(): boolean {
   try {
-    return window.localStorage.getItem(STORAGE_KEY) === "1";
+    const value = window.localStorage.getItem(STORAGE_KEY);
+    return value === "1" || value === "skip";
   } catch {
     return false;
   }
@@ -23,7 +24,23 @@ export function rememberStarred(): void {
   }
 }
 
-export function StarGate({ onConfirm }: { onConfirm: () => void }) {
+/** A persisted Skip acknowledgement keeps the optional star prompt
+ *  non-blocking on later visits. */
+export function rememberSkipped(): void {
+  try {
+    window.localStorage.setItem(STORAGE_KEY, "skip");
+  } catch {
+    // Storage unavailable: continue for this page load only.
+  }
+}
+
+export function StarGate({
+  onConfirm,
+  onSkip,
+}: {
+  onConfirm: () => void;
+  onSkip?: () => void;
+}) {
   const dialogRef = useRef<HTMLDialogElement>(null);
   const [opened, setOpened] = useState(false);
 
@@ -75,8 +92,14 @@ export function StarGate({ onConfirm }: { onConfirm: () => void }) {
         >
           I've starred it
         </button>
+        {onSkip ? (
+          <button type="button" className="star-gate-skip" onClick={onSkip}>
+            Skip for now — continue to demo
+          </button>
+        ) : null}
         <p className="star-gate-footnote">
-          The terminal stays locked until you open GitHub and confirm the star.
+          Optional: starring supports the project, but you can continue to the demo without
+          opening GitHub.
         </p>
       </div>
     </dialog>

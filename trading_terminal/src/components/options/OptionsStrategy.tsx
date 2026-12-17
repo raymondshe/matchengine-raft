@@ -305,6 +305,7 @@ export function OptionsStrategy({
                       </td>
                       <td>
                         <select
+                          aria-label="Leg side"
                           value={leg.side}
                           onChange={(event) =>
                             updateLeg(index, { side: event.target.value as OptionSide })
@@ -316,6 +317,7 @@ export function OptionsStrategy({
                       </td>
                       <td>
                         <input
+                          aria-label="Leg quantity"
                           className="strategy-qty"
                           value={leg.quantity}
                           inputMode="decimal"

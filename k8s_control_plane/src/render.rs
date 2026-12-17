@@ -504,12 +504,17 @@ fn market_data_registrations(catalog: &Catalog, ctx: &Ctx<'_>) -> Vec<Value> {
                 "product": product.as_str(),
                 "symbol": symbol.name,
                 "symbol_id": symbol.spec.symbol_id,
+                // Canonical feed/API identity metadata (#63g).
+                "target_id": symbol.name,
+                "market_data_symbol": symbol.name,
+                "api_symbol": symbol.name.to_ascii_uppercase(),
                 "base_asset": symbol.spec.base.code,
                 "quote_asset": symbol.spec.quote.code,
                 "price_decimals": symbol.spec.price_decimals,
                 "price_tick": symbol.spec.price_tick,
                 "quantity_decimals": crate::validate::decimal_places(&symbol.spec.base_lot).unwrap_or(0),
                 "quantity_step": symbol.spec.base_lot,
+                "quote_decimals": symbol.spec.quote.decimals,
                 "feed": feed_spec,
                 "engine": {
                     "engine_id": deployment.name,
@@ -2812,6 +2817,10 @@ struct OrderSystemTargetResolved {
     options_expiry_ts: Option<u64>,
     options_strike: Option<String>,
     options_right: Option<String>,
+    options_multiplier: Option<String>,
+    options_last_trade_ts: Option<u64>,
+    options_settlement_ts: Option<u64>,
+    options_cutoff_time: Option<u64>,
     /// Symbol-level accuracy configuration from the LiveContract billboard
     /// (falling back to the source TradingSymbol/OptionSeries spec).
     price_decimals: Option<u8>,
@@ -2930,6 +2939,18 @@ fn order_system_target_value(target: &OrderSystemTargetResolved) -> Value {
     }
     if let Some(right) = &target.options_right {
         entry["optionsRight"] = json!(right);
+    }
+    if let Some(multiplier) = &target.options_multiplier {
+        entry["optionsMultiplier"] = json!(multiplier);
+    }
+    if let Some(ts) = target.options_last_trade_ts {
+        entry["optionsLastTradeTs"] = json!(ts);
+    }
+    if let Some(ts) = target.options_settlement_ts {
+        entry["optionsSettlementTs"] = json!(ts);
+    }
+    if let Some(ts) = target.options_cutoff_time {
+        entry["optionsCutoffTime"] = json!(ts);
     }
     if let Some(decimals) = target.price_decimals {
         entry["priceDecimals"] = json!(decimals);
@@ -3177,6 +3198,15 @@ fn order_system_options_targets(
                 options_expiry_ts: Some(expiry.spec.expiry_ts),
                 options_strike: Some(series.spec.strike.clone()),
                 options_right: Some(series.spec.right.clone()),
+                options_multiplier: Some(series.spec.multiplier.clone()),
+                options_last_trade_ts: Some(expiry.spec.last_trade_ts),
+                options_settlement_ts: Some(expiry.spec.settlement_ts),
+                options_cutoff_time: Some(
+                    expiry
+                        .spec
+                        .last_trade_ts
+                        .saturating_sub(expiry.spec.cutoff_ms),
+                ),
                 price_decimals: live
                     .and_then(|live| live.spec.terms.price_decimals)
                     .or_else(|| crate::validate::decimal_places(&series.spec.price_tick)),
@@ -3994,6 +4024,10 @@ pub fn render_order_system_with_live(
             options_expiry_ts: None,
             options_strike: None,
             options_right: None,
+            options_multiplier: None,
+            options_last_trade_ts: None,
+            options_settlement_ts: None,
+            options_cutoff_time: None,
         });
     }
     if system.spec.require_ledger
@@ -6597,12 +6631,25 @@ fn option_ledger_registrations(ctx: &OptionLedgerCtx<'_>) -> Vec<Value> {
                     "product": "option",
                     "symbol": contract.series.spec.symbol,
                     "symbol_id": contract.symbol_id,
+                    // Canonical feed/API identity metadata (#63g): the BFF
+                    // target id and contract id differ from the opaque
+                    // `symbol_id`, and `api_symbol` matches exchangeInfo.
+                    "target_id": contract.series.spec.symbol,
+                    "contract_id": contract.binding.contract,
+                    "market_data_symbol": contract.series.spec.symbol,
+                    "api_symbol": crate::model::option_display_symbol(
+                        &contract.underlying.spec.code,
+                        contract.expiry.spec.expiry_ts,
+                        &contract.series.spec.strike,
+                        right,
+                    ),
                     "base_asset": contract.underlying.spec.code,
                     "quote_asset": contract.underlying.spec.quote,
                     "price_decimals": crate::validate::decimal_places(&contract.series.spec.price_tick).unwrap_or(0),
                     "price_tick": contract.series.spec.price_tick,
                     "quantity_decimals": crate::validate::decimal_places(&contract.series.spec.qty_step).unwrap_or(0),
                     "quantity_step": contract.series.spec.qty_step,
+                    "quote_decimals": 2,
                     "feed": feed_spec,
                     "engine": {
                         "engine_id": format!("{}-{}", contract.engine_name, contract.engine_id),
@@ -8862,6 +8909,33 @@ mod tests {
             .find(|entry| entry["name"] == "MATCHENGINE_HTTP_WRITES")
             .expect("http write guard");
         assert_eq!(guard["value"], "0");
+    }
+
+    #[test]
+    fn market_data_registrations_publish_canonical_identity_and_precision() {
+        let mut catalog = demo_catalog();
+        demo_nats_groups_service(
+            &mut catalog,
+            "fx-marketdata",
+            &[("fx-a", "eurusd"), ("fx-b", "gbpusd")],
+        );
+        let objects = render_shard(&catalog, "fx-eu-01", &RenderOptions::default()).unwrap();
+        let registrations: Vec<&Value> = objects
+            .iter()
+            .filter(|object| object["kind"] == "MarketDataRegistration")
+            .collect();
+        assert!(!registrations.is_empty());
+        for registration in registrations {
+            let spec = &registration["spec"];
+            let symbol = spec["symbol"].as_str().unwrap();
+            assert_eq!(spec["target_id"], symbol);
+            assert_eq!(spec["market_data_symbol"], symbol);
+            assert_eq!(spec["api_symbol"], symbol.to_ascii_uppercase());
+            let configured = catalog.symbols.get(symbol).expect("configured symbol");
+            assert_eq!(spec["price_tick"], configured.spec.price_tick);
+            assert_eq!(spec["quantity_step"], configured.spec.base_lot);
+            assert_eq!(spec["quote_decimals"], configured.spec.quote.decimals);
+        }
     }
 
     #[test]
@@ -11650,7 +11724,21 @@ mod tests {
         assert!(symbols.contains("qqq-options"));
         assert!(symbols.contains("qqq-options-450c"));
         for registration in &registrations {
-            assert_eq!("option", registration["spec"]["product"]);
+            let spec = &registration["spec"];
+            assert_eq!("option", spec["product"]);
+            let symbol = spec["symbol"].as_str().unwrap();
+            assert_eq!(spec["target_id"], symbol);
+            assert_eq!(spec["market_data_symbol"], symbol);
+            assert!(spec["contract_id"].as_u64().is_some());
+            let api_symbol = spec["api_symbol"].as_str().unwrap();
+            assert!(api_symbol.starts_with("QQQ-"), "{api_symbol}");
+            assert!(
+                api_symbol.ends_with("-C") || api_symbol.ends_with("-P"),
+                "{api_symbol}"
+            );
+            assert_eq!(2, spec["quote_decimals"]);
+            assert!(spec["price_tick"].is_string());
+            assert!(spec["quantity_step"].is_string());
             assert!(
                 registration["spec"]["engine"]["http_addr"]
                     .as_str()
@@ -11783,6 +11871,13 @@ mod tests {
             rows.iter()
                 .all(|row| row["optionsTarget"].as_u64().is_some())
         );
+        // #63g/#63h BFF target catalog carries multiplier and expiry/cutoff terms.
+        for row in rows {
+            assert!(row["optionsMultiplier"].is_string(), "{row}");
+            assert!(row["optionsLastTradeTs"].is_u64(), "{row}");
+            assert!(row["optionsSettlementTs"].is_u64(), "{row}");
+            assert!(row["optionsCutoffTime"].is_u64(), "{row}");
+        }
         let deployment = orders
             .iter()
             .find(|object| {

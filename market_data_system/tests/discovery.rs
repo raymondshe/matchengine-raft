@@ -102,12 +102,16 @@ fn registration(symbol: &str, symbol_id: u32, registration_id: &str) -> Value {
         "product": "spot",
         "symbol": symbol,
         "symbol_id": symbol_id,
+        "target_id": format!("{symbol}-target"),
+        "market_data_symbol": symbol,
+        "api_symbol": symbol.to_ascii_uppercase(),
         "base_asset": "DYN",
         "quote_asset": "USD",
         "price_decimals": 5,
         "price_tick": "0.00001",
         "quantity_decimals": 2,
         "quantity_step": "0.01",
+        "quote_decimals": 6,
         "feed": {
             "transport": "nats",
             "subject_prefix": "md.test.dyn",
@@ -353,10 +357,33 @@ async fn discovery_state_snapshot_preloads_before_the_transport_reconnects() {
         .iter()
         .find(|entry| entry["symbol"] == SYMBOL)
         .unwrap();
+    // #63g: canonical feed identity/precision metadata alongside the legacy
+    // snake_case fields; `symbol` stays the WS topic key and `apiSymbol` maps
+    // to exchangeInfo.
+    assert_eq!(entry["symbol"], SYMBOL);
+    assert_eq!(entry["marketDataSymbol"], SYMBOL);
+    assert_eq!(entry["targetId"], format!("{SYMBOL}-target"));
+    assert_eq!(entry["apiSymbol"], SYMBOL.to_ascii_uppercase());
+    assert!(entry["contractId"].is_null());
+    assert_eq!(entry["priceDecimals"], 5);
+    assert_eq!(entry["priceTick"], "0.00001");
+    assert_eq!(entry["quantityDecimals"], 2);
+    assert_eq!(entry["quantityStep"], "0.01");
+    assert_eq!(entry["quoteDecimals"], 6);
     assert_eq!(entry["price_decimals"], 5);
     assert_eq!(entry["price_tick"], "0.00001");
     assert_eq!(entry["quantity_decimals"], 2);
     assert_eq!(entry["quantity_step"], "0.01");
+    assert_eq!(entry["quote_decimals"], 6);
+    assert_eq!(
+        entry["registration"]["api_symbol"],
+        SYMBOL.to_ascii_uppercase()
+    );
+    assert_eq!(
+        entry["registration"]["target_id"],
+        format!("{SYMBOL}-target")
+    );
+    assert_eq!(entry["registration"]["quote_decimals"], 6);
     let tx = factory.sender(SYMBOL);
     tx.send(Ok(snapshot())).await.unwrap();
     tx.send(Ok(heartbeat(2))).await.unwrap();

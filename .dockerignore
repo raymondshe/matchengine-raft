@@ -2,3 +2,5 @@
 **/.git
 **/*.log
 **/.archify
+**/node_modules
+**/dist

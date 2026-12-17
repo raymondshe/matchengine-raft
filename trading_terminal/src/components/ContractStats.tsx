@@ -10,7 +10,8 @@ import { formatAmount } from "../lib/format";
 import { formatSymbolPrice, type SymbolDisplay } from "../lib/symbolFormat";
 
 function fundingPercent(rate: string | undefined): string {
-  const value = Number(rate ?? 0);
+  if (rate === undefined || rate === null || rate === "") return "—";
+  const value = Number(rate);
   if (!Number.isFinite(value)) return "—";
   return `${(value * 100).toFixed(4)}%`;
 }
@@ -36,7 +37,7 @@ function compact(value: number | null): string {
   if (magnitude >= 1_000_000_000) return `${(value / 1_000_000_000).toFixed(2)}B`;
   if (magnitude >= 1_000_000) return `${(value / 1_000_000).toFixed(2)}M`;
   if (magnitude >= 1_000) return `${(value / 1_000).toFixed(2)}K`;
-  return value.toLocaleString(undefined, { maximumFractionDigits: 2 });
+  return value.toLocaleString("en-US", { maximumFractionDigits: 2 });
 }
 
 function signedPercent(value: number | null): string {
@@ -48,9 +49,11 @@ function signedPercent(value: number | null): string {
 export function ContractStats({
   openInterest,
   display,
+  debug = false,
 }: {
   openInterest?: string | null;
   display: SymbolDisplay;
+  debug?: boolean;
 }) {
   const { markPrice, symbol } = useMarketFeed();
   const day = use24hStats(symbol);
@@ -63,7 +66,7 @@ export function ContractStats({
 
   const mark = markPrice?.p;
   const index = markPrice?.i;
-  const rate = Number(markPrice?.r ?? 0);
+  const rate = markPrice?.r !== undefined && markPrice.r !== "" ? Number(markPrice.r) : Number.NaN;
   const healthy = markPrice ? markPrice.healthy !== false : false;
   const sources = markPrice?.sources ?? [];
   const age = markPrice?.E ? Math.max(0, now - markPrice.E) : null;
@@ -122,7 +125,13 @@ export function ContractStats({
       </div>
       <span
         className={`chip contract-health ${markPrice ? (healthy ? "good" : "warn") : "warn"}`}
-        title={sources.length ? `index sources: ${sources.join(" · ")}` : "waiting for the mark stream"}
+        title={
+          debug
+            ? sources.length
+              ? `index sources: ${sources.join(" · ")}`
+              : "waiting for the mark stream"
+            : undefined
+        }
       >
         <span className={`dot ${markPrice ? (healthy ? "good" : "warn") : "warn"}`} />
         {markPrice

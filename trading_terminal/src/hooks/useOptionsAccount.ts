@@ -31,22 +31,36 @@ export function useOptionsAccount(target: DeskTarget | null): OptionsAccountStat
     if (!target) return;
 
     let cancelled = false;
-    getOptionContract(target.id)
-      .then((next) => {
-        if (cancelled || request !== generation.current) return;
-        setContract(next);
-        setLoading(false);
-      })
-      .catch((error) => {
-        if (cancelled || request !== generation.current) return;
-        if (!isTransientFeedError(error)) {
-          setWarning(error instanceof Error ? error.message : String(error));
-        }
-        setLoading(false);
-      });
+    let retry: ReturnType<typeof setTimeout> | undefined;
+    let attempts = 0;
+    const load = () => {
+      getOptionContract(target.id)
+        .then((next) => {
+          if (cancelled || request !== generation.current) return;
+          setContract(next);
+          setWarning(null);
+          setLoading(false);
+        })
+        .catch((error) => {
+          if (cancelled || request !== generation.current) return;
+          if (!isTransientFeedError(error)) {
+            setWarning(error instanceof Error ? error.message : String(error));
+          }
+          setLoading(false);
+          // A transient chain/contract 503 should self-heal without a reload;
+          // keep retrying with a capped backoff until the service recovers.
+          if (isTransientFeedError(error)) {
+            const wait = Math.min(5_000, 500 * 2 ** Math.min(attempts, 4));
+            attempts += 1;
+            retry = setTimeout(load, wait);
+          }
+        });
+    };
+    load();
 
     return () => {
       cancelled = true;
+      if (retry !== undefined) clearTimeout(retry);
     };
   }, [target, revision]);
 

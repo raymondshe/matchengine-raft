@@ -530,6 +530,46 @@ impl PerpLedgerClient {
         decode_value(&response.payload).map_err(ClientError::Wire)
     }
 
+    pub async fn order_by_client_key(
+        &self,
+        user: u64,
+        client_key: u128,
+    ) -> Result<Option<OrderView>, ClientError> {
+        let value = self
+            .read_json(&format!("order_by_client_key:{user}:{client_key}"))
+            .await?;
+        if value.is_null() {
+            return Ok(None);
+        }
+        let json: crate::types::OrderViewJson = serde_json::from_value(value)
+            .map_err(|error| ClientError::Decode(error.to_string()))?;
+        OrderView::try_from(json)
+            .map(Some)
+            .map_err(ClientError::Decode)
+    }
+
+    /// Newest-first retained order history for one user.
+    pub async fn orders_for_user(
+        &self,
+        user: u64,
+        before_seq: u64,
+        limit: usize,
+    ) -> Result<Vec<OrderView>, ClientError> {
+        let limit = limit.clamp(1, 1_000);
+        let key = if before_seq == u64::MAX {
+            format!("orders:{user}:{limit}")
+        } else {
+            format!("orders_before:{user}:{before_seq}:{limit}")
+        };
+        let value = self.read_json(&key).await?;
+        let rows: Vec<crate::types::OrderViewJson> = serde_json::from_value(value)
+            .map_err(|error| ClientError::Decode(error.to_string()))?;
+        rows.into_iter()
+            .map(OrderView::try_from)
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(ClientError::Decode)
+    }
+
     pub async fn pending_outbox(&self, limit: usize) -> Result<Vec<OutboxRecord>, ClientError> {
         let response = self
             .with_leader(|mut client| {

@@ -43,7 +43,7 @@ function spotOrNull(value: number | null): number | null {
 }
 
 function strikeLabel(value: number): string {
-  return value.toLocaleString(undefined, { maximumFractionDigits: 2 });
+  return value.toLocaleString("en-US", { maximumFractionDigits: 2 });
 }
 
 function SurfaceHeader({

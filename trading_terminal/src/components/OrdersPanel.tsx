@@ -6,10 +6,16 @@
 
 import { useEffect, useMemo, useRef, useState } from "react";
 import { newClientId } from "../lib/desk";
+import { humanizeDeskError } from "../lib/deskErrors";
+import { isMultipleOfStep } from "../lib/decimal";
+import { perpPriceBandError } from "../lib/orderValidation";
+import { tpSlPrice, type TpSlTriggerKind } from "../lib/positionTpsl";
+import type { PendingDeskOrder } from "../lib/orderTracking";
+import { DeskHistoryPanel } from "./DeskHistoryPanel";
 import type { DeskSnapshot } from "../hooks/useDesk";
 import type {
   DeskConditionalOrder,
-  DeskEvent,
+  DeskConditionalResult,
   DeskOrderEntry,
   DeskPerpPosition,
 } from "../lib/types";
@@ -23,9 +29,30 @@ import {
   type SymbolDisplay,
 } from "../lib/symbolFormat";
 
-type Tab = "orders" | "stops" | "positions" | "conditional" | "fills";
+type Tab = "orders" | "stops" | "positions" | "conditional" | "history";
 
-export function OrdersPanel({ desk }: { desk: DeskSnapshot }) {
+const OCO_STORAGE_KEY = "matchengine-terminal-oco-pairs";
+
+function readOcoPairs(): Record<string, string> {
+  try {
+    const raw = window.localStorage.getItem(OCO_STORAGE_KEY);
+    const parsed = raw ? JSON.parse(raw) : {};
+    return parsed && typeof parsed === "object" ? (parsed as Record<string, string>) : {};
+  } catch {
+    return {};
+  }
+}
+
+function writeOcoPairs(pairs: Record<string, string>): void {
+  try {
+    window.localStorage.setItem(OCO_STORAGE_KEY, JSON.stringify(pairs));
+  } catch {
+    // local UX hint only; OCO creation still works without persistence
+  }
+}
+
+export function OrdersPanel({ desk, userId }: { desk: DeskSnapshot; userId: number }) {
+  const { symbol } = useMarketFeed();
   const [tab, setTab] = useState<Tab>("orders");
   const [amendEntry, setAmendEntry] = useState<DeskOrderEntry | null>(null);
   const state = desk.state;
@@ -35,18 +62,127 @@ export function OrdersPanel({ desk }: { desk: DeskSnapshot }) {
   const positions = (desk.positions ?? []).filter((entry) => Number(entry.position.size) !== 0);
   const conditionals = desk.conditionals;
   const [tpSl, setTpSl] = useState<DeskPerpPosition | null>(null);
+  const [ocoPairs, setOcoPairs] = useState<Record<string, string>>(readOcoPairs);
   const display = useMemo(() => displayForConfig(state?.symbol.config ?? null), [state?.symbol.config]);
   const panelRef = useRef<HTMLDivElement | null>(null);
   useEffect(() => {
     if (tpSl) panelRef.current?.scrollTo({ top: 0, left: 0 });
   }, [tpSl]);
 
+  const ocoKey = (id: string) => `${symbol ?? ""}:${id}`;
+  const rememberOcoPair = (left: string, right: string) => {
+    setOcoPairs((current) => {
+      const next = { ...current, [ocoKey(left)]: right, [ocoKey(right)]: left };
+      writeOcoPairs(next);
+      return next;
+    });
+  };
+  const ocoPartner = (id: string): string | null => ocoPairs[ocoKey(id)] ?? null;
+  const cancelConditional = async (entry: DeskConditionalOrder) => {
+    await desk.cancelConditional(entry);
+    const partner = ocoPartner(entry.id);
+    if (partner) {
+      const partnerEntry = conditionals.find((row) => row.id === partner);
+      if (partnerEntry?.state === "pending") {
+        await desk.cancelConditional(partnerEntry).catch(() => undefined);
+      }
+      setOcoPairs((current) => {
+        const next = { ...current };
+        delete next[ocoKey(entry.id)];
+        delete next[ocoKey(partner)];
+        writeOcoPairs(next);
+        return next;
+      });
+    }
+  };
+  const replaceConditional = async (
+    entry: DeskConditionalOrder,
+    updates: { triggerPrice: string; price: string; volume: string },
+  ) => {
+    if (!updates.triggerPrice || !updates.volume) {
+      throw new Error("Trigger price and volume are required.");
+    }
+    if (updates.triggerPrice && display.priceTick && !isMultipleOfStep(updates.triggerPrice, display.priceTick)) {
+      throw new Error(`Trigger price must be a multiple of the ${display.priceTick} tick.`);
+    }
+    const market = entry.order_type === "market";
+    if (!market) {
+      if (!updates.price) throw new Error("Limit price is required.");
+      if (display.priceTick && !isMultipleOfStep(updates.price, display.priceTick)) {
+        throw new Error(`Limit price must be a multiple of the ${display.priceTick} tick.`);
+      }
+    }
+    await desk.cancelConditional(entry);
+    await desk.placeConditional({
+      side: entry.side === "buy" ? "Buy" : "Sell",
+      leverage: entry.leverage,
+      type: market ? "Market" : "Limit",
+      tif: market ? "IOC" : "GTC",
+      price: updates.price,
+      volume: updates.volume,
+      trigger_price: updates.triggerPrice,
+      trigger_kind: entry.trigger_kind,
+      reduce_only: entry.reduce_only,
+      maker_fee_rate: "0",
+      taker_fee_rate: "0",
+      client_order_id: newClientId(),
+    });
+  };
+
+  // OCO bracket: when one leg triggers, cancel the still-pending partner and
+  // drop the pair once both are terminal. The persisted pair key is scoped by
+  // target so another market's conditionals are never touched.
+  const ocoRunning = useRef(new Set<string>());
+  useEffect(() => {
+    if (!symbol) return;
+    const prefix = `${symbol}:`;
+    const byId = new Map(conditionals.map((entry) => [entry.id, entry]));
+    const removals: string[] = [];
+    for (const [key, partnerId] of Object.entries(ocoPairs)) {
+      if (!key.startsWith(prefix)) continue;
+      const id = key.slice(prefix.length);
+      const left = byId.get(id);
+      const right = byId.get(partnerId);
+      if (!left || !right) continue;
+      const triggerPending =
+        (left.state === "triggered" && right.state === "pending") ||
+        (right.state === "triggered" && left.state === "pending");
+      if (triggerPending) {
+        const target = left.state === "pending" ? left : right;
+        const guard = `${prefix}${target.id}`;
+        if (!ocoRunning.current.has(guard)) {
+          ocoRunning.current.add(guard);
+          void desk
+            .cancelConditional(target)
+            .catch(() => undefined)
+            .finally(() => ocoRunning.current.delete(guard));
+        }
+        continue;
+      }
+      const done = (state: string) => state === "triggered" || state === "cancelled";
+      if (done(left.state) && done(right.state)) {
+        removals.push(key, `${prefix}${partnerId}`);
+      }
+    }
+    if (removals.length > 0) {
+      setOcoPairs((current) => {
+        const next = { ...current };
+        for (const key of removals) delete next[key];
+        writeOcoPairs(next);
+        return next;
+      });
+    }
+  }, [conditionals, ocoPairs, symbol, desk.cancelConditional]);
+
   return (
     <div className="panel orders-panel" ref={panelRef}>
       <div className="panel-head">
         <div className="tabs" role="tablist">
           <button type="button" className={tab === "orders" ? "active" : ""} onClick={() => setTab("orders")}>
-            Open orders <span className="count">{state?.orders.total ?? orders.length}</span>
+            Open orders{" "}
+            <span className="count">
+              {(state?.orders.total ?? orders.length) + desk.pendingOrders.length}
+            </span>
           </button>
           <button type="button" className={tab === "stops" ? "active" : ""} onClick={() => setTab("stops")}>
             Parked stops <span className="count">{stops.length}</span>
@@ -62,27 +198,22 @@ export function OrdersPanel({ desk }: { desk: DeskSnapshot }) {
               className={tab === "conditional" ? "active" : ""}
               onClick={() => setTab("conditional")}
             >
-              Conditional <span className="count">{conditionals.length}</span>
+              Conditional{" "}
+              <span className="count">
+                {conditionals.filter((entry) => entry.state !== "cancelled").length}
+              </span>
             </button>
           ) : null}
-          <button type="button" className={tab === "fills" ? "active" : ""} onClick={() => setTab("fills")}>
-            Fills & events <span className="count">{desk.events.length}</span>
+          <button type="button" className={tab === "history" ? "active" : ""} onClick={() => setTab("history")}>
+            History
           </button>
         </div>
-        {tab === "fills" ? (
-          <div className="event-controls">
-            <span className="muted small">
-              {desk.cursor ? `cursor ${desk.cursor.log_index}:${desk.cursor.ordinal}` : "waiting for events"}
-            </span>
-            <button type="button" onClick={desk.togglePause}>{desk.paused ? "Resume" : "Pause"}</button>
-            <button type="button" onClick={desk.resetEvents}>Reset</button>
-          </div>
-        ) : null}
       </div>
 
       {tab === "orders" ? (
         <OrdersTable
           entries={orders}
+          pendingOrders={desk.pendingOrders}
           display={display}
           onCancel={desk.cancelOrder}
           onAmend={setAmendEntry}
@@ -103,9 +234,9 @@ export function OrdersPanel({ desk }: { desk: DeskSnapshot }) {
         <ConditionalsTable
           conditionals={conditionals}
           display={display}
-          onCancel={async (entry) => {
-            await desk.cancelConditional(entry);
-          }}
+          ocoPartner={ocoPartner}
+          onCancel={cancelConditional}
+          onReplace={replaceConditional}
         />
       ) : null}
       {tab === "positions" ? (
@@ -115,17 +246,17 @@ export function OrdersPanel({ desk }: { desk: DeskSnapshot }) {
               entry={tpSl}
               display={display}
               onClose={() => setTpSl(null)}
-              onPlace={async (entry, triggerKind, triggerPrice) => {
+              onPlace={async (entry, triggerKind, triggerPrice, execution, price) => {
                 const size = Number(entry.position.size);
                 if (!Number.isFinite(size) || size === 0) {
                   throw new Error("the position is flat");
                 }
-                await desk.placeConditional({
+                return desk.placeConditional({
                   side: size > 0 ? "Sell" : "Buy",
                   leverage: 1,
-                  type: "Limit",
-                  tif: "GTC",
-                  price: triggerPrice,
+                  type: execution === "market" ? "Market" : "Limit",
+                  tif: execution === "market" ? "IOC" : "GTC",
+                  price,
                   volume: entry.position.size.replace(/^-/, ""),
                   trigger_price: triggerPrice,
                   trigger_kind: triggerKind,
@@ -135,6 +266,7 @@ export function OrdersPanel({ desk }: { desk: DeskSnapshot }) {
                   client_order_id: newClientId(),
                 });
               }}
+              onOco={rememberOcoPair}
             />
           ) : null}
           <PositionsTable
@@ -159,7 +291,24 @@ export function OrdersPanel({ desk }: { desk: DeskSnapshot }) {
           />
         </>
       ) : null}
-      {tab === "fills" ? <FillsTable events={desk.events} /> : null}
+      {tab === "history" ? (
+        <DeskHistoryPanel
+          product={desk.isPerp ? "perpetual" : "spot"}
+          target={symbol ?? ""}
+          userId={userId}
+          symbolLabel={
+            state?.symbol.config
+              ? `${state.symbol.config.base_asset.code}/${state.symbol.config.quote_asset.code}`
+              : symbol ?? ""
+          }
+          display={display}
+          events={desk.events}
+          cursor={desk.cursor}
+          paused={desk.paused}
+          togglePause={desk.togglePause}
+          resetEvents={desk.resetEvents}
+        />
+      ) : null}
 
       {amendEntry ? (
         <AmendForm
@@ -177,6 +326,7 @@ export function OrdersPanel({ desk }: { desk: DeskSnapshot }) {
 
 function OrdersTable({
   entries,
+  pendingOrders = [],
   display,
   onCancel,
   onAmend,
@@ -184,6 +334,7 @@ function OrdersTable({
   stops = false,
 }: {
   entries: DeskOrderEntry[];
+  pendingOrders?: PendingDeskOrder[];
   display: SymbolDisplay;
   onCancel: (entry: DeskOrderEntry) => Promise<unknown>;
   onAmend: (entry: DeskOrderEntry) => void;
@@ -204,7 +355,21 @@ function OrdersTable({
         </tr>
       </thead>
       <tbody>
-        {entries.length === 0 ? (
+        {pendingOrders.map((entry) => (
+          <tr key={entry.intentId} className="pending-order-row" title="Waiting for the dispatcher to bind this intent">
+            <td className="mono muted">pending</td>
+            <td className={entry.side === "Sell" ? "sell" : "buy"}>{entry.side}</td>
+            <td className="num mono">
+              {entry.type === "Market" ? "Market" : formatSymbolPrice(entry.price, display)}
+            </td>
+            <td className="num mono">{formatSymbolQuantity(entry.volume, display)}</td>
+            <td className="num mono muted">—</td>
+            <td className="actions-cell">
+              <span className="badge warn">{entry.status.replaceAll("_", " ")}</span>
+            </td>
+          </tr>
+        ))}
+        {entries.length === 0 && pendingOrders.length === 0 ? (
           <tr>
             <td colSpan={6} className="empty">{empty}</td>
           </tr>
@@ -256,6 +421,7 @@ function TpSlEditor({
   display,
   onClose,
   onPlace,
+  onOco,
 }: {
   entry: DeskPerpPosition;
   display: SymbolDisplay;
@@ -264,31 +430,82 @@ function TpSlEditor({
     entry: DeskPerpPosition,
     triggerKind: "take_profit" | "stop_loss",
     triggerPrice: string,
-  ) => Promise<unknown>;
+    execution: "limit" | "market",
+    price: string,
+  ) => Promise<DeskConditionalResult>;
+  onOco?: (first: string, second: string) => void;
 }) {
   const [takeProfit, setTakeProfit] = useState("");
   const [stopLoss, setStopLoss] = useState("");
+  const [execution, setExecution] = useState<"limit" | "market">("limit");
+  const [limitPrice, setLimitPrice] = useState("");
+  const [triggerRef, setTriggerRef] = useState<"mark" | "last">("mark");
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const size = Number(entry.position.size);
-  const mark = Number(entry.mark?.mark ?? 0);
+  const markText = entry.mark?.mark ?? "";
+  const mark = Number(markText);
+  const applyHelper = (kind: TpSlTriggerKind, basis: "move" | "roe", value: number) => {
+    const price = tpSlPrice(entry, kind, basis, value, display.priceTick);
+    if (!price) return;
+    if (kind === "take_profit") setTakeProfit(price);
+    else setStopLoss(price);
+  };
+  const preparePrice = (triggerValue: string): string => {
+    const trigger = triggerValue.trim();
+    if (!/^\d+(?:\.\d+)?$/.test(trigger) || !(Number(trigger) > 0)) {
+      throw new Error("Enter a positive trigger price.");
+    }
+    if (display.priceTick && !isMultipleOfStep(trigger, display.priceTick)) {
+      throw new Error(`Trigger price must be a multiple of the ${display.priceTick} tick.`);
+    }
+    if (execution === "market") {
+      if (!(mark > 0)) {
+        throw new Error("A live mark is required to size a market-at-trigger order.");
+      }
+      return markText;
+    }
+    const price = (limitPrice.trim() || trigger).trim();
+    if (!/^\d+(?:\.\d+)?$/.test(price) || !(Number(price) > 0)) {
+      throw new Error("Enter a positive limit price.");
+    }
+    if (display.priceTick && !isMultipleOfStep(price, display.priceTick)) {
+      throw new Error(`Limit price must be a multiple of the ${display.priceTick} tick.`);
+    }
+    const band = perpPriceBandError(price, mark > 0 ? markText : null, 500, display.priceTick);
+    if (band) throw new Error(band);
+    return price;
+  };
   const submit = async () => {
-    const orders: { kind: "take_profit" | "stop_loss"; price: string }[] = [];
-    if (takeProfit.trim()) orders.push({ kind: "take_profit", price: takeProfit.trim() });
-    if (stopLoss.trim()) orders.push({ kind: "stop_loss", price: stopLoss.trim() });
-    if (orders.length === 0) {
+    const triggers: { kind: TpSlTriggerKind; trigger: string }[] = [];
+    if (takeProfit.trim()) triggers.push({ kind: "take_profit", trigger: takeProfit.trim() });
+    if (stopLoss.trim()) triggers.push({ kind: "stop_loss", trigger: stopLoss.trim() });
+    if (triggers.length === 0) {
       setError("Enter a take-profit or stop-loss trigger");
+      return;
+    }
+    let orders: { kind: TpSlTriggerKind; trigger: string; price: string }[];
+    try {
+      orders = triggers.map((order) => ({
+        ...order,
+        price: preparePrice(order.trigger),
+      }));
+    } catch (failure) {
+      setError(failure instanceof Error ? failure.message : String(failure));
       return;
     }
     setBusy(true);
     setError(null);
     try {
+      const placed: string[] = [];
       for (const order of orders) {
-        await onPlace(entry, order.kind, order.price);
+        const response = await onPlace(entry, order.kind, order.trigger, execution, order.price);
+        placed.push(response.order_id);
       }
+      if (placed.length === 2) onOco?.(placed[0], placed[1]);
       onClose();
     } catch (failure) {
-      setError(failure instanceof Error ? failure.message : String(failure));
+      setError(humanizeDeskError(failure));
     } finally {
       setBusy(false);
     }
@@ -305,7 +522,46 @@ function TpSlEditor({
           mark {entry.mark?.mark ? formatSymbolPrice(entry.mark.mark, display) : "—"}
         </span>
       </div>
+      <label className="line-field compact-field">
+        <span className="line-label">Trigger reference</span>
+        <select
+          value={triggerRef}
+          onChange={(event) => setTriggerRef(event.target.value as "mark" | "last")}
+        >
+          <option value="mark">Mark price</option>
+          <option value="last" disabled title="Last-price triggers are not supported by this ledger version">
+            Last price (unsupported)
+          </option>
+        </select>
+        <span className="line-unit" />
+      </label>
       <div className="tp-sl-fields">
+        <label className="line-field compact-field">
+          <span className="line-label">Execution at trigger</span>
+          <select
+            value={execution}
+            onChange={(event) => setExecution(event.target.value as "limit" | "market")}
+          >
+            <option value="limit">Limit</option>
+            <option value="market">Market</option>
+          </select>
+          <span className="line-unit" />
+        </label>
+        {execution === "limit" ? (
+          <label className="line-field compact-field">
+            <span className="line-label">Limit price (blank = trigger)</span>
+            <input
+              value={limitPrice}
+              inputMode="decimal"
+              placeholder={takeProfit.trim() || stopLoss.trim() || "trigger price"}
+              onChange={(event) => setLimitPrice(event.target.value)}
+            />
+            <span className="line-unit" />
+          </label>
+        ) : null}
+        <div className="muted small">
+          Trigger reference: replicated mark only. Last-price stops are not yet supported by the ledger conditional path.
+        </div>
         <label className="line-field">
           <span className="line-label">Take profit</span>
           <input
@@ -326,6 +582,30 @@ function TpSlEditor({
           />
           <span className="line-unit" />
         </label>
+        <div className="tp-sl-helpers">
+          <span className="muted small">TP:</span>
+          {[1, 2, 5].map((pct) => (
+            <button key={`tp-move-${pct}`} type="button" className="ghost" onClick={() => applyHelper("take_profit", "move", pct)}>
+              +{pct}%
+            </button>
+          ))}
+          {[10, 25].map((pct) => (
+            <button key={`tp-roe-${pct}`} type="button" className="ghost" onClick={() => applyHelper("take_profit", "roe", pct)}>
+              ROE {pct}%
+            </button>
+          ))}
+          <span className="muted small">SL:</span>
+          {[1, 2, 5].map((pct) => (
+            <button key={`sl-move-${pct}`} type="button" className="ghost" onClick={() => applyHelper("stop_loss", "move", pct)}>
+              -{pct}%
+            </button>
+          ))}
+          {[10, 25].map((pct) => (
+            <button key={`sl-roe-${pct}`} type="button" className="ghost" onClick={() => applyHelper("stop_loss", "roe", pct)}>
+              ROE {pct}%
+            </button>
+          ))}
+        </div>
         <div className="tp-sl-actions">
           <button type="button" className="ghost" onClick={onClose} disabled={busy}>
             Cancel
@@ -344,24 +624,52 @@ function TpSlEditor({
 function ConditionalsTable({
   conditionals,
   display,
+  ocoPartner,
   onCancel,
+  onReplace,
 }: {
   conditionals: DeskConditionalOrder[];
   display: SymbolDisplay;
+  ocoPartner: (id: string) => string | null;
   onCancel: (entry: DeskConditionalOrder) => Promise<unknown>;
+  onReplace: (
+    entry: DeskConditionalOrder,
+    updates: { triggerPrice: string; price: string; volume: string },
+  ) => Promise<unknown>;
 }) {
   const [busy, setBusy] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
+  const [showCancelled, setShowCancelled] = useState(false);
+  const [editingId, setEditingId] = useState<string | null>(null);
+  const [editTrigger, setEditTrigger] = useState("");
+  const [editPrice, setEditPrice] = useState("");
+  const [editVolume, setEditVolume] = useState("");
+  const visible = showCancelled
+    ? conditionals
+    : conditionals.filter((entry) => entry.state !== "cancelled");
+  const editing = conditionals.find((entry) => entry.id === editingId) ?? null;
   return (
     <>
+      <div className="conditionals-tools">
+        <label className="check small">
+          <input
+            type="checkbox"
+            checked={showCancelled}
+            onChange={(event) => setShowCancelled(event.target.checked)}
+          />
+          Show cancelled
+        </label>
+        <span className="muted small">{visible.length} shown</span>
+      </div>
       {error ? <div className="result-banner bad">{error}</div> : null}
       <table className="data-table conditionals-table">
         <thead>
           <tr>
             <th>Trigger</th>
             <th>Side</th>
+            <th>Type</th>
             <th className="num">Size</th>
-            <th className="num">Limit</th>
+            <th className="num">Limit / ref</th>
             <th className="num">Trigger price</th>
             <th>Reduce-only</th>
             <th>State</th>
@@ -369,65 +677,129 @@ function ConditionalsTable({
           </tr>
         </thead>
         <tbody>
-          {conditionals.length === 0 ? (
+          {visible.length === 0 ? (
             <tr>
-              <td colSpan={8} className="empty">No conditional orders</td>
+              <td colSpan={9} className="empty">No conditional orders</td>
             </tr>
           ) : (
-            conditionals.map((entry) => (
-              <tr key={entry.id}>
-                <td className={entry.trigger_kind === "take_profit" ? "buy" : "sell"}>
-                  {entry.trigger_kind === "take_profit" ? "Take profit" : "Stop loss"}
-                </td>
-                <td className={entry.side === "buy" ? "buy" : "sell"}>
-                  {entry.side === "buy" ? "Buy" : "Sell"}
-                </td>
-                <td className="num mono" title={formatAmount(entry.volume)}>
-                  {formatSymbolQuantity(entry.volume, display)}
-                </td>
-                <td className="num mono" title={formatAmount(entry.price)}>
-                  {formatSymbolPrice(entry.price, display)}
-                </td>
-                <td className="num mono" title={formatAmount(entry.trigger_price)}>
-                  {formatSymbolPrice(entry.trigger_price, display)}
-                </td>
-                <td>{entry.reduce_only ? "Yes" : "No"}</td>
-                <td>
-                  <span
-                    className={`badge ${
-                      entry.state === "pending" ? "warn" : entry.state === "triggered" ? "good" : "neutral"
-                    }`}
-                  >
-                    {entry.state}
-                  </span>
-                </td>
-                <td className="actions-cell">
-                  {entry.state === "pending" ? (
-                    <button
-                      type="button"
-                      className="ghost"
-                      disabled={busy === entry.id}
-                      onClick={async () => {
-                        setBusy(entry.id);
-                        setError(null);
-                        try {
-                          await onCancel(entry);
-                        } catch (failure) {
-                          setError(failure instanceof Error ? failure.message : String(failure));
-                        } finally {
-                          setBusy(null);
-                        }
-                      }}
+            visible.map((entry) => {
+              const partnerId = ocoPartner(entry.id);
+              const partner = partnerId
+                ? conditionals.find((row) => row.id === partnerId) ?? null
+                : null;
+              return (
+                <tr key={entry.id}>
+                  <td className={entry.trigger_kind === "take_profit" ? "buy" : "sell"}>
+                    {entry.trigger_kind === "take_profit" ? "Take profit" : "Stop loss"}
+                    {partner ? <span className="badge neutral oco-badge">OCO</span> : null}
+                  </td>
+                  <td className={entry.side === "buy" ? "buy" : "sell"}>
+                    {entry.side === "buy" ? "Buy" : "Sell"}
+                  </td>
+                  <td>{entry.order_type === "market" ? "Market" : "Limit"}</td>
+                  <td className="num mono" title={formatAmount(entry.volume)}>
+                    {formatSymbolQuantity(entry.volume, display)}
+                  </td>
+                  <td className="num mono" title={formatAmount(entry.price)}>
+                    {formatSymbolPrice(entry.price, display)}
+                  </td>
+                  <td className="num mono" title={formatAmount(entry.trigger_price)}>
+                    {formatSymbolPrice(entry.trigger_price, display)}
+                  </td>
+                  <td>{entry.reduce_only ? "Yes" : "No"}</td>
+                  <td>
+                    <span
+                      className={`badge ${
+                        entry.state === "pending" ? "warn" : entry.state === "triggered" ? "good" : "neutral"
+                      }`}
                     >
-                      {busy === entry.id ? "…" : "Cancel"}
-                    </button>
-                  ) : null}
-                </td>
-              </tr>
-            ))
+                      {entry.state}
+                    </span>
+                  </td>
+                  <td className="actions-cell">
+                    {entry.state === "pending" ? (
+                      <div className="actions">
+                        <button
+                          type="button"
+                          className="ghost"
+                          disabled={busy === entry.id}
+                          onClick={() => {
+                            setEditingId(entry.id);
+                            setEditTrigger(entry.trigger_price);
+                            setEditPrice(entry.price);
+                            setEditVolume(entry.volume);
+                          }}
+                        >
+                          Edit
+                        </button>
+                        <button
+                          type="button"
+                          className="ghost"
+                          disabled={busy === entry.id}
+                          onClick={async () => {
+                            setBusy(entry.id);
+                            setError(null);
+                            try {
+                              await onCancel(entry);
+                            } catch (failure) {
+                              setError(humanizeDeskError(failure));
+                            } finally {
+                              setBusy(null);
+                            }
+                          }}
+                        >
+                          {busy === entry.id
+                            ? "…"
+                            : partner?.state === "pending"
+                              ? "Cancel OCO"
+                              : "Cancel"}
+                        </button>
+                      </div>
+                    ) : null}
+                  </td>
+                </tr>
+              );
+            })
           )}
         </tbody>
       </table>
+      {editing ? (
+        <form
+          className="conditional-edit-form"
+          onSubmit={async (event) => {
+            event.preventDefault();
+            setBusy(editing.id);
+            setError(null);
+            try {
+              await onReplace(editing, {
+                triggerPrice: editTrigger.trim(),
+                price: editPrice.trim(),
+                volume: editVolume.trim(),
+              });
+              setEditingId(null);
+            } catch (failure) {
+              setError(humanizeDeskError(failure));
+            } finally {
+              setBusy(null);
+            }
+          }}
+        >
+          <span className="muted small">
+            Edit conditional (cancel + re-place · {editing.order_type === "market" ? "market" : "limit"}):
+          </span>
+          <input aria-label="Trigger price" value={editTrigger} onChange={(e) => setEditTrigger(e.target.value)} placeholder="Trigger price" inputMode="decimal" />
+          <input
+            aria-label={editing.order_type === "market" ? "Reference price" : "Limit price"}
+            value={editPrice}
+            onChange={(e) => setEditPrice(e.target.value)}
+            placeholder={editing.order_type === "market" ? "Reference price" : "Limit price"}
+            inputMode="decimal"
+          />
+          <input aria-label="Volume" value={editVolume} onChange={(e) => setEditVolume(e.target.value)} placeholder="Volume" inputMode="decimal" />
+          <button type="submit" className="primary" disabled={busy === editing.id}>Save</button>
+          <button type="button" className="ghost" onClick={() => setEditingId(null)}>Close</button>
+        </form>
+      ) : null}
     </>
   );
 }
@@ -562,54 +934,6 @@ function PositionsTable({
   );
 }
 
-function FillsTable({ events }: { events: DeskEvent[] }) {
-  const visible = events.slice(-100).reverse();
-  return (
-    <table className="data-table">
-      <thead>
-        <tr>
-          <th>Event</th>
-          <th>Kind</th>
-          <th>Side</th>
-          <th className="num">Order</th>
-          <th className="num">Price</th>
-          <th className="num">Volume</th>
-          <th className="num">Fees</th>
-          <th>Reason</th>
-        </tr>
-      </thead>
-      <tbody>
-        {visible.length === 0 ? (
-          <tr>
-            <td colSpan={8} className="empty">No events in the retained window</td>
-          </tr>
-        ) : (
-          visible.map((event) => (
-            <tr key={`${event.event_id.log_index}:${event.event_id.ordinal}`}>
-              <td className="mono muted">{event.event_id.log_index}:{event.event_id.ordinal}</td>
-              <td>
-                <span className={`badge ${event.kind === "fill" ? "good" : event.kind === "rejected" ? "bad" : event.kind === "cancelled" || event.kind === "expired" ? "warn" : "neutral"}`}>
-                  {event.kind}
-                </span>
-              </td>
-              <td className={event.side === "Sell" ? "sell" : "buy"}>{event.side}</td>
-              <td className="num mono">{event.order_sequence}</td>
-              <td className="num mono">{event.price}</td>
-              <td className="num mono">{event.volume}</td>
-              <td className="num small">
-                {event.kind === "fill"
-                  ? `t ${event.taker_fee} ${event.taker_fee_asset ?? ""} / m ${event.maker_fee} ${event.maker_fee_asset ?? ""}`
-                  : "—"}
-              </td>
-              <td className="mono small">{event.reason ?? event.error?.join(", ") ?? ""}</td>
-            </tr>
-          ))
-        )}
-      </tbody>
-    </table>
-  );
-}
-
 function AmendForm({
   entry,
   onCancel,
@@ -643,8 +967,8 @@ function AmendForm({
         Amend order {entry.order.sequence} ({entry.order.side} {entry.order.volume} @ {entry.order.price}) — leave a
         field blank to keep it
       </span>
-      <input placeholder={`New price (${entry.order.price})`} value={price} inputMode="decimal" onChange={(event) => setPrice(event.target.value)} />
-      <input placeholder={`New volume (${entry.order.volume})`} value={volume} inputMode="decimal" onChange={(event) => setVolume(event.target.value)} />
+      <input aria-label="New price" placeholder={`New price (${entry.order.price})`} value={price} inputMode="decimal" onChange={(event) => setPrice(event.target.value)} />
+      <input aria-label="New volume" placeholder={`New volume (${entry.order.volume})`} value={volume} inputMode="decimal" onChange={(event) => setVolume(event.target.value)} />
       <button type="submit" className="primary" disabled={busy}>{busy ? "Amending…" : "Amend"}</button>
       <button type="button" className="ghost" onClick={onCancel}>Close</button>
     </form>

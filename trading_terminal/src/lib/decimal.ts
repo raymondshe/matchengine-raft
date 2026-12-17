@@ -173,3 +173,60 @@ export function formatDecimal(
     trim,
   );
 }
+
+
+/** Compare two signed decimal strings without floating-point conversion. */
+export function compareDecimalStrings(left: string, right: string): number {
+  const a = signedDecimalParts(left);
+  const b = signedDecimalParts(right);
+  if (!a || !b) return left.localeCompare(right);
+  const values = aligned(a, b);
+  return values.left === values.right ? 0 : values.left > values.right ? 1 : -1;
+}
+
+/** Truncate a decimal toward zero to `fraction` fractional digits. */
+export function floorDecimal(value: string, fraction: number): string | null {
+  const parsed = signedDecimalParts(value);
+  if (!parsed) return null;
+  const digits = Math.max(0, Math.trunc(fraction));
+  if (parsed.scale <= digits) {
+    return decimalText(parsed, true);
+  }
+  const divisor = 10n ** BigInt(parsed.scale - digits);
+  return decimalText(
+    decimalFromScaled(
+      parsed.negative ? -(parsed.digits / divisor) : parsed.digits / divisor,
+      digits,
+    ),
+    true,
+  );
+}
+
+/**
+ * Exact midpoint snapped to the nearest valid tick. Used by quick-price
+ * controls so a half-spread value such as 1.250845 always satisfies the
+ * engine's exact tick-multiple check.
+ */
+export function midSnappedToTick(
+  bid: string,
+  ask: string,
+  tick: string | null | undefined,
+): string {
+  const mid = midDecimalStrings(bid, ask);
+  if (!tick || !tick.trim()) return mid;
+  return roundDecimalToStep(mid, tick) ?? mid;
+}
+
+
+/** Multiply two signed decimal strings exactly (18-scale prices/quantities). */
+export function multiplyDecimalStrings(left: string, right: string): string {
+  const a = signedDecimalParts(left);
+  const b = signedDecimalParts(right);
+  if (!a || !b) return "0";
+  const digits = a.digits * b.digits;
+  const negative = (a.negative && !b.negative) || (!a.negative && b.negative);
+  return decimalText(
+    decimalFromScaled(negative ? -digits : digits, a.scale + b.scale),
+    true,
+  );
+}

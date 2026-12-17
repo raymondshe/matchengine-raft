@@ -282,7 +282,11 @@ def check_routes() -> None:
             continue
         candidates = [route]
         if route.startswith("/demo/api/"):
-            candidates.append(route.removeprefix("/demo/api"))
+            tail = route.removeprefix("/demo/api")
+            candidates.extend([tail, f"/api/v1{tail}"])
+        elif route.startswith("/api/v1/"):
+            tail = route.removeprefix("/api/v1")
+            candidates.extend([tail, f"/demo/api{tail}"])
         if not any(candidate in normalized_doc for candidate in candidates):
             failures.append(f"docs/API_REFERENCE.md: missing `{route}` ({source})")
 

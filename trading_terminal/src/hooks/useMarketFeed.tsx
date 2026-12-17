@@ -16,8 +16,10 @@ import {
 } from "react";
 import { BarStore, type Bar, type BarInterval } from "../lib/bars";
 import { DepthBook, mergeBbo, type Bbo, type BookView } from "../lib/book";
+import { loadCatalog, type CatalogLoad } from "../lib/catalog";
 import { MarketFeed, TERMINAL_STREAMS, streamName, type FeedStatus } from "../lib/feed";
-import type { MarkPriceFrame, MdInfo, MdReady, StatusFrame, TradeFrame } from "../lib/types";
+import { formatUtcDateTime, formatUtcTime } from "../lib/time";
+import type { DeskBackends, MarkPriceFrame, MdInfo, StatusFrame, TradeFrame } from "../lib/types";
 import { useLiveTab } from "./useLiveTab";
 
 export type KlineInterval = BarInterval;
@@ -70,7 +72,10 @@ interface MarketFeedState {
   /** Latest perpetual mark/index/funding update (`@markPrice@1s`). */
   markPrice: MarkPriceFrame | null;
   subscribeBars: (interval: BarInterval, handler: (bars: Bar[]) => void) => () => void;
-  ready: MdReady | null;
+  /** Tradeable targets discovered from the Binance-style exchangeInfo docs. */
+  backends: DeskBackends | null;
+  catalogError: string | null;
+  refreshCatalog: () => Promise<void>;
   /** Bars seeded from TDengine by `GET /md/klines` for the active pair/interval. */
   historyCount: number;
   historyError: string | null;
@@ -98,34 +103,48 @@ const MarketFeedContext = createContext<MarketFeedState | null>(null);
 const MAX_TRADES = 60;
 const DEPTH_ROWS = 12;
 const FLUSH_MS = 100;
-const INFO_TIMEOUT_MS = 3000;
-const INFO_REFRESH_MS = 30_000;
-// Stable identities while `/md/info` is loading: consumers key effects on
-// these arrays, and a fresh `[]` per render would restart their subscriptions.
+// Stable identities while catalog discovery is loading: consumers key
+// effects on these arrays, and a fresh `[]` per render would restart their
+// subscriptions.
 const EMPTY_SYMBOLS: MdInfo["symbols"] = [];
 const EMPTY_STREAMS: string[] = [];
 
-async function fetchWithTimeout(url: string, timeoutMs: number): Promise<Response> {
-  const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), timeoutMs);
-  try {
-    return await fetch(url, { signal: controller.signal });
-  } finally {
-    clearTimeout(timer);
+function seedSymbol(backends: DeskBackends, info: MdInfo): string | null {
+  const view = new URLSearchParams(window.location.search).get("view");
+  const preferred =
+    view === "perp" || view === "perpetuals"
+      ? "perpetual"
+      : view === "spot" || view === "trade"
+        ? "spot"
+        : null;
+  const targets = backends.targets;
+  const target =
+    (preferred ? targets.find((entry) => entry.product === preferred) : undefined) ??
+    targets.find((entry) => entry.product !== "options") ??
+    targets[0];
+  const candidate = target?.market_data_symbol?.trim() || target?.id;
+  if (candidate && info.symbols.some((entry) => entry.symbol === candidate)) {
+    return candidate;
   }
+  return (
+    info.symbols.find((entry) => !entry.symbol.startsWith("!"))?.symbol ??
+    info.symbols[0]?.symbol ??
+    null
+  );
 }
 
 export function MarketFeedProvider({ children }: { children: ReactNode }) {
   const live = useLiveTab();
   const feedRef = useRef<MarketFeed | null>(null);
   const [info, setInfo] = useState<MdInfo | null>(null);
+  const [backends, setBackends] = useState<DeskBackends | null>(null);
+  const [catalogError, setCatalogError] = useState<string | null>(null);
   const [symbol, setSymbolState] = useState<string | null>(null);
   const [baseActive, setBaseActiveState] = useState(true);
   const [interval_, setIntervalState] = useState<KlineInterval>("1s");
   const [status, setStatus] = useState<FeedStatus>("closed");
   const [connDetail, setConnDetail] = useState<string>("");
   const [frameCount, setFrameCount] = useState(0);
-  const [ready, setReady] = useState<MdReady | null>(null);
   const [historyCount, setHistoryCount] = useState(0);
   const [historyError, setHistoryError] = useState<string | null>(null);
 
@@ -156,88 +175,117 @@ export function MarketFeedProvider({ children }: { children: ReactNode }) {
   const [statusFrame, setStatusFrame] = useState<StatusFrame | null>(null);
   const [markPrice, setMarkPrice] = useState<MarkPriceFrame | null>(null);
 
-  // ---- seed /info (retry through a service roll), then keep /ready fresh ----
+  // ---- Binance-style exchangeInfo catalog: one shared discovery read ----
+  // The three product exchangeInfo documents are the single metadata source
+  // (symbols, precision, terms, lifecycle phase/status, feed symbols). The
+  // terminal no longer reads `/md/info`, `/md/ready` or target-phase endpoints;
+  // live readiness comes from the `/md/ws` status frame.
+  const lastCatalogKey = useRef("");
+  const applyCatalog = useCallback((loaded: CatalogLoad) => {
+    const key = JSON.stringify({
+      symbols: loaded.info.symbols.map((entry) => [
+        entry.symbol,
+        entry.targetId ?? null,
+        entry.apiSymbol ?? null,
+        entry.contractId ?? null,
+        entry.base_asset,
+        entry.quote_asset,
+        entry.priceDecimals ?? null,
+        entry.priceTick ?? null,
+        entry.quantityDecimals ?? null,
+        entry.quantityStep ?? null,
+        entry.quoteDecimals ?? null,
+        entry.underlying ?? null,
+        entry.expiryDate ?? null,
+        entry.strikePrice ?? null,
+        entry.side ?? null,
+        entry.multiplier ?? null,
+        entry.phase ?? null,
+        entry.chainRevision ?? null,
+      ]),
+      streams: loaded.info.streams,
+      fastOnly: loaded.info.fast_only,
+      targets: loaded.backends.targets.map((target) => [
+        target.id,
+        target.product ?? null,
+        target.phase ?? null,
+        target.chain_revision ?? 0,
+        target.group ?? null,
+        target.market_data_symbol ?? null,
+        target.price_decimals ?? null,
+        target.price_tick ?? null,
+        target.quantity_decimals ?? null,
+        target.quantity_step ?? null,
+        target.quote_decimals ?? null,
+        target.options_contract ?? null,
+        target.options_symbol ?? null,
+        target.options_expiry_ts ?? null,
+        target.options_strike ?? null,
+        target.options_right ?? null,
+      ]),
+    });
+    if (key === lastCatalogKey.current) return;
+    lastCatalogKey.current = key;
+    setInfo(loaded.info);
+    setBackends(loaded.backends);
+    setSymbolState((current) => {
+      if (
+        current &&
+        loaded.info.symbols.some((entry) => entry.symbol === current)
+      ) {
+        return current;
+      }
+      return seedSymbol(loaded.backends, loaded.info);
+    });
+  }, []);
+
+  const refreshCatalog = useCallback(async () => {
+    const loaded = await loadCatalog();
+    applyCatalog(loaded);
+    setCatalogError(null);
+  }, [applyCatalog]);
+
   useEffect(() => {
     if (!live) return;
     let cancelled = false;
-    let loading = false;
-    let lastKey = "";
-    let retry: ReturnType<typeof setTimeout> | undefined;
-    const loadInfo = async () => {
-      if (loading) return;
-      loading = true;
+    let retry: number | undefined;
+    let attempt = 0;
+    const load = async () => {
       try {
-        const response = await fetchWithTimeout("/md/info", INFO_TIMEOUT_MS);
-        if (!response.ok) throw new Error(`/md/info ${response.status}`);
-        const parsed = (await response.json()) as MdInfo;
+        const loaded = await loadCatalog();
         if (cancelled) return;
-        if (parsed.symbols.length === 0) {
-          retry = setTimeout(loadInfo, 1000);
-          return;
+        applyCatalog(loaded);
+        setCatalogError(null);
+        if (loaded.info.symbols.length === 0) {
+          attempt += 1;
+          retry = window.setTimeout(
+            () => void load(),
+            Math.min(1000 * 2 ** Math.min(attempt, 4), 10_000),
+          );
+        } else {
+          attempt = 0;
         }
-        // Dynamic discovery adds symbols without a service restart. Compare
-        // only the routing fields so the per-tick readiness/history fields do
-        // not re-render every poll and restart option subscriptions.
-        const key = JSON.stringify({
-          symbols: parsed.symbols.map((entry) => [
-            entry.symbol,
-            entry.symbol_id,
-            entry.base_asset,
-            entry.quote_asset,
-            entry.price_decimals ?? null,
-            entry.price_tick ?? null,
-            entry.quantity_decimals ?? null,
-            entry.quantity_step ?? null,
-            entry.registration?.registration_id ?? null,
-            entry.registration?.product ?? null,
-            entry.registration?.contract?.expiry_ts ?? null,
-            entry.registration?.contract?.strike ?? null,
-            entry.registration?.contract?.right ?? null,
-            entry.registration?.contract?.underlying ?? null,
-          ]),
-          streams: parsed.streams,
-          fastOnly: parsed.fast_only,
-        });
-        if (key === lastKey) return;
-        lastKey = key;
-        setInfo(parsed);
-        // `/md/info` lists synthetic option streams (`!index`,
-        // `!optionSymbol`) before tradeable symbols. Seed from the first
-        // tradeable entry; the App effect then picks the active product.
-        const seed =
-          parsed.symbols.find((entry) => !entry.symbol.startsWith("!")) ??
-          parsed.symbols[0];
-        setSymbolState((current) => current ?? seed.symbol);
-        setConnDetail("");
-      } catch {
+      } catch (error) {
         if (cancelled) return;
-        setConnDetail("could not load /md/info; retrying");
-        retry = setTimeout(loadInfo, 1000);
-      } finally {
-        loading = false;
+        setCatalogError(error instanceof Error ? error.message : String(error));
+        const wait = Math.min(1000 * 2 ** attempt, 10_000);
+        attempt += 1;
+        retry = window.setTimeout(() => void load(), wait);
       }
     };
-    void loadInfo();
-    const infoTimer = setInterval(() => void loadInfo(), INFO_REFRESH_MS);
-    const pollReady = () => {
-      fetchWithTimeout("/md/ready", INFO_TIMEOUT_MS)
-        .then((response) => (response.ok ? response.json() : null))
-        .then((parsed: MdReady | null) => {
-          if (!cancelled) setReady(parsed);
-        })
-        .catch(() => undefined);
+    void load();
+    // Refresh lifecycle/catalog metadata when the tab becomes visible; there
+    // is no timer polling exchangeInfo or separate phase/info/ready routes.
+    const onVisibility = () => {
+      if (!document.hidden) void load();
     };
-    // Seed the readiness chip immediately; the first interval tick used to
-    // leave it at "waiting" for two seconds after a page load.
-    pollReady();
-    const timer = setInterval(pollReady, 10_000);
+    document.addEventListener("visibilitychange", onVisibility);
     return () => {
       cancelled = true;
       if (retry !== undefined) clearTimeout(retry);
-      clearInterval(timer);
-      clearInterval(infoTimer);
+      document.removeEventListener("visibilitychange", onVisibility);
     };
-  }, [live]);
+  }, [live, applyCatalog]);
 
   // ---- one feed instance for the lifetime of the app ----
   useEffect(() => {
@@ -296,18 +344,11 @@ export function MarketFeedProvider({ children }: { children: ReactNode }) {
         // prints around the subscription boundary. `t` is the stable trade id,
         // so the same print is never shown twice.
         if (tradesRef.current.some((entry) => entry.id === id)) return;
-        const stamp = new Date(ts);
         tradesRef.current = [
           {
             id,
-            time: stamp.toLocaleTimeString([], {
-              hour: "2-digit",
-              minute: "2-digit",
-              second: "2-digit",
-              hourCycle: "h23",
-              timeZone: "UTC",
-            }),
-            title: `${stamp.toISOString()} (UTC)`,
+            time: formatUtcTime(ts),
+            title: `${formatUtcDateTime(ts)}`,
             side: (trade.m ? "SELL" : "BUY") as "BUY" | "SELL",
             price: trade.p,
             qty: trade.q,
@@ -424,7 +465,7 @@ export function MarketFeedProvider({ children }: { children: ReactNode }) {
     setMarkPrice(null);
     setHistoryCount(0);
     setHistoryError(null);
-  }, [symbol, baseActive]);
+  }, [symbol]);
 
   // ---- seed the chart from TDengine before/around live frames ----
   // The market-data service reads the shared historical store behind the same
@@ -498,6 +539,13 @@ export function MarketFeedProvider({ children }: { children: ReactNode }) {
         if (!advertised.size || advertised.has(stream)) {
           wanted.add(streamName(symbol, stream));
         }
+      }
+    } else if (symbol) {
+      // Wallet and options views suspend the active book/tape streams, but the
+      // perpetual mark/funding ticker stays live across every page (TERM-204).
+      const markStream = streamName(symbol, "markPrice@1s");
+      if (!advertised.size || advertised.has("markPrice@1s")) {
+        wanted.add(markStream);
       }
     }
     for (const [extraSymbol, streams] of extraWanted.current) {
@@ -599,7 +647,9 @@ export function MarketFeedProvider({ children }: { children: ReactNode }) {
       statusFrame,
       markPrice,
       subscribeBars,
-      ready,
+      backends,
+      catalogError,
+      refreshCatalog,
       historyCount,
       historyError,
       subscribeFeed,
@@ -608,7 +658,7 @@ export function MarketFeedProvider({ children }: { children: ReactNode }) {
     [
       info, symbol, setSymbol, baseActive, setBaseActive, interval_, setInterval_, status, connDetail,
       frameCount, bbo, book, bookNote, trades, statusFrame, markPrice, subscribeBars,
-      ready, historyCount, historyError, subscribeFeed, subscribeStream,
+      backends, catalogError, refreshCatalog, historyCount, historyError, subscribeFeed, subscribeStream,
     ],
   );
 

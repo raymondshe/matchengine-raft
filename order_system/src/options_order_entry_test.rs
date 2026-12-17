@@ -44,7 +44,12 @@ use matchengine_raft::client::MatchEngineClient;
 use matchengine_raft::default_raft_config;
 use matchengine_raft::order_book::FeeAssetPolicy;
 use matchengine_raft::order_book::Fixed;
+use matchengine_raft::order_book::Order;
+use matchengine_raft::order_book::OrderSide;
+use matchengine_raft::order_book::OrderType;
 use matchengine_raft::order_book::SymbolConfig;
+use matchengine_raft::order_book::TimeInForce;
+use matchengine_raft::order_book::VolumeUnit;
 use openraft::async_runtime::WatchReceiver;
 use sha2::Sha256;
 
@@ -200,6 +205,10 @@ fn target(ledger_addr: String) -> TargetSpec {
         options_expiry_ts: Some(1_800_000_000_000),
         options_strike: Some("500".to_string()),
         options_right: Some("call".to_string()),
+        options_multiplier: None,
+        options_last_trade_ts: None,
+        options_settlement_ts: None,
+        options_cutoff_time: None,
         price_decimals: None,
         price_tick: None,
         quantity_decimals: None,
@@ -414,6 +423,9 @@ async fn options_bff_native_and_binance_surfaces_round_trip() {
             .service(crate::options_api::settlement_handler)
             .service(crate::options_api::margin_quote_handler)
             .service(crate::options_api::cancel_all_handler)
+            .service(crate::options_api::delete_orders_handler)
+            .service(crate::api::backends)
+            .service(crate::api::state)
             .service(crate::api::wallet_transfer)
             .service(crate::eapi::exchange_info_handler)
             .service(crate::eapi::place_order)
@@ -434,6 +446,7 @@ async fn options_bff_native_and_binance_surfaces_round_trip() {
             .service(crate::eapi::exercise_record)
             .service(crate::eapi::depth_handler)
             .service(crate::eapi::trades_handler)
+            .service(crate::eapi::historical_trades_handler)
             .service(crate::eapi::ticker_handler)
             .service(crate::eapi::mark_handler)
             .service(crate::eapi::klines_handler)
@@ -555,6 +568,27 @@ async fn options_bff_native_and_binance_surfaces_round_trip() {
     assert_eq!(actix_web::http::StatusCode::OK, response.status());
     let contract_body: serde_json::Value = actix_web::test::read_body_json(response).await;
     assert_eq!(contract_body["contractId"], CONTRACT);
+    // #63g canonical identity/precision/terms metadata alongside the aliases.
+    assert_eq!(contract_body["symbol"], contract_symbol);
+    assert_eq!(contract_body["targetId"], "qqq-options");
+    assert_eq!(contract_body["marketDataSymbol"], "qqq-options");
+    assert_eq!(contract_body["priceTick"], "0.01");
+    assert_eq!(contract_body["priceDecimals"], 2);
+    assert_eq!(contract_body["quantityStep"], "1");
+    assert_eq!(contract_body["quantityDecimals"], 0);
+    assert_eq!(contract_body["quoteDecimals"], 2);
+    assert_eq!(contract_body["stepSize"], "1");
+    assert_eq!(contract_body["underlying"], "QQQUSD");
+    assert_eq!(contract_body["underlyingCode"], "QQQ");
+    assert_eq!(contract_body["expiryDate"], 1_800_000_000_000u64);
+    assert_eq!(contract_body["strikePrice"], "500");
+    assert_eq!(contract_body["side"], "CALL");
+    assert_eq!(contract_body["multiplier"], "100");
+    // #63h explicit trading status, expiry/cutoff timestamps and step alias.
+    assert_eq!(contract_body["tradingStatus"], "TRADING");
+    assert_eq!(contract_body["lastTradeTs"], 1_799_999_000_000u64);
+    assert_eq!(contract_body["settlementTs"], 1_800_000_100_000u64);
+    assert_eq!(contract_body["cutoffTime"], 1_799_999_000_000u64);
 
     // The terminal addresses the contract by its public symbol; the internal
     // target id still works for operator scripts.
@@ -569,6 +603,8 @@ async fn options_bff_native_and_binance_surfaces_round_trip() {
     let symbol_contract: serde_json::Value = actix_web::test::read_body_json(response).await;
     assert_eq!(symbol_contract["symbol"], contract_symbol);
     assert_eq!(symbol_contract["contractId"], CONTRACT);
+    assert_eq!(symbol_contract["targetId"], "qqq-options");
+    assert_eq!(symbol_contract["marketDataSymbol"], "qqq-options");
 
     let response = actix_web::test::call_service(
         &app,
@@ -578,9 +614,55 @@ async fn options_bff_native_and_binance_surfaces_round_trip() {
     )
     .await;
     assert_eq!(actix_web::http::StatusCode::OK, response.status());
+    let etag = response
+        .headers()
+        .get("ETag")
+        .expect("chain ETag")
+        .to_str()
+        .unwrap()
+        .to_string();
+    assert!(etag.starts_with('"') && etag.ends_with('"'));
     let chain_body: serde_json::Value = actix_web::test::read_body_json(response).await;
     assert_eq!(chain_body["contracts"].as_array().unwrap().len(), 1);
     assert_eq!(chain_body["contracts"][0]["contract"], CONTRACT);
+    assert_eq!(chain_body["underlying"], "QQQUSD");
+    assert_eq!(chain_body["revision"], 0);
+    assert!(chain_body["updatedSince"].as_u64().is_some());
+    assert_eq!(chain_body["contracts"][0]["contractId"], CONTRACT);
+    assert_eq!(chain_body["contracts"][0]["symbol"], contract_symbol);
+    assert_eq!(chain_body["contracts"][0]["targetId"], "qqq-options");
+    assert_eq!(
+        chain_body["contracts"][0]["marketDataSymbol"],
+        "qqq-options"
+    );
+    // #63h chain rows carry status, expiry/cutoff and precision metadata.
+    let row = &chain_body["contracts"][0];
+    assert_eq!(row["tradingStatus"], "TRADING");
+    assert_eq!(row["expiryDate"], 1_800_000_000_000u64);
+    assert_eq!(row["lastTradeTs"], 1_799_999_000_000u64);
+    assert_eq!(row["settlementTs"], 1_800_000_100_000u64);
+    assert_eq!(row["cutoffTime"], 1_799_999_000_000u64);
+    assert_eq!(row["priceTick"], "0.01");
+    assert_eq!(row["stepSize"], "1");
+    assert_eq!(row["quantityStep"], "1");
+    assert_eq!(row["priceDecimals"], 2);
+    assert_eq!(row["quantityDecimals"], 0);
+    assert_eq!(row["multiplier"], "100");
+
+    // Conditional chain GET returns 304 for the same ETag (#63h).
+    let response = actix_web::test::call_service(
+        &app,
+        actix_web::test::TestRequest::get()
+            .uri("/options/v1/chain?target=qqq-options&limit=10&right=call")
+            .insert_header(("If-None-Match", etag.clone()))
+            .to_request(),
+    )
+    .await;
+    assert_eq!(actix_web::http::StatusCode::NOT_MODIFIED, response.status());
+    assert_eq!(
+        response.headers().get("ETag").unwrap().to_str().unwrap(),
+        etag
+    );
 
     let response = actix_web::test::call_service(
         &app,
@@ -592,6 +674,92 @@ async fn options_bff_native_and_binance_surfaces_round_trip() {
     assert_eq!(actix_web::http::StatusCode::OK, response.status());
     let mark_body: serde_json::Value = actix_web::test::read_body_json(response).await;
     assert_eq!(mark_body["markPrice"], "100");
+    assert_eq!(mark_body["targetId"], "qqq-options");
+    assert_eq!(mark_body["contractId"], CONTRACT);
+    assert_eq!(mark_body["marketDataSymbol"], "qqq-options");
+    assert_eq!(mark_body["priceTick"], "0.01");
+    assert_eq!(mark_body["quantityStep"], "1");
+    assert_eq!(mark_body["tradingStatus"], "TRADING");
+    assert_eq!(mark_body["cutoffTime"], 1_799_999_000_000u64);
+
+    // #63g: /demo/api/backends and /demo/api/state publish the same canonical
+    // symbol/feed identity, terms and camelCase precision metadata (with the
+    // legacy snake_case fields kept as aliases).
+    let response = actix_web::test::call_service(
+        &app,
+        actix_web::test::TestRequest::get()
+            .uri("/demo/api/backends")
+            .to_request(),
+    )
+    .await;
+    assert_eq!(actix_web::http::StatusCode::OK, response.status());
+    let backends: serde_json::Value = actix_web::test::read_body_json(response).await;
+    let options_backend = &backends["options"];
+    assert_eq!(options_backend["id"], contract_symbol);
+    assert_eq!(options_backend["symbol"], contract_symbol);
+    assert_eq!(options_backend["targetId"], "qqq-options");
+    assert_eq!(options_backend["label"], contract_symbol);
+    assert_eq!(options_backend["contractId"], CONTRACT);
+    assert_eq!(options_backend["marketDataSymbol"], "qqq-options");
+    assert_eq!(options_backend["market_data_symbol"], "qqq-options");
+    assert_eq!(options_backend["priceTick"], "0.01");
+    assert_eq!(options_backend["price_tick"], "0.01");
+    assert_eq!(options_backend["priceDecimals"], 2);
+    assert_eq!(options_backend["quantityStep"], "1");
+    assert_eq!(options_backend["quantityDecimals"], 0);
+    assert_eq!(options_backend["quoteDecimals"], 2);
+    assert_eq!(options_backend["underlying"], "QQQUSD");
+    assert_eq!(options_backend["underlyingCode"], "QQQ");
+    assert_eq!(options_backend["options_underlying"], "QQQ");
+    assert_eq!(options_backend["expiryDate"], 1_800_000_000_000u64);
+    assert_eq!(options_backend["strikePrice"], "500");
+    assert_eq!(options_backend["side"], "CALL");
+    assert_eq!(options_backend["multiplier"], "100");
+    // #63h explicit status/expiry/cutoff/stepSize metadata.
+    assert_eq!(options_backend["tradingStatus"], "TRADING");
+    assert_eq!(options_backend["lastTradeTs"], 1_799_999_000_000u64);
+    assert_eq!(options_backend["settlementTs"], 1_800_000_100_000u64);
+    assert_eq!(options_backend["cutoffTime"], 1_799_999_000_000u64);
+    assert_eq!(options_backend["stepSize"], "1");
+    assert_eq!(backends["targets"][0]["symbol"], contract_symbol);
+    assert_eq!(backends["targets"][0]["targetId"], "qqq-options");
+
+    let response = actix_web::test::call_service(
+        &app,
+        actix_web::test::TestRequest::get()
+            .uri(&format!(
+                "/demo/api/state?target={contract_symbol}&user_id=7&include_backends=false"
+            ))
+            .to_request(),
+    )
+    .await;
+    assert_eq!(actix_web::http::StatusCode::OK, response.status());
+    let demo_state: serde_json::Value = actix_web::test::read_body_json(response).await;
+    assert_eq!(demo_state["target"], contract_symbol);
+    assert_eq!(demo_state["targetId"], "qqq-options");
+    assert_eq!(demo_state["backend"]["symbol"], contract_symbol);
+    assert_eq!(demo_state["backend"]["targetId"], "qqq-options");
+    assert_eq!(demo_state["backend"]["contractId"], CONTRACT);
+    assert_eq!(demo_state["backend"]["marketDataSymbol"], "qqq-options");
+    assert_eq!(demo_state["backend"]["priceTick"], "0.01");
+    assert!(demo_state.get("backends").is_none());
+
+    let response = actix_web::test::call_service(
+        &app,
+        actix_web::test::TestRequest::get()
+            .uri(&format!(
+                "/demo/api/state?target={contract_symbol}&user_id=7"
+            ))
+            .to_request(),
+    )
+    .await;
+    assert_eq!(actix_web::http::StatusCode::OK, response.status());
+    let demo_state: serde_json::Value = actix_web::test::read_body_json(response).await;
+    assert_eq!(demo_state["backends"]["options"]["symbol"], contract_symbol);
+    assert_eq!(
+        demo_state["backends"]["options"]["marketDataSymbol"],
+        "qqq-options"
+    );
 
     let response = actix_web::test::call_service(
         &app,
@@ -802,6 +970,27 @@ async fn options_bff_native_and_binance_surfaces_round_trip() {
         Fixed::from_units(50)
     );
 
+    // #63b: an amend with wait_ms resolves synchronously to the new terms and
+    // explicit NEW lifecycle instead of staying pending.
+    let response = actix_web::test::call_service(
+        &app,
+        actix_web::test::TestRequest::post()
+            .uri(&format!(
+                "/options/v1/orders/{resting_id}/amend?wait_ms=2000"
+            ))
+            .set_json(serde_json::json!({"price": "51", "volume": "1"}))
+            .to_request(),
+    )
+    .await;
+    assert_eq!(actix_web::http::StatusCode::OK, response.status());
+    let amended_body: serde_json::Value = actix_web::test::read_body_json(response).await;
+    assert_eq!("NEW", amended_body["status"]);
+    assert_eq!("51", amended_body["order"]["price"]);
+    assert_eq!(
+        Fixed::from_units(51),
+        option.order(resting_id).await.unwrap().unwrap().order.price
+    );
+
     let response = actix_web::test::call_service(
         &app,
         actix_web::test::TestRequest::delete()
@@ -833,10 +1022,23 @@ async fn options_bff_native_and_binance_surfaces_round_trip() {
     assert_eq!("QQQ-270115-500-C", symbols[0]["symbol"]);
     assert_eq!(100, symbols[0]["unit"]);
     assert_eq!(2, symbols[0]["priceScale"]);
-    // BFF target extensions consumed by the terminal's exchangeInfo catalog.
-    assert_eq!("QQQ-270115-500-C", symbols[0]["targetId"]);
+    // Canonical metadata matches native/demo surfaces; targetId is the
+    // internal BFF target id, never the public symbol (#63g).
+    assert_eq!("qqq-options", symbols[0]["targetId"]);
     assert_eq!(1, symbols[0]["contractId"]);
     assert_eq!("qqq-options", symbols[0]["marketDataSymbol"]);
+    assert_eq!("0.01", symbols[0]["priceTick"]);
+    assert_eq!(2, symbols[0]["priceDecimals"]);
+    assert_eq!("1", symbols[0]["quantityStep"]);
+    assert_eq!(0, symbols[0]["quantityDecimals"]);
+    assert_eq!(2, symbols[0]["quoteDecimals"]);
+    assert_eq!("100", symbols[0]["multiplier"]);
+    assert_eq!("QQQ", symbols[0]["underlyingCode"]);
+    assert_eq!("TRADING", symbols[0]["tradingStatus"]);
+    assert_eq!(1_799_999_000_000u64, symbols[0]["lastTradeTs"]);
+    assert_eq!(1_800_000_100_000u64, symbols[0]["settlementTs"]);
+    assert_eq!(1_799_999_000_000u64, symbols[0]["cutoffTime"]);
+    assert_eq!("1", symbols[0]["stepSize"]);
 
     let query = signed(
         "bff-secret",
@@ -866,6 +1068,49 @@ async fn options_bff_native_and_binance_surfaces_round_trip() {
             .is_some_and(|view| view.order.engine_sequence.is_some())
     })
     .await;
+    // The original clientOrderId is persisted in the ledger, not only in the
+    // BFF process map, so another replica/restart can resolve and echo it.
+    assert_eq!(
+        option
+            .order(eapi_intent)
+            .await
+            .unwrap()
+            .unwrap()
+            .client_order_id
+            .as_deref(),
+        Some("eapi-buy-1")
+    );
+
+    // Same-parameter retry returns the existing intent; conflicting parameters
+    // with the same clientOrderId return a conflict (409), never a second order.
+    let retry_params = "symbol=QQQ-270115-500-C&side=BUY&type=LIMIT&timeInForce=GTC&quantity=1&price=10&newClientOrderId=eapi-buy-1";
+    let query = signed("bff-secret", retry_params);
+    let response = actix_web::test::call_service(
+        &app,
+        actix_web::test::TestRequest::post()
+            .uri(&format!("/eapi/v1/order?{query}"))
+            .insert_header(("X-MBX-APIKEY", "bff-secret"))
+            .to_request(),
+    )
+    .await;
+    assert_eq!(actix_web::http::StatusCode::OK, response.status());
+    let retry: serde_json::Value = actix_web::test::read_body_json(response).await;
+    assert_eq!(eapi_order_id, retry["orderId"].as_u64().unwrap());
+    assert_eq!("eapi-buy-1", retry["clientOrderId"]);
+
+    let conflict_params = "symbol=QQQ-270115-500-C&side=BUY&type=LIMIT&timeInForce=GTC&quantity=1&price=11&newClientOrderId=eapi-buy-1";
+    let query = signed("bff-secret", conflict_params);
+    let response = actix_web::test::call_service(
+        &app,
+        actix_web::test::TestRequest::post()
+            .uri(&format!("/eapi/v1/order?{query}"))
+            .insert_header(("X-MBX-APIKEY", "bff-secret"))
+            .to_request(),
+    )
+    .await;
+    assert_eq!(actix_web::http::StatusCode::CONFLICT, response.status());
+    let conflict: serde_json::Value = actix_web::test::read_body_json(response).await;
+    assert_eq!(-2010, conflict["code"].as_i64().unwrap());
 
     let query = signed("bff-secret", "symbol=QQQ-270115-500-C");
     let response = actix_web::test::call_service(
@@ -928,6 +1173,92 @@ async fn options_bff_native_and_binance_surfaces_round_trip() {
     assert_eq!(actix_web::http::StatusCode::OK, response.status());
     let by_client: serde_json::Value = actix_web::test::read_body_json(response).await;
     assert_eq!(eapi_order_id, by_client["orderId"].as_u64().unwrap());
+    assert_eq!("eapi-buy-1", by_client["clientOrderId"]);
+
+    // Querying by orderId also returns the durable clientOrderId after a BFF
+    // restart (the process-local map is empty in the new state).
+    let fresh_state = OptionsApiState::new(&["7=bff-secret".to_string()], false).unwrap();
+    let fresh_app = actix_web::test::init_service(
+        actix_web::App::new()
+            .app_data(web::Data::new(DemoApp::new_with_config(
+                vec![target(options_api.addr.to_string())],
+                OrderEntryMode::Ledger,
+                Duration::ZERO,
+            )))
+            .app_data(web::Data::new(fresh_state))
+            .service(crate::eapi::query_order)
+            .service(crate::eapi::place_order),
+    )
+    .await;
+    let query = signed(
+        "bff-secret",
+        &format!("symbol=QQQ-270115-500-C&orderId={eapi_intent}"),
+    );
+    let response = actix_web::test::call_service(
+        &fresh_app,
+        actix_web::test::TestRequest::get()
+            .uri(&format!("/eapi/v1/order?{query}"))
+            .insert_header(("X-MBX-APIKEY", "bff-secret"))
+            .to_request(),
+    )
+    .await;
+    assert_eq!(actix_web::http::StatusCode::OK, response.status());
+    let from_fresh: serde_json::Value = actix_web::test::read_body_json(response).await;
+    assert_eq!(eapi_order_id, from_fresh["orderId"].as_u64().unwrap());
+    assert_eq!("eapi-buy-1", from_fresh["clientOrderId"]);
+    // The same-parameter retry after a BFF restart/replica returns the same
+    // durable intent and never places a second order.
+    let query = signed(
+        "bff-secret",
+        "symbol=QQQ-270115-500-C&side=BUY&type=LIMIT&timeInForce=GTC&quantity=1&price=10&newClientOrderId=eapi-buy-1",
+    );
+    let response = actix_web::test::call_service(
+        &fresh_app,
+        actix_web::test::TestRequest::post()
+            .uri(&format!("/eapi/v1/order?{query}"))
+            .insert_header(("X-MBX-APIKEY", "bff-secret"))
+            .to_request(),
+    )
+    .await;
+    assert_eq!(actix_web::http::StatusCode::OK, response.status());
+    let retried_fresh: serde_json::Value = actix_web::test::read_body_json(response).await;
+    assert_eq!(eapi_order_id, retried_fresh["orderId"].as_u64().unwrap());
+    assert_eq!("eapi-buy-1", retried_fresh["clientOrderId"]);
+
+    // #63b: FULL returns real fill rows for the immediate crossing trade.
+    let full_buy_started = crate::options_flow::now_ms();
+    let resting_params = "symbol=QQQ-270115-500-C&side=BUY&type=LIMIT&timeInForce=GTC&quantity=1&price=100&newClientOrderId=eapi-full-buy&newOrderRespType=ACK";
+    let query = signed("bff-secret", resting_params);
+    let response = actix_web::test::call_service(
+        &app,
+        actix_web::test::TestRequest::post()
+            .uri(&format!("/eapi/v1/order?{query}"))
+            .insert_header(("X-MBX-APIKEY", "bff-secret"))
+            .to_request(),
+    )
+    .await;
+    assert_eq!(actix_web::http::StatusCode::OK, response.status());
+    let full_buy_body: serde_json::Value = actix_web::test::read_body_json(response).await;
+    let full_buy_order_id = full_buy_body["orderId"].as_u64().unwrap();
+    let full_params = "symbol=QQQ-270115-500-C&side=SELL&type=LIMIT&timeInForce=GTC&quantity=1&price=100&newClientOrderId=eapi-full-sell&newOrderRespType=FULL&waitMs=2000";
+    let query = signed("bff-mm-secret", full_params);
+    let response = actix_web::test::call_service(
+        &app,
+        actix_web::test::TestRequest::post()
+            .uri(&format!("/eapi/v1/order?{query}"))
+            .insert_header(("X-MBX-APIKEY", "bff-mm-secret"))
+            .to_request(),
+    )
+    .await;
+    assert_eq!(actix_web::http::StatusCode::OK, response.status());
+    let full_body: serde_json::Value = actix_web::test::read_body_json(response).await;
+    let eapi_fills = full_body["fills"].as_array().expect("FULL fills");
+    assert_eq!(1, eapi_fills.len(), "{full_body}");
+    assert!(eapi_fills[0]["tradeId"].as_i64().is_some(), "{full_body}");
+    assert_eq!("100", eapi_fills[0]["price"]);
+    assert_eq!("1", eapi_fills[0]["qty"]);
+    assert_eq!("USD", eapi_fills[0]["commissionAsset"]);
+    assert_ne!("REJECTED", full_body["status"]);
 
     let query = signed(
         "bff-secret",
@@ -977,8 +1308,42 @@ async fn options_bff_native_and_binance_surfaces_round_trip() {
     .await;
     assert_eq!(actix_web::http::StatusCode::OK, response.status());
     let trades: serde_json::Value = actix_web::test::read_body_json(response).await;
-    assert_eq!(1, trades.as_array().unwrap().len());
+    assert_eq!(2, trades.as_array().unwrap().len());
     assert_eq!("100", trades[0]["price"]);
+
+    // #63j: options historicalTrades exposes the retained fill window with
+    // fromId/limit filtering and oldest-first ordering.
+    let response = actix_web::test::call_service(
+        &app,
+        actix_web::test::TestRequest::get()
+            .uri("/eapi/v1/historicalTrades?symbol=QQQ-270115-500-C&limit=10")
+            .to_request(),
+    )
+    .await;
+    assert_eq!(actix_web::http::StatusCode::OK, response.status());
+    let historical: serde_json::Value = actix_web::test::read_body_json(response).await;
+    let historical_rows = historical.as_array().unwrap();
+    assert_eq!(2, historical_rows.len());
+    assert!(
+        historical_rows[0]["id"].as_u64().unwrap() < historical_rows[1]["id"].as_u64().unwrap()
+    );
+    assert_eq!("QQQ-270115-500-C", historical_rows[0]["symbol"]);
+    assert_eq!("100", historical_rows[0]["price"]);
+    let first_id = historical_rows[0]["id"].as_u64().unwrap();
+    let response = actix_web::test::call_service(
+        &app,
+        actix_web::test::TestRequest::get()
+            .uri(&format!(
+                "/eapi/v1/historicalTrades?symbol=QQQ-270115-500-C&fromId={first_id}&limit=1"
+            ))
+            .to_request(),
+    )
+    .await;
+    assert_eq!(actix_web::http::StatusCode::OK, response.status());
+    let filtered: serde_json::Value = actix_web::test::read_body_json(response).await;
+    let filtered = filtered.as_array().unwrap();
+    assert_eq!(1, filtered.len());
+    assert_eq!(first_id, filtered[0]["id"].as_u64().unwrap());
 
     let response = actix_web::test::call_service(
         &app,
@@ -1062,8 +1427,95 @@ async fn options_bff_native_and_binance_surfaces_round_trip() {
     .await;
     assert_eq!(actix_web::http::StatusCode::OK, response.status());
     let trades: serde_json::Value = actix_web::test::read_body_json(response).await;
-    assert_eq!(1, trades.as_array().unwrap().len());
-    assert_eq!("1", trades[0]["quantity"]);
+    let trade_rows = trades.as_array().unwrap();
+    assert_eq!(2, trade_rows.len());
+    assert_eq!("1", trade_rows[0]["quantity"]);
+    // Real replicated fill rows: newest first, distinct tradeId/orderId,
+    // per-side liquidity, persisted clientOrderId and fee/asset fields.
+    assert_eq!("eapi-full-buy", trade_rows[0]["clientOrderId"]);
+    assert_eq!("BUY", trade_rows[0]["side"]);
+    assert_eq!("MAKER", trade_rows[0]["liquidity"]);
+    assert_eq!("USD", trade_rows[0]["feeAsset"]);
+    assert_eq!("0", trade_rows[0]["fee"]);
+    assert_eq!("0", trade_rows[0]["realizedProfit"]);
+    assert_eq!("100", trade_rows[0]["price"]);
+    let fill_time = trade_rows[0]["time"].as_u64().expect("fill timestamp");
+    assert!(
+        fill_time >= full_buy_started && fill_time <= crate::options_flow::now_ms(),
+        "fill time {fill_time} must be the real replicated taker timestamp"
+    );
+    let newest_trade_id = trade_rows[0]["tradeId"].as_u64().unwrap();
+    let older_trade_id = trade_rows[1]["tradeId"].as_u64().unwrap();
+    assert!(newest_trade_id > older_trade_id);
+    assert_ne!(trade_rows[0]["orderId"], trade_rows[0]["tradeId"]);
+    assert_eq!("bff-buy-1", trade_rows[1]["clientOrderId"]);
+    assert_eq!("TAKER", trade_rows[1]["liquidity"]);
+    assert!(trade_rows[0]["intentId"].as_str().is_some());
+
+    // orderId, fromId and limit filters.
+    let query = signed(
+        "bff-secret",
+        &format!("symbol=QQQ-270115-500-C&orderId={full_buy_order_id}"),
+    );
+    let response = actix_web::test::call_service(
+        &app,
+        actix_web::test::TestRequest::get()
+            .uri(&format!("/eapi/v1/userTrades?{query}"))
+            .insert_header(("X-MBX-APIKEY", "bff-secret"))
+            .to_request(),
+    )
+    .await;
+    assert_eq!(actix_web::http::StatusCode::OK, response.status());
+    let filtered: serde_json::Value = actix_web::test::read_body_json(response).await;
+    assert_eq!(1, filtered.as_array().unwrap().len());
+    assert_eq!("eapi-full-buy", filtered[0]["clientOrderId"]);
+
+    let query = signed(
+        "bff-secret",
+        &format!("symbol=QQQ-270115-500-C&fromId={newest_trade_id}"),
+    );
+    let response = actix_web::test::call_service(
+        &app,
+        actix_web::test::TestRequest::get()
+            .uri(&format!("/eapi/v1/userTrades?{query}"))
+            .insert_header(("X-MBX-APIKEY", "bff-secret"))
+            .to_request(),
+    )
+    .await;
+    assert_eq!(actix_web::http::StatusCode::OK, response.status());
+    let filtered: serde_json::Value = actix_web::test::read_body_json(response).await;
+    assert_eq!(1, filtered.as_array().unwrap().len());
+    assert_eq!(newest_trade_id, filtered[0]["tradeId"].as_u64().unwrap());
+
+    let query = signed("bff-secret", "symbol=QQQ-270115-500-C&limit=1");
+    let response = actix_web::test::call_service(
+        &app,
+        actix_web::test::TestRequest::get()
+            .uri(&format!("/eapi/v1/userTrades?{query}"))
+            .insert_header(("X-MBX-APIKEY", "bff-secret"))
+            .to_request(),
+    )
+    .await;
+    assert_eq!(actix_web::http::StatusCode::OK, response.status());
+    let filtered: serde_json::Value = actix_web::test::read_body_json(response).await;
+    assert_eq!(1, filtered.as_array().unwrap().len());
+
+    let future = crate::options_flow::now_ms() + 86_400_000;
+    let query = signed(
+        "bff-secret",
+        &format!("symbol=QQQ-270115-500-C&startTime={future}"),
+    );
+    let response = actix_web::test::call_service(
+        &app,
+        actix_web::test::TestRequest::get()
+            .uri(&format!("/eapi/v1/userTrades?{query}"))
+            .insert_header(("X-MBX-APIKEY", "bff-secret"))
+            .to_request(),
+    )
+    .await;
+    assert_eq!(actix_web::http::StatusCode::OK, response.status());
+    let filtered: serde_json::Value = actix_web::test::read_body_json(response).await;
+    assert!(filtered.as_array().unwrap().is_empty());
 
     let batch = serde_json::json!([{
         "symbol": "QQQ-270115-500-C",
@@ -1224,6 +1676,40 @@ async fn options_bff_native_and_binance_surfaces_round_trip() {
             .iter()
             .any(|row| row["intentId"].as_str() == Some(&eapi_intent.to_string()))
     );
+    let query = signed(
+        "bff-secret",
+        &format!("symbol=QQQ-270115-500-C&orderId={eapi_order_id}"),
+    );
+    let response = actix_web::test::call_service(
+        &app,
+        actix_web::test::TestRequest::get()
+            .uri(&format!("/eapi/v1/historyOrders?{query}"))
+            .insert_header(("X-MBX-APIKEY", "bff-secret"))
+            .to_request(),
+    )
+    .await;
+    assert_eq!(actix_web::http::StatusCode::OK, response.status());
+    let filtered_history: serde_json::Value = actix_web::test::read_body_json(response).await;
+    assert_eq!(1, filtered_history.as_array().unwrap().len());
+    assert_eq!(
+        eapi_order_id,
+        filtered_history[0]["orderId"].as_u64().unwrap()
+    );
+    let query = signed(
+        "bff-secret",
+        &format!("symbol=QQQ-270115-500-C&startTime={future}"),
+    );
+    let response = actix_web::test::call_service(
+        &app,
+        actix_web::test::TestRequest::get()
+            .uri(&format!("/eapi/v1/historyOrders?{query}"))
+            .insert_header(("X-MBX-APIKEY", "bff-secret"))
+            .to_request(),
+    )
+    .await;
+    assert_eq!(actix_web::http::StatusCode::OK, response.status());
+    let empty_history: serde_json::Value = actix_web::test::read_body_json(response).await;
+    assert!(empty_history.as_array().unwrap().is_empty());
 
     // -- Options collateral transfer ----------------------------------------
     // The transfer record lives in the options ledger; the standalone bridge
@@ -1265,6 +1751,15 @@ async fn options_bff_native_and_binance_surfaces_round_trip() {
     let state: serde_json::Value = actix_web::test::read_body_json(response).await;
     assert_eq!(state["target"], contract_symbol);
     assert_eq!(state["symbol"], contract_symbol);
+    assert_eq!(state["targetId"], "qqq-options");
+    assert_eq!(state["contractId"], CONTRACT);
+    assert_eq!(state["marketDataSymbol"], "qqq-options");
+    assert_eq!(state["priceTick"], "0.01");
+    assert_eq!(state["quantityStep"], "1");
+    assert_eq!(state["tradingStatus"], "TRADING");
+    assert_eq!(state["lastTradeTs"], 1_799_999_000_000u64);
+    assert_eq!(state["settlementTs"], 1_800_000_100_000u64);
+    assert_eq!(state["cutoffTime"], 1_799_999_000_000u64);
     assert!(
         state["state"]["transfers"]
             .as_array()
@@ -1272,6 +1767,54 @@ async fn options_bff_native_and_binance_surfaces_round_trip() {
             .iter()
             .any(|row| row["transfer_id"].as_str() == Some(&transfer_id))
     );
+
+    // #63k: bill projects ledger-wide collateral transfers once (not one copy
+    // per contract target) with real timestamps, transfer ids and filters.
+    let query = signed("bff-secret", "currency=USD&limit=10");
+    let response = actix_web::test::call_service(
+        &app,
+        actix_web::test::TestRequest::get()
+            .uri(&format!("/eapi/v1/bill?{query}"))
+            .insert_header(("X-MBX-APIKEY", "bff-secret"))
+            .to_request(),
+    )
+    .await;
+    assert_eq!(actix_web::http::StatusCode::OK, response.status());
+    let bills: serde_json::Value = actix_web::test::read_body_json(response).await;
+    let bill_rows = bills.as_array().unwrap();
+    assert_eq!(1, bill_rows.len(), "{bill_rows:?}");
+    assert_eq!(transfer_id, bill_rows[0]["id"]);
+    assert_eq!("USD", bill_rows[0]["asset"]);
+    assert_eq!("250", bill_rows[0]["amount"]);
+    assert_eq!("DEPOSIT", bill_rows[0]["type"]);
+    assert!(bill_rows[0]["createDate"].as_u64().is_some());
+    let query = signed(
+        "bff-secret",
+        &format!("recordId={transfer_id}&currency=USD"),
+    );
+    let response = actix_web::test::call_service(
+        &app,
+        actix_web::test::TestRequest::get()
+            .uri(&format!("/eapi/v1/bill?{query}"))
+            .insert_header(("X-MBX-APIKEY", "bff-secret"))
+            .to_request(),
+    )
+    .await;
+    assert_eq!(actix_web::http::StatusCode::OK, response.status());
+    let filtered_bill: serde_json::Value = actix_web::test::read_body_json(response).await;
+    assert_eq!(1, filtered_bill.as_array().unwrap().len());
+    let query = signed("bff-secret", "currency=USDT");
+    let response = actix_web::test::call_service(
+        &app,
+        actix_web::test::TestRequest::get()
+            .uri(&format!("/eapi/v1/bill?{query}"))
+            .insert_header(("X-MBX-APIKEY", "bff-secret"))
+            .to_request(),
+    )
+    .await;
+    assert_eq!(actix_web::http::StatusCode::OK, response.status());
+    let empty_bill: serde_json::Value = actix_web::test::read_body_json(response).await;
+    assert!(empty_bill.as_array().unwrap().is_empty());
 
     // One ledger-wide overview replaces the per-target state fan-out.
     let response = actix_web::test::call_service(
@@ -1305,9 +1848,1142 @@ async fn options_bff_native_and_binance_surfaces_round_trip() {
     );
     assert!(overview["settlements"].is_array());
 
+    // #63h: a close-only contract surfaces CLOSE_ONLY and rejects new risk
+    // with contract-not-trading (eapi -2010, native options_contract_not_trading),
+    // while cancel/reduce-only paths remain governed by the ledger gate.
+    assert!(
+        option
+            .submit(&OptionCommand::SetContractStatus {
+                contract: CONTRACT,
+                status: matchengine_options_ledger::types::ContractStatus::CloseOnly,
+            })
+            .await
+            .unwrap()
+            .is_ok()
+    );
+    let sym_contract: serde_json::Value = actix_web::test::read_body_json(
+        actix_web::test::call_service(
+            &app,
+            actix_web::test::TestRequest::get()
+                .uri(&format!("/options/v1/contract?symbol={contract_symbol}"))
+                .to_request(),
+        )
+        .await,
+    )
+    .await;
+    assert_eq!(sym_contract["tradingStatus"], "CLOSE_ONLY");
+    let chain_closed: serde_json::Value = actix_web::test::read_body_json(
+        actix_web::test::call_service(
+            &app,
+            actix_web::test::TestRequest::get()
+                .uri("/options/v1/chain?target=qqq-options&limit=10")
+                .to_request(),
+        )
+        .await,
+    )
+    .await;
+    assert_eq!(chain_closed["contracts"][0]["tradingStatus"], "CLOSE_ONLY");
+    let response = actix_web::test::call_service(
+        &app,
+        actix_web::test::TestRequest::get()
+            .uri("/eapi/v1/exchangeInfo")
+            .to_request(),
+    )
+    .await;
+    let closed_info: serde_json::Value = actix_web::test::read_body_json(response).await;
+    assert_eq!(
+        "CLOSE_ONLY",
+        closed_info["optionSymbols"][0]["tradingStatus"]
+    );
+    let rejected_place = serde_json::json!({
+        "user_id": 7,
+        "side": "buy",
+        "price": "5",
+        "volume": "1",
+        "client_order_id": "options-closed-reject",
+    });
+    let response = actix_web::test::call_service(
+        &app,
+        actix_web::test::TestRequest::post()
+            .uri("/options/v1/orders")
+            .set_json(rejected_place)
+            .to_request(),
+    )
+    .await;
+    assert_eq!(actix_web::http::StatusCode::BAD_REQUEST, response.status());
+    let closed_native: serde_json::Value = actix_web::test::read_body_json(response).await;
+    assert_eq!(
+        "options_contract_not_trading",
+        closed_native["error"]["kind"]
+    );
+    let query = signed(
+        "bff-secret",
+        "symbol=QQQ-270115-500-C&side=BUY&type=LIMIT&timeInForce=GTC&quantity=1&price=5&newClientOrderId=eapi-closed-reject",
+    );
+    let response = actix_web::test::call_service(
+        &app,
+        actix_web::test::TestRequest::post()
+            .uri(&format!("/eapi/v1/order?{query}"))
+            .insert_header(("X-MBX-APIKEY", "bff-secret"))
+            .to_request(),
+    )
+    .await;
+    assert_eq!(actix_web::http::StatusCode::BAD_REQUEST, response.status());
+    let closed_eapi: serde_json::Value = actix_web::test::read_body_json(response).await;
+    assert_eq!(-2010, closed_eapi["code"].as_i64().unwrap());
+    assert_eq!("contract_not_trading", closed_eapi["reason"]);
+
+    // Close-only blocks new risk, but a reduce-only placement and a cancel
+    // still succeed through the same Binance-shaped endpoints.
+    let reduce_query = signed(
+        "bff-secret",
+        "symbol=QQQ-270115-500-C&side=SELL&type=LIMIT&timeInForce=GTC&quantity=1&price=5&reduceOnly=true&newClientOrderId=eapi-closed-reduce&waitMs=2000",
+    );
+    let response = actix_web::test::call_service(
+        &app,
+        actix_web::test::TestRequest::post()
+            .uri(&format!("/eapi/v1/order?{reduce_query}"))
+            .insert_header(("X-MBX-APIKEY", "bff-secret"))
+            .to_request(),
+    )
+    .await;
+    assert_eq!(
+        actix_web::http::StatusCode::OK,
+        response.status(),
+        "reduce-only placement must remain allowed in close-only"
+    );
+    let reduce_body: serde_json::Value = actix_web::test::read_body_json(response).await;
+    assert_eq!("NEW", reduce_body["status"], "{reduce_body}");
+    assert_ne!("REJECTED", reduce_body["status"]);
+    let reduce_query = signed(
+        "bff-secret",
+        "symbol=QQQ-270115-500-C&origClientOrderId=eapi-closed-reduce&waitMs=2000",
+    );
+    let response = actix_web::test::call_service(
+        &app,
+        actix_web::test::TestRequest::delete()
+            .uri(&format!("/eapi/v1/order?{reduce_query}"))
+            .insert_header(("X-MBX-APIKEY", "bff-secret"))
+            .to_request(),
+    )
+    .await;
+    assert_eq!(
+        actix_web::http::StatusCode::OK,
+        response.status(),
+        "cancel must remain allowed in close-only"
+    );
+    let cancel_body: serde_json::Value = actix_web::test::read_body_json(response).await;
+    assert!(
+        matches!(
+            cancel_body["status"].as_str(),
+            Some("CANCELED" | "PENDING_CANCEL")
+        ),
+        "{cancel_body}"
+    );
+    wait_for("close-only reduce-only cancel", || async {
+        let query = signed(
+            "bff-secret",
+            "symbol=QQQ-270115-500-C&origClientOrderId=eapi-closed-reduce",
+        );
+        let response = actix_web::test::call_service(
+            &app,
+            actix_web::test::TestRequest::get()
+                .uri(&format!("/eapi/v1/order?{query}"))
+                .insert_header(("X-MBX-APIKEY", "bff-secret"))
+                .to_request(),
+        )
+        .await;
+        if response.status() != actix_web::http::StatusCode::OK {
+            return false;
+        }
+        let body: serde_json::Value = actix_web::test::read_body_json(response).await;
+        body["status"] == "CANCELED"
+    })
+    .await;
+    // Restore Trading for any later cleanup in this shared fixture.
+    assert!(
+        option
+            .submit(&OptionCommand::SetContractStatus {
+                contract: CONTRACT,
+                status: matchengine_options_ledger::types::ContractStatus::Trading,
+            })
+            .await
+            .unwrap()
+            .is_ok()
+    );
+
+    // #63b regression: with the dispatcher stopped, a bounded wait returns
+    // explicit PENDING_NEW / PENDING_CANCEL, never REJECTED.
     let _ = dispatch_tx.send(());
-    let _ = ingest_tx.send(());
     let _ = dispatch_task.await;
+    let pending_place = serde_json::json!({
+        "user_id": 7,
+        "side": "buy",
+        "price": "5",
+        "volume": "1",
+        "client_order_id": "options-timeout-place",
+        "wait_ms": 50
+    });
+    let response = actix_web::test::call_service(
+        &app,
+        actix_web::test::TestRequest::post()
+            .uri("/options/v1/orders")
+            .set_json(pending_place)
+            .to_request(),
+    )
+    .await;
+    assert_eq!(actix_web::http::StatusCode::ACCEPTED, response.status());
+    let pending_body: serde_json::Value = actix_web::test::read_body_json(response).await;
+    assert_eq!("PENDING_NEW", pending_body["status"]);
+    let pending_id = pending_body["intent_id"].as_str().unwrap().to_string();
+
+    let response = actix_web::test::call_service(
+        &app,
+        actix_web::test::TestRequest::delete()
+            .uri(&format!("/options/v1/orders/{pending_id}?wait_ms=50"))
+            .to_request(),
+    )
+    .await;
+    assert_eq!(actix_web::http::StatusCode::ACCEPTED, response.status());
+    let cancel_body: serde_json::Value = actix_web::test::read_body_json(response).await;
+    assert_eq!("PENDING_CANCEL", cancel_body["status"]);
+
+    let _ = ingest_tx.send(());
     let _ = ingest_task.await;
     let _ = engine.shutdown().await;
+}
+
+#[allow(clippy::too_many_arguments)]
+fn multi_contract(
+    contract_id: u32,
+    target_id: u64,
+    symbol_id: u32,
+    underlying: &str,
+    expiry_ts: u64,
+    strike: i128,
+    right: OptionRight,
+    quote: u32,
+) -> OptionContractSpec {
+    let mut spec = contract(quote);
+    spec.contract_id = contract_id;
+    spec.target = target_id;
+    spec.symbol_id = symbol_id;
+    spec.underlying_id = asset_id(underlying);
+    spec.expiry_ts = expiry_ts;
+    spec.last_trade_ts = expiry_ts - 1_000;
+    spec.settlement_ts = expiry_ts + 1_000;
+    spec.strike = Fixed::from_units(strike);
+    spec.right = right;
+    spec.status = matchengine_options_ledger::types::ContractStatus::Trading;
+    spec
+}
+
+fn policy_for(underlying: &str) -> OptionRiskPolicy {
+    let mut policy = policy();
+    policy.underlying_id = asset_id(underlying);
+    policy
+}
+
+fn checkpoint_for(
+    underlying: &str,
+    contracts: &[(u32, i128)],
+    now_ms: u64,
+) -> OptionRiskCheckpoint {
+    let mut checkpoint = checkpoint();
+    checkpoint.underlying_id = asset_id(underlying);
+    checkpoint.ts_ms = now_ms;
+    checkpoint.marks = contracts
+        .iter()
+        .map(|(contract, mark)| OptionMark {
+            contract: *contract,
+            mark: Fixed::from_units(*mark),
+            iv: Fixed::from_units(2) / Fixed::from_units(10),
+            stress_im_per_contract: Fixed::from_units(5_000),
+            stress_mm_per_contract: Fixed::from_units(3_000),
+        })
+        .collect();
+    checkpoint
+}
+
+#[allow(clippy::too_many_arguments)]
+fn place_option_command(
+    spec: &OptionContractSpec,
+    user: u64,
+    client_id: &str,
+    order_id: u128,
+    hold_id: u128,
+    side: matchengine_options_ledger::types::OrderSide,
+    price: Fixed,
+    volume: Fixed,
+    now_ms: u64,
+) -> OptionCommand {
+    let engine_side = match side {
+        matchengine_options_ledger::types::OrderSide::Buy => OrderSide::Buy,
+        matchengine_options_ledger::types::OrderSide::Sell => OrderSide::Sell,
+    };
+    let mut engine_order = Order::new(engine_side, price, volume, 0);
+    engine_order.symbol_id = spec.symbol_id;
+    engine_order.owner_id = Some(user);
+    engine_order.live = OrderType::Limit;
+    engine_order.tif = TimeInForce::Gtc;
+    engine_order.volume_unit = VolumeUnit::Base;
+    engine_order.timestamp = now_ms;
+    OptionCommand::PlaceOptionIntent {
+        order_id,
+        client_key: matchengine_options_ledger::client::client_key(user, spec.target, client_id),
+        user,
+        contract: spec.contract_id,
+        side,
+        price,
+        volume,
+        margin_mode: matchengine_options_ledger::types::MarginMode::Standard,
+        requested_leverage: 1,
+        expected_risk_epoch: 0,
+        max_initial_margin: Fixed::ZERO,
+        reduce_only: false,
+        hold_id,
+        now_ms,
+        engine_order,
+    }
+}
+
+async fn submit_commands(option: &OptionLedgerClient, commands: Vec<OptionCommand>) {
+    for chunk in commands.chunks(100) {
+        let responses = option.submit_batch(chunk).await.unwrap();
+        assert_eq!(responses.len(), chunk.len());
+        for response in responses {
+            assert!(
+                response.is_ok(),
+                "options command rejected: {:?}",
+                response.outcome
+            );
+        }
+    }
+}
+
+async fn cancel_pending(option: &OptionLedgerClient, order_id: u128) -> bool {
+    option
+        .order(order_id)
+        .await
+        .unwrap()
+        .unwrap()
+        .order
+        .cancel_pending
+}
+
+#[allow(clippy::too_many_arguments)]
+fn target_for_contract(
+    ledger_addr: &str,
+    id: &str,
+    contract: u32,
+    target_id: u64,
+    underlying: &str,
+    expiry_ts: u64,
+    strike: &str,
+    right: &str,
+    group: &str,
+) -> TargetSpec {
+    let mut spec = target(ledger_addr.to_string());
+    spec.id = id.to_string();
+    spec.label = id.to_ascii_uppercase();
+    spec.options_contract = Some(contract);
+    spec.options_target = Some(target_id);
+    spec.options_underlying = Some(underlying.to_string());
+    spec.options_expiry_ts = Some(expiry_ts);
+    spec.options_strike = Some(strike.to_string());
+    spec.options_right = Some(right.to_string());
+    spec.group = group.to_string();
+    spec
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn options_mass_cancel_is_scoped_and_paginates_past_128() {
+    let options_dir = unique_dir("mass-cancel");
+    std::fs::create_dir_all(&options_dir).unwrap();
+    let log =
+        OptionLogStore::open_with_segment_size_and_sync(options_dir.join("log"), 1 << 20, true)
+            .unwrap();
+    let state_machine = OptionStateMachine::open(options_dir.join("snapshot")).unwrap();
+    let config = openraft::Config {
+        cluster_name: "bff-options-cancel-all".to_string(),
+        election_timeout_min: 100,
+        election_timeout_max: 200,
+        heartbeat_interval: 50,
+        ..Default::default()
+    };
+    let raft = openraft::Raft::new(
+        1,
+        Arc::new(config.validate().unwrap()),
+        NoopNetworkFactory,
+        log,
+        state_machine.clone(),
+    )
+    .await
+    .unwrap();
+    raft.initialize(BTreeMap::from([(1, openraft::BasicNode::new("options-1"))]))
+        .await
+        .unwrap();
+    wait_options_leader(&raft).await;
+    let options_api = matchengine_options_ledger::api::spawn(raft.clone(), state_machine.clone())
+        .await
+        .unwrap();
+    let option = OptionLedgerClient::connect_lazy_uri(&options_api.addr.to_string()).unwrap();
+    let quote = asset_id("USD");
+    let e1 = 1_800_000_000_000u64;
+    let e2 = 1_800_086_400_000u64;
+    let specs = vec![
+        multi_contract(1, 1, 1, "QQQ", e1, 500, OptionRight::Call, quote),
+        multi_contract(2, 2, 2, "QQQ", e1, 510, OptionRight::Call, quote),
+        multi_contract(3, 3, 3, "QQQ", e2, 500, OptionRight::Call, quote),
+        multi_contract(4, 4, 4, "SPY", e1, 500, OptionRight::Call, quote),
+    ];
+    for spec in &specs {
+        assert!(
+            option
+                .submit(&OptionCommand::ConfigureContract { spec: spec.clone() })
+                .await
+                .unwrap()
+                .is_ok()
+        );
+    }
+    for underlying in ["QQQ", "SPY"] {
+        assert!(
+            option
+                .submit(&OptionCommand::SetRiskPolicy {
+                    policy: policy_for(underlying)
+                })
+                .await
+                .unwrap()
+                .is_ok()
+        );
+    }
+    let now = crate::options_flow::now_ms();
+    assert!(
+        option
+            .submit(&OptionCommand::SetRiskCheckpoint {
+                checkpoint: checkpoint_for("QQQ", &[(1, 100), (2, 90), (3, 100)], now)
+            })
+            .await
+            .unwrap()
+            .is_ok()
+    );
+    assert!(
+        option
+            .submit(&OptionCommand::SetRiskCheckpoint {
+                checkpoint: checkpoint_for("SPY", &[(4, 100)], now)
+            })
+            .await
+            .unwrap()
+            .is_ok()
+    );
+    assert!(
+        option
+            .submit(&OptionCommand::CreditCollateral {
+                transfer_id: 1,
+                user: 7,
+                asset: quote,
+                amount: Fixed::from_units(5_000_000),
+            })
+            .await
+            .unwrap()
+            .is_ok()
+    );
+
+    let price = Fixed::from_units(1);
+    let volume = Fixed::from_units(1);
+    let mut commands = Vec::new();
+    let mut a_ids = Vec::new();
+    for index in 0..150u128 {
+        let order_id = 10_000 + index;
+        a_ids.push(order_id);
+        commands.push(place_option_command(
+            &specs[0],
+            7,
+            &format!("a-{index}"),
+            order_id,
+            20_000 + index,
+            matchengine_options_ledger::types::OrderSide::Buy,
+            price,
+            volume,
+            now,
+        ));
+    }
+    let b_buy = 11_000u128;
+    let b_sell = 11_001u128;
+    commands.push(place_option_command(
+        &specs[1],
+        7,
+        "b-buy",
+        b_buy,
+        21_000,
+        matchengine_options_ledger::types::OrderSide::Buy,
+        price,
+        volume,
+        now,
+    ));
+    commands.push(place_option_command(
+        &specs[1],
+        7,
+        "b-sell",
+        b_sell,
+        21_001,
+        matchengine_options_ledger::types::OrderSide::Sell,
+        price,
+        volume,
+        now,
+    ));
+    let c_buy = 12_000u128;
+    let c_sell = 12_001u128;
+    commands.push(place_option_command(
+        &specs[2],
+        7,
+        "c-buy",
+        c_buy,
+        22_000,
+        matchengine_options_ledger::types::OrderSide::Buy,
+        price,
+        volume,
+        now,
+    ));
+    commands.push(place_option_command(
+        &specs[2],
+        7,
+        "c-sell",
+        c_sell,
+        22_001,
+        matchengine_options_ledger::types::OrderSide::Sell,
+        price,
+        volume,
+        now,
+    ));
+    let d_buy = 13_000u128;
+    let d_sell = 13_001u128;
+    commands.push(place_option_command(
+        &specs[3],
+        7,
+        "d-buy",
+        d_buy,
+        23_000,
+        matchengine_options_ledger::types::OrderSide::Buy,
+        price,
+        volume,
+        now,
+    ));
+    commands.push(place_option_command(
+        &specs[3],
+        7,
+        "d-sell",
+        d_sell,
+        23_001,
+        matchengine_options_ledger::types::OrderSide::Sell,
+        price,
+        volume,
+        now,
+    ));
+    submit_commands(&option, commands).await;
+
+    let targets = vec![
+        target_for_contract(
+            &options_api.addr.to_string(),
+            "qqq-500c",
+            1,
+            1,
+            "QQQ",
+            e1,
+            "500",
+            "call",
+            "QQQ-270115",
+        ),
+        target_for_contract(
+            &options_api.addr.to_string(),
+            "qqq-510c",
+            2,
+            2,
+            "QQQ",
+            e1,
+            "510",
+            "call",
+            "QQQ-270115",
+        ),
+        target_for_contract(
+            &options_api.addr.to_string(),
+            "qqq-e2-500c",
+            3,
+            3,
+            "QQQ",
+            e2,
+            "500",
+            "call",
+            "QQQ-270116",
+        ),
+        target_for_contract(
+            &options_api.addr.to_string(),
+            "spy-500c",
+            4,
+            4,
+            "SPY",
+            e1,
+            "500",
+            "call",
+            "SPY-270115",
+        ),
+    ];
+    let demo = DemoApp::new_with_config(targets, OrderEntryMode::Ledger, Duration::ZERO);
+    let api_state = OptionsApiState::new(&["7=bff-secret".to_string()], false).unwrap();
+    let app = actix_web::test::init_service(
+        actix_web::App::new()
+            .app_data(web::Data::new(demo))
+            .app_data(web::Data::new(api_state))
+            .service(crate::options_api::cancel_all_handler)
+            .service(crate::options_api::delete_orders_handler)
+            .service(crate::options_api::orders_handler)
+            .service(crate::options_api::positions_handler)
+            .service(crate::options_api::account_handler)
+            .service(crate::eapi::all_open_orders)
+            .service(crate::eapi::all_open_orders_by_underlying)
+            .service(crate::eapi::open_orders)
+            .service(crate::eapi::batch_orders),
+    )
+    .await;
+
+    // #63d: order list filtering scopes by symbol/underlying/side/group/expiry
+    // and cursor-pages past 128 without leaking another contract.
+    let response = actix_web::test::call_service(
+        &app,
+        actix_web::test::TestRequest::get()
+            .uri("/options/v1/orders?user_id=7&symbol=QQQ-270115-500-C&limit=200")
+            .to_request(),
+    )
+    .await;
+    assert_eq!(actix_web::http::StatusCode::OK, response.status());
+    assert_eq!(
+        response.headers().get("x-options-has-more").unwrap(),
+        "false"
+    );
+    let body: serde_json::Value = actix_web::test::read_body_json(response).await;
+    let rows = body.as_array().unwrap();
+    assert_eq!(150, rows.len());
+    let returned_ids: std::collections::HashSet<u128> = rows
+        .iter()
+        .map(|row| row["order"]["id"].as_str().unwrap().parse().unwrap())
+        .collect();
+    assert_eq!(returned_ids, a_ids.iter().copied().collect());
+
+    // Cursor pagination across 150 orders in pages of 50.
+    let mut paged_ids = Vec::new();
+    let mut cursor: Option<String> = None;
+    for _ in 0..5 {
+        let uri = match &cursor {
+            Some(before) => format!(
+                "/options/v1/orders?user_id=7&symbol=QQQ-270115-500-C&limit=50&before={before}"
+            ),
+            None => "/options/v1/orders?user_id=7&symbol=QQQ-270115-500-C&limit=50".to_string(),
+        };
+        let response = actix_web::test::call_service(
+            &app,
+            actix_web::test::TestRequest::get().uri(&uri).to_request(),
+        )
+        .await;
+        assert_eq!(actix_web::http::StatusCode::OK, response.status());
+        let next = response
+            .headers()
+            .get("x-options-next-before")
+            .map(|value| value.to_str().unwrap().to_string());
+        let body: serde_json::Value = actix_web::test::read_body_json(response).await;
+        let page = body.as_array().unwrap();
+        if page.is_empty() {
+            break;
+        }
+        for row in page {
+            paged_ids.push(
+                row["order"]["id"]
+                    .as_str()
+                    .unwrap()
+                    .parse::<u128>()
+                    .unwrap(),
+            );
+        }
+        cursor = next;
+        if cursor.is_none() {
+            break;
+        }
+    }
+    assert_eq!(150, paged_ids.len());
+    assert_eq!(
+        paged_ids
+            .iter()
+            .copied()
+            .collect::<std::collections::HashSet<_>>(),
+        a_ids.iter().copied().collect()
+    );
+
+    // Underlying + side, group and expiry scopes intersect and stay isolated.
+    let response = actix_web::test::call_service(
+        &app,
+        actix_web::test::TestRequest::get()
+            .uri("/options/v1/orders?user_id=7&underlying=QQQ&side=SELL&limit=200")
+            .to_request(),
+    )
+    .await;
+    let body: serde_json::Value = actix_web::test::read_body_json(response).await;
+    let ids: std::collections::HashSet<u128> = body
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|row| row["order"]["id"].as_str().unwrap().parse().unwrap())
+        .collect();
+    assert_eq!(ids, std::collections::HashSet::from([b_sell, c_sell]));
+    let response = actix_web::test::call_service(
+        &app,
+        actix_web::test::TestRequest::get()
+            .uri("/options/v1/orders?user_id=7&group=SPY-270115&limit=200")
+            .to_request(),
+    )
+    .await;
+    let body: serde_json::Value = actix_web::test::read_body_json(response).await;
+    let ids: std::collections::HashSet<u128> = body
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|row| row["order"]["id"].as_str().unwrap().parse().unwrap())
+        .collect();
+    assert_eq!(ids, std::collections::HashSet::from([d_buy, d_sell]));
+    let response = actix_web::test::call_service(
+        &app,
+        actix_web::test::TestRequest::get()
+            .uri(&format!(
+                "/options/v1/orders?user_id=7&expiry_ts={e2}&limit=200"
+            ))
+            .to_request(),
+    )
+    .await;
+    let body: serde_json::Value = actix_web::test::read_body_json(response).await;
+    let ids: std::collections::HashSet<u128> = body
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|row| row["order"]["id"].as_str().unwrap().parse().unwrap())
+        .collect();
+    assert_eq!(ids, std::collections::HashSet::from([c_buy, c_sell]));
+    let response = actix_web::test::call_service(
+        &app,
+        actix_web::test::TestRequest::get()
+            .uri("/options/v1/orders?user_id=7&limit=1000")
+            .to_request(),
+    )
+    .await;
+    assert_eq!(actix_web::http::StatusCode::BAD_REQUEST, response.status());
+
+    // eapi openOrders returns every open order on a contract (>128), with no
+    // duplicate rows from per-target iteration.
+    let query = signed("bff-secret", "symbol=QQQ-270115-500-C");
+    let response = actix_web::test::call_service(
+        &app,
+        actix_web::test::TestRequest::get()
+            .uri(&format!("/eapi/v1/openOrders?{query}"))
+            .insert_header(("X-MBX-APIKEY", "bff-secret"))
+            .to_request(),
+    )
+    .await;
+    assert_eq!(actix_web::http::StatusCode::OK, response.status());
+    let open: serde_json::Value = actix_web::test::read_body_json(response).await;
+    let open_rows = open.as_array().unwrap();
+    assert_eq!(150, open_rows.len());
+    let open_ids: std::collections::HashSet<u64> = open_rows
+        .iter()
+        .map(|row| row["orderId"].as_u64().unwrap())
+        .collect();
+    assert_eq!(150, open_ids.len());
+
+    // Symbol scope cancels all 150 orders on that contract (paged past 128),
+    // never the other strikes, expiry or SPY underlying.
+    let response = actix_web::test::call_service(
+        &app,
+        actix_web::test::TestRequest::post()
+            .uri("/options/v1/orders/cancel-all?symbol=QQQ-270115-500-C&user_id=7")
+            .to_request(),
+    )
+    .await;
+    assert_eq!(actix_web::http::StatusCode::ACCEPTED, response.status());
+    let body: serde_json::Value = actix_web::test::read_body_json(response).await;
+    let cancelled = body["cancelled"].as_array().unwrap();
+    assert_eq!(cancelled.len(), 150);
+    assert!(cancelled.iter().all(|entry| entry["code"] == 0
+        && entry.get("orderId").is_some()
+        && entry.get("clientOrderId").is_some()
+        && entry["status"] == "PENDING_CANCEL"));
+    let cancelled_ids: std::collections::HashSet<u128> = cancelled
+        .iter()
+        .map(|entry| entry["intentId"].as_str().unwrap().parse().unwrap())
+        .collect();
+    assert_eq!(cancelled_ids, a_ids.iter().copied().collect());
+    assert!(body["errors"].as_array().unwrap().is_empty());
+    for id in &a_ids {
+        assert!(cancel_pending(&option, *id).await);
+    }
+    for id in [b_buy, b_sell, c_buy, c_sell, d_buy, d_sell] {
+        assert!(!cancel_pending(&option, id).await, "order {id} leaked");
+    }
+
+    // A repeat sees the same orders as already pending, not as new cancels.
+    let response = actix_web::test::call_service(
+        &app,
+        actix_web::test::TestRequest::post()
+            .uri("/options/v1/orders/cancel-all?symbol=QQQ-270115-500-C&user_id=7")
+            .to_request(),
+    )
+    .await;
+    assert_eq!(actix_web::http::StatusCode::ACCEPTED, response.status());
+    let body: serde_json::Value = actix_web::test::read_body_json(response).await;
+    assert!(body["cancelled"].as_array().unwrap().is_empty());
+    assert_eq!(body["pending"].as_array().unwrap().len(), 150);
+
+    // Underlying + side scope cancels only SELL orders on QQQ, leaving SPY and
+    // QQQ BUY orders untouched.
+    let response = actix_web::test::call_service(
+        &app,
+        actix_web::test::TestRequest::delete()
+            .uri("/options/v1/orders?underlying=QQQ&side=SELL&user_id=7")
+            .to_request(),
+    )
+    .await;
+    assert_eq!(actix_web::http::StatusCode::OK, response.status());
+    let body: serde_json::Value = actix_web::test::read_body_json(response).await;
+    let cancelled_ids: std::collections::HashSet<u128> = body["cancelled"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|entry| entry["intentId"].as_str().unwrap().parse().unwrap())
+        .collect();
+    assert_eq!(
+        cancelled_ids,
+        std::collections::HashSet::from([b_sell, c_sell])
+    );
+    assert!(body["errors"].as_array().unwrap().is_empty());
+    assert!(cancel_pending(&option, b_sell).await);
+    assert!(cancel_pending(&option, c_sell).await);
+    assert!(!cancel_pending(&option, b_buy).await);
+    assert!(!cancel_pending(&option, c_buy).await);
+    assert!(!cancel_pending(&option, d_buy).await);
+    assert!(!cancel_pending(&option, d_sell).await);
+
+    // eapi allOpenOrders is scoped to the requested symbol as well.
+    let query = signed("bff-secret", "symbol=QQQ-270116-500-C");
+    let response = actix_web::test::call_service(
+        &app,
+        actix_web::test::TestRequest::delete()
+            .uri(&format!("/eapi/v1/allOpenOrders?{query}"))
+            .insert_header(("X-MBX-APIKEY", "bff-secret"))
+            .to_request(),
+    )
+    .await;
+    assert_eq!(actix_web::http::StatusCode::OK, response.status());
+    let body: serde_json::Value = actix_web::test::read_body_json(response).await;
+    let cancelled_ids: Vec<u128> = body["cancelled"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|entry| entry["intentId"].as_str().unwrap().parse().unwrap())
+        .collect();
+    assert_eq!(cancelled_ids, vec![c_buy]);
+    assert_eq!(body["pending"].as_array().unwrap().len(), 1);
+    assert!(cancel_pending(&option, c_buy).await);
+    assert!(!cancel_pending(&option, b_buy).await);
+    assert!(!cancel_pending(&option, d_buy).await);
+    assert!(!cancel_pending(&option, d_sell).await);
+
+    // allOpenOrdersByUnderlying walks every QQQ contract and reports pending
+    // orders separately; SPY stays untouched.
+    let query = signed("bff-secret", "underlying=QQQ");
+    let response = actix_web::test::call_service(
+        &app,
+        actix_web::test::TestRequest::delete()
+            .uri(&format!("/eapi/v1/allOpenOrdersByUnderlying?{query}"))
+            .insert_header(("X-MBX-APIKEY", "bff-secret"))
+            .to_request(),
+    )
+    .await;
+    assert_eq!(actix_web::http::StatusCode::OK, response.status());
+    let body: serde_json::Value = actix_web::test::read_body_json(response).await;
+    let cancelled_ids: Vec<u128> = body["cancelled"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|entry| entry["intentId"].as_str().unwrap().parse().unwrap())
+        .collect();
+    assert_eq!(cancelled_ids, vec![b_buy]);
+    assert_eq!(body["pending"].as_array().unwrap().len(), 153);
+    assert!(body["errors"].as_array().unwrap().is_empty());
+    assert!(cancel_pending(&option, b_buy).await);
+    assert!(!cancel_pending(&option, d_buy).await);
+    assert!(!cancel_pending(&option, d_sell).await);
+
+    // Group and expiry filters resolve only the matching contracts.
+    let response = actix_web::test::call_service(
+        &app,
+        actix_web::test::TestRequest::delete()
+            .uri("/options/v1/orders?group=SPY-270115&user_id=7")
+            .to_request(),
+    )
+    .await;
+    assert_eq!(actix_web::http::StatusCode::OK, response.status());
+    let body: serde_json::Value = actix_web::test::read_body_json(response).await;
+    assert_eq!(body["cancelled"].as_array().unwrap().len(), 2);
+    assert!(cancel_pending(&option, d_buy).await);
+    assert!(cancel_pending(&option, d_sell).await);
+
+    let mut fresh = Vec::new();
+    let b_fresh = 14_000u128;
+    let c_fresh = 14_001u128;
+    fresh.push(place_option_command(
+        &specs[1],
+        7,
+        "b-fresh",
+        b_fresh,
+        24_000,
+        matchengine_options_ledger::types::OrderSide::Buy,
+        price,
+        volume,
+        now,
+    ));
+    fresh.push(place_option_command(
+        &specs[2],
+        7,
+        "c-fresh",
+        c_fresh,
+        24_001,
+        matchengine_options_ledger::types::OrderSide::Buy,
+        price,
+        volume,
+        now,
+    ));
+    submit_commands(&option, fresh).await;
+    let response = actix_web::test::call_service(
+        &app,
+        actix_web::test::TestRequest::delete()
+            .uri(&format!("/options/v1/orders?expiry_ts={e2}&user_id=7"))
+            .to_request(),
+    )
+    .await;
+    assert_eq!(actix_web::http::StatusCode::OK, response.status());
+    let body: serde_json::Value = actix_web::test::read_body_json(response).await;
+    let cancelled_ids: Vec<u128> = body["cancelled"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|entry| entry["intentId"].as_str().unwrap().parse().unwrap())
+        .collect();
+    assert_eq!(cancelled_ids, vec![c_fresh]);
+    assert!(cancel_pending(&option, c_fresh).await);
+    assert!(!cancel_pending(&option, b_fresh).await);
+
+    // The shared per-order scope guard also rejects an empty filter.
+    let response = actix_web::test::call_service(
+        &app,
+        actix_web::test::TestRequest::post()
+            .uri("/options/v1/orders/cancel-all?user_id=7")
+            .to_request(),
+    )
+    .await;
+    assert_eq!(actix_web::http::StatusCode::BAD_REQUEST, response.status());
+
+    // EAPI batch cap is raised above the old 10-order limit.
+    let batch: Vec<serde_json::Value> = (0..11)
+        .map(|index| {
+            serde_json::json!({
+                "symbol": "QQQ-270115-510-C",
+                "side": "BUY",
+                "type": "LIMIT",
+                "timeInForce": "GTC",
+                "quantity": "1",
+                "price": "1",
+                "newClientOrderId": format!("batch-cap-{index}")
+            })
+        })
+        .collect();
+    let orders = serde_urlencoded::to_string([(
+        "orders",
+        serde_json::Value::Array(batch).to_string().as_str(),
+    )])
+    .unwrap();
+    let query = signed("bff-secret", &orders);
+    let response = actix_web::test::call_service(
+        &app,
+        actix_web::test::TestRequest::post()
+            .uri(&format!("/eapi/v1/batchOrders?{query}"))
+            .insert_header(("X-MBX-APIKEY", "bff-secret"))
+            .to_request(),
+    )
+    .await;
+    assert_eq!(actix_web::http::StatusCode::OK, response.status());
+    let rows: serde_json::Value = actix_web::test::read_body_json(response).await;
+    assert_eq!(rows.as_array().unwrap().len(), 11);
+    assert!(
+        rows.as_array()
+            .unwrap()
+            .iter()
+            .all(|row| row["orderId"].is_u64() && row.get("code").is_none())
+    );
+
+    // #63d: underlying-wide positions/account/margin across two QQQ expiries
+    // while a SPY position stays outside the scope.
+    let pos_buy = 15_000u128;
+    let pos_sell = 15_001u128;
+    let pos_spy = 15_002u128;
+    submit_commands(
+        &option,
+        vec![
+            place_option_command(
+                &specs[1],
+                7,
+                "pos-qqq-e1",
+                pos_buy,
+                30_000,
+                matchengine_options_ledger::types::OrderSide::Buy,
+                price,
+                volume,
+                now,
+            ),
+            place_option_command(
+                &specs[2],
+                7,
+                "pos-qqq-e2",
+                pos_sell,
+                30_001,
+                matchengine_options_ledger::types::OrderSide::Sell,
+                price,
+                volume,
+                now,
+            ),
+            place_option_command(
+                &specs[3],
+                7,
+                "pos-spy",
+                pos_spy,
+                30_002,
+                matchengine_options_ledger::types::OrderSide::Buy,
+                price,
+                volume,
+                now,
+            ),
+        ],
+    )
+    .await;
+    submit_commands(
+        &option,
+        vec![
+            OptionCommand::BindOptionOrder {
+                order_id: pos_buy,
+                engine_id: 1,
+                engine_sequence: 9_001,
+            },
+            OptionCommand::BindOptionOrder {
+                order_id: pos_sell,
+                engine_id: 1,
+                engine_sequence: 9_002,
+            },
+            OptionCommand::BindOptionOrder {
+                order_id: pos_spy,
+                engine_id: 1,
+                engine_sequence: 9_003,
+            },
+        ],
+    )
+    .await;
+    let fill_event = |log_index: u64,
+                      sequence: u64,
+                      side: matchengine_options_ledger::types::OrderSide|
+     -> matchengine_options_ledger::types::OptionEvent {
+        matchengine_options_ledger::types::OptionEvent {
+            event_id: matchengine_raft::match_result::EventId {
+                log_index,
+                ordinal: 0,
+            },
+            kind: matchengine_options_ledger::types::OptionEventKind::Fill,
+            order_sequence: sequence,
+            counterparty_sequence: None,
+            previous_sequence: None,
+            side,
+            price,
+            volume,
+            notional: Fixed::from_units(100),
+            taker_fee: Fixed::ZERO,
+            maker_fee: Fixed::ZERO,
+        }
+    };
+    for (target_id, log_index, sequence, side) in [
+        (
+            2u64,
+            901u64,
+            9_001u64,
+            matchengine_options_ledger::types::OrderSide::Buy,
+        ),
+        (
+            3,
+            902,
+            9_002,
+            matchengine_options_ledger::types::OrderSide::Sell,
+        ),
+        (
+            4,
+            903,
+            9_003,
+            matchengine_options_ledger::types::OrderSide::Buy,
+        ),
+    ] {
+        submit_commands(
+            &option,
+            vec![OptionCommand::ApplyOptionEvents {
+                target: target_id,
+                engine_id: 1,
+                events: Arc::new(vec![fill_event(log_index, sequence, side)]),
+            }],
+        )
+        .await;
+    }
+
+    let response = actix_web::test::call_service(
+        &app,
+        actix_web::test::TestRequest::get()
+            .uri("/options/v1/positions?user_id=7&underlying=QQQ")
+            .to_request(),
+    )
+    .await;
+    assert_eq!(actix_web::http::StatusCode::OK, response.status());
+    let positions: serde_json::Value = actix_web::test::read_body_json(response).await;
+    let position_rows = positions.as_array().unwrap();
+    assert_eq!(2, position_rows.len());
+    let position_contracts: std::collections::HashSet<u32> = position_rows
+        .iter()
+        .map(|row| row["position"]["contract"].as_u64().unwrap() as u32)
+        .collect();
+    assert_eq!(
+        position_contracts,
+        std::collections::HashSet::from([2u32, 3u32])
+    );
+
+    let response = actix_web::test::call_service(
+        &app,
+        actix_web::test::TestRequest::get()
+            .uri("/options/v1/account?user_id=7&underlying=QQQ")
+            .to_request(),
+    )
+    .await;
+    assert_eq!(actix_web::http::StatusCode::OK, response.status());
+    let account: serde_json::Value = actix_web::test::read_body_json(response).await;
+    assert_eq!("QQQUSD", account["underlying"]);
+    assert_eq!(quote, account["asset"].as_u64().unwrap() as u32);
+    assert_eq!(2, account["positions"].as_array().unwrap().len());
+    assert_eq!(
+        asset_id("QQQ"),
+        account["margin"]["underlying_id"].as_u64().unwrap() as u32
+    );
+    let initial_margin: Fixed = account["margin"]["initial_margin"]
+        .as_str()
+        .unwrap()
+        .parse()
+        .unwrap();
+    assert!(initial_margin > Fixed::ZERO);
+    assert!(account["account"]["available"].is_string());
+    assert!(account["seq"].as_u64().is_some());
 }

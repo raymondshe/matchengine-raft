@@ -29,7 +29,7 @@ use std::time::Instant;
 
 use actix_web::HttpRequest;
 use actix_web::HttpResponse;
-use actix_web::get;
+use actix_web::routes;
 use actix_web::web;
 use actix_ws::CloseCode;
 use actix_ws::CloseReason;
@@ -334,7 +334,9 @@ pub struct PrivateAssetsQuery {
     pub user_id: Option<u64>,
 }
 
+#[routes]
 #[get("/demo/api/private/assets")]
+#[get("/api/v1/private/assets")]
 pub async fn private_assets(
     request: HttpRequest,
     body: web::Payload,
@@ -343,20 +345,32 @@ pub async fn private_assets(
     query: web::Query<PrivateAssetsQuery>,
 ) -> Result<HttpResponse, actix_web::Error> {
     if !same_origin(&request) {
-        return Ok(HttpResponse::Forbidden().json(json!({"error": "cross-origin socket"})));
+        return Ok(crate::error::simple_error_response(
+            actix_web::http::StatusCode::FORBIDDEN,
+            -1000,
+            "forbidden",
+            "cross-origin socket",
+        ));
     }
     let target = query.product.clone().unwrap_or_default();
     let user_id = query.user_id.unwrap_or(0);
     let lease = match limiter.acquire(user_id) {
         Ok(lease) => lease,
         Err(LimitReject::PerUser) => {
-            return Ok(HttpResponse::TooManyRequests()
-                .insert_header(("Retry-After", "1"))
-                .json(json!({"error": "per-user private stream connection limit reached"})));
+            return Ok(crate::error::simple_error_response(
+                actix_web::http::StatusCode::TOO_MANY_REQUESTS,
+                -1003,
+                "admission",
+                "per-user private stream connection limit reached",
+            ));
         }
         Err(LimitReject::Global) => {
-            return Ok(HttpResponse::ServiceUnavailable()
-                .json(json!({"error": "private stream connection limit reached"})));
+            return Ok(crate::error::simple_error_response(
+                actix_web::http::StatusCode::SERVICE_UNAVAILABLE,
+                -1001,
+                "unavailable",
+                "private stream connection limit reached",
+            ));
         }
     };
     let (response, mut session, mut stream) = actix_ws::handle(&request, body)?;
@@ -431,6 +445,7 @@ mod tests {
             ledger: true,
             source_target: "gbpusd".to_string(),
             balances: Vec::new(),
+            spot_balances: None,
         }
     }
 

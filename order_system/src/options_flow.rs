@@ -35,6 +35,7 @@ use matchengine_options_ledger::types::OptionRiskCheckpoint;
 use matchengine_options_ledger::types::OrderSide as OptionSide;
 use matchengine_options_ledger::types::OrderState;
 use matchengine_options_ledger::types::OrderView;
+use matchengine_options_ledger::types::OutboxState;
 use matchengine_options_ledger::types::UserOverviewView;
 use matchengine_options_ledger::types::UserStateView;
 use matchengine_raft::order_book::Fixed;
@@ -64,9 +65,84 @@ pub struct OptionsIntent {
     pub held: Fixed,
 }
 
+/// One per-order outcome from a scoped options mass-cancel.
+#[derive(Debug, Clone)]
+pub struct OptionsCancelOutcome {
+    pub order_id: u128,
+    pub client_order_id: Option<String>,
+    pub engine_sequence: Option<u64>,
+    pub state: OrderState,
+    pub cancel_pending: bool,
+    /// Binance-style numeric code: `0` for accepted requests.
+    pub code: i64,
+    pub msg: String,
+}
+
+/// Result of a scoped options mass-cancel. `cancelled` records accepted cancel
+/// requests/terminal orders, `pending` records orders that were already
+/// cancel-pending, and `errors` records per-order ledger rejections.
+#[derive(Debug, Clone, Default)]
+pub struct OptionsCancelReport {
+    pub cancelled: Vec<OptionsCancelOutcome>,
+    pub pending: Vec<OptionsCancelOutcome>,
+    pub errors: Vec<OptionsCancelOutcome>,
+}
+
+impl OptionsCancelReport {
+    pub fn merge(&mut self, other: OptionsCancelReport) {
+        self.cancelled.extend(other.cancelled);
+        self.pending.extend(other.pending);
+        self.errors.extend(other.errors);
+    }
+}
+
+/// Map a replicated options rejection to a stable numeric API code.
+pub fn option_error_numeric(code: OptionErrorCode) -> i64 {
+    match code {
+        OptionErrorCode::UnknownOrder => -2013,
+        OptionErrorCode::UnknownContract
+        | OptionErrorCode::UnknownTarget
+        | OptionErrorCode::UnknownSequence
+        | OptionErrorCode::UnknownBridgeTransfer
+        | OptionErrorCode::UnknownInsurancePool
+        | OptionErrorCode::UnknownPosition => -1121,
+        OptionErrorCode::InsufficientCollateral => -2018,
+        OptionErrorCode::InvalidContract
+        | OptionErrorCode::ContractExists
+        | OptionErrorCode::InvalidOrder
+        | OptionErrorCode::InvalidBatch
+        | OptionErrorCode::InvalidSettlementPrice
+        | OptionErrorCode::InvalidBridgeTransfer
+        | OptionErrorCode::InvalidBridgeTransition
+        | OptionErrorCode::InvalidRiskPolicy
+        | OptionErrorCode::InvalidRiskCheckpoint => -1013,
+        OptionErrorCode::ContractNotTrading
+        | OptionErrorCode::ContractClosed
+        | OptionErrorCode::TargetClosed
+        | OptionErrorCode::AccountCloseOnly
+        | OptionErrorCode::PositionLimit
+        | OptionErrorCode::QuoteExceeded
+        | OptionErrorCode::LeverageAboveCap
+        | OptionErrorCode::MarginTopUpRequired
+        | OptionErrorCode::StaleRisk
+        | OptionErrorCode::RiskCheckpointMissing
+        | OptionErrorCode::BridgeNotBacked
+        | OptionErrorCode::AmendPending
+        | OptionErrorCode::NoPendingAmend
+        | OptionErrorCode::DuplicateClientKey
+        | OptionErrorCode::TransferConflict
+        | OptionErrorCode::DecisionConflict
+        | OptionErrorCode::ContractNotExpired
+        | OptionErrorCode::ExpiryAlreadySettled
+        | OptionErrorCode::OpenOrdersRemain
+        | OptionErrorCode::AccountHealthy => -2010,
+    }
+}
+
 /// Ledger + pricer handles for one options target.
 pub struct OptionsEnforcement {
     client: OptionLedgerClient,
+    ledger_addr: String,
     pricer: Option<PricerClient>,
     target: u64,
     contract_id: u32,
@@ -96,6 +172,7 @@ impl OptionsEnforcement {
         let pricer = pricer_addr.map(PricerClient::new).transpose()?;
         Ok(Self {
             client,
+            ledger_addr: addr.to_string(),
             pricer,
             target,
             contract_id: contract,
@@ -109,12 +186,29 @@ impl OptionsEnforcement {
         self.target
     }
 
+    /// Replicated options target close-only gate for the BFF phase overlay
+    /// (#63h).
+    pub async fn target_close_only(&self) -> Result<Option<bool>, tonic::Code> {
+        match self.client.target_status(self.target).await {
+            Ok(Some(status)) => Ok(Some(status.close_only)),
+            Ok(None) => Ok(None),
+            Err(matchengine_options_ledger::client::ClientError::Status(status)) => {
+                Err(status.code())
+            }
+            Err(_) => Err(tonic::Code::Unavailable),
+        }
+    }
+
     pub fn contract_id(&self) -> u32 {
         self.contract_id
     }
 
     pub fn client(&self) -> &OptionLedgerClient {
         &self.client
+    }
+
+    pub fn ledger_addr(&self) -> &str {
+        &self.ledger_addr
     }
 
     pub fn pricer(&self) -> Option<&PricerClient> {
@@ -138,6 +232,12 @@ impl OptionsEnforcement {
             )
     }
 
+    /// All contracts configured on this ledger (one read) for chain metadata
+    /// (#63h).
+    pub async fn contracts(&self) -> Result<Vec<OptionContractSpec>, ApiError> {
+        self.client.contracts().await.map_err(ledger_error)
+    }
+
     pub async fn contract(&self) -> Result<OptionContractSpec, ApiError> {
         {
             let cache = self.contract_cache.lock().await;
@@ -147,6 +247,13 @@ impl OptionsEnforcement {
                 return Ok(spec.clone());
             }
         }
+        self.contract_fresh().await
+    }
+
+    /// Fresh contract read that bypasses the 1 s metadata cache and refreshes
+    /// it; used by the contract read so status/terms changes are visible
+    /// immediately (#63h).
+    pub async fn contract_fresh(&self) -> Result<OptionContractSpec, ApiError> {
         let spec = self
             .client
             .contract(self.contract_id)
@@ -193,7 +300,7 @@ impl OptionsEnforcement {
     ) -> Result<OptionsIntent, ApiError> {
         let spec = self.contract().await?;
         if spec.status == ContractStatus::Draft {
-            return Err(ApiError::bad_request("option contract is not listed"));
+            return Err(option_error(OptionErrorCode::ContractNotTrading));
         }
         // Defense in depth: the LiveContract projection may say close-only or
         // settling before the ledger contract cache catches up. The ledger's
@@ -224,23 +331,45 @@ impl OptionsEnforcement {
         engine_order.volume_unit = VolumeUnit::Base;
         engine_order.maker_fee_rate = spec.maker_fee_rate;
         engine_order.taker_fee_rate = spec.taker_fee_rate;
-        engine_order.timestamp = now_ms();
-        let command = OptionCommand::PlaceOptionIntent {
-            order_id,
-            client_key,
-            user,
-            contract: self.contract_id,
-            side,
-            price,
-            volume,
-            margin_mode,
-            requested_leverage,
-            expected_risk_epoch,
-            max_initial_margin,
-            reduce_only,
-            hold_id: order_id,
-            now_ms: now_ms(),
-            engine_order,
+        let now = now_ms();
+        engine_order.timestamp = now;
+        let command = if let Some(raw) = client_order_id.filter(|raw| !raw.is_empty()) {
+            OptionCommand::PlaceOptionIntentWithClientOrderId {
+                order_id,
+                client_key,
+                user,
+                contract: self.contract_id,
+                side,
+                price,
+                volume,
+                margin_mode,
+                requested_leverage,
+                expected_risk_epoch,
+                max_initial_margin,
+                reduce_only,
+                hold_id: order_id,
+                now_ms: now,
+                client_order_id: raw.to_string(),
+                engine_order,
+            }
+        } else {
+            OptionCommand::PlaceOptionIntent {
+                order_id,
+                client_key,
+                user,
+                contract: self.contract_id,
+                side,
+                price,
+                volume,
+                margin_mode,
+                requested_leverage,
+                expected_risk_epoch,
+                max_initial_margin,
+                reduce_only,
+                hold_id: order_id,
+                now_ms: now,
+                engine_order,
+            }
         };
         let response = self.client.submit(&command).await.map_err(ledger_error)?;
         match response.outcome {
@@ -380,14 +509,65 @@ impl OptionsEnforcement {
             .map_err(ledger_error)
     }
 
-    pub async fn orders(
+    /// Scoped newest-first order page for one user across a contract set
+    /// (#63d). `before` is the exclusive `created_seq` cursor.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn orders_filtered(
         &self,
         user: u64,
         open_only: bool,
+        contracts: Option<&[u32]>,
+        side: Option<OptionSide>,
+        before: u64,
         limit: usize,
     ) -> Result<Vec<OrderView>, ApiError> {
         self.client
-            .orders_for_user(user, open_only, limit)
+            .orders_filtered(user, open_only, contracts, side, before, limit)
+            .await
+            .map_err(ledger_error)
+    }
+
+    /// All non-closed positions for one user on this target's ledger, across
+    /// every contract configured there (#63d).
+    pub async fn all_positions(&self, user: u64) -> Result<Vec<OptionPositionView>, ApiError> {
+        self.client.positions(user).await.map_err(ledger_error)
+    }
+
+    /// Underlying-wide account, positions and aggregate margin snapshot
+    /// (#63d), used without selecting a specific contract target.
+    pub async fn underlying_account(
+        &self,
+        user: u64,
+    ) -> Result<Option<matchengine_options_ledger::types::OptionUnderlyingAccountView>, ApiError>
+    {
+        let spec = self.contract().await?;
+        self.client
+            .account_underlying(user, spec.underlying_id)
+            .await
+            .map_err(ledger_error)
+    }
+
+    /// Replicated user-side fill history for this contract (#63e).
+    #[allow(clippy::too_many_arguments)]
+    pub async fn fills(
+        &self,
+        user: u64,
+        order_id: Option<u128>,
+        from_id: Option<u64>,
+        start_time: Option<u64>,
+        end_time: Option<u64>,
+        limit: usize,
+    ) -> Result<Vec<matchengine_options_ledger::types::OptionFillRecord>, ApiError> {
+        self.client
+            .fills(
+                user,
+                self.contract_id,
+                order_id,
+                from_id,
+                start_time,
+                end_time,
+                limit,
+            )
             .await
             .map_err(ledger_error)
     }
@@ -512,19 +692,101 @@ impl OptionsEnforcement {
             .map_err(|error| ApiError::decode(format!("options margin quote: {error}")))
     }
 
-    /// Cancel every open order for `user` (bounded by the ledger retention
-    /// page). Returns the cancelled order ids.
-    pub async fn cancel_all(&self, user: u64, limit: usize) -> Result<Vec<u128>, ApiError> {
-        let open = self.orders(user, true, limit.clamp(1, 128)).await?;
-        let mut cancelled = Vec::new();
-        for view in open {
-            if view.order.state.is_terminal() || view.order.cancel_pending {
-                continue;
+    /// Cancel every open order for `user` on this target's contract (optionally
+    /// restricted to one side), walking cursor pages until every open order
+    /// has an outcome. Each cancel is one durable `CancelOptionIntent`; a
+    /// rejection is returned per order instead of aborting the call.
+    pub async fn cancel_open_orders(
+        &self,
+        user: u64,
+        side: Option<OptionSide>,
+    ) -> Result<OptionsCancelReport, ApiError> {
+        const PAGE: usize = 128;
+        let mut report = OptionsCancelReport::default();
+        let mut before_seq = u64::MAX;
+        loop {
+            let rows = self
+                .client
+                .orders_before(user, true, before_seq, PAGE)
+                .await
+                .map_err(ledger_error)?;
+            let row_count = rows.len();
+            let last_seq = rows.last().map(|view| view.order.created_seq);
+            for view in rows {
+                let order = view.order;
+                if order.user != user
+                    || order.contract != self.contract_id
+                    || order.state.is_terminal()
+                    || side.is_some_and(|wanted| wanted != order.side)
+                {
+                    continue;
+                }
+                let pending_cancel =
+                    order.cancel_pending || matches!(view.cancel, Some(OutboxState::Pending));
+                if pending_cancel {
+                    report.pending.push(OptionsCancelOutcome {
+                        order_id: order.id,
+                        client_order_id: view.client_order_id.clone(),
+                        engine_sequence: order.engine_sequence,
+                        state: order.state,
+                        cancel_pending: true,
+                        code: 0,
+                        msg: "cancel already pending".to_string(),
+                    });
+                    continue;
+                }
+                match self.client.cancel_intent(order.id).await {
+                    Ok(response) => match response.outcome {
+                        OptionOutcome::Rejected { code } => {
+                            report.errors.push(OptionsCancelOutcome {
+                                order_id: order.id,
+                                client_order_id: view.client_order_id.clone(),
+                                engine_sequence: order.engine_sequence,
+                                state: order.state,
+                                cancel_pending: order.cancel_pending,
+                                code: option_error_numeric(code),
+                                msg: format!("options rejected: {}", code.as_str()),
+                            });
+                        }
+                        OptionOutcome::Intent { state, .. } => {
+                            // The cancel intent is durable. The dispatcher and
+                            // ingestor finish the engine cancel asynchronously;
+                            // report the order as accepted in `cancelled`.
+                            let terminal = state.is_terminal();
+                            report.cancelled.push(OptionsCancelOutcome {
+                                order_id: order.id,
+                                client_order_id: view.client_order_id.clone(),
+                                engine_sequence: order.engine_sequence,
+                                state,
+                                cancel_pending: !terminal,
+                                code: 0,
+                                msg: "cancel accepted".to_string(),
+                            });
+                        }
+                        _ => {
+                            report.cancelled.push(OptionsCancelOutcome {
+                                order_id: order.id,
+                                client_order_id: view.client_order_id.clone(),
+                                engine_sequence: order.engine_sequence,
+                                state: order.state,
+                                cancel_pending: !order.state.is_terminal(),
+                                code: 0,
+                                msg: "cancel accepted".to_string(),
+                            });
+                        }
+                    },
+                    Err(error) => return Err(ledger_error(error)),
+                }
             }
-            self.cancel_intent(view.order.id).await?;
-            cancelled.push(view.order.id);
+            if row_count < PAGE {
+                break;
+            }
+            match last_seq {
+                Some(seq) if seq > 0 && seq < before_seq => before_seq = seq,
+                _ => break,
+            }
         }
-        Ok(cancelled)
+        Ok(report)
     }
 
     /// Underlying id from the replicated contract (the pricer's chain key).
@@ -560,6 +822,11 @@ impl OptionsEnforcement {
             .mark(self.contract_id)
             .await
             .map_err(ledger_error)?;
+        let checkpoint = self
+            .client
+            .risk_checkpoint(spec.underlying_id)
+            .await
+            .map_err(ledger_error)?;
         let row = matchengine_options_ledger::risk::ChainRow {
             contract: spec.contract_id,
             expiry_ts: spec.expiry_ts,
@@ -577,7 +844,7 @@ impl OptionsEnforcement {
             volume: Fixed::ZERO,
             stress_im_per_contract: mark.map_or(Fixed::ZERO, |mark| mark.stress_im_per_contract),
             stress_mm_per_contract: mark.map_or(Fixed::ZERO, |mark| mark.stress_mm_per_contract),
-            ts_ms: now_ms(),
+            ts_ms: checkpoint.as_ref().map_or(0, |checkpoint| checkpoint.ts_ms),
         };
         Ok(ChainPage {
             total: 1,
@@ -769,6 +1036,9 @@ pub fn ledger_error(error: matchengine_options_ledger::client::ClientError) -> A
                 ApiError::decode(format!("options ledger: {status}"))
             }
         }
+        matchengine_options_ledger::client::ClientError::Transport(message) => {
+            ApiError::unavailable(format!("options ledger: {message}"))
+        }
         other => ApiError::decode(format!("options ledger: {other}")),
     }
 }
@@ -896,6 +1166,11 @@ pub fn option_symbol_parts(
     format!("{base}-{expiry}-{strike}-{right}")
 }
 
+/// Contract family group name (`QQQ-261225`) used by the target catalog.
+pub fn option_group(underlying: &str, expiry_ts: u64) -> String {
+    format!("{}-{}", underlying_base(underlying), yymmdd(expiry_ts))
+}
+
 /// The underlying base code (`QQQ` for `QQQUSD`, `QQQ`, or `qqq/usd`).
 pub fn underlying_base(value: &str) -> String {
     let compact: String = value
@@ -973,17 +1248,35 @@ pub fn parse_option_symbol(
     Ok(())
 }
 
-/// Binance order status for a ledger intent.
+/// Binance-shaped lifecycle status for a ledger intent. `PENDING_CANCEL` and
+/// `PENDING_AMEND` take precedence while the order is still live.
+pub fn binance_lifecycle_status(
+    state: OrderState,
+    cancel_pending: bool,
+    pending_amend: bool,
+) -> &'static str {
+    if !state.is_terminal() {
+        if cancel_pending {
+            return "PENDING_CANCEL";
+        }
+        if pending_amend {
+            return "PENDING_AMEND";
+        }
+    }
+    binance_order_status(state)
+}
+
+/// Explicit lifecycle enum shared with the BFF (`#63b`).
 pub fn binance_order_status(state: OrderState) -> &'static str {
     match state {
-        OrderState::PendingSubmit => "NEW",
-        OrderState::Open => "ACCEPTED",
+        OrderState::PendingSubmit => "PENDING_NEW",
+        OrderState::Open => "NEW",
         OrderState::PartiallyFilled => "PARTIALLY_FILLED",
         OrderState::Filled => "FILLED",
         OrderState::Cancelled => "CANCELED",
         OrderState::Rejected => "REJECTED",
         OrderState::Expired => "EXPIRED",
-        OrderState::Unknown => "EXPIRED",
+        OrderState::Unknown => "PENDING_NEW",
     }
 }
 
@@ -1082,8 +1375,11 @@ mod tests {
         assert_eq!("BTC", underlying_base("BTCUSDT"));
         assert_eq!("QQQUSD", api_underlying("QQQ"));
         assert_eq!("BTCUSDT", api_underlying("btc/usdt"));
-        assert_eq!("NEW", binance_order_status(OrderState::PendingSubmit));
-        assert_eq!("ACCEPTED", binance_order_status(OrderState::Open));
+        assert_eq!(
+            "PENDING_NEW",
+            binance_order_status(OrderState::PendingSubmit)
+        );
+        assert_eq!("NEW", binance_order_status(OrderState::Open));
         assert_eq!(
             "PARTIALLY_FILLED",
             binance_order_status(OrderState::PartiallyFilled)
@@ -1091,6 +1387,15 @@ mod tests {
         assert_eq!("FILLED", binance_order_status(OrderState::Filled));
         assert_eq!("CANCELED", binance_order_status(OrderState::Cancelled));
         assert_eq!("REJECTED", binance_order_status(OrderState::Rejected));
+        assert_eq!("EXPIRED", binance_order_status(OrderState::Expired));
+        assert_eq!(
+            "PENDING_CANCEL",
+            binance_lifecycle_status(OrderState::Open, true, false)
+        );
+        assert_eq!(
+            "PENDING_AMEND",
+            binance_lifecycle_status(OrderState::Open, false, true)
+        );
     }
 
     #[test]

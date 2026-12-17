@@ -6,7 +6,9 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { usePrivateAssets } from "./usePrivateAssets";
 import { useLiveTab } from "./useLiveTab";
+import { useNotifications } from "./useNotifications";
 import * as desk from "../lib/desk";
+import { mergeSpotBalances } from "../lib/transfers";
 import type {
   DeskAssets,
   DeskBalance,
@@ -67,6 +69,7 @@ export function useWallet(
   activeAssets: DeskAssets | null = null,
 ): WalletSnapshot {
   const live = useLiveTab();
+  const { notifyTransfer, notifyTransferResult } = useNotifications();
   const targets = useMemo(() => backends?.targets ?? [], [backends]);
   const perpTargets = useMemo(
     () => targets.filter((target) => target.product === "perpetual"),
@@ -162,7 +165,6 @@ export function useWallet(
   const [updatedAt, setUpdatedAt] = useState<number | null>(null);
 
   const generation = useRef(0);
-  const inFlight = useRef(false);
   // A perp<->options route whose source leg has not reached spot yet keeps
   // its client id so a retry completes the same route instead of moving the
   // source funds twice.
@@ -170,12 +172,11 @@ export function useWallet(
     key: string;
     clientId: string;
   } | null>(null);
+  const transferStates = useRef(new Map<string, string>());
 
   const load = useCallback(async () => {
     if (!backends || !live) return;
-    if (inFlight.current) return;
     const run = ++generation.current;
-    inFlight.current = true;
     setRefreshing(true);
     try {
       // Only the spot pairs plus the selected perp/options accounts are
@@ -221,6 +222,13 @@ export function useWallet(
       const nextAssets: Record<string, DeskAssets | null> = {};
       for (const [id, assets] of entries) nextAssets[id] = assets;
       setAssetsByTarget(nextAssets);
+      for (const entry of nextTransfers) {
+        const previous = transferStates.current.get(entry.transfer_id);
+        if (previous && previous !== entry.state) {
+          notifyTransfer(entry);
+        }
+        transferStates.current.set(entry.transfer_id, entry.state);
+      }
       setTransfers(nextTransfers);
       setPositions(nextPositions);
       setPerpState(nextState);
@@ -235,33 +243,46 @@ export function useWallet(
         setLoading(false);
         setRefreshing(false);
       }
-      inFlight.current = false;
     }
   }, [
     backends,
     perpTarget,
     perpUsesDesk,
     live,
+    notifyTransfer,
     spotTargets,
     spotTarget,
     optionsTarget,
     userId,
   ]);
 
+  // Immediately clear one user's wallet data when the selected user changes;
+  // stale in-flight loads are dropped by the generation check above.
+  useEffect(() => {
+    generation.current += 1;
+    setAssetsByTarget({});
+    setTransfers([]);
+    setPositions([]);
+    setPerpState(null);
+    setUpdatedAt(null);
+    setError(null);
+    setLoading(true);
+    setRefreshing(false);
+    pendingRoute.current = null;
+    transferStates.current.clear();
+  }, [userId]);
+
   // The spot ledger is account-wide, so a page that only reads the GBP/USD
   // target would miss USDT held for the perp. Merge every spot pair and show
   // each asset once.
-  const spotBalances = useMemo(() => {
-    const merged = new Map<string, DeskBalance>();
-    for (const target of spotTargets) {
-      for (const balance of assetsByTarget[target.id]?.balances ?? []) {
-        if (!merged.has(balance.asset)) merged.set(balance.asset, balance);
-      }
-    }
-    return [...merged.values()].sort((left, right) =>
-      left.asset.localeCompare(right.asset),
-    );
-  }, [assetsByTarget, spotTargets]);
+  const spotBalances = useMemo(
+    () =>
+      mergeSpotBalances(
+        assetsByTarget,
+        spotTargets.map((target) => target.id),
+      ) as DeskBalance[],
+    [assetsByTarget, spotTargets],
+  );
 
   useEffect(() => {
     void load();
@@ -300,10 +321,11 @@ export function useWallet(
       pendingRoute.current = result.resume
         ? { key, clientId: clientTransferId }
         : null;
+      notifyTransferResult(result);
       await load();
       return result;
     },
-    [load, userId],
+    [load, userId, notifyTransferResult],
   );
 
   return {

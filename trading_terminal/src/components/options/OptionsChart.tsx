@@ -32,6 +32,7 @@ interface Props {
   symbol: string | null;
   /** Contract price tick; drives the contract chart's axis precision. */
   priceTick?: string | null;
+  debug?: boolean;
 }
 
 type Mode = "contract" | "underlying";
@@ -43,6 +44,7 @@ export function OptionsChart({
   indexAvailable,
   symbol,
   priceTick = null,
+  debug = false,
 }: Props) {
   const containerRef = useRef<HTMLDivElement | null>(null);
   const chartRef = useRef<IChartApi | null>(null);
@@ -238,15 +240,15 @@ export function OptionsChart({
               {markHealthy ? "live samples" : "stale mark"}
             </span>
           )}
-          <span className="chip neutral">{sourceLabel}</span>
+          {debug ? <span className="chip neutral">{sourceLabel}</span> : null}
         </div>
       </div>
       <div className="options-chart-title muted small">
         {mode === "contract"
-          ? `${symbol ?? "—"} · ${market.historyCount > 0 ? `history ${market.historyCount}` : "tape-derived"}`
+          ? `${symbol ?? "—"} · ${market.historyCount > 0 ? "intraday history loaded" : "live trades"}`
           : indexAvailable
-            ? "Index samples from the replicated pricer mark or risk checkpoint"
-            : "Index unavailable: no pricer mark or risk checkpoint carries an underlying price"}
+            ? "Underlying index (live)"
+            : "Underlying index unavailable"}
       </div>
       <div className="chart-wrap options-chart-wrap">
         <div ref={containerRef} className="chart-container" />
@@ -257,10 +259,10 @@ export function OptionsChart({
             </span>
             <span className="small muted">
               {mode === "contract"
-                ? "The tape builds the first candle; klines seed history when the BFF has a market-data address."
+                ? "Trades build the first candle as they arrive."
                 : indexAvailable
-                  ? "Every new underlying price received from /options/v1/mark is appended to this live line."
-                  : "Publish a risk checkpoint or configure optionsPricerAddr for this target."}
+                  ? "Waiting for the next underlying mark update."
+                  : "Underlying index is unavailable for this contract right now."}
             </span>
           </div>
         )}

@@ -1214,18 +1214,15 @@ fn now_ms() -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    static TEMP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     use matchengine_options_ledger::pricing::OptionRight as PricingRight;
     use matchengine_options_ledger::pricing::PricingInput;
 
     pub(super) fn temp_file(name: &str, value: &Value) -> PathBuf {
-        let dir = std::env::temp_dir().join(format!(
-            "options-pricer-{}-{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap_or_default()
-                .as_nanos()
-        ));
+        let seq = TEMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let dir =
+            std::env::temp_dir().join(format!("options-pricer-{}-{}", std::process::id(), seq));
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join(name);
         std::fs::write(&path, serde_json::to_vec(value).unwrap()).unwrap();

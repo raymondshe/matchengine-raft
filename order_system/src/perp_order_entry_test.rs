@@ -38,8 +38,12 @@ use matchengine_raft::order_book::OrderSide;
 use matchengine_raft::order_book::OrderType;
 use matchengine_raft::order_book::SymbolConfig;
 use matchengine_raft::order_book::VolumeUnit;
+use matchengine_raft::store::MatchEngineRequest;
 use openraft::async_runtime::WatchReceiver;
 
+use crate::exchange_api::CancelParams;
+use crate::exchange_api::PlaceParams;
+use crate::exchange_api::QueryOrderParams;
 use crate::freeze::Product;
 use crate::state::AmendTicket;
 use crate::state::CancelTicket;
@@ -306,6 +310,10 @@ async fn bff_serves_a_perp_target_and_binds_the_perp_intent() {
         options_expiry_ts: None,
         options_strike: None,
         options_right: None,
+        options_multiplier: None,
+        options_last_trade_ts: None,
+        options_settlement_ts: None,
+        options_cutoff_time: None,
         price_decimals: None,
         price_tick: None,
         quantity_decimals: None,
@@ -313,7 +321,9 @@ async fn bff_serves_a_perp_target_and_binds_the_perp_intent() {
         quote_decimals: None,
         order_entry: Some(OrderEntryMode::Ledger),
     }];
+    let replica_targets = targets.clone();
     let app = DemoApp::new_with_config(targets, OrderEntryMode::Auto, Duration::ZERO);
+    let replica = DemoApp::new_with_config(replica_targets, OrderEntryMode::Auto, Duration::ZERO);
 
     let first = app.place(ticket("perp-1")).await.unwrap();
     let pending = match first {
@@ -325,6 +335,25 @@ async fn bff_serves_a_perp_target_and_binds_the_perp_intent() {
     let view = perp.order(intent_id).await.unwrap().unwrap();
     assert_eq!(view.order.state, PerpOrderState::Open);
     assert_eq!(view.order.engine_sequence, Some(sequence));
+    assert_eq!(view.client_order_id.as_deref(), Some("perp-1"));
+    let by_client = perp
+        .order_by_client_key(
+            7,
+            matchengine_perp_ledger::client::client_key(7, PERP_TARGET, "perp-1"),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(by_client.order.id, intent_id);
+    assert_eq!(by_client.client_order_id.as_deref(), Some("perp-1"));
+    let mut conflict_ticket = ticket("perp-1");
+    conflict_ticket.price = Some(Fixed::from_units(101));
+    let conflict = match app.place(conflict_ticket).await {
+        Ok(_) => panic!("conflicting perp client order id must be rejected"),
+        Err(error) => error,
+    };
+    assert_eq!(409, conflict.status.as_u16());
+    assert_eq!("perp_conflict", conflict.kind);
     assert_eq!(
         perp.account(7, quote).await.unwrap().held,
         Fixed::from_units(10)
@@ -369,6 +398,10 @@ async fn bff_serves_a_perp_target_and_binds_the_perp_intent() {
         options_expiry_ts: None,
         options_strike: None,
         options_right: None,
+        options_multiplier: None,
+        options_last_trade_ts: None,
+        options_settlement_ts: None,
+        options_cutoff_time: None,
         price_decimals: None,
         price_tick: None,
         quantity_decimals: None,
@@ -384,10 +417,14 @@ async fn bff_serves_a_perp_target_and_binds_the_perp_intent() {
     assert_eq!(error.kind, "perp_target_mismatch");
     assert_eq!(1, engine_orders(&engine_client).await.len());
 
-    // A retry with the same client key returns the existing perp intent and
+    // A retry with the same client key returns the same bound perp order and
     // must not write the engine a second time.
-    let retry = app.place(ticket("perp-1")).await.unwrap();
-    assert!(matches!(retry, PlaceOutcome::Pending(_)));
+    let retry = match app.place(ticket("perp-1")).await.unwrap() {
+        PlaceOutcome::Accepted(result) => result,
+        PlaceOutcome::Pending(_) => panic!("a bound perp retry must return the same order"),
+    };
+    assert_eq!(Some(sequence), retry.sequence);
+    assert_eq!(Some("perp-1"), retry.client_order_id.as_deref());
     assert_eq!(1, engine_orders(&engine_client).await.len());
 
     let state = app.state("btcusdt", 10, Some(7), false).await.unwrap();
@@ -401,11 +438,69 @@ async fn bff_serves_a_perp_target_and_binds_the_perp_intent() {
         .unwrap();
     let symbols = info["symbols"].as_array().unwrap();
     assert_eq!(1, symbols.len());
+    assert_eq!("BTCUSDT", symbols[0]["symbol"]);
     assert_eq!("btcusdt", symbols[0]["targetId"]);
     assert_eq!("PERPETUAL", symbols[0]["contractType"]);
     assert_eq!("BTC", symbols[0]["baseAsset"]);
     assert_eq!("USDT", symbols[0]["quoteAsset"]);
     assert_eq!("btcusdt", symbols[0]["marketDataSymbol"]);
+    assert_eq!("TRADING", symbols[0]["tradingStatus"]);
+    assert!(symbols[0]["expiryDate"].is_null());
+    assert_eq!("0.0001", symbols[0]["stepSize"]);
+    assert_eq!("0.01", symbols[0]["priceTick"]);
+    assert_eq!(2, symbols[0]["priceDecimals"]);
+    assert_eq!("0.0001", symbols[0]["quantityStep"]);
+    assert_eq!(4, symbols[0]["quantityDecimals"]);
+    assert_eq!(4, symbols[0]["quoteDecimals"]);
+    // #63h: the replicated perp target close-only gate overlays the BFF
+    // phase and tradingStatus surfaces; clearing it restores trading.
+    assert!(
+        perp.submit(&PerpCommand::SetTargetStatus {
+            target: PERP_TARGET,
+            close_only: true,
+            reason: "phase-gate smoke".to_string(),
+        })
+        .await
+        .unwrap()
+        .is_ok()
+    );
+    app.refresh_effective_phases_forced().await;
+    let closed = app.backends().perpetual.expect("perp backend");
+    assert_eq!("close_only", closed.phase);
+    assert_eq!("CLOSE_ONLY", closed.trading_status);
+    let closed_info = crate::exchange_api::perp_exchange_info_inner(&app)
+        .await
+        .unwrap();
+    assert_eq!("BREAK", closed_info["symbols"][0]["status"]);
+    assert_eq!("CLOSE_ONLY", closed_info["symbols"][0]["tradingStatus"]);
+    assert!(
+        perp.submit(&PerpCommand::SetTargetStatus {
+            target: PERP_TARGET,
+            close_only: false,
+            reason: "phase-gate smoke open".to_string(),
+        })
+        .await
+        .unwrap()
+        .is_ok()
+    );
+    app.refresh_effective_phases_forced().await;
+    assert_eq!("TRADING", app.backends().perpetual.unwrap().trading_status);
+
+    let resolved = app.backends_resolved().await;
+    let perp_info = resolved.perpetual.expect("perp backend");
+    assert_eq!("BTCUSDT", perp_info.symbol);
+    assert_eq!("btcusdt", perp_info.target_id);
+    assert_eq!("btcusdt", perp_info.canonical_market_data_symbol);
+    assert_eq!(Some(2), perp_info.canonical_price_decimals);
+    assert_eq!("0.01", perp_info.canonical_price_tick.as_deref().unwrap());
+    assert_eq!(
+        "0.0001",
+        perp_info.canonical_quantity_step.as_deref().unwrap()
+    );
+    assert_eq!(
+        4,
+        state.backend.canonical_quote_decimals.unwrap_or_default()
+    );
     let assets = app.assets("btcusdt", 7).await.unwrap();
     assert!(assets.enforced);
     assert_eq!(assets.balances[0].locked, Fixed::from_units(10));
@@ -497,6 +592,8 @@ async fn bff_serves_a_perp_target_and_binds_the_perp_intent() {
             side: OrderSide::Buy,
             price: Fixed::from_units(100),
             sequence,
+
+            wait_ms: None,
         })
         .await
         .unwrap();
@@ -565,6 +662,48 @@ async fn bff_serves_a_perp_target_and_binds_the_perp_intent() {
     assert_eq!(cancelled.state, "cancelled");
     assert_eq!(perp.account(7, quote).await.unwrap().held, Fixed::ZERO);
 
+    // Market-at-trigger conditional: the BFF accepts a positive reference
+    // price for the hold while the stored engine order is a zero-price Market
+    // order, and exposes order_type on the JSON view for the terminal.
+    let market_conditional = app
+        .place_conditional(ConditionalTicket {
+            user_id: 7,
+            target: "btcusdt".to_string(),
+            side: OrderSide::Buy,
+            leverage: Some(10),
+            order_type: OrderType::Market,
+            tif: "IOC".to_string(),
+            price: Fixed::from_units(100),
+            volume: Fixed::from_units(1),
+            trigger_price: Fixed::from_units(99),
+            trigger_kind: "take_profit".to_string(),
+            reduce_only: false,
+            maker_fee_rate: Fixed::ZERO,
+            taker_fee_rate: Fixed::ZERO,
+            client_order_id: Some("perp-conditional-market-1".to_string()),
+        })
+        .await
+        .unwrap();
+    assert_eq!(market_conditional.state, "pending");
+    let market_id: u128 = market_conditional.order_id.parse().unwrap();
+    let stored_market = app
+        .perp_conditional("btcusdt", market_id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(stored_market.order_type, "market");
+    assert_eq!(stored_market.price, Fixed::from_units(100));
+    assert_eq!(
+        perp.account(7, quote).await.unwrap().held,
+        Fixed::from_units(10)
+    );
+    let cancel_market = app
+        .cancel_perp_conditional("btcusdt", 7, market_id)
+        .await
+        .unwrap();
+    assert_eq!(cancel_market.state, "cancelled");
+    assert_eq!(perp.account(7, quote).await.unwrap().held, Fixed::ZERO);
+
     // Amend path: the BFF reserves the delta and returns a durable pending
     // amend; the dispatcher writes the engine amend. Confirmation waits for
     // the replicated Amended event, which is covered by the perp pipeline
@@ -585,10 +724,12 @@ async fn bff_serves_a_perp_target_and_binds_the_perp_intent() {
             sequence: second_sequence,
             new_price: Some(Fixed::from_units(98)),
             new_volume: Some(Fixed::from_units(1)),
+            wait_ms: Some(50),
         })
         .await
         .unwrap();
     assert_eq!(amend.state.as_deref(), Some("pending_amend"));
+    assert_eq!("PENDING_AMEND", amend.status);
     let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
     loop {
         let orders = engine_orders(&engine_client).await;
@@ -621,8 +762,563 @@ async fn bff_serves_a_perp_target_and_binds_the_perp_intent() {
         "the dispatcher must not confirm the amend terms; the ingestor owns that"
     );
 
+    // #63b: the Binance-shaped futures routes wait within waitMs, expose the
+    // explicit lifecycle, resolve cancel by origClientOrderId and return FULL
+    // fills metadata.
+    let http_order = crate::exchange_api::perp_place_inner(
+        &app,
+        PlaceParams {
+            symbol: "BTCUSDT".to_string(),
+            side: "BUY".to_string(),
+            order_type: "LIMIT".to_string(),
+            time_in_force: Some("GTC".to_string()),
+            quantity: Some("1".to_string()),
+            quote_order_qty: None,
+            price: Some("90".to_string()),
+            stop_price: None,
+            reduce_only: None,
+            iceberg_qty: None,
+            new_client_order_id: Some("perp-http-1".to_string()),
+            new_order_resp_type: Some("FULL".to_string()),
+            wait_ms: Some(2_000),
+            good_till_date: None,
+            user_id: Some(7),
+        },
+    )
+    .await
+    .unwrap();
+    assert!(!http_order.pending());
+    assert_eq!("NEW", http_order.status());
+    assert_eq!("perp-http-1", http_order.client_order_id());
+    let order_json = serde_json::to_value(&http_order).unwrap();
+    assert!(order_json["fills"].is_array());
+    // Same-parameter retry after a BFF restart/replica resolves the durable
+    // ledger key without writing another engine order.
+    let before_retry = engine_orders(&engine_client).await.len();
+    let retried_on_replica = crate::exchange_api::perp_place_inner(
+        &replica,
+        PlaceParams {
+            symbol: "BTCUSDT".to_string(),
+            side: "BUY".to_string(),
+            order_type: "LIMIT".to_string(),
+            time_in_force: Some("GTC".to_string()),
+            quantity: Some("1".to_string()),
+            quote_order_qty: None,
+            price: Some("90".to_string()),
+            stop_price: None,
+            reduce_only: None,
+            iceberg_qty: None,
+            new_client_order_id: Some("perp-http-1".to_string()),
+            new_order_resp_type: Some("FULL".to_string()),
+            wait_ms: Some(2_000),
+            good_till_date: None,
+            user_id: Some(7),
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(http_order.order_id(), retried_on_replica.order_id());
+    assert_eq!("perp-http-1", retried_on_replica.client_order_id());
+    assert_eq!(before_retry, engine_orders(&engine_client).await.len());
+    let queried = crate::exchange_api::perp_query_order_inner(
+        &app,
+        QueryOrderParams {
+            symbol: "BTCUSDT".to_string(),
+            order_id: None,
+            orig_client_order_id: Some("perp-http-1".to_string()),
+            user_id: Some(7),
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!("NEW", queried.status());
+    assert_eq!("perp-http-1", queried.client_order_id());
+
+    let cancelled = crate::exchange_api::perp_cancel_inner(
+        &app,
+        CancelParams {
+            symbol: "BTCUSDT".to_string(),
+            order_id: None,
+            orig_client_order_id: Some("perp-http-1".to_string()),
+            new_client_order_id: None,
+            wait_ms: Some(2_000),
+            user_id: Some(7),
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!("CANCELED", cancelled.status());
+    let queried_after = crate::exchange_api::perp_query_order_inner(
+        &app,
+        QueryOrderParams {
+            symbol: "BTCUSDT".to_string(),
+            order_id: Some(http_order.order_id()),
+            orig_client_order_id: None,
+            user_id: Some(7),
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!("CANCELED", queried_after.status());
+
+    // #63k: seed two user-7 taker fills (buy 100 then sell 110) against
+    // engine-only maker liquidity through the live perp dispatcher, then
+    // assert perp order/fill/income history with realized PnL.
+    {
+        let maker_order = |side: OrderSide, price: i128| {
+            let mut order = Order::new(side, Fixed::from_units(price), Fixed::from_units(1), 0);
+            order.symbol_id = 1;
+            order
+        };
+        engine_client
+            .write(&MatchEngineRequest::Place {
+                order: maker_order(OrderSide::Sell, 100),
+                client_order_id: None,
+            })
+            .await
+            .unwrap()
+            .unwrap();
+        let perp_backend = app.backend("btcusdt").unwrap();
+        let _ = app.place(ticket("perp-hist-buy")).await.unwrap();
+        for _ in 0..200 {
+            if perp_backend
+                .exchange_summary_by_client_id(7, "perp-hist-buy")
+                .await
+                .unwrap()
+                .is_some_and(|view| view.engine_sequence.is_some())
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        engine_client
+            .write(&MatchEngineRequest::Place {
+                order: maker_order(OrderSide::Buy, 110),
+                client_order_id: None,
+            })
+            .await
+            .unwrap()
+            .unwrap();
+        let _ = app
+            .place(PlaceTicket {
+                side: OrderSide::Sell,
+                price: Some(Fixed::from_units(110)),
+                client_order_id: Some("perp-hist-sell".to_string()),
+                ..ticket("perp-hist-sell")
+            })
+            .await
+            .unwrap();
+        for _ in 0..200 {
+            if perp_backend
+                .exchange_summary_by_client_id(7, "perp-hist-sell")
+                .await
+                .unwrap()
+                .is_some_and(|view| view.engine_sequence.is_some())
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        let (orders, next) = crate::exchange_api::all_orders_inner(
+            &app,
+            crate::exchange_api::HistoryOrdersParams {
+                symbol: "BTCUSDT".to_string(),
+                order_id: None,
+                from_id: None,
+                start_time: None,
+                end_time: None,
+                limit: Some(100),
+                cursor: None,
+                before: None,
+                user_id: Some(7),
+            },
+            true,
+        )
+        .await
+        .unwrap();
+        assert!(next.is_none());
+        let order_rows: Vec<serde_json::Value> = orders
+            .iter()
+            .map(|order| serde_json::to_value(order).unwrap())
+            .collect();
+        let buy_order_time = order_rows
+            .iter()
+            .find(|order| order["clientOrderId"] == "perp-hist-buy")
+            .and_then(|order| order["time"].as_u64())
+            .filter(|time| *time > 0)
+            .expect("perp buy order timestamp");
+        assert!(
+            order_rows
+                .iter()
+                .any(|order| order["clientOrderId"] == "perp-hist-buy"
+                    && order["time"].as_u64() == Some(buy_order_time)),
+            "{order_rows:?}"
+        );
+        assert!(
+            order_rows
+                .iter()
+                .any(|order| order["clientOrderId"] == "perp-hist-sell"),
+            "{order_rows:?}"
+        );
+        let (trades, _) = crate::exchange_api::trades_history_inner(
+            &app,
+            crate::exchange_api::TradeHistoryParams {
+                symbol: "BTCUSDT".to_string(),
+                order_id: None,
+                from_id: None,
+                start_time: None,
+                end_time: None,
+                limit: Some(100),
+                cursor: None,
+                before: None,
+                user_id: Some(7),
+            },
+            true,
+        )
+        .await
+        .unwrap();
+        let buy_fill = trades
+            .iter()
+            .find(|row| row["clientOrderId"] == "perp-hist-buy")
+            .expect("perp buy fill in userTrades");
+        assert_eq!("BUY", buy_fill["side"]);
+        assert_eq!("100", buy_fill["price"]);
+        assert_eq!("0", buy_fill["realizedPnl"]);
+        assert_eq!(false, buy_fill["maker"]);
+        assert!(buy_fill["tradeId"].as_u64().unwrap() > 0);
+        assert_eq!(buy_order_time, buy_fill["time"].as_u64().unwrap());
+        assert_eq!("USDT", buy_fill["marginAsset"]);
+        let sell_fill = trades
+            .iter()
+            .find(|row| row["clientOrderId"] == "perp-hist-sell")
+            .expect("perp sell fill in userTrades");
+        assert_eq!("SELL", sell_fill["side"]);
+        assert_eq!("110", sell_fill["price"]);
+        assert_eq!("10", sell_fill["realizedPnl"], "{sell_fill}");
+        let sell_order_time = order_rows
+            .iter()
+            .find(|order| order["clientOrderId"] == "perp-hist-sell")
+            .and_then(|order| order["time"].as_u64())
+            .expect("perp sell order timestamp");
+        assert_eq!(sell_order_time, sell_fill["time"].as_u64().unwrap());
+        let trade_params =
+            |order_id: Option<u64>, from_id: Option<u64>| crate::exchange_api::TradeHistoryParams {
+                symbol: "BTCUSDT".to_string(),
+                order_id,
+                from_id,
+                start_time: None,
+                end_time: None,
+                limit: Some(100),
+                cursor: None,
+                before: None,
+                user_id: Some(7),
+            };
+        let (filtered, _) = crate::exchange_api::trades_history_inner(
+            &app,
+            trade_params(Some(sell_fill["orderId"].as_u64().unwrap()), None),
+            true,
+        )
+        .await
+        .unwrap();
+        assert_eq!(1, filtered.len());
+        assert_eq!("perp-hist-sell", filtered[0]["clientOrderId"]);
+        let (filtered, _) = crate::exchange_api::trades_history_inner(
+            &app,
+            trade_params(None, Some(sell_fill["tradeId"].as_u64().unwrap())),
+            true,
+        )
+        .await
+        .unwrap();
+        assert!(
+            filtered
+                .iter()
+                .all(|row| row["tradeId"].as_u64().unwrap()
+                    >= sell_fill["tradeId"].as_u64().unwrap())
+        );
+        let (income, _) = crate::exchange_api::income_inner(
+            &app,
+            crate::exchange_api::IncomeParams {
+                symbol: Some("BTCUSDT".to_string()),
+                income_type: Some("REALIZED_PNL".to_string()),
+                start_time: None,
+                end_time: None,
+                limit: Some(100),
+                cursor: None,
+                before: None,
+                user_id: Some(7),
+            },
+        )
+        .await
+        .unwrap();
+        assert!(
+            income
+                .iter()
+                .any(|row| { row["incomeType"] == "REALIZED_PNL" && row["income"] == "10" }),
+            "{income:?}"
+        );
+        let (commissions, _) = crate::exchange_api::income_inner(
+            &app,
+            crate::exchange_api::IncomeParams {
+                symbol: Some("BTCUSDT".to_string()),
+                income_type: Some("COMMISSION".to_string()),
+                start_time: None,
+                end_time: None,
+                limit: Some(100),
+                cursor: None,
+                before: None,
+                user_id: Some(7),
+            },
+        )
+        .await
+        .unwrap();
+        assert!(commissions.is_empty(), "{commissions:?}");
+    }
+
+    // Perp mass-cancel is scoped to the requested symbol and side and leaves
+    // the other resting side untouched.
+    let scope_buy = crate::exchange_api::perp_place_inner(
+        &app,
+        PlaceParams {
+            symbol: "BTCUSDT".to_string(),
+            side: "BUY".to_string(),
+            order_type: "LIMIT".to_string(),
+            time_in_force: Some("GTC".to_string()),
+            quantity: Some("1".to_string()),
+            quote_order_qty: None,
+            price: Some("80".to_string()),
+            stop_price: None,
+            reduce_only: None,
+            iceberg_qty: None,
+            new_client_order_id: Some("perp-scope-buy".to_string()),
+            new_order_resp_type: Some("RESULT".to_string()),
+            wait_ms: Some(2_000),
+            good_till_date: None,
+            user_id: Some(7),
+        },
+    )
+    .await
+    .unwrap();
+    let scope_buy_sequence = scope_buy.order_id();
+    let scope_sell = crate::exchange_api::perp_place_inner(
+        &app,
+        PlaceParams {
+            symbol: "BTCUSDT".to_string(),
+            side: "SELL".to_string(),
+            order_type: "LIMIT".to_string(),
+            time_in_force: Some("GTC".to_string()),
+            quantity: Some("1".to_string()),
+            quote_order_qty: None,
+            price: Some("120".to_string()),
+            stop_price: None,
+            reduce_only: None,
+            iceberg_qty: None,
+            new_client_order_id: Some("perp-scope-sell".to_string()),
+            new_order_resp_type: Some("RESULT".to_string()),
+            wait_ms: Some(2_000),
+            good_till_date: None,
+            user_id: Some(7),
+        },
+    )
+    .await
+    .unwrap();
+    let scope_sell_sequence = scope_sell.order_id();
+    let scope_report = crate::exchange_api::perp_cancel_open_orders_inner(
+        &app,
+        crate::exchange_api::CancelAllOrdersParams {
+            symbol: Some("BTCUSDT".to_string()),
+            user_id: Some(7),
+            side: Some("SELL".to_string()),
+        },
+    )
+    .await
+    .unwrap();
+    assert!(
+        scope_report["cancelled"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|entry| entry["orderId"].as_u64() == Some(scope_sell_sequence)),
+        "{scope_report}"
+    );
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+    loop {
+        let orders = engine_orders(&engine_client).await;
+        if !orders
+            .iter()
+            .any(|order| order.sequence == scope_sell_sequence)
+        {
+            assert!(
+                orders
+                    .iter()
+                    .any(|order| order.sequence == scope_buy_sequence),
+                "BUY order was cancelled by a SELL-side mass cancel"
+            );
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "perp scoped mass cancel did not reach the engine"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert_eq!(
+        -1102,
+        crate::exchange_api::perp_cancel_open_orders_inner(
+            &app,
+            crate::exchange_api::CancelAllOrdersParams {
+                symbol: None,
+                user_id: Some(7),
+                side: None,
+            }
+        )
+        .await
+        .unwrap_err()
+        .code
+    );
+    assert_eq!(
+        -1121,
+        crate::exchange_api::perp_cancel_open_orders_inner(
+            &app,
+            crate::exchange_api::CancelAllOrdersParams {
+                symbol: Some("NOPE".to_string()),
+                user_id: Some(7),
+                side: None,
+            }
+        )
+        .await
+        .unwrap_err()
+        .code
+    );
+    let scope_buy_canceled = crate::exchange_api::perp_cancel_inner(
+        &app,
+        CancelParams {
+            symbol: "BTCUSDT".to_string(),
+            order_id: Some(scope_buy_sequence),
+            orig_client_order_id: None,
+            new_client_order_id: None,
+            wait_ms: Some(2_000),
+            user_id: Some(7),
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!("CANCELED", scope_buy_canceled.status());
+
     let _ = dispatch_tx.send(());
     let _ = dispatch_task.await;
+
+    // #63b regression: a timeout with the dispatcher stopped returns
+    // PENDING_NEW, never REJECTED.
+    let timeout_place = crate::exchange_api::perp_place_inner(
+        &app,
+        PlaceParams {
+            symbol: "BTCUSDT".to_string(),
+            side: "BUY".to_string(),
+            order_type: "LIMIT".to_string(),
+            time_in_force: Some("GTC".to_string()),
+            quantity: Some("1".to_string()),
+            quote_order_qty: None,
+            price: Some("89".to_string()),
+            stop_price: None,
+            reduce_only: None,
+            iceberg_qty: None,
+            new_client_order_id: Some("perp-http-timeout".to_string()),
+            new_order_resp_type: Some("FULL".to_string()),
+            wait_ms: Some(50),
+            good_till_date: None,
+            user_id: Some(7),
+        },
+    )
+    .await
+    .unwrap();
+    assert!(timeout_place.pending());
+    assert_eq!("PENDING_NEW", timeout_place.status());
+    assert!(serde_json::to_value(&timeout_place).unwrap()["fills"].is_array());
+
+    // #63k HTTP contract: registered routes parse Binance query parameters,
+    // return cursor headers and the shared error envelope.
+    let app_data = actix_web::web::Data::new(app);
+    let app_http = actix_web::test::init_service(
+        actix_web::App::new()
+            .app_data(app_data)
+            .service(crate::exchange_api::perp_all_orders)
+            .service(crate::exchange_api::perp_user_trades)
+            .service(crate::exchange_api::perp_income)
+            .service(crate::exchange_api::perp_position_risk),
+    )
+    .await;
+    let response = actix_web::test::call_service(
+        &app_http,
+        actix_web::test::TestRequest::get()
+            .uri("/fapi/v1/allOrders?symbol=BTCUSDT&userId=7&limit=1")
+            .to_request(),
+    )
+    .await;
+    assert_eq!(actix_web::http::StatusCode::OK, response.status());
+    assert_eq!(
+        "true",
+        response
+            .headers()
+            .get("X-Has-More")
+            .unwrap()
+            .to_str()
+            .unwrap()
+    );
+    let page: serde_json::Value = actix_web::test::read_body_json(response).await;
+    assert_eq!(1, page.as_array().unwrap().len());
+    let response = actix_web::test::call_service(
+        &app_http,
+        actix_web::test::TestRequest::get()
+            .uri("/fapi/v1/userTrades?symbol=BTCUSDT&userId=7&limit=10")
+            .to_request(),
+    )
+    .await;
+    assert_eq!(actix_web::http::StatusCode::OK, response.status());
+    let trades: serde_json::Value = actix_web::test::read_body_json(response).await;
+    assert!(
+        trades
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|row| row["clientOrderId"] == "perp-hist-sell" && row["realizedPnl"] == "10")
+    );
+    let response = actix_web::test::call_service(
+        &app_http,
+        actix_web::test::TestRequest::get()
+            .uri("/fapi/v1/income?symbol=BTCUSDT&userId=7&incomeType=REALIZED_PNL")
+            .to_request(),
+    )
+    .await;
+    assert_eq!(actix_web::http::StatusCode::OK, response.status());
+    let income: serde_json::Value = actix_web::test::read_body_json(response).await;
+    assert!(
+        income
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|row| row["income"] == "10")
+    );
+    let response = actix_web::test::call_service(
+        &app_http,
+        actix_web::test::TestRequest::get()
+            .uri("/fapi/v1/positionRisk?symbol=BTCUSDT&userId=7")
+            .to_request(),
+    )
+    .await;
+    assert_eq!(actix_web::http::StatusCode::OK, response.status());
+    let position_risk: serde_json::Value = actix_web::test::read_body_json(response).await;
+    assert!(position_risk.is_array(), "{position_risk}");
+    let response = actix_web::test::call_service(
+        &app_http,
+        actix_web::test::TestRequest::get()
+            .uri("/fapi/v1/allOrders?symbol=NOPE&userId=7")
+            .to_request(),
+    )
+    .await;
+    assert_eq!(actix_web::http::StatusCode::BAD_REQUEST, response.status());
+    let error: serde_json::Value = actix_web::test::read_body_json(response).await;
+    assert_eq!(-1121, error["code"]);
+
     perp_api.shutdown().await;
     let _ = engine.shutdown().await;
     raft.shutdown().await.unwrap();

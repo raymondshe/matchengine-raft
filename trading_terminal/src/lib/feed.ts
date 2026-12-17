@@ -9,7 +9,14 @@ import { closeSocket } from "./socket";
 
 export const DEPTH_SPEEDS = ["100ms", "1000ms"] as const;
 
-/** Streams a terminal needs, in preference order. */
+/**
+ * Streams a terminal needs, in preference order.
+ *
+ * `status` is deliberately not listed: the market-data service only accepts
+ * it when its optional `extensions` profile is enabled, and a single unknown
+ * name fails the entire SUBSCRIBE frame. The frame handler still consumes an
+ * unsolicited `status` frame when a deployment publishes one.
+ */
 export const TERMINAL_STREAMS = [
   "bookTicker",
   "depth@100ms",
@@ -17,7 +24,6 @@ export const TERMINAL_STREAMS = [
   "markPrice@1s",
   "kline_1s",
   "kline_1m",
-  "status",
 ] as const;
 
 export interface StreamKey {

@@ -159,6 +159,36 @@ impl LedgerEnforcement {
         Ok(balances)
     }
 
+    /// Extra spot-ledger account balances for wallet aggregation. The spot
+    /// ledger API is addressed by `(user, asset)`, so the BFF supplies the
+    /// asset codes advertised by its other targets (for example USDT for the
+    /// perpetual collateral bridge).
+    pub async fn asset_balances(
+        &self,
+        user: u64,
+        codes: &[String],
+    ) -> Result<Vec<AssetBalance>, ApiError> {
+        let mut balances = Vec::new();
+        let mut seen = std::collections::HashSet::new();
+        for code in codes {
+            let code = code.trim();
+            if code.is_empty() || !seen.insert(code.to_ascii_uppercase()) {
+                continue;
+            }
+            let view = self
+                .client
+                .account_shared(user, asset_id(code))
+                .await
+                .map_err(ledger_client_error)?;
+            balances.push(AssetBalance {
+                asset: code.to_string(),
+                free: view.available,
+                locked: view.held,
+            });
+        }
+        Ok(balances)
+    }
+
     /// Reserves the worst-case freeze and creates the submit outbox record.
     pub async fn place_intent(
         &self,
@@ -222,6 +252,24 @@ impl LedgerEnforcement {
         };
         let order_id = self.new_order_id(user, client_order_id);
         let client_key = client_key(user, self.target, client_order_id).unwrap_or(order_id);
+        if let Some(raw) = client_order_id.filter(|raw| !raw.is_empty()) {
+            return Ok(LedgerCommand::PlaceIntentWithClientOrderId {
+                order_id,
+                client_key,
+                user,
+                target: self.target,
+                side: ledger_side(order.side),
+                base_asset,
+                quote_asset,
+                price,
+                volume: order.volume,
+                hold_id: order_id,
+                hold_asset,
+                hold_amount,
+                client_order_id: raw.to_string(),
+                engine_order: *order,
+            });
+        }
         Ok(LedgerCommand::PlaceIntent {
             order_id,
             client_key,
@@ -386,6 +434,38 @@ impl LedgerEnforcement {
         Ok(view.filter(|view| view.order.target == self.target))
     }
 
+    /// All retained spot intents (open and terminal) for one user, oldest
+    /// first. Uses the reconciliation projection for filtering and fetches the
+    /// full views (including durable client ids) in bounded batches.
+    pub async fn orders_for_user(&self, user: u64) -> Result<Vec<OrderView>, ApiError> {
+        let (compact, _) = self
+            .client
+            .list_orders(self.target, true, 100_000, self.client.last_seq())
+            .await
+            .map_err(ledger_client_error)?;
+        let ids: Vec<u128> = compact
+            .into_iter()
+            .filter(|order| order.user == user)
+            .map(|order| order.id)
+            .collect();
+        let mut views = Vec::with_capacity(ids.len());
+        for chunk in ids.chunks(256) {
+            let batch = self
+                .client
+                .orders(chunk)
+                .await
+                .map_err(ledger_client_error)?;
+            views.extend(batch.into_iter().flatten());
+        }
+        views.sort_by(|left, right| {
+            left.order
+                .created_seq
+                .cmp(&right.order.created_seq)
+                .then_with(|| left.order.id.cmp(&right.order.id))
+        });
+        Ok(views)
+    }
+
     pub async fn order_by_sequence(&self, sequence: u64) -> Result<OrderIntent, ApiError> {
         self.find_by_sequence(sequence).await?.ok_or_else(|| {
             ApiError::new(
@@ -396,14 +476,21 @@ impl LedgerEnforcement {
         })
     }
 
-    /// Non-erroring sequence lookup for the Binance-compatible query.
-    pub async fn find_by_sequence(&self, sequence: u64) -> Result<Option<OrderIntent>, ApiError> {
-        let view = self
-            .client
+    /// Full intent view by engine sequence, including the durable client
+    /// order id mapping.
+    pub async fn view_by_sequence(&self, sequence: u64) -> Result<Option<OrderView>, ApiError> {
+        self.client
             .order_by_sequence_shared_leader(self.target, sequence)
             .await
-            .map_err(ledger_client_error)?;
-        Ok(view.map(|view| view.order))
+            .map_err(ledger_client_error)
+    }
+
+    /// Non-erroring sequence lookup for the Binance-compatible query.
+    pub async fn find_by_sequence(&self, sequence: u64) -> Result<Option<OrderIntent>, ApiError> {
+        Ok(self
+            .view_by_sequence(sequence)
+            .await?
+            .map(|view| view.order))
     }
 
     /// Deterministic ledger order id for a Binance `newClientOrderId`. The BFF

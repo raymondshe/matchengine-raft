@@ -116,6 +116,7 @@ fn canonical(orders: Vec<OrderIntent>, outbox: Vec<OutboxRecord>) -> CanonicalSt
         positions: Vec::new(),
         orders: order_rows,
         client_keys: Vec::new(),
+        client_order_ids: Vec::new(),
         sequence_orders: Vec::new(),
         outbox: outbox_rows,
         seen_transfers: Vec::new(),

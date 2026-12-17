@@ -208,6 +208,10 @@ struct Opt {
     #[clap(long, value_delimiter = ',', default_value = "1000,60000")]
     bar_intervals_ms: Vec<u64>,
 
+    /// All-market ticker array cadence in milliseconds (0 disables).
+    #[clap(long, default_value_t = 1000)]
+    all_market_interval_ms: u64,
+
     /// Maximum concurrent WebSocket connections.
     #[clap(long, default_value_t = 256)]
     max_connections: usize,
@@ -634,6 +638,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         config.bar_intervals_ms = opt.bar_intervals_ms;
     }
     config.normalize_bar_intervals()?;
+    config.all_market_interval_ms = opt.all_market_interval_ms;
     config.max_connections = opt.max_connections;
     config.max_subscriptions = opt.max_subscriptions.max(1);
     config.max_queue_bytes = opt.max_queue_bytes.max(1);

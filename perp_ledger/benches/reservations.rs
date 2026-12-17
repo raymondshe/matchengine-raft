@@ -136,6 +136,7 @@ fn canonical(order_count: usize) -> CanonicalState {
         positions: vec![((USER, INSTRUMENT), position)],
         orders,
         client_keys: Vec::new(),
+        client_order_ids: Vec::new(),
         sequence_orders: Vec::new(),
         outbox: Vec::new(),
         seen_transfers: Vec::new(),

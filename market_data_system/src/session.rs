@@ -1147,6 +1147,7 @@ enum SnapshotBatch {
         stats: protocol::RollingTradeStats,
         bbo: Option<BboRecord>,
     },
+    Raw(Vec<u8>),
     Empty,
 }
 
@@ -1177,6 +1178,8 @@ fn snapshot_input(
                 | StreamKind::OptionSymbol
                 | StreamKind::OptionTicker
                 | StreamKind::OptionOpenInterest
+                | StreamKind::AllMiniTicker
+                | StreamKind::AllTicker
         )
     {
         if matches!(kind, StreamKind::Trade) && include_trades {
@@ -1246,6 +1249,11 @@ fn snapshot_input(
         StreamKind::Trade if include_trades => {
             SnapshotBatch::Trades(state.recent_trades.iter().cloned().collect())
         }
+        StreamKind::AllMiniTicker | StreamKind::AllTicker => state
+            .all_market_frame
+            .clone()
+            .map(SnapshotBatch::Raw)
+            .unwrap_or(SnapshotBatch::Empty),
         StreamKind::Trade
         | StreamKind::Sweep
         | StreamKind::Status
@@ -1328,6 +1336,7 @@ fn render_snapshot(symbol: &SymbolSpec, batch: SnapshotBatch) -> Vec<Vec<u8>> {
                 stats.window_start_ms.max(1),
             )]
         }
+        SnapshotBatch::Raw(frame) => vec![frame],
         SnapshotBatch::Empty => Vec::new(),
     }
 }

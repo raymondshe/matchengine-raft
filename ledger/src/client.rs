@@ -654,7 +654,7 @@ impl LedgerClient {
     /// Compact order projection for reconciliation. The returned sequence is
     /// the applied ledger watermark at read time.
     pub async fn list_orders(
-        &mut self,
+        &self,
         target: crate::types::TargetId,
         include_terminal: bool,
         limit: u32,

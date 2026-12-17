@@ -115,13 +115,18 @@ signed position + premium/margin accounting
 - **Raft/WAL:** the shared `matchengine-raft` segmented `LogStore` plus one apply task. WAL fsync
   defaults to every append; `--wal-fsync-ms N` batches it. `--snapshot-logs`,
   `--snapshot-interval-ms` and `--max-snapshot-bytes` control snapshots.
-- **Wire v3 / snapshot v3:** versioned postcard commands/responses and an independent snapshot
-  format (`MROPTSNP`, version 3). v2 added `LiquidateOptionPosition` and the frozen
-  liquidation-decision log; v3 adds the frozen `penalty` field to that record. v2 snapshots still
-  load (penalty defaults to zero) and are rewritten as v3 on the next snapshot; v1 snapshots are
-  rejected. Wire v2 is not accepted, so upgrade every options voter and worker together or stop
-  the group. The option schema is not the perp schema and does not share a mixed-version rolling
-  upgrade with the spot or perpetual trains.
+- **Wire v3 / snapshot v5:** versioned postcard commands/responses and an independent snapshot
+  format (`MROPTSNP`, version 5). Snapshot v5 adds the replicated user-side fill history
+  (`OptionFillRecord` rows keyed by `(log_index, ordinal, order_id)` with trade id, price/volume,
+  notional, signed fee and asset, maker/taker, realized PnL, taker timestamp and persisted
+  clientOrderId; reads filter by user/contract/order/fromId/time/limit); v4 added the durable
+  `order_id -> clientOrderId` mapping; v2 added `LiquidateOptionPosition` and the frozen
+  liquidation-decision log; v3 adds the frozen `penalty` field to that record. v4/v3/v2
+  snapshots still load (fill history and the mapping default empty, penalty to zero) and are
+  rewritten as v5 on the next snapshot; v1 snapshots are rejected. Wire v2 is not accepted, so
+  upgrade every options voter and worker together or stop the group. The option schema is not
+  the perp schema and does not share a mixed-version rolling upgrade with the spot or perpetual
+  trains.
 - **Snapshots:** state is copy-on-write (`Arc<OptionState>`); a snapshot takes an O(1) Arc under the
   lock and encodes off-lock. A write that overlaps the encode pays one state copy. `/metrics`
   exposes `options_snapshot_count`, `options_snapshot_last_{duration_ms,clone_us,encode_ms,write_ms,bytes}`,

@@ -129,6 +129,50 @@ pub struct CanonicalState {
     /// Highest `updated_seq` of a terminal order removed by the retention cap.
     /// A v6 snapshot loads with 0 because it had no pruning.
     pub terminal_watermark: u64,
+    /// Durable `order_id -> clientOrderId` mapping (snapshot v8). A v7
+    /// snapshot loads with an empty mapping.
+    pub client_order_ids: Vec<(OrderId, String)>,
+}
+
+/// Canonical state before the v8 client-order-id mapping. Only the snapshot
+/// decoder uses it: postcard is not self-describing, so a v7 body cannot be
+/// decoded into the extended `CanonicalState` without this shape.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub(crate) struct CanonicalStateV7 {
+    accounts: Vec<(AccountKey, Fixed)>,
+    holds: Vec<(HoldId, Hold)>,
+    orders: Vec<(OrderId, OrderIntent)>,
+    outbox: Vec<((OrderId, OutboxKind), OutboxRecord)>,
+    outbox_leases: Vec<((OrderId, OutboxKind), OutboxLease)>,
+    seen_external: Vec<(u8, ExternalRef)>,
+    seen_fills: Vec<(FillKey, u64)>,
+    sequence_orders: Vec<((TargetId, u64), OrderId)>,
+    engine_cursors: Vec<((TargetId, u64), EventId)>,
+    seen_settlements: Vec<(SettlementId, u64)>,
+    target_status: Vec<(TargetId, TargetStatus)>,
+    seq: u64,
+    terminal_watermark: u64,
+}
+
+impl From<CanonicalStateV7> for CanonicalState {
+    fn from(state: CanonicalStateV7) -> Self {
+        Self {
+            accounts: state.accounts,
+            holds: state.holds,
+            orders: state.orders,
+            outbox: state.outbox,
+            outbox_leases: state.outbox_leases,
+            seen_external: state.seen_external,
+            seen_fills: state.seen_fills,
+            sequence_orders: state.sequence_orders,
+            engine_cursors: state.engine_cursors,
+            seen_settlements: state.seen_settlements,
+            target_status: state.target_status,
+            seq: state.seq,
+            terminal_watermark: state.terminal_watermark,
+            client_order_ids: Vec::new(),
+        }
+    }
 }
 
 /// Canonical state before the v6 replicated outbox leases. Only the snapshot
@@ -182,6 +226,7 @@ impl From<CanonicalStateV4> for CanonicalState {
             target_status: Vec::new(),
             seq: state.seq,
             terminal_watermark: 0,
+            client_order_ids: Vec::new(),
         }
     }
 }
@@ -202,6 +247,7 @@ impl From<CanonicalStateV5> for CanonicalState {
             target_status: state.target_status,
             seq: state.seq,
             terminal_watermark: 0,
+            client_order_ids: Vec::new(),
         }
     }
 }
@@ -241,6 +287,28 @@ impl From<CanonicalStateV6> for CanonicalState {
             target_status: state.target_status,
             seq: state.seq,
             terminal_watermark: 0,
+            client_order_ids: Vec::new(),
+        }
+    }
+}
+
+#[cfg(test)]
+impl From<CanonicalState> for CanonicalStateV7 {
+    fn from(state: CanonicalState) -> Self {
+        Self {
+            accounts: state.accounts,
+            holds: state.holds,
+            orders: state.orders,
+            outbox: state.outbox,
+            outbox_leases: state.outbox_leases,
+            seen_external: state.seen_external,
+            seen_fills: state.seen_fills,
+            sequence_orders: state.sequence_orders,
+            engine_cursors: state.engine_cursors,
+            seen_settlements: state.seen_settlements,
+            target_status: state.target_status,
+            seq: state.seq,
+            terminal_watermark: state.terminal_watermark,
         }
     }
 }
@@ -309,6 +377,8 @@ pub struct LedgerState {
     holds: FxHashMap<HoldId, Hold>,
     orders: FxHashMap<OrderId, OrderIntent>,
     client_orders: FxHashMap<(UserId, TargetId, ClientKey), OrderId>,
+    /// Durable `order_id -> original clientOrderId` mapping (snapshot v8).
+    client_order_ids: FxHashMap<OrderId, String>,
     outbox: FxHashMap<(OrderId, OutboxKind), OutboxRecord>,
     /// Replicated dispatcher leases. They are persisted in snapshot v6 so a
     /// leader change cannot duplicate a claimed record until the lease expires.
@@ -750,7 +820,13 @@ impl LedgerState {
                 .outbox
                 .get(&(order_id, OutboxKind::Amend))
                 .map(|record| record.state),
+            client_order_id: self.client_order_ids.get(&order_id).cloned(),
         })
+    }
+
+    /// Durable original client order id for an intent, when one was supplied.
+    pub fn client_order_id(&self, order_id: OrderId) -> Option<&str> {
+        self.client_order_ids.get(&order_id).map(String::as_str)
     }
 
     /// Outbox records in ledger sequence order, capped at `limit`.
@@ -985,6 +1061,39 @@ impl LedgerState {
                 *hold_asset,
                 *hold_amount,
                 *engine_order,
+                None,
+                seq,
+            ),
+            LedgerCommand::PlaceIntentWithClientOrderId {
+                order_id,
+                client_key,
+                user,
+                target,
+                side,
+                base_asset,
+                quote_asset,
+                price,
+                volume,
+                hold_id,
+                hold_asset,
+                hold_amount,
+                client_order_id,
+                engine_order,
+            } => self.place_intent(
+                *order_id,
+                *client_key,
+                *user,
+                *target,
+                *side,
+                *base_asset,
+                *quote_asset,
+                *price,
+                *volume,
+                *hold_id,
+                *hold_asset,
+                *hold_amount,
+                *engine_order,
+                Some(client_order_id.as_str()),
                 seq,
             ),
             LedgerCommand::CancelIntent { order_id } => self.cancel_intent(*order_id, seq),
@@ -1094,6 +1203,7 @@ impl LedgerState {
         hold_asset: AssetId,
         hold_amount: Fixed,
         engine_order: Order,
+        client_order_id: Option<&str>,
         seq: u64,
     ) -> Result<LedgerOutcome, LedgerErrorCode> {
         if let Some(existing_id) = self.client_orders.get(&(user, target, client_key)).copied() {
@@ -1113,6 +1223,17 @@ impl LedgerState {
                 || existing.placement_hold_amount != hold_amount
             {
                 return Err(LedgerErrorCode::DuplicateClientKey);
+            }
+            if let Some(raw) = client_order_id.filter(|raw| !raw.is_empty()) {
+                match self.client_order_ids.get(&existing_id) {
+                    Some(stored) if stored != raw => {
+                        return Err(LedgerErrorCode::DuplicateClientKey);
+                    }
+                    None => {
+                        self.client_order_ids.insert(existing_id, raw.to_string());
+                    }
+                    Some(_) => {}
+                }
             }
             return Ok(self.intent_outcome(&existing));
         }
@@ -1204,6 +1325,9 @@ impl LedgerState {
         self.orders.insert(order_id, order);
         self.client_orders
             .insert((user, target, client_key), order_id);
+        if let Some(raw) = client_order_id.filter(|raw| !raw.is_empty()) {
+            self.client_order_ids.insert(order_id, raw.to_string());
+        }
         self.outbox_leases.remove(&(order_id, OutboxKind::Submit));
         self.outbox.insert(
             (order_id, OutboxKind::Submit),
@@ -2536,6 +2660,7 @@ impl LedgerState {
                 self.outbox.remove(&(order_id, kind));
                 self.outbox_leases.remove(&(order_id, kind));
             }
+            self.client_order_ids.remove(&order_id);
             self.terminal_watermark = self.terminal_watermark.max(order.updated_seq);
         }
     }
@@ -2831,6 +2956,16 @@ impl LedgerState {
             }
         }
 
+        for (order_id, client_order_id) in &self.client_order_ids {
+            if !self.orders.contains_key(order_id) {
+                return Err(format!(
+                    "client order id mapping for missing order {order_id}"
+                ));
+            }
+            if client_order_id.is_empty() || client_order_id.len() > 128 {
+                return Err(format!("invalid client order id for order {order_id}"));
+            }
+        }
         for order in self.orders.values() {
             if self
                 .client_orders
@@ -3003,6 +3138,13 @@ impl LedgerState {
             .map(|(target, status)| (*target, status.clone()))
             .collect();
 
+        let mut client_order_ids = self
+            .client_order_ids
+            .iter()
+            .map(|(order_id, client_order_id)| (*order_id, client_order_id.clone()))
+            .collect::<Vec<_>>();
+        client_order_ids.sort_unstable_by_key(|(order_id, _)| *order_id);
+
         CanonicalState {
             accounts,
             holds,
@@ -3017,6 +3159,7 @@ impl LedgerState {
             target_status,
             seq: self.seq,
             terminal_watermark: self.terminal_watermark,
+            client_order_ids,
         }
     }
 
@@ -3032,6 +3175,7 @@ impl LedgerState {
                 canonical.orders.len(),
                 Default::default(),
             ),
+            client_order_ids: canonical.client_order_ids.into_iter().collect(),
             outbox: FxHashMap::with_capacity_and_hasher(canonical.outbox.len(), Default::default()),
             outbox_leases: FxHashMap::default(),
             seen_external: FxHashSet::with_capacity_and_hasher(

@@ -214,6 +214,14 @@ mark_epoch)` widened to the JSON-safe `u128` range.
 ms. This is the only continuous mark record the ledger sees; it exists for read/backstop and PnL
 display, not for order admission. `0` disables it. A failed checkpoint is retried on a later tick.
 
+A checkpoint also sweeps resting **risk-increasing** limit orders whose price is outside the
+instrument's `priceBandBps` around the new mark (for example 500 bps in the quickstart) by queuing
+`CancelPerpIntent`; reduce-only orders are never swept. The quickstart writes a checkpoint every
+2 s (`--checkpoint-ms 2000`), so a resting order that was inside the band at placement can be
+auto-cancelled after a fast mark move. The engine cancel event carries no explicit reason, so the
+terminal's notification centre and ticket banner explain a reasonless backend cancel as a possible
+mark-band sweep rather than leaving it silent (TERM-206).
+
 ## Running it
 
 Lab MVP (mock source at 60000, so the demo orders at 60000 stay in band):

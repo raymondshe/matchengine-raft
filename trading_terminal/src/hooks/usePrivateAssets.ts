@@ -22,7 +22,7 @@ export interface PrivateAssetsState {
 function socketUrl(target: string, userId: number): string {
   const scheme = window.location.protocol === "https:" ? "wss" : "ws";
   const params = new URLSearchParams({ target, user_id: String(userId) });
-  return `${scheme}://${window.location.host}/demo/api/private/assets?${params.toString()}`;
+  return `${scheme}://${window.location.host}/api/v1/private/assets?${params.toString()}`;
 }
 
 export function usePrivateAssets(

@@ -6,6 +6,7 @@
 //! from the engine's replicated depth/last-trade/event window and, when
 //! configured, from the market-data service for kline history.
 
+use std::collections::BTreeSet;
 use std::collections::HashMap;
 use std::time::Duration;
 use std::time::Instant;
@@ -35,16 +36,20 @@ use matchengine_raft::order_book::Fixed;
 use matchengine_raft::order_book::TimeInForce;
 
 use crate::api::api_error;
+use crate::options_flow::OptionsCancelOutcome;
+use crate::options_flow::OptionsCancelReport;
 use crate::options_flow::now_ms;
 use crate::options_flow::option_api_symbol;
+use crate::options_flow::option_group;
 use crate::options_flow::parse_margin_mode;
 use crate::options_flow::parse_side;
 use crate::options_flow::parse_tif;
+use crate::options_flow::underlying_base;
 use crate::state::ApiError;
 use crate::state::DemoApp;
 use crate::state::EngineBackend;
 
-const MAX_WAIT_MS: u64 = 300_000;
+const MAX_WAIT_MS: u64 = crate::state::MAX_ORDER_WAIT_MS;
 
 #[derive(Deserialize, Default)]
 pub struct TargetQuery {
@@ -53,6 +58,9 @@ pub struct TargetQuery {
     /// Public option symbol; preferred over the internal target id.
     #[serde(default)]
     pub symbol: Option<String>,
+    /// Optional bounded wait for a cancel/amend outcome (`#63b`).
+    #[serde(default)]
+    pub wait_ms: Option<u64>,
 }
 
 #[derive(Deserialize, Default)]
@@ -62,6 +70,15 @@ pub struct UserQuery {
     /// Public option symbol; preferred over the internal target id.
     #[serde(default)]
     pub symbol: Option<String>,
+    /// Underlying scope for underlying-wide position/account reads (#63d).
+    #[serde(default)]
+    pub underlying: Option<String>,
+    #[serde(default)]
+    pub group: Option<String>,
+    #[serde(default, alias = "expiryTs")]
+    pub expiry_ts: Option<u64>,
+    #[serde(default)]
+    pub side: Option<String>,
     pub user_id: u64,
 }
 
@@ -85,10 +102,354 @@ pub struct OrdersQuery {
     /// Public option symbol; preferred over the internal target id.
     #[serde(default)]
     pub symbol: Option<String>,
+    #[serde(default)]
+    pub underlying: Option<String>,
+    #[serde(default)]
+    pub group: Option<String>,
+    #[serde(default)]
+    pub side: Option<String>,
+    #[serde(default, alias = "expiryTs")]
+    pub expiry_ts: Option<u64>,
     pub user_id: u64,
     #[serde(default)]
     pub open: bool,
     pub limit: Option<usize>,
+    /// Exclusive ledger `created_seq` cursor from the previous page.
+    #[serde(default)]
+    pub before: Option<u64>,
+    #[serde(default)]
+    pub cursor: Option<u64>,
+}
+
+#[derive(Deserialize, Default)]
+pub struct CancelAllQuery {
+    pub user_id: u64,
+    #[serde(default)]
+    pub target: Option<String>,
+    #[serde(default)]
+    pub symbol: Option<String>,
+    #[serde(default)]
+    pub underlying: Option<String>,
+    #[serde(default)]
+    pub group: Option<String>,
+    #[serde(default)]
+    pub side: Option<String>,
+    #[serde(default, alias = "expiryTs")]
+    pub expiry_ts: Option<u64>,
+}
+
+/// Scope filters shared by the native and `/eapi` mass-cancel handlers.
+#[derive(Deserialize, Default, Clone)]
+pub(crate) struct CancelFilters {
+    #[serde(default)]
+    pub target: Option<String>,
+    #[serde(default)]
+    pub symbol: Option<String>,
+    #[serde(default)]
+    pub underlying: Option<String>,
+    #[serde(default)]
+    pub group: Option<String>,
+    #[serde(default)]
+    pub side: Option<String>,
+    #[serde(default, alias = "expiryTs")]
+    pub expiry_ts: Option<u64>,
+}
+
+impl From<&CancelAllQuery> for CancelFilters {
+    fn from(query: &CancelAllQuery) -> Self {
+        Self {
+            target: query.target.clone(),
+            symbol: query.symbol.clone(),
+            underlying: query.underlying.clone(),
+            group: query.group.clone(),
+            side: query.side.clone(),
+            expiry_ts: query.expiry_ts,
+        }
+    }
+}
+
+impl CancelFilters {
+    fn has_scope(&self) -> bool {
+        [
+            self.target.as_deref(),
+            self.symbol.as_deref(),
+            self.underlying.as_deref(),
+            self.group.as_deref(),
+            self.side.as_deref(),
+        ]
+        .into_iter()
+        .flatten()
+        .any(|value| !value.trim().is_empty())
+            || self.expiry_ts.is_some()
+    }
+}
+
+/// Resolve the options targets matching a mass-cancel scope. At least one
+/// scope filter is required so a typo or an empty query cannot cancel across
+/// every contract. Multiple filters intersect.
+pub(crate) async fn resolve_cancel_backends(
+    app: &DemoApp,
+    filters: &CancelFilters,
+) -> Result<
+    (
+        Vec<std::sync::Arc<EngineBackend>>,
+        Option<matchengine_options_ledger::types::OrderSide>,
+    ),
+    ApiError,
+> {
+    if !filters.has_scope() {
+        return Err(ApiError::bad_request(
+            "at least one of symbol, target, underlying, group, side or expiry_ts is required",
+        ));
+    }
+    resolve_option_backends(app, filters).await
+}
+
+/// Resolve matching options targets for an optional scope. With no filters,
+/// returns every configured options target. Side is parsed here and applied
+/// by callers that query orders (positions/accounts ignore it).
+pub(crate) async fn resolve_option_backends(
+    app: &DemoApp,
+    filters: &CancelFilters,
+) -> Result<
+    (
+        Vec<std::sync::Arc<EngineBackend>>,
+        Option<matchengine_options_ledger::types::OrderSide>,
+    ),
+    ApiError,
+> {
+    let side = match filters
+        .side
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+    {
+        Some(value) => Some(parse_side(value)?),
+        None => None,
+    };
+    let mut candidates = if let Some(symbol) = filters
+        .symbol
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+    {
+        vec![options_backend_for(app, filters.target.as_deref(), Some(symbol)).await?]
+    } else if let Some(target) = filters
+        .target
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+    {
+        vec![options_backend_for(app, Some(target), None).await?]
+    } else {
+        app.targets()
+            .into_iter()
+            .filter(|backend| backend.product == crate::freeze::Product::Options)
+            .collect()
+    };
+    let underlying_filter = filters
+        .underlying
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(underlying_base);
+    let group_filter = filters
+        .group
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(|value| value.to_ascii_uppercase());
+    let mut matched = Vec::new();
+    for backend in candidates.drain(..) {
+        let info = backend.info();
+        if underlying_filter
+            .as_deref()
+            .is_some_and(|wanted| wanted != underlying_base(backend.options_underlying()))
+        {
+            continue;
+        }
+        if let Some(wanted_expiry) = filters.expiry_ts {
+            let expiry = match info.options_expiry_ts {
+                Some(expiry) => expiry,
+                None => match backend.options_required() {
+                    Ok(options) => options.contract().await?.expiry_ts,
+                    Err(_) => continue,
+                },
+            };
+            if expiry != wanted_expiry {
+                continue;
+            }
+        }
+        if let Some(wanted_group) = group_filter.as_deref() {
+            let group = if info.group.trim().is_empty() {
+                let expiry = match info.options_expiry_ts {
+                    Some(expiry) => expiry,
+                    None => match backend.options_required() {
+                        Ok(options) => options.contract().await?.expiry_ts,
+                        Err(_) => continue,
+                    },
+                };
+                option_group(backend.options_underlying(), expiry)
+            } else {
+                info.group.clone()
+            };
+            if !group.eq_ignore_ascii_case(wanted_group) {
+                continue;
+            }
+        }
+        if backend.options().is_none() {
+            continue;
+        }
+        matched.push(backend);
+    }
+    Ok((matched, side))
+}
+
+fn filters_from_query(
+    target: &Option<String>,
+    symbol: &Option<String>,
+    underlying: &Option<String>,
+    group: &Option<String>,
+    side: &Option<String>,
+    expiry_ts: Option<u64>,
+) -> CancelFilters {
+    CancelFilters {
+        target: target.clone(),
+        symbol: symbol.clone(),
+        underlying: underlying.clone(),
+        group: group.clone(),
+        side: side.clone(),
+        expiry_ts,
+    }
+}
+
+/// Group resolved option backends by their ledger endpoint and collect the
+/// matching contract ids so one ledger query answers a whole family/scope.
+type LedgerContractGroup = (std::sync::Arc<EngineBackend>, Vec<u32>);
+
+fn ledger_contract_groups(
+    backends: Vec<std::sync::Arc<EngineBackend>>,
+) -> Result<Vec<LedgerContractGroup>, ApiError> {
+    let mut groups: Vec<(String, std::sync::Arc<EngineBackend>, BTreeSet<u32>)> = Vec::new();
+    for backend in backends {
+        let Some(options) = backend.options() else {
+            continue;
+        };
+        let key = options.ledger_addr().to_string();
+        if let Some(group) = groups.iter_mut().find(|(addr, _, _)| *addr == key) {
+            group.2.insert(options.contract_id());
+        } else {
+            let contract = options.contract_id();
+            groups.push((key, backend.clone(), BTreeSet::from([contract])));
+        }
+    }
+    Ok(groups
+        .into_iter()
+        .map(|(_, backend, contracts)| (backend, contracts.into_iter().collect()))
+        .collect())
+}
+
+/// Scoped newest-first order page across one or more option ledgers (#63d).
+/// Returns the rows plus an optional `created_seq` cursor for the next page.
+pub(crate) async fn scoped_orders_page(
+    app: &DemoApp,
+    user: u64,
+    open_only: bool,
+    filters: &CancelFilters,
+    before: u64,
+    limit: usize,
+) -> Result<(Vec<OrderView>, Option<u64>), ApiError> {
+    let (backends, side) = resolve_option_backends(app, filters).await?;
+    let groups = ledger_contract_groups(backends)?;
+    let mut rows = Vec::new();
+    for (backend, contracts) in groups {
+        let options = backend.options_required()?;
+        let mut page = options
+            .orders_filtered(user, open_only, Some(&contracts), side, before, limit)
+            .await?;
+        rows.append(&mut page);
+    }
+    rows.sort_by(|left, right| {
+        right
+            .order
+            .created_seq
+            .cmp(&left.order.created_seq)
+            .then_with(|| right.order.id.cmp(&left.order.id))
+    });
+    let has_more = rows.len() >= limit;
+    rows.truncate(limit);
+    let next_before = if has_more {
+        rows.last().map(|view| view.order.created_seq)
+    } else {
+        None
+    };
+    Ok((rows, next_before))
+}
+
+/// Resolve all positions for one user matching an optional underlying/scope
+/// without requiring a specific contract target (#63d).
+async fn scoped_positions(
+    app: &DemoApp,
+    user: u64,
+    filters: &CancelFilters,
+) -> Result<Vec<OptionPositionView>, ApiError> {
+    let (backends, _) = resolve_option_backends(app, filters).await?;
+    let groups = ledger_contract_groups(backends)?;
+    let mut rows = Vec::new();
+    let mut seen = BTreeSet::new();
+    for (backend, contracts) in groups {
+        let options = backend.options_required()?;
+        let contract_set: BTreeSet<u32> = contracts.into_iter().collect();
+        for view in options.all_positions(user).await? {
+            if contract_set.contains(&view.position.contract) && seen.insert(view.position.contract)
+            {
+                rows.push(view);
+            }
+        }
+    }
+    rows.sort_by_key(|view| view.position.contract);
+    Ok(rows)
+}
+
+pub(crate) fn cancel_entries_json(
+    entries: &[OptionsCancelOutcome],
+    state: &crate::eapi::OptionsApiState,
+) -> Vec<serde_json::Value> {
+    entries
+        .iter()
+        .map(|entry| {
+            let status = if entry.state.is_terminal() {
+                entry.state.as_str().to_ascii_uppercase()
+            } else if entry.cancel_pending {
+                "PENDING_CANCEL".to_string()
+            } else {
+                entry.state.as_str().to_ascii_uppercase()
+            };
+            serde_json::json!({
+                "code": entry.code,
+                "msg": entry.msg,
+                "orderId": u64::try_from(entry.order_id).unwrap_or(u64::MAX),
+                "intentId": entry.order_id.to_string(),
+                "clientOrderId": entry
+                    .client_order_id
+                    .clone()
+                    .or_else(|| state.order_client_id(entry.order_id)),
+                "status": status,
+                "engineSequence": entry.engine_sequence,
+            })
+        })
+        .collect()
+}
+
+pub(crate) fn cancel_report_json(
+    report: &OptionsCancelReport,
+    state: &crate::eapi::OptionsApiState,
+) -> serde_json::Value {
+    serde_json::json!({
+        "cancelled": cancel_entries_json(&report.cancelled, state),
+        "pending": cancel_entries_json(&report.pending, state),
+        "errors": cancel_entries_json(&report.errors, state),
+    })
 }
 
 #[derive(Deserialize, Default)]
@@ -169,11 +530,20 @@ async fn options_backend_for(
 pub struct OptionsPending {
     pub schema_version: u8,
     pub target: String,
+    pub symbol: String,
+    #[serde(rename = "targetId")]
+    pub target_id: String,
+    #[serde(rename = "contractId")]
+    pub contract_id: u32,
+    #[serde(rename = "marketDataSymbol")]
+    pub market_data_symbol: String,
     pub order_id: String,
     pub intent_id: String,
     pub state: String,
+    pub status: String,
     pub bound: bool,
     pub engine_sequence: Option<u64>,
+    pub client_order_id: Option<String>,
     pub available: Fixed,
     pub held: Fixed,
     pub status_url: String,
@@ -191,14 +561,18 @@ pub async fn contract_handler(app: Data<DemoApp>, query: Query<TargetQuery>) -> 
         Ok(options) => options,
         Err(error) => return api_error(error),
     };
-    match options.contract().await {
+    match options.contract_fresh().await {
         Ok(spec) => HttpResponse::Ok().json(contract_json(backend.as_ref(), &spec)),
         Err(error) => api_error(error),
     }
 }
 
 #[get("/options/v1/chain")]
-pub async fn chain_handler(app: Data<DemoApp>, query: Query<ChainQuery>) -> HttpResponse {
+pub async fn chain_handler(
+    app: Data<DemoApp>,
+    query: Query<ChainQuery>,
+    request: actix_web::HttpRequest,
+) -> HttpResponse {
     let right = match query.right.as_deref() {
         None | Some("") => None,
         Some("call") | Some("CALL") => Some(OptionRight::Call),
@@ -227,7 +601,29 @@ pub async fn chain_handler(app: Data<DemoApp>, query: Query<ChainQuery>) -> Http
         )
         .await
     {
-        Ok(page) => HttpResponse::Ok().json(chain_view(backend.as_ref(), page)),
+        Ok(page) => {
+            let specs = options.contracts().await.unwrap_or_default();
+            let view = chain_view(&app, backend.as_ref(), page, &specs, now_ms());
+            let body = serde_json::to_vec(&view).unwrap_or_default();
+            let hash = blake3::hash(&body);
+            let etag = format!("\"{}\"", &hash.to_hex().to_string()[..16]);
+            let matched = request
+                .headers()
+                .get("If-None-Match")
+                .and_then(|value| value.to_str().ok())
+                .is_some_and(|header| {
+                    header.split(',').any(|candidate| {
+                        let candidate = candidate.trim();
+                        candidate == "*" || candidate == etag || candidate == format!("W/{etag}")
+                    })
+                });
+            if matched {
+                return HttpResponse::NotModified()
+                    .insert_header(("ETag", etag))
+                    .finish();
+            }
+            HttpResponse::Ok().insert_header(("ETag", etag)).json(view)
+        }
         Err(error) => api_error(error),
     }
 }
@@ -245,30 +641,40 @@ pub async fn mark_handler(app: Data<DemoApp>, query: Query<TargetQuery>) -> Http
 
 #[get("/options/v1/orders")]
 pub async fn orders_handler(app: Data<DemoApp>, query: Query<OrdersQuery>) -> HttpResponse {
-    let backend =
-        match options_backend_for(&app, query.target.as_deref(), query.symbol.as_deref()).await {
-            Ok(backend) => backend,
-            Err(error) => return api_error(error),
-        };
-    let options = match backend.options_required() {
-        Ok(options) => options,
-        Err(error) => return api_error(error),
-    };
-    match options
-        .orders(
-            query.user_id,
-            query.open,
-            query.limit.unwrap_or(64).clamp(1, 512),
-        )
-        .await
-    {
-        Ok(rows) => HttpResponse::Ok().json(rows),
+    let limit = query.limit.unwrap_or(64);
+    if !(1..=512).contains(&limit) {
+        return api_error(ApiError::bad_request("limit must be 1..=512"));
+    }
+    let before = query.before.or(query.cursor).unwrap_or(u64::MAX);
+    let filters = filters_from_query(
+        &query.target,
+        &query.symbol,
+        &query.underlying,
+        &query.group,
+        &query.side,
+        query.expiry_ts,
+    );
+    match scoped_orders_page(&app, query.user_id, query.open, &filters, before, limit).await {
+        Ok((rows, next_before)) => {
+            let mut response = HttpResponse::Ok();
+            if let Some(next) = next_before {
+                response.insert_header(("X-Options-Next-Before", next.to_string()));
+                response.insert_header(("X-Options-Has-More", "true"));
+            } else {
+                response.insert_header(("X-Options-Has-More", "false"));
+            }
+            response.json(rows)
+        }
         Err(error) => api_error(error),
     }
 }
 
 #[post("/options/v1/orders")]
-pub async fn place_handler(app: Data<DemoApp>, ticket: Json<PlaceTicket>) -> HttpResponse {
+pub async fn place_handler(
+    app: Data<DemoApp>,
+    state: Data<crate::eapi::OptionsApiState>,
+    ticket: Json<PlaceTicket>,
+) -> HttpResponse {
     let ticket = ticket.into_inner();
     let backend =
         match options_backend_for(&app, Some(&ticket.target), ticket.symbol.as_deref()).await {
@@ -312,6 +718,7 @@ pub async fn place_handler(app: Data<DemoApp>, ticket: Json<PlaceTicket>) -> Htt
         Ok(intent) => intent,
         Err(error) => return api_error(error),
     };
+    state.remember_client_id(intent.order_id, ticket.client_order_id.as_deref());
     let wait = ticket.wait_ms.unwrap_or(0).min(MAX_WAIT_MS);
     let view = match wait_for_bound(options, intent.order_id, wait).await {
         Ok(view) => view,
@@ -320,15 +727,38 @@ pub async fn place_handler(app: Data<DemoApp>, ticket: Json<PlaceTicket>) -> Htt
     let bound = view
         .as_ref()
         .is_some_and(|view| view.order.engine_sequence.is_some());
+    let resolved = view
+        .as_ref()
+        .is_some_and(|view| view.order.engine_sequence.is_some() || view.order.state.is_terminal());
     let state = view.as_ref().map_or(intent.state, |view| view.order.state);
+    let status = view.as_ref().map_or_else(
+        || crate::options_flow::binance_order_status(state).to_string(),
+        |view| {
+            crate::options_flow::binance_lifecycle_status(
+                view.order.state,
+                view.order.cancel_pending,
+                view.order.pending_amend.is_some(),
+            )
+            .to_string()
+        },
+    );
     let body = OptionsPending {
         schema_version: 1,
         target: backend.public_id(),
+        symbol: backend.public_symbol(),
+        target_id: backend.target_id().to_string(),
+        contract_id: options.contract_id(),
+        market_data_symbol: backend.market_data_symbol().to_string(),
         order_id: intent.order_id.to_string(),
         intent_id: intent.order_id.to_string(),
         state: state.as_str().to_string(),
+        status,
         bound,
         engine_sequence: view.as_ref().and_then(|view| view.order.engine_sequence),
+        client_order_id: view
+            .as_ref()
+            .and_then(|view| view.client_order_id.clone())
+            .or_else(|| ticket.client_order_id.clone()),
         available: intent.available,
         held: intent.held,
         status_url: format!(
@@ -336,13 +766,13 @@ pub async fn place_handler(app: Data<DemoApp>, ticket: Json<PlaceTicket>) -> Htt
             intent.order_id,
             backend.public_id()
         ),
-        message: if bound {
+        message: if resolved {
             "intent bound to the engine".to_string()
         } else {
             "durable intent accepted; options-dispatcher will write the engine".to_string()
         },
     };
-    let status = if bound {
+    let status = if resolved {
         actix_web::http::StatusCode::OK
     } else {
         actix_web::http::StatusCode::ACCEPTED
@@ -372,13 +802,89 @@ pub async fn order_handler(
         return api_error(ApiError::bad_request("invalid options order id"));
     };
     match options.order(order_id).await {
-        Ok(Some(view)) => HttpResponse::Ok().json(view),
+        Ok(Some(view)) => HttpResponse::Ok().json(order_view_json(&view)),
         Ok(None) => api_error(ApiError::new(
             actix_web::http::StatusCode::NOT_FOUND,
             "options_unknown_order",
             "unknown options order",
         )),
         Err(error) => api_error(error),
+    }
+}
+
+fn order_view_json(view: &OrderView) -> serde_json::Value {
+    let status = crate::options_flow::binance_lifecycle_status(
+        view.order.state,
+        view.order.cancel_pending,
+        view.order.pending_amend.is_some(),
+    );
+    let mut value = serde_json::to_value(view).unwrap_or(serde_json::Value::Null);
+    if let Some(object) = value.as_object_mut() {
+        object.insert("status".to_string(), serde_json::json!(status));
+        object.insert(
+            "isWorking".to_string(),
+            serde_json::json!(
+                !view.order.state.is_terminal()
+                    && !matches!(
+                        view.order.state,
+                        matchengine_options_ledger::types::OrderState::PendingSubmit
+                    )
+            ),
+        );
+    }
+    value
+}
+
+pub(crate) async fn wait_for_cancel_settled(
+    options: &crate::options_flow::OptionsEnforcement,
+    order_id: u128,
+    wait_ms: u64,
+) -> Result<Option<OrderView>, ApiError> {
+    let deadline = Instant::now() + Duration::from_millis(wait_ms.min(MAX_WAIT_MS));
+    let mut last = None;
+    loop {
+        if let Some(view) = options.order(order_id).await? {
+            let settled = view.order.state.is_terminal()
+                || matches!(
+                    view.cancel,
+                    Some(matchengine_options_ledger::types::OutboxState::Dead)
+                );
+            last = Some(view);
+            if settled || Instant::now() >= deadline {
+                return Ok(last);
+            }
+        }
+        if Instant::now() >= deadline {
+            return Ok(last);
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
+pub(crate) async fn wait_for_amend_settled(
+    options: &crate::options_flow::OptionsEnforcement,
+    order_id: u128,
+    wait_ms: u64,
+) -> Result<Option<OrderView>, ApiError> {
+    let deadline = Instant::now() + Duration::from_millis(wait_ms.min(MAX_WAIT_MS));
+    let mut last = None;
+    loop {
+        if let Some(view) = options.order(order_id).await? {
+            let settled = view.order.state.is_terminal()
+                || view.order.pending_amend.is_none()
+                || matches!(
+                    view.amend,
+                    Some(matchengine_options_ledger::types::OutboxState::Dead)
+                );
+            last = Some(view);
+            if settled || Instant::now() >= deadline {
+                return Ok(last);
+            }
+        }
+        if Instant::now() >= deadline {
+            return Ok(last);
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
     }
 }
 
@@ -400,11 +906,45 @@ pub async fn cancel_handler(
     let Ok(order_id) = order_id.into_inner().parse::<u128>() else {
         return api_error(ApiError::bad_request("invalid options order id"));
     };
-    match options.cancel_intent(order_id).await {
-        Ok(view) => HttpResponse::Accepted()
+    if let Err(error) = options.cancel_intent(order_id).await {
+        return api_error(error);
+    }
+    let wait = query.wait_ms.unwrap_or(0).min(MAX_WAIT_MS);
+    let view = match wait_for_cancel_settled(options, order_id, wait).await {
+        Ok(Some(view)) => view,
+        Ok(None) => {
+            return api_error(ApiError::new(
+                actix_web::http::StatusCode::NOT_FOUND,
+                "options_unknown_order",
+                "unknown options order",
+            ));
+        }
+        Err(error) => return api_error(error),
+    };
+    if !view.order.state.is_terminal()
+        && matches!(
+            view.cancel,
+            Some(matchengine_options_ledger::types::OutboxState::Dead)
+        )
+    {
+        return api_error(ApiError::conflict(
+            "options_cancel_rejected",
+            "the engine rejected the cancel; the order remains open",
+        ));
+    }
+    if view.order.state.is_terminal() {
+        HttpResponse::Ok().json(order_view_json(&view))
+    } else if !view.order.cancel_pending
+        && view.cancel != Some(matchengine_options_ledger::types::OutboxState::Pending)
+    {
+        api_error(ApiError::conflict(
+            "options_cancel_rejected",
+            "the cancel was not accepted; the order remains open",
+        ))
+    } else {
+        HttpResponse::Accepted()
             .insert_header(("Retry-After", "1"))
-            .json(view),
-        Err(error) => api_error(error),
+            .json(order_view_json(&view))
     }
 }
 
@@ -427,14 +967,38 @@ pub async fn amend_handler(
     let Ok(order_id) = order_id.into_inner().parse::<u128>() else {
         return api_error(ApiError::bad_request("invalid options order id"));
     };
-    match options
+    if let Err(error) = options
         .amend_intent(order_id, ticket.price, ticket.volume)
         .await
     {
-        Ok(view) => HttpResponse::Accepted()
+        return api_error(error);
+    }
+    let wait = query.wait_ms.unwrap_or(0).min(MAX_WAIT_MS);
+    let view = match wait_for_amend_settled(options, order_id, wait).await {
+        Ok(Some(view)) => view,
+        Ok(None) => {
+            return api_error(ApiError::new(
+                actix_web::http::StatusCode::NOT_FOUND,
+                "options_unknown_order",
+                "unknown options order",
+            ));
+        }
+        Err(error) => return api_error(error),
+    };
+    let requested_terms =
+        view.order.price == ticket.price && view.order.open_volume() == ticket.volume;
+    if !view.order.state.is_terminal() && view.order.pending_amend.is_none() && !requested_terms {
+        return api_error(ApiError::conflict(
+            "options_amend_rejected",
+            "the engine rejected the amend; the previous terms remain",
+        ));
+    }
+    if view.order.pending_amend.is_none() || view.order.state.is_terminal() {
+        HttpResponse::Ok().json(order_view_json(&view))
+    } else {
+        HttpResponse::Accepted()
             .insert_header(("Retry-After", "1"))
-            .json(view),
-        Err(error) => api_error(error),
+            .json(order_view_json(&view))
     }
 }
 
@@ -451,14 +1015,18 @@ pub async fn state_handler(app: Data<DemoApp>, query: Query<UserQuery>) -> HttpR
     };
     match options.user_state(query.user_id).await {
         Ok(state) => match options.contract().await {
-            Ok(spec) => HttpResponse::Ok().json(serde_json::json!({
-                "schemaVersion": 1,
-                "target": backend.public_id(),
-                "user": query.user_id,
-                "symbol": option_api_symbol(backend.options_underlying(), &spec),
-                "contract": spec,
-                "state": state,
-            })),
+            Ok(spec) => {
+                let mut body = serde_json::json!({
+                    "schemaVersion": 1,
+                    "target": backend.public_id(),
+                    "user": query.user_id,
+                    "symbol": option_api_symbol(backend.options_underlying(), &spec),
+                    "contract": spec,
+                    "state": state,
+                });
+                merge_identity(&mut body, &option_identity_fields(backend.as_ref(), &spec));
+                HttpResponse::Ok().json(body)
+            }
             Err(error) => api_error(error),
         },
         Err(error) => api_error(error),
@@ -489,6 +1057,85 @@ pub async fn overview_handler(app: Data<DemoApp>, query: Query<UserQuery>) -> Ht
 
 #[get("/options/v1/account")]
 pub async fn account_handler(app: Data<DemoApp>, query: Query<UserQuery>) -> HttpResponse {
+    let has_scope = query
+        .underlying
+        .as_deref()
+        .map(str::trim)
+        .is_some_and(|value| !value.is_empty())
+        || query
+            .group
+            .as_deref()
+            .map(str::trim)
+            .is_some_and(|value| !value.is_empty())
+        || query.expiry_ts.is_some()
+        || query
+            .target
+            .as_deref()
+            .map(str::trim)
+            .is_some_and(|value| !value.is_empty())
+        || query
+            .symbol
+            .as_deref()
+            .map(str::trim)
+            .is_some_and(|value| !value.is_empty());
+    if has_scope
+        && query
+            .target
+            .as_deref()
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .is_none()
+        && query
+            .symbol
+            .as_deref()
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .is_none()
+    {
+        // Underlying-wide account/margin snapshot without a target (#63d).
+        let filters = filters_from_query(
+            &query.target,
+            &query.symbol,
+            &query.underlying,
+            &query.group,
+            &None,
+            query.expiry_ts,
+        );
+        let (backends, _) = match resolve_option_backends(&app, &filters).await {
+            Ok(result) => result,
+            Err(error) => return api_error(error),
+        };
+        let Some(backend) = backends.first() else {
+            return api_error(ApiError::new(
+                actix_web::http::StatusCode::NOT_FOUND,
+                "options_unknown_underlying",
+                "no options contract matches the requested underlying",
+            ));
+        };
+        let options = match backend.options_required() {
+            Ok(options) => options,
+            Err(error) => return api_error(error),
+        };
+        return match options.underlying_account(query.user_id).await {
+            Ok(Some(view)) => HttpResponse::Ok().json(serde_json::json!({
+                "schemaVersion": 1,
+                "target": backend.public_id(),
+                "underlying": crate::options_flow::api_underlying(backend.options_underlying()),
+                "user": query.user_id,
+                "asset": view.asset,
+                "account": view.account,
+                "positions": view.positions,
+                "margin": view.margin,
+                "seq": view.seq,
+            })),
+            Ok(None) => api_error(ApiError::new(
+                actix_web::http::StatusCode::NOT_FOUND,
+                "options_unknown_underlying",
+                "no options contract matches the requested underlying",
+            )),
+            Err(error) => api_error(error),
+        };
+    }
     let backend =
         match options_backend_for(&app, query.target.as_deref(), query.symbol.as_deref()).await {
             Ok(backend) => backend,
@@ -500,15 +1147,19 @@ pub async fn account_handler(app: Data<DemoApp>, query: Query<UserQuery>) -> Htt
     };
     match options.user_state(query.user_id).await {
         Ok(state) => match options.contract().await {
-            Ok(spec) => HttpResponse::Ok().json(serde_json::json!({
-                "target": backend.public_id(),
-                "user": query.user_id,
-                "asset": spec.settlement_asset,
-                "account": state.account,
-                "margin": state.margin,
-                "mark": state.mark,
-                "seq": state.seq,
-            })),
+            Ok(spec) => {
+                let mut body = serde_json::json!({
+                    "target": backend.public_id(),
+                    "user": query.user_id,
+                    "asset": spec.settlement_asset,
+                    "account": state.account,
+                    "margin": state.margin,
+                    "mark": state.mark,
+                    "seq": state.seq,
+                });
+                merge_identity(&mut body, &option_identity_fields(backend.as_ref(), &spec));
+                HttpResponse::Ok().json(body)
+            }
             Err(error) => api_error(error),
         },
         Err(error) => api_error(error),
@@ -517,16 +1168,15 @@ pub async fn account_handler(app: Data<DemoApp>, query: Query<UserQuery>) -> Htt
 
 #[get("/options/v1/positions")]
 pub async fn positions_handler(app: Data<DemoApp>, query: Query<UserQuery>) -> HttpResponse {
-    let backend =
-        match options_backend_for(&app, query.target.as_deref(), query.symbol.as_deref()).await {
-            Ok(backend) => backend,
-            Err(error) => return api_error(error),
-        };
-    let options = match backend.options_required() {
-        Ok(options) => options,
-        Err(error) => return api_error(error),
-    };
-    match options.positions(query.user_id).await {
+    let filters = filters_from_query(
+        &query.target,
+        &query.symbol,
+        &query.underlying,
+        &query.group,
+        &query.side,
+        query.expiry_ts,
+    );
+    match scoped_positions(&app, query.user_id, &filters).await {
         Ok(rows) => HttpResponse::Ok().json(rows),
         Err(error) => api_error(error),
     }
@@ -607,24 +1257,47 @@ pub async fn settlement_handler(app: Data<DemoApp>, query: Query<UserQuery>) -> 
     }
 }
 
+async fn run_cancel_all(
+    app: &DemoApp,
+    filters: &CancelFilters,
+    user: u64,
+) -> Result<OptionsCancelReport, ApiError> {
+    let (backends, side) = resolve_cancel_backends(app, filters).await?;
+    let mut report = OptionsCancelReport::default();
+    for backend in backends {
+        let options = backend.options_required()?;
+        report.merge(options.cancel_open_orders(user, side).await?);
+    }
+    Ok(report)
+}
+
 #[post("/options/v1/orders/cancel-all")]
-pub async fn cancel_all_handler(app: Data<DemoApp>, query: Query<UserQuery>) -> HttpResponse {
-    let backend =
-        match options_backend_for(&app, query.target.as_deref(), query.symbol.as_deref()).await {
-            Ok(backend) => backend,
-            Err(error) => return api_error(error),
-        };
-    let options = match backend.options_required() {
-        Ok(options) => options,
-        Err(error) => return api_error(error),
-    };
-    match options.cancel_all(query.user_id, 128).await {
-        Ok(cancelled) => HttpResponse::Accepted().json(serde_json::json!({
-            "target": backend.public_id(),
-            "cancelled": cancelled.iter().map(u128::to_string).collect::<Vec<_>>(),
-        })),
+pub async fn cancel_all_handler(
+    app: Data<DemoApp>,
+    state: Data<crate::eapi::OptionsApiState>,
+    query: Query<CancelAllQuery>,
+) -> HttpResponse {
+    let query = query.into_inner();
+    let filters = CancelFilters::from(&query);
+    match run_cancel_all(&app, &filters, query.user_id).await {
+        Ok(report) => HttpResponse::Accepted().json(cancel_report_json(&report, &state)),
         Err(error) => api_error(error),
     }
+}
+
+#[actix_web::delete("/options/v1/orders")]
+pub async fn delete_orders_handler(
+    app: Data<DemoApp>,
+    state: Data<crate::eapi::OptionsApiState>,
+    query: Query<CancelAllQuery>,
+) -> HttpResponse {
+    let query = query.into_inner();
+    let filters = CancelFilters::from(&query);
+    let report = match run_cancel_all(&app, &filters, query.user_id).await {
+        Ok(report) => report,
+        Err(error) => return api_error(error),
+    };
+    HttpResponse::Ok().json(cancel_report_json(&report, &state))
 }
 
 /// Human-readable quote/premium asset for the native contract read. The
@@ -640,22 +1313,86 @@ fn option_quote_asset(backend: &EngineBackend) -> String {
     "USD".to_string()
 }
 
-fn contract_json(backend: &EngineBackend, spec: &OptionContractSpec) -> serde_json::Value {
+/// Canonical identity/precision/terms block shared by `/options/v1` contract
+/// and state projections (#63g). Existing field names stay as aliases.
+pub(crate) fn option_identity_fields(
+    backend: &EngineBackend,
+    spec: &OptionContractSpec,
+) -> serde_json::Value {
+    let info = backend.info();
+    let trading_status = crate::state::option_trading_status(
+        Some(spec.status),
+        &info.phase,
+        spec.expiry_ts,
+        Some(spec.last_trade_ts),
+        now_ms(),
+    );
+    let cutoff_time = info.cutoff_time.unwrap_or(spec.last_trade_ts);
     serde_json::json!({
+        "symbol": option_api_symbol(backend.options_underlying(), spec),
+        "targetId": backend.target_id(),
+        "contractId": spec.contract_id,
+        "marketDataSymbol": backend.market_data_symbol(),
+        "priceDecimals": price_scale(spec.price_tick) as u8,
+        "priceTick": spec.price_tick,
+        "quantityDecimals": quantity_scale(spec.qty_step) as u8,
+        "quantityStep": spec.qty_step,
+        "stepSize": spec.qty_step,
+        "quoteDecimals": info.quote_decimals.unwrap_or(2),
+        "underlying": crate::options_flow::api_underlying(backend.options_underlying()),
+        "underlyingCode": crate::options_flow::underlying_base(backend.options_underlying()),
+        "expiryDate": spec.expiry_ts,
+        "lastTradeTs": spec.last_trade_ts,
+        "settlementTs": spec.settlement_ts,
+        "cutoffTime": cutoff_time,
+        "tradingStatus": trading_status,
+        "strikePrice": spec.strike,
+        "side": match spec.right {
+            OptionRight::Call => "CALL",
+            OptionRight::Put => "PUT",
+        },
+        "multiplier": spec.contract_multiplier,
+    })
+}
+
+fn merge_identity(value: &mut serde_json::Value, identity: &serde_json::Value) {
+    if let (Some(object), Some(extra)) = (value.as_object_mut(), identity.as_object()) {
+        for (key, value) in extra {
+            object.insert(key.clone(), value.clone());
+        }
+    }
+}
+
+fn contract_json(backend: &EngineBackend, spec: &OptionContractSpec) -> serde_json::Value {
+    let mut value = serde_json::json!({
         "contractId": spec.contract_id,
         "target": spec.target,
+        "targetId": backend.target_id(),
+        "marketDataSymbol": backend.market_data_symbol(),
         "symbolId": spec.symbol_id,
         "symbol": option_api_symbol(backend.options_underlying(), spec),
         "underlying": crate::options_flow::api_underlying(backend.options_underlying()),
+        "underlyingCode": crate::options_flow::underlying_base(backend.options_underlying()),
         "underlyingId": spec.underlying_id,
         "strike": spec.strike,
+        "strikePrice": spec.strike,
         "right": spec.right.as_str(),
+        "side": match spec.right {
+            OptionRight::Call => "CALL",
+            OptionRight::Put => "PUT",
+        },
         "expiryTs": spec.expiry_ts,
+        "expiryDate": spec.expiry_ts,
         "lastTradeTs": spec.last_trade_ts,
         "settlementTs": spec.settlement_ts,
         "multiplier": spec.contract_multiplier,
+        "priceDecimals": price_scale(spec.price_tick) as u8,
         "priceTick": spec.price_tick,
+        "quantityDecimals": quantity_scale(spec.qty_step) as u8,
+        "quantityStep": spec.qty_step,
+        "stepSize": spec.qty_step,
         "qtyStep": spec.qty_step,
+        "quoteDecimals": backend.info().quote_decimals.unwrap_or(2),
         "minOrder": spec.min_order,
         "maxOrder": spec.max_order,
         "maxPosition": spec.max_position,
@@ -667,13 +1404,45 @@ fn contract_json(backend: &EngineBackend, spec: &OptionContractSpec) -> serde_js
         "takerFeeRate": spec.taker_fee_rate,
         "settlementAsset": option_quote_asset(backend),
         "quoteAsset": option_quote_asset(backend),
-    })
+    });
+    merge_identity(&mut value, &option_identity_fields(backend, spec));
+    value
 }
 
 #[derive(Serialize)]
 struct ChainRowView {
     symbol: String,
     option_side: &'static str,
+    #[serde(rename = "contractId")]
+    contract_id: u32,
+    #[serde(rename = "targetId", skip_serializing_if = "String::is_empty")]
+    target_id: String,
+    #[serde(rename = "marketDataSymbol", skip_serializing_if = "String::is_empty")]
+    market_data_symbol: String,
+    #[serde(rename = "expiryDate")]
+    expiry_date: u64,
+    #[serde(rename = "tradingStatus")]
+    trading_status: String,
+    #[serde(rename = "lastTradeTs")]
+    last_trade_ts: Option<u64>,
+    #[serde(rename = "settlementTs")]
+    settlement_ts: Option<u64>,
+    #[serde(rename = "cutoffTime")]
+    cutoff_time: Option<u64>,
+    #[serde(rename = "priceDecimals")]
+    price_decimals: Option<u8>,
+    #[serde(rename = "priceTick")]
+    price_tick: Option<Fixed>,
+    #[serde(rename = "quantityDecimals")]
+    quantity_decimals: Option<u8>,
+    #[serde(rename = "quantityStep")]
+    quantity_step: Option<Fixed>,
+    #[serde(rename = "stepSize")]
+    step_size: Option<Fixed>,
+    #[serde(rename = "quoteDecimals")]
+    quote_decimals: Option<u8>,
+    #[serde(rename = "multiplier")]
+    multiplier: Option<Fixed>,
     #[serde(flatten)]
     row: ChainRow,
 }
@@ -683,29 +1452,130 @@ struct ChainPageView {
     total: usize,
     offset: usize,
     limit: usize,
+    underlying: String,
+    /// LiveContract family chain revision (`chainRevision` from the target).
+    revision: u64,
+    /// Newest row timestamp in this page (Unix ms).
+    #[serde(rename = "updatedSince")]
+    updated_since: u64,
     contracts: Vec<ChainRowView>,
 }
 
-fn chain_view(backend: &EngineBackend, page: ChainPage) -> ChainPageView {
+#[allow(clippy::too_many_arguments)]
+fn chain_view(
+    app: &DemoApp,
+    backend: &EngineBackend,
+    page: ChainPage,
+    specs: &[OptionContractSpec],
+    now_ms: u64,
+) -> ChainPageView {
+    let mut catalog = std::collections::HashMap::new();
+    for target in app.targets() {
+        if target.product != crate::freeze::Product::Options {
+            continue;
+        }
+        if let Some(contract) = target.options().map(|options| options.contract_id()) {
+            catalog
+                .entry(contract)
+                .or_insert_with(|| (target.target_id().to_string(), target.info()));
+        }
+    }
+    let specs: std::collections::HashMap<u32, &OptionContractSpec> =
+        specs.iter().map(|spec| (spec.contract_id, spec)).collect();
+    let updated_since = page
+        .contracts
+        .iter()
+        .map(|row| row.ts_ms)
+        .max()
+        .unwrap_or(0);
+    let revision = backend.info().chain_revision;
+    let underlying = backend.options_underlying();
     ChainPageView {
         total: page.total,
         offset: page.offset,
         limit: page.limit,
+        underlying: crate::options_flow::api_underlying(underlying),
+        revision,
+        updated_since,
         contracts: page
             .contracts
             .into_iter()
-            .map(|row| ChainRowView {
-                symbol: crate::options_flow::option_symbol_parts(
-                    backend.options_underlying(),
-                    row.expiry_ts,
-                    row.strike,
-                    row.right,
-                ),
-                option_side: match row.right {
-                    OptionRight::Call => "CALL",
-                    OptionRight::Put => "PUT",
-                },
-                row,
+            .map(|row| {
+                let catalog_entry = catalog.get(&row.contract);
+                let target_id = catalog_entry
+                    .map(|(target_id, _)| target_id.clone())
+                    .unwrap_or_default();
+                let info = catalog_entry.map(|(_, info)| info);
+                let market_data_symbol = info
+                    .map(|info| info.canonical_market_data_symbol.clone())
+                    .unwrap_or_default();
+                let spec = specs.get(&row.contract).copied();
+                let phase = info.map(|info| info.phase.as_str()).unwrap_or("");
+                let target_cutoff = info.and_then(|info| info.cutoff_time);
+                let last_trade_ts = spec
+                    .map(|spec| spec.last_trade_ts)
+                    .or_else(|| info.and_then(|info| info.last_trade_ts));
+                let settlement_ts = spec
+                    .map(|spec| spec.settlement_ts)
+                    .or_else(|| info.and_then(|info| info.settlement_ts));
+                let trading_status = match spec {
+                    Some(spec) => crate::state::option_trading_status(
+                        Some(spec.status),
+                        phase,
+                        spec.expiry_ts,
+                        Some(spec.last_trade_ts),
+                        now_ms,
+                    ),
+                    None => crate::state::option_trading_status(
+                        None,
+                        phase,
+                        row.expiry_ts,
+                        last_trade_ts,
+                        now_ms,
+                    ),
+                };
+                let target_price_tick = info
+                    .and_then(|info| info.canonical_price_tick.as_deref())
+                    .and_then(|tick| tick.parse::<Fixed>().ok());
+                let target_step = info
+                    .and_then(|info| info.canonical_quantity_step.as_deref())
+                    .and_then(|step| step.parse::<Fixed>().ok());
+                let target_multiplier = info
+                    .and_then(|info| info.multiplier.as_deref())
+                    .and_then(|value| value.parse::<Fixed>().ok());
+                let price_tick = spec.map(|spec| spec.price_tick).or(target_price_tick);
+                let quantity_step = spec.map(|spec| spec.qty_step).or(target_step);
+                let multiplier = spec
+                    .map(|spec| spec.contract_multiplier)
+                    .or(target_multiplier);
+                ChainRowView {
+                    symbol: crate::options_flow::option_symbol_parts(
+                        underlying,
+                        row.expiry_ts,
+                        row.strike,
+                        row.right,
+                    ),
+                    option_side: match row.right {
+                        OptionRight::Call => "CALL",
+                        OptionRight::Put => "PUT",
+                    },
+                    contract_id: row.contract,
+                    target_id,
+                    market_data_symbol,
+                    expiry_date: row.expiry_ts,
+                    trading_status: trading_status.to_string(),
+                    last_trade_ts,
+                    settlement_ts,
+                    cutoff_time: target_cutoff.or(last_trade_ts),
+                    price_decimals: price_tick.map(|tick| price_scale(tick) as u8),
+                    price_tick,
+                    quantity_decimals: quantity_step.map(|step| quantity_scale(step) as u8),
+                    quantity_step,
+                    step_size: quantity_step,
+                    quote_decimals: info.and_then(|info| info.canonical_quote_decimals),
+                    multiplier,
+                    row,
+                }
             })
             .collect(),
     }
@@ -756,7 +1626,7 @@ pub(crate) async fn mark_json(backend: &EngineBackend) -> Result<serde_json::Val
     } else {
         Fixed::ZERO
     };
-    Ok(serde_json::json!({
+    let mut value = serde_json::json!({
         "symbol": option_api_symbol(backend.options_underlying(), &spec),
         "contract": spec.contract_id,
         "markPrice": mark,
@@ -786,7 +1656,9 @@ pub(crate) async fn mark_json(backend: &EngineBackend) -> Result<serde_json::Val
             .as_ref()
             .map_or_else(|| checkpoint.as_ref().is_some_and(|checkpoint| checkpoint.underlying_price > Fixed::ZERO), |snapshot| snapshot.healthy),
         "tsMs": now_ms(),
-    }))
+    });
+    merge_identity(&mut value, &option_identity_fields(backend, &spec));
+    Ok(value)
 }
 
 pub(crate) async fn wait_for_bound(
@@ -819,7 +1691,20 @@ pub(crate) struct EngineDepth {
 }
 
 pub(crate) async fn engine_depth(backend: &EngineBackend) -> Result<EngineDepth, ApiError> {
-    let raw = backend.engine_client().read("orderbook_depth:200").await?;
+    engine_depth_levels(backend, 200).await
+}
+
+/// Reads a bounded visible depth snapshot. The engine caps `orderbook_depth`
+/// at 200 levels per side.
+pub(crate) async fn engine_depth_levels(
+    backend: &EngineBackend,
+    levels: usize,
+) -> Result<EngineDepth, ApiError> {
+    let levels = levels.clamp(1, 200);
+    let raw = backend
+        .engine_client()
+        .read(&format!("orderbook_depth:{levels}"))
+        .await?;
     serde_json::from_str(&raw)
         .map_err(|error| ApiError::decode(format!("decode engine depth: {error}")))
 }

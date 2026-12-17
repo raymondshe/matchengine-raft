@@ -260,10 +260,16 @@ with OrbStack evidence in `scripts/options-orbstack-smoke.sh`.
 `deploy/quickstart/` is a self-contained single-node profile for trying spot, perpetual and
 options together. `scripts/quickstart-orbstack.sh` installs the shared CRDs, adds a
 `10.96.0.0/24` ServiceCIDR (Kubernetes 1.33+) so it does not depend on the default `/25` having
-free addresses, applies the `match-quickstart` namespace, waits for the three engine shards and
-the ledgers, and starts port-forwards to the **terminal at
-[http://127.0.0.1:8080](http://127.0.0.1:8080)** and the **control plane at
-[http://127.0.0.1:8099](http://127.0.0.1:8099)**. The spot, perpetual and options ledger
+free addresses, applies the `match-quickstart` namespace and waits for the three engine shards and
+the ledgers. It then installs the shared ingress-nginx controller (if needed) and starts a
+detached Docker front door (`match-quickstart-frontdoor`) that publishes the **terminal at
+[http://127.0.0.1:8080](http://127.0.0.1:8080)**, the **control plane at
+[http://127.0.0.1:8099](http://127.0.0.1:8099)** and the **order BFF at
+[http://127.0.0.1:18081](http://127.0.0.1:18081)** (demo UI at `/demo/`). The Ingress hosts are
+`terminal.match-quickstart.example`, `console.match-quickstart.example` and
+`orders.match-quickstart.example` in `deploy/quickstart/ingress.yaml`; the front door rewrites
+`Host` and `Origin` per listener so same-origin browser mutations pass the manager and
+order-system guards. No port-forward shell stays open. The spot, perpetual and options ledger
 tabs link each service to its embedded `/console/` Web UI through the manager; no extra
 port-forward is needed.
 
@@ -278,13 +284,16 @@ historical bars; there is no Prometheus/Grafana/Loki stack. The manager and oper
 namespace-scoped, so they do not reconcile a full lab in another namespace.
 
 ```bash
-./scripts/publish-images.sh --build   # once, or after a source change
+./scripts/publish-images.sh --build   # once, or after a source change (single BuildKit bake)
 ./scripts/quickstart-orbstack.sh
 ./scripts/quickstart-orbstack.sh status
 ./scripts/quickstart-orbstack.sh down
 ```
 
-Pass `--no-forward` to deploy and exit without starting the two port-forwards.
+`publish-images.sh --build` preloads the digest-pinned base images and builds the eight targets in
+one `docker buildx bake --load` solve. Pass `--no-forward` (alias `--no-ingress`) to deploy and
+exit without starting the ingress front door; `status` reports whether the container is running
+and `down` removes it.
 
 Preview the daily chain after the manager is up:
 
@@ -1105,6 +1114,13 @@ header and WebSocket upgrades, and publishes it on `127.0.0.1:80`. The controlle
 checks, or pass another host port (`start 8080`) when 80 is taken. The front door is HTTP-only; keep
 a market-data service's `websocket.tlsSecret` empty in the demo so the controller does not redirect
 the `web ui` link to an unpublished 443.
+
+The minimal quickstart uses the same controller with its own three-listener Docker front door
+(`match-quickstart-frontdoor`) on `127.0.0.1:8080` (terminal), `:8099` (control plane) and
+`:18081` (order BFF), managed by `scripts/quickstart-orbstack.sh` from
+`deploy/quickstart/ingress.yaml`. The quickstart front door rewrites `Host` and `Origin` per
+listener so same-origin browser mutations pass the manager and order-system guards; see
+[`docs/RUNBOOK.md`](../docs/RUNBOOK.md#reach-the-demo-ingress-hosts).
 
 This path is for the local demo only. It terminates no TLS, performs no authentication or rate
 limiting, and is not a substitute for the production gateway.

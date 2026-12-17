@@ -42,7 +42,7 @@ Matchengine Raft 在同一套确定性核心上运行现货、USDT 本位永续�
 |---|---|---|---|
 | **产品** | USDT 本位线性永续，v1 逐仓保证金，mark price 风险 | 现货交易，预冻结、maker/taker 手续费和按资产结算 | 欧式现金交割单腿期权；每个合约一个单 symbol 引擎进程，复用现货 supervisor mode 将一条链打包进 3-pod 合约族 shard；QQQ/USD 参考 |
 | **状态** | **V1 已完成并在实验室验证**——保证金/风险、mark、funding、liquidation/ADL、TP/SL、抵押桥、HA | **已完整实现并端到端验证**——ledger-only 下单、冻结、成交、手续费、3/5 投票 HA、对账和备份演练 | **V1 产品面已完成并在实验室验证**——账本/pricer/BFF/控制平面/终端、发现注册、上市/到期、QQQ 实时 supervisor 链（quickstart profile 为 146 合约/4 个到期日）和 supervisor 管理的 risk/expiry worker；每日到期/下一日期轮换（#56 D0–D4/R0–R4）已完成，包括日期物化、ready 投影、零滚动接入、结算/退役和有界保留；公开 `/market`/`/public` 别名、私有 `/private/stream` user-data WebSocket 和完整期权流（`optionMarkPrice`、`!index@arr`、`!optionSymbol`、`optionTicker`、`optionOpenInterest`、Greeks/risk）均已实现（#49c 完成）；动态 target/chain revision catalog（#54 S3）已上线 |
-| **核心账本** | [`perp_ledger/`](./perp_ledger/README.md) — 独立 OpenRaft group，wire/snapshot **v8** | [`ledger/`](./ledger/README.md) — 独立 OpenRaft group，wire **v6**、snapshot **v7** | [`options_ledger/`](./options_ledger/README.md) — 独立 OpenRaft group，wire/snapshot **v3** |
+| **核心账本** | [`perp_ledger/`](./perp_ledger/README.md) — 独立 OpenRaft group，wire **v8**、snapshot **v9** | [`ledger/`](./ledger/README.md) — 独立 OpenRaft group，wire **v6**、snapshot **v8** | [`options_ledger/`](./options_ledger/README.md) — 独立 OpenRaft group，wire **v3**、snapshot **v5** |
 | **下单链路** | `PlacePerpIntent` → `perp-dispatcher` → engine → `perp-ingestor`/D21 router → position | `PlaceIntent` → dispatcher → engine → ingestor → 冻结/手续费 | `PlaceOptionIntent` → `options-dispatcher` → engine → `options-ingestor` → position |
 | **风险模型** | 逐仓保证金、杠杆档位、mark、funding、liquidation/ADL/insurance | 预冻结、精确手续费、无仓位风险 | 压力 IM/MM、5×/8× 策略上限、close-only 和强制平仓 |
 | **特色** | mark 触发 TP/SL、三源 mark、engine-order ADL + backstop auction、现货↔永续抵押桥 | `Submit` 合批、`SubmitBatch`、claim/lease outbox、18 位定点精确记账 | 500 档窗口化链、图表/盘口、加保证金桥、`OptionLedgerService`、合约族发现/上市生命周期、82 合约参考 full-chain supervisor shard（quickstart 为 146）；risk/expiry worker 也由 supervisor 管理 |
@@ -549,7 +549,7 @@ clearing worker 使用 gRPC；`MATCHENGINE_HTTP_WRITES=0` 可在客户端迁移�
 - 一个现货市场（GBP/USD）、一个永续（BTC/USDT）和一个 20 合约的静态 QQQ 期权链
   （10 个 call + 10 个 put，行权价 600-690），以及控制平面根据 `spec.listing` 每日物化的日期；
 - 现货、永续和期权账本各一个投票者，每个引擎 shard 三个小投票者；
-- 一个 NATS 行情服务、一个下单 BFF 和一个交易终端；
+- 一个 NATS 行情服务、一个下单 BFF 和一个交易终端，通过 ingress-nginx 控制器与受管 Docker 前门发布到本机回环端口 8080/8099/18081；
 - 实时外部永续 mark（Binance + Bybit + Gate）和 QQQ/USD 指数（Yahoo，Nasdaq 兜底），以及永续 funding/liquidation worker；
 - 单节点 TDengine 历史行情存储，终端可以加载历史 K 线；
 - 只管理该命名空间的 manager/operator 控制平面。
@@ -572,7 +572,9 @@ curl -s 'http://127.0.0.1:8099/api/v1/option-ledger-services/quick-options-ledge
 会新增一个日期并验证无 pod 重启。
 
 需要 OrbStack Kubernetes，建议至少 8 GiB 空闲内存（调度请求约 4 GiB）。首次或源码变更后先构建
-八个本地镜像，再启动：
+八个本地镜像，再启动。脚本会预加载 digest 固定的基础镜像，并通过 `docker buildx bake --load`
+从 `docker/orbstack.Dockerfile` 一次构建全部目标；共享的 Rust 构建阶段配合 BuildKit cache mount
+让全部 Linux 二进制只编译一次，其余目标只叠加各自的小型运行时层：
 
 ```shell
 ./scripts/publish-images.sh --build
@@ -582,6 +584,14 @@ curl -s 'http://127.0.0.1:8099/api/v1/option-ledger-services/quick-options-ledge
 **在浏览器中打开：**
 - **终端：** **[http://127.0.0.1:8080](http://127.0.0.1:8080)**
 - **控制平面：** **[http://127.0.0.1:8099](http://127.0.0.1:8099)**
+- **下单 BFF：** **[http://127.0.0.1:18081](http://127.0.0.1:18081)**（demo UI 位于 `/demo/`）
+
+脚本会在需要时安装共享的 `ingress-nginx` 控制器，并启动后台 Docker 容器
+`match-quickstart-frontdoor`（`--restart unless-stopped`），发布本机回环端口 8080、8099 和
+18081。三个 Ingress host 位于 `k8s_control_plane/deploy/quickstart/ingress.yaml`；前门按监听端口
+同时重写 `Host` 和 `Origin`，确保浏览器同源写操作通过 manager 与下单系统的守卫检查。无需保持任何
+端口转发 shell；`status` 显示前门状态，`down` 会将其删除，`--no-forward`（别名
+`--no-ingress`）可在不启动前门的情况下部署。
 
 现货、永续和期权账本的每一行都通过 manager 代理链接到内嵌 **Web UI**，无需额外端口转发。
 

@@ -45,7 +45,7 @@ fill, or watch the book live in the operational console.
 |---|---|---|---|
 | **Product** | USDT-margined linear perpetuals, isolated margin v1, mark-price risk | Spot exchange with pre-trade holds, maker/taker fees and asset-aware settlement | European cash-settled single-leg options; one single-symbol engine process per contract, reusing the spot supervisor mode to pack a chain into 3-pod family shards; QQQ/USD reference |
 | **Status** | **V1 complete and lab-exercised** — margin/risk, mark, funding, liquidation/ADL, TP/SL, collateral bridge, HA | **Implemented and lab-exercised end to end** — ledger-only entry, holds, fills, fees, 3/5-voter HA, reconciliation and backup drill | **V1 product surface complete and lab-exercised** — ledger/pricer/BFF/control plane/terminal, discovery registration, listing/expiry, live QQQ supervisor chain (146 contracts across four expiries in the quickstart profile) and supervisor-managed risk/expiry workers; the daily expiry/next-date rotation (#56 D0–D4/R0–R4) is complete, including date materialization, readiness/projections, zero-restart pickup, settlement/retirement and bounded retention; the public `/market`/`/public` aliases, the private `/private/stream` user-data WebSocket, and the full option stream surface (`optionMarkPrice`, `!index@arr`, `!optionSymbol`, `optionTicker`, `optionOpenInterest`, Greeks/risk) are implemented (#49c complete); the dynamic target/chain-revision catalog (#54 S3) is live |
-| **Core ledger** | [`perp_ledger/`](./perp_ledger/README.md) — separate OpenRaft group, wire/snapshot **v8** | [`ledger/`](./ledger/README.md) — separate OpenRaft group, wire **v6**, snapshot **v7** | [`options_ledger/`](./options_ledger/README.md) — separate OpenRaft group, wire/snapshot **v3** |
+| **Core ledger** | [`perp_ledger/`](./perp_ledger/README.md) — separate OpenRaft group, wire **v8**, snapshot **v9** | [`ledger/`](./ledger/README.md) — separate OpenRaft group, wire **v6**, snapshot **v8** | [`options_ledger/`](./options_ledger/README.md) — separate OpenRaft group, wire **v3**, snapshot **v5** |
 | **Order path** | `PlacePerpIntent` → `perp-dispatcher` → engine → `perp-ingestor`/D21 router → position | `PlaceIntent` → dispatcher → engine → ingestor → holds/fees | `PlaceOptionIntent` → `options-dispatcher` → engine → `options-ingestor` → position |
 | **Risk model** | Isolated margin, leverage tiers, mark price, funding, liquidation/ADL/insurance | Pre-trade freeze, exact fee deduction, no position risk | Stress IM/MM, 5×/8× policy caps, close-only and forced liquidation |
 | **Signature features** | Mark-triggered TP/SL, three-reference mark, engine-order ADL + backstop auction, spot↔perp collateral bridge | Coalesced `Submit` batching, `SubmitBatch`, claim/lease outbox, exact 18-decimal accounting | 500-strike windowed chain, chart/book, add-margin bridge, `OptionLedgerService`, contract-family discovery/listing lifecycle; 82-contract reference full-chain supervisor shard (146 in the quickstart); supervisor-managed risk/expiry workers; deterministic daily-chain planner preview with a read-only `/plan` endpoint |
@@ -624,7 +624,8 @@ BFF, market data and terminal, and the simulators keep both books moving.
   (10 calls + 10 puts, strikes 600-690), plus the daily dates the control plane materializes from
   `spec.listing`;
 - one-voter spot, perpetual and options ledgers, with three small voters per engine shard;
-- one NATS-fed market-data service, one order BFF and one terminal;
+- one NATS-fed market-data service, one order BFF and one terminal, published on loopback ports
+  8080/8099/18081 by the ingress-nginx controller plus a managed Docker front door;
 - a live external perp mark (Binance + Bybit + Gate) and QQQ/USD index (Yahoo with a Nasdaq fallback)
   plus perp funding/liquidation workers;
 - a single-node TDengine history store so the terminal can load historical bars;
@@ -647,7 +648,10 @@ when a plan no longer fits the shard. `./scripts/options-daily-rotation.sh live`
 proves zero pod restarts.
 
 It needs OrbStack with Kubernetes and roughly 4 GiB of scheduled memory (8 GiB free recommended).
-Build the eight local images once, or after a source change, then start the stack:
+Build the eight local images once, or after a source change, then start the stack. The script
+preloads the digest-pinned base images and builds every target in one `docker buildx bake --load`
+solve from `docker/orbstack.Dockerfile`; one shared Rust builder stage with BuildKit cache mounts
+compiles all Linux binaries once and the remaining targets only add their small runtime layers:
 
 ```shell
 ./scripts/publish-images.sh --build
@@ -657,6 +661,15 @@ Build the eight local images once, or after a source change, then start the stac
 **Open in your browser:**
 - **Terminal:** **[http://127.0.0.1:8080](http://127.0.0.1:8080)**
 - **Control plane:** **[http://127.0.0.1:8099](http://127.0.0.1:8099)**
+- **Order BFF:** **[http://127.0.0.1:18081](http://127.0.0.1:18081)** (demo UI at `/demo/`)
+
+The script installs the shared `ingress-nginx` controller if needed and starts the detached
+`match-quickstart-frontdoor` Docker container (`--restart unless-stopped`) on loopback ports 8080,
+8099 and 18081. The three Ingress hosts are in
+`k8s_control_plane/deploy/quickstart/ingress.yaml`; the front door rewrites `Host` and `Origin` per
+listener so same-origin browser mutations pass the manager and order-system guards. No
+port-forward shell stays open. `status` reports the front door, `down` removes it, and
+`--no-forward` (alias `--no-ingress`) deploys without starting it.
 
 The spot, perpetual and options ledger tabs link every service to its embedded **Web UI**
 through the manager proxy, so no extra port-forward is needed.

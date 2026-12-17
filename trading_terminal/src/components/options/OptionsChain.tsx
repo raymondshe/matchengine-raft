@@ -13,7 +13,7 @@ import {
   expiryTabLabel,
   greek,
   optionSideLabel,
-  percent,
+  ivLabel,
   sideIv,
   usdCompact,
 } from "../../lib/optionFormat";
@@ -444,10 +444,10 @@ function PriceCell({
         event.stopPropagation();
         onSelect(row, side, price);
       }}
-      title={`${optionSideLabel(row.option_side)} ${side} ${price} · IV ${percent(iv)}`}
+      title={`${optionSideLabel(row.option_side)} ${side} ${price} · IV ${ivLabel(iv, row.greeks.delta)}`}
     >
       <span className="premium">{Number(price) > 0 ? formatSymbolPrice(price, display) : "—"}</span>
-      <span className="iv">{percent(iv)}</span>
+      <span className="iv">{ivLabel(iv, row.greeks.delta)}</span>
     </td>
   );
 }

@@ -11,7 +11,10 @@ import type {
   OptionTransfer,
 } from "../../lib/options";
 import type { DeskTarget } from "../../lib/types";
-import { orderStateLabel, timestamp } from "../../lib/optionFormat";
+import { leverageLabel, orderStateLabel, timestamp } from "../../lib/optionFormat";
+import { csvCell, downloadCsv } from "../../lib/deskHistory";
+import { humanizeDeskError } from "../../lib/deskErrors";
+import { legStateLabel, transferStateTone } from "../../lib/transfers";
 import {
   formatSymbolPrice,
   formatSymbolQuantity,
@@ -122,6 +125,67 @@ export function OptionsBottomTabs({
     () => positions.filter((row) => Number(row.view.position.size) !== 0),
     [positions],
   );
+  const exportCurrent = () => {
+    let rows: string[][];
+    if (tab === "positions") {
+      rows = [
+        ["contract", "side", "size", "entry", "mark", "margin", "realizedPnl"],
+        ...activePositions.map((row) => [
+          row.symbol,
+          Number(row.view.position.size) >= 0 ? "LONG" : "SHORT",
+          row.view.position.size,
+          row.view.position.entry_price,
+          row.mark ?? "",
+          row.view.position.margin,
+          row.view.position.realized_pnl,
+        ]),
+      ];
+    } else if (tab === "open" || tab === "history") {
+      const source = tab === "open" ? openOrders : orders;
+      rows = [
+        ["contract", "side", "price", "volume", "filled", "state", "orderId", "createdSeq"],
+        ...source.map((entry) => [
+          contractSymbol(chain, entry.order.contract, symbolFor),
+          entry.order.side,
+          entry.order.price,
+          entry.order.volume,
+          entry.order.filled_volume,
+          entry.order.state,
+          String(entry.order.id),
+          String(entry.order.created_seq),
+        ]),
+      ];
+    } else if (tab === "exercise") {
+      rows = [
+        ["contract", "contracts", "settlementPrice", "intrinsic", "value", "fee", "shortfall", "long", "seq"],
+        ...settlements.map((row) => [
+          row.symbol,
+          row.record.contracts,
+          row.record.settlement_price,
+          row.record.intrinsic,
+          row.record.value,
+          row.record.fee,
+          row.record.shortfall,
+          String(row.record.long),
+          String(row.record.seq),
+        ]),
+      ];
+    } else {
+      rows = [
+        ["transferId", "direction", "amount", "asset", "state", "reason", "updatedMs"],
+        ...transfers.map((row) => [
+          row.transfer.transfer_id,
+          row.transfer.direction,
+          row.transfer.amount,
+          "USD",
+          legStateLabel(row.transfer.state),
+          row.transfer.reason,
+          String(row.transfer.updated_ms),
+        ]),
+      ];
+    }
+    downloadCsv(`options-${tab}.csv`, rows.map((row) => row.map(csvCell).join(",")).join("\n"));
+  };
 
   const cancel = async (order: OptionOrderView) => {
     setCancelling(order.order.id);
@@ -155,9 +219,14 @@ export function OptionsBottomTabs({
             Transactions <span className="count">{transfers.length}</span>
           </TabButton>
         </div>
-        <span className="muted small">
-          {openOrders.length > 0 ? `${openOrders.length} working` : "no working orders"}
-        </span>
+        <div className="options-bottom-actions">
+          <span className="muted small">
+            {openOrders.length > 0 ? `${openOrders.length} working` : "no working orders"}
+          </span>
+          <button type="button" className="ghost options-export" onClick={exportCurrent}>
+            Export CSV
+          </button>
+        </div>
       </div>
 
       <div className="options-bottom-body">
@@ -289,7 +358,7 @@ function PositionsTable({
                     : `${pnl >= 0 ? "+" : ""}${formatSymbolQuote(String(pnl), display)}`}
                 </td>
                 <td className="num mono">{formatSymbolQuote(row.view.position.margin, display)}</td>
-                <td className="num mono">{leverage === null ? "—" : `${leverage.toFixed(2)}x`}</td>
+                <td className="num mono">{leverage === null ? "—" : leverageLabel(leverage)}</td>
                 <td className="num mono">{formatSymbolQuote(row.view.position.realized_pnl, display)}</td>
                 <td className="actions-cell options-row-actions">
                   {onAddMargin ? (
@@ -463,14 +532,19 @@ function TransfersTable({ rows, display }: { rows: OptionsTransferRow[]; display
           rows.map((row) => (
             <tr key={`${row.target.id}:${row.transfer.transfer_id}`}>
               <td className="mono muted">{row.transfer.transfer_id.slice(-10)}</td>
-              <td>{row.transfer.direction}</td>
+              <td>{row.transfer.direction === "deposit" ? "Spot → Options" : "Options → Spot"}</td>
               <td className="num mono">{formatSymbolQuote(row.transfer.amount, display)}</td>
               <td>
-                <span className={`badge ${row.transfer.state === "complete" ? "good" : row.transfer.state === "failed" ? "bad" : "warn"}`}>
-                  {row.transfer.state}
+                <span
+                  className={`badge ${transferStateTone(row.transfer.state)}`}
+                  title={row.transfer.state}
+                >
+                  {legStateLabel(row.transfer.state)}
                 </span>
               </td>
-              <td className="muted small">{row.transfer.reason || "—"}</td>
+              <td className="muted small" title={row.transfer.reason}>
+                {row.transfer.reason ? humanizeDeskError(row.transfer.reason) : "—"}
+              </td>
               <td className="num mono">{timestamp(row.transfer.updated_ms)}</td>
             </tr>
           ))

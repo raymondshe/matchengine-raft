@@ -54,7 +54,9 @@ use crate::types::OptionContractSpec;
 use crate::types::OptionErrorCode;
 use crate::types::OptionEvent;
 use crate::types::OptionEventKind;
+use crate::types::OptionFillRecord;
 use crate::types::OptionLiquidation;
+use crate::types::OptionLiquidity;
 use crate::types::OptionMarginQuote;
 use crate::types::OptionMark;
 use crate::types::OptionOutcome;
@@ -85,10 +87,12 @@ use crate::types::TargetId;
 use crate::types::TargetStatus;
 use crate::types::TransferId;
 use crate::types::TransferRecord;
+use crate::types::UnderlyingId;
 use crate::types::UserId;
 use crate::types::UserOverviewView;
 use crate::types::UserStateView;
 use crate::types::bridge_next;
+use crate::types::option_trade_id;
 
 /// Retained terminal orders before the oldest are pruned. Terminal orders stay
 /// resolvable for reads; the cap bounds snapshot size.
@@ -97,6 +101,9 @@ pub const TERMINAL_ORDER_LIMIT: usize = 100_000;
 pub const TERMINAL_BRIDGE_LIMIT: usize = 10_000;
 /// Retained fill dedupe keys. A key older than this window is assumed applied.
 pub const SEEN_FILL_LIMIT: usize = 1_000_000;
+/// Retained replicated fill records for history reads. Oldest by
+/// `(log_index, ordinal, order_id)` are pruned first.
+pub const FILL_RECORD_LIMIT: usize = 200_000;
 /// Retained contract specs. A multi-year daily chain must not grow without
 /// bound; only terminal (`Settled`/`Delisted`) contracts are pruned.
 pub const TERMINAL_CONTRACT_LIMIT: usize = 10_000;
@@ -229,6 +236,9 @@ pub struct MarginAdjustment {
     pub seq: u64,
 }
 
+type FillRecordKey = (u64, u32, OrderId);
+type UserContractFillIndex = FxHashMap<(UserId, ContractId), BTreeSet<FillRecordKey>>;
+
 /// The option ledger's in-memory state. Clones are full copies and are used by
 /// snapshot encoding; `apply` mutates in place.
 #[derive(Debug, Clone, Default)]
@@ -253,6 +263,14 @@ pub struct OptionState {
     reduce_reserved: FxHashMap<(UserId, ContractId, OrderSide), Fixed>,
     orders: FxHashMap<OrderId, OrderIntent>,
     client_keys: FxHashMap<(UserId, ClientKey), OrderId>,
+    /// Durable `order_id -> original clientOrderId` mapping (snapshot v4).
+    client_order_ids: FxHashMap<OrderId, String>,
+    /// Replicated user-side fill history (snapshot v5), keyed by
+    /// `(log_index, ordinal, order_id)` for deterministic order/pruning.
+    fill_records: BTreeMap<FillRecordKey, OptionFillRecord>,
+    /// Derived per-(user, contract) newest-first fill index. Rebuilt from
+    /// `fill_records` on load and never serialized.
+    user_contract_fills: UserContractFillIndex,
     /// Derived newest-first per-user orders: `(created_seq, order_id)`. Rebuilt
     /// from `orders` on load and never serialized.
     user_orders: FxHashMap<UserId, BTreeSet<(u64, OrderId)>>,
@@ -777,7 +795,13 @@ impl OptionState {
                 .get(&(order_id, OutboxKind::Amend))
                 .map(|record| record.state),
             order,
+            client_order_id: self.client_order_ids.get(&order_id).cloned(),
         })
+    }
+
+    /// Durable original client order id for an intent, when one was supplied.
+    pub fn client_order_id(&self, order_id: OrderId) -> Option<&str> {
+        self.client_order_ids.get(&order_id).map(String::as_str)
     }
 
     pub fn order_by_sequence(&self, target: TargetId, sequence: u64) -> Option<OrderView> {
@@ -831,6 +855,142 @@ impl OptionState {
         };
         ids.iter()
             .rev()
+            .take(limit.clamp(1, 512))
+            .filter_map(|(_, order_id)| self.order_view(*order_id))
+            .collect()
+    }
+
+    /// Newest-first cursor page over one user's orders. `before_seq` is the
+    /// exclusive `created_seq` upper bound; pass `u64::MAX` for the first page
+    /// and the last row's `created_seq` for the next. Used by scoped mass
+    /// cancel so >128 open orders are processed without a truncated window.
+    /// Newest-first scoped order page: optional contract set and side filter,
+    /// exclusive `created_seq` cursor. Shared by the native and eapi order
+    /// queries so multi-contract targets never leak or truncate silently.
+    pub fn orders_for_user_filtered(
+        &self,
+        user: UserId,
+        open_only: bool,
+        contracts: Option<&BTreeSet<ContractId>>,
+        side: Option<OrderSide>,
+        before_seq: u64,
+        limit: usize,
+    ) -> Vec<OrderView> {
+        let ids = if open_only {
+            self.user_open_orders.get(&user)
+        } else {
+            self.user_orders.get(&user)
+        };
+        let Some(ids) = ids else {
+            return Vec::new();
+        };
+        ids.iter()
+            .rev()
+            .filter(|(created_seq, _)| *created_seq < before_seq)
+            .filter_map(|(_, order_id)| self.order_view(*order_id))
+            .filter(|view| {
+                contracts.is_none_or(|set| set.contains(&view.order.contract))
+                    && side.is_none_or(|wanted| view.order.side == wanted)
+            })
+            .take(limit.clamp(1, 512))
+            .collect()
+    }
+
+    /// Underlying-wide account, positions and aggregate risk across every
+    /// contract of `underlying` on this ledger (#63d).
+    pub fn underlying_account_view(
+        &self,
+        user: UserId,
+        underlying: UnderlyingId,
+    ) -> Option<crate::types::OptionUnderlyingAccountView> {
+        let spec = self
+            .contracts
+            .values()
+            .find(|spec| spec.underlying_id == underlying)?;
+        let asset = spec.settlement_asset;
+        let positions: Vec<OptionPositionView> = self
+            .positions_view(user)
+            .into_iter()
+            .filter(|view| {
+                self.contracts
+                    .get(&view.position.contract)
+                    .is_some_and(|spec| spec.underlying_id == underlying)
+            })
+            .collect();
+        let policy = self.risk_policies.get(&underlying);
+        let checkpoint = self.risk_checkpoints.get(&underlying);
+        let mut initial = Fixed::ZERO;
+        let mut maintenance = Fixed::ZERO;
+        let mut margin = Fixed::ZERO;
+        let mut short_pnl = Fixed::ZERO;
+        for contract_spec in self
+            .contracts
+            .values()
+            .filter(|spec| spec.underlying_id == underlying)
+        {
+            let (i, m, position_margin, pnl) =
+                self.account_risk_requirements(user, contract_spec, policy, checkpoint);
+            initial += i;
+            maintenance += m;
+            margin += position_margin;
+            short_pnl += pnl;
+        }
+        let cash = self.available(user, asset);
+        let equity = cash + margin + short_pnl;
+        let free_margin = equity - initial;
+        let health = if maintenance > Fixed::ZERO {
+            equity / maintenance
+        } else {
+            Fixed::from_units(1_000)
+        };
+        let close_only = policy.is_some_and(|policy| {
+            health <= policy.close_only_health || !self.risk_checkpoints.contains_key(&underlying)
+        });
+        let margin = OptionAccountRisk {
+            user,
+            underlying_id: underlying,
+            cash,
+            margin_equity: equity,
+            initial_margin: initial,
+            maintenance_margin: maintenance,
+            free_margin,
+            health,
+            close_only,
+            liquidation_health: policy.map_or(Fixed::ZERO, |policy| policy.liquidation_health),
+            risk_ts_ms: checkpoint.map_or(0, |checkpoint| checkpoint.ts_ms),
+            risk_max_age_ms: policy.map_or(0, |policy| policy.max_risk_age_ms),
+            risk_epoch: checkpoint.map_or(0, |checkpoint| checkpoint.epoch),
+            seq: self.seq,
+        };
+        Some(crate::types::OptionUnderlyingAccountView {
+            user,
+            underlying_id: underlying,
+            asset,
+            account: self.account_view(user, asset),
+            positions,
+            margin: Some(margin),
+            seq: self.seq,
+        })
+    }
+
+    pub fn orders_for_user_before(
+        &self,
+        user: UserId,
+        open_only: bool,
+        before_seq: u64,
+        limit: usize,
+    ) -> Vec<OrderView> {
+        let ids = if open_only {
+            self.user_open_orders.get(&user)
+        } else {
+            self.user_orders.get(&user)
+        };
+        let Some(ids) = ids else {
+            return Vec::new();
+        };
+        ids.iter()
+            .rev()
+            .filter(|(created_seq, _)| *created_seq < before_seq)
             .take(limit.clamp(1, 512))
             .filter_map(|(_, order_id)| self.order_view(*order_id))
             .collect()
@@ -1332,6 +1492,136 @@ pub struct CanonicalState {
     pub terminal_orders: Vec<OrderId>,
     pub bridge_terminal: Vec<TransferId>,
     pub seq: u64,
+    /// Durable `order_id -> clientOrderId` mapping (snapshot v4). A v3
+    /// snapshot loads with an empty mapping.
+    pub client_order_ids: Vec<(OrderId, String)>,
+    /// Replicated fill history (snapshot v5). A v4 snapshot loads with no
+    /// fill rows.
+    pub fill_records: Vec<OptionFillRecord>,
+}
+
+/// Canonical state before the v5 replicated fill history. Only the snapshot
+/// decoder uses it: a v4 body has no `fill_records` trailing vector.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub(crate) struct CanonicalStateV4 {
+    pub accounts: Vec<(AccountKey, Buckets)>,
+    pub holds: Vec<(HoldId, Hold)>,
+    pub contracts: Vec<OptionContractSpec>,
+    pub risk_policies: Vec<OptionRiskPolicy>,
+    pub risk_checkpoints: Vec<OptionRiskCheckpoint>,
+    pub positions: Vec<OptionPosition>,
+    pub orders: Vec<OrderIntent>,
+    pub outbox: Vec<OutboxRecord>,
+    pub outbox_leases: Vec<(OrderId, OutboxKind, OutboxLease)>,
+    pub target_status: Vec<TargetStatus>,
+    pub engine_cursors: Vec<(TargetId, u64, EventId)>,
+    pub seen_fills: Vec<FillKey>,
+    pub insurance: Vec<InsuranceFund>,
+    pub settlements: Vec<ExpirySettlement>,
+    pub settlement_records: Vec<OptionSettlement>,
+    pub margin_decisions: Vec<MarginAdjustment>,
+    pub liquidation_decisions: Vec<OptionLiquidation>,
+    pub bridge_transfers: Vec<BridgeTransfer>,
+    pub bridge_backing: Vec<BridgeBacking>,
+    pub transfers: Vec<(TransferId, TransferRecord)>,
+    pub terminal_orders: Vec<OrderId>,
+    pub bridge_terminal: Vec<TransferId>,
+    pub seq: u64,
+    pub client_order_ids: Vec<(OrderId, String)>,
+}
+
+impl From<CanonicalStateV4> for CanonicalState {
+    fn from(state: CanonicalStateV4) -> Self {
+        Self {
+            accounts: state.accounts,
+            holds: state.holds,
+            contracts: state.contracts,
+            risk_policies: state.risk_policies,
+            risk_checkpoints: state.risk_checkpoints,
+            positions: state.positions,
+            orders: state.orders,
+            outbox: state.outbox,
+            outbox_leases: state.outbox_leases,
+            target_status: state.target_status,
+            engine_cursors: state.engine_cursors,
+            seen_fills: state.seen_fills,
+            insurance: state.insurance,
+            settlements: state.settlements,
+            settlement_records: state.settlement_records,
+            margin_decisions: state.margin_decisions,
+            liquidation_decisions: state.liquidation_decisions,
+            bridge_transfers: state.bridge_transfers,
+            bridge_backing: state.bridge_backing,
+            transfers: state.transfers,
+            terminal_orders: state.terminal_orders,
+            bridge_terminal: state.bridge_terminal,
+            seq: state.seq,
+            client_order_ids: state.client_order_ids,
+            fill_records: Vec::new(),
+        }
+    }
+}
+
+/// Canonical state before the v4 client-order-id mapping. Only the snapshot
+/// decoder uses it: postcard is not self-describing, so a v3 body cannot be
+/// decoded into the extended `CanonicalState` without this shape.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub(crate) struct CanonicalStateV3 {
+    pub accounts: Vec<(AccountKey, Buckets)>,
+    pub holds: Vec<(HoldId, Hold)>,
+    pub contracts: Vec<OptionContractSpec>,
+    pub risk_policies: Vec<OptionRiskPolicy>,
+    pub risk_checkpoints: Vec<OptionRiskCheckpoint>,
+    pub positions: Vec<OptionPosition>,
+    pub orders: Vec<OrderIntent>,
+    pub outbox: Vec<OutboxRecord>,
+    pub outbox_leases: Vec<(OrderId, OutboxKind, OutboxLease)>,
+    pub target_status: Vec<TargetStatus>,
+    pub engine_cursors: Vec<(TargetId, u64, EventId)>,
+    pub seen_fills: Vec<FillKey>,
+    pub insurance: Vec<InsuranceFund>,
+    pub settlements: Vec<ExpirySettlement>,
+    pub settlement_records: Vec<OptionSettlement>,
+    pub margin_decisions: Vec<MarginAdjustment>,
+    pub liquidation_decisions: Vec<OptionLiquidation>,
+    pub bridge_transfers: Vec<BridgeTransfer>,
+    pub bridge_backing: Vec<BridgeBacking>,
+    pub transfers: Vec<(TransferId, TransferRecord)>,
+    pub terminal_orders: Vec<OrderId>,
+    pub bridge_terminal: Vec<TransferId>,
+    pub seq: u64,
+}
+
+impl From<CanonicalStateV3> for CanonicalState {
+    fn from(state: CanonicalStateV3) -> Self {
+        Self {
+            accounts: state.accounts,
+            holds: state.holds,
+            contracts: state.contracts,
+            risk_policies: state.risk_policies,
+            risk_checkpoints: state.risk_checkpoints,
+            positions: state.positions,
+            orders: state.orders,
+            outbox: state.outbox,
+            outbox_leases: state.outbox_leases,
+            target_status: state.target_status,
+            engine_cursors: state.engine_cursors,
+            seen_fills: state.seen_fills,
+            insurance: state.insurance,
+            settlements: state.settlements,
+            settlement_records: state.settlement_records,
+            margin_decisions: state.margin_decisions,
+            liquidation_decisions: state.liquidation_decisions,
+            bridge_transfers: state.bridge_transfers,
+            bridge_backing: state.bridge_backing,
+            transfers: state.transfers,
+            terminal_orders: state.terminal_orders,
+            bridge_terminal: state.bridge_terminal,
+            seq: state.seq,
+            client_order_ids: Vec::new(),
+            fill_records: Vec::new(),
+        }
+    }
 }
 
 const MAX_REASON_TEXT: usize = 256;
@@ -1439,12 +1729,14 @@ impl OptionState {
                 self.push_user_event(*user, 0, None, OptionUserEventKind::RiskChanged, None);
             }
             OptionCommand::PlaceOptionIntent { order_id, .. }
+            | OptionCommand::PlaceOptionIntentWithClientOrderId { order_id, .. }
             | OptionCommand::CancelOptionIntent { order_id }
             | OptionCommand::AmendOptionIntent { order_id, .. }
             | OptionCommand::BindOptionOrder { order_id, .. }
             | OptionCommand::RejectOptionOrder { order_id }
             | OptionCommand::ConfirmAmend { order_id }
             | OptionCommand::RejectAmend { order_id }
+            | OptionCommand::RejectCancelIntent { order_id }
             | OptionCommand::CancelOptionOrder { order_id }
             | OptionCommand::ExpireOptionOrder { order_id } => {
                 self.order_user_event(*order_id, OptionUserEventKind::OrderChanged, None);
@@ -1580,6 +1872,43 @@ impl OptionState {
                 *hold_id,
                 *now_ms,
                 engine_order,
+                None,
+                seq,
+            ),
+            OptionCommand::PlaceOptionIntentWithClientOrderId {
+                order_id,
+                client_key,
+                user,
+                contract,
+                side,
+                price,
+                volume,
+                margin_mode,
+                requested_leverage,
+                expected_risk_epoch,
+                max_initial_margin,
+                reduce_only,
+                hold_id,
+                now_ms,
+                client_order_id,
+                engine_order,
+            } => self.place_intent(
+                *order_id,
+                *client_key,
+                *user,
+                *contract,
+                *side,
+                *price,
+                *volume,
+                *margin_mode,
+                *requested_leverage,
+                *expected_risk_epoch,
+                *max_initial_margin,
+                *reduce_only,
+                *hold_id,
+                *now_ms,
+                engine_order,
+                Some(client_order_id.as_str()),
                 seq,
             ),
             OptionCommand::CancelOptionIntent { order_id } => self.cancel_intent(*order_id, seq),
@@ -1605,6 +1934,9 @@ impl OptionState {
             OptionCommand::ConfirmAmend { order_id } => self.confirm_amend(*order_id, seq),
             OptionCommand::RejectAmend { order_id } => self.reject_amend(*order_id, seq),
             OptionCommand::AckAmendDispatch { order_id } => self.ack_amend_dispatch(*order_id),
+            OptionCommand::RejectCancelIntent { order_id } => {
+                self.reject_cancel_intent(*order_id, seq)
+            }
             OptionCommand::CancelOptionOrder { order_id } => {
                 self.terminate_by_command(*order_id, OrderState::Cancelled, seq)
             }
@@ -2434,6 +2766,7 @@ impl OptionState {
         hold_id: HoldId,
         now_ms: u64,
         engine_order: &Order,
+        client_order_id: Option<&str>,
         seq: u64,
     ) -> Result<OptionOutcome, OptionErrorCode> {
         if let Some(existing_id) = self.client_keys.get(&(user, client_key)) {
@@ -2446,7 +2779,20 @@ impl OptionState {
                 && existing.price == price
                 && existing.volume == volume
                 && existing.reduce_only == reduce_only
+                && existing.margin_mode == margin_mode
+                && existing.requested_leverage == requested_leverage
             {
+                if let Some(raw) = client_order_id.filter(|raw| !raw.is_empty()) {
+                    match self.client_order_ids.get(existing_id) {
+                        Some(stored) if stored != raw => {
+                            return Err(OptionErrorCode::DuplicateClientKey);
+                        }
+                        None => {
+                            self.client_order_ids.insert(*existing_id, raw.to_string());
+                        }
+                        Some(_) => {}
+                    }
+                }
                 let view = self.account_view(user, self.settlement_asset(contract));
                 return Ok(OptionOutcome::Intent {
                     order_id: *existing_id,
@@ -2549,6 +2895,9 @@ impl OptionState {
         self.index_new_order(&order);
         self.orders_recent.insert((seq, order_id));
         self.client_keys.insert((user, client_key), order_id);
+        if let Some(raw) = client_order_id.filter(|raw| !raw.is_empty()) {
+            self.client_order_ids.insert(order_id, raw.to_string());
+        }
         self.user_orders
             .entry(user)
             .or_default()
@@ -2894,6 +3243,26 @@ impl OptionState {
             order.updated_seq = seq;
         }
         self.mark_outbox(order_id, OutboxKind::Amend, OutboxState::Done);
+        self.order_outcome(order_id)
+    }
+
+    fn reject_cancel_intent(
+        &mut self,
+        order_id: OrderId,
+        seq: u64,
+    ) -> Result<OptionOutcome, OptionErrorCode> {
+        let order = self
+            .orders
+            .get(&order_id)
+            .copied()
+            .ok_or(OptionErrorCode::UnknownOrder)?;
+        if !order.state.is_terminal()
+            && let Some(current) = self.orders.get_mut(&order_id)
+        {
+            current.cancel_pending = false;
+            current.updated_seq = seq;
+        }
+        self.mark_outbox(order_id, OutboxKind::Cancel, OutboxState::Dead);
         self.order_outcome(order_id)
     }
 
@@ -3369,14 +3738,17 @@ impl OptionState {
         self.fee(asset).available += buyer_fee + seller_fee;
 
         // Position legs.
+        let mut buyer_realized = Fixed::ZERO;
+        let mut seller_realized = Fixed::ZERO;
         if let Some(order) = buyer_order {
-            self.apply_position_side(
+            let (_, realized) = self.apply_position_side(
                 order,
                 event.price,
                 taker_qty,
                 true,
                 event.event_id.log_index,
             )?;
+            buyer_realized = realized;
         }
         if let Some(seller_id) = seller_id {
             let seller = self
@@ -3384,13 +3756,14 @@ impl OptionState {
                 .get(&seller_id)
                 .copied()
                 .ok_or(OptionErrorCode::UnknownOrder)?;
-            self.apply_position_side(
+            let (_, realized) = self.apply_position_side(
                 seller,
                 event.price,
                 taker_qty,
                 false,
                 event.event_id.log_index,
             )?;
+            seller_realized = realized;
         }
 
         if buyer_is_taker {
@@ -3402,6 +3775,63 @@ impl OptionState {
             self.fill_order(taker_id, taker_qty, event.event_id.log_index);
         } else if let Some(id) = maker_id {
             self.fill_order(id, taker_qty, event.event_id.log_index);
+        }
+        let fill_time_ms = taker.engine_order.timestamp;
+        let trade_id = option_trade_id(event.event_id);
+        if let Some(order) = buyer_order {
+            self.record_fill(OptionFillRecord {
+                log_index: event.event_id.log_index,
+                ordinal: event.event_id.ordinal,
+                trade_id,
+                order_id: order.id,
+                counterparty_order_id: seller_id.unwrap_or(0),
+                user: order.user,
+                contract: order.contract,
+                side: OrderSide::Buy,
+                price: event.price,
+                volume: taker_qty,
+                notional: premium,
+                fee: buyer_fee,
+                fee_asset: asset,
+                liquidity: if buyer_is_taker {
+                    OptionLiquidity::Taker
+                } else {
+                    OptionLiquidity::Maker
+                },
+                realized_pnl: buyer_realized,
+                time_ms: fill_time_ms,
+                client_order_id: self.client_order_ids.get(&order.id).cloned(),
+            });
+        }
+        if let Some(seller_id) = seller_id {
+            let seller = self
+                .orders
+                .get(&seller_id)
+                .copied()
+                .ok_or(OptionErrorCode::UnknownOrder)?;
+            self.record_fill(OptionFillRecord {
+                log_index: event.event_id.log_index,
+                ordinal: event.event_id.ordinal,
+                trade_id,
+                order_id: seller.id,
+                counterparty_order_id: buyer_id.unwrap_or(0),
+                user: seller.user,
+                contract: seller.contract,
+                side: OrderSide::Sell,
+                price: event.price,
+                volume: taker_qty,
+                notional: premium,
+                fee: seller_fee,
+                fee_asset: asset,
+                liquidity: if seller_is_taker {
+                    OptionLiquidity::Taker
+                } else {
+                    OptionLiquidity::Maker
+                },
+                realized_pnl: seller_realized,
+                time_ms: fill_time_ms,
+                client_order_id: self.client_order_ids.get(&seller.id).cloned(),
+            });
         }
         for order_id in [buyer_id, seller_id].into_iter().flatten() {
             if let Some(order) = self.orders.get(&order_id).copied() {
@@ -3415,6 +3845,78 @@ impl OptionState {
             }
         }
         Ok(true)
+    }
+
+    fn record_fill(&mut self, record: OptionFillRecord) {
+        let key = (record.log_index, record.ordinal, record.order_id);
+        let index_key = (record.user, record.contract);
+        self.fill_records.insert(key, record);
+        self.user_contract_fills
+            .entry(index_key)
+            .or_default()
+            .insert(key);
+        self.trim_fill_records();
+    }
+
+    fn trim_fill_records(&mut self) {
+        while self.fill_records.len() > FILL_RECORD_LIMIT {
+            let Some((key, record)) = self.fill_records.pop_first() else {
+                break;
+            };
+            if let Some(ids) = self
+                .user_contract_fills
+                .get_mut(&(record.user, record.contract))
+            {
+                ids.remove(&key);
+                if ids.is_empty() {
+                    self.user_contract_fills
+                        .remove(&(record.user, record.contract));
+                }
+            }
+        }
+    }
+
+    /// Newest-first replicated fill history for one user and contract,
+    /// optionally filtered by order id, minimum public trade id and time
+    /// window (`time_ms` inclusive). `limit` is clamped to 1..=1000.
+    #[allow(clippy::too_many_arguments)]
+    pub fn fills_for_user_contract(
+        &self,
+        user: UserId,
+        contract: ContractId,
+        order_id: Option<OrderId>,
+        from_id: Option<u64>,
+        start_time: Option<u64>,
+        end_time: Option<u64>,
+        limit: usize,
+    ) -> Vec<OptionFillRecord> {
+        let Some(ids) = self.user_contract_fills.get(&(user, contract)) else {
+            return Vec::new();
+        };
+        let limit = limit.clamp(1, 1_000);
+        let mut rows = Vec::new();
+        for key in ids.iter().rev() {
+            let Some(record) = self.fill_records.get(key) else {
+                continue;
+            };
+            if order_id.is_some_and(|wanted| wanted != record.order_id) {
+                continue;
+            }
+            if from_id.is_some_and(|wanted| record.trade_id < wanted) {
+                continue;
+            }
+            if start_time.is_some_and(|wanted| record.time_ms < wanted) {
+                continue;
+            }
+            if end_time.is_some_and(|wanted| record.time_ms > wanted) {
+                continue;
+            }
+            rows.push(record.clone());
+            if rows.len() >= limit {
+                break;
+            }
+        }
+        rows
     }
 
     /// Consumes `amount` from an order's hold and then its available bucket.
@@ -3468,7 +3970,7 @@ impl OptionState {
         qty: Fixed,
         buy: bool,
         seq: u64,
-    ) -> Result<Fixed, OptionErrorCode> {
+    ) -> Result<(Fixed, Fixed), OptionErrorCode> {
         let spec = self
             .contracts
             .get(&order.contract)
@@ -3502,12 +4004,13 @@ impl OptionState {
             self.reduce_only_excess_fills = self.reduce_only_excess_fills.saturating_add(1);
         }
         if applied <= Fixed::ZERO {
-            return Ok(Fixed::ZERO);
+            return Ok((Fixed::ZERO, Fixed::ZERO));
         }
         let delta = Fixed::from_raw(if buy { applied.raw() } else { -applied.raw() });
+        let mut realized = Fixed::ZERO;
         if closing {
             let close_qty = before.abs().min(applied);
-            let realized = if before.raw() > 0 {
+            realized = if before.raw() > 0 {
                 (price - position.entry_price) * multiplier * close_qty
             } else {
                 (position.entry_price - price) * multiplier * close_qty
@@ -3574,14 +4077,14 @@ impl OptionState {
                 self.positions.remove(&key);
                 self.user_positions.remove(&key);
                 self.contract_positions.remove(&(key.1, key.0));
-                return Ok(applied);
+                return Ok((applied, realized));
             }
         }
         self.adjust_contract_open(order.contract, old_position.as_ref(), Some(&position));
         self.positions.insert(key, position);
         self.user_positions.insert(key);
         self.contract_positions.insert((key.1, key.0));
-        Ok(applied)
+        Ok((applied, realized))
     }
 
     /// Moves up to `amount` from the order hold into the position's margin
@@ -4387,6 +4890,7 @@ impl OptionState {
         self.remove_order_indexes(&order);
         self.orders_recent.remove(&(order.created_seq, order_id));
         self.client_keys.remove(&(order.user, order.client_key));
+        self.client_order_ids.remove(&order_id);
         let empty = self.user_orders.get_mut(&order.user).is_some_and(|ids| {
             ids.remove(&(order.created_seq, order_id));
             ids.is_empty()
@@ -4495,6 +4999,13 @@ impl OptionState {
             .map(|(id, record)| (*id, *record))
             .collect();
         transfers.sort_by_key(|(id, _)| *id);
+        let mut client_order_ids: Vec<_> = self
+            .client_order_ids
+            .iter()
+            .map(|(order_id, client_order_id)| (*order_id, client_order_id.clone()))
+            .collect();
+        client_order_ids.sort_by_key(|(order_id, _)| *order_id);
+        let fill_records: Vec<OptionFillRecord> = self.fill_records.values().cloned().collect();
         CanonicalState {
             accounts,
             holds,
@@ -4519,6 +5030,8 @@ impl OptionState {
             terminal_orders: self.terminal_orders.iter().copied().collect(),
             bridge_terminal: self.bridge_terminal.iter().copied().collect(),
             seq: self.seq,
+            client_order_ids,
+            fill_records,
         }
     }
 
@@ -4620,11 +5133,24 @@ impl OptionState {
             terminal_orders: state.terminal_orders.into_iter().collect(),
             bridge_terminal: state.bridge_terminal.into_iter().collect(),
             seq: state.seq,
+            client_order_ids: state.client_order_ids.into_iter().collect(),
+            fill_records: state
+                .fill_records
+                .into_iter()
+                .map(|record| ((record.log_index, record.ordinal, record.order_id), record))
+                .collect(),
             ..Self::default()
         }
     }
 
     pub fn rebuild_derived(&mut self) {
+        self.user_contract_fills.clear();
+        for record in self.fill_records.values() {
+            self.user_contract_fills
+                .entry((record.user, record.contract))
+                .or_default()
+                .insert((record.log_index, record.ordinal, record.order_id));
+        }
         self.user_positions = self.positions.keys().copied().collect();
         self.contract_positions = self
             .positions
@@ -4801,6 +5327,7 @@ impl OptionState {
         self.trim_decisions();
         self.trim_transfers();
         self.trim_insurance();
+        self.trim_fill_records();
         self.rebuild_derived();
     }
 
@@ -4879,6 +5406,25 @@ impl OptionState {
             }
         }
         self.settlement_cursor.remove(&contract);
+        let fill_keys: Vec<(u64, u32, OrderId)> = self
+            .fill_records
+            .iter()
+            .filter(|(_, record)| record.contract == contract)
+            .map(|(key, _)| *key)
+            .collect();
+        for key in fill_keys {
+            if let Some(record) = self.fill_records.remove(&key)
+                && let Some(ids) = self
+                    .user_contract_fills
+                    .get_mut(&(record.user, record.contract))
+            {
+                ids.remove(&key);
+                if ids.is_empty() {
+                    self.user_contract_fills
+                        .remove(&(record.user, record.contract));
+                }
+            }
+        }
         if let Some(ids) = self.margin_by_contract.remove(&contract) {
             for id in ids {
                 if let Some(decision) = self.margin_decisions.remove(&id) {
@@ -5136,6 +5682,18 @@ impl OptionState {
             }
             if order.hold_amount < Fixed::ZERO {
                 return Err(format!("order {} has a negative hold", order.id));
+            }
+            if let Some(client_order_id) = self.client_order_ids.get(&order.id)
+                && (client_order_id.is_empty() || client_order_id.len() > 128)
+            {
+                return Err(format!("invalid client order id for order {}", order.id));
+            }
+        }
+        for order_id in self.client_order_ids.keys() {
+            if !self.orders.contains_key(order_id) {
+                return Err(format!(
+                    "client order id mapping for missing order {order_id}"
+                ));
             }
         }
         for settlement in self.settlements.values() {
@@ -5476,6 +6034,258 @@ mod tests {
                 code: OptionErrorCode::ContractNotTrading
             }
         ));
+    }
+
+    #[test]
+    fn fill_records_capture_both_sides_filters_and_realized_pnl() {
+        use matchengine_raft::match_result::EventId;
+        let usd = asset_id("USD");
+        let qqq = asset_id("QQQ");
+        let mut state = OptionState::default();
+        let mut spec = fee_spec(usd, qqq);
+        spec.maker_fee_rate = Fixed::from_units(1) / Fixed::from_units(200);
+        spec.taker_fee_rate = Fixed::from_units(1) / Fixed::from_units(100);
+        state.contracts.insert(1, spec);
+        state.risk_policies.insert(qqq, fee_policy(qqq));
+        state.risk_checkpoints.insert(
+            qqq,
+            OptionRiskCheckpoint {
+                underlying_id: qqq,
+                underlying_price: Fixed::from_units(500),
+                epoch: 1,
+                ts_ms: 1_000,
+                marks: vec![OptionMark {
+                    contract: 1,
+                    mark: Fixed::from_units(100),
+                    iv: Fixed::ZERO,
+                    stress_im_per_contract: Fixed::from_units(1_000),
+                    stress_mm_per_contract: Fixed::from_units(800),
+                }],
+            },
+        );
+        for (user, transfer) in [(7, 1), (8, 2)] {
+            assert!(
+                state
+                    .apply(&OptionCommand::CreditCollateral {
+                        transfer_id: transfer,
+                        user,
+                        asset: usd,
+                        amount: Fixed::from_units(200_000),
+                    })
+                    .is_ok()
+            );
+        }
+        let place = |order_id: u128,
+                     user: u64,
+                     client_id: &str,
+                     side: OrderSide,
+                     price: i128,
+                     volume: i128,
+                     timestamp: u64| {
+            let mut engine_order = option_engine_order(side, price, volume);
+            engine_order.timestamp = timestamp;
+            OptionCommand::PlaceOptionIntentWithClientOrderId {
+                order_id,
+                client_key: order_id,
+                user,
+                contract: 1,
+                side,
+                price: Fixed::from_units(price),
+                volume: Fixed::from_units(volume),
+                margin_mode: MarginMode::Standard,
+                requested_leverage: 5,
+                expected_risk_epoch: 0,
+                max_initial_margin: Fixed::ZERO,
+                reduce_only: false,
+                hold_id: order_id,
+                now_ms: 1_000,
+                client_order_id: client_id.to_string(),
+                engine_order,
+            }
+        };
+        // Maker sell (seq 1), taker buy (seq 2), then a closing taker sell
+        // (seq 3) that realizes PnL against the long position.
+        assert!(
+            state
+                .apply(&place(200, 8, "sell-1", OrderSide::Sell, 100, 2, 2_222))
+                .is_ok()
+        );
+        assert!(
+            state
+                .apply(&place(100, 7, "buy-1", OrderSide::Buy, 100, 2, 1_111))
+                .is_ok()
+        );
+        assert!(
+            state
+                .apply(&place(300, 7, "close-1", OrderSide::Sell, 105, 1, 3_000))
+                .is_ok()
+        );
+        assert!(
+            state
+                .apply(&OptionCommand::BindOptionOrder {
+                    order_id: 200,
+                    engine_id: 1,
+                    engine_sequence: 1
+                })
+                .is_ok()
+        );
+        assert!(
+            state
+                .apply(&OptionCommand::BindOptionOrder {
+                    order_id: 100,
+                    engine_id: 1,
+                    engine_sequence: 2
+                })
+                .is_ok()
+        );
+        assert!(
+            state
+                .apply(&OptionCommand::BindOptionOrder {
+                    order_id: 300,
+                    engine_id: 1,
+                    engine_sequence: 3
+                })
+                .is_ok()
+        );
+        let fill = |log_index: u64,
+                    ordinal: u32,
+                    order_sequence: u64,
+                    counterparty: Option<u64>,
+                    side: OrderSide,
+                    price: i128,
+                    volume: i128,
+                    taker_fee: Fixed,
+                    maker_fee: Fixed| OptionEvent {
+            event_id: EventId { log_index, ordinal },
+            kind: OptionEventKind::Fill,
+            order_sequence,
+            counterparty_sequence: counterparty,
+            previous_sequence: None,
+            side,
+            price: Fixed::from_units(price),
+            volume: Fixed::from_units(volume),
+            notional: Fixed::from_units(price * volume),
+            taker_fee,
+            maker_fee,
+        };
+        let events = vec![
+            // Buyer taker at 100; seller maker fee 0.5%.
+            fill(
+                7,
+                3,
+                2,
+                Some(1),
+                OrderSide::Buy,
+                100,
+                1,
+                Fixed::from_units(1),
+                Fixed::from_units(1) / Fixed::from_units(2),
+            ),
+            // Seller taker at 105; buyer maker fee 0.5%.
+            fill(
+                8,
+                0,
+                1,
+                Some(2),
+                OrderSide::Sell,
+                105,
+                1,
+                Fixed::from_units(1),
+                Fixed::from_units(1) / Fixed::from_units(2),
+            ),
+            // Seller taker closes part of the 2-lot long: (105 - 102.5) * 100.
+            fill(
+                9,
+                0,
+                3,
+                None,
+                OrderSide::Sell,
+                105,
+                1,
+                Fixed::from_units(1),
+                Fixed::ZERO,
+            ),
+        ];
+        let response = state.apply(&OptionCommand::ApplyOptionEvents {
+            target: 1,
+            engine_id: 1,
+            events: std::sync::Arc::new(events),
+        });
+        assert!(
+            matches!(response.outcome, OptionOutcome::Ingested { applied: 3, .. }),
+            "{:?}",
+            response.outcome
+        );
+        let trade_id = |log: u64, ord: u32| log * 1_000 + u64::from(ord);
+        let user7 = state.fills_for_user_contract(7, 1, None, None, None, None, 10);
+        assert_eq!(3, user7.len());
+        assert_eq!(trade_id(9, 0), user7[0].trade_id);
+        assert_eq!(Some("close-1"), user7[0].client_order_id.as_deref());
+        assert_eq!(OrderSide::Sell, user7[0].side);
+        assert_eq!(OptionLiquidity::Taker, user7[0].liquidity);
+        assert_eq!(Fixed::from_units(100), user7[0].fee);
+        assert_eq!(Fixed::from_units(250), user7[0].realized_pnl);
+        assert_eq!(3_000, user7[0].time_ms);
+        assert_eq!(Fixed::from_units(10_500), user7[0].notional);
+        assert_eq!(0, user7[0].counterparty_order_id);
+
+        assert_eq!(trade_id(8, 0), user7[1].trade_id);
+        assert_eq!(100, user7[1].order_id);
+        assert_eq!(Some("buy-1"), user7[1].client_order_id.as_deref());
+        assert_eq!(OrderSide::Buy, user7[1].side);
+        assert_eq!(OptionLiquidity::Maker, user7[1].liquidity);
+        assert_eq!(Fixed::from_units(50), user7[1].fee);
+        assert_eq!(2_222, user7[1].time_ms);
+        assert_eq!(200, user7[1].counterparty_order_id);
+
+        assert_eq!(trade_id(7, 3), user7[2].trade_id);
+        assert_eq!(OptionLiquidity::Taker, user7[2].liquidity);
+        assert_eq!(Fixed::from_units(100), user7[2].fee);
+        assert_eq!(1_111, user7[2].time_ms);
+        assert_eq!(200, user7[2].counterparty_order_id);
+
+        let user8 = state.fills_for_user_contract(8, 1, None, None, None, None, 10);
+        assert_eq!(2, user8.len());
+        assert_eq!(200, user8[0].order_id);
+        assert_eq!(OrderSide::Sell, user8[0].side);
+        assert_eq!(OptionLiquidity::Taker, user8[0].liquidity);
+        assert_eq!(Fixed::from_units(100), user8[0].fee);
+        assert_eq!(2_222, user8[0].time_ms);
+        assert_eq!(OptionLiquidity::Maker, user8[1].liquidity);
+        assert_eq!(Fixed::from_units(50), user8[1].fee);
+        assert_eq!(1_111, user8[1].time_ms);
+
+        // orderId filter selects both fills of the same order.
+        let by_order = state.fills_for_user_contract(7, 1, Some(100), None, None, None, 10);
+        assert_eq!(2, by_order.len());
+        assert!(by_order.iter().all(|row| row.order_id == 100));
+        // fromId is an inclusive public trade id floor.
+        let by_from =
+            state.fills_for_user_contract(7, 1, None, Some(trade_id(9, 0)), None, None, 10);
+        assert_eq!(1, by_from.len());
+        assert_eq!(trade_id(9, 0), by_from[0].trade_id);
+        // Time window filters on the replicated fill timestamp.
+        let by_time = state.fills_for_user_contract(7, 1, None, None, Some(2_000), Some(2_500), 10);
+        assert_eq!(1, by_time.len());
+        assert_eq!(trade_id(8, 0), by_time[0].trade_id);
+        // Newest-first limit.
+        let limited = state.fills_for_user_contract(7, 1, None, None, None, None, 1);
+        assert_eq!(1, limited.len());
+        assert_eq!(trade_id(9, 0), limited[0].trade_id);
+
+        // Snapshot v5 canonical round-trip preserves every fill row.
+        let canonical = state.canonical();
+        assert_eq!(5, canonical.fill_records.len());
+        let restored = OptionState::from_canonical(canonical);
+        assert_eq!(
+            state.fills_for_user_contract(7, 1, None, None, None, None, 10),
+            restored.fills_for_user_contract(7, 1, None, None, None, None, 10)
+        );
+        assert_eq!(
+            state.fills_for_user_contract(8, 1, None, None, None, None, 10),
+            restored.fills_for_user_contract(8, 1, None, None, None, None, 10)
+        );
+        restored.validate().unwrap();
     }
 
     fn option_engine_order(side: OrderSide, price: i128, volume: i128) -> Order {
@@ -5949,6 +6759,25 @@ mod tests {
         assert_eq!(
             state.outbox.get(&(50, OutboxKind::Cancel)).map(|r| r.state),
             Some(OutboxState::Pending)
+        );
+
+        // #63b: an engine cancel rejection clears cancel_pending and retires
+        // the outbox record without closing the order or releasing its hold.
+        let rejected = state.apply(&OptionCommand::RejectCancelIntent { order_id: 50 });
+        assert!(
+            matches!(rejected.outcome, OptionOutcome::Intent { .. }),
+            "{:?}",
+            rejected.outcome
+        );
+        let order = state.orders.get(&50).unwrap();
+        assert_eq!(order.state, OrderState::Open);
+        assert!(!order.cancel_pending);
+        assert_eq!(order.price, Fixed::from_units(100));
+        assert_eq!(order.volume, Fixed::from_units(2));
+        assert_eq!(state.held(7, usd), Fixed::from_units(20_000));
+        assert_eq!(
+            state.outbox.get(&(50, OutboxKind::Cancel)).map(|r| r.state),
+            Some(OutboxState::Dead)
         );
         state.validate().unwrap();
     }
@@ -7349,7 +8178,8 @@ mod tests {
         sell.reduce_only = true;
         let applied = state
             .apply_position_side(sell, Fixed::from_units(120), Fixed::from_units(1), false, 5)
-            .unwrap();
+            .unwrap()
+            .0;
         assert_eq!(applied, Fixed::ZERO);
         assert!(state.position(7, 1).is_none());
         assert_eq!(state.stats().reduce_only_excess_fills, 1);
@@ -7364,7 +8194,8 @@ mod tests {
         sell.reduce_only = true;
         let applied = state
             .apply_position_side(sell, Fixed::from_units(120), Fixed::from_units(2), false, 6)
-            .unwrap();
+            .unwrap()
+            .0;
         assert_eq!(applied, Fixed::from_units(1));
         assert!(state.position(8, 1).is_none());
         assert_eq!(state.stats().reduce_only_excess_fills, 2);
@@ -7642,6 +8473,12 @@ mod tests {
 
         assert_eq!(ids(state.orders_for_user(7, true, 10)), vec![1]);
         assert_eq!(ids(state.orders_for_user(7, false, 10)), vec![2, 1]);
+        let page1 = ids(state.orders_for_user_before(7, false, u64::MAX, 1));
+        assert_eq!(page1, vec![2]);
+        let page2 = ids(state.orders_for_user_before(7, false, 20, 10));
+        assert_eq!(page2, vec![1]);
+        assert!(state.orders_for_user_before(7, false, 10, 10).is_empty());
+        assert_eq!(ids(state.orders_for_user_before(7, true, 20, 10)), vec![1]);
         assert_eq!(ids(state.orders_by_contract(1, true, 10)), vec![1, 3]);
         assert_eq!(ids(state.orders_by_contract(1, false, 10)), vec![1, 2, 3]);
         let views = state.order_views(&[3, 2, 99]);

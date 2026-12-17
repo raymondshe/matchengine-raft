@@ -2,9 +2,10 @@
 #
 # Frontend-backend separation: this file is deployment plumbing only. It
 # gives the SPA one origin, then forwards
-#   /md/ws, /md/stream, /md/*  -> market-data service (public feed)
-#   /demo/api/*                -> order-system BFF (order entry)
-# `Host $host` is preserved so the BFF's X-Demo-Action/Origin guard sees the
+#   /md/ws, /md/stream, /md/*  -> market-data service (public /md/ws streams)
+#   /api/v1/*                  -> order-system BFF (native API, no demo prefix)
+#   /demo/api/*                -> legacy compatibility alias for old clients
+# `Host $host` is preserved so the BFF's action/Origin guard sees the
 # terminal's own origin and accepts the request without CORS changes.
 #
 # The upstream variables resolve at request time (nginx defers DNS for
@@ -105,7 +106,7 @@ server {
     }
 
     # Private per-user push sockets: balances and match events.
-    location ~ ^/demo/api/private/(assets|events|stream)$ {
+    location ~ ^/(?:api/v1|demo/api)/private/(assets|events|stream)$ {
         proxy_pass $desk_upstream;
         proxy_http_version 1.1;
         proxy_set_header Upgrade $http_upgrade;
@@ -115,6 +116,14 @@ server {
         proxy_send_timeout 3600s;
     }
 
+    # Native clean order-system API namespace (no `demo` URI prefix).
+    location /api/v1/ {
+        proxy_pass $desk_upstream;
+        proxy_set_header Host $http_host;
+        proxy_read_timeout 30s;
+    }
+
+    # Legacy compatibility alias for old WebUI/scripts.
     location /demo/api/ {
         proxy_pass $desk_upstream;
         proxy_set_header Host $http_host;

@@ -48,6 +48,11 @@ export default defineConfig({
         changeOrigin: true,
         rewrite: (path) => path.replace(/^\/mdopt/, ""),
       },
+      "/api/v1": {
+        target: deskTarget,
+        changeOrigin: true,
+        ws: true,
+      },
       "/demo/api": {
         target: deskTarget,
         changeOrigin: true,

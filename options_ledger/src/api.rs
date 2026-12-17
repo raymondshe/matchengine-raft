@@ -955,6 +955,151 @@ impl LedgerApi for LedgerApiService {
                     .clamp(1, 512);
                 serde_json::json!(self.state_machine.orders_for_user(user, true, limit).await)
             }
+            ["open_orders_before", user, before, limit] => {
+                let user = user
+                    .parse::<crate::types::UserId>()
+                    .map_err(|_| Status::invalid_argument("invalid user"))?;
+                let before = before
+                    .parse::<u64>()
+                    .map_err(|_| Status::invalid_argument("invalid before cursor"))?;
+                let limit = limit
+                    .parse::<usize>()
+                    .map_err(|_| Status::invalid_argument("invalid limit"))?
+                    .clamp(1, 512);
+                serde_json::json!(
+                    self.state_machine
+                        .orders_for_user_before(user, true, before, limit)
+                        .await
+                )
+            }
+            ["orders_before", user, before, limit] => {
+                let user = user
+                    .parse::<crate::types::UserId>()
+                    .map_err(|_| Status::invalid_argument("invalid user"))?;
+                let before = before
+                    .parse::<u64>()
+                    .map_err(|_| Status::invalid_argument("invalid before cursor"))?;
+                let limit = limit
+                    .parse::<usize>()
+                    .map_err(|_| Status::invalid_argument("invalid limit"))?
+                    .clamp(1, 512);
+                serde_json::json!(
+                    self.state_machine
+                        .orders_for_user_before(user, false, before, limit)
+                        .await
+                )
+            }
+            [
+                "orders_filtered",
+                user,
+                open,
+                side,
+                contracts,
+                before,
+                limit,
+            ] => {
+                let user = user
+                    .parse::<crate::types::UserId>()
+                    .map_err(|_| Status::invalid_argument("invalid user"))?;
+                let open_only = match *open {
+                    "1" | "true" => true,
+                    "0" | "false" => false,
+                    _ => return Err(Status::invalid_argument("invalid open flag")),
+                };
+                let side = match *side {
+                    "buy" => Some(crate::types::OrderSide::Buy),
+                    "sell" => Some(crate::types::OrderSide::Sell),
+                    "all" | "" => None,
+                    _ => return Err(Status::invalid_argument("invalid side filter")),
+                };
+                let contracts: Option<std::collections::BTreeSet<crate::types::ContractId>> =
+                    if *contracts == "*" || contracts.is_empty() {
+                        None
+                    } else {
+                        let mut set = std::collections::BTreeSet::new();
+                        for part in contracts.split(',') {
+                            let id = part
+                                .parse::<crate::types::ContractId>()
+                                .map_err(|_| Status::invalid_argument("invalid contract filter"))?;
+                            set.insert(id);
+                        }
+                        Some(set)
+                    };
+                let before = before
+                    .parse::<u64>()
+                    .map_err(|_| Status::invalid_argument("invalid before cursor"))?;
+                let limit = limit
+                    .parse::<usize>()
+                    .map_err(|_| Status::invalid_argument("invalid limit"))?;
+                serde_json::json!(
+                    self.state_machine
+                        .orders_for_user_filtered(
+                            user,
+                            open_only,
+                            contracts.as_ref(),
+                            side,
+                            before,
+                            limit,
+                        )
+                        .await
+                )
+            }
+            ["account_underlying", user, underlying] => {
+                let user = user
+                    .parse::<crate::types::UserId>()
+                    .map_err(|_| Status::invalid_argument("invalid user"))?;
+                let underlying = underlying
+                    .parse::<crate::types::UnderlyingId>()
+                    .map_err(|_| Status::invalid_argument("invalid underlying"))?;
+                serde_json::json!(
+                    self.state_machine
+                        .underlying_account_view(user, underlying)
+                        .await
+                )
+            }
+            [
+                "fills",
+                user,
+                contract,
+                order_id,
+                from_id,
+                start_ms,
+                end_ms,
+                limit,
+            ] => {
+                let user = user
+                    .parse::<crate::types::UserId>()
+                    .map_err(|_| Status::invalid_argument("invalid user"))?;
+                let contract = contract
+                    .parse::<crate::types::ContractId>()
+                    .map_err(|_| Status::invalid_argument("invalid contract"))?;
+                let order_id = order_id
+                    .parse::<crate::types::OrderId>()
+                    .map_err(|_| Status::invalid_argument("invalid order id"))?;
+                let order_id = (order_id != 0).then_some(order_id);
+                let from_id = from_id
+                    .parse::<u64>()
+                    .map_err(|_| Status::invalid_argument("invalid from id"))?;
+                let from_id = (from_id != 0).then_some(from_id);
+                let start_ms = start_ms
+                    .parse::<u64>()
+                    .map_err(|_| Status::invalid_argument("invalid start time"))?;
+                let start_ms = (start_ms != 0).then_some(start_ms);
+                let end_ms = end_ms
+                    .parse::<u64>()
+                    .map_err(|_| Status::invalid_argument("invalid end time"))?;
+                let end_ms = (end_ms != 0).then_some(end_ms);
+                let limit = limit
+                    .parse::<usize>()
+                    .map_err(|_| Status::invalid_argument("invalid limit"))?;
+                serde_json::json!(
+                    self.state_machine
+                        .fills_for_user_contract(
+                            user, contract, order_id, from_id, start_ms, end_ms, limit,
+                        )
+                        .await
+                )
+            }
             _ => {
                 return Err(Status::invalid_argument(format!(
                     "unknown read key {:?}",

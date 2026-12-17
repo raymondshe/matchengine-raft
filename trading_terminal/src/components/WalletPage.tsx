@@ -15,6 +15,19 @@ import type {
   DeskWalletTransfer,
 } from "../lib/types";
 import { formatAmount, formatAmountCompact } from "../lib/format";
+import { humanizeDeskError } from "../lib/deskErrors";
+import { formatUtcDateTime, formatUtcTime } from "../lib/time";
+import { csvCell, downloadCsv } from "../lib/deskHistory";
+import {
+  filterTransferHistory,
+  floorMaxAmount,
+  friendlyTransferError,
+  legStateLabel,
+  transferRouteAccounts,
+  transferStateTone,
+  validateTransferAmount,
+} from "../lib/transfers";
+import type { MarkPriceFrame } from "../lib/types";
 import {
   displayForInfo,
   formatSymbolPrice,
@@ -34,12 +47,6 @@ interface Props {
 type DirectionFilter = "all" | "deposit" | "withdraw";
 
 const ACCOUNTS: DeskTransferAccount[] = ["spot", "perp", "options"];
-
-function stateTone(state: string): string {
-  if (state === "complete") return "good";
-  if (state === "failed") return "bad";
-  return "warn";
-}
 
 function accountShort(account: DeskTransferAccount): string {
   if (account === "perp") return "Perp";
@@ -67,12 +74,7 @@ function shortId(id: string): string {
 }
 
 function timeOf(ms: number): string {
-  if (!ms) return "—";
-  try {
-    return new Date(ms).toLocaleString();
-  } catch {
-    return String(ms);
-  }
+  return formatUtcDateTime(ms);
 }
 
 function positionUpnl(entry: DeskPerpPosition): number | null {
@@ -104,8 +106,15 @@ function countdown(target: number | undefined, now: number): string {
   return `${String(hours).padStart(2, "0")}:${String(minutes).padStart(2, "0")}:${String(seconds).padStart(2, "0")}`;
 }
 
-function RiskPanel({ state, quote }: { state: DeskState | null; quote: string }) {
-  const { markPrice } = useMarketFeed();
+function RiskPanel({
+  state,
+  quote,
+  markPrice,
+}: {
+  state: DeskState | null;
+  quote: string;
+  markPrice: MarkPriceFrame | null;
+}) {
   const [now, setNow] = useState(() => Date.now());
   useEffect(() => {
     const timer = setInterval(() => setNow(Date.now()), 1000);
@@ -118,7 +127,10 @@ function RiskPanel({ state, quote }: { state: DeskState | null; quote: string })
   const mark = Number(markPrice?.p ?? risk?.mark?.mark ?? 0);
   const openInterest = Number(risk?.open_interest ?? 0);
   const openInterestUsdt = mark > 0 ? openInterest * mark : null;
-  const rate = Number(markPrice?.r ?? 0);
+  const rate =
+    markPrice?.r === undefined || markPrice?.r === null || markPrice.r === ""
+      ? Number.NaN
+      : Number(markPrice.r);
   const health = Number(positionRisk?.health ?? 0);
   const marginRatio = health > 0 ? 100 / health : null;
   return (
@@ -197,6 +209,10 @@ function RiskPanel({ state, quote }: { state: DeskState | null; quote: string })
           {positionRisk ? Number(positionRisk.adl_rank).toFixed(4) : "—"}
         </div>
         <div className="risk-rows">
+          <span>Mark price</span>
+          <strong className="mono">
+            {mark > 0 ? `${formatAmountCompact(String(mark), 2)} ${quote}` : "—"}
+          </strong>
           <span>Funding index</span>
           <strong className="mono">
             {funding ? formatAmountCompact(funding.index, 6) : "—"}
@@ -223,13 +239,38 @@ export function WalletPage({
   activeAssets = null,
 }: Props) {
   const wallet = useWallet(backends, userId, activeTarget, activeAssets);
-  const { symbols } = useMarketFeed();
+  const { symbols, subscribeFeed, markPrice: activeMark } = useMarketFeed();
+  const [walletMark, setWalletMark] = useState<MarkPriceFrame | null>(null);
   const [from, setFrom] = useState<DeskTransferAccount>("spot");
   const [to, setTo] = useState<DeskTransferAccount>("perp");
   const [amount, setAmount] = useState("");
   const [busy, setBusy] = useState(false);
   const [notice, setNotice] = useState<{ tone: string; text: string } | null>(null);
+  const [lastTransfer, setLastTransfer] = useState<{
+    id: string;
+    state: string;
+    reason?: string;
+  } | null>(null);
   const [filter, setFilter] = useState<DirectionFilter>("all");
+  const [routeFilter, setRouteFilter] = useState<"all" | DeskTransferAccount>("all");
+  const [historyPage, setHistoryPage] = useState(1);
+  const [fromDate, setFromDate] = useState("");
+  const [toDate, setToDate] = useState("");
+
+  // Wallet keeps the perp mark/funding live even when the active desk market
+  // is a different symbol (TERM-204).
+  const perpFeedSymbol =
+    wallet.perpTarget?.market_data_symbol ?? wallet.perpTarget?.id ?? "";
+  useEffect(() => {
+    if (!perpFeedSymbol) {
+      setWalletMark(null);
+      return;
+    }
+    return subscribeFeed(perpFeedSymbol, ["markPrice@1s"], (data) => {
+      if (data.e !== "markPriceUpdate") return;
+      setWalletMark(data as unknown as MarkPriceFrame);
+    });
+  }, [perpFeedSymbol, subscribeFeed]);
 
   const perpQuote = wallet.perpAssets?.balances[0] ?? null;
   const optionsQuote = wallet.optionsAssets?.balances[0] ?? null;
@@ -240,6 +281,14 @@ export function WalletPage({
     () => displayForInfo(symbols.find((entry) => entry.symbol === perpSymbolId)),
     [symbols, perpSymbolId],
   );
+
+  // Clear stale notices and history paging whenever the route or user changes
+  // (TERM-205). The form keeps its amount only when the route stays valid.
+  useEffect(() => {
+    setNotice(null);
+    setLastTransfer(null);
+    setHistoryPage(1);
+  }, [from, to, userId]);
 
   // Fall back to the configured derivative account when the default target
   // is absent.
@@ -292,7 +341,6 @@ export function WalletPage({
     from === "spot" ? moveAsset : from === "perp" ? perpAsset : optionsAsset;
   const destinationAsset =
     to === "spot" ? moveAsset : to === "perp" ? perpAsset : optionsAsset;
-  const sourceFree = Number(sourceBalance?.free ?? "0");
   const maxAmount = sourceBalance?.free ?? "0";
 
   const crossDerivative =
@@ -319,11 +367,69 @@ export function WalletPage({
 
   const filteredTransfers = useMemo(
     () =>
-      filter === "all"
-        ? wallet.transfers
-        : wallet.transfers.filter((entry) => entry.direction === filter),
-    [filter, wallet.transfers],
+      filterTransferHistory(wallet.transfers, {
+        direction: filter,
+        route: routeFilter,
+        fromMs: fromDate ? Date.parse(fromDate) : null,
+        toMs: toDate ? Date.parse(toDate) : null,
+        page: historyPage,
+        pageSize: 10,
+      }),
+    [filter, routeFilter, fromDate, toDate, historyPage, wallet.transfers],
   );
+
+  const exportTransfers = () => {
+    const all = filterTransferHistory(wallet.transfers, {
+      direction: filter,
+      route: routeFilter,
+      fromMs: fromDate ? Date.parse(fromDate) : null,
+      toMs: toDate ? Date.parse(toDate) : null,
+      page: 1,
+      pageSize: 100_000,
+    }).rows;
+    const lines = [
+      ["time", "transferId", "route", "amount", "asset", "state", "reason", "updated"],
+      ...all.map((entry) => {
+        const accounts = transferRouteAccounts(entry);
+        return [
+          formatUtcDateTime(entry.created_ms),
+          entry.transfer_id,
+          `${accounts.from}->${accounts.to}`,
+          entry.amount,
+          accounts.to === "options" || entry.account === "options" ? optionsAsset : perpAsset,
+          legStateLabel(entry.state),
+          entry.reason ?? "",
+          formatUtcDateTime(entry.updated_ms),
+        ];
+      }),
+    ];
+    downloadCsv(
+      `wallet-transfers-${userId}.csv`,
+      lines.map((row) => row.map(csvCell).join(",")).join("\n"),
+    );
+  };
+
+  // Follow the inline transfer status as the history entry advances through
+  // pending/complete/failed and surface its final reason.
+  useEffect(() => {
+    if (!lastTransfer) return;
+    const entry = wallet.transfers.find((row) => row.transfer_id === lastTransfer.id);
+    if (!entry) return;
+    if (entry.state !== lastTransfer.state || entry.reason !== lastTransfer.reason) {
+      setLastTransfer({ id: entry.transfer_id, state: entry.state, reason: entry.reason });
+    }
+  }, [wallet.transfers, lastTransfer]);
+
+  const assetDecimals = useMemo(() => {
+    if (moveAsset === perpAsset) return wallet.perpTarget?.quote_decimals ?? 2;
+    if (moveAsset === optionsAsset) return wallet.optionsTarget?.quote_decimals ?? 2;
+    if (wallet.spotTarget) {
+      const quoteCode = wallet.spotTarget.label?.split("/")[1]?.trim().split(/\s+/)[0];
+      if (quoteCode === moveAsset) return wallet.spotTarget.quote_decimals ?? 2;
+    }
+    return 2;
+  }, [moveAsset, perpAsset, optionsAsset, wallet.perpTarget, wallet.optionsTarget, wallet.spotTarget]);
+  const flooredMax = floorMaxAmount(maxAmount, assetDecimals);
   const openPositions = wallet.positions.filter(
     (entry) => Number(entry.position.size) !== 0,
   );
@@ -368,48 +474,53 @@ export function WalletPage({
   };
 
   const submit = async () => {
-    const value = amount.trim();
-    if (!value || !(Number(value) > 0)) {
-      setNotice({ tone: "warn", text: "Enter a positive amount." });
-      return;
-    }
-    if (Number.isFinite(sourceFree) && Number(value) > sourceFree) {
-      setNotice({
-        tone: "bad",
-        text: `Amount exceeds the available ${sourceBalance?.asset ?? moveAsset} balance.`,
-      });
+    const validation = validateTransferAmount(
+      amount,
+      sourceBalance?.free ?? "0",
+      sourceAsset,
+      assetDecimals,
+    );
+    if (!validation.valid || !validation.normalized) {
+      setNotice({ tone: "warn", text: validation.error ?? "Enter a valid amount." });
       return;
     }
     if (blocked) {
-      setNotice({ tone: "warn", text: "Choose two available accounts with the same quote asset." });
+      setNotice({
+        tone: "warn",
+        text: assetMismatch
+          ? `Perp collateral is ${perpAsset} and options collateral is ${optionsAsset}; transfer through spot or convert first.`
+          : "Choose two available accounts with the same quote asset.",
+      });
       return;
     }
     setBusy(true);
     setNotice(null);
+    setLastTransfer(null);
     try {
-      const result = await wallet.transfer(from, to, value);
-      const legs = result.legs?.length ?? 1;
+      const result = await wallet.transfer(from, to, validation.normalized);
+      setLastTransfer({
+        id: result.transfer_id,
+        state: result.state,
+        reason: result.message,
+      });
       const tone =
         result.state === "failed" ? "bad" : result.state === "pending" ? "warn" : "good";
       setNotice({
         tone,
         text:
-          result.message ||
-          `${accountShort(from)} → ${accountShort(to)} ${result.state}; ${legs} leg${legs === 1 ? "" : "s"} submitted. The state updates below.`,
+          (result.message ? humanizeDeskError(result.message) : "") ||
+          `${accountShort(from)} → ${accountShort(to)} ${legStateLabel(result.state)}. The state updates below.`,
       });
       setAmount("");
     } catch (error) {
-      setNotice({
-        tone: "bad",
-        text: error instanceof Error ? error.message : String(error),
-      });
+      setNotice({ tone: "bad", text: friendlyTransferError(error) });
     } finally {
       setBusy(false);
     }
   };
 
   return (
-    <main className="wallet-page">
+    <main className="wallet-page" id="terminal-main">
       <div className="wallet-page-head">
         <div>
           <h1>Wallet</h1>
@@ -418,7 +529,7 @@ export function WalletPage({
         <div className="wallet-updated muted small">
           <span>user {userId}</span>
           {wallet.updatedAt
-            ? `updated ${new Date(wallet.updatedAt).toLocaleTimeString()}`
+            ? `updated ${formatUtcTime(wallet.updatedAt)} UTC`
             : catalogError && !backends
               ? "order desk unavailable"
               : wallet.loading
@@ -435,11 +546,14 @@ export function WalletPage({
         </div>
       </div>
 
-      {wallet.error ? <div className="wallet-error">{wallet.error}</div> : null}
+      {wallet.error ? (
+        <div className="wallet-error" role="alert">{humanizeDeskError(wallet.error)}</div>
+      ) : null}
       {wallet.perpTargets.length > 1 ? (
         <div className="wallet-target-row">
           <span className="muted small">Perpetual account</span>
           <select
+            aria-label="Perpetual account"
             value={wallet.perpTarget?.id ?? ""}
             onChange={(event) => wallet.setPerpTarget(event.target.value)}
           >
@@ -455,6 +569,7 @@ export function WalletPage({
         <div className="wallet-target-row">
           <span className="muted small">Options account</span>
           <select
+            aria-label="Options account"
             value={wallet.optionsTarget?.id ?? ""}
             onChange={(event) => wallet.setOptionsTarget(event.target.value)}
           >
@@ -550,13 +665,18 @@ export function WalletPage({
         </section>
       </div>
 
-      <RiskPanel state={wallet.perpState} quote={perpAsset} />
+      <RiskPanel
+        state={wallet.perpState}
+        quote={perpAsset}
+        markPrice={walletMark ?? activeMark}
+      />
 
       <section className="panel wallet-transfer-panel">
         <div className="panel-head">
           <h2>Fund transfer</h2>
           <span className="muted small">
-            spot · perp · options{crossDerivative ? " · routed through spot" : ""}
+            spot · perp · options
+            {crossDerivative && !assetMismatch ? " · routed through spot" : ""}
           </span>
         </div>
         <div className="wallet-transfer-body">
@@ -577,7 +697,7 @@ export function WalletPage({
                 ))}
               </select>
               <span className="mono small">
-                {formatAmountCompact(sourceBalance?.free ?? "0")} {sourceAsset} free
+                {formatAmountCompact(sourceBalance?.free ?? "0", assetDecimals)} {sourceAsset} free
               </span>
             </div>
             <button
@@ -602,7 +722,8 @@ export function WalletPage({
                 ))}
               </select>
               <span className="mono small">
-                {formatAmountCompact(destinationBalance?.free ?? "0")} {destinationAsset} free
+                {formatAmountCompact(destinationBalance?.free ?? "0", assetDecimals)}{" "}
+                {destinationAsset} free
               </span>
             </div>
           </div>
@@ -624,8 +745,9 @@ export function WalletPage({
               <button
                 type="button"
                 className="ghost"
-                disabled={!ready || blocked || busy || !(sourceFree > 0)}
-                onClick={() => setAmount(maxAmount)}
+                disabled={!ready || blocked || busy || flooredMax === "0"}
+                title={`Max ${flooredMax} ${sourceAsset}`}
+                onClick={() => setAmount(flooredMax)}
               >
                 Max
               </button>
@@ -649,7 +771,19 @@ export function WalletPage({
           </div>
 
           {notice ? (
-            <div className={`wallet-notice ${notice.tone}`}>{notice.text}</div>
+            <div className={`wallet-notice ${notice.tone}`} role="status" aria-live="polite">
+              {notice.text}
+            </div>
+          ) : null}
+          {lastTransfer ? (
+            <div
+              className={`wallet-notice ${transferStateTone(lastTransfer.state) === "bad" ? "bad" : transferStateTone(lastTransfer.state) === "good" ? "good" : ""}`}
+              role="status"
+              aria-live="polite"
+            >
+              Transfer {shortId(lastTransfer.id)} · {legStateLabel(lastTransfer.state)}
+              {lastTransfer.reason ? ` · ${humanizeDeskError(lastTransfer.reason)}` : ""}
+            </div>
           ) : null}
           {assetMismatch ? (
             <div className="wallet-notice warn">
@@ -682,7 +816,10 @@ export function WalletPage({
                   key={value}
                   type="button"
                   className={filter === value ? "active" : ""}
-                  onClick={() => setFilter(value)}
+                  onClick={() => {
+                    setFilter(value);
+                    setHistoryPage(1);
+                  }}
                 >
                   {value === "all"
                     ? "All"
@@ -691,6 +828,40 @@ export function WalletPage({
                       : "Out"}
                 </button>
               ))}
+              <select
+                aria-label="Transfer route filter"
+                value={routeFilter}
+                onChange={(event) => {
+                  setRouteFilter(event.target.value as "all" | DeskTransferAccount);
+                  setHistoryPage(1);
+                }}
+              >
+                <option value="all">All accounts</option>
+                <option value="spot">Spot</option>
+                <option value="perp">Perp</option>
+                <option value="options">Options</option>
+              </select>
+              <input
+                type="datetime-local"
+                aria-label="Transfers from"
+                value={fromDate}
+                onChange={(event) => {
+                  setFromDate(event.target.value);
+                  setHistoryPage(1);
+                }}
+              />
+              <input
+                type="datetime-local"
+                aria-label="Transfers to"
+                value={toDate}
+                onChange={(event) => {
+                  setToDate(event.target.value);
+                  setHistoryPage(1);
+                }}
+              />
+              <button type="button" className="ghost" onClick={exportTransfers}>
+                Export CSV
+              </button>
             </div>
           </div>
           <div className="wallet-history-scroll">
@@ -707,7 +878,7 @@ export function WalletPage({
                 </tr>
               </thead>
               <tbody>
-                {filteredTransfers.length === 0 ? (
+                {filteredTransfers.rows.length === 0 ? (
                   <tr>
                     <td colSpan={7} className="empty small">
                       {wallet.transfers.length === 0
@@ -716,7 +887,7 @@ export function WalletPage({
                     </td>
                   </tr>
                 ) : (
-                  filteredTransfers.map((entry) => (
+                  filteredTransfers.rows.map((entry) => (
                     <tr key={entry.transfer_id}>
                       <td className="mono muted">{timeOf(entry.created_ms)}</td>
                       <td className="mono" title={entry.transfer_id}>
@@ -728,23 +899,51 @@ export function WalletPage({
                         </span>
                       </td>
                       <td className="num mono" title={formatAmount(entry.amount)}>
-                        {formatAmountCompact(entry.amount)}{" "}
-                        {entry.account === "options" ? optionsAsset : perpAsset}
+                        {formatAmountCompact(entry.amount, assetDecimals)}{" "}
+                        {transferRouteAccounts(entry).to === "options" ||
+                        entry.account === "options"
+                          ? optionsAsset
+                          : perpAsset}
                       </td>
                       <td>
-                        <span className={`badge ${stateTone(entry.state)}`}>
-                          {entry.state}
+                        <span
+                          className={`badge ${transferStateTone(entry.state)}`}
+                          title={entry.state}
+                        >
+                          {legStateLabel(entry.state)}
                         </span>
                       </td>
                       <td className="mono muted">{timeOf(entry.updated_ms)}</td>
                       <td className="wallet-reason" title={entry.reason}>
-                        {entry.reason || "—"}
+                        {entry.reason ? humanizeDeskError(entry.reason) : "—"}
                       </td>
                     </tr>
                   ))
                 )}
               </tbody>
             </table>
+          </div>
+          <div className="history-pager muted small">
+            <button
+              type="button"
+              className="ghost"
+              disabled={filteredTransfers.page <= 1}
+              onClick={() => setHistoryPage((page) => Math.max(1, page - 1))}
+            >
+              Previous
+            </button>
+            <span>
+              Page {filteredTransfers.page} / {filteredTransfers.pages} · {filteredTransfers.total}{" "}
+              transfer{filteredTransfers.total === 1 ? "" : "s"}
+            </span>
+            <button
+              type="button"
+              className="ghost"
+              disabled={filteredTransfers.page >= filteredTransfers.pages}
+              onClick={() => setHistoryPage((page) => Math.min(filteredTransfers.pages, page + 1))}
+            >
+              Next
+            </button>
           </div>
         </section>
 
@@ -754,6 +953,7 @@ export function WalletPage({
               <h2>Perp positions</h2>
               <span className="muted small">{openPositions.length} open</span>
             </div>
+            <div className="wallet-history-scroll">
             <table className="wallet-table compact">
               <thead>
                 <tr>
@@ -769,7 +969,7 @@ export function WalletPage({
               <tbody>
                 {openPositions.length === 0 ? (
                   <tr>
-                    <td colSpan={6} className="empty small">No open positions.</td>
+                    <td colSpan={7} className="empty small">No open positions.</td>
                   </tr>
                 ) : (
                   openPositions.map((entry) => {
@@ -804,6 +1004,7 @@ export function WalletPage({
                 )}
               </tbody>
             </table>
+            </div>
           </section>
 
           <section className="panel wallet-all-panel">

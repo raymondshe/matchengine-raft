@@ -29,10 +29,12 @@ use matchengine_perp_ledger::types::AccountView;
 use matchengine_perp_ledger::types::BridgeDirection;
 use matchengine_perp_ledger::types::BridgeTransfer;
 use matchengine_perp_ledger::types::ConditionalOrderView;
+use matchengine_perp_ledger::types::InstrumentRiskView;
 use matchengine_perp_ledger::types::InstrumentSpec;
 use matchengine_perp_ledger::types::OrderIntent;
 use matchengine_perp_ledger::types::OrderState;
 use matchengine_perp_ledger::types::OrderView;
+use matchengine_perp_ledger::types::OutboxState;
 use matchengine_perp_ledger::types::PerpCommand;
 use matchengine_perp_ledger::types::PerpErrorCode;
 use matchengine_perp_ledger::types::PerpOutcome;
@@ -270,6 +272,18 @@ impl PerpEnforcement {
         self.target
     }
 
+    /// Replicated perp target close-only gate for the BFF phase overlay
+    /// (#63h). `Err` carries the tonic code so `Unimplemented` keeps the
+    /// static catalog phase and transport failures report `unavailable`.
+    pub async fn target_close_only(&self) -> Result<Option<bool>, tonic::Code> {
+        match self.client.target_status(self.target).await {
+            Ok(Some(status)) => Ok(Some(status.close_only)),
+            Ok(None) => Ok(None),
+            Err(matchengine_perp_ledger::client::ClientError::Status(status)) => Err(status.code()),
+            Err(_) => Err(tonic::Code::Unavailable),
+        }
+    }
+
     /// Reserve isolated margin and create the durable perp intent. Idempotent
     /// by `(user, target, client_order_id)`.
     pub async fn place_intent(
@@ -309,19 +323,37 @@ impl PerpEnforcement {
         let client_key = client_order_id.map_or(order_id, |client_order_id| {
             matchengine_perp_ledger::client::client_key(user, self.target, client_order_id)
         });
-        let command = PerpCommand::PlacePerpIntent {
-            order_id,
-            client_key,
-            user,
-            instrument: self.instrument,
-            side: perp_side(order.side),
-            price,
-            volume: order.volume,
-            leverage,
-            reduce_only,
-            hold_id: order_id,
-            hold_amount,
-            engine_order: *order,
+        let command = if let Some(raw) = client_order_id.filter(|raw| !raw.is_empty()) {
+            PerpCommand::PlacePerpIntentWithClientOrderId {
+                order_id,
+                client_key,
+                user,
+                instrument: self.instrument,
+                side: perp_side(order.side),
+                price,
+                volume: order.volume,
+                leverage,
+                reduce_only,
+                hold_id: order_id,
+                hold_amount,
+                client_order_id: raw.to_string(),
+                engine_order: *order,
+            }
+        } else {
+            PerpCommand::PlacePerpIntent {
+                order_id,
+                client_key,
+                user,
+                instrument: self.instrument,
+                side: perp_side(order.side),
+                price,
+                volume: order.volume,
+                leverage,
+                reduce_only,
+                hold_id: order_id,
+                hold_amount,
+                engine_order: *order,
+            }
         };
         let response = self
             .client
@@ -348,6 +380,7 @@ impl PerpEnforcement {
         user: u64,
         client_order_id: Option<&str>,
         order: &Order,
+        reference_price: Fixed,
         trigger_kind: TriggerKind,
         trigger_price: Fixed,
         leverage: u32,
@@ -370,7 +403,7 @@ impl PerpEnforcement {
                 user,
                 instrument: self.instrument,
                 side: perp_side(order.side),
-                price: order.price,
+                price: reference_price,
                 volume: order.volume,
                 leverage,
                 reduce_only,
@@ -515,6 +548,69 @@ impl PerpEnforcement {
             .map_err(perp_client_error)
     }
 
+    pub async fn find_by_client_key(
+        &self,
+        user: u64,
+        client_order_id: &str,
+    ) -> Result<Option<OrderView>, ApiError> {
+        let key = matchengine_perp_ledger::client::client_key(user, self.target, client_order_id);
+        self.client
+            .order_by_client_key(user, key)
+            .await
+            .map_err(perp_client_error)
+    }
+
+    /// Bounded wait for a perp cancel to settle. A rejected engine cancel
+    /// clears `cancel_pending` and marks the cancel outbox `Dead`, so the wait
+    /// returns the live order instead of hanging until the deadline.
+    pub async fn wait_for_cancel(
+        &self,
+        order_id: u128,
+        timeout: Duration,
+    ) -> Result<OrderView, ApiError> {
+        let deadline = Instant::now() + timeout;
+        loop {
+            let view = self.order(order_id).await?.ok_or_else(|| {
+                ApiError::new(
+                    StatusCode::NOT_FOUND,
+                    "order_not_found",
+                    format!("no perp order for intent {order_id}"),
+                )
+            })?;
+            let settled = view.order.state.is_terminal()
+                || (!view.order.cancel_pending && view.cancel != Some(OutboxState::Pending));
+            if settled || Instant::now() >= deadline {
+                return Ok(view);
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    }
+
+    /// Bounded wait for a perp amend to confirm, reject or reach terminal.
+    pub async fn wait_for_amend(
+        &self,
+        order_id: u128,
+        timeout: Duration,
+    ) -> Result<OrderView, ApiError> {
+        let deadline = Instant::now() + timeout;
+        loop {
+            let view = self.order(order_id).await?.ok_or_else(|| {
+                ApiError::new(
+                    StatusCode::NOT_FOUND,
+                    "order_not_found",
+                    format!("no perp order for intent {order_id}"),
+                )
+            })?;
+            let settled = view.order.state.is_terminal()
+                || view.order.pending_amend.is_none()
+                || view.amend == Some(OutboxState::Dead);
+            if settled || Instant::now() >= deadline {
+                return Ok(view);
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    }
+
     /// Resolve an engine sequence even after the order became terminal (the
     /// ledger drops its live sequence mapping, but the router binding log and
     /// terminal order row remain readable for the private-stream projector).
@@ -603,6 +699,56 @@ impl PerpEnforcement {
             .instrument(self.instrument)
             .await
             .map_err(perp_client_error)
+    }
+
+    /// Latest off-ledger mark observation, when a mark service is configured.
+    pub async fn mark_view(&self) -> Result<Option<MarkView>, ApiError> {
+        let Some(mark) = self.mark.as_ref() else {
+            return Ok(None);
+        };
+        mark.view(self.instrument).await
+    }
+
+    /// Replicated perp risk view (mark checkpoint, funding, OI, insurance).
+    pub async fn instrument_risk(&self) -> Result<Option<InstrumentRiskView>, ApiError> {
+        self.client
+            .instrument_risk(self.instrument)
+            .await
+            .map_err(perp_client_error)
+    }
+
+    /// Newest-first retained order history for one user.
+    pub async fn orders_for_user(
+        &self,
+        user: u64,
+        before_seq: u64,
+        limit: usize,
+    ) -> Result<Vec<OrderView>, ApiError> {
+        self.client
+            .orders_for_user(user, before_seq, limit)
+            .await
+            .map_err(perp_client_error)
+    }
+
+    /// Replicated collateral bridge transfers for one user (newest first).
+    pub async fn bridge_transfers_for_user(
+        &self,
+        user: u64,
+        limit: usize,
+    ) -> Result<Vec<matchengine_perp_ledger::types::BridgeTransfer>, ApiError> {
+        let value = self
+            .client
+            .read_json(&format!("bridges:user:{user}:{}", limit.clamp(1, 4096)))
+            .await
+            .map_err(perp_client_error)?;
+        let views: Vec<matchengine_perp_ledger::types::BridgeTransferView> =
+            serde_json::from_value(value)
+                .map_err(|error| ApiError::decode(format!("perp bridge transfers: {error}")))?;
+        views
+            .into_iter()
+            .map(matchengine_perp_ledger::types::BridgeTransferView::into_transfer)
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|error| ApiError::decode(format!("perp bridge transfer: {error}")))
     }
 
     pub async fn positions(&self, user: u64) -> Result<Vec<PositionView>, ApiError> {

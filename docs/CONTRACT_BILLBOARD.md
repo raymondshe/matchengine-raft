@@ -335,7 +335,7 @@ reserved and are not gates today:
 
 No product service lists or watches `livecontracts` directly: the BFF and
 workers consume the operator-rendered target files, and market data consumes
-`MarketDataRegistration`. The terminal's compact `/demo/api/target-phases`
+`MarketDataRegistration`. The terminal's exchangeInfo catalog
 refresh is a projection of the BFF's loaded target catalog, not a direct
 Kubernetes watch.
 
