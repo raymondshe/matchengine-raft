@@ -86,13 +86,22 @@ impl DiscoverySourceFactory for TestFactory {
         doc: matchengine_marketdata::RegistrationDoc,
     ) -> BoxFuture<'static, std::io::Result<DiscoveredSource>> {
         self.creates.fetch_add(1, Ordering::AcqRel);
-        if self
-            .failures_remaining
-            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |remaining| {
-                remaining.checked_sub(1)
-            })
-            .is_ok()
-        {
+        let mut remaining = self.failures_remaining.load(Ordering::Acquire);
+        let failed = loop {
+            if remaining == 0 {
+                break false;
+            }
+            match self.failures_remaining.compare_exchange_weak(
+                remaining,
+                remaining - 1,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => break true,
+                Err(actual) => remaining = actual,
+            }
+        };
+        if failed {
             return Box::pin(async { Err(std::io::Error::other("TDengine unavailable")) });
         }
         let (tx, frames): (mpsc::Sender<Item>, BoxedSource) = channel_source(32);
