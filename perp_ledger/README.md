@@ -606,6 +606,7 @@ instrument:<id>
 position:<user>:<instrument>
 positions:<user>
 account:<user>:<asset>
+hold:<hold_id>
 mark:<instrument>
 funding:<instrument>
 funding_sweep:<instrument>:<epoch>

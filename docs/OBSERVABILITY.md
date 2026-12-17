@@ -115,7 +115,17 @@ flattens nested objects (raft fields, `data_metrics`, `server_metrics`,
 engine HTTP ports. String fields become `_info` metrics so `state` can be
 graphed without pretending it is numeric.
 
-Series are named `matchengine_*` and `marketdata_*`. The bridge emits
+The bridge also discovers any Service labeled
+`app.kubernetes.io/name: match-options-pricer`, flattens its JSON `/metrics`
+under `options_pricer_*` (healthy/ready/degraded, source errors, snapshot age)
+and feeds `OptionsPricerDegraded`, `OptionsPricerNotReady` and
+`OptionsPricerSourceErrors`. With the quickstart index feed, each source fetch
+runs on a bounded daemon worker and both underlying providers (Yahoo and CNBC)
+are queried concurrently, so a slow DNS resolver or half-open HTTP connection
+cannot freeze the polling loop; fetch failures are logged rate-limited and
+recoveries are logged.
+
+Series are named `matchengine_*`, `marketdata_*` and `options_pricer_*`. The bridge emits
 `matchengine_has_leader` separately from `matchengine_current_leader`: node IDs
 are 0-based, so leader `0` is valid and `current_leader == 0` cannot mean
 "leaderless". Declared metrics ports for empty/reserved slots (no endpoint, or

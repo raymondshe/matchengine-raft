@@ -62,6 +62,8 @@ pub struct ExpiryStats {
     pub contract: ContractId,
     pub phase: String,
     pub open_orders_cancelled: u64,
+    /// Stale working orders force-expired after the cancel grace elapsed.
+    pub open_orders_expired: u64,
     pub pages_settled: u64,
     pub settlement_price: Option<Fixed>,
     pub done: bool,
@@ -183,6 +185,11 @@ fn parse_settlement_quote(value: &serde_json::Value) -> Result<SettlementQuote, 
 /// at a bounded interval instead; every local status write invalidates the
 /// cache so the next tick sees the transition immediately.
 const SPEC_REFRESH_MS: u64 = 30_000;
+/// How long a halted contract waits for its working orders' cancels (and any
+/// pending amends their dispatch waits on) before the worker force-expires the
+/// remaining rows. This unblocks settlement when the target/engine is gone or
+/// a cancel/amend outbox would otherwise stay pending forever.
+const CANCEL_GRACE_MS: u64 = 30_000;
 
 pub struct ExpiryWorker {
     client: OptionLedgerClient,
@@ -190,6 +197,9 @@ pub struct ExpiryWorker {
     sources: Vec<SettlementSource>,
     http: reqwest::Client,
     settlement_started: Option<u64>,
+    /// First tick that saw working orders after halting; drives the bounded
+    /// cancel grace before force-expiring stale orders.
+    halt_started_ms: Option<u64>,
     settled_price: Option<Fixed>,
     spec_cache: Option<(Arc<OptionContractSpec>, u64)>,
 }
@@ -229,6 +239,7 @@ impl ExpiryWorker {
             sources,
             http,
             settlement_started: None,
+            halt_started_ms: None,
             settled_price: None,
             spec_cache: None,
         })
@@ -268,10 +279,17 @@ impl ExpiryWorker {
             contract: self.config.contract,
             phase: spec.status.as_str().to_string(),
             open_orders_cancelled: 0,
+            open_orders_expired: 0,
             pages_settled: 0,
             settlement_price: None,
             done: false,
         };
+        if !matches!(
+            spec.status,
+            ContractStatus::ExpiryHalt | ContractStatus::Settling
+        ) {
+            self.halt_started_ms = None;
+        }
         if spec.status == ContractStatus::Delisted {
             stats.phase = "delisted".into();
             stats.done = true;
@@ -341,21 +359,73 @@ impl ExpiryWorker {
             .open_orders_by_contract(self.config.contract, self.config.page_limit)
             .await?;
         if !open.is_empty() {
-            for view in open.into_iter().take(self.config.page_limit) {
-                if let Err(error) = self.client.cancel_intent(view.order.id).await {
-                    tracing::warn!(
-                        contract = self.config.contract,
-                        order = %view.order.id,
-                        %error,
-                        "expiry cancel failed"
-                    );
-                } else {
-                    stats.open_orders_cancelled += 1;
+            let started = *self.halt_started_ms.get_or_insert(now_ms);
+            let open = open
+                .into_iter()
+                .take(self.config.page_limit)
+                .collect::<Vec<_>>();
+            if now_ms.saturating_sub(started) >= CANCEL_GRACE_MS {
+                // The dispatcher/engine could not settle these cancels within
+                // the grace (target removed, engine unavailable or a lost
+                // amended event). Finalize each order as Expired so holds and
+                // both outboxes retire instead of blocking settlement forever.
+                for view in open {
+                    match self
+                        .client
+                        .submit(&OptionCommand::ExpireOptionOrder {
+                            order_id: view.order.id,
+                        })
+                        .await
+                    {
+                        Ok(response) => match response.outcome {
+                            OptionOutcome::Applied { .. } | OptionOutcome::Intent { .. } => {
+                                stats.open_orders_expired += 1;
+                            }
+                            OptionOutcome::Rejected { code } => {
+                                tracing::warn!(
+                                    contract = self.config.contract,
+                                    order = %view.order.id,
+                                    ?code,
+                                    "expiry force-expire rejected"
+                                );
+                            }
+                            other => {
+                                tracing::warn!(
+                                    contract = self.config.contract,
+                                    order = %view.order.id,
+                                    ?other,
+                                    "unexpected expiry force-expire response"
+                                );
+                            }
+                        },
+                        Err(error) => {
+                            tracing::warn!(
+                                contract = self.config.contract,
+                                order = %view.order.id,
+                                %error,
+                                "expiry force-expire failed"
+                            );
+                        }
+                    }
+                }
+            } else {
+                for view in open {
+                    if let Err(error) = self.client.cancel_intent(view.order.id).await {
+                        tracing::warn!(
+                            contract = self.config.contract,
+                            order = %view.order.id,
+                            %error,
+                            "expiry cancel failed"
+                        );
+                    } else {
+                        stats.open_orders_cancelled += 1;
+                    }
                 }
             }
             stats.phase = "halting_orders".into();
             return Ok(stats);
         }
+        self.halt_started_ms = None;
         if halted_now {
             stats.phase = "halted".into();
             return Ok(stats);

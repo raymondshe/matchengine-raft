@@ -486,28 +486,6 @@ impl OptionsEnforcement {
         }
     }
 
-    pub async fn amend_intent(
-        &self,
-        order_id: u128,
-        new_price: Fixed,
-        new_volume: Fixed,
-    ) -> Result<OrderView, ApiError> {
-        let response = self
-            .client
-            .amend_intent(order_id, new_price, new_volume, now_ms())
-            .await
-            .map_err(ledger_error)?;
-        match response.outcome {
-            OptionOutcome::Rejected { code } => Err(option_error(code)),
-            _ => self
-                .client
-                .order(order_id)
-                .await
-                .map_err(ledger_error)?
-                .ok_or_else(|| option_error(OptionErrorCode::UnknownOrder)),
-        }
-    }
-
     pub async fn order(&self, order_id: u128) -> Result<Option<OrderView>, ApiError> {
         self.client.order(order_id).await.map_err(ledger_error)
     }

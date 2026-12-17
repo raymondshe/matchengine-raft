@@ -476,6 +476,12 @@ impl LedgerApi for LedgerApiService {
                     .map_err(|_| Status::invalid_argument("invalid asset"))?;
                 serde_json::json!(self.state_machine.account_view(user, asset).await)
             }
+            ["hold", hold_id] => {
+                let hold_id = hold_id
+                    .parse::<crate::types::HoldId>()
+                    .map_err(|_| Status::invalid_argument("invalid hold id"))?;
+                serde_json::json!(self.state_machine.hold_remaining(hold_id).await)
+            }
             ["mark", instrument] => {
                 let instrument = instrument
                     .parse::<u32>()

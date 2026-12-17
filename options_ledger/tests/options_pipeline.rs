@@ -705,3 +705,187 @@ async fn dispatcher_and_ingestor_turn_fills_into_positions_then_settle() {
     let _ = std::fs::remove_dir_all(&options_dir);
     let _ = std::fs::remove_dir_all(&engine_dir);
 }
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn cancel_after_acknowledged_amend_survives_lost_amended_event() {
+    const ENGINE_ADDR2: &str = "127.0.0.1:25002";
+    let options_dir = unique_dir("ledger-no-ingest");
+    let engine_dir = unique_dir("engine-no-ingest");
+    std::fs::create_dir_all(&options_dir).unwrap();
+    std::fs::create_dir_all(&engine_dir).unwrap();
+
+    let log =
+        OptionLogStore::open_with_segment_size_and_sync(options_dir.join("log"), 1 << 20, true)
+            .unwrap();
+    let state_machine = OptionStateMachine::open(options_dir.join("snapshot")).unwrap();
+    let config = openraft::Config {
+        cluster_name: "options-no-ingest".to_string(),
+        election_timeout_min: 100,
+        election_timeout_max: 200,
+        heartbeat_interval: 50,
+        ..Default::default()
+    };
+    let raft = openraft::Raft::new(
+        1,
+        Arc::new(config.validate().unwrap()),
+        NoopNetworkFactory,
+        log,
+        state_machine.clone(),
+    )
+    .await
+    .unwrap();
+    raft.initialize(BTreeMap::from([(1, openraft::BasicNode::new("options-1"))]))
+        .await
+        .unwrap();
+    wait_options_leader(&raft).await;
+    let options_api = matchengine_options_ledger::api::spawn(raft.clone(), state_machine.clone())
+        .await
+        .unwrap();
+    let option = OptionLedgerClient::connect_lazy_uri(&options_api.addr.to_string()).unwrap();
+
+    let symbol = SymbolConfig::new(SYMBOL, 2, 4)
+        .unwrap()
+        .with_fee_asset_policy(FeeAssetPolicy::Quote);
+    let quote = asset_id(&symbol.quote_asset.code);
+    assert!(
+        option
+            .submit(&OptionCommand::ConfigureContract {
+                spec: contract(quote)
+            })
+            .await
+            .unwrap()
+            .is_ok()
+    );
+    assert!(
+        option
+            .submit(&OptionCommand::SetRiskPolicy { policy: policy() })
+            .await
+            .unwrap()
+            .is_ok()
+    );
+    assert!(
+        option
+            .submit(&OptionCommand::SetRiskCheckpoint {
+                checkpoint: checkpoint()
+            })
+            .await
+            .unwrap()
+            .is_ok()
+    );
+    for (user, transfer) in [(7, 1), (8, 2)] {
+        assert!(
+            option
+                .submit(&OptionCommand::CreditCollateral {
+                    transfer_id: transfer,
+                    user,
+                    asset: quote,
+                    amount: Fixed::from_units(100_000),
+                })
+                .await
+                .unwrap()
+                .is_ok()
+        );
+    }
+    let _engine = build_match_engine_node(
+        ENGINE_ID,
+        ENGINE_ADDR2.to_string(),
+        default_raft_config(),
+        StorageConfig::new(&engine_dir).with_instance_prefix("options-no-ingest"),
+    )
+    .await
+    .unwrap();
+    let engine_client =
+        MatchEngineClient::<MatchEngineTypeConfig>::new(ENGINE_ID, ENGINE_ADDR2.to_string());
+    engine_client.init().await.unwrap().unwrap();
+    wait_engine_leader(&engine_client).await;
+    engine_client
+        .provision_symbol(symbol.clone())
+        .await
+        .unwrap()
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(100)).await;
+
+    // No ingestor runs, so the dispatcher's `Amended` response is never
+    // applied as an ordered event. Acknowledging the new sequence still lets
+    // a cancel address the amended engine order and retire the ledger order.
+    let dispatcher_ledger =
+        OptionLedgerClient::connect_lazy_uri(&options_api.addr.to_string()).unwrap();
+    let mut dispatcher = OptionDispatcher::new(
+        dispatcher_ledger,
+        HashMap::from([(
+            TARGET,
+            EngineTarget {
+                http_addr: ENGINE_ADDR2.to_string(),
+                engine_id: ENGINE_ID,
+            },
+        )]),
+        128,
+        Duration::from_millis(10),
+    )
+    .unwrap();
+    assert!(
+        option
+            .submit(&place(30, 7, OrderSide::Buy, 32, 99, 2))
+            .await
+            .unwrap()
+            .is_ok()
+    );
+    dispatcher.tick().await;
+    wait_for("order 30 to bind", || async {
+        option.order(30).await.unwrap().is_some_and(|view| {
+            view.order.state == matchengine_options_ledger::types::OrderState::Open
+        })
+    })
+    .await;
+    let bound = option.order(30).await.unwrap().unwrap();
+    assert_eq!(bound.order.engine_sequence, Some(0));
+
+    assert!(
+        option
+            .amend_intent(30, Fixed::from_units(98), Fixed::from_units(1), NOW)
+            .await
+            .unwrap()
+            .is_ok()
+    );
+    dispatcher.tick().await;
+    wait_for("amend ack to record the new sequence", || async {
+        option.order(30).await.unwrap().is_some_and(|view| {
+            view.amend == Some(matchengine_options_ledger::types::OutboxState::Done)
+                && view.order.pending_amend.is_some()
+                && view.order.engine_sequence == Some(1)
+        })
+    })
+    .await;
+    let engine_order = engine_client
+        .read(&"orderbook_orders".to_string())
+        .await
+        .unwrap();
+    let engine_orders: Vec<Order> = serde_json::from_str(&engine_order).unwrap();
+    assert!(
+        engine_orders
+            .iter()
+            .any(|order| order.price == Fixed::from_units(98) && order.sequence == 1),
+        "engine did not amend: {engine_orders:?}"
+    );
+
+    assert!(option.cancel_intent(30).await.unwrap().is_ok());
+    dispatcher.tick().await;
+    wait_for("cancel to retire the amended order", || async {
+        option.order(30).await.unwrap().is_some_and(|view| {
+            view.order.state == matchengine_options_ledger::types::OrderState::Cancelled
+                && view.order.pending_amend.is_none()
+                && view.cancel == Some(matchengine_options_ledger::types::OutboxState::Done)
+        })
+    })
+    .await;
+    let cancelled = option.account(7, quote).await.unwrap();
+    assert_eq!(cancelled.held, Fixed::ZERO);
+    let remaining = engine_client
+        .read(&"orderbook_orders".to_string())
+        .await
+        .unwrap();
+    let remaining: Vec<Order> = serde_json::from_str(&remaining).unwrap();
+    assert!(
+        remaining.is_empty(),
+        "engine order still live: {remaining:?}"
+    );
+}

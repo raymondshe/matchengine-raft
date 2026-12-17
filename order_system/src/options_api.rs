@@ -21,10 +21,12 @@ use actix_web::web::Query;
 use serde::Deserialize;
 use serde::Serialize;
 
+use matchengine_options_ledger::client::OptionLedgerClient;
 use matchengine_options_ledger::risk::ChainPage;
 use matchengine_options_ledger::risk::ChainRow;
 use matchengine_options_ledger::types::OptionAccountRisk;
 use matchengine_options_ledger::types::OptionContractSpec;
+use matchengine_options_ledger::types::OptionOutcome;
 use matchengine_options_ledger::types::OptionPositionView;
 use matchengine_options_ledger::types::OptionRight;
 use matchengine_options_ledger::types::OrderView;
@@ -41,6 +43,7 @@ use crate::options_flow::OptionsCancelReport;
 use crate::options_flow::ledger_error;
 use crate::options_flow::now_ms;
 use crate::options_flow::option_api_symbol;
+use crate::options_flow::option_error;
 use crate::options_flow::option_group;
 use crate::options_flow::parse_margin_mode;
 use crate::options_flow::parse_side;
@@ -828,6 +831,22 @@ pub async fn orders_handler(app: Data<DemoApp>, query: Query<OrdersQuery>) -> Ht
     );
     match scoped_orders_page(&app, query.user_id, query.open, &filters, before, limit).await {
         Ok((rows, next_before)) => {
+            let meta = if rows.is_empty() {
+                HashMap::new()
+            } else {
+                option_contract_meta_map(&app).await
+            };
+            let rows: Vec<serde_json::Value> = rows
+                .iter()
+                .map(|view| {
+                    let contract = meta.get(&view.order.contract);
+                    order_view_json_with(
+                        view,
+                        contract.map(|(spec, _)| spec),
+                        contract.map_or("", |(_, underlying)| underlying.as_str()),
+                    )
+                })
+                .collect();
             let mut response = HttpResponse::Ok();
             if let Some(next) = next_before {
                 response.insert_header(("X-Options-Next-Before", next.to_string()));
@@ -955,26 +974,215 @@ pub async fn place_handler(
         .json(body)
 }
 
+struct LocatedOptionOrder {
+    client: OptionLedgerClient,
+    view: OrderView,
+    spec: Option<OptionContractSpec>,
+    underlying: String,
+}
+
+fn option_ledger_handles(app: &DemoApp) -> Vec<(String, OptionLedgerClient)> {
+    let mut handles: Vec<(String, OptionLedgerClient)> = Vec::new();
+    for backend in app.targets() {
+        let Some(options) = backend.options() else {
+            continue;
+        };
+        let addr = options.ledger_addr().to_string();
+        if handles.iter().any(|(existing, _)| *existing == addr) {
+            continue;
+        }
+        handles.push((addr, options.client().clone()));
+    }
+    handles
+}
+
+async fn preferred_option_ledger(
+    app: &DemoApp,
+    target: Option<&str>,
+    symbol: Option<&str>,
+) -> Option<String> {
+    if target.is_none() && symbol.is_none() {
+        return None;
+    }
+    options_backend_for(app, target, symbol)
+        .await
+        .ok()
+        .and_then(|backend| {
+            backend
+                .options()
+                .map(|options| options.ledger_addr().to_string())
+        })
+}
+
+async fn resolve_option_underlying(
+    app: &DemoApp,
+    ledger_addr: &str,
+    spec: &OptionContractSpec,
+) -> String {
+    let mut fallback = None;
+    for backend in app.targets() {
+        let Some(options) = backend.options() else {
+            continue;
+        };
+        if options.ledger_addr() != ledger_addr {
+            continue;
+        }
+        let underlying = backend.options_underlying().to_string();
+        if options.contract_id() == spec.contract_id {
+            return underlying;
+        }
+        if fallback.is_none() {
+            fallback = Some(underlying.clone());
+        }
+        if let Ok(other) = options.contract().await
+            && other.underlying_id == spec.underlying_id
+        {
+            return underlying;
+        }
+    }
+    fallback.unwrap_or_default()
+}
+
+async fn find_option_order(
+    app: &DemoApp,
+    order_id: u128,
+    preferred_ledger: Option<&str>,
+) -> Result<Option<LocatedOptionOrder>, ApiError> {
+    let mut handles = option_ledger_handles(app);
+    if handles.is_empty() {
+        return Err(ApiError::not_configured("no options target is configured"));
+    }
+    if let Some(preferred) = preferred_ledger
+        && let Some(index) = handles.iter().position(|(addr, _)| addr == preferred)
+    {
+        let handle = handles.remove(index);
+        handles.insert(0, handle);
+    }
+    for (ledger_addr, client) in handles {
+        let Some(view) = client.order(order_id).await.map_err(ledger_error)? else {
+            continue;
+        };
+        let spec = client
+            .contract(view.order.contract)
+            .await
+            .map_err(ledger_error)?;
+        let underlying = match &spec {
+            Some(spec) => resolve_option_underlying(app, &ledger_addr, spec).await,
+            None => String::new(),
+        };
+        return Ok(Some(LocatedOptionOrder {
+            client,
+            view,
+            spec,
+            underlying,
+        }));
+    }
+    Ok(None)
+}
+
+async fn option_contract_meta_map(app: &DemoApp) -> HashMap<u32, (OptionContractSpec, String)> {
+    let mut rows = HashMap::new();
+    for (ledger_addr, client) in option_ledger_handles(app) {
+        let Ok(specs) = client.contracts().await else {
+            continue;
+        };
+        let mut underlying_by_id = HashMap::new();
+        for backend in app.targets() {
+            let Some(options) = backend.options() else {
+                continue;
+            };
+            if options.ledger_addr() != ledger_addr {
+                continue;
+            }
+            if let Some(spec) = specs
+                .iter()
+                .find(|spec| spec.contract_id == options.contract_id())
+            {
+                underlying_by_id
+                    .entry(spec.underlying_id)
+                    .or_insert_with(|| backend.options_underlying().to_string());
+            }
+        }
+        for spec in specs {
+            let underlying = underlying_by_id
+                .get(&spec.underlying_id)
+                .cloned()
+                .unwrap_or_default();
+            rows.entry(spec.contract_id).or_insert((spec, underlying));
+        }
+    }
+    rows
+}
+
+fn merge_order_contract_metadata(
+    value: &mut serde_json::Value,
+    spec: &OptionContractSpec,
+    underlying: &str,
+) {
+    let symbol = option_api_symbol(underlying, spec);
+    let fields = [
+        ("symbol", serde_json::json!(symbol)),
+        ("contractId", serde_json::json!(spec.contract_id)),
+        ("expiryTs", serde_json::json!(spec.expiry_ts)),
+        ("expiryDate", serde_json::json!(spec.expiry_ts)),
+        ("lastTradeTs", serde_json::json!(spec.last_trade_ts)),
+        ("settlementTs", serde_json::json!(spec.settlement_ts)),
+        ("strike", serde_json::json!(spec.strike)),
+        ("right", serde_json::json!(spec.right.as_str())),
+        (
+            "underlying",
+            serde_json::json!(crate::options_flow::api_underlying(underlying)),
+        ),
+        (
+            "underlyingCode",
+            serde_json::json!(underlying_base(underlying)),
+        ),
+        ("contractStatus", serde_json::json!(spec.status.as_str())),
+    ];
+    if let Some(object) = value.as_object_mut() {
+        for (key, field) in &fields {
+            object.insert((*key).to_string(), field.clone());
+        }
+        if let Some(order) = object
+            .get_mut("order")
+            .and_then(serde_json::Value::as_object_mut)
+        {
+            for (key, field) in fields {
+                order.entry(key.to_string()).or_insert(field);
+            }
+        }
+    }
+}
+
+fn order_view_json_with(
+    view: &OrderView,
+    spec: Option<&OptionContractSpec>,
+    underlying: &str,
+) -> serde_json::Value {
+    let mut value = order_view_json(view);
+    if let Some(spec) = spec {
+        merge_order_contract_metadata(&mut value, spec, underlying);
+    }
+    value
+}
+
+fn order_lookup_json(found: &LocatedOptionOrder) -> serde_json::Value {
+    order_view_json_with(&found.view, found.spec.as_ref(), &found.underlying)
+}
+
 #[get("/options/v1/orders/{order_id}")]
 pub async fn order_handler(
     app: Data<DemoApp>,
     order_id: Path<String>,
     query: Query<TargetQuery>,
 ) -> HttpResponse {
-    let backend =
-        match options_backend_for(&app, query.target.as_deref(), query.symbol.as_deref()).await {
-            Ok(backend) => backend,
-            Err(error) => return api_error(error),
-        };
-    let options = match backend.options_required() {
-        Ok(options) => options,
-        Err(error) => return api_error(error),
-    };
     let Ok(order_id) = order_id.into_inner().parse::<u128>() else {
         return api_error(ApiError::bad_request("invalid options order id"));
     };
-    match options.order(order_id).await {
-        Ok(Some(view)) => HttpResponse::Ok().json(order_view_json(&view)),
+    let preferred =
+        preferred_option_ledger(&app, query.target.as_deref(), query.symbol.as_deref()).await;
+    match find_option_order(&app, order_id, preferred.as_deref()).await {
+        Ok(Some(found)) => HttpResponse::Ok().json(order_lookup_json(&found)),
         Ok(None) => api_error(ApiError::new(
             actix_web::http::StatusCode::NOT_FOUND,
             "options_unknown_order",
@@ -1008,14 +1216,14 @@ fn order_view_json(view: &OrderView) -> serde_json::Value {
 }
 
 pub(crate) async fn wait_for_cancel_settled(
-    options: &crate::options_flow::OptionsEnforcement,
+    client: &OptionLedgerClient,
     order_id: u128,
     wait_ms: u64,
 ) -> Result<Option<OrderView>, ApiError> {
     let deadline = Instant::now() + Duration::from_millis(wait_ms.min(MAX_WAIT_MS));
     let mut last = None;
     loop {
-        if let Some(view) = options.order(order_id).await? {
+        if let Some(view) = client.order(order_id).await.map_err(ledger_error)? {
             let settled = view.order.state.is_terminal()
                 || matches!(
                     view.cancel,
@@ -1034,14 +1242,14 @@ pub(crate) async fn wait_for_cancel_settled(
 }
 
 pub(crate) async fn wait_for_amend_settled(
-    options: &crate::options_flow::OptionsEnforcement,
+    client: &OptionLedgerClient,
     order_id: u128,
     wait_ms: u64,
 ) -> Result<Option<OrderView>, ApiError> {
     let deadline = Instant::now() + Duration::from_millis(wait_ms.min(MAX_WAIT_MS));
     let mut last = None;
     loop {
-        if let Some(view) = options.order(order_id).await? {
+        if let Some(view) = client.order(order_id).await.map_err(ledger_error)? {
             let settled = view.order.state.is_terminal()
                 || view.order.pending_amend.is_none()
                 || matches!(
@@ -1066,23 +1274,37 @@ pub async fn cancel_handler(
     order_id: Path<String>,
     query: Query<TargetQuery>,
 ) -> HttpResponse {
-    let backend =
-        match options_backend_for(&app, query.target.as_deref(), query.symbol.as_deref()).await {
-            Ok(backend) => backend,
-            Err(error) => return api_error(error),
-        };
-    let options = match backend.options_required() {
-        Ok(options) => options,
-        Err(error) => return api_error(error),
-    };
     let Ok(order_id) = order_id.into_inner().parse::<u128>() else {
         return api_error(ApiError::bad_request("invalid options order id"));
     };
-    if let Err(error) = options.cancel_intent(order_id).await {
-        return api_error(error);
+    let preferred =
+        preferred_option_ledger(&app, query.target.as_deref(), query.symbol.as_deref()).await;
+    let found = match find_option_order(&app, order_id, preferred.as_deref()).await {
+        Ok(Some(found)) => found,
+        Ok(None) => {
+            return api_error(ApiError::new(
+                actix_web::http::StatusCode::NOT_FOUND,
+                "options_unknown_order",
+                "unknown options order",
+            ));
+        }
+        Err(error) => return api_error(error),
+    };
+    match found
+        .client
+        .cancel_intent(order_id)
+        .await
+        .map_err(ledger_error)
+    {
+        Ok(response) => {
+            if let OptionOutcome::Rejected { code } = response.outcome {
+                return api_error(option_error(code));
+            }
+        }
+        Err(error) => return api_error(error),
     }
     let wait = query.wait_ms.unwrap_or(0).min(MAX_WAIT_MS);
-    let view = match wait_for_cancel_settled(options, order_id, wait).await {
+    let view = match wait_for_cancel_settled(&found.client, order_id, wait).await {
         Ok(Some(view)) => view,
         Ok(None) => {
             return api_error(ApiError::new(
@@ -1104,8 +1326,9 @@ pub async fn cancel_handler(
             "the engine rejected the cancel; the order remains open",
         ));
     }
+    let payload = order_view_json_with(&view, found.spec.as_ref(), &found.underlying);
     if view.order.state.is_terminal() {
-        HttpResponse::Ok().json(order_view_json(&view))
+        HttpResponse::Ok().json(payload)
     } else if !view.order.cancel_pending
         && view.cancel != Some(matchengine_options_ledger::types::OutboxState::Pending)
     {
@@ -1116,7 +1339,7 @@ pub async fn cancel_handler(
     } else {
         HttpResponse::Accepted()
             .insert_header(("Retry-After", "1"))
-            .json(order_view_json(&view))
+            .json(payload)
     }
 }
 
@@ -1127,26 +1350,37 @@ pub async fn amend_handler(
     query: Query<TargetQuery>,
     ticket: Json<AmendTicket>,
 ) -> HttpResponse {
-    let backend =
-        match options_backend_for(&app, query.target.as_deref(), query.symbol.as_deref()).await {
-            Ok(backend) => backend,
-            Err(error) => return api_error(error),
-        };
-    let options = match backend.options_required() {
-        Ok(options) => options,
-        Err(error) => return api_error(error),
-    };
     let Ok(order_id) = order_id.into_inner().parse::<u128>() else {
         return api_error(ApiError::bad_request("invalid options order id"));
     };
-    if let Err(error) = options
-        .amend_intent(order_id, ticket.price, ticket.volume)
+    let preferred =
+        preferred_option_ledger(&app, query.target.as_deref(), query.symbol.as_deref()).await;
+    let found = match find_option_order(&app, order_id, preferred.as_deref()).await {
+        Ok(Some(found)) => found,
+        Ok(None) => {
+            return api_error(ApiError::new(
+                actix_web::http::StatusCode::NOT_FOUND,
+                "options_unknown_order",
+                "unknown options order",
+            ));
+        }
+        Err(error) => return api_error(error),
+    };
+    match found
+        .client
+        .amend_intent(order_id, ticket.price, ticket.volume, now_ms())
         .await
+        .map_err(ledger_error)
     {
-        return api_error(error);
+        Ok(response) => {
+            if let OptionOutcome::Rejected { code } = response.outcome {
+                return api_error(option_error(code));
+            }
+        }
+        Err(error) => return api_error(error),
     }
     let wait = query.wait_ms.unwrap_or(0).min(MAX_WAIT_MS);
-    let view = match wait_for_amend_settled(options, order_id, wait).await {
+    let view = match wait_for_amend_settled(&found.client, order_id, wait).await {
         Ok(Some(view)) => view,
         Ok(None) => {
             return api_error(ApiError::new(
@@ -1165,12 +1399,13 @@ pub async fn amend_handler(
             "the engine rejected the amend; the previous terms remain",
         ));
     }
+    let payload = order_view_json_with(&view, found.spec.as_ref(), &found.underlying);
     if view.order.pending_amend.is_none() || view.order.state.is_terminal() {
-        HttpResponse::Ok().json(order_view_json(&view))
+        HttpResponse::Ok().json(payload)
     } else {
         HttpResponse::Accepted()
             .insert_header(("Retry-After", "1"))
-            .json(order_view_json(&view))
+            .json(payload)
     }
 }
 

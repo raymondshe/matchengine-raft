@@ -626,7 +626,7 @@ BFF, market data and terminal, and the simulators keep both books moving.
 - one-voter spot, perpetual and options ledgers, with three small voters per engine shard;
 - one NATS-fed market-data service, one order BFF and one terminal, published on loopback ports
   8080/8099/18081 by the ingress-nginx controller plus a managed Docker front door;
-- a live external perp mark (Binance + Bybit + Gate) and QQQ/USD index (Yahoo with a Nasdaq fallback)
+- a live external perp mark (Binance + Bybit + Gate) and QQQ/USD index (Yahoo with a CNBC fallback)
   plus perp funding/liquidation workers;
 - a single-node TDengine history store so the terminal can load historical bars;
 - the manager and operator console, scoped to that namespace.

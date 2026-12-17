@@ -649,6 +649,21 @@ impl PerpLedgerClient {
             .map_err(|error| ClientError::Decode(error.to_string()))
     }
 
+    /// Remaining collateral held by one order hold (`None` when the hold is
+    /// fully consumed or unknown).
+    pub async fn hold_remaining(
+        &self,
+        hold_id: crate::types::HoldId,
+    ) -> Result<Option<Fixed>, ClientError> {
+        let value = self.read_json(&format!("hold:{hold_id}")).await?;
+        if value.is_null() {
+            return Ok(None);
+        }
+        serde_json::from_value(value)
+            .map(Some)
+            .map_err(|error| ClientError::Decode(error.to_string()))
+    }
+
     pub async fn instrument(
         &self,
         instrument: InstrumentId,

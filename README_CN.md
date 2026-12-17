@@ -550,7 +550,7 @@ clearing worker 使用 gRPC；`MATCHENGINE_HTTP_WRITES=0` 可在客户端迁移�
   （10 个 call + 10 个 put，行权价 600-690），以及控制平面根据 `spec.listing` 每日物化的日期；
 - 现货、永续和期权账本各一个投票者，每个引擎 shard 三个小投票者；
 - 一个 NATS 行情服务、一个下单 BFF 和一个交易终端，通过 ingress-nginx 控制器与受管 Docker 前门发布到本机回环端口 8080/8099/18081；
-- 实时外部永续 mark（Binance + Bybit + Gate）和 QQQ/USD 指数（Yahoo，Nasdaq 兜底），以及永续 funding/liquidation worker；
+- 实时外部永续 mark（Binance + Bybit + Gate）和 QQQ/USD 指数（Yahoo，CNBC 兜底），以及永续 funding/liquidation worker；
 - 单节点 TDengine 历史行情存储，终端可以加载历史 K 线；
 - 只管理该命名空间的 manager/operator 控制平面。
 

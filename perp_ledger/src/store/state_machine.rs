@@ -201,6 +201,16 @@ impl PerpStateMachine {
         self.inner.lock().await.state.account_view(user, asset)
     }
 
+    /// Remaining collateral held by one order hold. Exposed as the additive
+    /// `hold:<id>` read key so the BFF can size amend deltas from the live
+    /// reserve after partial fills instead of the un-reduced original hold.
+    pub async fn hold_remaining(
+        &self,
+        hold_id: crate::types::HoldId,
+    ) -> Option<matchengine_raft::order_book::Fixed> {
+        self.inner.lock().await.state.hold_remaining(hold_id)
+    }
+
     pub async fn order_view(&self, order_id: OrderId) -> Option<OrderView> {
         self.inner.lock().await.state.order_view(order_id)
     }

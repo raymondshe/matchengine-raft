@@ -304,6 +304,30 @@ data:
             annotations:
               summary: "An expired option contract has not settled"
               description: "The expiry worker or settlement source is stalled; check options-expiry logs and the settlement quorum."
+          - alert: OptionsPricerDegraded
+            expr: max(options_pricer_degraded) > 0
+            for: 1m
+            labels:
+              severity: warning
+            annotations:
+              summary: "Options pricer is serving a degraded cached snapshot"
+              description: "The index/quote feed is stale or unavailable; risk checkpoints stop and short option quotes reject with stale_risk until a fresh source returns."
+          - alert: OptionsPricerNotReady
+            expr: max(options_pricer_ready) == 0
+            for: 3m
+            labels:
+              severity: warning
+            annotations:
+              summary: "Options pricer cache expired / readiness is failing"
+              description: "The pricer has not produced a fresh snapshot within degradedMaxAgeMs; check the index-feed and source reachability."
+          - alert: OptionsPricerSourceErrors
+            expr: increase(options_pricer_source_errors[5m]) > 0
+            for: 2m
+            labels:
+              severity: warning
+            annotations:
+              summary: "Options pricer source refreshes are failing"
+              description: "Underlying or quote refresh failures increased; inspect /health sourceError on the options-pricer service."
           - alert: LedgerProbeDown
             expr: up{job="ledger-probe"} == 0
             for: 2m

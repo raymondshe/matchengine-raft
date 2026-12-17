@@ -39,6 +39,7 @@ use crate::types::OrderState;
 use crate::types::OrderView;
 use crate::types::OutboxKind;
 use crate::types::OutboxRecord;
+use crate::types::OutboxState;
 use crate::types::TargetId;
 
 const RPC_TIMEOUT: Duration = Duration::from_secs(5);
@@ -494,6 +495,7 @@ impl OptionDispatcher {
         let Some(view) = view else {
             return Ok(None);
         };
+        let amend_outbox = view.amend;
         let intent = view.order;
         match record.kind {
             OutboxKind::Submit => {
@@ -502,18 +504,24 @@ impl OptionDispatcher {
                 }
             }
             OutboxKind::Cancel => {
-                if intent.state.is_terminal()
-                    || !intent.cancel_pending
-                    || intent.pending_amend.is_some()
+                if intent.state.is_terminal() || !intent.cancel_pending {
+                    return Ok(None);
+                }
+                // A cancel queued behind an engine-accepted amend waits for
+                // its sequence binding unless the amend was acknowledged. Once
+                // acked, the cancel can address the amended sequence/terms
+                // even if the ordered `Amended` event never arrives.
+                if intent.pending_amend.is_some()
+                    && !matches!(amend_outbox, Some(OutboxState::Done) | None)
                 {
                     return Ok(None);
                 }
             }
             OutboxKind::Amend => {
-                if intent.state.is_terminal()
-                    || intent.cancel_pending
-                    || intent.pending_amend.is_none()
-                {
+                // A cancel may arrive while the amend write is already in
+                // flight. Let the amend finish first; the next tick can then
+                // dispatch the queued cancel against the acknowledged terms.
+                if intent.state.is_terminal() || intent.pending_amend.is_none() {
                     return Ok(None);
                 }
             }
@@ -754,10 +762,26 @@ fn apply_response(
                 // sequence when the replicated Amended event arrives, after
                 // any fill ordered before it has applied against the old terms.
                 // Close the engine-write outbox record now; otherwise the next
-                // tick re-sends the amend.
-                commands.push(crate::types::OptionCommand::AckAmendDispatch {
-                    order_id: item.intent.id,
-                });
+                // tick re-sends the amend. Record the amended engine sequence
+                // from the engine response when present so a cancel queued
+                // behind this amend can address the new order identity.
+                match response
+                    .events
+                    .iter()
+                    .find(|event| event.kind == MatchEventKind::Amended)
+                {
+                    Some(event) => {
+                        commands.push(crate::types::OptionCommand::AckAmendDispatchAt {
+                            order_id: item.intent.id,
+                            engine_sequence: event.order_sequence,
+                        });
+                    }
+                    None => {
+                        commands.push(crate::types::OptionCommand::AckAmendDispatch {
+                            order_id: item.intent.id,
+                        });
+                    }
+                }
                 applied.amended = 1;
             }
         }
@@ -782,7 +806,9 @@ fn batch_request(intent: &OrderIntent, kind: OutboxKind) -> Option<MatchEngineRe
             let mut order = intent.engine_order;
             order.owner_id = Some(intent.user);
             order.sequence = intent.engine_sequence.unwrap_or(0);
-            order.price = intent.price;
+            order.price = intent
+                .pending_amend
+                .map_or(intent.price, |pending| pending.new_price);
             Some(MatchEngineRequest::Cancel {
                 order,
                 client_request_id: Some(format!(
@@ -860,6 +886,7 @@ fn terminal_without_fill(response: &MatchEngineResponse, sequence: u64) -> Optio
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::types::OptionCommand;
     use matchengine_raft::match_result::MatchEvent;
     use matchengine_raft::order_book::Fixed;
     use matchengine_raft::order_book::Order;
@@ -885,5 +912,240 @@ mod tests {
     #[test]
     fn other_rejections_are_not_order_not_found() {
         assert!(!cancel_order_missing(&rejected(RejectReason::InvalidOrder)));
+    }
+
+    fn test_spec() -> crate::types::OptionContractSpec {
+        crate::types::OptionContractSpec {
+            contract_id: 1,
+            target: 1,
+            symbol_id: 1,
+            underlying_id: crate::types::asset_id("QQQ"),
+            contract_multiplier: Fixed::from_units(100),
+            quote_asset: crate::types::asset_id("USD"),
+            settlement_asset: crate::types::asset_id("USD"),
+            premium_asset: crate::types::asset_id("USD"),
+            expiry_ts: 2_000,
+            last_trade_ts: 1_500,
+            settlement_ts: 3_000,
+            strike: Fixed::from_units(500),
+            right: crate::types::OptionRight::Call,
+            exercise_style: crate::types::ExerciseStyle::European,
+            settlement_style: crate::types::SettlementStyle::Cash,
+            price_tick: Fixed::from_units(1),
+            qty_step: Fixed::from_units(1),
+            min_order: Fixed::from_units(1),
+            max_order: Fixed::from_units(1_000),
+            max_position: Fixed::from_units(1_000),
+            max_exercise: Fixed::from_units(1_000),
+            status: crate::types::ContractStatus::Trading,
+            auto_exercise: true,
+            price_band_bps: 500,
+            max_leverage: 5,
+            margin_tiers: Vec::new(),
+            maker_fee_rate: Fixed::ZERO,
+            taker_fee_rate: Fixed::ZERO,
+            exercise_fee_rate: Fixed::ZERO,
+            settlement_fee_rate: Fixed::ZERO,
+            insurance_pool: 1,
+        }
+    }
+
+    fn test_view(
+        amend: Option<crate::types::OutboxState>,
+        pending_amend: Option<crate::types::PendingAmend>,
+        engine_sequence: u64,
+        cancel_pending: bool,
+    ) -> OrderView {
+        let mut engine_order = Order::new(
+            OrderSide::Buy,
+            Fixed::from_units(100),
+            Fixed::from_units(2),
+            0,
+        );
+        engine_order.symbol_id = 1;
+        OrderView {
+            order: OrderIntent {
+                id: 9,
+                client_key: 9,
+                user: 7,
+                contract: 1,
+                side: crate::types::OrderSide::Buy,
+                price: Fixed::from_units(100),
+                volume: Fixed::from_units(2),
+                filled_volume: Fixed::ZERO,
+                reduce_only: false,
+                margin_mode: crate::types::MarginMode::Standard,
+                requested_leverage: 5,
+                risk_epoch: 0,
+                im_per_contract: Fixed::ZERO,
+                mm_per_contract: Fixed::ZERO,
+                max_initial_margin: Fixed::ZERO,
+                hold_id: 9,
+                hold_asset: crate::types::asset_id("USD"),
+                hold_amount: Fixed::from_units(20_000),
+                state: OrderState::Open,
+                cancel_pending,
+                pending_amend,
+                engine_id: Some(1),
+                engine_sequence: Some(engine_sequence),
+                engine_order,
+                created_seq: 1,
+                updated_seq: 2,
+            },
+            submit: crate::types::OutboxState::Done,
+            cancel: Some(crate::types::OutboxState::Pending),
+            amend,
+            client_order_id: None,
+        }
+    }
+
+    fn test_dispatcher() -> OptionDispatcher {
+        let ledger = OptionLedgerClient::connect_lazy_uri("127.0.0.1:1").unwrap();
+        OptionDispatcher::new(ledger, HashMap::new(), 128, Duration::from_millis(10)).unwrap()
+    }
+
+    #[tokio::test]
+    async fn cancel_dispatches_after_amend_ack_using_pending_terms() {
+        let pending = crate::types::PendingAmend {
+            new_price: Fixed::from_units(98),
+            new_volume: Fixed::from_units(1),
+            target_hold: Fixed::from_units(9_800),
+            previous_price: Fixed::from_units(100),
+            previous_volume: Fixed::from_units(2),
+            previous_hold: Fixed::from_units(20_000),
+            delta_hold: Fixed::ZERO,
+        };
+        let view = test_view(
+            Some(crate::types::OutboxState::Done),
+            Some(pending),
+            2,
+            true,
+        );
+        let record = OutboxRecord {
+            order_id: 9,
+            kind: OutboxKind::Cancel,
+            state: crate::types::OutboxState::Pending,
+            attempts: 1,
+            seq: 3,
+        };
+        let dispatcher = test_dispatcher();
+        let mut specs = HashMap::from([(1, test_spec())]);
+        let prepared = dispatcher
+            .prepare(record, Some(view), &mut specs)
+            .await
+            .unwrap()
+            .expect("an acknowledged pending amend must not block the queued cancel");
+        match prepared.request {
+            MatchEngineRequest::Cancel { order, .. } => {
+                assert_eq!(order.sequence, 2);
+                assert_eq!(order.price, Fixed::from_units(98));
+            }
+            other => panic!("expected cancel request, got {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn amend_dispatches_while_cancel_is_queued() {
+        let pending = crate::types::PendingAmend {
+            new_price: Fixed::from_units(98),
+            new_volume: Fixed::from_units(1),
+            target_hold: Fixed::from_units(9_800),
+            previous_price: Fixed::from_units(100),
+            previous_volume: Fixed::from_units(2),
+            previous_hold: Fixed::from_units(20_000),
+            delta_hold: Fixed::ZERO,
+        };
+        let view = test_view(
+            Some(crate::types::OutboxState::Pending),
+            Some(pending),
+            1,
+            true,
+        );
+        let record = OutboxRecord {
+            order_id: 9,
+            kind: OutboxKind::Amend,
+            state: crate::types::OutboxState::Pending,
+            attempts: 1,
+            seq: 2,
+        };
+        let dispatcher = test_dispatcher();
+        let mut specs = HashMap::from([(1, test_spec())]);
+        let prepared = dispatcher
+            .prepare(record, Some(view), &mut specs)
+            .await
+            .unwrap()
+            .expect("an in-flight amend must finish before the queued cancel");
+        match prepared.request {
+            MatchEngineRequest::Amend { price, volume, .. } => {
+                assert_eq!(price, Some(Fixed::from_units(98)));
+                assert_eq!(volume, Some(Fixed::from_units(1)));
+            }
+            other => panic!("expected amend request, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn amend_response_records_the_new_engine_sequence() {
+        let pending = crate::types::PendingAmend {
+            new_price: Fixed::from_units(98),
+            new_volume: Fixed::from_units(1),
+            target_hold: Fixed::from_units(9_800),
+            previous_price: Fixed::from_units(100),
+            previous_volume: Fixed::from_units(2),
+            previous_hold: Fixed::from_units(20_000),
+            delta_hold: Fixed::ZERO,
+        };
+        let view = test_view(
+            Some(crate::types::OutboxState::Pending),
+            Some(pending),
+            1,
+            false,
+        );
+        let prepared = Prepared {
+            record: OutboxRecord {
+                order_id: 9,
+                kind: OutboxKind::Amend,
+                state: crate::types::OutboxState::Pending,
+                attempts: 1,
+                seq: 2,
+            },
+            intent: view.order,
+            target: 1,
+            request: MatchEngineRequest::Place {
+                order: Order::new(
+                    OrderSide::Buy,
+                    Fixed::from_units(98),
+                    Fixed::from_units(1),
+                    2,
+                ),
+                client_order_id: None,
+            },
+        };
+        let mut amended = Order::new(
+            OrderSide::Buy,
+            Fixed::from_units(98),
+            Fixed::from_units(1),
+            2,
+        );
+        amended.symbol_id = 1;
+        let amendment = matchengine_raft::order_book::Amendment {
+            market_seq: 2,
+            order: amended,
+            previous_sequence: 1,
+            previous_price: Fixed::from_units(100),
+            previous_volume: Fixed::from_units(2),
+        };
+        let event = MatchEvent::for_amended(1, 0, &amendment);
+        let response = MatchEngineResponse::applied(2, &[event]);
+        let mut commands = Vec::new();
+        let applied = apply_response(&prepared, &response, 1, &mut commands);
+        assert_eq!(applied.amended, 1);
+        assert!(matches!(
+            commands.as_slice(),
+            [OptionCommand::AckAmendDispatchAt {
+                order_id: 9,
+                engine_sequence: 2
+            }]
+        ));
     }
 }

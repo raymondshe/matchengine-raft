@@ -158,13 +158,17 @@ signed position + premium/margin accounting
 - **Outbox:** `PlaceOptionIntent` / `CancelOptionIntent` / `AmendOptionIntent` append a pending
   outbox record in the same replicated entry as the collateral/position mutation. `ClaimOutbox`
   takes a replicated lease (1–300 s), the dispatcher writes the engine, then `BindOptionOrder`
-  seals a placement's engine sequence. An accepted amend only appends `AckAmendDispatch`; the
-  dispatcher does not reprice or bind it, so the ingestor applies the ordered engine events (an
-  earlier fill against the old terms and sequence, then the `Amended` event confirms the new open
-  volume and binds the new sequence). A cancel while an amend may have been dispatched waits for
-  the `Amended` event to clear the pending terms before dispatching the cancel against the new
-  identity; an unclaimed amend is rejected first. A full fill retires a pending cancel/amend;
-  cancels and binds are idempotent under deterministic client keys.
+  seals a placement's engine sequence. An accepted amend appends `AckAmendDispatch`, or the
+  additive `AckAmendDispatchAt { order_id, engine_sequence }` carrying the new sequence from the
+  engine's `Amended` response (appended last so existing postcard variant indices stay stable);
+  the dispatcher does not reprice or bind terms, so the ingestor applies the ordered engine events
+  (an earlier fill against the old terms and sequence, then the `Amended` event confirms the new
+  open volume and binds the new sequence). An unclaimed amend is rejected first; once acked, a
+  cancel can address the amended sequence and pending terms directly even if the `Amended` event
+  is lost, while an in-flight amend is dispatched before the queued cancel. A full fill retires a
+  pending cancel/amend; cancels and binds are idempotent under deterministic client keys. The
+  expiry worker force-expires working orders after a 30 s cancel grace when the target/engine is
+  gone, finalizing holds and outboxes before settlement.
 - **Fills:** one engine fill event per taker is applied atomically for both sides. The ledger moves
   premium from the buyer's hold to the seller, books fees, updates signed positions and releases or
   keeps margin. Dedupe is by `(target, log_index, ordinal)` with a bounded seen-fill ring. Amend
@@ -464,8 +468,9 @@ From `options_ledger/`:
   - `options_pipeline.rs`: a real match engine, dispatcher and ingestor turn option intents into
     positions, amend through the engine (the ingestor confirms and binds the `Amended` sequence),
     release holds on cancel, and settle at expiry; a post-only engine rejection reaches
-    `RejectOptionOrder` and releases its hold, a superseded amend is idempotent after a fill, and
-    an expired ingestor cursor moves the target close-only.
+    `RejectOptionOrder` and releases its hold, a superseded amend is idempotent after a fill, an
+    expired ingestor cursor moves the target close-only, and a cancel after an acknowledged amend
+    still retires the amended engine order when no ingestor applies the `Amended` event.
   - `options_ha.rs`: three-voter leader kill and one-to-three voter growth with the leader-aware
     client, replicated claims and `SubmitBatch`, a real pending-outbox claim after failover, a
     late learner installing the purged-log snapshot, quorum-loss fail-closed writes, and an

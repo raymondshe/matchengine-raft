@@ -12,7 +12,7 @@
 # engine shard, one NATS-fed market-data service, one BFF and one terminal.
 # A single-node TDengine stores historical bars; there is no Prometheus, Grafana or
 # Loki. The perp mark and QQQ index use live external sources (Binance/Bybit/Gate
-# and Yahoo/Nasdaq); live prices need outbound network access.
+# and Yahoo/CNBC); live prices need outbound network access.
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"

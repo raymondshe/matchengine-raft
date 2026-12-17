@@ -179,6 +179,7 @@ async fn main() -> anyhow::Result<()> {
                         Ok(stats) => {
                             let changed = last_phase.get(&contract) != Some(&stats.phase);
                             let progressed = stats.open_orders_cancelled > 0
+                                || stats.open_orders_expired > 0
                                 || stats.pages_settled > 0
                                 || changed;
                             if changed {

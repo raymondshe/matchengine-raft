@@ -1048,6 +1048,10 @@ impl PerpState {
             .map_or(Fixed::ZERO, |buckets| buckets.held)
     }
 
+    pub fn hold_remaining(&self, hold_id: crate::types::HoldId) -> Option<Fixed> {
+        self.holds.get(&hold_id).map(|hold| hold.remaining)
+    }
+
     pub fn instrument(&self, instrument: InstrumentId) -> Option<InstrumentSpec> {
         self.instruments.get(&instrument).cloned()
     }

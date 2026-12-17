@@ -88,6 +88,53 @@ pub(crate) fn validate_order_shape(spec: &InstrumentSpec, order: &Order) -> Resu
 /// risk-increasing placement so an unhealthy or stale index halts new risk and
 /// a limit price outside the instrument's band is rejected with `400` before
 /// any ledger or engine write.
+/// Size the amended remaining hold from the live reserve when available.
+/// The ledger still validates the initial-margin floor. Returns `None` on
+/// overflow or invalid leverage/price terms.
+pub(crate) fn amended_hold_amount(
+    spec: &InstrumentSpec,
+    intent: &OrderIntent,
+    new_price: Fixed,
+    new_open_volume: Fixed,
+    remaining_hold: Option<Fixed>,
+) -> Option<Fixed> {
+    let new_notional = new_price.checked_mul(new_open_volume)?;
+    let new_required = spec.initial_margin(new_notional, intent.leverage)?;
+    let current_open = intent.open_volume();
+    let current_required = intent
+        .price
+        .checked_mul(current_open)
+        .and_then(|notional| spec.initial_margin(notional, intent.leverage));
+    let scale = match (remaining_hold, current_required) {
+        (Some(remaining), Some(required)) if remaining > Fixed::ZERO && required > Fixed::ZERO => {
+            remaining.checked_div(required)?
+        }
+        _ => {
+            // An older voter without the `hold` read, or a fully consumed
+            // hold: recompute the placement reserve directly from the order's
+            // fee rate instead of scaling the original hold by a smaller open
+            // volume.
+            let order = &intent.engine_order;
+            let can_rest = order.live == matchengine_raft::order_book::OrderType::Limit
+                && !order.is_stop()
+                && !order.tif.is_immediate();
+            let fee_rate = if can_rest {
+                order
+                    .maker_fee_rate
+                    .max(order.taker_fee_rate)
+                    .max(Fixed::ZERO)
+            } else {
+                order.taker_fee_rate.max(Fixed::ZERO)
+            };
+            let new_fee = new_notional.checked_mul(fee_rate)?;
+            let fallback = new_required.saturating_add(new_fee);
+            return Some(fallback.max(new_required).max(Fixed::from_units(1)));
+        }
+    };
+    let new_hold = new_required.checked_mul(scale)?;
+    Some(new_hold.max(new_required).max(Fixed::from_units(1)))
+}
+
 pub struct MarkClient {
     base: String,
     http: reqwest::Client,
@@ -503,6 +550,13 @@ impl PerpEnforcement {
     /// Preserve the existing fee/price-improvement reserve ratio when sizing
     /// the amended hold. The ledger still validates the required initial
     /// margin.
+    ///
+    /// The ratio is taken from the live remaining hold, not `OrderIntent`'s
+    /// original `hold_amount`: partial fills consume `holds[hold_id]`, while
+    /// `order.hold_amount` keeps the full original reserve until a later
+    /// confirmation. Dividing that stale amount by the now-smaller open
+    /// volume inflated every amend after a partial fill and duplicated locked
+    /// collateral under requote storms.
     pub async fn amended_hold(
         &self,
         intent: &OrderIntent,
@@ -513,23 +567,18 @@ impl PerpEnforcement {
             .instrument()
             .await?
             .ok_or_else(|| ApiError::bad_request("perp instrument is not configured"))?;
-        let current_notional = intent.price * intent.open_volume();
-        let new_notional = new_price * new_open_volume;
-        let current_required = spec
-            .initial_margin(current_notional, intent.leverage)
-            .ok_or_else(|| ApiError::bad_request("invalid current perp margin terms"))?;
-        let new_required = spec
-            .initial_margin(new_notional, intent.leverage)
-            .ok_or_else(|| ApiError::bad_request("invalid amended perp margin terms"))?;
-        let scale = if current_required > Fixed::ZERO {
-            intent
-                .hold_amount
-                .checked_div(current_required)
-                .unwrap_or(Fixed::from_units(1))
-        } else {
-            Fixed::from_units(1)
+        let remaining_hold = match self.client.hold_remaining(intent.hold_id).await {
+            Ok(remaining) => remaining,
+            Err(PerpClientError::Status(status))
+                if status.code() == tonic::Code::InvalidArgument =>
+            {
+                // An older voter does not expose the additive `hold` key.
+                None
+            }
+            Err(error) => return Err(perp_client_error(error)),
         };
-        Ok((new_required * scale).max(Fixed::from_units(1)))
+        amended_hold_amount(&spec, intent, new_price, new_open_volume, remaining_hold)
+            .ok_or_else(|| ApiError::bad_request("invalid amended perp margin terms"))
     }
 
     pub async fn cancel_order(&self, order_id: u128) -> Result<(), ApiError> {
@@ -1101,6 +1150,112 @@ mod tests {
         perp.guard_order(&spec(), &order(Fixed::from_units(100)), false)
             .await
             .unwrap();
+    }
+
+    fn intent(
+        price: Fixed,
+        volume: Fixed,
+        filled_volume: Fixed,
+        leverage: u32,
+        hold_amount: Fixed,
+        maker_fee_rate: Fixed,
+        taker_fee_rate: Fixed,
+    ) -> OrderIntent {
+        let mut engine_order = Order::new(OrderSide::Buy, price, volume, 0);
+        engine_order.symbol_id = 1;
+        engine_order.maker_fee_rate = maker_fee_rate;
+        engine_order.taker_fee_rate = taker_fee_rate;
+        OrderIntent {
+            id: 1,
+            client_key: 1,
+            user: 7,
+            instrument: 1,
+            side: matchengine_perp_ledger::types::OrderSide::Buy,
+            price,
+            volume,
+            filled_volume,
+            reduce_only: false,
+            leverage,
+            hold_id: 1,
+            hold_asset: 4,
+            hold_amount,
+            state: OrderState::PartiallyFilled,
+            cancel_pending: false,
+            pending_amend: None,
+            engine_id: Some(1),
+            engine_sequence: Some(1),
+            cell: 0,
+            decision_id: None,
+            engine_order,
+            created_seq: 1,
+            updated_seq: 2,
+        }
+    }
+
+    #[test]
+    fn partial_fill_amend_uses_remaining_hold_and_does_not_inflate_collateral() {
+        let spec = spec();
+        let price = Fixed::from_units(100);
+        let leverage = 10;
+        // 10 @ 100 held 100 margin + 1 fee. Four contracts filled at the
+        // order price consumed 40 margin + 0.4 fee, leaving 60.6 on the hold.
+        let order = intent(
+            price,
+            Fixed::from_units(10),
+            Fixed::from_units(4),
+            leverage,
+            Fixed::from_units(101),
+            Fixed::from_units(1) / Fixed::from_units(1_000),
+            Fixed::from_units(1) / Fixed::from_units(1_000),
+        );
+        assert_eq!(order.open_volume(), Fixed::from_units(6));
+        let new_open = Fixed::from_units(8);
+        let hold = amended_hold_amount(
+            &spec,
+            &order,
+            price,
+            new_open,
+            Some(Fixed::from_units(606) / Fixed::from_units(10)),
+        )
+        .unwrap();
+        // 8 @ 100 requires 80 margin; preserving the 1% fee ratio gives 80.8,
+        // not the 134.67 produced by scaling the stale original hold by the
+        // smaller remaining open volume.
+        assert_eq!(hold, Fixed::from_units(808) / Fixed::from_units(10));
+
+        // Once that amend is confirmed, another partial fill followed by a
+        // reduction amend keeps the same ratio without compounding.
+        let mut after = order;
+        after.volume = Fixed::from_units(12);
+        after.filled_volume = Fixed::from_units(6);
+        after.hold_amount = hold;
+        let reduced = amended_hold_amount(
+            &spec,
+            &after,
+            price,
+            Fixed::from_units(6),
+            Some(Fixed::from_units(606) / Fixed::from_units(10)),
+        )
+        .unwrap();
+        assert_eq!(reduced, Fixed::from_units(606) / Fixed::from_units(10));
+    }
+
+    #[test]
+    fn amend_hold_falls_back_to_fee_inclusive_terms_without_hold_read() {
+        let spec = spec();
+        let price = Fixed::from_units(100);
+        let order = intent(
+            price,
+            Fixed::from_units(10),
+            Fixed::from_units(4),
+            10,
+            Fixed::from_units(101),
+            Fixed::from_units(1) / Fixed::from_units(1_000),
+            Fixed::from_units(1) / Fixed::from_units(1_000),
+        );
+        let hold = amended_hold_amount(&spec, &order, price, Fixed::from_units(8), None).unwrap();
+        // New margin 80 + 0.8 fee, never the inflated stale-hold ratio.
+        assert_eq!(hold, Fixed::from_units(808) / Fixed::from_units(10));
     }
 
     #[test]

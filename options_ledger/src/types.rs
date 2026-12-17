@@ -1334,6 +1334,15 @@ pub enum OptionCommand {
     RejectCancelIntent {
         order_id: OrderId,
     },
+    /// The dispatcher accepted an engine amend and observed its `Amended`
+    /// response event. Records the new engine sequence before the ordered
+    /// event page is ingested so a cancel queued behind a pending amend can
+    /// address the amended order even if the confirmation event is lost.
+    /// Appended last so existing postcard variant indices stay stable.
+    AckAmendDispatchAt {
+        order_id: OrderId,
+        engine_sequence: u64,
+    },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -1801,6 +1810,10 @@ impl std::fmt::Display for OptionCommand {
             Self::ConfirmAmend { order_id } => write!(f, "confirm_amend({order_id})"),
             Self::RejectAmend { order_id } => write!(f, "reject_amend({order_id})"),
             Self::AckAmendDispatch { order_id } => write!(f, "ack_amend_dispatch({order_id})"),
+            Self::AckAmendDispatchAt {
+                order_id,
+                engine_sequence,
+            } => write!(f, "ack_amend_dispatch_at({order_id},{engine_sequence})"),
             Self::RejectCancelIntent { order_id } => write!(f, "reject_cancel_intent({order_id})"),
             Self::CancelOptionOrder { order_id } => write!(f, "cancel_option_order({order_id})"),
             Self::ExpireOptionOrder { order_id } => write!(f, "expire_option({order_id})"),

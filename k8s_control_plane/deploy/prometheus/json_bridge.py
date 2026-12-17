@@ -109,6 +109,20 @@ def discover():
                         f"http://{name}.{NS}.svc.cluster.local:{p['port']}/metrics",
                         "marketdata", labels,
                     ))
+        elif svc["metadata"].get("labels", {}).get("app.kubernetes.io/name") == "match-options-pricer":
+            # The options pricer serves its chain/mark/source health as JSON
+            # on /metrics; flatten it under options_pricer_* for alerts.
+            http_port = next((p["port"] for p in ports if p.get("name") in ("http", "metrics")), 0)
+            if http_port:
+                labels = {
+                    "cell": svc["metadata"].get("labels", {}).get("matching.io/cell", NS),
+                    "service": name,
+                    "pod": pod_for(svc, http_port),
+                }
+                targets.append((
+                    f"http://{name}.{NS}.svc.cluster.local:{http_port}/metrics",
+                    "options_pricer", labels,
+                ))
     return targets
 
 

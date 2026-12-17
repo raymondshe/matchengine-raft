@@ -1737,6 +1737,7 @@ impl OptionState {
             | OptionCommand::ConfirmAmend { order_id }
             | OptionCommand::RejectAmend { order_id }
             | OptionCommand::RejectCancelIntent { order_id }
+            | OptionCommand::AckAmendDispatchAt { order_id, .. }
             | OptionCommand::CancelOptionOrder { order_id }
             | OptionCommand::ExpireOptionOrder { order_id } => {
                 self.order_user_event(*order_id, OptionUserEventKind::OrderChanged, None);
@@ -1934,6 +1935,10 @@ impl OptionState {
             OptionCommand::ConfirmAmend { order_id } => self.confirm_amend(*order_id, seq),
             OptionCommand::RejectAmend { order_id } => self.reject_amend(*order_id, seq),
             OptionCommand::AckAmendDispatch { order_id } => self.ack_amend_dispatch(*order_id),
+            OptionCommand::AckAmendDispatchAt {
+                order_id,
+                engine_sequence,
+            } => self.ack_amend_dispatch_at(*order_id, *engine_sequence),
             OptionCommand::RejectCancelIntent { order_id } => {
                 self.reject_cancel_intent(*order_id, seq)
             }
@@ -3174,6 +3179,45 @@ impl OptionState {
         self.order_outcome(order_id)
     }
 
+    fn ack_amend_dispatch_at(
+        &mut self,
+        order_id: OrderId,
+        engine_sequence: u64,
+    ) -> Result<OptionOutcome, OptionErrorCode> {
+        let order = self
+            .orders
+            .get(&order_id)
+            .copied()
+            .ok_or(OptionErrorCode::UnknownOrder)?;
+        if order.pending_amend.is_some()
+            && !order.state.is_terminal()
+            && order.engine_sequence != Some(engine_sequence)
+        {
+            let target = self
+                .contracts
+                .get(&order.contract)
+                .ok_or(OptionErrorCode::UnknownContract)?
+                .target;
+            if self
+                .sequence_orders
+                .get(&(target, engine_sequence))
+                .is_some_and(|existing| *existing != order_id)
+            {
+                return Err(OptionErrorCode::UnknownSequence);
+            }
+            // Keep the old sequence binding resolvable until the ordered
+            // `Amended` event removes it, so a fill ordered before the amend
+            // still applies to this order.
+            self.sequence_orders
+                .insert((target, engine_sequence), order_id);
+            if let Some(stored) = self.orders.get_mut(&order_id) {
+                stored.engine_sequence = Some(engine_sequence);
+            }
+        }
+        self.mark_outbox(order_id, OutboxKind::Amend, OutboxState::Done);
+        self.order_outcome(order_id)
+    }
+
     fn confirm_amend(
         &mut self,
         order_id: OrderId,
@@ -3609,10 +3653,15 @@ impl OptionState {
         let Some(mut order) = self.orders.get(&order_id).copied() else {
             return Ok(false);
         };
-        if let Some(previous) = order.engine_sequence
-            && previous != event.order_sequence
+        for previous in [event.previous_sequence, order.engine_sequence]
+            .into_iter()
+            .flatten()
         {
-            self.sequence_orders.remove(&(target, previous));
+            if previous != event.order_sequence
+                && self.sequence_orders.get(&(target, previous)) == Some(&order_id)
+            {
+                self.sequence_orders.remove(&(target, previous));
+            }
         }
         self.sequence_orders
             .insert((target, event.order_sequence), order_id);
@@ -6779,6 +6828,130 @@ mod tests {
             state.outbox.get(&(50, OutboxKind::Cancel)).map(|r| r.state),
             Some(OutboxState::Dead)
         );
+        state.validate().unwrap();
+    }
+
+    #[test]
+    fn ack_amend_dispatch_at_binds_new_sequence_and_supersedes_pending_amend() {
+        let usd = asset_id("USD");
+        let qqq = asset_id("QQQ");
+        let mut state = OptionState::default();
+        let mut spec = fee_spec(usd, qqq);
+        spec.taker_fee_rate = Fixed::ZERO;
+        state.contracts.insert(1, spec);
+        state.apply(&OptionCommand::CreditCollateral {
+            transfer_id: 1,
+            user: 7,
+            asset: usd,
+            amount: Fixed::from_units(200_000),
+        });
+        state.apply(&OptionCommand::PlaceOptionIntent {
+            order_id: 41,
+            client_key: 41,
+            user: 7,
+            contract: 1,
+            side: OrderSide::Buy,
+            price: Fixed::from_units(100),
+            volume: Fixed::from_units(2),
+            margin_mode: MarginMode::Standard,
+            requested_leverage: 5,
+            expected_risk_epoch: 0,
+            max_initial_margin: Fixed::ZERO,
+            reduce_only: false,
+            hold_id: 141,
+            now_ms: 1_000,
+            engine_order: option_engine_order(OrderSide::Buy, 100, 2),
+        });
+        state.apply(&OptionCommand::BindOptionOrder {
+            order_id: 41,
+            engine_id: 1,
+            engine_sequence: 1,
+        });
+        assert!(
+            state
+                .apply(&OptionCommand::AmendOptionIntent {
+                    order_id: 41,
+                    new_price: Fixed::from_units(98),
+                    new_volume: Fixed::from_units(1),
+                    now_ms: 1_000,
+                })
+                .is_ok()
+        );
+        assert!(matches!(
+            state
+                .apply(&OptionCommand::AckAmendDispatchAt {
+                    order_id: 41,
+                    engine_sequence: 2,
+                })
+                .outcome,
+            OptionOutcome::Intent { .. }
+        ));
+        let order = state.orders.get(&41).unwrap();
+        assert!(order.pending_amend.is_some());
+        assert_eq!(order.price, Fixed::from_units(100));
+        assert_eq!(order.engine_sequence, Some(2));
+        // Both the old (for fills ordered before the amend) and new sequence
+        // resolve to the order until the `Amended` event confirms the terms.
+        assert_eq!(state.order_by_sequence(1, 1).unwrap().order.id, 41);
+        assert_eq!(state.order_by_sequence(1, 2).unwrap().order.id, 41);
+
+        let cancel = state.apply(&OptionCommand::CancelOptionIntent { order_id: 41 });
+        assert!(matches!(cancel.outcome, OptionOutcome::Intent { .. }));
+        let order = state.orders.get(&41).unwrap();
+        assert!(order.cancel_pending);
+        assert!(order.pending_amend.is_some());
+        assert_eq!(order.engine_sequence, Some(2));
+
+        // If the ordered event arrives it confirms the amended terms and
+        // retires the superseded old sequence while the cancel stays queued.
+        let response = state.apply(&OptionCommand::ApplyOptionEvents {
+            target: 1,
+            engine_id: 1,
+            events: std::sync::Arc::new(vec![OptionEvent {
+                event_id: EventId {
+                    log_index: 2,
+                    ordinal: 0,
+                },
+                kind: OptionEventKind::Amended,
+                order_sequence: 2,
+                counterparty_sequence: None,
+                previous_sequence: Some(1),
+                side: OrderSide::Buy,
+                price: Fixed::from_units(98),
+                volume: Fixed::from_units(1),
+                notional: Fixed::ZERO,
+                taker_fee: Fixed::ZERO,
+                maker_fee: Fixed::ZERO,
+            }]),
+        });
+        assert!(matches!(
+            response.outcome,
+            OptionOutcome::Ingested { applied: 1, .. }
+        ));
+        let order = state.orders.get(&41).unwrap();
+        assert_eq!(order.price, Fixed::from_units(98));
+        assert_eq!(order.volume, Fixed::from_units(1));
+        assert!(order.pending_amend.is_none());
+        assert!(order.cancel_pending);
+        assert!(state.order_by_sequence(1, 1).is_none());
+        assert_eq!(state.order_by_sequence(1, 2).unwrap().order.id, 41);
+        // A cancel response can now terminate the order and retire outboxes.
+        assert!(matches!(
+            state
+                .apply(&OptionCommand::CancelOptionOrder { order_id: 41 })
+                .outcome,
+            OptionOutcome::Intent { .. }
+        ));
+        assert_eq!(state.orders.get(&41).unwrap().state, OrderState::Cancelled);
+        assert_eq!(
+            state.outbox.get(&(41, OutboxKind::Cancel)).map(|r| r.state),
+            Some(OutboxState::Done)
+        );
+        assert_eq!(
+            state.outbox.get(&(41, OutboxKind::Amend)).map(|r| r.state),
+            Some(OutboxState::Done)
+        );
+        assert_eq!(state.held(7, usd), Fixed::ZERO);
         state.validate().unwrap();
     }
 

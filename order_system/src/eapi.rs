@@ -2092,7 +2092,7 @@ pub async fn cancel_order(
         .and_then(|value| value.parse::<u64>().ok())
         .unwrap_or(1_000)
         .min(crate::state::MAX_ORDER_WAIT_MS);
-    let view = match wait_for_cancel_settled(options, order_id, wait).await {
+    let view = match wait_for_cancel_settled(options.client(), order_id, wait).await {
         Ok(Some(view)) => view,
         Ok(None) => return eapi_error(EapiError::bad(-2013, "Order does not exist."), used),
         Err(error) => return eapi_error(EapiError::from_api(error), used),

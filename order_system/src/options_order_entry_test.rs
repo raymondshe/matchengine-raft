@@ -933,6 +933,40 @@ async fn options_bff_native_and_binance_surfaces_round_trip() {
     )
     .await;
     assert_eq!(actix_web::http::StatusCode::OK, response.status());
+    let order_body: serde_json::Value = actix_web::test::read_body_json(response).await;
+    assert_eq!("QQQ-270115-500-C", order_body["symbol"]);
+    assert_eq!("QQQ-270115-500-C", order_body["order"]["symbol"]);
+    assert_eq!(1_800_000_000_000u64, order_body["expiryTs"]);
+    assert_eq!("trading", order_body["contractStatus"]);
+
+    // A stale/removed symbol on the query must not hide an order that exists
+    // on the shared options ledger; the response carries its own historical
+    // symbol/expiry metadata.
+    let response = actix_web::test::call_service(
+        &app,
+        actix_web::test::TestRequest::get()
+            .uri(&format!(
+                "/options/v1/orders/{buy_id}?symbol=QQQ-261216-680-P"
+            ))
+            .to_request(),
+    )
+    .await;
+    assert_eq!(actix_web::http::StatusCode::OK, response.status());
+    let stale_symbol_body: serde_json::Value = actix_web::test::read_body_json(response).await;
+    assert_eq!("QQQ-270115-500-C", stale_symbol_body["symbol"]);
+    assert_eq!("QQQ-270115-500-C", stale_symbol_body["order"]["symbol"]);
+
+    let response = actix_web::test::call_service(
+        &app,
+        actix_web::test::TestRequest::get()
+            .uri("/options/v1/orders?target=qqq-options&user_id=7&open=false&limit=20")
+            .to_request(),
+    )
+    .await;
+    assert_eq!(actix_web::http::StatusCode::OK, response.status());
+    let list_body: serde_json::Value = actix_web::test::read_body_json(response).await;
+    assert_eq!("QQQ-270115-500-C", list_body[0]["symbol"]);
+    assert_eq!(1_800_000_000_000u64, list_body[0]["expiryTs"]);
 
     let response = actix_web::test::call_service(
         &app,
@@ -1014,7 +1048,9 @@ async fn options_bff_native_and_binance_surfaces_round_trip() {
     let response = actix_web::test::call_service(
         &app,
         actix_web::test::TestRequest::delete()
-            .uri(&format!("/options/v1/orders/{resting_id}"))
+            .uri(&format!(
+                "/options/v1/orders/{resting_id}?symbol=QQQ-261216-680-P"
+            ))
             .to_request(),
     )
     .await;
@@ -1605,6 +1641,13 @@ async fn options_bff_native_and_binance_surfaces_round_trip() {
     )
     .await;
     assert_eq!(actix_web::http::StatusCode::OK, response.status());
+    // The bulk cancels above only queue durable cancel intents; wait for the
+    // background dispatcher/ingestor to settle them and release order holds
+    // before comparing account snapshots below.
+    wait_for("eapi open orders cancelled", || async {
+        option.account(7, quote).await.unwrap().held == Fixed::ZERO
+    })
+    .await;
 
     let query = signed("bff-secret", "");
     let response = actix_web::test::call_service(

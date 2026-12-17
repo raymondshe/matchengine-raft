@@ -266,12 +266,18 @@ that directory to `PATH` or invoke the absolute paths when they are not already 
   `(target, log_index, ordinal)`; a `Rejected` engine event is skipped because rejected
   amend/cancel events reference a resting order that stays live, and the dispatcher settles the
   intent with `RejectAmend`/`CancelOptionOrder`/`RejectOptionOrder` from the same response). An
-  accepted amend only appends `AckAmendDispatch`; the ordered `Amended` event confirms the new open
-  volume (`volume = filled_volume + new_volume`), reconciles the hold and binds the new sequence, so
-  the old sequence stays resolvable across snapshot rebuilds until then. Fills apply while an amend
-  is pending; a cancel waits for the `Amended` event (rejecting only an undispatched amend); late
-  fills after an early cancel settlement keep the order terminal and fall back to available
-  collateral for short margin, with no snapshot schema change. An expired contract settles through
+  accepted amend appends `AckAmendDispatch`/the additive `AckAmendDispatchAt { order_id,
+  engine_sequence }` (from the engine's `Amended` response event; appended last so wire v3 variant
+  indices stay stable); the ordered `Amended` event confirms the new open volume (`volume =
+  filled_volume + new_volume`), reconciles the hold and retires the old sequence binding, so the
+  old sequence stays resolvable across snapshot rebuilds until then. Fills apply while an amend is
+  pending; a cancel waits for the `Amended` event, or after the dispatcher's `AckAmendDispatchAt`
+  addresses the amended sequence/pending terms directly so a lost event cannot wedge the cancel
+  outbox (rejecting only an undispatched amend); late fills after an early cancel settlement keep
+  the order terminal and fall back to available collateral for short margin, with no snapshot
+  schema change. The expiry worker force-expires working orders after a bounded cancel grace
+  (30 s) when the target/engine is gone, finalizing their holds and outboxes before settlement.
+  An expired contract settles through
   paged
   `SettleExpiryBatch` (`max_positions`): the contract must have no non-terminal orders, the
   settlement is recorded immutably per epoch, longs receive intrinsic value, shorts release margin
@@ -584,7 +590,9 @@ that directory to `PATH` or invoke the absolute paths when they are not already 
   account, positions, conditionals, transfers, mark and risk under one state lock; the conditional
   and bridge-transfer indexes are per-user and newest-first, and the BFF caches one view per user
   for its 1 s poll. `/state` carries the same conditionals/transfers, so the terminal polls only
-  state plus assets instead of duplicating the perp endpoints. The `Read` JSON surface adds `risk`, `instrument_risk`, `liquidations`,
+  state plus assets instead of duplicating the perp endpoints. The `Read` JSON surface also exposes
+  `hold:<hold_id>` (the live remaining order hold, used by the BFF's `amended_hold` so a partial
+  fill cannot inflate a requote hold) and adds `risk`, `instrument_risk`, `liquidations`,
   `funding`, `funding_sweep`, `insurance`, `conditional`, `decision`, `triggerable`, `target`,
   `bindings`, `bindings_page`, `posting`, `bridge`, `bridges:user:<user>:<limit>`, `bridge_stats`,
   `bridge_liability`, `bridge_backing` and lease

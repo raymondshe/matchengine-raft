@@ -287,7 +287,7 @@ port-forward is needed.
 The profile runs one spot market (GBP/USD), one perpetual (BTC/USDT) and a 20-contract QQQ
 chain (10 calls + 10 puts, strikes 600-690), with
 single-voter ledgers, three small voters per engine shard, one NATS-fed market-data service,
-live external mark/pricer inputs (Binance/Bybit/Gate perp mark and a Yahoo/Nasdaq QQQ index)
+live external mark/pricer inputs (Binance/Bybit/Gate perp mark and a Yahoo/CNBC QQQ index)
 and perp funding/liquidation workers. The options cell also carries a `spec.listing` preview
 block, so the manager can show the next daily dates/strikes/ids and fail-closed capacity
 conflicts before any D1 materialization. A single-node TDengine stores

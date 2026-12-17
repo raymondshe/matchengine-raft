@@ -399,6 +399,84 @@ fn worker(client: &OptionLedgerClient) -> ExpiryWorker {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn expiry_worker_force_expires_orders_stuck_after_the_cancel_grace() {
+    let (_dir, _raft, _state_machine, api) = open().await;
+    let mut admin =
+        matchengine_options_ledger::api::pb::ledger_api_client::LedgerApiClient::connect(format!(
+            "http://{}",
+            api.addr
+        ))
+        .await
+        .unwrap();
+    seed_filled_contract(&mut admin).await;
+    assert!(matches!(
+        submit(&mut admin, place(30, 7, OrderSide::Buy, 32)).await,
+        OptionOutcome::Intent { .. }
+    ));
+    assert!(
+        submit_ok(
+            &mut admin,
+            OptionCommand::BindOptionOrder {
+                order_id: 30,
+                engine_id: 1,
+                engine_sequence: 3,
+            }
+        )
+        .await
+    );
+    let client = OptionLedgerClient::connect_lazy_uri(&api.addr.to_string()).unwrap();
+    let mut worker = ExpiryWorker::new(
+        client,
+        ExpiryConfig {
+            contract: 1,
+            open_ts: 0,
+            cutoff_before_last_trade_ms: 5_000,
+            settlement_delay_ms: 0,
+            delist_after_ms: 0,
+            max_positions: 100,
+            min_sources: 1,
+            quorum_bps: 50.0,
+            max_source_age_ms: 5_000,
+            page_limit: 128,
+        },
+        vec![SettlementSource::Static(Fixed::from_units(600))],
+    )
+    .unwrap();
+    assert_eq!(worker.tick(NOW + 6_000).await.unwrap().phase, "close_only");
+    let halted = worker.tick(NOW + 10_000).await.unwrap();
+    assert_eq!(halted.phase, "halting_orders");
+    assert_eq!(halted.open_orders_cancelled, 1);
+    assert_eq!(
+        read::<matchengine_options_ledger::types::OrderView>(&mut admin, "order:30")
+            .await
+            .order
+            .state,
+        matchengine_options_ledger::types::OrderState::Open
+    );
+
+    // No dispatcher/engine settles the cancel; after the 30s grace the expiry
+    // worker finalizes the order and releases its outbox/hold.
+    let forced = worker.tick(NOW + 40_000).await.unwrap();
+    assert_eq!(forced.phase, "halting_orders");
+    assert_eq!(forced.open_orders_expired, 1);
+    let expired =
+        read::<matchengine_options_ledger::types::OrderView>(&mut admin, "order:30").await;
+    assert_eq!(
+        expired.order.state,
+        matchengine_options_ledger::types::OrderState::Expired
+    );
+    assert!(!expired.order.cancel_pending);
+    assert!(expired.order.pending_amend.is_none());
+    assert_eq!(
+        expired.cancel,
+        Some(matchengine_options_ledger::types::OutboxState::Done)
+    );
+    let settled = worker.tick(NOW + 40_000).await.unwrap();
+    assert!(settled.done);
+    assert_eq!(settled.phase, "settled");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn expiry_worker_promotes_listed_at_open() {
     let (_dir, _raft, _state_machine, api) = open().await;
     let mut admin =
