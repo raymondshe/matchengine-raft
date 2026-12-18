@@ -1113,6 +1113,34 @@ fn validate_order_systems(catalog: &Catalog, report: &mut Report) {
                 "autoscaling.targetCpuUtilization must be between 1 and 100",
             );
         }
+        // HPA CPU utilization is a percentage of the container CPU request.
+        // Without a positive request the autoscaler reports ScalingActive=False
+        // (FailedGetResourceMetric) and the workload silently never scales.
+        if let Some(resources) = &system.spec.resources
+            && !matches!(parse_cpu_millis(&resources.requests.cpu), Ok(millis) if millis > 0)
+        {
+            report.error(
+                "order_system_hpa_cpu",
+                object,
+                "autoscaling requires a positive resources.requests.cpu for HPA CPU utilization",
+            );
+        }
+        if system.spec.max_replicas() > 1 {
+            if system.spec.nats_url.trim().is_empty() {
+                report.error(
+                    "order_system_shared_listen_keys",
+                    object,
+                    "maxReplicas > 1 requires natsUrl for shared listen keys",
+                );
+            }
+            if system.spec.options_listen_key_bucket.trim().is_empty() {
+                report.error(
+                    "order_system_shared_listen_keys",
+                    object,
+                    "maxReplicas > 1 requires optionsListenKeyBucket for shared listen keys",
+                );
+            }
+        }
         if system.spec.port == 0 {
             report.error(
                 "order_system_port",
@@ -2342,6 +2370,157 @@ mod tests {
                 .errors
                 .iter()
                 .any(|error| error.code == "order_system_max_replicas"),
+            "{}",
+            report.to_text()
+        );
+        // HPA CPU utilization needs a positive CPU request when resources are set.
+        catalog
+            .order_systems
+            .get_mut("orders")
+            .unwrap()
+            .spec
+            .resources = Some(crate::model::Resources::new("", "128Mi", "500m", "256Mi"));
+        let report = validate_catalog(&catalog);
+        assert!(
+            report
+                .errors
+                .iter()
+                .any(|error| error.code == "order_system_hpa_cpu"),
+            "{}",
+            report.to_text()
+        );
+        catalog
+            .order_systems
+            .get_mut("orders")
+            .unwrap()
+            .spec
+            .resources = Some(crate::model::Resources::new(
+            "100m", "128Mi", "500m", "256Mi",
+        ));
+        let report = validate_catalog(&catalog);
+        assert!(
+            !report
+                .errors
+                .iter()
+                .any(|error| error.code == "order_system_hpa_cpu"),
+            "{}",
+            report.to_text()
+        );
+    }
+
+    #[test]
+    fn order_system_shared_listen_keys_are_validated() {
+        use crate::model::{
+            OrderSystem, OrderSystemAutoscaling, OrderSystemShard, OrderSystemSpec,
+        };
+
+        let mut catalog = crate::store::demo_catalog();
+        let system = OrderSystem {
+            name: "orders".to_string(),
+            namespace: "match-eu-1".to_string(),
+            spec: OrderSystemSpec {
+                nats_url: String::new(),
+                options_listen_key_bucket: String::new(),
+                options_discovery: Vec::new(),
+                cell: "eu-1".to_string(),
+                image: "matchengine-order-system:arm64-v2".to_string(),
+                replicas: 1,
+                autoscaling: OrderSystemAutoscaling {
+                    min_replicas: 1,
+                    max_replicas: 1,
+                    target_cpu_utilization: 70,
+                },
+                port: 24300,
+                require_ledger: false,
+                targets: vec![crate::model::OrderSystemTarget {
+                    symbol: "eurusd".to_string(),
+                    label: "EUR/USD".to_string(),
+                    product: Default::default(),
+                    ledger_addr: None,
+                    ledger_target: None,
+                    perp_ledger_addr: None,
+                    perp_instrument: None,
+                    perp_target: None,
+                    perp_mark_addr: None,
+                    options_ledger_addr: None,
+                    options_contract: None,
+                    options_target: None,
+                    options_pricer_addr: None,
+                    market_data_addr: None,
+                    market_data_symbol: None,
+                    options_underlying: None,
+                }],
+                shards: vec![OrderSystemShard {
+                    name: "users-0".to_string(),
+                    user_id_min: 0,
+                    user_id_max: 999,
+                }],
+                ingress: String::new(),
+                tls_secret: String::new(),
+                resources: None,
+                paused: false,
+            },
+            status: Default::default(),
+        };
+        catalog.order_systems.insert(system.name.clone(), system);
+        // Single replica: process-local listen keys are allowed.
+        let report = validate_catalog(&catalog);
+        assert!(
+            !report
+                .errors
+                .iter()
+                .any(|error| error.code == "order_system_shared_listen_keys"),
+            "{}",
+            report.to_text()
+        );
+
+        // HPA max > 1 without NATS fields is rejected.
+        catalog
+            .order_systems
+            .get_mut("orders")
+            .unwrap()
+            .spec
+            .autoscaling
+            .max_replicas = 3;
+        let report = validate_catalog(&catalog);
+        let errors: Vec<&str> = report
+            .errors
+            .iter()
+            .filter(|error| error.code == "order_system_shared_listen_keys")
+            .map(|error| error.message.as_str())
+            .collect();
+        assert_eq!(2, errors.len(), "{}", report.to_text());
+        assert!(errors.iter().any(|message| message.contains("natsUrl")));
+        assert!(
+            errors
+                .iter()
+                .any(|message| message.contains("optionsListenKeyBucket"))
+        );
+
+        // Derived max from spec.replicas is also rejected.
+        let spec = &mut catalog.order_systems.get_mut("orders").unwrap().spec;
+        spec.autoscaling.max_replicas = 0;
+        spec.replicas = 2;
+        let report = validate_catalog(&catalog);
+        assert!(
+            report
+                .errors
+                .iter()
+                .any(|error| error.code == "order_system_shared_listen_keys"),
+            "{}",
+            report.to_text()
+        );
+
+        // Both shared fields satisfy multi-replica validation.
+        let spec = &mut catalog.order_systems.get_mut("orders").unwrap().spec;
+        spec.nats_url = "nats://nats.match-eu-1.svc.cluster.local:4222".to_string();
+        spec.options_listen_key_bucket = "orders-listenkeys".to_string();
+        let report = validate_catalog(&catalog);
+        assert!(
+            !report
+                .errors
+                .iter()
+                .any(|error| error.code == "order_system_shared_listen_keys"),
             "{}",
             report.to_text()
         );

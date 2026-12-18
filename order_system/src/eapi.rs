@@ -35,7 +35,6 @@ use matchengine_options_ledger::types::OrderView;
 use matchengine_raft::order_book::Fixed;
 
 use crate::options_api::CancelFilters;
-use crate::options_api::ClientOrderIds;
 use crate::options_api::account_risk_or_zero;
 use crate::options_api::book_sequence;
 use crate::options_api::cancel_report_json;
@@ -96,7 +95,6 @@ pub struct OptionsApiState {
     max_weight: u64,
     rate: crate::rate_limit::RateLimiter,
     listen_keys: std::sync::Arc<crate::options_private::ListenKeyStore>,
-    client_ids: ClientOrderIds,
     http: reqwest::Client,
 }
 
@@ -152,6 +150,15 @@ impl EapiError {
 
     fn unauthorized(code: i32, msg: impl Into<String>) -> Self {
         Self::new(actix_web::http::StatusCode::UNAUTHORIZED, code, msg, None)
+    }
+
+    fn listen_key_unavailable() -> Self {
+        Self::new(
+            actix_web::http::StatusCode::SERVICE_UNAVAILABLE,
+            -1001,
+            "Shared listen-key store is unavailable; retry shortly.",
+            Some("listen_key_store_unavailable"),
+        )
     }
 
     fn from_api(error: crate::state::ApiError) -> Self {
@@ -307,7 +314,6 @@ impl OptionsApiState {
             max_weight: MAX_RATE_WEIGHT,
             rate: crate::rate_limit::RateLimiter::shared_default(),
             listen_keys: std::sync::Arc::new(crate::options_private::ListenKeyStore::new()),
-            client_ids: ClientOrderIds::default(),
             http,
         })
     }
@@ -315,7 +321,7 @@ impl OptionsApiState {
     pub fn with_max_weight(mut self, max_weight: u64) -> Self {
         self.max_weight = max_weight.max(1);
         if self.max_weight != crate::rate_limit::DEFAULT_WEIGHT_LIMIT {
-            self.rate = crate::rate_limit::RateLimiter::isolated_with_max_weight(self.max_weight);
+            self.rate = self.rate.clone().with_max_weight(self.max_weight);
         }
         self
     }
@@ -345,13 +351,14 @@ impl OptionsApiState {
         crate::rate_limit::request_key(api_key, mapped, query_user)
     }
 
-    fn charge_public(
+    async fn charge_public(
         &self,
         request: &HttpRequest,
         weight: u64,
     ) -> Result<crate::rate_limit::RateUsage, EapiError> {
         self.rate
             .charge(&self.rate_key(request), weight, 0)
+            .await
             .map_err(EapiError::from_rate_limit)
     }
 
@@ -422,19 +429,13 @@ impl OptionsApiState {
         })
     }
 
-    pub(crate) fn order_client_id(&self, order_id: u128) -> Option<String> {
-        self.client_ids.get(order_id)
-    }
-
-    pub(crate) fn remember_client_id(&self, order_id: u128, client_order_id: Option<&str>) {
-        if let Some(client_order_id) = client_order_id {
-            self.client_ids.remember(order_id, client_order_id);
-        }
-    }
-
     async fn listen_key(&self, user: u64, create: bool) -> Result<String, EapiError> {
         if create {
-            return Ok(self.listen_keys.create(user).await);
+            return self
+                .listen_keys
+                .create(user)
+                .await
+                .map_err(|_| EapiError::listen_key_unavailable());
         }
         // The REST surface has no lookup-by-user read; a non-creating call is
         // only used internally by the native route.
@@ -442,10 +443,10 @@ impl OptionsApiState {
     }
 
     async fn keepalive_listen_key(&self, user: u64) -> Result<(), EapiError> {
-        if self.listen_keys.extend(user).await {
-            Ok(())
-        } else {
-            Err(EapiError::bad(-1125, "Invalid listen key."))
+        match self.listen_keys.extend(user).await {
+            Ok(true) => Ok(()),
+            Ok(false) => Err(EapiError::bad(-1125, "Invalid listen key.")),
+            Err(_) => Err(EapiError::listen_key_unavailable()),
         }
     }
 
@@ -454,7 +455,7 @@ impl OptionsApiState {
             .delete(user)
             .await
             .map(|_| ())
-            .ok_or_else(|| EapiError::bad(-1125, "Invalid listen key."))
+            .map_err(|_| EapiError::listen_key_unavailable())
     }
 }
 
@@ -784,7 +785,7 @@ fn multiplier_units(multiplier: Fixed) -> u64 {
 
 #[get("/eapi/v1/ping")]
 pub async fn ping(state: Data<OptionsApiState>, request: HttpRequest) -> HttpResponse {
-    match state.charge_public(&request, 1) {
+    match state.charge_public(&request, 1).await {
         Ok(used) => ok(HttpResponse::Ok().json(serde_json::json!({})), used),
         Err(error) => eapi_error(error, state.max_weight),
     }
@@ -792,7 +793,7 @@ pub async fn ping(state: Data<OptionsApiState>, request: HttpRequest) -> HttpRes
 
 #[get("/eapi/v1/time")]
 pub async fn time(state: Data<OptionsApiState>, request: HttpRequest) -> HttpResponse {
-    match state.charge_public(&request, 1) {
+    match state.charge_public(&request, 1).await {
         Ok(used) => ok(
             HttpResponse::Ok().json(serde_json::json!({"serverTime": now_ms()})),
             used,
@@ -807,7 +808,7 @@ pub async fn exchange_info_handler(
     state: Data<OptionsApiState>,
     request: HttpRequest,
 ) -> HttpResponse {
-    match state.charge_public(&request, 1) {
+    match state.charge_public(&request, 1).await {
         Ok(used) => ok(
             HttpResponse::Ok().json(exchange_info(&app, now_ms()).await),
             used,
@@ -822,7 +823,7 @@ pub async fn depth_handler(
     state: Data<OptionsApiState>,
     request: HttpRequest,
 ) -> HttpResponse {
-    let used = match state.charge_public(&request, 5) {
+    let used = match state.charge_public(&request, 5).await {
         Ok(used) => used,
         Err(error) => return eapi_error(error, state.max_weight),
     };
@@ -881,7 +882,7 @@ pub async fn trades_handler(
     state: Data<OptionsApiState>,
     request: HttpRequest,
 ) -> HttpResponse {
-    let used = match state.charge_public(&request, 5) {
+    let used = match state.charge_public(&request, 5).await {
         Ok(used) => used,
         Err(error) => return eapi_error(error, state.max_weight),
     };
@@ -948,7 +949,7 @@ pub async fn historical_trades_handler(
     state: Data<OptionsApiState>,
     request: HttpRequest,
 ) -> HttpResponse {
-    let used = match state.charge_public(&request, 5) {
+    let used = match state.charge_public(&request, 5).await {
         Ok(used) => used,
         Err(error) => return eapi_error(error, state.max_weight),
     };
@@ -1022,7 +1023,7 @@ pub async fn klines_handler(
     state: Data<OptionsApiState>,
     request: HttpRequest,
 ) -> HttpResponse {
-    let used = match state.charge_public(&request, 1) {
+    let used = match state.charge_public(&request, 1).await {
         Ok(used) => used,
         Err(error) => return eapi_error(error, state.max_weight),
     };
@@ -1109,7 +1110,7 @@ pub async fn mark_handler(
     state: Data<OptionsApiState>,
     request: HttpRequest,
 ) -> HttpResponse {
-    let used = match state.charge_public(&request, 5) {
+    let used = match state.charge_public(&request, 5).await {
         Ok(used) => used,
         Err(error) => return eapi_error(error, state.max_weight),
     };
@@ -1147,7 +1148,7 @@ pub async fn ticker_handler(
     state: Data<OptionsApiState>,
     request: HttpRequest,
 ) -> HttpResponse {
-    let used = match state.charge_public(&request, 5) {
+    let used = match state.charge_public(&request, 5).await {
         Ok(used) => used,
         Err(error) => return eapi_error(error, state.max_weight),
     };
@@ -1228,7 +1229,7 @@ pub async fn index_handler(
     state: Data<OptionsApiState>,
     request: HttpRequest,
 ) -> HttpResponse {
-    let used = match state.charge_public(&request, 1) {
+    let used = match state.charge_public(&request, 1).await {
         Ok(used) => used,
         Err(error) => return eapi_error(error, state.max_weight),
     };
@@ -1290,7 +1291,7 @@ pub async fn open_interest(
     state: Data<OptionsApiState>,
     request: HttpRequest,
 ) -> HttpResponse {
-    let used = match state.charge_public(&request, 1) {
+    let used = match state.charge_public(&request, 1).await {
         Ok(used) => used,
         Err(error) => return eapi_error(error, state.max_weight),
     };
@@ -1450,7 +1451,7 @@ pub async fn exercise_history(
     state: Data<OptionsApiState>,
     request: HttpRequest,
 ) -> HttpResponse {
-    let used = match state.charge_public(&request, 3) {
+    let used = match state.charge_public(&request, 3).await {
         Ok(used) => used,
         Err(error) => return eapi_error(error, state.max_weight),
     };
@@ -1524,7 +1525,7 @@ fn order_count_for_request(request: &HttpRequest) -> u64 {
     }
 }
 
-fn private_request(
+async fn private_request(
     state: &OptionsApiState,
     request: &HttpRequest,
     body: Option<&Bytes>,
@@ -1546,6 +1547,7 @@ fn private_request(
             weight,
             order_count_for_request(request),
         )
+        .await
         .map_err(EapiError::from_rate_limit)?;
     Ok((auth, params, used))
 }
@@ -1555,7 +1557,7 @@ async fn margin_account_inner(
     state: Data<OptionsApiState>,
     request: HttpRequest,
 ) -> HttpResponse {
-    let (auth, params, used) = match private_request(&state, &request, None, 5) {
+    let (auth, params, used) = match private_request(&state, &request, None, 5).await {
         Ok(result) => result,
         Err(error) => return eapi_error(error, state.max_weight),
     };
@@ -1697,7 +1699,7 @@ pub async fn position_handler(
     state: Data<OptionsApiState>,
     request: HttpRequest,
 ) -> HttpResponse {
-    let (auth, params, used) = match private_request(&state, &request, None, 5) {
+    let (auth, params, used) = match private_request(&state, &request, None, 5).await {
         Ok(result) => result,
         Err(error) => return eapi_error(error, state.max_weight),
     };
@@ -1792,7 +1794,6 @@ pub(crate) fn order_projection(
     view: &OrderView,
     spec: &OptionContractSpec,
     backend: &EngineBackend,
-    client_order_id: Option<String>,
 ) -> serde_json::Value {
     let order = &view.order;
     let open = order.open_volume();
@@ -1831,11 +1832,7 @@ pub(crate) fn order_projection(
             Fixed::ZERO
         },
         "source": "API",
-        "clientOrderId": view
-            .client_order_id
-            .clone()
-            .or(client_order_id)
-            .unwrap_or_default(),
+        "clientOrderId": view.client_order_id.clone().unwrap_or_default(),
         "priceScale": price_scale(spec.price_tick),
         "quantityScale": quantity_scale(spec.qty_step),
         "optionSide": option_side(spec),
@@ -1887,7 +1884,7 @@ pub async fn place_order(
     request: HttpRequest,
     body: Bytes,
 ) -> HttpResponse {
-    let (auth, params, used) = match private_request(&state, &request, Some(&body), 2) {
+    let (auth, params, used) = match private_request(&state, &request, Some(&body), 2).await {
         Ok(result) => result,
         Err(error) => return eapi_error(error, state.max_weight),
     };
@@ -1988,7 +1985,6 @@ pub async fn place_order(
         Ok(intent) => intent,
         Err(error) => return eapi_error(EapiError::from_api(error), used),
     };
-    state.remember_client_id(intent.order_id, client_order_id);
     let explicit_response_type = params.contains_key("newOrderRespType");
     let response_type = params
         .get("newOrderRespType")
@@ -2039,12 +2035,7 @@ pub async fn place_order(
         );
     };
     let resolved = view.order.engine_sequence.is_some() || view.order.state.is_terminal();
-    let mut body = order_projection(
-        &view,
-        &spec,
-        backend.as_ref(),
-        state.order_client_id(intent.order_id),
-    );
+    let mut body = order_projection(&view, &spec, backend.as_ref());
     if response_type == "FULL" {
         let fills = eapi_full_fills(backend.as_ref(), &view, &spec).await;
         if let Some(object) = body.as_object_mut() {
@@ -2109,7 +2100,7 @@ pub async fn cancel_order(
     request: HttpRequest,
     body: Bytes,
 ) -> HttpResponse {
-    let (auth, params, used) = match private_request(&state, &request, Some(&body), 2) {
+    let (auth, params, used) = match private_request(&state, &request, Some(&body), 2).await {
         Ok(result) => result,
         Err(error) => return eapi_error(error, state.max_weight),
     };
@@ -2170,14 +2161,7 @@ pub async fn cancel_order(
         Ok(spec) => spec,
         Err(error) => return eapi_error(EapiError::from_api(error), used),
     };
-    let body = order_projection(
-        &view,
-        &spec,
-        backend.as_ref(),
-        state
-            .order_client_id(order_id)
-            .or_else(|| client_id.map(ToOwned::to_owned)),
-    );
+    let body = order_projection(&view, &spec, backend.as_ref());
     if pending_cancel {
         let mut response = ok(
             HttpResponse::Accepted()
@@ -2201,7 +2185,7 @@ pub async fn query_order(
     state: Data<OptionsApiState>,
     request: HttpRequest,
 ) -> HttpResponse {
-    let (auth, params, used) = match private_request(&state, &request, None, 1) {
+    let (auth, params, used) = match private_request(&state, &request, None, 1).await {
         Ok(result) => result,
         Err(error) => return eapi_error(error, state.max_weight),
     };
@@ -2231,12 +2215,7 @@ pub async fn query_order(
         Err(error) => return eapi_error(EapiError::from_api(error), used),
     };
     ok(
-        HttpResponse::Ok().json(order_projection(
-            &view,
-            &spec,
-            backend.as_ref(),
-            state.order_client_id(view.order.id),
-        )),
+        HttpResponse::Ok().json(order_projection(&view, &spec, backend.as_ref())),
         used,
     )
 }
@@ -2247,7 +2226,7 @@ pub async fn open_orders(
     state: Data<OptionsApiState>,
     request: HttpRequest,
 ) -> HttpResponse {
-    let (auth, params, used) = match private_request(&state, &request, None, 3) {
+    let (auth, params, used) = match private_request(&state, &request, None, 3).await {
         Ok(result) => result,
         Err(error) => return eapi_error(error, state.max_weight),
     };
@@ -2294,12 +2273,7 @@ pub async fn open_orders(
         let Some((backend, spec)) = specs.get(&view.order.contract) else {
             continue;
         };
-        rows.push(order_projection(
-            &view,
-            spec,
-            backend.as_ref(),
-            state.order_client_id(view.order.id),
-        ));
+        rows.push(order_projection(&view, spec, backend.as_ref()));
     }
     ok(HttpResponse::Ok().json(rows), used)
 }
@@ -2310,7 +2284,7 @@ pub async fn history_orders(
     state: Data<OptionsApiState>,
     request: HttpRequest,
 ) -> HttpResponse {
-    let (auth, params, used) = match private_request(&state, &request, None, 3) {
+    let (auth, params, used) = match private_request(&state, &request, None, 3).await {
         Ok(result) => result,
         Err(error) => return eapi_error(error, state.max_weight),
     };
@@ -2383,12 +2357,7 @@ pub async fn history_orders(
                     && view.order.contract == contract_id
                     && in_time(view.order.engine_order.timestamp) =>
             {
-                vec![order_projection(
-                    &view,
-                    &spec,
-                    backend.as_ref(),
-                    state.order_client_id(view.order.id),
-                )]
+                vec![order_projection(&view, &spec, backend.as_ref())]
             }
             Ok(_) => Vec::new(),
             Err(error) => return eapi_error(EapiError::from_api(error), used),
@@ -2447,14 +2416,7 @@ pub async fn history_orders(
     }
     let rows: Vec<serde_json::Value> = selected
         .into_iter()
-        .map(|view| {
-            order_projection(
-                &view,
-                &spec,
-                backend.as_ref(),
-                state.order_client_id(view.order.id),
-            )
-        })
+        .map(|view| order_projection(&view, &spec, backend.as_ref()))
         .collect();
     let mut response = HttpResponse::Ok();
     if let Some(next) = next_cursor {
@@ -2472,7 +2434,7 @@ pub async fn user_trades(
     state: Data<OptionsApiState>,
     request: HttpRequest,
 ) -> HttpResponse {
-    let (auth, params, used) = match private_request(&state, &request, None, 5) {
+    let (auth, params, used) = match private_request(&state, &request, None, 5).await {
         Ok(result) => result,
         Err(error) => return eapi_error(error, state.max_weight),
     };
@@ -2594,7 +2556,7 @@ pub async fn batch_orders(
     request: HttpRequest,
     body: Bytes,
 ) -> HttpResponse {
-    let (auth, params, used) = match private_request(&state, &request, Some(&body), 5) {
+    let (auth, params, used) = match private_request(&state, &request, Some(&body), 5).await {
         Ok(result) => result,
         Err(error) => return eapi_error(error, state.max_weight),
     };
@@ -2742,31 +2704,23 @@ pub async fn batch_orders(
             )
             .await
         {
-            Ok(intent) => {
-                state.remember_client_id(intent.order_id, client_order_id);
-                match options.order(intent.order_id).await {
-                    Ok(Some(view)) => match options.contract().await {
-                        Ok(spec) => rows.push(order_projection(
-                            &view,
-                            &spec,
-                            backend.as_ref(),
-                            state.order_client_id(intent.order_id),
-                        )),
-                        Err(error) => {
-                            let error = EapiError::from_api(error);
-                            rows.push(serde_json::json!({
-                                "code": error.code,
-                                "msg": error.msg,
-                            }));
-                        }
-                    },
-                    _ => rows.push(serde_json::json!({
-                        "orderId": u64::try_from(intent.order_id).unwrap_or(u64::MAX),
-                        "intentId": intent.order_id.to_string(),
-                        "status": "NEW",
-                    })),
-                }
-            }
+            Ok(intent) => match options.order(intent.order_id).await {
+                Ok(Some(view)) => match options.contract().await {
+                    Ok(spec) => rows.push(order_projection(&view, &spec, backend.as_ref())),
+                    Err(error) => {
+                        let error = EapiError::from_api(error);
+                        rows.push(serde_json::json!({
+                            "code": error.code,
+                            "msg": error.msg,
+                        }));
+                    }
+                },
+                _ => rows.push(serde_json::json!({
+                    "orderId": u64::try_from(intent.order_id).unwrap_or(u64::MAX),
+                    "intentId": intent.order_id.to_string(),
+                    "status": "NEW",
+                })),
+            },
             Err(error) => {
                 let error = EapiError::from_api(error);
                 rows.push(serde_json::json!({"code": error.code, "msg": error.msg}));
@@ -2783,7 +2737,7 @@ pub async fn batch_cancel(
     request: HttpRequest,
     body: Bytes,
 ) -> HttpResponse {
-    let (auth, params, used) = match private_request(&state, &request, Some(&body), 5) {
+    let (auth, params, used) = match private_request(&state, &request, Some(&body), 5).await {
         Ok(result) => result,
         Err(error) => return eapi_error(error, state.max_weight),
     };
@@ -2840,12 +2794,7 @@ pub async fn batch_cancel(
             }
         };
         match options.cancel_intent(order_id).await {
-            Ok(_) => rows.push(order_projection(
-                &view,
-                &spec,
-                backend.as_ref(),
-                state.order_client_id(order_id),
-            )),
+            Ok(_) => rows.push(order_projection(&view, &spec, backend.as_ref())),
             Err(error) => {
                 let error = EapiError::from_api(error);
                 rows.push(serde_json::json!({"code": error.code, "msg": error.msg}));
@@ -2857,7 +2806,6 @@ pub async fn batch_cancel(
 
 async fn eapi_cancel_report(
     app: &DemoApp,
-    state: &OptionsApiState,
     filters: &CancelFilters,
     user: u64,
 ) -> Result<serde_json::Value, EapiError> {
@@ -2873,7 +2821,7 @@ async fn eapi_cancel_report(
             .map_err(EapiError::from_api)?;
         report.merge(part);
     }
-    Ok(cancel_report_json(&report, state))
+    Ok(cancel_report_json(&report))
 }
 
 #[actix_web::delete("/eapi/v1/allOpenOrders")]
@@ -2882,7 +2830,7 @@ pub async fn all_open_orders(
     state: Data<OptionsApiState>,
     request: HttpRequest,
 ) -> HttpResponse {
-    let (auth, params, used) = match private_request(&state, &request, None, 3) {
+    let (auth, params, used) = match private_request(&state, &request, None, 3).await {
         Ok(result) => result,
         Err(error) => return eapi_error(error, state.max_weight),
     };
@@ -2894,7 +2842,7 @@ pub async fn all_open_orders(
         symbol: Some(symbol),
         ..Default::default()
     };
-    match eapi_cancel_report(&app, &state, &filters, auth.user).await {
+    match eapi_cancel_report(&app, &filters, auth.user).await {
         Ok(report) => ok(HttpResponse::Ok().json(report), used),
         Err(error) => eapi_error(error, used),
     }
@@ -2906,7 +2854,7 @@ pub async fn all_open_orders_by_underlying(
     state: Data<OptionsApiState>,
     request: HttpRequest,
 ) -> HttpResponse {
-    let (auth, params, used) = match private_request(&state, &request, None, 5) {
+    let (auth, params, used) = match private_request(&state, &request, None, 5).await {
         Ok(result) => result,
         Err(error) => return eapi_error(error, state.max_weight),
     };
@@ -2934,7 +2882,7 @@ pub async fn all_open_orders_by_underlying(
             Err(_) => return eapi_error(EapiError::bad(-1100, "invalid expiryTs."), used),
         }
     }
-    match eapi_cancel_report(&app, &state, &filters, auth.user).await {
+    match eapi_cancel_report(&app, &filters, auth.user).await {
         Ok(report) => ok(HttpResponse::Ok().json(report), used),
         Err(error) => eapi_error(error, used),
     }
@@ -2946,7 +2894,7 @@ pub async fn commission(
     state: Data<OptionsApiState>,
     request: HttpRequest,
 ) -> HttpResponse {
-    let (_, _, used) = match private_request(&state, &request, None, 1) {
+    let (_, _, used) = match private_request(&state, &request, None, 1).await {
         Ok(result) => result,
         Err(error) => return eapi_error(error, state.max_weight),
     };
@@ -2982,7 +2930,7 @@ pub async fn exercise_record(
     state: Data<OptionsApiState>,
     request: HttpRequest,
 ) -> HttpResponse {
-    let (auth, params, used) = match private_request(&state, &request, None, 3) {
+    let (auth, params, used) = match private_request(&state, &request, None, 3).await {
         Ok(result) => result,
         Err(error) => return eapi_error(error, state.max_weight),
     };
@@ -3174,7 +3122,7 @@ pub async fn bill_handler(
     state: Data<OptionsApiState>,
     request: HttpRequest,
 ) -> HttpResponse {
-    let (auth, params, used) = match private_request(&state, &request, None, 3) {
+    let (auth, params, used) = match private_request(&state, &request, None, 3).await {
         Ok(result) => result,
         Err(error) => return eapi_error(error, state.max_weight),
     };
@@ -3348,7 +3296,7 @@ pub async fn bill_handler(
 
 #[post("/eapi/v1/listenKey")]
 pub async fn create_listen_key(state: Data<OptionsApiState>, request: HttpRequest) -> HttpResponse {
-    let (auth, _, used) = match private_request(&state, &request, None, 1) {
+    let (auth, _, used) = match private_request(&state, &request, None, 1).await {
         Ok(result) => result,
         Err(error) => return eapi_error(error, state.max_weight),
     };
@@ -3366,7 +3314,7 @@ pub async fn keepalive_listen_key(
     state: Data<OptionsApiState>,
     request: HttpRequest,
 ) -> HttpResponse {
-    let (auth, _, used) = match private_request(&state, &request, None, 1) {
+    let (auth, _, used) = match private_request(&state, &request, None, 1).await {
         Ok(result) => result,
         Err(error) => return eapi_error(error, state.max_weight),
     };
@@ -3378,7 +3326,7 @@ pub async fn keepalive_listen_key(
 
 #[actix_web::delete("/eapi/v1/listenKey")]
 pub async fn close_listen_key(state: Data<OptionsApiState>, request: HttpRequest) -> HttpResponse {
-    let (auth, _, used) = match private_request(&state, &request, None, 1) {
+    let (auth, _, used) = match private_request(&state, &request, None, 1).await {
         Ok(result) => result,
         Err(error) => return eapi_error(error, state.max_weight),
     };
@@ -3422,6 +3370,36 @@ mod tests {
         assert_eq!(actix_web::http::StatusCode::UNAUTHORIZED, response.status());
         let body: serde_json::Value = actix_web::test::read_body_json(response).await;
         assert_eq!(-2014, body["code"]);
+    }
+
+    #[actix_web::test]
+    async fn listen_key_returns_retryable_503_when_shared_store_is_unavailable() {
+        let store = std::sync::Arc::new(crate::options_private::ListenKeyStore::unavailable());
+        let state = OptionsApiState::new(&[], true)
+            .unwrap()
+            .with_listen_keys(store);
+        let app = actix_web::test::init_service(
+            actix_web::App::new()
+                .app_data(web::Data::new(state))
+                .service(create_listen_key),
+        )
+        .await;
+        let response = actix_web::test::call_service(
+            &app,
+            actix_web::test::TestRequest::post()
+                .uri("/eapi/v1/listenKey?userId=7")
+                .to_request(),
+        )
+        .await;
+        assert_eq!(
+            actix_web::http::StatusCode::SERVICE_UNAVAILABLE,
+            response.status()
+        );
+        assert!(response.headers().get("retry-after").is_some());
+        let body: serde_json::Value = actix_web::test::read_body_json(response).await;
+        assert_eq!(-1001, body["code"]);
+        assert_eq!("listen_key_store_unavailable", body["reason"]);
+        assert_eq!(true, body["retryable"]);
     }
 
     #[actix_web::test]

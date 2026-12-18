@@ -4,8 +4,8 @@
 //! fans commits out to the sockets of this replica. A reconnect (or a ledger
 //! `resync` marker) closes the local sockets; the client then re-reads the
 //! REST snapshot, exactly like the Binance user-data stream. Listen keys are
-//! process-local in this slice; the bucket can be moved to NATS JetStream
-//! without changing the socket or REST contract.
+//! process-local for single-replica/dev runs or shared in a NATS JetStream KV
+//! bucket; a configured shared backend never falls back to local keys.
 
 use std::collections::HashMap;
 use std::collections::HashSet;
@@ -44,6 +44,7 @@ use serde::Deserialize;
 use serde_json::Value;
 use serde_json::json;
 use tokio::sync::mpsc;
+use tokio::sync::watch;
 
 use crate::eapi::order_projection;
 use crate::options_api::project_position;
@@ -84,14 +85,38 @@ struct ListenEntry {
 type RevokeHook = Arc<dyn Fn(&str) + Send + Sync>;
 type RevokeHooks = Vec<RevokeHook>;
 
+/// Typed listen-key store failure. A configured shared NATS backend never
+/// falls back to process-local keys; callers map this to a retryable `503`.
+#[derive(Debug, Clone)]
+pub struct ListenKeyError {
+    pub message: String,
+}
+
+impl std::fmt::Display for ListenKeyError {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str(&self.message)
+    }
+}
+
+enum ListenBackend {
+    /// Single-replica/dev process-local map.
+    Local,
+    /// Shared NATS JetStream KV backend.
+    Nats(Box<NatsKeyBackend>),
+    /// Test-only configured-but-unreachable backend used to prove fail-closed
+    /// behavior without a live NATS server.
+    #[cfg(test)]
+    Unavailable,
+}
+
 pub struct ListenKeyStore {
     inner: Mutex<ListenStoreInner>,
-    /// Shared NATS JetStream KV backend. `None` keeps the single-replica
-    /// process-local fallback.
-    backend: Option<NatsKeyBackend>,
+    backend: ListenBackend,
     /// Local revocation hooks shared by every product's private sockets.
     hooks: Mutex<RevokeHooks>,
     next: AtomicU64,
+    errors: AtomicU64,
+    revocation_task: Mutex<Option<tokio::task::JoinHandle<()>>>,
 }
 
 #[derive(Clone)]
@@ -113,22 +138,36 @@ struct ListenStoreInner {
     by_user: HashMap<u64, String>,
 }
 
+/// Per-user index key in the shared KV bucket. NATS JetStream KV keys allow
+/// only `[-/_=\.a-zA-Z0-9]+`; a colon here would make every shared operation
+/// fail at the server and trip the fail-closed 503 path.
 fn user_index(user: u64) -> String {
-    format!("user:{user}")
+    format!("user-{user}")
 }
 
 impl ListenKeyStore {
     pub fn new() -> Self {
         Self {
             inner: Mutex::new(ListenStoreInner::default()),
-            backend: None,
+            backend: ListenBackend::Local,
             hooks: Mutex::new(Vec::new()),
             next: AtomicU64::new(1),
+            errors: AtomicU64::new(0),
+            revocation_task: Mutex::new(None),
         }
     }
 
-    /// Connects the shared NATS JetStream KV bucket. A failure is non-fatal:
-    /// the caller keeps the process-local store (valid for one BFF replica).
+    #[cfg(test)]
+    pub(crate) fn unavailable() -> Self {
+        Self {
+            backend: ListenBackend::Unavailable,
+            ..Self::new()
+        }
+    }
+
+    /// Connects the shared NATS JetStream KV bucket. Callers decide whether a
+    /// failure is fatal (`--require-shared-listen-keys`) or whether the
+    /// single-replica process-local store is acceptable.
     pub async fn connect_nats(url: &str, bucket: &str) -> Result<Self, String> {
         let client = async_nats::connect(url)
             .await
@@ -146,18 +185,85 @@ impl ListenKeyStore {
             .map_err(|error| format!("create bucket {bucket}: {error}"))?;
         Ok(Self {
             inner: Mutex::new(ListenStoreInner::default()),
-            backend: Some(NatsKeyBackend {
+            backend: ListenBackend::Nats(Box::new(NatsKeyBackend {
                 kv,
                 client,
                 bucket: bucket.to_string(),
-            }),
+            })),
             hooks: Mutex::new(Vec::new()),
             next: AtomicU64::new(1),
+            errors: AtomicU64::new(0),
+            revocation_task: Mutex::new(None),
         })
     }
 
-    /// Registers a local revocation callback invoked for every key deleted
-    /// through this store (local delete or replicated KV revocation).
+    pub fn backend_name(&self) -> &'static str {
+        match self.backend {
+            ListenBackend::Local => "local",
+            _ => "nats",
+        }
+    }
+
+    pub fn error_count(&self) -> u64 {
+        self.errors.load(Ordering::Relaxed)
+    }
+
+    /// Starts the single process-wide `<bucket>.revoked` subscriber that fans
+    /// key revocations out to every registered product hook (options and desk
+    /// sockets). Safe to call once after wrapping the store in an `Arc`.
+    pub fn spawn_revocation_watch(self: &Arc<Self>) {
+        let ListenBackend::Nats(backend) = &self.backend else {
+            return;
+        };
+        let client = backend.client.clone();
+        let subject = format!("{}.revoked", backend.bucket);
+        let weak = Arc::downgrade(self);
+        let handle = tokio::spawn(async move {
+            loop {
+                match client.subscribe(subject.clone()).await {
+                    Ok(mut subscriber) => {
+                        while let Some(message) = subscriber.next().await {
+                            if let Some(store) = weak.upgrade()
+                                && let Ok(key) = String::from_utf8(message.payload.to_vec())
+                            {
+                                store.notify_revoked(&key);
+                            }
+                        }
+                    }
+                    Err(_) => {
+                        tokio::time::sleep(Duration::from_millis(500)).await;
+                    }
+                }
+                tokio::time::sleep(Duration::from_millis(500)).await;
+            }
+        });
+        *self
+            .revocation_task
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(handle);
+    }
+
+    /// Stops the background revocation subscriber on graceful shutdown.
+    pub fn shutdown(&self) {
+        if let Some(handle) = self
+            .revocation_task
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .take()
+        {
+            handle.abort();
+        }
+    }
+
+    fn backend_failure(&self, context: &str, error: impl std::fmt::Display) -> ListenKeyError {
+        self.errors.fetch_add(1, Ordering::Relaxed);
+        ListenKeyError {
+            message: format!("shared listen-key store unavailable ({context}): {error}"),
+        }
+    }
+
+    /// Registers a revocation callback invoked for every key deleted through
+    /// this store (local delete or replicated KV revocation).
     pub fn on_revoke(&self, hook: RevokeHook) {
         self.hooks
             .lock()
@@ -176,160 +282,205 @@ impl ListenKeyStore {
         }
     }
 
-    /// Revocation subject publisher/subscriber pair for cross-replica deletes.
-    pub fn revocation_watch(&self) -> Option<(async_nats::Client, String)> {
-        self.backend.as_ref().map(|backend| {
-            (
-                backend.client.clone(),
-                format!("{}.revoked", backend.bucket),
-            )
-        })
-    }
-
     /// Returns the live key for a user or creates a new one. The existing REST
     /// behavior keeps the key stable across repeated `POST`s.
-    pub async fn create(&self, user: u64) -> String {
-        if let Some(backend) = &self.backend {
-            let now = now_ms();
-            if let Ok(Some(bytes)) = backend.kv.get(user_index(user)).await
-                && let Ok(key) = String::from_utf8(bytes.to_vec())
-                && let Some(entry) = self.nats_entry(backend, &key).await
+    pub async fn create(&self, user: u64) -> Result<String, ListenKeyError> {
+        let backend = match &self.backend {
+            ListenBackend::Local => return Ok(self.local_create(user)),
+            #[cfg(test)]
+            ListenBackend::Unavailable => {
+                return Err(self.backend_failure("create key", "backend unavailable"));
+            }
+            ListenBackend::Nats(backend) => backend,
+        };
+        let now = now_ms();
+        let index = backend
+            .kv
+            .get(user_index(user))
+            .await
+            .map_err(|error| self.backend_failure("read user index", error))?;
+        if let Some(key) = index.and_then(|bytes| String::from_utf8(bytes.to_vec()).ok()) {
+            let entry = nats_entry(backend, &key)
+                .await
+                .map_err(|error| self.backend_failure("read key", error))?;
+            if let Some(entry) = entry
                 && entry.user == user
                 && entry.expires_ms > now
             {
-                let _ = self.nats_put(backend, &key, user, now + ttl_ms()).await;
-                return key;
-            }
-            let key = self.random_key();
-            if self
-                .nats_put(backend, &key, user, now + ttl_ms())
-                .await
-                .is_some()
-            {
-                let _ = backend
-                    .kv
-                    .put(user_index(user), bytes::Bytes::from(key.clone()))
-                    .await;
-                return key;
+                nats_put(backend, &key, user, now + ttl_ms())
+                    .await
+                    .map_err(|error| self.backend_failure("refresh key", error))?;
+                return Ok(key);
             }
         }
-        self.local_create(user)
+        let key = self.random_key();
+        nats_put(backend, &key, user, now + ttl_ms())
+            .await
+            .map_err(|error| self.backend_failure("store key", error))?;
+        if let Err(error) = backend
+            .kv
+            .put(user_index(user), bytes::Bytes::from(key.clone()))
+            .await
+        {
+            // Do not leave an unreferenced bearer token behind when the index
+            // write fails.
+            let _ = backend.kv.delete(&key).await;
+            return Err(self.backend_failure("store user index", error));
+        }
+        Ok(key)
     }
 
     /// Validates a handshake key without extending it. An expired entry is
     /// removed and its user index cleared.
-    pub async fn validate(&self, key: &str) -> Option<u64> {
-        if let Some(backend) = &self.backend
-            && let Some(entry) = self.nats_entry(backend, key).await
-        {
-            if entry.expires_ms <= now_ms() {
-                let _ = backend.kv.delete(key).await;
-                let _ = backend.kv.delete(user_index(entry.user)).await;
-                self.notify_revoked(key);
-                return None;
+    pub async fn validate(&self, key: &str) -> Result<Option<u64>, ListenKeyError> {
+        let backend = match &self.backend {
+            ListenBackend::Local => return Ok(self.local_validate(key)),
+            #[cfg(test)]
+            ListenBackend::Unavailable => {
+                return Err(self.backend_failure("validate key", "backend unavailable"));
             }
-            return Some(entry.user);
+            ListenBackend::Nats(backend) => backend,
+        };
+        let entry = nats_entry(backend, key)
+            .await
+            .map_err(|error| self.backend_failure("read key", error))?;
+        let Some(entry) = entry else {
+            return Ok(None);
+        };
+        if entry.expires_ms <= now_ms() {
+            if backend.kv.delete(key).await.is_err() {
+                self.errors.fetch_add(1, Ordering::Relaxed);
+            }
+            if backend.kv.delete(user_index(entry.user)).await.is_err() {
+                self.errors.fetch_add(1, Ordering::Relaxed);
+            }
+            self.notify_revoked(key);
+            return Ok(None);
         }
-        self.local_validate(key)
+        Ok(Some(entry.user))
     }
 
     /// `PUT /listenKey`: resets the age and keeps the key string stable.
-    pub async fn keepalive(&self, user: u64) -> String {
+    pub async fn keepalive(&self, user: u64) -> Result<String, ListenKeyError> {
         self.create(user).await
     }
 
     /// Extends an existing user's key without creating one.
-    pub async fn extend(&self, user: u64) -> bool {
-        if let Some(backend) = &self.backend {
-            let now = now_ms();
-            if let Ok(Some(bytes)) = backend.kv.get(user_index(user)).await
-                && let Ok(key) = String::from_utf8(bytes.to_vec())
-                && let Some(entry) = self.nats_entry(backend, &key).await
-                && entry.user == user
-                && entry.expires_ms > now
-            {
-                return self
-                    .nats_put(backend, &key, user, now + ttl_ms())
-                    .await
-                    .is_some();
+    pub async fn extend(&self, user: u64) -> Result<bool, ListenKeyError> {
+        let backend = match &self.backend {
+            ListenBackend::Local => return Ok(self.local_extend(user)),
+            #[cfg(test)]
+            ListenBackend::Unavailable => {
+                return Err(self.backend_failure("extend key", "backend unavailable"));
             }
+            ListenBackend::Nats(backend) => backend,
+        };
+        let now = now_ms();
+        let index = backend
+            .kv
+            .get(user_index(user))
+            .await
+            .map_err(|error| self.backend_failure("read user index", error))?;
+        let Some(key) = index.and_then(|bytes| String::from_utf8(bytes.to_vec()).ok()) else {
+            return Ok(false);
+        };
+        let entry = nats_entry(backend, &key)
+            .await
+            .map_err(|error| self.backend_failure("read key", error))?;
+        let Some(entry) = entry else {
+            return Ok(false);
+        };
+        if entry.user != user || entry.expires_ms <= now {
+            return Ok(false);
         }
-        self.local_extend(user)
+        nats_put(backend, &key, user, now + ttl_ms())
+            .await
+            .map_err(|error| self.backend_failure("refresh key", error))?;
+        Ok(true)
     }
 
     /// `DELETE /listenKey`: removes the key and notifies every product's
     /// local sockets so they receive `listenKeyExpired` and close.
-    pub async fn delete(&self, user: u64) -> Option<String> {
-        let key = if let Some(backend) = &self.backend {
-            let key = backend
-                .kv
-                .get(user_index(user))
-                .await
-                .ok()
-                .flatten()
-                .and_then(|bytes| String::from_utf8(bytes.to_vec()).ok());
-            if let Some(key) = key {
-                let _ = backend.kv.delete(&key).await;
-                let _ = backend.kv.delete(user_index(user)).await;
-                let _ = backend
+    pub async fn delete(&self, user: u64) -> Result<Option<String>, ListenKeyError> {
+        let backend = match &self.backend {
+            ListenBackend::Local => {
+                let key = self.local_delete(user);
+                if let Some(key) = &key {
+                    self.notify_revoked(key);
+                }
+                return Ok(key);
+            }
+            #[cfg(test)]
+            ListenBackend::Unavailable => {
+                return Err(self.backend_failure("delete key", "backend unavailable"));
+            }
+            ListenBackend::Nats(backend) => backend,
+        };
+        let index = backend
+            .kv
+            .get(user_index(user))
+            .await
+            .map_err(|error| self.backend_failure("read user index", error))?;
+        let Some(key) = index.and_then(|bytes| String::from_utf8(bytes.to_vec()).ok()) else {
+            return Ok(None);
+        };
+        backend
+            .kv
+            .delete(&key)
+            .await
+            .map_err(|error| self.backend_failure("delete key", error))?;
+        self.notify_revoked(&key);
+        backend
+            .client
+            .publish(
+                format!("{}.revoked", backend.bucket),
+                bytes::Bytes::from(key.clone()),
+            )
+            .await
+            .map_err(|error| self.backend_failure("publish revocation", error))?;
+        backend
+            .kv
+            .delete(user_index(user))
+            .await
+            .map_err(|error| self.backend_failure("delete user index", error))?;
+        Ok(Some(key))
+    }
+
+    pub async fn delete_by_key(&self, key: &str) -> Result<bool, ListenKeyError> {
+        match &self.backend {
+            ListenBackend::Local => {}
+            #[cfg(test)]
+            ListenBackend::Unavailable => {
+                return Err(self.backend_failure("delete key", "backend unavailable"));
+            }
+            ListenBackend::Nats(backend) => {
+                let entry = nats_entry(backend, key)
+                    .await
+                    .map_err(|error| self.backend_failure("read key", error))?;
+                backend
+                    .kv
+                    .delete(key)
+                    .await
+                    .map_err(|error| self.backend_failure("delete key", error))?;
+                if let Some(entry) = entry
+                    && let Err(error) = backend.kv.delete(user_index(entry.user)).await
+                {
+                    self.errors.fetch_add(1, Ordering::Relaxed);
+                    let _ = error;
+                }
+                backend
                     .client
                     .publish(
                         format!("{}.revoked", backend.bucket),
-                        bytes::Bytes::from(key.clone()),
+                        bytes::Bytes::from(key.to_string()),
                     )
-                    .await;
-                Some(key)
-            } else {
-                self.local_delete(user)
+                    .await
+                    .map_err(|error| self.backend_failure("publish revocation", error))?;
             }
-        } else {
-            self.local_delete(user)
-        };
-        if let Some(key) = &key {
-            self.notify_revoked(key);
-        }
-        key
-    }
-
-    pub async fn delete_by_key(&self, key: &str) -> bool {
-        if let Some(backend) = &self.backend {
-            let entry = self.nats_entry(backend, key).await;
-            let _ = backend.kv.delete(key).await;
-            if let Some(entry) = entry {
-                let _ = backend.kv.delete(user_index(entry.user)).await;
-            }
-            let _ = backend
-                .client
-                .publish(
-                    format!("{}.revoked", backend.bucket),
-                    bytes::Bytes::from(key.to_string()),
-                )
-                .await;
         }
         self.local_remove(key);
         self.notify_revoked(key);
-        true
-    }
-
-    async fn nats_entry(&self, backend: &NatsKeyBackend, key: &str) -> Option<KeyEntry> {
-        let bytes = backend.kv.get(key).await.ok().flatten()?;
-        serde_json::from_slice(&bytes).ok()
-    }
-
-    async fn nats_put(
-        &self,
-        backend: &NatsKeyBackend,
-        key: &str,
-        user: u64,
-        expires_ms: u64,
-    ) -> Option<()> {
-        let body = serde_json::to_vec(&KeyEntry { user, expires_ms }).ok()?;
-        backend
-            .kv
-            .put(key, bytes::Bytes::from(body))
-            .await
-            .ok()
-            .map(|_| ())
+        Ok(true)
     }
 
     fn local_create(&self, user: u64) -> String {
@@ -406,6 +557,40 @@ impl ListenKeyStore {
     }
 }
 
+async fn nats_entry(backend: &NatsKeyBackend, key: &str) -> Result<Option<KeyEntry>, String> {
+    let bytes = backend
+        .kv
+        .get(key)
+        .await
+        .map_err(|error| error.to_string())?;
+    Ok(bytes.and_then(|bytes| serde_json::from_slice(&bytes).ok()))
+}
+
+async fn nats_put(
+    backend: &NatsKeyBackend,
+    key: &str,
+    user: u64,
+    expires_ms: u64,
+) -> Result<(), String> {
+    let body = serde_json::to_vec(&KeyEntry { user, expires_ms }).map_err(|e| e.to_string())?;
+    backend
+        .kv
+        .put(key, bytes::Bytes::from(body))
+        .await
+        .map(|_| ())
+        .map_err(|error| error.to_string())
+}
+
+/// Retryable error response for a failed shared listen-key store operation.
+pub(crate) fn listen_key_store_error_response(_error: &ListenKeyError) -> HttpResponse {
+    crate::error::simple_error_response(
+        actix_web::http::StatusCode::SERVICE_UNAVAILABLE,
+        -1001,
+        "listen_key_store_unavailable",
+        "shared listen-key store is unavailable; retry shortly",
+    )
+}
+
 fn ttl_ms() -> u64 {
     LISTEN_KEY_TTL.as_millis() as u64
 }
@@ -439,17 +624,20 @@ impl ListenStoreInner {
     }
 }
 
-/// One outbound instruction for a private socket.
-#[derive(Debug)]
-pub enum WsOut {
-    Text(String),
-    Close(u16, String),
-}
-
 struct Connection {
     id: u64,
     key: String,
-    tx: mpsc::Sender<WsOut>,
+    tx: mpsc::Sender<String>,
+    /// Out-of-band close signal so a full frame queue or a drain still
+    /// delivers the exact close code (1012/1000/1013) instead of falling
+    /// back to a generic close.
+    close: watch::Sender<Option<(u16, String)>>,
+}
+
+/// Receivers for one registered options private socket.
+pub struct OptionsSocketInbox {
+    pub frames: mpsc::Receiver<String>,
+    pub close: watch::Receiver<Option<(u16, String)>>,
 }
 
 #[derive(Default)]
@@ -473,16 +661,23 @@ impl OptionsWsHub {
         }
     }
 
-    pub fn register(&self, user: u64, key: String) -> (u64, mpsc::Receiver<WsOut>) {
+    pub fn register(&self, user: u64, key: String) -> (u64, OptionsSocketInbox) {
         let id = self.next.fetch_add(1, Ordering::Relaxed);
-        let (tx, rx) = mpsc::channel(PRIVATE_MAX_QUEUE);
+        let (tx, frames) = mpsc::channel(PRIVATE_MAX_QUEUE);
+        let (close, close_rx) = watch::channel(None);
         let mut inner = self.inner.lock().unwrap_or_else(|p| p.into_inner());
         inner
             .by_user
             .entry(user)
             .or_default()
-            .push(Connection { id, key, tx });
-        (id, rx)
+            .push(Connection { id, key, tx, close });
+        (
+            id,
+            OptionsSocketInbox {
+                frames,
+                close: close_rx,
+            },
+        )
     }
 
     pub fn unregister(&self, user: u64, id: u64) {
@@ -519,14 +714,17 @@ impl OptionsWsHub {
     /// Enqueues one message for every socket of a user. A full queue drops the
     /// connection (the socket task sees a closed channel and closes it), so the
     /// ledger feed never waits for a slow consumer.
-    pub fn send(&self, user: u64, message: WsOut) {
+    pub fn send(&self, user: u64, message: String) {
         let mut inner = self.inner.lock().unwrap_or_else(|p| p.into_inner());
         let Some(list) = inner.by_user.get_mut(&user) else {
             return;
         };
         let mut failed = Vec::new();
         for connection in list.iter() {
-            if connection.tx.try_send(message_clone(&message)).is_err() {
+            if connection.tx.try_send(message.clone()).is_err() {
+                let _ = connection
+                    .close
+                    .send(Some((1013, "slow consumer".to_string())));
                 failed.push(connection.id);
             }
         }
@@ -543,7 +741,7 @@ impl OptionsWsHub {
         for (user, list) in inner.by_user.iter_mut() {
             list.retain(|connection| {
                 if connection.key == key {
-                    let _ = connection.tx.try_send(WsOut::Text(
+                    let _ = connection.tx.try_send(
                         json!({
                             "e": "listenKeyExpired",
                             "E": now_ms(),
@@ -551,10 +749,8 @@ impl OptionsWsHub {
                             "reason": reason,
                         })
                         .to_string(),
-                    ));
-                    let _ = connection
-                        .tx
-                        .try_send(WsOut::Close(code, reason.to_string()));
+                    );
+                    let _ = connection.close.send(Some((code, reason.to_string())));
                     false
                 } else {
                     true
@@ -564,23 +760,17 @@ impl OptionsWsHub {
         inner.by_user.retain(|_, list| !list.is_empty());
     }
 
-    pub fn close_all(&self, code: u16, reason: &str) {
+    pub fn close_all(&self, code: u16, reason: &str) -> usize {
         let mut inner = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+        let mut closed = 0usize;
         for list in inner.by_user.values() {
             for connection in list {
-                let _ = connection
-                    .tx
-                    .try_send(WsOut::Close(code, reason.to_string()));
+                let _ = connection.close.send(Some((code, reason.to_string())));
+                closed += 1;
             }
         }
         inner.by_user.clear();
-    }
-}
-
-fn message_clone(message: &WsOut) -> WsOut {
-    match message {
-        WsOut::Text(text) => WsOut::Text(text.clone()),
-        WsOut::Close(code, reason) => WsOut::Close(*code, reason.clone()),
+        closed
     }
 }
 
@@ -603,16 +793,39 @@ pub struct OptionsPrivateState {
     replay: Mutex<HashMap<u64, ReplayRing>>,
     next_frame: AtomicU64,
     max_connections: usize,
+    feed_task: Mutex<Option<tokio::task::JoinHandle<()>>>,
+}
+
+/// Starts the single shared options ledger feed the first time a private
+/// options socket is admitted. Idle replicas (no options sockets) never poll
+/// the ledger feed; the first connection's snapshot is read directly and
+/// subsequent changes arrive on the feed.
+pub(crate) fn ensure_feed_started(state: &web::Data<OptionsPrivateState>) {
+    let mut guard = state
+        .feed_task
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    if guard.as_ref().is_some_and(|handle| !handle.is_finished()) {
+        return;
+    }
+    let Some(client) = state.ledger.clone() else {
+        return;
+    };
+    let feed = state.clone();
+    *guard = Some(tokio::spawn(async move {
+        feed_loop(feed, client).await;
+    }));
 }
 
 impl OptionsPrivateState {
-    /// Builds the state and starts the single ledger feed task when at least
-    /// one options target is configured.
+    /// Builds the state. The single ledger feed task is started lazily when
+    /// the first options private socket connects (`ensure_feed_started`), so
+    /// an idle replica does not hold a ledger stream while it has no sockets.
     pub async fn start(
         app: web::Data<DemoApp>,
         listen_keys: Arc<ListenKeyStore>,
         max_connections: usize,
-    ) -> Arc<Self> {
+    ) -> web::Data<Self> {
         let backend = app
             .targets()
             .into_iter()
@@ -638,7 +851,7 @@ impl OptionsPrivateState {
             .and_then(|backend| backend.options())
             .map(|options| options.contract_id())
             .unwrap_or(0);
-        let state = Arc::new(Self {
+        let state = web::Data::new(Self {
             app: app.clone(),
             listen_keys,
             hub: Arc::new(OptionsWsHub::new()),
@@ -652,33 +865,31 @@ impl OptionsPrivateState {
             replay: Mutex::new(HashMap::new()),
             next_frame: AtomicU64::new(1),
             max_connections: max_connections.max(1),
+            feed_task: Mutex::new(None),
         });
-        {
-            let hub = state.hub.clone();
-            state.listen_keys.on_revoke(Arc::new(move |key| {
-                hub.close_key(key, 1000, "listen key deleted");
-            }));
-        }
-        if let Some((client, subject)) = state.listen_keys.revocation_watch() {
-            let hub = state.hub.clone();
-            tokio::spawn(async move {
-                let Ok(mut subscriber) = client.subscribe(subject).await else {
-                    return;
-                };
-                while let Some(message) = subscriber.next().await {
-                    if let Ok(key) = String::from_utf8(message.payload.to_vec()) {
-                        hub.close_key(&key, 1000, "listen key deleted");
-                    }
-                }
-            });
-        }
-        if let Some(client) = state.ledger.clone() {
-            let feed = state.clone();
-            tokio::spawn(async move {
-                feed_loop(feed, client).await;
-            });
-        }
+        let hub = state.hub.clone();
+        state.listen_keys.on_revoke(Arc::new(move |key| {
+            hub.close_key(key, 1000, "listen key deleted");
+        }));
         state
+    }
+
+    /// Cancels the shared options ledger feed task during graceful shutdown.
+    pub fn shutdown(&self) {
+        if let Some(handle) = self
+            .feed_task
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .take()
+        {
+            handle.abort();
+        }
+    }
+
+    /// Closes every options private socket with a reconnectable code during
+    /// graceful drain. Unlike revocation this does not emit `listenKeyExpired`.
+    pub fn close_all_for_drain(&self) -> usize {
+        self.hub.close_all(1012, "server draining; reconnect")
     }
 
     fn note_replay_floor(&self, user: u64, seq: u64) {
@@ -1130,8 +1341,7 @@ impl OptionsPrivateState {
         let backend = self.backend_for_contract(event.contract)?;
         let options = backend.options()?;
         let spec: OptionContractSpec = options.contract().await.ok()?;
-        let mut order =
-            order_projection(&view, &spec, backend.as_ref(), view.client_order_id.clone());
+        let mut order = order_projection(&view, &spec, backend.as_ref());
         let state = view.order.state;
         let (execution, status) = match event.kind {
             OptionUserEventKind::Fill => (
@@ -1283,7 +1493,7 @@ fn binance_status(state: OrderState) -> &'static str {
     }
 }
 
-async fn feed_loop(state: Arc<OptionsPrivateState>, client: OptionLedgerClient) {
+async fn feed_loop(state: web::Data<OptionsPrivateState>, client: OptionLedgerClient) {
     let mut after_seq = 0u64;
     loop {
         match client.stream_user_events(after_seq, 0, 0).await {
@@ -1574,7 +1784,7 @@ impl OptionsPrivateState {
             Err(_) => frame,
         };
         self.record_replay_frame(user, seq, &text);
-        self.hub.send(user, WsOut::Text(text));
+        self.hub.send(user, text);
     }
 }
 
@@ -1636,13 +1846,17 @@ pub(crate) async fn serve_options_stream(
             "listenKey is required",
         ));
     };
-    let Some(user) = state.listen_keys.validate(&key).await else {
-        return Ok(crate::error::simple_error_response(
-            actix_web::http::StatusCode::UNAUTHORIZED,
-            -1125,
-            "invalid_listen_key",
-            "invalid listen key",
-        ));
+    let user = match state.listen_keys.validate(&key).await {
+        Ok(Some(user)) => user,
+        Ok(None) => {
+            return Ok(crate::error::simple_error_response(
+                actix_web::http::StatusCode::UNAUTHORIZED,
+                -1125,
+                "invalid_listen_key",
+                "invalid listen key",
+            ));
+        }
+        Err(error) => return Ok(listen_key_store_error_response(&error)),
     };
     if state.hub.connection_count() >= state.max_connections {
         return Ok(crate::error::simple_error_response(
@@ -1652,7 +1866,7 @@ pub(crate) async fn serve_options_stream(
             "private stream connection limit reached",
         ));
     }
-    let lease = match limiter.acquire(user) {
+    let lease = match limiter.acquire(user).await {
         Ok(lease) => lease,
         Err(LimitReject::PerUser) => {
             return Ok(crate::error::simple_error_response(
@@ -1671,8 +1885,13 @@ pub(crate) async fn serve_options_stream(
             ));
         }
     };
+    ensure_feed_started(&state);
     let (response, mut session, mut stream) = actix_ws::handle(&request, body)?;
-    let (id, mut rx) = state.hub.register(user, key.clone());
+    let (id, inbox) = state.hub.register(user, key.clone());
+    let OptionsSocketInbox {
+        frames: mut rx,
+        close: mut close_signal,
+    } = inbox;
 
     let worker = state.clone();
     let worker_key = key.clone();
@@ -1726,6 +1945,7 @@ pub(crate) async fn serve_options_stream(
         }
         let mut ping = tokio::time::interval(Duration::from_secs(180));
         let mut expiry = tokio::time::interval(Duration::from_secs(60));
+        let mut close_reason: Option<(u16, String)> = None;
         loop {
             tokio::select! {
                 message = stream.next() => match message {
@@ -1740,7 +1960,7 @@ pub(crate) async fn serve_options_stream(
                     _ => {}
                 },
                 outbound = rx.recv() => match outbound {
-                    Some(WsOut::Text(text)) => {
+                    Some(text) => {
                         if let Some(fid) = frame_fid(&text)
                             && !seen_fids.insert(fid)
                         {
@@ -1750,19 +1970,37 @@ pub(crate) async fn serve_options_stream(
                             break;
                         }
                     }
-                    Some(WsOut::Close(code, reason)) => {
-                        let _ = session
-                            .close(Some(CloseReason {
-                                code: CloseCode::from(code),
-                                description: Some(reason),
-                            }))
-                            .await;
-                        break;
-                    }
                     None => {
-                        let _ = session.close(None).await;
+                        // The hub removes the connection after closing it,
+                        // dropping the sender and closing the frame channel.
+                        // Preserve the close code/reason before exiting.
+                        if let Some(reason) = close_signal.borrow().clone() {
+                            close_reason = Some(reason);
+                        }
                         break;
                     }
+                },
+                _ = close_signal.changed() => {
+                    // The hub removes the socket from its map after sending the
+                    // close reason, which drops the sender. watch::Receiver
+                    // keeps the last value even when changed() returns Err, so
+                    // always read the reason from borrow().
+                    if let Some(reason) = close_signal.borrow().clone() {
+                        close_reason = Some(reason);
+                    }
+                    // Flush already-queued frames (such as listenKeyExpired)
+                    // before applying the out-of-band close signal.
+                    while let Ok(text) = rx.try_recv() {
+                        if let Some(fid) = frame_fid(&text)
+                            && !seen_fids.insert(fid)
+                        {
+                            continue;
+                        }
+                        if session.text(text).await.is_err() {
+                            break;
+                        }
+                    }
+                    break;
                 },
                 _ = ping.tick() => {
                     if session.ping(b"").await.is_err() {
@@ -1770,22 +2008,42 @@ pub(crate) async fn serve_options_stream(
                     }
                 }
                 _ = expiry.tick() => {
-                    if worker.listen_keys.validate(&worker_key).await.is_none() {
-                        let _ = session
-                            .text(
-                                json!({
-                                    "e": "listenKeyExpired",
-                                    "E": now_ms(),
-                                    "u": user,
-                                    "reason": "listen key expired",
-                                })
-                                .to_string(),
-                            )
-                            .await;
-                        let _ = session.close(None).await;
-                        break;
+                    match worker.listen_keys.validate(&worker_key).await {
+                        Ok(Some(_)) => {}
+                        Ok(None) => {
+                            let _ = session
+                                .text(
+                                    json!({
+                                        "e": "listenKeyExpired",
+                                        "E": now_ms(),
+                                        "u": user,
+                                        "reason": "listen key expired",
+                                    })
+                                    .to_string(),
+                                )
+                                .await;
+                            close_reason = Some((1000, "listen key expired".to_string()));
+                            break;
+                        }
+                        // The shared store is unavailable: keep the socket open
+                        // and retry on the next tick rather than falsely
+                        // expiring a valid key.
+                        Err(_) => {}
                     }
                 }
+            }
+        }
+        match close_reason {
+            Some((code, reason)) => {
+                let _ = session
+                    .close(Some(CloseReason {
+                        code: CloseCode::from(code),
+                        description: Some(reason),
+                    }))
+                    .await;
+            }
+            None => {
+                let _ = session.close(None).await;
             }
         }
         worker.hub.unregister(user, id);
@@ -1808,7 +2066,10 @@ pub async fn create_native_key(
             "userId is required",
         );
     }
-    HttpResponse::Ok().json(json!({"listenKey": state.listen_keys.create(body.user_id).await}))
+    match state.listen_keys.create(body.user_id).await {
+        Ok(key) => HttpResponse::Ok().json(json!({"listenKey": key})),
+        Err(error) => listen_key_store_error_response(&error),
+    }
 }
 
 #[put("/options/v1/private/listen-key")]
@@ -1817,9 +2078,10 @@ pub async fn keepalive_native_key(
     query: web::Query<KeyQuery>,
 ) -> HttpResponse {
     match query.user_id {
-        Some(user) if user != 0 => {
-            HttpResponse::Ok().json(json!({"listenKey": state.listen_keys.keepalive(user).await}))
-        }
+        Some(user) if user != 0 => match state.listen_keys.keepalive(user).await {
+            Ok(key) => HttpResponse::Ok().json(json!({"listenKey": key})),
+            Err(error) => listen_key_store_error_response(&error),
+        },
         _ => crate::error::simple_error_response(
             actix_web::http::StatusCode::BAD_REQUEST,
             -1100,
@@ -1834,18 +2096,17 @@ pub async fn delete_native_key(
     state: web::Data<OptionsPrivateState>,
     query: web::Query<KeyQuery>,
 ) -> HttpResponse {
-    let key = match query.listen_key.clone() {
-        Some(key) => Some(key),
+    let result = match query.listen_key.clone() {
+        Some(key) => state.listen_keys.delete_by_key(&key).await.map(|_| ()),
         None => match query.user_id {
-            Some(user) => state.listen_keys.delete(user).await,
-            None => None,
+            Some(user) => state.listen_keys.delete(user).await.map(|_| ()),
+            None => Ok(()),
         },
     };
-    if let Some(key) = key {
-        state.hub.close_key(&key, 1000, "listen key deleted");
-        state.listen_keys.delete_by_key(&key).await;
+    match result {
+        Ok(()) => HttpResponse::Ok().json(json!({})),
+        Err(error) => listen_key_store_error_response(&error),
     }
-    HttpResponse::Ok().json(json!({}))
 }
 
 #[cfg(test)]
@@ -1989,38 +2250,152 @@ mod tests {
         assert_eq!(patch["e"], "OVERVIEW_PATCH");
     }
 
+    #[test]
+    fn nats_kv_keys_use_the_safe_character_set() {
+        let valid = |key: &str| {
+            !key.is_empty()
+                && key.bytes().all(|byte| {
+                    byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'/' | b'=' | b'.')
+                })
+        };
+        assert_eq!("user-7", user_index(7));
+        assert!(valid(&user_index(7)));
+        assert!(valid(&ListenKeyStore::new().random_key()));
+        assert!(!user_index(7).contains(':'));
+    }
+
+    #[tokio::test]
+    #[ignore = "requires a NATS JetStream server via NATS_URL"]
+    async fn nats_listen_keys_round_trip_across_two_stores() {
+        let url = std::env::var("NATS_URL").expect("NATS_URL must point at a JetStream server");
+        let bucket = format!(
+            "order-listenkey-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |value| value.as_nanos())
+        );
+        let first = ListenKeyStore::connect_nats(&url, &bucket)
+            .await
+            .expect("first store");
+        let second = ListenKeyStore::connect_nats(&url, &bucket)
+            .await
+            .expect("second store");
+        let key = first.create(7).await.expect("create");
+        assert_eq!(
+            Some(7),
+            second.validate(&key).await.expect("validate on peer")
+        );
+        assert_eq!(key, second.keepalive(7).await.expect("keepalive on peer"));
+        assert_eq!(Some(key.clone()), second.delete(7).await.expect("delete"));
+        assert_eq!(
+            None,
+            first.validate(&key).await.expect("validate after delete")
+        );
+        assert_eq!(0, first.error_count());
+        assert_eq!(0, second.error_count());
+    }
+
     #[tokio::test]
     async fn listen_keys_are_stable_validated_and_deleted() {
         let store = ListenKeyStore::new();
-        let key = store.create(7).await;
-        assert_eq!(Some(7), store.validate(&key).await);
-        assert_eq!(key, store.create(7).await);
-        assert!(store.extend(7).await);
-        assert!(!store.extend(8).await);
-        assert_eq!(Some(key.clone()), store.delete(7).await);
-        assert_eq!(None, store.validate(&key).await);
-        assert!(!store.extend(7).await);
+        assert_eq!("local", store.backend_name());
+        let key = store.create(7).await.unwrap();
+        assert_eq!(Some(7), store.validate(&key).await.unwrap());
+        assert_eq!(key, store.create(7).await.unwrap());
+        assert!(store.extend(7).await.unwrap());
+        assert!(!store.extend(8).await.unwrap());
+        assert_eq!(Some(key.clone()), store.delete(7).await.unwrap());
+        assert_eq!(None, store.validate(&key).await.unwrap());
+        assert!(!store.extend(7).await.unwrap());
+    }
+
+    #[tokio::test]
+    async fn configured_shared_backend_fails_closed_without_local_keys() {
+        let mut store = ListenKeyStore::unavailable();
+        assert_eq!("nats", store.backend_name());
+        assert!(store.create(7).await.is_err());
+        assert!(store.validate("missing").await.is_err());
+        assert!(store.keepalive(7).await.is_err());
+        assert!(store.extend(7).await.is_err());
+        assert!(store.delete(7).await.is_err());
+        assert!(store.delete_by_key("missing").await.is_err());
+        assert_eq!(6, store.error_count());
+        // No operation may have populated the process-local map while the
+        // shared backend was unavailable.
+        store.backend = ListenBackend::Local;
+        assert_eq!(None, store.validate("missing").await.unwrap());
+        assert!(!store.extend(7).await.unwrap());
+        assert_eq!(None, store.delete(7).await.unwrap());
+    }
+
+    #[tokio::test]
+    async fn one_revocation_event_closes_desk_and_options_sockets() {
+        let keys = Arc::new(ListenKeyStore::new());
+        let desk = crate::user_data::DeskKeyRegistry::new(keys.clone());
+        let hub = Arc::new(OptionsWsHub::new());
+        let hub_hook = hub.clone();
+        keys.on_revoke(Arc::new(move |key| {
+            hub_hook.close_key(key, 1000, "listen key deleted");
+        }));
+        let key = keys.create(7).await.unwrap();
+        let (tx, mut desk_inbox) = crate::private_limits::DeskSocketTx::channel(4);
+        let desk_id = desk.register(&key, 7, tx);
+        let (options_id, mut options_inbox) = hub.register(7, key.clone());
+        keys.delete_by_key(&key).await.unwrap();
+
+        let desk_frame = desk_inbox.frames.recv().await.unwrap();
+        let desk_value: Value = serde_json::from_str(&desk_frame).unwrap();
+        assert_eq!(desk_value["e"], "listenKeyExpired");
+        assert_eq!(
+            *desk_inbox.close.borrow(),
+            Some((1000, "listen key deleted".to_string()))
+        );
+        let options_frame = options_inbox
+            .frames
+            .recv()
+            .await
+            .expect("expected listenKeyExpired text");
+        let options_value: Value = serde_json::from_str(&options_frame).unwrap();
+        assert_eq!(options_value["e"], "listenKeyExpired");
+        assert_eq!(options_value["u"], 7);
+        assert_eq!(
+            *options_inbox.close.borrow(),
+            Some((1000, "listen key deleted".to_string()))
+        );
+        desk.unregister(&key, desk_id);
+        hub.unregister(7, options_id);
+    }
+
+    #[tokio::test]
+    async fn drain_closes_options_sockets_without_listen_key_expired() {
+        let hub = OptionsWsHub::new();
+        let (_id, inbox) = hub.register(7, "key".to_string());
+        assert_eq!(1, hub.close_all(1012, "server draining; reconnect"));
+        assert_eq!(
+            *inbox.close.borrow(),
+            Some((1012, "server draining; reconnect".to_string()))
+        );
+        assert_eq!(0, hub.connection_count());
     }
 
     #[tokio::test]
     async fn hub_fans_out_and_closes_by_key() {
         let hub = OptionsWsHub::new();
-        let (id, mut rx) = hub.register(7, "key-a".to_string());
+        let (id, mut inbox) = hub.register(7, "key-a".to_string());
         assert!(hub.has_user(7));
-        hub.send(7, WsOut::Text("one".to_string()));
-        assert!(matches!(rx.recv().await, Some(WsOut::Text(text)) if text == "one"));
+        hub.send(7, "one".to_string());
+        assert_eq!(inbox.frames.recv().await.as_deref(), Some("one"));
         hub.close_key("key-a", 1012, "resync");
-        let expired = match rx.recv().await {
-            Some(WsOut::Text(text)) => text,
-            other => panic!("expected listenKeyExpired text, got {other:?}"),
-        };
+        let expired = inbox
+            .frames
+            .recv()
+            .await
+            .expect("expected listenKeyExpired text");
         let expired: Value = serde_json::from_str(&expired).unwrap();
         assert_eq!(expired["e"], "listenKeyExpired");
         assert_eq!(expired["u"], 7);
-        assert!(matches!(
-            rx.recv().await,
-            Some(WsOut::Close(1012, reason)) if reason == "resync"
-        ));
+        assert_eq!(*inbox.close.borrow(), Some((1012, "resync".to_string())));
         assert!(!hub.has_user(7));
         hub.unregister(7, id);
     }
@@ -2068,6 +2443,29 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn feed_starts_lazily_on_first_options_socket() {
+        let state =
+            OptionsPrivateState::start(dummy_app(), Arc::new(ListenKeyStore::new()), 8).await;
+        assert!(
+            state
+                .feed_task
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .is_none(),
+            "an idle replica must not hold a ledger feed task at startup"
+        );
+        ensure_feed_started(&state);
+        assert!(
+            state
+                .feed_task
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .is_none(),
+            "without an options ledger client no feed task is spawned"
+        );
+    }
+
+    #[tokio::test]
     async fn replay_ring_replays_after_cursor_and_resyncs_out_of_range() {
         let state = OptionsPrivateState {
             app: dummy_app(),
@@ -2083,9 +2481,10 @@ mod tests {
             replay: Mutex::new(HashMap::new()),
             next_frame: AtomicU64::new(1),
             max_connections: 8,
+            feed_task: Mutex::new(None),
         };
         state.note_replay_floor(7, 10);
-        let (id, mut rx) = state.hub.register(7, "key".to_string());
+        let (id, mut inbox) = state.hub.register(7, "key".to_string());
         state.send_user_frame(7, 11, json!({"e": "ORDER_TRADE_UPDATE"}).to_string());
         state.send_user_frame(7, 11, json!({"e": "ACCOUNT_UPDATE"}).to_string());
         state.send_user_frame(7, 12, json!({"e": "OVERVIEW_PATCH"}).to_string());
@@ -2094,9 +2493,7 @@ mod tests {
         // distinct fids even when seq matches.
         let mut fids = Vec::new();
         for expected_seq in [11, 11, 12] {
-            let WsOut::Text(text) = rx.recv().await.unwrap() else {
-                panic!("expected frame text");
-            };
+            let text = inbox.frames.recv().await.expect("expected frame text");
             let value: Value = serde_json::from_str(&text).unwrap();
             assert_eq!(value["seq"], expected_seq);
             fids.push(value["fid"].as_u64().unwrap());

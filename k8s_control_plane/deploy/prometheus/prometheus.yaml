@@ -131,6 +131,29 @@ data:
             target_label: pod
           - source_labels: [__meta_kubernetes_pod_label_app_kubernetes_io_instance]
             target_label: instance_name
+      - job_name: match-order-system
+        # The stateless order-system BFF already serves Prometheus text on its
+        # main HTTP port; scrape each pod directly (not the Service) so HPA
+        # replicas keep distinct counters.
+        kubernetes_sd_configs:
+          - role: pod
+            namespaces:
+              names: [match-eu-1]
+        relabel_configs:
+          - source_labels: [__meta_kubernetes_pod_label_app_kubernetes_io_name]
+            action: keep
+            regex: match-order-system
+          - source_labels: [__meta_kubernetes_pod_annotation_prometheus_io_scrape]
+            action: keep
+            regex: "true"
+          - source_labels: [__meta_kubernetes_pod_ip, __meta_kubernetes_pod_annotation_prometheus_io_port]
+            separator: ":"
+            action: replace
+            target_label: __address__
+          - source_labels: [__meta_kubernetes_pod_name]
+            target_label: pod
+          - source_labels: [__meta_kubernetes_pod_label_app_kubernetes_io_instance]
+            target_label: instance_name
       - job_name: ledger-probe
         kubernetes_sd_configs:
           - role: pod
@@ -243,6 +266,41 @@ data:
               severity: warning
             annotations:
               summary: "Rolling-average operator reconcile exceeded 5s"
+          - alert: OrderSystemDrainStuck
+            expr: max(order_draining) > 0
+            for: 2m
+            labels:
+              severity: warning
+            annotations:
+              summary: "An order-system BFF pod has been draining for over 2m"
+              description: "The pod should exit within its 30s grace period; check preStop, shutdown-timeout and the process logs."
+          - alert: OrderSystemSharedStoreDegraded
+            expr: |-
+              increase(order_rate_limit_degraded_total[5m]) > 0
+                or increase(order_private_socket_shared_cap_degraded_total[5m]) > 0
+                or increase(order_listen_key_errors_total[5m]) > 0
+            for: 2m
+            labels:
+              severity: warning
+            annotations:
+              summary: "An order-system BFF shared-store operation is degraded"
+              description: "Rate-limit, per-user socket-cap or listen-key shared KV operations failed; the pod is enforcing only per-replica safety caps. Check NATS JetStream and the order-system <bucket>-ratelimit/-sockets/listen-key buckets."
+          - alert: OrderSystemListenKeyLocalBackend
+            expr: order_listen_key_backend{backend="local"} == 1
+            for: 5m
+            labels:
+              severity: warning
+            annotations:
+              summary: "An order-system BFF is using process-local listen keys"
+              description: "Single-replica/dev only; a multi-replica OrderSystem must use the shared NATS listen-key bucket and render --require-shared-listen-keys."
+          - alert: OrderSystemRequestShedding
+            expr: increase(order_http_shed_requests_total[5m]) > 0
+            for: 2m
+            labels:
+              severity: warning
+            annotations:
+              summary: "An order-system BFF is shedding requests with 503 overloaded"
+              description: "In-flight requests reached --max-inflight-requests; check HPA scaling and whether a replica is stalled."
           - alert: EngineLeaderMissing
             expr: matchengine_has_leader == 0
             for: 5m

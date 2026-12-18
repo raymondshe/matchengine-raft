@@ -22,6 +22,7 @@ use serde_json::json;
 use crate::event_hub::EventHub;
 use crate::freeze::Product;
 use crate::options_private::OptionsPrivateState;
+use crate::options_private::listen_key_store_error_response;
 use crate::options_private::same_origin;
 use crate::private_assets::AssetHub;
 use crate::private_limits::DeskSocketInbox;
@@ -159,13 +160,17 @@ async fn serve_desk_stream(
     };
     let user_id = match listen_key.as_deref() {
         Some(key) => {
-            let Some(user) = ctx.platform.keys.validate(key).await else {
-                return Ok(crate::error::simple_error_response(
-                    actix_web::http::StatusCode::UNAUTHORIZED,
-                    -1125,
-                    "invalid_listen_key",
-                    "invalid listen key",
-                ));
+            let user = match ctx.platform.keys.validate(key).await {
+                Ok(Some(user)) => user,
+                Ok(None) => {
+                    return Ok(crate::error::simple_error_response(
+                        actix_web::http::StatusCode::UNAUTHORIZED,
+                        -1125,
+                        "invalid_listen_key",
+                        "invalid listen key",
+                    ));
+                }
+                Err(error) => return Ok(listen_key_store_error_response(&error)),
             };
             if let Some(requested) = query.user_id
                 && requested != user
@@ -186,7 +191,7 @@ async fn serve_desk_stream(
         .limit
         .unwrap_or(EVENTS_LIMIT)
         .clamp(1, MAX_EVENTS_LIMIT);
-    let lease = match ctx.limiter.acquire(user_id) {
+    let lease = match ctx.limiter.acquire(user_id).await {
         Ok(lease) => lease,
         Err(LimitReject::PerUser) => {
             return Ok(crate::error::simple_error_response(
@@ -206,6 +211,7 @@ async fn serve_desk_stream(
         }
     };
     let (response, mut session, mut stream) = actix_ws::handle(&request, body)?;
+    let mut drain = ctx.limiter.drain_receiver();
     let (tx, inbox) = DeskSocketTx::channel(FRAME_QUEUE);
     let key_registration = listen_key.as_ref().map(|key| {
         (
@@ -270,11 +276,21 @@ async fn serve_desk_stream(
                             break;
                         }
                     }
-                    None => break,
+                    None => {
+                        // The hub closes and removes the socket, dropping the
+                        // frame sender; preserve the close code/reason.
+                        if let Some(reason) = close.borrow().clone() {
+                            close_reason = Some(reason);
+                        }
+                        break;
+                    }
                 },
-                changed = close.changed() => {
-                    if changed.is_ok() {
-                        close_reason = close.borrow().clone();
+                _ = close.changed() => {
+                    // The hub closes and removes the socket, dropping the
+                    // watch sender. The receiver keeps the last value, so read
+                    // the close reason from borrow() even when changed() is Err.
+                    if let Some(reason) = close.borrow().clone() {
+                        close_reason = Some(reason);
                     }
                     // Flush already-queued frames (such as listenKeyExpired)
                     // before applying the close signal.
@@ -290,23 +306,34 @@ async fn serve_desk_stream(
                         break;
                     }
                 }
+                _ = drain.wait_for(|draining| *draining) => {
+                    close_reason = Some((1012, "server draining; reconnect".to_string()));
+                    break;
+                }
                 _ = expiry.tick() => {
-                    if let Some(key) = key.as_deref()
-                        && platform.keys.validate(key).await.is_none()
-                    {
-                        let _ = session
-                            .text(
-                                json!({
-                                    "e": "listenKeyExpired",
-                                    "E": now_ms(),
-                                    "u": user_id,
-                                    "reason": "listen key expired",
-                                })
-                                .to_string(),
-                            )
-                            .await;
-                        close_reason = Some((1000, "listen key expired".to_string()));
-                        break;
+                    if let Some(key) = key.as_deref() {
+                        match platform.keys.validate(key).await {
+                            Ok(Some(_)) => {}
+                            Ok(None) => {
+                                let _ = session
+                                    .text(
+                                        json!({
+                                            "e": "listenKeyExpired",
+                                            "E": now_ms(),
+                                            "u": user_id,
+                                            "reason": "listen key expired",
+                                        })
+                                        .to_string(),
+                                    )
+                                    .await;
+                                close_reason = Some((1000, "listen key expired".to_string()));
+                                break;
+                            }
+                            // The shared store is unavailable: keep the socket
+                            // open and retry on the next tick rather than
+                            // falsely expiring a valid key.
+                            Err(_) => {}
+                        }
                     }
                 }
             }

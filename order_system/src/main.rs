@@ -21,6 +21,7 @@ mod private_events;
 mod private_limits;
 mod private_stream;
 mod rate_limit;
+mod shared_kv;
 mod state;
 mod user_data;
 
@@ -221,6 +222,27 @@ struct Opt {
     #[arg(long, default_value = "options-listenkeys")]
     options_listen_key_bucket: String,
 
+    /// Fail startup unless the shared NATS listen-key store is configured and
+    /// reachable. Required for multi-replica deployments so a pod never mints
+    /// process-local keys that other replicas cannot validate.
+    #[arg(
+        long,
+        env = "ORDER_REQUIRE_SHARED_LISTEN_KEYS",
+        default_value_t = false
+    )]
+    require_shared_listen_keys: bool,
+
+    /// Graceful HTTP shutdown timeout in milliseconds after drain. Keep this
+    /// below the pod termination grace period (preStop is separate).
+    #[arg(long, env = "ORDER_SHUTDOWN_TIMEOUT_MS", default_value_t = 15_000)]
+    shutdown_timeout_ms: u64,
+
+    /// Window in milliseconds after SIGTERM during which the process keeps
+    /// accepting connections while `/ready` reports 503 and non-probe requests
+    /// receive a retryable `503 draining` before Actix stops accepting.
+    #[arg(long, env = "ORDER_DRAIN_DELAY_MS", default_value_t = 1_000)]
+    drain_delay_ms: u64,
+
     /// Stable ledger target id for the legacy spot target.
     #[arg(long, env = "LEDGER_TARGET")]
     ledger_target: Option<u64>,
@@ -264,6 +286,14 @@ async fn main() -> anyhow::Result<()> {
     if !(0..=300_000).contains(&opt.order_wait_ms) {
         anyhow::bail!("--order-wait-ms must be 0..=300000 (0 returns after the intent)");
     }
+    if !(100..=60_000).contains(&opt.shutdown_timeout_ms) {
+        anyhow::bail!("--shutdown-timeout-ms must be 100..=60000");
+    }
+    if opt.drain_delay_ms > 5_000 {
+        anyhow::bail!("--drain-delay-ms must be 0..=5000");
+    }
+    let shutdown_secs = opt.shutdown_timeout_ms.div_ceil(1_000);
+    let drain_delay = Duration::from_millis(opt.drain_delay_ms);
     let mut targets = if let Some(path) = &opt.targets {
         if opt.ledger_addr.is_some() || opt.ledger_target.is_some() {
             anyhow::bail!(
@@ -487,17 +517,84 @@ async fn main() -> anyhow::Result<()> {
             );
         }
     }
+    // Multi-replica shared stores (rate-limit counters and per-user private
+    // socket leases). When NATS was configured but a bucket cannot be opened
+    // we install an unavailable shared backend so requests keep the
+    // per-replica safety caps and expose the degradation through metrics
+    // instead of silently looking healthy.
+    let mut shared_socket_kv: Option<shared_kv::SharedKv> = None;
+    if let Some(url) = &opt.nats_url {
+        let client = match shared_kv::SharedKv::connect_nats(url).await {
+            Ok(client) => Some(client),
+            Err(error) => {
+                eprintln!(
+                    "order system: NATS unavailable for shared stores ({error}); using per-replica safety caps"
+                );
+                None
+            }
+        };
+        let rate_bucket = format!("{}-ratelimit", opt.options_listen_key_bucket.trim());
+        let rate_kv = match &client {
+            Some(client) => match shared_kv::SharedKv::open_bucket(
+                client,
+                &rate_bucket,
+                rate_limit::SHARED_RATE_BUCKET_MAX_AGE,
+            )
+            .await
+            {
+                Ok(kv) => {
+                    println!(
+                        "order system: shared rate-limit counters in NATS bucket {rate_bucket}"
+                    );
+                    kv
+                }
+                Err(error) => {
+                    eprintln!(
+                        "order system: NATS rate-limit bucket unavailable ({error}); using per-replica safety cap"
+                    );
+                    shared_kv::SharedKv::Unavailable
+                }
+            },
+            None => shared_kv::SharedKv::Unavailable,
+        };
+        let _ =
+            rate_limit::configure_shared_store(Arc::new(rate_limit::SharedRateStore::new(rate_kv)));
+        let socket_bucket = format!("{}-sockets", opt.options_listen_key_bucket.trim());
+        shared_socket_kv = Some(match &client {
+            Some(client) => match shared_kv::SharedKv::open_bucket(
+                client,
+                &socket_bucket,
+                private_limits::SHARED_SOCKET_BUCKET_MAX_AGE,
+            )
+            .await
+            {
+                Ok(kv) => {
+                    println!(
+                        "order system: shared private-socket cap in NATS bucket {socket_bucket}"
+                    );
+                    kv
+                }
+                Err(error) => {
+                    eprintln!(
+                        "order system: NATS socket-cap bucket unavailable ({error}); using per-replica per-user cap"
+                    );
+                    shared_kv::SharedKv::Unavailable
+                }
+            },
+            None => shared_kv::SharedKv::Unavailable,
+        });
+    }
     let app = Arc::new(state::DemoApp::new_with_config(
         targets,
         order_entry,
         Duration::from_millis(opt.order_wait_ms),
     ));
-    {
+    let phase_task = {
         let phase_app = app.clone();
         tokio::spawn(async move {
             phase_app.run_phase_refresher().await;
-        });
-    }
+        })
+    };
     let health_server = opt
         .health_addr
         .as_deref()
@@ -509,11 +606,11 @@ async fn main() -> anyhow::Result<()> {
             server.local_addr()
         );
     }
-    if let Some(path) = opt.options_targets.clone() {
+    let reloader_task = if let Some(path) = opt.options_targets.clone() {
         let app = app.clone();
         let static_targets = static_targets.clone();
         let reload_ms = opt.targets_reload_ms.clamp(500, 60_000);
-        tokio::spawn(async move {
+        Some(tokio::spawn(async move {
             let mut observed: Option<u64> = None;
             let mut ticker = tokio::time::interval(Duration::from_millis(reload_ms));
             ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
@@ -578,8 +675,10 @@ async fn main() -> anyhow::Result<()> {
                     }
                 }
             }
-        });
-    }
+        }))
+    } else {
+        None
+    };
     let listen_keys = Arc::new(match &opt.nats_url {
         Some(url) => {
             match options_private::ListenKeyStore::connect_nats(url, &opt.options_listen_key_bucket)
@@ -593,6 +692,9 @@ async fn main() -> anyhow::Result<()> {
                     store
                 }
                 Err(error) => {
+                    if opt.require_shared_listen_keys {
+                        anyhow::bail!("shared listen-key store required but unavailable: {error}");
+                    }
                     eprintln!(
                         "options private stream: NATS listen-key bucket unavailable ({error}); using process-local keys"
                     );
@@ -600,8 +702,14 @@ async fn main() -> anyhow::Result<()> {
                 }
             }
         }
-        None => options_private::ListenKeyStore::new(),
+        None => {
+            if opt.require_shared_listen_keys {
+                anyhow::bail!("--require-shared-listen-keys requires --nats-url");
+            }
+            options_private::ListenKeyStore::new()
+        }
     });
+    listen_keys.spawn_revocation_watch();
     let user_data_state = web::Data::new(user_data::UserDataState::new(listen_keys.clone()));
     let api_state = eapi::OptionsApiState::new(&opt.options_api_key, opt.options_api_allow_user_id)
         .map_err(|error| anyhow::anyhow!(error))?
@@ -624,10 +732,19 @@ async fn main() -> anyhow::Result<()> {
     // The engine may still be starting or uninitialized; the page polls until it
     // is ready and shows the connection error until then.
     let app = web::Data::from(app);
-    let private_limits = web::Data::from(private_limits::PrivateSocketLimiter::new(
-        opt.private_ws_max_connections,
-        opt.private_ws_max_connections_per_user,
-    ));
+    let app_health = app.health_state();
+    let limiter_arc = match shared_socket_kv {
+        Some(kv) => private_limits::PrivateSocketLimiter::new_with_shared(
+            opt.private_ws_max_connections,
+            opt.private_ws_max_connections_per_user,
+            kv,
+        ),
+        None => private_limits::PrivateSocketLimiter::new(
+            opt.private_ws_max_connections,
+            opt.private_ws_max_connections_per_user,
+        ),
+    };
+    let private_limits = web::Data::from(limiter_arc.clone());
     // One shared asset poller for every `/demo/api/private/assets` and
     // `/demo/api/private/stream` socket. N idle tabs for the same account cost
     // one ledger read per adaptive interval, not N.
@@ -640,26 +757,33 @@ async fn main() -> anyhow::Result<()> {
         web::Data::from(event_hub::EventHub::new(app.clone(), Some(asset_hub_arc)));
     let api_state = web::Data::new(api_state);
     let load_shed = web::Data::from(load_shed::LoadShed::new(opt.max_inflight_requests));
-    // One private ledger feed per BFF replica. The feed starts only when an
-    // options target is configured; the REST/poll paths are unchanged.
+    // Lazy private ledger feed per BFF replica: started on the first admitted
+    // options private socket, so an idle replica with no sockets holds no
+    // ledger stream. The REST/poll paths are unchanged.
     let private_state = options_private::OptionsPrivateState::start(
         app.clone(),
-        listen_keys,
+        listen_keys.clone(),
         opt.options_ws_max_connections,
     )
     .await;
 
+    let drain_health = app_health.clone();
+    let drain_user_data = user_data_state.clone();
+    let drain_private = private_state.clone();
+    let drain_keys = listen_keys.clone();
     let builder = HttpServer::new(move || {
         App::new()
             .wrap(Logger::default())
+            .wrap(from_fn(load_shed::drain_middleware))
             .wrap(from_fn(load_shed::load_shed_middleware))
+            .app_data(web::Data::from(app_health.clone()))
             .app_data(load_shed.clone())
             .app_data(app.clone())
             .app_data(asset_hub.clone())
             .app_data(event_hub.clone())
             .app_data(private_limits.clone())
             .app_data(api_state.clone())
-            .app_data(web::Data::from(private_state.clone()))
+            .app_data(private_state.clone())
             .app_data(user_data_state.clone())
             .app_data(web::JsonConfig::default().limit(1024 * 1024))
             .app_data(web::PayloadConfig::new(1024 * 1024))
@@ -799,7 +923,31 @@ async fn main() -> anyhow::Result<()> {
     } else {
         builder
     };
-    let server = builder.backlog(opt.backlog.max(1_024)).bind(&opt.addr)?;
+    let drain_limiter = limiter_arc;
+    let server = builder
+        .backlog(opt.backlog.max(1_024))
+        .disable_signals()
+        .shutdown_timeout(shutdown_secs)
+        .shutdown_signal(async move {
+            matchengine_service::shutdown_signal().await;
+            drain_health.begin_drain();
+            let active = drain_limiter.stats().active;
+            drain_limiter.drain();
+            let _ = drain_user_data
+                .desk_keys
+                .close_all(1012, "server draining; reconnect");
+            let _ = drain_private.close_all_for_drain();
+            drain_health.record_drained_sockets(active);
+            drain_private.shutdown();
+            drain_keys.shutdown();
+            // Keep the listener up briefly so the readiness flip and the
+            // retryable `503 draining` envelope reach clients/proxies before
+            // Actix stops accepting connections and drains in-flight work.
+            if !drain_delay.is_zero() {
+                tokio::time::sleep(drain_delay).await;
+            }
+        })
+        .bind(&opt.addr)?;
 
     println!(
         "demo order desk: http://{}/demo/ (all users; targets {}; legacy spot engine {})",
@@ -807,5 +955,9 @@ async fn main() -> anyhow::Result<()> {
     );
     let _health_server = health_server;
     server.run().await?;
+    phase_task.abort();
+    if let Some(task) = reloader_task {
+        task.abort();
+    }
     Ok(())
 }

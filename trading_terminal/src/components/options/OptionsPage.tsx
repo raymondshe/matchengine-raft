@@ -28,9 +28,14 @@ import {
   type OptionStateView,
 } from "../../lib/options";
 import {
+  OPTION_HISTORY_MAX_ROWS,
   OPTION_HISTORY_PAGE_LIMIT,
-  collectOptionOrderHistory,
+  boundOptionHistoryRecent,
+  initialOptionHistoryViewState,
+  mergeBoundedOptionHistory,
+  mergeOptionHistoryPage,
   mergeOptionOrderHistory,
+  nextOptionHistoryLimit,
   optionHistoryStatusText,
   optionHistoryTabCount,
   type OptionHistoryViewState,
@@ -979,31 +984,42 @@ export function OptionsPage({ targets, ready, catalogError = null, userId, debug
   }, [overview, portfolio.source, source]);
 
   // The private stream's SNAPSHOT/diff carries a bounded recent-order window.
-  // Fetch the full underlying-wide REST history lazily when the history tab
-  // opens, following every cursor page, and merge the pushed recent rows over
-  // it so live updates win.
+  // When History opens, load one bounded underlying-wide REST page and append
+  // older pages only on explicit Load more clicks (up to the UI row/page cap);
+  // merge the pushed recent rows over the loaded pages so live updates win.
   const [historyRows, setHistoryRows] = useState<OptionOrderView[] | null>(null);
-  const [historyView, setHistoryView] = useState<OptionHistoryViewState>({
-    status: "idle",
-    loaded: 0,
-    recent: 0,
-    total: null,
-    truncated: false,
-    error: null,
-  });
+  const [historyView, setHistoryView] = useState<OptionHistoryViewState>(() =>
+    initialOptionHistoryViewState(0),
+  );
   const historyRequest = useRef(0);
-  const recentOrderCount = overview?.orders?.length ?? 0;
+  const historyPages = useRef(0);
+  const contractIds = useMemo(
+    () =>
+      new Set<number>([
+        ...targetsForUnderlying
+          .map((target) => target.options_contract)
+          .filter((value): value is number => typeof value === "number"),
+        ...historicalContracts.keys(),
+        ...positions.map((row) => row.view.position.contract),
+      ]),
+    [targetsForUnderlying, historicalContracts, positions],
+  );
+  const scopedRecent = useMemo(() => {
+    const recent = overview?.orders ?? [];
+    return contractIds.size > 0
+      ? recent.filter((order) => contractIds.has(order.order.contract))
+      : recent;
+  }, [overview?.orders, contractIds]);
+  const recentWindow = useMemo(
+    () => boundOptionHistoryRecent(scopedRecent),
+    [scopedRecent],
+  );
+  const recentOrderCount = recentWindow.length;
   useEffect(() => {
     historyRequest.current += 1;
+    historyPages.current = 0;
     setHistoryRows(null);
-    setHistoryView({
-      status: "idle",
-      loaded: 0,
-      recent: recentOrderCount,
-      total: null,
-      truncated: false,
-      error: null,
-    });
+    setHistoryView(initialOptionHistoryViewState(recentOrderCount));
     // Reset only when the account/underlying session changes; recent count
     // updates flow through the next effect.
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -1015,85 +1031,140 @@ export function OptionsPage({ targets, ready, catalogError = null, userId, debug
         : { ...current, recent: recentOrderCount },
     );
   }, [recentOrderCount]);
-  const loadHistory = useCallback(async () => {
-    if (!effectiveUnderlying) return;
-    if (historyView.status === "loading" || historyView.status === "loaded") {
-      return;
-    }
-    const request = ++historyRequest.current;
-    setHistoryView((current) => ({
-      ...current,
-      status: "loading",
-      error: null,
-      truncated: false,
-      total: null,
-    }));
-    try {
-      const result = await collectOptionOrderHistory(
-        (before) =>
-          fetchOptionOrderHistoryPage({
+  const loadHistory = useCallback(
+    async (append = false) => {
+      if (!effectiveUnderlying) return;
+      if (append) {
+        if (
+          historyView.status !== "loaded" ||
+          historyView.loadingMore ||
+          !historyView.hasMore ||
+          historyView.truncated
+        ) {
+          return;
+        }
+        const before = historyView.nextBefore;
+        if (!before) return;
+        const request = ++historyRequest.current;
+        const existing = historyRows ?? [];
+        const limit = nextOptionHistoryLimit(existing.length);
+        setHistoryView((current) => ({
+          ...current,
+          loadingMore: true,
+          error: null,
+        }));
+        try {
+          const page = await fetchOptionOrderHistoryPage({
             underlying: effectiveUnderlying,
             userId,
             before,
             open: false,
-            limit: OPTION_HISTORY_PAGE_LIMIT,
-          }),
-        {
-          onPage: (rows) => {
-            if (historyRequest.current !== request) return;
-            setHistoryRows(rows);
-            setHistoryView((current) => ({ ...current, loaded: rows.length }));
-          },
-        },
-      );
-      if (historyRequest.current !== request) return;
-      setHistoryRows(result.rows);
+            limit,
+          });
+          if (historyRequest.current !== request) return;
+          const pages = historyPages.current + 1;
+          const merged = mergeOptionHistoryPage({
+            existing,
+            page,
+            pages,
+            before,
+          });
+          historyPages.current = pages;
+          setHistoryRows(merged.rows);
+          setHistoryView((current) => ({
+            ...current,
+            status: "loaded",
+            loaded: merged.loaded,
+            hasMore: merged.hasMore,
+            loadingMore: false,
+            nextBefore: merged.nextBefore,
+            truncated: merged.truncated,
+            error: null,
+          }));
+        } catch (error) {
+          if (historyRequest.current !== request) return;
+          setHistoryView((current) => ({
+            ...current,
+            loadingMore: false,
+            error: humanizeDeskError(error),
+          }));
+        }
+        return;
+      }
+      if (historyView.status === "loading" || historyView.status === "loaded") {
+        return;
+      }
+      const request = ++historyRequest.current;
+      historyPages.current = 0;
       setHistoryView((current) => ({
         ...current,
-        status: "loaded",
-        loaded: result.rows.length,
-        total: result.rows.length,
-        truncated: result.truncated,
+        status: "loading",
+        loadingMore: false,
+        hasMore: false,
+        nextBefore: null,
+        truncated: false,
         error: null,
       }));
-    } catch (error) {
-      if (historyRequest.current !== request) return;
-      const message = humanizeDeskError(error);
-      setHistoryView((current) => ({
-        ...current,
-        status: "error",
-        error: message,
-      }));
-    }
-  }, [effectiveUnderlying, userId, historyView.status]);
+      try {
+        const page = await fetchOptionOrderHistoryPage({
+          underlying: effectiveUnderlying,
+          userId,
+          before: null,
+          open: false,
+          limit: OPTION_HISTORY_PAGE_LIMIT,
+        });
+        if (historyRequest.current !== request) return;
+        const merged = mergeOptionHistoryPage({
+          existing: [],
+          page,
+          pages: 1,
+          before: null,
+        });
+        historyPages.current = 1;
+        setHistoryRows(merged.rows);
+        setHistoryView((current) => ({
+          ...current,
+          status: "loaded",
+          loaded: merged.loaded,
+          hasMore: merged.hasMore,
+          loadingMore: false,
+          nextBefore: merged.nextBefore,
+          truncated: merged.truncated,
+          error: null,
+        }));
+      } catch (error) {
+        if (historyRequest.current !== request) return;
+        setHistoryView((current) => ({
+          ...current,
+          status: "error",
+          loadingMore: false,
+          error: humanizeDeskError(error),
+        }));
+      }
+    },
+    [effectiveUnderlying, userId, historyView, historyRows],
+  );
 
   const relevantOrders = useMemo(() => {
-    const recent = overview?.orders ?? [];
-    const contractIds = new Set<number>([
-      ...targetsForUnderlying
-        .map((target) => target.options_contract)
-        .filter((value): value is number => typeof value === "number"),
-      ...historicalContracts.keys(),
-      ...positions.map((row) => row.view.position.contract),
-    ]);
-    const scopedRecent =
-      historyRows && contractIds.size > 0
-        ? recent.filter((order) => contractIds.has(order.order.contract))
-        : recent;
-    if (historyRows) {
-      return mergeOptionOrderHistory(scopedRecent, historyRows);
-    }
-    const rows = mergeOptionOrderHistory(scopedRecent, null);
-    return contractIds.size > 0
-      ? rows.filter((order) => contractIds.has(order.order.contract))
+    const rows = historyRows
+      ? mergeOptionOrderHistory(scopedRecent, historyRows)
+      : mergeOptionOrderHistory(scopedRecent, null);
+    return rows.length > OPTION_HISTORY_MAX_ROWS
+      ? rows.slice(0, OPTION_HISTORY_MAX_ROWS)
       : rows;
-  }, [
-    overview?.orders,
-    historyRows,
-    targetsForUnderlying,
-    historicalContracts,
-    positions,
-  ]);
+  }, [scopedRecent, historyRows]);
+
+  // The history tab starts with a bounded recent preview, then overlays only
+  // live rows inside the loaded cursor range. Older overview snapshot rows
+  // never leak past the page boundary, and Load more stays the only way to
+  // reveal older history.
+  const historyOrders = useMemo(
+    () =>
+      historyRows
+        ? mergeBoundedOptionHistory({ recent: recentWindow, history: historyRows })
+        : recentWindow,
+    [historyRows, recentWindow],
+  );
 
   const cancel = useCallback(
     async (order: (typeof relevantOrders)[number]) => {
@@ -1426,6 +1497,7 @@ export function OptionsPage({ targets, ready, catalogError = null, userId, debug
           <OptionsBottomTabs
             positions={positions}
             orders={relevantOrders}
+            historyOrders={historyOrders}
             chain={activeChainRows}
             symbolFor={contractLabel}
             display={contractDisplay}
@@ -1435,11 +1507,14 @@ export function OptionsPage({ targets, ready, catalogError = null, userId, debug
             onClosePosition={closePosition}
             onCancel={cancel}
             onAddMargin={openMargin}
-            onHistory={loadHistory}
+            onHistory={() => void loadHistory(false)}
             historyStatus={historyView.status}
             historyTabCount={optionHistoryTabCount(historyView)}
             historyStatusText={optionHistoryStatusText(historyView)}
-            onHistoryRetry={loadHistory}
+            historyHasMore={historyView.hasMore}
+            historyLoadingMore={historyView.loadingMore}
+            onHistoryLoadMore={() => void loadHistory(true)}
+            onHistoryRetry={() => void loadHistory(false)}
           />
         </div>
         <OptionTicket

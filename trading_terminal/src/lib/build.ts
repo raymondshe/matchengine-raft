@@ -55,10 +55,21 @@ export function watchForNewBuild(intervalMs = 60_000): () => void {
       const next = entryFromHtml(await response.text());
       if (next && next !== current && !stopped) {
         // Two pods can briefly serve different shells during a surge roll.
-        // Do not let that bounce the page in a tight loop.
-        const last = Number(window.sessionStorage.getItem(RELOAD_GUARD) ?? 0);
+        // Do not let that bounce the page in a tight loop. Storage can be
+        // blocked in hardened browsers; a storage failure must never suppress
+        // the reload that ships a fixed client.
+        let last = 0;
+        try {
+          last = Number(window.sessionStorage.getItem(RELOAD_GUARD) ?? 0);
+        } catch {
+          last = 0;
+        }
         if (Date.now() - last > RELOAD_GUARD_MS) {
-          window.sessionStorage.setItem(RELOAD_GUARD, String(Date.now()));
+          try {
+            window.sessionStorage.setItem(RELOAD_GUARD, String(Date.now()));
+          } catch {
+            // In-memory tab only; the next load should already match.
+          }
           window.location.reload();
         }
       }

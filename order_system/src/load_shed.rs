@@ -21,6 +21,7 @@ use actix_web::middleware::Next;
 use actix_web::web;
 
 use crate::error::simple_error_response;
+use crate::health::HealthState;
 
 pub(crate) const DEFAULT_MAX_INFLIGHT_REQUESTS: usize = 1_024;
 
@@ -98,6 +99,38 @@ impl Drop for LoadShedGuard {
 
 fn exempt_path(path: &str) -> bool {
     matches!(path, "/health" | "/ready" | "/metrics")
+}
+
+/// Actix middleware that rejects new non-probe requests once the process is
+/// draining. Probe and metrics paths stay exempt so kubelet observes the
+/// readiness flip and Prometheus can still scrape the draining pod.
+pub(crate) async fn drain_middleware<B>(
+    health: web::Data<HealthState>,
+    req: ServiceRequest,
+    next: Next<B>,
+) -> Result<ServiceResponse<EitherBody<B>>, actix_web::Error>
+where
+    B: MessageBody + 'static,
+{
+    if exempt_path(req.path()) {
+        return next
+            .call(req)
+            .await
+            .map(ServiceResponse::map_into_left_body);
+    }
+    if health.is_draining() {
+        health.record_draining_rejection();
+        let response = simple_error_response(
+            StatusCode::SERVICE_UNAVAILABLE,
+            -1001,
+            "draining",
+            "order BFF is draining; reconnect to another replica",
+        );
+        return Ok(req.into_response(response).map_into_right_body());
+    }
+    next.call(req)
+        .await
+        .map(ServiceResponse::map_into_left_body)
 }
 
 /// Actix middleware that sheds excess non-probe requests. Apply with
@@ -232,5 +265,64 @@ mod tests {
         assert_eq!(1, stats.peak);
         assert_eq!(1, stats.admitted);
         assert_eq!(1, stats.rejected);
+    }
+
+    #[actix_web::test]
+    async fn drain_middleware_rejects_non_probe_requests_and_keeps_probes() {
+        let health = HealthState::new(1);
+        let app = actix_web::test::init_service(
+            App::new()
+                .app_data(web::Data::from(health.clone()))
+                .wrap(from_fn(drain_middleware))
+                .route(
+                    "/health",
+                    web::get().to(|| async { HttpResponse::Ok().finish() }),
+                )
+                .route(
+                    "/ready",
+                    web::get().to(|| async { HttpResponse::Ok().finish() }),
+                )
+                .route(
+                    "/metrics",
+                    web::get().to(|| async { HttpResponse::Ok().finish() }),
+                )
+                .route(
+                    "/work",
+                    web::get().to(|| async { HttpResponse::Ok().json(json!({"ok": true})) }),
+                ),
+        )
+        .await;
+        let app_ref = &app;
+        for path in ["/health", "/ready", "/metrics"] {
+            let response = actix_web::test::call_service(
+                app_ref,
+                actix_web::test::TestRequest::get().uri(path).to_request(),
+            )
+            .await;
+            assert_eq!(StatusCode::OK, response.status(), "{path}");
+        }
+        health.begin_drain();
+        let response = actix_web::test::call_service(
+            app_ref,
+            actix_web::test::TestRequest::get()
+                .uri("/work")
+                .to_request(),
+        )
+        .await;
+        assert_eq!(StatusCode::SERVICE_UNAVAILABLE, response.status());
+        assert!(response.headers().contains_key("retry-after"));
+        let body: Value = actix_web::test::read_body_json(response).await;
+        assert_eq!(-1001, body["code"]);
+        assert_eq!("draining", body["kind"]);
+        assert_eq!(true, body["retryable"]);
+        assert_eq!(1, health.draining_rejections());
+        for path in ["/health", "/ready", "/metrics"] {
+            let response = actix_web::test::call_service(
+                app_ref,
+                actix_web::test::TestRequest::get().uri(path).to_request(),
+            )
+            .await;
+            assert_eq!(StatusCode::OK, response.status(), "{path}");
+        }
     }
 }

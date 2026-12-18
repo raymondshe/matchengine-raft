@@ -707,6 +707,11 @@ pub struct EngineBackend {
     market_data_symbol: String,
     /// Leverage chosen when the demo submitted a perpetual order, keyed by
     /// that backend's sequence. The engine has no leverage field.
+    ///
+    /// Display metadata only: it feeds the desk's leverage tag and freeze
+    /// estimate (`desk_orders`/`estimate_order_economics`). No ledger-mode
+    /// risk, margin, reservation or correctness path reads this map; losing it
+    /// on pod loss only drops an estimate from a read view.
     leverages: Mutex<HashMap<u64, u32>>,
     /// Per-user (or legacy all-user) snapshot per depth, shared by every client
     /// of this engine. Each entry is already bounded to the display page.
@@ -4291,6 +4296,9 @@ impl DemoApp {
     }
 
     pub fn ready_payload(&self) -> (bool, serde_json::Value) {
+        if self.health.is_draining() {
+            return (false, json!({"ready": false, "draining": true}));
+        }
         let ready = self.health.ready();
         let targets = self.target_count();
         if ready {

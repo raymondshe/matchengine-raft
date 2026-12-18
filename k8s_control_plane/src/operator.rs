@@ -15,9 +15,12 @@ use anyhow::{Context, Result, anyhow, bail};
 use futures::StreamExt;
 use futures::future::join_all;
 use k8s_openapi::api::apps::v1::{Deployment, StatefulSet};
+use k8s_openapi::api::autoscaling::v2::HorizontalPodAutoscaler;
 use k8s_openapi::api::coordination::v1::{Lease, LeaseSpec};
 use k8s_openapi::api::core::v1::{ContainerStatus, Node, PersistentVolumeClaim, Pod};
+use k8s_openapi::api::policy::v1::PodDisruptionBudget;
 use k8s_openapi::apimachinery::pkg::apis::meta::v1::{MicroTime, ObjectMeta};
+use k8s_openapi::apimachinery::pkg::util::intstr::IntOrString;
 use k8s_openapi::jiff::Timestamp;
 use kube::Client;
 use kube::api::{
@@ -36,11 +39,12 @@ use crate::model::{
     CapacityBlock, Condition, DeploymentState, DeploymentStatus, LedgerServiceStatus, LiveContract,
     LiveContractSettlement, LiveContractTombstone, MarketDataService, MarketDataSymbolStatus,
     OptionChainExpiry, OptionChainStatus, OptionLedgerServiceStatus, OptionListingStatus,
-    OrderSystemProduct, OrderSystemShardStatus, OrderSystemStatus, PackingMode,
-    PerpLedgerServiceStatus, Phase, PhaseStatus, Release, ReleaseBlock, Resources, RouteState,
-    RouteStatus, ShardClass, ShardNodeStatus, ShardRolloutStatus, ShardStatus, ShardSymbolStatus,
-    SymbolDeployment, SymbolRoute, SymbolShard, TradingSymbol, TradingSymbolStatus,
-    TradingTerminal, TradingTerminalStatus, desired_config_hash, dns_label, option_expiry_phase,
+    OrderSystemDisruptionValue, OrderSystemHpaStatus, OrderSystemPdbStatus, OrderSystemProduct,
+    OrderSystemShardStatus, OrderSystemStatus, PackingMode, PerpLedgerServiceStatus, Phase,
+    PhaseStatus, Release, ReleaseBlock, Resources, RouteState, RouteStatus, ShardClass,
+    ShardNodeStatus, ShardRolloutStatus, ShardStatus, ShardSymbolStatus, SymbolDeployment,
+    SymbolRoute, SymbolShard, TradingSymbol, TradingSymbolStatus, TradingTerminal,
+    TradingTerminalStatus, desired_config_hash, dns_label, option_expiry_phase,
 };
 use crate::options_chain;
 use crate::reconcile::MarketDataObservation;
@@ -7264,6 +7268,25 @@ async fn observe_order_systems(
         } else {
             Phase::Degraded
         };
+        // HPA/PDB observations are additive: an older cluster or a policy not
+        // rendered yet simply omits the block instead of failing the status write.
+        let hpa_api = Api::<HorizontalPodAutoscaler>::namespaced(client.clone(), namespace);
+        match hpa_api.get(&name).await {
+            Ok(hpa) => {
+                status.hpa = Some(order_system_hpa_status(
+                    &hpa,
+                    system.spec.autoscaling.target_cpu_utilization,
+                ));
+            }
+            Err(kube::Error::Api(error)) if error.code == 404 => {}
+            Err(error) => errors.push(format!("hpa {name}: {error}")),
+        }
+        let pdb_api = Api::<PodDisruptionBudget>::namespaced(client.clone(), namespace);
+        match pdb_api.get(&name).await {
+            Ok(pdb) => status.pdb = Some(order_system_pdb_status(&pdb)),
+            Err(kube::Error::Api(error)) if error.code == 404 => {}
+            Err(error) => errors.push(format!("pdb {name}: {error}")),
+        }
         status.conditions = vec![Condition {
             kind: "Available".to_string(),
             status: if status.phase == Phase::Ready {
@@ -7285,6 +7308,143 @@ async fn observe_order_systems(
         statuses.insert(system.name.clone(), status);
     }
     statuses
+}
+
+fn order_system_disruption_value(value: &IntOrString) -> OrderSystemDisruptionValue {
+    match value {
+        IntOrString::Int(count) => {
+            OrderSystemDisruptionValue::Count(u16::try_from((*count).max(0)).unwrap_or(u16::MAX))
+        }
+        IntOrString::String(text) => OrderSystemDisruptionValue::Percent(text.clone()),
+    }
+}
+
+fn order_system_hpa_status(
+    hpa: &HorizontalPodAutoscaler,
+    fallback_target: u16,
+) -> OrderSystemHpaStatus {
+    let spec = Some(&hpa.spec);
+    let status = hpa.status.as_ref();
+    let min_replicas = spec.and_then(|spec| spec.min_replicas).unwrap_or(1).max(0) as u16;
+    let max_replicas = spec.map(|spec| spec.max_replicas).unwrap_or(0).max(0) as u16;
+    let target_cpu_utilization = spec
+        .and_then(|spec| spec.metrics.as_ref())
+        .and_then(|metrics| {
+            metrics.iter().find_map(|metric| {
+                let resource = metric.resource.as_ref()?;
+                (resource.name == "cpu")
+                    .then_some(resource.target.average_utilization)
+                    .flatten()
+            })
+        })
+        .and_then(|value| u16::try_from(value.max(0)).ok())
+        .unwrap_or(fallback_target);
+    let current_cpu_utilization = status
+        .and_then(|status| status.current_metrics.as_ref())
+        .and_then(|metrics| {
+            metrics.iter().find_map(|metric| {
+                let resource = metric.resource.as_ref()?;
+                (resource.name == "cpu")
+                    .then_some(resource.current.average_utilization)
+                    .flatten()
+            })
+        });
+    let conditions = status
+        .and_then(|status| status.conditions.as_ref())
+        .map(|conditions| {
+            conditions
+                .iter()
+                .map(|condition| Condition {
+                    kind: condition.type_.clone(),
+                    status: condition.status.clone(),
+                    reason: condition.reason.clone(),
+                    message: condition.message.clone(),
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    let last_scale_time = status
+        .and_then(|status| status.last_scale_time.as_ref())
+        .map(|time| time.0.to_string());
+    let current_replicas = status
+        .and_then(|status| status.current_replicas)
+        .unwrap_or(0)
+        .max(0) as u16;
+    let desired_replicas = status
+        .map(|status| status.desired_replicas)
+        .unwrap_or(0)
+        .max(0) as u16;
+    let cpu = current_cpu_utilization
+        .map(|value| format!("{value}%"))
+        .unwrap_or_else(|| "—".to_string());
+    let message = format!(
+        "{current_replicas}/{desired_replicas} replicas, CPU {cpu} (target {target_cpu_utilization}%)"
+    );
+    OrderSystemHpaStatus {
+        min_replicas,
+        max_replicas,
+        current_replicas,
+        desired_replicas,
+        current_cpu_utilization,
+        target_cpu_utilization,
+        conditions,
+        last_scale_time,
+        message,
+    }
+}
+
+fn order_system_pdb_status(pdb: &PodDisruptionBudget) -> OrderSystemPdbStatus {
+    let spec = pdb.spec.as_ref();
+    let status = pdb.status.as_ref();
+    let min_available = spec
+        .and_then(|spec| spec.min_available.as_ref())
+        .map(order_system_disruption_value);
+    let max_unavailable = spec
+        .and_then(|spec| spec.max_unavailable.as_ref())
+        .map(order_system_disruption_value);
+    let current_healthy = status
+        .and_then(|status| status.current_healthy)
+        .unwrap_or(0)
+        .max(0) as u16;
+    let desired_healthy = status
+        .and_then(|status| status.desired_healthy)
+        .unwrap_or(0)
+        .max(0) as u16;
+    let expected_pods = status
+        .and_then(|status| status.expected_pods)
+        .unwrap_or(0)
+        .max(0) as u16;
+    let disruptions_allowed = status
+        .and_then(|status| status.disruptions_allowed)
+        .unwrap_or(0)
+        .max(0) as u16;
+    let conditions = status
+        .and_then(|status| status.conditions.as_ref())
+        .map(|conditions| {
+            conditions
+                .iter()
+                .map(|condition| Condition {
+                    kind: condition.type_.clone(),
+                    status: condition.status.clone(),
+                    reason: Some(condition.reason.clone()),
+                    message: Some(condition.message.clone()),
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    let message = format!(
+        "{disruptions_allowed} disruption(s) allowed ({current_healthy} healthy, {desired_healthy} required)"
+    );
+    OrderSystemPdbStatus {
+        min_available,
+        max_unavailable,
+        current_healthy,
+        desired_healthy,
+        expected_pods,
+        disruptions_allowed,
+        conditions,
+        message,
+    }
 }
 
 async fn write_order_system_statuses(
@@ -10172,5 +10332,117 @@ mod tests {
 
         let status = ledger_service_status(&service, &observation, true);
         assert_eq!(status.phase, Phase::Failed);
+    }
+
+    #[test]
+    fn order_system_status_projects_hpa_and_pdb_observations() {
+        let hpa: HorizontalPodAutoscaler = serde_json::from_value(json!({
+            "apiVersion": "autoscaling/v2",
+            "kind": "HorizontalPodAutoscaler",
+            "metadata": {"name": "orders", "namespace": "match-eu-1"},
+            "spec": {
+                "scaleTargetRef": {"apiVersion": "apps/v1", "kind": "Deployment", "name": "orders"},
+                "minReplicas": 1,
+                "maxReplicas": 3,
+                "metrics": [{
+                    "type": "Resource",
+                    "resource": {"name": "cpu", "target": {"type": "Utilization", "averageUtilization": 70}}
+                }]
+            },
+            "status": {
+                "currentReplicas": 2,
+                "desiredReplicas": 2,
+                "currentMetrics": [{
+                    "type": "Resource",
+                    "resource": {"name": "cpu", "current": {"averageUtilization": 39}}
+                }],
+                "conditions": [{
+                    "type": "AbleToScale",
+                    "status": "True",
+                    "reason": "ReadyForNewScale",
+                    "message": "recommendation 2",
+                    "lastTransitionTime": "2026-12-18T02:02:08Z"
+                }],
+                "lastScaleTime": "2026-12-18T02:02:08Z"
+            }
+        }))
+        .expect("decode HPA");
+        let status = order_system_hpa_status(&hpa, 55);
+        assert_eq!(1, status.min_replicas);
+        assert_eq!(3, status.max_replicas);
+        assert_eq!(2, status.current_replicas);
+        assert_eq!(2, status.desired_replicas);
+        assert_eq!(Some(39), status.current_cpu_utilization);
+        assert_eq!(70, status.target_cpu_utilization);
+        assert_eq!(
+            Some("2026-12-18T02:02:08Z"),
+            status.last_scale_time.as_deref()
+        );
+        assert_eq!("AbleToScale", status.conditions[0].kind);
+        assert_eq!("True", status.conditions[0].status);
+        assert_eq!(
+            Some("ReadyForNewScale"),
+            status.conditions[0].reason.as_deref()
+        );
+        assert_eq!("2/2 replicas, CPU 39% (target 70%)", status.message);
+        // A fallback target applies when the spec has no CPU resource row.
+        let empty = HorizontalPodAutoscaler::default();
+        assert_eq!(
+            55,
+            order_system_hpa_status(&empty, 55).target_cpu_utilization
+        );
+
+        let pdb: PodDisruptionBudget = serde_json::from_value(json!({
+            "apiVersion": "policy/v1",
+            "kind": "PodDisruptionBudget",
+            "metadata": {"name": "orders", "namespace": "match-eu-1"},
+            "spec": {
+                "maxUnavailable": 1,
+                "selector": {"matchLabels": {"app.kubernetes.io/name": "match-order-system"}}
+            },
+            "status": {
+                "currentHealthy": 2,
+                "desiredHealthy": 1,
+                "expectedPods": 2,
+                "disruptionsAllowed": 1,
+                "conditions": [{
+                    "type": "DisruptionAllowed",
+                    "status": "True",
+                    "reason": "SufficientPods",
+                    "message": "1 disruption allowed",
+                    "lastTransitionTime": "2026-12-18T02:02:08Z"
+                }]
+            }
+        }))
+        .expect("decode PDB");
+        let status = order_system_pdb_status(&pdb);
+        assert_eq!(None, status.min_available);
+        assert_eq!(
+            Some(OrderSystemDisruptionValue::Count(1)),
+            status.max_unavailable
+        );
+        assert_eq!(2, status.current_healthy);
+        assert_eq!(1, status.desired_healthy);
+        assert_eq!(2, status.expected_pods);
+        assert_eq!(1, status.disruptions_allowed);
+        assert_eq!("DisruptionAllowed", status.conditions[0].kind);
+        assert_eq!(
+            "1 disruption(s) allowed (2 healthy, 1 required)",
+            status.message
+        );
+
+        let percent: PodDisruptionBudget = serde_json::from_value(json!({
+            "apiVersion": "policy/v1",
+            "kind": "PodDisruptionBudget",
+            "metadata": {"name": "orders"},
+            "spec": {"minAvailable": "50%"}
+        }))
+        .expect("decode PDB percent");
+        let status = order_system_pdb_status(&percent);
+        assert_eq!(
+            Some(OrderSystemDisruptionValue::Percent("50%".to_string())),
+            status.min_available
+        );
+        assert_eq!(None, status.max_unavailable);
     }
 }

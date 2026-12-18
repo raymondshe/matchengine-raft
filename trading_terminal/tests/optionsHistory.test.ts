@@ -4,8 +4,16 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 
 import {
-  collectOptionOrderHistory,
+  OPTION_HISTORY_MAX_PAGES,
+  OPTION_HISTORY_MAX_ROWS,
+  OPTION_HISTORY_PAGE_LIMIT,
+  OPTION_HISTORY_RECENT_LIMIT,
+  boundOptionHistoryRecent,
+  initialOptionHistoryViewState,
+  mergeBoundedOptionHistory,
+  mergeOptionHistoryPage,
   mergeOptionOrderHistory,
+  nextOptionHistoryLimit,
   optionHistoryStatusText,
   optionHistoryTabCount,
   type OptionOrderHistoryPageLike,
@@ -71,64 +79,113 @@ function page(
 
 const oldContract = 685_209_127;
 
-test("underlying-wide history follows every cursor page and keeps old contracts", async () => {
-  const cursors: Array<string | null> = [];
-  const pages: OptionOrderHistoryPageLike[] = [
-    page([["101", 1, 300], ["102", 1, 200]], "200", true),
-    page([["103", oldContract, 100], ["101", 1, 300]], "100", true),
-    // Exact-multiple trailing empty page from the BFF.
-    page([], null, false),
-  ];
-  const snapshots: number[] = [];
-  const result = await collectOptionOrderHistory(
-    async (before) => {
-      cursors.push(before);
-      const next = pages.shift();
-      assert.ok(next, "unexpected extra page request");
-      return next;
-    },
-    { onPage: (rows) => snapshots.push(rows.length) },
-  );
-  assert.deepEqual(cursors, [null, "200", "100"]);
-  assert.equal(result.pages, 3);
-  assert.equal(result.truncated, false);
-  assert.equal(result.rows.length, 3);
-  assert.deepEqual(
-    result.rows.map((row) => row.order.id),
-    ["101", "102", "103"],
-  );
-  assert.ok(result.rows.some((row) => row.order.contract === oldContract));
-  assert.deepEqual(snapshots, [2, 3, 3]);
-});
+test("history pagination is bounded per page and appends only on demand", () => {
+  assert.equal(OPTION_HISTORY_PAGE_LIMIT, 100);
+  assert.equal(OPTION_HISTORY_MAX_ROWS, 500);
+  assert.equal(OPTION_HISTORY_MAX_PAGES, 5);
+  assert.equal(OPTION_HISTORY_RECENT_LIMIT, 50);
+  assert.equal(nextOptionHistoryLimit(0), 100);
+  assert.equal(nextOptionHistoryLimit(450), 50);
+  assert.equal(nextOptionHistoryLimit(500), 1);
 
-test("history pagination reports truncation at the page cap and rejects stalled cursors", async () => {
-  const limited = await collectOptionOrderHistory(
-    async (before) =>
-      page(
-        [["1", 1, 10]],
-        String(Number(before ?? "8") + 1),
-        true,
-      ),
-    { maxPages: 2 },
-  );
-  assert.equal(limited.pages, 2);
-  assert.equal(limited.truncated, true);
-  assert.equal(limited.rows.length, 1);
+  let existing: OptionOrderView[] = [];
+  let pages = 0;
+  let before: string | null = null;
+  for (let pageIndex = 1; pageIndex <= 5; pageIndex += 1) {
+    const start = 1000 - (pageIndex - 1) * 100;
+    const ids: Array<[string, number, number]> = Array.from(
+      { length: 100 },
+      (_, offset) => [String(start - offset), 1, start - offset],
+    );
+    const nextBefore = String(start - 100);
+    const merged = mergeOptionHistoryPage({
+      existing,
+      page: page(ids, nextBefore, true),
+      pages: (pages += 1),
+      before,
+    });
+    existing = merged.rows;
+    before = merged.nextBefore;
+    assert.equal(merged.hasMore, pageIndex < 5);
+    assert.equal(merged.truncated, pageIndex === 5);
+  }
+  assert.equal(existing.length, 500);
+  assert.equal(before, null);
 
-  await assert.rejects(
+  // A complete page set that ends before the cap is not truncated.
+  const complete = mergeOptionHistoryPage({
+    existing: [],
+    page: page([["101", 1, 300], ["102", oldContract, 200]], null, false),
+    pages: 1,
+    before: null,
+  });
+  assert.equal(complete.loaded, 2);
+  assert.equal(complete.hasMore, false);
+  assert.equal(complete.truncated, false);
+  assert.equal(complete.nextBefore, null);
+
+  // Cursor bugs are surfaced rather than silently retrying the same page.
+  assert.throws(
     () =>
-      collectOptionOrderHistory(async () =>
-        page([["1", 1, 10]], "9", true),
-      ),
-    /cursor did not advance/,
-  );
-  await assert.rejects(
-    () =>
-      collectOptionOrderHistory(async () =>
-        page([["1", 1, 10]], null, true),
-      ),
+      mergeOptionHistoryPage({
+        existing: [],
+        page: page([["1", 1, 10]], null, true),
+        pages: 1,
+        before: null,
+      }),
     /cursor missing/,
   );
+  assert.throws(
+    () =>
+      mergeOptionHistoryPage({
+        existing: [],
+        page: page([["1", 1, 10]], "9", true),
+        pages: 1,
+        before: "9",
+      }),
+    /cursor did not advance/,
+  );
+});
+
+
+test("history preview clamps the recent snapshot and avoids leaking older snapshot rows", () => {
+  const recent = Array.from(
+    { length: 80 },
+    (_, index) => orderView(`r${80 - index}`, 1, 80 - index),
+  );
+  const window = boundOptionHistoryRecent(recent);
+  assert.equal(window.length, 50);
+  assert.equal(window[0].order.id, "r80");
+  assert.equal(window[49].order.id, "r31");
+
+  const history = Array.from(
+    { length: 100 },
+    (_, index) => orderView(`h${200 - index}`, 1, 200 - index),
+  );
+  // Snapshot rows newer than the loaded page are live updates; rows older
+  // than the page boundary stay hidden until Load more.
+  const snapshot = [
+    orderView("live", 1, 201, "Open"),
+    ...history.slice(0, 50),
+    ...Array.from(
+      { length: 50 },
+      (_, index) => orderView(`older${100 - index}`, 1, 100 - index),
+    ),
+  ];
+  const merged = mergeBoundedOptionHistory({ recent: snapshot, history });
+  assert.equal(merged.length, 101);
+  assert.equal(merged[0].order.id, "live");
+  assert.equal(merged.some((row) => row.order.id.startsWith("older")), false);
+  assert.equal(merged.at(-1)?.order.id, "h101");
+
+  // Even a pathological recent burst cannot push the history past its cap.
+  const burst = Array.from(
+    { length: 600 },
+    (_, index) => orderView(`burst${600 - index}`, 1, 600 - index),
+  );
+  const capped = mergeBoundedOptionHistory({ recent: burst, history });
+  assert.equal(capped.length, OPTION_HISTORY_MAX_ROWS);
+  assert.equal(mergeBoundedOptionHistory({ recent: burst, history: [] }).length, 0);
 });
 
 test("history merge overlays live recent rows over loaded history and sorts newest first", () => {
@@ -155,47 +212,51 @@ test("history merge overlays live recent rows over loaded history and sorts newe
   );
 });
 
-test("history tab and status copy show loaded/total and recent-window labels", () => {
-  const base = {
-    loaded: 0,
-    recent: 50,
-    total: null,
-    truncated: false,
-    error: null,
-  };
-  const idle = { ...base, status: "idle" as const };
+test("history tab and status copy show loaded/bounded and recent-window labels", () => {
+  const idle = initialOptionHistoryViewState(50);
   assert.equal(optionHistoryTabCount(idle), "50 recent");
   assert.match(optionHistoryStatusText(idle), /Recent 50/);
-  const loading = { ...base, status: "loading" as const, loaded: 512 };
-  assert.equal(optionHistoryTabCount(loading), "512 loaded");
-  assert.match(optionHistoryStatusText(loading), /Loading.*512.*recent snapshot 50/);
+  const loading = { ...idle, status: "loading" as const, loaded: 100 };
+  assert.equal(optionHistoryTabCount(loading), "100 loaded");
+  assert.match(optionHistoryStatusText(loading), /Loading.*100.*recent snapshot 50/);
   const loaded = {
-    ...base,
+    ...idle,
     status: "loaded" as const,
-    loaded: 200,
-    total: 200,
+    loaded: 100,
+    hasMore: true,
+    nextBefore: "42",
   };
-  assert.equal(optionHistoryTabCount(loaded), "200");
+  assert.equal(optionHistoryTabCount(loaded), "100+");
+  assert.match(optionHistoryStatusText(loaded), /Loaded 100 orders · more available/);
+  const loadingMore = { ...loaded, loadingMore: true };
+  assert.match(optionHistoryStatusText(loadingMore), /Loading more order history/);
+  const complete = { ...loaded, hasMore: false, nextBefore: null };
+  assert.equal(optionHistoryTabCount(complete), "100");
   assert.match(
-    optionHistoryStatusText(loaded),
-    /Loaded 200 of 200 orders · recent snapshot 50/,
+    optionHistoryStatusText(complete),
+    /^Loaded 100 orders · recent snapshot 50$/,
   );
   const truncated = {
     ...loaded,
-    loaded: 65_536,
-    total: 65_536,
+    loaded: 500,
+    hasMore: false,
+    nextBefore: null,
     truncated: true,
   };
-  assert.match(optionHistoryStatusText(truncated), /pagination limit reached/);
+  assert.equal(optionHistoryTabCount(truncated), "500+");
+  assert.match(optionHistoryStatusText(truncated), /UI limit 500/);
   const error = {
-    ...base,
+    ...idle,
     status: "error" as const,
-    loaded: 512,
     error: "options ledger unavailable",
   };
   assert.match(
     optionHistoryStatusText(error),
-    /Could not load full history: options ledger unavailable/,
+    /Could not load order history: options ledger unavailable/,
+  );
+  assert.match(
+    optionHistoryStatusText({ ...loaded, error: "network down" }),
+    /Could not load more order history: network down.*more available/,
   );
 });
 
@@ -263,7 +324,7 @@ test("BFF history fetch uses underlying scope and reads cursor headers", async (
     assert.match(urls[0], /\/options\/v1\/orders\?/);
     assert.match(urls[0], /underlying=QQQ/);
     assert.doesNotMatch(urls[0], /symbol=/);
-    assert.match(urls[0], /limit=512/);
+    assert.match(urls[0], /limit=100/);
     assert.equal(first.orders.length, 1);
     assert.equal(first.hasMore, true);
     assert.equal(first.nextBefore, "42");

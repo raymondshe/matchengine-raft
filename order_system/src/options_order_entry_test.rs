@@ -1231,8 +1231,9 @@ async fn options_bff_native_and_binance_surfaces_round_trip() {
     assert_eq!(eapi_order_id, by_client["orderId"].as_u64().unwrap());
     assert_eq!("eapi-buy-1", by_client["clientOrderId"]);
 
-    // Querying by orderId also returns the durable clientOrderId after a BFF
-    // restart (the process-local map is empty in the new state).
+    // Querying by orderId also returns the durable clientOrderId from a fresh
+    // BFF instance that has never seen the placement (cross-pod/restart
+    // parity; the projection reads the ledger's durable OrderView).
     let fresh_state = OptionsApiState::new(&["7=bff-secret".to_string()], false).unwrap();
     let fresh_app = actix_web::test::init_service(
         actix_web::App::new()

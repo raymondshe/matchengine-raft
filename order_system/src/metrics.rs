@@ -9,6 +9,7 @@ use crate::load_shed::LoadShed;
 use crate::private_assets::AssetHub;
 use crate::private_limits::PrivateSocketLimiter;
 use crate::state::DemoApp;
+use crate::user_data::UserDataState;
 
 #[get("/metrics")]
 pub async fn metrics(
@@ -17,11 +18,23 @@ pub async fn metrics(
     event_hub: web::Data<EventHub>,
     limiter: web::Data<PrivateSocketLimiter>,
     load_shed: web::Data<LoadShed>,
+    user_data: web::Data<UserDataState>,
 ) -> HttpResponse {
     let assets = asset_hub.stats();
     let events = event_hub.stats();
     let sockets = limiter.stats();
     let shed = load_shed.stats();
+    let health = app.health_state();
+    let listen_keys = &user_data.keys;
+    let nats_backend = u8::from(listen_keys.backend_name() == "nats");
+    let local_backend = u8::from(listen_keys.backend_name() == "local");
+    let rate = app.rate_limiter();
+    let rate_nats = u8::from(rate.backend_name() == "nats");
+    let rate_local = u8::from(rate.backend_name() == "local");
+    let rate_degraded = rate.degraded_count();
+    let socket_shared_nats = u8::from(limiter.backend_name() == "nats");
+    let socket_shared_local = u8::from(limiter.backend_name() == "local");
+    let socket_shared_degraded = sockets.shared_degraded;
     let targets = app.target_count();
     let body = format!(
         "# HELP order_private_asset_accounts Distinct (target, user) accounts with an asset socket.\n\
@@ -69,12 +82,42 @@ pub async fn metrics(
          # HELP order_private_socket_rejected_per_user_total Private handshakes rejected by the per-user cap.\n\
          # TYPE order_private_socket_rejected_per_user_total counter\n\
          order_private_socket_rejected_per_user_total {}\n\
+         # HELP order_private_socket_shared_cap_backend Active shared per-user socket-cap backend (1 = active).\n\
+         # TYPE order_private_socket_shared_cap_backend gauge\n\
+         order_private_socket_shared_cap_backend{{backend=\"nats\"}} {}\n\
+         order_private_socket_shared_cap_backend{{backend=\"local\"}} {}\n\
+         # HELP order_private_socket_shared_cap_degraded_total Shared socket-cap operations that fell back to the per-replica per-user cap.\n\
+         # TYPE order_private_socket_shared_cap_degraded_total counter\n\
+         order_private_socket_shared_cap_degraded_total {}\n\
          # HELP order_targets Configured order-system targets.\n\
          # TYPE order_targets gauge\n\
          order_targets {}\n\
-         # HELP order_health_ready Whether the BFF has at least one configured target.\n\
+         # HELP order_health_ready Whether the BFF is ready to serve traffic.\n\
          # TYPE order_health_ready gauge\n\
          order_health_ready {}\n\
+         # HELP order_draining Whether graceful drain has started.\n\
+         # TYPE order_draining gauge\n\
+         order_draining {}\n\
+         # HELP order_http_rejected_draining_total Non-probe requests rejected with 503 draining.\n\
+         # TYPE order_http_rejected_draining_total counter\n\
+         order_http_rejected_draining_total {}\n\
+         # HELP order_private_socket_drain_total Private sockets closed with 1012 during drain.\n\
+         # TYPE order_private_socket_drain_total counter\n\
+         order_private_socket_drain_total {}\n\
+         # HELP order_listen_key_backend Active shared listen-key backend (1 = active).\n\
+         # TYPE order_listen_key_backend gauge\n\
+         order_listen_key_backend{{backend=\"nats\"}} {}\n\
+         order_listen_key_backend{{backend=\"local\"}} {}\n\
+         # HELP order_listen_key_errors_total Shared listen-key store operation failures.\n\
+         # TYPE order_listen_key_errors_total counter\n\
+         order_listen_key_errors_total {}\n\
+         # HELP order_rate_limit_backend Active shared rate-limit backend (1 = active).\n\
+         # TYPE order_rate_limit_backend gauge\n\
+         order_rate_limit_backend{{backend=\"nats\"}} {}\n\
+         order_rate_limit_backend{{backend=\"local\"}} {}\n\
+         # HELP order_rate_limit_degraded_total Shared rate-limit operations that fell back to the per-replica safety cap.\n\
+         # TYPE order_rate_limit_degraded_total counter\n\
+         order_rate_limit_degraded_total {}\n\
          # HELP order_http_inflight_requests Non-probe HTTP requests currently executing.\n\
          # TYPE order_http_inflight_requests gauge\n\
          order_http_inflight_requests {}\n\
@@ -105,8 +148,20 @@ pub async fn metrics(
         sockets.max_per_user,
         sockets.rejected_global,
         sockets.rejected_per_user,
+        socket_shared_nats,
+        socket_shared_local,
+        socket_shared_degraded,
         targets,
-        u8::from(targets > 0),
+        u8::from(health.ready()),
+        u8::from(health.is_draining()),
+        health.draining_rejections(),
+        health.drained_sockets(),
+        nats_backend,
+        local_backend,
+        listen_keys.error_count(),
+        rate_nats,
+        rate_local,
+        rate_degraded,
         shed.inflight,
         shed.peak,
         shed.limit,

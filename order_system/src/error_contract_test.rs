@@ -545,6 +545,8 @@ async fn metrics_reports_targets_and_request_shedding_counters() {
     let events = EventHub::new(data.clone(), Some(assets.clone()));
     let limiter = PrivateSocketLimiter::new(8, 2);
     let shed = LoadShed::new(1);
+    let keys = std::sync::Arc::new(crate::options_private::ListenKeyStore::new());
+    let user_data = crate::user_data::UserDataState::new(keys);
     let app = actix_web::test::init_service(
         actix_web::App::new()
             .app_data(data)
@@ -552,6 +554,7 @@ async fn metrics_reports_targets_and_request_shedding_counters() {
             .app_data(web::Data::from(events))
             .app_data(web::Data::from(limiter))
             .app_data(web::Data::from(shed))
+            .app_data(web::Data::new(user_data))
             .service(crate::metrics::metrics),
     )
     .await;
@@ -576,4 +579,35 @@ async fn metrics_reports_targets_and_request_shedding_counters() {
         text.contains("order_private_socket_max_connections 8"),
         "{text}"
     );
+    assert!(text.contains("order_draining 0"), "{text}");
+    assert!(
+        text.contains("order_listen_key_backend{backend=\"local\"} 1"),
+        "{text}"
+    );
+    assert!(
+        text.contains("order_listen_key_backend{backend=\"nats\"} 0"),
+        "{text}"
+    );
+    assert!(text.contains("order_listen_key_errors_total 0"), "{text}");
+    assert!(
+        text.contains("order_private_socket_shared_cap_backend{backend=\"local\"} 1"),
+        "{text}"
+    );
+    assert!(
+        text.contains("order_private_socket_shared_cap_backend{backend=\"nats\"} 0"),
+        "{text}"
+    );
+    assert!(
+        text.contains("order_private_socket_shared_cap_degraded_total 0"),
+        "{text}"
+    );
+    assert!(
+        text.contains("order_rate_limit_backend{backend=\"local\"} 1"),
+        "{text}"
+    );
+    assert!(
+        text.contains("order_rate_limit_backend{backend=\"nats\"} 0"),
+        "{text}"
+    );
+    assert!(text.contains("order_rate_limit_degraded_total 0"), "{text}");
 }

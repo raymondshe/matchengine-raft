@@ -494,10 +494,7 @@ async fn scoped_positions(
     Ok(rows)
 }
 
-pub(crate) fn cancel_entries_json(
-    entries: &[OptionsCancelOutcome],
-    state: &crate::eapi::OptionsApiState,
-) -> Vec<serde_json::Value> {
+pub(crate) fn cancel_entries_json(entries: &[OptionsCancelOutcome]) -> Vec<serde_json::Value> {
     entries
         .iter()
         .map(|entry| {
@@ -513,10 +510,7 @@ pub(crate) fn cancel_entries_json(
                 "msg": entry.msg,
                 "orderId": u64::try_from(entry.order_id).unwrap_or(u64::MAX),
                 "intentId": entry.order_id.to_string(),
-                "clientOrderId": entry
-                    .client_order_id
-                    .clone()
-                    .or_else(|| state.order_client_id(entry.order_id)),
+                "clientOrderId": entry.client_order_id.clone(),
                 "status": status,
                 "engineSequence": entry.engine_sequence,
             })
@@ -524,14 +518,11 @@ pub(crate) fn cancel_entries_json(
         .collect()
 }
 
-pub(crate) fn cancel_report_json(
-    report: &OptionsCancelReport,
-    state: &crate::eapi::OptionsApiState,
-) -> serde_json::Value {
+pub(crate) fn cancel_report_json(report: &OptionsCancelReport) -> serde_json::Value {
     serde_json::json!({
-        "cancelled": cancel_entries_json(&report.cancelled, state),
-        "pending": cancel_entries_json(&report.pending, state),
-        "errors": cancel_entries_json(&report.errors, state),
+        "cancelled": cancel_entries_json(&report.cancelled),
+        "pending": cancel_entries_json(&report.pending),
+        "errors": cancel_entries_json(&report.errors),
     })
 }
 
@@ -861,11 +852,7 @@ pub async fn orders_handler(app: Data<DemoApp>, query: Query<OrdersQuery>) -> Ht
 }
 
 #[post("/options/v1/orders")]
-pub async fn place_handler(
-    app: Data<DemoApp>,
-    state: Data<crate::eapi::OptionsApiState>,
-    ticket: Json<PlaceTicket>,
-) -> HttpResponse {
+pub async fn place_handler(app: Data<DemoApp>, ticket: Json<PlaceTicket>) -> HttpResponse {
     let ticket = ticket.into_inner();
     let backend =
         match options_backend_for(&app, Some(&ticket.target), ticket.symbol.as_deref()).await {
@@ -909,7 +896,6 @@ pub async fn place_handler(
         Ok(intent) => intent,
         Err(error) => return api_error(error),
     };
-    state.remember_client_id(intent.order_id, ticket.client_order_id.as_deref());
     let wait = ticket.wait_ms.unwrap_or(0).min(MAX_WAIT_MS);
     let view = match wait_for_bound(options, intent.order_id, wait).await {
         Ok(view) => view,
@@ -1679,15 +1665,11 @@ async fn run_cancel_all(
 }
 
 #[post("/options/v1/orders/cancel-all")]
-pub async fn cancel_all_handler(
-    app: Data<DemoApp>,
-    state: Data<crate::eapi::OptionsApiState>,
-    query: Query<CancelAllQuery>,
-) -> HttpResponse {
+pub async fn cancel_all_handler(app: Data<DemoApp>, query: Query<CancelAllQuery>) -> HttpResponse {
     let query = query.into_inner();
     let filters = CancelFilters::from(&query);
     match run_cancel_all(&app, &filters, query.user_id).await {
-        Ok(report) => HttpResponse::Accepted().json(cancel_report_json(&report, &state)),
+        Ok(report) => HttpResponse::Accepted().json(cancel_report_json(&report)),
         Err(error) => api_error(error),
     }
 }
@@ -1695,7 +1677,6 @@ pub async fn cancel_all_handler(
 #[actix_web::delete("/options/v1/orders")]
 pub async fn delete_orders_handler(
     app: Data<DemoApp>,
-    state: Data<crate::eapi::OptionsApiState>,
     query: Query<CancelAllQuery>,
 ) -> HttpResponse {
     let query = query.into_inner();
@@ -1704,7 +1685,7 @@ pub async fn delete_orders_handler(
         Ok(report) => report,
         Err(error) => return api_error(error),
     };
-    HttpResponse::Ok().json(cancel_report_json(&report, &state))
+    HttpResponse::Ok().json(cancel_report_json(&report))
 }
 
 /// Human-readable quote/premium asset for the native contract read. The
@@ -2358,35 +2339,6 @@ pub(crate) fn map_time_in_force(tif: TimeInForce) -> &'static str {
     }
 }
 
-/// The BFF keeps the last `clientOrderId` per ledger order so a response can
-/// echo it. The ledger stores only the deterministic key, and this map is
-/// deliberately best-effort (bounded, process-local).
-#[derive(Default)]
-pub struct ClientOrderIds {
-    map: std::sync::Mutex<HashMap<u128, String>>,
-}
-
-impl ClientOrderIds {
-    pub fn remember(&self, order_id: u128, client_order_id: &str) {
-        if client_order_id.is_empty() {
-            return;
-        }
-        let mut map = self.map.lock().expect("client order id map");
-        if map.len() >= 16_384 {
-            map.clear();
-        }
-        map.insert(order_id, client_order_id.to_string());
-    }
-
-    pub fn get(&self, order_id: u128) -> Option<String> {
-        self.map
-            .lock()
-            .expect("client order id map")
-            .get(&order_id)
-            .cloned()
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2542,13 +2494,5 @@ mod tests {
         assert_eq!(history_contract_scope(&specs, &[2], None, true), vec![2]);
         assert_eq!(history_contract_scope(&specs, &[3], None, false), vec![3]);
         assert!(history_contract_scope(&specs, &[], None, false).is_empty());
-    }
-
-    #[test]
-    fn client_order_ids_are_bounded_and_echoed() {
-        let ids = ClientOrderIds::default();
-        ids.remember(7, "client-7");
-        assert_eq!(Some("client-7".to_string()), ids.get(7));
-        assert_eq!(None, ids.get(8));
     }
 }

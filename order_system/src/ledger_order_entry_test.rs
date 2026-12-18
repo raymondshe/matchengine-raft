@@ -511,8 +511,10 @@ async fn ledger_only_place_is_submitted_once_by_the_dispatcher() {
     assert_eq!(exchange_order.order_id(), queried_by_client.order_id());
     assert_eq!("exchange-1", queried_by_client.client_order_id());
 
+    // A different BFF instance (fresh process state) cancels by the durable
+    // client order id; the original instance then projects the terminal state.
     let cancelled_exchange = crate::exchange_api::cancel_inner(
-        &app,
+        &replica,
         CancelParams {
             symbol: "BTCUSDT".to_string(),
             order_id: None,
@@ -525,6 +527,20 @@ async fn ledger_only_place_is_submitted_once_by_the_dispatcher() {
     .await
     .unwrap();
     assert_eq!("CANCELED", cancelled_exchange.status());
+    assert_eq!("cancel-1", cancelled_exchange.client_order_id());
+    let terminal_on_origin = crate::exchange_api::query_order_inner(
+        &app,
+        QueryOrderParams {
+            symbol: "BTCUSDT".to_string(),
+            order_id: Some(exchange_order.order_id()),
+            orig_client_order_id: None,
+            user_id: Some(7),
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!("CANCELED", terminal_on_origin.status());
+    assert_eq!("exchange-1", terminal_on_origin.client_order_id());
     assert_eq!(1, engine_orders(&engine_client).await.len());
 
     // The direct cancel is dispatched by the ledger worker and the ingestor
@@ -1282,6 +1298,19 @@ async fn ledger_only_place_is_submitted_once_by_the_dispatcher() {
             assert!(
                 elapsed >= Duration::from_millis(50),
                 "wait returned after {elapsed:?}"
+            );
+            // Another BFF instance reports the durable pending intent while
+            // the dispatcher is stopped.
+            let pending_intent: u128 = pending.intent_id.parse().unwrap();
+            let replica_status = replica
+                .order_status("btcusdt", pending_intent)
+                .await
+                .unwrap();
+            assert_eq!("pending_submit", replica_status.state);
+            assert_eq!("PENDING_NEW", replica_status.status);
+            assert_eq!(
+                Some("flow-202-timeout"),
+                replica_status.client_order_id.as_deref()
             );
         }
         PlaceOutcome::Accepted(result) => panic!(

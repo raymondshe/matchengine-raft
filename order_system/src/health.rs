@@ -15,6 +15,8 @@ use std::net::SocketAddr;
 use std::net::TcpListener;
 use std::net::TcpStream;
 use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
+use std::sync::atomic::AtomicU64;
 use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::Ordering;
 use std::thread::JoinHandle;
@@ -27,12 +29,18 @@ const MAX_REQUEST_BYTES: usize = 8 * 1024;
 /// Shared process readiness state. Only atomic reads are on the probe path.
 pub struct HealthState {
     targets: AtomicUsize,
+    draining: AtomicBool,
+    rejected_draining: AtomicU64,
+    drained_sockets: AtomicU64,
 }
 
 impl HealthState {
     pub fn new(targets: usize) -> Arc<Self> {
         Arc::new(Self {
             targets: AtomicUsize::new(targets),
+            draining: AtomicBool::new(false),
+            rejected_draining: AtomicU64::new(0),
+            drained_sockets: AtomicU64::new(0),
         })
     }
 
@@ -44,8 +52,35 @@ impl HealthState {
         self.targets.load(Ordering::Acquire)
     }
 
+    /// Starts the graceful drain: readiness fails immediately while liveness
+    /// stays healthy so kubelet does not restart the terminating pod.
+    pub fn begin_drain(&self) {
+        self.draining.store(true, Ordering::Release);
+    }
+
+    pub fn is_draining(&self) -> bool {
+        self.draining.load(Ordering::Acquire)
+    }
+
     pub fn ready(&self) -> bool {
-        self.targets() > 0
+        self.targets() > 0 && !self.is_draining()
+    }
+
+    pub fn record_draining_rejection(&self) {
+        self.rejected_draining.fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub fn draining_rejections(&self) -> u64 {
+        self.rejected_draining.load(Ordering::Relaxed)
+    }
+
+    pub fn record_drained_sockets(&self, count: usize) {
+        self.drained_sockets
+            .fetch_add(count as u64, Ordering::Relaxed);
+    }
+
+    pub fn drained_sockets(&self) -> u64 {
+        self.drained_sockets.load(Ordering::Relaxed)
     }
 }
 
@@ -64,11 +99,15 @@ fn response_for(method: &str, target: &str, state: &HealthState) -> (u16, String
     match (method, path) {
         ("GET", "/health") | ("HEAD", "/health") => (200, "{\"status\":\"ok\"}".to_string()),
         ("GET", "/ready") | ("HEAD", "/ready") => {
-            let targets = state.targets();
-            if targets > 0 {
-                (200, format!("{{\"ready\":true,\"targets\":{targets}}}"))
+            if state.is_draining() {
+                (503, "{\"ready\":false,\"draining\":true}".to_string())
             } else {
-                (503, "{\"ready\":false}".to_string())
+                let targets = state.targets();
+                if targets > 0 {
+                    (200, format!("{{\"ready\":true,\"targets\":{targets}}}"))
+                } else {
+                    (503, "{\"ready\":false}".to_string())
+                }
             }
         }
         _ => (404, "{\"error\":\"not_found\"}".to_string()),
@@ -229,6 +268,17 @@ mod tests {
         let (status, body) = get(addr, "/ready");
         assert_eq!(200, status);
         assert_eq!("{\"ready\":true,\"targets\":148}", body);
+
+        // Draining flips readiness only; liveness stays 200.
+        state.begin_drain();
+        assert!(!state.ready());
+        let (status, body) = get(addr, "/ready");
+        assert_eq!(503, status);
+        assert_eq!("{\"ready\":false,\"draining\":true}", body);
+        let (status, body) = get(addr, "/health");
+        assert_eq!(200, status);
+        assert_eq!("{\"status\":\"ok\"}", body);
+
         let (status, _) = get(addr, "/nope");
         assert_eq!(404, status);
 

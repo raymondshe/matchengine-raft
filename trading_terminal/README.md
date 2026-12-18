@@ -33,11 +33,14 @@ orders, account, positions, mark, instrument risk and account risk in place with
 `/api/v1/state` read (state is read on session start, writes and socket reconnects only). For a
 perp target the pushed asset frame includes the shared spot escrow balances as `spot_balances`, so
 the collateral bridge does not poll `/api/v1/assets` either. The options `SNAPSHOT` carries a
-bounded 50-order recent window; opening the history tab exhausts the underlying-wide
-`/options/v1/orders?underlying=…` cursor pages, shows loaded/total/recent labels with
-loading/error/retry states, exports every loaded row to CSV, and resolves retired contracts'
-symbols/terms through `/options/v1/contracts?underlying=…`. Private sockets share a per-user
-connection cap and close a slow consumer with `1013`.
+bounded 50-order recent window and the history tab clamps its live preview to the same window;
+opening the tab loads one 100-row page from `/options/v1/orders?underlying=…` and appends older
+cursor pages only on explicit **Load more** clicks, capped at 5 pages / 500 loaded rows so the
+table and DOM stay bounded. Live rows overlay only the loaded range (older snapshot rows beyond
+the page boundary stay hidden), the status line shows loaded/recent counts with
+loading/loading-more/error/retry states, CSV export contains the currently loaded rows, and
+retired contracts' symbols/terms resolve through `/options/v1/contracts?underlying=…`. Private
+sockets share a per-user connection cap and close a slow consumer with `1013`.
 
 **First-run star gate.** The SPA opens with a dialog that invites the visitor to star
 [`raymondshe/matchengine-raft`](https://github.com/raymondshe/matchengine-raft) on GitHub, but it is
@@ -352,7 +355,7 @@ still renders ledger marks. The chain body is windowed: a
 task over 50 ms in Chromium, with the full scroll height preserved by spacer
 rows.
 
-![Live OrbStack quickstart options terminal with 146 targets, 21 strikes per daily expiry and the ledger-backed margin ticket](../docs/options/trading-terminal-options.jpg)
+![Live OrbStack quickstart options terminal with 146 targets, 21 strikes per daily expiry and the ledger-backed margin ticket](../docs/options/trading-terminal-options.png)
 
 ![Options chart and book tab with the contract/underlying chart, live book and trade tape](../docs/options/trading-terminal-options-chart.jpg)
 

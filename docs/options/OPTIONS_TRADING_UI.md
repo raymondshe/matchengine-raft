@@ -199,13 +199,17 @@ Tabs match Binance:
 
 Positions show `CALL`/`PUT` badges, long/short signed contracts and a health bar; a row click
 selects the contract in the chain/ticket. Pending 202 intents appear in Open Orders with a `Pending`
-badge until the dispatcher binds. Order history loads lazily when its tab opens by exhausting the
-underlying-wide `GET /options/v1/orders?underlying=…&open=false&limit=512` cursor pages
-(`X-Options-Next-Before`/`X-Options-Has-More`), merging the live 50-row snapshot over the loaded
-rows; the status line reports loaded/total and recent-snapshot counts with loading/error/retry
-states, and CSV export contains every loaded row. Historical order and exercise-history labels
-resolve retained ledger contract metadata (`GET /options/v1/contracts?underlying=…`) so retired
-contracts keep their public symbols, terms and lifecycle status.
+badge until the dispatcher binds. Order history loads lazily when its tab opens with **one
+bounded page** from the underlying-wide `GET /options/v1/orders?underlying=…&open=false&limit=100`
+cursor API (`X-Options-Next-Before`/`X-Options-Has-More`); older pages append only on explicit
+**Load more** clicks and stop at 5 pages / 500 loaded rows so the UI stays bounded. The live
+50-row snapshot is clamped to its newest rows and overlaid only inside the loaded page range
+(rows older than the loaded boundary stay hidden until **Load more**), the status line reports
+loaded/recent counts with loading/loading-more/error/retry states, and CSV export contains the
+currently loaded rows.
+Historical order and exercise-history labels resolve retained ledger contract metadata
+(`GET /options/v1/contracts?underlying=…`) so retired contracts keep their public symbols, terms
+and lifecycle status.
 
 ### 3.7 Strategy builder and IV surface
 

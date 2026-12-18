@@ -2286,12 +2286,55 @@ HTTP to the pod IP (direct pod port-forwards reach loopback and fail).
 
 The operator renders an `OrderSystem` as a shared targets ConfigMap plus one
 Deployment/Service/PDB/HPA and a base-host Ingress (with per-shard alias Ingresses). Deployments use
-`strategy: RollingUpdate` with `maxUnavailable: 0` and `maxSurge: 1`, a `preStop` drain and a
-readiness probe on `/health`. The HPA (`autoscaling/v2`) has a floor of one replica and defaults its
-ceiling to `spec.replicas`; `spec.autoscaling.minReplicas`/`maxReplicas`/`targetCpuUtilization`
-override that. The Deployment intentionally omits `spec.replicas` while the system is running so the
-HPA owns the replica count; a paused system sets it to zero and drops the HPA. CPU targets need a
-metrics-server or a Prometheus adapter; without one the HPA still enforces the one-replica floor.
+`strategy: RollingUpdate` with `maxUnavailable: 0` and `maxSurge: 1`, a `preStop` `sleep 5`,
+`terminationGracePeriodSeconds: 30` and startup/readiness/liveness probes on the dedicated health
+port (`/health` for startup/liveness, `/ready` for readiness). On SIGTERM the BFF drains: `/ready`
+returns `503 {"ready":false,"draining":true}`, new non-probe requests get a retryable `503`
+(`kind: "draining"`), private sockets close with `1012` and Actix finishes within
+`--shutdown-timeout-ms` (15 s default). The PDB uses `maxUnavailable: 1` and
+`unhealthyPodEvictionPolicy: AlwaysAllow` so at most one healthy BFF pod is disrupted at a time,
+an unhealthy/terminating pod cannot block a node drain, and a single-replica system can still be
+drained. The HPA (`autoscaling/v2`) has a floor of one replica and defaults its ceiling to
+`spec.replicas`; `spec.autoscaling.minReplicas`/`maxReplicas`/`targetCpuUtilization` override
+that. When the effective `maxReplicas` is above one, validation requires non-empty `natsUrl` and
+`optionsListenKeyBucket` (typed `order_system_shared_listen_keys` error) and the Deployment passes
+`--require-shared-listen-keys`, which fails startup if the shared NATS JetStream KV listen-key
+bucket cannot be opened; a configured shared backend never falls back to process-local keys.
+Validation also rejects a provided `resources` block without a positive `requests.cpu`
+(`order_system_hpa_cpu`), because HPA CPU utilization is a percentage of the request. The
+Deployment intentionally omits `spec.replicas` while the system is running so the HPA owns the
+replica count; a paused system sets it to zero and drops the HPA. CPU targets need a metrics-server
+or a Prometheus adapter; without one the HPA still enforces the one-replica floor. Multi-replica
+systems also enable the shared NATS JetStream KV stores for rate-limit counters
+(`<optionsListenKeyBucket>-ratelimit`) and the aggregate per-user private-socket cap
+(`<optionsListenKeyBucket>-sockets`); a shared-store failure falls back to the per-replica safety
+cap and exposes `order_rate_limit_degraded_total` / `order_private_socket_shared_cap_degraded_total`
+rather than failing open. The BFF's options ledger feed starts lazily on the first admitted options
+private socket, so an idle replica holds no ledger stream. Deployments carry
+`prometheus.io/scrape=true`/`prometheus.io/port=<spec.port>`/`prometheus.io/path=/metrics` for the
+`match-order-system` Prometheus job.
+
+The operator records the rendered HPA and PDB in additive `OrderSystem.status.hpa` and
+`status.pdb` blocks: HPA min/max, current/desired replicas, current CPU utilization, target CPU,
+conditions, `lastScaleTime` and a summary message; PDB `minAvailable`/`maxUnavailable`,
+current/desired healthy pods, expected pods, `disruptionsAllowed`, conditions and a summary
+message. Missing objects (404) or older clusters leave the block absent instead of failing the
+status write. The manager order-systems view shows the observed `hpa now current/desired`, CPU
+percentage, last scale time and PDB allowed disruptions beside the configured bounds, plus warning
+rows when `AbleToScale`/`ScalingActive` is not true, `ScalingLimited` is true or PDB
+`DisruptionAllowed` is false.
+
+**HPA sizing note (2026-12-18 live measurement).** The pre-change quickstart baseline measured
+~`63–67m` CPU per idle BFF pod against a 100m request (though the earlier §2 snapshot caught a
+quieter `36–42m` sample), keeping two replicas above the effective `35%` scale-down threshold.
+After the lazy options feed and shared-store changes rolled, idle pods measured `16–24m`
+(`18–23%` of a 100m request) at 2–3 replicas; under 16-client load the HPA scaled `2 → 3` in
+~45s with no request errors, then stepped down `3 → 2`. Per-pod CPU is capped by the 500m limit,
+so size the limit for peak burst throughput rather than expecting HPA scale-up to beat the limit
+instantly. Keep `minReplicas: 1` for quickstart and recommend `minReplicas: 2` for production
+disruption resilience (with PDB `maxUnavailable: 1`). If peak request/socket load is I/O-bound
+enough that CPU stops tracking concurrency, add an optional custom-metrics Prometheus adapter
+(in-flight requests or RPS) rather than replacing CPU by default.
 
 Order-system lifecycle is stateless: `POST /api/v1/order-systems/{name}/pause` scales the
 Deployment to zero and drops the HPA; `POST .../start` clears `spec.paused`, restores the configured
@@ -2303,7 +2346,8 @@ instance serves every user, one Deployment/Service/PDB/HPA is rendered per `Orde
 base host `http://<spec.ingress>/demo/` is the single order desk (`https` when `spec.tlsSecret` is
 set); the former `<shard>.<ingress>` hosts remain as migration aliases pointing at the same
 Service. `OrderSystem.spec.shards` is now capacity metadata only — no user-ID range is enforced in
-the BFF. The manager **order systems** view lists the ranges, targets, HPA bounds, readiness and one
+the BFF. The manager **order systems** view lists the ranges, targets, configured HPA bounds and
+observed HPA/PDB status (`status.hpa`/`status.pdb`) with condition warnings, readiness and one
 **WebUI** link to the base host, plus **start**/**pause** and **upgrade** controls. Its upgrade
 dialog lists every image
 cached on a node, currently running in an order-system pod, or recorded in the catalog for the

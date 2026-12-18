@@ -24,6 +24,7 @@ use serde_json::json;
 
 use crate::error::simple_error_response;
 use crate::options_private::ListenKeyStore;
+use crate::options_private::listen_key_store_error_response;
 use crate::private_limits::DeskSocketTx;
 
 fn now_ms() -> u64 {
@@ -106,6 +107,27 @@ impl DeskKeyRegistry {
             tx.close(1000, "listen key deleted");
         }
     }
+
+    /// Closes every keyed desk socket with a reconnectable code during
+    /// graceful drain. No `listenKeyExpired` frame is sent: the key remains
+    /// valid on the other replicas.
+    pub fn close_all(&self, code: u16, reason: &str) -> usize {
+        let sockets: Vec<DeskSocketTx> = {
+            let mut inner = self
+                .inner
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            inner
+                .drain()
+                .flat_map(|(_, map)| map.into_values().map(|(_, tx)| tx))
+                .collect()
+        };
+        let count = sockets.len();
+        for tx in sockets {
+            tx.close(code, reason);
+        }
+        count
+    }
 }
 
 /// Shared state for the product listen-key REST routes.
@@ -184,8 +206,10 @@ async fn create_for(state: &UserDataState, request: &HttpRequest, body: &[u8]) -
     let Some(user) = params.user_id else {
         return bad_request("bad_request", "userId is required");
     };
-    let key = state.keys.create(user).await;
-    HttpResponse::Ok().json(json!({"listenKey": key}))
+    match state.keys.create(user).await {
+        Ok(key) => HttpResponse::Ok().json(json!({"listenKey": key})),
+        Err(error) => listen_key_store_error_response(&error),
+    }
 }
 
 async fn keepalive_for(state: &UserDataState, request: &HttpRequest, body: &[u8]) -> HttpResponse {
@@ -194,17 +218,20 @@ async fn keepalive_for(state: &UserDataState, request: &HttpRequest, body: &[u8]
     let user = if let Some(user) = params.user_id {
         Some(user)
     } else if let Some(key) = params.listen_key.as_deref() {
-        state.keys.validate(key).await
+        match state.keys.validate(key).await {
+            Ok(user) => user,
+            Err(error) => return listen_key_store_error_response(&error),
+        }
     } else {
         None
     };
     let Some(user) = user else {
         return bad_request("bad_request", "userId or listenKey is required");
     };
-    if state.keys.extend(user).await {
-        HttpResponse::Ok().json(json!({}))
-    } else {
-        invalid_key()
+    match state.keys.extend(user).await {
+        Ok(true) => HttpResponse::Ok().json(json!({})),
+        Ok(false) => invalid_key(),
+        Err(error) => listen_key_store_error_response(&error),
     }
 }
 
@@ -212,15 +239,21 @@ async fn delete_for(state: &UserDataState, request: &HttpRequest, body: &[u8]) -
     let mut params = KeyParams::default();
     merge_params(request, body, &mut params);
     if let Some(user) = params.user_id {
-        let _ = state.keys.delete(user).await;
-        return HttpResponse::Ok().json(json!({}));
+        return match state.keys.delete(user).await {
+            Ok(_) => HttpResponse::Ok().json(json!({})),
+            Err(error) => listen_key_store_error_response(&error),
+        };
     }
     if let Some(key) = params.listen_key.as_deref() {
-        if state.keys.validate(key).await.is_none() {
-            return invalid_key();
+        match state.keys.validate(key).await {
+            Ok(None) => return invalid_key(),
+            Err(error) => return listen_key_store_error_response(&error),
+            Ok(Some(_)) => {}
         }
-        state.keys.delete_by_key(key).await;
-        return HttpResponse::Ok().json(json!({}));
+        return match state.keys.delete_by_key(key).await {
+            Ok(_) => HttpResponse::Ok().json(json!({})),
+            Err(error) => listen_key_store_error_response(&error),
+        };
     }
     bad_request("bad_request", "userId or listenKey is required")
 }
@@ -315,7 +348,7 @@ mod tests {
         assert_eq!(actix_web::http::StatusCode::OK, response.status());
         let body: Value = actix_web::test::read_body_json(response).await;
         let key = body["listenKey"].as_str().unwrap().to_string();
-        assert_eq!(Some(7), keys.validate(&key).await);
+        assert_eq!(Some(7), keys.validate(&key).await.unwrap());
 
         // Same key store: a key created on spot is stable and valid across
         // the perp listenKey lifecycle routes.
@@ -346,7 +379,7 @@ mod tests {
         )
         .await;
         assert_eq!(actix_web::http::StatusCode::OK, response.status());
-        assert_eq!(None, keys.validate(&key).await);
+        assert_eq!(None, keys.validate(&key).await.unwrap());
         assert_eq!(1, revoked.load(Ordering::Relaxed));
 
         // Missing identity is the shared error envelope.
@@ -365,14 +398,43 @@ mod tests {
         assert!(body.get("msg").and_then(Value::as_str).is_some());
     }
 
+    #[actix_web::test]
+    async fn unavailable_shared_store_returns_retryable_503() {
+        let keys = Arc::new(ListenKeyStore::unavailable());
+        let state = web::Data::new(UserDataState::new(keys));
+        let app = actix_web::test::init_service(
+            actix_web::App::new()
+                .app_data(state)
+                .service(create_spot_stream_key)
+                .service(create_perp_listen_key),
+        )
+        .await;
+        let response = actix_web::test::call_service(
+            &app,
+            actix_web::test::TestRequest::post()
+                .uri("/api/v3/userDataStream?userId=7")
+                .to_request(),
+        )
+        .await;
+        assert_eq!(
+            actix_web::http::StatusCode::SERVICE_UNAVAILABLE,
+            response.status()
+        );
+        assert!(response.headers().get("retry-after").is_some());
+        let body: Value = actix_web::test::read_body_json(response).await;
+        assert_eq!(-1001, body["code"]);
+        assert_eq!("listen_key_store_unavailable", body["kind"]);
+        assert_eq!(true, body["retryable"]);
+    }
+
     #[tokio::test]
     async fn desk_key_revocation_sends_listen_key_expired_and_closes_socket() {
         let keys = Arc::new(ListenKeyStore::new());
         let registry = DeskKeyRegistry::new(keys.clone());
-        let key = keys.create(7).await;
+        let key = keys.create(7).await.unwrap();
         let (tx, mut inbox) = DeskSocketTx::channel(4);
         let id = registry.register(&key, 7, tx);
-        keys.delete_by_key(&key).await;
+        keys.delete_by_key(&key).await.unwrap();
         let frame = inbox.frames.recv().await.unwrap();
         let value: Value = serde_json::from_str(&frame).unwrap();
         assert_eq!(value["e"], "listenKeyExpired");
@@ -383,7 +445,7 @@ mod tests {
             Some((1000, "listen key deleted".to_string()))
         );
         // New keys are distinct after revocation.
-        let next = keys.create(7).await;
+        let next = keys.create(7).await.unwrap();
         assert_ne!(key, next);
         // Stale unregister is harmless after the key was removed.
         registry.unregister(&key, id);

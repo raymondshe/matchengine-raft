@@ -1260,6 +1260,7 @@ mod tests {
             inboxes.push(inbox);
         }
         let watch_hub = web::Data::from(hub.clone());
+        let started = tokio::time::Instant::now();
         let watcher = tokio::spawn(async move {
             watch(watch_hub, "gbpusd".to_string()).await;
         });
@@ -1284,8 +1285,12 @@ mod tests {
         }
         assert!(mock.pages.lock().unwrap().is_empty());
         assert_eq!(mock.peak_inflight.load(Ordering::Relaxed), 1);
+        // One watcher makes the scripted page fetch plus repeated 500 ms
+        // long-polls while the test drains 1,000 inboxes; under parallel test
+        // load that drain can exceed one long-poll interval.
+        let long_polls = (started.elapsed().as_millis() / 500) as usize;
         assert!(
-            mock.calls.load(Ordering::Relaxed) <= 2,
+            mock.calls.load(Ordering::Relaxed) <= 2 + long_polls,
             "one shared watcher, not one per socket: {} calls",
             mock.calls.load(Ordering::Relaxed)
         );

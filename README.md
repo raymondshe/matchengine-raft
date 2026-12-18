@@ -26,6 +26,8 @@
 **Three exchange services — Spot, Perpetual and Options — on one Raft-replicated matching
 platform. The options V1 product surface is complete.**
 
+**Next priority:** the settlement feature is the next priority of this project.
+
 <sub>[中文 README](./README_CN.md)</sub>
 
 Matchengine Raft runs spot, USDT-margined perpetual and European options exchanges on the same
@@ -159,7 +161,7 @@ margin are deliberately later phases.
 | [`k8s_control_plane/`](./k8s_control_plane/README.md) | `OptionLedgerService` cell, contract-family/discovery gate, listing/expiry status and option backup |
 | Contract-family supervisor | Live for the QQQ chain: reuses the existing `supervisor` mode with one 3-pod shard per underlying/capacity bucket, one single-symbol engine child per contract per pod, and `processes.json` add/remove for daily expiry rotation; dedicated shards stay available for hot/single contracts; the dynamic target catalog (S3) is live ([grouping note](./docs/options/OPTIONS_ENGINE_GROUPING.md)). |
 
-![Live QQQ/USD options terminal](./docs/options/trading-terminal-options.jpg)
+![Live QQQ/USD options terminal](./docs/options/trading-terminal-options.png)
 
 *Live QQQ/USD options terminal on the OrbStack quickstart: the nearest generated expiry shows 21 strikes centered on the live index, the 146-contract target set (three daily chains plus the static 12-25 chain), the chain/book switch, mark/Greeks strip and the ledger-backed ticket.*
 

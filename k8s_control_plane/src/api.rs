@@ -8124,6 +8124,8 @@ mod tests {
                     "cell": "eu-1",
                     "image": "matchengine-order-system:arm64",
                     "replicas": 1,
+                    "natsUrl": "nats://nats.match-eu-1.svc.cluster.local:4222",
+                    "optionsListenKeyBucket": "orders-listenkeys",
                     "autoscaling": {
                         "minReplicas": 1,
                         "maxReplicas": 2,

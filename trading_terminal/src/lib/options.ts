@@ -580,7 +580,7 @@ export async function fetchOptionOrderHistoryPage(args: {
     underlying: args.underlying,
     user_id: String(args.userId),
     open: String(args.open ?? false),
-    limit: String(args.limit ?? 512),
+    limit: String(args.limit ?? 100),
   });
   if (args.before) params.set("before", args.before);
   const { body, headers } = await optionsFetchWithHeaders<OptionOrderView[]>(

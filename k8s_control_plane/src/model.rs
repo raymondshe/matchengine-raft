@@ -1736,6 +1736,65 @@ pub struct OrderSystemStatus {
     pub shards: Vec<OrderSystemShardStatus>,
     #[serde(default)]
     pub message: String,
+    /// Additive observation of the rendered HorizontalPodAutoscaler, when the
+    /// operator can read it. Older operator builds/status writers omit it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hpa: Option<OrderSystemHpaStatus>,
+    /// Additive observation of the rendered PodDisruptionBudget.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pdb: Option<OrderSystemPdbStatus>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct OrderSystemHpaStatus {
+    #[serde(default)]
+    pub min_replicas: u16,
+    #[serde(default)]
+    pub max_replicas: u16,
+    #[serde(default)]
+    pub current_replicas: u16,
+    #[serde(default)]
+    pub desired_replicas: u16,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub current_cpu_utilization: Option<i32>,
+    #[serde(default)]
+    pub target_cpu_utilization: u16,
+    #[serde(default)]
+    pub conditions: Vec<Condition>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_scale_time: Option<String>,
+    #[serde(default)]
+    pub message: String,
+}
+
+/// Kubernetes `IntOrString` disruption value (`1` or `"50%"`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum OrderSystemDisruptionValue {
+    Count(u16),
+    Percent(String),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct OrderSystemPdbStatus {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub min_available: Option<OrderSystemDisruptionValue>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_unavailable: Option<OrderSystemDisruptionValue>,
+    #[serde(default)]
+    pub current_healthy: u16,
+    #[serde(default)]
+    pub desired_healthy: u16,
+    #[serde(default)]
+    pub expected_pods: u16,
+    #[serde(default)]
+    pub disruptions_allowed: u16,
+    #[serde(default)]
+    pub conditions: Vec<Condition>,
+    #[serde(default)]
+    pub message: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]

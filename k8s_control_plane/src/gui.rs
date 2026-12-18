@@ -415,6 +415,12 @@ mod tests {
         assert!(INDEX.contains("/api/v1/images?orderSystem="));
         assert!(INDEX.contains("/upgrade`"));
         assert!(INDEX.contains("hpa ${esc(minReplicas)}"));
+        assert!(INDEX.contains("hpa now ${esc(status.hpa.currentReplicas"));
+        assert!(INDEX.contains("pdb ${status.pdb.maxUnavailable"));
+        assert!(INDEX.contains("ScalingLimited"));
+        assert!(INDEX.contains("DisruptionAllowed"));
+        assert!(INDEX.contains("hpa: ${esc(hpaWarnings.join"));
+        assert!(INDEX.contains("pdb: ${esc(pdbWarnings.join"));
         assert!(INDEX.contains("function renderOrderSystemOptions"));
         assert!(INDEX.contains("resolvedOptions"));
         assert!(INDEX.contains("optionsDiscovery"));

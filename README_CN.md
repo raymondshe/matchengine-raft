@@ -135,7 +135,7 @@ call/put 链、合约/标的图表、WebSocket 盘口/成交（BFF 回退）、�
 | [`k8s_control_plane/`](./k8s_control_plane/README.md) | `OptionLedgerService` cell、合约族/发现门禁、上市/到期状态和期权备份 |
 | 合约族 supervisor | 已用于实盘 QQQ 链：复用现有 `supervisor` 模式，每个 underlying/容量桶一个 3-pod shard，每 pod 每合约一个单 symbol 引擎子进程，`processes.json` 支持每日到期轮换的增删；热/单合约仍可用 dedicated shard；动态 target catalog（S3）已上线（[grouping note](./docs/options/OPTIONS_ENGINE_GROUPING.md)）。 |
 
-![实时 QQQ/USD 期权交易终端](./docs/options/trading-terminal-options.jpg)
+![实时 QQQ/USD 期权交易终端](./docs/options/trading-terminal-options.png)
 
 *OrbStack quickstart 上的实时 QQQ/USD 期权终端：最近的每日到期日以实时指数为中心的 21 个行权价，146 个合约 target（三条每日链加静态 12-25 链），以及 chain/book 切换、mark/Greeks 和 ledger 保证金票据。*
 

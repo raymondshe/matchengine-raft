@@ -666,7 +666,7 @@ async fn premium_data(
     ))
 }
 
-fn charge_market(
+async fn charge_market(
     app: &DemoApp,
     request: &HttpRequest,
     weight: u64,
@@ -678,6 +678,7 @@ fn charge_market(
     let key = crate::rate_limit::request_key(api_key, None, None);
     app.rate_limiter()
         .charge(&key, weight, 0)
+        .await
         .map_err(|error| error.into_response())
 }
 
@@ -688,7 +689,7 @@ fn attach_rate(usage: crate::rate_limit::RateUsage, mut response: HttpResponse) 
 
 #[get("/api/v3/depth")]
 pub async fn spot_depth(app: web::Data<DemoApp>, request: HttpRequest) -> HttpResponse {
-    let usage = match charge_market(&app, &request, 5) {
+    let usage = match charge_market(&app, &request, 5).await {
         Ok(usage) => usage,
         Err(response) => return response,
     };
@@ -717,7 +718,7 @@ async fn spot_depth_inner(app: &DemoApp, request: &HttpRequest) -> Result<Value,
 
 #[get("/api/v3/trades")]
 pub async fn spot_trades(app: web::Data<DemoApp>, request: HttpRequest) -> HttpResponse {
-    let usage = match charge_market(&app, &request, 5) {
+    let usage = match charge_market(&app, &request, 5).await {
         Ok(usage) => usage,
         Err(response) => return response,
     };
@@ -730,7 +731,7 @@ pub async fn spot_trades(app: web::Data<DemoApp>, request: HttpRequest) -> HttpR
 
 #[get("/api/v3/historicalTrades")]
 pub async fn spot_historical_trades(app: web::Data<DemoApp>, request: HttpRequest) -> HttpResponse {
-    let usage = match charge_market(&app, &request, 5) {
+    let usage = match charge_market(&app, &request, 5).await {
         Ok(usage) => usage,
         Err(response) => return response,
     };
@@ -767,7 +768,7 @@ async fn spot_trades_inner(
 
 #[get("/api/v3/aggTrades")]
 pub async fn spot_agg_trades(app: web::Data<DemoApp>, request: HttpRequest) -> HttpResponse {
-    let usage = match charge_market(&app, &request, 5) {
+    let usage = match charge_market(&app, &request, 5).await {
         Ok(usage) => usage,
         Err(response) => return response,
     };
@@ -796,7 +797,7 @@ pub async fn spot_klines(
     state: web::Data<OptionsApiState>,
     request: HttpRequest,
 ) -> HttpResponse {
-    let usage = match charge_market(&app, &request, 2) {
+    let usage = match charge_market(&app, &request, 2).await {
         Ok(usage) => usage,
         Err(response) => return response,
     };
@@ -821,7 +822,7 @@ async fn spot_klines_inner(
 
 #[get("/api/v3/ticker/24hr")]
 pub async fn spot_ticker_24hr(app: web::Data<DemoApp>, request: HttpRequest) -> HttpResponse {
-    let usage = match charge_market(&app, &request, 2) {
+    let usage = match charge_market(&app, &request, 2).await {
         Ok(usage) => usage,
         Err(response) => return response,
     };
@@ -834,7 +835,7 @@ pub async fn spot_ticker_24hr(app: web::Data<DemoApp>, request: HttpRequest) -> 
 
 #[get("/api/v3/ticker/bookTicker")]
 pub async fn spot_ticker_book(app: web::Data<DemoApp>, request: HttpRequest) -> HttpResponse {
-    let usage = match charge_market(&app, &request, 2) {
+    let usage = match charge_market(&app, &request, 2).await {
         Ok(usage) => usage,
         Err(response) => return response,
     };
@@ -909,7 +910,7 @@ async fn ticker_book_inner(
 
 #[get("/fapi/v1/depth")]
 pub async fn perp_depth(app: web::Data<DemoApp>, request: HttpRequest) -> HttpResponse {
-    let usage = match charge_market(&app, &request, 5) {
+    let usage = match charge_market(&app, &request, 5).await {
         Ok(usage) => usage,
         Err(response) => return response,
     };
@@ -939,7 +940,7 @@ async fn perp_depth_inner(app: &DemoApp, request: &HttpRequest) -> Result<Value,
 
 #[get("/fapi/v1/trades")]
 pub async fn perp_trades(app: web::Data<DemoApp>, request: HttpRequest) -> HttpResponse {
-    let usage = match charge_market(&app, &request, 5) {
+    let usage = match charge_market(&app, &request, 5).await {
         Ok(usage) => usage,
         Err(response) => return response,
     };
@@ -952,7 +953,7 @@ pub async fn perp_trades(app: web::Data<DemoApp>, request: HttpRequest) -> HttpR
 
 #[get("/fapi/v1/historicalTrades")]
 pub async fn perp_historical_trades(app: web::Data<DemoApp>, request: HttpRequest) -> HttpResponse {
-    let usage = match charge_market(&app, &request, 5) {
+    let usage = match charge_market(&app, &request, 5).await {
         Ok(usage) => usage,
         Err(response) => return response,
     };
@@ -989,7 +990,7 @@ async fn perp_trades_inner(
 
 #[get("/fapi/v1/aggTrades")]
 pub async fn perp_agg_trades(app: web::Data<DemoApp>, request: HttpRequest) -> HttpResponse {
-    let usage = match charge_market(&app, &request, 5) {
+    let usage = match charge_market(&app, &request, 5).await {
         Ok(usage) => usage,
         Err(response) => return response,
     };
@@ -1018,7 +1019,7 @@ pub async fn perp_klines(
     state: web::Data<OptionsApiState>,
     request: HttpRequest,
 ) -> HttpResponse {
-    let usage = match charge_market(&app, &request, 2) {
+    let usage = match charge_market(&app, &request, 2).await {
         Ok(usage) => usage,
         Err(response) => return response,
     };
@@ -1043,7 +1044,7 @@ async fn perp_klines_inner(
 
 #[get("/fapi/v1/ticker/24hr")]
 pub async fn perp_ticker_24hr(app: web::Data<DemoApp>, request: HttpRequest) -> HttpResponse {
-    let usage = match charge_market(&app, &request, 2) {
+    let usage = match charge_market(&app, &request, 2).await {
         Ok(usage) => usage,
         Err(response) => return response,
     };
@@ -1056,7 +1057,7 @@ pub async fn perp_ticker_24hr(app: web::Data<DemoApp>, request: HttpRequest) -> 
 
 #[get("/fapi/v1/ticker/bookTicker")]
 pub async fn perp_ticker_book(app: web::Data<DemoApp>, request: HttpRequest) -> HttpResponse {
-    let usage = match charge_market(&app, &request, 2) {
+    let usage = match charge_market(&app, &request, 2).await {
         Ok(usage) => usage,
         Err(response) => return response,
     };
@@ -1073,7 +1074,7 @@ pub async fn perp_premium_index(
     state: web::Data<OptionsApiState>,
     request: HttpRequest,
 ) -> HttpResponse {
-    let usage = match charge_market(&app, &request, 1) {
+    let usage = match charge_market(&app, &request, 1).await {
         Ok(usage) => usage,
         Err(response) => return response,
     };
@@ -1111,7 +1112,7 @@ pub async fn perp_funding_rate(
     state: web::Data<OptionsApiState>,
     request: HttpRequest,
 ) -> HttpResponse {
-    let usage = match charge_market(&app, &request, 1) {
+    let usage = match charge_market(&app, &request, 1).await {
         Ok(usage) => usage,
         Err(response) => return response,
     };
@@ -1169,7 +1170,7 @@ pub async fn perp_open_interest(
     state: web::Data<OptionsApiState>,
     request: HttpRequest,
 ) -> HttpResponse {
-    let usage = match charge_market(&app, &request, 1) {
+    let usage = match charge_market(&app, &request, 1).await {
         Ok(usage) => usage,
         Err(response) => return response,
     };

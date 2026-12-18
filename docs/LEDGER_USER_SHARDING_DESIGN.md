@@ -244,7 +244,7 @@ current contracts in [`ledger/README.md`](../ledger/README.md),
 | Internal transfers | Deferred to an explicit coordinator/clearing transfer | Defines the reserve→send→receive→complete transfer saga and commands, with verifiable source `Sent` receipt validation against the catalog generation (R1), atomic per-step transitions, payload-equality conflicts, abort-before-Sent, and source/target completion retention (R11). |
 | Perp/options shared state | Perp router D21 and bindings implemented; options ledger one per underlying, sharding deferred | Classifies every product's user-scoped vs reference/global vs cross-shard state; defines per-shard insurance pool sub-ledgers plus coordinator rebalancing (with receipt proof for moves); defines broadcast funding sweeps and option expiry; defines perp cross-shard liquidation/ADL coordinator protocol and local fallback. |
 | Bridge | Spot escrow user + idempotent transfer table; single ledger address per worker | Routes each leg via the user's spot shard and a **pinned** escrow shard; family bridge coordinator pages risk shards, sums liabilities and broadcasts backing observations via an appended observation command (not a mutation of an existing command); pending transfers block migration. |
-| Order BFF tier | `order_system/` is one stateless Actix Deployment/Service/PDB/HPA per `OrderSystem`; `spec.shards` is alias-Ingress metadata only (inclusive `userIdMin`/`userIdMax`); every pod serves every user/target; no catalog/route concept; one `LedgerClient` per target; per-pod state caches/EventHub/AssetHub/OptionsWsHub/PrivateSocketLimiter; listen keys process-local fallback or NATS JetStream KV; replay ring process-local; `--order-entry inline` fallback exists. | Adds a BFF shard catalog + authenticated edge routing (`user_id → BFF shard`), one stateless Deployment/Service/PDB/HPA per BFF shard (single-shard default retained), interchangeable replicas and stateless cross-shard fallback, no ownership leases or user-state migration, shared listen-key/revocation (and replay/rate-limit rules) for multi-replica, route-stamped cursor/per-shard barrier history aggregation, BFF migration/rollout/rollback/readiness/SLOs, and disables inline mode in sharded targets (§3.6, §6.11, §6.12). |
+| Order BFF tier | `order_system/` is one stateless Actix Deployment/Service/PDB/HPA per `OrderSystem`; `spec.shards` is alias-Ingress metadata only (inclusive `userIdMin`/`userIdMax`); every pod serves every user/target; no catalog/route concept; one `LedgerClient` per target; per-pod state caches/EventHub/AssetHub/OptionsWsHub/PrivateSocketLimiter; listen keys process-local only when no shared backend is configured (fail-closed NATS KV for multi-replica); replay ring process-local; `--order-entry inline` fallback exists. | Adds a BFF shard catalog + authenticated edge routing (`user_id → BFF shard`), one stateless Deployment/Service/PDB/HPA per BFF shard (single-shard default retained), interchangeable replicas and stateless cross-shard fallback, no ownership leases or user-state migration, shared listen-key/revocation (and replay/rate-limit rules) for multi-replica, route-stamped cursor/per-shard barrier history aggregation, BFF migration/rollout/rollback/readiness/SLOs, and disables inline mode in sharded targets (§3.6, §6.11, §6.12). |
 | Adversarial review | Not reviewed before 2026-12-17 | Aligns this design with [`LEDGER_USER_SHARDING_DEBATE.md`](./LEDGER_USER_SHARDING_DEBATE.md) (R1–R12 available in tree): P0 fixes before M2, stop-the-family release rules, bounded user-scoped dedupe (R5), planner hysteresis (R8), negative local `Fee` allowed (R12), and code-evidence corrections; see §10. |
 | Release trains | Each ledger has independent wire/snapshot versions and no mixed-version Raft | Specifies appended commands/read keys/snapshot fields, per-product version bumps, appended replacement for field-changing commands, feature gates, stop-the-family rollout order (ledger voters, then workers/BFF), stateless BFF rolling upgrades, tests and metrics. |
 
@@ -491,11 +491,31 @@ Rules:
 
 ### 3.6 Order-system BFF shards: stateless, HPA-scalable routing scopes
 
-**Current/landed (verified in tree, 2026-12-17):** `order_system/` is a stateless Actix BFF. The
+**Current/landed (verified in tree, 2026-12-18):** `order_system/` is a stateless Actix BFF. The
 control plane renders **one** Deployment/Service/PDB/HPA per `OrderSystem`
 (`k8s_control_plane/src/render.rs`), with rolling `maxUnavailable: 0`/`maxSurge: 1`, HPA CPU target
 70% (scale-up 30 s window/100% policy; scale-down 300 s window/50% policy), PDB
-`minAvailable = minReplicas - 1`, a dedicated health port and startup/readiness/liveness probes.
+`maxUnavailable: 1` + `unhealthyPodEvictionPolicy: AlwaysAllow` (one healthy disruption at a time;
+an unhealthy/terminating pod never blocks a drain; a single-replica deployment can still be
+drained),
+`terminationGracePeriodSeconds: 30`, a `preStop` `sleep 5`, a dedicated health port and
+startup/readiness/liveness probes. On SIGTERM the BFF marks itself draining: `/ready` returns `503`
+`{"ready":false,"draining":true}` (liveness `/health` stays `200`), new non-probe requests get a
+retryable `503` envelope (`code: -1001, kind: "draining"`, `Retry-After: 1`), private WebSockets
+close with `1012`/`"server draining; reconnect"` (no `listenKeyExpired`), and Actix drains within
+`--shutdown-timeout-ms` (default 15 s). Multi-replica systems require a non-empty `natsUrl` and
+`optionsListenKeyBucket` (`validate_order_systems` rejects otherwise), render
+`--require-shared-listen-keys` (startup fails if the NATS KV bucket cannot be opened), and a
+configured NATS store never falls back to process-local keys (typed `503
+listen_key_store_unavailable`). With `--nats-url` the same shared facade backs the per-identity
+rate-limit counters (`<bucket>-ratelimit`) and the aggregate per-user private-socket cap
+(`<bucket>-sockets`, per-pod leases renewed every 10 s and released on disconnect, stale after
+30 s), while the global 8,192 socket ceiling stays per replica; degraded shared operations fall back
+to the per-replica safety cap and increment `order_rate_limit_degraded_total` /
+`order_private_socket_shared_cap_degraded_total`. The options ledger feed starts lazily on the
+first admitted options private socket, so an idle replica holds no feed task. The operator records
+the observed HPA/PDB in additive `OrderSystem.status.hpa`/`status.pdb` blocks and the Prometheus
+`match-order-system` job scrapes each BFF pod's `/metrics`.
 Every pod receives the same target list (static `--targets` plus optional reloadable
 `--options-targets`) and every pod serves every user and every target. `OrderSystem.spec.shards`
 currently holds inclusive `userIdMin`/`userIdMax` entries and produces alias Ingress hosts, but all
@@ -514,8 +534,11 @@ In the process:
   ring), `AssetHub` (one shared poll per `(target,user)` per pod, 1 s→5 s backoff),
   `OptionsPrivateState` (`OptionsWsHub`, local `last_overview`, local per-user replay ring of 512
   frames/1,024 users), and a per-replica `PrivateSocketLimiter` (8,192 total, 16/user).
-  `ListenKeyStore` uses process-local storage by default, or a shared NATS JetStream KV bucket
-  (`--nats-url`) with a `<bucket>.revoked` notification subject. Desk reconnect backfill reads the
+  `ListenKeyStore` uses process-local storage only for single-replica/dev; a configured NATS
+  JetStream KV bucket (`--nats-url` + `--options-listen-key-bucket`) is required for multi-replica
+  and never falls back locally on a failed operation (typed `503`). One `<bucket>.revoked`
+  subscription per process fans revocation out to both desk and options sockets. Desk reconnect
+  backfill reads the
   engine retained event window when the cursor is in range; options reconnect replays the local
   ring and falls back to `RESYNC`+`SNAPSHOT` when out of range. `POST /api/v1/orders` and
   perp/options placement return a durable `202` with a status URL; pending intents/outbox and
@@ -1438,26 +1461,35 @@ alive/deleted on `/api/v3/userDataStream`, `/fapi/v1/listenKey`, `/eapi/v1/liste
     over NATS is an optional optimization, not correctness.
 - **Listen keys and revocation.** In multi-replica/sharded mode the NATS JetStream KV backend is
   required (`--nats-url` + `--options-listen-key-bucket`, 60-minute max age); the process-local
-  map is permitted only for single-replica dev/single-shard-with-one-replica. Any pod validates a
-  key against the shared KV; `DELETE`/expiry publishes to `<bucket>.revoked`, which every pod's
-  subscription consumes to send `listenKeyExpired` and close matching local sockets. A pod that
-  dies loses no key; a newly scaled pod can validate and close sockets immediately.
-- **Options ledger feed and event watchers.** Each options BFF pod currently runs its own ledger
-  feed task (`StreamUserEvents`/overview) and each pod runs one per-target engine event watcher
-  (`EventHub`) only while it has subscribers. This scales with the number of pods, independent of
-  sticky sessions. For large replica counts, a shared NATS fan-out/relay (one upstream reader per
-  target/family, many BFF subscribers) is a proposed optimization (O19); correctness never depends
-  on exactly one pod owning the feed.
+  map is permitted only for single-replica dev/single-shard-with-one-replica. The renderer adds
+  `--require-shared-listen-keys` whenever `maxReplicas() > 1`, which fails startup if NATS is
+  unconfigured or the bucket cannot be opened. A configured shared backend never falls back to
+  local key operations: a failed KV call returns a typed `503`/`Retry-After`
+  (`listen_key_store_unavailable`) and does not mint a key. Any pod validates a key against the
+  shared KV; `DELETE`/expiry publishes to `<bucket>.revoked`, which one per-process subscription
+  consumes to invoke every registered hook (desk `DeskKeyRegistry` and options `OptionsWsHub`), so
+  matching sockets on every pod receive `listenKeyExpired` and close. A pod that dies loses no
+  key; a newly scaled pod can validate and close sockets immediately.
+- **Options ledger feed and event watchers.** An options BFF pod starts its ledger feed task
+  (`StreamUserEvents`/overview) lazily on the first admitted options private socket, so an idle
+  replica holds no ledger stream; `EventHub` watchers start only while a target has subscribers.
+  Active pods still each run one feed/watcher per target, independent of sticky sessions. For large
+  replica counts, a shared NATS fan-out/relay (one upstream reader per target/family, many BFF
+  subscribers) is a proposed optimization (O19); correctness never depends on exactly one pod
+  owning the feed.
 - **HPA scale-up, scale-down and pod loss.** Scale-up: new pods become ready, the Service/edge
   distributes new REST calls and upgrades to them; no rebalance of existing sockets is required.
-  Scale-down/rollout/pod kill: SIGTERM/readiness drain stops new admits, completes in-flight REST
-  requests, sends a reconnectable close (1012/going-away; `listenKeyExpired` only when revoked) to
-  private sockets, and exits within `terminationGracePeriodSeconds` (currently 20 s; tune with
-  PDB/HPA behavior). Clients reconnect with jittered exponential backoff to the edge, land on any
+  Scale-down/rollout/pod kill: SIGTERM flips `/ready` to `503` `{"ready":false,"draining":true}`
+  (liveness stays `200`), rejects new non-probe requests with retryable `503`/`Retry-After`
+  (`kind: "draining"`), completes in-flight REST requests, sends a reconnectable close
+  (`1012`/`"server draining; reconnect"`; `listenKeyExpired` only when revoked) to private
+  sockets, and exits within `terminationGracePeriodSeconds: 30` (5 s `preStop` + up to 15 s Actix
+  drain + margin). Clients reconnect with jittered exponential backoff to the edge, land on any
   ready pod and resync/snapshot. Pending intents and outbox/leases are ledger-side; the dispatcher
   and router/ingestor are separate workers and never die with a BFF pod. Reconnect storms are
-  bounded by jitter, min replicas, PDB, HPA scale-down stabilization (300 s) and the per-pod
-  limiter; operators alert on `order_private_socket_drain_total`/reconnect spikes.
+  bounded by jitter, min replicas, PDB (`maxUnavailable: 1`), HPA scale-down stabilization (300 s)
+  and the per-pod limiter; operators alert on
+  `order_private_socket_drain_total`/reconnect spikes and `order_http_rejected_draining_total`.
 - **Drain and migration signals to clients.** On a catalog revision change that moves a user's
   ledger route, a pod may send a `resync`/route-changed frame (or close 1012) so the client
   refreshes `/api/v1/state`, exchangeInfo and starts a fresh stream snapshot; writes in flight
@@ -1473,13 +1505,13 @@ alive/deleted on `/api/v3/userDataStream`, `/fapi/v1/listenKey`, `/eapi/v1/liste
 | Target phase/close-only cache | 500 ms TTL, 750 ms probe timeout, background coalesced overlay of ledger `GetTargetStatus`; options contract phase from catalog. | Per-pod; ledger gate is authority (and router broadcasts graded close-only across shards); a stale overlay may briefly mislabel UI but the ledger rejects unsafe writes. Cap probes per pod; no BFF ownership. |
 | `EventHub` watcher/ring | One engine event watcher per target per pod, 4,096-event local ring, on-demand subscribers. | Ephemeral; reconnect on another pod uses engine retained window backfill or resync. Watcher count scales with active pods; shared NATS relay optional (O19) to reduce N× engine long-polls. |
 | `AssetHub` shared poller | One shared poll per `(target,user)` per pod, 1 s→5 s adaptive backoff, wake on match event, concurrency 64. | Ephemeral; new pod sends fresh snapshot and resumes polling. Multiple pods may poll the same account (bounded by pods × accounts); optional shared fan-out later. Not an ownership lease. |
-| `OptionsPrivateState.last_overview` / `OptionsWsHub` | Per-pod last-sent overview map, local socket hub, per-pod ledger feed task. | Ephemeral; any pod can serve any user and rebuilds full `SNAPSHOT` then diffs; ledger feed per pod scales with pods (shared NATS relay optional). |
+| `OptionsPrivateState.last_overview` / `OptionsWsHub` | Per-pod last-sent overview map, local socket hub, per-pod ledger feed task started lazily on the first admitted options socket. | Ephemeral; any pod can serve any user and rebuilds full `SNAPSHOT` then diffs; active pods each run a feed (shared NATS relay optional, O19), idle pods hold none. |
 | Options replay ring | Process-local per-user ring: 512 frames, 1,024 users; out-of-range → `RESYNC`+`SNAPSHOT`. | Same-pod reconnect optimization only. Cross-pod reconnect emits `RESYNC`+fresh `SNAPSHOT` or uses an optional shared JetStream replay cache (O19). Never a per-user ownership lease. |
 | Desk cursor backfill | `EventHub` local ring + engine retained event window/`/events` long-poll. | Engine retained window is shared across pods; exact cursor backfill works on any pod within retention; otherwise `resync` + state refresh. |
-| `ListenKeyStore` | Process-local map by default; NATS JetStream KV when `--nats-url` configured (max age 60 min, `<bucket>.revoked` notifications). | Shared NATS KV is **required** for multi-replica and sharded BFF mode; every pod validates keys/revocations and closes local sockets. Process-local only for single-replica dev. |
-| `PrivateSocketLimiter` | Per-replica 8,192 total/16 per user; 429/503; 1013 slow consumer. | Per-pod ceiling remains; aggregate per-user cap across pods is not enforced by per-replica counters. Edge/shared limiter or documented per-replica approximation is O20. Drain closes sockets with 1012, not 1013. |
-| Per-identity REST rate limiter | Process-wide per BFF process (2,400 weight/min, 300 orders/10s, 1,200 orders/min defaults; 429/418). | Under per-shard HPA, each pod has its own counter; to keep a user's limit invariant across pods, move counters to a shared store or enforce at the edge (O20). Per-pod shed (`--max-inflight-requests`) remains. |
-| `leverages` demo map | Per-pod map keyed by engine sequence for demo freezes. | Demo-only metadata; real leverage/risk is ledger-side. With HPA a cancel/amend on another pod loses only the demo estimate; ledger mode uses the ledger's replicated leverage. Do not make correctness depend on it. |
+| `ListenKeyStore` | Process-local map only when no shared backend is configured (single-replica/dev); NATS JetStream KV when `--nats-url` is set (max age 60 min, one `<bucket>.revoked` subscription fans out to desk and options hooks). Configured backend fails closed with typed `503 listen_key_store_unavailable`; `--require-shared-listen-keys` fails startup if NATS is missing/unreachable. | Shared NATS KV is **required** for multi-replica and sharded BFF mode (validated when `maxReplicas() > 1`); every pod validates keys/revocations and closes local sockets. Process-local only for single-replica dev. |
+| `PrivateSocketLimiter` | Per-replica 8,192 total ceiling; aggregate per-user cap (default 16) enforced across replicas with a shared NATS JetStream KV entry `<bucket>-sockets` (per-pod count lease, 30 s TTL renewed every 10 s, released on disconnect; stale leases pruned on CAS). 429/503; 1013 slow consumer; SIGTERM drain closes sockets with 1012. Degraded shared store keeps the per-replica per-user cap and increments `order_private_socket_shared_cap_degraded_total`. | Per-pod global ceiling remains as a safety valve; per-user cap is aggregate in multi-replica mode. Shared-store degradation is surfaced by `order_private_socket_shared_cap_backend{backend="nats"|"local"}` and the degraded counter; per-replica approximation only while degraded. Drain closes sockets with 1012, not 1013. |
+| Per-identity REST rate limiter | With `--nats-url`, fixed-window counters live in shared NATS JetStream KV `<bucket>-ratelimit` (120 s max age, CAS updates, hashed identity keys) so one user's combined traffic across every replica hits one limit and headers agree; without NATS it is process-local. Defaults 2,400 weight/min, 300 orders/10s, 1,200 orders/min; 429/418. Degraded shared store falls back to local safety cap and increments `order_rate_limit_degraded_total`. | Multi-replica systems require NATS, so limit enforcement is aggregate; degraded/local mode is clearly exposed by `order_rate_limit_backend{backend="nats"|"local"}` and never fails open. Per-pod shed (`--max-inflight-requests`) remains. |
+| `leverages` demo map | Per-pod map keyed by engine sequence for demo freezes. | Display metadata only (desk leverage tag and freeze estimate); no ledger-mode risk/margin/reservation path reads it. With HPA a cancel/amend on another pod loses only the demo estimate; real leverage/risk is ledger-side. |
 | `min_applied` engine barrier | Per-pod atomic highest write log index; follower reads wait on it. | Engine index barrier is target-scoped and valid from any pod; client ledger read barrier is route-stamped `min_seq` forwarded per request. After migration, old source seq is dropped, never sent to target. |
 | Pending intent / outbox / leases | Ledger-side durable; dispatcher ClaimOutbox leases; BFF returns 202 + status URL. | **Not BFF state**: BFF pod loss/scale-down cannot lose or duplicate an intent; any replica/worker can complete polling/claiming via ledger. |
 
@@ -1519,7 +1551,8 @@ alive/deleted on `/api/v3/userDataStream`, `/fapi/v1/listenKey`, `/eapi/v1/liste
   per-shard Deployment replicas/ready (observed per Deployment in sharded mode). Planning SLOs:
   catalog publish→edge/BFF reload p99 ≤ 5 s; route lookup cache hit overhead ≤ 1 ms; private
   reconnect/resync p99 ≤ 2–3 s on a healthy pod; SIGTERM drain within `terminationGracePeriod`
-  (minimum 20 s, tune with HPA/PDB); zero lost/duplicated intents; BFF shard HPA scale-up ready
+  (30 s rendered: 5 s preStop + up to 15 s server drain; tune with HPA/PDB); zero lost/duplicated
+  intents; BFF shard HPA scale-up ready
   within the normal Kubernetes pod startup budget; see §8.3.
 
 ---
@@ -1865,8 +1898,9 @@ Alerts: `LedgerMigrationStalledOrExceededFreezeBudget`, `LedgerMigrationDigestMi
 - **BFF tier planning targets (proposed):** catalog publish→edge/BFF reload p99 ≤ 5 s (stale
   entries self-correct via one refresh/retry); cached route resolution overhead ≤ 1 ms; private
   reconnect + snapshot/resync p99 ≤ 2–3 s on a healthy replica; HPA scale-up readiness within the
-  normal pod startup budget and SIGTERM drain within `terminationGracePeriodSeconds` (currently
-  20 s, tune with PDB/HPA scale-down 300 s); zero lost/duplicated intents; history fan-out p95
+  normal pod startup budget and SIGTERM drain within `terminationGracePeriodSeconds` (rendered
+  30 s: 5 s preStop + up to 15 s server drain; tune with PDB/HPA scale-down 300 s); zero
+  lost/duplicated intents; history fan-out p95
   ≤ 250 ms for a user across ≤ 10 family/underlying shards (per-shard timeout bounded); per-BFF
   shard HTTP p99 no worse than current single-Deployment baseline at the same concurrency, with
   `--max-inflight-requests` admission kept. Re-measure with two BFF shards/HPA replicas and

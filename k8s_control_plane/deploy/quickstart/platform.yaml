@@ -2497,8 +2497,8 @@ spec:
   port: 24300
   replicas: 1
   requireLedger: true
-  # Shared options listen keys; falls back to process-local keys if NATS KV
-  # is unavailable. The bucket has a 60-minute max age.
+  # Shared options listen keys; multi-replica systems fail closed (503) when
+  # NATS KV is unavailable. The bucket has a 60-minute max age.
   natsUrl: nats://nats.match-quickstart.svc.cluster.local:4222
   optionsListenKeyBucket: quickstart-options-listenkeys
   shards:

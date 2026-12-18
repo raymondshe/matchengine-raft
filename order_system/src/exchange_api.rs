@@ -485,7 +485,7 @@ fn rate_key(request: &actix_web::HttpRequest, user: Option<u64>) -> String {
     crate::rate_limit::request_key(api_key, None, user)
 }
 
-fn rate_charge(
+async fn rate_charge(
     app: &DemoApp,
     request: &actix_web::HttpRequest,
     user: Option<u64>,
@@ -494,6 +494,7 @@ fn rate_charge(
 ) -> Result<crate::rate_limit::RateUsage, HttpResponse> {
     app.rate_limiter()
         .charge(&rate_key(request, user), weight, orders)
+        .await
         .map_err(|error| error.into_response())
 }
 
@@ -509,7 +510,7 @@ pub async fn place_order(
     form: web::Form<PlaceParams>,
 ) -> HttpResponse {
     let params = form.into_inner();
-    let usage = match rate_charge(&app, &request, params.user_id, 1, 1) {
+    let usage = match rate_charge(&app, &request, params.user_id, 1, 1).await {
         Ok(usage) => usage,
         Err(response) => return response,
     };
@@ -543,7 +544,7 @@ pub async fn cancel_replace(
     form: web::Form<CancelReplaceParams>,
 ) -> HttpResponse {
     let params = form.into_inner();
-    let usage = match rate_charge(&app, &request, params.user_id, 1, 1) {
+    let usage = match rate_charge(&app, &request, params.user_id, 1, 1).await {
         Ok(usage) => usage,
         Err(response) => return response,
     };
@@ -569,7 +570,7 @@ pub async fn perp_place_order(
     form: web::Form<PlaceParams>,
 ) -> HttpResponse {
     let params = form.into_inner();
-    let usage = match rate_charge(&app, &request, params.user_id, 1, 1) {
+    let usage = match rate_charge(&app, &request, params.user_id, 1, 1).await {
         Ok(usage) => usage,
         Err(response) => return response,
     };
@@ -603,7 +604,7 @@ pub async fn cancel_order(
     query: web::Query<CancelParams>,
 ) -> HttpResponse {
     let params = query.into_inner();
-    let usage = match rate_charge(&app, &request, params.user_id, 1, 1) {
+    let usage = match rate_charge(&app, &request, params.user_id, 1, 1).await {
         Ok(usage) => usage,
         Err(response) => return response,
     };
@@ -629,7 +630,7 @@ pub async fn perp_cancel_order(
     query: web::Query<CancelParams>,
 ) -> HttpResponse {
     let params = query.into_inner();
-    let usage = match rate_charge(&app, &request, params.user_id, 1, 1) {
+    let usage = match rate_charge(&app, &request, params.user_id, 1, 1).await {
         Ok(usage) => usage,
         Err(response) => return response,
     };
@@ -655,7 +656,7 @@ pub async fn query_order(
     query: web::Query<QueryOrderParams>,
 ) -> HttpResponse {
     let params = query.into_inner();
-    let usage = match rate_charge(&app, &request, params.user_id, 2, 0) {
+    let usage = match rate_charge(&app, &request, params.user_id, 2, 0).await {
         Ok(usage) => usage,
         Err(response) => return response,
     };
@@ -673,7 +674,7 @@ pub async fn perp_query_order(
     query: web::Query<QueryOrderParams>,
 ) -> HttpResponse {
     let params = query.into_inner();
-    let usage = match rate_charge(&app, &request, params.user_id, 1, 0) {
+    let usage = match rate_charge(&app, &request, params.user_id, 1, 0).await {
         Ok(usage) => usage,
         Err(response) => return response,
     };
@@ -700,7 +701,7 @@ pub async fn open_orders(
     } else {
         40
     };
-    let usage = match rate_charge(&app, &request, params.user_id, weight, 0) {
+    let usage = match rate_charge(&app, &request, params.user_id, weight, 0).await {
         Ok(usage) => usage,
         Err(response) => return response,
     };
@@ -718,7 +719,7 @@ pub async fn cancel_open_orders(
     query: web::Query<CancelAllOrdersParams>,
 ) -> HttpResponse {
     let params = query.into_inner();
-    let usage = match rate_charge(&app, &request, params.user_id, 1, 1) {
+    let usage = match rate_charge(&app, &request, params.user_id, 1, 1).await {
         Ok(usage) => usage,
         Err(response) => return response,
     };
@@ -736,7 +737,7 @@ pub async fn perp_all_open_orders(
     query: web::Query<CancelAllOrdersParams>,
 ) -> HttpResponse {
     let params = query.into_inner();
-    let usage = match rate_charge(&app, &request, params.user_id, 1, 1) {
+    let usage = match rate_charge(&app, &request, params.user_id, 1, 1).await {
         Ok(usage) => usage,
         Err(response) => return response,
     };
@@ -754,7 +755,7 @@ pub async fn account(
     query: web::Query<AccountParams>,
 ) -> HttpResponse {
     let params = query.into_inner();
-    let usage = match rate_charge(&app, &request, params.user_id, 10, 0) {
+    let usage = match rate_charge(&app, &request, params.user_id, 10, 0).await {
         Ok(usage) => usage,
         Err(response) => return response,
     };
@@ -772,7 +773,7 @@ pub async fn perp_position_risk(
     query: web::Query<AccountParams>,
 ) -> HttpResponse {
     let params = query.into_inner();
-    let usage = match rate_charge(&app, &request, params.user_id, 5, 0) {
+    let usage = match rate_charge(&app, &request, params.user_id, 5, 0).await {
         Ok(usage) => usage,
         Err(response) => return response,
     };
@@ -870,7 +871,7 @@ pub async fn exchange_info(
     app: web::Data<DemoApp>,
     request: actix_web::HttpRequest,
 ) -> HttpResponse {
-    let usage = match rate_charge(&app, &request, None, 10, 0) {
+    let usage = match rate_charge(&app, &request, None, 10, 0).await {
         Ok(usage) => usage,
         Err(response) => return response,
     };
@@ -889,7 +890,7 @@ pub async fn perp_exchange_info(
     app: web::Data<DemoApp>,
     request: actix_web::HttpRequest,
 ) -> HttpResponse {
-    let usage = match rate_charge(&app, &request, None, 1, 0) {
+    let usage = match rate_charge(&app, &request, None, 1, 0).await {
         Ok(usage) => usage,
         Err(response) => return response,
     };
@@ -1011,7 +1012,7 @@ pub(crate) async fn perp_exchange_info_inner(
 
 #[get("/api/v3/time")]
 pub async fn server_time(app: web::Data<DemoApp>, request: actix_web::HttpRequest) -> HttpResponse {
-    let usage = match rate_charge(&app, &request, None, 1, 0) {
+    let usage = match rate_charge(&app, &request, None, 1, 0).await {
         Ok(usage) => usage,
         Err(response) => return response,
     };
@@ -1028,7 +1029,7 @@ pub struct RateLimitOrderParams {
     pub user_id: Option<u64>,
 }
 
-fn rate_limit_order_inner(
+async fn rate_limit_order_inner(
     app: &DemoApp,
     request: &actix_web::HttpRequest,
     params: &RateLimitOrderParams,
@@ -1037,6 +1038,7 @@ fn rate_limit_order_inner(
     let usage = app
         .rate_limiter()
         .charge(&key, 1, 0)
+        .await
         .map_err(|error| error.into_response())?;
     let rows = serde_json::json!([
         {
@@ -1063,7 +1065,7 @@ pub async fn spot_rate_limit_order(
     request: actix_web::HttpRequest,
     query: web::Query<RateLimitOrderParams>,
 ) -> HttpResponse {
-    match rate_limit_order_inner(&app, &request, &query) {
+    match rate_limit_order_inner(&app, &request, &query).await {
         Ok((rows, usage)) => finish_rate(usage, HttpResponse::Ok().json(rows)),
         Err(response) => response,
     }
@@ -1075,7 +1077,7 @@ pub async fn perp_rate_limit_order(
     request: actix_web::HttpRequest,
     query: web::Query<RateLimitOrderParams>,
 ) -> HttpResponse {
-    match rate_limit_order_inner(&app, &request, &query) {
+    match rate_limit_order_inner(&app, &request, &query).await {
         Ok((rows, usage)) => finish_rate(usage, HttpResponse::Ok().json(rows)),
         Err(response) => response,
     }
@@ -2402,7 +2404,7 @@ pub async fn spot_all_orders(
     query: web::Query<HistoryOrdersParams>,
 ) -> HttpResponse {
     let params = query.into_inner();
-    let usage = match rate_charge(&app, &request, params.user_id, 10, 0) {
+    let usage = match rate_charge(&app, &request, params.user_id, 10, 0).await {
         Ok(usage) => usage,
         Err(response) => return response,
     };
@@ -2420,7 +2422,7 @@ pub async fn perp_all_orders(
     query: web::Query<HistoryOrdersParams>,
 ) -> HttpResponse {
     let params = query.into_inner();
-    let usage = match rate_charge(&app, &request, params.user_id, 5, 0) {
+    let usage = match rate_charge(&app, &request, params.user_id, 5, 0).await {
         Ok(usage) => usage,
         Err(response) => return response,
     };
@@ -2787,7 +2789,7 @@ pub async fn spot_my_trades(
     query: web::Query<TradeHistoryParams>,
 ) -> HttpResponse {
     let params = query.into_inner();
-    let usage = match rate_charge(&app, &request, params.user_id, 10, 0) {
+    let usage = match rate_charge(&app, &request, params.user_id, 10, 0).await {
         Ok(usage) => usage,
         Err(response) => return response,
     };
@@ -2805,7 +2807,7 @@ pub async fn perp_user_trades(
     query: web::Query<TradeHistoryParams>,
 ) -> HttpResponse {
     let params = query.into_inner();
-    let usage = match rate_charge(&app, &request, params.user_id, 5, 0) {
+    let usage = match rate_charge(&app, &request, params.user_id, 5, 0).await {
         Ok(usage) => usage,
         Err(response) => return response,
     };
@@ -2910,7 +2912,7 @@ pub async fn perp_income(
     query: web::Query<IncomeParams>,
 ) -> HttpResponse {
     let params = query.into_inner();
-    let usage = match rate_charge(&app, &request, params.user_id, 5, 0) {
+    let usage = match rate_charge(&app, &request, params.user_id, 5, 0).await {
         Ok(usage) => usage,
         Err(response) => return response,
     };

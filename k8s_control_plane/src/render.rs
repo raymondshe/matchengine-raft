@@ -3472,6 +3472,9 @@ fn order_system_deployment(
         args.push(json!("--options-listen-key-bucket"));
         args.push(json!(spec.options_listen_key_bucket.trim()));
     }
+    if spec.max_replicas() > 1 {
+        args.push(json!("--require-shared-listen-keys"));
+    }
     let mut deployment = json!({
         "apiVersion": "apps/v1",
         "kind": "Deployment",
@@ -3486,11 +3489,16 @@ fn order_system_deployment(
             "template": {
                 "metadata": {
                     "labels": labels_value(&labels),
-                    "annotations": { "matching.io/config-hash": fingerprint(config) },
+                    "annotations": {
+                        "matching.io/config-hash": fingerprint(config),
+                        "prometheus.io/scrape": "true",
+                        "prometheus.io/port": spec.port.to_string(),
+                        "prometheus.io/path": "/metrics",
+                    },
                 },
                 "spec": {
                     "automountServiceAccountToken": false,
-                    "terminationGracePeriodSeconds": 20,
+                    "terminationGracePeriodSeconds": 30,
                     "securityContext": {
                         "runAsNonRoot": true,
                         "runAsUser": 10001,
@@ -3531,6 +3539,11 @@ fn order_system_deployment(
                             "periodSeconds": 10,
                             "timeoutSeconds": 3,
                             "failureThreshold": 6,
+                        },
+                        "lifecycle": {
+                            "preStop": {
+                                "exec": { "command": ["/bin/sh", "-c", "sleep 5"] }
+                            }
                         },
                         "securityContext": {
                             "allowPrivilegeEscalation": false,
@@ -3626,7 +3639,10 @@ fn order_system_pdb(ctx: &OrderSystemCtx<'_>) -> Value {
             "labels": labels_value(&meta_labels),
         },
         "spec": {
-            "minAvailable": ctx.system.spec.min_replicas().saturating_sub(1),
+            "maxUnavailable": 1,
+            // An unhealthy or terminating BFF pod must not block node drains
+            // while a healthy replica is still protected by maxUnavailable.
+            "unhealthyPodEvictionPolicy": "AlwaysAllow",
             "selector": { "matchLabels": labels_value(&labels) },
         },
     })
@@ -10305,8 +10321,8 @@ mod tests {
             name: "orders".to_string(),
             namespace: "match-eu-1".to_string(),
             spec: OrderSystemSpec {
-                nats_url: String::new(),
-                options_listen_key_bucket: String::new(),
+                nats_url: "nats://nats.match-eu-1.svc.cluster.local:4222".to_string(),
+                options_listen_key_bucket: "orders-listenkeys".to_string(),
                 options_discovery: Vec::new(),
                 cell: "eu-1".to_string(),
                 image: "matchengine-order-system:arm64-v2".to_string(),
@@ -10433,6 +10449,40 @@ mod tests {
             "{args:?}"
         );
         assert!(
+            args.iter()
+                .any(|arg| arg.as_str() == Some("--require-shared-listen-keys")),
+            "multi-replica systems require shared listen keys: {args:?}"
+        );
+        assert_eq!(
+            30,
+            deployments[0]["spec"]["template"]["spec"]["terminationGracePeriodSeconds"]
+        );
+        assert_eq!(
+            "true",
+            deployments[0]["spec"]["template"]["metadata"]["annotations"]["prometheus.io/scrape"]
+        );
+        assert_eq!(
+            "24300",
+            deployments[0]["spec"]["template"]["metadata"]["annotations"]["prometheus.io/port"]
+        );
+        assert_eq!(
+            "/metrics",
+            deployments[0]["spec"]["template"]["metadata"]["annotations"]["prometheus.io/path"]
+        );
+        assert_eq!(
+            "sleep 5",
+            deployments[0]["spec"]["template"]["spec"]["containers"][0]["lifecycle"]["preStop"]["exec"]
+                ["command"][2]
+        );
+        let pdb = object(&objects, "PodDisruptionBudget");
+        assert_eq!(1, pdb["spec"]["maxUnavailable"]);
+        assert_eq!("AlwaysAllow", pdb["spec"]["unhealthyPodEvictionPolicy"]);
+        assert!(pdb["spec"].get("minAvailable").is_none());
+        assert_eq!(
+            deployments[0]["spec"]["selector"]["matchLabels"],
+            pdb["spec"]["selector"]["matchLabels"]
+        );
+        assert!(
             container["ports"]
                 .as_array()
                 .unwrap()
@@ -10548,6 +10598,91 @@ mod tests {
             .filter(|object| object["kind"] == "Deployment")
             .collect();
         assert_eq!(0, deployments[0]["spec"]["replicas"]);
+    }
+
+    #[test]
+    fn order_system_single_replica_allows_local_listen_keys_and_one_disruption() {
+        use crate::model::{
+            OrderSystem, OrderSystemAutoscaling, OrderSystemShard, OrderSystemSpec,
+            OrderSystemTarget,
+        };
+        let mut catalog = demo_catalog();
+        let system = OrderSystem {
+            name: "orders".to_string(),
+            namespace: "match-eu-1".to_string(),
+            spec: OrderSystemSpec {
+                nats_url: String::new(),
+                options_listen_key_bucket: String::new(),
+                options_discovery: Vec::new(),
+                cell: "eu-1".to_string(),
+                image: "matchengine-order-system:arm64-v2".to_string(),
+                replicas: 1,
+                autoscaling: OrderSystemAutoscaling {
+                    min_replicas: 1,
+                    max_replicas: 1,
+                    target_cpu_utilization: 70,
+                },
+                port: 24300,
+                require_ledger: false,
+                targets: vec![OrderSystemTarget {
+                    symbol: "eurusd".to_string(),
+                    label: "EUR/USD".to_string(),
+                    product: Default::default(),
+                    ledger_addr: None,
+                    ledger_target: None,
+                    perp_ledger_addr: None,
+                    perp_instrument: None,
+                    perp_target: None,
+                    perp_mark_addr: None,
+                    options_ledger_addr: None,
+                    options_contract: None,
+                    options_target: None,
+                    options_pricer_addr: None,
+                    market_data_addr: None,
+                    market_data_symbol: None,
+                    options_underlying: None,
+                }],
+                shards: vec![OrderSystemShard {
+                    name: "users-0".to_string(),
+                    user_id_min: 0,
+                    user_id_max: 9,
+                }],
+                ingress: String::new(),
+                tls_secret: String::new(),
+                resources: None,
+                paused: false,
+            },
+            status: Default::default(),
+        };
+        catalog.order_systems.insert(system.name.clone(), system);
+        let objects = render_order_system(&catalog, "orders", None).unwrap();
+        let deployment = object(&objects, "Deployment");
+        let container = &deployment["spec"]["template"]["spec"]["containers"][0];
+        let args = container["args"].as_array().unwrap();
+        assert!(
+            args.iter()
+                .all(|arg| arg.as_str() != Some("--require-shared-listen-keys")),
+            "single-replica dev may use local listen keys: {args:?}"
+        );
+        assert!(
+            args.iter().all(|arg| arg.as_str() != Some("--nats-url")),
+            "{args:?}"
+        );
+        assert_eq!(
+            30,
+            deployment["spec"]["template"]["spec"]["terminationGracePeriodSeconds"]
+        );
+        assert_eq!(
+            "sleep 5",
+            container["lifecycle"]["preStop"]["exec"]["command"][2]
+        );
+        let pdb = object(&objects, "PodDisruptionBudget");
+        assert_eq!(1, pdb["spec"]["maxUnavailable"]);
+        assert!(pdb["spec"].get("minAvailable").is_none());
+        assert_eq!(
+            deployment["spec"]["selector"]["matchLabels"],
+            pdb["spec"]["selector"]["matchLabels"]
+        );
     }
 
     #[test]

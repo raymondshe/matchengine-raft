@@ -3020,6 +3020,34 @@ function renderOrderSystems() {
     const hpa = spec.paused
       ? ""
       : `<div class="muted">hpa ${esc(minReplicas)}–${esc(maxReplicas)} @ ${esc(spec.autoscaling?.targetCpuUtilization ?? 70)}% CPU</div>`;
+    const observedHpa = status.hpa
+      ? `<div class="muted mono">hpa now ${esc(status.hpa.currentReplicas ?? 0)}/${esc(status.hpa.desiredReplicas ?? 0)} · cpu ${status.hpa.currentCpuUtilization == null ? "—" : `${esc(status.hpa.currentCpuUtilization)}%`}${status.hpa.lastScaleTime ? ` · scaled ${esc(status.hpa.lastScaleTime)}` : ""}</div>`
+      : "";
+    const pdb = status.pdb
+      ? `<div class="muted mono">pdb ${status.pdb.maxUnavailable != null ? `max ${esc(status.pdb.maxUnavailable)} unavailable` : status.pdb.minAvailable != null ? `min ${esc(status.pdb.minAvailable)} available` : "configured"} · ${esc(status.pdb.disruptionsAllowed ?? 0)} allowed (${esc(status.pdb.currentHealthy ?? 0)}/${esc(status.pdb.desiredHealthy ?? 0)} healthy)</div>`
+      : "";
+    const hpaWarnings = [];
+    for (const condition of status.hpa?.conditions || []) {
+      if (((condition.type === "AbleToScale" || condition.type === "ScalingActive") && condition.status !== "True")
+        || (condition.type === "ScalingLimited" && condition.status === "True")) {
+        hpaWarnings.push(`${condition.type}=${condition.status}${condition.reason ? ` (${condition.reason})` : ""}`);
+      }
+    }
+    const pdbWarnings = [];
+    for (const condition of status.pdb?.conditions || []) {
+      if (condition.type === "DisruptionAllowed" && condition.status !== "True") {
+        pdbWarnings.push(`${condition.type}=${condition.status}${condition.reason ? ` (${condition.reason})` : ""}`);
+      }
+    }
+    if (status.pdb && Number(status.pdb.disruptionsAllowed ?? 0) === 0 && !pdbWarnings.length) {
+      pdbWarnings.push("disruptionsAllowed=0");
+    }
+    const hpaIssue = !spec.paused && hpaWarnings.length
+      ? `<div class="issue warning">hpa: ${esc(hpaWarnings.join("; "))}</div>`
+      : "";
+    const pdbIssue = !spec.paused && pdbWarnings.length
+      ? `<div class="issue warning">pdb: ${esc(pdbWarnings.join("; "))}</div>`
+      : "";
     const stateAction = spec.paused ? "start" : "pause";
     const stateLabel = spec.paused ? "start" : "pause";
     const stateTitle = spec.paused
@@ -3036,7 +3064,7 @@ function renderOrderSystems() {
         </div></td>
       <td>${shardRows || "—"}</td>
       <td>${targetCell}</td>
-      <td>${serviceRows || "—"}${hpa}</td>
+      <td>${serviceRows || "—"}${hpa}${observedHpa}${pdb}${hpaIssue}${pdbIssue}</td>
       <td>${webuiRows || "—"}</td>
       <td><span class="badge ${phaseClass}">${esc(phase)}</span>
         <div class="muted">${esc(status.message || "")}</div></td>

@@ -54,6 +54,8 @@ export interface OptionsTransferRow {
 interface Props {
   positions: OptionsPositionRow[];
   orders: OptionOrderView[];
+  /** Bounded rows for the history tab; open orders/ticket use `orders`. */
+  historyOrders?: OptionOrderView[];
   chain: OptionChainRow[];
   /** Resolve a ledger contract id when the visible chain omits the strike. */
   symbolFor?: (contract: number) => string;
@@ -70,6 +72,9 @@ interface Props {
   historyStatus?: "idle" | "loading" | "loaded" | "error";
   historyTabCount?: string;
   historyStatusText?: string;
+  historyHasMore?: boolean;
+  historyLoadingMore?: boolean;
+  onHistoryLoadMore?: () => void | Promise<void>;
   onHistoryRetry?: () => void | Promise<void>;
 }
 
@@ -118,6 +123,7 @@ function positionPnl(row: OptionsPositionRow): number | null {
 export function OptionsBottomTabs({
   positions,
   orders,
+  historyOrders,
   chain,
   symbolFor,
   display,
@@ -131,6 +137,9 @@ export function OptionsBottomTabs({
   historyStatus = "idle",
   historyTabCount,
   historyStatusText,
+  historyHasMore = false,
+  historyLoadingMore = false,
+  onHistoryLoadMore,
   onHistoryRetry,
 }: Props) {
   const [tab, setTab] = useState<Tab>("positions");
@@ -139,6 +148,7 @@ export function OptionsBottomTabs({
     setTab(next);
     if (next === "history") void onHistory?.();
   };
+  const visibleHistoryOrders = historyOrders ?? orders;
   const openOrders = useMemo(() => orders.filter(isOpen), [orders]);
   const activePositions = useMemo(
     () => positions.filter((row) => Number(row.view.position.size) !== 0),
@@ -160,7 +170,7 @@ export function OptionsBottomTabs({
         ]),
       ];
     } else if (tab === "open" || tab === "history") {
-      const source = tab === "open" ? openOrders : orders;
+      const source = tab === "open" ? openOrders : visibleHistoryOrders;
       rows = [
         ["contract", "side", "price", "volume", "filled", "state", "orderId", "createdSeq"],
         ...source.map((entry) => [
@@ -238,7 +248,7 @@ export function OptionsBottomTabs({
                   : "Live snapshot recent-order window; full history loads on demand"
               }
             >
-              {historyTabCount ?? orders.length}
+              {historyTabCount ?? visibleHistoryOrders.length}
             </span>
           </TabButton>
           <TabButton tab="exercise" active={tab} onClick={selectTab}>
@@ -288,7 +298,7 @@ export function OptionsBottomTabs({
             >
               <span>
                 {historyStatusText ??
-                  `Recent ${orders.length} orders in the live snapshot.`}
+                  `Recent ${visibleHistoryOrders.length} orders in the live snapshot.`}
               </span>
               {historyStatus === "error" && onHistoryRetry ? (
                 <button
@@ -301,12 +311,26 @@ export function OptionsBottomTabs({
               ) : null}
             </div>
             <OrdersTable
-              orders={orders}
+              orders={visibleHistoryOrders}
               chain={chain}
               symbolFor={symbolFor}
               display={display}
               empty="No option orders yet"
             />
+            {historyStatus === "loaded" &&
+            (historyHasMore || historyLoadingMore) &&
+            onHistoryLoadMore ? (
+              <div className="history-more">
+                <button
+                  type="button"
+                  className="ghost"
+                  disabled={historyLoadingMore}
+                  onClick={() => void onHistoryLoadMore()}
+                >
+                  {historyLoadingMore ? "Loading…" : "Load more"}
+                </button>
+              </div>
+            ) : null}
           </>
         ) : null}
         {tab === "exercise" ? <SettlementsTable rows={settlements} display={display} /> : null}

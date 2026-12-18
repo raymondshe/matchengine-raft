@@ -586,8 +586,9 @@ same 19-event page from one shared `/events` watcher, and two asset sockets shar
 `(target,user)` poll.
 
 **#59d/#59e close-out (2026-12-15).** The connect `SNAPSHOT` now carries at most a **50-order**
-recent window; older history is loaded lazily from `GET /options/v1/orders` when the history tab
-opens. A unit test pins a single-order/account `OVERVIEW_PATCH` under a documented **4,096-byte**
+recent window; older history is loaded lazily in bounded cursor pages (100 rows per request,
+Load more up to 500 rows) from `GET /options/v1/orders` when the history tab opens. A unit test
+pins a single-order/account `OVERVIEW_PATCH` under a documented **4,096-byte**
 ceiling (the 1,346–1,383-byte measurements remain the baseline). Per-batch ledger dispatch no
 longer reads the ledger-wide overview: it merges per-contract `GetUserState`
 (`user_state_after`) and batched `GetOrders` (`orders_after`) for the changed order ids into the

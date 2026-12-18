@@ -73,7 +73,7 @@ pub async fn private_events(
         .clamp(1, MAX_EVENTS_LIMIT);
     let target = query.product.clone().unwrap_or_default();
     let user_id = query.user_id.unwrap_or(0);
-    let lease = match limiter.acquire(user_id) {
+    let lease = match limiter.acquire(user_id).await {
         Ok(lease) => lease,
         Err(LimitReject::PerUser) => {
             return Ok(crate::error::simple_error_response(
@@ -92,6 +92,7 @@ pub async fn private_events(
             ));
         }
     };
+    let mut drain = limiter.drain_receiver();
     let (response, mut session, mut stream) = actix_ws::handle(&request, body)?;
     let (tx, inbox) = DeskSocketTx::channel(EVENT_QUEUE);
     let (event_key, event_id, start_watcher) =
@@ -124,12 +125,26 @@ pub async fn private_events(
                             break;
                         }
                     }
-                    None => break,
-                },
-                changed = close.changed() => {
-                    if changed.is_ok() {
-                        close_reason = close.borrow().clone();
+                    None => {
+                        // The hub closes and removes the socket, dropping the
+                        // frame sender; preserve the close code/reason.
+                        if let Some(reason) = close.borrow().clone() {
+                            close_reason = Some(reason);
+                        }
+                        break;
                     }
+                },
+                _ = close.changed() => {
+                    // The hub closes and removes the socket, dropping the
+                    // watch sender. The receiver keeps the last value, so read
+                    // the close reason from borrow() even when changed() is Err.
+                    if let Some(reason) = close.borrow().clone() {
+                        close_reason = Some(reason);
+                    }
+                    break;
+                }
+                _ = drain.wait_for(|draining| *draining) => {
+                    close_reason = Some((1012, "server draining; reconnect".to_string()));
                     break;
                 }
             }

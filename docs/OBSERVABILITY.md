@@ -236,11 +236,17 @@ per-target ledger phase refresher. Probes use `startupProbe /health` (2 s period
 failures), `readinessProbe /ready` (3 s period, 2 s timeout, 3 failures) and `livenessProbe
 /health` (10 s period, 3 s timeout, 6 failures). The main listener's `GET /ready` is O(1), and
 non-probe requests above `--max-inflight-requests` (default 1024) get a retryable
-`503 overloaded` envelope with `Retry-After: 1`; `/metrics` exposes
-`order_http_inflight_requests`, `order_http_peak_inflight_requests`,
-`order_http_admitted_requests_total`, `order_http_shed_requests_total` and
-`order_health_ready` for diagnosis. `scripts/order-system-soak.py` opens many private sockets
-across the target catalog while probing both listeners; see `order_system/README.md`.
+`503 overloaded` envelope with `Retry-After: 1`; the order-system pods are scraped directly by the
+`match-order-system` Prometheus job (`prometheus.io/scrape=true`, port `spec.port`, path
+`/metrics`). `/metrics` exposes `order_http_inflight_requests`, `order_http_peak_inflight_requests`,
+`order_http_admitted_requests_total`, `order_http_shed_requests_total`, `order_health_ready`,
+`order_draining`, `order_http_rejected_draining_total`, `order_private_socket_drain_total`,
+`order_listen_key_backend{backend="nats"|"local"}`, `order_listen_key_errors_total`,
+`order_rate_limit_backend{backend="nats"|"local"}`, `order_rate_limit_degraded_total`,
+`order_private_socket_shared_cap_backend{backend="nats"|"local"}` and
+`order_private_socket_shared_cap_degraded_total` for diagnosis. `scripts/order-system-soak.py`
+opens many private sockets across the target catalog while probing both listeners; see
+`order_system/README.md`.
 
 ### Alerts and dashboard
 
@@ -251,16 +257,23 @@ across the target catalog while probing both listeners; see `order_system/README
 `LedgerOutboxQuarantined`, `LedgerOutboxLag`, `LedgerHandoffProbeFailed`,
 `LedgerClearingImbalance`, `LedgerProbeStale`, `PerpLedgerNoLeader`,
 `PerpLedgerOutboxBacklog`, `OptionsLedgerNoLeader`, `OptionsLedgerOutboxBacklog`,
-`OptionsLedgerBridgeBacklog`, `OptionsContractCloseOnly` and `OptionsContractUnsettled`.
+`OptionsLedgerBridgeBacklog`, `OptionsContractCloseOnly`, `OptionsContractUnsettled`,
+`OrderSystemDrainStuck`, `OrderSystemSharedStoreDegraded`, `OrderSystemListenKeyLocalBackend` and
+`OrderSystemRequestShedding`.
 `MarketDataDiscoveryQuarantined` fires on `marketdata_discovery_quarantined > 0` (a registration
 that failed validation or a retryable feed/dependency start and may still be retrying) and
 `MarketDataFeedQuarantined` on `marketdata_discovery_feed_quarantined > 0` (a live feed that
 latched a sticky semantic identity violation); the same counters are exposed in
 `/discovery/status`, `/ready` and the manager live-symbols view.
 `LedgerTargetCloseOnly` aggregates across voters so a replicated close-only gate produces one alert,
-not one per replica. HPA health itself has no Prometheus rule here: it is checked directly with
-`kubectl get hpa` because `metrics-server` does not expose HPA status as Prometheus samples in this
-lab.
+not one per replica. `OrderSystemDrainStuck` alerts on a BFF pod that has stayed draining for over
+2m; `OrderSystemSharedStoreDegraded` fires when shared rate-limit, per-user socket-cap or
+listen-key KV operations fall back/fail; `OrderSystemListenKeyLocalBackend` flags a multi-replica
+BFF still using process-local listen keys; `OrderSystemRequestShedding` fires when the BFF sheds
+in-flight admission. HPA health itself has no Prometheus rule here: `metrics-server` does not
+expose HPA status as Prometheus samples in this lab, so the operator records the rendered HPA/PDB
+observation in `OrderSystem.status.hpa`/`status.pdb` and the manager GUI/API shows it (alongside
+`kubectl get hpa`).
 
 The provisioned Grafana dashboard covers leader counts, bridge scrape
 failures, gap rate, Raft last-log index, market-data message rate, operator

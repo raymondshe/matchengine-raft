@@ -139,6 +139,22 @@ Open <http://127.0.0.1:24300/demo/>: the tabs cover the order ticket, the full o
 - `--max-inflight-requests <n>`: process-wide cap for concurrent non-probe requests (default
   1024; `0` disables). Excess requests get a retryable `503` shared envelope with
   `kind: "overloaded"` and `Retry-After: 1`; `/health`, `/ready` and `/metrics` are exempt.
+- `--shutdown-timeout-ms <ms>`: Actix graceful shutdown timeout after drain (default 15000,
+  `100..=60000`); keep it below the pod termination grace period (the renderer uses 30 s with a
+  5 s `preStop`).
+- `--drain-delay-ms <ms>`: window after SIGTERM during which `/ready` already reports `503` and
+  non-probe requests get a retryable `503 draining`, while the listener stays open for the
+  readiness flip/proxy removal (default 1000, max 5000).
+- `--require-shared-listen-keys`: fail startup unless `--nats-url` is set and the JetStream KV
+  bucket can be opened. The renderer adds this whenever the system's effective `maxReplicas` is
+  above one, so a multi-replica pod never starts ready with process-local keys.
+- SIGTERM drain contract: `/ready` returns `503 {"ready":false,"draining":true}` while `/health`
+  stays `200`; new non-probe requests receive `503` with the shared envelope (`code: -1001`,
+  `kind: "draining"`, `retryable: true`, `Retry-After: 1`); desk and options private WebSockets
+  close with `1012`/`"server draining; reconnect"` (never `listenKeyExpired`, which is reserved
+  for key deletion/expiry); `/metrics` reports `order_draining`,
+  `order_http_rejected_draining_total`, `order_private_socket_drain_total`,
+  `order_listen_key_backend{backend="nats"|"local"}` and `order_listen_key_errors_total`.
 - `--targets <file>`: JSON file with one target per engine/symbol. Every instance serves every
   user and can select every target; Kubernetes load-balances across identical replicas.
 - `--engine`: HTTP/member address of the legacy Spot engine target; the gRPC port is derived as
@@ -543,19 +559,30 @@ events and the normalized frames on one private desk socket; `/private/stream` a
 are unified product aliases (target/product resolves options vs desk), and both stream protocols
 are callable through either path. Spot/perp listen keys are created/kept alive/deleted on
 `/api/v3/userDataStream` and `/fapi/v1/listenKey`; they share the options `ListenKeyStore`
-(process-local or NATS JetStream KV) and revocation hooks, so a key validates on any product's
-socket and `DELETE`/expiry sends `listenKeyExpired` before closing matching sockets. The desk
+(process-local only in single-replica/dev, fail-closed NATS JetStream KV in multi-replica) and
+revocation hooks, so a key validates on any product's socket and `DELETE`/expiry publishes on
+`<bucket>.revoked` so every pod sends `listenKeyExpired` and closes matching sockets. The desk
 socket accepts a listen key or legacy `user_id`, sends a connect `SNAPSHOT` (with assets), and
 keeps exact-once `after_log_index`/`after_ordinal` event backfill; normalized
 `executionReport`/`ORDER_TRADE_UPDATE`/`ACCOUNT_UPDATE` frames carry `clientOrderId`, `intentId`,
 `eventId` (plus `logIndex`/`ordinal`). The options stream adds `afterSeq`/`cursor` reconnect
 replay over a bounded per-user ring (`seq`/`fid` dedupe; `RESYNC` + `SNAPSHOT` when the cursor is
-out of range). Every desk and options private socket shares a per-replica limiter (default 8,192
-total, 16 per user; `429` per-user, `503` global, `1013` slow-consumer close), and `GET /metrics`
-exposes shared-poll/event-hub/subscriber/rejection gauges plus `order_targets`,
-`order_health_ready`, `order_http_inflight_requests`, `order_http_peak_inflight_requests`,
-`order_http_max_inflight_requests`, `order_http_admitted_requests_total` and
-`order_http_shed_requests_total`. The terminal keeps `/api/v1/assets`
+out of range). Every desk and options private socket shares one limiter: the global ceiling
+(default 8,192) is per replica as a safety valve, while the per-user ceiling (default 16) is
+enforced across replicas through the NATS JetStream KV bucket `<listen-key-bucket>-sockets`
+(`--nats-url`; each pod keeps a 30 s per-user lease renewed every 10 s and released on
+disconnect, so a killed pod's count expires; without NATS or when the bucket is unavailable the
+per-replica per-user cap still applies and `order_private_socket_shared_cap_degraded_total`
+counts the fallback). `429` per-user, `503` global, `1013` slow-consumer close, `1012` on SIGTERM
+drain. `GET /metrics` exposes shared-poll/event-hub/subscriber/rejection gauges plus `order_targets`,
+`order_health_ready`, `order_draining`, `order_http_inflight_requests`,
+`order_http_peak_inflight_requests`, `order_http_max_inflight_requests`,
+`order_http_admitted_requests_total`, `order_http_shed_requests_total`,
+`order_http_rejected_draining_total`, `order_private_socket_drain_total`,
+`order_private_socket_shared_cap_backend{backend="nats"|"local"}`,
+`order_private_socket_shared_cap_degraded_total`,
+`order_listen_key_backend{backend="nats"|"local"}`, `order_listen_key_errors_total`,
+`order_rate_limit_backend{backend="nats"|"local"}` and `order_rate_limit_degraded_total`. The terminal keeps `/api/v1/assets`
 plus `/api/v1/events` as fallbacks. The options add-margin panel and Transactions tab continue
 to use the same transfer record; the read is the `transfers` list in `GET /options/v1/state`.
 
@@ -580,28 +607,40 @@ mark. The private `/private/stream` user-data WebSocket is implemented through t
 ledger's `StreamUserEvents`/`GetUserOverview` feed, the BFF `OptionsWsHub` and the native
 `/options/v1/private/listen-key` routes (`POST`/`PUT`/`DELETE`); `/eapi/v1/listenKey` shares the
 same store. The store uses a NATS JetStream KV bucket when `--nats-url` is set (shared across
-replicas, 60-minute max age, `<bucket>.revoked` close notifications) and falls back to the
-process-local map; the hub emits order/account/position, aggregate `GREEK_UPDATE` and
-transition-only `RISK_LEVEL_CHANGE` events. The public `/market`/`/public` aliases,
+replicas, 60-minute max age, one `<bucket>.revoked` subscription per process fanning out to both
+desk and options revocation hooks). A configured NATS backend never falls back to process-local
+key operations: a failed KV call returns typed `503`/`Retry-After`
+(`listen_key_store_unavailable`) and does not mint a key. The process-local map is used only when
+no NATS backend is configured (single-replica/dev); multi-replica systems require the shared
+bucket and render `--require-shared-listen-keys`. The hub emits order/account/position, aggregate
+`GREEK_UPDATE` and transition-only `RISK_LEVEL_CHANGE` events. The public `/market`/`/public` aliases,
 mark/index/lifecycle/ticker/OI streams live in the market-data service. The full
 contract, schemas, errors, rate limits and deviations are in
 [`docs/options/OPTIONS_BINANCE_API.md`](../docs/options/OPTIONS_BINANCE_API.md).
 
 ### Unified REST rate limits
 
-One process-wide per-identity limiter backs the Binance-shaped REST surfaces (`/api/v3/*`,
-`/fapi/v1/*`, `/eapi/v1/*` and public market-data REST). The identity is the mapped API-key user
-(or hashed API key when unsigned) or demo `userId`; spot, perp and options traffic for one identity
-accumulates into the same bucket. Defaults: 2,400 request weight/minute, 300 orders/10 seconds and
-1,200 orders/minute (`--options-api-max-weight` configures the options weight budget). Every
-response carries `X-MBX-USED-WEIGHT-1M`, `X-MBX-ORDER-COUNT-10S` and `X-MBX-ORDER-COUNT-1M`.
-Exceeding a limit returns the shared error envelope with `429` (`-1003` weight or `-1015` order
-count), `Retry-After: 1` and `retryAfterMs: 1000`; a repeated over-limit request while still over
-budget escalates to `418` with the same envelope/headers. `GET /api/v3/rateLimit/order` and
+One per-identity limiter backs the Binance-shaped REST surfaces (`/api/v3/*`, `/fapi/v1/*`,
+`/eapi/v1/*` and public market-data REST). The identity is the mapped API-key user (or hashed API
+key when unsigned) or demo `userId`; spot, perp and options traffic for one identity accumulates
+into the same bucket. Defaults: 2,400 request weight/minute, 300 orders/10 seconds and 1,200
+orders/minute (`--options-api-max-weight` configures the options weight budget). Every response
+carries `X-MBX-USED-WEIGHT-1M`, `X-MBX-ORDER-COUNT-10S` and `X-MBX-ORDER-COUNT-1M`. Exceeding a
+limit returns the shared error envelope with `429` (`-1003` weight or `-1015` order count),
+`Retry-After: 1` and `retryAfterMs: 1000`; a repeated over-limit request while still over budget
+escalates to `418` with the same envelope/headers. `GET /api/v3/rateLimit/order` and
 `GET /fapi/v1/rateLimit/order` return the current 10-second and 1-minute `ORDERS` rows
 (`rateLimitType`, `interval`, `intervalNum`, `limit`, `count`). Order counts cover order-mutating
-requests (single order POST/DELETE/cancelReplace and all-open/batch cancel routes); the counter
-is request-based and does not decrement on fills.
+requests (single order POST/DELETE/cancelReplace and all-open/batch cancel routes); the counter is
+request-based and does not decrement on fills.
+
+With `--nats-url`, the fixed-window counters live in the shared NATS JetStream KV bucket
+`<listen-key-bucket>-ratelimit` (120 s max age, CAS updates, hashed identity keys), so a user's
+combined traffic across every replica hits one limit and the response headers agree on every pod.
+Without NATS the limiter is process-local (single-replica/dev). If the shared bucket is
+unavailable, each replica enforces the same limits as a local safety cap, increments
+`order_rate_limit_degraded_total`, and reports the active backend in
+`order_rate_limit_backend{backend="nats"|"local"}`; it never fails open.
 
 ## 🛡️ Safety
 
