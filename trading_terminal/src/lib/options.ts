@@ -24,6 +24,7 @@ export interface OptionContract {
   expiryTs: number;
   lastTradeTs: number;
   settlementTs: number;
+  cutoffTime?: number;
   multiplier: string;
   priceTick: string;
   qtyStep: string;
@@ -31,6 +32,8 @@ export interface OptionContract {
   maxOrder: string;
   maxPosition: string;
   status: string;
+  /** Explicit lifecycle trading status (`TRADING`, `CLOSE_ONLY`, `HALTED`, ...). */
+  tradingStatus?: string;
   autoExercise: boolean;
   priceBandBps: number;
   maxLeverage: number;
@@ -55,6 +58,13 @@ export interface OptionChainRow {
   expiryTs: number;
   right: "Call" | "Put";
   strike: string;
+  /** Raw ledger contract status carried by chain rows/catalog targets. */
+  status?: string;
+  /** Explicit lifecycle trading status (`TRADING`, `HALTED`, ...). */
+  tradingStatus?: string;
+  lastTradeTs?: number | null;
+  settlementTs?: number | null;
+  cutoffTime?: number | null;
   bid: string;
   ask: string;
   last: string;

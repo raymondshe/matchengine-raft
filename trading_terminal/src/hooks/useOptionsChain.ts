@@ -76,6 +76,10 @@ export function useOptionsChain(
             target.options_strike,
             target.options_right,
             target.options_symbol,
+            target.status ?? "",
+            target.tradingStatus ?? "",
+            target.lastTradeTs ?? "",
+            target.cutoffTime ?? "",
           ].join(":"),
         )
         .sort()
@@ -109,6 +113,11 @@ export function useOptionsChain(
         expiryTs,
         right: isCall ? "Call" : "Put",
         strike,
+        status: target.status,
+        tradingStatus: target.tradingStatus,
+        lastTradeTs: target.lastTradeTs ?? null,
+        settlementTs: target.settlementTs ?? null,
+        cutoffTime: target.cutoffTime ?? null,
         bid: "0",
         ask: "0",
         last: "0",

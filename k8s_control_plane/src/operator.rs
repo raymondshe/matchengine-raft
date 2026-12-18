@@ -4235,6 +4235,30 @@ fn decide_shard_rollout(
     ShardRolloutDecision::None
 }
 
+struct ShardRolloutCandidate {
+    name: String,
+    namespace: String,
+    update_revision: String,
+    pods: Vec<Pod>,
+    release_block: Option<ReleaseBlock>,
+    started: bool,
+    done: bool,
+}
+
+/// Chooses at most one shard to advance per reconcile. Concurrent shard rolls
+/// can hand a deleted pod's cached DNS address to another shard's replacement
+/// pod; when every shard uses the same engine ports, peers can connect to the
+/// wrong Raft group. Finishing one shard before starting the next keeps a
+/// freed pod IP unused by another shard until peers have re-resolved.
+fn select_rollout_shard(candidates: &[(String, bool, bool, bool)]) -> Option<&str> {
+    let actionable = |(_, _, done, blocked): &(String, bool, bool, bool)| !*done && !*blocked;
+    candidates
+        .iter()
+        .find(|(_, started, done, blocked)| *started && !*done && !*blocked)
+        .or_else(|| candidates.iter().find(|candidate| actionable(candidate)))
+        .map(|(name, _, _, _)| name.as_str())
+}
+
 async fn rollout_shards(
     client: &Client,
     catalog: &Catalog,
@@ -4242,6 +4266,7 @@ async fn rollout_shards(
 ) -> Result<RolloutOutcome> {
     let http = reqwest::Client::new();
     let mut outcome = RolloutOutcome::default();
+    let mut candidates: Vec<ShardRolloutCandidate> = Vec::new();
     for shard in catalog.shards.values() {
         if shard.spec.paused {
             continue;
@@ -4280,6 +4305,73 @@ async fn rollout_shards(
         if pods.items.is_empty() {
             continue;
         }
+        let mut done = true;
+        let mut started = false;
+        for pod in &pods.items {
+            let revision = pod
+                .metadata
+                .labels
+                .as_ref()
+                .and_then(|labels| labels.get("controller-revision-hash"))
+                .map(String::as_str);
+            let matches = revision == Some(update_revision.as_str());
+            if !matches || pod.metadata.deletion_timestamp.is_some() || !pod_ready(pod) {
+                done = false;
+            }
+            if matches || pod.metadata.deletion_timestamp.is_some() {
+                started = true;
+            }
+        }
+        let release_block = release_block_for_pods(shard, &stateful_set, &pods.items);
+        if let Some(block) = &release_block {
+            warn!(
+                shard = %shard.name,
+                reason = %block.reason,
+                message = %block.message,
+                "containers rollout blocked by release compatibility"
+            );
+            outcome
+                .release_blocks
+                .insert(shard.name.clone(), block.clone());
+        }
+        candidates.push(ShardRolloutCandidate {
+            name: shard.name.clone(),
+            namespace: namespace.to_string(),
+            update_revision,
+            pods: pods.items,
+            release_block,
+            started,
+            done,
+        });
+    }
+    candidates.sort_by(|a, b| a.name.cmp(&b.name));
+    let summary: Vec<(String, bool, bool, bool)> = candidates
+        .iter()
+        .map(|candidate| {
+            (
+                candidate.name.clone(),
+                candidate.started,
+                candidate.done,
+                candidate.release_block.is_some(),
+            )
+        })
+        .collect();
+    let Some(active_shard) = select_rollout_shard(&summary).map(str::to_string) else {
+        return Ok(outcome);
+    };
+    for candidate in candidates {
+        if candidate.name != active_shard {
+            continue;
+        }
+        let shard = &catalog.shards[&candidate.name];
+        let active: Vec<&SymbolDeployment> = catalog
+            .shard_deployments(&shard.name)
+            .into_iter()
+            .filter(|deployment| deployment.spec.desired_state != DeploymentState::Disabled)
+            .collect();
+        let namespace = candidate.namespace;
+        let update_revision = candidate.update_revision;
+        let pods = candidate.pods;
         // A symbol that has just been added to an existing shard has no ready
         // replica and no leader anywhere yet. Its first pod can never pass the
         // Ready gate: the Raft group needs every replica before it can elect.
@@ -4302,9 +4394,8 @@ async fn rollout_shards(
             .filter_map(|deployment| observations.get(&deployment.name))
             .filter_map(|observation| observation.leader_pod_name.as_deref())
             .collect();
-        let release_block = release_block_for_pods(shard, &stateful_set, &pods.items);
+        let release_block = candidate.release_block;
         let rollout_pods: Vec<RolloutPod> = pods
-            .items
             .iter()
             .filter_map(|pod| {
                 let name = pod.metadata.name.clone()?;
@@ -4352,12 +4443,6 @@ async fn rollout_shards(
             }
             ShardRolloutDecision::Blocked => {
                 if let Some(block) = release_block {
-                    warn!(
-                        shard = %shard.name,
-                        reason = %block.reason,
-                        message = %block.message,
-                        "containers rollout blocked by release compatibility"
-                    );
                     outcome.release_blocks.insert(shard.name.clone(), block);
                 }
             }
@@ -4370,7 +4455,7 @@ async fn rollout_shards(
                 }
             }
             ShardRolloutDecision::Delete { pod } => {
-                match Api::<Pod>::namespaced(client.clone(), namespace)
+                match Api::<Pod>::namespaced(client.clone(), namespace.as_str())
                     .delete(&pod, &DeleteParams::default())
                     .await
                 {
@@ -8832,6 +8917,40 @@ mod tests {
         assert_eq!(
             decide_shard_rollout(new, &[], true),
             ShardRolloutDecision::None
+        );
+    }
+
+    #[test]
+    fn rollout_serializes_shards_and_prefers_an_in_flight_shard() {
+        let candidate = |name: &str, started: bool, done: bool, blocked: bool| {
+            (name.to_string(), started, done, blocked)
+        };
+        assert_eq!(select_rollout_shard(&[]), None);
+        assert_eq!(
+            select_rollout_shard(&[
+                candidate("a", false, true, false),
+                candidate("b", false, false, false),
+                candidate("c", false, false, false),
+            ]),
+            Some("b"),
+            "only one shard may begin rolling at a time"
+        );
+        assert_eq!(
+            select_rollout_shard(&[
+                candidate("a", false, false, false),
+                candidate("b", true, false, false),
+                candidate("c", false, false, false),
+            ]),
+            Some("b"),
+            "a shard already rolling keeps the rollout until it completes"
+        );
+        assert_eq!(
+            select_rollout_shard(&[
+                candidate("a", false, false, true),
+                candidate("b", false, true, false),
+            ]),
+            None,
+            "a release-blocked shard must not block other shards forever"
         );
     }
 

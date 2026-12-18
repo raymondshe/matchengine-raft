@@ -34,7 +34,7 @@ static chain) in one supervisor shard per date. Date shards are named
 and PVCs instead of recreating per-contract engine state. Retirement deletes a date's generated
 `TradingSymbol`/series/expiry/deployment CRs and its shard once the ledger reports `Delisted` and
 the retention window elapses (a retired template is paused). The OrbStack
-`match-quickstart` lab runs the daily chain on the current `0.0.39` quickstart images; the listing
+`match-quickstart` lab runs the daily chain on the current `0.0.41` quickstart images; the listing
 and zero-restart evidence is recorded in `OPTIONS_DAILY_EXPIRY.md`.
 The #49c WebSocket surface is implemented in
 [`OPTIONS_WEBSOCKETS.md`](./OPTIONS_WEBSOCKETS.md): a private `/private/stream` fed by the

@@ -174,6 +174,7 @@ async fn main() -> anyhow::Result<()> {
                 let results = worker.tick_concurrent(now_ms(), opt.concurrency).await;
                 let mut rows = Vec::new();
                 let mut failures = Vec::new();
+                let mut failure_classes: BTreeMap<String, (u32, usize)> = BTreeMap::new();
                 for (contract, result) in results {
                     match result {
                         Ok(stats) => {
@@ -193,10 +194,17 @@ async fn main() -> anyhow::Result<()> {
                             rows.push(stats);
                         }
                         Err(error) => {
-                            tracing::warn!(contract, %error, "expiry tick failed");
-                            failures.push((contract, error.to_string()));
+                            let message = error.to_string();
+                            let entry = failure_classes
+                                .entry(message.clone())
+                                .or_insert((contract, 0));
+                            entry.1 += 1;
+                            failures.push((contract, message));
                         }
                     }
+                }
+                for (error, (contract, contracts)) in failure_classes {
+                    tracing::warn!(contract, contracts, %error, "expiry tick failed");
                 }
                 if opt.once {
                     if rows.len() == 1 && failures.is_empty() {

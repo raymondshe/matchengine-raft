@@ -12,6 +12,7 @@ import { perpPriceBandError } from "../lib/orderValidation";
 import { tpSlPrice, type TpSlTriggerKind } from "../lib/positionTpsl";
 import type { PendingDeskOrder } from "../lib/orderTracking";
 import { DeskHistoryPanel } from "./DeskHistoryPanel";
+import { ocoPairsToRemove } from "../lib/stateFreshness";
 import type { DeskSnapshot, PendingAmendOverlay } from "../hooks/useDesk";
 import type {
   DeskConditionalOrder,
@@ -135,7 +136,6 @@ export function OrdersPanel({ desk, userId }: { desk: DeskSnapshot; userId: numb
     if (!symbol) return;
     const prefix = `${symbol}:`;
     const byId = new Map(conditionals.map((entry) => [entry.id, entry]));
-    const removals: string[] = [];
     for (const [key, partnerId] of Object.entries(ocoPairs)) {
       if (!key.startsWith(prefix)) continue;
       const id = key.slice(prefix.length);
@@ -145,23 +145,18 @@ export function OrdersPanel({ desk, userId }: { desk: DeskSnapshot; userId: numb
       const triggerPending =
         (left.state === "triggered" && right.state === "pending") ||
         (right.state === "triggered" && left.state === "pending");
-      if (triggerPending) {
-        const target = left.state === "pending" ? left : right;
-        const guard = `${prefix}${target.id}`;
-        if (!ocoRunning.current.has(guard)) {
-          ocoRunning.current.add(guard);
-          void desk
-            .cancelConditional(target)
-            .catch(() => undefined)
-            .finally(() => ocoRunning.current.delete(guard));
-        }
-        continue;
-      }
-      const done = (state: string) => state === "triggered" || state === "cancelled";
-      if (done(left.state) && done(right.state)) {
-        removals.push(key, `${prefix}${partnerId}`);
+      if (!triggerPending) continue;
+      const target = left.state === "pending" ? left : right;
+      const guard = `${prefix}${target.id}`;
+      if (!ocoRunning.current.has(guard)) {
+        ocoRunning.current.add(guard);
+        void desk
+          .cancelConditional(target)
+          .catch(() => undefined)
+          .finally(() => ocoRunning.current.delete(guard));
       }
     }
+    const removals = ocoPairsToRemove(conditionals, ocoPairs, prefix);
     if (removals.length > 0) {
       setOcoPairs((current) => {
         const next = { ...current };

@@ -286,8 +286,14 @@ engine/CR symbol is internal and the manager displays the same canonical label:
 - the underlying strip shows the index price, ATM IV, expiry and a live
   countdown; every live expiry remains in the expiry strip and a fresh page
   defaults to the nearest expiry containing a `trading` contract while still
-  allowing listed/pending expiries to be inspected; expiry tabs and the
-  Around-ATM/strike-range filters are applied in the browser;
+  allowing listed/pending expiries to be inspected. Non-trading expiry tabs
+  are clearly marked (`Pending`/`CloseOnly`/`ExpiryHalt`/etc.), their price
+  cells are not clickable, and selecting them shows a blocking lifecycle
+  banner with the ticket disabled and no margin-quote request (#64b); the
+  catalog/chain/ticket preserve `status`, `tradingStatus` and cutoff metadata,
+  and the server rejects non-trading quotes/intents before intent creation;
+  expiry tabs and the Around-ATM/strike-range filters are applied in the
+  browser;
 - the two-sided chain puts calls left of the sticky strike and puts right;
   an ask click selects **Buy**, a bid click selects **Sell**, and the ATM row
   keeps the accent marker;
@@ -325,11 +331,12 @@ engine/CR symbol is internal and the manager displays the same canonical label:
   and opens the same panel. A position keeps its opening leverage, so the
   panel's lower-leverage choices apply to new orders and extra collateral
   raises account health. Historical/rotated positions resolve their symbol,
-  terms and lifecycle state (`Trading`/`CloseOnly`/`ExpiryHalt`/`Settling`/
-  `Settled`/`Expired`/`Delisted`) from the embedded ledger contract spec plus
-  the target catalog, show settlement progress, and replace blocked actions
-  with the state/reason. Add margin requires a live trading/close-only/listed
-  contract; Close requires a reduction-permitting state and a live quote.
+  terms and lifecycle state (`Trading`/`Listed`/`CloseOnly`/`ExpiryHalt`/
+  `Settling`/`Settled`/`Expired`/`Delisted`) from the embedded ledger contract
+  spec plus the target catalog, show settlement progress, and replace blocked
+  actions with the state/reason. Add margin requires a live trading/close-only
+  contract; Close requires a reduction-permitting state and a live quote; a
+  listed/pending contract blocks new risk and reduction with a banner.
   Selecting an unavailable contract keeps it selected and shows a blocking
   banner/ticket (with Clear selection when unlisted) instead of retargeting to
   another ATM contract; a deep link to an unavailable contract does the same.

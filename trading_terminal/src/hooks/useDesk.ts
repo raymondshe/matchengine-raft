@@ -9,11 +9,7 @@ import { useNotifications } from "./useNotifications";
 import { usePrivateFeed } from "./usePrivateFeed";
 import { notificationSymbolForTarget } from "../lib/notifications";
 import * as desk from "../lib/desk";
-import {
-  patchDeskAccountState,
-  patchDeskConditionals,
-  patchDeskStateOrder,
-} from "../lib/deskPatch";
+import { patchDeskAccountState } from "../lib/deskPatch";
 import {
   intentStatusResolved,
   pendingOrderFromResponse,
@@ -23,19 +19,19 @@ import {
 } from "../lib/orderTracking";
 import {
   amendStatusOutcome,
+  applyStateSnapshot,
   cancelStatusOutcome,
-  compareEventCursors,
-  findOrderEntry,
   hasOrderSequence,
   isConditionalTerminal,
-  isStaleStateSnapshot,
   isTerminalOrderState,
   maxEventCursor,
+  reduceOrderReport,
   reportEventCursor,
-  sameDecimal,
+  reportPendingClearance,
+  retryFreshState,
   stateHasExpectedOrder,
-  stateSnapshotCursor,
   type EventCursor,
+  type PendingAmendOverlay,
 } from "../lib/stateFreshness";
 import {
   SessionRequestGate,
@@ -59,10 +55,7 @@ import type {
   PlaceBody,
 } from "../lib/types";
 
-export interface PendingAmendOverlay {
-  price?: string;
-  volume?: string;
-}
+export type { PendingAmendOverlay } from "../lib/stateFreshness";
 
 export interface DeskSnapshot {
   backends: DeskBackends | null;
@@ -145,6 +138,8 @@ export function useDesk(
   const [pendingOrdersRaw, setPendingOrders] = useState<PendingDeskOrder[]>([]);
   const [pendingCancelsRaw, setPendingCancelsRaw] = useState<Record<string, true>>({});
   const [pendingAmendsRaw, setPendingAmendsRaw] = useState<Record<string, PendingAmendOverlay>>({});
+  const pendingCancelsRef = useRef<Record<string, true>>({});
+  const pendingAmendsRef = useRef<Record<string, PendingAmendOverlay>>({});
   const [lastReport, setLastReport] = useState<{
     key: string;
     report: DeskOrderReport;
@@ -155,8 +150,14 @@ export function useDesk(
   const stateFailures = useRef(0);
   const stateChainRef = useRef<Promise<void>>(Promise.resolve());
   const stateRef = useRef<{ key: string; state: DeskState } | null>(null);
+  const viewRef = useRef<{
+    key: string;
+    state: DeskState;
+    conditionals: DeskConditionalOrder[];
+  } | null>(null);
   const lastReportCursorRef = useRef<Record<string, EventCursor>>({});
   const lastStateCursorRef = useRef<Record<string, EventCursor>>({});
+  const lastLedgerSeqRef = useRef<Record<string, number>>({});
   const optimisticConditionalIdsRef = useRef<Set<string>>(new Set());
   const requestGate = useRef(new SessionRequestGate());
   const stateLoadedKeyRef = useRef("");
@@ -236,22 +237,22 @@ export function useDesk(
 
   const clearPendingCancel = useCallback((key: string, sequence: number) => {
     const mapKey = `${key}:${sequence}`;
-    setPendingCancelsRaw((current) => {
-      if (!(mapKey in current)) return current;
-      const next = { ...current };
-      delete next[mapKey];
-      return next;
-    });
+    const current = pendingCancelsRef.current;
+    if (!(mapKey in current)) return;
+    const next = { ...current };
+    delete next[mapKey];
+    pendingCancelsRef.current = next;
+    setPendingCancelsRaw(next);
   }, []);
 
   const clearPendingAmend = useCallback((key: string, sequence: number) => {
     const mapKey = `${key}:${sequence}`;
-    setPendingAmendsRaw((current) => {
-      if (!(mapKey in current)) return current;
-      const next = { ...current };
-      delete next[mapKey];
-      return next;
-    });
+    const current = pendingAmendsRef.current;
+    if (!(mapKey in current)) return;
+    const next = { ...current };
+    delete next[mapKey];
+    pendingAmendsRef.current = next;
+    setPendingAmendsRaw(next);
   }, []);
 
   const markPendingConditional = useCallback(
@@ -264,24 +265,21 @@ export function useDesk(
       const optimisticKey = `${key}:${id}`;
       if (optimistic) optimisticConditionalIdsRef.current.add(optimisticKey);
       else optimisticConditionalIdsRef.current.delete(optimisticKey);
-      setSnapshot((current) => {
-        if (!current || current.key !== key) return current;
-        const conditionals = current.conditionals.map((entry) =>
-          entry.id === id && nextState ? { ...entry, state: nextState } : entry,
-        );
-        const nextStateObj = current.state.perp
-          ? {
-              ...current.state,
-              perp: { ...current.state.perp, conditionals },
-            }
-          : current.state;
-        stateRef.current = { key, state: nextStateObj };
-        return {
-          ...current,
-          state: nextStateObj,
-          conditionals,
-        };
-      });
+      const current = viewRef.current;
+      if (!current || current.key !== key) return;
+      const conditionals = current.conditionals.map((entry) =>
+        entry.id === id && nextState ? { ...entry, state: nextState } : entry,
+      );
+      const nextStateObj = current.state.perp
+        ? { ...current.state, perp: { ...current.state.perp, conditionals } }
+        : current.state;
+      viewRef.current = { key, state: nextStateObj, conditionals };
+      stateRef.current = { key, state: nextStateObj };
+      setSnapshot((snapshot) =>
+        snapshot && snapshot.key === key
+          ? { ...snapshot, state: nextStateObj, conditionals }
+          : snapshot,
+      );
     },
     [],
   );
@@ -289,22 +287,39 @@ export function useDesk(
   const applyOrderReport = useCallback(
     (report: DeskOrderReport) => {
       const key = activeKeyRef.current;
-      const reportCursor = reportEventCursor(report);
-      const knownCursor = maxEventCursor(
-        lastReportCursorRef.current[key],
-        lastStateCursorRef.current[key],
-      );
-      if (
-        reportCursor &&
-        knownCursor &&
-        compareEventCursors(reportCursor, knownCursor) < 0
-      ) {
-        // A delayed older frame must not roll back a newer snapshot/event.
+      const current = viewRef.current;
+      if (!current || current.key !== key) {
+        // No snapshot for this session yet; still advance the cursor guard so
+        // a delayed cached snapshot from before this report cannot win.
+        const cursor = reportEventCursor(report);
+        if (cursor) {
+          const next = maxEventCursor(lastReportCursorRef.current[key], cursor);
+          if (next) lastReportCursorRef.current[key] = next;
+        }
+        notifyOrderReport(
+          report,
+          { userId, account: notificationAccount },
+          targetDisplaySymbol || undefined,
+        );
+        setLastReport({ key, report });
+        const clearance = reportPendingClearance(report);
+        if (clearance.clearCancels) {
+          for (const id of clearance.ids) clearPendingCancel(key, id);
+        }
+        if (clearance.clearAmends) {
+          for (const id of clearance.ids) clearPendingAmend(key, id);
+        }
         return;
       }
-      if (reportCursor) {
-        const nextKnown = maxEventCursor(lastReportCursorRef.current[key], reportCursor);
-        if (nextKnown) lastReportCursorRef.current[key] = nextKnown;
+      const reduction = reduceOrderReport(
+        { state: current.state, conditionals: current.conditionals },
+        report,
+        lastReportCursorRef.current[key] ?? null,
+        lastStateCursorRef.current[key] ?? null,
+      );
+      if (!reduction.applied) return;
+      if (reduction.nextReportCursor) {
+        lastReportCursorRef.current[key] = reduction.nextReportCursor;
       }
       notifyOrderReport(
         report,
@@ -312,48 +327,36 @@ export function useDesk(
         targetDisplaySymbol || undefined,
       );
       setLastReport({ key, report });
-      const ids: number[] = [];
-      const sequence = Number(report.i);
-      if (Number.isFinite(sequence) && sequence > 0) ids.push(sequence);
-      if (report.prev != null) {
-        const previous = Number(report.prev);
-        if (Number.isFinite(previous) && previous > 0 && !ids.includes(previous)) {
-          ids.push(previous);
-        }
-      }
-      const terminalReport =
-        ["FILLED", "CANCELED", "CANCELLED", "EXPIRED"].includes(report.X) ||
-        ["CANCELED", "CANCELLED", "EXPIRED"].includes(report.x);
-      const amendReport = report.x === "REPLACED" || report.x === "AMENDMENT";
-      if (terminalReport) {
-        for (const id of ids) {
-          clearPendingCancel(key, id);
-          clearPendingAmend(key, id);
-        }
-      } else if (amendReport) {
-        for (const id of ids) clearPendingAmend(key, id);
-      }
-      setSnapshot((current) => {
-        if (!current || current.key !== activeKeyRef.current) return current;
-        const conditionals = patchDeskConditionals(current.conditionals, report);
-        const patched = patchDeskStateOrder(current.state, report);
-        const state =
-          conditionals !== current.conditionals && patched.perp
-            ? { ...patched, perp: { ...patched.perp, conditionals } }
-            : patched;
-        if (conditionals === current.conditionals && state === current.state) {
-          return current;
-        }
-        stateRef.current = { key: current.key, state };
-        if (conditionals !== current.conditionals) {
-          for (const entry of conditionals) {
-            if (isConditionalTerminal(entry.state)) {
-              optimisticConditionalIdsRef.current.delete(`${current.key}:${entry.id}`);
-            }
+      for (const id of reduction.clearedCancels) clearPendingCancel(key, id);
+      for (const id of reduction.clearedAmends) clearPendingAmend(key, id);
+      if (reduction.conditionals !== current.conditionals) {
+        for (const entry of reduction.conditionals) {
+          if (isConditionalTerminal(entry.state)) {
+            optimisticConditionalIdsRef.current.delete(`${key}:${entry.id}`);
           }
         }
-        return { ...current, state, conditionals };
-      });
+      }
+      if (
+        reduction.state === current.state &&
+        reduction.conditionals === current.conditionals
+      ) {
+        return;
+      }
+      viewRef.current = {
+        key,
+        state: reduction.state,
+        conditionals: reduction.conditionals,
+      };
+      stateRef.current = { key, state: reduction.state };
+      setSnapshot((snapshot) =>
+        snapshot && snapshot.key === key
+          ? {
+              ...snapshot,
+              state: reduction.state,
+              conditionals: reduction.conditionals,
+            }
+          : snapshot,
+      );
     },
     [notifyOrderReport, clearPendingCancel, clearPendingAmend, userId, notificationAccount, targetDisplaySymbol],
   );
@@ -362,20 +365,30 @@ export function useDesk(
   // positions, mark/risk; patching here avoids full state polls on every fill.
   const applyAccountUpdate = useCallback((update: DeskAccountUpdate) => {
     const key = activeKeyRef.current;
-    setSnapshot((current) => {
-      if (!current || current.key !== key) return current;
-      const next = patchDeskAccountState(
-        current.state,
-        current.positions,
-        update,
-        userIdRef.current,
-      );
-      if (next.state === current.state && next.positions === current.positions) {
-        return current;
-      }
-      stateRef.current = { key, state: next.state };
-      return { ...current, state: next.state, positions: next.positions };
-    });
+    const current = viewRef.current;
+    if (!current || current.key !== key) return;
+    const positions = current.state.perp?.positions ?? null;
+    const next = patchDeskAccountState(
+      current.state,
+      positions,
+      update,
+      userIdRef.current,
+    );
+    if (next.state === current.state && next.positions === positions) {
+      return;
+    }
+    const nextView = {
+      key,
+      state: next.state,
+      conditionals: current.conditionals,
+    };
+    viewRef.current = nextView;
+    stateRef.current = { key, state: next.state };
+    setSnapshot((snapshot) =>
+      snapshot && snapshot.key === key
+        ? { ...snapshot, state: next.state, positions: next.positions }
+        : snapshot,
+    );
   }, []);
 
   const privateFeed = usePrivateFeed(
@@ -388,95 +401,50 @@ export function useDesk(
 
   const applyState = useCallback(
     (key: string, next: DeskState): boolean => {
-      const snapshotCursor = stateSnapshotCursor(next);
-      const reportCursor = lastReportCursorRef.current[key] ?? null;
-      const stateCursor = lastStateCursorRef.current[key] ?? null;
-      if (isStaleStateSnapshot(snapshotCursor, reportCursor, stateCursor)) {
-        return false;
+      const reduction = applyStateSnapshot({
+        key,
+        next,
+        lastReportCursor: lastReportCursorRef.current[key] ?? null,
+        lastStateCursor: lastStateCursorRef.current[key] ?? null,
+        lastLedgerSeq: lastLedgerSeqRef.current[key] ?? null,
+        pendingCancels: pendingCancelsRef.current,
+        pendingAmends: pendingAmendsRef.current,
+        optimisticConditionalKeys: optimisticConditionalIdsRef.current,
+      });
+      if (!reduction.applied) return false;
+      if (reduction.stateCursor) {
+        lastStateCursorRef.current[key] = reduction.stateCursor;
       }
-      if (snapshotCursor) {
-        const latest = maxEventCursor(stateCursor, snapshotCursor);
-        if (latest) lastStateCursorRef.current[key] = latest;
+      if (reduction.ledgerSeq !== null) {
+        lastLedgerSeqRef.current[key] = reduction.ledgerSeq;
       }
-      const prefix = `${key}:`;
-      let conditionals: DeskConditionalOrder[] = next.perp?.conditionals ?? [];
-      if (next.perp && optimisticConditionalIdsRef.current.size > 0) {
-        conditionals = conditionals.map((entry) => {
-          const optimisticKey = `${prefix}${entry.id}`;
-          if (!optimisticConditionalIdsRef.current.has(optimisticKey)) return entry;
-          if (isConditionalTerminal(entry.state)) {
-            optimisticConditionalIdsRef.current.delete(optimisticKey);
-            return entry;
-          }
-          return { ...entry, state: "cancel_pending" };
-        }) as DeskConditionalOrder[];
-        const serverIds = new Set(
-          (next.perp.conditionals ?? []).map((entry) => `${prefix}${entry.id}`),
-        );
-        for (const optimisticKey of [...optimisticConditionalIdsRef.current]) {
-          if (optimisticKey.startsWith(prefix) && !serverIds.has(optimisticKey)) {
-            optimisticConditionalIdsRef.current.delete(optimisticKey);
-          }
-        }
-      }
-      const mergedState =
-        next.perp && conditionals !== next.perp.conditionals
-          ? { ...next, perp: { ...next.perp, conditionals } }
-          : next;
+      optimisticConditionalIdsRef.current = reduction.optimisticConditionalKeys;
+      viewRef.current = {
+        key,
+        state: reduction.state,
+        conditionals: reduction.conditionals,
+      };
+      stateRef.current = { key, state: reduction.state };
       setSnapshot({
         key,
-        state: mergedState,
-        positions: mergedState.perp?.positions ?? null,
-        transfers: mergedState.perp?.transfers ?? [],
-        conditionals,
+        state: reduction.state,
+        positions: reduction.state.perp?.positions ?? null,
+        transfers: reduction.state.perp?.transfers ?? [],
+        conditionals: reduction.conditionals,
       });
-      stateRef.current = { key, state: mergedState };
       stateLoadedKeyRef.current = key;
       stateFailures.current = 0;
       clearRetry();
       setReconnecting((current) => (current ? false : current));
       setWarning(null);
-
-      // An accepted fresh snapshot that no longer contains the old sequence
-      // confirms a cancel or a reprice amend; same-price amends confirm once
-      // the amended terms are present.
-      setPendingCancelsRaw((current) => {
-        let changed = false;
-        const nextPending = { ...current };
-        for (const mapKey of Object.keys(nextPending)) {
-          if (!mapKey.startsWith(prefix)) continue;
-          const sequence = Number(mapKey.slice(prefix.length));
-          if (!hasOrderSequence(mergedState, sequence)) {
-            delete nextPending[mapKey];
-            changed = true;
-          }
-        }
-        return changed ? nextPending : current;
-      });
-      setPendingAmendsRaw((current) => {
-        let changed = false;
-        const nextPending = { ...current };
-        for (const mapKey of Object.keys(nextPending)) {
-          if (!mapKey.startsWith(prefix)) continue;
-          const sequence = Number(mapKey.slice(prefix.length));
-          const overlay = nextPending[mapKey];
-          const entry = findOrderEntry(mergedState, sequence);
-          if (!entry) {
-            delete nextPending[mapKey];
-            changed = true;
-            continue;
-          }
-          const priceMatches =
-            !overlay?.price || sameDecimal(entry.order.price, overlay.price);
-          const volumeMatches =
-            !overlay?.volume || sameDecimal(entry.order.volume, overlay.volume);
-          if (priceMatches && volumeMatches && (overlay?.price || overlay?.volume)) {
-            delete nextPending[mapKey];
-            changed = true;
-          }
-        }
-        return changed ? nextPending : current;
-      });
+      if (reduction.pendingCancels !== pendingCancelsRef.current) {
+        pendingCancelsRef.current = reduction.pendingCancels;
+        setPendingCancelsRaw(reduction.pendingCancels);
+      }
+      if (reduction.pendingAmends !== pendingAmendsRef.current) {
+        pendingAmendsRef.current = reduction.pendingAmends;
+        setPendingAmendsRaw(reduction.pendingAmends);
+      }
       return true;
     },
     [clearRetry],
@@ -541,22 +509,20 @@ export function useDesk(
   refreshStateRef.current = refreshState;
 
   const reconcileFreshState = useCallback(
-    async (
-      key: string,
-      predicate: (state: DeskState) => boolean,
-    ): Promise<boolean> => {
-      for (let attempt = 0; attempt < FRESH_RETRY_ATTEMPTS; attempt += 1) {
-        if (deskSessionKey(targetRef.current, userIdRef.current) !== key) return false;
-        await refreshStateRef.current({ fresh: true });
-        if (deskSessionKey(targetRef.current, userIdRef.current) !== key) return false;
-        const current = stateRef.current;
-        if (current?.key === key && predicate(current.state)) return true;
-        const delayMs = Math.min(FRESH_RETRY_MAX_MS, FRESH_RETRY_BASE_MS * (attempt + 1));
-        await sleep(delayMs);
-      }
-      const current = stateRef.current;
-      return Boolean(current?.key === key && predicate(current.state));
-    },
+    (key: string, predicate: (state: DeskState) => boolean): Promise<boolean> =>
+      retryFreshState(
+        key,
+        () => deskSessionKey(targetRef.current, userIdRef.current),
+        () => refreshStateRef.current({ fresh: true }),
+        () => stateRef.current,
+        predicate,
+        {
+          attempts: FRESH_RETRY_ATTEMPTS,
+          baseMs: FRESH_RETRY_BASE_MS,
+          maxMs: FRESH_RETRY_MAX_MS,
+          sleep,
+        },
+      ),
     [],
   );
 
@@ -754,17 +720,31 @@ export function useDesk(
       markPendingConditional(key, entry.id, "cancel_pending", true);
       try {
         const result = await desk.cancelConditional(target, userId, entry.id);
+        // The ledger sequence advanced when this conditional was cancelled.
+        // Any in-flight snapshot from before the cancel carries an older
+        // ledgerSeq and must not roll the row back to pending.
+        const updatedSeq = Number(result.updated_seq);
+        if (Number.isFinite(updatedSeq) && updatedSeq >= 0) {
+          // `updated_seq` is the command sequence before the ledger increments
+          // its state sequence; the post-cancel snapshot carries at least
+          // `updated_seq + 1`, so any snapshot at or below `updated_seq` is
+          // pre-cancel and must be rejected.
+          lastLedgerSeqRef.current[key] = Math.max(
+            lastLedgerSeqRef.current[key] ?? 0,
+            updatedSeq + 1,
+          );
+        }
         if (isConditionalTerminal(result.state)) {
           optimisticConditionalIdsRef.current.delete(`${key}:${entry.id}`);
           markPendingConditional(key, entry.id, result.state, false);
           return result;
         }
         // Keep the optimistic cancel_pending overlay until a fresh snapshot
-        // shows this conditional terminal.
+        // shows this conditional terminal or drops it.
         void (async () => {
           const reflected = await reconcileFreshState(key, (current) => {
             const row = (current.perp?.conditionals ?? []).find((item) => item.id === entry.id);
-            return Boolean(row && isConditionalTerminal(row.state));
+            return !row || isConditionalTerminal(row.state);
           });
           if (
             !reflected &&
@@ -776,17 +756,22 @@ export function useDesk(
         return result;
       } catch (error) {
         optimisticConditionalIdsRef.current.delete(`${key}:${entry.id}`);
-        setSnapshot((current) => {
-          if (!current || current.key !== key) return current;
+        const current = viewRef.current;
+        if (current && current.key === key) {
           const conditionals = current.conditionals.map((row) =>
             row.id === entry.id ? entry : row,
           );
           const nextState = current.state.perp
             ? { ...current.state, perp: { ...current.state.perp, conditionals } }
             : current.state;
+          viewRef.current = { key, state: nextState, conditionals };
           stateRef.current = { key, state: nextState };
-          return { ...current, state: nextState, conditionals };
-        });
+          setSnapshot((snapshot) =>
+            snapshot && snapshot.key === key
+              ? { ...snapshot, state: nextState, conditionals }
+              : snapshot,
+          );
+        }
         void refreshStateRef.current({ fresh: true });
         throw error;
       }
@@ -798,10 +783,12 @@ export function useDesk(
     async (entry: DeskOrderEntry) => {
       const sequence = entry.order.sequence;
       const key = deskSessionKey(target, userId);
-      setPendingCancelsRaw((current) => ({
-        ...current,
+      const nextPendingCancels: Record<string, true> = {
+        ...pendingCancelsRef.current,
         [`${key}:${sequence}`]: true,
-      }));
+      };
+      pendingCancelsRef.current = nextPendingCancels;
+      setPendingCancelsRaw(nextPendingCancels);
       try {
         const result = await desk.cancel({
           user_id: userId,
@@ -877,10 +864,12 @@ export function useDesk(
       const overlay: PendingAmendOverlay = {};
       if (newPrice) overlay.price = newPrice;
       if (newVolume) overlay.volume = newVolume;
-      setPendingAmendsRaw((current) => ({
-        ...current,
+      const nextPendingAmends = {
+        ...pendingAmendsRef.current,
         [`${key}:${sequence}`]: overlay,
-      }));
+      };
+      pendingAmendsRef.current = nextPendingAmends;
+      setPendingAmendsRaw(nextPendingAmends);
       const body: Parameters<typeof desk.amend>[0] = {
         user_id: userId,
         target,

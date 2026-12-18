@@ -1649,6 +1649,87 @@ async fn unavailable_late_inputs_leave_the_stored_row_unchanged() {
 }
 
 #[tokio::test]
+async fn blocked_window_from_a_store_outage_is_retried_after_recovery() {
+    let mock = MockHistory::start(&[]).await;
+    let dir = spool_dir();
+    let config = mock_config(&mock, dir.clone());
+    let (source_tx, source) = ready_source(8);
+    let service = start(config, vec![(mock_spec(), source)]).await.unwrap();
+    let base = 1_735_689_600_000;
+
+    source_tx
+        .send(Ok(trade_message(history_trade(1, base + 60_000, "1", "1"))))
+        .await
+        .unwrap();
+    source_tx
+        .send(Ok(watermark_message(base + 300_000)))
+        .await
+        .unwrap();
+    mock.wait_for(|state| {
+        state
+            .bars
+            .get(&(FIVE_MIN_MS, "eurusd".to_string(), base * 1_000))
+            .is_some_and(|row| row.sealed && row.trades == 1)
+    })
+    .await;
+
+    // A late trade arrives for the same 5m window while TDengine is failing:
+    // the revision lookup fails and the affected windows stay blocked.
+    let before = mock.snapshot().statements.len();
+    mock.fail_all.store(true, Ordering::SeqCst);
+    source_tx
+        .send(Ok(trade_message(history_trade(2, base + 1_000, "2", "2"))))
+        .await
+        .unwrap();
+    mock.wait_for(|state| {
+        state.statements[before..].iter().any(|statement| {
+            statement.starts_with("SELECT ts, CAST(") && statement.contains("WHERE ts >=")
+        })
+    })
+    .await;
+    tokio::time::sleep(Duration::from_millis(100)).await;
+
+    // Once the store recovers the writer retries the blocked windows from the
+    // spool even though no later trade arrives for the symbol.
+    mock.fail_all.store(false, Ordering::SeqCst);
+    mock.wait_for(|state| {
+        state
+            .bars
+            .get(&(FIVE_MIN_MS, "eurusd".to_string(), base * 1_000))
+            .is_some_and(|row| row.trades == 2 && row.sealed && row.rev == 1)
+            && state
+                .bars
+                .get(&(MIN_MS, "eurusd".to_string(), base * 1_000))
+                .is_some_and(|row| row.trades == 1)
+    })
+    .await;
+    let mut status = Value::Null;
+    for _ in 0..200 {
+        status = get_json(&service.addr, "/history/status").await.unwrap();
+        if status["symbols"]["eurusd"]["writer"]["blocked_windows"] == 0
+            && status["symbols"]["eurusd"]["writer"]["lagging"] == false
+        {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert_eq!(
+        status["symbols"]["eurusd"]["writer"]["blocked_windows"], 0,
+        "status: {status}"
+    );
+    assert_eq!(status["symbols"]["eurusd"]["writer"]["lagging"], false);
+    assert_eq!(status["symbols"]["eurusd"]["authoritative_finality"], true);
+    let metrics: Value = get_json(&service.addr, "/metrics").await.unwrap();
+    assert!(
+        metrics["history_recovered_windows"].as_u64().unwrap_or(0) >= 3,
+        "metrics: {metrics}"
+    );
+
+    service.shutdown().await;
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[tokio::test]
 async fn startup_rewinds_state_cursor_to_actual_interval_rows() {
     let base = 1_735_689_600_000;
     let mut old = BarRow::new(base * 1_000);

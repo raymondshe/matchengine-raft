@@ -1971,6 +1971,31 @@ async fn options_bff_native_and_binance_surfaces_round_trip() {
         "CLOSE_ONLY",
         closed_info["optionSymbols"][0]["tradingStatus"]
     );
+    let response = actix_web::test::call_service(
+        &app,
+        actix_web::test::TestRequest::get()
+            .uri("/api/v1/backends")
+            .to_request(),
+    )
+    .await;
+    assert_eq!(actix_web::http::StatusCode::OK, response.status());
+    let closed_backends: serde_json::Value = actix_web::test::read_body_json(response).await;
+    assert_eq!("CLOSE_ONLY", closed_backends["options"]["tradingStatus"]);
+    // #64b: non-trading contracts reject margin quotes before producing a
+    // quote or reserving an intent.
+    let response = actix_web::test::call_service(
+        &app,
+        actix_web::test::TestRequest::get()
+            .uri("/options/v1/margin/quote?target=qqq-options&user_id=8&side=sell&price=100&volume=1&reduce_only=false&margin_mode=standard&leverage=5")
+            .to_request(),
+    )
+    .await;
+    assert_eq!(actix_web::http::StatusCode::BAD_REQUEST, response.status());
+    let closed_quote: serde_json::Value = actix_web::test::read_body_json(response).await;
+    assert_eq!(
+        "options_contract_not_trading",
+        closed_quote["error"]["kind"]
+    );
     let rejected_place = serde_json::json!({
         "user_id": 7,
         "side": "buy",
@@ -2077,6 +2102,163 @@ async fn options_bff_native_and_binance_surfaces_round_trip() {
     })
     .await;
     // Restore Trading for any later cleanup in this shared fixture.
+    assert!(
+        option
+            .submit(&OptionCommand::SetContractStatus {
+                contract: CONTRACT,
+                status: matchengine_options_ledger::types::ContractStatus::Trading,
+            })
+            .await
+            .unwrap()
+            .is_ok()
+    );
+
+    // #64b: a listed (pre-open) contract is HALTED consistently across every
+    // discovery/contract/chain/backends surface, rejects margin quotes, and
+    // creates no intent for either new-risk or reduce-only placements.
+    assert!(
+        option
+            .submit(&OptionCommand::SetContractStatus {
+                contract: CONTRACT,
+                status: matchengine_options_ledger::types::ContractStatus::Listed,
+            })
+            .await
+            .unwrap()
+            .is_ok()
+    );
+    let listed_contract: serde_json::Value = actix_web::test::read_body_json(
+        actix_web::test::call_service(
+            &app,
+            actix_web::test::TestRequest::get()
+                .uri(&format!("/options/v1/contract?symbol={contract_symbol}"))
+                .to_request(),
+        )
+        .await,
+    )
+    .await;
+    assert_eq!(listed_contract["status"], "listed");
+    assert_eq!(listed_contract["tradingStatus"], "HALTED");
+    let listed_chain: serde_json::Value = actix_web::test::read_body_json(
+        actix_web::test::call_service(
+            &app,
+            actix_web::test::TestRequest::get()
+                .uri("/options/v1/chain?target=qqq-options&limit=10")
+                .to_request(),
+        )
+        .await,
+    )
+    .await;
+    assert_eq!(listed_chain["contracts"][0]["status"], "listed");
+    assert_eq!(listed_chain["contracts"][0]["tradingStatus"], "HALTED");
+    let listed_info: serde_json::Value = actix_web::test::read_body_json(
+        actix_web::test::call_service(
+            &app,
+            actix_web::test::TestRequest::get()
+                .uri("/eapi/v1/exchangeInfo")
+                .to_request(),
+        )
+        .await,
+    )
+    .await;
+    assert_eq!(listed_info["optionSymbols"][0]["status"], "PENDING");
+    assert_eq!(listed_info["optionSymbols"][0]["tradingStatus"], "HALTED");
+    assert_eq!(listed_info["optionSymbols"][0]["nakedSell"], false);
+    let listed_backends: serde_json::Value = actix_web::test::read_body_json(
+        actix_web::test::call_service(
+            &app,
+            actix_web::test::TestRequest::get()
+                .uri("/api/v1/backends")
+                .to_request(),
+        )
+        .await,
+    )
+    .await;
+    assert_eq!("HALTED", listed_backends["options"]["tradingStatus"]);
+    for reduce_only in [false, true] {
+        let response = actix_web::test::call_service(
+            &app,
+            actix_web::test::TestRequest::get()
+                .uri(&format!("/options/v1/margin/quote?target=qqq-options&user_id=8&side=sell&price=100&volume=1&reduce_only={reduce_only}&margin_mode=standard&leverage=5"))
+                .to_request(),
+        )
+        .await;
+        assert_eq!(
+            actix_web::http::StatusCode::BAD_REQUEST,
+            response.status(),
+            "listed quote reduce_only={reduce_only}"
+        );
+        let quote: serde_json::Value = actix_web::test::read_body_json(response).await;
+        assert_eq!("options_contract_not_trading", quote["error"]["kind"]);
+    }
+    let response = actix_web::test::call_service(
+        &app,
+        actix_web::test::TestRequest::get()
+            .uri(&format!(
+                "/options/v1/orders?symbol={contract_symbol}&user_id=7&open=false&limit=512"
+            ))
+            .to_request(),
+    )
+    .await;
+    assert_eq!(actix_web::http::StatusCode::OK, response.status());
+    let listed_orders_before: serde_json::Value = actix_web::test::read_body_json(response).await;
+    let listed_order_count = listed_orders_before.as_array().map_or(0, Vec::len);
+    for reduce_only in [false, true] {
+        let rejected_listed = serde_json::json!({
+            "user_id": 7,
+            "side": "buy",
+            "price": "5",
+            "volume": "1",
+            "reduce_only": reduce_only,
+            "client_order_id": format!("options-listed-reject-{reduce_only}"),
+        });
+        let response = actix_web::test::call_service(
+            &app,
+            actix_web::test::TestRequest::post()
+                .uri("/options/v1/orders")
+                .set_json(rejected_listed)
+                .to_request(),
+        )
+        .await;
+        assert_eq!(
+            actix_web::http::StatusCode::BAD_REQUEST,
+            response.status(),
+            "listed place reduce_only={reduce_only}"
+        );
+        let body: serde_json::Value = actix_web::test::read_body_json(response).await;
+        assert_eq!("options_contract_not_trading", body["error"]["kind"]);
+    }
+    let response = actix_web::test::call_service(
+        &app,
+        actix_web::test::TestRequest::get()
+            .uri(&format!(
+                "/options/v1/orders?symbol={contract_symbol}&user_id=7&open=false&limit=512"
+            ))
+            .to_request(),
+    )
+    .await;
+    assert_eq!(actix_web::http::StatusCode::OK, response.status());
+    let listed_orders_after: serde_json::Value = actix_web::test::read_body_json(response).await;
+    assert_eq!(
+        listed_order_count,
+        listed_orders_after.as_array().map_or(0, Vec::len),
+        "listed rejection must not create an intent"
+    );
+    let listed_query = signed(
+        "bff-secret",
+        "symbol=QQQ-270115-500-C&side=BUY&type=LIMIT&timeInForce=GTC&quantity=1&price=5&newClientOrderId=eapi-listed-reject",
+    );
+    let response = actix_web::test::call_service(
+        &app,
+        actix_web::test::TestRequest::post()
+            .uri(&format!("/eapi/v1/order?{listed_query}"))
+            .insert_header(("X-MBX-APIKEY", "bff-secret"))
+            .to_request(),
+    )
+    .await;
+    assert_eq!(actix_web::http::StatusCode::BAD_REQUEST, response.status());
+    let listed_eapi: serde_json::Value = actix_web::test::read_body_json(response).await;
+    assert_eq!(-2010, listed_eapi["code"].as_i64().unwrap());
+    assert_eq!("contract_not_trading", listed_eapi["reason"]);
     assert!(
         option
             .submit(&OptionCommand::SetContractStatus {

@@ -45,12 +45,14 @@ import {
   formatSymbolQuantity,
 } from "../../lib/symbolFormat";
 import {
-  combineOptionStatus,
   lifecycleBlockingNotice,
   optionStatusAllowsNewRisk,
   optionStatusAllowsReduction,
   optionStatusLabel,
   optionStatusTone,
+  optionTradingStatusLabel,
+  resolveOptionLifecycle,
+  stricterOptionStatus,
 } from "../../lib/historicalOptions";
 import {
   formatQuoteAge,
@@ -82,6 +84,8 @@ interface Props {
   seed: TicketSeed | null;
   marginSeed?: { nonce: number } | null;
   sheetOpen?: boolean;
+  /** Clock used to resolve lifecycle cutoffs/expiry status. */
+  now?: number;
   onSheetClose?: () => void;
   underlyingPrice: number | null;
   spotBalance?: string | null;
@@ -108,6 +112,7 @@ export function OptionTicket({
   seed,
   marginSeed,
   sheetOpen,
+  now = Date.now(),
   onSheetClose,
   underlyingPrice,
   spotBalance = null,
@@ -156,19 +161,71 @@ export function OptionTicket({
   const risk = state?.margin ?? null;
   const available = Number(account?.available ?? 0);
   const closeOnly = risk?.close_only === true;
-  // The BFF/LiveContract phase and the replicated contract status together
-  // determine the lifecycle state. Terminal states (ExpiryHalt/Settling/
-  // Settled/Expired/Delisted) block new risk and reductions; CloseOnly and
-  // ExpiryHalt keep reduce-only available only while a live quote exists.
+  // The BFF/LiveContract phase, the replicated contract status and the
+  // discovery tradingStatus together determine the lifecycle state (#64b).
+  // Only `trading` accepts new risk; CloseOnly/ExpiryHalt keep reduce-only
+  // available only while a live quote exists.
   const lifecyclePhase = target?.phase?.trim().toLowerCase() ?? "";
-  const status = combineOptionStatus(lifecyclePhase, contract?.status);
+  const contractMatchesSelection =
+    contract !== null &&
+    (row
+      ? contract.contractId === row.contract
+      : target?.options_contract == null ||
+        contract.contractId === target.options_contract);
+  const matchedContract = contractMatchesSelection ? contract : null;
+  const tradingStatusCandidates = [
+    row?.tradingStatus,
+    target?.tradingStatus,
+    matchedContract?.tradingStatus,
+  ]
+    .map((value) => value?.trim() ?? "")
+    .filter((value) => value.length > 0);
+  const tradingStatus =
+    tradingStatusCandidates.find(
+      (value) => value.toUpperCase() !== "TRADING",
+    ) ??
+    tradingStatusCandidates[0] ??
+    "";
+  const lifecycleTiming = {
+    expiryTs:
+      row?.expiryTs ??
+      target?.options_expiry_ts ??
+      matchedContract?.expiryTs ??
+      null,
+    lastTradeTs:
+      row?.lastTradeTs ??
+      target?.lastTradeTs ??
+      matchedContract?.lastTradeTs ??
+      null,
+    cutoffTime:
+      row?.cutoffTime ??
+      target?.cutoffTime ??
+      matchedContract?.cutoffTime ??
+      null,
+    now,
+  };
+  const status = stricterOptionStatus(
+    resolveOptionLifecycle({
+      phase: lifecyclePhase,
+      contractStatus: matchedContract?.status,
+      tradingStatus: matchedContract?.tradingStatus,
+      ...lifecycleTiming,
+    }),
+    resolveOptionLifecycle({
+      phase: lifecyclePhase,
+      contractStatus: row?.status ?? target?.status,
+      tradingStatus: row?.tradingStatus ?? target?.tradingStatus,
+      ...lifecycleTiming,
+    }),
+  );
   const statusLabel = optionStatusLabel(status);
   const statusTone = optionStatusTone(status);
+  const tradingStatusLabel = optionTradingStatusLabel(tradingStatus);
   const lifecycleNotice = lifecycleBlockingNotice(status);
   const reductionAllowed = optionStatusAllowsReduction(status);
+  const entryDisabled = !reductionAllowed;
   const canAddMargin =
-    target !== null &&
-    (status === "trading" || status === "close_only" || status === "listed");
+    target !== null && (status === "trading" || status === "close_only");
   const marginDisabledReason = canAddMargin
     ? undefined
     : `Margin changes unavailable — contract is ${statusLabel}`;
@@ -185,14 +242,20 @@ export function OptionTicket({
     if (lastContract.current !== contract.contractId) {
       lastContract.current = contract.contractId;
       setSide(seed?.side ?? "Buy");
-      setPrice(snapToTick(seed?.price || row?.mark || row?.last || "", contract.priceTick));
+      // A pending/halted or otherwise closed contract does not seed a live
+      // price into the disabled ticket (#64b).
+      setPrice(
+        entryDisabled
+          ? ""
+          : snapToTick(seed?.price || row?.mark || row?.last || "", contract.priceTick),
+      );
       setVolume(String(Math.max(minOrder || 1, 1)));
       setLeverage(Math.min(5, maxLeverage));
       setReduceOnly(false);
       setResult(null);
       setSeedNote(null);
     }
-  }, [contract, seed, row, minOrder, maxLeverage]);
+  }, [contract, seed, row, minOrder, maxLeverage, entryDisabled]);
 
   useEffect(() => {
     if (!seed || !contract) return;
@@ -298,16 +361,22 @@ export function OptionTicket({
     setQuote(null);
     setQuoteFetchedAt(null);
     setQuoteError(null);
-    if (!target || !contract || !validShape || userId < 0) {
+    if (!target || !contract || userId < 0) {
       setQuoting(false);
       return;
     }
     if (!reduceOnly && !allowedRisk(status)) {
       setQuoteError(`contract ${statusLabel} is not accepting new risk`);
+      setQuoting(false);
       return;
     }
     if (reduceOnly && !reductionAllowed) {
       setQuoteError(`contract ${statusLabel} cannot be reduced during settlement`);
+      setQuoting(false);
+      return;
+    }
+    if (!validShape) {
+      setQuoting(false);
       return;
     }
     const timer = setTimeout(() => {
@@ -396,13 +465,13 @@ export function OptionTicket({
   const submitBlocked = useMemo(() => {
     if (!target) return "no options target";
     if (!contract) return "no contract selected";
-    if (!validShape) return "enter a valid price and contract quantity";
     if (reduceOnly && !reductionAllowed) {
       return `contract is ${statusLabel}; reduce-only is unavailable`;
     }
     if (!allowedRisk(status) && !reduceOnly) {
       return `contract is ${statusLabel}; new risk is unavailable`;
     }
+    if (!validShape) return "enter a valid price and contract quantity";
     if (closeOnly && !reduceOnly) return "account is close-only; reduce-only is allowed";
     if (quoting) return "quoting margin…";
     if (quoteError) return quoteError;
@@ -621,7 +690,11 @@ export function OptionTicket({
   }
 
   return (
-    <aside className={`panel options-ticket ${sheetOpen ? "sheet-open" : ""}`}>
+    <aside
+      className={`panel options-ticket ${sheetOpen ? "sheet-open" : ""}`}
+      data-option-trading-status={tradingStatus ? tradingStatus.toUpperCase() : undefined}
+      data-option-lifecycle={status}
+    >
       <div className="option-contract-head">
         <div>
           <div className="option-contract-title">
@@ -639,6 +712,14 @@ export function OptionTicket({
             <span className={`badge ${statusTone}`} data-option-status={status}>
               {statusLabel}
             </span>
+            {tradingStatus && tradingStatus.toUpperCase() !== "TRADING" ? (
+              <span
+                className={`badge ${statusTone}`}
+                data-option-trading-status={tradingStatus.toUpperCase()}
+              >
+                {tradingStatusLabel}
+              </span>
+            ) : null}
           </div>
         </div>
         {onSheetClose ? (
@@ -708,6 +789,7 @@ export function OptionTicket({
           <button
             type="button"
             className={`side-tab buy ${side === "Buy" ? "active" : ""}`}
+            disabled={entryDisabled}
             onClick={() => setSide("Buy")}
           >
             Buy
@@ -715,6 +797,7 @@ export function OptionTicket({
           <button
             type="button"
             className={`side-tab sell ${side === "Sell" ? "active" : ""}`}
+            disabled={entryDisabled}
             onClick={() => setSide("Sell")}
           >
             Sell / Write
@@ -727,6 +810,7 @@ export function OptionTicket({
             value={price}
             inputMode="decimal"
             placeholder={contract?.priceTick ?? ""}
+            disabled={entryDisabled}
             onChange={(event) => setPrice(event.target.value)}
             onBlur={() => setPrice(snapToTick(price, priceTick))}
           />
@@ -734,13 +818,13 @@ export function OptionTicket({
         </label>
 
         <div className="options-quick-prices">
-          <button type="button" disabled={!row || Number(row.bid) <= 0} onClick={() => setPrice(snapToTick(row?.bid ?? "", priceTick))}>
+          <button type="button" disabled={entryDisabled || !row || Number(row.bid) <= 0} onClick={() => setPrice(snapToTick(row?.bid ?? "", priceTick))}>
             Bid
           </button>
-          <button type="button" disabled={!row || Number(row.mark) <= 0} onClick={() => setPrice(snapToTick(row?.mark ?? "", priceTick))}>
+          <button type="button" disabled={entryDisabled || !row || Number(row.mark) <= 0} onClick={() => setPrice(snapToTick(row?.mark ?? "", priceTick))}>
             Mark
           </button>
-          <button type="button" disabled={!row || Number(row.ask) <= 0} onClick={() => setPrice(snapToTick(row?.ask ?? "", priceTick))}>
+          <button type="button" disabled={entryDisabled || !row || Number(row.ask) <= 0} onClick={() => setPrice(snapToTick(row?.ask ?? "", priceTick))}>
             Ask
           </button>
         </div>
@@ -751,10 +835,11 @@ export function OptionTicket({
             value={volume}
             inputMode="decimal"
             placeholder={contract?.qtyStep ?? "1"}
+            disabled={entryDisabled}
             onChange={(event) => setVolume(event.target.value)}
           />
           <span className="line-unit">
-            <button type="button" className="max-button" disabled={!quote || maxContracts === null} onClick={fillMax}>
+            <button type="button" className="max-button" disabled={entryDisabled || !quote || maxContracts === null} onClick={fillMax}>
               Max
             </button>
           </span>
@@ -764,7 +849,7 @@ export function OptionTicket({
             <button
               key={fraction}
               type="button"
-              disabled={!quote || maxContracts === null || maxContracts <= 0}
+              disabled={entryDisabled || !quote || maxContracts === null || maxContracts <= 0}
               onClick={() => fillFraction(fraction)}
             >
               {fraction * 100}%
@@ -829,6 +914,7 @@ export function OptionTicket({
               <span className="line-label">Margin</span>
               <select
                 value={marginMode}
+                disabled={entryDisabled}
                 onChange={(event) => setMarginMode(event.target.value as OptionMarginMode)}
               >
                 <option value="standard">Standard</option>
@@ -844,6 +930,7 @@ export function OptionTicket({
                 max={maxLeverage}
                 step={1}
                 value={leverage}
+                disabled={entryDisabled}
                 onChange={(event) => setLeverage(Math.max(1, Math.min(maxLeverage, Number(event.target.value))))}
               />
               <span className="line-unit mono">{leverage}x</span>
@@ -856,6 +943,7 @@ export function OptionTicket({
             <span className="line-label">TIF</span>
             <select
               value={tif}
+              disabled={entryDisabled}
               onChange={(event) => {
                 const next = event.target.value as typeof tif;
                 setTif(next);
@@ -880,7 +968,7 @@ export function OptionTicket({
             Post-only
           </label>
           <label className="check">
-            <input type="checkbox" checked={reduceOnly} onChange={(event) => setReduceOnly(event.target.checked)} />
+            <input type="checkbox" checked={reduceOnly} disabled={entryDisabled} onChange={(event) => setReduceOnly(event.target.checked)} />
             Reduce-only
           </label>
         </div>

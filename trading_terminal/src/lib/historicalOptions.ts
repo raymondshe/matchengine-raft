@@ -129,6 +129,7 @@ export function normalizeOptionStatus(
     case "close_only":
       return "close_only";
     case "listed":
+    case "pending":
       return "listed";
     case "draft":
       return "draft";
@@ -254,9 +255,141 @@ export function optionStatusTone(status: OptionLifecycleStatus): OptionStatusTon
   }
 }
 
-/** New-risk entries are legal only while the contract trades (or legacy listed). */
+/** Map the explicit discovery `tradingStatus` into the lifecycle vocabulary. */
+export function tradingStatusToLifecycle(
+  value: string | null | undefined,
+): OptionLifecycleStatus | null {
+  const normalized = (value ?? "")
+    .trim()
+    .toLowerCase()
+    .replace(/[\s-]+/g, "_");
+  switch (normalized) {
+    case "trading":
+      return "trading";
+    case "close_only":
+      return "close_only";
+    case "settling":
+      return "settling";
+    case "expired":
+      return "expired";
+    case "halted":
+      // HALTED covers pre-open/listed contracts as well as expiry halts; the
+      // phase/contract status disambiguates, defaulting to the pending state.
+      return "listed";
+    default:
+      return null;
+  }
+}
+
+export function optionTradingStatusLabel(value: string | null | undefined): string {
+  const normalized = (value ?? "").trim().toUpperCase();
+  switch (normalized) {
+    case "TRADING":
+      return "Trading";
+    case "CLOSE_ONLY":
+      return "CloseOnly";
+    case "SETTLING":
+      return "Settling";
+    case "EXPIRED":
+      return "Expired";
+    case "HALTED":
+      return "Halted";
+    default:
+      return normalized ? normalized.replaceAll("_", " ") : "";
+  }
+}
+
+export interface OptionLifecycleInput {
+  phase?: string | null;
+  contractStatus?: string | null;
+  tradingStatus?: string | null;
+  expiryTs?: number | null;
+  lastTradeTs?: number | null;
+  cutoffTime?: number | null;
+  now?: number;
+}
+
+/**
+ * Resolve one canonical lifecycle status from every available metadata
+ * surface. The ledger contract status and phase retain their existing
+ * precedence, while an explicit `tradingStatus` can only make the contract
+ * more restrictive (a stale `trading` phase cannot un-halt a HALTED contract).
+ */
+export function resolveOptionLifecycle(
+  args: OptionLifecycleInput,
+): OptionLifecycleStatus {
+  const phase = args.phase?.trim() ?? "";
+  const contractStatus = args.contractStatus?.trim() ?? "";
+  const tradingStatus = args.tradingStatus?.trim() ?? "";
+  let status = combineOptionStatus(phase, contractStatus);
+  const fromTradingStatus = tradingStatusToLifecycle(tradingStatus);
+  if (status === "unknown") {
+    if (fromTradingStatus) status = combineOptionStatus(phase, fromTradingStatus);
+    else if (!phase && !contractStatus && !tradingStatus) status = "trading";
+  } else if (
+    fromTradingStatus &&
+    fromTradingStatus !== "trading" &&
+    status === "trading"
+  ) {
+    status = fromTradingStatus;
+  }
+  const now = args.now ?? Date.now();
+  if (status === "trading") {
+    if (args.expiryTs && args.expiryTs > 0 && now >= args.expiryTs) return "expired";
+    const cutoff =
+      args.lastTradeTs && args.lastTradeTs > 0
+        ? args.lastTradeTs
+        : args.cutoffTime ?? 0;
+    if (cutoff > 0 && now >= cutoff) return "close_only";
+  }
+  return status;
+}
+
+/**
+ * Combine two lifecycle observations from different metadata surfaces. Any
+ * non-trading observation blocks new risk, and a more advanced blocking state
+ * wins over a less advanced one (fail closed across a transition).
+ */
+export function stricterOptionStatus(
+  left: OptionLifecycleStatus,
+  right: OptionLifecycleStatus,
+): OptionLifecycleStatus {
+  if (left === right) return left;
+  if (left === "unknown") return right;
+  if (right === "unknown") return left;
+  if (left === "trading") return right;
+  if (right === "trading") return left;
+  return lifecycleRank(left) >= lifecycleRank(right) ? left : right;
+}
+
+/** Lifecycle state of one chain row at `now` (optionally with target phase). */
+export function chainRowLifecycle(
+  row: OptionChainRow,
+  now: number,
+  phase?: string | null,
+): OptionLifecycleStatus {
+  return resolveOptionLifecycle({
+    phase,
+    contractStatus: row.status,
+    tradingStatus: row.tradingStatus,
+    expiryTs: row.expiryTs,
+    lastTradeTs: row.lastTradeTs ?? null,
+    cutoffTime: row.cutoffTime ?? null,
+    now,
+  });
+}
+
+export function chainRowAllowsNewRisk(
+  row: OptionChainRow,
+  now: number,
+  phase?: string | null,
+): boolean {
+  return optionStatusAllowsNewRisk(chainRowLifecycle(row, now, phase));
+}
+
+/** New-risk entries are legal only while the replicated contract trades. */
 export function optionStatusAllowsNewRisk(status: OptionLifecycleStatus): boolean {
-  return status === "trading" || status === "listed";
+  return status === "trading";
 }
 
 /** Reductions remain legal through close-only/expiry-halt while quotes exist. */
@@ -264,8 +397,7 @@ export function optionStatusAllowsReduction(status: OptionLifecycleStatus): bool
   return (
     status === "trading" ||
     status === "close_only" ||
-    status === "expiry_halt" ||
-    status === "listed"
+    status === "expiry_halt"
   );
 }
 
@@ -297,6 +429,10 @@ export function lifecycleBlockingNotice(
   status: OptionLifecycleStatus,
 ): string | null {
   switch (status) {
+    case "listed":
+      return "Contract is Listed / Pending (Halted) — trading has not opened; new risk is unavailable.";
+    case "draft":
+      return "Contract is Draft — trading has not opened; new risk is unavailable.";
     case "close_only":
       return "Contract is CloseOnly — new risk is disabled; reduce-only closes remain available.";
     case "expiry_halt":
@@ -308,8 +444,37 @@ export function lifecycleBlockingNotice(
     case "settled":
     case "delisted":
       return "Contract is settled — settlement is complete; see Exercise history or collateral transfers.";
+    case "unknown":
+      return "Contract status is unknown — new risk is unavailable.";
     default:
       return null;
+  }
+}
+
+/** Short badge label for a non-trading expiry tab. */
+export function optionExpiryBadgeLabel(status: OptionLifecycleStatus): string {
+  switch (status) {
+    case "listed":
+    case "draft":
+      return "Pending";
+    case "close_only":
+      return "CloseOnly";
+    case "expiry_halt":
+      return "ExpiryHalt";
+    case "settling":
+      return "Settling";
+    case "settled":
+      return "Settled";
+    case "expired":
+      return "Expired";
+    case "delisted":
+      return "Delisted";
+    case "unavailable":
+      return "Unavailable";
+    case "unknown":
+      return "Halted";
+    default:
+      return "";
   }
 }
 
@@ -421,9 +586,20 @@ export function resolvePositionOption(args: {
     historical?.rawStatus ??
     String(asRecord(view.contract)?.status ?? "");
   const rawTargetPhase = target?.phase ?? "";
-  const status = combineOptionStatus(rawTargetPhase, rawContractStatus);
   const expiryTs =
     chainRow?.expiryTs ?? historical?.expiryTs ?? target?.options_expiry_ts ?? null;
+  const status = resolveOptionLifecycle({
+    phase: rawTargetPhase,
+    contractStatus: rawContractStatus,
+    tradingStatus: chainRow?.tradingStatus ?? target?.tradingStatus,
+    // Apply the calendar/cutoff timing only to a contract that still has a
+    // live chain row or target; a retired historical contract resolves from
+    // its replicated terminal status.
+    expiryTs: chainRow?.expiryTs ?? target?.options_expiry_ts ?? null,
+    lastTradeTs: chainRow?.lastTradeTs ?? target?.lastTradeTs ?? null,
+    cutoffTime: chainRow?.cutoffTime ?? target?.cutoffTime ?? null,
+    now,
+  });
   const strike =
     chainRow?.strike ?? historical?.strike ?? target?.options_strike ?? null;
   const right =

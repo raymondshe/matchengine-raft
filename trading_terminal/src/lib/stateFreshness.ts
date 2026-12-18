@@ -5,7 +5,9 @@
 // applied execution report must never overwrite it; optimistic cancel/amend
 // overlays stay visible until the authoritative state confirms the outcome.
 
+import { patchDeskConditionals, patchDeskStateOrder } from "./deskPatch";
 import type {
+  DeskConditionalOrder,
   DeskOrderReport,
   DeskOrderStatus,
   DeskState,
@@ -15,6 +17,11 @@ import type {
 export interface EventCursor {
   log_index: number;
   ordinal: number;
+}
+
+export interface PendingAmendOverlay {
+  price?: string;
+  volume?: string;
 }
 
 export type OrderOpOutcome = "pending" | "resolved" | "rejected";
@@ -82,13 +89,27 @@ export function isStaleStateSnapshot(
   snapshot: EventCursor | null,
   lastReport: EventCursor | null,
   lastState: EventCursor | null,
+  snapshotLedgerSeq: number | null = null,
+  lastLedgerSeq: number | null = null,
 ): boolean {
   const staleAgainst = (known: EventCursor | null) => {
     if (!known) return false;
     if (!snapshot) return true;
     return compareEventCursors(known, snapshot) > 0;
   };
-  return staleAgainst(lastReport) || staleAgainst(lastState);
+  if (staleAgainst(lastReport) || staleAgainst(lastState)) return true;
+  if (lastLedgerSeq !== null) {
+    if (snapshotLedgerSeq === null || snapshotLedgerSeq < lastLedgerSeq) return true;
+  }
+  return false;
+}
+
+/** Applied perp-ledger sequence carried by a `/state` snapshot, if any. */
+export function stateLedgerSeq(state: DeskState): number | null {
+  const raw = state.ledgerSeq;
+  if (raw === null || raw === undefined) return null;
+  const value = Number(raw);
+  return Number.isFinite(value) && value >= 0 ? value : null;
 }
 
 export function isTerminalOrderState(state: string): boolean {
@@ -187,4 +208,294 @@ export function amendStatusOutcome(status: DeskOrderStatus): OrderOpOutcome {
     return "resolved";
   }
   return "pending";
+}
+
+
+export interface OrderReportReduction {
+  applied: boolean;
+  state: DeskState;
+  conditionals: DeskConditionalOrder[];
+  reportCursor: EventCursor | null;
+  nextReportCursor: EventCursor | null;
+  clearedCancels: number[];
+  clearedAmends: number[];
+}
+
+export interface ReportPendingClearance {
+  ids: number[];
+  clearCancels: boolean;
+  clearAmends: boolean;
+}
+
+/** Order ids and overlays a private execution report resolves. */
+export function reportPendingClearance(report: DeskOrderReport): ReportPendingClearance {
+  const ids: number[] = [];
+  const sequence = Number(report.i);
+  if (Number.isFinite(sequence) && sequence > 0) ids.push(sequence);
+  if (report.prev != null) {
+    const previous = Number(report.prev);
+    if (Number.isFinite(previous) && previous > 0 && !ids.includes(previous)) ids.push(previous);
+  }
+  const terminalReport =
+    ["FILLED", "CANCELED", "CANCELLED", "EXPIRED"].includes(report.X) ||
+    ["CANCELED", "CANCELLED", "EXPIRED"].includes(report.x);
+  const amendReport = report.x === "REPLACED" || report.x === "AMENDMENT";
+  return {
+    ids,
+    clearCancels: terminalReport,
+    clearAmends: terminalReport || amendReport,
+  };
+}
+
+/** Apply one normalized private execution report with a cursor guard. */
+export function reduceOrderReport(
+  current: { state: DeskState; conditionals: DeskConditionalOrder[] },
+  report: DeskOrderReport,
+  lastReportCursor: EventCursor | null,
+  lastStateCursor: EventCursor | null,
+): OrderReportReduction {
+  const reportCursor = reportEventCursor(report);
+  const known = maxEventCursor(lastReportCursor, lastStateCursor);
+  if (reportCursor && known && compareEventCursors(reportCursor, known) < 0) {
+    return {
+      applied: false,
+      state: current.state,
+      conditionals: current.conditionals,
+      reportCursor,
+      nextReportCursor: lastReportCursor,
+      clearedCancels: [],
+      clearedAmends: [],
+    };
+  }
+  const clearance = reportPendingClearance(report);
+  const conditionals = patchDeskConditionals(current.conditionals, report);
+  const patched = patchDeskStateOrder(current.state, report);
+  const state =
+    conditionals !== current.conditionals && patched.perp
+      ? { ...patched, perp: { ...patched.perp, conditionals } }
+      : patched;
+  return {
+    applied: true,
+    state,
+    conditionals,
+    reportCursor,
+    nextReportCursor: maxEventCursor(lastReportCursor, reportCursor),
+    clearedCancels: clearance.clearCancels ? clearance.ids : [],
+    clearedAmends: clearance.clearAmends ? clearance.ids : [],
+  };
+}
+
+export interface ConditionalOverlayResult {
+  conditionals: DeskConditionalOrder[];
+  optimisticConditionalKeys: Set<string>;
+}
+
+/**
+ * Keep optimistic `cancel_pending` overlays (including both OCO legs) until
+ * the server snapshot marks the conditional terminal or drops it.
+ */
+export function applyOptimisticConditionals(
+  conditionals: DeskConditionalOrder[],
+  optimisticKeys: Set<string>,
+  prefix: string,
+): ConditionalOverlayResult {
+  const next = new Set(optimisticKeys);
+  const merged = conditionals.map((entry) => {
+    const key = `${prefix}${entry.id}`;
+    if (!next.has(key)) return entry;
+    if (isConditionalTerminal(entry.state)) {
+      next.delete(key);
+      return entry;
+    }
+    return { ...entry, state: "cancel_pending" as const };
+  });
+  const serverIds = new Set(conditionals.map((entry) => `${prefix}${entry.id}`));
+  for (const key of [...next]) {
+    if (key.startsWith(prefix) && !serverIds.has(key)) next.delete(key);
+  }
+  return { conditionals: merged, optimisticConditionalKeys: next };
+}
+
+/** Drop pending cancel overlays confirmed by the snapshot (order gone). */
+export function clearResolvedPendingCancels(
+  pending: Record<string, true>,
+  prefix: string,
+  state: DeskState,
+): Record<string, true> {
+  let changed = false;
+  const next = { ...pending };
+  for (const mapKey of Object.keys(next)) {
+    if (!mapKey.startsWith(prefix)) continue;
+    const sequence = Number(mapKey.slice(prefix.length));
+    if (!hasOrderSequence(state, sequence)) {
+      delete next[mapKey];
+      changed = true;
+    }
+  }
+  return changed ? next : pending;
+}
+
+/** Drop pending amend overlays confirmed by the snapshot terms or a reprice. */
+export function clearResolvedPendingAmends(
+  pending: Record<string, PendingAmendOverlay>,
+  prefix: string,
+  state: DeskState,
+): Record<string, PendingAmendOverlay> {
+  let changed = false;
+  const next = { ...pending };
+  for (const mapKey of Object.keys(next)) {
+    if (!mapKey.startsWith(prefix)) continue;
+    const sequence = Number(mapKey.slice(prefix.length));
+    const overlay = next[mapKey];
+    const entry = findOrderEntry(state, sequence);
+    if (!entry) {
+      delete next[mapKey];
+      changed = true;
+      continue;
+    }
+    const priceMatches = !overlay?.price || sameDecimal(entry.order.price, overlay.price);
+    const volumeMatches = !overlay?.volume || sameDecimal(entry.order.volume, overlay.volume);
+    if (priceMatches && volumeMatches && (overlay?.price || overlay?.volume)) {
+      delete next[mapKey];
+      changed = true;
+    }
+  }
+  return changed ? next : pending;
+}
+
+export interface SnapshotApplyInput {
+  key: string;
+  next: DeskState;
+  lastReportCursor: EventCursor | null;
+  lastStateCursor: EventCursor | null;
+  lastLedgerSeq: number | null;
+  pendingCancels: Record<string, true>;
+  pendingAmends: Record<string, PendingAmendOverlay>;
+  optimisticConditionalKeys: Set<string>;
+}
+
+export type SnapshotApplyResult =
+  | { applied: false }
+  | {
+      applied: true;
+      state: DeskState;
+      conditionals: DeskConditionalOrder[];
+      stateCursor: EventCursor | null;
+      ledgerSeq: number | null;
+      pendingCancels: Record<string, true>;
+      pendingAmends: Record<string, PendingAmendOverlay>;
+      optimisticConditionalKeys: Set<string>;
+    };
+
+/**
+ * Decide whether a `/state` snapshot may replace the current desk view. A
+ * snapshot older than the latest private report, the last applied state
+ * cursor, or the latest perp ledger sequence is rejected.
+ */
+export function applyStateSnapshot(input: SnapshotApplyInput): SnapshotApplyResult {
+  const snapshotCursor = stateSnapshotCursor(input.next);
+  const snapshotLedgerSeq = stateLedgerSeq(input.next);
+  if (
+    isStaleStateSnapshot(
+      snapshotCursor,
+      input.lastReportCursor,
+      input.lastStateCursor,
+      snapshotLedgerSeq,
+      input.lastLedgerSeq,
+    )
+  ) {
+    return { applied: false };
+  }
+  const stateCursor = snapshotCursor
+    ? maxEventCursor(input.lastStateCursor, snapshotCursor)
+    : input.lastStateCursor;
+  const ledgerSeq =
+    snapshotLedgerSeq !== null
+      ? Math.max(input.lastLedgerSeq ?? 0, snapshotLedgerSeq)
+      : input.lastLedgerSeq;
+  let conditionals = input.next.perp?.conditionals ?? [];
+  let optimisticConditionalKeys = input.optimisticConditionalKeys;
+  if (input.next.perp && optimisticConditionalKeys.size > 0) {
+    const overlay = applyOptimisticConditionals(
+      conditionals,
+      optimisticConditionalKeys,
+      `${input.key}:`,
+    );
+    conditionals = overlay.conditionals;
+    optimisticConditionalKeys = overlay.optimisticConditionalKeys;
+  }
+  const mergedState =
+    input.next.perp && conditionals !== input.next.perp.conditionals
+      ? { ...input.next, perp: { ...input.next.perp, conditionals } }
+      : input.next;
+  const prefix = `${input.key}:`;
+  const pendingCancels = clearResolvedPendingCancels(input.pendingCancels, prefix, mergedState);
+  const pendingAmends = clearResolvedPendingAmends(input.pendingAmends, prefix, mergedState);
+  return {
+    applied: true,
+    state: mergedState,
+    conditionals,
+    stateCursor,
+    ledgerSeq,
+    pendingCancels,
+    pendingAmends,
+    optimisticConditionalKeys,
+  };
+}
+
+/** OCO pair keys to drop once both legs reach a terminal conditional state. */
+export function ocoPairsToRemove(
+  conditionals: DeskConditionalOrder[],
+  ocoPairs: Record<string, string>,
+  prefix: string,
+): string[] {
+  const byId = new Map(conditionals.map((entry) => [entry.id, entry]));
+  const removals = new Set<string>();
+  for (const [key, partnerId] of Object.entries(ocoPairs)) {
+    if (!key.startsWith(prefix)) continue;
+    const id = key.slice(prefix.length);
+    const left = byId.get(id);
+    const right = byId.get(partnerId);
+    if (!left || !right) continue;
+    if (isConditionalTerminal(left.state) && isConditionalTerminal(right.state)) {
+      removals.add(key);
+      removals.add(`${prefix}${partnerId}`);
+    }
+  }
+  return [...removals];
+}
+
+export interface RetryFreshOptions {
+  attempts?: number;
+  baseMs?: number;
+  maxMs?: number;
+  sleep?: (ms: number) => Promise<void>;
+}
+
+/** Retry fresh state reads until `predicate` observes the expected outcome. */
+export async function retryFreshState(
+  key: string,
+  currentKey: () => string,
+  refresh: () => Promise<void>,
+  read: () => { key: string; state: DeskState } | null,
+  predicate: (state: DeskState) => boolean,
+  options: RetryFreshOptions = {},
+): Promise<boolean> {
+  const attempts = options.attempts ?? 12;
+  const baseMs = options.baseMs ?? 120;
+  const maxMs = options.maxMs ?? 1_000;
+  const sleep =
+    options.sleep ??
+    ((ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms)));
+  for (let attempt = 0; attempt < attempts; attempt += 1) {
+    if (currentKey() !== key) return false;
+    await refresh();
+    if (currentKey() !== key) return false;
+    const current = read();
+    if (current?.key === key && predicate(current.state)) return true;
+    const delayMs = Math.min(maxMs, baseMs * (attempt + 1));
+    await sleep(delayMs);
+  }
+  const current = read();
+  return Boolean(current?.key === key && predicate(current.state));
 }

@@ -95,6 +95,11 @@ data:
     # 0  no query allowed, queries are disabled
     # queryBufferSize           -1
 
+    # Keep 1 GiB of host memory free instead of TDengine's default 20% of host
+    # physical memory. The default reserve rejects every query with "Query
+    # memory exhausted" whenever the other lab pods spike memory.
+    minReservedMemorySize     1024
+
     # The compressed rpc message, option:
     #  -1 (no compression)
     #   0 (all message compressed),
@@ -504,6 +509,11 @@ metadata:
     matching.io/role: market-data-history
 spec:
   replicas: 1
+  # One RWO PVC: never overlap the old and replacement taosd on the same
+  # data directory, or the new process cannot lock .running and the
+  # entrypoint waits forever.
+  strategy:
+    type: Recreate
   selector:
     matchLabels:
       app: tdengine

@@ -118,10 +118,14 @@ preferences are persisted in `localStorage`.
 
 - `All` plus each listed expiry, sorted ascending.
 - `All` shows expiry sections in one scrollable chain (or a compact term-structure matrix); a
-  single expiry shows one chain. Default is the **nearest non-expired expiry**, not `All`, to keep
-  the first paint small.
+  single expiry shows one chain. Default is the **nearest non-expired expiry containing a
+  `TRADING` contract**, not `All`, to keep the first paint tradeable and small.
 - Each tab shows `Daily`/`Weekly`/`Monthly` and the time to expiry; the active expiry header shows a
-  live countdown (`16d 03:12:44`) and the settlement timezone.
+  live countdown (`16d 03:12:44`) and the settlement timezone. Non-trading expiries stay visible
+  for inspection but carry a `Pending`/`CloseOnly`/`ExpiryHalt`/`Settling` badge, their price
+  cells are not clickable, and selecting them shows a blocking lifecycle banner with the ticket
+  disabled and no margin-quote request (#64b). The selected contract's `status`, `tradingStatus`
+  and cutoff metadata come from the exchangeInfo catalog/chain rows and are shown in the ticket.
 
 ### 3.3 Filter row
 
@@ -243,7 +247,9 @@ The **Strategy & IV** workspace tab is a multi-leg analysis surface, not an atom
 ### 4.2 Ticket submission
 
 1. Validate contract status, precision, TIF, reduce-only and side.
-2. For a sell, call `/options/v1/margin/quote`; show IM/MM/effective leverage/health.
+2. For a sell, call `/options/v1/margin/quote`; show IM/MM/effective leverage/health. The BFF
+   rejects a non-trading contract with `options_contract_not_trading` before quoting, so a
+   pending/halted expiry never arms a quote or submit button.
 3. For a buy, compute premium = price × 100 × contracts + fee.
 4. Submit through the BFF (`/eapi/v1/order` or the native intent path); show `Pending`.
 5. Follow `/demo/api/orders/{id}` or the private stream until `FILLED`/`CANCELED`/`REJECTED`;
@@ -294,11 +300,12 @@ part of the BFF target payload either.
 - **Rotated/expired positions:** each overview position embeds its replicated
   `OptionContractSpec`. The terminal resolves the historical symbol/expiry/strike/right from that
   spec when the contract is no longer in the live chain or a pricer row is missing, showing the
-  ledger lifecycle state (`Trading`, `CloseOnly`, `ExpiryHalt`, `Settling`, `Settled`, `Expired`,
-  `Delisted`) and settlement progress ("Expiry halted — awaiting settlement", "Settlement pending —
-  past expected settlement time", "Settlement in progress", "Settlement complete"). Add margin is
-  enabled only for a live trading/close-only/listed target; Close is enabled only when the combined
-  contract/target state permits reduction and a live positive quote exists. Blocked rows show the
+  ledger lifecycle state (`Trading`, `Listed`/pending, `CloseOnly`, `ExpiryHalt`, `Settling`,
+  `Settled`, `Expired`, `Delisted`) and settlement progress ("Expiry halted — awaiting settlement",
+  "Settlement pending — past expected settlement time", "Settlement in progress", "Settlement
+  complete"). Add margin is enabled only for a live trading/close-only target; Close is enabled
+  only when the combined contract/target state permits reduction and a live positive quote exists;
+  a listed/pending contract blocks new risk and reduction with a blocking banner. Blocked rows show the
   reason/state instead of action buttons. Selecting a rotated/expired contract keeps that contract
   selected and blocks the ticket (with a Clear selection action when it has no BFF target); it
   never auto-retargets to another live ATM contract. Clearing the selection shows an explicit

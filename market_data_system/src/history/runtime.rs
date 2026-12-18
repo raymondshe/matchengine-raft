@@ -696,6 +696,9 @@ pub async fn start(
                     if !task_store.available() {
                         writer.cap_pending_for_rewind(&task_stats);
                     }
+                    writer
+                        .recover_blocked_windows(&task_store, &task_spool, &task_stats)
+                        .await;
                     if task_store.available() {
                         let keys: Vec<_> = writer.pending.keys().cloned().collect();
                         for key in keys {
@@ -1206,6 +1209,10 @@ struct WriterState {
     /// a later partial aggregate. Every independent window is retained until
     /// an exact replacement is durably written.
     blocked_windows: HashMap<PendingKey, BTreeMap<u64, Cursor>>,
+    /// Windows blocked only because the store lookup or revision audit failed
+    /// while TDengine was unavailable. They are retried from the trade spool
+    /// once the store recovers, even if no later trade arrives for the symbol.
+    retry_blocked: HashMap<PendingKey, BTreeMap<u64, Cursor>>,
     /// Startup found `bar_state` ahead of at least one materialized interval.
     /// Finality stays held until source replay reaches this cursor.
     recovery_targets: HashMap<String, Cursor>,
@@ -1276,6 +1283,7 @@ impl WriterState {
         self.pending.retain(|key, _| key.0 != symbol);
         self.failed_flushes.retain(|key| key.0 != symbol);
         self.blocked_windows.retain(|key, _| key.0 != symbol);
+        self.retry_blocked.retain(|key, _| key.0 != symbol);
         self.recovery_targets.remove(symbol);
         self.recovery_windows.retain(|key, _| key.0 != symbol);
         self.rewind_windows.retain(|key, _| key.0 != symbol);
@@ -1331,6 +1339,20 @@ impl WriterState {
             row.ts_us,
             row_cursor(row).unwrap_or((u64::MAX, u32::MAX)),
         )
+    }
+
+    /// Removes a window from the transient-failure retry set once a revision
+    /// succeeds or proves the remaining block is not a store failure.
+    fn clear_retry_blocked(&mut self, key: &PendingKey, window_us: u64) {
+        let empty = if let Some(windows) = self.retry_blocked.get_mut(key) {
+            windows.remove(&window_us);
+            windows.is_empty()
+        } else {
+            false
+        };
+        if empty {
+            self.retry_blocked.remove(key);
+        }
     }
 
     /// Evicts the oldest pending rows when an outage lets a key grow past the
@@ -1473,6 +1495,41 @@ impl WriterState {
                     self.rewind_windows.remove(&key);
                 }
             }
+            if !store.available() {
+                break;
+            }
+        }
+    }
+
+    /// Retries windows that a transient store failure blocked. A past window
+    /// with no later trade would otherwise never be revisited, holding finality
+    /// forever after TDengine recovers. Successful revisions queue the exact
+    /// row for the next flush, which clears the blocked entry.
+    async fn recover_blocked_windows(
+        &mut self,
+        store: &HistoryStore,
+        spool: &mpsc::Sender<SpoolCommand>,
+        stats: &Arc<Stats>,
+    ) {
+        if !store.available() || self.retry_blocked.is_empty() {
+            return;
+        }
+        let mut batch: Vec<(PendingKey, u64, Cursor)> = self
+            .retry_blocked
+            .iter()
+            .flat_map(|(key, windows)| {
+                windows
+                    .iter()
+                    .map(move |(window, cursor)| (key.clone(), *window, *cursor))
+            })
+            .collect();
+        batch.sort_by(|a, b| a.0.cmp(&b.0).then(a.1.cmp(&b.1)));
+        batch.truncate(REWIND_BATCH);
+        for (key, window, cursor) in batch {
+            let symbol = key.0.clone();
+            let interval_ms = key.1;
+            self.revise_window(store, spool, &symbol, interval_ms, window, cursor, stats)
+                .await;
             if !store.available() {
                 break;
             }
@@ -1741,6 +1798,7 @@ impl WriterState {
             if let Some(builder) = self.builders.get_mut(symbol) {
                 builder.restore_row(interval_ms, old);
             }
+            self.clear_retry_blocked(&key, window_us);
             self.queue_row(symbol, interval_ms, old.clone());
             return;
         }
@@ -1750,6 +1808,7 @@ impl WriterState {
             // A partially persisted interval can already contain a later
             // replay position. Wait for replay to reach it instead of publishing
             // a partial prefix over the stored row.
+            self.clear_retry_blocked(&key, window_us);
             return;
         }
         if let Some(old) = &existing
@@ -1816,6 +1875,7 @@ impl WriterState {
         if let Some(builder) = self.builders.get_mut(symbol) {
             builder.restore_row(interval_ms, &row);
         }
+        self.clear_retry_blocked(&key, window_us);
         self.queue_row(symbol, interval_ms, row);
     }
 
@@ -1835,6 +1895,16 @@ impl WriterState {
         }
         if self.block_window(key, window_us, position) {
             self.status.adjust_blocked(&key.0, 1);
+        }
+        if block_reason_retryable(reason) {
+            self.retry_blocked
+                .entry(key.clone())
+                .or_default()
+                .entry(window_us)
+                .and_modify(|cursor| *cursor = (*cursor).min(position))
+                .or_insert(position);
+        } else {
+            self.clear_retry_blocked(key, window_us);
         }
         let width_us = interval_ms.saturating_mul(1_000);
         let range = (window_us, window_us.saturating_add(width_us));
@@ -2191,6 +2261,12 @@ fn row_cursor(row: &BarRow) -> Option<Cursor> {
         (Some(log), Some(ord)) => Some((log, ord)),
         _ => None,
     }
+}
+
+/// Block reasons caused by a store outage rather than missing or mismatched
+/// inputs. Only these are retried automatically once the store recovers.
+fn block_reason_retryable(reason: &str) -> bool {
+    matches!(reason, "revision lookup failed" | "revision audit failed")
 }
 
 /// Chooses the listing timestamp used for pre-listing/expired classification.
@@ -2560,6 +2636,14 @@ async fn flush_one(
         }
         if windows.is_empty() {
             writer.rewind_windows.remove(key);
+        }
+    }
+    if let Some(windows) = writer.retry_blocked.get_mut(key) {
+        for window in &recovered_windows {
+            windows.remove(window);
+        }
+        if windows.is_empty() {
+            writer.retry_blocked.remove(key);
         }
     }
 

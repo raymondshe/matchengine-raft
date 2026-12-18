@@ -365,7 +365,10 @@ pub fn merge_loaded_audit(catalog: &mut Catalog, loaded: Vec<AuditEntry>) {
 mod tests {
     use super::*;
     use serde_json::json;
+    use std::sync::atomic::{AtomicU64, Ordering};
     use std::time::{SystemTime, UNIX_EPOCH};
+
+    static NEXT_TEMP: AtomicU64 = AtomicU64::new(0);
 
     fn entry(id: u64, action: &str) -> AuditEntry {
         serde_json::from_value(json!({
@@ -393,9 +396,10 @@ mod tests {
             .duration_since(UNIX_EPOCH)
             .unwrap()
             .as_nanos();
+        let sequence = NEXT_TEMP.fetch_add(1, Ordering::Relaxed);
         std::env::temp_dir()
             .join(format!(
-                "k8s-control-plane-audit-test-{}-{nanos}",
+                "k8s-control-plane-audit-test-{}-{nanos}-{sequence}",
                 std::process::id()
             ))
             .join(name)

@@ -26,6 +26,7 @@ use hmac::Hmac;
 use hmac::Mac;
 use sha2::Sha256;
 
+use matchengine_options_ledger::client::OptionLedgerClient;
 use matchengine_options_ledger::types::ContractStatus;
 use matchengine_options_ledger::types::OptionContractSpec;
 use matchengine_options_ledger::types::OptionRight;
@@ -606,12 +607,63 @@ async fn exchange_info(app: &DemoApp, now: u64) -> serde_json::Value {
         .filter(|target| target.product == crate::freeze::Product::Options)
         .collect();
     backends.sort_by(|a, b| a.id.cmp(&b.id));
+    // One ledger-wide contracts() read resolves every contract's status and
+    // terms (#64b): a status transition is visible immediately and the chain
+    // does not fan out one contract RPC per target.
+    let mut ledger_clients: Vec<(String, OptionLedgerClient)> = Vec::new();
+    for backend in &backends {
+        if let Ok(options) = backend.options_required() {
+            let addr = options.ledger_addr().to_string();
+            if !ledger_clients.iter().any(|(existing, _)| *existing == addr) {
+                ledger_clients.push((addr, options.client().clone()));
+            }
+        }
+    }
+    let mut ledger_specs: HashMap<String, HashMap<u32, OptionContractSpec>> = HashMap::new();
+    for (addr, client) in ledger_clients {
+        let specs = tokio::time::timeout(
+            crate::options_flow::CATALOG_CONTRACT_READ_TIMEOUT,
+            client.contracts(),
+        )
+        .await;
+        if let Ok(Ok(specs)) = specs {
+            ledger_specs.insert(
+                addr,
+                specs
+                    .into_iter()
+                    .map(|spec| (spec.contract_id, spec))
+                    .collect(),
+            );
+        }
+    }
+    for backend in &backends {
+        if let Ok(options) = backend.options_required()
+            && let Some(spec) = ledger_specs
+                .get(options.ledger_addr())
+                .and_then(|specs| specs.get(&options.contract_id()))
+        {
+            options.remember_contract(spec).await;
+        }
+    }
     for backend in backends {
         let Ok(options) = backend.options_required() else {
             continue;
         };
-        let Some(spec) = options.contract().await.ok() else {
-            continue;
+        let spec = match ledger_specs
+            .get(options.ledger_addr())
+            .and_then(|specs| specs.get(&options.contract_id()))
+            .cloned()
+        {
+            Some(spec) => spec,
+            None => match tokio::time::timeout(
+                crate::options_flow::CATALOG_CONTRACT_READ_TIMEOUT,
+                options.contract_fresh(),
+            )
+            .await
+            {
+                Ok(Ok(spec)) => spec,
+                _ => continue,
+            },
         };
         let api_symbol = option_api_symbol(backend.options_underlying(), &spec);
         let base = underlying_base(backend.options_underlying());

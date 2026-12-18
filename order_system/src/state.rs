@@ -25,7 +25,9 @@ use matchengine_ledger::types::OrderView;
 use matchengine_ledger::types::OutboxState;
 use matchengine_ledger::types::engine_amend_key;
 use matchengine_ledger::types::engine_cancel_key;
+use matchengine_options_ledger::client::OptionLedgerClient;
 use matchengine_options_ledger::types::BridgeDirection as OptionBridgeDirection;
+use matchengine_options_ledger::types::OptionContractSpec;
 use matchengine_perp_ledger::types::BRIDGE_REF_NAMESPACE;
 use matchengine_perp_ledger::types::BridgeDirection;
 use matchengine_perp_ledger::types::BridgeTransferView;
@@ -1109,9 +1111,13 @@ impl EngineBackend {
             canonical_quote_decimals: None,
         };
         info.trading_status = trading_status_for_phase(&info.phase).to_string();
-        if is_options && info.expiry_date.is_some() {
+        if is_options {
+            let contract_status = self
+                .options
+                .as_ref()
+                .and_then(OptionsEnforcement::cached_status);
             info.trading_status = option_trading_status(
-                None,
+                contract_status,
                 &info.phase,
                 info.expiry_date.unwrap_or(0),
                 info.last_trade_ts,
@@ -1124,9 +1130,23 @@ impl EngineBackend {
     }
 
     /// Backend projection with effective precision/terms filled from the
-    /// replicated symbol config (spot/perp) or contract spec (options) when
-    /// the target file omitted the LiveContract billboard accuracy.
+    /// replicated symbol config (spot/perp) or contract spec (options), and
+    /// with the option lifecycle status resolved from the replicated contract
+    /// status (#63g/#64b).
     pub async fn info_resolved(&self) -> BackendInfo {
+        let spec = match (self.product, self.options.as_ref()) {
+            (Product::Options, Some(options)) => options.contract().await.ok(),
+            _ => None,
+        };
+        self.info_resolved_with_spec(spec.as_ref()).await
+    }
+
+    /// Resolved projection using a caller-supplied contract spec (one
+    /// ledger-wide `contracts()` snapshot for the catalog surfaces).
+    pub(crate) async fn info_resolved_with_spec(
+        &self,
+        spec: Option<&OptionContractSpec>,
+    ) -> BackendInfo {
         let mut info = self.info();
         match self.product {
             Product::Options => {
@@ -1142,43 +1162,45 @@ impl EngineBackend {
                     || info.last_trade_ts.is_none()
                     || info.settlement_ts.is_none()
                     || info.cutoff_time.is_none();
-                if needs_contract
-                    && let Some(options) = self.options.as_ref()
-                    && let Ok(spec) = options.contract().await
-                {
-                    let symbol =
-                        crate::options_flow::option_api_symbol(&self.options_underlying, &spec);
-                    info.symbol = symbol.clone();
-                    info.options_symbol = Some(symbol);
-                    info.contract_id = Some(spec.contract_id);
-                    info.options_contract = Some(spec.contract_id);
-                    info.expiry_date = Some(spec.expiry_ts);
-                    info.options_expiry_ts = Some(spec.expiry_ts);
-                    info.strike_price = Some(spec.strike.to_string());
-                    info.options_strike = Some(spec.strike.to_string());
-                    info.option_side = Some(
-                        match spec.right {
-                            matchengine_options_ledger::types::OptionRight::Call => "CALL",
-                            matchengine_options_ledger::types::OptionRight::Put => "PUT",
-                        }
-                        .to_string(),
-                    );
-                    info.underlying = Some(crate::options_flow::api_underlying(
-                        &self.options_underlying,
-                    ));
-                    info.underlying_code = Some(crate::options_flow::underlying_base(
-                        &self.options_underlying,
-                    ));
-                    info.multiplier
-                        .get_or_insert_with(|| spec.contract_multiplier.to_string());
-                    info.last_trade_ts = Some(spec.last_trade_ts);
-                    info.settlement_ts = Some(spec.settlement_ts);
-                    info.cutoff_time.get_or_insert(spec.last_trade_ts);
-                    info.price_tick = Some(spec.price_tick.to_string());
-                    info.price_decimals = Some(fixed_decimal_places(spec.price_tick));
-                    info.quantity_step = Some(spec.qty_step.to_string());
-                    info.quantity_decimals = Some(fixed_decimal_places(spec.qty_step));
-                    info.quote_decimals = info.quote_decimals.or(Some(2));
+                if let Some(spec) = spec {
+                    if needs_contract {
+                        let symbol =
+                            crate::options_flow::option_api_symbol(&self.options_underlying, spec);
+                        info.symbol = symbol.clone();
+                        info.options_symbol = Some(symbol);
+                        info.contract_id = Some(spec.contract_id);
+                        info.options_contract = Some(spec.contract_id);
+                        info.expiry_date = Some(spec.expiry_ts);
+                        info.options_expiry_ts = Some(spec.expiry_ts);
+                        info.strike_price = Some(spec.strike.to_string());
+                        info.options_strike = Some(spec.strike.to_string());
+                        info.option_side = Some(
+                            match spec.right {
+                                matchengine_options_ledger::types::OptionRight::Call => "CALL",
+                                matchengine_options_ledger::types::OptionRight::Put => "PUT",
+                            }
+                            .to_string(),
+                        );
+                        info.underlying = Some(crate::options_flow::api_underlying(
+                            &self.options_underlying,
+                        ));
+                        info.underlying_code = Some(crate::options_flow::underlying_base(
+                            &self.options_underlying,
+                        ));
+                        info.multiplier
+                            .get_or_insert_with(|| spec.contract_multiplier.to_string());
+                        info.last_trade_ts = Some(spec.last_trade_ts);
+                        info.settlement_ts = Some(spec.settlement_ts);
+                        info.cutoff_time.get_or_insert(spec.last_trade_ts);
+                        info.price_tick = Some(spec.price_tick.to_string());
+                        info.price_decimals = Some(fixed_decimal_places(spec.price_tick));
+                        info.quantity_step = Some(spec.qty_step.to_string());
+                        info.quantity_decimals = Some(fixed_decimal_places(spec.qty_step));
+                        info.quote_decimals = info.quote_decimals.or(Some(2));
+                    }
+                    // Always resolve the status from the replicated contract
+                    // status, even when the target file already carried all
+                    // terms (#64b).
                     info.trading_status = option_trading_status(
                         Some(spec.status),
                         &info.phase,
@@ -1187,7 +1209,6 @@ impl EngineBackend {
                         now_ms(),
                     )
                     .to_string();
-                    info.sync_canonical();
                 }
             }
             Product::Spot | Product::Perpetual => {
@@ -4412,14 +4433,56 @@ impl DemoApp {
 
     /// Async catalog read with effective precision/terms resolved from the
     /// replicated symbol config or option contract when the target file
-    /// omitted them (#63g).
+    /// omitted them (#63g), and with option tradingStatus resolved from the
+    /// replicated contract status (#64b). One `contracts()` read per options
+    /// ledger seeds every target's metadata cache.
     pub async fn backends_resolved(&self) -> BackendsState {
         use futures::StreamExt;
-        let targets: Vec<BackendInfo> = futures::stream::iter(
-            self.targets()
-                .into_iter()
-                .map(|target| async move { target.info_resolved().await }),
-        )
+        let current = self.targets();
+        let mut ledger_clients: Vec<(String, OptionLedgerClient)> = Vec::new();
+        for target in &current {
+            if let Some(options) = target.options() {
+                let addr = options.ledger_addr().to_string();
+                if !ledger_clients.iter().any(|(existing, _)| *existing == addr) {
+                    ledger_clients.push((addr, options.client().clone()));
+                }
+            }
+        }
+        let mut ledger_specs: HashMap<String, HashMap<u32, OptionContractSpec>> = HashMap::new();
+        for (addr, client) in ledger_clients {
+            let specs = tokio::time::timeout(
+                crate::options_flow::CATALOG_CONTRACT_READ_TIMEOUT,
+                client.contracts(),
+            )
+            .await;
+            if let Ok(Ok(specs)) = specs {
+                ledger_specs.insert(
+                    addr,
+                    specs
+                        .into_iter()
+                        .map(|spec| (spec.contract_id, spec))
+                        .collect(),
+                );
+            }
+        }
+        for target in &current {
+            if let Some(options) = target.options()
+                && let Some(spec) = ledger_specs
+                    .get(options.ledger_addr())
+                    .and_then(|specs| specs.get(&options.contract_id()))
+            {
+                options.remember_contract(spec).await;
+            }
+        }
+        let targets: Vec<BackendInfo> = futures::stream::iter(current.into_iter().map(|target| {
+            let spec = target.options().and_then(|options| {
+                ledger_specs
+                    .get(options.ledger_addr())
+                    .and_then(|specs| specs.get(&options.contract_id()))
+                    .cloned()
+            });
+            async move { target.info_resolved_with_spec(spec.as_ref()).await }
+        }))
         .buffered(16)
         .collect()
         .await;

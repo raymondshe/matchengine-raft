@@ -6,17 +6,23 @@ import { test } from "node:test";
 import type { OptionChainRow, OptionPositionView } from "../src/lib/options";
 import type { DeskTarget } from "../src/lib/types";
 import {
+  chainRowAllowsNewRisk,
+  chainRowLifecycle,
   combineOptionStatus,
   historicalOptionContract,
   lifecycleBlockingNotice,
   normalizeOptionStatus,
+  optionExpiryBadgeLabel,
   optionStatusAllowsNewRisk,
   optionStatusAllowsReduction,
   optionStatusLabel,
   optionStatusTone,
   optionSymbolFromTerms,
+  optionTradingStatusLabel,
+  resolveOptionLifecycle,
   resolvePositionOption,
   settlementProgressNote,
+  stricterOptionStatus,
 } from "../src/lib/historicalOptions";
 
 const OLD_EXPIRY = 1_797_454_800_000; // 2026-12-16 21:00 UTC
@@ -279,11 +285,13 @@ test("status normalization and precedence preserve ledger terminal states", () =
   assert.equal(optionStatusTone("settled"), "neutral");
   assert.equal(optionStatusTone("unavailable"), "bad");
   assert.equal(optionStatusAllowsNewRisk("trading"), true);
-  assert.equal(optionStatusAllowsNewRisk("listed"), true);
+  assert.equal(optionStatusAllowsNewRisk("listed"), false);
+  assert.equal(optionStatusAllowsNewRisk("draft"), false);
   assert.equal(optionStatusAllowsNewRisk("expiry_halt"), false);
   assert.equal(optionStatusAllowsReduction("trading"), true);
   assert.equal(optionStatusAllowsReduction("close_only"), true);
   assert.equal(optionStatusAllowsReduction("expiry_halt"), true);
+  assert.equal(optionStatusAllowsReduction("listed"), false);
   for (const blocked of ["settling", "settled", "expired", "delisted"] as const) {
     assert.equal(optionStatusAllowsReduction(blocked), false, blocked);
     assert.equal(optionStatusAllowsNewRisk(blocked), false, blocked);
@@ -295,4 +303,110 @@ test("status normalization and precedence preserve ledger terminal states", () =
     settlementProgressNote("expiry_halt", OLD_SETTLEMENT, LATER) ?? "",
     /past expected settlement time/,
   );
+});
+
+
+test("pending/HALTED discovery metadata resolves to a blocked lifecycle", () => {
+  const now = 1_797_550_000_000;
+  const expiry = 1_797_624_000_000;
+  // A listed contract with phase "ready" and tradingStatus HALTED is pending.
+  assert.equal(
+    resolveOptionLifecycle({
+      phase: "ready",
+      contractStatus: "listed",
+      tradingStatus: "HALTED",
+      expiryTs: expiry,
+      lastTradeTs: expiry,
+      now,
+    }),
+    "listed",
+  );
+  // Without a contract status, HALTED still blocks a stale trading phase.
+  assert.equal(
+    resolveOptionLifecycle({
+      phase: "ready",
+      tradingStatus: "HALTED",
+      expiryTs: expiry,
+      lastTradeTs: expiry,
+      now,
+    }),
+    "listed",
+  );
+  // A trading contract remains tradable until its last-trade cutoff/expiry.
+  assert.equal(
+    resolveOptionLifecycle({
+      phase: "trading",
+      contractStatus: "trading",
+      tradingStatus: "TRADING",
+      expiryTs: expiry,
+      lastTradeTs: expiry,
+      now,
+    }),
+    "trading",
+  );
+  assert.equal(
+    resolveOptionLifecycle({
+      phase: "trading",
+      contractStatus: "trading",
+      tradingStatus: "TRADING",
+      expiryTs: expiry,
+      lastTradeTs: expiry,
+      now: expiry,
+    }),
+    "expired",
+  );
+  assert.equal(
+    resolveOptionLifecycle({
+      phase: "trading",
+      contractStatus: "trading",
+      tradingStatus: "TRADING",
+      expiryTs: expiry,
+      lastTradeTs: expiry - 1_000,
+      now: expiry - 500,
+    }),
+    "close_only",
+  );
+  assert.match(
+    lifecycleBlockingNotice("listed") ?? "",
+    /Pending.*Halted|Halted.*Pending/i,
+  );
+  assert.equal(optionExpiryBadgeLabel("listed"), "Pending");
+  assert.equal(optionTradingStatusLabel("HALTED"), "Halted");
+  assert.equal(optionTradingStatusLabel("TRADING"), "Trading");
+});
+
+test("chain rows carry tradingStatus so pending expiry rows cannot arm a ticket", () => {
+  const now = 1_797_550_000_000;
+  const pending = chainRow(7, {
+    expiryTs: 1_797_624_000_000,
+    tradingStatus: "HALTED",
+    status: "listed",
+  });
+  const trading = chainRow(8, {
+    expiryTs: 1_797_624_000_000,
+    tradingStatus: "TRADING",
+    status: "trading",
+  });
+  assert.equal(chainRowLifecycle(pending, now), "listed");
+  assert.equal(chainRowAllowsNewRisk(pending, now), false);
+  assert.equal(chainRowLifecycle(trading, now), "trading");
+  assert.equal(chainRowAllowsNewRisk(trading, now), true);
+  // Legacy rows without status metadata remain selectable.
+  assert.equal(chainRowAllowsNewRisk(chainRow(9), now), true);
+  // A close_only row allows reduction but not new risk.
+  const closeOnly = chainRow(10, { tradingStatus: "CLOSE_ONLY", status: "close_only" });
+  assert.equal(chainRowLifecycle(closeOnly, now), "close_only");
+  assert.equal(chainRowAllowsNewRisk(closeOnly, now), false);
+  assert.equal(optionStatusAllowsReduction("close_only"), true);
+});
+
+
+test("stricterOptionStatus fails closed across conflicting metadata surfaces", () => {
+  assert.equal(stricterOptionStatus("trading", "listed"), "listed");
+  assert.equal(stricterOptionStatus("listed", "trading"), "listed");
+  assert.equal(stricterOptionStatus("listed", "close_only"), "close_only");
+  assert.equal(stricterOptionStatus("close_only", "expiry_halt"), "expiry_halt");
+  assert.equal(stricterOptionStatus("trading", "trading"), "trading");
+  assert.equal(stricterOptionStatus("unknown", "trading"), "trading");
+  assert.equal(stricterOptionStatus("trading", "unknown"), "trading");
 });

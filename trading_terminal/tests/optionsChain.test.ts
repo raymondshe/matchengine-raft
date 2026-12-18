@@ -233,6 +233,25 @@ test("the REST chain projection merges every quote field into catalog rows", () 
   assert.equal(merged[0].tsMs, 1_798_100_000_000);
 });
 
+test("the REST chain projection carries tradingStatus and lifecycle timestamps", () => {
+  const catalog = [row(1, { tradingStatus: "TRADING", status: "trading" })];
+  const rest = [
+    row(1, {
+      tradingStatus: "HALTED",
+      status: "listed",
+      lastTradeTs: 1_798_156_800_000,
+      settlementTs: 1_798_156_860_000,
+      cutoffTime: 1_798_156_500_000,
+    }),
+  ];
+  const merged = mergeChainProjection(catalog, rest);
+  assert.equal(merged[0].tradingStatus, "HALTED");
+  assert.equal(merged[0].status, "listed");
+  assert.equal(merged[0].lastTradeTs, 1_798_156_800_000);
+  assert.equal(merged[0].settlementTs, 1_798_156_860_000);
+  assert.equal(merged[0].cutoffTime, 1_798_156_500_000);
+});
+
 test("live mark frames override REST quotes and clear BBO only when present", () => {
   const base = [
     row(1, {

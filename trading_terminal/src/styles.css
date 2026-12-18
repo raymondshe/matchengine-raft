@@ -1353,6 +1353,23 @@ body {
   background: rgba(240, 185, 11, 0.1);
   border-color: rgba(240, 185, 11, 0.3);
 }
+.options-expiry-tabs button.non-trading { color: var(--muted); opacity: 0.82; }
+.options-expiry-tabs button.non-trading.active { color: var(--warn); border-color: rgba(240, 185, 11, 0.3); }
+.expiry-status-badge,
+.halted-badge {
+  display: inline-block;
+  margin-left: 4px;
+  padding: 0 4px;
+  border-radius: 3px;
+  background: rgba(240, 185, 11, 0.14);
+  color: var(--warn);
+  font: 700 8px/1.5 var(--mono);
+  letter-spacing: 0.03em;
+  vertical-align: 1px;
+}
+.expiry-meta-badge { margin-left: 5px; }
+.options-chain tr.non-trading td { opacity: 0.72; }
+.options-chain tr.non-trading td.premium-cell { cursor: default; }
 .options-filters { display: flex; align-items: center; gap: 12px; margin-left: auto; }
 .options-filters label {
   display: flex;

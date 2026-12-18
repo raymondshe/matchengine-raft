@@ -1865,6 +1865,8 @@ struct ChainRowView {
     market_data_symbol: String,
     #[serde(rename = "expiryDate")]
     expiry_date: u64,
+    #[serde(rename = "status")]
+    status: String,
     #[serde(rename = "tradingStatus")]
     trading_status: String,
     #[serde(rename = "lastTradeTs")]
@@ -1992,6 +1994,18 @@ fn chain_view(
                 let multiplier = spec
                     .map(|spec| spec.contract_multiplier)
                     .or(target_multiplier);
+                let status = spec
+                    .map(|spec| spec.status.as_str().to_string())
+                    .unwrap_or_else(|| {
+                        match trading_status {
+                            "TRADING" => "trading",
+                            "CLOSE_ONLY" => "close_only",
+                            "SETTLING" => "settling",
+                            "EXPIRED" => "settled",
+                            _ => "listed",
+                        }
+                        .to_string()
+                    });
                 ChainRowView {
                     symbol: crate::options_flow::option_symbol_parts(
                         underlying,
@@ -2007,6 +2021,7 @@ fn chain_view(
                     target_id,
                     market_data_symbol,
                     expiry_date: row.expiry_ts,
+                    status,
                     trading_status: trading_status.to_string(),
                     last_trade_ts,
                     settlement_ts,

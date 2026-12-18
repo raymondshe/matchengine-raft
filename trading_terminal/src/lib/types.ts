@@ -451,6 +451,14 @@ export interface DeskTarget {
   market_data_symbol?: string;
   /** LiveContract lifecycle phase (`trading`, `close_only`, `settling`, ...). */
   phase?: string;
+  /** Explicit lifecycle trading status (`TRADING`, `CLOSE_ONLY`, `SETTLING`, `EXPIRED`, `HALTED`). */
+  tradingStatus?: string;
+  /** Raw replicated option contract status (`trading`, `listed`, `expiry_halt`, ...). */
+  status?: string;
+  /** Option contract expiry/cutoff timestamps (Unix ms). */
+  lastTradeTs?: number | null;
+  settlementTs?: number | null;
+  cutoffTime?: number | null;
   /** Per-family LiveContract chain revision (0/absent when unprojected). */
   chain_revision?: number;
   /** LiveContract family group (`QQQ-261225`). */

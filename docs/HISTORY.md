@@ -2,6 +2,52 @@
 
 Completed work record moved out of [`TODO.md`](../TODO.md). Newest first; older entries are also available from `git log -- TODO.md`.
 
+- **2026-12-18 — #64b pending/HALTED option contract gating and tradingStatus consistency (complete, P0).**
+  - **BFF:** `OptionsEnforcement` now mirrors the ledger contract-status/cutoff and replicated
+    target close-only gates in `ensure_contract_tradable`, so `/options/v1/margin/quote` and
+    `/options/v1/orders` (including `/eapi/v1/order` and batch orders) reject `listed`/pending,
+    `close_only` non-reduce-only, `expiry_halt`, `settling`/`settled`/`delisted`,
+    post-last-trade-cutoff and replicated close-only-target requests with
+    `400 options_contract_not_trading` before quoting or creating an intent; reduce-only remains
+    only while the ledger accepts reduction. `/api/v1/backends` resolves each option's
+    `tradingStatus` from the replicated contract spec (one bounded ledger-wide `contracts()` read
+    per ledger, cached per target and shared with `/eapi/v1/exchangeInfo`, `/options/v1/contract`
+    and `/options/v1/chain`), fixing the `listed`/PENDING `TRADING` mismatch; chain rows also carry
+    the raw ledger `status`. Catalog reads keep a 100 ms contract-read timeout so an unreachable
+    ledger never stalls `/api/v1/backends`.
+  - **Terminal:** exchangeInfo/catalog/chain/ticket preserve `status`, `tradingStatus`,
+    `lastTradeTs`, `settlementTs` and `cutoffTime`; `resolveOptionLifecycle`/`stricterOptionStatus`
+    map `HALTED` pending contracts to a blocked `listed` lifecycle and fail closed across
+    conflicting metadata surfaces. Non-trading expiry tabs stay inspectable but are badged
+    (`Pending`/`CloseOnly`/`ExpiryHalt`/`Settling`), chain price cells are disabled, and selecting a
+    pending/halted expiry shows a blocking lifecycle banner with the ticket controls/submit
+    disabled, no seeded price and no margin-quote request; the default expiry remains the nearest
+    trading series. The ticket shows the contract status/tradingStatus badges and blocks new risk
+    for `listed` while keeping reduce-only available only for `close_only`/`expiry_halt`.
+  - **Tests:** `order_system` E2E covers close-only and listed status agreement across
+    `/options/v1/contract`, `/options/v1/chain`, `/eapi/v1/exchangeInfo` and `/api/v1/backends`,
+    margin-quote rejection, and native/eapi placement rejection with no intent created; terminal
+    tests cover pending lifecycle resolution, chain-row gating, stricter cross-surface status,
+    catalog/chain metadata preservation and default trading expiry; the blackholed-ledger catalog
+    read test remains bounded.
+  - **Live verification:** rebuilt `matchengine-order-system:0.0.41` and
+    `matchengine-trading-terminal:0.0.41` and rolled `quick-orders`/`quick-terminal` in
+    `match-quickstart`. Live `/eapi/v1/exchangeInfo`, `/api/v1/backends`, `/options/v1/contract`
+    and `/options/v1/chain` agree (126 pending contracts `HALTED`, 20 trading `TRADING`);
+    `/options/v1/margin/quote` returns `400 options_contract_not_trading` for `QQQ-261218-585-C`
+    and `200` for trading `QQQ-261225-600-C`. Browser check on the new terminal bundle
+    (`index-DC0dXs-I.js`) shows pending tabs badged `Pending`, the 12-18 expiry banner
+    “Contract is Listed / Pending (Halted) — trading has not opened; new risk is unavailable.”,
+    all ticket controls disabled and zero margin-quote requests; 12-25 still quotes normally.
+  - **Docs:** updated `docs/API_REFERENCE.md`, `docs/options/OPTIONS_BINANCE_API.md`,
+    `docs/options/OPTIONS_TRADING_UI.md`, `order_system/README.md` and
+    `trading_terminal/README.md`. Working tree only, not committed.
+
+- **2026-12-17 — #64a order-state freshness, BFF cache coherence and terminal reconciliation (complete, P0).**
+  - **BFF:** `/api/v1/state` snapshots are gated by the engine event cursor (`EventsStatus.last_event_id`), so an out-of-process dispatcher bind/cancel/amend invalidates the 1 s per-`(depth,user)` state cache and shared full-book cache; `fresh=1`/`no_cache=1` bypasses and repopulates both, and responses carry `state_version` and perp `ledger_seq`. Perp views read the ledger uncached (`user_state_now`), so ledger-only conditional/OCO cancels are visible immediately, and `invalidate_caches` clears state/book/perp caches after accepted writes. Added `perp_state_cache_follows_out_of_process_dispatcher_and_oco_cancel` alongside the spot delayed-bind/cancel/amend regression test.
+  - **Terminal:** `stateFreshness` guards snapshots by both the engine event cursor and the perp ledger sequence (pre-cancel perp snapshots can no longer restore cancelled OCO legs); pure reducers (`reduceOrderReport`, `applyStateSnapshot`, `retryFreshState`, `ocoPairsToRemove`) drive `useDesk`, which keeps optimistic place/cancel/amend rows (both OCO legs until terminal), polls cancel/amend intents, and retries fresh state reads until the expected sequence/price/terminal state is present. `OrdersPanel` retains the OCO badge until both legs are terminal. New `tests/deskReconcile.test.ts` covers spot/perp place/cancel/amend, delayed-bind stale-cache rejection, OCO cancel and bounded fresh-state retries.
+  - **Verification:** `trading_terminal` `npm run check`, `npm test` (all suites), `npm run build`; `order_system` fmt/clippy `--locked`/full tests (159 passed); `scripts/check-docs.py`, `scripts/check-pins.py` and `git diff --check` pass. Working tree only, not committed.
+
 - **2026-12-17 — #64e options order/exercise history pagination, status labels and historical contract metadata (complete, P1).**
   - **BFF:** added `GET /options/v1/contracts?underlying=<code>` returning retained ledger
     contract metadata (including retired/settled contracts no longer in the live target catalog)

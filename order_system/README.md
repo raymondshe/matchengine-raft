@@ -218,7 +218,11 @@ and `id`/`target` kept), resolving effective precision from the replicated symbo
 contract when a target file omits it. All three `exchangeInfo` documents expose the same canonical
 identity and precision plus `tradingStatus` (`TRADING`/`CLOSE_ONLY`/`SETTLING`/`EXPIRED`/`HALTED`)
 and, for options, `expiryDate`/`lastTradeTs`/`settlementTs`/`cutoffTime` (from `optionsExpiryTs`/
-`optionsLastTradeTs`/`optionsSettlementTs`/`optionsCutoffTime`). `/eapi/v1/exchangeInfo`'s
+`optionsLastTradeTs`/`optionsSettlementTs`/`optionsCutoffTime`). For options the `tradingStatus`
+is resolved from the replicated contract status (plus phase/cutoff) on `/api/v1/backends`,
+`/eapi/v1/exchangeInfo`, `/options/v1/contract` and `/options/v1/chain` (chain rows also carry the
+raw `status`), so a `listed`/`PENDING` contract reports `HALTED` on every surface; one ledger-wide
+`contracts()` read per ledger seeds the catalog metadata cache with a bounded timeout. `/eapi/v1/exchangeInfo`'s
 `targetId` is the internal target id, not the public contract symbol. The phase overlay is refreshed in a
 background coalesced task (bounded concurrency, one shared lazy options-ledger client per ledger
 address across the whole chain), so `/api/v1/backends`, `/api/v1/state` and exchangeInfo never
@@ -226,9 +230,11 @@ await a 146-contract ledger fan-out; per-target event watchers also run off the 
 runtime. `GET /ready` reads the atomic target count and returns immediately. The BFF overlays the
 replicated ledger close-only gate for spot, perp and options onto `phase`/`tradingStatus`; an
 option contract not trading (or past its last-trade cutoff) rejects new risk with `-2010`
-(`reason: contract_not_trading`). Native `/options/v1/chain` rows carry per-contract status,
-terms and precision plus page `revision`/`updatedSince`, an `ETag` header and `If-None-Match` →
-`304`. The BFF publishes `phase`/`chainRevision`/`group` on the
+(`reason: contract_not_trading`); `/options/v1/margin/quote` and `/options/v1/orders` apply the
+same contract-status gate before quoting or creating an intent (`400 options_contract_not_trading`,
+reduce-only only while the ledger accepts reduction). Native `/options/v1/chain` rows carry
+per-contract `status`/`tradingStatus`, terms and precision plus page `revision`/`updatedSince`, an
+`ETag` header and `If-None-Match` → `304`. The BFF publishes `phase`/`chainRevision`/`group` on the
 three Binance-style `exchangeInfo` discovery documents (and `/api/v1/backends`/`state`); the
 terminal refreshes that catalog on tab visibility or after a `target_closed` rejection (no
 dedicated target-phase endpoint), re-seeds the chain only when the family revision or structure
@@ -503,7 +509,7 @@ Native reads and mutations:
 | `GET /options/v1/state` | One contract's account/position context (compatibility and focused reads). |
 | `GET /options/v1/overview` | One ledger-wide account snapshot: account, positions, orders, transfers, settlements and aggregate risk. |
 | `GET /options/v1/account`, `/positions` | Per-contract or underlying-wide (`?underlying=QQQ`) account/positions/margin reads without requiring a contract target; a target/symbol keeps the focused projection. |
-| `GET /options/v1/margin`, `/margin/quote`, `/settlement` | Ledger risk reads and the exact stress-margin quote. |
+| `GET /options/v1/margin`, `/margin/quote`, `/settlement` | Ledger risk reads and the exact stress-margin quote; `/margin/quote` rejects non-trading contracts before quoting. |
 
 `GET /options/v1/state` returns the account and every user position plus the selected contract's
 mark/risk/settlement. `GET /options/v1/overview` is the ledger-wide snapshot used by the terminal:

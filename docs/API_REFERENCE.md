@@ -147,15 +147,20 @@ keep their snake_case aliases (`price_decimals`, `price_tick`, `quantity_step`, 
 never compare it with `contractId` or a BFF target id.
 
 Every symbol projection also carries `tradingStatus` (`TRADING`, `CLOSE_ONLY`, `SETTLING`,
-`EXPIRED` or `HALTED`) and `stepSize` as an alias of `quantityStep` (#63h). Options add
+`EXPIRED` or `HALTED`) and `stepSize` as an alias of `quantityStep` (#63h/#64b). Options add
 `expiryDate`, `lastTradeTs`, `settlementTs` and `cutoffTime` (the close-only/new-risk cutoff from
 the OptionExpiry window); spot/perp exchangeInfo documents include the expiry timestamps as
-`null`. A close-only/settling/expired contract or passed last-trade cutoff rejects new risk with
-`400` (`kind: options_contract_not_trading`; `/eapi/v1` code `-2010` with
-`reason: "contract_not_trading"`) while cancels and reduce-only paths stay governed by the ledger
-gate. `/options/v1/chain` adds `revision` (the LiveContract family chain revision),
-`updatedSince` (newest row timestamp), an `ETag` response header and `If-None-Match` →
-`304 Not Modified`.
+`null`. `/api/v1/backends`, `/eapi/v1/exchangeInfo`, `/options/v1/contract` and `/options/v1/chain`
+resolve option `tradingStatus` from the replicated contract status plus the LiveContract phase
+and cutoff, so a `listed`/`PENDING` contract is `HALTED` on every surface; chain rows also carry
+the raw `status` (`trading`, `listed`, `expiry_halt`, ...). A pending/halted, close-only,
+settling or expired contract or passed last-trade cutoff rejects both new-risk placements and
+`GET /options/v1/margin/quote` with `400` (`kind: options_contract_not_trading`; `/eapi/v1` code
+`-2010` with `reason: "contract_not_trading"`) before a quote or intent is created; cancels and
+reduce-only paths stay governed by the ledger gate (reduce-only quotes/orders remain available
+only while the ledger accepts reduction). `/options/v1/chain` adds `revision` (the LiveContract
+family chain revision), `updatedSince` (newest row timestamp), an `ETag` response header and
+`If-None-Match` → `304 Not Modified`.
 
 ### 2.2 Time
 
@@ -538,7 +543,7 @@ and `status_url` carry the symbol.
 | `GET` | `/options/v1/account?user_id=…[&symbol=…\|&underlying=…]` | Collateral account; with `underlying=` returns the underlying-wide account, positions and aggregate margin without selecting a contract target |
 | `GET` | `/options/v1/positions?user_id=…[&symbol=…\|&underlying=…]` | Signed positions; `underlying=` returns every matching contract's position without a target |
 | `GET` | `/options/v1/margin?symbol=…&user_id=…` | Account risk/margin view |
-| `GET` | `/options/v1/margin/quote?symbol=…&user_id=…&side=…&price=…&volume=…&leverage=…&margin_mode=…` | Exact stress-margin/premium quote and risk epoch |
+| `GET` | `/options/v1/margin/quote?symbol=…&user_id=…&side=…&price=…&volume=…&leverage=…&margin_mode=…` | Exact stress-margin/premium quote and risk epoch; non-trading contracts return `400 options_contract_not_trading` before quoting |
 | `GET` | `/options/v1/settlement?symbol=…&user_id=…` | Contract settlement record |
 | `GET` | `/options/v1/orders?user_id=…&open=…&symbol=…&underlying=…&group=…&side=…&expiry_ts=…&limit=…&before=…` | Scoped order history/open orders; intersects filters, cursor-pages up to 512 rows (headers `X-Options-Next-Before`/`X-Options-Has-More`), rejects `limit` outside 1..=512. An `underlying=` query includes retained contracts on that underlying even after their live target retires. |
 | `POST` | `/options/v1/orders` | Durable premium/IM intent; `202` + status URL |
@@ -553,7 +558,7 @@ Native contract/chain/mark/state responses publish canonical identity and precis
 `quantityStep`/`stepSize`, `quantityDecimals`, `quoteDecimals`, `underlying`, `underlyingCode`,
 `expiryDate`, `strikePrice`, `side`, `multiplier`) plus `tradingStatus`, `lastTradeTs`,
 `settlementTs` and `cutoffTime` alongside the existing `contractId`/`target`/`expiryTs`/
-`strike`/`right`/`qtyStep` aliases. `/options/v1/state` and `/api/v1/state` (via `backend` and
+`strike`/`right`/`qtyStep` aliases; chain rows also include the raw ledger `status`. `/options/v1/state` and `/api/v1/state` (via `backend` and
 `backends`) keep the public `target` alias while adding `targetId`; `/eapi/v1/exchangeInfo` keeps
 `priceScale`/`quantityScale` and adds the same camelCase precision metadata.
 
@@ -582,8 +587,11 @@ current checkpoint epoch by at most 5 epochs; an older or future epoch returns
 `400 options_stale_risk` (`/eapi/v1` reason `risk_stale`), while paid-in-full buys and reduce-only
 orders ignore the expected epoch. The ledger recomputes the quote at apply time with the current
 checkpoint. A non-reduce-only placement is rejected with `400 options_contract_not_trading` when
-the target's projected `phase` is close-only/settling or the ledger contract is not accepting new
-risk; reduce-only cancels/orders continue. Response `202`:
+the target's projected `phase` is close-only/settling, the ledger contract is not accepting new
+risk (`listed`/pending, `close_only`, `expiry_halt`, `settling`, `settled`, `delisted`), or the
+last-trade cutoff has passed; the check runs before premium/IM is reserved or an intent is
+created, and `/options/v1/margin/quote` applies the same gate before quoting. Reduce-only
+cancels/orders continue only while the ledger accepts reduction. Response `202`:
 
 ```json
 {
@@ -1037,9 +1045,9 @@ Failure rules:
 - A durable intent (`202`) survives a BFF or dispatcher restart; poll `status_url` and retry with the
   **same** client key.
 - A `400` before a ledger reservation consumes no sequence and creates no order.
-- A close-only/settling options target rejects a non-reduce-only placement with
-  `400 options_contract_not_trading` before reserving premium/IM; cancels and reduce-only orders
-  remain.
+- A pending/halted, close-only/settling or expired options target rejects a non-reduce-only
+  placement and margin quote with `400 options_contract_not_trading` before quoting or reserving
+  premium/IM; cancels and reduce-only orders remain while the ledger accepts reduction.
 - A stale options mark disables new risk but keeps cancels/reduce-only paths available.
 - A perp risk-increasing order on a stale/unhealthy mark or an out-of-band price is rejected before
   the ledger reservation; reduce-only orders skip the mark gate.

@@ -20,6 +20,8 @@ const DISCOVERY_TIMEOUT_MS = 15_000;
 interface ExchangeSymbol {
   symbol: string;
   status?: string;
+  /** Explicit lifecycle trading status from discovery (`TRADING`, `HALTED`, ...). */
+  tradingStatus?: string;
   targetId?: string;
   label?: string;
   phase?: string;
@@ -46,6 +48,9 @@ interface ExchangeSymbol {
   side?: string;
   strikePrice?: string;
   expiryDate?: number;
+  lastTradeTs?: number | null;
+  settlementTs?: number | null;
+  cutoffTime?: number | null;
 }
 
 interface ExchangeInfo {
@@ -232,6 +237,11 @@ export function optionsTarget(symbol: ExchangeSymbol): DeskTarget | null {
     options_strike: symbol.strikePrice,
     options_right: right,
     phase: phaseFor(symbol),
+    tradingStatus: symbol.tradingStatus,
+    status: symbol.status,
+    lastTradeTs: symbol.lastTradeTs ?? null,
+    settlementTs: symbol.settlementTs ?? null,
+    cutoffTime: symbol.cutoffTime ?? null,
     chain_revision: symbol.chainRevision ?? 0,
     group: symbol.group ?? "",
     market_data: symbol.marketData ?? true,

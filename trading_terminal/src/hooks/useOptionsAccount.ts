@@ -62,7 +62,13 @@ export function useOptionsAccount(target: DeskTarget | null): OptionsAccountStat
       cancelled = true;
       if (retry !== undefined) clearTimeout(retry);
     };
-  }, [target, revision]);
+  }, [
+    target,
+    revision,
+    target?.status,
+    target?.tradingStatus,
+    target?.cutoffTime,
+  ]);
 
   const refresh = useCallback(() => setRevision((value) => value + 1), []);
 

@@ -4,6 +4,13 @@
 
 import { useMemo } from "react";
 import { countdown, expiryLabel, expiryTabLabel, ivLabel, usd } from "../../lib/optionFormat";
+import type { OptionLifecycleStatus } from "../../lib/historicalOptions";
+
+export interface OptionExpiryStatus {
+  status: OptionLifecycleStatus;
+  trading: boolean;
+  label: string | null;
+}
 
 interface Props {
   underlying: string;
@@ -13,6 +20,8 @@ interface Props {
   underlyingPrice: string | null;
   atmIv: string | null;
   expiries: number[];
+  /** Per-expiry lifecycle status; non-trading tabs are marked and blocked. */
+  expiryStatuses?: Map<number, OptionExpiryStatus>;
   expiry: number | "all";
   onExpiry: (expiry: number | "all") => void;
   window: number;
@@ -40,6 +49,7 @@ export function OptionsHeader({
   underlyingPrice,
   atmIv,
   expiries,
+  expiryStatuses,
   expiry,
   onExpiry,
   window,
@@ -58,6 +68,8 @@ export function OptionsHeader({
   now,
 }: Props) {
   const activeExpiry = expiry === "all" ? null : expiry;
+  const activeExpiryStatus =
+    activeExpiry !== null ? expiryStatuses?.get(activeExpiry) : undefined;
   const timeLeft = useMemo(
     () => (activeExpiry ? countdown(activeExpiry, now) : "all expiries"),
     [activeExpiry, now],
@@ -101,6 +113,14 @@ export function OptionsHeader({
           </span>
           <span>
             Expiry <strong className="mono">{activeExpiry ? expiryLabel(activeExpiry) : "all"}</strong>
+            {activeExpiryStatus && !activeExpiryStatus.trading && activeExpiryStatus.label ? (
+              <span
+                className="badge warn expiry-meta-badge"
+                data-expiry-status={activeExpiryStatus.status}
+              >
+                {activeExpiryStatus.label}
+              </span>
+            ) : null}
           </span>
           <span>
             Time left <strong className="mono">{timeLeft}</strong>
@@ -159,19 +179,36 @@ export function OptionsHeader({
           >
             All
           </button>
-          {expiries.map((ts) => (
-            <button
-              key={ts}
-              type="button"
-              role="tab"
-              aria-selected={expiry === ts}
-              className={expiry === ts ? "active" : ""}
-              onClick={() => onExpiry(ts)}
-              title={expiryLabel(ts)}
-            >
-              {expiryTabLabel(ts)}
-            </button>
-          ))}
+          {expiries.map((ts) => {
+            const meta = expiryStatuses?.get(ts);
+            const nonTrading = meta !== undefined && !meta.trading;
+            const title = nonTrading && meta?.label
+              ? `${expiryLabel(ts)} · ${meta.label} — new risk unavailable`
+              : expiryLabel(ts);
+            return (
+              <button
+                key={ts}
+                type="button"
+                role="tab"
+                aria-selected={expiry === ts}
+                aria-label={
+                  nonTrading && meta?.label
+                    ? `${expiryTabLabel(ts)} ${meta.label}`
+                    : expiryTabLabel(ts)
+                }
+                className={`${expiry === ts ? "active" : ""} ${nonTrading ? "non-trading" : ""}`.trim()}
+                data-expiry-status={meta?.status}
+                data-expiry-trading={meta ? String(meta.trading) : undefined}
+                onClick={() => onExpiry(ts)}
+                title={title}
+              >
+                {expiryTabLabel(ts)}
+                {nonTrading && meta?.label ? (
+                  <span className="expiry-status-badge">{meta.label}</span>
+                ) : null}
+              </button>
+            );
+          })}
         </div>
         <div className="options-filters">
           <label>

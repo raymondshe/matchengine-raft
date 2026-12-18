@@ -244,8 +244,14 @@ orders still follow the replicated ledger gate.
 - `status` is the raw replicated contract status (`PENDING`/`TRADING`/`CLOSE_ONLY`/`EXPIRY_HALT`/
   `SETTLING`/`SETTLED`/`DELISTED`); the additive `tradingStatus` is the explicit canonical
   lifecycle (`TRADING`/`CLOSE_ONLY`/`SETTLING`/`EXPIRED`/`HALTED`) combining ledger status, the
-  LiveContract phase and the expiry/cutoff window. `expiryDate`/`lastTradeTs`/`settlementTs` and
-  `cutoffTime` (close-only cutoff = `lastTradeTs - cutoffMs`) are explicit millisecond timestamps.
+  LiveContract phase and the expiry/cutoff window. The same contract-status resolution feeds
+  `/api/v1/backends`, `/eapi/v1/exchangeInfo`, `/options/v1/contract` and `/options/v1/chain`
+  (whose rows also carry the raw ledger `status`), so a `PENDING`/listed contract is `HALTED`
+  everywhere. Native `/options/v1/margin/quote` and order entry reject a non-trading contract
+  with `400 options_contract_not_trading` before quoting or creating an intent; reduce-only
+  paths remain only while the ledger accepts reduction. `expiryDate`/`lastTradeTs`/`settlementTs`
+  and `cutoffTime` (close-only cutoff = `lastTradeTs - cutoffMs`) are explicit millisecond
+  timestamps.
 - Order `quantity` is contracts; `price` is premium in the quote asset per contract; `unit` is the
   base quantity represented by one contract.
 - Pagination: `startTime`, `endTime`, `limit`, `fromId`, `orderId`; default/max limits follow
@@ -930,7 +936,7 @@ These are not Binance endpoints. They expose the options product without pretend
 
 | Endpoint | Purpose |
 |---|---|
-| `GET /options/v1/chain?symbol=…&limit=…&offset=…&expiry_ts=…&right=…` | bounded chain snapshot: strikes, BBO, last, mark, IV, Greeks, OI, volume, per-row `tradingStatus`/expiry/cutoff/terms/precision, page `revision`/`updatedSince`, `ETag` and `If-None-Match` → `304` |
+| `GET /options/v1/chain?symbol=…&limit=…&offset=…&expiry_ts=…&right=…` | bounded chain snapshot: strikes, BBO, last, mark, IV, Greeks, OI, volume, per-row `status`/`tradingStatus`/expiry/cutoff/terms/precision, page `revision`/`updatedSince`, `ETag` and `If-None-Match` → `304` |
 | `GET /options/v1/contract?symbol=…` | contract metadata with internal ids, tick/lot, fees and API symbol mapping |
 | `GET /options/v1/contracts?underlying=…` | retained contract metadata for historical order/exercise labels, including retired contracts no longer in the live target catalog; `symbol=`/`target=` scopes one contract |
 | `GET /options/v1/mark?symbol=…` | mark/IV/Greeks/limits plus additive `underlyingPrice`, `underlyingTsMs` and `healthy` |

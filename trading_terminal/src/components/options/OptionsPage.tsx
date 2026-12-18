@@ -49,12 +49,16 @@ import {
 } from "../../lib/optionLifecycle";
 import { chainDegradedCopy } from "../../lib/optionsChain";
 import {
-  combineOptionStatus,
   historicalOptionContract,
   historicalOptionContracts,
   lifecycleBlockingNotice,
+  optionExpiryBadgeLabel,
+  optionStatusAllowsNewRisk,
   optionStatusLabel,
+  resolveOptionLifecycle,
   resolvePositionOption,
+  stricterOptionStatus,
+  type OptionLifecycleStatus,
 } from "../../lib/historicalOptions";
 import { displayForOptionContract } from "../../lib/symbolFormat";
 import type { DeskTarget } from "../../lib/types";
@@ -237,18 +241,56 @@ export function OptionsPage({ targets, ready, catalogError = null, userId, debug
     () => chain.rows.filter((row) => row.expiryTs > now),
     [chain.rows, now],
   );
+  const optionRowLifecycle = useCallback(
+    (row: OptionChainRow) => {
+      const target = activeTargetsForUnderlying.find(
+        (entry) => entry.options_contract === row.contract,
+      );
+      return resolveOptionLifecycle({
+        phase: target?.phase,
+        contractStatus: row.status ?? target?.status,
+        tradingStatus: row.tradingStatus ?? target?.tradingStatus,
+        expiryTs: row.expiryTs,
+        lastTradeTs: row.lastTradeTs ?? target?.lastTradeTs ?? null,
+        cutoffTime: row.cutoffTime ?? target?.cutoffTime ?? null,
+        now,
+      });
+    },
+    [activeTargetsForUnderlying, now],
+  );
+  const optionRowTradable = useCallback(
+    (row: OptionChainRow) => optionStatusAllowsNewRisk(optionRowLifecycle(row)),
+    [optionRowLifecycle],
+  );
   const expiries = useMemo(
     () => [...new Set(activeChainRows.map((row) => row.expiryTs))].sort((a, b) => a - b),
     [activeChainRows],
   );
+  const expiryStatuses = useMemo(() => {
+    const statuses = new Map<
+      number,
+      { status: OptionLifecycleStatus; trading: boolean; label: string | null }
+    >();
+    for (const ts of expiries) {
+      const rows = activeChainRows.filter((row) => row.expiryTs === ts);
+      if (rows.length === 0) continue;
+      const resolved = rows.map(optionRowLifecycle);
+      const trading = resolved.some((status) => status === "trading");
+      const status: OptionLifecycleStatus = trading
+        ? "trading"
+        : resolved.find((entry) => entry !== "trading") ?? "unknown";
+      statuses.set(ts, {
+        status,
+        trading,
+        label: trading ? null : optionExpiryBadgeLabel(status),
+      });
+    }
+    return statuses;
+  }, [expiries, activeChainRows, optionRowLifecycle]);
   const [expiry, setExpiry] = useState<number | "all" | null>(() => deepLink.expiry);
   const tradingExpiries = useMemo(
-    () =>
-      activeTargetsForUnderlying
-        .filter((target) => target.phase?.trim().toLowerCase() === "trading")
-        .map((target) => target.options_expiry_ts ?? 0)
-        .filter((ts) => ts > 0),
-    [activeTargetsForUnderlying],
+    () => expiries.filter((ts) => expiryStatuses.get(ts)?.trading),
+    [expiries, expiryStatuses],
   );
   const nearestExpiry = useMemo(
     () => defaultOptionExpiry(expiries, tradingExpiries, now),
@@ -410,6 +452,18 @@ export function OptionsPage({ targets, ready, catalogError = null, userId, debug
 
   const privateStream = useOptionsPrivateStream(userId, ready && live);
   const account = useOptionsAccount(selectedTarget);
+  const selectedContractSpec = useMemo(() => {
+    const spec = account.contract;
+    if (!spec) return null;
+    if (
+      selectedTarget?.options_contract != null &&
+      spec.contractId !== selectedTarget.options_contract
+    ) {
+      return null;
+    }
+    if (selectedRow && spec.contractId !== selectedRow.contract) return null;
+    return spec;
+  }, [account.contract, selectedTarget?.options_contract, selectedRow]);
   const spotTarget = useMemo(
     () => targets.find((target) => target.product === "spot") ?? null,
     [targets],
@@ -435,8 +489,8 @@ export function OptionsPage({ targets, ready, catalogError = null, userId, debug
     };
   }, [spotTarget, userId, live]);
   const contractDisplay = useMemo(
-    () => displayForOptionContract(account.contract),
-    [account.contract],
+    () => displayForOptionContract(selectedContractSpec),
+    [selectedContractSpec],
   );
   // One ledger-wide snapshot; the private stream asks for a refresh instead
   // of the page polling `/options/v1/state` once per contract target.
@@ -476,9 +530,46 @@ export function OptionsPage({ targets, ready, catalogError = null, userId, debug
     selectedContract !== undefined
       ? historicalContracts.get(selectedContract)
       : undefined;
-  const selectedLifecycle = combineOptionStatus(
-    selectedTarget?.phase,
-    account.contract?.status ?? selectedHistorical?.rawStatus,
+  const selectedTradingStatus =
+    selectedRow?.tradingStatus ??
+    selectedTarget?.tradingStatus ??
+    selectedContractSpec?.tradingStatus ??
+    "";
+  const selectedLifecycleTiming = {
+    expiryTs:
+      selectedRow?.expiryTs ??
+      selectedTarget?.options_expiry_ts ??
+      selectedContractSpec?.expiryTs ??
+      null,
+    lastTradeTs:
+      selectedRow?.lastTradeTs ??
+      selectedTarget?.lastTradeTs ??
+      selectedContractSpec?.lastTradeTs ??
+      null,
+    cutoffTime:
+      selectedRow?.cutoffTime ??
+      selectedTarget?.cutoffTime ??
+      selectedContractSpec?.cutoffTime ??
+      null,
+    now,
+  };
+  const selectedLifecycle = stricterOptionStatus(
+    resolveOptionLifecycle({
+      phase: selectedTarget?.phase,
+      contractStatus: selectedContractSpec?.status,
+      tradingStatus: selectedContractSpec?.tradingStatus,
+      ...selectedLifecycleTiming,
+    }),
+    resolveOptionLifecycle({
+      phase: selectedTarget?.phase,
+      contractStatus:
+        selectedRow?.status ??
+        selectedTarget?.status ??
+        selectedHistorical?.rawStatus,
+      tradingStatus:
+        selectedRow?.tradingStatus ?? selectedTarget?.tradingStatus,
+      ...selectedLifecycleTiming,
+    }),
   );
   const selectionUnavailable =
     selectedContract !== undefined &&
@@ -492,14 +583,23 @@ export function OptionsPage({ targets, ready, catalogError = null, userId, debug
     ? `${selectedUnavailableLabel} is not available for trading (${optionStatusLabel(selectedLifecycle)}).`
     : null;
   const lifecycleNotice = lifecycleBlockingNotice(selectedLifecycle);
+  const activeExpiryStatus =
+    activeExpiry === "all" ? undefined : expiryStatuses.get(activeExpiry);
+  const expiryNotice =
+    activeExpiry !== "all" && activeExpiryStatus && !activeExpiryStatus.trading
+      ? `${new Date(activeExpiry).toISOString().slice(0, 10)} expiry is ${
+          activeExpiryStatus.label ?? optionStatusLabel(activeExpiryStatus.status)
+        } — new risk is unavailable.`
+      : null;
   const lifecycleBanner =
     selectionUnavailable
       ? blockedNotice
       : lifecycleNotice ??
+        expiryNotice ??
         (targetPhaseBlocksRisk
           ? `Contract is ${selectedPhaseLabel}; new risk is disabled.`
           : null);
-  const market = useOptionsMarket(selectedTarget, selectedRow, account.contract);
+  const market = useOptionsMarket(selectedTarget, selectedRow, selectedContractSpec);
   const { notify, notifyTransfer } = useNotifications();
   const seenOptionOrders = useRef(new Map<string, string>());
   const seenOptionTransfers = useRef(new Map<string, string>());
@@ -659,10 +759,16 @@ export function OptionsPage({ targets, ready, catalogError = null, userId, debug
       setExpiry(row.expiryTs);
     }
     const side: OptionSide = "Buy";
-    const price = Number(row.ask) > 0 ? row.ask : row.mark;
+    const tradable = optionRowTradable(row);
+    const price = tradable
+      ? Number(row.ask) > 0
+        ? row.ask
+        : row.mark
+      : "";
     setSelection({ contract: row.contract, side, price });
     seedCounter.current += 1;
-    setSeed({ side, price, nonce: seedCounter.current });
+    if (tradable) setSeed({ side, price, nonce: seedCounter.current });
+    else setSeed(null);
   }, [
     activeChainRows,
     selectedRow,
@@ -671,6 +777,7 @@ export function OptionsPage({ targets, ready, catalogError = null, userId, debug
     underlyingPriceNum,
     deepLink.expiry,
     userCleared,
+    optionRowTradable,
   ]);
 
   useEffect(() => {
@@ -711,6 +818,13 @@ export function OptionsPage({ targets, ready, catalogError = null, userId, debug
 
   const select = useCallback(
     (row: OptionChainRow, side: OptionSide, price?: string) => {
+      if (!optionRowTradable(row)) {
+        setUserCleared(false);
+        setSelection({ contract: row.contract, side, price: "" });
+        setSeed(null);
+        revealTicket();
+        return;
+      }
       const nextPrice = price || (Number(row.mark) > 0 ? row.mark : row.last);
       setUserCleared(false);
       setSelection({ contract: row.contract, side, price: nextPrice });
@@ -718,7 +832,7 @@ export function OptionsPage({ targets, ready, catalogError = null, userId, debug
       setSeed({ side, price: nextPrice, nonce: seedCounter.current });
       revealTicket();
     },
-    [revealTicket],
+    [optionRowTradable, revealTicket],
   );
 
   const openMargin = useCallback(
@@ -1125,12 +1239,13 @@ export function OptionsPage({ targets, ready, catalogError = null, userId, debug
     <div className="options-page" id="terminal-main" role="main">
       <OptionsHeader
         underlying={effectiveUnderlying ?? "OPTIONS"}
-        quoteAsset={account.contract?.quoteAsset ?? "USD"}
+        quoteAsset={selectedContractSpec?.quoteAsset ?? "USD"}
         underlyings={underlyings}
         onUnderlying={setUnderlying}
         underlyingPrice={underlyingMarkNum > 0 ? String(underlyingMarkNum) : null}
         atmIv={atm}
         expiries={expiries}
+        expiryStatuses={expiryStatuses}
         expiry={activeExpiry}
         onExpiry={setExpiry}
         window={windowSize}
@@ -1175,6 +1290,8 @@ export function OptionsPage({ targets, ready, catalogError = null, userId, debug
           role="alert"
           data-options-phase={selectedPhase || undefined}
           data-options-lifecycle={selectedLifecycle}
+          data-options-trading-status={selectedTradingStatus || undefined}
+          data-options-expiry-status={activeExpiryStatus?.status}
           data-options-selection={selectionUnavailable ? "unavailable" : undefined}
         >
           <span>{lifecycleBanner}</span>
@@ -1246,6 +1363,7 @@ export function OptionsPage({ targets, ready, catalogError = null, userId, debug
                   side={selection?.side ?? "Buy"}
                   positions={positionByContract}
                   display={contractDisplay}
+                  now={now}
                   onSelect={select}
                   onReveal={revealSelected}
                 />
@@ -1257,7 +1375,7 @@ export function OptionsPage({ targets, ready, catalogError = null, userId, debug
                     markHealthy={markHealthy}
                     indexAvailable={underlyingMarkNum > 0}
                     symbol={liveRow?.symbol ?? null}
-                    priceTick={account.contract?.priceTick ?? null}
+                    priceTick={selectedContractSpec?.priceTick ?? null}
                     debug={debug}
                   />
                   <div className="options-book-col">
@@ -1265,7 +1383,7 @@ export function OptionsPage({ targets, ready, catalogError = null, userId, debug
                       book={market.book}
                       bbo={market.bbo}
                       note={market.note}
-                      quoteAsset={account.contract?.quoteAsset ?? "USD"}
+                      quoteAsset={selectedContractSpec?.quoteAsset ?? "USD"}
                       baseAsset="contracts"
                       display={contractDisplay}
                       lastTrade={
@@ -1289,7 +1407,7 @@ export function OptionsPage({ targets, ready, catalogError = null, userId, debug
                   underlyingPrice={underlyingPriceNum > 0 ? underlyingPriceNum : null}
                   selectedRow={liveRow ?? selectedRow}
                   selectedSide={selection?.side ?? "Buy"}
-                  multiplier={Number(account.contract?.multiplier ?? 100)}
+                  multiplier={Number(selectedContractSpec?.multiplier ?? 100)}
                   onTradeLeg={(row, side) => {
                     const price =
                       side === "Buy"
@@ -1326,7 +1444,7 @@ export function OptionsPage({ targets, ready, catalogError = null, userId, debug
         </div>
         <OptionTicket
           target={selectedTarget}
-          contract={userCleared ? null : account.contract}
+          contract={userCleared ? null : selectedContractSpec}
           row={userCleared ? null : liveRow}
           state={ticketState}
           orders={relevantOrders}
@@ -1335,6 +1453,7 @@ export function OptionsPage({ targets, ready, catalogError = null, userId, debug
           seed={seed}
           marginSeed={marginSeed}
           sheetOpen={sheetOpen}
+          now={now}
           onSheetClose={() => setSheetOpen(false)}
           underlyingPrice={underlyingPriceNum > 0 ? underlyingPriceNum : null}
           spotBalance={spotUsdFree}

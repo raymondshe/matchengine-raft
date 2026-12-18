@@ -174,6 +174,13 @@ export function mergeChainProjection(
     if (!live) return row;
     return {
       ...row,
+      status: live.status?.trim() ? live.status : row.status,
+      tradingStatus: live.tradingStatus?.trim()
+        ? live.tradingStatus
+        : row.tradingStatus,
+      lastTradeTs: live.lastTradeTs ?? row.lastTradeTs ?? null,
+      settlementTs: live.settlementTs ?? row.settlementTs ?? null,
+      cutoffTime: live.cutoffTime ?? row.cutoffTime ?? null,
       bid: pickPositive(live.bid, row.bid),
       ask: pickPositive(live.ask, row.ask),
       last: pickPositive(live.last, row.last),

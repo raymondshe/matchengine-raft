@@ -1347,3 +1347,381 @@ async fn bff_serves_a_perp_target_and_binds_the_perp_intent() {
     let _ = engine.shutdown().await;
     raft.shutdown().await.unwrap();
 }
+
+/// #64a regression: perp `/api/v1/state` must reflect an out-of-process
+/// dispatcher bind, cancel and amend immediately (within the 1 s cache TTL),
+/// and a direct ledger OCO conditional cancel must be visible on the very next
+/// read even after the cache was warmed with both legs pending.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn perp_state_cache_follows_out_of_process_dispatcher_and_oco_cancel() {
+    const TEST_ENGINE_ADDR: &str = "127.0.0.1:24993";
+    let perp_dir = unique_dir("freshness-ledger");
+    let engine_dir = unique_dir("freshness-engine");
+    std::fs::create_dir_all(&perp_dir).unwrap();
+    std::fs::create_dir_all(&engine_dir).unwrap();
+
+    let log =
+        PerpLogStore::open_with_segment_size_and_sync(perp_dir.join("log"), 1 << 20, true).unwrap();
+    let state_machine = PerpStateMachine::open(perp_dir.join("snapshot")).unwrap();
+    let config = openraft::Config {
+        cluster_name: "bff-perp-state-freshness".to_string(),
+        election_timeout_min: 100,
+        election_timeout_max: 200,
+        heartbeat_interval: 50,
+        ..Default::default()
+    };
+    let raft = openraft::Raft::new(
+        1,
+        Arc::new(config.validate().unwrap()),
+        NoopNetworkFactory,
+        log,
+        state_machine.clone(),
+    )
+    .await
+    .unwrap();
+    raft.initialize(BTreeMap::from([(1, openraft::BasicNode::new("perp-1"))]))
+        .await
+        .unwrap();
+    wait_perp_leader(&raft).await;
+    let perp_api = matchengine_perp_ledger::api::spawn(raft.clone(), state_machine.clone())
+        .await
+        .unwrap();
+    let perp = PerpLedgerClient::connect_lazy_uri(&perp_api.addr.to_string()).unwrap();
+
+    let symbol = SymbolConfig::new(1, 2, 4)
+        .unwrap()
+        .with_fee_asset_policy(FeeAssetPolicy::Quote);
+    let base = matchengine_ledger::types::asset_id(&symbol.base_asset.code);
+    let quote = matchengine_ledger::types::asset_id(&symbol.quote_asset.code);
+    assert!(
+        perp.submit(&PerpCommand::ConfigureInstrument {
+            spec: instrument(base, quote)
+        })
+        .await
+        .unwrap()
+        .is_ok()
+    );
+    assert!(
+        perp.submit(&PerpCommand::CreditCollateral {
+            transfer_id: 1,
+            user: 7,
+            asset: quote,
+            amount: Fixed::from_units(1_000),
+        })
+        .await
+        .unwrap()
+        .is_ok()
+    );
+
+    let engine = build_match_engine_node(
+        ENGINE_ID,
+        TEST_ENGINE_ADDR.to_string(),
+        default_raft_config(),
+        StorageConfig::new(&engine_dir).with_instance_prefix("bff-perp-state-freshness"),
+    )
+    .await
+    .unwrap();
+    let engine_client =
+        MatchEngineClient::<MatchEngineTypeConfig>::new(ENGINE_ID, TEST_ENGINE_ADDR.to_string());
+    engine_client.init().await.unwrap().unwrap();
+    wait_engine_leader(&engine_client).await;
+    engine_client
+        .provision_symbol(symbol.clone())
+        .await
+        .unwrap()
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(100)).await;
+
+    let target = TargetSpec {
+        id: "btcusdt".to_string(),
+        label: "BTC/USDT".to_string(),
+        engine: TEST_ENGINE_ADDR.to_string(),
+        engine_id: ENGINE_ID,
+        product: Product::Perpetual,
+        phase: String::new(),
+        chain_revision: 0,
+        group: String::new(),
+        engine_members: Vec::new(),
+        ledger_addr: None,
+        ledger_target: None,
+        perp_ledger_addr: Some(perp_api.addr.to_string()),
+        perp_instrument: Some(PERP_INSTRUMENT),
+        perp_target: Some(PERP_TARGET),
+        perp_mark_addr: None,
+        options_ledger_addr: None,
+        options_contract: None,
+        options_target: None,
+        options_pricer_addr: None,
+        market_data_addr: None,
+        market_data_symbol: None,
+        options_underlying: None,
+        options_expiry_ts: None,
+        options_strike: None,
+        options_right: None,
+        options_multiplier: None,
+        options_last_trade_ts: None,
+        options_settlement_ts: None,
+        options_cutoff_time: None,
+        price_decimals: None,
+        price_tick: None,
+        quantity_decimals: None,
+        quantity_step: None,
+        quote_decimals: None,
+        order_entry: Some(OrderEntryMode::Ledger),
+    };
+    let app = DemoApp::new_with_config(vec![target], OrderEntryMode::Auto, Duration::ZERO);
+
+    // 1. Place with the dispatcher stopped: the intent is pending and the
+    // state cache is warmed with an empty perp book.
+    let mut first_ticket = ticket("perp-fresh-1");
+    first_ticket.wait_ms = Some(0);
+    let pending = match app.place(first_ticket).await.unwrap() {
+        PlaceOutcome::Pending(pending) => pending,
+        PlaceOutcome::Accepted(_) => panic!("no perp dispatcher is running yet"),
+    };
+    let first_intent: u128 = pending.intent_id.parse().unwrap();
+    let warm_empty = app.state("btcusdt", 10, Some(7), false).await.unwrap();
+    assert!(warm_empty.orders.items.is_empty());
+    let warm_empty_version = warm_empty.state_version;
+
+    // 2. Start the dispatcher (delayed bind). As soon as the intent binds, a
+    // non-fresh state read must reflect the new order inside the TTL.
+    let mut dispatcher = PerpDispatcher::new(
+        PerpLedgerClient::connect_lazy_uri(&perp_api.addr.to_string()).unwrap(),
+        BTreeMap::from([(
+            PERP_TARGET,
+            EngineTarget {
+                http_addr: TEST_ENGINE_ADDR.to_string(),
+                engine_id: ENGINE_ID,
+            },
+        )])
+        .into_iter()
+        .collect(),
+        128,
+        Duration::from_millis(10),
+    )
+    .unwrap();
+    let (dispatch_tx, dispatch_rx) = tokio::sync::oneshot::channel::<()>();
+    let dispatch_task = tokio::spawn(async move {
+        dispatcher
+            .run_until(async {
+                let _ = dispatch_rx.await;
+            })
+            .await;
+    });
+    let first_sequence = wait_for_open(&app, first_intent).await;
+    let after_bind = app.state("btcusdt", 10, Some(7), false).await.unwrap();
+    assert!(
+        after_bind
+            .orders
+            .items
+            .iter()
+            .any(|entry| entry.order.sequence == first_sequence),
+        "cached perp state hid the dispatcher-bound order: sequences={:?} version={:?}",
+        after_bind
+            .orders
+            .items
+            .iter()
+            .map(|entry| entry.order.sequence)
+            .collect::<Vec<_>>(),
+        after_bind.state_version
+    );
+    assert_ne!(after_bind.state_version, warm_empty_version);
+    let after_bind_fresh = app
+        .state_with_fresh("btcusdt", 10, Some(7), false, true)
+        .await
+        .unwrap();
+    assert_eq!(after_bind_fresh.orders.items.len(), 1);
+    assert_eq!(after_bind_fresh.state_version, after_bind.state_version);
+
+    // 3. Warm the cache again, then cancel through the ledger directly. The
+    // next cached-TTL state read must be empty.
+    let warm_open = app.state("btcusdt", 10, Some(7), false).await.unwrap();
+    assert_eq!(warm_open.orders.items.len(), 1);
+    assert!(
+        perp.submit(&PerpCommand::CancelPerpIntent {
+            order_id: first_intent
+        })
+        .await
+        .unwrap()
+        .is_ok()
+    );
+    let cancel_deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        let orders = engine_orders(&engine_client).await;
+        let view = perp.order(first_intent).await.unwrap().unwrap();
+        if orders.is_empty() && view.order.state.is_terminal() {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < cancel_deadline,
+            "out-of-process perp cancel did not settle: {view:?} orders={orders:?}"
+        );
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    let after_cancel = app.state("btcusdt", 10, Some(7), false).await.unwrap();
+    assert!(
+        after_cancel.orders.items.is_empty(),
+        "cached perp state hid the out-of-process cancel: sequences={:?} version={:?}",
+        after_cancel
+            .orders
+            .items
+            .iter()
+            .map(|entry| entry.order.sequence)
+            .collect::<Vec<_>>(),
+        after_cancel.state_version
+    );
+    assert_ne!(after_cancel.state_version, warm_open.state_version);
+
+    // 4. Place a second order, warm the cache, then amend it out-of-process.
+    let mut second_ticket = ticket("perp-fresh-2");
+    second_ticket.wait_ms = Some(0);
+    let second_pending = match app.place(second_ticket).await.unwrap() {
+        PlaceOutcome::Pending(pending) => pending,
+        PlaceOutcome::Accepted(_) => panic!("ledger-only placement must be pending"),
+    };
+    let second_intent: u128 = second_pending.intent_id.parse().unwrap();
+    let second_sequence = wait_for_open(&app, second_intent).await;
+    let warm_second = app.state("btcusdt", 10, Some(7), false).await.unwrap();
+    assert!(
+        warm_second
+            .orders
+            .items
+            .iter()
+            .any(|entry| entry.order.sequence == second_sequence)
+    );
+    let second_view = perp.order(second_intent).await.unwrap().unwrap();
+    assert!(
+        perp.submit(&PerpCommand::AmendPerpIntent {
+            order_id: second_intent,
+            new_price: Fixed::from_units(99),
+            new_volume: Fixed::from_units(1),
+            new_hold_amount: second_view.order.hold_amount,
+        })
+        .await
+        .unwrap()
+        .is_ok()
+    );
+    let amend_deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    let amended_sequence = loop {
+        let orders = engine_orders(&engine_client).await;
+        if let Some(order) = orders
+            .iter()
+            .find(|order| order.price == Fixed::from_units(99))
+        {
+            break order.sequence;
+        }
+        assert!(
+            tokio::time::Instant::now() < amend_deadline,
+            "out-of-process perp amend did not reach the engine: orders={orders:?}"
+        );
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    };
+    let after_amend = app.state("btcusdt", 10, Some(7), false).await.unwrap();
+    let entry = after_amend
+        .orders
+        .items
+        .iter()
+        .find(|entry| entry.order.sequence == amended_sequence)
+        .unwrap_or_else(|| {
+            let sequences: Vec<u64> = after_amend
+                .orders
+                .items
+                .iter()
+                .map(|entry| entry.order.sequence)
+                .collect();
+            panic!(
+                "cached perp state hid the out-of-process amend: seq={amended_sequence} sequences={sequences:?} version={:?}",
+                after_amend.state_version
+            )
+        });
+    assert_eq!(entry.order.price, Fixed::from_units(99));
+    assert!(
+        !after_amend
+            .orders
+            .items
+            .iter()
+            .any(|entry| entry.order.sequence == second_sequence)
+    );
+    assert_ne!(after_amend.state_version, warm_second.state_version);
+
+    // 5. OCO pair: place both conditional legs, warm the cache, cancel both
+    // through the ledger directly, and read immediately. Both legs must be
+    // cancelled on the first non-fresh read.
+    let mut conditionals = Vec::new();
+    for (index, kind, trigger) in [
+        (1, "take_profit", Fixed::from_units(105)),
+        (2, "stop_loss", Fixed::from_units(95)),
+    ] {
+        let conditional = app
+            .place_conditional(ConditionalTicket {
+                user_id: 7,
+                target: "btcusdt".to_string(),
+                side: OrderSide::Sell,
+                leverage: Some(10),
+                order_type: OrderType::Limit,
+                tif: "GTC".to_string(),
+                price: Fixed::from_units(100),
+                volume: Fixed::from_units(1),
+                trigger_price: trigger,
+                trigger_kind: kind.to_string(),
+                reduce_only: true,
+                maker_fee_rate: Fixed::ZERO,
+                taker_fee_rate: Fixed::ZERO,
+                client_order_id: Some(format!("perp-oco-{index}")),
+            })
+            .await
+            .unwrap();
+        conditionals.push((
+            conditional.order_id.clone(),
+            conditional.order_id.parse::<u128>().unwrap(),
+        ));
+    }
+    let warm_oco = app
+        .state("btcusdt", 10, Some(7), false)
+        .await
+        .unwrap()
+        .perp
+        .expect("perp state");
+    assert_eq!(
+        warm_oco
+            .conditionals
+            .iter()
+            .filter(|entry| entry.state == "pending")
+            .count(),
+        2
+    );
+    for (_, order_id) in &conditionals {
+        assert!(
+            perp.submit(&PerpCommand::CancelPerpConditional {
+                order_id: *order_id
+            })
+            .await
+            .unwrap()
+            .is_ok()
+        );
+    }
+    let after_oco = app
+        .state("btcusdt", 10, Some(7), false)
+        .await
+        .unwrap()
+        .perp
+        .expect("perp state");
+    for (id, _) in &conditionals {
+        let row = after_oco
+            .conditionals
+            .iter()
+            .find(|entry| entry.id == *id)
+            .unwrap_or_else(|| panic!("cancelled OCO leg {id} disappeared from state"));
+        assert_eq!(row.state, "cancelled", "OCO leg {id} stayed pending");
+    }
+    assert!(after_oco.seq >= warm_oco.seq);
+
+    let _ = dispatch_tx.send(());
+    dispatch_task.await.unwrap();
+    engine.shutdown().await.unwrap();
+    perp_api.shutdown().await;
+    raft.shutdown().await.unwrap();
+    let _ = std::fs::remove_dir_all(perp_dir);
+    let _ = std::fs::remove_dir_all(engine_dir);
+}

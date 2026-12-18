@@ -50,6 +50,9 @@ use serde::Serialize;
 use crate::state::ApiError;
 
 const CONTRACT_CACHE_TTL: Duration = Duration::from_secs(1);
+/// Bound the catalog/backends contract snapshot so a slow or unreachable
+/// options ledger never stalls `/api/v1/backends` or exchangeInfo (#64b).
+pub(crate) const CATALOG_CONTRACT_READ_TIMEOUT: Duration = Duration::from_millis(100);
 /// One pricer publication is 1 s; coalesce concurrent mark reads for less than
 /// one publication so a burst of fallback/BFF clients does not fan out.
 const PRICER_MARK_TTL: Duration = Duration::from_millis(750);
@@ -151,6 +154,11 @@ pub struct OptionsEnforcement {
     phase: String,
     next_id: AtomicU64,
     contract_cache: tokio::sync::Mutex<Option<(Instant, OptionContractSpec)>>,
+    /// Latest replicated contract status observed for `contract_id`. `info()`
+    /// is synchronous, so it reads this cache to keep `/api/v1/backends` and
+    /// the other catalog surfaces aligned with the ledger contract status
+    /// (#64b).
+    cached_status: std::sync::Mutex<Option<ContractStatus>>,
 }
 
 impl OptionsEnforcement {
@@ -195,6 +203,7 @@ impl OptionsEnforcement {
             phase,
             next_id: AtomicU64::new(1),
             contract_cache: tokio::sync::Mutex::new(None),
+            cached_status: std::sync::Mutex::new(None),
         })
     }
 
@@ -235,6 +244,30 @@ impl OptionsEnforcement {
         self.pricer.clone()
     }
 
+    pub fn cached_status(&self) -> Option<ContractStatus> {
+        *self
+            .cached_status
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    fn remember_status(&self, status: ContractStatus) {
+        *self
+            .cached_status
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(status);
+    }
+
+    /// Seeds the per-target metadata cache from a ledger-wide `contracts()`
+    /// snapshot (used by `/api/v1/backends` and exchangeInfo so the catalog
+    /// resolves status from one read per ledger instead of one per contract).
+    pub async fn remember_contract(&self, spec: &OptionContractSpec) {
+        if spec.contract_id == self.contract_id && spec.target == self.target {
+            self.remember_status(spec.status);
+            *self.contract_cache.lock().await = Some((Instant::now(), spec.clone()));
+        }
+    }
+
     fn target_accepts_new_risk(&self) -> bool {
         let phase = self.phase.trim().to_ascii_lowercase();
         // `feed_pending` is a market-data readiness phase, not a risk phase:
@@ -251,7 +284,14 @@ impl OptionsEnforcement {
     /// All contracts configured on this ledger (one read) for chain metadata
     /// (#63h).
     pub async fn contracts(&self) -> Result<Vec<OptionContractSpec>, ApiError> {
-        self.client.contracts().await.map_err(ledger_error)
+        let specs = self.client.contracts().await.map_err(ledger_error)?;
+        if let Some(spec) = specs
+            .iter()
+            .find(|spec| spec.contract_id == self.contract_id)
+        {
+            self.remember_status(spec.status);
+        }
+        Ok(specs)
     }
 
     pub async fn contract(&self) -> Result<OptionContractSpec, ApiError> {
@@ -292,8 +332,48 @@ impl OptionsEnforcement {
                 ),
             ));
         }
+        self.remember_status(spec.status);
         *self.contract_cache.lock().await = Some((Instant::now(), spec.clone()));
         Ok(spec)
+    }
+
+    /// Mirrors the ledger's entry gate before a quote or durable intent is
+    /// created (#64b). The ledger remains authoritative; this rejects a
+    /// pending/halted/settling contract (and a passed last-trade cutoff)
+    /// before any intent or margin quote is produced.
+    async fn ensure_contract_tradable(
+        &self,
+        spec: &OptionContractSpec,
+        reduce_only: bool,
+        now_ms: u64,
+    ) -> Result<(), ApiError> {
+        if !(spec.status.accepts_new_risk() || (reduce_only && spec.status.accepts_reduction())) {
+            return Err(option_error(OptionErrorCode::ContractNotTrading));
+        }
+        // Defense in depth: the LiveContract projection may say close-only or
+        // settling before the ledger contract cache catches up. The ledger's
+        // own `accepts_new_risk` gate remains authoritative; this only blocks a
+        // new non-reduce-only order earlier (#53d).
+        if !reduce_only && !self.target_accepts_new_risk() {
+            return Err(option_error(OptionErrorCode::ContractNotTrading));
+        }
+        if !reduce_only && now_ms >= spec.last_trade_ts {
+            return Err(option_error(OptionErrorCode::ContractNotTrading));
+        }
+        // The replicated target close-only gate is overlaid onto the catalog
+        // phase/tradingStatus (#63h). Check it here too so a quote or intent
+        // cannot disagree with the advertised CLOSE_ONLY status while the
+        // background phase cache is refreshing (#64b).
+        if !reduce_only {
+            match self.target_close_only().await {
+                Ok(Some(true)) => {
+                    return Err(option_error(OptionErrorCode::ContractNotTrading));
+                }
+                Ok(_) | Err(tonic::Code::Unimplemented) => {}
+                Err(_) => return Err(option_error(OptionErrorCode::ContractNotTrading)),
+            }
+        }
+        Ok(())
     }
 
     /// Reserve premium/margin and create the durable intent. Idempotent by
@@ -314,17 +394,10 @@ impl OptionsEnforcement {
         tif: TimeInForce,
         post_only: bool,
     ) -> Result<OptionsIntent, ApiError> {
-        let spec = self.contract().await?;
-        if spec.status == ContractStatus::Draft {
-            return Err(option_error(OptionErrorCode::ContractNotTrading));
-        }
-        // Defense in depth: the LiveContract projection may say close-only or
-        // settling before the ledger contract cache catches up. The ledger's
-        // own `accepts_new_risk` gate remains authoritative; this only blocks a
-        // new non-reduce-only order earlier (#53d).
-        if !reduce_only && !self.target_accepts_new_risk() {
-            return Err(option_error(OptionErrorCode::ContractNotTrading));
-        }
+        let spec = self.contract_fresh().await?;
+        let now = now_ms();
+        self.ensure_contract_tradable(&spec, reduce_only, now)
+            .await?;
         if price <= Fixed::ZERO || volume <= Fixed::ZERO {
             return Err(ApiError::bad_request(
                 "option price and quantity must be positive",
@@ -347,7 +420,6 @@ impl OptionsEnforcement {
         engine_order.volume_unit = VolumeUnit::Base;
         engine_order.maker_fee_rate = spec.maker_fee_rate;
         engine_order.taker_fee_rate = spec.taker_fee_rate;
-        let now = now_ms();
         engine_order.timestamp = now;
         let command = if let Some(raw) = client_order_id.filter(|raw| !raw.is_empty()) {
             OptionCommand::PlaceOptionIntentWithClientOrderId {
@@ -660,6 +732,10 @@ impl OptionsEnforcement {
         margin_mode: MarginMode,
         leverage: u32,
     ) -> Result<OptionMarginQuote, ApiError> {
+        let spec = self.contract_fresh().await?;
+        let now = now_ms();
+        self.ensure_contract_tradable(&spec, reduce_only, now)
+            .await?;
         let side = match side {
             OptionSide::Buy => "buy",
             OptionSide::Sell => "sell",
@@ -671,9 +747,8 @@ impl OptionsEnforcement {
         let value = self
             .client
             .read_json(&format!(
-                "margin_quote:{user}:{}:{side}:{price}:{volume}:{reduce_only}:{margin_mode}:{leverage}:{}",
+                "margin_quote:{user}:{}:{side}:{price}:{volume}:{reduce_only}:{margin_mode}:{leverage}:{now}",
                 self.contract_id,
-                now_ms()
             ))
             .await
             .map_err(ledger_error)?;
@@ -739,7 +814,7 @@ impl OptionsEnforcement {
                                 state: order.state,
                                 cancel_pending: order.cancel_pending,
                                 code: option_error_numeric(code),
-                                msg: format!("options rejected: {}", code.as_str()),
+                                msg: option_error_message(code),
                             });
                         }
                         OptionOutcome::Intent { state, .. } => {
@@ -1050,8 +1125,8 @@ fn parse_option_error_code(value: &str) -> Option<OptionErrorCode> {
     })
 }
 
-pub fn option_error(code: OptionErrorCode) -> ApiError {
-    let (status, kind) = match code {
+fn option_error_status_and_kind(code: OptionErrorCode) -> (StatusCode, &'static str) {
+    match code {
         OptionErrorCode::UnknownContract | OptionErrorCode::ContractClosed => {
             (StatusCode::BAD_REQUEST, "options_unknown_contract")
         }
@@ -1095,8 +1170,20 @@ pub fn option_error(code: OptionErrorCode) -> ApiError {
         }
         OptionErrorCode::MarginTopUpRequired => (StatusCode::BAD_REQUEST, "options_margin_top_up"),
         _ => (StatusCode::BAD_REQUEST, "options_rejected"),
-    };
-    ApiError::new(status, kind, format!("options rejected: {}", code.as_str()))
+    }
+}
+
+fn option_error_message(code: OptionErrorCode) -> String {
+    let (_, kind) = option_error_status_and_kind(code);
+    // Include the stable error kind in the message too: Binance-style clients
+    // classify terminal-order responses by the message text (for example
+    // `options_unknown_order` after a fill races an amend/cancel).
+    format!("options rejected: {} ({kind})", code.as_str())
+}
+
+pub fn option_error(code: OptionErrorCode) -> ApiError {
+    let (status, kind) = option_error_status_and_kind(code);
+    ApiError::new(status, kind, option_error_message(code))
 }
 
 pub fn parse_side(value: &str) -> Result<OptionSide, ApiError> {
@@ -1434,6 +1521,11 @@ mod tests {
         assert_eq!("options_stale_risk", missing.kind);
         let unknown = option_error(OptionErrorCode::UnknownOrder);
         assert_eq!("options_unknown_order", unknown.kind);
+        assert!(
+            unknown.message.contains("options_unknown_order"),
+            "{}",
+            unknown.message
+        );
         let margin = option_error(OptionErrorCode::InsufficientCollateral);
         assert_eq!("options_insufficient_collateral", margin.kind);
     }

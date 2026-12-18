@@ -251,6 +251,15 @@ fn nats_manifests_run_a_three_pod_jetstream_cluster() {
 }
 
 #[test]
+fn quickstart_tdengine_reserves_bounded_host_memory() {
+    let text = include_str!("../deploy/quickstart/tdengine.yaml");
+    assert!(
+        text.contains("minReservedMemorySize     1024"),
+        "TDengine must not keep its 20%-of-host reserve on a small OrbStack VM"
+    );
+}
+
+#[test]
 fn quickstart_catalog_is_valid_and_renders() {
     let catalog = catalog();
     let report = validate_catalog(&catalog);
@@ -791,8 +800,12 @@ fn quickstart_option_pricer_uses_the_external_index_feed() {
         "the index feed must refresh a liveness heartbeat independently of external HTTP"
     );
     assert!(
-        feed.contains("timeoutSeconds: 3"),
+        feed.contains("timeoutSeconds: 5"),
         "probe timeouts must tolerate a CPU-throttled Python sidecar"
+    );
+    assert!(
+        feed.contains("subprocess.Popen") && feed.contains("--fetch-child"),
+        "external HTTP fetches must run in a killable child process"
     );
     assert!(
         feed.contains("write_market(args, contracts, last") && feed.contains("tsMs"),

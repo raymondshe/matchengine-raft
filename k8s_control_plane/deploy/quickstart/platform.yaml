@@ -58,16 +58,16 @@ spec:
   cell: quickstart
   environment: lab
   class: Dedicated
-  image: matchengine-raft:0.0.39
+  image: matchengine-raft:0.0.41
   replicas: 3
   httpWrites: false
   defaultProcessResources:
     requests:
       cpu: 25m
-      memory: 64Mi
+      memory: 128Mi
     limits:
       cpu: 250m
-      memory: 256Mi
+      memory: 512Mi
   network:
     httpBasePort: 21001
   packing:
@@ -152,16 +152,16 @@ spec:
   cell: quickstart
   environment: lab
   class: Dedicated
-  image: matchengine-raft:0.0.39
+  image: matchengine-raft:0.0.41
   replicas: 3
   httpWrites: false
   defaultProcessResources:
     requests:
       cpu: 25m
-      memory: 64Mi
+      memory: 128Mi
     limits:
       cpu: 250m
-      memory: 256Mi
+      memory: 512Mi
   network:
     httpBasePort: 21101
   packing:
@@ -1313,7 +1313,7 @@ spec:
   cell: quickstart
   environment: lab
   class: Packed
-  image: matchengine-raft:0.0.39
+  image: matchengine-raft:0.0.41
   replicas: 3
   # The catalog name follows <target>-<expiry-date>; the workload name stays
   # `quick-options` so the StatefulSet, Services and PVCs created for this
@@ -2041,24 +2041,29 @@ spec:
               path: /healthz
               port: monitor
             periodSeconds: 5
+            timeoutSeconds: 3
             failureThreshold: 24
           readinessProbe:
             httpGet:
               path: /healthz
               port: monitor
             periodSeconds: 5
+            timeoutSeconds: 3
+            failureThreshold: 6
           livenessProbe:
             httpGet:
               path: /healthz
               port: monitor
             periodSeconds: 10
+            timeoutSeconds: 5
+            failureThreshold: 6
           resources:
             requests:
-              cpu: 10m
-              memory: 32Mi
+              cpu: 50m
+              memory: 64Mi
             limits:
-              cpu: 250m
-              memory: 128Mi
+              cpu: "1"
+              memory: 256Mi
           securityContext:
             allowPrivilegeEscalation: false
             readOnlyRootFilesystem: true
@@ -2094,7 +2099,7 @@ metadata:
   namespace: match-quickstart
 spec:
   cell: quickstart
-  image: matchengine-marketdata:0.0.39
+  image: matchengine-marketdata:0.0.41
   history:
     url: http://tdengine.match-quickstart.svc.cluster.local:6041
     database: market_bars
@@ -2171,7 +2176,7 @@ metadata:
   namespace: match-quickstart
 spec:
   cell: quickstart
-  image: matchengine-ledger:0.0.39
+  image: matchengine-ledger:0.0.41
   release:
     wireVersion: 6
     snapshotVersion: 7
@@ -2209,7 +2214,7 @@ metadata:
   namespace: match-quickstart
 spec:
   cell: quickstart
-  image: matchengine-perp-ledger:0.0.39
+  image: matchengine-perp-ledger:0.0.41
   release:
     wireVersion: 8
     snapshotVersion: 8
@@ -2271,7 +2276,7 @@ metadata:
   namespace: match-quickstart
 spec:
   cell: quickstart
-  image: matchengine-options-ledger:0.0.39
+  image: matchengine-options-ledger:0.0.41
   replicas: 1
   storage:
     className: local-path
@@ -2475,7 +2480,7 @@ spec:
       memory: 96Mi
     limits:
       cpu: 500m
-      memory: 384Mi
+      memory: 2Gi
   paused: false
 ---
 # ---------------------------------------------------------------------------
@@ -2488,7 +2493,7 @@ metadata:
   namespace: match-quickstart
 spec:
   cell: quickstart
-  image: matchengine-order-system:0.0.39
+  image: matchengine-order-system:0.0.41
   port: 24300
   replicas: 1
   requireLedger: true
@@ -2566,7 +2571,7 @@ spec:
           type: RuntimeDefault
       containers:
         - name: terminal
-          image: matchengine-trading-terminal:0.0.39
+          image: matchengine-trading-terminal:0.0.41
           imagePullPolicy: IfNotPresent
           ports:
             - name: http
@@ -2665,7 +2670,7 @@ spec:
           type: RuntimeDefault
       containers:
         - name: mark
-          image: matchengine-perp-ledger:0.0.39
+          image: matchengine-perp-ledger:0.0.41
           imagePullPolicy: IfNotPresent
           command: ["/usr/local/bin/perp-mark"]
           args:
@@ -2768,7 +2773,7 @@ spec:
           type: RuntimeDefault
       containers:
         - name: funding
-          image: matchengine-perp-ledger:0.0.39
+          image: matchengine-perp-ledger:0.0.41
           imagePullPolicy: IfNotPresent
           command: ["/usr/local/bin/perp-funding"]
           args:
@@ -2836,7 +2841,7 @@ spec:
           type: RuntimeDefault
       containers:
         - name: liquidator
-          image: matchengine-perp-ledger:0.0.39
+          image: matchengine-perp-ledger:0.0.41
           imagePullPolicy: IfNotPresent
           command: ["/usr/local/bin/perp-liquidator"]
           args:
@@ -2899,6 +2904,8 @@ data:
     import json
     import math
     import os
+    import signal
+    import subprocess
     import sys
     import threading
     import time
@@ -3055,6 +3062,34 @@ data:
         raise RuntimeError(detail or "all sources timed out")
 
 
+    def fetch_underlying_isolated(timeout: float) -> Decimal:
+        # Run the network fetch in a child process: a slow DNS lookup or TLS
+        # handshake can hold the interpreter lock past the liveness window.
+        # The parent keeps its heartbeat thread responsive and kills the child
+        # at the wall-clock deadline.
+        deadline = timeout + 1.6
+        child = subprocess.Popen(
+            [sys.executable, os.path.abspath(__file__), "--fetch-child", str(timeout)],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+        )
+        try:
+            stdout, stderr = child.communicate(timeout=deadline)
+        except subprocess.TimeoutExpired:
+            child.kill()
+            child.communicate()
+            raise RuntimeError(f"underlying fetch exceeded {deadline:.1f}s")
+        if child.returncode != 0:
+            lines = (stderr or stdout or "").strip().splitlines()
+            detail = lines[-1] if lines else f"fetch exited {child.returncode}"
+            raise RuntimeError(detail)
+        try:
+            return Decimal(stdout.strip())
+        except InvalidOperation as error:
+            raise RuntimeError(f"invalid underlying price {stdout.strip()!r}") from error
+
+
     def normal_cdf(value: float) -> float:
         return 0.5 * (1.0 + math.erf(value / math.sqrt(2.0)))
 
@@ -3148,6 +3183,8 @@ data:
         parser.add_argument("--heartbeat", default="/tmp/feed-heartbeat")
         parser.add_argument("--heartbeat-interval", type=float, default=1.0)
         args = parser.parse_args()
+        signal.signal(signal.SIGTERM, lambda *_: sys.exit(0))
+        signal.signal(signal.SIGINT, lambda *_: sys.exit(0))
         os.makedirs(os.path.dirname(args.output) or ".", exist_ok=True)
         os.makedirs(os.path.dirname(args.quotes_output) or ".", exist_ok=True)
         os.makedirs(os.path.dirname(args.heartbeat) or ".", exist_ok=True)
@@ -3179,7 +3216,7 @@ data:
             except Exception:
                 pass
             try:
-                price = fetch_underlying(args.timeout)
+                price = fetch_underlying_isolated(args.timeout)
             except Exception as error:
                 now = time.monotonic()
                 if not failing or now - last_failure_log >= 30.0:
@@ -3213,6 +3250,14 @@ data:
 
 
     if __name__ == "__main__":
+        if len(sys.argv) >= 2 and sys.argv[1] == "--fetch-child":
+            timeout = float(sys.argv[2]) if len(sys.argv) > 2 else 4.0
+            try:
+                print(fetch_underlying(timeout))
+            except Exception as error:  # noqa: BLE001 - report to the parent
+                print(str(error), file=sys.stderr)
+                sys.exit(1)
+            sys.exit(0)
         main()
 ---
 apiVersion: apps/v1
@@ -3248,7 +3293,7 @@ spec:
           type: RuntimeDefault
       containers:
         - name: pricer
-          image: matchengine-options-ledger:0.0.39
+          image: matchengine-options-ledger:0.0.41
           imagePullPolicy: IfNotPresent
           command: ["/usr/local/bin/options-pricer"]
           args:
@@ -3341,7 +3386,7 @@ spec:
               cpu: 5m
               memory: 32Mi
             limits:
-              cpu: 50m
+              cpu: 100m
               memory: 128Mi
           securityContext:
             allowPrivilegeEscalation: false
@@ -3356,7 +3401,7 @@ spec:
                 - "import os,sys,time; p='/tmp/feed-heartbeat'; sys.exit(0 if os.path.exists(p) and time.time()-os.path.getmtime(p) < 15 else 1)"
             initialDelaySeconds: 5
             periodSeconds: 15
-            timeoutSeconds: 3
+            timeoutSeconds: 5
             failureThreshold: 4
           volumeMounts:
             - name: index-feed
@@ -3430,7 +3475,7 @@ spec:
           type: RuntimeDefault
       containers:
         - name: seed
-          image: matchengine-ledger:0.0.39
+          image: matchengine-ledger:0.0.41
           imagePullPolicy: IfNotPresent
           command: ["/bin/sh", "-c"]
           args:

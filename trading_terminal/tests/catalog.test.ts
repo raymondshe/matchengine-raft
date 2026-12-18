@@ -81,6 +81,36 @@ test("options exchangeInfo keeps the contract, feed and lifecycle terms", () => 
   assert.equal(target?.group, "QQQ-261225");
 });
 
+test("options exchangeInfo preserves tradingStatus and lifecycle timestamps", () => {
+  const target = optionsTarget({
+    symbol: "QQQ-261217-585-C",
+    targetId: "qqq-261217-585-c",
+    side: "CALL",
+    strikePrice: "585",
+    expiryDate: 1797627600000,
+    lastTradeTs: 1797627600000,
+    settlementTs: 1797627660000,
+    cutoffTime: 1797627300000,
+    contractId: 685217280,
+    optionsTarget: 685217280,
+    pricer: true,
+    underlyingCode: "QQQ",
+    phase: "ready",
+    status: "PENDING",
+    tradingStatus: "HALTED",
+    chainRevision: 47,
+    group: "QQQ-261217",
+    marketDataSymbol: "qqq-261217-585-c",
+  });
+  assert.ok(target);
+  assert.equal(target?.tradingStatus, "HALTED");
+  assert.equal(target?.status, "PENDING");
+  assert.equal(target?.lastTradeTs, 1797627600000);
+  assert.equal(target?.settlementTs, 1797627660000);
+  assert.equal(target?.cutoffTime, 1797627300000);
+  assert.equal(target?.phase, "ready");
+});
+
 test("an option without contract terms is not a tradeable target", () => {
   assert.equal(
     optionsTarget({

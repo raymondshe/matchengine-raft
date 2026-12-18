@@ -22,6 +22,11 @@ import {
   formatSymbolQuantity,
   type SymbolDisplay,
 } from "../../lib/symbolFormat";
+import {
+  chainRowAllowsNewRisk,
+  chainRowLifecycle,
+  optionExpiryBadgeLabel,
+} from "../../lib/historicalOptions";
 
 interface Props {
   rows: OptionChainRow[];
@@ -37,6 +42,8 @@ interface Props {
   positions: Map<number, string>;
   /** Contract price/quantity precision for strikes and premiums. */
   display: SymbolDisplay;
+  /** Clock used to resolve lifecycle cutoffs/expiry status. */
+  now: number;
   onSelect: (row: OptionChainRow, side: OptionSide, price?: string) => void;
   onReveal: () => void;
 }
@@ -77,6 +84,7 @@ export function OptionsChain({
   side,
   positions,
   display,
+  now,
   onSelect,
   onReveal,
 }: Props) {
@@ -312,13 +320,19 @@ export function OptionsChain({
                 const selected =
                   call?.contract === selectedContract || put?.contract === selectedContract;
                 const row = call ?? put;
+                const rowLifecycle = row ? chainRowLifecycle(row, now) : null;
+                const rowTradable = row ? chainRowAllowsNewRisk(row, now) : false;
+                const callTradable = call ? chainRowAllowsNewRisk(call, now) : false;
+                const putTradable = put ? chainRowAllowsNewRisk(put, now) : false;
                 return (
                   <tr
                     key={`${entry.expiryTs}:${entry.strike}`}
-                    className={`${isAtm ? "atm" : ""} ${selected ? "selected" : ""}`}
+                    className={`${isAtm ? "atm" : ""} ${selected ? "selected" : ""} ${row && !rowTradable ? "non-trading" : ""}`.trim()}
                     tabIndex={0}
                     aria-selected={selected}
                     aria-rowindex={start + index + 1}
+                    data-trading-status={row?.tradingStatus ?? undefined}
+                    data-row-lifecycle={rowLifecycle ?? undefined}
                     onClick={() => row && onSelect(row, side, row.mark)}
                     onKeyDown={(event) => {
                       if (!row) return;
@@ -341,9 +355,9 @@ export function OptionsChain({
                     <td className="num muted">{call ? greek(call.greeks.delta) : "—"}</td>
                     {call ? (
                       <>
-                        <PriceCell row={call} kind="ask" onSelect={onSelect} display={display} />
-                        <PriceCell row={call} kind="mark" onSelect={onSelect} display={display} />
-                        <PriceCell row={call} kind="bid" onSelect={onSelect} display={display} />
+                        <PriceCell row={call} kind="ask" tradable={callTradable} onSelect={onSelect} display={display} />
+                        <PriceCell row={call} kind="mark" tradable={callTradable} onSelect={onSelect} display={display} />
+                        <PriceCell row={call} kind="bid" tradable={callTradable} onSelect={onSelect} display={display} />
                       </>
                     ) : (
                       <EmptyCells count={3} />
@@ -355,13 +369,18 @@ export function OptionsChain({
                         <span className="strike-expiry">{expiryTabLabel(entry.expiryTs)}</span>
                       ) : null}
                       {isAtm ? <span className="atm-badge">ATM</span> : null}
+                      {row && !rowTradable && rowLifecycle ? (
+                        <span className="halted-badge" data-row-halted="true">
+                          {optionExpiryBadgeLabel(rowLifecycle)}
+                        </span>
+                      ) : null}
                     </td>
                     <td className="num mono pos-cell">{positionText(put ? positions.get(put.contract) : undefined, display)}</td>
                     {put ? (
                       <>
-                        <PriceCell row={put} kind="bid" onSelect={onSelect} display={display} />
-                        <PriceCell row={put} kind="mark" onSelect={onSelect} display={display} />
-                        <PriceCell row={put} kind="ask" onSelect={onSelect} display={display} />
+                        <PriceCell row={put} kind="bid" tradable={putTradable} onSelect={onSelect} display={display} />
+                        <PriceCell row={put} kind="mark" tradable={putTradable} onSelect={onSelect} display={display} />
+                        <PriceCell row={put} kind="ask" tradable={putTradable} onSelect={onSelect} display={display} />
                       </>
                     ) : (
                       <EmptyCells count={3} />
@@ -417,11 +436,13 @@ function EmptyCells({ count }: { count: number }) {
 function PriceCell({
   row,
   kind,
+  tradable,
   display,
   onSelect,
 }: {
   row: OptionChainRow;
   kind: "bid" | "mark" | "ask";
+  tradable: boolean;
   display: SymbolDisplay;
   onSelect: (row: OptionChainRow, side: OptionSide, price?: string) => void;
 }) {
@@ -434,7 +455,7 @@ function PriceCell({
         : Number(price) > 0
           ? row.iv
           : null;
-  const clickable = kind !== "mark" && Number(price) > 0;
+  const clickable = tradable && kind !== "mark" && Number(price) > 0;
   const side: OptionSide = kind === "ask" ? "Buy" : "Sell";
   return (
     <td
