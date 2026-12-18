@@ -4,6 +4,7 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 
 import {
+  DepthBook,
   bookBadgeLabel,
   bookEmptyMessage,
   isBookTickerFrame,
@@ -66,4 +67,23 @@ test("book badge and empty copy separate waiting depth from an empty book", () =
   const stale: BookView = { ...snapshotEmpty, stale: true };
   assert.equal(bookBadgeLabel(stale, bbo), "stale");
   assert.match(bookEmptyMessage(stale, bbo), /Depth is stale/);
+});
+
+test("the depth view supports twenty levels per side (best price first)", () => {
+  const book = new DepthBook();
+  const bids = Array.from({ length: 25 }, (_, index) => [String(100 - index), "1"]);
+  const asks = Array.from({ length: 25 }, (_, index) => [String(101 + index), "2"]);
+  book.applySnapshot({
+    e: "depthSnapshot",
+    lastUpdateId: 1,
+    bids,
+    asks,
+  } as never);
+  const view = book.view(20);
+  assert.equal(view.bids.length, 20);
+  assert.equal(view.asks.length, 20);
+  assert.deepEqual(view.bids[0], ["100", "1"]);
+  assert.deepEqual(view.bids[19], ["81", "1"]);
+  assert.deepEqual(view.asks[0], ["101", "2"]);
+  assert.deepEqual(view.asks[19], ["120", "2"]);
 });

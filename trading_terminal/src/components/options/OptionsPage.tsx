@@ -15,9 +15,17 @@ import { useOptionsPortfolio } from "../../hooks/useOptionsPortfolio";
 import { useOptionsPrivateStream } from "../../hooks/useOptionsPrivateStream";
 import { useNotifications } from "../../hooks/useNotifications";
 import { useLiveTab } from "../../hooks/useLiveTab";
+import { useMediaQuery } from "../../hooks/useMediaQuery";
 import { useUnderlyingSamples } from "../../hooks/useUnderlyingSamples";
 import { getAssets } from "../../lib/desk";
 import { humanizeDeskError } from "../../lib/deskErrors";
+import {
+  OPTIONS_MAX_STRIKE_KEY,
+  OPTIONS_MIN_STRIKE_KEY,
+  OPTIONS_WINDOW_KEY,
+  readStorage,
+  writeStorage,
+} from "../../lib/persistence";
 import {
   cancelOptionOrder,
   fetchOptionOrderHistoryPage,
@@ -43,7 +51,10 @@ import {
 import { ivLabel, orderStateLabel } from "../../lib/optionFormat";
 import {
   deepLinkedOptionRow,
+  firstPositivePrice,
+  nearestOptionRow,
   optionCloseSeed,
+  optionSeedPrice,
   optionSelectionBlocked,
   parseOptionDeepLink,
 } from "../../lib/optionTicket";
@@ -52,7 +63,11 @@ import {
   listedOptionTarget,
   riskPhaseAllowed,
 } from "../../lib/optionLifecycle";
-import { chainDegradedCopy } from "../../lib/optionsChain";
+import {
+  chainDegradedCopy,
+  filterOptionChainStrikes,
+  groupOptionChainStrikes,
+} from "../../lib/optionsChain";
 import {
   historicalOptionContract,
   historicalOptionContracts,
@@ -87,20 +102,6 @@ interface Props {
 
 type Workspace = "chain" | "chart" | "strategy";
 
-function useMediaQuery(query: string): boolean {
-  const [matches, setMatches] = useState(
-    () => typeof window !== "undefined" && window.matchMedia(query).matches,
-  );
-  useEffect(() => {
-    const media = window.matchMedia(query);
-    const update = () => setMatches(media.matches);
-    update();
-    media.addEventListener("change", update);
-    return () => media.removeEventListener("change", update);
-  }, [query]);
-  return matches;
-}
-
 function optionsOf(targets: DeskTarget[]): DeskTarget[] {
   return targets.filter((target) => target.product === "options");
 }
@@ -123,28 +124,6 @@ function medianStrike(rows: OptionChainRow[]): number {
     .sort((a, b) => a - b);
   if (strikes.length === 0) return 0;
   return strikes[Math.floor(strikes.length / 2)];
-}
-
-function nearestRow(
-  rows: OptionChainRow[],
-  expiry: number | "all",
-  index: number,
-): OptionChainRow | null {
-  const scoped = expiry === "all" ? rows : rows.filter((row) => row.expiryTs === expiry);
-  const calls = scoped.filter((row) => row.option_side === "CALL");
-  const choices = calls.length > 0 ? calls : scoped;
-  if (choices.length === 0) return null;
-  const target = index > 0 ? index : medianStrike(scoped);
-  let best = choices[0];
-  let distance = Number.POSITIVE_INFINITY;
-  for (const row of choices) {
-    const next = Math.abs(Number(row.strike) - target);
-    if (next < distance) {
-      distance = next;
-      best = row;
-    }
-  }
-  return best;
 }
 
 function atmIv(rows: OptionChainRow[], expiry: number | "all", index: number): string | null {
@@ -319,6 +298,13 @@ export function OptionsPage({ targets, ready, catalogError = null, userId, debug
   const streamMark = useOptionUnderlyingMark(source);
   const liveMark = streamMark?.status === "connected" ? streamMark : null;
   const sourceMark = useOptionMark(liveMark || !bootReady ? null : source);
+  const underlyingMarkNum = useMemo(() => {
+    for (const raw of [liveMark?.underlyingPrice, sourceMark?.underlyingPrice]) {
+      const value = Number(raw ?? 0);
+      if (Number.isFinite(value) && value > 0) return value;
+    }
+    return 0;
+  }, [liveMark, sourceMark]);
 
   useEffect(() => {
     if (expiry === "all") return;
@@ -328,15 +314,25 @@ export function OptionsPage({ targets, ready, catalogError = null, userId, debug
   }, [expiry, expiries, nearestExpiry]);
 
   const [windowSize, setWindowSize] = useState(() => {
-    const raw = localStorage.getItem("matchengine-options-window");
+    const raw = readStorage(OPTIONS_WINDOW_KEY);
     const stored = raw === null ? Number.NaN : Number(raw);
     return Number.isFinite(stored) && stored >= 0 ? stored : 10;
   });
   useEffect(() => {
-    localStorage.setItem("matchengine-options-window", String(windowSize));
+    writeStorage(OPTIONS_WINDOW_KEY, String(windowSize));
   }, [windowSize]);
-  const [minStrike, setMinStrike] = useState("");
-  const [maxStrike, setMaxStrike] = useState("");
+  const [minStrike, setMinStrike] = useState(
+    () => readStorage(OPTIONS_MIN_STRIKE_KEY) ?? "",
+  );
+  const [maxStrike, setMaxStrike] = useState(
+    () => readStorage(OPTIONS_MAX_STRIKE_KEY) ?? "",
+  );
+  useEffect(() => {
+    writeStorage(OPTIONS_MIN_STRIKE_KEY, minStrike);
+  }, [minStrike]);
+  useEffect(() => {
+    writeStorage(OPTIONS_MAX_STRIKE_KEY, maxStrike);
+  }, [maxStrike]);
 
   const urlContract = useRef<number | null>(deepLink.contract);
   const [selection, setSelection] = useState<{
@@ -380,6 +376,15 @@ export function OptionsPage({ targets, ready, catalogError = null, userId, debug
     );
   }, [targetsForUnderlying, deepLink.contract, deepLink.expiry]);
   const selectedContract = selection?.contract;
+  // First paint waits for a real underlying mark instead of centering on the
+  // median-strike display fallback. Explicit deep links and user row clicks
+  // still resolve immediately.
+  const awaitingUnderlyingMark =
+    selection === null &&
+    !userCleared &&
+    activeChainRows.length > 0 &&
+    underlyingMarkNum <= 0 &&
+    urlContract.current === null;
   const selectedTarget = useMemo(() => {
     // Resolve strictly by contract id for an explicit selection. Never fall
     // back to the source/ATM target when a historical or unknown contract is
@@ -392,14 +397,15 @@ export function OptionsPage({ targets, ready, catalogError = null, userId, debug
         ) ?? null
       );
     }
-    if (userCleared) return null;
-    return deepLinkTarget ?? source;
+    if (userCleared || awaitingUnderlyingMark) return null;
+    return selection === null ? deepLinkTarget : null;
   }, [
     selectedContract,
     userCleared,
+    awaitingUnderlyingMark,
+    selection,
     deepLinkTarget,
     targetsForUnderlying,
-    source,
   ]);
 
   // The selected BFF target carries the LiveContract phase/revision. A
@@ -473,26 +479,43 @@ export function OptionsPage({ targets, ready, catalogError = null, userId, debug
     () => targets.find((target) => target.product === "spot") ?? null,
     [targets],
   );
+  const spotTargetId = spotTarget?.id ?? null;
   const [spotUsdFree, setSpotUsdFree] = useState<string | null>(null);
+  const spotRequest = useRef(0);
+  const spotFetchedAt = useRef(0);
+  // The Add margin panel reads spot USD on demand (open/deposit switch,
+  // transfer completion, manual refresh) instead of polling `/api/v1/assets`
+  // every 5 s while the options page sits idle.
+  const refreshSpotUsd = useCallback(() => {
+    if (!spotTargetId || !live) return;
+    const request = ++spotRequest.current;
+    spotFetchedAt.current = Date.now();
+    void getAssets(spotTargetId, userId)
+      .then((assets) => {
+        if (request !== spotRequest.current) return;
+        const usd = assets.balances.find((balance) => balance.asset === "USD");
+        setSpotUsdFree(usd?.free ?? "0");
+      })
+      .catch(() => undefined);
+  }, [live, spotTargetId, userId]);
   useEffect(() => {
-    if (!spotTarget || !live) return;
-    let cancelled = false;
-    const load = () => {
-      void getAssets(spotTarget.id, userId)
-        .then((assets) => {
-          if (cancelled) return;
-          const usd = assets.balances.find((balance) => balance.asset === "USD");
-          setSpotUsdFree(usd?.free ?? "0");
-        })
-        .catch(() => undefined);
+    if (!spotTargetId || !live) {
+      setSpotUsdFree(null);
+      return;
+    }
+    setSpotUsdFree(null);
+    refreshSpotUsd();
+    const onVisible = () => {
+      if (!document.hidden && Date.now() - spotFetchedAt.current > 15_000) {
+        refreshSpotUsd();
+      }
     };
-    load();
-    const timer = setInterval(load, 5_000);
+    document.addEventListener("visibilitychange", onVisible);
     return () => {
-      cancelled = true;
-      clearInterval(timer);
+      document.removeEventListener("visibilitychange", onVisible);
+      spotRequest.current += 1;
     };
-  }, [spotTarget, userId, live]);
+  }, [spotTargetId, userId, live, refreshSpotUsd]);
   const contractDisplay = useMemo(
     () => displayForOptionContract(selectedContractSpec),
     [selectedContractSpec],
@@ -677,10 +700,6 @@ export function OptionsPage({ targets, ready, catalogError = null, userId, debug
     userId,
   ]);
 
-  const underlyingMarkNum = useMemo(() => {
-    const markPrice = Number(liveMark?.underlyingPrice ?? sourceMark?.underlyingPrice ?? 0);
-    return Number.isFinite(markPrice) && markPrice > 0 ? markPrice : 0;
-  }, [liveMark, sourceMark]);
   // The chain still needs an ATM anchor when the cell has no pricer/checkpoint;
   // the median strike is a display fallback only and is never shown as the
   // underlying index.
@@ -713,17 +732,57 @@ export function OptionsPage({ targets, ready, catalogError = null, userId, debug
     liveMark?.tsMs ?? (sourceMark?.underlyingTsMs || sourceMark?.tsMs),
   );
 
-  // First paint selects the URL contract when present, otherwise the nearest
-  // ATM call. A selected contract that still exists on another expiry tab
-  // falls back to the new expiry's nearest row; a selection whose contract is
-  // no longer in the live chain is kept blocked instead of being retargeted.
+  // First paint selects the URL contract when present. Otherwise wait for the
+  // live underlying mark before choosing the nearest ATM call so the default
+  // contract is not seeded off-ATM from the median-strike display fallback. A
+  // selected contract that still exists on another expiry tab falls back to
+  // the new expiry's nearest row; a selection whose contract is no longer in
+  // the live chain is kept blocked instead of being retargeted.
   useEffect(() => {
     if (activeChainRows.length === 0) return;
     if (userCleared) return;
-    let fromUrl: OptionChainRow | null = null;
+    const selectRow = (row: OptionChainRow, fromUrl: boolean) => {
+      if (fromUrl) {
+        // A deep link names the contract the user came to see. Deep-ITM strikes
+        // sit outside the default ±N ATM window, so widen this one view instead
+        // of landing on a "hidden by the current filters" banner. If persisted
+        // filters already include the contract, keep them across reloads.
+        const visible = filterOptionChainStrikes(
+          groupOptionChainStrikes(activeChainRows, activeExpiry),
+          {
+            window: windowSize,
+            minStrike,
+            maxStrike,
+            underlyingPrice: underlyingPriceNum > 0 ? underlyingPriceNum : null,
+          },
+        );
+        const hidden = !visible.some(
+          (entry) =>
+            entry.expiryTs === row.expiryTs && entry.value === Number(row.strike),
+        );
+        if (hidden) {
+          setWindowSize(0);
+          setMinStrike("");
+          setMaxStrike("");
+        }
+      }
+      if (fromUrl && activeExpiry !== "all" && row.expiryTs !== activeExpiry) {
+        setExpiry(row.expiryTs);
+      }
+      const side: OptionSide = "Buy";
+      const tradable = optionRowTradable(row);
+      const price = tradable ? optionSeedPrice(row, side) : "";
+      setSelection({ contract: row.contract, side, price });
+      seedCounter.current += 1;
+      if (tradable) {
+        setSeed({ side, price, nonce: seedCounter.current, syncPrice: true });
+      } else {
+        setSeed(null);
+      }
+    };
     if (selection === null) {
       const urlId = urlContract.current;
-      fromUrl = deepLinkedOptionRow(activeChainRows, urlId, deepLink.expiry);
+      const fromUrl = deepLinkedOptionRow(activeChainRows, urlId, deepLink.expiry);
       urlContract.current = null;
       if (
         urlId !== null &&
@@ -734,52 +793,41 @@ export function OptionsPage({ targets, ready, catalogError = null, userId, debug
         // as the blocked selection rather than silently selecting a different
         // instrument.
         setSelection({ contract: urlId, side: "Buy", price: "" });
+        setSeed(null);
         return;
       }
-    } else if (selectedRow === null) {
-      if (
-        optionSelectionBlocked(
-          activeChainRows,
-          selection.contract,
-          selectedRow !== null,
-        )
-      ) {
+      if (fromUrl) {
+        selectRow(fromUrl, true);
         return;
       }
-    } else {
+      if (underlyingMarkNum <= 0) return;
+      const row = nearestOptionRow(activeChainRows, activeExpiry, underlyingMarkNum);
+      if (row) selectRow(row, false);
       return;
     }
-    const row =
-      fromUrl ?? nearestRow(activeChainRows, activeExpiry, underlyingPriceNum);
-    if (!row) return;
-    if (fromUrl) {
-      // A deep link names the contract the user came to see. Deep-ITM strikes
-      // sit outside the default ±N ATM window, so widen this one view instead
-      // of landing on a "hidden by the current filters" banner.
-      setWindowSize(0);
-      setMinStrike("");
-      setMaxStrike("");
+    if (selectedRow !== null) return;
+    if (
+      optionSelectionBlocked(
+        activeChainRows,
+        selection.contract,
+        selectedRow !== null,
+      )
+    ) {
+      return;
     }
-    if (fromUrl && activeExpiry !== "all" && row.expiryTs !== activeExpiry) {
-      setExpiry(row.expiryTs);
-    }
-    const side: OptionSide = "Buy";
-    const tradable = optionRowTradable(row);
-    const price = tradable
-      ? Number(row.ask) > 0
-        ? row.ask
-        : row.mark
-      : "";
-    setSelection({ contract: row.contract, side, price });
-    seedCounter.current += 1;
-    if (tradable) setSeed({ side, price, nonce: seedCounter.current });
-    else setSeed(null);
+    if (underlyingMarkNum <= 0) return;
+    const row = nearestOptionRow(activeChainRows, activeExpiry, underlyingMarkNum);
+    if (row) selectRow(row, false);
   }, [
     activeChainRows,
     selectedRow,
     selection,
     activeExpiry,
+    underlyingMarkNum,
     underlyingPriceNum,
+    windowSize,
+    minStrike,
+    maxStrike,
     deepLink.expiry,
     userCleared,
     optionRowTradable,
@@ -830,11 +878,17 @@ export function OptionsPage({ targets, ready, catalogError = null, userId, debug
         revealTicket();
         return;
       }
-      const nextPrice = price || (Number(row.mark) > 0 ? row.mark : row.last);
+      const explicitPrice = firstPositivePrice(price);
+      const nextPrice = explicitPrice || optionSeedPrice(row, side);
       setUserCleared(false);
       setSelection({ contract: row.contract, side, price: nextPrice });
       seedCounter.current += 1;
-      setSeed({ side, price: nextPrice, nonce: seedCounter.current });
+      setSeed({
+        side,
+        price: nextPrice,
+        nonce: seedCounter.current,
+        syncPrice: !explicitPrice,
+      });
       revealTicket();
     },
     [optionRowTradable, revealTicket],
@@ -852,16 +906,19 @@ export function OptionsPage({ targets, ready, catalogError = null, userId, debug
           (entry) => entry.options_contract === contract,
         );
         if (!chainRow || !target) return;
+        const side = selection?.side ?? "Buy";
         setUserCleared(false);
         setSelection({
           contract,
-          side: selection?.side ?? "Buy",
-          price:
-            chainRow?.mark ??
-            row.mark ??
-            row.view.mark?.mark ??
-            "",
+          side,
+          price: firstPositivePrice(
+            chainRow.mark,
+            row.mark,
+            row.view.mark?.mark,
+            optionSeedPrice(chainRow, side),
+          ),
         });
+        setSeed(null);
       }
       marginCounter.current += 1;
       setMarginSeed({ nonce: marginCounter.current });
@@ -1208,8 +1265,9 @@ export function OptionsPage({ targets, ready, catalogError = null, userId, debug
       setSelection({
         contract,
         side: size >= 0 ? "Sell" : "Buy",
-        price: row.mark ?? "",
+        price: firstPositivePrice(row.mark, row.view.mark?.mark),
       });
+      setSeed(null);
       revealTicket();
     },
     [activeChainRows, activeExpiry, revealTicket, select],
@@ -1236,7 +1294,7 @@ export function OptionsPage({ targets, ready, catalogError = null, userId, debug
       setUserCleared(false);
       setSelection({ contract, side: seed.side, price: seed.price });
       seedCounter.current += 1;
-      setSeed({ ...seed, nonce: seedCounter.current });
+      setSeed({ ...seed, syncPrice: false, nonce: seedCounter.current });
       revealTicket();
     },
     [activeChainRows, activeExpiry, revealTicket],
@@ -1254,7 +1312,10 @@ export function OptionsPage({ targets, ready, catalogError = null, userId, debug
     : sourceMark
       ? (sourceMark.healthy || !source?.options_pricer) &&
         (markAge === null || markAge < 5000)
-      : activeChainRows.length > 0;
+      : !source?.options_pricer && activeChainRows.length > 0;
+  const ticketResetKey = `${effectiveUnderlying ?? ""}|${activeExpiry}|${
+    selectedContract ?? "none"
+  }|${userCleared ? "cleared" : "active"}`;
 
   // The ticket only needs the user account/margin; both are ledger-wide. The
   // contract-specific mark/risk come from the public stream and the chain row.
@@ -1308,6 +1369,7 @@ export function OptionsPage({ targets, ready, catalogError = null, userId, debug
 
   return (
     <div className="options-page" id="terminal-main" role="main">
+      <div className="options-scroll">
       <OptionsHeader
         underlying={effectiveUnderlying ?? "OPTIONS"}
         quoteAsset={selectedContractSpec?.quoteAsset ?? "USD"}
@@ -1523,10 +1585,14 @@ export function OptionsPage({ targets, ready, catalogError = null, userId, debug
           row={userCleared ? null : liveRow}
           state={ticketState}
           orders={relevantOrders}
+          transfers={overview?.transfers ?? []}
           mark={selectedFallbackMark}
+          markStale={!markHealthy}
           userId={userId}
           seed={seed}
           marginSeed={marginSeed}
+          resetKey={ticketResetKey}
+          waitingForMark={awaitingUnderlyingMark}
           sheetOpen={sheetOpen}
           now={now}
           onSheetClose={() => setSheetOpen(false)}
@@ -1534,17 +1600,10 @@ export function OptionsPage({ targets, ready, catalogError = null, userId, debug
           spotBalance={spotUsdFree}
           onPlaced={refreshAll}
           onMarginDone={refreshAll}
+          onRefreshSpot={refreshSpotUsd}
           blockedNotice={blockedNotice}
         />
       </div>
-      {isMobile && sheetOpen ? (
-        <div className="options-sheet-backdrop" onClick={() => setSheetOpen(false)} />
-      ) : null}
-      {isMobile && !sheetOpen ? (
-        <button type="button" className="options-sheet-trigger" onClick={() => setSheetOpen(true)}>
-          Trade
-        </button>
-      ) : null}
       <div className="options-foot muted small">
         <span>
           {activeChainRows.length} contract{activeChainRows.length === 1 ? "" : "s"}
@@ -1563,6 +1622,25 @@ export function OptionsPage({ targets, ready, catalogError = null, userId, debug
           {underlyingMarkNum > 0 ? underlyingMarkNum.toLocaleString("en-US", { maximumFractionDigits: 2 }) : "—"}
         </span>
       </div>
+      </div>
+      {isMobile && sheetOpen ? (
+        <div className="options-sheet-backdrop" onClick={() => setSheetOpen(false)} />
+      ) : null}
+      {isMobile && !sheetOpen ? (
+        <div className="options-mobile-bar">
+          <span className="options-mobile-symbol mono">
+            {liveRow?.symbol ?? selectedContractSpec?.symbol ?? "Options"}
+          </span>
+          <button
+            type="button"
+            className="options-sheet-trigger"
+            onClick={() => setSheetOpen(true)}
+            aria-label="Open trade ticket"
+          >
+            Trade
+          </button>
+        </div>
+      ) : null}
     </div>
   );
 }

@@ -19,6 +19,7 @@ import {
   type OptionStateView,
   type OptionMark,
   type OptionOrderView,
+  type OptionTransfer,
 } from "../../lib/options";
 import type { DeskTarget } from "../../lib/types";
 import { useNotifications } from "../../hooks/useNotifications";
@@ -57,12 +58,17 @@ import {
 import {
   formatQuoteAge,
   placeWithStaleRiskRetry,
-  QUOTE_REFRESH_MS,
   QUOTE_STALE_AGE_MS,
   quoteAgeMs,
   STALE_RISK_RETRIED_COPY,
 } from "../../lib/optionQuote";
-import { snapToTick } from "../../lib/optionTicket";
+import {
+  firstPositivePrice,
+  optionSeedPrice,
+  reduceOnlyPositionState,
+  resolveMarkStale,
+  snapToTick,
+} from "../../lib/optionTicket";
 import { PayoffChart } from "./PayoffChart";
 
 export interface TicketSeed {
@@ -71,6 +77,8 @@ export interface TicketSeed {
   nonce: number;
   volume?: string;
   reduceOnly?: boolean;
+  /** Keep following live ask/mark updates until the user edits the price. */
+  syncPrice?: boolean;
 }
 
 interface Props {
@@ -79,10 +87,18 @@ interface Props {
   row: OptionChainRow | null;
   state: OptionStateView | null;
   orders?: OptionOrderView[];
+  /** Live ledger transfers from the options private overview. */
+  transfers?: OptionTransfer[];
   mark: OptionMark | null;
+  /** Header-derived mark freshness; keeps ticket/header staleness consistent. */
+  markStale?: boolean;
   userId: number;
   seed: TicketSeed | null;
   marginSeed?: { nonce: number } | null;
+  /** Clear stale result/seed banners when contract/expiry context changes. */
+  resetKey?: string;
+  /** Initial ATM selection is waiting for the live underlying mark. */
+  waitingForMark?: boolean;
   sheetOpen?: boolean;
   /** Clock used to resolve lifecycle cutoffs/expiry status. */
   now?: number;
@@ -91,6 +107,8 @@ interface Props {
   spotBalance?: string | null;
   onPlaced: () => void;
   onMarginDone?: () => void;
+  /** On-demand refresh of the spot USD balance used by the margin panel. */
+  onRefreshSpot?: () => void;
   /** Shown when an explicit selection no longer maps to a listed target. */
   blockedNotice?: string | null;
 }
@@ -107,10 +125,14 @@ export function OptionTicket({
   row,
   state,
   orders = [],
+  transfers = [],
   mark,
+  markStale,
   userId,
   seed,
   marginSeed,
+  resetKey,
+  waitingForMark = false,
   sheetOpen,
   now = Date.now(),
   onSheetClose,
@@ -118,11 +140,18 @@ export function OptionTicket({
   spotBalance = null,
   onPlaced,
   onMarginDone,
+  onRefreshSpot,
   blockedNotice = null,
 }: Props) {
   const { notify } = useNotifications();
   const [side, setSide] = useState<OptionSide>("Buy");
   const [price, setPrice] = useState("");
+  const [priceTouched, setPriceTouched] = useState(false);
+  const priceTouchedRef = useRef(false);
+  const markPriceTouched = (touched: boolean) => {
+    priceTouchedRef.current = touched;
+    setPriceTouched(touched);
+  };
   const [volume, setVolume] = useState("1");
   const [tif, setTif] = useState<(typeof SETTLE_TIF)[number]>("GTC");
   const [postOnly, setPostOnly] = useState(false);
@@ -134,6 +163,7 @@ export function OptionTicket({
   const [quoteNow, setQuoteNow] = useState(() => Date.now());
   const [quoteError, setQuoteError] = useState<string | null>(null);
   const [quoting, setQuoting] = useState(false);
+  const [quoteNonce, setQuoteNonce] = useState(0);
   const [submitting, setSubmitting] = useState(false);
   const [result, setResult] = useState<{
     ok: boolean;
@@ -146,6 +176,11 @@ export function OptionTicket({
   const lastContract = useRef<number | null>(null);
   const lastSeed = useRef<number | null>(null);
   const quoteGeneration = useRef(0);
+  // Identifies the inputs that produced the current on-screen quote. A live
+  // ask/bid seed may keep following the market while priceTouched is false;
+  // passive ticks keep the existing quote instead of re-quoting every tick.
+  // Submit compares this metadata and re-quotes proactively if the price moved.
+  const quoteMeta = useRef<{ key: string; nonce: number; price: string } | null>(null);
 
   const right = contract?.right ?? (row?.option_side === "PUT" ? "put" : "call");
   const display = displayForOptionContract(contract);
@@ -156,7 +191,7 @@ export function OptionTicket({
     "options contract";
   const multiplier = Number(contract?.multiplier ?? 100);
   const markTs = mark?.underlyingTsMs || mark?.tsMs || row?.tsMs || 0;
-  const stale = markTs > 0 && Date.now() - markTs > 5000;
+  const stale = resolveMarkStale(markStale, markTs, now);
   const account = state?.account ?? null;
   const risk = state?.margin ?? null;
   const available = Number(account?.available ?? 0);
@@ -235,19 +270,34 @@ export function OptionTicket({
   const priceTick = contract?.priceTick;
   const snappedPrice = snapToTick(price, priceTick);
 
-  // A contract change seeds the price from the mark; a chain click passes the
-  // clicked bid/ask, and the nonce lets the same price re-seed the ticket.
+  // Clear stale order-result / close-seed copy when the ticket moves to a
+  // different contract, expiry or underlying (even if the contract id stays).
+  useEffect(() => {
+    setResult(null);
+    setSeedNote(null);
+  }, [resetKey]);
+
+  // A contract change seeds the price from a positive live row/seed; a chain
+  // click passes the clicked bid/ask, and the nonce lets the same price re-seed
+  // the ticket. Invalid `<= 0` seeds stay unset instead of rendering `0`.
   useEffect(() => {
     if (!contract) return;
     if (lastContract.current !== contract.contractId) {
       lastContract.current = contract.contractId;
-      setSide(seed?.side ?? "Buy");
+      const seedSide = seed?.side ?? "Buy";
+      const sync = seed?.syncPrice === true;
+      const seedPrice = firstPositivePrice(seed?.price);
+      setSide(seedSide);
+      markPriceTouched(!sync && Boolean(seedPrice));
       // A pending/halted or otherwise closed contract does not seed a live
       // price into the disabled ticket (#64b).
       setPrice(
         entryDisabled
           ? ""
-          : snapToTick(seed?.price || row?.mark || row?.last || "", contract.priceTick),
+          : snapToTick(
+              firstPositivePrice(seedPrice, optionSeedPrice(row, seedSide)),
+              contract.priceTick,
+            ),
       );
       setVolume(String(Math.max(minOrder || 1, 1)));
       setLeverage(Math.min(5, maxLeverage));
@@ -261,16 +311,47 @@ export function OptionTicket({
     if (!seed || !contract) return;
     if (lastSeed.current === seed.nonce) return;
     lastSeed.current = seed.nonce;
+    const explicit = firstPositivePrice(seed.price);
+    const sync = seed.syncPrice === true;
     setSide(seed.side);
-    setPrice(snapToTick(seed.price || row?.mark || "", contract.priceTick));
+    markPriceTouched(!sync && Boolean(explicit));
+    setPrice(
+      entryDisabled
+        ? ""
+        : snapToTick(
+            firstPositivePrice(explicit, optionSeedPrice(row, seed.side)),
+            contract.priceTick,
+          ),
+    );
     if (seed.volume) setVolume(seed.volume);
     if (seed.reduceOnly !== undefined) setReduceOnly(seed.reduceOnly);
+    setResult(null);
     setSeedNote(
       seed.reduceOnly
         ? `Close pre-filled: ${seed.side} ${seed.volume ?? volume} reduce-only. Review and submit below.`
         : null,
     );
-  }, [seed, contract, row]);
+  }, [seed, contract, row, entryDisabled]);
+
+  // Follow the live ask/mark (and BFF mark fallback) while the seeded price is
+  // untouched; user typing/quick-price clicks make the price sticky.
+  useEffect(() => {
+    if (!contract || !row || entryDisabled || priceTouched || priceTouchedRef.current) return;
+    const fallbackMark =
+      mark && mark.contract === contract.contractId ? mark.markPrice : null;
+    const next = optionSeedPrice(row, side, fallbackMark);
+    if (!next) return;
+    const snapped = snapToTick(next, contract.priceTick);
+    setPrice((current) => (current === snapped ? current : snapped));
+  }, [
+    contract?.contractId,
+    contract?.priceTick,
+    row,
+    side,
+    mark,
+    entryDisabled,
+    priceTouched,
+  ]);
 
   useEffect(() => {
     setLeverage((current) => Math.min(Math.max(1, current), maxLeverage));
@@ -336,6 +417,17 @@ export function OptionTicket({
     Number.isFinite(volumeValue) &&
     volumeValue >= (Number.isFinite(minOrder) ? minOrder : 0) &&
     volumeValue <= (Number.isFinite(maxOrder) ? maxOrder : Number.POSITIVE_INFINITY);
+  const reduceState = useMemo(
+    () =>
+      reduceOnlyPositionState(
+        state?.positions,
+        contract?.contractId ?? null,
+        side,
+        volumeValue,
+      ),
+    [state?.positions, contract?.contractId, side, volumeValue],
+  );
+  const reduceBlockedReason = reduceOnly ? reduceState.reason : null;
 
   const requestQuote = () => {
     if (!target || !contract) {
@@ -353,15 +445,53 @@ export function OptionTicket({
     });
   };
 
+  const quoteRequestKey = [
+    target?.id ?? "",
+    contract?.contractId ?? "",
+    userId,
+    side,
+    volume,
+    reduceOnly ? "reduce" : "open",
+    marginMode,
+    leverage,
+    validShape ? "shape" : "invalid-shape",
+    status,
+    statusLabel,
+    reductionAllowed ? "reduce-ok" : "reduce-blocked",
+    reduceBlockedReason ?? "",
+  ].join("|");
+
   // Debounced ledger margin quote. The quote also fixes the risk epoch the
   // order must present, so a stale mark cannot silently place at new margin.
   useEffect(() => {
+    const meta = quoteMeta.current;
+    if (
+      quote !== null &&
+      meta !== null &&
+      meta.key === quoteRequestKey &&
+      meta.nonce === quoteNonce &&
+      !priceTouched &&
+      !priceTouchedRef.current
+    ) {
+      // Keep the existing quote while an untouched live ask/bid seed follows
+      // market ticks; user edits/Refresh quote change the key or nonce. Submit
+      // detects a price mismatch from quoteMeta and re-quotes before placing.
+      return;
+    }
     quoteGeneration.current += 1;
     const generation = quoteGeneration.current;
+    quoteMeta.current = null;
     setQuote(null);
     setQuoteFetchedAt(null);
     setQuoteError(null);
     if (!target || !contract || userId < 0) {
+      setQuoting(false);
+      return;
+    }
+    if (reduceOnly && reduceBlockedReason) {
+      setQuote(null);
+      setQuoteFetchedAt(null);
+      setQuoteError(null);
       setQuoting(false);
       return;
     }
@@ -379,11 +509,15 @@ export function OptionTicket({
       setQuoting(false);
       return;
     }
+    const requestKey = quoteRequestKey;
+    const requestNonce = quoteNonce;
+    const requestPrice = snappedPrice;
     const timer = setTimeout(() => {
       setQuoting(true);
       requestQuote()
         .then((next) => {
           if (generation !== quoteGeneration.current) return;
+          quoteMeta.current = { key: requestKey, nonce: requestNonce, price: requestPrice };
           setQuote(next);
           setQuoteFetchedAt(Date.now());
           setQuoteNow(Date.now());
@@ -391,6 +525,7 @@ export function OptionTicket({
         })
         .catch((error) => {
           if (generation !== quoteGeneration.current) return;
+          quoteMeta.current = null;
           setQuote(null);
           setQuoteFetchedAt(null);
           setQuoteError(humanizeDeskError(error));
@@ -414,45 +549,19 @@ export function OptionTicket({
     status,
     statusLabel,
     reductionAllowed,
+    reduceBlockedReason,
+    quoteNonce,
+    quoteRequestKey,
   ]);
 
-  const hasQuote = quote !== null;
-  // Keep a long-open ticket's quote fresh in the background; submitting still
-  // retries once with a fresh quote if the epoch window is exceeded.
+  // When a reduce-only close finishes, clear the close seed copy too; the
+  // quote effect above already stops/clears polling because no position matches.
   useEffect(() => {
-    if (!hasQuote || !target || !contract || !validShape || userId < 0) return;
-    if (!reduceOnly && !allowedRisk(status)) return;
-    if (reduceOnly && !reductionAllowed) return;
-    const generation = quoteGeneration.current;
-    const timer = setInterval(() => {
-      requestQuote()
-        .then((next) => {
-          if (generation !== quoteGeneration.current) return;
-          setQuote(next);
-          setQuoteFetchedAt(Date.now());
-          setQuoteNow(Date.now());
-          setQuoteError(null);
-        })
-        .catch(() => {
-          // Keep the current quote visible; submit refreshes on stale_risk.
-        });
-    }, QUOTE_REFRESH_MS);
-    return () => clearInterval(timer);
-  }, [
-    hasQuote,
-    target,
-    contract,
-    userId,
-    side,
-    snappedPrice,
-    volume,
-    reduceOnly,
-    marginMode,
-    leverage,
-    validShape,
-    status,
-    reductionAllowed,
-  ]);
+    if (!reduceOnly || reduceState.size !== 0) return;
+    setSeedNote((current) =>
+      current?.startsWith("Close pre-filled") ? null : current,
+    );
+  }, [reduceOnly, reduceState.size]);
 
   // Tick the displayed quote age while a quote is on screen.
   useEffect(() => {
@@ -471,6 +580,7 @@ export function OptionTicket({
     if (!allowedRisk(status) && !reduceOnly) {
       return `contract is ${statusLabel}; new risk is unavailable`;
     }
+    if (reduceOnly && reduceBlockedReason) return reduceBlockedReason;
     if (!validShape) return "enter a valid price and contract quantity";
     if (closeOnly && !reduceOnly) return "account is close-only; reduce-only is allowed";
     if (quoting) return "quoting margin…";
@@ -491,6 +601,7 @@ export function OptionTicket({
     status,
     statusLabel,
     reductionAllowed,
+    reduceBlockedReason,
     closeOnly,
     quoting,
     quoteError,
@@ -512,9 +623,28 @@ export function OptionTicket({
     setSubmitting(true);
     setResult(null);
     try {
+      const meta = quoteMeta.current;
+      const quoteMatchesCurrent =
+        meta !== null &&
+        meta.key === quoteRequestKey &&
+        meta.nonce === quoteNonce &&
+        meta.price === snappedPrice;
+      let activeQuote = quote;
+      if (!quoteMatchesCurrent) {
+        activeQuote = await requestQuote();
+        quoteMeta.current = {
+          key: quoteRequestKey,
+          nonce: quoteNonce,
+          price: snappedPrice,
+        };
+        setQuote(activeQuote);
+        setQuoteFetchedAt(Date.now());
+        setQuoteNow(Date.now());
+        setQuoteError(null);
+      }
       const { result: response, retried } = await placeWithStaleRiskRetry({
-        quote,
-        place: (activeQuote) =>
+        quote: activeQuote,
+        place: (quoted) =>
           placeOptionOrder({
             user_id: userId,
             symbol: target.id,
@@ -527,13 +657,13 @@ export function OptionTicket({
             // Reduce-only orders add no risk and paid-in-full buys do not
             // depend on the checkpoint epoch; shorts present the quoted epoch,
             // which the ledger accepts inside a bounded refresh window.
-            expected_risk_epoch: reduceOnly ? 0 : activeQuote.risk_epoch,
+            expected_risk_epoch: reduceOnly ? 0 : quoted.risk_epoch,
             // The ledger caps only the opening short's initial margin; a
             // buy's initial_margin field is the full notional while
             // required_hold is just premium + fee. Sending required_hold for
             // a buy rejects it as quote_exceeded.
             max_initial_margin:
-              side === "Sell" && !reduceOnly ? activeQuote.required_hold : undefined,
+              side === "Sell" && !reduceOnly ? quoted.required_hold : undefined,
             client_order_id: newOptionClientId(),
             tif,
             post_only: postOnly,
@@ -544,6 +674,11 @@ export function OptionTicket({
           return fresh;
         },
         onQuote: (fresh) => {
+          quoteMeta.current = {
+            key: quoteRequestKey,
+            nonce: quoteNonce,
+            price: snappedPrice,
+          };
           setQuote(fresh);
           setQuoteFetchedAt(Date.now());
           setQuoteNow(Date.now());
@@ -625,11 +760,17 @@ export function OptionTicket({
     }
   };
 
+  const quoteMaxContracts = quote ? Number(quote.max_contracts) : Number.NaN;
+  const maxContracts =
+    Number.isFinite(quoteMaxContracts) && reduceOnly && reduceState.closable > 0
+      ? Math.min(quoteMaxContracts, reduceState.closable)
+      : Number.isFinite(quoteMaxContracts)
+        ? quoteMaxContracts
+        : null;
   const fillFraction = (fraction: number) => {
-    if (!quote) return;
-    const max = Number(quote.max_contracts);
-    if (!Number.isFinite(max) || max <= 0) return;
-    const next = Math.floor(max * fraction);
+    if (maxContracts === null) return;
+    if (!Number.isFinite(maxContracts) || maxContracts <= 0) return;
+    const next = Math.floor(maxContracts * fraction);
     if (next > 0) setVolume(String(next));
   };
   const fillMax = () => fillFraction(1);
@@ -666,7 +807,6 @@ export function OptionTicket({
     return () => window.removeEventListener("terminal:side", onSide);
   }, []);
 
-  const maxContracts = quote ? Number(quote.max_contracts) : null;
   const health = Number(risk?.health ?? 0);
   const healthTone = health <= 0 ? "" : health < 1.1 ? "sell" : health < 1.3 ? "warn" : "buy";
 
@@ -682,8 +822,14 @@ export function OptionTicket({
   if (!target && !contract && !row) {
     return (
       <aside className={`panel options-ticket ${sheetOpen ? "sheet-open" : ""}`}>
-        <div className="option-stale" role="status" data-options-selection="cleared">
-          No contract selected. Choose a strike or position from the chain to trade.
+        <div
+          className="option-stale"
+          role="status"
+          data-options-selection={waitingForMark ? "waiting-mark" : "cleared"}
+        >
+          {waitingForMark
+            ? "Waiting for the live underlying mark to select the ATM contract. Pick a strike from the chain to trade now."
+            : "No contract selected. Choose a strike or position from the chain to trade."}
         </div>
       </aside>
     );
@@ -811,20 +957,48 @@ export function OptionTicket({
             inputMode="decimal"
             placeholder={contract?.priceTick ?? ""}
             disabled={entryDisabled}
-            onChange={(event) => setPrice(event.target.value)}
-            onBlur={() => setPrice(snapToTick(price, priceTick))}
+            onChange={(event) => {
+              setPrice(event.target.value);
+              markPriceTouched(true);
+            }}
+            onBlur={() => {
+              const next = snapToTick(price, priceTick);
+              const parsed = Number(next);
+              setPrice(Number.isFinite(parsed) && parsed > 0 ? next : "");
+            }}
           />
           <span className="line-unit">USD</span>
         </label>
 
         <div className="options-quick-prices">
-          <button type="button" disabled={entryDisabled || !row || Number(row.bid) <= 0} onClick={() => setPrice(snapToTick(row?.bid ?? "", priceTick))}>
+          <button
+            type="button"
+            disabled={entryDisabled || !row || Number(row.bid) <= 0}
+            onClick={() => {
+              setPrice(snapToTick(row?.bid ?? "", priceTick));
+              markPriceTouched(true);
+            }}
+          >
             Bid
           </button>
-          <button type="button" disabled={entryDisabled || !row || Number(row.mark) <= 0} onClick={() => setPrice(snapToTick(row?.mark ?? "", priceTick))}>
+          <button
+            type="button"
+            disabled={entryDisabled || !row || Number(row.mark) <= 0}
+            onClick={() => {
+              setPrice(snapToTick(row?.mark ?? "", priceTick));
+              markPriceTouched(true);
+            }}
+          >
             Mark
           </button>
-          <button type="button" disabled={entryDisabled || !row || Number(row.ask) <= 0} onClick={() => setPrice(snapToTick(row?.ask ?? "", priceTick))}>
+          <button
+            type="button"
+            disabled={entryDisabled || !row || Number(row.ask) <= 0}
+            onClick={() => {
+              setPrice(snapToTick(row?.ask ?? "", priceTick));
+              markPriceTouched(true);
+            }}
+          >
             Ask
           </button>
         </div>
@@ -897,10 +1071,12 @@ export function OptionTicket({
             available={available}
             availableExact={state?.account?.available ?? null}
             spotBalance={spotBalance}
+            transfers={transfers}
             directionLabel={side}
             maxLeverage={maxLeverage}
             onUseLeverage={(value) => setLeverage(Math.max(1, Math.min(maxLeverage, value)))}
             onClose={() => setShowMargin(false)}
+            onRefreshSpot={onRefreshSpot}
             onDone={() => {
               onMarginDone?.();
               onPlaced();
@@ -908,7 +1084,7 @@ export function OptionTicket({
           />
         ) : null}
 
-        {side === "Sell" ? (
+        {side === "Sell" && !reduceOnly ? (
           <>
             <label className="line-field">
               <span className="line-label">Margin</span>
@@ -987,7 +1163,7 @@ export function OptionTicket({
               <span className="muted small">Required hold</span>
               <strong className="mono">{usd(quote.required_hold)} USD</strong>
             </div>
-            {side === "Sell" ? (
+            {side === "Sell" && !reduceOnly ? (
               <>
                 <div>
                   <span className="muted small">Initial margin</span>
@@ -1003,9 +1179,19 @@ export function OptionTicket({
                 </div>
               </>
             ) : null}
+            {reduceOnly ? (
+              <div data-reduce-only-quote="true">
+                <span className="muted small">Margin</span>
+                <strong className="mono">No new margin</strong>
+              </div>
+            ) : null}
             <div>
               <span className="muted small">Max contracts</span>
-              <strong className="mono">{formatSymbolQuantity(quote.max_contracts, display)}</strong>
+              <strong className="mono">
+                {maxContracts !== null
+                  ? formatSymbolQuantity(String(maxContracts), display)
+                  : "—"}
+              </strong>
             </div>
             <div>
               <span className="muted small">Risk epoch</span>
@@ -1026,12 +1212,27 @@ export function OptionTicket({
                   : formatQuoteAge(quoteAgeMs(quoteFetchedAt, quoteNow))}
               </strong>
             </div>
+            <div className="option-quote-meta">
+              <span className="muted small">
+                On-demand quote · expired epochs refresh on submit
+              </span>
+              <button
+                type="button"
+                className="ghost"
+                disabled={quoting}
+                onClick={() => setQuoteNonce((value) => value + 1)}
+              >
+                {quoting ? "Refreshing…" : "Refresh quote"}
+              </button>
+            </div>
           </div>
         ) : (
           <div className={`option-quote-placeholder ${quoteError ? "bad" : ""}`}>
             {quoting
               ? "Quoting stress margin…"
-              : quoteError ?? "Enter a price and quantity to quote margin."}
+              : reduceBlockedReason ??
+                quoteError ??
+                "Enter a price and quantity to quote margin."}
           </div>
         )}
 
@@ -1082,10 +1283,12 @@ function OptionMarginPanel({
   available,
   availableExact = null,
   spotBalance,
+  transfers = [],
   directionLabel,
   maxLeverage,
   onUseLeverage,
   onClose,
+  onRefreshSpot,
   onDone,
 }: {
   target: DeskTarget | null;
@@ -1093,10 +1296,12 @@ function OptionMarginPanel({
   available: number;
   availableExact?: string | null;
   spotBalance?: string | null;
+  transfers?: OptionTransfer[];
   directionLabel: OptionSide;
   maxLeverage: number;
   onUseLeverage: (leverage: number) => void;
   onClose: () => void;
+  onRefreshSpot?: () => void;
   onDone: () => void;
 }) {
   const { notifyTransferResult } = useNotifications();
@@ -1106,6 +1311,7 @@ function OptionMarginPanel({
   const [result, setResult] = useState<OptionCollateralResult | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [leverSet, setLeverSet] = useState<number | null>(null);
+  const previousLiveState = useRef<string | null>(null);
   const sourceBalance =
     direction === "deposit"
       ? spotBalance ?? "0"
@@ -1114,11 +1320,46 @@ function OptionMarginPanel({
   const maxAmount = floorMaxAmount(sourceBalance, 2);
   const validation = validateTransferAmount(amount, sourceBalance, "USD", 2);
   const leverChoices = [1, 2, 5, 8].filter((value) => value <= Math.max(1, maxLeverage));
+  const liveTransfer = result
+    ? transfers.find((entry) => entry.transfer_id === result.transfer_id) ?? null
+    : null;
+  const liveState = liveTransfer?.state ?? result?.state ?? null;
 
   useEffect(() => {
     setResult(null);
     setError(null);
   }, [target?.id]);
+
+  // Refresh the spot USD source balance when the panel opens or switches to a
+  // deposit; the page itself does not poll it in the background.
+  useEffect(() => {
+    if (direction === "deposit") onRefreshSpot?.();
+  }, [direction, target?.id, onRefreshSpot]);
+
+  // The overview stream patches a transfer's state live; when the bridge leg
+  // leaves Pending for Completed/Failed, refresh the affected spot/options
+  // balances and the portfolio instead of leaving a stale Pending result.
+  useEffect(() => {
+    if (!result || !liveState) {
+      previousLiveState.current = null;
+      return;
+    }
+    const previous = previousLiveState.current;
+    previousLiveState.current = liveState;
+    if (previous === liveState) return;
+    if (previous === null) {
+      // A transfer that is already terminal in the first response/live frame.
+      if (legStateLabel(liveState) !== "Pending") {
+        onRefreshSpot?.();
+        onDone();
+      }
+      return;
+    }
+    if (legStateLabel(previous) === "Pending" && legStateLabel(liveState) !== "Pending") {
+      onRefreshSpot?.();
+      onDone();
+    }
+  }, [result, liveState, onRefreshSpot, onDone]);
 
   const submit = async () => {
     if (!target) {
@@ -1152,9 +1393,11 @@ function OptionMarginPanel({
         { userId, account: "options" },
         "USD",
       );
-      // The bridge worker usually completes in under a second; refresh the
-      // account/portfolio a moment later so the Transactions tab catches up.
-      window.setTimeout(onDone, 1_200);
+      if (legStateLabel(next.state) === "Pending") {
+        // Pull the new pending row into the overview so the pending-transfer
+        // reconciliation loop tracks it to completion.
+        onDone();
+      }
     } catch (submitError) {
       setError(friendlyTransferError(submitError));
     } finally {
@@ -1269,15 +1512,21 @@ function OptionMarginPanel({
           A position keeps the leverage it opened with; extra collateral raises account health.
         </span>
       </div>
-      {result ? (
-        <div className="option-margin-result" role="status" aria-live="polite">
-          <span className={`badge ${transferStateTone(result.state)}`}>
-            {legStateLabel(result.state)}
+      {result && liveState ? (
+        <div
+          className="option-margin-result"
+          role="status"
+          aria-live="polite"
+          data-option-transfer-state={liveState}
+        >
+          <span className={`badge ${transferStateTone(liveState)}`}>
+            {legStateLabel(liveState)}
           </span>
           <span className="mono small">{result.transfer_id}</span>
           <span className="muted small">
-            {result.direction === "deposit" ? "Spot → Options" : "Options → Spot"} · the
-            Transactions tab follows the bridge.
+            {result.direction === "deposit" ? "Spot → Options" : "Options → Spot"}
+            {liveTransfer?.reason ? ` · ${humanizeDeskError(liveTransfer.reason)}` : ""} ·
+            the Transactions tab follows the bridge.
           </span>
         </div>
       ) : null}

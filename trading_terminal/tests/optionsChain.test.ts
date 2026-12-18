@@ -11,7 +11,10 @@ import {
   chainDegradedCopy,
   fetchOptionChainRows,
   filterMappedChainRows,
+  filterOptionChainStrikes,
+  groupOptionChainStrikes,
   mergeChainProjection,
+  optionChainAtmKeys,
   runOptionChainLoop,
 } from "../src/lib/optionsChain";
 import type { DeskTarget } from "../src/lib/types";
@@ -48,6 +51,85 @@ function target(id: string, overrides: Partial<DeskTarget> = {}): DeskTarget {
     ...overrides,
   };
 }
+
+test("All-expiry Around-ATM window applies per expiry and exposes every expiry", () => {
+  const expiries = [1_000, 2_000, 3_000, 4_000];
+  let id = 1;
+  const rows = expiries.flatMap((expiryTs) =>
+    [580, 590, 600, 610, 620].flatMap((strike) => [
+      row(id++, {
+        expiryTs,
+        strike: String(strike),
+        option_side: "CALL",
+        right: "Call",
+      }),
+      row(id++, {
+        expiryTs,
+        strike: String(strike),
+        option_side: "PUT",
+        right: "Put",
+      }),
+    ]),
+  );
+  const strikes = groupOptionChainStrikes(rows, "all");
+  assert.equal(strikes.length, 20);
+  assert.deepEqual([...new Set(strikes.map((entry) => entry.expiryTs))], expiries);
+
+  const windowed = filterOptionChainStrikes(strikes, {
+    window: 1,
+    minStrike: "",
+    maxStrike: "",
+    underlyingPrice: 600,
+  });
+  assert.equal(windowed.length, 12);
+  assert.deepEqual([...new Set(windowed.map((entry) => entry.expiryTs))], expiries);
+  for (const expiryTs of expiries) {
+    assert.deepEqual(
+      windowed.filter((entry) => entry.expiryTs === expiryTs).map((entry) => entry.value),
+      [590, 600, 610],
+    );
+  }
+  const atmKeys = optionChainAtmKeys(windowed, 600);
+  assert.equal(atmKeys.size, 4);
+  for (const expiryTs of expiries) assert.ok(atmKeys.has(`${expiryTs}:600`));
+
+  assert.equal(
+    filterOptionChainStrikes(strikes, {
+      window: 0,
+      minStrike: "",
+      maxStrike: "",
+      underlyingPrice: 600,
+    }).length,
+    20,
+  );
+  const filtered = filterOptionChainStrikes(strikes, {
+    window: 1,
+    minStrike: "600",
+    maxStrike: "610",
+    underlyingPrice: 600,
+  });
+  assert.equal(filtered.length, 8);
+  for (const expiryTs of expiries) {
+    assert.deepEqual(
+      filtered.filter((entry) => entry.expiryTs === expiryTs).map((entry) => entry.value),
+      [600, 610],
+    );
+  }
+});
+
+test("a focused expiry still windows around its own ATM strike", () => {
+  const rows = [590, 600, 610, 620].map((strike, index) =>
+    row(index + 1, { expiryTs: 2_000, strike: String(strike) }),
+  );
+  const strikes = groupOptionChainStrikes(rows, 2_000);
+  const windowed = filterOptionChainStrikes(strikes, {
+    window: 1,
+    minStrike: "",
+    maxStrike: "",
+    underlyingPrice: 618,
+  });
+  assert.deepEqual(windowed.map((entry) => entry.value), [610, 620]);
+});
 
 test("chain backoff follows 1s -> 2s -> 5s -> 15s -> 30s and opens a circuit", () => {
   const retry = new OptionChainRetry(() => 0.5);

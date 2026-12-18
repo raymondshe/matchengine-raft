@@ -162,7 +162,7 @@ impl Default for MarketDataConfig {
     fn default() -> Self {
         Self {
             log_path: None,
-            depth_levels: 10,
+            depth_levels: 20,
             status_every: 100,
             lifecycle_batch_max: 512,
             bar_intervals_ms: vec![1_000, 60_000],

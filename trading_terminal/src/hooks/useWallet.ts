@@ -2,14 +2,25 @@
 // bridge transfers and open perp positions for one user. The BFF is per
 // target, so the page merges the spot/perp/options accounts into one overview
 // while transfers route through the selected derivative targets.
+//
+// Updates are push-first and adaptive: the desk private stream for the perp
+// target pushes perp + shared spot balances, positions and account risk (the
+// only private socket on the wallet page); the options collateral and merged
+// transfer history are read on initial paint, on pending-transfer polling,
+// after transfer completion, on visibility and on a slow idle reconciliation.
 
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { usePrivateAssets } from "./usePrivateAssets";
 import { useLiveTab } from "./useLiveTab";
 import { useNotifications } from "./useNotifications";
+import { usePrivateFeed } from "./usePrivateFeed";
 import * as desk from "../lib/desk";
-import { mergeSpotBalances } from "../lib/transfers";
+import { patchDeskAccountState } from "../lib/deskPatch";
+import {
+  hasPendingTransfers,
+  transferNeedsAssetRefresh,
+} from "../lib/transfers";
 import type {
+  DeskAccountUpdate,
   DeskAssets,
   DeskBalance,
   DeskBackends,
@@ -51,12 +62,15 @@ export interface WalletSnapshot {
   refresh: () => void;
 }
 
-const POLL_INTERVAL_MS = 3000;
+const PENDING_TRANSFER_POLL_MS = 1_000;
+const IDLE_RECONCILE_MS = 30_000;
+const VISIBILITY_REFRESH_MS = 15_000;
+const DISCONNECTED_STATE_FALLBACK_MS = 15_000;
 /// A perp<->options route can return before the source leg reaches spot. The
 /// BFF route is idempotent, so repeat with the same client id until the
 /// destination leg is created.
 const RESUME_ATTEMPTS = 5;
-const RESUME_DELAY_MS = 1000;
+const RESUME_DELAY_MS = 1_000;
 
 function delay(ms: number): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, ms));
@@ -93,35 +107,7 @@ export function useWallet(
     return perpTargets.find((target) => target.id === perpId) ?? perpTargets[0];
   }, [perpId, perpTargets]);
 
-  // The perp account moves on fills/funding/transfers; push it over the
-  // private socket instead of polling `/demo/api/assets` every three seconds.
-  // When the wallet's perp target is also the desk's active market, the desk
-  // private socket already carries its balances; do not open a second one.
-  const perpUsesDesk =
-    Boolean(perpTarget && activeTarget === perpTarget.id && activeAssets);
-  const perpPrivate = usePrivateAssets(
-    perpTarget?.id ?? "",
-    userId,
-    Boolean(perpTarget) && !perpUsesDesk && live,
-  );
-  const perpPrivateReady =
-    !perpUsesDesk && perpPrivate.connected && perpPrivate.assets !== null;
-  const perpPrivatePending =
-    !perpUsesDesk && perpPrivate.connecting && perpPrivate.assets === null;
-  const perpPrivateReadyRef = useRef(perpPrivateReady);
-  perpPrivateReadyRef.current = perpPrivateReady;
-  const perpPrivatePendingRef = useRef(perpPrivatePending);
-  perpPrivatePendingRef.current = perpPrivatePending;
-  const perpPrivateHasDataRef = useRef(false);
-  perpPrivateHasDataRef.current = perpPrivate.assets !== null;
-  const perpPrivateGraceUntil = useRef(0);
-
-  // A new perp target gets a short handshake window before the wallet falls
-  // back to `/demo/api/assets`.
-  useEffect(() => {
-    perpPrivateGraceUntil.current = Date.now() + 2_000;
-  }, [perpTarget?.id, userId]);
-
+  // Keep the selected derivative targets valid when the list arrives/changes.
   const [optionsId, setOptionsId] = useState<string | null>(null);
   const optionsTarget = useMemo(() => {
     if (optionsTargets.length === 0) return null;
@@ -131,7 +117,6 @@ export function useWallet(
     );
   }, [optionsId, optionsTargets]);
 
-  // Keep the selected derivative targets valid when the list arrives/changes.
   useEffect(() => {
     if (perpTarget && perpTarget.id !== perpId) setPerpId(perpTarget.id);
   }, [perpId, perpTarget]);
@@ -153,16 +138,179 @@ export function useWallet(
     );
   }, [perpTarget, spotTargets]);
 
+  // The perp desktop socket already carries the same account and shared spot
+  // balances when the wallet is embedded beside an active desk market.
+  const perpUsesDesk =
+    Boolean(perpTarget && activeTarget === perpTarget.id && activeAssets);
+
+  const userIdRef = useRef(userId);
+  userIdRef.current = userId;
+  const liveRef = useRef(live);
+  liveRef.current = live;
+  const perpIdRef = useRef<string | null>(perpTarget?.id ?? null);
+  perpIdRef.current = perpTarget?.id ?? null;
+  const optionsIdRef = useRef<string | null>(optionsTarget?.id ?? null);
+  optionsIdRef.current = optionsTarget?.id ?? null;
+  const spotIdRef = useRef<string | null>(spotTarget?.id ?? null);
+  spotIdRef.current = spotTarget?.id ?? null;
+
   const [assetsByTarget, setAssetsByTarget] = useState<
     Record<string, DeskAssets | null>
   >({});
   const [transfers, setTransfers] = useState<DeskWalletTransfer[]>([]);
-  const [positions, setPositions] = useState<DeskPerpPosition[]>([]);
   const [perpState, setPerpState] = useState<DeskState | null>(null);
   const [loading, setLoading] = useState(true);
   const [refreshing, setRefreshing] = useState(false);
-  const [error, setError] = useState<string | null>(null);
+  const [error] = useState<string | null>(null);
   const [updatedAt, setUpdatedAt] = useState<number | null>(null);
+
+  const lastSyncRef = useRef(0);
+  const touch = useCallback(() => {
+    const now = Date.now();
+    lastSyncRef.current = now;
+    setUpdatedAt(now);
+  }, []);
+
+  const lastPerpStateAt = useRef(0);
+  const applyAccountUpdate = useCallback(
+    (update: DeskAccountUpdate) => {
+      setPerpState((current) => {
+        if (!current?.perp) return current;
+        const next = patchDeskAccountState(
+          current,
+          current.perp.positions ?? null,
+          update,
+          userIdRef.current,
+        );
+        return next.state;
+      });
+      touch();
+    },
+    [touch],
+  );
+
+  // One private desk stream on the wallet page: the connect SNAPSHOT and
+  // AssetHub frames push perp balances + shared spot_balances, ACCOUNT_UPDATE
+  // frames patch positions/risk/mark, and the hook falls back to REST assets
+  // only while the socket is unavailable.
+  const perpFeed = usePrivateFeed(
+    perpTarget?.id ?? "",
+    userId,
+    Boolean(perpTarget) && !perpUsesDesk && live,
+    false,
+    { onAccount: applyAccountUpdate },
+  );
+
+  // Mirror pushed asset frames into the display map so a targeted REST refresh
+  // after transfer completion and the socket feed share one latest snapshot.
+  useEffect(() => {
+    const targetId = perpTarget?.id;
+    const assets = perpFeed.assets;
+    if (!targetId || !assets) return;
+    if (assets.user_id !== undefined && assets.user_id !== userIdRef.current) return;
+    setAssetsByTarget((current) => {
+      if (current[targetId] === assets) return current;
+      return { ...current, [targetId]: assets };
+    });
+    touch();
+  }, [perpTarget?.id, perpFeed.assets, touch]);
+
+  const loadPerpState = useCallback(async () => {
+    const targetId = perpTarget?.id;
+    if (!targetId || !live) return;
+    const requestUser = userId;
+    lastPerpStateAt.current = Date.now();
+    try {
+      const next = await desk.getState(targetId, 1, requestUser);
+      if (
+        requestUser !== userIdRef.current ||
+        targetId !== perpIdRef.current ||
+        !liveRef.current
+      ) {
+        return;
+      }
+      setPerpState(next);
+      touch();
+    } catch {
+      // Keep the last pushed/REST snapshot; reconnects and visibility retry.
+    } finally {
+      if (requestUser === userIdRef.current && targetId === perpIdRef.current) {
+        setLoading(false);
+      }
+    }
+  }, [live, perpTarget?.id, touch, userId]);
+
+  const loadPerpAssets = useCallback(async () => {
+    const targetId = perpTarget?.id;
+    if (!targetId || !live) return;
+    const requestUser = userId;
+    try {
+      const assets = await desk.getAssets(targetId, requestUser);
+      if (
+        requestUser !== userIdRef.current ||
+        targetId !== perpIdRef.current ||
+        !liveRef.current
+      ) {
+        return;
+      }
+      setAssetsByTarget((current) => ({ ...current, [targetId]: assets }));
+      touch();
+    } catch {
+      // Keep the last pushed balance; the socket reconnect resyncs.
+    } finally {
+      if (requestUser === userIdRef.current && targetId === perpIdRef.current) {
+        setLoading(false);
+      }
+    }
+  }, [live, perpTarget?.id, touch, userId]);
+
+  const loadOptionsAssets = useCallback(async () => {
+    const targetId = optionsTarget?.id;
+    if (!targetId || !live) return;
+    const requestUser = userId;
+    try {
+      const assets = await desk.getAssets(targetId, requestUser);
+      if (
+        requestUser !== userIdRef.current ||
+        targetId !== optionsIdRef.current ||
+        !liveRef.current
+      ) {
+        return;
+      }
+      setAssetsByTarget((current) => ({ ...current, [targetId]: assets }));
+      touch();
+    } catch {
+      // Adaptive reads keep the last options balance during a BFF roll.
+    } finally {
+      if (requestUser === userIdRef.current && targetId === optionsIdRef.current) {
+        setLoading(false);
+      }
+    }
+  }, [live, optionsTarget?.id, touch, userId]);
+
+  const loadSpotAssets = useCallback(async () => {
+    const targetId = spotTarget?.id;
+    if (!targetId || !live) return;
+    const requestUser = userId;
+    try {
+      const assets = await desk.getAssets(targetId, requestUser);
+      if (
+        requestUser !== userIdRef.current ||
+        targetId !== spotIdRef.current ||
+        !liveRef.current
+      ) {
+        return;
+      }
+      setAssetsByTarget((current) => ({ ...current, [targetId]: assets }));
+      touch();
+    } catch {
+      // The perp socket SNAPSHOT carries shared spot balances in normal cells.
+    } finally {
+      if (requestUser === userIdRef.current && targetId === spotIdRef.current) {
+        setLoading(false);
+      }
+    }
+  }, [live, spotTarget?.id, touch, userId]);
 
   const generation = useRef(0);
   // A perp<->options route whose source leg has not reached spot yet keeps
@@ -173,122 +321,231 @@ export function useWallet(
     clientId: string;
   } | null>(null);
   const transferStates = useRef(new Map<string, string>());
+  const refreshAssetsAfterTransferRef = useRef<() => void>(() => {});
 
-  const load = useCallback(async () => {
-    if (!backends || !live) return;
-    const run = ++generation.current;
-    setRefreshing(true);
+  const loadTransfers = useCallback(async () => {
+    if (!live) return;
+    const requestUser = userId;
     try {
-      // Only the spot pairs plus the selected perp/options accounts are
-      // polled. The options cell can have dozens of contract targets that all
-      // share one ledger account, so querying every target multiplied the
-      // engine/Raft read load.
-      const accounts = [...spotTargets, perpTarget, optionsTarget].filter(
-        (target): target is DeskTarget => Boolean(target),
-      );
-      // The perp socket owns that account while it is connected; polling it
-      // too would restore the duplicate `/demo/api/assets` request.
-      const waitingForPerpSocket =
-        perpPrivatePendingRef.current ||
-        (!perpPrivateHasDataRef.current &&
-          Date.now() < perpPrivateGraceUntil.current);
-      const polledAccounts = accounts.filter(
-        (target) =>
-          !(
-            (perpPrivateReadyRef.current || waitingForPerpSocket) &&
-            target.id === perpTarget?.id
-          ),
-      );
-      const [entries, nextTransfers] = await Promise.all([
-        Promise.all(
-          polledAccounts.map(async (target) => {
-            const assets = await desk
-              .getAssets(target.id, userId)
-              .catch(() => null);
-            return [target.id, assets] as const;
-          }),
-        ),
-        desk.getWalletTransfers(userId, 64).catch(() => []),
-      ]);
-      let nextPositions: DeskPerpPosition[] = [];
-      let nextState: DeskState | null = null;
-      if (perpTarget) {
-        nextState = await desk
-          .getState(perpTarget.id, 1, userId)
-          .catch(() => null);
-        nextPositions = nextState?.perp?.positions ?? [];
-      }
-      if (run !== generation.current) return;
-      const nextAssets: Record<string, DeskAssets | null> = {};
-      for (const [id, assets] of entries) nextAssets[id] = assets;
-      setAssetsByTarget(nextAssets);
-      for (const entry of nextTransfers) {
+      const next = await desk.getWalletTransfers(requestUser, 64);
+      if (requestUser !== userIdRef.current || !liveRef.current) return;
+      let assetRefresh = false;
+      for (const entry of next) {
         const previous = transferStates.current.get(entry.transfer_id);
-        if (previous && previous !== entry.state) {
-          notifyTransfer(entry, { userId, account: "wallet" });
+        if (previous !== undefined && previous !== entry.state) {
+          notifyTransfer(entry, { userId: requestUser, account: "wallet" });
+          if (transferNeedsAssetRefresh(previous, entry.state)) assetRefresh = true;
         }
         transferStates.current.set(entry.transfer_id, entry.state);
       }
-      setTransfers(nextTransfers);
-      setPositions(nextPositions);
-      setPerpState(nextState);
-      setUpdatedAt(Date.now());
-      setError(null);
-    } catch (caught) {
-      if (run === generation.current) {
-        setError(caught instanceof Error ? caught.message : String(caught));
-      }
+      setTransfers(next);
+      touch();
+      if (assetRefresh) refreshAssetsAfterTransferRef.current();
+    } catch {
+      // Keep the last history; pending polling or the next refresh retries.
     } finally {
-      if (run === generation.current) {
-        setLoading(false);
-        setRefreshing(false);
-      }
+      if (requestUser === userIdRef.current) setLoading(false);
     }
+  }, [live, notifyTransfer, touch, userId]);
+
+  const refreshAssetsAfterTransfer = useCallback(() => {
+    void loadPerpState();
+    void loadOptionsAssets();
+    if (perpTarget) void loadPerpAssets();
+    else void loadSpotAssets();
   }, [
-    backends,
-    perpTarget,
-    perpUsesDesk,
-    live,
-    notifyTransfer,
-    spotTargets,
-    spotTarget,
-    optionsTarget,
-    userId,
+    loadOptionsAssets,
+    loadPerpAssets,
+    loadPerpState,
+    loadSpotAssets,
+    perpTarget?.id,
   ]);
+  refreshAssetsAfterTransferRef.current = refreshAssetsAfterTransfer;
 
   // Immediately clear one user's wallet data when the selected user changes;
-  // stale in-flight loads are dropped by the generation check above.
+  // stale in-flight responses are dropped by the target/user guards above.
   useEffect(() => {
     generation.current += 1;
     setAssetsByTarget({});
     setTransfers([]);
-    setPositions([]);
     setPerpState(null);
     setUpdatedAt(null);
-    setError(null);
     setLoading(true);
     setRefreshing(false);
     pendingRoute.current = null;
     transferStates.current.clear();
+    lastPerpStateAt.current = 0;
+    lastSyncRef.current = 0;
   }, [userId]);
 
-  // The spot ledger is account-wide, so a page that only reads the GBP/USD
-  // target would miss USDT held for the perp. Merge every spot pair and show
-  // each asset once.
-  const spotBalances = useMemo(
-    () =>
-      mergeSpotBalances(
-        assetsByTarget,
-        spotTargets.map((target) => target.id),
-      ) as DeskBalance[],
-    [assetsByTarget, spotTargets],
-  );
+  useEffect(() => {
+    setPerpState(null);
+    lastPerpStateAt.current = 0;
+  }, [perpTarget?.id]);
+
+  // Seed each account once; push/adaptive triggers below keep it current.
+  useEffect(() => {
+    if (!live || !backends) return;
+    void loadTransfers();
+  }, [backends, live, loadTransfers]);
 
   useEffect(() => {
-    void load();
-    const timer = setInterval(() => void load(), POLL_INTERVAL_MS);
+    if (!live || !perpTarget) return;
+    void loadPerpState();
+  }, [live, perpTarget?.id, loadPerpState, userId]);
+
+  useEffect(() => {
+    if (!live || !optionsTarget) return;
+    void loadOptionsAssets();
+  }, [live, loadOptionsAssets, optionsTarget?.id, userId]);
+
+  // Re-sync the perp account after a reconnect; the initial connect within
+  // 2 s of the first read is skipped so it does not duplicate the seed call.
+  const connectedRef = useRef(false);
+  useEffect(() => {
+    const wasConnected = connectedRef.current;
+    connectedRef.current = perpFeed.connected;
+    if (!perpFeed.connected || wasConnected) return;
+    if (Date.now() - lastPerpStateAt.current > 2_000) {
+      void loadPerpState();
+    }
+  }, [loadPerpState, perpFeed.connected]);
+
+  // Slow state fallback only while the private stream is disconnected.
+  useEffect(() => {
+    if (!live || !perpTarget || perpUsesDesk || perpFeed.connected) return;
+    const timer = setInterval(() => {
+      if (!document.hidden) void loadPerpState();
+    }, DISCONNECTED_STATE_FALLBACK_MS);
     return () => clearInterval(timer);
-  }, [load]);
+  }, [
+    live,
+    loadPerpState,
+    perpFeed.connected,
+    perpTarget?.id,
+    perpUsesDesk,
+  ]);
+
+  // Poll the merged transfer history quickly only while a bridge leg is
+  // pending; an idle wallet performs no transfer polling.
+  const pendingTransfers = useMemo(
+    () => hasPendingTransfers(transfers),
+    [transfers],
+  );
+  useEffect(() => {
+    if (!live || !backends || !pendingTransfers) return;
+    const timer = setInterval(() => {
+      if (!document.hidden) void loadTransfers();
+    }, PENDING_TRANSFER_POLL_MS);
+    return () => clearInterval(timer);
+  }, [backends, live, loadTransfers, pendingTransfers]);
+
+  // Keep options collateral/transfer reconciliation slow while idle, and
+  // refresh once when the tab becomes visible after being away.
+  const reconcileRef = useRef<() => void>(() => {});
+  const connectedNowRef = useRef(false);
+  connectedNowRef.current = perpFeed.connected;
+  reconcileRef.current = () => {
+    void loadTransfers();
+    void loadOptionsAssets();
+    if (!connectedNowRef.current) void loadPerpState();
+  };
+  useEffect(() => {
+    if (!live || !backends) return;
+    const timer = setInterval(() => {
+      if (!document.hidden) reconcileRef.current();
+    }, IDLE_RECONCILE_MS);
+    const onVisible = () => {
+      if (document.hidden) return;
+      if (Date.now() - lastSyncRef.current < VISIBILITY_REFRESH_MS) return;
+      void loadTransfers();
+      void loadPerpState();
+      void loadOptionsAssets();
+      void loadPerpAssets();
+      if (!perpTarget) void loadSpotAssets();
+    };
+    document.addEventListener("visibilitychange", onVisible);
+    return () => {
+      clearInterval(timer);
+      document.removeEventListener("visibilitychange", onVisible);
+    };
+  }, [
+    backends,
+    live,
+    loadOptionsAssets,
+    loadPerpAssets,
+    loadPerpState,
+    loadSpotAssets,
+    loadTransfers,
+    perpTarget?.id,
+  ]);
+
+  const perpAssets = perpTarget
+    ? perpUsesDesk
+      ? activeAssets
+      : assetsByTarget[perpTarget.id] ?? perpFeed.assets ?? null
+    : null;
+  const optionsAssets = optionsTarget
+    ? assetsByTarget[optionsTarget.id] ?? null
+    : null;
+  const spotFallback = spotTarget ? assetsByTarget[spotTarget.id] ?? null : null;
+  const spotFromPerp = perpTarget ? perpAssets?.spot_balances ?? null : null;
+  const hasSpotFromPerp = Boolean(spotFromPerp);
+  // If the perp asset frame did not carry shared spot balances (older BFF or a
+  // non-ledger perp target), load the spot account adaptively.
+  useEffect(() => {
+    if (!live || !spotTarget) return;
+    if (!perpTarget || (perpAssets && !hasSpotFromPerp)) {
+      void loadSpotAssets();
+    }
+  }, [
+    hasSpotFromPerp,
+    live,
+    loadSpotAssets,
+    perpAssets,
+    perpTarget?.id,
+    spotTarget?.id,
+  ]);
+  const spotAssets: DeskAssets | null = spotTarget
+    ? spotFromPerp
+      ? {
+          target: spotTarget.id,
+          user_id: userId,
+          enforced: perpAssets?.enforced ?? true,
+          ledger: perpAssets?.ledger ?? true,
+          source_target: perpAssets?.source_target ?? spotTarget.id,
+          balances: spotFromPerp,
+          spot_balances: null,
+        }
+      : spotFallback
+    : null;
+  const spotBalances = spotAssets?.balances ?? [];
+  const positions = useMemo(
+    () => perpState?.perp?.positions ?? [],
+    [perpState],
+  );
+
+  const refresh = useCallback(() => {
+    if (!live || !backends) return;
+    setRefreshing(true);
+    const tasks = [
+      loadTransfers(),
+      loadPerpState(),
+      loadOptionsAssets(),
+      loadPerpAssets(),
+    ];
+    if (!perpTarget) tasks.push(loadSpotAssets());
+    void Promise.allSettled(tasks).finally(() => setRefreshing(false));
+  }, [
+    backends,
+    live,
+    loadOptionsAssets,
+    loadPerpAssets,
+    loadPerpState,
+    loadSpotAssets,
+    loadTransfers,
+    perpTarget?.id,
+  ]);
 
   const transfer = useCallback(
     async (from: DeskTransferAccount, to: DeskTransferAccount, amount: string) => {
@@ -322,11 +579,34 @@ export function useWallet(
         ? { key, clientId: clientTransferId }
         : null;
       notifyTransferResult(result, { userId, account: "wallet" });
-      await load();
+      // Read the created row first (so pending polling starts), then read the
+      // affected account snapshots; completion refreshes them again immediately.
+      await loadTransfers();
+      await Promise.allSettled([
+        loadPerpState(),
+        loadOptionsAssets(),
+        perpTarget ? loadPerpAssets() : loadSpotAssets(),
+      ]);
       return result;
     },
-    [load, userId, notifyTransferResult],
+    [
+      loadOptionsAssets,
+      loadPerpAssets,
+      loadPerpState,
+      loadSpotAssets,
+      loadTransfers,
+      notifyTransferResult,
+      perpTarget?.id,
+      userId,
+    ],
   );
+
+  const assetsView = {
+    ...assetsByTarget,
+    ...(perpTarget && perpAssets ? { [perpTarget.id]: perpAssets } : {}),
+    ...(optionsTarget && optionsAssets ? { [optionsTarget.id]: optionsAssets } : {}),
+    ...(spotTarget && spotAssets ? { [spotTarget.id]: spotAssets } : {}),
+  };
 
   return {
     targets,
@@ -337,18 +617,10 @@ export function useWallet(
     optionsTarget,
     setOptionsTarget: setOptionsId,
     spotTarget,
-    assetsByTarget,
-    perpAssets: perpTarget
-      ? perpUsesDesk
-        ? activeAssets
-        : perpPrivate.connected
-          ? perpPrivate.assets ?? assetsByTarget[perpTarget.id] ?? null
-          : assetsByTarget[perpTarget.id] ?? perpPrivate.assets ?? null
-      : null,
-    optionsAssets: optionsTarget
-      ? assetsByTarget[optionsTarget.id] ?? null
-      : null,
-    spotAssets: spotTarget ? assetsByTarget[spotTarget.id] ?? null : null,
+    assetsByTarget: assetsView,
+    perpAssets,
+    optionsAssets,
+    spotAssets,
     spotBalances,
     transfers,
     positions,
@@ -358,6 +630,6 @@ export function useWallet(
     error,
     updatedAt,
     transfer,
-    refresh: () => void load(),
+    refresh,
   };
 }

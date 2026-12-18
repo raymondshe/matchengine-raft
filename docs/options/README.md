@@ -10,8 +10,9 @@ market-data discovery, the order-entry BFF with its native `/options/v1` and Bin
 `OptionLedgerService` cell renderer/API/GUI, the family discovery/ready gate and listing lifecycle,
 and the chain-first terminal. The dynamic target catalog (#54 S3), the #49c WebSocket surface,
 the strategy/IV builder (UI-4) and discovery registry HA (#47 D4) are complete. The `LiveContract`
-settlement/tombstone slice (#53d) is complete. The #57 performance/scale slices are landed;
-only the 1M-position/snapshot acceptance rerun remains. The 2026-12-14 audit (#58), its
+settlement/tombstone slice (#53d) is complete. The #57 performance/scale slices and the
+100k/1M-position acceptance are complete ([acceptance table](./OPTIONS_LEDGER_ACCEPTANCE.md)).
+The 2026-12-14 audit (#58), its
 2026-12-15 follow-ups (#58a–#58f: open-order indexes, amend gates, batched `GetOrders` dispatcher
 reads, background archive writer, bridge counters and snapshot-overlap/cap tests), its P3
 cleanup (#58g/#58h) and the `LiveContract` consumer review (#53f) are complete. The
@@ -68,6 +69,8 @@ and the option feed registration (#53b) are landed, with the design in
 
 The live QQQ reference cell lists the full **82-contract** `qqq-261225` chain (strikes 400–800 in 10-point steps, calls and puts) in one 3-pod supervisor shard with one engine child per contract per pod. The 500-strike image above is the dev-only `?optionsStress=500` fixture; the quickstart lab runs 146 contracts across four expiries. The terminal shows the tradeable targets.
 
+- [Options ledger acceptance](./OPTIONS_LEDGER_ACCEPTANCE.md) — #57 100k/1M-position scale,
+  snapshot, read/apply, BFF cold-cache and worker-roll evidence.
 - [Options ledger](../../options_ledger/README.md) — the V1 ledger: contracts, USD
   collateral/holds, signed positions, stress margin, intents/outbox, dispatcher/ingestor/bridge,
   `options-expiry`/`options-risk` workers (per contract or under `options-worker-supervisor`),

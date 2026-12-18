@@ -11,6 +11,7 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { getOptionOverview, type OptionOverview } from "../lib/options";
 import { isTransientFeedError } from "../lib/feedErrors";
+import { isPendingTransferState } from "../lib/transfers";
 import type { DeskTarget } from "../lib/types";
 
 // Fallback reconciliation when the private stream is not delivering snapshots.
@@ -19,6 +20,10 @@ const FALLBACK_INTERVAL_MS = 5_000;
 // A fill emits several private frames. Coalesce a dirty fallback read.
 const PRIVATE_REFRESH_INTERVAL_MS = 2_000;
 const MIN_REFRESH_MS = 1_000;
+// Track a pending options collateral bridge until the ledger settles it. The
+// private overview stream does not guarantee transfer-only patches, so read
+// the authoritative overview at the wallet's pending-transfer cadence.
+const PENDING_TRANSFER_POLL_MS = 1_000;
 // Give the private socket time to deliver its connect snapshot before the
 // first REST fallback.
 const SOCKET_GRACE_MS = 1_200;
@@ -150,6 +155,17 @@ export function useOptionsPortfolio(
     // connected, so a sell margin record appears without waiting for a push.
     void forceTickRef.current?.(true);
   }, []);
+
+  const pendingTransfer =
+    overview?.transfers?.some((transfer) => isPendingTransferState(transfer.state)) ??
+    false;
+  useEffect(() => {
+    if (!pendingTransfer || !source || !userId) return;
+    const timer = window.setInterval(() => {
+      if (!document.hidden) void forceTickRef.current?.(true);
+    }, PENDING_TRANSFER_POLL_MS);
+    return () => window.clearInterval(timer);
+  }, [pendingTransfer, source, userId]);
 
   return { overview, source, warning, refresh };
 }

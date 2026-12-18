@@ -1,5 +1,12 @@
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import type { TapeEntry } from "../hooks/useMarketFeed";
+import {
+  parseStoredChoice,
+  readStorage,
+  TERMINAL_TRADES_MIN_QTY_KEY,
+  TERMINAL_TRADES_SIDE_KEY,
+  writeStorage,
+} from "../lib/persistence";
 import {
   formatSymbolPrice,
   formatSymbolQuantity,
@@ -13,8 +20,16 @@ export function Trades({
   trades: TapeEntry[];
   display: SymbolDisplay;
 }) {
-  const [sideFilter, setSideFilter] = useState<"all" | "BUY" | "SELL">("all");
-  const [minQty, setMinQty] = useState("");
+  const [sideFilter, setSideFilter] = useState<"all" | "BUY" | "SELL">(() =>
+    parseStoredChoice(readStorage(TERMINAL_TRADES_SIDE_KEY), ["all", "BUY", "SELL"] as const, "all"),
+  );
+  const [minQty, setMinQty] = useState(() => readStorage(TERMINAL_TRADES_MIN_QTY_KEY) ?? "");
+  useEffect(() => {
+    writeStorage(TERMINAL_TRADES_SIDE_KEY, sideFilter);
+  }, [sideFilter]);
+  useEffect(() => {
+    writeStorage(TERMINAL_TRADES_MIN_QTY_KEY, minQty);
+  }, [minQty]);
   const minimum = Number(minQty);
   const filtered = trades.filter((trade) => {
     if (sideFilter !== "all" && trade.side !== sideFilter) return false;

@@ -378,6 +378,22 @@ function OrdersTable({
           entries.map((entry) => {
             const order = entry.order;
             const freeze = entry.economics?.freeze;
+            const perpetual = entry.economics?.perpetual;
+            const freezeTitle = freeze
+              ? [
+                  ...(perpetual
+                    ? [
+                        `${perpetual.leverage}x ${perpetual.position}`,
+                        `notional ${formatAmount(perpetual.notional)} ${perpetual.fee.asset}`,
+                        Number(perpetual.initial_margin) > 0
+                          ? `IM ${formatAmount(perpetual.initial_margin)} ${perpetual.fee.asset}`
+                          : "reduce-only fee reserve",
+                        `fee ${formatAmount(perpetual.fee.amount)} ${perpetual.fee.asset}`,
+                      ]
+                    : []),
+                  `${freeze.role} ${freeze.basis.replaceAll("_", " ")} · ref ${formatSymbolPrice(freeze.reference_price, display)}`,
+                ].join(" · ")
+              : undefined;
             const amendable = order.live === "Limit";
             const canceling = pendingCancels?.has(order.sequence) ?? false;
             const pendingAmend = pendingAmends?.[order.sequence];
@@ -389,7 +405,9 @@ function OrdersTable({
                 <td className={order.side === "Sell" ? "sell" : "buy"}>{order.side}</td>
                 <td className="num mono">{formatSymbolPrice(stops ? order.stop_price : displayedPrice, display)}</td>
                 <td className="num mono">{formatSymbolQuantity(displayedVolume, display)}</td>
-                <td className="num mono">{freeze ? `${formatAmount(freeze.amount)} ${freeze.asset}` : "—"}</td>
+                <td className="num mono" title={freezeTitle}>
+                  {freeze ? `${formatAmount(freeze.amount)} ${freeze.asset}` : "—"}
+                </td>
                 <td className="actions-cell">
                   {canceling ? (
                     <span className="badge warn" title="Cancel submitted; waiting for the terminal state">Cancel pending</span>

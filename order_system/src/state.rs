@@ -59,6 +59,7 @@ use crate::freeze::FreezeEstimate;
 use crate::freeze::OrderEconomics;
 use crate::freeze::Product;
 use crate::freeze::estimate_order_economics;
+use crate::freeze::estimate_perp_ledger_economics;
 use crate::freeze::estimate_ticket_economics;
 use crate::freeze::market_protection_price;
 use crate::freeze::perpetual_supported;
@@ -1704,9 +1705,10 @@ impl EngineBackend {
         }
     }
 
-    /// A resting or parked order plus its demo-side product/leverage tag and
-    /// freeze estimate. A perpetual order placed before a demo restart has no
-    /// remembered leverage, so it stays unestimated until it is cancelled.
+    /// A resting or parked order plus its product/leverage tag and freeze
+    /// estimate. Perp ledger targets are enriched asynchronously from the
+    /// replicated order view (see [`Self::enrich_perp_economics`]); the
+    /// in-memory `leverages` map remains the fallback for inline demo targets.
     fn desk_orders(&self, orders: &[Order], symbol: &SymbolConfig) -> Vec<DeskOrder> {
         let leverages = self.leverages.lock().expect("leverage metadata lock");
         orders
@@ -1731,6 +1733,80 @@ impl EngineBackend {
                 }
             })
             .collect()
+    }
+
+    /// Resolve resting/parked perp order economics from the perp ledger's
+    /// authoritative order view. The ledger knows the leverage and reduce-only
+    /// flag even after a BFF restart or an out-of-process dispatcher bind, so
+    /// the state projection no longer leaves every perp Freeze cell blank.
+    async fn enrich_perp_economics(&self, entries: &mut [DeskOrder], symbol: &SymbolConfig) {
+        let Some(perp) = &self.perp else {
+            return;
+        };
+        if self.product != Product::Perpetual || entries.is_empty() {
+            return;
+        }
+        use futures::StreamExt;
+        let sequences: Vec<u64> = entries.iter().map(|entry| entry.order.sequence).collect();
+        let mut views: HashMap<u64, matchengine_perp_ledger::types::OrderView> = HashMap::new();
+        let mut pending = sequences;
+        // A newly bound order can be visible in the engine book a few ms before
+        // its `BindPerpOrder` ledger mapping is visible to this read. Retry
+        // missing sequences briefly in ledger-only mode so the first state
+        // snapshot (and its cache entry) does not strand an order with a blank
+        // Freeze cell. Non-ledger targets skip the retry.
+        let attempts = if self.order_entry == OrderEntryMode::Ledger {
+            4
+        } else {
+            1
+        };
+        for attempt in 0..attempts {
+            if pending.is_empty() {
+                break;
+            }
+            if attempt > 0 {
+                tokio::time::sleep(Duration::from_millis(15)).await;
+            }
+            let fetched: Vec<(u64, Option<matchengine_perp_ledger::types::OrderView>)> =
+                futures::stream::iter(pending)
+                    .map(|sequence| async move {
+                        (
+                            sequence,
+                            perp.order_by_sequence(sequence).await.ok().flatten(),
+                        )
+                    })
+                    .buffer_unordered(8)
+                    .collect()
+                    .await;
+            let mut missing = Vec::new();
+            for (sequence, view) in fetched {
+                match view {
+                    Some(view) => {
+                        views.insert(sequence, view);
+                    }
+                    None => missing.push(sequence),
+                }
+            }
+            pending = missing;
+        }
+        for entry in entries {
+            let Some(view) = views.get(&entry.order.sequence) else {
+                continue;
+            };
+            let leverage = view.order.leverage;
+            if leverage == 0 {
+                continue;
+            }
+            entry.leverage = Some(leverage);
+            if let Some(economics) = estimate_perp_ledger_economics(
+                &entry.order,
+                symbol,
+                leverage,
+                view.order.reduce_only,
+            ) {
+                entry.economics = Some(economics);
+            }
+        }
     }
 
     /// Returns a cached bounded snapshot for one user (or the legacy all-user
@@ -2188,8 +2264,10 @@ impl EngineBackend {
         let leader_id = status.leader_id;
         let leader_addr = (!status.leader_addr.is_empty()).then_some(status.leader_addr);
 
-        let all_orders = self.desk_orders(order_page.orders.as_slice(), &symbol);
-        let all_stops = self.desk_orders(stop_page.orders.as_slice(), &symbol);
+        let mut all_orders = self.desk_orders(order_page.orders.as_slice(), &symbol);
+        let mut all_stops = self.desk_orders(stop_page.orders.as_slice(), &symbol);
+        self.enrich_perp_economics(&mut all_orders, &symbol).await;
+        self.enrich_perp_economics(&mut all_stops, &symbol).await;
         // The bounded display page is also the freeze-estimate unit. Ledger
         // balances remain the authority when enforcement is enabled.
         let freeze = freeze_state(&all_orders, &all_stops);
@@ -2287,9 +2365,12 @@ impl EngineBackend {
         };
         let depth_state: BookDepth = self.read_json("orderbook_depth:200").await?;
 
-        let all_orders = self.desk_orders(bids_page.as_slice(), &symbol);
-        let all_asks = self.desk_orders(asks_page.as_slice(), &symbol);
-        let all_stops = self.desk_orders(stops_page.as_slice(), &symbol);
+        let mut all_orders = self.desk_orders(bids_page.as_slice(), &symbol);
+        let mut all_asks = self.desk_orders(asks_page.as_slice(), &symbol);
+        let mut all_stops = self.desk_orders(stops_page.as_slice(), &symbol);
+        self.enrich_perp_economics(&mut all_orders, &symbol).await;
+        self.enrich_perp_economics(&mut all_asks, &symbol).await;
+        self.enrich_perp_economics(&mut all_stops, &symbol).await;
         let freeze = freeze_state(
             &{
                 let mut combined = all_orders.clone();
@@ -2910,6 +2991,9 @@ impl EngineBackend {
             if let Some(view) = perp.order(intent.order_id).await?
                 && (view.order.engine_sequence.is_some() || view.order.state.is_terminal())
             {
+                if !view.order.state.is_terminal() {
+                    self.remember_leverage(view.order.engine_sequence, view.order.leverage);
+                }
                 return Ok(PlaceOutcome::Accepted(self.perp_result(&intent, &view)));
             }
             return Ok(PlaceOutcome::Pending(PendingOrder {
@@ -2942,6 +3026,9 @@ impl EngineBackend {
                 if let Some(view) = perp.order(intent.order_id).await?
                     && (view.order.state.is_terminal() || view.order.engine_sequence.is_some())
                 {
+                    if !view.order.state.is_terminal() {
+                        self.remember_leverage(view.order.engine_sequence, view.order.leverage);
+                    }
                     return Ok(PlaceOutcome::Accepted(self.perp_result(&intent, &view)));
                 }
                 if Instant::now() >= deadline {

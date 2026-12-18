@@ -10,13 +10,20 @@
 // Each row paints its cumulative depth bar from the right, summed from the
 // spread outward, and clicking a level fills the ticket price.
 
-import { useMemo, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
 import {
   bookBadgeLabel,
   bookEmptyMessage,
   type BookView,
   type Bbo,
 } from "../lib/book";
+import {
+  parseStoredChoice,
+  readStorage,
+  TERMINAL_BOOK_BUCKET_KEY,
+  TERMINAL_BOOK_TOTAL_KEY,
+  writeStorage,
+} from "../lib/persistence";
 import {
   addDecimalStrings,
   floorDecimalToStep,
@@ -114,8 +121,18 @@ export function OrderBook({
   onPrice,
 }: Props) {
   const options = useMemo(() => precisionOptions(display), [display]);
-  const [bucket, setBucket] = useState(() => options[0]?.value ?? "");
-  const [totalMode, setTotalMode] = useState<"base" | "quote">("base");
+  const [bucket, setBucket] = useState(
+    () => readStorage(TERMINAL_BOOK_BUCKET_KEY) ?? options[0]?.value ?? "",
+  );
+  const [totalMode, setTotalMode] = useState<"base" | "quote">(() =>
+    parseStoredChoice(readStorage(TERMINAL_BOOK_TOTAL_KEY), ["base", "quote"] as const, "base"),
+  );
+  useEffect(() => {
+    writeStorage(TERMINAL_BOOK_BUCKET_KEY, bucket);
+  }, [bucket]);
+  useEffect(() => {
+    writeStorage(TERMINAL_BOOK_TOTAL_KEY, totalMode);
+  }, [totalMode]);
   const effectiveBucket = options.some((option) => option.value === bucket)
     ? bucket
     : options[0]?.value ?? "";

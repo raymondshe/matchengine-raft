@@ -8,7 +8,13 @@
 // sticky header and strike column stay put.
 
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { useMediaQuery } from "../../hooks/useMediaQuery";
 import type { OptionChainRow, OptionSide } from "../../lib/options";
+import {
+  filterOptionChainStrikes,
+  groupOptionChainStrikes,
+  optionChainAtmKeys,
+} from "../../lib/optionsChain";
 import {
   expiryTabLabel,
   greek,
@@ -48,21 +54,7 @@ interface Props {
   onReveal: () => void;
 }
 
-interface StrikePair {
-  strike: string;
-  value: number;
-  expiryTs: number;
-  call?: OptionChainRow;
-  put?: OptionChainRow;
-}
-
-const ROW_HEIGHT = 29;
 const OVERSCAN = 8;
-
-function toNumber(value: string): number {
-  const parsed = Number(value);
-  return Number.isFinite(parsed) ? parsed : 0;
-}
 
 function positionText(size: string | undefined, display: SymbolDisplay): string {
   if (!size) return "";
@@ -88,72 +80,38 @@ export function OptionsChain({
   onSelect,
   onReveal,
 }: Props) {
-  const strikes = useMemo(() => {
-    const grouped = new Map<string, StrikePair>();
-    for (const row of rows) {
-      if (expiry !== "all" && row.expiryTs !== expiry) continue;
-      // In the All view the same strike repeats across expiries; key by both
-      // so a later expiry cannot overwrite an earlier call/put.
-      const key = `${row.expiryTs}:${row.strike}`;
-      const entry = grouped.get(key) ?? {
-        strike: row.strike,
-        value: toNumber(row.strike),
-        expiryTs: row.expiryTs,
-      };
-      if (row.option_side === "CALL") entry.call = row;
-      else entry.put = row;
-      grouped.set(key, entry);
-    }
-    return [...grouped.values()].sort(
-      (a, b) => a.expiryTs - b.expiryTs || a.value - b.value,
-    );
-  }, [rows, expiry]);
+  const compact = useMediaQuery("(max-width: 767px)");
+  const rowHeight = compact ? 46 : 29;
+  const strikes = useMemo(
+    () => groupOptionChainStrikes(rows, expiry),
+    [rows, expiry],
+  );
 
-  const atmIndex = useMemo(() => {
-    if (strikes.length === 0) return -1;
-    const index = underlyingPrice && Number.isFinite(underlyingPrice) && underlyingPrice > 0
-      ? underlyingPrice
-      : strikes[Math.floor(strikes.length / 2)].value;
-    let best = 0;
-    let distance = Number.POSITIVE_INFINITY;
-    strikes.forEach((entry, position) => {
-      const next = Math.abs(entry.value - index);
-      if (next < distance) {
-        distance = next;
-        best = position;
-      }
-    });
-    return best;
-  }, [strikes, underlyingPrice]);
+  const visible = useMemo(
+    () =>
+      filterOptionChainStrikes(strikes, {
+        window,
+        minStrike,
+        maxStrike,
+        underlyingPrice,
+      }),
+    [strikes, window, minStrike, maxStrike, underlyingPrice],
+  );
 
-  const visible = useMemo(() => {
-    const min = minStrike.trim() ? Number(minStrike) : Number.NEGATIVE_INFINITY;
-    const max = maxStrike.trim() ? Number(maxStrike) : Number.POSITIVE_INFINITY;
-    let filtered = strikes.filter(
-      (entry) =>
-        entry.value >= (Number.isFinite(min) ? min : Number.NEGATIVE_INFINITY) &&
-        entry.value <= (Number.isFinite(max) ? max : Number.POSITIVE_INFINITY),
-    );
-    if (window > 0 && atmIndex >= 0) {
-      const center = strikes[atmIndex];
-      const centerIndex = filtered.findIndex(
-        (entry) => entry.expiryTs === center.expiryTs && entry.strike === center.strike,
-      );
-      if (centerIndex >= 0) {
-        filtered = filtered.slice(
-          Math.max(0, centerIndex - window),
-          centerIndex + window + 1,
-        );
-      }
-    }
-    return filtered;
-  }, [strikes, atmIndex, minStrike, maxStrike, window]);
+  // The All view highlights each expiry's ATM strike; jump/auto-scroll uses
+  // the first visible ATM row (earliest expiry).
+  const atmKeys = useMemo(
+    () => optionChainAtmKeys(visible, underlyingPrice),
+    [visible, underlyingPrice],
+  );
 
-  const atmVisibleIndex = useMemo(() => {
-    if (atmIndex < 0 || strikes.length === 0) return -1;
-    const key = `${strikes[atmIndex].expiryTs}:${strikes[atmIndex].strike}`;
-    return visible.findIndex((entry) => `${entry.expiryTs}:${entry.strike}` === key);
-  }, [visible, strikes, atmIndex]);
+  const atmVisibleIndex = useMemo(
+    () =>
+      visible.findIndex((entry) =>
+        atmKeys.has(`${entry.expiryTs}:${entry.strike}`),
+      ),
+    [visible, atmKeys],
+  );
 
   const selectedVisible = useMemo(
     () =>
@@ -164,11 +122,6 @@ export function OptionsChain({
       ),
     [visible, selectedContract],
   );
-
-  const atmKey =
-    atmIndex >= 0 && strikes[atmIndex]
-      ? `${strikes[atmIndex].expiryTs}:${strikes[atmIndex].strike}`
-      : null;
 
   // ---- virtualization ----
   const scrollRef = useRef<HTMLDivElement | null>(null);
@@ -209,37 +162,38 @@ export function OptionsChain({
   useLayoutEffect(() => {
     const element = scrollRef.current;
     if (!element || atmVisibleIndex < 0) return;
-    const key = `${expiry}:${visible.length}:${atmVisibleIndex}:${window}:${minStrike}:${maxStrike}`;
+    const key = `${expiry}:${visible.length}:${atmVisibleIndex}:${window}:${minStrike}:${maxStrike}:${rowHeight}`;
     if (lastAutoKey.current === key) return;
     lastAutoKey.current = key;
-    element.scrollTop = Math.max(0, atmVisibleIndex * ROW_HEIGHT - element.clientHeight / 2);
+    element.scrollTop = Math.max(0, atmVisibleIndex * rowHeight - element.clientHeight / 2);
     setScrollTop(element.scrollTop);
-  }, [expiry, visible.length, atmVisibleIndex, window, minStrike, maxStrike]);
+  }, [expiry, visible.length, atmVisibleIndex, window, minStrike, maxStrike, rowHeight]);
 
   const jumpToAtm = useCallback(() => {
     const element = scrollRef.current;
     if (!element || atmVisibleIndex < 0) return;
-    element.scrollTop = Math.max(0, atmVisibleIndex * ROW_HEIGHT - element.clientHeight / 2);
+    element.scrollTop = Math.max(0, atmVisibleIndex * rowHeight - element.clientHeight / 2);
     setScrollTop(element.scrollTop);
   }, [atmVisibleIndex]);
 
-  const start = Math.max(0, Math.floor(scrollTop / ROW_HEIGHT) - OVERSCAN);
+  const start = Math.max(0, Math.floor(scrollTop / rowHeight) - OVERSCAN);
   const end = Math.min(
     visible.length,
-    start + Math.ceil(viewportHeight / ROW_HEIGHT) + OVERSCAN * 2,
+    start + Math.ceil(viewportHeight / rowHeight) + OVERSCAN * 2,
   );
-  const topPad = start * ROW_HEIGHT;
-  const bottomPad = (visible.length - end) * ROW_HEIGHT;
+  const topPad = start * rowHeight;
+  const bottomPad = (visible.length - end) * rowHeight;
   const rendered = visible.slice(start, end);
 
   return (
-    <div className="panel options-chain-panel">
+    <div className={`panel options-chain-panel ${compact ? "compact-chain" : ""}`}>
       <div className="options-chain-head">
         <div>
           <h2>Option chain</h2>
           <span className="muted small">
-            {visible.length} strike{visible.length === 1 ? "" : "s"} · calls left / puts right
-            {visible.length > 0 ? ` · ${rendered.length} rendered` : ""}
+            {visible.length} strike{visible.length === 1 ? "" : "s"}
+            {compact ? "" : " · calls left / puts right"}
+            {visible.length > 0 ? ` · ${rendered.length} ${compact ? "shown" : "rendered"}` : ""}
           </span>
         </div>
         <div className="options-chain-legend">
@@ -260,6 +214,15 @@ export function OptionsChain({
         </div>
       ) : null}
 
+      {compact ? (
+        <div className="options-chain-mobile-head" aria-hidden="true">
+          <span className="calls">CALL BID</span>
+          <span className="calls">CALL ASK</span>
+          <span className="strike">STRIKE</span>
+          <span className="puts">PUT BID</span>
+          <span className="puts">PUT ASK</span>
+        </div>
+      ) : null}
       <div ref={scrollRef} className="options-chain-scroll" onScroll={onScroll}>
         <table
           className="options-chain"
@@ -316,7 +279,7 @@ export function OptionsChain({
               rendered.map((entry, index) => {
                 const call = livePrices(entry.call, liveRow);
                 const put = livePrices(entry.put, liveRow);
-                const isAtm = `${entry.expiryTs}:${entry.strike}` === atmKey;
+                const isAtm = atmKeys.has(`${entry.expiryTs}:${entry.strike}`);
                 const selected =
                   call?.contract === selectedContract || put?.contract === selectedContract;
                 const row = call ?? put;
@@ -400,7 +363,8 @@ export function OptionsChain({
       </div>
       {expiry === "all" && strikes.length > 0 ? (
         <div className="options-chain-note muted small">
-          All expiries are shown in one scroll. Choose an expiry tab to focus one series.
+          All expiries are shown in one scroll; Around ATM applies to each expiry. Choose an
+          expiry tab to focus one series.
         </div>
       ) : null}
     </div>
@@ -417,7 +381,7 @@ function livePrices(
 
 function SpacerRow({ height }: { height: number }) {
   return (
-    <tr className="options-spacer" aria-hidden="true">
+    <tr className="options-spacer" aria-hidden="true" style={{ height }}>
       <td colSpan={13} style={{ height, padding: 0, border: 0 }} />
     </tr>
   );

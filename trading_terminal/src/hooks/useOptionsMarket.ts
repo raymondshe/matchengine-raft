@@ -33,7 +33,7 @@ const WS_STREAMS = [
   "kline_1m",
 ] as const;
 
-const DEPTH_ROWS = 12;
+const DEPTH_ROWS = 20;
 const FLUSH_MS = 120;
 const REST_DEPTH_MS = 700;
 const REST_TRADES_MS = 1_200;

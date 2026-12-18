@@ -44,6 +44,7 @@ use openraft::async_runtime::WatchReceiver;
 use crate::exchange_api::CancelParams;
 use crate::exchange_api::PlaceParams;
 use crate::exchange_api::QueryOrderParams;
+use crate::freeze::FreezeBasis;
 use crate::freeze::Product;
 use crate::state::AmendTicket;
 use crate::state::CancelTicket;
@@ -428,6 +429,46 @@ async fn bff_serves_a_perp_target_and_binds_the_perp_intent() {
     assert_eq!(1, engine_orders(&engine_client).await.len());
 
     let state = app.state("btcusdt", 10, Some(7), false).await.unwrap();
+    // #64l: the resting perp order carries the authoritative ledger leverage
+    // and freeze/IM economics in the state projection, even when the bind came
+    // from the out-of-process dispatcher rather than the BFF placement call.
+    let resting = state
+        .orders
+        .items
+        .iter()
+        .find(|entry| entry.order.sequence == sequence)
+        .expect("resting perp order is projected in /api/v1/state");
+    assert_eq!(Some(10), resting.leverage);
+    let economics = resting
+        .economics
+        .as_ref()
+        .expect("resting perp order must expose freeze/IM economics");
+    assert_eq!(Product::Perpetual, economics.product);
+    assert_eq!("USDT", economics.freeze.asset);
+    assert_eq!(FreezeBasis::PerpetualMarginPlusFee, economics.freeze.basis);
+    assert_eq!("10", economics.freeze.amount.to_string());
+    let terms = economics
+        .perpetual
+        .as_ref()
+        .expect("linear perpetual economics terms");
+    assert_eq!(10, terms.leverage);
+    assert_eq!("100", terms.notional.to_string());
+    assert_eq!("10", terms.initial_margin.to_string());
+    assert_eq!("0", terms.fee.amount.to_string());
+    assert_eq!(1, state.freeze.estimated);
+    assert_eq!(0, state.freeze.unestimated);
+    assert_eq!(1, state.freeze.orders.len());
+    assert_eq!("USDT", state.freeze.orders[0].asset);
+    assert_eq!("10", state.freeze.orders[0].amount.to_string());
+    let resting_json = serde_json::to_value(resting).unwrap();
+    assert_eq!("USDT", resting_json["economics"]["freeze"]["asset"]);
+    assert_eq!("10", resting_json["economics"]["freeze"]["amount"]);
+    assert_eq!(
+        "perpetual_margin_plus_fee",
+        resting_json["economics"]["freeze"]["basis"]
+    );
+    assert_eq!(10, resting_json["economics"]["perpetual"]["leverage"]);
+    assert_eq!(10, resting_json["leverage"]);
     let perp_state = state.perp.expect("perp state is present");
     assert_eq!(perp_state.instrument, PERP_INSTRUMENT);
     assert_eq!(perp_state.account.held, Fixed::from_units(10));
@@ -1511,20 +1552,26 @@ async fn perp_state_cache_follows_out_of_process_dispatcher_and_oco_cancel() {
     });
     let first_sequence = wait_for_open(&app, first_intent).await;
     let after_bind = app.state("btcusdt", 10, Some(7), false).await.unwrap();
+    let bound_entry = after_bind
+        .orders
+        .items
+        .iter()
+        .find(|entry| entry.order.sequence == first_sequence)
+        .unwrap_or_else(|| {
+            panic!(
+                "cached perp state hid the dispatcher-bound order: sequences={:?} version={:?}",
+                after_bind
+                    .orders
+                    .items
+                    .iter()
+                    .map(|entry| entry.order.sequence)
+                    .collect::<Vec<_>>(),
+                after_bind.state_version
+            )
+        });
     assert!(
-        after_bind
-            .orders
-            .items
-            .iter()
-            .any(|entry| entry.order.sequence == first_sequence),
-        "cached perp state hid the dispatcher-bound order: sequences={:?} version={:?}",
-        after_bind
-            .orders
-            .items
-            .iter()
-            .map(|entry| entry.order.sequence)
-            .collect::<Vec<_>>(),
-        after_bind.state_version
+        bound_entry.economics.is_some(),
+        "dispatcher-bound perp order lost its ledger-projected economics"
     );
     assert_ne!(after_bind.state_version, warm_empty_version);
     let after_bind_fresh = app

@@ -71,7 +71,10 @@ Routes:
 - `/options?view=chart` → chain/chart tab; the ticket remains selected.
 
 State is URL-addressable for underlying, expiry, selected contract and tab; column/filter
-preferences are persisted in `localStorage`.
+preferences (including the Around-ATM window and strike min/max) are persisted in `localStorage`.
+Leaving Options strips `underlying`, `expiry`, `contract` and `tab` from spot/perp/wallet URLs, and
+a persisted session restores user id, view, market and filters across reloads and the explicit
+build-update Reload notice (#64j).
 
 ---
 
@@ -118,8 +121,10 @@ preferences are persisted in `localStorage`.
 
 - `All` plus each listed expiry, sorted ascending.
 - `All` shows expiry sections in one scrollable chain (or a compact term-structure matrix); a
-  single expiry shows one chain. Default is the **nearest non-expired expiry containing a
-  `TRADING` contract**, not `All`, to keep the first paint tradeable and small.
+  single expiry shows one chain. The Around-ATM ±N window is applied per expiry in `All`, so each
+  expiry remains reachable and keeps its own ATM marker. Default is the **nearest non-expired
+  expiry containing a `TRADING` contract**, not `All`, to keep the first paint tradeable and
+  small.
 - Each tab shows `Daily`/`Weekly`/`Monthly` and the time to expiry; the active expiry header shows a
   live countdown (`16d 03:12:44`) and the settlement timezone. Non-trading expiries stay visible
   for inspection but carry a `Pending`/`CloseOnly`/`ExpiryHalt`/`Settling` badge, their price
@@ -131,7 +136,7 @@ preferences are persisted in `localStorage`.
 
 | Filter | Behaviour |
 |---|---|
-| Around ATM | Show N strikes above/below the nearest strike (5/10/20/50) |
+| Around ATM | Show N strikes above/below the nearest strike per expiry (5/10/20/50); in `All`, each expiry keeps its own window |
 | Strike Range | Explicit min/max strike, remembered per underlying |
 | Strike to Index Price Distance | Keep strikes within ±% of the index |
 | Expected Price Range | Draw a ±1σ expiry range from ATM IV; highlight strikes inside it |
@@ -183,6 +188,22 @@ The right panel is 320–360 px on desktop and contains:
 
 **Buy mode:** hide margin mode/leverage; show premium cost, fee and max contracts by available
 USD. **Sell mode:** show stress margin; cash-secured puts hide leverage; short calls always margin.
+**Reduce-only mode:** hide the opening-short margin/leverage block, show **No new margin** on the
+quote, cap Max by the closable position, and stop/clear quote refresh once the position closes.
+**On-demand margin quote (#64k):** quotes refresh when inputs change or the user clicks
+**Refresh quote**, not on a background timer; the ticket age warns when old and submit retries
+once with a fresh quote if the ledger rejects a stale risk epoch.
+
+**Add margin / collateral (#64k):** the transfer result badge follows the live overview transfer
+state (Pending → Completed/Failed), and the spot USD “available” line refreshes when the bridge
+completes; switching direction refreshes the relevant source balance on demand.
+
+**First-use selection and price seeding (#64g):** first load waits for the live underlying mark
+before choosing the nearest ATM call; explicit deep links and user clicks still resolve
+immediately. The ticket treats empty, zero and negative prices as unset, seeds from the first
+positive ask (Buy) or bid (Sell) with mark/last fallback, and keeps following live quote updates
+until the user edits the price. Header and ticket derivation share the active mark stream, and
+stale order-result/close-seed banners clear when the contract, expiry or underlying changes.
 
 ### 3.6 Bottom panel
 
@@ -198,7 +219,9 @@ Tabs match Binance:
 | Transaction History | asset, amount, type, symbol, time |
 
 Positions show `CALL`/`PUT` badges, long/short signed contracts and a health bar; a row click
-selects the contract in the chain/ticket. Pending 202 intents appear in Open Orders with a `Pending`
+selects the contract in the chain/ticket. Close pre-fills the reduce-only opposite side, assigns
+the order no new margin (the quote hides opening-short IM/MM/leverage and caps Max by the closable
+position), and stops/clears quote refresh once the position closes. Pending 202 intents appear in Open Orders with a `Pending`
 badge until the dispatcher binds. Order history loads lazily when its tab opens with **one
 bounded page** from the underlying-wide `GET /options/v1/orders?underlying=…&open=false&limit=100`
 cursor API (`X-Options-Next-Before`/`X-Options-Has-More`); older pages append only on explicit
@@ -233,6 +256,39 @@ The **Strategy & IV** workspace tab is a multi-leg analysis surface, not an atom
   the underlying/ATM marker stays visible. The surface follows the 1 s mark stream and adds no
   BFF/pricer request.
 
+### 3.8 Mobile layout (`<= 767px`, #64h)
+
+- The terminal is a full-height shell with internally scrolling views, a
+  compact mobile header BBO line (last/Bid/Ask/Spread), and hidden desktop
+  footer. Interactive controls use 44×44 px touch targets.
+- **Spot/perp tickets** open as a bottom sheet from an in-flow Trade bar;
+  the sheet has a 44 px close button and the desk order table scrolls without
+  truncating seq/side/price.
+- **Options chain** compacts to five columns: Call Bid | Call Ask | centered
+  Strike | Put Bid | Put Ask. Rows are 46 px tall, the strike column stays
+  pinned in the center, and the trimmed thead is replaced by a mobile column
+  header. Bottom tabs wrap into two rows (no 550 px horizontal rail), and the
+  in-flow mobile Trade bar sits below the scroll region so it cannot overlap
+  Exercise history / Transactions. The ticket remains a bottom sheet with a
+  44 px close button.
+- The order book renders up to 20 levels per side when the snapshot supplies
+  them; side-column asset/book/wallet tables fit at 1440×900 without clipping.
+
+### 3.9 Session and multi-tab behavior (#64j)
+
+- The terminal persists user id, last view, selected spot/perp market, chart interval, order-book
+  precision/Total mode, trade-tape filters, wallet transfer filters and options window/strike
+  filters in `localStorage` (`src/lib/persistence.ts`). Options underlying/expiry/contract/tab stay
+  in the URL. Reload or the build-update **Reload** action restores user, view, market and filters.
+- A redeploy that changes the hashed Vite bundle no longer reloads the page silently:
+  `watchForNewBuild` only reports the new entry and the terminal shows a "new terminal build is
+  available" banner with **Reload** and **Later** actions.
+- Only the lease-owning tab runs live feeds/order entry. Any inactive tab (spots, perps, wallet or
+  options) shows "Terminal is live in another tab." with the persisted user id and a **Use here**
+  takeover button instead of an inert placeholder workspace/ticket.
+- `src/lib/session.ts` canonicalizes `?view=` and strips options-only parameters when leaving
+  Options; an explicit `?view=` overrides the `/options` pathname.
+
 ---
 
 ## 4. Interaction rules
@@ -258,8 +314,10 @@ The **Strategy & IV** workspace tab is a multi-leg analysis surface, not an atom
 4. Submit through the BFF (`/eapi/v1/order` or the native intent path); show `Pending`.
 5. Follow `/demo/api/orders/{id}` or the private stream until `FILLED`/`CANCELED`/`REJECTED`;
    refresh positions/account.
-6. A stale `risk_epoch` refreshes the quote and asks the user to re-submit; never silently submit
-   a different margin.
+6. A stale `risk_epoch` fetches a fresh quote and retries the same submit once; a second stale
+   rejection stops with the review-and-submit message instead of silently placing a different
+   margin. Quotes are on demand (input changes or **Refresh quote**) and are not refreshed on a
+   background timer (#64k).
 
 The contract symbol (`QQQ-261225-600-C`) is the only target identifier the browser uses. The
 lowercase engine/CR target id (`qqq-600c`) stays in the BFF target file and operator tooling; the
@@ -298,9 +356,13 @@ part of the BFF target payload either.
   `SNAPSHOT` frame on connect/resync, then only changed sections in `OVERVIEW_PATCH` frames.
   The frame is the ledger-wide `UserOverviewView`; the request `symbol` only selected the cell, so
   every contract in the family sees the same rows. `GET /options/v1/overview?symbol=<selected-contract>&user_id=…`
-  is the first-paint/disconnected fallback, not a recurring poll. The stream also pushes
+  is the first-paint/disconnected fallback, plus a 1 s authoritative reconciliation while a
+  collateral transfer is pending so the transfer badge, Transactions tab and available balances
+  reach Completed/Failed promptly (#64k). The stream also pushes
   `ORDER_TRADE_UPDATE`/`ACCOUNT_UPDATE` for Binance-compatible clients.
-  The page never polls `/options/v1/state` once per contract target.
+  The page never polls `/options/v1/state` once per contract target. Spot USD for the Add margin
+  deposit source is fetched on demand when the panel opens/switches to deposit and on transfer
+  completion/visibility rather than a 5 s poll.
 - **Rotated/expired positions:** each overview position embeds its replicated
   `OptionContractSpec`. The terminal resolves the historical symbol/expiry/strike/right from that
   spec when the contract is no longer in the live chain or a pricer row is missing, showing the
@@ -439,7 +501,8 @@ The live QQQ reference cell now lists the full **82-contract** `qqq-261225` chai
 | `src/components/options/OptionTicket.tsx` | Buy/Sell, margin/leverage, mark strip, preview, submit |
 | `src/components/options/PayoffChart.tsx` | Expiry payoff SVG |
 | `src/components/options/OptionsBottomTabs.tsx` | Positions/orders/history/exercise/transactions |
-| `src/components/options/OptionsPage.tsx` | Selection, filters, deep links, portfolio merge, chain/chart/strategy workspace and mobile sheet |
+| `src/components/options/OptionsPage.tsx` | Selection, persisted filters, deep links, portfolio merge, chain/chart/strategy workspace and mobile sheet |
+| `src/lib/persistence.ts` / `src/lib/session.ts` | Session/user/symbol/filter storage, view canonicalization, options-param stripping on product switch (#64j) |
 | `src/components/options/OptionsStrategy.tsx` | Preset/custom legs, strategy summary, per-leg ticket handoff |
 | `src/components/options/StrategyPayoffChart.tsx` | Multi-leg expiry payoff SVG |
 | `src/components/options/OptionsIvSurface.tsx` | IV smile and multi-expiry wireframe |

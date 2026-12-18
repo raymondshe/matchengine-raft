@@ -66,6 +66,141 @@ export function optionSelectionBlocked(
   return !rows.some((row) => row.contract === selectionContract);
 }
 
+/** Return the trimmed value only when it is a finite positive price. */
+export function positivePrice(value: string | number | null | undefined): string {
+  if (value === null || value === undefined) return "";
+  const text = String(value).trim();
+  if (!text) return "";
+  const parsed = Number(text);
+  return Number.isFinite(parsed) && parsed > 0 ? text : "";
+}
+
+/** First positive candidate; empty/zero/negative/NaN prices count as unset. */
+export function firstPositivePrice(
+  ...values: Array<string | number | null | undefined>
+): string {
+  for (const value of values) {
+    const positive = positivePrice(value);
+    if (positive) return positive;
+  }
+  return "";
+}
+
+/**
+ * Pick the nearest-strike call row for an expiry once a positive live
+ * underlying mark exists. Returns null without a mark so first paint can defer
+ * selection instead of centering on a median-strike fallback.
+ */
+export function nearestOptionRow(
+  rows: readonly OptionChainRow[],
+  expiry: number | "all",
+  underlyingMark: number,
+): OptionChainRow | null {
+  if (!Number.isFinite(underlyingMark) || underlyingMark <= 0) return null;
+  const scoped = expiry === "all" ? rows : rows.filter((row) => row.expiryTs === expiry);
+  const calls = scoped.filter((row) => row.option_side === "CALL");
+  const choices = calls.length > 0 ? calls : scoped;
+  if (choices.length === 0) return null;
+  let best = choices[0];
+  let distance = Number.POSITIVE_INFINITY;
+  for (const row of choices) {
+    const strike = Number(row.strike);
+    if (!Number.isFinite(strike)) continue;
+    const next = Math.abs(strike - underlyingMark);
+    if (next < distance) {
+      distance = next;
+      best = row;
+    }
+  }
+  return best;
+}
+
+/**
+ * Initial ticket price from the live chain row: the side's quoted price first,
+ * then the pricer mark and optional BFF fallback mark. `<= 0` values are unset.
+ */
+export function optionSeedPrice(
+  row: Pick<OptionChainRow, "bid" | "ask" | "mark" | "last"> | null | undefined,
+  side: OptionSide,
+  fallbackMark?: string | null,
+): string {
+  const sidePrice = row ? (side === "Buy" ? row.ask : row.bid) : null;
+  return firstPositivePrice(
+    sidePrice,
+    row?.mark,
+    fallbackMark,
+    row?.last,
+    row?.ask,
+    row?.bid,
+  );
+}
+
+export interface OptionReduceOnlyState {
+  allowed: boolean;
+  size: number;
+  closable: number;
+  reason: string | null;
+}
+
+/**
+ * A reduce-only quote/order needs an open position on the opposite side and a
+ * volume within the position. Treat flat/wrong-side/over-sized closes as
+ * unavailable before calling the ledger so the ticket never polls a 400.
+ */
+export function reduceOnlyPositionState(
+  positions: ReadonlyArray<{ position: { contract: number; size: string } }> | null | undefined,
+  contractId: number | null,
+  side: OptionSide,
+  volume?: number,
+): OptionReduceOnlyState {
+  if (contractId === null) {
+    return { allowed: false, size: 0, closable: 0, reason: "No contract selected." };
+  }
+  const entry = positions?.find((view) => view.position.contract === contractId);
+  const size = Number(entry?.position.size ?? "0");
+  if (!Number.isFinite(size) || size === 0) {
+    return {
+      allowed: false,
+      size: 0,
+      closable: 0,
+      reason: "No open position to reduce — uncheck Reduce-only to open a new position.",
+    };
+  }
+  const reducing = side === "Sell" ? size > 0 : size < 0;
+  if (!reducing) {
+    return {
+      allowed: false,
+      size,
+      closable: 0,
+      reason: "Reduce-only must be opposite the open position side.",
+    };
+  }
+  const closable = Math.abs(size);
+  if (volume !== undefined && Number.isFinite(volume) && volume > closable) {
+    return {
+      allowed: false,
+      size,
+      closable,
+      reason: `Reduce-only volume exceeds the open position (${closable} closable).`,
+    };
+  }
+  return { allowed: true, size, closable, reason: null };
+}
+
+/**
+ * The header and ticket must agree on mark freshness. OptionsPage computes
+ * freshness from its active mark stream and passes it in; the timestamp
+ * fallback remains for isolated callers/tests.
+ */
+export function resolveMarkStale(
+  explicit: boolean | undefined,
+  markTs: number,
+  now: number,
+): boolean {
+  if (explicit !== undefined) return explicit;
+  return markTs > 0 && now - markTs > 5000;
+}
+
 /**
  * Round a decimal string to the nearest multiple of `tick`.
  *
@@ -108,10 +243,9 @@ export function optionCloseSeed(
   if (!Number.isFinite(size) || size === 0) return null;
   const side: OptionSide = size > 0 ? "Sell" : "Buy";
   const preferred = side === "Sell" ? bid : ask;
-  const price = Number(preferred) > 0 ? preferred : mark;
   return {
     side,
-    price,
+    price: firstPositivePrice(preferred, mark),
     volume: String(Math.abs(size)),
     reduceOnly: true,
   };

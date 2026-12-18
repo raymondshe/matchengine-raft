@@ -9,9 +9,15 @@ import { sideIv } from "../src/lib/optionFormat";
 import { transferOptionCollateral } from "../src/lib/options";
 import {
   deepLinkedOptionRow,
+  firstPositivePrice,
+  nearestOptionRow,
   optionCloseSeed,
+  optionSeedPrice,
   optionSelectionBlocked,
   parseOptionDeepLink,
+  positivePrice,
+  reduceOnlyPositionState,
+  resolveMarkStale,
   snapToTick,
 } from "../src/lib/optionTicket";
 
@@ -34,6 +40,80 @@ test("expired and settling option contracts stay out of the live chain", () => {
   // Older catalogs without option terms still reach the bounded chain read.
   assert.equal(listedOptionTarget(target("trading", 0), now), true);
   assert.equal(listedOptionTarget(target("settling", 0), now), false);
+});
+
+test("option seed prices treat non-positive values as unset and follow ask/mark", () => {
+  const row = { bid: "10", ask: "11", mark: "10.5", last: "10.4" };
+  assert.equal(positivePrice("0"), "");
+  assert.equal(positivePrice("-1"), "");
+  assert.equal(positivePrice(" 10.25 "), "10.25");
+  assert.equal(firstPositivePrice("", "0", "-2", " 5.5 "), "5.5");
+  assert.equal(optionSeedPrice({ bid: "0", ask: "0", mark: "0", last: "0" }, "Buy"), "");
+  assert.equal(optionSeedPrice(row, "Buy"), "11");
+  assert.equal(optionSeedPrice(row, "Sell"), "10");
+  assert.equal(optionSeedPrice({ bid: "-1", ask: "0", mark: "10.5", last: "0" }, "Buy"), "10.5");
+  assert.equal(optionSeedPrice(null, "Buy", "10.2"), "10.2");
+  assert.equal(optionCloseSeed(4, "0", "-1", "0")?.price, "");
+});
+
+test("initial option selection waits for a live underlying mark and picks ATM", () => {
+  const expiry = 1_798_156_800_000;
+  const rows = [630, 640, 650].flatMap((strike) => [
+    chainRow(strike, expiry, {
+      option_side: "CALL",
+      right: "Call",
+      strike: String(strike),
+    }),
+    chainRow(strike + 1000, expiry, {
+      option_side: "PUT",
+      right: "Put",
+      strike: String(strike),
+    }),
+  ]);
+  // Median-strike fallback must not pick a contract before the live mark.
+  assert.equal(nearestOptionRow(rows, expiry, 0), null);
+  assert.equal(nearestOptionRow(rows, expiry, -5), null);
+  // With a live underlying mark, choose the ATM call (630 at 633.9, not 650).
+  assert.equal(nearestOptionRow(rows, expiry, 633.9)?.strike, "630");
+  assert.equal(nearestOptionRow(rows, expiry, 633.9)?.option_side, "CALL");
+  assert.equal(nearestOptionRow(rows, expiry, 646.1)?.strike, "650");
+});
+
+test("reduce-only quotes require a matching opposite-side position and volume", () => {
+  const long = [{ position: { contract: 9, size: "2" } }];
+  const sell = reduceOnlyPositionState(long, 9, "Sell", 2);
+  assert.equal(sell.allowed, true);
+  assert.equal(sell.closable, 2);
+  assert.equal(sell.reason, null);
+
+  const wrongSide = reduceOnlyPositionState(long, 9, "Buy", 1);
+  assert.equal(wrongSide.allowed, false);
+  assert.match(wrongSide.reason ?? "", /opposite/);
+
+  const oversized = reduceOnlyPositionState(long, 9, "Sell", 3);
+  assert.equal(oversized.allowed, false);
+  assert.equal(oversized.closable, 2);
+  assert.match(oversized.reason ?? "", /exceeds the open position/);
+
+  const flat = reduceOnlyPositionState([{ position: { contract: 9, size: "0" } }], 9, "Sell", 1);
+  assert.equal(flat.allowed, false);
+  assert.match(flat.reason ?? "", /No open position/);
+
+  const missing = reduceOnlyPositionState(long, 10, "Sell", 1);
+  assert.equal(missing.allowed, false);
+  assert.match(missing.reason ?? "", /No open position/);
+
+  const short = [{ position: { contract: 11, size: "-3" } }];
+  assert.equal(reduceOnlyPositionState(short, 11, "Buy", 3).allowed, true);
+  assert.equal(reduceOnlyPositionState(short, 11, "Buy", 4).allowed, false);
+});
+
+test("mark staleness is taken from the header stream when supplied", () => {
+  // Header says live: an old row timestamp must not show a contradictory stale banner.
+  assert.equal(resolveMarkStale(false, 1, 10_000_000), false);
+  assert.equal(resolveMarkStale(true, 10_000_000, 10_000_000), true);
+  assert.equal(resolveMarkStale(undefined, 1, 10_000), true);
+  assert.equal(resolveMarkStale(undefined, 1, 2_000), false);
 });
 
 test("tick snapping rounds to the nearest ledger tick", () => {
@@ -78,7 +158,11 @@ test("invalid deep-link values are ignored", () => {
   });
 });
 
-function chainRow(contract: number, expiryTs: number): OptionChainRow {
+function chainRow(
+  contract: number,
+  expiryTs: number,
+  overrides: Partial<OptionChainRow> = {},
+): OptionChainRow {
   return {
     symbol: `QQQ-261225-640-C`,
     option_side: "CALL",
@@ -97,6 +181,7 @@ function chainRow(contract: number, expiryTs: number): OptionChainRow {
     stressImPerContract: "0",
     stressMmPerContract: "0",
     tsMs: 0,
+    ...overrides,
   };
 }
 

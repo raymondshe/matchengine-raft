@@ -185,6 +185,15 @@ export function Header({
             <span className="price-caption muted">
               {lastTrade ? `last trade · ${quoteOf(info)}` : "no trade yet"}
             </span>
+            <span className="mobile-bbo mono" aria-label="Best bid and ask">
+              <span className="buy">
+                Bid {bbo.bid !== null ? formatSymbolPrice(bbo.bid, display) : "—"}
+              </span>
+              <span className="sell">
+                Ask {bbo.ask !== null ? formatSymbolPrice(bbo.ask, display) : "—"}
+              </span>
+              {spread !== null ? <span>Spread {formatSymbolPrice(spread, display)}</span> : null}
+            </span>
           </div>
           <div className="stat-block">
             <div className="stat">

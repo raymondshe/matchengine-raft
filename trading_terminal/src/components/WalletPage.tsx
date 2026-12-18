@@ -3,7 +3,7 @@
 // exact ledger decimal strings; only validation and the position uPnL
 // estimate use Number.
 
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { useWallet } from "../hooks/useWallet";
 import { useMarketFeed } from "../hooks/useMarketFeed";
 import type {
@@ -16,6 +16,15 @@ import type {
 } from "../lib/types";
 import { formatAmount, formatAmountCompact } from "../lib/format";
 import { humanizeDeskError } from "../lib/deskErrors";
+import {
+  parseStoredChoice,
+  readStorage,
+  WALLET_DIRECTION_KEY,
+  WALLET_FROM_KEY,
+  WALLET_ROUTE_KEY,
+  WALLET_TO_KEY,
+  writeStorage,
+} from "../lib/persistence";
 import { formatUtcDateTime, formatUtcTime } from "../lib/time";
 import { csvCell, downloadCsv } from "../lib/deskHistory";
 import {
@@ -251,11 +260,35 @@ export function WalletPage({
     state: string;
     reason?: string;
   } | null>(null);
-  const [filter, setFilter] = useState<DirectionFilter>("all");
-  const [routeFilter, setRouteFilter] = useState<"all" | DeskTransferAccount>("all");
+  const [filter, setFilter] = useState<DirectionFilter>(() =>
+    parseStoredChoice(
+      readStorage(WALLET_DIRECTION_KEY),
+      ["all", "deposit", "withdraw"] as const,
+      "all",
+    ),
+  );
+  const [routeFilter, setRouteFilter] = useState<"all" | DeskTransferAccount>(() =>
+    parseStoredChoice(
+      readStorage(WALLET_ROUTE_KEY),
+      ["all", "spot", "perp", "options"] as const,
+      "all",
+    ),
+  );
   const [historyPage, setHistoryPage] = useState(1);
-  const [fromDate, setFromDate] = useState("");
-  const [toDate, setToDate] = useState("");
+  const [fromDate, setFromDate] = useState(() => readStorage(WALLET_FROM_KEY) ?? "");
+  const [toDate, setToDate] = useState(() => readStorage(WALLET_TO_KEY) ?? "");
+  useEffect(() => {
+    writeStorage(WALLET_DIRECTION_KEY, filter);
+  }, [filter]);
+  useEffect(() => {
+    writeStorage(WALLET_ROUTE_KEY, routeFilter);
+  }, [routeFilter]);
+  useEffect(() => {
+    writeStorage(WALLET_FROM_KEY, fromDate);
+  }, [fromDate]);
+  useEffect(() => {
+    writeStorage(WALLET_TO_KEY, toDate);
+  }, [toDate]);
 
   // Wallet keeps the perp mark/funding live even when the active desk market
   // is a different symbol (TERM-204).
@@ -419,6 +452,29 @@ export function WalletPage({
       setLastTransfer({ id: entry.transfer_id, state: entry.state, reason: entry.reason });
     }
   }, [wallet.transfers, lastTransfer]);
+
+  // Update the top transfer notice when the tracked bridge leg reaches a
+  // terminal state, so a submitted "Pending" banner never lingers after the
+  // history row and account cards have already completed.
+  const lastTransferNoticeKey = useRef<string | null>(null);
+  useEffect(() => {
+    if (!lastTransfer) {
+      lastTransferNoticeKey.current = null;
+      return;
+    }
+    const key = `${lastTransfer.id}:${lastTransfer.state}:${lastTransfer.reason ?? ""}`;
+    const previous = lastTransferNoticeKey.current;
+    lastTransferNoticeKey.current = key;
+    if (previous === null || previous === key) return;
+    if (!previous.startsWith(`${lastTransfer.id}:`)) return;
+    const label = legStateLabel(lastTransfer.state);
+    setNotice({
+      tone: label === "Completed" ? "good" : label === "Failed" ? "bad" : "warn",
+      text: `Transfer ${shortId(lastTransfer.id)} ${label.toLowerCase()}${
+        lastTransfer.reason ? ` · ${humanizeDeskError(lastTransfer.reason)}` : ""
+      }.`,
+    });
+  }, [lastTransfer]);
 
   const assetDecimals = useMemo(() => {
     if (moveAsset === perpAsset) return wallet.perpTarget?.quote_decimals ?? 2;

@@ -346,8 +346,10 @@ mode the perp ledger owns the isolated margin hold, perp account and position st
 treats margin as ledger-owned rather than a local estimate. The BFF reads positions and the mark
 from the perp ledger; `perp-ingestor` applies engine fills, so positions update in the running
 stack. The funding-index sweep, live funding schedule, liquidation/ADL execution, mark-price risk
-decisions and position/risk views are available. Product/leverage tags live in demo-process memory
-keyed by the backend's order sequence, so they survive a page reload but not a demo restart. See
+decisions and position/risk views are available. For perp ledger targets the BFF resolves each
+resting order's leverage and reduce-only flag from the replicated ledger order when projecting
+`/api/v1/state` economics, so per-order freeze/IM estimates survive BFF restarts and out-of-process
+dispatcher binds; the in-memory leverage map remains the fallback for inline demo targets. See
 [`docs/spot/FEE_DEDUCTION.md`](../docs/spot/FEE_DEDUCTION.md) §6.6.3 for the general derivative policy and
 [`perp_ledger/README.md`](../perp_ledger/README.md) for the perp service. Perp-ledger reads carry a
 per-cell weighted read budget; an exhausted ledger returns `RESOURCE_EXHAUSTED`, which the BFF maps

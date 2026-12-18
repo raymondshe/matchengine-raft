@@ -243,6 +243,27 @@ that design is reached. The gRPC soak for the same 1M-account fixture is in
 [`ORDER_SYSTEM_BENCH.md`](./ORDER_SYSTEM_BENCH.md#1m-account-ledger-grpc-soak-41d-2026-12-09)
 (1M reads: p50 42.25 µs / p99 139.58 µs at one client; 100k deposits: p99 318–394 µs).
 
+## Options-ledger 100k/1M-position acceptance (#57)
+
+Measured 2026-12-18 on the Apple M4 development host (10 cores, 25 GiB, Rust 1.93.1, release
+bench profile) with `options_ledger/benches/positions.rs`: 128 contracts, 50% long / 50% short
+open positions, 1M fixture 61.1 MiB canonical snapshot, 4,000 placement writes, 10,000 reads per
+kind and four-reader lock contention. Full method and the live 146-contract BFF cold-cache /
+worker-roll checks are in [`options/OPTIONS_LEDGER_ACCEPTANCE.md`](./options/OPTIONS_LEDGER_ACCEPTANCE.md).
+
+| Check | 100k positions | 1M positions |
+|---|---:|---:|
+| Snapshot encode + write | 26.6 ms · 6.2 MiB | 206.9 ms · 61.1 MiB |
+| Restore / rebuild / validate | 40.7 ms | 829.2 ms |
+| State-machine snapshot total | 22.8 ms | 213.4 ms |
+| Overlapping apply COW copy | 2.59 ms | 88–152 ms |
+| `PlaceOptionIntent` apply p99, uncontended | 3.8 µs | 3.9 µs |
+| `PlaceOptionIntent` apply p99, 4-reader contention | 42.2 µs | 35.7 µs |
+| Apply lock wait p99, 4-reader contention | 32 µs | 28 µs |
+| `positions_by_contract(128)` read p99 | 5.75 µs | 9.92 µs |
+| `contract_risk` read p99 | 125 ns | 125 ns |
+| Full 128-contract risk sweep | 25.7 ms | 313.9 ms |
+
 ## Order-book microbenchmarks
 
 Best-of-5 per round; each scenario performs the operation 1,000 times unless

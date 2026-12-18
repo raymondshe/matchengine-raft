@@ -9,9 +9,6 @@
 /** Quote age at which the ticket flags the quote as likely to need a refresh. */
 export const QUOTE_STALE_AGE_MS = 5_000;
 
-/** Background quote refresh cadence while a ticket is open. */
-export const QUOTE_REFRESH_MS = 4_000;
-
 export function quoteAgeMs(fetchedAtMs: number, nowMs: number): number {
   if (!Number.isFinite(fetchedAtMs) || !Number.isFinite(nowMs)) return 0;
   return Math.max(0, nowMs - fetchedAtMs);

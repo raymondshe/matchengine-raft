@@ -124,7 +124,7 @@ pub struct Opt {
     pub market_data_log: Option<PathBuf>,
 
     /// Depth levels per side in market-data snapshots.
-    #[clap(long, default_value_t = 10)]
+    #[clap(long, default_value_t = 20)]
     pub market_data_depth: usize,
 
     /// Emit a deterministic STATUS message every N market sequences (default 100; 0 disables).

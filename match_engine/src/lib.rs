@@ -629,7 +629,7 @@ pub async fn build_match_engine_node(
         let depth_levels = storage
             .market_data
             .as_ref()
-            .map_or(10, |config| config.depth_levels);
+            .map_or(20, |config| config.depth_levels);
         state_machine_store.set_market_data_control(handle.control(), depth_levels);
     }
 
@@ -645,7 +645,7 @@ pub async fn build_match_engine_node(
         let max_depth = storage
             .market_data
             .as_ref()
-            .map_or(10, |config| config.depth_levels)
+            .map_or(20, |config| config.depth_levels)
             .max(1);
         tokio::spawn(async move {
             while let Some(request) = requests.recv().await {
@@ -749,7 +749,7 @@ pub async fn build_match_engine_node(
             storage
                 .market_data
                 .as_ref()
-                .map_or(10, |config| config.depth_levels),
+                .map_or(20, |config| config.depth_levels),
             storage
                 .market_data
                 .as_ref()

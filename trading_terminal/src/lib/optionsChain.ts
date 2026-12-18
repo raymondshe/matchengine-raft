@@ -96,6 +96,136 @@ export async function runOptionChainLoop<T>(
   }
 }
 
+export interface OptionChainStrikePair {
+  strike: string;
+  value: number;
+  expiryTs: number;
+  call?: OptionChainRow;
+  put?: OptionChainRow;
+}
+
+function strikeNumber(value: string): number {
+  const parsed = Number(value);
+  return Number.isFinite(parsed) ? parsed : 0;
+}
+
+/** Group calls/puts by expiry and strike, sorted expiry-major then strike. */
+export function groupOptionChainStrikes(
+  rows: readonly OptionChainRow[],
+  expiry: number | "all",
+): OptionChainStrikePair[] {
+  const grouped = new Map<string, OptionChainStrikePair>();
+  for (const row of rows) {
+    if (expiry !== "all" && row.expiryTs !== expiry) continue;
+    // In the All view the same strike repeats across expiries; key by both
+    // so a later expiry cannot overwrite an earlier call/put.
+    const key = `${row.expiryTs}:${row.strike}`;
+    const entry = grouped.get(key) ?? {
+      strike: row.strike,
+      value: strikeNumber(row.strike),
+      expiryTs: row.expiryTs,
+    };
+    if (row.option_side === "CALL") entry.call = row;
+    else entry.put = row;
+    grouped.set(key, entry);
+  }
+  return [...grouped.values()].sort(
+    (a, b) => a.expiryTs - b.expiryTs || a.value - b.value,
+  );
+}
+
+function centerStrikeIndex(
+  group: readonly OptionChainStrikePair[],
+  underlyingPrice: number | null | undefined,
+): number {
+  if (group.length === 0) return -1;
+  const live =
+    underlyingPrice !== null &&
+    underlyingPrice !== undefined &&
+    Number.isFinite(underlyingPrice) &&
+    underlyingPrice > 0
+      ? underlyingPrice
+      : null;
+  const target = live ?? group[Math.floor(group.length / 2)].value;
+  let best = 0;
+  let distance = Number.POSITIVE_INFINITY;
+  group.forEach((entry, index) => {
+    const next = Math.abs(entry.value - target);
+    if (next < distance) {
+      distance = next;
+      best = index;
+    }
+  });
+  return best;
+}
+
+function windowStrikeGroup(
+  group: readonly OptionChainStrikePair[],
+  window: number,
+  underlyingPrice: number | null | undefined,
+): OptionChainStrikePair[] {
+  if (window <= 0 || group.length === 0) return [...group];
+  const center = centerStrikeIndex(group, underlyingPrice);
+  if (center < 0) return [...group];
+  return group.slice(Math.max(0, center - window), center + window + 1);
+}
+
+export interface OptionChainFilter {
+  window: number;
+  minStrike: string;
+  maxStrike: string;
+  underlyingPrice: number | null | undefined;
+}
+
+/**
+ * Apply strike min/max and the Around-ATM window per expiry. In the All view
+ * the window is centered independently on each expiry so every expiry remains
+ * reachable instead of slicing around one global combined index.
+ */
+export function filterOptionChainStrikes(
+  strikes: readonly OptionChainStrikePair[],
+  filter: OptionChainFilter,
+): OptionChainStrikePair[] {
+  const min = filter.minStrike.trim() ? Number(filter.minStrike) : Number.NEGATIVE_INFINITY;
+  const max = filter.maxStrike.trim() ? Number(filter.maxStrike) : Number.POSITIVE_INFINITY;
+  const filtered = strikes.filter(
+    (entry) =>
+      entry.value >= (Number.isFinite(min) ? min : Number.NEGATIVE_INFINITY) &&
+      entry.value <= (Number.isFinite(max) ? max : Number.POSITIVE_INFINITY),
+  );
+  if (filter.window <= 0 || filtered.length === 0) return filtered;
+  const groups = new Map<number, OptionChainStrikePair[]>();
+  for (const entry of filtered) {
+    const group = groups.get(entry.expiryTs) ?? [];
+    group.push(entry);
+    groups.set(entry.expiryTs, group);
+  }
+  return [...groups.values()].flatMap((group) =>
+    windowStrikeGroup(group, filter.window, filter.underlyingPrice),
+  );
+}
+
+/** ATM row keys (one per expiry) for highlighting each expiry's at-the-money strike. */
+export function optionChainAtmKeys(
+  strikes: readonly OptionChainStrikePair[],
+  underlyingPrice: number | null | undefined,
+): Set<string> {
+  const groups = new Map<number, OptionChainStrikePair[]>();
+  for (const entry of strikes) {
+    const group = groups.get(entry.expiryTs) ?? [];
+    group.push(entry);
+    groups.set(entry.expiryTs, group);
+  }
+  const keys = new Set<string>();
+  for (const group of groups.values()) {
+    const center = centerStrikeIndex(group, underlyingPrice);
+    if (center < 0) continue;
+    const entry = group[center];
+    keys.add(`${entry.expiryTs}:${entry.strike}`);
+  }
+  return keys;
+}
+
 export interface OptionChainLoadOptions {
   source: DeskTarget;
   targets: DeskTarget[];

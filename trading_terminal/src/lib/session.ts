@@ -2,6 +2,49 @@
 // A response from an older target or user must never overwrite the current
 // desk snapshot, even if it resolves after the new session started.
 
+export type TerminalViewName = "spot" | "perp" | "options" | "wallet";
+
+const OPTIONS_ONLY_PARAMS = ["underlying", "expiry", "contract", "tab"] as const;
+
+/**
+ * Canonical view query used by the URL-addressable terminal. Leaving options
+ * strips its deep-link/filter parameters (`underlying`, `expiry`, `contract`,
+ * `tab`) so a spot/wallet URL does not carry a stale options selection.
+ */
+export function applyViewToSearch(search: string, view: TerminalViewName): string {
+  const params = new URLSearchParams(search);
+  params.set("view", view);
+  if (view !== "options") {
+    for (const key of OPTIONS_ONLY_PARAMS) params.delete(key);
+  }
+  const next = params.toString();
+  return next ? `?${next}` : "";
+}
+
+/**
+ * Resolve the initial product view from an explicit `?view=`, the `/options`
+ * path, an options deep link, and finally the persisted last view. An explicit
+ * view query wins over the pathname so switching away from `/options` and
+ * reloading does not snap back to options.
+ */
+export function resolveInitialView(
+  search: string,
+  pathname: string,
+  stored: TerminalViewName | null,
+): TerminalViewName {
+  const params = new URLSearchParams(search);
+  const view = params.get("view");
+  if (view === "options") return "options";
+  if (view === "wallet") return "wallet";
+  if (view === "perp" || view === "perpetuals") return "perp";
+  if (view === "spot" || view === "spots" || view === "trade") return "spot";
+  if (pathname === "/options") return "options";
+  if (params.has("underlying") || params.has("expiry") || params.has("contract")) {
+    return "options";
+  }
+  return stored ?? "spot";
+}
+
 export function deskSessionKey(target: string, userId: number): string {
   return `${target}:${userId}`;
 }

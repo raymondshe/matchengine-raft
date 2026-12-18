@@ -39,30 +39,19 @@ async function flush() {
   await new Promise((resolve) => setTimeout(resolve, 0));
 }
 
-async function runWatcher(options: {
-  html: string;
-  storage?: Map<string, string>;
-  throwOnStorage?: boolean;
-}) {
+async function runWatcher(options: { html?: string; status?: number }) {
   const originalWindow = (globalThis as unknown as { window?: unknown }).window;
   const originalDocument = (globalThis as unknown as { document?: unknown }).document;
   const originalFetch = globalThis.fetch;
   let interval: (() => void) | null = null;
-  let listener: (() => void) | null = null;
   let reloads = 0;
+  const updates: string[] = [];
   const fakeWindow = {
     location: {
       pathname: "/",
       reload: () => {
         reloads += 1;
       },
-    },
-    get sessionStorage() {
-      if (options.throwOnStorage) throw new Error("storage blocked");
-      return {
-        getItem: (key: string) => options.storage?.get(key) ?? null,
-        setItem: (key: string, value: string) => options.storage?.set(key, value),
-      };
     },
     setInterval: (callback: () => void) => {
       interval = callback;
@@ -76,23 +65,27 @@ async function runWatcher(options: {
     scripts: [{ src: "http://127.0.0.1:8080/assets/index-old.js" }],
     visibilityState: "visible",
     hidden: false,
-    addEventListener: (_name: string, callback: () => void) => {
-      listener = callback;
-    },
-    removeEventListener: () => {
-      listener = null;
-    },
+    addEventListener: () => {},
+    removeEventListener: () => {},
   };
   (globalThis as unknown as { window: unknown }).window = fakeWindow;
   (globalThis as unknown as { document: unknown }).document = fakeDocument;
-  globalThis.fetch = (async () => new Response(options.html, { status: 200 })) as typeof fetch;
-  const stop = watchForNewBuild(1_000);
+  let fetches = 0;
+  globalThis.fetch = (async () => {
+    fetches += 1;
+    if (options.status) return new Response("", { status: options.status });
+    return new Response(options.html ?? "", { status: 200 });
+  }) as typeof fetch;
+  const stop = watchForNewBuild(1_000, (entry) => updates.push(entry));
   try {
     if (!interval) throw new Error("watcher did not register an interval");
-    assert.ok(listener);
-    (interval as () => void)();
-    await flush();
-    return { reloads };
+    const runCheck = async () => {
+      (interval as () => void)();
+      await flush();
+    };
+    await runCheck();
+    await runCheck();
+    return { reloads, updates, fetches, runCheck };
   } finally {
     stop();
     globalThis.fetch = originalFetch;
@@ -101,34 +94,62 @@ async function runWatcher(options: {
   }
 }
 
-test("watchForNewBuild reloads a stale tab even when sessionStorage is blocked", async () => {
+test("watchForNewBuild reports a new entry without silently reloading", async () => {
   const result = await runWatcher({
     html: '<script type="module" src="/assets/index-new.js"></script>',
-    throwOnStorage: true,
   });
-  assert.equal(result.reloads, 1);
+  // Two checks observe the same new shell but only one notice is emitted.
+  assert.deepEqual(result.updates, ["/assets/index-new.js"]);
+  assert.equal(result.reloads, 0);
 });
 
-test("watchForNewBuild respects the reload guard and ignores unchanged shells", async () => {
-  const guarded = new Map<string, string>([
-    ["terminal-build-reload", String(Date.now())],
-  ]);
-  const recent = await runWatcher({
-    html: '<script type="module" src="/assets/index-new.js"></script>',
-    storage: guarded,
-  });
-  assert.equal(recent.reloads, 0);
+test("watchForNewBuild ignores unchanged shells and failed build checks", async () => {
   const unchanged = await runWatcher({
     html: '<script type="module" src="/assets/index-old.js"></script>',
-    throwOnStorage: true,
   });
+  assert.deepEqual(unchanged.updates, []);
   assert.equal(unchanged.reloads, 0);
-  const staleStorage = new Map<string, string>([
-    ["terminal-build-reload", String(Date.now() - 60_000)],
-  ]);
-  const stale = await runWatcher({
-    html: '<script type="module" src="/assets/index-new.js"></script>',
-    storage: staleStorage,
-  });
-  assert.equal(stale.reloads, 1);
+  const failed = await runWatcher({ status: 503 });
+  assert.deepEqual(failed.updates, []);
+  assert.equal(failed.reloads, 0);
+});
+
+test("watchForNewBuild can be stopped before a check", async () => {
+  const originalWindow = (globalThis as unknown as { window?: unknown }).window;
+  const originalDocument = (globalThis as unknown as { document?: unknown }).document;
+  const originalFetch = globalThis.fetch;
+  let interval: (() => void) | null = null;
+  const updates: string[] = [];
+  (globalThis as unknown as { window: unknown }).window = {
+    location: { pathname: "/" },
+    setInterval: (callback: () => void) => {
+      interval = callback;
+      return 1;
+    },
+    clearInterval: () => {
+      interval = null;
+    },
+  };
+  (globalThis as unknown as { document: unknown }).document = {
+    scripts: [{ src: "http://127.0.0.1:8080/assets/index-old.js" }],
+    visibilityState: "visible",
+    hidden: false,
+    addEventListener: () => {},
+    removeEventListener: () => {},
+  };
+  globalThis.fetch = (async () =>
+    new Response('<script type="module" src="/assets/index-new.js"></script>', {
+      status: 200,
+    })) as typeof fetch;
+  const stop = watchForNewBuild(1_000, (entry) => updates.push(entry));
+  try {
+    stop();
+    (interval as (() => void) | null)?.();
+    await flush();
+    assert.deepEqual(updates, []);
+  } finally {
+    globalThis.fetch = originalFetch;
+    (globalThis as unknown as { window?: unknown }).window = originalWindow;
+    (globalThis as unknown as { document?: unknown }).document = originalDocument;
+  }
 });

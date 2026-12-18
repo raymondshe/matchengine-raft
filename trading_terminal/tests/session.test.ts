@@ -5,7 +5,9 @@ import { test } from "node:test";
 
 import {
   SessionRequestGate,
+  applyViewToSearch,
   deskSessionKey,
+  resolveInitialView,
   sessionValue,
 } from "../src/lib/session";
 import type { DeskState } from "../src/lib/types";
@@ -44,4 +46,37 @@ test("sessionValue hides a cached snapshot as soon as the key changes", () => {
   assert.equal(sessionValue(cached, deskSessionKey("gbpusd", 1)), state);
   assert.equal(sessionValue(cached, deskSessionKey("gbpusd", 2)), null);
   assert.equal(sessionValue(cached, deskSessionKey("btcusdt-perp", 1)), null);
+});
+
+test("leaving options strips options-only query parameters", () => {
+  const optionsSearch =
+    "?view=options&underlying=QQQ&expiry=1798156800000&contract=19&tab=chart&debug=1";
+  const spot = new URLSearchParams(applyViewToSearch(optionsSearch, "spot"));
+  assert.equal(spot.get("view"), "spot");
+  assert.equal(spot.get("debug"), "1");
+  for (const key of ["underlying", "expiry", "contract", "tab"]) {
+    assert.equal(spot.has(key), false, key);
+  }
+  const wallet = new URLSearchParams(applyViewToSearch(optionsSearch, "wallet"));
+  assert.equal(wallet.get("view"), "wallet");
+  assert.equal(wallet.has("underlying"), false);
+  assert.equal(wallet.has("contract"), false);
+  // Options keeps its deep-link/filter parameters while it is active.
+  const options = new URLSearchParams(applyViewToSearch(optionsSearch, "options"));
+  assert.equal(options.get("view"), "options");
+  assert.equal(options.get("underlying"), "QQQ");
+  assert.equal(options.get("contract"), "19");
+  assert.equal(options.get("tab"), "chart");
+});
+
+test("initial view prefers an explicit query over pathname and persisted view", () => {
+  assert.equal(resolveInitialView("?view=spot", "/options", "options"), "spot");
+  assert.equal(resolveInitialView("?view=wallet", "/", "spot"), "wallet");
+  assert.equal(resolveInitialView("", "/options", "spot"), "options");
+  assert.equal(
+    resolveInitialView("?underlying=QQQ&contract=19", "/", "spot"),
+    "options",
+  );
+  assert.equal(resolveInitialView("", "/", "perp"), "perp");
+  assert.equal(resolveInitialView("", "/", null), "spot");
 });

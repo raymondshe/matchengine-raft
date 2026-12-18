@@ -14,7 +14,7 @@ import {
   useState,
   type ReactNode,
 } from "react";
-import { BarStore, type Bar, type BarInterval } from "../lib/bars";
+import { BAR_INTERVALS_MS, BarStore, type Bar, type BarInterval } from "../lib/bars";
 import {
   DepthBook,
   isBookTickerFrame,
@@ -24,6 +24,13 @@ import {
 } from "../lib/book";
 import { loadCatalog, type CatalogLoad } from "../lib/catalog";
 import { MarketFeed, TERMINAL_STREAMS, streamName, type FeedStatus } from "../lib/feed";
+import {
+  readStorage,
+  readStoredSymbol,
+  TERMINAL_INTERVAL_KEY,
+  writeStorage,
+  writeStoredSymbol,
+} from "../lib/persistence";
 import { formatUtcDateTime, formatUtcTime } from "../lib/time";
 import type { DeskBackends, MarkPriceFrame, MdInfo, StatusFrame, TradeFrame } from "../lib/types";
 import { useLiveTab } from "./useLiveTab";
@@ -107,7 +114,7 @@ interface MarketFeedState {
 const MarketFeedContext = createContext<MarketFeedState | null>(null);
 
 const MAX_TRADES = 60;
-const DEPTH_ROWS = 12;
+const DEPTH_ROWS = 20;
 const FLUSH_MS = 100;
 // Stable identities while catalog discovery is loading: consumers key
 // effects on these arrays, and a fresh `[]` per render would restart their
@@ -115,7 +122,7 @@ const FLUSH_MS = 100;
 const EMPTY_SYMBOLS: MdInfo["symbols"] = [];
 const EMPTY_STREAMS: string[] = [];
 
-function seedSymbol(backends: DeskBackends, info: MdInfo): string | null {
+function seedSymbol(backends: DeskBackends, info: MdInfo, stored: string | null): string | null {
   const view = new URLSearchParams(window.location.search).get("view");
   const preferred =
     view === "perp" || view === "perpetuals"
@@ -124,12 +131,29 @@ function seedSymbol(backends: DeskBackends, info: MdInfo): string | null {
         ? "spot"
         : null;
   const targets = backends.targets;
+  const symbolOfTarget = (target: (typeof targets)[number]) =>
+    target.market_data_symbol?.trim() || target.id;
+  const known = (symbol: string | null | undefined): symbol is string =>
+    Boolean(symbol && info.symbols.some((entry) => entry.symbol === symbol));
+  // Restore the persisted market when it belongs to the current product;
+  // otherwise fall back to the first target of the active product.
+  if (stored) {
+    const storedTarget = targets.find((entry) => symbolOfTarget(entry) === stored);
+    if (
+      storedTarget &&
+      storedTarget.product !== "options" &&
+      (!preferred || storedTarget.product === preferred) &&
+      known(stored)
+    ) {
+      return stored;
+    }
+  }
   const target =
     (preferred ? targets.find((entry) => entry.product === preferred) : undefined) ??
     targets.find((entry) => entry.product !== "options") ??
     targets[0];
-  const candidate = target?.market_data_symbol?.trim() || target?.id;
-  if (candidate && info.symbols.some((entry) => entry.symbol === candidate)) {
+  const candidate = target ? symbolOfTarget(target) : null;
+  if (known(candidate)) {
     return candidate;
   }
   return (
@@ -137,6 +161,13 @@ function seedSymbol(backends: DeskBackends, info: MdInfo): string | null {
     info.symbols[0]?.symbol ??
     null
   );
+}
+
+function initialInterval(): KlineInterval {
+  const raw = readStorage(TERMINAL_INTERVAL_KEY);
+  return raw && Object.prototype.hasOwnProperty.call(BAR_INTERVALS_MS, raw)
+    ? (raw as KlineInterval)
+    : "1s";
 }
 
 export function MarketFeedProvider({ children }: { children: ReactNode }) {
@@ -147,7 +178,7 @@ export function MarketFeedProvider({ children }: { children: ReactNode }) {
   const [catalogError, setCatalogError] = useState<string | null>(null);
   const [symbol, setSymbolState] = useState<string | null>(null);
   const [baseActive, setBaseActiveState] = useState(true);
-  const [interval_, setIntervalState] = useState<KlineInterval>("1s");
+  const [interval_, setIntervalState] = useState<KlineInterval>(initialInterval);
   const [status, setStatus] = useState<FeedStatus>("closed");
   const [connDetail, setConnDetail] = useState<string>("");
   const [frameCount, setFrameCount] = useState(0);
@@ -255,7 +286,7 @@ export function MarketFeedProvider({ children }: { children: ReactNode }) {
       ) {
         return current;
       }
-      return seedSymbol(loaded.backends, loaded.info);
+      return seedSymbol(loaded.backends, loaded.info, readStoredSymbol());
     });
   }, []);
 
@@ -641,6 +672,22 @@ export function MarketFeedProvider({ children }: { children: ReactNode }) {
   const setInterval_ = useCallback((next: KlineInterval) => {
     setIntervalState(next);
   }, []);
+
+  // Persist the selected trade market and chart interval across reloads.
+  // Only desk targets (spot/perp) are persisted; synthetic streams never are.
+  useEffect(() => {
+    if (!symbol || !backends) return;
+    const persisted = backends.targets.some(
+      (target) =>
+        target.product !== "options" &&
+        (target.market_data_symbol?.trim() || target.id) === symbol,
+    );
+    if (persisted) writeStoredSymbol(symbol);
+  }, [symbol, backends]);
+
+  useEffect(() => {
+    writeStorage(TERMINAL_INTERVAL_KEY, interval_);
+  }, [interval_]);
 
   const subscribeBars = useCallback((interval: BarInterval, handler: (bars: Bar[]) => void) => {
     const entry = { interval, handler };

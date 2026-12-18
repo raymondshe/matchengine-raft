@@ -254,6 +254,9 @@ pub struct OptionStateMachine {
     user_events: broadcast::Sender<AppliedUserEvents>,
     /// Snapshot/COW timings for `/metrics`.
     snapshot_metrics: Arc<SnapshotMetrics>,
+    /// Per-apply state-lock wait samples for `bench-support` acceptance runs.
+    #[cfg(feature = "bench-support")]
+    bench_lock_wait_us: Arc<StdMutex<Vec<u64>>>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -456,6 +459,8 @@ impl OptionStateMachine {
             state_watch,
             user_events,
             snapshot_metrics: Arc::new(SnapshotMetrics::default()),
+            #[cfg(feature = "bench-support")]
+            bench_lock_wait_us: Arc::new(StdMutex::new(Vec::new())),
         })
     }
 
@@ -1002,7 +1007,14 @@ impl RaftStateMachine<OptionTypeConfig> for OptionStateMachine {
     {
         while let Some((entry, responder)) = entries.try_next().await? {
             let (response, seq, pruned, user_events) = {
+                #[cfg(feature = "bench-support")]
+                let lock_started = Instant::now();
                 let mut inner = self.inner.lock().await;
+                #[cfg(feature = "bench-support")]
+                self.bench_lock_wait_us
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .push(lock_started.elapsed().as_micros() as u64);
                 inner.last_applied_log = Some(entry.log_id);
                 let mut applied = false;
                 let response = match &entry.payload {
@@ -1126,6 +1138,32 @@ impl RaftStateMachine<OptionTypeConfig> for OptionStateMachine {
 
     async fn get_snapshot_builder(&mut self) -> Self::SnapshotBuilder {
         self.clone()
+    }
+}
+
+/// Write a canonical options snapshot for a benchmark fixture without going
+/// through a live Raft group. Used by `benches/positions.rs`.
+#[cfg(feature = "bench-support")]
+pub fn write_benchmark_snapshot(dir: &Path, state: &OptionState) -> io::Result<usize> {
+    std::fs::create_dir_all(dir)?;
+    let meta = SnapshotMetaOf::<OptionTypeConfig>::default();
+    let bytes = encode_snapshot(&meta, state)?;
+    let len = bytes.len();
+    write_snapshot(dir, &bytes)?;
+    Ok(len)
+}
+
+#[cfg(feature = "bench-support")]
+impl OptionStateMachine {
+    /// Drain the per-apply state-lock wait samples collected by the benchmark
+    /// build. Each value is the time spent waiting to acquire the state mutex
+    /// before one applied Raft entry.
+    pub fn take_bench_lock_wait_us(&self) -> Vec<u64> {
+        let mut samples = self
+            .bench_lock_wait_us
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        std::mem::take(&mut *samples)
     }
 }
 

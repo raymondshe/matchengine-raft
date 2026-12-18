@@ -130,9 +130,12 @@ signed position + premium/margin accounting
 - **Snapshots:** state is copy-on-write (`Arc<OptionState>`); a snapshot takes an O(1) Arc under the
   lock and encodes off-lock. A write that overlaps the encode pays one state copy. `/metrics`
   exposes `options_snapshot_count`, `options_snapshot_last_{duration_ms,clone_us,encode_ms,write_ms,bytes}`,
-  `options_apply_cow_clones` and `options_apply_cow_last_us`. Measured at 100k positions:
-  **2 µs** clone, 130 ms encode, 38 ms write, 6.28 MB; an overlapping write copies in ~8 ms.
-  The 1M-position rerun remains #57 acceptance evidence; the 100k fixture and metrics are checked in.
+  `options_apply_cow_clones` and `options_apply_cow_last_us`. The #57 release-bench rerun at
+  100k/1M positions across 128 contracts measured: 100k snapshot 6.2 MiB, 22.8 ms total
+  (11 ms encode, 9 ms write), <1 µs Arc clone, overlapping COW copy 2.59 ms; 1M snapshot 61.1 MiB,
+  213.4 ms total (175 ms encode, 34 ms write), <1 µs Arc clone, overlapping COW copy 88–152 ms,
+  restore/rebuild/validate 0.83 s. See the full
+  [acceptance table](../docs/options/OPTIONS_LEDGER_ACCEPTANCE.md).
 - **History reads:** `orders_page`, `pending_outbox`, `liquidations:<user>` and `settlements:<user>`
   iterate derived indexes; `accounts_page` reads the account `BTreeMap`. No page scans the full
   map or sorts before truncation.
@@ -481,6 +484,9 @@ From `options_ledger/`:
     SIGTERM drain.
 - `cargo fmt --all -- --check`
 - `cargo clippy --all-targets -- -D warnings`
+- `cargo bench --features bench-support --bench positions` — 100k/1M-position acceptance bench
+  (`OPTIONS_BENCH_POSITIONS=100000` for the smaller run); results and method are in the
+  [acceptance table](../docs/options/OPTIONS_LEDGER_ACCEPTANCE.md).
 
 `options-ledger --status-addr`, the console pages and the real binary SIGTERM path are covered by
 `tests/status.rs`.

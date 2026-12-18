@@ -1,6 +1,236 @@
 # Engineering history
 
-Completed work record moved out of [`TODO.md`](../TODO.md). Newest first; older entries are also available from `git log -- TODO.md`.
+Completed work record moved out of [`TODO.md`](../TODO.md). Newest first; `git log -- TODO.md` preserves the full inline record from earlier revisions.
+
+- **2026-12-18 — #64l perp resting-order freeze/IM economics projection (complete, P2).**
+  - **Ledger-authoritative economics:** added `estimate_perp_ledger_economics` in
+    `order_system/src/freeze.rs` (normal resting perp orders use maker economics at the order's
+    leverage; reduce-only orders post no initial margin, so their freeze is the estimated fee
+    reserve only with `initial_margin = 0`). `EngineBackend::enrich_perp_economics` in
+    `order_system/src/state.rs` resolves each resting/parked perp engine order by sequence from the
+    perp ledger (`OrderView` leverage + `reduce_only`) with bounded concurrency (8), rebuilding
+    `DeskOrder.economics` and `leverage` before `freeze_state` and in the full-book response. In
+    ledger-only mode it retries sequences still missing from the ledger for up to 4 attempts x
+    15 ms to cover the engine-book-before-`BindPerpOrder` race; the in-memory leverage map remains
+    the fallback for inline targets, and ledger-mode placement now remembers its fallback leverage
+    too.
+  - **UI:** the terminal perp Open Orders **Freeze** column now renders the projected USDT
+    freeze/IM amount, with a cell tooltip breaking down leverage/position, notional, IM/fee,
+    maker basis and reference price (`OrdersPanel.tsx`).
+  - **Tests:** `freeze::tests::perpetual_ledger_reduce_only_freezes_only_the_estimated_fee` covers
+    normal and reduce-only economics; `perp_order_entry_test::bff_serves_a_perp_target_and_binds_the_perp_intent`
+    asserts the resting order's `/api/v1/state` economics fields, JSON shape, aggregate freeze
+    count/sum and the out-of-process dispatcher bind path (plus an economics assertion in the
+    cache-freshness out-of-process bind test). `order_system` fmt, clippy (`-D warnings`) and full
+    tests (176 passed, 2 ignored + drain 1 passed) and `trading_terminal` `npm run check`/
+    `npm test`/`npm run build` pass.
+  - **Live OrbStack quickstart:** rolled `quick-orders` through the `OrderSystem` CR to
+    `matchengine-order-system:0.0.41-g64l2` (3/3 shard replicas Ready) and `quick-terminal` to
+    `matchengine-trading-terminal:0.0.41-g64k5` (bundle `index-3PH5wYTC.js`). Live
+    `/api/v1/state?target=btcusdt-perp&user_id=1` on the fresh BFF pod returned all 9 resting
+    orders with non-null perpetual economics (e.g. `leverage:1`, `notional`/`initial_margin` =
+    freeze, `fee_rate:0`, `basis:perpetual_margin_plus_fee`), aggregate `freeze.estimated == 9`,
+    `freeze.unestimated == 0` and the aggregate USDT sum matching the per-order total. Browser CDP
+    checks at 1440x900 confirmed perp Open Orders Freeze cells show USDT amounts instead of `—`
+    and carry the leverage/notional/IM/fee tooltip; 0 failures.
+
+- **2026-12-18 — #64k push-first wallet cadence, live transfer status and on-demand options margin (complete, P2).**
+  - **Wallet push + adaptive polling:** `useWallet` now reuses `usePrivateFeed` on its perp target
+    instead of a 3 s REST loop. `usePrivateFeed` applies the connect `SNAPSHOT` assets and AssetHub
+    `assets` frames (including shared `spot_balances`), while `ACCOUNT_UPDATE` frames patch perp
+    positions, mark and account risk via `patchDeskAccountState`. Perp state is seeded once and
+    re-read only on reconnect/visibility/manual refresh/pending-transfer completion or a slow
+    disconnected fallback; options collateral and merged transfers reconcile on initial paint,
+    visibility, manual refresh and 30 s idle. While any bridge leg is pending, the merged transfer
+    history polls at 1 s and refreshes the affected perp/spot/options assets on the terminal
+    transition. Wallet idle 9 s now makes zero `/api/v1/assets`, `/api/v1/wallet/transfers` or
+    depth-1 `/api/v1/state` requests while one private socket stays connected.
+  - **Accurate live transfer status:** intermediate bridge states (`spot_source_applied`,
+    `spot_destination_applied`, `perp_applied`, `options_applied`) stay **Pending** until the
+    ledger's terminal `complete`/`failed`; added `isPendingTransferState`, `hasPendingTransfers` and
+    `transferNeedsAssetRefresh`. The Wallet top notice now updates through Pending→Completed/Failed,
+    and the perp/spot cards and source labels refresh as soon as the bridge completes. Options
+    `useOptionsPortfolio` reconciles pending transfers with a 1 s authoritative overview read until
+    terminal; `OptionMarginPanel` derives its result badge from the live overview transfer state,
+    refreshes the spot USD source balance on completion and pulls the new pending transfer into the
+    overview immediately after submit.
+  - **On-demand options margin:** removed the 4 s background quote refresh and the 5 s spot USD
+    assets poll. OptionTicket quotes on input changes or the new manual **Refresh quote** button;
+    passive live ask/bid seed ticks keep the existing quote instead of re-quoting every tick, while
+    submit compares quote metadata and proactively re-quotes when the displayed price moved, then
+    keeps the existing one-retry stale-risk path. Spot USD for Add margin is fetched on demand when
+    the panel opens/switches to deposit and on completion/visibility (page-level on mount/visibility
+    after 15 s).
+  - **Tests:** `trading_terminal` `npm run check`, `npm test`, `npm run build` pass. Updated
+    `tests/transfers.test.ts` for intermediate states staying Pending and pending→terminal asset
+    refresh detection.
+  - **Live OrbStack quickstart:** rolled the rebuilt terminal bundle (`index-CeogK7Yt.js`) to
+    `quick-terminal` as `matchengine-trading-terminal:0.0.41-g64k4` and ran headless-Chrome CDP
+    checks: options idle 9 s had zero `/api/v1/assets`, zero `/options/v1/overview` and zero
+    background `/options/v1/margin/quote` requests (manual **Refresh quote** sent exactly one);
+    wallet idle 9 s had zero `/api/v1/assets`, zero `/api/v1/wallet/transfers` and zero depth-1
+    `/api/v1/state` requests with one private socket; a spot→perp 1 USDT deposit and the reverse
+    withdrawal updated the top notice Pending→Completed, refreshed perp/spot cards and source label
+    within the 1 s pending cadence; an options Add margin 1 USD withdrawal and deposit changed the
+    result badge Pending→Completed, updated Options Available live and refreshed spot available
+    1,000,000.00→1,000,001.00→1,000,000.00. User 4 demo balances were restored (spot 1,000,000
+    USD / perp 4,999.982705 USDT / options 49,989.7465 USD).
+
+- **2026-12-18 — #64j session persistence, multi-tab inactive state, build-update notice and query-string hygiene (complete, P2).**
+  - **Session persistence:** added safe `localStorage` helpers (`src/lib/persistence.ts`) for the
+    trading user id, last view, selected spot/perp market, chart interval, order-book precision and
+    Total mode, trade-tape side/min-qty filters, wallet direction/route/date filters and options
+    Around-ATM window/strike min/max filters. `src/lib/session.ts` canonicalizes `?view=` and strips
+    `underlying`, `expiry`, `contract` and `tab` when leaving Options; an explicit `?view=` wins
+    over the `/options` pathname. User-id writes sync across open tabs via the `storage` event.
+    Options deep links only widen persisted filters when the linked contract would actually be
+    hidden by them, so reloads keep the trader's filters.
+  - **Build-update notice:** `watchForNewBuild` no longer calls `location.reload()` silently; it
+    reports each new hashed entry once. `App` shows an explicit banner (“A new terminal build is
+    available.”) with **Reload** and **Later** buttons; Reload refreshes the bundle while the
+    persisted user, symbol, view and filters survive.
+  - **Multi-tab inactive state + takeover:** `LiveTabProvider` exposes `{ live, takeOver }` via
+    `useLiveTabControl`. Every view (spot, perp, wallet, options) now renders a standing-by
+    `TerminalInactive` panel — “Terminal is live in another tab.” — with the persisted user id and a
+    **Use here** takeover button instead of an empty placeholder ticket/workspace, trade bar or
+    misleading “order desk connected” footer; the banner and card use the existing shell/panel styles
+    with 44 px mobile actions.
+  - **Tests:** `trading_terminal` `npm run check`, `npm test` and `npm run build` pass. Rewrote
+    `tests/build.test.ts` for notice-once/no-auto-reload behavior, expanded `tests/session.test.ts`
+    for query stripping and initial-view precedence, and added `tests/persistence.test.ts` for
+    user/symbol/view/filter round-trips, malformed values and blocked storage.
+  - **Live OrbStack quickstart:** rolled the rebuilt terminal bundle (`index-CehUMhdA.js`) to
+    `quick-terminal` as `matchengine-trading-terminal:0.0.41-g64j2` and ran headless-Chrome CDP
+    checks at 1440×900: user 4/perp/1m/quote-total/BUY/0.01-qty survived reload, plain `/` restored
+    persisted view and user, options→wallet and options→spot stripped `underlying`/`expiry`/
+    `contract`/`tab` while preserving `debug=1`, options window/min/max persisted across reload,
+    build-check override showed Reload/Later with no silent reload and Reload preserved the session,
+    and all four follower views showed the inactive notice with user 4 and no placeholder workspace
+    with **Use here** takeover rendering the real workspace. All assertions passed (0 failures);
+    user 4 remained flat with no orders.
+
+- **2026-12-18 — #64h responsive/mobile layout, compact chain and desktop panel fit (complete, P2).**
+  - **Desktop 1440 fit:** fixed-layout compact asset tables (including the perp transfer
+    table) and wallet all-account/position tables now stay inside the 250/350 px side
+    columns; the order-book header wraps its precision/total/live controls instead of
+    clipping, and the precision label relies on the select's aria-label. Assets, book,
+    wallet and options panels have no horizontal panel overflow at 1440×900.
+  - **Mobile shell and trades:** at `<= 767px` the terminal is a `100dvh` shell with
+    internally scrolling views, hidden desktop footer and 44×44 px touch targets. The header
+    keeps a compact last-price/Bid/Ask/Spread BBO line. Spot and perp tickets move into a
+    bottom sheet with a 44 px close button, opened from an in-flow sticky Trade bar; the
+    sheet contains the wallet strip and ticket, closes on backdrop/close/escape, and order
+    tables scroll horizontally with untruncated seq/side/price cells (57 px action rows).
+  - **Mobile options:** the chain renders a five-column compact grid (Call Bid | Call Ask |
+    centered Strike | Put Bid | Put Ask) with 46 px rows, a mobile column header and no
+    horizontal chain scroll; virtualized row height adapts to 46 px. The options bottom tabs
+    wrap into two 44 px rows instead of a 550 px rail; Export sits in its own action row.
+    The Trade bar is an in-flow layout row below the scroll region, and the ticket sheet has
+    a 44 px close button, so the bar never overlaps Exercise history/Transactions at any
+    scroll position. Expiry tabs and filters wrap safely at 390 px with 44 px controls.
+  - **Deeper book levels:** terminal book views (spot/perp and options) now request/render
+    `DEPTH_ROWS = 20` per side, and the engine market-data snapshot default (`--market-data-depth`
+    and `MarketDataConfig::default`) is raised from 10 to 20 levels per side. Added a
+    `DepthBook.view(20)` unit test; the quickstart liquidity simulator currently rests 5
+    levels/side, so the live lab renders those available levels.
+  - **Tests and live checks:** `trading_terminal` `npm run check`, `npm test` (added the
+    20-level depth view test) and `npm run build` pass; `match_engine` fmt, clippy and full
+    tests pass (with `MATCHENGINE_TEST_TIMEOUT_SCALE=2`). Rolled the rebuilt terminal bundle to the
+    `match-quickstart` `quick-terminal` deployment and ran headless-Chrome CDP
+    viewport/no-overlap assertions at 1440×900 and 390×844: zero page horizontal overflow,
+    spot/perp/options panels fit, mobile BBO visible, Trade button 120×44, ticket sheets open
+    inside the viewport with 44×44 close controls, compact chain 380 px wide with all five
+    columns/46 px rows and centered strike, bottom tabs within 380 px, mobile Trade bar below
+    the scroll region with zero tab overlap at the page bottom, and all visible buttons/
+    selects/inputs ≥44 px. User 4 remained flat with no orders after the #64g/#64h checks.
+
+- **2026-12-18 — #64g options chain/ticket first-use, All-expiry and reduce-only UX (complete, P2).**
+  - **Initial selection and seeding:** first load now defers automatic contract selection until
+    a positive live underlying mark exists (`nearestOptionRow` returns null on `<= 0`) and then
+    selects the nearest ATM call; explicit deep links and user row clicks still resolve
+    immediately. `OptionTicket` treats empty/zero/negative prices as unset, seeds from the first
+    positive ask (Buy) or bid (Sell) with mark/last fallback, follows live ask/mark/BFF fallback
+    updates while the price is untouched, and makes the price sticky on typing or Bid/Mark/Ask
+    clicks (`optionSeedPrice`/`firstPositivePrice`/`positivePrice`). Cryptic `Limit price 0`
+    first paint and off-ATM defaults are gone; `optionCloseSeed` no longer returns a zero price.
+  - **Mark freshness:** the page computes one header freshness and passes `markStale` to the
+    ticket (`resolveMarkStale`); the ticket no longer derives a contradictory `Mark is stale`
+    banner from row/fallback timestamps while the header says `mark live`.
+  - **All-expiry Around-ATM:** extracted `groupOptionChainStrikes`, `filterOptionChainStrikes` and
+    `optionChainAtmKeys`. The ±N window is applied independently per expiry in the All view, so
+    every expiry is reachable and each expiry keeps its own ATM badge; focused expiry behavior is
+    unchanged.
+  - **Reduce-only close UX:** `reduceOnlyPositionState` validates an opposite-side open position
+    and closable volume before quoting; flat/wrong-side/over-sized closes block locally with
+    neutral copy instead of issuing a 400, and the 4 s background quote refresh stops/clears once
+    the position closes. Reduce-only quotes hide opening-short IM/MM/leverage, show **No new
+    margin**, and cap Max contracts by the closable position. Clearing quote, seed note
+    and ticket state no longer polls after a close fill.
+  - **Stale banners:** ticket result/seed note clear on new seed nonces and on contract, expiry,
+    underlying or selection changes (`resetKey`), and closing seed copy clears when the position
+    disappears.
+  - **Tests:** terminal `npm run check`, `npm test` (added pure coverage for positive seeding,
+    deferred/ATM selection, reduce-only position/volume availability, header-provided staleness,
+    per-expiry All window/ATM keys and focused-expiry windowing) and `npm run build` pass.
+  - **Live OrbStack quickstart:** rolled the rebuilt terminal bundle to `quick-terminal`. Fresh
+    `/?view=options` first showed the waiting-for-mark prompt while the header chip was
+    unavailable, then on `mark live` (underlying 661.72) selected `QQQ-261218-660-C` (660 ATM
+    row, `atm selected`), seeded price `4.44` and followed the live ask to `4.39` with no stale
+    contradiction. `All` showed `63 strikes`; scrolling covered `12-18`, `12-21`, `12-22` and
+    `12-25`, with per-expiry ATM badges. User 4 bought 1 `QQQ-261218-660-C` and clicked Close:
+    the reduce-only quote showed `Margin No new margin`, `Required hold 0.13 USD`, `Max contracts
+    1` and no Initial margin/Maintenance/Effective leverage; after the filled close the ticket
+    showed `No open position to reduce — uncheck Reduce-only to open a new position.`, quote and
+    seed note cleared, and 5.5 s after the close there were zero additional
+    `/options/v1/margin/quote` requests and zero HTTP >= 400 responses. Switching to the All
+    expiry cleared the fill result banner/seed copy. User 4 ended flat with no open orders.
+
+- **2026-12-18 — TODO.md history consolidated into HISTORY (docs only).** Removed the remaining
+  completed-work prose and trailing History pointer from [`TODO.md`](../TODO.md); TODO is now a
+  forward-looking roadmap (baseline, postponed/deferred decisions, open ranked queue and breakdown,
+  caveats, forward OrbStack passes). Earlier HISTORY entries already record the completed
+  #47–#58, #60–#64, #61b–#61i, #62a–#62e, #63a–#63m and #7a/#8/#57 slices. Previously TODO-only
+  partial/immediate-state notes moved here: **#61j (OPS-11)** shared `ErrorBody`/`ApiError` carries
+  `requestId` and `issues` and validation failures use `validation_failed`; **#61k (OPS-12)**
+  `marketdata-live`/`marketdata-plan` hash/query deep links and the quickstart terminal fallback
+  link are implemented; **#62g** Prometheus alerts and component metrics cover bridge,
+  market-data, operator, ledgers, archives and line growth, pricer/ingestor/options workers expose
+  counters, and the #61e live-symbol UI is live.
+
+- **2026-12-18 — #57 options-ledger 100k/1M-position acceptance (complete, P2).**
+  Added `options_ledger/benches/positions.rs` plus a `bench-support` feature and benchmark helper
+  hooks (`write_benchmark_snapshot`, apply state-lock-wait samples) to build a deterministic
+  128-contract fixture with 100k/1M open positions (50% long/short) and 54,001/504,001 accounts.
+  Measured on the Apple M4 release bench host: at 100k positions snapshot
+  encode+write 26.6 ms / 6.2 MiB, restore/rebuild/validate 40.7 ms, state-machine snapshot 22.8 ms
+  (<1 µs Arc clone, 11 ms encode, 9 ms write), overlapping COW apply 2.59 ms, `PlaceOptionIntent`
+  p99 3.8 µs uncontended / 42.2 µs under 4-reader contention, apply lock-wait p99 32 µs,
+  `positions_by_contract(128)` p99 5.75 µs, `contract_risk` p99 125 ns, full 128-contract risk
+  sweep 25.7 ms; at 1M positions snapshot encode+write 206.9 ms / 61.1 MiB, restore/rebuild/validate
+  829.2 ms, state-machine snapshot 213.4 ms (<1 µs Arc clone, 175 ms encode, 34 ms write),
+  overlapping COW apply 151.6 ms (88–152 ms across runs), `PlaceOptionIntent` p99 3.9 µs
+  uncontended / 35.7 µs contested, lock-wait p99 28 µs, `positions_by_contract(128)` p99 9.92 µs,
+  `contract_risk` p99 125 ns, full sweep 313.9 ms across 1M positions / 500k short health reads.
+  Live OrbStack 146-contract checks: fresh BFF pod cold `/api/v1/backends` 49.7 ms vs 3.9–5.9 ms
+  warm, cold `/eapi/v1/exchangeInfo` 9.0 ms vs 5.6–6.9 ms warm, cold
+  `/options/v1/contract?symbol=QQQ-261218-660-C` 3.6 ms vs 2.3–2.9 ms warm; worker-supervisor
+  rollout restart recovered to new pod Ready in 6.36 s, all 5 children running in 6.51 s, rollout
+  complete in 6.72 s, BFF probe 43/43 OK (p99 14.1 ms). Recorded the full matrix in
+  `docs/options/OPTIONS_LEDGER_ACCEPTANCE.md` and `docs/PERFORMANCE.md`; updated TODO, READMEs,
+  `docs/options/README.md`, `OPTIONS_SYSTEM_SURVEY.md` and `options_ledger/README.md`. This closes
+  the final options V1 evidence item.
+
+- **2026-12-18 — Reports directory cleanup.** Removed the remaining four superseded 2026-12-17
+  reports under `reports/`:
+  - the exchange/maker-simulator findings report, whose three findings have all landed
+    (perp partial-fill `amended_hold` remaining-hold sizing, options expired/amended cancel
+    outbox and cross-ledger order lookup handling, and quickstart pricer/index-feed resilience
+    plus metrics/alerts);
+  - the three read-only live terminal reviews (`live-terminal-mm-trader-review`,
+    `options-terminal-rereview`, `terminal-trader-experience`). Their P0/P1 findings are fixed
+    by #64a–#64f and #62e, and the remaining P2/P3 residuals are already consolidated in TODO as
+    #64g–#64o plus the #60s/#63n report backlogs. Removed inbound TODO report links, noted the
+    review consolidation in the #64 caveat, and removed the now-empty `reports/` directory.
 
 - **2026-12-18 — #64b pending/HALTED option contract gating and tradingStatus consistency (complete, P0).**
   - **BFF:** `OptionsEnforcement` now mirrors the ledger contract-status/cutoff and replicated

@@ -186,6 +186,27 @@ pub fn estimate_ticket_economics(
     estimate(order, symbol, fallback_price, true, product, leverage)
 }
 
+/// Estimates economics for a resting perp order using the authoritative
+/// perp-ledger leverage and reduce-only flag. Reduce-only orders post no
+/// initial margin on the perp ledger, so their freeze is the estimated fee
+/// only (matching the ledger's fee reserve hold).
+pub fn estimate_perp_ledger_economics(
+    order: &Order,
+    symbol: &SymbolConfig,
+    leverage: u32,
+    reduce_only: bool,
+) -> Option<OrderEconomics> {
+    estimate_with_reduce(
+        order,
+        symbol,
+        None,
+        false,
+        Product::Perpetual,
+        leverage,
+        reduce_only,
+    )
+}
+
 /// Market-order protection buffer: 10 bps above the worst visible level (or
 /// the last trade when the book side is empty).
 pub const MARKET_PROTECTION_BUFFER: Fixed = Fixed::from_raw(1_000_000_000_000_000);
@@ -264,6 +285,26 @@ fn estimate(
     product: Product,
     leverage: u32,
 ) -> Option<OrderEconomics> {
+    estimate_with_reduce(
+        order,
+        symbol,
+        fallback_price,
+        worst_case_freeze,
+        product,
+        leverage,
+        false,
+    )
+}
+
+fn estimate_with_reduce(
+    order: &Order,
+    symbol: &SymbolConfig,
+    fallback_price: Option<Fixed>,
+    worst_case_freeze: bool,
+    product: Product,
+    leverage: u32,
+    reduce_only: bool,
+) -> Option<OrderEconomics> {
     let amounts = order_amounts(order, symbol, fallback_price)?;
     let can_rest = can_rest(order);
     let (role, rate) = selected_rate(
@@ -274,7 +315,7 @@ fn estimate(
     );
 
     if product == Product::Perpetual {
-        return perpetual_economics(order, symbol, &amounts, role, rate, leverage);
+        return perpetual_economics(order, symbol, &amounts, role, rate, leverage, reduce_only);
     }
 
     let maker = if can_rest {
@@ -334,6 +375,7 @@ fn perpetual_economics(
     role: FreezeRole,
     fee_rate: Fixed,
     leverage: u32,
+    reduce_only: bool,
 ) -> Option<OrderEconomics> {
     if !perpetual_supported(symbol) || validate_leverage(leverage).is_err() {
         return None;
@@ -344,7 +386,13 @@ fn perpetual_economics(
     // the budget and `base * reference_price`.
     let notional = amounts.quote.max(amounts.base.checked_mul(amounts.price)?);
     let leverage_value = Fixed::from_units(i128::from(leverage));
-    let initial_margin = notional.checked_div(leverage_value)?;
+    let initial_margin = if reduce_only {
+        // Reduce-only orders cannot increase exposure; the perp ledger holds
+        // only their estimated quote fee.
+        Fixed::ZERO
+    } else {
+        notional.checked_div(leverage_value)?
+    };
     let fee_amount = notional.checked_mul(fee_rate)?;
     // No extra maintenance buffer is modelled: the freeze is the initial
     // margin plus the estimated fee. Risk layers can add their own buffer.
@@ -1067,6 +1115,33 @@ mod tests {
         let economics = estimate_order_economics(&order, &symbol, Product::Perpetual, 3).unwrap();
         // margin 100/3 = 33.333… + fee 0.1 = 33.4333… → ceil to 0.01 → 33.44.
         assert_eq!("33.44", economics.freeze.amount.to_string());
+    }
+
+    #[test]
+    fn perpetual_ledger_reduce_only_freezes_only_the_estimated_fee() {
+        let symbol = symbol(FeeAssetPolicy::Quote);
+        let order = order(OrderSide::Sell, 50_000, 1, "0.001", "0.002");
+        let normal = estimate_perp_ledger_economics(&order, &symbol, 10, false).unwrap();
+        assert_eq!("5050", normal.freeze.amount.to_string());
+        assert_eq!(
+            "5000",
+            normal
+                .perpetual
+                .as_ref()
+                .unwrap()
+                .initial_margin
+                .to_string()
+        );
+        let reduce_only = estimate_perp_ledger_economics(&order, &symbol, 10, true).unwrap();
+        assert_eq!(Product::Perpetual, reduce_only.product);
+        assert_eq!(FreezeRole::Maker, reduce_only.freeze.role);
+        assert_eq!("0.001", reduce_only.freeze.fee_rate.to_string());
+        assert_eq!("50", reduce_only.freeze.amount.to_string());
+        let terms = reduce_only.perpetual.unwrap();
+        assert_eq!("0", terms.initial_margin.to_string());
+        assert_eq!("50", terms.fee.amount.to_string());
+        assert_eq!(10, terms.leverage);
+        assert_eq!(PositionSide::Short, terms.position);
     }
 
     #[test]

@@ -244,7 +244,7 @@ futures/equity options scope later.
   exercise, cash postings, delisting/retention, restart-safe, no double settlement).
 - **Phase 5** margin/leverage/limits/risk — **landed core** (stress IM/MM, caps, account health,
   close-only/liquidation/backstop/insurance/shortfall, expiry pin/shortfall, risk replay/zero-sum;
-  portfolio/SPAN/cash-secured refinements and #57 1M-position acceptance rerun remain).
+  portfolio/SPAN/cash-secured refinements remain; #57 1M-position acceptance is complete).
 - **Phase 6** BFF/terminal/control plane — **landed** (native `/options/v1`, `/eapi/v1`, WS
   public/private, chain terminal + strategy/IV UI, CRDs/operator/rollouts/backups/alerts,
   listing/expiry lifecycle).
@@ -260,8 +260,8 @@ expiry congestion (mass cancel, batch settlement, rate limits, worker sharding);
 (underlyings × expiries × strikes, retention, paging, read conflation); corporate actions/adjusted
 contracts; regulation/licensing/position limits/reporting; complex-order atomicity across engines/
 ledgers; collateral reuse authority; settlement-price disputes/corrected settlement/compensating
-entries. Current open work is tracked in `TODO.md` (notably #57 1M-position acceptance, deferred
-complex flow, compliance/user-management work).
+entries. Current open work is tracked in `TODO.md` (notably deferred complex flow,
+compliance/user-management work).
 
 ## 13. Sources
 

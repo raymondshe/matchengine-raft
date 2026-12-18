@@ -7,8 +7,10 @@ import {
   filterTransferHistory,
   floorMaxAmount,
   friendlyTransferError,
+  hasPendingTransfers,
   legStateLabel,
   mergeSpotBalances,
+  transferNeedsAssetRefresh,
   validateTransferAmount,
 } from "../src/lib/transfers";
 import { DeskError } from "../src/lib/desk";
@@ -35,11 +37,32 @@ test("transfer amount validates positive, precision and real source balance", ()
 
 test("technical leg states map to Pending/Completed/Failed", () => {
   assert.equal(legStateLabel("spot_source_applied"), "Pending");
-  assert.equal(legStateLabel("spot_destination_applied"), "Completed");
-  assert.equal(legStateLabel("perp_applied"), "Completed");
+  assert.equal(legStateLabel("spot_destination_applied"), "Pending");
+  assert.equal(legStateLabel("perp_applied"), "Pending");
+  assert.equal(legStateLabel("options_applied"), "Pending");
   assert.equal(legStateLabel("complete"), "Completed");
+  assert.equal(legStateLabel("completed"), "Completed");
   assert.equal(legStateLabel("failed"), "Failed");
   assert.equal(legStateLabel("pending"), "Pending");
+});
+
+test("pending transfer polling stops once every bridge leg is terminal", () => {
+  const rows = [
+    { state: "pending" },
+    { state: "complete" },
+  ];
+  assert.equal(hasPendingTransfers(rows), true);
+  assert.equal(hasPendingTransfers([{ state: "complete" }, { state: "failed" }]), false);
+  // Intermediate bridge legs stay pending until the ledger reaches complete/failed.
+  assert.equal(hasPendingTransfers([{ state: "spot_source_applied" }]), true);
+  assert.equal(hasPendingTransfers([{ state: "spot_destination_applied" }]), true);
+  assert.equal(hasPendingTransfers([{ state: "options_applied" }]), true);
+  assert.equal(transferNeedsAssetRefresh(undefined, "complete"), false);
+  assert.equal(transferNeedsAssetRefresh("pending", "complete"), true);
+  assert.equal(transferNeedsAssetRefresh("options_applied", "complete"), true);
+  assert.equal(transferNeedsAssetRefresh("pending", "spot_source_applied"), false);
+  assert.equal(transferNeedsAssetRefresh("spot_destination_applied", "complete"), true);
+  assert.equal(transferNeedsAssetRefresh("complete", "failed"), false);
 });
 
 test("plain-text 400 deserialize errors become a friendly transfer message", () => {

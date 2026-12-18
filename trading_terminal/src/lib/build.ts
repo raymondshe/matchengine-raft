@@ -3,11 +3,13 @@
 // A tab that was opened before an image roll keeps executing the old bundle
 // until it is reloaded. That is how a fixed client can keep showing an error
 // banner for hours. Vite emits a hashed entry script, so a no-cache read of
-// the SPA shell is enough to notice that the bundle changed and reload once.
+// the SPA shell is enough to notice that the bundle changed.
+//
+// The watcher only reports the new entry; it never reloads silently. The app
+// shows an explicit Reload notice so a trader is not interrupted mid-order and
+// the persisted session (user, market, view, filters) carries across reloads.
 
 const ENTRY_ASSET = /\/assets\/index-[A-Za-z0-9_-]+\.js/;
-const RELOAD_GUARD = "terminal-build-reload";
-const RELOAD_GUARD_MS = 30_000;
 
 /** The hashed Vite entry script among a set of script URLs, if any. */
 export function entryFromScripts(scripts: Iterable<string>): string | null {
@@ -28,13 +30,17 @@ export function entryFromHtml(html: string): string | null {
 }
 
 /**
- * Reload the page when a redeploy replaces the hashed entry bundle.
+ * Watch for a redeploy replacing the hashed entry bundle and call `onUpdate`
+ * with the new entry path once per observed bundle.
  *
  * Polling is paused in hidden tabs and checked once when the tab becomes
  * visible again. Returns a stop function; dev servers (no hashed entry) are
  * left alone.
  */
-export function watchForNewBuild(intervalMs = 60_000): () => void {
+export function watchForNewBuild(
+  intervalMs = 60_000,
+  onUpdate?: (entry: string) => void,
+): () => void {
   if (typeof window === "undefined") return () => {};
   const current = entryFromScripts(
     [...document.scripts].map((script) => script.src).filter(Boolean),
@@ -43,6 +49,7 @@ export function watchForNewBuild(intervalMs = 60_000): () => void {
 
   let stopped = false;
   let checking = false;
+  let lastReported: string | null = null;
   const check = async () => {
     if (stopped || checking || document.visibilityState === "hidden") return;
     checking = true;
@@ -53,25 +60,9 @@ export function watchForNewBuild(intervalMs = 60_000): () => void {
       );
       if (!response.ok) return;
       const next = entryFromHtml(await response.text());
-      if (next && next !== current && !stopped) {
-        // Two pods can briefly serve different shells during a surge roll.
-        // Do not let that bounce the page in a tight loop. Storage can be
-        // blocked in hardened browsers; a storage failure must never suppress
-        // the reload that ships a fixed client.
-        let last = 0;
-        try {
-          last = Number(window.sessionStorage.getItem(RELOAD_GUARD) ?? 0);
-        } catch {
-          last = 0;
-        }
-        if (Date.now() - last > RELOAD_GUARD_MS) {
-          try {
-            window.sessionStorage.setItem(RELOAD_GUARD, String(Date.now()));
-          } catch {
-            // In-memory tab only; the next load should already match.
-          }
-          window.location.reload();
-        }
+      if (next && next !== current && next !== lastReported && !stopped) {
+        lastReported = next;
+        onUpdate?.(next);
       }
     } catch {
       // A transient network failure is retried on the next interval.

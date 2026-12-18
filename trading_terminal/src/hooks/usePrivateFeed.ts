@@ -37,19 +37,24 @@ export interface PrivateFeedHandlers {
   onAccount?: (update: DeskAccountUpdate) => void;
 }
 
+interface PushedAssets {
+  balances?: DeskAssets["balances"];
+  schema_version?: number;
+  target?: string;
+  user_id?: number;
+  enforced?: boolean;
+  ledger?: boolean;
+  source_target?: string;
+  spot_balances?: DeskAssets["spot_balances"] | null;
+}
+
 interface Frame {
   type?: string;
   e?: string;
-  data?: {
+  // Connect SNAPSHOT carries the initial assets object at the top level.
+  assets?: PushedAssets | null;
+  data?: PushedAssets & {
     reason?: string;
-    // assets
-    balances?: DeskAssets["balances"];
-    schema_version?: number;
-    target?: string;
-    user_id?: number;
-    enforced?: boolean;
-    ledger?: boolean;
-    source_target?: string;
     // events
     events?: DeskEvent[];
     oldest_event_id?: EventId | null;
@@ -163,6 +168,17 @@ export function usePrivateFeed(
       retry = Math.min(retry + 1, 5);
       timer = window.setTimeout(connect, delay);
     };
+    const applyPushedAssets = (pushed: PushedAssets) => {
+      setAssets({
+        target: pushed.target ?? target,
+        user_id: pushed.user_id ?? userId,
+        enforced: pushed.enforced ?? true,
+        ledger: pushed.ledger ?? true,
+        source_target: pushed.source_target ?? target,
+        balances: pushed.balances ?? [],
+        spot_balances: pushed.spot_balances ?? null,
+      });
+    };
     const applyFrame = (frame: Frame) => {
       if (frame.e === "executionReport" || frame.e === "ORDER_TRADE_UPDATE") {
         handlersRef.current.onOrder?.(
@@ -174,19 +190,16 @@ export function usePrivateFeed(
         handlersRef.current.onAccount?.(frame as unknown as DeskAccountUpdate);
         return;
       }
+      if (frame.e === "SNAPSHOT") {
+        if (frame.assets) applyPushedAssets(frame.assets);
+        return;
+      }
       if (frame.type === "error") {
         setWarning(frame.error?.message ?? "private stream error");
         return;
       }
       if (frame.type === "assets" && frame.data) {
-        setAssets({
-          target: frame.data.target ?? target,
-          user_id: frame.data.user_id ?? userId,
-          enforced: frame.data.enforced ?? true,
-          ledger: frame.data.ledger ?? true,
-          source_target: frame.data.source_target ?? target,
-          balances: frame.data.balances ?? [],
-        });
+        applyPushedAssets(frame.data);
         return;
       }
       if (frame.type === "resync") {

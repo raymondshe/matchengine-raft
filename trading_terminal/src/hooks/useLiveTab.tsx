@@ -29,7 +29,14 @@ const STORAGE_KEY = "matchengine-terminal-live-tab";
 const HEARTBEAT_MS = 2_000;
 const LEASE_MS = 6_000;
 
-const LiveTabContext = createContext<boolean | null>(null);
+export interface LiveTabControl {
+  /** True while this tab owns the single live feed/socket lease. */
+  live: boolean;
+  /** Explicit user takeover from an inactive tab's "Use here" notice. */
+  takeOver: () => void;
+}
+
+const LiveTabContext = createContext<LiveTabControl | null>(null);
 
 interface Claim {
   id: string;
@@ -62,6 +69,7 @@ export function LiveTabProvider({ children }: { children: ReactNode }) {
   const liveRef = useRef(false);
   const claimAtRef = useRef(0);
   const idRef = useRef("");
+  const takeOverRef = useRef<() => void>(() => {});
 
   useEffect(() => {
     const id =
@@ -135,6 +143,8 @@ export function LiveTabProvider({ children }: { children: ReactNode }) {
       setLocalLive(true);
     };
 
+    takeOverRef.current = () => claim(true);
+
     const refresh = () => {
       if (!storageWritable) return;
       const peer = readStoredClaim();
@@ -205,6 +215,7 @@ export function LiveTabProvider({ children }: { children: ReactNode }) {
     if (visible()) claim(false);
 
     return () => {
+      takeOverRef.current = () => {};
       window.clearInterval(heartbeat);
       window.removeEventListener("storage", onStorage);
       window.removeEventListener("focus", onFocus);
@@ -225,12 +236,22 @@ export function LiveTabProvider({ children }: { children: ReactNode }) {
     document.documentElement.dataset.liveTab = live ? "true" : "false";
   }, [live]);
 
-  const value = useMemo(() => live, [live]);
+  const takeOver = useMemo(() => () => takeOverRef.current(), []);
+  const value = useMemo<LiveTabControl>(
+    () => ({ live, takeOver }),
+    [live, takeOver],
+  );
   return <LiveTabContext.Provider value={value}>{children}</LiveTabContext.Provider>;
 }
 
 export function useLiveTab(): boolean {
   const value = useContext(LiveTabContext);
   if (value === null) throw new Error("useLiveTab requires LiveTabProvider");
+  return value.live;
+}
+
+export function useLiveTabControl(): LiveTabControl {
+  const value = useContext(LiveTabContext);
+  if (value === null) throw new Error("useLiveTabControl requires LiveTabProvider");
   return value;
 }

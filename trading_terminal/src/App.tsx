@@ -14,10 +14,20 @@ import { WalletPage } from "./components/WalletPage";
 import { OptionsPage } from "./components/options/OptionsPage";
 import { useDesk } from "./hooks/useDesk";
 import { useMarketFeed } from "./hooks/useMarketFeed";
-import { useLiveTab } from "./hooks/useLiveTab";
+import { useLiveTabControl } from "./hooks/useLiveTab";
 import { useNotifications } from "./hooks/useNotifications";
+import { watchForNewBuild } from "./lib/build";
 import { humanizeDeskError } from "./lib/deskErrors";
 import { notificationAccountForView } from "./lib/notifications";
+import {
+  parseStoredUserId,
+  readStoredUserId,
+  readStoredView,
+  TERMINAL_USER_KEY,
+  writeStoredUserId,
+  writeStoredView,
+} from "./lib/persistence";
+import { applyViewToSearch, resolveInitialView } from "./lib/session";
 import { displayForConfig, displayForInfo, displayForTarget, mergeDisplay } from "./lib/symbolFormat";
 
 // Binance spot-trade-page arrangement:
@@ -25,28 +35,51 @@ import { displayForConfig, displayForInfo, displayForTarget, mergeDisplay } from
 //   center column candlestick chart over the order tabs
 //   right column  buy/sell ticket
 function initialView(): TerminalView {
-  const params = new URLSearchParams(window.location.search);
-  const view = params.get("view");
-  if (view === "options" || window.location.pathname === "/options") {
-    return "options";
-  }
-  if (view === "wallet") return "wallet";
-  if (view === "perp" || view === "perpetuals") return "perp";
-  if (view === "spot" || view === "spots" || view === "trade") return "spot";
-  // Options deep links carry underlying/expiry/contract instead of `view`.
-  // Treat those as an options address so shared links open the chain.
-  if (params.has("underlying") || params.has("expiry") || params.has("contract")) {
-    return "options";
-  }
-  return "spot";
+  return resolveInitialView(
+    window.location.search,
+    window.location.pathname,
+    readStoredView(),
+  );
+}
+
+function TerminalInactive({ onUseHere }: { onUseHere: () => void }) {
+  return (
+    <main className="terminal-inactive" id="terminal-main">
+      <div className="terminal-inactive-card">
+        <p className="terminal-inactive-title">Terminal is live in another tab.</p>
+        <p className="terminal-inactive-copy">
+          Live feeds and order entry stay in one tab so duplicate sockets and orders do not
+          race. This tab is standing by.
+        </p>
+        <button type="button" className="terminal-takeover" onClick={onUseHere}>
+          Use here
+        </button>
+      </div>
+    </main>
+  );
 }
 
 export function App() {
-  const live = useLiveTab();
+  const { live, takeOver } = useLiveTabControl();
   const feed = useMarketFeed();
   const { setActiveScope } = useNotifications();
-  const [userId, setUserId] = useState(1);
+  const [userId, setUserId] = useState(() => readStoredUserId());
+  const changeUserId = useCallback((next: number) => {
+    const normalized = Math.max(0, Math.floor(Number.isFinite(next) ? next : 0));
+    setUserId(normalized);
+    writeStoredUserId(normalized);
+  }, []);
+  useEffect(() => {
+    const onStorage = (event: StorageEvent) => {
+      if (event.key !== TERMINAL_USER_KEY) return;
+      setUserId(parseStoredUserId(event.newValue));
+    };
+    window.addEventListener("storage", onStorage);
+    return () => window.removeEventListener("storage", onStorage);
+  }, []);
   const [view, setView] = useState<TerminalView>(initialView);
+  const [buildUpdate, setBuildUpdate] = useState<string | null>(null);
+  useEffect(() => watchForNewBuild(60_000, (entry) => setBuildUpdate(entry)), []);
   const notificationAccount = notificationAccountForView(view);
   useEffect(() => {
     setActiveScope({ userId, account: notificationAccount });
@@ -64,6 +97,7 @@ export function App() {
     return params.get("debug") === "1" || params.has("debug");
   });
   const [helpOpen, setHelpOpen] = useState(false);
+  const [tradeSheetOpen, setTradeSheetOpen] = useState(false);
   // `useDesk` receives a fresh backends object from the state poll every
   // second. Key the target list by content so the options hooks (which reset
   // on a target-list identity change) do not tear down their intervals.
@@ -71,15 +105,23 @@ export function App() {
   const targets = useMemo(() => desk.backends?.targets ?? [], [targetsKey]);
 
   // Keep the page URL-addressable for deep links. The options page owns the
-  // underlying/expiry/contract parameters; this effect only owns `view`.
+  // underlying/expiry/contract/tab parameters; leaving options strips them so
+  // spot/perp/wallet URLs never carry a stale options selection.
   useEffect(() => {
+    writeStoredView(view);
     const url = new URL(window.location.href);
-    if (view === "options") url.searchParams.set("view", "options");
-    else if (view === "wallet") url.searchParams.set("view", "wallet");
-    else if (view === "perp") url.searchParams.set("view", "perp");
-    else url.searchParams.set("view", "spot");
+    url.search = applyViewToSearch(url.search, view);
     window.history.replaceState(null, "", url);
   }, [view]);
+
+  // The build watcher reports a new bundle instead of reloading silently;
+  // the banner lets the trader reload when convenient and the persisted
+  // session keeps user, market, view and filters across the reload.
+  const dismissBuildUpdate = useCallback(() => setBuildUpdate(null), []);
+  const reloadForBuild = useCallback(() => {
+    setBuildUpdate(null);
+    window.location.reload();
+  }, []);
 
   // The options page shares the one `/md/ws` socket but does not need the
   // spot/perp symbol's book/trade/kline streams. Suspend them while options is
@@ -137,6 +179,10 @@ export function App() {
     });
   }, []);
 
+  useEffect(() => {
+    setTradeSheetOpen(false);
+  }, [view, feed.symbol, userId, live]);
+
   // Global hotkeys: `?` opens the shortcut sheet, Alt+1..4 switches views and
   // Alt+B/S selects the buy/sell side on the active ticket.
   useEffect(() => {
@@ -155,6 +201,11 @@ export function App() {
       }
       if (event.key === "Escape" && helpOpen) {
         setHelpOpen(false);
+        return;
+      }
+      if (event.key === "Escape" && tradeSheetOpen) {
+        event.preventDefault();
+        setTradeSheetOpen(false);
         return;
       }
       if (!event.altKey) return;
@@ -180,7 +231,7 @@ export function App() {
     };
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
-  }, [helpOpen]);
+  }, [helpOpen, tradeSheetOpen]);
 
   const config = desk.state?.symbol.config ?? null;
   const feedSpec = feed.symbols.find((entry) => entry.symbol === feed.symbol);
@@ -211,25 +262,40 @@ export function App() {
           view={view}
           onView={setView}
           userId={userId}
-          onUserId={setUserId}
+          onUserId={changeUserId}
           debug={debug}
           onToggleDebug={toggleDebug}
           onHelp={() => setHelpOpen(true)}
         />
-        {desk.warning && view !== "options" ? (
+        {buildUpdate ? (
+          <div className="build-update-banner" role="status" data-build-update={buildUpdate}>
+            <span>A new terminal build is available.</span>
+            <div className="build-update-actions">
+              <button type="button" className="chip-button" onClick={reloadForBuild}>
+                Reload
+              </button>
+              <button type="button" className="ghost" onClick={dismissBuildUpdate}>
+                Later
+              </button>
+            </div>
+          </div>
+        ) : null}
+        {live && desk.warning && view !== "options" ? (
           <div className="warning-banner" role="status">
             {humanizeDeskError(desk.warning)}
           </div>
         ) : null}
-        {desk.catalogError ? (
+        {live && desk.catalogError ? (
           <div className="warning-banner">
             order desk unavailable ({desk.catalogError}); retrying the target catalog…
           </div>
         ) : null}
-        {view === "perp" ? (
+        {live && view === "perp" ? (
           <ContractStats openInterest={desk.state?.perp?.risk?.open_interest ?? null} display={display} debug={debug} />
         ) : null}
-        {view === "wallet" ? (
+        {!live ? (
+          <TerminalInactive onUseHere={takeOver} />
+        ) : view === "wallet" ? (
           <WalletPage
             backends={desk.backends}
             catalogError={desk.catalogError}
@@ -238,19 +304,13 @@ export function App() {
             activeAssets={tradingView ? desk.assets : null}
           />
         ) : view === "options" ? (
-          live ? (
-            <OptionsPage
-              targets={targets}
-              ready={desk.backends !== null}
-              catalogError={desk.catalogError}
-              userId={userId}
-              debug={debug}
-            />
-          ) : (
-            <main className="terminal-inactive">
-              <p>Terminal is live in another tab.</p>
-            </main>
-          )
+          <OptionsPage
+            targets={targets}
+            ready={desk.backends !== null}
+            catalogError={desk.catalogError}
+            userId={userId}
+            debug={debug}
+          />
         ) : (
           <main className="terminal-grid" id="terminal-main">
             <h1 className="sr-only">
@@ -277,7 +337,19 @@ export function App() {
               />
               <OrdersPanel desk={desk} userId={userId} />
             </section>
-            <section className="col ticket-column">
+            <section
+              className={`col ticket-column ${tradeSheetOpen ? "sheet-open" : ""}`}
+              id="trade-ticket-sheet"
+              aria-label="Trade ticket"
+            >
+              <button
+                type="button"
+                className="trade-sheet-close"
+                onClick={() => setTradeSheetOpen(false)}
+                aria-label="Close trade ticket"
+              >
+                ✕
+              </button>
               <AssetsPanel desk={desk} userId={userId} />
               <Ticket
                 desk={desk}
@@ -292,18 +364,45 @@ export function App() {
         <footer className="terminal-footer">
           <span>matchengine terminal · demo</span>
           <span>
-            {view === "options"
-              ? "options chain · order entry · pricer marks"
-              : view === "wallet"
-                ? "wallet · spot, perpetual and options collateral"
-                : desk.reconnecting
-                  ? "order desk reconnecting…"
-                  : debug && desk.state?.node
-                    ? `engine ${desk.state.node.http_addr} · ${desk.state.node.ready ? "ready" : "not ready"}${desk.state.node.is_leader ? "" : ` · follower of ${desk.state.node.leader_addr ?? desk.state.node.leader_id}`}`
-                    : "order desk connected"}
+            {!live
+              ? "terminal standing by · live in another tab"
+              : view === "options"
+                ? "options chain · order entry · pricer marks"
+                : view === "wallet"
+                  ? "wallet · spot, perpetual and options collateral"
+                  : desk.reconnecting
+                    ? "order desk reconnecting…"
+                    : debug && desk.state?.node
+                      ? `engine ${desk.state.node.http_addr} · ${desk.state.node.ready ? "ready" : "not ready"}${desk.state.node.is_leader ? "" : ` · follower of ${desk.state.node.leader_addr ?? desk.state.node.leader_id}`}`
+                      : "order desk connected"}
           </span>
         </footer>
+        {live && tradingView ? (
+          <div className="trade-mobile-bar">
+            <span className="trade-mobile-symbol mono">
+              {config
+                ? `${config.base_asset.code}/${config.quote_asset.code}${view === "perp" ? " · PERP" : ""}`
+                : feed.symbol ?? ""}
+            </span>
+            <button
+              type="button"
+              className="trade-mobile-trigger"
+              onClick={() => setTradeSheetOpen(true)}
+              aria-expanded={tradeSheetOpen}
+              aria-controls="trade-ticket-sheet"
+            >
+              Trade
+            </button>
+          </div>
+        ) : null}
       </div>
+      {live && tradingView && tradeSheetOpen ? (
+        <div
+          className="trade-sheet-backdrop"
+          role="presentation"
+          onClick={() => setTradeSheetOpen(false)}
+        />
+      ) : null}
       <HotkeyHelp open={helpOpen} onClose={() => setHelpOpen(false)} />
       {starred ? null : <StarGate onConfirm={onStarred} onSkip={onSkipped} />}
     </>

@@ -52,15 +52,36 @@ export function validateTransferAmount(
   return { valid: true, normalized: amount };
 }
 
-/** Map technical ledger leg states to three trader-facing phases. */
+/**
+ * Map technical ledger bridge states to three trader-facing phases. Only the
+ * ledger's terminal `complete`/`failed` states are final; intermediate legs
+ * (`spot_source_applied`, `spot_destination_applied`, `perp_applied`,
+ * `options_applied`) are still Pending because one side's balance has not
+ * moved yet.
+ */
 export function legStateLabel(state: string): string {
   const value = (state ?? "").trim().toLowerCase();
-  if (value === "complete" || value === "completed" || value.endsWith("_applied")) {
-    return value.includes("source") && !value.includes("destination") ? "Pending" : "Completed";
-  }
   if (value === "failed" || value.includes("fail") || value.includes("reject")) return "Failed";
-  if (value === "pending" || value === "" || value.endsWith("_pending")) return "Pending";
+  if (value === "complete" || value === "completed") return "Completed";
   return "Pending";
+}
+
+export function isPendingTransferState(state: string): boolean {
+  return legStateLabel(state) === "Pending";
+}
+
+/** True while any transfer still needs bridge progress polling. */
+export function hasPendingTransfers(entries: readonly { state: string }[]): boolean {
+  return entries.some((entry) => isPendingTransferState(entry.state));
+}
+
+/** True when a bridge leg moved out of pending into a terminal state. */
+export function transferNeedsAssetRefresh(
+  previousState: string | undefined,
+  nextState: string,
+): boolean {
+  if (previousState === undefined) return false;
+  return isPendingTransferState(previousState) && !isPendingTransferState(nextState);
 }
 
 export function transferStateTone(state: string): "good" | "bad" | "warn" {
