@@ -82,7 +82,7 @@ drops duplicates); a cursor outside the retained window emits `RESYNC` and falls
 | Ledger applied clock | `OptionStateMachine` has `subscribe_state()` (watch of the applied `seq`); every voter applies the same ordered log | Yes — the event feed is derived from the same apply loop |
 | Ledger reads | `GetUserState` per contract; `positions_view(user)` uses the derived `user_positions` index; `user_orders` is derived | Add one `GetUserOverview` instead of N per-target reads |
 | BFF targets | Each options target has `optionsLedgerAddr`, `optionsContract`, `optionsTarget`, `optionsPricerAddr`, `marketDataAddr`, `optionsUnderlying` | Route per-contract fills to the right symbol |
-| Terminal | one `/options/v1/overview` snapshot refreshed by `/private/stream`; public book/tape and `optionMarkPrice` ride the shared `/md/ws`, with `/mdopt`/REST only as fallbacks | Implemented |
+| Terminal | one `/options/v1/overview` snapshot refreshed by `/private/stream`; public book/tape and `optionMarkPrice` ride the shared `/md/ws`, with `/mdopt`/REST only as fallbacks (no mark poll) | Implemented |
 
 The important gap is the **private event source**. The ledger has no user-event stream today; the
 BFF cannot observe a fill, a settlement or a margin change without reading state. That is the
@@ -487,7 +487,7 @@ The pricer publishes `<prefix>.mark.<underlying>`:
 - Merge the pricer `mark`/IV/Greeks with the hub's latest BBO for `bo/ao/bq/aq` and the local
   24 h high/low/volume where available. `rf` is an additive `riskFreeRate` field on the pricer
   view (49c-3) or is omitted in the first mark slice.
-- Emit one `optionMarkPrice` per contract per tick (1 s), sequenced; do not conflate the per-contract frames into one. Also publish the additive `optionMarkPrice@batch` stream (one frame per tick carrying `marks: [...]`) and cache its latest frame for replay to late subscribers; the terminal prefers the batch stream when advertised.
+- Emit one `optionMarkPrice` per changed contract (not per tick when unchanged); also publish the additive `optionMarkPrice@batch` stream (one frame when any contract mark, BBO, health or index changes carrying `marks: [...]`) and cache its latest frame for replay to late subscribers. Unchanged ticks (only `E`/checkpoint `epoch` advancing) are suppressed. The terminal prefers the batch stream when advertised.
 - On a stale/unhealthy pricer, publish the last observation with `healthy:false` (the
   `optionMarkPrice` payload adds a native `h` field; Binance clients ignore it) rather than
   freezing a healthy-looking mark.

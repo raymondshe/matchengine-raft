@@ -726,7 +726,10 @@ fn subscribe(
     let mut snapshots = render_snapshot(&runtime.spec, snapshot);
     if matches!(
         spec.kind,
-        StreamKind::OptionOpenInterest | StreamKind::OptionMarkBatch
+        StreamKind::OptionOpenInterest
+            | StreamKind::OptionMark
+            | StreamKind::OptionMarkBatch
+            | StreamKind::IndexArray
     ) {
         let cached = ctx
             .registry

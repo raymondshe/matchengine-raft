@@ -327,11 +327,11 @@ part of the BFF target payload either.
 
 ### 4.3 Chain and account updates
 
-- Mark/IV/Greeks/BBO arrive at ~1 s from `@optionMarkPrice`; when the service advertises
-  `optionMarkPrice@batch` the terminal subscribes to one batched frame carrying every contract
-  per tick (falling back to the legacy per-contract fan-out on older services). A 500 ms map
-  patches every visible chain row, the selected ticket and the header. The BFF `/options/v1/mark`
-  remains the fallback only when the public stream is unavailable.
+- Mark/IV/Greeks/BBO arrive from `@optionMarkPrice` when the underlying mark data changes; when
+  the service advertises `optionMarkPrice@batch` the terminal subscribes to one batched frame
+  carrying every contract (falling back to the legacy per-contract fan-out on older services). A
+  500 ms map patches only changed chain rows, the selected ticket and the header. There is no BFF
+  `/options/v1/mark` polling fallback; health comes from the stream's `h` flag and WebSocket state.
 - The chain **structure** (expiry/strike/right/contract ids) comes from the BFF target catalog.
   One bulk chain snapshot at load seeds the full REST quote projection (bid/ask/mark/IV/Greeks/
   stress/volume/OI) for the first paint and is merged into the catalog rows; live WebSocket
@@ -402,7 +402,7 @@ part of the BFF target payload either.
 
 | UI element | Source |
 |---|---|
-| Underlying index/24 h | `@optionMarkPrice`/`!index@arr` from the market-data feed (`i`/`E`/`h`); the BFF `/options/v1/mark` is a fallback and returns the pricer index or, without a pricer, the replicated risk checkpoint's `underlyingPrice`/`underlyingTsMs` |
+| Underlying index/24 h | `@optionMarkPrice`/`!index@arr` from the market-data feed (`i`/`E`/`h`); the terminal does not poll the BFF `/options/v1/mark` (the endpoint remains available for one-shot clients) |
 | Expiry calendar | `GET /options/v1/expiries` / `GET /eapi/v1/exchangeInfo` |
 | Chain rows | `GET /options/v1/chain?symbol=QQQ-261225-600-C&expiry_ts=...` |
 | Mark/IV/Greeks | `@optionMarkPrice` (`underlying@optionMarkPrice` or `@optionMarkPrice@batch`) and `GET /eapi/v1/mark` |
@@ -510,8 +510,8 @@ The live QQQ reference cell now lists the full **82-contract** `qqq-261225` chai
 | `src/components/options/OptionsChart.tsx` | Contract candles, live underlying line and interval/mode tabs |
 | `src/components/options/OptionTicket.tsx` | Ticket, mark strip, margin quote, add-margin panel and payoff |
 | `src/hooks/useOptionsMarket.ts` | Contract WebSocket/REST book, tape and bars for the selected row |
-| `src/hooks/useUnderlyingSamples.ts` | Rolling underlying samples from the published `@optionMarkPrice` stream (BFF fallback) |
-| `src/hooks/useOptionMark.ts` | Fallback mark poll (BFF) plus `useOptionUnderlyingMark`, the published underlying stream consumer |
+| `src/hooks/useUnderlyingSamples.ts` | Rolling underlying samples from the published `@optionMarkPrice` stream |
+| `src/hooks/useOptionMark.ts` | `optionMarkPrice@batch`/`optionMarkPrice` stream consumers for underlying marks, per-contract marks and open interest (no REST mark poll) |
 | `src/lib/options.ts` | Chain/expiry/margin/account API client and normalization |
 | `src/hooks/useOptionsChain.ts` | Chain fetch, tradeable-row filter, request generation |
 | `src/hooks/useOptionsAccount.ts` | Selected-contract state/mark and refresh |

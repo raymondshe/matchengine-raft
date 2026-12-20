@@ -206,7 +206,7 @@ warm_market_data() {
   pid=$!
   sleep 1
   local -a topics
-  topics=("gbpusd@depth5@100ms" "ethusdt@depth5@100ms" "solusdt@depth5@100ms" "btcusdt-perp@depth5@100ms" "ethusdt-perp@depth5@100ms")
+  topics=("gbpusd@depth5@100ms" "solusdt@depth5@100ms" "btcusdt-perp@depth5@100ms" "ethusdt-perp@depth5@100ms")
   for strike in 600 610 620 630 640 650 660 670 680 690; do
     topics+=("qqq-${strike}c@depth5@100ms" "qqq-${strike}p@depth5@100ms")
   done
@@ -359,7 +359,7 @@ up() {
   wait_rollout deployment quickstart-operator
   wait_statefulset nats
   wait_rollout deployment tdengine
-  for name in quick-spot quick-spot-eth quick-spot-sol quick-perp quick-perp-eth quick-options \
+  for name in quick-spot quick-perp quick-options \
     quick-spot-ledger quick-perp-ledger quick-options-ledger; do
     wait_statefulset "$name"
   done

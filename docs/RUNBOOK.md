@@ -1408,7 +1408,8 @@ bootstraps the group once all replicas are healthy. A crash-looping new containe
 roll; check its logs and the shard's `Progressing` condition before retrying.
 
 For a complete product deployment, add `"product": "spot"` or `"product": "perpetual"` to the
-request. The symbol must be placed on a dedicated single-symbol shard. The manager then binds the
+request. The symbol must be placed on a dedicated single-symbol shard or a packed supervisor
+shard. The manager then binds the
 cell's non-paused market-data service feed (and, for perpetuals, the mark source), appends a spot
 `LedgerService` target or a `PerpLedgerService` market, and adds the corresponding `OrderSystem`
 target. Optional selectors are `ledgerService`, `perpLedgerService` and `orderSystems` (default:

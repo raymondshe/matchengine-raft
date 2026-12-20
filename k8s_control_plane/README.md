@@ -42,7 +42,7 @@ node-cached, running, or catalog-recorded order-system image. The matching-engin
 **overview**, **upgrade**, **backup**, **preview plan**, **manifests** and **objects**; the
 **backup** tab renders the status published by the scheduled backup Jobs (see below). The
 screenshot shows the live `quick-options-261225` shard with 20 option processes Ready,
-the generated `quick-options-261214/15/16` date shards, and the dedicated spot/perp shards in
+the generated `quick-options-261214/15/16` date shards, and the packed supervisor spot/perp shards in
 the catalog.
 
 The GUI displays one canonical, dash-separated label for every symbol while the underlying
@@ -781,7 +781,7 @@ provides search, state filters and paged rows instead of a 150-row table.
 | `POST` | `/api/v1/shards/{name}/plan` | plan for an explicit `observation` (`observationSource: explicit`), `scenario`, or the default live observation, plus `targetImage`/`targetRelease` |
 | `POST` | `/api/v1/shards/{name}/simulate` | patch route/deployment status from a scenario (JSON/memory demo only; CRD mode returns `409 simulate_live_mode` and the GUI hides the button) |
 | `GET` | `/api/v1/symbols` | symbols with their deployment, shard and validation |
-| `POST` | `/api/v1/symbols` | create a symbol; bind it to `shard`, or auto-place in `cell`; `allowRestart` defaults to `false`; optional `product: spot\|perpetual` binds feed, ledger target/market, mark source and order-system targets (dedicated shard required) |
+| `POST` | `/api/v1/symbols` | create a symbol; bind it to `shard`, or auto-place in `cell`; `allowRestart` defaults to `false`; optional `product: spot\|perpetual` binds feed, ledger target/market, mark source and order-system targets (dedicated single-symbol or packed supervisor shard required) |
 | `POST` | `/api/v1/symbols/{symbol}/migrate` | create a shadow deployment in `targetShard` and return the migration plan; the target must be zero-impact unless `allowRestart` |
 | `POST` | `/api/v1/symbols/{symbol}/shutdown` | gracefully stop one engine; mark its deployment/route `Disabled`, retain data and slot; a non-empty containers shard needs `allowRestart` |
 | `POST` | `/api/v1/symbols/{symbol}/start` | re-enable a disabled engine from its retained data/slot; supervisor starts only that child; same `allowRestart` guard |

@@ -1,9 +1,9 @@
 // Rolling samples of the pricer's underlying index price.
 //
-// `/options/v1/mark` carries the latest replicated underlying price and the
-// timestamp the pricer observed it. There is no index history endpoint, so the
-// chart keeps the samples seen by this page. A repeated timestamp or price does
-// not create a duplicate point.
+// The market-data WebSocket `<underlying>@optionMarkPrice` projection carries
+// the underlying price and its timestamp. There is no index history endpoint,
+// so the chart keeps the samples seen by this page. A repeated timestamp or
+// price does not create a duplicate point.
 
 import { useEffect, useRef, useState } from "react";
 import type { UnderlyingSample } from "../components/options/OptionsChart";

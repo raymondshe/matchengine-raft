@@ -178,11 +178,11 @@ reinvented:
   retry/circuit breaker, last-good rows and a degraded chip/banner; the REST BBO/mark/IV/Greeks/
   stress/volume/OI projection is merged into catalog rows and WebSocket marks are live overrides),
   selected-contract market feed (shared `/md/ws` keyed by stable feed/contract identity, coalesced
-  wanted-set diffs, and `/eapi/v1/depth`+`/trades` fallback after 1.8 s without a depth frame), and
-  the 3 s `/options/v1/mark` fallback used only when the public mark stream is unavailable. The
-  terminal consumes `optionMarkPrice@batch` when advertised (one frame per tick) and falls back to
-  the legacy per-contract stream; open-interest frames accept both payload spellings and replay
-  the cached expiry batch. `bookTicker` without an `e` field is recognized for both spot/perp and
+  wanted-set diffs, and `/eapi/v1/depth`+`/trades` fallback after 1.8 s without a depth frame). The
+  terminal consumes the change-only `optionMarkPrice@batch` stream when advertised (one frame when
+  any mark changes) and falls back to the legacy per-contract stream; it does not poll the BFF
+  `/options/v1/mark` endpoint. Open-interest frames accept both payload spellings and replay the
+  cached expiry batch. `bookTicker` without an `e` field is recognized for both spot/perp and
   options, and the ladder distinguishes waiting depth, BBO-only, empty and stale states. The legacy
   1.2 s `useOptionsOrders` hook is not mounted; the options history comes from the private-stream
   overview and on-demand `/options/v1/orders` reads. The options chain re-seeds only when the target

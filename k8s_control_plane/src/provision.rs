@@ -694,6 +694,7 @@ struct ProductBinding {
 
 struct ProductOnboarding<'a> {
     product: Option<SymbolProduct>,
+    slot: u16,
     ledger_service: Option<&'a str>,
     perp_ledger_service: Option<&'a str>,
     order_systems: Option<&'a [String]>,
@@ -711,17 +712,35 @@ fn service_namespace(catalog: &Catalog, shard: &SymbolShard, namespace: &str) ->
         .unwrap_or_else(|| shard.namespace.clone())
 }
 
-fn ensure_dedicated_product_shard(shard: &SymbolShard, product: &str) -> Result<(), ApiError> {
-    if shard.spec.class != ShardClass::Dedicated || shard.spec.packing.max_processes_per_pod != 1 {
-        return Err(ApiError::conflict(
-            "product_requires_dedicated_shard",
+fn ensure_product_shard(shard: &SymbolShard, product: SymbolProduct) -> Result<(), ApiError> {
+    let dedicated =
+        shard.spec.class == ShardClass::Dedicated && shard.spec.packing.max_processes_per_pod == 1;
+    let supervisor = shard.spec.class == ShardClass::Packed
+        && shard.spec.packing.mode == PackingMode::Supervisor;
+    match product {
+        SymbolProduct::Spot if dedicated || supervisor => Ok(()),
+        SymbolProduct::Spot => Err(ApiError::conflict(
+            "product_requires_supported_shard",
             format!(
-                "product {product} requires a dedicated single-symbol shard; shard {} is {:?} with maxProcessesPerPod {}",
-                shard.name, shard.spec.class, shard.spec.packing.max_processes_per_pod
+                "product spot requires a dedicated single-symbol shard or a packed supervisor shard; shard {} is {:?}/{:?} with maxProcessesPerPod {}",
+                shard.name,
+                shard.spec.class,
+                shard.spec.packing.mode,
+                shard.spec.packing.max_processes_per_pod
             ),
-        ));
+        )),
+        SymbolProduct::Perpetual if dedicated || supervisor => Ok(()),
+        SymbolProduct::Perpetual => Err(ApiError::conflict(
+            "product_requires_supported_shard",
+            format!(
+                "product perpetual requires a dedicated single-symbol shard or a packed supervisor shard; shard {} is {:?}/{:?} with maxProcessesPerPod {}",
+                shard.name,
+                shard.spec.class,
+                shard.spec.packing.mode,
+                shard.spec.packing.max_processes_per_pod
+            ),
+        )),
     }
-    Ok(())
 }
 
 fn next_target_id(ids: impl Iterator<Item = u64>) -> Result<u64, ApiError> {
@@ -924,16 +943,10 @@ fn bind_symbol_product(
     let Some(product) = onboarding.product else {
         return Ok(ProductBinding::default());
     };
+    ensure_product_shard(shard, product)?;
     let ledger_service = onboarding.ledger_service;
     let perp_ledger_service = onboarding.perp_ledger_service;
     let order_systems = onboarding.order_systems;
-    ensure_dedicated_product_shard(
-        shard,
-        match product {
-            SymbolProduct::Spot => "spot",
-            SymbolProduct::Perpetual => "perpetual",
-        },
-    )?;
     let label = format!("{}/{}", symbol.spec.base.code, symbol.spec.quote.code);
     match product {
         SymbolProduct::Spot => {
@@ -954,14 +967,27 @@ fn bind_symbol_product(
                     .get_mut(&ledger_name)
                     .expect("selected ledger service");
                 let target = next_target_id(service.spec.targets.iter().map(|t| t.target))?;
-                service.spec.targets.push(LedgerTarget {
-                    target,
-                    engine_addr: format!(
+                let engine_addr = if shard.spec.class == ShardClass::Packed
+                    && shard.spec.packing.mode == PackingMode::Supervisor
+                {
+                    format!(
+                        "{}-slot-{}.{}.svc.cluster.local:{}",
+                        dns_label(shard.workload_name()),
+                        onboarding.slot,
+                        shard.namespace,
+                        http_port
+                    )
+                } else {
+                    format!(
                         "{}-leader.{}.svc.cluster.local:{}",
                         dns_label(shard.workload_name()),
                         shard.namespace,
                         http_port
-                    ),
+                    )
+                };
+                service.spec.targets.push(LedgerTarget {
+                    target,
+                    engine_addr,
                     engine_id: 0,
                     start_at_tail: true,
                 });
@@ -1254,6 +1280,7 @@ pub fn place_symbol(
         http_port,
         &ProductOnboarding {
             product,
+            slot,
             ledger_service: ledger_service.as_deref(),
             perp_ledger_service: perp_ledger_service.as_deref(),
             order_systems: order_systems.as_deref(),
@@ -2706,12 +2733,109 @@ mod tests {
     }
 
     #[test]
-    fn product_placement_requires_a_dedicated_shard() {
+    fn product_placement_requires_a_supported_shard() {
         let mut catalog = product_catalog();
         let mut request = request("usdjpy", 92, Some("fx-eu-02"), None);
         request.product = Some(SymbolProduct::Spot);
         let error = place_symbol(&mut catalog, request).unwrap_err();
-        assert_eq!(error.code, "product_requires_dedicated_shard");
+        assert_eq!(error.code, "product_requires_supported_shard");
+    }
+
+    #[test]
+    fn product_placement_supports_packed_supervisor_spot_shards() {
+        let mut catalog = product_catalog();
+        let shard = catalog.shards.get_mut("fx-eu-02").expect("reserved shard");
+        shard.spec.packing.mode = PackingMode::Supervisor;
+        shard.spec.packing.max_processes_per_pod = 4;
+        shard.spec.packing.resources_sized_for_aggregate = true;
+        let mut request = request("supervisorfx", 93, Some("fx-eu-02"), None);
+        request.product = Some(SymbolProduct::Spot);
+        let placement = place_symbol(&mut catalog, request).unwrap();
+        assert_eq!(placement.slot, 0);
+        assert_eq!(placement.http_port, 21041);
+        let target = catalog.ledger_services["ledger-ha"]
+            .spec
+            .targets
+            .iter()
+            .find(|target| target.target == placement.ledger_target.unwrap())
+            .expect("spot ledger target");
+        assert_eq!(
+            target.engine_addr,
+            "fx-eu-02-slot-0.match-eu-1.svc.cluster.local:21041"
+        );
+        let objects = crate::render::render_order_system(&catalog, "desk", None).unwrap();
+        let config = objects
+            .iter()
+            .find(|object| {
+                object["kind"] == "ConfigMap" && object["metadata"]["name"] == "desk-config"
+            })
+            .and_then(|object| object["data"]["targets.json"].as_str())
+            .expect("order targets config");
+        let config: serde_json::Value = serde_json::from_str(config).unwrap();
+        let target = config["targets"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|target| target["id"] == "supervisorfx")
+            .expect("supervisorfx target");
+        assert_eq!(
+            target["engine"],
+            "http://fx-eu-02-slot-0.match-eu-1.svc.cluster.local:21041"
+        );
+        let rendered =
+            crate::render::render_shard(&catalog, "fx-eu-02", &Default::default()).unwrap();
+        let processes: serde_json::Value = serde_json::from_str(
+            rendered
+                .iter()
+                .find(|object| object["kind"] == "ConfigMap")
+                .expect("shard config")["data"]["processes.json"]
+                .as_str()
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(processes["processes"][0]["name"], "supervisorfx");
+    }
+
+    #[test]
+    fn product_placement_supports_packed_supervisor_perpetual_shards() {
+        let mut catalog = product_catalog();
+        let shard = catalog.shards.get_mut("fx-eu-02").expect("reserved shard");
+        shard.spec.packing.mode = PackingMode::Supervisor;
+        shard.spec.packing.max_processes_per_pod = 4;
+        shard.spec.packing.resources_sized_for_aggregate = true;
+        let mut eth = symbol("supervisoreth", 94);
+        eth.spec.base = AssetId {
+            code: "ETH".to_string(),
+            class: AssetClass::Crypto,
+            decimals: 8,
+        };
+        eth.spec.quote = AssetId {
+            code: "USDT".to_string(),
+            class: AssetClass::Stablecoin,
+            decimals: 6,
+        };
+        let mut request = request("supervisoreth", 94, Some("fx-eu-02"), None);
+        request.symbol = eth;
+        request.product = Some(SymbolProduct::Perpetual);
+        let placement = place_symbol(&mut catalog, request).unwrap();
+        assert_eq!(placement.slot, 0);
+        assert_eq!(placement.http_port, 21041);
+        assert_eq!(placement.perp_target, Some(2));
+        assert_eq!(placement.perp_instrument, Some(2));
+        let objects =
+            crate::render::render_perp_ledger_service(&catalog, "perp-multi", None).unwrap();
+        let ingestor = objects
+            .iter()
+            .find(|object| {
+                object["kind"] == "Deployment"
+                    && object["metadata"]["name"] == "perp-multi-ingestor"
+            })
+            .expect("perp ingestor");
+        let args = ingestor["spec"]["template"]["spec"]["containers"][0]["args"].to_string();
+        assert!(
+            args.contains("2=fx-eu-02-slot-0.match-eu-1.svc.cluster.local:21041=2=2"),
+            "{args}"
+        );
     }
 
     #[test]

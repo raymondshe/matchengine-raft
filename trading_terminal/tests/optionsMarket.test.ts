@@ -11,6 +11,7 @@ import {
 import {
   parseOptionMarkFrame,
   parseOptionOpenInterestFrame,
+  sameOptionMarkTick,
 } from "../src/lib/optionMarkStream";
 import type { DeskTarget, SymbolInfo } from "../src/lib/types";
 
@@ -232,6 +233,32 @@ test("option mark frames normalize both the singular and batch payloads", () => 
   assert.equal(batch?.ticks[1].contract, 11);
   assert.equal(batch?.ticks[1].hasBbo, false);
   assert.equal(parseOptionMarkFrame({ e: "depthUpdate" }), null);
+});
+
+test("option mark tick equality ignores timestamps but catches data changes", () => {
+  const tick = parseOptionMarkFrame({
+    e: "optionMarkPrice",
+    E: 1_000,
+    s: "qqq-261225-640-c",
+    contract: 9,
+    mp: "11.25",
+    i: "640.5",
+    u: "QQQ",
+    iv: "0.25",
+    bo: "11.20",
+    ao: "11.30",
+    delta: "0.55",
+    h: true,
+  })?.ticks[0];
+  assert.ok(tick);
+  assert.equal(
+    sameOptionMarkTick(tick, { ...tick, tsMs: 2_000 }),
+    true,
+  );
+  assert.equal(
+    sameOptionMarkTick(tick, { ...tick, mark: "11.5" }),
+    false,
+  );
 });
 
 test("option open-interest frames normalize our payload and Binance aliases", () => {

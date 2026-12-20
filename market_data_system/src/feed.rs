@@ -322,6 +322,15 @@ impl Registry {
         published
     }
 
+    /// Replaces the cached replay batch for one stream key without publishing.
+    pub fn cache_latest_frames(&mut self, key: &str, payloads: Vec<Bytes>) {
+        if payloads.is_empty() {
+            self.latest_frames.remove(key);
+        } else {
+            self.latest_frames.insert(key.to_string(), payloads);
+        }
+    }
+
     /// Most recently published complete batch for a stream key, if any.
     pub fn cached_latest_frames(&self, key: &str) -> Vec<Bytes> {
         self.latest_frames.get(key).cloned().unwrap_or_default()

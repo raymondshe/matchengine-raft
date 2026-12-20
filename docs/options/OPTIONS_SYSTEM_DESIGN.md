@@ -440,8 +440,9 @@ authority. Engine and options ledger keep their own WAL/snapshot/backup digests.
 path is: `options-pricer` `MarkView` (1 s) → NATS `<prefix>.mark.<underlying>` and HTTP
 `/v1/mark/{underlying}` → `market_data_system` maps each contract to its discovered symbol, merges
 the live BBO and publishes `<underlying>@optionMarkPrice`/`!index@arr` → the terminal header/chart
-subscribe. The BFF `/options/v1/mark` is a fallback: it caches the pricer mark for 750 ms and reads
-the replicated ledger mark only when the pricer has no entry, so normal terminal use is push-only.
+subscribe. The BFF `/options/v1/mark` is a one-shot fallback for non-terminal clients: it caches the
+pricer mark for 750 ms and reads the replicated ledger mark only when the pricer has no entry, so
+normal terminal use is push-only and receives frames only when the mark data changes.
 Metrics cover
 mark/IV freshness, surface fit failures, initial/maintenance margin, leverage/health, margin calls,
 expiry phases, settlement discrepancies and outbox lag. The options ledger also exposes

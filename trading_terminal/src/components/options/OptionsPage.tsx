@@ -5,7 +5,6 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useOptionsAccount } from "../../hooks/useOptionsAccount";
 import { useOptionsChain } from "../../hooks/useOptionsChain";
 import {
-  useOptionMark,
   useOptionMarkMap,
   useOptionOpenInterestMap,
   useOptionUnderlyingMark,
@@ -151,10 +150,6 @@ function atmIv(rows: OptionChainRow[], expiry: number | "all", index: number): s
 export function OptionsPage({ targets, ready, catalogError = null, userId, debug = false }: Props) {
   const live = useLiveTab();
   const deepLink = useRef(parseOptionDeepLink(window.location.search)).current;
-  // Give the public mark socket a moment to populate before starting the REST
-  // mark fallback. The chain snapshot covers the first paint.
-  const bootAt = useRef(Date.now()).current;
-  const bootReady = Date.now() - bootAt >= 5000;
   const [now, setNow] = useState(() => Date.now());
   useEffect(() => {
     const timer = setInterval(() => setNow(Date.now()), 1000);
@@ -293,18 +288,14 @@ export function OptionsPage({ targets, ready, catalogError = null, userId, debug
     source?.options_underlying ?? "",
     openInterestRows,
   );
-  // The published market-data mark drives the header/chart; the BFF poll is
-  // the fallback only while the options-mark stream is unavailable.
+  // The published market-data mark drives the header/chart; there is no BFF
+  // mark poll fallback.
   const streamMark = useOptionUnderlyingMark(source);
   const liveMark = streamMark?.status === "connected" ? streamMark : null;
-  const sourceMark = useOptionMark(liveMark || !bootReady ? null : source);
   const underlyingMarkNum = useMemo(() => {
-    for (const raw of [liveMark?.underlyingPrice, sourceMark?.underlyingPrice]) {
-      const value = Number(raw ?? 0);
-      if (Number.isFinite(value) && value > 0) return value;
-    }
-    return 0;
-  }, [liveMark, sourceMark]);
+    const value = Number(liveMark?.underlyingPrice ?? 0);
+    return Number.isFinite(value) && value > 0 ? value : 0;
+  }, [liveMark]);
 
   useEffect(() => {
     if (expiry === "all") return;
@@ -416,50 +407,15 @@ export function OptionsPage({ targets, ready, catalogError = null, userId, debug
   const targetPhaseBlocksRisk =
     selectedTarget !== null && selectedPhase !== "" && !riskPhaseAllowed(selectedPhase);
 
-  // Contracts with an active public mark stream update the chain row. A
-  // listed contract whose mark is not published yet keeps a small per-contract
-  // BFF mark fallback (3 s), never the old per-target state fan-out.
-  const selectedContractId = selectedTarget?.options_contract ?? null;
-  const selectedTick =
-    selectedContractId === null ? undefined : markMap.get(selectedContractId);
-  const selectedStreamFresh =
-    selectedTick !== undefined && selectedTick.tsMs > 0 && now - selectedTick.tsMs < 5000;
-  const selectedFallbackMark = useOptionMark(
-    selectedTarget && bootReady && !selectedStreamFresh ? selectedTarget : null,
-  );
-
-  // Keep the selected row's mark in sync when it uses the per-contract BFF
-  // fallback (listed contracts without a published optionMarkPrice frame).
+  // Contracts update from the public mark stream (markMap) only; there is no
+  // per-contract BFF `/options/v1/mark` fallback poll.
   const displayRows = useMemo(() => {
     return activeChainRows.map((row) => {
       const oi =
         openInterest.get(row.symbol.toUpperCase()) ?? openInterest.get(row.symbol);
-      const fallback =
-        selectedFallbackMark && row.contract === selectedContractId
-          ? selectedFallbackMark
-          : null;
-      if (!oi && !fallback) return row;
-      const next = oi ? { ...row, openInterest: oi } : row;
-      if (!fallback) return next;
-      return {
-        ...next,
-        mark: fallback.markPrice || next.mark,
-        iv: fallback.markIV || next.iv,
-        bidIv: fallback.bidIV,
-        askIv: fallback.askIV,
-        greeks: {
-          delta: fallback.delta,
-          gamma: fallback.gamma,
-          vega: fallback.vega,
-          theta: fallback.theta,
-          rho: fallback.rho,
-        },
-        stressImPerContract: fallback.stressInitialMargin,
-        stressMmPerContract: fallback.stressMaintenanceMargin,
-        tsMs: fallback.tsMs || next.tsMs,
-      };
+      return oi ? { ...row, openInterest: oi } : row;
     });
-  }, [activeChainRows, openInterest, selectedContractId, selectedFallbackMark]);
+  }, [activeChainRows, openInterest]);
 
   const privateStream = useOptionsPrivateStream(userId, ready && live);
   const account = useOptionsAccount(selectedTarget);
@@ -728,8 +684,8 @@ export function OptionsPage({ targets, ready, catalogError = null, userId, debug
   }, [selectedRow, market.bbo.bid, market.bbo.ask]);
 
   const underlyingSamples = useUnderlyingSamples(
-    liveMark?.underlyingPrice ?? sourceMark?.underlyingPrice,
-    liveMark?.tsMs ?? (sourceMark?.underlyingTsMs || sourceMark?.tsMs),
+    liveMark?.underlyingPrice,
+    liveMark?.tsMs,
   );
 
   // First paint selects the URL contract when present. Otherwise wait for the
@@ -1301,18 +1257,22 @@ export function OptionsPage({ targets, ready, catalogError = null, userId, debug
   );
 
   const warning = chain.warning ?? account.warning ?? portfolio.warning;
-  const markTs =
-    liveMark?.tsMs ?? sourceMark?.underlyingTsMs ?? sourceMark?.tsMs ?? 0;
-  const markAge = markTs > 0 ? Math.max(0, now - markTs) : null;
+  const markTs = liveMark?.tsMs ?? 0;
+  // The stream is change-only, so a healthy mark does not age out just
+  // because no new frame arrived. The pricer's `healthy` flag and WebSocket
+  // status carry staleness; the timestamp is only shown while degraded.
+  const markAge =
+    liveMark && liveMark.healthy
+      ? null
+      : markTs > 0
+        ? Math.max(0, now - markTs)
+        : null;
   // A pricer-backed source reports health explicitly. The ledger-only fallback
   // has no pricer health bit, so a non-empty chain is the best available
   // freshness signal.
   const markHealthy = liveMark
-    ? liveMark.healthy && (markAge === null || markAge < 5000)
-    : sourceMark
-      ? (sourceMark.healthy || !source?.options_pricer) &&
-        (markAge === null || markAge < 5000)
-      : !source?.options_pricer && activeChainRows.length > 0;
+    ? liveMark.healthy
+    : !source?.options_pricer && activeChainRows.length > 0;
   const ticketResetKey = `${effectiveUnderlying ?? ""}|${activeExpiry}|${
     selectedContract ?? "none"
   }|${userCleared ? "cleared" : "active"}`;
@@ -1586,7 +1546,7 @@ export function OptionsPage({ targets, ready, catalogError = null, userId, debug
           state={ticketState}
           orders={relevantOrders}
           transfers={overview?.transfers ?? []}
-          mark={selectedFallbackMark}
+          mark={null}
           markStale={!markHealthy}
           userId={userId}
           seed={seed}

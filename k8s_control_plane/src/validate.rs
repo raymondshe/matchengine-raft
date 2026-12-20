@@ -999,14 +999,16 @@ fn validate_perp_ledger_services(catalog: &Catalog, report: &mut Report) {
                 );
                 continue;
             };
-            if shard.spec.class != ShardClass::Dedicated
-                || catalog.shard_deployments(&shard.name).len() != 1
-            {
+            let dedicated = shard.spec.class == ShardClass::Dedicated
+                && catalog.shard_deployments(&shard.name).len() == 1;
+            let supervisor = shard.spec.class == ShardClass::Packed
+                && shard.spec.packing.mode == PackingMode::Supervisor;
+            if !(dedicated || supervisor) {
                 report.error(
                     "perp_ledger_service_shard",
                     object,
                     format!(
-                        "symbol {} must run in a dedicated single-symbol shard so the leader Service is stable",
+                        "symbol {} must run in a dedicated single-symbol shard or a packed supervisor shard so its engine Service is stable",
                         market.symbol
                     ),
                 );

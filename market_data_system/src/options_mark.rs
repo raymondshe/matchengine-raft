@@ -11,6 +11,7 @@
 //! A quiet source republishes the last observation with `healthy:false` so a
 //! terminal never freezes a healthy-looking mark. No ledger client is added.
 
+use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::sync::Mutex;
 use std::time::Duration;
@@ -94,6 +95,7 @@ pub async fn run(
     }
     let mut last: Option<MarkView> = None;
     let mut last_seen: Option<Instant> = None;
+    let mut publish_state = PublishState::default();
     loop {
         if *stop.borrow() {
             break;
@@ -109,7 +111,7 @@ pub async fn run(
                     Some(payload) => match decode(&payload) {
                         Ok(view) => {
                             last_seen = Some(Instant::now());
-                            publish(&spec, &view, &symbols, &registry);
+                            publish(&spec, &view, &symbols, &registry, &mut publish_state);
                             last = Some(view);
                         }
                         Err(error) => warn!(underlying = %spec.underlying, %error, "bad options mark NATS message"),
@@ -123,14 +125,14 @@ pub async fn run(
                     match fetch(&client, &http_url).await {
                         Ok(view) => {
                             last_seen = Some(Instant::now());
-                            publish(&spec, &view, &symbols, &registry);
+                            publish(&spec, &view, &symbols, &registry, &mut publish_state);
                             last = Some(view);
                         }
                         Err(error) => {
                             if let Some(view) = last.as_mut() {
                                 view.healthy = false;
                                 view.source_error = Some(error);
-                                publish(&spec, view, &symbols, &registry);
+                                publish(&spec, view, &symbols, &registry, &mut publish_state);
                             }
                         }
                     }
@@ -142,7 +144,7 @@ pub async fn run(
                     // mark.
                     view.healthy = false;
                     view.source_error = Some("stale_mark".to_string());
-                    publish(&spec, view, &symbols, &registry);
+                    publish(&spec, view, &symbols, &registry, &mut publish_state);
                 }
             }
         }
@@ -289,11 +291,47 @@ fn decode(bytes: &[u8]) -> Result<MarkView, String> {
     Ok(view)
 }
 
+/// Last published signatures per stream so unchanged pricer ticks are not
+/// fanned out to subscribers. Volatile metadata (`E`, checkpoint `epoch`) is
+/// excluded: downstream clients only need a frame when the mark data changes.
+#[derive(Default)]
+struct PublishState {
+    singular_signatures: BTreeMap<u32, String>,
+    batch_signature: Option<String>,
+    index_signature: Option<String>,
+}
+
+fn payload_signature(payload: &[u8]) -> String {
+    let mut value: serde_json::Value =
+        serde_json::from_slice(payload).unwrap_or(serde_json::Value::Null);
+    strip_volatile_metadata(&mut value);
+    value.to_string()
+}
+
+fn strip_volatile_metadata(value: &mut serde_json::Value) {
+    match value {
+        serde_json::Value::Object(map) => {
+            map.remove("E");
+            map.remove("epoch");
+            for entry in map.values_mut() {
+                strip_volatile_metadata(entry);
+            }
+        }
+        serde_json::Value::Array(items) => {
+            for entry in items {
+                strip_volatile_metadata(entry);
+            }
+        }
+        _ => {}
+    }
+}
+
 fn publish(
     spec: &OptionMarkSpec,
     view: &MarkView,
     symbols: &SymbolMap,
     registry: &Arc<Mutex<Registry>>,
+    state: &mut PublishState,
 ) {
     let mut records: Vec<(
         OptionMarkRecord,
@@ -352,24 +390,31 @@ fn publish(
     let batch_key = format!("{}@optionMarkPrice@batch", spec.underlying);
     let mut registry = registry.lock().expect("registry lock");
     // The legacy per-contract fan-out is built only when a client actually
-    // subscribes to it; batch subscribers receive one frame per tick.
+    // subscribes to it; batch subscribers receive one frame per change.
     if registry.has_subscribers(&mark_key) {
+        let mut latest = BTreeMap::new();
         for (record, bbo) in &records {
-            registry.publish(
-                &mark_key,
-                protocol::option_mark_payload(
-                    &spec.underlying_code,
-                    view.underlying_price,
-                    record,
-                    bbo.as_ref(),
-                    view.epoch,
-                    view.ts_ms,
-                    view.healthy,
-                    reason,
-                )
-                .into(),
+            let payload = protocol::option_mark_payload(
+                &spec.underlying_code,
+                view.underlying_price,
+                record,
+                bbo.as_ref(),
+                view.epoch,
+                view.ts_ms,
+                view.healthy,
+                reason,
             );
+            let signature = payload_signature(&payload);
+            if state.singular_signatures.get(&record.contract) != Some(&signature) {
+                registry.publish(&mark_key, payload.clone().into());
+                state.singular_signatures.insert(record.contract, signature);
+            }
+            latest.insert(record.contract, bytes::Bytes::from(payload));
         }
+        state
+            .singular_signatures
+            .retain(|contract, _| latest.contains_key(contract));
+        registry.cache_latest_frames(&mark_key, latest.into_values().collect());
     }
     let batch = protocol::option_mark_batch_payload(
         &spec.underlying_code,
@@ -380,12 +425,18 @@ fn publish(
         view.healthy,
         reason,
     );
-    registry.publish_latest_frames(&batch_key, vec![Bytes::from(batch)]);
-    registry.publish(
-        "!index@arr",
-        protocol::option_index_payload(&spec.underlying_code, view.underlying_price, view.ts_ms)
-            .into(),
-    );
+    let batch_signature = payload_signature(&batch);
+    if state.batch_signature.as_deref() != Some(&batch_signature) {
+        registry.publish_latest_frames(&batch_key, vec![bytes::Bytes::from(batch)]);
+        state.batch_signature = Some(batch_signature);
+    }
+    let index =
+        protocol::option_index_payload(&spec.underlying_code, view.underlying_price, view.ts_ms);
+    let index_signature = payload_signature(&index);
+    if state.index_signature.as_deref() != Some(&index_signature) {
+        registry.publish_latest_frames("!index@arr", vec![bytes::Bytes::from(index)]);
+        state.index_signature = Some(index_signature);
+    }
 }
 
 async fn nats_loop(
@@ -493,8 +544,12 @@ mod tests {
     use std::sync::RwLock;
 
     fn entry(symbol: &str) -> MarkEntry {
+        entry_with_contract(symbol, 11)
+    }
+
+    fn entry_with_contract(symbol: &str, contract: u32) -> MarkEntry {
         MarkEntry {
-            contract: 11,
+            contract,
             symbol: Some(symbol.to_string()),
             mark: Fixed::from_units(12),
             iv: Fixed::from_units(1) / Fixed::from_units(4),
@@ -609,10 +664,14 @@ mod tests {
             ts_ms: 2_000,
             healthy: true,
             source_error: None,
-            marks: vec![entry("qqq-261214-645-c"), entry("qqq-261214-650-c")],
+            marks: vec![
+                entry_with_contract("qqq-261214-645-c", 11),
+                entry_with_contract("qqq-261214-650-c", 12),
+            ],
         };
         let symbols: SymbolMap = Arc::new(RwLock::new(HashMap::new()));
-        publish(&spec, &view, &symbols, &registry);
+        let mut state = PublishState::default();
+        publish(&spec, &view, &symbols, &registry, &mut state);
         // Singular compatibility fan-out still emits one frame per contract.
         assert!(individual.try_recv().is_ok());
         assert!(individual.try_recv().is_ok());
@@ -634,6 +693,100 @@ mod tests {
             .unwrap()
             .cached_latest_frames("qqq@optionMarkPrice@batch");
         assert_eq!(1, cached.len());
+        assert_eq!(
+            2,
+            registry
+                .lock()
+                .unwrap()
+                .cached_latest_frames("qqq@optionMarkPrice")
+                .len()
+        );
+    }
+
+    #[test]
+    fn skips_unchanged_option_mark_frames() {
+        let registry = Arc::new(Mutex::new(Registry::default()));
+        let mut individual = registry
+            .lock()
+            .unwrap()
+            .try_subscribe("qqq@optionMarkPrice", 8, 8)
+            .unwrap();
+        let mut batch = registry
+            .lock()
+            .unwrap()
+            .try_subscribe("qqq@optionMarkPrice@batch", 8, 8)
+            .unwrap();
+        let mut index = registry
+            .lock()
+            .unwrap()
+            .try_subscribe("!index@arr", 8, 8)
+            .unwrap();
+        let spec = OptionMarkSpec {
+            underlying: "qqq".to_string(),
+            underlying_code: "QQQ".to_string(),
+            underlying_id: 7,
+            url: String::new(),
+            nats_subject: None,
+            oi_url: String::new(),
+            poll_ms: 1000,
+        };
+        let symbols: SymbolMap = Arc::new(RwLock::new(HashMap::new()));
+        let mut state = PublishState::default();
+        let mut view = MarkView {
+            underlying_price: Fixed::from_units(630),
+            epoch: 1,
+            ts_ms: 1_000,
+            healthy: true,
+            source_error: None,
+            marks: vec![
+                entry_with_contract("qqq-261214-645-c", 11),
+                entry_with_contract("qqq-261214-650-c", 12),
+            ],
+        };
+        publish(&spec, &view, &symbols, &registry, &mut state);
+        while individual.try_recv().is_ok() {}
+        let first_batch = batch.try_recv().expect("first batch");
+        assert!(index.try_recv().is_ok());
+
+        // A new timestamp/checkpoint epoch with identical mark data must not
+        // fan out another frame.
+        view.ts_ms = 2_000;
+        view.epoch = 2;
+        publish(&spec, &view, &symbols, &registry, &mut state);
+        assert!(individual.try_recv().is_err());
+        assert!(batch.try_recv().is_err());
+        assert!(index.try_recv().is_err());
+        assert_eq!(
+            first_batch,
+            registry
+                .lock()
+                .unwrap()
+                .cached_latest_frames("qqq@optionMarkPrice@batch")[0]
+        );
+
+        // Only the changed contract and the aggregate streams are published.
+        view.marks[1].mark = Fixed::from_units(13);
+        view.ts_ms = 3_000;
+        publish(&spec, &view, &symbols, &registry, &mut state);
+        let single = individual.try_recv().expect("changed contract");
+        let single: serde_json::Value = serde_json::from_slice(&single).unwrap();
+        assert_eq!("qqq-261214-650-c", single["s"]);
+        assert!(individual.try_recv().is_err());
+        let changed_batch = batch.try_recv().expect("changed batch");
+        let changed_batch: serde_json::Value = serde_json::from_slice(&changed_batch).unwrap();
+        assert_eq!(3_000, changed_batch["E"]);
+        assert_eq!("13", changed_batch["marks"][1]["mp"]);
+        assert!(index.try_recv().is_err());
+
+        // Health transitions are changes even when prices are unchanged.
+        view.healthy = false;
+        view.source_error = Some("stale_mark".to_string());
+        view.ts_ms = 4_000;
+        publish(&spec, &view, &symbols, &registry, &mut state);
+        let degraded = batch.try_recv().expect("degraded batch");
+        let degraded: serde_json::Value = serde_json::from_slice(&degraded).unwrap();
+        assert_eq!(false, degraded["h"]);
+        assert_eq!("stale_mark", degraded["reason"]);
     }
 
     #[test]
@@ -662,7 +815,8 @@ mod tests {
             marks: vec![entry("qqq-261214-645-c")],
         };
         let symbols: SymbolMap = Arc::new(RwLock::new(HashMap::new()));
-        publish(&spec, &view, &symbols, &registry);
+        let mut state = PublishState::default();
+        publish(&spec, &view, &symbols, &registry, &mut state);
         let payload = receiver.try_recv().expect("mark frame");
         let value: serde_json::Value = serde_json::from_slice(&payload).unwrap();
         assert_eq!("qqq-261214-645-c", value["s"]);

@@ -4013,13 +4013,27 @@ pub fn render_order_system_with_live(
         } else {
             deployment.namespace.clone()
         };
-        let engine = format!(
-            "http://{}-0.{}-headless.{}.svc.cluster.local:{}",
-            shard.workload_name(),
-            shard.workload_name(),
-            ns,
-            deployment.spec.placement.http_port
-        );
+        let supervisor = shard.spec.class == ShardClass::Packed
+            && shard.spec.packing.mode == PackingMode::Supervisor;
+        let engine = if supervisor {
+            format!(
+                "http://{}",
+                slot_service_addr(
+                    shard.workload_name(),
+                    deployment.spec.placement.slot,
+                    &ns,
+                    deployment.spec.placement.http_port
+                )
+            )
+        } else {
+            format!(
+                "http://{}-0.{}-headless.{}.svc.cluster.local:{}",
+                shard.workload_name(),
+                shard.workload_name(),
+                ns,
+                deployment.spec.placement.http_port
+            )
+        };
         // Enumerate every Raft member so the order-system client can discover
         // the current leader from `GET /metrics` if its target pod is down.
         // Pod ordinal maps to raft id `raft_id_offset + ordinal` (the engine is
@@ -6285,24 +6299,35 @@ pub fn render_perp_ledger_service(
                 ),
             ));
         }
-        if shard.spec.class != ShardClass::Dedicated
-            || catalog.shard_deployments(&shard.name).len() != 1
-        {
+        let dedicated = shard.spec.class == ShardClass::Dedicated
+            && catalog.shard_deployments(&shard.name).len() == 1;
+        let supervisor = shard.spec.class == ShardClass::Packed
+            && shard.spec.packing.mode == PackingMode::Supervisor;
+        if !(dedicated || supervisor) {
             return Err(market_data_error(
                 "perp_ledger_service_shard",
                 name,
                 format!(
-                    "symbol {} must run in a dedicated single-symbol shard so the leader Service is stable",
+                    "symbol {} must run in a dedicated single-symbol shard or a packed supervisor shard so its engine Service is stable",
                     market.symbol
                 ),
             ));
         }
-        let engine_addr = format!(
-            "{}-leader.{}.svc.cluster.local:{}",
-            dns_label(shard.workload_name()),
-            shard_namespace,
-            deployment.spec.placement.http_port
-        );
+        let engine_addr = if supervisor {
+            slot_service_addr(
+                shard.workload_name(),
+                deployment.spec.placement.slot,
+                &shard_namespace,
+                deployment.spec.placement.http_port,
+            )
+        } else {
+            format!(
+                "{}-leader.{}.svc.cluster.local:{}",
+                dns_label(shard.workload_name()),
+                shard_namespace,
+                deployment.spec.placement.http_port
+            )
+        };
         markets.push(ResolvedPerpMarket {
             market: market.clone(),
             engine_addr,

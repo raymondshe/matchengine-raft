@@ -267,7 +267,6 @@ fn quickstart_catalog_is_valid_and_renders() {
 
     let labels = catalog.symbol_labels();
     assert_eq!(labels.get("gbpusd"), Some(&"GBP-USD".to_string()));
-    assert_eq!(labels.get("ethusdt"), Some(&"ETH-USDT".to_string()));
     assert_eq!(labels.get("solusdt"), Some(&"SOL-USDT".to_string()));
     assert_eq!(
         labels.get("btcusdt-perp"),
@@ -327,14 +326,7 @@ fn quickstart_catalog_is_valid_and_renders() {
     assert_eq!(history.database, "market_bars");
     assert_eq!(history.replica, 1);
 
-    for name in [
-        "quick-spot",
-        "quick-spot-eth",
-        "quick-spot-sol",
-        "quick-perp",
-        "quick-perp-eth",
-        "quick-options-261225",
-    ] {
+    for name in ["quick-spot", "quick-perp", "quick-options-261225"] {
         let objects = render_shard(&catalog, name, &Default::default())
             .unwrap_or_else(|error| panic!("render {name}: {error:?}"));
         assert!(objects.iter().any(|object| object["kind"] == "StatefulSet"));
@@ -398,15 +390,7 @@ fn quickstart_spot_and_perp_registrations_match_the_engine_feed() {
             2001,
         ),
         (
-            "quick-spot-eth",
-            "spot-ethusdt",
-            "spot",
-            "ethusdt",
-            "md.quickstart.spot-eth",
-            2001,
-        ),
-        (
-            "quick-spot-sol",
+            "quick-spot",
             "spot-solusdt",
             "spot",
             "solusdt",
@@ -422,7 +406,7 @@ fn quickstart_spot_and_perp_registrations_match_the_engine_feed() {
             2001,
         ),
         (
-            "quick-perp-eth",
+            "quick-perp",
             "perp-ethusdt-perp",
             "perp",
             "ethusdt-perp",
@@ -469,19 +453,46 @@ fn quickstart_spot_and_perp_registrations_match_the_engine_feed() {
 
         // The engine publisher uses the same subject tree as the
         // registration; this is the contract the market-data service relies
-        // on.
-        let stateful_set = objects
-            .iter()
-            .find(|object| object["kind"] == "StatefulSet")
-            .expect("engine StatefulSet");
-        let args = stateful_set["spec"]["template"]["spec"]["containers"][0]["args"]
-            .as_array()
+        // on. Supervisor shards carry it in processes.json; containers shards
+        // pass it directly to the engine container.
+        let shard_spec = &catalog.shards.get(shard).expect("shard").spec;
+        if shard_spec.packing.mode == matchengine_k8s_control_plane::model::PackingMode::Supervisor
+        {
+            let config_map = objects
+                .iter()
+                .find(|object| {
+                    object["kind"] == "ConfigMap"
+                        && object["metadata"]["name"] == format!("{shard}-shard")
+                })
+                .expect("supervisor shard ConfigMap");
+            let processes: Value = serde_json::from_str(
+                config_map["data"]["processes.json"]
+                    .as_str()
+                    .expect("processes.json"),
+            )
             .unwrap();
-        assert!(
-            args.windows(2)
-                .any(|pair| pair[0] == "--market-data-nats-subject-prefix" && pair[1] == prefix),
-            "{args:?}"
-        );
+            let process = processes["processes"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|process| process["name"] == symbol)
+                .unwrap_or_else(|| panic!("{shard} has no process {symbol}"));
+            assert_eq!(process["marketData"]["natsSubjectPrefix"], prefix);
+            assert_eq!(process["marketData"]["streamBase"], stream_base);
+        } else {
+            let stateful_set = objects
+                .iter()
+                .find(|object| object["kind"] == "StatefulSet")
+                .expect("engine StatefulSet");
+            let args = stateful_set["spec"]["template"]["spec"]["containers"][0]["args"]
+                .as_array()
+                .unwrap();
+            assert!(
+                args.windows(2)
+                    .any(|pair| pair[0] == "--market-data-nats-subject-prefix" && pair[1] == prefix),
+                "{args:?}"
+            );
+        }
     }
 
     // The service is discovery-first: the registrations are the symbol source,
@@ -500,6 +511,77 @@ fn quickstart_spot_and_perp_registrations_match_the_engine_feed() {
         !args.iter().any(|arg| arg == "--symbol"),
         "static --symbol entries would duplicate the registrations: {args:?}"
     );
+}
+
+#[test]
+fn quickstart_perp_supervisor_uses_slot_services() {
+    let catalog = catalog();
+    let objects = render_perp_ledger_service(&catalog, "quick-perp-ledger", None)
+        .expect("render perp ledger");
+    let ingestor = objects
+        .iter()
+        .find(|object| {
+            object["kind"] == "Deployment"
+                && object["metadata"]["name"] == "quick-perp-ledger-ingestor"
+        })
+        .expect("perp ledger ingestor Deployment");
+    let args = ingestor["spec"]["template"]["spec"]["containers"][0]["args"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|arg| arg.as_str().unwrap())
+        .collect::<Vec<_>>();
+    for expected in [
+        "1=quick-perp-slot-0.match-quickstart.svc.cluster.local:21101=1=1",
+        "3=quick-perp-slot-1.match-quickstart.svc.cluster.local:21102=3=3",
+    ] {
+        assert!(
+            args.windows(2)
+                .any(|pair| pair[0] == "--ingest" && pair[1] == expected),
+            "missing ingest target {expected}: {args:?}"
+        );
+    }
+    let dispatcher = objects
+        .iter()
+        .find(|object| {
+            object["kind"] == "Deployment"
+                && object["metadata"]["name"] == "quick-perp-ledger-dispatcher"
+        })
+        .expect("perp ledger dispatcher Deployment");
+    let args = dispatcher["spec"]["template"]["spec"]["containers"][0]["args"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|arg| arg.as_str().unwrap())
+        .collect::<Vec<_>>();
+    for expected in [
+        "1=quick-perp-slot-0.match-quickstart.svc.cluster.local:21101=1",
+        "3=quick-perp-slot-1.match-quickstart.svc.cluster.local:21102=3",
+    ] {
+        assert!(
+            args.windows(2)
+                .any(|pair| pair[0] == "--engine" && pair[1] == expected),
+            "missing dispatch target {expected}: {args:?}"
+        );
+    }
+    let shard = render_shard(&catalog, "quick-perp", &Default::default()).unwrap();
+    let config_map = shard
+        .iter()
+        .find(|object| {
+            object["kind"] == "ConfigMap" && object["metadata"]["name"] == "quick-perp-shard"
+        })
+        .expect("quick-perp supervisor ConfigMap");
+    let processes: Value =
+        serde_json::from_str(config_map["data"]["processes.json"].as_str().unwrap()).unwrap();
+    let names = processes["processes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|process| process["name"].as_str().unwrap())
+        .collect::<Vec<_>>();
+    assert_eq!(names, vec!["btcusdt-perp", "ethusdt-perp"]);
+    assert_eq!(processes["processes"][0]["httpPort"], 21101);
+    assert_eq!(processes["processes"][1]["httpPort"], 21102);
 }
 
 #[test]
@@ -1045,7 +1127,7 @@ fn live_contract_projection_covers_terms_engine_feed_and_revisions() {
         .into_iter()
         .map(|update| (update.contract.name.clone(), update))
         .collect();
-    assert_eq!(25, contracts.len(), "{:?}", contracts.keys());
+    assert_eq!(24, contracts.len(), "{:?}", contracts.keys());
 
     let option = contracts
         .get("option-qqq-261225-600-c")
@@ -1152,19 +1234,6 @@ fn live_contract_projection_covers_terms_engine_feed_and_revisions() {
     assert!(perp.spec.ledger.is_none());
     assert_eq!(perp.spec.feed.registration, "perp-btcusdt-perp");
     assert_eq!(perp.spec.feed.subject_prefix, "md.quickstart.perp");
-
-    let eth_spot = contracts
-        .get("spot-ethusdt")
-        .expect("spot ethusdt")
-        .contract
-        .clone();
-    assert_eq!(eth_spot.spec.product, LiveProduct::Spot);
-    assert_eq!(eth_spot.spec.terms.base, "ETH");
-    assert_eq!(eth_spot.spec.terms.quote, "USDT");
-    assert_eq!(eth_spot.spec.feed.registration, "spot-ethusdt");
-    assert_eq!(eth_spot.spec.feed.subject_prefix, "md.quickstart.spot-eth");
-    assert_eq!(eth_spot.spec.feed.stream_base, 2001);
-    assert_eq!(eth_spot.status.phase, LiveContractPhase::Trading);
 
     let eth_perp = contracts
         .get("perp-ethusdt-perp")

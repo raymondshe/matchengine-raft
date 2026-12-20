@@ -1,58 +1,27 @@
-// Underlying/contract mark poll for the options header and selected ticket.
-// One request returns the underlying price, IV/Greeks and stress margins.
+// Underlying/contract marks from the market-data WebSocket stream.
+//
+// The pricer publishes one MarkView per underlying; market data maps each
+// contract to its discovered symbol and serves `<underlying>@optionMarkPrice`
+// (per-contract frames) and `<underlying>@optionMarkPrice@batch` (one frame
+// when any contract changes). These hooks consume that stream; the terminal
+// does not poll the BFF `/options/v1/mark` endpoint.
 
 import { useEffect, useMemo, useRef, useState } from "react";
 import type { FeedStatus } from "../lib/feed";
-import {
-  getOptionMark,
-  type OptionChainRow,
-  type OptionMark,
-  type OptionMarkTick,
+import type {
+  OptionChainRow,
+  OptionMarkTick,
 } from "../lib/options";
 import {
   parseOptionMarkFrame,
   parseOptionOpenInterestFrame,
+  sameOptionMarkTick,
 } from "../lib/optionMarkStream";
 import type { DeskTarget } from "../lib/types";
 import { useMarketFeed } from "./useMarketFeed";
 
-const MARK_INTERVAL_MS = 3000;
-
-export function useOptionMark(target: DeskTarget | null): OptionMark | null {
-  const [mark, setMark] = useState<OptionMark | null>(null);
-
-  useEffect(() => {
-    setMark(null);
-    if (!target) return;
-    let cancelled = false;
-    const tick = async () => {
-      if (document.hidden) return;
-      try {
-        const next = await getOptionMark(target.id);
-        if (!cancelled) setMark(next);
-      } catch {
-        // Keep the last mark; the chain and ticket surface freshness.
-      }
-    };
-    void tick();
-    const timer = setInterval(tick, MARK_INTERVAL_MS);
-    return () => {
-      cancelled = true;
-      clearInterval(timer);
-    };
-  }, [target]);
-
-  return mark;
-}
-
 /**
  * Underlying mark published by the market-data options projection.
- *
- * The pricer publishes one `MarkView` per underlying; market data maps each
- * contract to its discovered symbol and serves `<underlying>@optionMarkPrice`
- * (per-contract frames) and `<underlying>@optionMarkPrice@batch` (one frame
- * per tick). The options header/chart consume that stream, so the BFF
- * `/options/v1/mark` poll is only a fallback when the feed is unavailable.
  */
 export interface OptionUnderlyingMark {
   underlyingPrice: string;
@@ -75,8 +44,7 @@ export function useOptionUnderlyingMark(
     setMark(null);
     if (!underlying) return;
     let cancelled = false;
-    let lastSampleAt = 0;
-    let lastFrameTs = 0;
+    let lastKey = "";
     // Subscribe to the additive batch frame when advertised; older market-data
     // deployments still emit one frame per contract on the singular stream.
     const stream = `${underlying}@${batch ? "optionMarkPrice@batch" : "optionMarkPrice"}`;
@@ -86,14 +54,12 @@ export function useOptionUnderlyingMark(
       if (!frame) return;
       const frameUnderlying = frame.underlying.toLowerCase();
       if (frameUnderlying && frameUnderlying !== underlying) return;
-      if (frame.tsMs > 0 && frame.tsMs <= lastFrameTs) return;
-      // A legacy single-contract stream repeats the same index/health on every
-      // frame. Sampling once per 500 ms avoids hundreds of React updates per
-      // pricer tick; the batch frame arrives once per tick anyway.
-      const now = Date.now();
-      if (!batch && now - lastSampleAt < 500) return;
-      lastFrameTs = frame.tsMs || lastFrameTs;
-      lastSampleAt = now;
+      // Batch frames are emitted when any contract changes. Do not re-render
+      // the header/chart when only another contract's mark changed and this
+      // underlying's price/health stayed the same.
+      const key = `${frame.index}|${frame.healthy}`;
+      if (key === lastKey) return;
+      lastKey = key;
       setMark({
         underlyingPrice: frame.index,
         tsMs: frame.tsMs,
@@ -118,7 +84,7 @@ export function useOptionUnderlyingMark(
 /**
  * Latest per-contract marks from `<underlying>@optionMarkPrice` or its batch
  * frame. The chain keeps this map and patches rows at a 500 ms cadence, so
- * marks/IV/Greeks/stress/BBO stay live without a REST chain poll per second.
+ * marks/IV/Greeks/stress/BBO stay live without a REST poll per contract.
  */
 export function useOptionMarkMap(
   target: DeskTarget | null,
@@ -143,6 +109,8 @@ export function useOptionMarkMap(
       const frameUnderlying = frame.underlying.toLowerCase();
       if (frameUnderlying && frameUnderlying !== underlying) return;
       for (const tick of frame.ticks) {
+        const previous = marksRef.current.get(tick.contract);
+        if (previous && sameOptionMarkTick(previous, tick)) continue;
         marksRef.current.set(tick.contract, tick);
         dirty = true;
       }
@@ -198,6 +166,7 @@ export function useOptionOpenInterestMap(
       if (cancelled) return;
       const update = parseOptionOpenInterestFrame(data);
       if (!update) return;
+      if (valuesRef.current.get(update.symbol) === update.openInterest) return;
       valuesRef.current.set(update.symbol, update.openInterest);
       dirty = true;
     });

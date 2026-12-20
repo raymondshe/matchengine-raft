@@ -59,6 +59,32 @@ function parseTick(
   };
 }
 
+/** Compare two mark ticks, ignoring the frame timestamp. */
+export function sameOptionMarkTick(
+  a: OptionMarkTick,
+  b: OptionMarkTick,
+): boolean {
+  return (
+    a.symbol === b.symbol &&
+    a.mark === b.mark &&
+    a.iv === b.iv &&
+    a.bidIv === b.bidIv &&
+    a.askIv === b.askIv &&
+    a.greeks.delta === b.greeks.delta &&
+    a.greeks.gamma === b.greeks.gamma &&
+    a.greeks.vega === b.greeks.vega &&
+    a.greeks.theta === b.greeks.theta &&
+    a.greeks.rho === b.greeks.rho &&
+    a.stressIm === b.stressIm &&
+    a.stressMm === b.stressMm &&
+    a.bid === b.bid &&
+    a.ask === b.ask &&
+    a.last === b.last &&
+    a.volume === b.volume &&
+    a.hasBbo === b.hasBbo
+  );
+}
+
 export function parseOptionMarkFrame(
   data: Record<string, unknown>,
 ): OptionMarkFrame | null {
