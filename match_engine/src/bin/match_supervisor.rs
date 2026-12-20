@@ -892,6 +892,12 @@ async fn spawn_child(opt: &Opt, spec: &ProcessSpec) -> io::Result<SpawnedChild> 
     if let Ok(log) = std::env::var("RUST_LOG") {
         command.env("RUST_LOG", log);
     }
+    // Engine processes have a small worker pool; glibc otherwise grows a
+    // separate arena per thread (notably during snapshot serialization), which
+    // multiplies RSS across the dozens of contracts packed into one pod.
+    if std::env::var_os("MALLOC_ARENA_MAX").is_none() {
+        command.env("MALLOC_ARENA_MAX", "2");
+    }
 
     let log_writer = if let Some(dir) = &opt.log_dir {
         let base = dir.join(format!("{}.log", spec.name));

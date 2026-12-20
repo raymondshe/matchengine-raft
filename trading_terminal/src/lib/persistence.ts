@@ -21,6 +21,7 @@ export const TERMINAL_TRADES_MIN_QTY_KEY = "matchengine-terminal-trades-min-qty"
 export const OPTIONS_WINDOW_KEY = "matchengine-options-window";
 export const OPTIONS_MIN_STRIKE_KEY = "matchengine-options-min-strike";
 export const OPTIONS_MAX_STRIKE_KEY = "matchengine-options-max-strike";
+export const OPTIONS_GREEKS_PER_CONTRACT_KEY = "matchengine-options-greeks-per-contract";
 export const WALLET_DIRECTION_KEY = "matchengine-wallet-direction";
 export const WALLET_ROUTE_KEY = "matchengine-wallet-route";
 export const WALLET_FROM_KEY = "matchengine-wallet-from";

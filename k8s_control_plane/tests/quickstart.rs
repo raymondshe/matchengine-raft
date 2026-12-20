@@ -929,6 +929,10 @@ fn quickstart_option_pricer_uses_the_external_index_feed() {
         "external HTTP fetches must run in a killable child process"
     );
     assert!(
+        feed.contains("--fetch-worker") && feed.contains("class FetchWorker"),
+        "the index feed should reuse one persistent killable fetch child"
+    );
+    assert!(
         feed.contains("write_market(args, contracts, last") && feed.contains("tsMs"),
         "the index feed must seed fallback files before the first network call"
     );

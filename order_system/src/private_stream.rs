@@ -32,7 +32,10 @@ use crate::private_limits::PrivateSocketLimiter;
 use crate::state::DemoApp;
 use crate::user_data::UserDataState;
 
-const FRAME_QUEUE: usize = 64;
+// A full 1,000-event page can normalize into up to two order-update frames
+// per event plus control frames. Keep enough queue headroom that a reconnect
+// is not closed as a slow consumer before the cursor-bearing events frame.
+const FRAME_QUEUE: usize = 4_096;
 const EVENTS_LIMIT: usize = 500;
 const MAX_EVENTS_LIMIT: usize = 1_000;
 
@@ -477,6 +480,17 @@ mod tests {
         assert!(options_stream_selected(None, None, true, true));
         assert!(!options_stream_selected(None, None, true, false));
         assert!(!options_stream_selected(None, None, false, true));
+    }
+
+    #[test]
+    fn frame_queue_absorbs_a_full_normalized_event_page() {
+        let (tx, mut inbox) = DeskSocketTx::channel(FRAME_QUEUE);
+        for index in 0..2_000 {
+            assert!(tx.send(format!("update-{index}")));
+        }
+        assert!(tx.send("events".to_string()));
+        assert!(tx.send("assets".to_string()));
+        assert_eq!(inbox.frames.try_recv().unwrap(), "update-0");
     }
 
     #[test]

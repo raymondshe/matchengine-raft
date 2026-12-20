@@ -492,6 +492,12 @@ impl DiscoveryConfig {
             || self.nats_kv_bucket.is_some()
     }
 
+    /// True when a configured transport delivers a complete registration set
+    /// (file, Kubernetes CRs or NATS KV), not just individual announcements.
+    fn has_full_set_transport(&self) -> bool {
+        self.file.is_some() || self.k8s.is_some() || self.nats_kv_bucket.is_some()
+    }
+
     /// Feed NATS URL for discovered symbols.
     pub fn feed_nats_url(&self) -> Option<&str> {
         self.nats_feed_url.as_deref().or(self.nats_url.as_deref())
@@ -1920,13 +1926,19 @@ async fn run_controller(
     let ttl = Duration::from_millis(config.ttl_ms.max(100));
     let grace = Duration::from_millis(config.grace_ms.max(ttl.as_millis() as u64));
     // A full-set transport ends the bootstrap window as soon as its first
-    // set is applied; announcement-only transports end it after 60 s.
-    let bootstrap_deadline = tokio::time::Instant::now() + Duration::from_secs(60);
+    // set is applied. Only announcement-only transports fall back to the 60 s
+    // grace deadline: a slow or failed full-set list at startup must keep
+    // bootstrap active so late initial symbols resume durable history instead
+    // of recording a self-inflicted discovery gap.
+    let bootstrap_deadline = (!config.has_full_set_transport())
+        .then(|| tokio::time::Instant::now() + Duration::from_secs(60));
     loop {
         tokio::select! {
             _ = stop.changed() => break,
             _ = tick.tick() => {
-                if admin.bootstrap_active() && tokio::time::Instant::now() >= bootstrap_deadline {
+                if bootstrap_deadline.is_some_and(|deadline| tokio::time::Instant::now() >= deadline)
+                    && admin.bootstrap_active()
+                {
                     admin.bootstrap_complete();
                 }
                 retry_quarantined(
@@ -3362,6 +3374,27 @@ mod tests {
             false,
             status["symbols"]["btcusdt-261225-100000-c"]["quarantined"]
         );
+    }
+
+    #[test]
+    fn full_set_transports_keep_bootstrap_open_until_first_set() {
+        let config = DiscoveryConfig::default();
+        assert!(!config.has_full_set_transport());
+        let k8s_config = DiscoveryConfig {
+            k8s: Some(K8sDiscoveryConfig::in_cluster()),
+            ..DiscoveryConfig::default()
+        };
+        assert!(k8s_config.has_full_set_transport());
+        let file_config = DiscoveryConfig {
+            file: Some(std::path::PathBuf::from("/tmp/registrations.json")),
+            ..DiscoveryConfig::default()
+        };
+        assert!(file_config.has_full_set_transport());
+        let nats_config = DiscoveryConfig {
+            nats_kv_bucket: Some("registry".to_string()),
+            ..DiscoveryConfig::default()
+        };
+        assert!(nats_config.has_full_set_transport());
     }
 
     #[tokio::test]

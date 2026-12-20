@@ -38,6 +38,18 @@ export function notificationAccountLabel(account: NotificationAccount): string {
   }
 }
 
+/** Convert internal lowercase transfer legs (`spot`, `options`) to display labels. */
+export function notificationRouteLabel(route: string): string {
+  const normalized = route.trim().toLowerCase();
+  if (normalized === "perp" || normalized === "perpetual" || normalized === "perps") {
+    return "Perp";
+  }
+  if (normalized === "options" || normalized === "option") return "Options";
+  if (normalized === "wallet") return "Wallet";
+  if (normalized === "spot") return "Spot";
+  return route.trim();
+}
+
 export function notificationScopeKey(scope: NotificationScope): string {
   return `${scope.userId}:${scope.account}`;
 }
@@ -196,9 +208,11 @@ export function notificationFromTransfer(
   const failed = state === "failed";
   const complete = state === "complete";
   const tone: NotificationDraft["tone"] = failed ? "bad" : complete ? "good" : "warn";
-  const route = `${entry.from ?? (entry.direction === "withdraw" ? entry.account ?? "perp" : "spot")} → ${
-    entry.to ?? (entry.direction === "withdraw" ? "spot" : entry.account ?? "perp")
-  }`;
+  const fromRaw =
+    entry.from ?? (entry.direction === "withdraw" ? entry.account ?? "perp" : "spot");
+  const toRaw =
+    entry.to ?? (entry.direction === "withdraw" ? "spot" : entry.account ?? "perp");
+  const route = `${notificationRouteLabel(fromRaw)} → ${notificationRouteLabel(toRaw)}`;
   const reason = entry.reason?.trim() ? ` · ${entry.reason}` : "";
   return {
     kind: "transfer",
@@ -228,7 +242,9 @@ export function notificationFromTransferResult(
     title: failed ? "Transfer failed" : complete ? "Transfer completed" : "Transfer submitted",
     message:
       result.message ??
-      `${result.amount ?? ""}${asset ? ` ${asset}` : ""} ${result.route?.join(" → ") ?? ""}`.trim(),
+      `${result.amount ?? ""}${asset ? ` ${asset}` : ""} ${
+        result.route?.map(notificationRouteLabel).join(" → ") ?? ""
+      }`.trim(),
     intentId: result.transfer_id,
   };
 }

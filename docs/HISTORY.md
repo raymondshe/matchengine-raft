@@ -2,6 +2,66 @@
 
 Completed work record moved out of [`TODO.md`](../TODO.md). Newest first; `git log -- TODO.md` preserves the full inline record from earlier revisions.
 
+- **2026-12-20 — OrbStack quickstart CPU root cause and snapshot/probe fixes.**
+  - **Root cause:** the host (24 GB) was overcommitted by the 12.3 GB OrbStack VM plus
+    `OrbStack`'s GUI/main process holding ~9.2 GB of mostly swapped malloc allocations and
+    spinning at ~100% CPU in SwiftUI view deallocation/notification-observer removal, while the
+    guest ran 450 `matchengine-raft` processes (438 option engines across 146 contracts x 3
+    replicas). Every 30 minutes all 20 engines in each main `quick-options` pod fired their
+    snapshot timers together; 60 engines encoded/fsynced 3.1-4.7 MB snapshots simultaneously under
+    the 2-core pod quota, stretching the storm to ~4 minutes (guest 3.5-6.8 cores, container
+    throttling, Raft heartbeat timeouts, readiness-probe 503s, OOM kills and host load 15-23).
+  - **Fixes:** restarted only the OrbStack GUI/main process (the VM manager, VM and Kubernetes
+    stayed up; the new GUI uses ~0-1% CPU and ~146 MB RSS, freeing ~2.5 GB swap). In
+    `match_engine`, `spawn_snapshot_timer` now delays the first tick by a stable hash jitter over
+    `(node_id, http_addr)` so co-scheduled engines spread snapshots across the interval (unit
+    test `snapshot_jitter_spreads_engines_across_the_interval`), the actix access logger excludes
+    `/ready` (the supervisor probes every child every 2 s), and supervisor children default
+    `MALLOC_ARENA_MAX=2` to bound glibc's per-thread arena retention. Built
+    `matchengine-raft:0.0.41-snapjitter` and rolled the `quick-options-261225` SymbolShard through
+    the operator one pod at a time; all 3 pods are Ready on the new image.
+  - **Verification:** quick-options engine PSS dropped from 3.86 GiB to ~1.2 GiB (~19-20 MB per
+    engine), guest `MemAvailable` rose from ~0.46 GB to ~4.8 GB, `/ready` access log lines dropped
+    to 0, and snapshot requests are staggered (e.g. `quick-options-1` 11:08:47/11:09:47,
+    `quick-options-2` 11:10:57). Guest baseline dropped to ~1.0 busy core, OrbStack Helper to
+    ~75-134% CPU (from 450-800%), host load to ~2.7 and swap used to ~4.9 GB. `match_engine`
+    fmt, clippy (`--lib --bin match_supervisor --bin matchengine-raft -D warnings`), lib tests
+    (250 passed) and supervisor tests (8 passed) pass. Working tree only, not committed.
+
+- **2026-12-20 — #64i terminal display/precision/Greeks/risk/copy cleanup (complete, P2).**
+  - **Options Greeks & OI:** `optionFormat.greek` defaults to Binance-style per-share decimals
+    (`value / multiplier`) with a persisted `Greeks: per share / ×100 contract` toggle in the
+    options workspace (`OPTIONS_GREEKS_PER_CONTRACT_KEY`); chain headers/cells and ticket Greeks
+    carry `greekTitle` tooltips showing both per-share and per-contract units. `numberValue`/
+    `ivLabel` return `—` for blank, zero and intrinsic-fallback values instead of `n/a`/`0.00%`.
+    The chain OI cell keeps the compact count and its tooltip shows exact contracts, USD notional
+    from `openInterestUsd` and volume; `useOptionOpenInterestMap` now carries
+    `{openInterest, openInterestUsd}`.
+  - **Options margin/health:** new `optionsRisk.optionMarginDisplay` derives cash-based free
+    margin from `account.available` and health `∞` for funded flat accounts with no ledger risk
+    record, explains the derivation in the ticket footer, keeps the pending state for open
+    positions without a checkpoint, and handles zero-maintenance risk records. Ticket free
+    margin/health/note use it (exact tooltip on free margin); `OptionMarginPanel` resets its
+    result/error on contract/expiry/seed changes.
+  - **Spot/perp ticket, debug & history:** `Ticket` `Avbl` uses `formatAmountCompact` with the
+    exact ledger balance in the tooltip. `DeskHistoryPanel` renders the raw engine event stream
+    only when Debug is enabled (threaded from `App` -> `OrdersPanel`). History tab tooltips
+    distinguish loaded server pages from the recent live snapshot while keeping loaded/recent
+    labels.
+  - **Notifications/copy:** `normalizeNotificationSymbol` maps lowercase/internal ids
+    (`gbpusd`, `btcusdt-perp`, `qqq-680c`); `notificationRouteLabel` renders transfer legs as
+    `Spot → Options`/`Options → Spot` instead of lowercase internal names. Result banners clear
+    on seed/contract/margin-seed changes via the expanded `resetKey`.
+  - **Tests/live:** `trading_terminal` `npm run check`, `npm test` and `npm run build` pass (new
+    optionFormat/optionsRisk/notifications cases). Rolled `quick-terminal` to
+    `matchengine-trading-terminal:0.0.41-g64i` (bundle `index-BXnK8jB-.js`). Live browser checks
+    verified the QQQ/USD chain (146 contracts), Greeks toggle (`1.0000` ↔ `100.00` with both-unit
+    tooltip), funded-account `Free margin 100,000.00` / `Health ∞` / footer explanation, OI
+    tooltip (`OI 2 contracts · $135.85K USD · Vol 90`), `0 recent` history count, spot GBP/USD
+    view with compact `Avbl 999,987.108682 USD` and exact tooltip `999,987.108682998191487808 USD`,
+    and the raw debug stream hidden with Debug off and shown with Debug on; perp state API returns
+    200. Working tree only, not committed.
+
 - **2026-12-18 — #64l perp resting-order freeze/IM economics projection (complete, P2).**
   - **Ledger-authoritative economics:** added `estimate_perp_ledger_economics` in
     `order_system/src/freeze.rs` (normal resting perp orders use maker economics at the order's

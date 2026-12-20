@@ -7,7 +7,9 @@ import assert from "node:assert/strict";
 import test from "node:test";
 
 import {
+  PRIVATE_SLOW_CONSUMER_CLOSE_CODE,
   closeAllPrivateSockets,
+  closeRequiresCursorResync,
   closeSocket,
   registerPrivateSocket,
   releasePrivateSocket,
@@ -81,4 +83,10 @@ test("closeSocket closes an open socket immediately", () => {
   const socket = new FakeSocket();
   closeSocket(socket as unknown as WebSocket);
   assert.equal(socket.closed, 1);
+});
+
+test("slow-consumer close requires a tail cursor resync", () => {
+  assert.equal(closeRequiresCursorResync(PRIVATE_SLOW_CONSUMER_CLOSE_CODE), true);
+  assert.equal(closeRequiresCursorResync(1000), false);
+  assert.equal(closeRequiresCursorResync(1012), false);
 });

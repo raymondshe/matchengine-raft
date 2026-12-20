@@ -4,6 +4,8 @@
 //! This crate provides all the components needed to run a Raft-based distributed
 //! system with an order-book matching engine as the state machine.
 
+use std::collections::hash_map::DefaultHasher;
+use std::hash::{Hash, Hasher};
 use std::net::SocketAddr;
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
@@ -448,25 +450,46 @@ fn snapshot_is_due(last_applied: Option<u64>, snapshot: Option<u64>) -> bool {
     last_applied.is_some_and(|applied| applied > snapshot.unwrap_or(0))
 }
 
+/// Returns a stable per-node/process offset within `interval`.
+///
+/// Supervisor pods start every contract engine at once; without jitter their
+/// periodic snapshot timers stay phase-aligned and all 20+ engines serialize
+/// multi-megabyte snapshots at the same instant, saturating the pod CPU quota
+/// and starving Raft heartbeats and readiness probes. Spreading each engine's
+/// timer across the interval keeps snapshot work off the hot path.
+fn snapshot_jitter(interval: Duration, seed: &str, node_id: MatchEngineNodeId) -> Duration {
+    if interval.is_zero() {
+        return Duration::ZERO;
+    }
+    let mut hasher = DefaultHasher::new();
+    node_id.hash(&mut hasher);
+    seed.hash(&mut hasher);
+    let span = interval.as_nanos().max(1);
+    Duration::from_nanos((hasher.finish() as u128 % span).min(u64::MAX as u128) as u64)
+}
+
 /// Starts the periodic snapshot timer.
 ///
 /// `interval == Duration::ZERO` disables the timer; the log-count policy still
-/// applies. The task checks whether new entries were applied since the last
-/// snapshot, so an idle node does not rewrite the same snapshot every tick.
+/// applies. The first tick is delayed by a stable per-engine jitter so
+/// co-scheduled engines do not build snapshots in lockstep. The task checks
+/// whether new entries were applied since the last snapshot, so an idle node
+/// does not rewrite the same snapshot every tick.
 fn spawn_snapshot_timer(
     raft: MatchEngineRaft,
     interval: Duration,
+    node_id: MatchEngineNodeId,
+    seed: &str,
 ) -> Option<tokio::task::JoinHandle<()>> {
     if interval.is_zero() {
         return None;
     }
 
+    let jitter = snapshot_jitter(interval, seed, node_id);
     Some(tokio::spawn(async move {
-        let mut ticker = tokio::time::interval(interval);
+        let start = tokio::time::Instant::now() + jitter;
+        let mut ticker = tokio::time::interval_at(start, interval);
         ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-        // `interval` fires its first tick immediately; that is startup, not a
-        // 30-minute boundary.
-        ticker.tick().await;
 
         loop {
             ticker.tick().await;
@@ -735,8 +758,11 @@ pub async fn build_match_engine_node(
     });
 
     // The log-count policy bounds the WAL; this timer also bounds snapshot age
-    // even on a mostly idle or low-volume node.
-    let snapshot_task = spawn_snapshot_timer(raft.clone(), storage.snapshot_interval);
+    // even on a mostly idle or low-volume node. Each engine offsets its first
+    // tick by a stable jitter so a supervisor pod does not snapshot all its
+    // contracts in lockstep.
+    let snapshot_task =
+        spawn_snapshot_timer(raft.clone(), storage.snapshot_interval, node_id, &http_addr);
 
     // The feed follows leadership: on every gain it resets consumers with a
     // snapshot, then publishes this node's applied entries.
@@ -857,7 +883,9 @@ pub async fn build_match_engine_node(
     // Start the actix-web server.
     let server = HttpServer::new(move || {
         App::new()
-            .wrap(Logger::new("%a \"%r\" %s %b %Dms"))
+            // `/ready` is polled for every child engine every two seconds by the
+            // supervisor; logging each probe floods the container log pipeline.
+            .wrap(Logger::new("%a \"%r\" %s %b %Dms").exclude("/ready"))
             .wrap(middleware::Compress::default())
             .app_data(app_data.clone())
             // Bound application JSON bodies before extraction can allocate or
@@ -1008,6 +1036,22 @@ mod tests {
         assert!(!snapshot_is_due(Some(10), Some(10)));
         assert!(snapshot_is_due(Some(11), Some(10)));
         assert!(snapshot_is_due(Some(1), None));
+    }
+
+    #[test]
+    fn snapshot_jitter_spreads_engines_across_the_interval() {
+        let interval = Duration::from_secs(30 * 60);
+        let offsets: std::collections::BTreeSet<_> = (0..20u64)
+            .map(|port| snapshot_jitter(interval, &format!("quick-options-0:{}", 21201 + port), 0))
+            .collect();
+        assert_eq!(offsets.len(), 20, "engines must not share a snapshot phase");
+        assert!(offsets.iter().all(|offset| *offset < interval));
+        assert_eq!(snapshot_jitter(Duration::ZERO, "engine", 0), Duration::ZERO);
+        assert_ne!(
+            snapshot_jitter(interval, "quick-options-0:21201", 0),
+            snapshot_jitter(interval, "quick-options-0:21201", 1),
+            "replicas of one contract should not snapshot together"
+        );
     }
 
     #[test]

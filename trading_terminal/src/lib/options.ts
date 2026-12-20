@@ -74,6 +74,7 @@ export interface OptionChainRow {
   askIv?: string | null;
   greeks: OptionGreeks;
   openInterest: string;
+  openInterestUsd?: string | null;
   volume: string;
   stressImPerContract: string;
   stressMmPerContract: string;

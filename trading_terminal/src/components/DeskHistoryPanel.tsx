@@ -41,6 +41,8 @@ interface Props {
   paused: boolean;
   togglePause: () => void;
   resetEvents: () => void;
+  /** Show the raw engine event stream only when Debug mode is enabled. */
+  debug?: boolean;
 }
 
 type HistoryTab = "trades" | "orders";
@@ -108,6 +110,7 @@ export function DeskHistoryPanel({
   paused,
   togglePause,
   resetEvents,
+  debug = false,
 }: Props) {
   const [tab, setTab] = useState<HistoryTab>("trades");
   const [tradesState, setTradesState] = useState<PageState<DeskTradeRow>>(EMPTY_TRADES_PAGE);
@@ -447,10 +450,11 @@ export function DeskHistoryPanel({
           </button>
         </div>
       ) : null}
-      <details className="history-debug">
-        <summary className="muted small">
-          Raw engine event stream (debug) · {events.length} retained
-        </summary>
+      {debug ? (
+        <details className="history-debug">
+          <summary className="muted small">
+            Raw engine event stream (debug) · {events.length} retained
+          </summary>
         <div className="event-controls">
           <span className="muted small">
             {cursor ? `cursor ${cursor.log_index}:${cursor.ordinal}` : "waiting for events"}
@@ -493,7 +497,8 @@ export function DeskHistoryPanel({
               ))}
           </tbody>
         </table>
-      </details>
+        </details>
+      ) : null}
     </div>
   );
 }

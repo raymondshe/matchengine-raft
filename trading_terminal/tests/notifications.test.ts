@@ -14,6 +14,7 @@ import {
   notificationFromOrderReport,
   notificationFromTransfer,
   notificationFromTransferResult,
+  notificationRouteLabel,
   notificationScopeKey,
   notificationSymbolForTarget,
   normalizeNotificationSymbol,
@@ -252,6 +253,44 @@ test("transfer state changes update one row per transfer id", () => {
   assert.equal(result.effect, "added");
   assert.equal(notificationsForScope(result.store, perpOne).length, 2);
   assert.equal(unreadForScope(result.store, perpOne), 2);
+});
+
+test("transfer notifications label internal lowercase route legs", () => {
+  const deposit = notificationFromTransfer(
+    {
+      transfer_id: "tr-route-1",
+      direction: "deposit",
+      state: "pending",
+      amount: "1000",
+      reason: "",
+      account: "options",
+    },
+    "USD",
+  );
+  assert.equal(deposit.message, "1000 USD Spot → Options");
+  const withdraw = notificationFromTransfer(
+    {
+      transfer_id: "tr-route-2",
+      direction: "withdraw",
+      state: "pending",
+      amount: "25",
+      reason: "",
+      account: "options",
+    },
+    "USD",
+  );
+  assert.equal(withdraw.message, "25 USD Options → Spot");
+  const complete = notificationFromTransferResult(
+    {
+      transfer_id: "tr-route-3",
+      state: "complete",
+      amount: "10",
+      route: ["spot", "options"],
+    },
+    "USD",
+  );
+  assert.equal(complete.message, "10 USD Spot → Options");
+  assert.equal(notificationRouteLabel("perp"), "Perp");
 });
 
 test("notification buckets are scoped by user and account and clear/retain independently", () => {

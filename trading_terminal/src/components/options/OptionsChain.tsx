@@ -18,11 +18,13 @@ import {
 import {
   expiryTabLabel,
   greek,
+  greekTitle,
   optionSideLabel,
   ivLabel,
   sideIv,
   usdCompact,
 } from "../../lib/optionFormat";
+import { formatAmountCompact } from "../../lib/format";
 import {
   formatSymbolPrice,
   formatSymbolQuantity,
@@ -48,6 +50,10 @@ interface Props {
   positions: Map<number, string>;
   /** Contract price/quantity precision for strikes and premiums. */
   display: SymbolDisplay;
+  /** Render Greeks per contract (`×100`) instead of per-share decimals. */
+  greeksPerContract?: boolean;
+  /** Contract multiplier used to convert per-contract Greeks to per-share. */
+  greeksMultiplier?: number;
   /** Clock used to resolve lifecycle cutoffs/expiry status. */
   now: number;
   onSelect: (row: OptionChainRow, side: OptionSide, price?: string) => void;
@@ -76,12 +82,25 @@ export function OptionsChain({
   side,
   positions,
   display,
+  greeksPerContract = false,
+  greeksMultiplier = 100,
   now,
   onSelect,
   onReveal,
 }: Props) {
   const compact = useMediaQuery("(max-width: 767px)");
   const rowHeight = compact ? 46 : 29;
+  const greekOptions = { perContract: greeksPerContract, multiplier: greeksMultiplier };
+  const greekHeaderTitle = greeksPerContract
+    ? `Delta per contract (×${greeksMultiplier})`
+    : "Delta per share (Binance-style)";
+  const oiTitle = (row: OptionChainRow | undefined) => {
+    if (!row) return undefined;
+    const usd = row.openInterestUsd
+      ? ` · $${usdCompact(row.openInterestUsd)} USD`
+      : "";
+    return `OI ${formatAmountCompact(row.openInterest, 2)} contracts${usd} · Vol ${usdCompact(row.volume)}`;
+  };
   const strikes = useMemo(
     () => groupOptionChainStrikes(rows, expiry),
     [rows, expiry],
@@ -253,7 +272,7 @@ export function OptionsChain({
             </tr>
             <tr>
               <th className="num">OI / Vol</th>
-              <th className="num">Δ</th>
+              <th className="num" title={greekHeaderTitle}>Δ{greeksPerContract ? ` ×${greeksMultiplier}` : ""}</th>
               <th className="num">Ask / IV</th>
               <th className="num mark-col">Mark / IV</th>
               <th className="num">Bid / IV</th>
@@ -263,7 +282,7 @@ export function OptionsChain({
               <th className="num">Bid / IV</th>
               <th className="num mark-col">Mark / IV</th>
               <th className="num">Ask / IV</th>
-              <th className="num">Δ</th>
+              <th className="num" title={greekHeaderTitle}>Δ{greeksPerContract ? ` ×${greeksMultiplier}` : ""}</th>
               <th className="num">OI / Vol</th>
             </tr>
           </thead>
@@ -311,11 +330,13 @@ export function OptionsChain({
                       }
                     }}
                   >
-                    <td className="num muted oi-cell" title={call ? `OI ${usdCompact(call.openInterest)} · Vol ${usdCompact(call.volume)}` : undefined}>
+                    <td className="num muted oi-cell" title={oiTitle(call)}>
                       <span>{call ? usdCompact(call.openInterest) : "—"}</span>
                       {call ? <span className="oi-volume">{usdCompact(call.volume)}</span> : null}
                     </td>
-                    <td className="num muted">{call ? greek(call.greeks.delta) : "—"}</td>
+                    <td className="num muted" title={call ? greekTitle("Delta", call.greeks.delta, greekOptions) : undefined}>
+                      {call ? greek(call.greeks.delta, greekOptions) : "—"}
+                    </td>
                     {call ? (
                       <>
                         <PriceCell row={call} kind="ask" tradable={callTradable} onSelect={onSelect} display={display} />
@@ -348,8 +369,10 @@ export function OptionsChain({
                     ) : (
                       <EmptyCells count={3} />
                     )}
-                    <td className="num muted">{put ? greek(put.greeks.delta) : "—"}</td>
-                    <td className="num muted oi-cell" title={put ? `OI ${usdCompact(put.openInterest)} · Vol ${usdCompact(put.volume)}` : undefined}>
+                    <td className="num muted" title={put ? greekTitle("Delta", put.greeks.delta, greekOptions) : undefined}>
+                      {put ? greek(put.greeks.delta, greekOptions) : "—"}
+                    </td>
+                    <td className="num muted oi-cell" title={oiTitle(put)}>
                       <span>{put ? usdCompact(put.openInterest) : "—"}</span>
                       {put ? <span className="oi-volume">{usdCompact(put.volume)}</span> : null}
                     </td>

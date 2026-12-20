@@ -7,7 +7,12 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { getAssets } from "../lib/desk";
 import { normalizeOrderReport } from "../lib/deskPatch";
-import { registerPrivateSocket, releasePrivateSocket, wasSuperseded } from "../lib/socket";
+import {
+  closeRequiresCursorResync,
+  registerPrivateSocket,
+  releasePrivateSocket,
+  wasSuperseded,
+} from "../lib/socket";
 import type {
   DeskAccountUpdate,
   DeskAssets,
@@ -275,11 +280,19 @@ export function usePrivateFeed(
           // Ignore a malformed frame; the next page replaces it.
         }
       };
-      next.onclose = () => {
+      next.onclose = (event) => {
         if (socket !== next) return;
         socket = null;
         setConnected(false);
-        if (!wasSuperseded(next)) schedule();
+        if (wasSuperseded(next)) return;
+        if (closeRequiresCursorResync(event.code)) {
+          // The server dropped this socket as a slow consumer before the
+          // cursor-bearing events page arrived. Reconnect from the tail so
+          // the same backlog cannot recreate the connection forever.
+          cursorRef.current = null;
+          setCursor(null);
+        }
+        schedule();
       };
       next.onerror = () => {
         if (socket === next) next.close();

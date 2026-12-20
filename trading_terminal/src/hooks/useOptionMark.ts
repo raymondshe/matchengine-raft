@@ -16,6 +16,7 @@ import {
   parseOptionMarkFrame,
   parseOptionOpenInterestFrame,
   sameOptionMarkTick,
+  type OptionOpenInterestUpdate,
 } from "../lib/optionMarkStream";
 import type { DeskTarget } from "../lib/types";
 import { useMarketFeed } from "./useMarketFeed";
@@ -140,7 +141,7 @@ export function useOptionMarkMap(
 export function useOptionOpenInterestMap(
   underlying: string,
   rows: OptionChainRow[],
-): Map<string, string> {
+): Map<string, OptionOpenInterestUpdate> {
   const keys = useMemo(() => {
     const expiries = new Set<string>();
     for (const row of rows) {
@@ -152,8 +153,8 @@ export function useOptionOpenInterestMap(
       .map((expiry) => `${underlying.trim().toLowerCase()}@optionOpenInterest@${expiry}`);
   }, [rows, underlying]);
   const key = keys.join("|");
-  const valuesRef = useRef(new Map<string, string>());
-  const [values, setValues] = useState<Map<string, string>>(new Map());
+  const valuesRef = useRef(new Map<string, OptionOpenInterestUpdate>());
+  const [values, setValues] = useState<Map<string, OptionOpenInterestUpdate>>(new Map());
   const sharedFeed = useMarketFeed();
 
   useEffect(() => {
@@ -166,8 +167,15 @@ export function useOptionOpenInterestMap(
       if (cancelled) return;
       const update = parseOptionOpenInterestFrame(data);
       if (!update) return;
-      if (valuesRef.current.get(update.symbol) === update.openInterest) return;
-      valuesRef.current.set(update.symbol, update.openInterest);
+      const previous = valuesRef.current.get(update.symbol);
+      if (
+        previous &&
+        previous.openInterest === update.openInterest &&
+        previous.openInterestUsd === update.openInterestUsd
+      ) {
+        return;
+      }
+      valuesRef.current.set(update.symbol, update);
       dirty = true;
     });
     const timer = setInterval(() => {

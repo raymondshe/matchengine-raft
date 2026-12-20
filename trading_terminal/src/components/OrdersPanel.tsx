@@ -52,7 +52,15 @@ function writeOcoPairs(pairs: Record<string, string>): void {
   }
 }
 
-export function OrdersPanel({ desk, userId }: { desk: DeskSnapshot; userId: number }) {
+export function OrdersPanel({
+  desk,
+  userId,
+  debug = false,
+}: {
+  desk: DeskSnapshot;
+  userId: number;
+  debug?: boolean;
+}) {
   const { symbol } = useMarketFeed();
   const [tab, setTab] = useState<Tab>("orders");
   const [amendEntry, setAmendEntry] = useState<DeskOrderEntry | null>(null);
@@ -304,6 +312,7 @@ export function OrdersPanel({ desk, userId }: { desk: DeskSnapshot; userId: numb
           paused={desk.paused}
           togglePause={desk.togglePause}
           resetEvents={desk.resetEvents}
+          debug={debug}
         />
       ) : null}
 

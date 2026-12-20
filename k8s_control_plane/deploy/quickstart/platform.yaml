@@ -3156,6 +3156,7 @@ data:
     import json
     import math
     import os
+    import queue
     import signal
     import subprocess
     import sys
@@ -3287,20 +3288,27 @@ data:
 
         def run(name: str, url: str, parser) -> None:
             nonlocal remaining
+            price = None
+            error_text = None
             try:
                 price = parser(fetch_json_bounded(url, timeout))
                 if price is None or price <= 0:
                     raise RuntimeError("no positive price")
-                with lock:
-                    results[name] = price
             except Exception as error:  # noqa: BLE001 - keep other source
-                with lock:
-                    errors[name] = str(error)
-            finally:
-                with lock:
-                    remaining -= 1
-                    if remaining == 0:
+                error_text = str(error)
+            with lock:
+                if price is not None:
+                    results[name] = price
+                    # Yahoo is the preferred extended-hours source; return as
+                    # soon as it answers instead of waiting for the fallback's
+                    # timeout window.
+                    if name == "yahoo":
                         done.set()
+                else:
+                    errors[name] = error_text
+                remaining -= 1
+                if remaining == 0:
+                    done.set()
 
         for name, url, parser in sources:
             threading.Thread(target=run, args=(name, url, parser), daemon=True).start()
@@ -3314,32 +3322,109 @@ data:
         raise RuntimeError(detail or "all sources timed out")
 
 
-    def fetch_underlying_isolated(timeout: float) -> Decimal:
-        # Run the network fetch in a child process: a slow DNS lookup or TLS
-        # handshake can hold the interpreter lock past the liveness window.
-        # The parent keeps its heartbeat thread responsive and kills the child
-        # at the wall-clock deadline.
-        deadline = timeout + 1.6
-        child = subprocess.Popen(
-            [sys.executable, os.path.abspath(__file__), "--fetch-child", str(timeout)],
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            text=True,
-        )
-        try:
-            stdout, stderr = child.communicate(timeout=deadline)
-        except subprocess.TimeoutExpired:
-            child.kill()
-            child.communicate()
-            raise RuntimeError(f"underlying fetch exceeded {deadline:.1f}s")
-        if child.returncode != 0:
-            lines = (stderr or stdout or "").strip().splitlines()
-            detail = lines[-1] if lines else f"fetch exited {child.returncode}"
-            raise RuntimeError(detail)
-        try:
-            return Decimal(stdout.strip())
-        except InvalidOperation as error:
-            raise RuntimeError(f"invalid underlying price {stdout.strip()!r}") from error
+    def serve_fetch_worker() -> None:
+        # Persistent fetch child: import once, then answer one request per line
+        # on stdin. The parent keeps its heartbeat thread responsive and can
+        # kill/restart this process if a DNS lookup or TLS handshake stalls.
+        for line in sys.stdin:
+            text = line.strip()
+            if not text:
+                continue
+            try:
+                timeout = float(text)
+                price = fetch_underlying(timeout)
+                print(json.dumps({"ok": str(price)}), flush=True)
+            except Exception as error:  # noqa: BLE001 - report to the parent
+                print(json.dumps({"error": str(error)}), flush=True)
+
+
+    class FetchWorker:
+        def __init__(self) -> None:
+            self.proc = None
+            self.responses = queue.Queue()
+
+        def start(self) -> None:
+            self.close()
+            proc = subprocess.Popen(
+                [sys.executable, "-u", os.path.abspath(__file__), "--fetch-worker"],
+                stdin=subprocess.PIPE,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+                bufsize=1,
+            )
+            self.proc = proc
+            self.responses = queue.Queue()
+            responses = self.responses
+
+            def read_stdout() -> None:
+                try:
+                    if proc.stdout is not None:
+                        for line in proc.stdout:
+                            responses.put(line)
+                finally:
+                    responses.put(None)
+
+            def drain_stderr() -> None:
+                try:
+                    if proc.stderr is not None:
+                        for _ in proc.stderr:
+                            pass
+                except Exception:
+                    pass
+
+            threading.Thread(target=read_stdout, daemon=True).start()
+            threading.Thread(target=drain_stderr, daemon=True).start()
+
+        def close(self) -> None:
+            proc = self.proc
+            self.proc = None
+            if proc is None:
+                return
+            try:
+                if proc.poll() is None:
+                    proc.kill()
+                proc.wait(timeout=2)
+            except Exception:
+                pass
+            for stream in (proc.stdin, proc.stdout, proc.stderr):
+                try:
+                    if stream is not None:
+                        stream.close()
+                except Exception:
+                    pass
+
+        def fetch(self, timeout: float) -> Decimal:
+            if self.proc is None or self.proc.poll() is not None:
+                self.start()
+            proc = self.proc
+            assert proc is not None and proc.stdin is not None
+            deadline = timeout + 2.0
+            try:
+                proc.stdin.write(f"{timeout}\n")
+                proc.stdin.flush()
+            except Exception as error:  # noqa: BLE001 - restart on next call
+                self.close()
+                raise RuntimeError(f"fetch worker write failed: {error}") from error
+            try:
+                line = self.responses.get(timeout=deadline)
+            except queue.Empty:
+                self.close()
+                raise RuntimeError(f"underlying fetch exceeded {deadline:.1f}s")
+            if line is None:
+                self.close()
+                raise RuntimeError("fetch worker exited before replying")
+            try:
+                payload = json.loads(line)
+            except Exception as error:  # noqa: BLE001 - corrupt child output
+                self.close()
+                raise RuntimeError(f"invalid fetch worker reply: {line.strip()!r}") from error
+            if "ok" in payload:
+                try:
+                    return Decimal(payload["ok"])
+                except (InvalidOperation, KeyError) as error:
+                    raise RuntimeError(f"invalid underlying price {payload!r}") from error
+            raise RuntimeError(payload.get("error", "fetch failed"))
 
 
     def normal_cdf(value: float) -> float:
@@ -3460,45 +3545,49 @@ data:
         last_failure_log = 0.0
         suppressed_failures = 0
         failing = False
-        while True:
-            # A daily listing rewrites the pricer projection; reload it so the
-            # demo quote feed covers the new date without a sidecar restart.
-            try:
-                contracts = load_contracts(args.contracts)
-            except Exception:
-                pass
-            try:
-                price = fetch_underlying_isolated(args.timeout)
-            except Exception as error:
-                now = time.monotonic()
-                if not failing or now - last_failure_log >= 30.0:
-                    print(
-                        f"quick-options-index: underlying fetch failed: {error} "
-                        f"(suppressed {suppressed_failures})",
-                        file=sys.stderr,
-                        flush=True,
-                    )
-                    last_failure_log = now
-                    suppressed_failures = 0
+        worker = FetchWorker()
+        try:
+            while True:
+                # A daily listing rewrites the pricer projection; reload it so the
+                # demo quote feed covers the new date without a sidecar restart.
+                try:
+                    contracts = load_contracts(args.contracts)
+                except Exception:
+                    pass
+                try:
+                    price = worker.fetch(args.timeout)
+                except Exception as error:
+                    now = time.monotonic()
+                    if not failing or now - last_failure_log >= 30.0:
+                        print(
+                            f"quick-options-index: underlying fetch failed: {error} "
+                            f"(suppressed {suppressed_failures})",
+                            file=sys.stderr,
+                            flush=True,
+                        )
+                        last_failure_log = now
+                        suppressed_failures = 0
+                    else:
+                        suppressed_failures += 1
+                    failing = True
                 else:
-                    suppressed_failures += 1
-                failing = True
-            else:
-                if failing:
-                    print(
-                        f"quick-options-index: underlying feed recovered at {price} "
-                        f"(suppressed {suppressed_failures})",
-                        file=sys.stderr,
-                        flush=True,
-                    )
-                failing = False
-                suppressed_failures = 0
-                last = price
-                write_market(args, contracts, last, int(time.time() * 1000))
-            # On failure keep the previous snapshot and its tsMs untouched so
-            # options-pricer ages it out and serves degraded last-good data
-            # instead of publishing a fresh timestamp for a stale price.
-            time.sleep(max(0.5, args.interval))
+                    if failing:
+                        print(
+                            f"quick-options-index: underlying feed recovered at {price} "
+                            f"(suppressed {suppressed_failures})",
+                            file=sys.stderr,
+                            flush=True,
+                        )
+                    failing = False
+                    suppressed_failures = 0
+                    last = price
+                    write_market(args, contracts, last, int(time.time() * 1000))
+                # On failure keep the previous snapshot and its tsMs untouched so
+                # options-pricer ages it out and serves degraded last-good data
+                # instead of publishing a fresh timestamp for a stale price.
+                time.sleep(max(0.5, args.interval))
+        finally:
+            worker.close()
 
 
     if __name__ == "__main__":
@@ -3509,6 +3598,9 @@ data:
             except Exception as error:  # noqa: BLE001 - report to the parent
                 print(str(error), file=sys.stderr)
                 sys.exit(1)
+            sys.exit(0)
+        if len(sys.argv) >= 2 and sys.argv[1] == "--fetch-worker":
+            serve_fetch_worker()
             sys.exit(0)
         main()
 
@@ -3641,8 +3733,8 @@ spec:
               cpu: 5m
               memory: 32Mi
             limits:
-              cpu: 100m
-              memory: 128Mi
+              cpu: "1"
+              memory: 256Mi
           securityContext:
             allowPrivilegeEscalation: false
             readOnlyRootFilesystem: true

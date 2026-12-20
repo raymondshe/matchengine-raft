@@ -335,7 +335,7 @@ export function App() {
                 priceTick={display.priceTick}
                 priceDecimals={display.priceDecimals}
               />
-              <OrdersPanel desk={desk} userId={userId} />
+              <OrdersPanel desk={desk} userId={userId} debug={debug} />
             </section>
             <section
               className={`col ticket-column ${tradeSheetOpen ? "sheet-open" : ""}`}

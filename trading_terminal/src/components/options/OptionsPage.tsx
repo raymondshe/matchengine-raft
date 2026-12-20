@@ -19,12 +19,14 @@ import { useUnderlyingSamples } from "../../hooks/useUnderlyingSamples";
 import { getAssets } from "../../lib/desk";
 import { humanizeDeskError } from "../../lib/deskErrors";
 import {
+  OPTIONS_GREEKS_PER_CONTRACT_KEY,
   OPTIONS_MAX_STRIKE_KEY,
   OPTIONS_MIN_STRIKE_KEY,
   OPTIONS_WINDOW_KEY,
   readStorage,
   writeStorage,
 } from "../../lib/persistence";
+import { normalizeNotificationSymbol } from "../../lib/notifications";
 import {
   cancelOptionOrder,
   fetchOptionOrderHistoryPage,
@@ -324,6 +326,13 @@ export function OptionsPage({ targets, ready, catalogError = null, userId, debug
   useEffect(() => {
     writeStorage(OPTIONS_MAX_STRIKE_KEY, maxStrike);
   }, [maxStrike]);
+  const [greeksPerContract, setGreeksPerContract] = useState(() => {
+    const raw = readStorage(OPTIONS_GREEKS_PER_CONTRACT_KEY);
+    return raw === "1" || raw === "true" || raw === "contract";
+  });
+  useEffect(() => {
+    writeStorage(OPTIONS_GREEKS_PER_CONTRACT_KEY, greeksPerContract ? "1" : "0");
+  }, [greeksPerContract]);
 
   const urlContract = useRef<number | null>(deepLink.contract);
   const [selection, setSelection] = useState<{
@@ -413,7 +422,13 @@ export function OptionsPage({ targets, ready, catalogError = null, userId, debug
     return activeChainRows.map((row) => {
       const oi =
         openInterest.get(row.symbol.toUpperCase()) ?? openInterest.get(row.symbol);
-      return oi ? { ...row, openInterest: oi } : row;
+      return oi
+        ? {
+            ...row,
+            openInterest: oi.openInterest,
+            openInterestUsd: oi.openInterestUsd ?? row.openInterestUsd ?? null,
+          }
+        : row;
     });
   }, [activeChainRows, openInterest]);
 
@@ -607,12 +622,13 @@ export function OptionsPage({ targets, ready, catalogError = null, userId, debug
       const chainRow = activeChainRows.find(
         (entry) => entry.contract === row.order.contract,
       );
-      const symbol =
+      const symbol = normalizeNotificationSymbol(
         chainRow?.symbol?.trim() ||
-        target?.options_symbol?.trim() ||
-        historicalContracts.get(row.order.contract)?.symbol ||
-        target?.label?.trim() ||
-        `contract ${row.order.contract}`;
+          target?.options_symbol?.trim() ||
+          historicalContracts.get(row.order.contract)?.symbol ||
+          target?.label?.trim() ||
+          `contract ${row.order.contract}`,
+      );
       notify(
         {
           kind: state === "filled" ? "fill" : state === "rejected" ? "rejected" : state === "expired" ? "expired" : "canceled",
@@ -1275,7 +1291,9 @@ export function OptionsPage({ targets, ready, catalogError = null, userId, debug
     : !source?.options_pricer && activeChainRows.length > 0;
   const ticketResetKey = `${effectiveUnderlying ?? ""}|${activeExpiry}|${
     selectedContract ?? "none"
-  }|${userCleared ? "cleared" : "active"}`;
+  }|${userCleared ? "cleared" : "active"}|${seed?.nonce ?? "none"}|${
+    marginSeed?.nonce ?? "none"
+  }`;
 
   // The ticket only needs the user account/margin; both are ledger-wide. The
   // contract-specific mark/risk come from the public stream and the chain row.
@@ -1441,6 +1459,16 @@ export function OptionsPage({ targets, ready, catalogError = null, userId, debug
                       ? "select a contract for its book"
                       : "live contract book"}
               </span>
+              <button
+                type="button"
+                className={`chip-button options-greeks-toggle ${greeksPerContract ? "active" : ""}`}
+                aria-pressed={greeksPerContract}
+                data-options-greeks-mode={greeksPerContract ? "contract" : "share"}
+                title="Toggle option Greeks between Binance-style per-share decimals and per-contract ×100 values"
+                onClick={() => setGreeksPerContract((value) => !value)}
+              >
+                Greeks: {greeksPerContract ? "×100 contract" : "per share"}
+              </button>
             </div>
             <div className="options-workspace-body">
               {workspace === "chain" ? (
@@ -1456,6 +1484,8 @@ export function OptionsPage({ targets, ready, catalogError = null, userId, debug
                   side={selection?.side ?? "Buy"}
                   positions={positionByContract}
                   display={contractDisplay}
+                  greeksPerContract={greeksPerContract}
+                  greeksMultiplier={Number(selectedContractSpec?.multiplier ?? 100)}
                   now={now}
                   onSelect={select}
                   onReveal={revealSelected}
@@ -1552,6 +1582,7 @@ export function OptionsPage({ targets, ready, catalogError = null, userId, debug
           seed={seed}
           marginSeed={marginSeed}
           resetKey={ticketResetKey}
+          greeksPerContract={greeksPerContract}
           waitingForMark={awaitingUnderlyingMark}
           sheetOpen={sheetOpen}
           now={now}

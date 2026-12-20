@@ -25,14 +25,16 @@ import type { DeskTarget } from "../../lib/types";
 import { useNotifications } from "../../hooks/useNotifications";
 import { humanizeDeskError } from "../../lib/deskErrors";
 import { floorDecimal } from "../../lib/decimal";
+import { formatAmount } from "../../lib/format";
 import {
   greek,
+  greekTitle,
   ivLabel,
   leverageLabel,
   orderStateLabel,
-  ratio,
   usd,
 } from "../../lib/optionFormat";
+import { optionMarginDisplay } from "../../lib/optionsRisk";
 import {
   floorMaxAmount,
   friendlyTransferError,
@@ -97,6 +99,8 @@ interface Props {
   marginSeed?: { nonce: number } | null;
   /** Clear stale result/seed banners when contract/expiry context changes. */
   resetKey?: string;
+  /** Render Greeks per contract (`×100`) instead of per-share decimals. */
+  greeksPerContract?: boolean;
   /** Initial ATM selection is waiting for the live underlying mark. */
   waitingForMark?: boolean;
   sheetOpen?: boolean;
@@ -132,6 +136,7 @@ export function OptionTicket({
   seed,
   marginSeed,
   resetKey,
+  greeksPerContract = false,
   waitingForMark = false,
   sheetOpen,
   now = Date.now(),
@@ -195,6 +200,11 @@ export function OptionTicket({
   const account = state?.account ?? null;
   const risk = state?.margin ?? null;
   const available = Number(account?.available ?? 0);
+  const marginDisplay = useMemo(
+    () => optionMarginDisplay(risk, account, state?.positions?.length ?? 0),
+    [risk, account, state?.positions],
+  );
+  const greekOptions = { perContract: greeksPerContract, multiplier };
   const closeOnly = risk?.close_only === true;
   // The BFF/LiveContract phase, the replicated contract status and the
   // discovery tradingStatus together determine the lifecycle state (#64b).
@@ -807,9 +817,6 @@ export function OptionTicket({
     return () => window.removeEventListener("terminal:side", onSide);
   }, []);
 
-  const health = Number(risk?.health ?? 0);
-  const healthTone = health <= 0 ? "" : health < 1.1 ? "sell" : health < 1.3 ? "warn" : "buy";
-
   if (blockedNotice && !target) {
     return (
       <aside className={`panel options-ticket ${sheetOpen ? "sheet-open" : ""}`}>
@@ -902,20 +909,40 @@ export function OptionTicket({
           </strong>
         </div>
         <div>
-          <span className="muted small">Δ</span>
-          <strong className="mono">{mark ? greek(mark.delta) : row ? greek(row.greeks.delta) : "—"}</strong>
+          <span className="muted small">Δ{greeksPerContract ? " ×100" : ""}</span>
+          <strong
+            className="mono"
+            title={mark ? greekTitle("Delta", mark.delta, greekOptions) : row ? greekTitle("Delta", row.greeks.delta, greekOptions) : undefined}
+          >
+            {mark ? greek(mark.delta, greekOptions) : row ? greek(row.greeks.delta, greekOptions) : "—"}
+          </strong>
         </div>
         <div>
-          <span className="muted small">Γ</span>
-          <strong className="mono">{mark ? greek(mark.gamma) : row ? greek(row.greeks.gamma) : "—"}</strong>
+          <span className="muted small">Γ{greeksPerContract ? " ×100" : ""}</span>
+          <strong
+            className="mono"
+            title={mark ? greekTitle("Gamma", mark.gamma, greekOptions) : row ? greekTitle("Gamma", row.greeks.gamma, greekOptions) : undefined}
+          >
+            {mark ? greek(mark.gamma, greekOptions) : row ? greek(row.greeks.gamma, greekOptions) : "—"}
+          </strong>
         </div>
         <div>
-          <span className="muted small">Vega</span>
-          <strong className="mono">{mark ? greek(mark.vega) : row ? greek(row.greeks.vega) : "—"}</strong>
+          <span className="muted small">Vega{greeksPerContract ? " ×100" : ""}</span>
+          <strong
+            className="mono"
+            title={mark ? greekTitle("Vega", mark.vega, greekOptions) : row ? greekTitle("Vega", row.greeks.vega, greekOptions) : undefined}
+          >
+            {mark ? greek(mark.vega, greekOptions) : row ? greek(row.greeks.vega, greekOptions) : "—"}
+          </strong>
         </div>
         <div>
-          <span className="muted small">Theta</span>
-          <strong className="mono">{mark ? greek(mark.theta) : row ? greek(row.greeks.theta) : "—"}</strong>
+          <span className="muted small">Theta{greeksPerContract ? " ×100" : ""}</span>
+          <strong
+            className="mono"
+            title={mark ? greekTitle("Theta", mark.theta, greekOptions) : row ? greekTitle("Theta", row.greeks.theta, greekOptions) : undefined}
+          >
+            {mark ? greek(mark.theta, greekOptions) : row ? greek(row.greeks.theta, greekOptions) : "—"}
+          </strong>
         </div>
       </div>
       {stale ? <div className="option-stale">Mark is stale; new risk is disabled until a fresh checkpoint.</div> : null}
@@ -1042,11 +1069,29 @@ export function OptionTicket({
           </div>
           <div>
             <span className="muted small">Free margin</span>
-            <strong className="mono">{risk ? usd(risk.free_margin) : "—"}</strong>
+            <strong
+              className="mono"
+              title={
+                marginDisplay.freeMarginExact
+                  ? formatAmount(marginDisplay.freeMarginExact)
+                  : undefined
+              }
+            >
+              {marginDisplay.freeMargin}
+            </strong>
           </div>
           <div>
             <span className="muted small">Health</span>
-            <strong className={`mono ${healthTone}`}>{risk ? ratio(risk.health) : "—"}</strong>
+            <strong
+              className={`mono ${marginDisplay.healthTone}`}
+              title={
+                marginDisplay.derived
+                  ? "No open positions — no maintenance margin requirement"
+                  : undefined
+              }
+            >
+              {marginDisplay.health}
+            </strong>
           </div>
           <div className="option-account-actions">
             <button
@@ -1077,6 +1122,7 @@ export function OptionTicket({
             onUseLeverage={(value) => setLeverage(Math.max(1, Math.min(maxLeverage, value)))}
             onClose={() => setShowMargin(false)}
             onRefreshSpot={onRefreshSpot}
+            resetKey={resetKey}
             onDone={() => {
               onMarginDone?.();
               onPlaced();
@@ -1269,9 +1315,7 @@ export function OptionTicket({
       ) : null}
 
       <div className="option-ticket-foot muted small">
-        {state?.margin
-          ? `Account health ${ratio(state.margin.health)} · risk epoch ${state.margin.risk_epoch}`
-          : "No options margin record yet."}
+        {marginDisplay.note}
       </div>
     </aside>
   );
@@ -1289,6 +1333,7 @@ function OptionMarginPanel({
   onUseLeverage,
   onClose,
   onRefreshSpot,
+  resetKey,
   onDone,
 }: {
   target: DeskTarget | null;
@@ -1302,6 +1347,7 @@ function OptionMarginPanel({
   onUseLeverage: (leverage: number) => void;
   onClose: () => void;
   onRefreshSpot?: () => void;
+  resetKey?: string;
   onDone: () => void;
 }) {
   const { notifyTransferResult } = useNotifications();
@@ -1328,7 +1374,7 @@ function OptionMarginPanel({
   useEffect(() => {
     setResult(null);
     setError(null);
-  }, [target?.id]);
+  }, [target?.id, resetKey]);
 
   // Refresh the spot USD source balance when the panel opens or switches to a
   // deposit; the page itself does not poll it in the background.

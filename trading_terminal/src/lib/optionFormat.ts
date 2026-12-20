@@ -5,6 +5,7 @@ import { formatUtcDate, formatUtcDateTime } from "./time";
 
 export function numberValue(value: string | number | null | undefined): number {
   if (value === null || value === undefined) return Number.NaN;
+  if (typeof value === "string" && value.trim() === "") return Number.NaN;
   const parsed = Number(value);
   return Number.isFinite(parsed) ? parsed : Number.NaN;
 }
@@ -73,13 +74,50 @@ export function ratio(value: string | number | null | undefined, digits = 2): st
   return parsed.toFixed(digits);
 }
 
-export function greek(value: string | null | undefined): string {
+export interface GreekFormatOptions {
+  /** Show per-contract values (`×100`) instead of per-share decimals. */
+  perContract?: boolean;
+  /** Contract multiplier used to convert per-contract Greeks to per-share. */
+  multiplier?: number;
+}
+
+function greekMultiplier(options: GreekFormatOptions): number {
+  const multiplier = Number(options.multiplier ?? 100);
+  return Number.isFinite(multiplier) && multiplier > 0 ? multiplier : 100;
+}
+
+/**
+ * Format a contract Greek. By default values are normalized to Binance-style
+ * per-share decimals (the ledger carries per-contract values scaled by the
+ * contract multiplier); `perContract: true` keeps the raw per-contract value.
+ */
+export function greek(
+  value: string | null | undefined,
+  options: GreekFormatOptions = {},
+): string {
   const parsed = numberValue(value);
   if (!Number.isFinite(parsed)) return "—";
-  const magnitude = Math.abs(parsed);
-  if (magnitude >= 1000) return parsed.toFixed(0);
-  if (magnitude >= 1) return parsed.toFixed(2);
-  return parsed.toFixed(4);
+  const perContract = options.perContract === true;
+  const shown = perContract ? parsed : parsed / greekMultiplier(options);
+  const magnitude = Math.abs(shown);
+  if (perContract) {
+    if (magnitude >= 1000) return shown.toFixed(0);
+    if (magnitude >= 1) return shown.toFixed(2);
+    return shown.toFixed(4);
+  }
+  if (magnitude === 0 || magnitude >= 0.01) return shown.toFixed(4);
+  return shown.toFixed(6);
+}
+
+/** Tooltip showing both per-share and per-contract values with their units. */
+export function greekTitle(
+  label: string,
+  value: string | null | undefined,
+  options: GreekFormatOptions = {},
+): string | undefined {
+  if (!Number.isFinite(numberValue(value))) return undefined;
+  const multiplier = greekMultiplier(options);
+  return `${label} ${greek(value, { perContract: false, multiplier })} per share · ${greek(value, { perContract: true, multiplier })} per contract (×${multiplier})`;
 }
 
 export function expiryLabel(ts: number): string {
@@ -131,9 +169,9 @@ export function signed(value: string | number, fraction = 2): string {
 /** IV display: intrinsic-fallback rows have no meaningful implied vol. */
 export function ivLabel(value: string | number | null | undefined, delta?: string | number | null): string {
   const parsed = numberValue(value);
-  if (!Number.isFinite(parsed) || parsed <= 0) return "n/a";
+  if (!Number.isFinite(parsed) || parsed <= 0) return "—";
   const d = numberValue(delta);
-  if (Number.isFinite(d) && Math.abs(d) >= 0.999 && parsed < 0.001) return "n/a";
+  if (Number.isFinite(d) && Math.abs(d) >= 0.999 && parsed < 0.001) return "—";
   return percent(parsed);
 }
 

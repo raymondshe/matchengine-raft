@@ -13,7 +13,7 @@ import { cancelReasonText } from "../lib/notifications";
 import { perpPriceBandError } from "../lib/orderValidation";
 import { deskSessionKey } from "../lib/session";
 import { phaseBlockedBanner, phaseBlocksTrading } from "../lib/marketPhase";
-import { formatAmount } from "../lib/format";
+import { formatAmount, formatAmountCompact } from "../lib/format";
 import {
   displayForConfig,
   formatSymbolPrice,
@@ -909,11 +909,18 @@ export function Ticket({ desk, userId, pendingPrice, onConsumePrice, debug = fal
         <div className="balance-row">
           <span className="muted small">
             Avbl{" "}
-            <span className="mono">
+            <span
+              className="mono"
+              title={
+                enforced && spendBalance
+                  ? `${formatAmount(spendBalance.free)} ${spendAsset}`
+                  : undefined
+              }
+            >
               {!desk.assets
                 ? "—"
                 : enforced && spendBalance
-                  ? `${formatAmount(spendBalance.free)} ${spendAsset}`
+                  ? `${formatAmountCompact(spendBalance.free)} ${spendAsset}`
                   : "—"}
             </span>
           </span>

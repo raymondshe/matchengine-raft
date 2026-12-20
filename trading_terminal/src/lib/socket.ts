@@ -83,6 +83,18 @@ export function closeAllPrivateSockets(): void {
   closeSocket(current);
 }
 
+/** BFF close code when a private socket's outbound frame queue overflowed. */
+export const PRIVATE_SLOW_CONSUMER_CLOSE_CODE = 1013;
+
+/**
+ * A slow-consumer close can happen before the cursor-bearing `events` page is
+ * delivered. Replaying the same old cursor on reconnect would trigger the same
+ * backlog forever, so the client must reconnect from the retained tail instead.
+ */
+export function closeRequiresCursorResync(code: number): boolean {
+  return code === PRIVATE_SLOW_CONSUMER_CLOSE_CODE;
+}
+
 if (typeof window !== "undefined") {
   // A hidden or unloading tab must not keep a private socket; this is a
   // last-resort net for a missed hook cleanup.

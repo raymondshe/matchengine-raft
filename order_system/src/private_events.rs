@@ -22,7 +22,8 @@ use crate::private_limits::DeskSocketTx;
 use crate::private_limits::LimitReject;
 use crate::private_limits::PrivateSocketLimiter;
 
-const EVENT_QUEUE: usize = 64;
+// Shared with the event hub's full normalized event page (see private_stream).
+const EVENT_QUEUE: usize = 4_096;
 const EVENTS_LIMIT: usize = 500;
 const MAX_EVENTS_LIMIT: usize = 1_000;
 

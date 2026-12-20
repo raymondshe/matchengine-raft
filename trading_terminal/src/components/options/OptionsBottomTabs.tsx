@@ -244,8 +244,10 @@ export function OptionsBottomTabs({
               className={`count ${historyStatus === "loading" ? "loading" : ""}`}
               title={
                 historyStatus === "loaded"
-                  ? "All loaded orders"
-                  : "Live snapshot recent-order window; full history loads on demand"
+                  ? historyHasMore
+                    ? "Loaded order history; more orders remain on the server"
+                    : "Loaded order history from the server"
+                  : "Recent orders from the live snapshot; open History to load server pages"
               }
             >
               {historyTabCount ?? visibleHistoryOrders.length}
