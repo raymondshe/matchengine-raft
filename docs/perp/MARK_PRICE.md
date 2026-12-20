@@ -247,9 +247,10 @@ perp-mark --probe --live --venues binance,gate \
   --binance-symbol BTCUSDT --okx-inst BTC-USDT-SWAP --bybit-symbol BTCUSDT
 ```
 
-Kubernetes: `k8s_control_plane/deploy/perp-btcusdt.yaml` adds the `perp-btcusdt-mark`
-Deployment/Service and a NetworkPolicy. Add
-`"perpMarkAddr": "perp-btcusdt-mark.match-eu-1.svc.cluster.local:7300"` to the shared `OrderSystem`
+Kubernetes: `k8s_control_plane/deploy/perp-btcusdt.yaml` declares the market and
+its `mark` settings; the operator renders the `perp-btcusdt-mark-1`
+Deployment/Service from the `PerpLedgerService` market. Add
+`"perpMarkAddr": "http://perp-btcusdt-mark-1.match-eu-1.svc.cluster.local:7300"` to the shared `OrderSystem`
 perp target to enable the BFF gate.
 
 ## Acceptance mapping

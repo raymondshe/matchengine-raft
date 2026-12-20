@@ -1645,7 +1645,7 @@ impl OrderSystemSpec {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "camelCase")]
 pub struct OrderSystemTarget {
     /// Trading symbol name from the catalog.
@@ -2065,6 +2065,11 @@ pub struct PerpLedgerServiceSpec {
     /// Collateral asset code (for example USDT).
     #[serde(default = "default_perp_asset")]
     pub asset: String,
+    /// Optional NATS subject prefix for the mark/index fan-out
+    /// (`<prefix>.mark.<instrument>`). Empty derives
+    /// `md.<cell>.<perp-ledger-service>`.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub mark_nats_subject_prefix: String,
     /// Fsync every append. The lab profile disables this for throughput; the
     /// production default keeps the WAL durable.
     #[serde(default = "default_true")]
@@ -2095,6 +2100,63 @@ pub struct PerpLedgerServiceSpec {
     pub resources: Option<Resources>,
     #[serde(default)]
     pub paused: bool,
+}
+
+impl PerpLedgerServiceSpec {
+    /// NATS subject prefix shared by the operator-rendered `perp-mark` worker
+    /// and the market-data `markSources` entry.
+    pub fn mark_nats_prefix(&self, cell: &str, service: &str) -> String {
+        let configured = self.mark_nats_subject_prefix.trim().trim_end_matches('.');
+        if !configured.is_empty() {
+            return configured.to_string();
+        }
+        format!("md.{}.{}", dns_label(cell), dns_label(service))
+    }
+}
+
+/// WebSocket/HTTP port exposed by each operator-rendered perp mark Service.
+pub const PERP_MARK_PORT: u16 = 7300;
+
+fn short_name_hash(input: &str) -> String {
+    // FNV-1a keeps generated names stable across processes without a new dependency.
+    let mut hash = 0xcbf29ce484222325_u64;
+    for byte in input.as_bytes() {
+        hash ^= u64::from(*byte);
+        hash = hash.wrapping_mul(0x100000001b3);
+    }
+    format!("{hash:08x}")
+}
+
+/// DNS-safe name for an operator-rendered perp mark/funding/liquidator worker.
+pub fn perp_worker_name(service: &str, role: &str, target: u64) -> String {
+    let service = dns_label(service);
+    let raw = format!("{service}-{role}-{target}");
+    if raw.len() <= 63 {
+        return raw;
+    }
+    let suffix = format!("-{role}-{target}");
+    let hash = short_name_hash(&raw);
+    let keep = 63usize
+        .saturating_sub(suffix.len())
+        .saturating_sub(hash.len() + 1)
+        .min(service.len());
+    format!("{}-{hash}{suffix}", &service[..keep])
+}
+
+pub fn perp_mark_service_name(service: &str, target: u64) -> String {
+    perp_worker_name(service, "mark", target)
+}
+
+pub fn perp_mark_service_url(service: &str, namespace: &str, target: u64) -> String {
+    format!(
+        "http://{}.{}.svc.cluster.local:{PERP_MARK_PORT}",
+        perp_mark_service_name(service, target),
+        dns_label(namespace)
+    )
+}
+
+pub fn perp_mark_nats_subject(prefix: &str, instrument: u32) -> String {
+    format!("{}.mark.{instrument}", prefix.trim().trim_end_matches('.'))
 }
 
 /// Per-cell read admission and weighted query budget for a perp ledger cell.
@@ -2185,12 +2247,67 @@ pub struct PerpMarket {
     pub max_mark_age_ms: u64,
     #[serde(default = "default_perp_max_mark_deviation_bps")]
     pub max_mark_deviation_bps: u32,
+    /// Optional live mark/index source settings. Empty fields derive from the
+    /// symbol base/quote assets and the ledger cell.
+    #[serde(default)]
+    pub mark: PerpMarkConfig,
 }
 
 impl PerpMarket {
     pub fn engine_id(&self) -> u64 {
         self.engine_id.unwrap_or(self.target)
     }
+}
+
+impl Default for PerpMarket {
+    fn default() -> Self {
+        Self {
+            symbol: String::new(),
+            target: default_perp_market_target(),
+            instrument: default_perp_market_instrument(),
+            engine_id: None,
+            max_leverage: default_perp_max_leverage(),
+            maker_fee: default_zero_decimal(),
+            taker_fee: default_zero_decimal(),
+            max_position: default_perp_max_position(),
+            max_order: default_perp_max_order(),
+            maintenance_margin: default_perp_maintenance_margin(),
+            price_band_bps: default_perp_price_band_bps(),
+            insurance_pool: default_perp_insurance_pool(),
+            funding_interval_ms: default_perp_funding_interval_ms(),
+            funding_rate_cap: default_perp_funding_rate_cap(),
+            interest_rate: default_zero_decimal(),
+            liquidation_fee_rate: default_zero_decimal(),
+            max_mark_age_ms: default_perp_max_mark_age_ms(),
+            max_mark_deviation_bps: default_perp_max_mark_deviation_bps(),
+            mark: PerpMarkConfig::default(),
+        }
+    }
+}
+
+/// Live mark/index source configuration for one perpetual market.
+///
+/// The operator renders one `perp-mark` Deployment/Service per market. Empty
+/// symbol fields derive from the `TradingSymbol` base/quote codes (`ETHUSDT`
+/// on Binance/Bybit and `ETH_USDT` on Gate).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct PerpMarkConfig {
+    /// Comma-order venue list. Empty defaults to `binance,bybit,gate`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub venues: Vec<String>,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub binance_symbol: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub bybit_symbol: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub gate_contract: String,
+    /// Minimum independent venue quorum for a healthy mark. Defaults to 2.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub min_sources: Option<usize>,
+    /// Optional HTTP proxy passed through to `perp-mark --proxy`.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub proxy: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -2202,6 +2319,15 @@ pub struct PerpLedgerWorkers {
     pub ingestor: bool,
     #[serde(default = "default_true")]
     pub bridge: bool,
+    /// Render one live mark/index Service and `perp-mark` worker per market.
+    #[serde(default = "default_true")]
+    pub mark: bool,
+    /// Render one `perp-funding` worker per market.
+    #[serde(default = "default_true")]
+    pub funding: bool,
+    /// Render one `perp-liquidator` worker per market.
+    #[serde(default = "default_true")]
+    pub liquidator: bool,
     #[serde(default = "default_perp_worker_poll_ms")]
     pub poll_ms: u64,
     #[serde(default = "default_perp_worker_page_limit")]
@@ -2220,6 +2346,9 @@ impl Default for PerpLedgerWorkers {
             dispatcher: true,
             ingestor: true,
             bridge: true,
+            mark: true,
+            funding: true,
+            liquidator: true,
             poll_ms: default_perp_worker_poll_ms(),
             page_limit: default_perp_worker_page_limit(),
             start_at_oldest: true,

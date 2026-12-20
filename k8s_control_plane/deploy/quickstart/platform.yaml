@@ -1,5 +1,5 @@
-# The quickstart catalog: one spot symbol, one perpetual market and one option
-# contract, all on the same single-node NATS feed.
+# The quickstart catalog: spot and perpetual markets plus an option chain on
+# the same single-node NATS feed.
 #
 # Resource requests are deliberately small. The profile is a demo, not a
 # durable production cell: one voter per ledger, one engine pod per shard and
@@ -22,7 +22,9 @@ spec:
   capacity:
     maxShards: 12
     maxProcesses: 64
+
 ---
+
 # ---------------------------------------------------------------------------
 # Spot: GBP/USD
 # ---------------------------------------------------------------------------
@@ -48,7 +50,9 @@ spec:
   stp: "off"
   owner: quickstart
   generation: 1
+
 ---
+
 apiVersion: matching.io/v1
 kind: SymbolShard
 metadata:
@@ -91,7 +95,9 @@ spec:
     snapshotVersion: 11
     mixedVersionSafe: false
   paused: false
+
 ---
+
 apiVersion: matching.io/v1
 kind: SymbolDeployment
 metadata:
@@ -105,7 +111,9 @@ spec:
     slot: 0
     httpPort: 21001
   desiredState: Active
+
 ---
+
 apiVersion: matching.io/v1
 kind: SymbolRoute
 metadata:
@@ -116,7 +124,213 @@ spec:
   cellRef: quickstart
   activeDeploymentRef: gbpusd-q1
   state: Active
+
 ---
+
+# ---------------------------------------------------------------------------
+# Spot: ETH/USDT
+# ---------------------------------------------------------------------------
+apiVersion: matching.io/v1
+kind: TradingSymbol
+metadata:
+  name: ethusdt
+  namespace: match-quickstart
+spec:
+  symbolId: 23
+  base:
+    code: ETH
+    class: crypto
+    decimals: 8
+  quote:
+    code: USDT
+    class: stablecoin
+    decimals: 6
+  priceDecimals: 2
+  priceTick: "0.01"
+  baseLot: "0.001"
+  feeAssetPolicy: received
+  stp: "off"
+  owner: quickstart
+  generation: 1
+
+---
+
+apiVersion: matching.io/v1
+kind: SymbolShard
+metadata:
+  name: quick-spot-eth
+  namespace: match-quickstart
+spec:
+  cell: quickstart
+  environment: lab
+  class: Dedicated
+  image: matchengine-raft:0.0.41
+  replicas: 3
+  httpWrites: false
+  defaultProcessResources:
+    requests:
+      cpu: 25m
+      memory: 48Mi
+    limits:
+      cpu: 250m
+      memory: 512Mi
+  network:
+    httpBasePort: 21301
+  packing:
+    mode: containers
+    maxProcessesPerPod: 1
+  raft:
+    readPolicy: local_lease
+    walFsync:
+      mode: every
+    snapshot:
+      everyMinutes: 30
+  quotas:
+    perProcess:
+      maxEvents: 32768
+      maxInflightWrites: 256
+  storage:
+    className: local-path
+    size: 1Gi
+  release:
+    wireVersion: 7
+    snapshotVersion: 11
+    mixedVersionSafe: false
+  paused: false
+
+---
+
+apiVersion: matching.io/v1
+kind: SymbolDeployment
+metadata:
+  name: ethusdt-q1
+  namespace: match-quickstart
+spec:
+  symbolRef: ethusdt
+  generation: 1
+  shardRef: quick-spot-eth
+  placement:
+    slot: 0
+    httpPort: 21301
+  desiredState: Active
+
+---
+
+apiVersion: matching.io/v1
+kind: SymbolRoute
+metadata:
+  name: ethusdt
+  namespace: match-quickstart
+spec:
+  symbolRef: ethusdt
+  cellRef: quickstart
+  activeDeploymentRef: ethusdt-q1
+  state: Active
+
+---
+
+# ---------------------------------------------------------------------------
+# Spot: SOL/USDT
+# ---------------------------------------------------------------------------
+apiVersion: matching.io/v1
+kind: TradingSymbol
+metadata:
+  name: solusdt
+  namespace: match-quickstart
+spec:
+  symbolId: 25
+  base:
+    code: SOL
+    class: crypto
+    decimals: 8
+  quote:
+    code: USDT
+    class: stablecoin
+    decimals: 6
+  priceDecimals: 2
+  priceTick: "0.01"
+  baseLot: "0.01"
+  feeAssetPolicy: received
+  stp: "off"
+  owner: quickstart
+  generation: 1
+
+---
+
+apiVersion: matching.io/v1
+kind: SymbolShard
+metadata:
+  name: quick-spot-sol
+  namespace: match-quickstart
+spec:
+  cell: quickstart
+  environment: lab
+  class: Dedicated
+  image: matchengine-raft:0.0.41
+  replicas: 3
+  httpWrites: false
+  defaultProcessResources:
+    requests:
+      cpu: 25m
+      memory: 32Mi
+    limits:
+      cpu: 250m
+      memory: 512Mi
+  network:
+    httpBasePort: 21501
+  packing:
+    mode: containers
+    maxProcessesPerPod: 1
+  raft:
+    readPolicy: local_lease
+    walFsync:
+      mode: every
+    snapshot:
+      everyMinutes: 30
+  quotas:
+    perProcess:
+      maxEvents: 32768
+      maxInflightWrites: 256
+  storage:
+    className: local-path
+    size: 1Gi
+  release:
+    wireVersion: 7
+    snapshotVersion: 11
+    mixedVersionSafe: false
+  paused: false
+
+---
+
+apiVersion: matching.io/v1
+kind: SymbolDeployment
+metadata:
+  name: solusdt-g1
+  namespace: match-quickstart
+spec:
+  symbolRef: solusdt
+  generation: 1
+  shardRef: quick-spot-sol
+  placement:
+    slot: 0
+    httpPort: 21501
+  desiredState: Active
+
+---
+
+apiVersion: matching.io/v1
+kind: SymbolRoute
+metadata:
+  name: solusdt
+  namespace: match-quickstart
+spec:
+  symbolRef: solusdt
+  cellRef: quickstart
+  activeDeploymentRef: solusdt-g1
+  state: Active
+
+---
+
 # ---------------------------------------------------------------------------
 # Perpetual: BTC/USDT
 # ---------------------------------------------------------------------------
@@ -142,7 +356,9 @@ spec:
   stp: cancel_resting
   owner: quickstart
   generation: 1
+
 ---
+
 apiVersion: matching.io/v1
 kind: SymbolShard
 metadata:
@@ -185,7 +401,9 @@ spec:
     snapshotVersion: 11
     mixedVersionSafe: false
   paused: false
+
 ---
+
 apiVersion: matching.io/v1
 kind: SymbolDeployment
 metadata:
@@ -199,7 +417,9 @@ spec:
     slot: 0
     httpPort: 21101
   desiredState: Active
+
 ---
+
 apiVersion: matching.io/v1
 kind: SymbolRoute
 metadata:
@@ -210,7 +430,111 @@ spec:
   cellRef: quickstart
   activeDeploymentRef: btcusdt-perp-q1
   state: Active
+
 ---
+
+# ---------------------------------------------------------------------------
+# Perpetual: ETH/USDT
+# ---------------------------------------------------------------------------
+apiVersion: matching.io/v1
+kind: TradingSymbol
+metadata:
+  name: ethusdt-perp
+  namespace: match-quickstart
+spec:
+  symbolId: 24
+  base:
+    code: ETH
+    class: crypto
+    decimals: 8
+  quote:
+    code: USDT
+    class: stablecoin
+    decimals: 6
+  priceDecimals: 2
+  priceTick: "0.01"
+  baseLot: "0.001"
+  feeAssetPolicy: quote
+  stp: cancel_resting
+  owner: quickstart
+  generation: 1
+
+---
+
+apiVersion: matching.io/v1
+kind: SymbolShard
+metadata:
+  name: quick-perp-eth
+  namespace: match-quickstart
+spec:
+  cell: quickstart
+  environment: lab
+  class: Dedicated
+  image: matchengine-raft:0.0.41
+  replicas: 3
+  httpWrites: false
+  defaultProcessResources:
+    requests:
+      cpu: 25m
+      memory: 48Mi
+    limits:
+      cpu: 250m
+      memory: 512Mi
+  network:
+    httpBasePort: 21401
+  packing:
+    mode: containers
+    maxProcessesPerPod: 1
+  raft:
+    readPolicy: local_lease
+    walFsync:
+      mode: every
+    snapshot:
+      everyMinutes: 30
+  quotas:
+    perProcess:
+      maxEvents: 32768
+      maxInflightWrites: 256
+  storage:
+    className: local-path
+    size: 1Gi
+  release:
+    wireVersion: 7
+    snapshotVersion: 11
+    mixedVersionSafe: false
+  paused: false
+
+---
+
+apiVersion: matching.io/v1
+kind: SymbolDeployment
+metadata:
+  name: ethusdt-perp-q1
+  namespace: match-quickstart
+spec:
+  symbolRef: ethusdt-perp
+  generation: 1
+  shardRef: quick-perp-eth
+  placement:
+    slot: 0
+    httpPort: 21401
+  desiredState: Active
+
+---
+
+apiVersion: matching.io/v1
+kind: SymbolRoute
+metadata:
+  name: ethusdt-perp
+  namespace: match-quickstart
+spec:
+  symbolRef: ethusdt-perp
+  cellRef: quickstart
+  activeDeploymentRef: ethusdt-perp-q1
+  state: Active
+
+---
+
 # ---------------------------------------------------------------------------
 # Options: a 20-contract QQQ chain (10 calls + 10 puts)
 # ---------------------------------------------------------------------------
@@ -224,7 +548,9 @@ spec:
   quote: USD
   settlement: USD
   description: QQQ/USD quickstart underlying
+
 ---
+
 apiVersion: matching.io/v1
 kind: OptionExpiry
 metadata:
@@ -242,7 +568,9 @@ spec:
   quorumBps: 50
   maxSourceAgeMs: 5000
   autoExercise: true
+
 ---
+
 apiVersion: matching.io/v1
 kind: OptionsRiskPolicy
 metadata:
@@ -263,7 +591,9 @@ spec:
   liquidationHealth: "1.00"
   liquidationPenalty: "0"
   maxRiskAgeMs: 15000
+
 ---
+
 apiVersion: matching.io/v1
 kind: OptionSeries
 metadata:
@@ -292,7 +622,9 @@ spec:
   exerciseStyle: european
   settlementStyle: cash
   generation: 1
+
 ---
+
 apiVersion: matching.io/v1
 kind: OptionSeries
 metadata:
@@ -321,7 +653,9 @@ spec:
   exerciseStyle: european
   settlementStyle: cash
   generation: 1
+
 ---
+
 apiVersion: matching.io/v1
 kind: OptionSeries
 metadata:
@@ -350,7 +684,9 @@ spec:
   exerciseStyle: european
   settlementStyle: cash
   generation: 1
+
 ---
+
 apiVersion: matching.io/v1
 kind: OptionSeries
 metadata:
@@ -379,7 +715,9 @@ spec:
   exerciseStyle: european
   settlementStyle: cash
   generation: 1
+
 ---
+
 apiVersion: matching.io/v1
 kind: OptionSeries
 metadata:
@@ -408,7 +746,9 @@ spec:
   exerciseStyle: european
   settlementStyle: cash
   generation: 1
+
 ---
+
 apiVersion: matching.io/v1
 kind: OptionSeries
 metadata:
@@ -437,7 +777,9 @@ spec:
   exerciseStyle: european
   settlementStyle: cash
   generation: 1
+
 ---
+
 apiVersion: matching.io/v1
 kind: OptionSeries
 metadata:
@@ -466,7 +808,9 @@ spec:
   exerciseStyle: european
   settlementStyle: cash
   generation: 1
+
 ---
+
 apiVersion: matching.io/v1
 kind: OptionSeries
 metadata:
@@ -495,7 +839,9 @@ spec:
   exerciseStyle: european
   settlementStyle: cash
   generation: 1
+
 ---
+
 apiVersion: matching.io/v1
 kind: OptionSeries
 metadata:
@@ -524,7 +870,9 @@ spec:
   exerciseStyle: european
   settlementStyle: cash
   generation: 1
+
 ---
+
 apiVersion: matching.io/v1
 kind: OptionSeries
 metadata:
@@ -553,7 +901,9 @@ spec:
   exerciseStyle: european
   settlementStyle: cash
   generation: 1
+
 ---
+
 apiVersion: matching.io/v1
 kind: OptionSeries
 metadata:
@@ -582,7 +932,9 @@ spec:
   exerciseStyle: european
   settlementStyle: cash
   generation: 1
+
 ---
+
 apiVersion: matching.io/v1
 kind: OptionSeries
 metadata:
@@ -611,7 +963,9 @@ spec:
   exerciseStyle: european
   settlementStyle: cash
   generation: 1
+
 ---
+
 apiVersion: matching.io/v1
 kind: OptionSeries
 metadata:
@@ -640,7 +994,9 @@ spec:
   exerciseStyle: european
   settlementStyle: cash
   generation: 1
+
 ---
+
 apiVersion: matching.io/v1
 kind: OptionSeries
 metadata:
@@ -669,7 +1025,9 @@ spec:
   exerciseStyle: european
   settlementStyle: cash
   generation: 1
+
 ---
+
 apiVersion: matching.io/v1
 kind: OptionSeries
 metadata:
@@ -698,7 +1056,9 @@ spec:
   exerciseStyle: european
   settlementStyle: cash
   generation: 1
+
 ---
+
 apiVersion: matching.io/v1
 kind: OptionSeries
 metadata:
@@ -727,7 +1087,9 @@ spec:
   exerciseStyle: european
   settlementStyle: cash
   generation: 1
+
 ---
+
 apiVersion: matching.io/v1
 kind: OptionSeries
 metadata:
@@ -756,7 +1118,9 @@ spec:
   exerciseStyle: european
   settlementStyle: cash
   generation: 1
+
 ---
+
 apiVersion: matching.io/v1
 kind: OptionSeries
 metadata:
@@ -785,7 +1149,9 @@ spec:
   exerciseStyle: european
   settlementStyle: cash
   generation: 1
+
 ---
+
 apiVersion: matching.io/v1
 kind: OptionSeries
 metadata:
@@ -814,7 +1180,9 @@ spec:
   exerciseStyle: european
   settlementStyle: cash
   generation: 1
+
 ---
+
 apiVersion: matching.io/v1
 kind: OptionSeries
 metadata:
@@ -843,7 +1211,9 @@ spec:
   exerciseStyle: european
   settlementStyle: cash
   generation: 1
+
 ---
+
 apiVersion: matching.io/v1
 kind: TradingSymbol
 metadata:
@@ -866,7 +1236,9 @@ spec:
   stp: cancel_resting
   owner: quickstart
   generation: 1
+
 ---
+
 apiVersion: matching.io/v1
 kind: TradingSymbol
 metadata:
@@ -889,7 +1261,9 @@ spec:
   stp: cancel_resting
   owner: quickstart
   generation: 1
+
 ---
+
 apiVersion: matching.io/v1
 kind: TradingSymbol
 metadata:
@@ -912,7 +1286,9 @@ spec:
   stp: cancel_resting
   owner: quickstart
   generation: 1
+
 ---
+
 apiVersion: matching.io/v1
 kind: TradingSymbol
 metadata:
@@ -935,7 +1311,9 @@ spec:
   stp: cancel_resting
   owner: quickstart
   generation: 1
+
 ---
+
 apiVersion: matching.io/v1
 kind: TradingSymbol
 metadata:
@@ -958,7 +1336,9 @@ spec:
   stp: cancel_resting
   owner: quickstart
   generation: 1
+
 ---
+
 apiVersion: matching.io/v1
 kind: TradingSymbol
 metadata:
@@ -981,7 +1361,9 @@ spec:
   stp: cancel_resting
   owner: quickstart
   generation: 1
+
 ---
+
 apiVersion: matching.io/v1
 kind: TradingSymbol
 metadata:
@@ -1004,7 +1386,9 @@ spec:
   stp: cancel_resting
   owner: quickstart
   generation: 1
+
 ---
+
 apiVersion: matching.io/v1
 kind: TradingSymbol
 metadata:
@@ -1027,7 +1411,9 @@ spec:
   stp: cancel_resting
   owner: quickstart
   generation: 1
+
 ---
+
 apiVersion: matching.io/v1
 kind: TradingSymbol
 metadata:
@@ -1050,7 +1436,9 @@ spec:
   stp: cancel_resting
   owner: quickstart
   generation: 1
+
 ---
+
 apiVersion: matching.io/v1
 kind: TradingSymbol
 metadata:
@@ -1073,7 +1461,9 @@ spec:
   stp: cancel_resting
   owner: quickstart
   generation: 1
+
 ---
+
 apiVersion: matching.io/v1
 kind: TradingSymbol
 metadata:
@@ -1096,7 +1486,9 @@ spec:
   stp: cancel_resting
   owner: quickstart
   generation: 1
+
 ---
+
 apiVersion: matching.io/v1
 kind: TradingSymbol
 metadata:
@@ -1119,7 +1511,9 @@ spec:
   stp: cancel_resting
   owner: quickstart
   generation: 1
+
 ---
+
 apiVersion: matching.io/v1
 kind: TradingSymbol
 metadata:
@@ -1142,7 +1536,9 @@ spec:
   stp: cancel_resting
   owner: quickstart
   generation: 1
+
 ---
+
 apiVersion: matching.io/v1
 kind: TradingSymbol
 metadata:
@@ -1165,7 +1561,9 @@ spec:
   stp: cancel_resting
   owner: quickstart
   generation: 1
+
 ---
+
 apiVersion: matching.io/v1
 kind: TradingSymbol
 metadata:
@@ -1188,7 +1586,9 @@ spec:
   stp: cancel_resting
   owner: quickstart
   generation: 1
+
 ---
+
 apiVersion: matching.io/v1
 kind: TradingSymbol
 metadata:
@@ -1211,7 +1611,9 @@ spec:
   stp: cancel_resting
   owner: quickstart
   generation: 1
+
 ---
+
 apiVersion: matching.io/v1
 kind: TradingSymbol
 metadata:
@@ -1234,7 +1636,9 @@ spec:
   stp: cancel_resting
   owner: quickstart
   generation: 1
+
 ---
+
 apiVersion: matching.io/v1
 kind: TradingSymbol
 metadata:
@@ -1257,7 +1661,9 @@ spec:
   stp: cancel_resting
   owner: quickstart
   generation: 1
+
 ---
+
 apiVersion: matching.io/v1
 kind: TradingSymbol
 metadata:
@@ -1280,7 +1686,9 @@ spec:
   stp: cancel_resting
   owner: quickstart
   generation: 1
+
 ---
+
 apiVersion: matching.io/v1
 kind: TradingSymbol
 metadata:
@@ -1303,7 +1711,9 @@ spec:
   stp: cancel_resting
   owner: quickstart
   generation: 1
+
 ---
+
 apiVersion: matching.io/v1
 kind: SymbolShard
 metadata:
@@ -1358,7 +1768,9 @@ spec:
     snapshotVersion: 11
     mixedVersionSafe: false
   paused: false
+
 ---
+
 apiVersion: matching.io/v1
 kind: SymbolDeployment
 metadata:
@@ -1372,7 +1784,9 @@ spec:
     slot: 0
     httpPort: 21201
   desiredState: Active
+
 ---
+
 apiVersion: matching.io/v1
 kind: SymbolRoute
 metadata:
@@ -1383,7 +1797,9 @@ spec:
   cellRef: quickstart
   activeDeploymentRef: qqq-600c-q1
   state: Active
+
 ---
+
 apiVersion: matching.io/v1
 kind: SymbolDeployment
 metadata:
@@ -1397,7 +1813,9 @@ spec:
     slot: 1
     httpPort: 21202
   desiredState: Active
+
 ---
+
 apiVersion: matching.io/v1
 kind: SymbolRoute
 metadata:
@@ -1408,7 +1826,9 @@ spec:
   cellRef: quickstart
   activeDeploymentRef: qqq-600p-q1
   state: Active
+
 ---
+
 apiVersion: matching.io/v1
 kind: SymbolDeployment
 metadata:
@@ -1422,7 +1842,9 @@ spec:
     slot: 2
     httpPort: 21203
   desiredState: Active
+
 ---
+
 apiVersion: matching.io/v1
 kind: SymbolRoute
 metadata:
@@ -1433,7 +1855,9 @@ spec:
   cellRef: quickstart
   activeDeploymentRef: qqq-610c-q1
   state: Active
+
 ---
+
 apiVersion: matching.io/v1
 kind: SymbolDeployment
 metadata:
@@ -1447,7 +1871,9 @@ spec:
     slot: 3
     httpPort: 21204
   desiredState: Active
+
 ---
+
 apiVersion: matching.io/v1
 kind: SymbolRoute
 metadata:
@@ -1458,7 +1884,9 @@ spec:
   cellRef: quickstart
   activeDeploymentRef: qqq-610p-q1
   state: Active
+
 ---
+
 apiVersion: matching.io/v1
 kind: SymbolDeployment
 metadata:
@@ -1472,7 +1900,9 @@ spec:
     slot: 4
     httpPort: 21205
   desiredState: Active
+
 ---
+
 apiVersion: matching.io/v1
 kind: SymbolRoute
 metadata:
@@ -1483,7 +1913,9 @@ spec:
   cellRef: quickstart
   activeDeploymentRef: qqq-620c-q1
   state: Active
+
 ---
+
 apiVersion: matching.io/v1
 kind: SymbolDeployment
 metadata:
@@ -1497,7 +1929,9 @@ spec:
     slot: 5
     httpPort: 21206
   desiredState: Active
+
 ---
+
 apiVersion: matching.io/v1
 kind: SymbolRoute
 metadata:
@@ -1508,7 +1942,9 @@ spec:
   cellRef: quickstart
   activeDeploymentRef: qqq-620p-q1
   state: Active
+
 ---
+
 apiVersion: matching.io/v1
 kind: SymbolDeployment
 metadata:
@@ -1522,7 +1958,9 @@ spec:
     slot: 6
     httpPort: 21207
   desiredState: Active
+
 ---
+
 apiVersion: matching.io/v1
 kind: SymbolRoute
 metadata:
@@ -1533,7 +1971,9 @@ spec:
   cellRef: quickstart
   activeDeploymentRef: qqq-630c-q1
   state: Active
+
 ---
+
 apiVersion: matching.io/v1
 kind: SymbolDeployment
 metadata:
@@ -1547,7 +1987,9 @@ spec:
     slot: 7
     httpPort: 21208
   desiredState: Active
+
 ---
+
 apiVersion: matching.io/v1
 kind: SymbolRoute
 metadata:
@@ -1558,7 +2000,9 @@ spec:
   cellRef: quickstart
   activeDeploymentRef: qqq-630p-q1
   state: Active
+
 ---
+
 apiVersion: matching.io/v1
 kind: SymbolDeployment
 metadata:
@@ -1572,7 +2016,9 @@ spec:
     slot: 8
     httpPort: 21209
   desiredState: Active
+
 ---
+
 apiVersion: matching.io/v1
 kind: SymbolRoute
 metadata:
@@ -1583,7 +2029,9 @@ spec:
   cellRef: quickstart
   activeDeploymentRef: qqq-640c-q1
   state: Active
+
 ---
+
 apiVersion: matching.io/v1
 kind: SymbolDeployment
 metadata:
@@ -1597,7 +2045,9 @@ spec:
     slot: 9
     httpPort: 21210
   desiredState: Active
+
 ---
+
 apiVersion: matching.io/v1
 kind: SymbolRoute
 metadata:
@@ -1608,7 +2058,9 @@ spec:
   cellRef: quickstart
   activeDeploymentRef: qqq-640p-q1
   state: Active
+
 ---
+
 apiVersion: matching.io/v1
 kind: SymbolDeployment
 metadata:
@@ -1622,7 +2074,9 @@ spec:
     slot: 10
     httpPort: 21211
   desiredState: Active
+
 ---
+
 apiVersion: matching.io/v1
 kind: SymbolRoute
 metadata:
@@ -1633,7 +2087,9 @@ spec:
   cellRef: quickstart
   activeDeploymentRef: qqq-650c-q1
   state: Active
+
 ---
+
 apiVersion: matching.io/v1
 kind: SymbolDeployment
 metadata:
@@ -1647,7 +2103,9 @@ spec:
     slot: 11
     httpPort: 21212
   desiredState: Active
+
 ---
+
 apiVersion: matching.io/v1
 kind: SymbolRoute
 metadata:
@@ -1658,7 +2116,9 @@ spec:
   cellRef: quickstart
   activeDeploymentRef: qqq-650p-q1
   state: Active
+
 ---
+
 apiVersion: matching.io/v1
 kind: SymbolDeployment
 metadata:
@@ -1672,7 +2132,9 @@ spec:
     slot: 12
     httpPort: 21213
   desiredState: Active
+
 ---
+
 apiVersion: matching.io/v1
 kind: SymbolRoute
 metadata:
@@ -1683,7 +2145,9 @@ spec:
   cellRef: quickstart
   activeDeploymentRef: qqq-660c-q1
   state: Active
+
 ---
+
 apiVersion: matching.io/v1
 kind: SymbolDeployment
 metadata:
@@ -1697,7 +2161,9 @@ spec:
     slot: 13
     httpPort: 21214
   desiredState: Active
+
 ---
+
 apiVersion: matching.io/v1
 kind: SymbolRoute
 metadata:
@@ -1708,7 +2174,9 @@ spec:
   cellRef: quickstart
   activeDeploymentRef: qqq-660p-q1
   state: Active
+
 ---
+
 apiVersion: matching.io/v1
 kind: SymbolDeployment
 metadata:
@@ -1722,7 +2190,9 @@ spec:
     slot: 14
     httpPort: 21215
   desiredState: Active
+
 ---
+
 apiVersion: matching.io/v1
 kind: SymbolRoute
 metadata:
@@ -1733,7 +2203,9 @@ spec:
   cellRef: quickstart
   activeDeploymentRef: qqq-670c-q1
   state: Active
+
 ---
+
 apiVersion: matching.io/v1
 kind: SymbolDeployment
 metadata:
@@ -1747,7 +2219,9 @@ spec:
     slot: 15
     httpPort: 21216
   desiredState: Active
+
 ---
+
 apiVersion: matching.io/v1
 kind: SymbolRoute
 metadata:
@@ -1758,7 +2232,9 @@ spec:
   cellRef: quickstart
   activeDeploymentRef: qqq-670p-q1
   state: Active
+
 ---
+
 apiVersion: matching.io/v1
 kind: SymbolDeployment
 metadata:
@@ -1772,7 +2248,9 @@ spec:
     slot: 16
     httpPort: 21217
   desiredState: Active
+
 ---
+
 apiVersion: matching.io/v1
 kind: SymbolRoute
 metadata:
@@ -1783,7 +2261,9 @@ spec:
   cellRef: quickstart
   activeDeploymentRef: qqq-680c-q1
   state: Active
+
 ---
+
 apiVersion: matching.io/v1
 kind: SymbolDeployment
 metadata:
@@ -1797,7 +2277,9 @@ spec:
     slot: 17
     httpPort: 21218
   desiredState: Active
+
 ---
+
 apiVersion: matching.io/v1
 kind: SymbolRoute
 metadata:
@@ -1808,7 +2290,9 @@ spec:
   cellRef: quickstart
   activeDeploymentRef: qqq-680p-q1
   state: Active
+
 ---
+
 apiVersion: matching.io/v1
 kind: SymbolDeployment
 metadata:
@@ -1822,7 +2306,9 @@ spec:
     slot: 18
     httpPort: 21219
   desiredState: Active
+
 ---
+
 apiVersion: matching.io/v1
 kind: SymbolRoute
 metadata:
@@ -1833,7 +2319,9 @@ spec:
   cellRef: quickstart
   activeDeploymentRef: qqq-690c-q1
   state: Active
+
 ---
+
 apiVersion: matching.io/v1
 kind: SymbolDeployment
 metadata:
@@ -1847,7 +2335,9 @@ spec:
     slot: 19
     httpPort: 21220
   desiredState: Active
+
 ---
+
 apiVersion: matching.io/v1
 kind: SymbolRoute
 metadata:
@@ -1858,7 +2348,9 @@ spec:
   cellRef: quickstart
   activeDeploymentRef: qqq-690p-q1
   state: Active
+
 ---
+
 # ---------------------------------------------------------------------------
 # Market data: one NATS-fed service for all three products
 # ---------------------------------------------------------------------------
@@ -1893,7 +2385,9 @@ data:
         nats-route://nats-2.nats-headless:6222
       ]
     }
+
 ---
+
 apiVersion: v1
 kind: Service
 metadata:
@@ -1917,7 +2411,9 @@ spec:
     - name: monitor
       port: 8222
       targetPort: monitor
+
 ---
+
 apiVersion: v1
 kind: Service
 metadata:
@@ -1936,7 +2432,9 @@ spec:
     - name: monitor
       port: 8222
       targetPort: monitor
+
 ---
+
 apiVersion: policy/v1
 kind: PodDisruptionBudget
 metadata:
@@ -1950,7 +2448,9 @@ spec:
   selector:
     matchLabels:
       app.kubernetes.io/name: nats
+
 ---
+
 apiVersion: apps/v1
 kind: StatefulSet
 metadata:
@@ -2091,7 +2591,9 @@ spec:
         resources:
           requests:
             storage: 1Gi
+
 ---
+
 apiVersion: matching.io/v1
 kind: MarketDataService
 metadata:
@@ -2114,10 +2616,22 @@ spec:
       streamBase: 2001
       symbols:
         - gbpusd
+    - name: spot-eth
+      streamBase: 2001
+      symbols:
+        - ethusdt
     - name: perp
       streamBase: 2001
       symbols:
         - btcusdt-perp
+    - name: perp-eth
+      streamBase: 2001
+      symbols:
+        - ethusdt-perp
+    - name: solusdt
+      streamBase: 2001
+      symbols:
+        - solusdt
   discovery:
     k8s: true
     namespace: match-quickstart
@@ -2127,8 +2641,13 @@ spec:
   markSources:
     - symbol: btcusdt-perp
       instrument: 1
-      url: http://quick-perp-mark.match-quickstart.svc.cluster.local:7300
+      url: http://quick-perp-ledger-mark-1.match-quickstart.svc.cluster.local:7300
       natsSubject: md.quickstart.perp.mark.1
+      pollMs: 1000
+    - symbol: ethusdt-perp
+      instrument: 2
+      url: http://quick-perp-ledger-mark-2.match-quickstart.svc.cluster.local:7300
+      natsSubject: md.quickstart.perp.mark.2
       pollMs: 1000
   # Options marks: the pricer publishes one MarkView per underlying; the
   # market-data service routes each entry to the discovered contract symbol,
@@ -2160,12 +2679,14 @@ spec:
   resources:
     requests:
       cpu: 50m
-      memory: 96Mi
+      memory: 64Mi
     limits:
       cpu: 500m
       memory: 512Mi
   paused: false
+
 ---
+
 # ---------------------------------------------------------------------------
 # Ledgers: one voter each, with their dispatcher/ingestor/bridge workers
 # ---------------------------------------------------------------------------
@@ -2191,22 +2712,39 @@ spec:
       engineAddr: quick-spot-leader.match-quickstart.svc.cluster.local:21001
       engineId: 0
       startAtTail: true
+    - target: 2
+      engineAddr: quick-spot-eth-leader.match-quickstart.svc.cluster.local:21301
+      engineId: 0
+      startAtTail: true
+    - target: 3
+      engineAddr: quick-spot-sol-leader.match-quickstart.svc.cluster.local:21501
+      engineId: 0
+      startAtTail: true
   workers:
     ingestor: true
     dispatcher: true
     dispatcherBatchMax: 128
     ingestorMaxReplicas: 1
     ingestorCpuPercent: 70
+    resources:
+      requests:
+        cpu: 10m
+        memory: 16Mi
+      limits:
+        cpu: 500m
+        memory: 256Mi
   walFsyncMs: 2
   resources:
     requests:
       cpu: 50m
-      memory: 256Mi
+      memory: 1Gi
     limits:
       cpu: 500m
-      memory: 1Gi
+      memory: 4Gi
   paused: false
+
 ---
+
 apiVersion: matching.io/v1
 kind: PerpLedgerService
 metadata:
@@ -2227,11 +2765,29 @@ spec:
   spotLedger: quick-spot-ledger
   escrowUser: 4294967295
   asset: USDT
+  markNatsSubjectPrefix: md.quickstart.perp
   walSync: false
   markets:
     - symbol: btcusdt-perp
       target: 1
       instrument: 1
+      maxLeverage: 20
+      makerFee: "0"
+      takerFee: "0"
+      maxPosition: "1000000"
+      maxOrder: "100000"
+      maintenanceMargin: "0.01"
+      priceBandBps: 500
+      insurancePool: 1
+      fundingIntervalMs: 28800000
+      fundingRateCap: "0.01"
+      interestRate: "0"
+      liquidationFeeRate: "0"
+      maxMarkAgeMs: 5000
+      maxMarkDeviationBps: 500
+    - symbol: ethusdt-perp
+      target: 2
+      instrument: 2
       maxLeverage: 20
       makerFee: "0"
       takerFee: "0"
@@ -2256,7 +2812,7 @@ spec:
     resources:
       requests:
         cpu: 10m
-        memory: 32Mi
+        memory: 16Mi
       limits:
         cpu: 250m
         memory: 128Mi
@@ -2268,7 +2824,9 @@ spec:
       cpu: 500m
       memory: 2Gi
   paused: false
+
 ---
+
 apiVersion: matching.io/v1
 kind: OptionLedgerService
 metadata:
@@ -2482,7 +3040,9 @@ spec:
       cpu: 500m
       memory: 2Gi
   paused: false
+
 ---
+
 # ---------------------------------------------------------------------------
 # Order entry and terminal
 # ---------------------------------------------------------------------------
@@ -2508,7 +3068,7 @@ spec:
   resources:
     requests:
       cpu: 100m
-      memory: 96Mi
+      memory: 64Mi
     limits:
       cpu: 500m
       memory: 256Mi
@@ -2522,13 +3082,30 @@ spec:
       symbol: gbpusd
       ledgerAddr: quick-spot-ledger.match-quickstart.svc.cluster.local:7100
       ledgerTarget: 1
+    - product: spot
+      label: ETH/USDT
+      symbol: ethusdt
+      ledgerAddr: quick-spot-ledger.match-quickstart.svc.cluster.local:7100
+      ledgerTarget: 2
     - product: perpetual
       label: BTC/USDT Perp
       symbol: btcusdt-perp
       perpLedgerAddr: quick-perp-ledger.match-quickstart.svc.cluster.local:7200
       perpTarget: 1
       perpInstrument: 1
-      perpMarkAddr: http://quick-perp-mark.match-quickstart.svc.cluster.local:7300
+      perpMarkAddr: http://quick-perp-ledger-mark-1.match-quickstart.svc.cluster.local:7300
+    - product: perpetual
+      label: ETH/USDT Perp
+      symbol: ethusdt-perp
+      perpLedgerAddr: quick-perp-ledger.match-quickstart.svc.cluster.local:7200
+      perpTarget: 2
+      perpInstrument: 2
+      perpMarkAddr: http://quick-perp-ledger-mark-2.match-quickstart.svc.cluster.local:7300
+    - product: spot
+      label: SOL/USDT
+      symbol: solusdt
+      ledgerAddr: quick-spot-ledger.match-quickstart.svc.cluster.local:7100
+      ledgerTarget: 3
   # Daily-chain dynamic targets. The operator resolves every active contract in
   # quick-options-ledger into a separate, unhashed options-targets.json; a new
   # date updates that file without rolling this Deployment (#56/D2).
@@ -2537,7 +3114,9 @@ spec:
       pricerAddr: http://quick-options-pricer.match-quickstart.svc.cluster.local:24810
       marketDataAddr: http://quickstart-marketdata.match-quickstart.svc.cluster.local:24804
   paused: false
+
 ---
+
 apiVersion: apps/v1
 kind: Deployment
 metadata:
@@ -2617,7 +3196,9 @@ spec:
             allowPrivilegeEscalation: false
             capabilities:
               drop: ["ALL"]
+
 ---
+
 apiVersion: v1
 kind: Service
 metadata:
@@ -2633,246 +3214,9 @@ spec:
     - name: http
       port: 80
       targetPort: http
+
 ---
-# ---------------------------------------------------------------------------
-# Live external perp mark source (Binance + Bybit + Gate)
-# ---------------------------------------------------------------------------
-apiVersion: apps/v1
-kind: Deployment
-metadata:
-  name: quick-perp-mark
-  namespace: match-quickstart
-  labels:
-    app.kubernetes.io/name: match-perp-mark
-    app.kubernetes.io/instance: quick-perp
-    app.kubernetes.io/part-of: matchengine-quickstart
-spec:
-  replicas: 1
-  selector:
-    matchLabels:
-      app.kubernetes.io/name: match-perp-mark
-  template:
-    metadata:
-      labels:
-        app.kubernetes.io/name: match-perp-mark
-        app.kubernetes.io/part-of: matchengine-quickstart
-    spec:
-      automountServiceAccountToken: false
-      # The options chain creates one Service per contract. Injecting every
-      # Service as a pod env var bloats the process environment and breaks
-      # envsubst-based entrypoints; none of these pods uses service links.
-      enableServiceLinks: false
-      securityContext:
-        runAsNonRoot: true
-        runAsUser: 10001
-        runAsGroup: 10001
-        seccompProfile:
-          type: RuntimeDefault
-      containers:
-        - name: mark
-          image: matchengine-perp-ledger:0.0.41
-          imagePullPolicy: IfNotPresent
-          command: ["/usr/local/bin/perp-mark"]
-          args:
-            - --ledger-addr
-            - quick-perp-ledger.match-quickstart.svc.cluster.local:7200
-            - --instrument
-            - "1"
-            - --listen
-            - 0.0.0.0:7300
-            - --live
-            - --venues
-            - binance,bybit,gate
-            - --min-sources
-            - "2"
-            - --checkpoint-ms
-            - "2000"
-            - --risk-ms
-            - "2000"
-            - --trigger
-            - --nats-url
-            - nats://nats.match-quickstart.svc.cluster.local:4222
-            - --nats-subject-prefix
-            - md.quickstart.perp
-          ports:
-            - name: http
-              containerPort: 7300
-          readinessProbe:
-            httpGet:
-              path: /ready
-              port: http
-            initialDelaySeconds: 3
-            periodSeconds: 5
-          livenessProbe:
-            httpGet:
-              path: /health
-              port: http
-            initialDelaySeconds: 5
-            periodSeconds: 15
-          resources:
-            requests:
-              cpu: 10m
-              memory: 32Mi
-            limits:
-              cpu: 250m
-              memory: 128Mi
-          securityContext:
-            allowPrivilegeEscalation: false
-            readOnlyRootFilesystem: true
-            capabilities:
-              drop: ["ALL"]
----
-apiVersion: v1
-kind: Service
-metadata:
-  name: quick-perp-mark
-  namespace: match-quickstart
-  labels:
-    app.kubernetes.io/name: match-perp-mark
-    app.kubernetes.io/part-of: matchengine-quickstart
-spec:
-  selector:
-    app.kubernetes.io/name: match-perp-mark
-  ports:
-    - name: http
-      port: 7300
-      targetPort: http
----
-apiVersion: apps/v1
-kind: Deployment
-metadata:
-  name: quick-perp-funding
-  namespace: match-quickstart
-  labels:
-    app.kubernetes.io/name: match-perp-risk
-    app.kubernetes.io/instance: quick-perp-funding
-    app.kubernetes.io/part-of: matchengine-quickstart
-spec:
-  replicas: 1
-  selector:
-    matchLabels:
-      app.kubernetes.io/name: match-perp-risk
-      app.kubernetes.io/instance: quick-perp-funding
-  template:
-    metadata:
-      labels:
-        app.kubernetes.io/name: match-perp-risk
-        app.kubernetes.io/instance: quick-perp-funding
-        app.kubernetes.io/part-of: matchengine-quickstart
-    spec:
-      automountServiceAccountToken: false
-      # The options chain creates one Service per contract. Injecting every
-      # Service as a pod env var bloats the process environment and breaks
-      # envsubst-based entrypoints; none of these pods uses service links.
-      enableServiceLinks: false
-      securityContext:
-        runAsNonRoot: true
-        runAsUser: 10001
-        runAsGroup: 10001
-        seccompProfile:
-          type: RuntimeDefault
-      containers:
-        - name: funding
-          image: matchengine-perp-ledger:0.0.41
-          imagePullPolicy: IfNotPresent
-          command: ["/usr/local/bin/perp-funding"]
-          args:
-            - --ledger-addr
-            - quick-perp-ledger.match-quickstart.svc.cluster.local:7200
-            - --mark-addr
-            - http://quick-perp-mark.match-quickstart.svc.cluster.local:7300
-            - --instrument
-            - "1"
-            - --tick-ms
-            - "1000"
-            - --chunk
-            - "1000"
-            - --rate
-            - "0.0001"
-            - --settle-on-start
-          env:
-            - name: RUST_LOG
-              value: warn
-          resources:
-            requests:
-              cpu: 10m
-              memory: 32Mi
-            limits:
-              cpu: 250m
-              memory: 128Mi
-          securityContext:
-            allowPrivilegeEscalation: false
-            readOnlyRootFilesystem: true
-            capabilities:
-              drop: ["ALL"]
----
-apiVersion: apps/v1
-kind: Deployment
-metadata:
-  name: quick-perp-liquidator
-  namespace: match-quickstart
-  labels:
-    app.kubernetes.io/name: match-perp-risk
-    app.kubernetes.io/instance: quick-perp-liquidator
-    app.kubernetes.io/part-of: matchengine-quickstart
-spec:
-  replicas: 1
-  selector:
-    matchLabels:
-      app.kubernetes.io/name: match-perp-risk
-      app.kubernetes.io/instance: quick-perp-liquidator
-  template:
-    metadata:
-      labels:
-        app.kubernetes.io/name: match-perp-risk
-        app.kubernetes.io/instance: quick-perp-liquidator
-        app.kubernetes.io/part-of: matchengine-quickstart
-    spec:
-      automountServiceAccountToken: false
-      # The options chain creates one Service per contract. Injecting every
-      # Service as a pod env var bloats the process environment and breaks
-      # envsubst-based entrypoints; none of these pods uses service links.
-      enableServiceLinks: false
-      securityContext:
-        runAsNonRoot: true
-        runAsUser: 10001
-        runAsGroup: 10001
-        seccompProfile:
-          type: RuntimeDefault
-      containers:
-        - name: liquidator
-          image: matchengine-perp-ledger:0.0.41
-          imagePullPolicy: IfNotPresent
-          command: ["/usr/local/bin/perp-liquidator"]
-          args:
-            - --ledger-addr
-            - quick-perp-ledger.match-quickstart.svc.cluster.local:7200
-            - --mark-addr
-            - http://quick-perp-mark.match-quickstart.svc.cluster.local:7300
-            - --instrument
-            - "1"
-            - --interval-ms
-            - "1000"
-            - --limit
-            - "128"
-            - --budget
-            - "32"
-          env:
-            - name: RUST_LOG
-              value: warn
-          resources:
-            requests:
-              cpu: 10m
-              memory: 32Mi
-            limits:
-              cpu: 250m
-              memory: 128Mi
-          securityContext:
-            allowPrivilegeEscalation: false
-            readOnlyRootFilesystem: true
-            capabilities:
-              drop: ["ALL"]
----
+
 apiVersion: v1
 kind: ConfigMap
 metadata:
@@ -3259,7 +3603,9 @@ data:
                 sys.exit(1)
             sys.exit(0)
         main()
+
 ---
+
 apiVersion: apps/v1
 kind: Deployment
 metadata:
@@ -3423,7 +3769,9 @@ spec:
             name: quick-options-index
         - name: tmp
           emptyDir: {}
+
 ---
+
 apiVersion: v1
 kind: Service
 metadata:
@@ -3439,9 +3787,11 @@ spec:
     - name: http
       port: 24810
       targetPort: http
+
 ---
+
 # ---------------------------------------------------------------------------
-# Demo balances: users 0-9 get USD, GBP and USDT on the spot ledger.
+# Demo balances: users 0-9 get USD, GBP, USDT and ETH on the spot ledger.
 # Perp/options collateral is moved through the terminal wallet bridge.
 # ---------------------------------------------------------------------------
 apiVersion: batch/v1
@@ -3481,13 +3831,30 @@ spec:
           args:
             - |
               set -eu
-              until /usr/local/bin/ledger-cli \
-                --addr quick-spot-ledger.match-quickstart.svc.cluster.local:7100 \
-                seed --users 0-9 \
-                --fund USD=1000000 --fund GBP=1000000 --fund USDT=1000000; do
-                echo "spot ledger not ready; retrying in 2s" >&2
-                sleep 2
-              done
+              seed() {
+                label="$1"
+                shift
+                while true; do
+                  if out=$(/usr/local/bin/ledger-cli \
+                    --addr quick-spot-ledger.match-quickstart.svc.cluster.local:7100 \
+                    seed "$@" 2>&1); then
+                    echo "$out"
+                    return 0
+                  fi
+                  case "$out" in
+                    *DuplicateExternalRef*)
+                      echo "$label: existing balance drift; keeping current balance" >&2
+                      return 0
+                      ;;
+                  esac
+                  echo "$label: spot ledger not ready; retrying in 2s: $out" >&2
+                  sleep 2
+                done
+              }
+              seed eth --users 0-9 --fund ETH=1000
+              seed usd --users 0-9 --fund USD=1000000
+              seed gbp --users 0-9 --fund GBP=1000000
+              seed usdt --users 0-9 --fund USDT=1000000
           resources:
             requests:
               cpu: 10m

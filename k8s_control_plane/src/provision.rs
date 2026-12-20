@@ -10,12 +10,22 @@ use serde::{Deserialize, Serialize};
 
 use crate::error::ApiError;
 use crate::model::{
-    DeploymentState, MarketDataFeedGroup, MarketDataService, MarketDataTransportMode, PackingMode,
-    Phase, Placement, Release, RouteSpec, RouteState, ShardStatus, SymbolDeployment, SymbolRoute,
-    SymbolShard, TradingSymbol, dns_label,
+    DeploymentState, LedgerTarget, MarketDataFeedGroup, MarketDataMarkSource, MarketDataService,
+    MarketDataTransportMode, OrderSystemProduct, OrderSystemTarget, PackingMode, Phase, Placement,
+    Release, RouteSpec, RouteState, ShardClass, ShardStatus, SymbolDeployment, SymbolRoute,
+    SymbolShard, TradingSymbol, dns_label, perp_mark_nats_subject, perp_mark_service_url,
 };
 use crate::store::Catalog;
 use crate::validate::validate_catalog;
+
+/// Trading product a newly placed symbol should be bound to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum SymbolProduct {
+    Spot,
+    #[serde(alias = "perp")]
+    Perpetual,
+}
 
 /// Add a newly placed symbol to one market-data service.
 ///
@@ -116,6 +126,23 @@ pub struct CreateSymbolRequest {
     /// shard, an empty shard, or opt in deliberately.
     #[serde(default)]
     pub allow_restart: bool,
+    /// Bind the symbol to the complete runtime stack for this product. When
+    /// omitted, only placement and market-data feed attachment are performed
+    /// (backward-compatible placement-only behavior).
+    #[serde(default)]
+    pub product: Option<SymbolProduct>,
+    /// Spot ledger service used for `product: spot`. Optional when the cell
+    /// has exactly one non-paused `LedgerService`.
+    #[serde(default)]
+    pub ledger_service: Option<String>,
+    /// Perp ledger service used for `product: perpetual`. Optional when the
+    /// cell has exactly one non-paused `PerpLedgerService`.
+    #[serde(default)]
+    pub perp_ledger_service: Option<String>,
+    /// Order systems that receive the new product target. Optional: defaults
+    /// to every non-paused `OrderSystem` in the cell when omitted.
+    #[serde(default)]
+    pub order_systems: Option<Vec<String>>,
 }
 
 /// Result of placing a symbol.
@@ -128,6 +155,20 @@ pub struct PlacementResult {
     pub symbol: TradingSymbol,
     pub deployment: SymbolDeployment,
     pub route: SymbolRoute,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub product: Option<SymbolProduct>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub ledger_service: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub ledger_target: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub perp_ledger_service: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub perp_target: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub perp_instrument: Option<u32>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub order_systems: Vec<String>,
 }
 
 /// A migration's desired-state shadow and the operator sequence to execute.
@@ -640,12 +681,450 @@ fn apply_market_data_image(
     })
 }
 
+#[derive(Debug, Default)]
+struct ProductBinding {
+    product: Option<SymbolProduct>,
+    ledger_service: Option<String>,
+    ledger_target: Option<u64>,
+    perp_ledger_service: Option<String>,
+    perp_target: Option<u64>,
+    perp_instrument: Option<u32>,
+    order_systems: Vec<String>,
+}
+
+struct ProductOnboarding<'a> {
+    product: Option<SymbolProduct>,
+    ledger_service: Option<&'a str>,
+    perp_ledger_service: Option<&'a str>,
+    order_systems: Option<&'a [String]>,
+}
+
+fn service_namespace(catalog: &Catalog, shard: &SymbolShard, namespace: &str) -> String {
+    if !namespace.trim().is_empty() {
+        return namespace.to_string();
+    }
+    catalog
+        .cells
+        .get(&shard.spec.cell)
+        .map(|cell| cell.namespace.clone())
+        .filter(|namespace| !namespace.trim().is_empty())
+        .unwrap_or_else(|| shard.namespace.clone())
+}
+
+fn ensure_dedicated_product_shard(shard: &SymbolShard, product: &str) -> Result<(), ApiError> {
+    if shard.spec.class != ShardClass::Dedicated || shard.spec.packing.max_processes_per_pod != 1 {
+        return Err(ApiError::conflict(
+            "product_requires_dedicated_shard",
+            format!(
+                "product {product} requires a dedicated single-symbol shard; shard {} is {:?} with maxProcessesPerPod {}",
+                shard.name, shard.spec.class, shard.spec.packing.max_processes_per_pod
+            ),
+        ));
+    }
+    Ok(())
+}
+
+fn next_target_id(ids: impl Iterator<Item = u64>) -> Result<u64, ApiError> {
+    let max = ids.max().unwrap_or(0);
+    max.checked_add(1).filter(|id| *id != 0).ok_or_else(|| {
+        ApiError::conflict("target_id_exhausted", "ledger target id space is exhausted")
+    })
+}
+
+fn select_ledger_service_name(
+    catalog: &Catalog,
+    shard: &SymbolShard,
+    requested: Option<&str>,
+) -> Result<String, ApiError> {
+    if let Some(name) = requested {
+        let service = catalog.ledger_services.get(name).ok_or_else(|| {
+            ApiError::not_found(
+                "ledger_service_not_found",
+                format!("unknown ledger service {name}"),
+            )
+        })?;
+        if service.spec.cell != shard.spec.cell {
+            return Err(ApiError::bad_request(
+                "ledger_service_cell",
+                format!(
+                    "ledger service {name} belongs to cell {}, not {}",
+                    service.spec.cell, shard.spec.cell
+                ),
+            ));
+        }
+        if service_namespace(catalog, shard, &service.namespace) != shard.namespace {
+            return Err(ApiError::bad_request(
+                "ledger_service_namespace",
+                format!(
+                    "ledger service {name} is not in shard namespace {}",
+                    shard.namespace
+                ),
+            ));
+        }
+        if service.spec.paused {
+            return Err(ApiError::conflict(
+                "ledger_service_paused",
+                format!("ledger service {name} is paused"),
+            ));
+        }
+        return Ok(service.name.clone());
+    }
+    let candidates: Vec<_> = catalog
+        .ledger_services
+        .values()
+        .filter(|service| service.spec.cell == shard.spec.cell && !service.spec.paused)
+        .collect();
+    match candidates.as_slice() {
+        [] => Err(ApiError::bad_request(
+            "ledger_service_required",
+            "product spot requires a non-paused LedgerService in the cell; specify ledgerService",
+        )),
+        [service] => {
+            if service_namespace(catalog, shard, &service.namespace) != shard.namespace {
+                return Err(ApiError::bad_request(
+                    "ledger_service_namespace",
+                    format!(
+                        "ledger service {} is not in shard namespace {}",
+                        service.name, shard.namespace
+                    ),
+                ));
+            }
+            Ok(service.name.clone())
+        }
+        _ => Err(ApiError::bad_request(
+            "ledger_service_required",
+            "multiple LedgerServices exist in the cell; specify ledgerService",
+        )),
+    }
+}
+
+fn select_perp_ledger_service_name(
+    catalog: &Catalog,
+    shard: &SymbolShard,
+    requested: Option<&str>,
+) -> Result<String, ApiError> {
+    if let Some(name) = requested {
+        let service = catalog.perp_ledger_services.get(name).ok_or_else(|| {
+            ApiError::not_found(
+                "perp_ledger_service_not_found",
+                format!("unknown perp ledger service {name}"),
+            )
+        })?;
+        if service.spec.cell != shard.spec.cell {
+            return Err(ApiError::bad_request(
+                "perp_ledger_service_cell",
+                format!(
+                    "perp ledger service {name} belongs to cell {}, not {}",
+                    service.spec.cell, shard.spec.cell
+                ),
+            ));
+        }
+        if service_namespace(catalog, shard, &service.namespace) != shard.namespace {
+            return Err(ApiError::bad_request(
+                "perp_ledger_service_namespace",
+                format!(
+                    "perp ledger service {name} is not in shard namespace {}",
+                    shard.namespace
+                ),
+            ));
+        }
+        if service.spec.paused {
+            return Err(ApiError::conflict(
+                "perp_ledger_service_paused",
+                format!("perp ledger service {name} is paused"),
+            ));
+        }
+        return Ok(service.name.clone());
+    }
+    let candidates: Vec<_> = catalog
+        .perp_ledger_services
+        .values()
+        .filter(|service| service.spec.cell == shard.spec.cell && !service.spec.paused)
+        .collect();
+    match candidates.as_slice() {
+        [] => Err(ApiError::bad_request(
+            "perp_ledger_service_required",
+            "product perpetual requires a non-paused PerpLedgerService in the cell; specify perpLedgerService",
+        )),
+        [service] => {
+            if service_namespace(catalog, shard, &service.namespace) != shard.namespace {
+                return Err(ApiError::bad_request(
+                    "perp_ledger_service_namespace",
+                    format!(
+                        "perp ledger service {} is not in shard namespace {}",
+                        service.name, shard.namespace
+                    ),
+                ));
+            }
+            Ok(service.name.clone())
+        }
+        _ => Err(ApiError::bad_request(
+            "perp_ledger_service_required",
+            "multiple PerpLedgerServices exist in the cell; specify perpLedgerService",
+        )),
+    }
+}
+
+fn select_order_systems(
+    catalog: &Catalog,
+    shard: &SymbolShard,
+    requested: Option<&[String]>,
+) -> Result<Vec<String>, ApiError> {
+    let mut selected = Vec::new();
+    if let Some(names) = requested {
+        for name in names {
+            let system = catalog.order_systems.get(name).ok_or_else(|| {
+                ApiError::not_found(
+                    "order_system_not_found",
+                    format!("unknown order system {name}"),
+                )
+            })?;
+            if system.spec.cell != shard.spec.cell {
+                return Err(ApiError::bad_request(
+                    "order_system_cell",
+                    format!(
+                        "order system {name} belongs to cell {}, not {}",
+                        system.spec.cell, shard.spec.cell
+                    ),
+                ));
+            }
+            if service_namespace(catalog, shard, &system.namespace) != shard.namespace {
+                return Err(ApiError::bad_request(
+                    "order_system_namespace",
+                    format!(
+                        "order system {name} is not in shard namespace {}",
+                        shard.namespace
+                    ),
+                ));
+            }
+            if !selected.contains(name) {
+                selected.push(name.clone());
+            }
+        }
+    } else {
+        for system in catalog.order_systems.values() {
+            if system.spec.cell == shard.spec.cell
+                && !system.spec.paused
+                && service_namespace(catalog, shard, &system.namespace) == shard.namespace
+            {
+                selected.push(system.name.clone());
+            }
+        }
+    }
+    Ok(selected)
+}
+
+fn bind_symbol_product(
+    catalog: &mut Catalog,
+    shard: &SymbolShard,
+    symbol: &TradingSymbol,
+    http_port: u16,
+    onboarding: &ProductOnboarding<'_>,
+) -> Result<ProductBinding, ApiError> {
+    let Some(product) = onboarding.product else {
+        return Ok(ProductBinding::default());
+    };
+    let ledger_service = onboarding.ledger_service;
+    let perp_ledger_service = onboarding.perp_ledger_service;
+    let order_systems = onboarding.order_systems;
+    ensure_dedicated_product_shard(
+        shard,
+        match product {
+            SymbolProduct::Spot => "spot",
+            SymbolProduct::Perpetual => "perpetual",
+        },
+    )?;
+    let label = format!("{}/{}", symbol.spec.base.code, symbol.spec.quote.code);
+    match product {
+        SymbolProduct::Spot => {
+            let ledger_name = select_ledger_service_name(catalog, shard, ledger_service)?;
+            let (namespace, api_port) = {
+                let service = catalog
+                    .ledger_services
+                    .get(&ledger_name)
+                    .expect("selected ledger service");
+                (
+                    service_namespace(catalog, shard, &service.namespace),
+                    service.spec.api_port,
+                )
+            };
+            let target = {
+                let service = catalog
+                    .ledger_services
+                    .get_mut(&ledger_name)
+                    .expect("selected ledger service");
+                let target = next_target_id(service.spec.targets.iter().map(|t| t.target))?;
+                service.spec.targets.push(LedgerTarget {
+                    target,
+                    engine_addr: format!(
+                        "{}-leader.{}.svc.cluster.local:{}",
+                        dns_label(shard.workload_name()),
+                        shard.namespace,
+                        http_port
+                    ),
+                    engine_id: 0,
+                    start_at_tail: true,
+                });
+                target
+            };
+            let ledger_addr = format!(
+                "{}.{}.svc.cluster.local:{}",
+                dns_label(&ledger_name),
+                namespace,
+                api_port
+            );
+            let order_names = select_order_systems(catalog, shard, order_systems)?;
+            for name in &order_names {
+                let system = catalog
+                    .order_systems
+                    .get_mut(name)
+                    .expect("selected order system");
+                system.spec.targets.push(OrderSystemTarget {
+                    symbol: symbol.name.clone(),
+                    label: label.clone(),
+                    product: OrderSystemProduct::Spot,
+                    ledger_addr: Some(ledger_addr.clone()),
+                    ledger_target: Some(target),
+                    ..Default::default()
+                });
+            }
+            Ok(ProductBinding {
+                product: Some(product),
+                ledger_service: Some(ledger_name),
+                ledger_target: Some(target),
+                order_systems: order_names,
+                ..Default::default()
+            })
+        }
+        SymbolProduct::Perpetual => {
+            let perp_name = select_perp_ledger_service_name(catalog, shard, perp_ledger_service)?;
+            let (namespace, api_port, target, instrument, mut market) = {
+                let service = catalog
+                    .perp_ledger_services
+                    .get(&perp_name)
+                    .expect("selected perp ledger service");
+                let target = next_target_id(service.spec.markets.iter().map(|m| m.target))?;
+                let max_instrument = service
+                    .spec
+                    .markets
+                    .iter()
+                    .map(|m| m.instrument)
+                    .max()
+                    .unwrap_or(0);
+                let instrument = max_instrument
+                    .checked_add(1)
+                    .filter(|id| *id != 0)
+                    .ok_or_else(|| {
+                        ApiError::conflict(
+                            "instrument_id_exhausted",
+                            "perp instrument id space is exhausted",
+                        )
+                    })?;
+                let market = service.spec.markets.first().cloned().unwrap_or_default();
+                (
+                    service_namespace(catalog, shard, &service.namespace),
+                    service.spec.api_port,
+                    target,
+                    instrument,
+                    market,
+                )
+            };
+            market.symbol = symbol.name.clone();
+            market.target = target;
+            market.instrument = instrument;
+            market.engine_id = None;
+            let mark_url = perp_mark_service_url(&perp_name, &namespace, target);
+            let nats_prefix = catalog
+                .perp_ledger_services
+                .get(&perp_name)
+                .expect("selected perp ledger service")
+                .spec
+                .mark_nats_prefix(&shard.spec.cell, &perp_name);
+            let nats_subject = perp_mark_nats_subject(&nats_prefix, instrument);
+            catalog
+                .perp_ledger_services
+                .get_mut(&perp_name)
+                .expect("selected perp ledger service")
+                .spec
+                .markets
+                .push(market);
+            for service in catalog.market_data_services.values_mut() {
+                if service.spec.cell != shard.spec.cell || service.spec.paused {
+                    continue;
+                }
+                if service
+                    .spec
+                    .mark_sources
+                    .iter()
+                    .any(|source| source.symbol == symbol.name)
+                {
+                    return Err(ApiError::conflict(
+                        "mark_source_exists",
+                        format!(
+                            "market-data service {} already has a mark source for {}",
+                            service.name, symbol.name
+                        ),
+                    ));
+                }
+                service.spec.mark_sources.push(MarketDataMarkSource {
+                    symbol: symbol.name.clone(),
+                    instrument,
+                    url: mark_url.clone(),
+                    nats_subject: (service.spec.transport.mode == MarketDataTransportMode::Nats)
+                        .then(|| nats_subject.clone()),
+                    poll_ms: 1000,
+                });
+            }
+            let perp_ledger_addr = format!(
+                "{}.{}.svc.cluster.local:{}",
+                dns_label(&perp_name),
+                namespace,
+                api_port
+            );
+            let order_names = select_order_systems(catalog, shard, order_systems)?;
+            for name in &order_names {
+                let system = catalog
+                    .order_systems
+                    .get_mut(name)
+                    .expect("selected order system");
+                system.spec.targets.push(OrderSystemTarget {
+                    symbol: symbol.name.clone(),
+                    label: format!("{label} Perp"),
+                    product: OrderSystemProduct::Perpetual,
+                    perp_ledger_addr: Some(perp_ledger_addr.clone()),
+                    perp_instrument: Some(instrument),
+                    perp_target: Some(target),
+                    perp_mark_addr: Some(mark_url.clone()),
+                    ..Default::default()
+                });
+            }
+            Ok(ProductBinding {
+                product: Some(product),
+                perp_ledger_service: Some(perp_name),
+                perp_target: Some(target),
+                perp_instrument: Some(instrument),
+                order_systems: order_names,
+                ..Default::default()
+            })
+        }
+    }
+}
+
 /// Place a new symbol in an explicit or automatically selected shard.
 pub fn place_symbol(
     catalog: &mut Catalog,
     request: CreateSymbolRequest,
 ) -> Result<PlacementResult, ApiError> {
-    let mut symbol = request.symbol;
+    let CreateSymbolRequest {
+        mut symbol,
+        shard: requested_shard,
+        cell: requested_cell,
+        allow_restart,
+        product,
+        ledger_service,
+        perp_ledger_service,
+        order_systems,
+    } = request;
     if symbol.name.trim().is_empty() || dns_label(&symbol.name) != symbol.name {
         return Err(ApiError::bad_request(
             "symbol_name",
@@ -681,9 +1160,9 @@ pub fn place_symbol(
 
     let shard = select_shard(
         catalog,
-        request.shard.as_deref(),
-        request.cell.as_deref(),
-        request.allow_restart,
+        requested_shard.as_deref(),
+        requested_cell.as_deref(),
+        allow_restart,
     )?
     .clone();
     let slot = allocate_slot(catalog, &shard)?;
@@ -768,18 +1247,47 @@ pub fn place_symbol(
         }
     }
 
+    let binding = bind_symbol_product(
+        &mut candidate,
+        &shard,
+        &symbol,
+        http_port,
+        &ProductOnboarding {
+            product,
+            ledger_service: ledger_service.as_deref(),
+            perp_ledger_service: perp_ledger_service.as_deref(),
+            order_systems: order_systems.as_deref(),
+        },
+    )?;
+
     let report = validate_catalog(&candidate);
     if !report.is_ok() {
         return Err(ApiError::unprocessable(report));
     }
 
     *catalog = candidate;
+    let binding_summary = match binding.product {
+        None => String::new(),
+        Some(SymbolProduct::Spot) => format!(
+            "; product=spot ledgerService={} ledgerTarget={} orderSystems={:?}",
+            binding.ledger_service.as_deref().unwrap_or(""),
+            binding.ledger_target.unwrap_or(0),
+            binding.order_systems
+        ),
+        Some(SymbolProduct::Perpetual) => format!(
+            "; product=perpetual perpLedgerService={} perpTarget={} perpInstrument={} orderSystems={:?}",
+            binding.perp_ledger_service.as_deref().unwrap_or(""),
+            binding.perp_target.unwrap_or(0),
+            binding.perp_instrument.unwrap_or(0),
+            binding.order_systems
+        ),
+    };
     catalog.audit(
         "api",
         "create-symbol",
         &symbol.name,
         format!(
-            "placed on shard {} slot {} (http {} / raft {}); market-data services: {}",
+            "placed on shard {} slot {} (http {} / raft {}); market-data services: {}{binding_summary}",
             shard.name,
             slot,
             http_port,
@@ -798,6 +1306,13 @@ pub fn place_symbol(
         symbol,
         deployment,
         route,
+        product: binding.product,
+        ledger_service: binding.ledger_service,
+        ledger_target: binding.ledger_target,
+        perp_ledger_service: binding.perp_ledger_service,
+        perp_target: binding.perp_target,
+        perp_instrument: binding.perp_instrument,
+        order_systems: binding.order_systems,
     })
 }
 
@@ -1908,6 +2423,10 @@ mod tests {
             shard: shard.map(str::to_string),
             cell: cell.map(str::to_string),
             allow_restart: false,
+            product: None,
+            ledger_service: None,
+            perp_ledger_service: None,
+            order_systems: None,
         }
     }
 
@@ -1927,6 +2446,272 @@ mod tests {
                 .iter()
                 .any(|entry| entry.action == "create-shard" && entry.target == "fx-eu-03")
         );
+    }
+
+    fn product_catalog() -> Catalog {
+        let mut catalog = demo_catalog();
+        for (name, port) in [("me-solusdt", 21501_u16), ("me-ethperp", 21601)] {
+            let mut shard = catalog.shards["me-btcusdt"].clone();
+            shard.name = name.to_string();
+            shard.spec.network.http_base_port = port;
+            shard.status = Default::default();
+            catalog.shards.insert(name.to_string(), shard);
+        }
+        let ledger: crate::model::LedgerService = serde_json::from_value(serde_json::json!({
+            "name": "ledger-ha",
+            "namespace": "match-eu-1",
+            "spec": {
+                "cell": "eu-1",
+                "image": "matchengine-ledger:test",
+                "replicas": 3,
+                "apiPort": 7100,
+                "storage": { "className": "local-path", "size": "1Gi" },
+                "targets": [{
+                    "target": 1,
+                    "engineAddr": "me-btcusdt-leader.match-eu-1.svc.cluster.local:21001",
+                    "engineId": 0
+                }]
+            }
+        }))
+        .unwrap();
+        catalog.ledger_services.insert(ledger.name.clone(), ledger);
+        let perp: crate::model::PerpLedgerService = serde_json::from_value(serde_json::json!({
+            "name": "perp-multi",
+            "namespace": "match-eu-1",
+            "spec": {
+                "cell": "eu-1",
+                "image": "matchengine-perp-ledger:test",
+                "replicas": 3,
+                "apiPort": 7200,
+                "storage": { "className": "local-path", "size": "1Gi" },
+                "spotLedger": "ledger-ha",
+                "markNatsSubjectPrefix": "md.eu-1.perp",
+                "markets": [{
+                    "symbol": "btcusdt",
+                    "target": 1,
+                    "instrument": 1,
+                    "mark": { "venues": ["binance", "bybit", "gate"] }
+                }],
+                "workers": {
+                    "mark": true,
+                    "funding": true,
+                    "liquidator": true,
+                    "resources": {
+                        "requests": { "cpu": "10m", "memory": "16Mi" },
+                        "limits": { "cpu": "250m", "memory": "128Mi" }
+                    }
+                },
+                "resources": {
+                    "requests": { "cpu": "100m", "memory": "128Mi" },
+                    "limits": { "cpu": "500m", "memory": "512Mi" }
+                }
+            }
+        }))
+        .unwrap();
+        catalog.perp_ledger_services.insert(perp.name.clone(), perp);
+        let market_data = MarketDataService {
+            name: "fx-marketdata".to_string(),
+            namespace: "match-eu-1".to_string(),
+            spec: MarketDataServiceSpec {
+                history: None,
+                mark_sources: Vec::new(),
+                options_mark: None,
+                discovery: Default::default(),
+                cell: "eu-1".to_string(),
+                symbols: Vec::new(),
+                feed_groups: vec![MarketDataFeedGroup {
+                    name: "btcusdt".to_string(),
+                    symbols: vec!["btcusdt".to_string()],
+                    stream_base: 2001,
+                    channel: None,
+                }],
+                image: "matchengine-marketdata:test".to_string(),
+                release: Default::default(),
+                replicas: 1,
+                transport: MarketDataTransport {
+                    mode: MarketDataTransportMode::Nats,
+                    nats_url: Some("nats://nats.match-eu-1.svc.cluster.local:4222".to_string()),
+                    ..MarketDataTransport::default()
+                },
+                websocket: crate::model::MarketDataWebSocket {
+                    port: 8081,
+                    ..Default::default()
+                },
+                autoscaling: Default::default(),
+                resources: None,
+                paused: false,
+            },
+            status: Default::default(),
+        };
+        catalog
+            .market_data_services
+            .insert(market_data.name.clone(), market_data);
+        let desk: crate::model::OrderSystem = serde_json::from_value(serde_json::json!({
+            "name": "desk",
+            "namespace": "match-eu-1",
+            "spec": {
+                "cell": "eu-1",
+                "image": "matchengine-order-system:test",
+                "port": 24300,
+                "replicas": 1,
+                "shards": [{ "name": "users-0", "userIdMin": 0, "userIdMax": 999 }],
+                "targets": [{
+                    "product": "spot",
+                    "label": "BTC/USDT",
+                    "symbol": "btcusdt",
+                    "ledgerAddr": "ledger-ha.match-eu-1.svc.cluster.local:7100",
+                    "ledgerTarget": 1
+                }]
+            }
+        }))
+        .unwrap();
+        catalog.order_systems.insert(desk.name.clone(), desk);
+        assert!(
+            validate_catalog(&catalog).is_ok(),
+            "{:?}",
+            validate_catalog(&catalog)
+        );
+        catalog
+    }
+
+    #[test]
+    fn place_symbol_product_spot_binds_feed_ledger_and_order_target() {
+        let mut catalog = product_catalog();
+        let mut request = request("solusdt", 90, Some("me-solusdt"), None);
+        request.product = Some(SymbolProduct::Spot);
+        let placement = place_symbol(&mut catalog, request).unwrap();
+        assert_eq!(placement.product, Some(SymbolProduct::Spot));
+        assert_eq!(placement.ledger_service.as_deref(), Some("ledger-ha"));
+        assert_eq!(placement.ledger_target, Some(2));
+        assert_eq!(placement.order_systems, vec!["desk".to_string()]);
+
+        let ledger = &catalog.ledger_services["ledger-ha"];
+        let target = ledger.spec.targets.last().unwrap();
+        assert_eq!(target.target, 2);
+        assert_eq!(
+            target.engine_addr,
+            "me-solusdt-leader.match-eu-1.svc.cluster.local:21501"
+        );
+        let desk = &catalog.order_systems["desk"];
+        let target = desk
+            .spec
+            .targets
+            .iter()
+            .find(|target| target.symbol == "solusdt")
+            .expect("spot order target");
+        assert_eq!(target.product, OrderSystemProduct::Spot);
+        assert_eq!(
+            target.ledger_addr.as_deref(),
+            Some("ledger-ha.match-eu-1.svc.cluster.local:7100")
+        );
+        assert_eq!(target.ledger_target, Some(2));
+        let market_data = &catalog.market_data_services["fx-marketdata"];
+        assert!(
+            market_data
+                .spec
+                .symbol_names()
+                .iter()
+                .any(|name| name == "solusdt")
+        );
+        let rendered = crate::render::render_ledger_service(&catalog, "ledger-ha", None).unwrap();
+        assert!(rendered.iter().any(|object| {
+            object["kind"] == "Deployment"
+                && object["metadata"]["name"] == "ledger-ha-ingestor-2"
+                && object["spec"]["template"]["spec"]["containers"][0]["args"]
+                    .to_string()
+                    .contains("me-solusdt-leader")
+        }));
+    }
+
+    #[test]
+    fn place_symbol_product_perpetual_renders_mark_funding_and_liquidator() {
+        let mut catalog = product_catalog();
+        let mut eth = symbol("ethusdt-perp", 91);
+        eth.spec.base = AssetId {
+            code: "ETH".to_string(),
+            class: AssetClass::Crypto,
+            decimals: 8,
+        };
+        eth.spec.quote = AssetId {
+            code: "USDT".to_string(),
+            class: AssetClass::Stablecoin,
+            decimals: 6,
+        };
+        let mut request = request("ethusdt-perp", 91, Some("me-ethperp"), None);
+        request.symbol = eth;
+        request.product = Some(SymbolProduct::Perpetual);
+        let placement = place_symbol(&mut catalog, request).unwrap();
+        assert_eq!(placement.product, Some(SymbolProduct::Perpetual));
+        assert_eq!(placement.perp_ledger_service.as_deref(), Some("perp-multi"));
+        assert_eq!(placement.perp_target, Some(2));
+        assert_eq!(placement.perp_instrument, Some(2));
+
+        let perp = &catalog.perp_ledger_services["perp-multi"];
+        assert_eq!(perp.spec.markets.len(), 2);
+        let market = &perp.spec.markets[1];
+        assert_eq!(market.symbol, "ethusdt-perp");
+        assert_eq!((market.target, market.instrument), (2, 2));
+        let mark_url = "http://perp-multi-mark-2.match-eu-1.svc.cluster.local:7300";
+        let market_data = &catalog.market_data_services["fx-marketdata"];
+        let mark = market_data
+            .spec
+            .mark_sources
+            .iter()
+            .find(|source| source.symbol == "ethusdt-perp")
+            .expect("mark source");
+        assert_eq!(mark.instrument, 2);
+        assert_eq!(mark.url, mark_url);
+        assert_eq!(mark.nats_subject.as_deref(), Some("md.eu-1.perp.mark.2"));
+        let desk = &catalog.order_systems["desk"];
+        let target = desk
+            .spec
+            .targets
+            .iter()
+            .find(|target| target.symbol == "ethusdt-perp")
+            .expect("perp order target");
+        assert_eq!(target.product, OrderSystemProduct::Perpetual);
+        assert_eq!(target.perp_target, Some(2));
+        assert_eq!(target.perp_instrument, Some(2));
+        assert_eq!(target.perp_mark_addr.as_deref(), Some(mark_url));
+
+        let objects =
+            crate::render::render_perp_ledger_service(&catalog, "perp-multi", None).unwrap();
+        let mark_deployment = objects
+            .iter()
+            .find(|object| {
+                object["kind"] == "Deployment" && object["metadata"]["name"] == "perp-multi-mark-2"
+            })
+            .expect("operator-rendered mark Deployment");
+        let args: Vec<&str> = mark_deployment["spec"]["template"]["spec"]["containers"][0]["args"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|arg| arg.as_str().unwrap())
+            .collect();
+        for expected in ["ETHUSDT", "ETH_USDT", "binance,bybit,gate", "md.eu-1.perp"] {
+            assert!(args.contains(&expected), "{args:?}");
+        }
+        for role in ["funding", "liquidator"] {
+            let name = crate::model::perp_worker_name("perp-multi", role, 2);
+            assert!(
+                objects.iter().any(|object| {
+                    object["kind"] == "Deployment" && object["metadata"]["name"] == name
+                }),
+                "missing {name}"
+            );
+        }
+        assert!(objects.iter().any(|object| {
+            object["kind"] == "Service" && object["metadata"]["name"] == "perp-multi-mark-2"
+        }));
+    }
+
+    #[test]
+    fn product_placement_requires_a_dedicated_shard() {
+        let mut catalog = product_catalog();
+        let mut request = request("usdjpy", 92, Some("fx-eu-02"), None);
+        request.product = Some(SymbolProduct::Spot);
+        let error = place_symbol(&mut catalog, request).unwrap_err();
+        assert_eq!(error.code, "product_requires_dedicated_shard");
     }
 
     #[test]

@@ -1018,6 +1018,84 @@ fn validate_perp_ledger_services(catalog: &Catalog, report: &mut Report) {
                     format!("symbol {} has symbolId 0", market.symbol),
                 );
             }
+            let venues: Vec<&str> = if market.mark.venues.is_empty() {
+                vec!["binance", "bybit", "gate"]
+            } else {
+                market.mark.venues.iter().map(String::as_str).collect()
+            };
+            if venues
+                .iter()
+                .any(|venue| !matches!(*venue, "binance" | "okx" | "bybit" | "gate" | "gateio"))
+            {
+                report.error(
+                    "perp_ledger_service_mark_venues",
+                    object,
+                    format!(
+                        "market {} mark venues must use binance, okx, bybit or gate",
+                        market.symbol
+                    ),
+                );
+            }
+            if venues.len() > 1 {
+                let mut unique = venues.clone();
+                unique.sort_unstable();
+                unique.dedup();
+                if unique.len() != venues.len() {
+                    report.error(
+                        "perp_ledger_service_mark_venues",
+                        object,
+                        format!("market {} lists a duplicate mark venue", market.symbol),
+                    );
+                }
+            }
+            let min_sources = market.mark.min_sources.unwrap_or(2);
+            if min_sources == 0 || min_sources > venues.len() {
+                report.error(
+                    "perp_ledger_service_mark_sources",
+                    object,
+                    format!(
+                        "market {} minSources must be between 1 and the declared venue count {}",
+                        market.symbol,
+                        venues.len()
+                    ),
+                );
+            }
+            for (field, value) in [
+                ("binanceSymbol", market.mark.binance_symbol.as_str()),
+                ("bybitSymbol", market.mark.bybit_symbol.as_str()),
+                ("gateContract", market.mark.gate_contract.as_str()),
+            ] {
+                if value.chars().any(char::is_whitespace) {
+                    report.error(
+                        "perp_ledger_service_mark_symbol",
+                        object,
+                        format!(
+                            "market {} {field} must not contain whitespace",
+                            market.symbol
+                        ),
+                    );
+                }
+            }
+            let proxy = market.mark.proxy.trim();
+            if !proxy.is_empty() && !proxy.starts_with("http://") && !proxy.starts_with("https://")
+            {
+                report.error(
+                    "perp_ledger_service_mark_proxy",
+                    object,
+                    format!("market {} mark proxy must be an http(s) URL", market.symbol),
+                );
+            }
+        }
+        if !service.spec.mark_nats_subject_prefix.trim().is_empty()
+            && let Err(error) = crate::render::validate_mark_nats_subject(
+                service.spec.mark_nats_subject_prefix.trim(),
+            )
+        {
+            report.error(
+                "perp_ledger_service_mark_prefix",
+                object,
+                format!("spec.markNatsSubjectPrefix: {error}"),
+            );
         }
         if service.spec.workers.page_limit == 0 || service.spec.workers.page_limit > 128 {
             report.error(

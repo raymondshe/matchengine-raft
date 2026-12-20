@@ -206,7 +206,7 @@ warm_market_data() {
   pid=$!
   sleep 1
   local -a topics
-  topics=("gbpusd@depth5@100ms" "btcusdt-perp@depth5@100ms")
+  topics=("gbpusd@depth5@100ms" "ethusdt@depth5@100ms" "solusdt@depth5@100ms" "btcusdt-perp@depth5@100ms" "ethusdt-perp@depth5@100ms")
   for strike in 600 610 620 630 640 650 660 670 680 690; do
     topics+=("qqq-${strike}c@depth5@100ms" "qqq-${strike}p@depth5@100ms")
   done
@@ -359,12 +359,11 @@ up() {
   wait_rollout deployment quickstart-operator
   wait_statefulset nats
   wait_rollout deployment tdengine
-  for name in quick-spot quick-perp quick-options \
+  for name in quick-spot quick-spot-eth quick-spot-sol quick-perp quick-perp-eth quick-options \
     quick-spot-ledger quick-perp-ledger quick-options-ledger; do
     wait_statefulset "$name"
   done
-  for name in quickstart-marketdata quick-orders quick-terminal quick-options-pricer quick-perp-mark \
-    quick-perp-funding quick-perp-liquidator; do
+  for name in quickstart-marketdata quick-orders quick-terminal quick-options-pricer; do
     wait_rollout deployment "$name"
   done
   warm_market_data
@@ -391,7 +390,8 @@ quickstart is ready.
   Control plane  http://127.0.0.1:$CONSOLE_PORT/
   Order BFF      http://127.0.0.1:$ORDERS_PORT/  (demo UI: http://127.0.0.1:$ORDERS_PORT/demo/)
 
-Demo users 0-9 have 1,000,000 USD, GBP and USDT on the spot ledger. Use the
+Demo users 0-9 have 1,000,000 USD, GBP and USDT plus 1,000 ETH on the spot
+ledger. Use the
 terminal Wallet page to bridge USDT to the perpetual ledger and USD to the
 options ledger. The option chain has 10 calls and 10 puts at strikes 600-690.
 

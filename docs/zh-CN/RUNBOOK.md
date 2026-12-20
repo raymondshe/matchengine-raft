@@ -582,7 +582,7 @@ subject，保留 HTTP `url` 作为回退。只读全局服务随后会从该 sub
   markSources:
     - symbol: btcusdt-perp
       instrument: 1
-      url: http://perp-btcusdt-mark.match-eu-1.svc.cluster.local:7300
+      url: http://perp-btcusdt-mark-1.match-eu-1.svc.cluster.local:7300
       natsSubject: md.eu-1.perp.mark.1
       pollMs: 1000
 ```

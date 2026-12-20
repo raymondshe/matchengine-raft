@@ -86,7 +86,7 @@ The control plane now owns the perp market through the `PerpLedgerService`
 CRD. Apply [`k8s_control_plane/deploy/perp-btcusdt.yaml`](../../k8s_control_plane/deploy/perp-btcusdt.yaml)
 to create a dedicated BTC/USDT perp engine shard (`me-perp-btcusdt`), the
 perp-ledger StatefulSet, the instrument bootstrap ConfigMap, the
-dispatcher/ingestor/bridge workers, the `perp-btcusdt-mark` service, a NATS-fed market-data service, a dedicated
+dispatcher/ingestor/bridge workers, the operator-rendered `perp-btcusdt-mark-1` service (plus funding/liquidator workers), a NATS-fed market-data service, a dedicated
 the shared `orders` BFF and shared terminal carry the perp target. The manager API is:
 
 ```text
@@ -137,7 +137,7 @@ The namespace-scoped lab endpoints are:
 | Perp market data (HTTP) | `http://ws-perp-btcusdt.match-eu-1.example/` |
 | Perp market data (WebSocket) | `ws://ws-perp-btcusdt.match-eu-1.example/ws` |
 | Perp ledger API (in-cluster) | `perp-btcusdt.match-eu-1.svc.cluster.local:7200` |
-| Index/mark API (in-cluster) | `perp-btcusdt-mark.match-eu-1.svc.cluster.local:7300` |
+| Index/mark API (in-cluster) | `perp-btcusdt-mark-1.match-eu-1.svc.cluster.local:7300` |
 
 The shared terminal serves both products: use the **Spots** and **Perpetuals**
 tabs to move between the spot and perp books; the market menu is filtered to

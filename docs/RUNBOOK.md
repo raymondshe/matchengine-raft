@@ -617,7 +617,7 @@ service (`readOnly: false`) records the durable `price_ticks` rows:
   markSources:
     - symbol: btcusdt-perp
       instrument: 1
-      url: http://perp-btcusdt-mark.match-eu-1.svc.cluster.local:7300
+      url: http://perp-btcusdt-mark-1.match-eu-1.svc.cluster.local:7300
       natsSubject: md.eu-1.perp.mark.1
       pollMs: 1000
 ```
@@ -1406,6 +1406,14 @@ placement. A newly added symbol has no leader or ready replica until every pod c
 container, so the operator exempts it from the Ready/quorum gate during that add roll and
 bootstraps the group once all replicas are healthy. A crash-looping new container still stops the
 roll; check its logs and the shard's `Progressing` condition before retrying.
+
+For a complete product deployment, add `"product": "spot"` or `"product": "perpetual"` to the
+request. The symbol must be placed on a dedicated single-symbol shard. The manager then binds the
+cell's non-paused market-data service feed (and, for perpetuals, the mark source), appends a spot
+`LedgerService` target or a `PerpLedgerService` market, and adds the corresponding `OrderSystem`
+target. Optional selectors are `ledgerService`, `perpLedgerService` and `orderSystems` (default:
+every non-paused `OrderSystem` in the cell). The operator materializes the engine and, for each
+perpetual market, its mark/index Service, funding and liquidator workers.
 
 ### Stop and start an engine
 

@@ -103,10 +103,16 @@ renders:
 - a `bootstrap` ConfigMap mounted at `/etc/perp/instruments.json`, which the
   elected leader applies idempotently;
 - optional `perp-dispatcher`, `perp-ingestor` and `perp-bridge` Deployments;
-- the standalone perp market manifest also runs `perp-mark`, `perp-funding` and
-  `perp-liquidator` Deployments; the mark service and the risk workers are
-  admitted to the ledger API by the rendered `match-perp-mark`/`match-perp-risk`
-  NetworkPolicy rules.
+- one `<service>-mark-<target>` Deployment/Service (live `perp-mark`),
+  `<service>-funding-<target>` and `<service>-liquidator-<target>` per declared
+  market, with the mark and risk pods admitted to the ledger API by the
+  rendered `match-perp-mark`/`match-perp-risk` NetworkPolicy rules.
+
+The manager's product-aware `POST /api/v1/symbols` (`product: spot|perpetual`)
+binds a new symbol to the cell's market-data feed, ledger target/market,
+mark source and order-system targets in one catalog mutation; the operator
+then renders every runtime workload. Perpetual placement requires a dedicated
+single-symbol shard.
 
 `PerpLedgerClient` is leader-aware: it follows and caches `leader-addr`, falls back across a member
 set and sends the last applied sequence as `min_seq`. The lab runs three voters with `walSync: true`;
@@ -775,7 +781,7 @@ provides search, state filters and paged rows instead of a 150-row table.
 | `POST` | `/api/v1/shards/{name}/plan` | plan for an explicit `observation` (`observationSource: explicit`), `scenario`, or the default live observation, plus `targetImage`/`targetRelease` |
 | `POST` | `/api/v1/shards/{name}/simulate` | patch route/deployment status from a scenario (JSON/memory demo only; CRD mode returns `409 simulate_live_mode` and the GUI hides the button) |
 | `GET` | `/api/v1/symbols` | symbols with their deployment, shard and validation |
-| `POST` | `/api/v1/symbols` | create a symbol; bind it to `shard`, or auto-place in `cell`; `allowRestart` defaults to `false` |
+| `POST` | `/api/v1/symbols` | create a symbol; bind it to `shard`, or auto-place in `cell`; `allowRestart` defaults to `false`; optional `product: spot\|perpetual` binds feed, ledger target/market, mark source and order-system targets (dedicated shard required) |
 | `POST` | `/api/v1/symbols/{symbol}/migrate` | create a shadow deployment in `targetShard` and return the migration plan; the target must be zero-impact unless `allowRestart` |
 | `POST` | `/api/v1/symbols/{symbol}/shutdown` | gracefully stop one engine; mark its deployment/route `Disabled`, retain data and slot; a non-empty containers shard needs `allowRestart` |
 | `POST` | `/api/v1/symbols/{symbol}/start` | re-enable a disabled engine from its retained data/slot; supervisor starts only that child; same `allowRestart` guard |

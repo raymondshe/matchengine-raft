@@ -10794,7 +10794,7 @@ mod tests {
         assert!(kinds.contains(&"StatefulSet"), "{kinds:?}");
         assert_eq!(
             kinds.iter().filter(|kind| **kind == "Deployment").count(),
-            3,
+            6,
             "{kinds:?}"
         );
         let stateful_set = items

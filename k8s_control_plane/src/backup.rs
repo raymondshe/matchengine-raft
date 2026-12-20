@@ -2605,6 +2605,7 @@ mod tests {
                     spot_ledger: "ledger-ha".to_string(),
                     escrow_user: 1,
                     asset: "USDT".to_string(),
+                    mark_nats_subject_prefix: String::new(),
                     wal_sync: true,
                     snapshot_logs: 10_000,
                     snapshot_interval_ms: 0,

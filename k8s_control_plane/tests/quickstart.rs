@@ -267,9 +267,15 @@ fn quickstart_catalog_is_valid_and_renders() {
 
     let labels = catalog.symbol_labels();
     assert_eq!(labels.get("gbpusd"), Some(&"GBP-USD".to_string()));
+    assert_eq!(labels.get("ethusdt"), Some(&"ETH-USDT".to_string()));
+    assert_eq!(labels.get("solusdt"), Some(&"SOL-USDT".to_string()));
     assert_eq!(
         labels.get("btcusdt-perp"),
         Some(&"BTC-USDT-PERP".to_string())
+    );
+    assert_eq!(
+        labels.get("ethusdt-perp"),
+        Some(&"ETH-USDT-PERP".to_string())
     );
     assert_eq!(
         labels.get("qqq-640c"),
@@ -321,7 +327,14 @@ fn quickstart_catalog_is_valid_and_renders() {
     assert_eq!(history.database, "market_bars");
     assert_eq!(history.replica, 1);
 
-    for name in ["quick-spot", "quick-perp", "quick-options-261225"] {
+    for name in [
+        "quick-spot",
+        "quick-spot-eth",
+        "quick-spot-sol",
+        "quick-perp",
+        "quick-perp-eth",
+        "quick-options-261225",
+    ] {
         let objects = render_shard(&catalog, name, &Default::default())
             .unwrap_or_else(|error| panic!("render {name}: {error:?}"));
         assert!(objects.iter().any(|object| object["kind"] == "StatefulSet"));
@@ -375,13 +388,30 @@ fn quickstart_catalog_is_valid_and_renders() {
 #[test]
 fn quickstart_spot_and_perp_registrations_match_the_engine_feed() {
     let catalog = catalog();
-    for (shard, name, product, symbol, prefix) in [
+    for (shard, name, product, symbol, prefix, stream_base) in [
         (
             "quick-spot",
             "spot-gbpusd",
             "spot",
             "gbpusd",
             "md.quickstart.spot",
+            2001,
+        ),
+        (
+            "quick-spot-eth",
+            "spot-ethusdt",
+            "spot",
+            "ethusdt",
+            "md.quickstart.spot-eth",
+            2001,
+        ),
+        (
+            "quick-spot-sol",
+            "spot-solusdt",
+            "spot",
+            "solusdt",
+            "md.quickstart.solusdt",
+            2001,
         ),
         (
             "quick-perp",
@@ -389,6 +419,15 @@ fn quickstart_spot_and_perp_registrations_match_the_engine_feed() {
             "perp",
             "btcusdt-perp",
             "md.quickstart.perp",
+            2001,
+        ),
+        (
+            "quick-perp-eth",
+            "perp-ethusdt-perp",
+            "perp",
+            "ethusdt-perp",
+            "md.quickstart.perp-eth",
+            2001,
         ),
     ] {
         let objects = render_shard(&catalog, shard, &Default::default()).unwrap();
@@ -416,7 +455,7 @@ fn quickstart_spot_and_perp_registrations_match_the_engine_feed() {
         );
         assert_eq!(registration["spec"]["feed"]["transport"], "nats");
         assert_eq!(registration["spec"]["feed"]["subject_prefix"], prefix);
-        assert_eq!(registration["spec"]["feed"]["stream_base"], 2001);
+        assert_eq!(registration["spec"]["feed"]["stream_base"], stream_base);
         assert_eq!(
             registration["spec"]["feed"]["wire_version"],
             catalog
@@ -815,19 +854,68 @@ fn quickstart_option_pricer_uses_the_external_index_feed() {
 
 #[test]
 fn quickstart_perp_mark_uses_external_venues() {
-    let text = include_str!("../deploy/quickstart/platform.yaml");
-    assert!(
-        !text.contains("name: quick-perp-index"),
-        "the simulated perp mark feed should be gone"
-    );
-    assert!(
-        text.contains("--live") && text.contains("binance,bybit,gate"),
-        "perp-mark must read live external venues"
-    );
-    assert!(
-        !text.contains("--source-file") && !text.contains("--mock-index"),
-        "a static or file-backed source would freeze the perpetual mark"
-    );
+    let catalog = catalog();
+    let objects = render_perp_ledger_service(&catalog, "quick-perp-ledger", None)
+        .expect("render perp ledger");
+    let markets = &catalog.perp_ledger_services["quick-perp-ledger"]
+        .spec
+        .markets;
+    assert_eq!(markets.len(), 2);
+    for market in markets {
+        let mark_name = matchengine_k8s_control_plane::model::perp_mark_service_name(
+            "quick-perp-ledger",
+            market.target,
+        );
+        let deployment = objects
+            .iter()
+            .find(|object| {
+                object["kind"] == "Deployment" && object["metadata"]["name"] == mark_name
+            })
+            .unwrap_or_else(|| panic!("missing mark Deployment {mark_name}"));
+        let args: Vec<&str> = deployment["spec"]["template"]["spec"]["containers"][0]["args"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|arg| arg.as_str().unwrap())
+            .collect();
+        assert!(args.contains(&"--live"), "{args:?}");
+        assert!(
+            args.windows(2)
+                .any(|pair| pair == ["--venues", "binance,bybit,gate"]),
+            "{args:?}"
+        );
+        let base = if market.symbol.starts_with("btc") {
+            "BTC"
+        } else {
+            "ETH"
+        };
+        let expected_hint = format!("{base}USDT");
+        assert!(
+            args.windows(2)
+                .any(|pair| pair[0] == "--binance-symbol" && pair[1] == expected_hint),
+            "{args:?}"
+        );
+        assert!(!args.contains(&"--source-file") && !args.contains(&"--mock-index"));
+        assert!(
+            objects.iter().any(|object| {
+                object["kind"] == "Service" && object["metadata"]["name"] == mark_name
+            }),
+            "missing mark Service {mark_name}"
+        );
+        for role in ["funding", "liquidator"] {
+            let name = matchengine_k8s_control_plane::model::perp_worker_name(
+                "quick-perp-ledger",
+                role,
+                market.target,
+            );
+            assert!(
+                objects.iter().any(|object| {
+                    object["kind"] == "Deployment" && object["metadata"]["name"] == name
+                }),
+                "missing {role} Deployment {name}"
+            );
+        }
+    }
 }
 
 #[test]
@@ -957,7 +1045,7 @@ fn live_contract_projection_covers_terms_engine_feed_and_revisions() {
         .into_iter()
         .map(|update| (update.contract.name.clone(), update))
         .collect();
-    assert_eq!(22, contracts.len(), "{:?}", contracts.keys());
+    assert_eq!(25, contracts.len(), "{:?}", contracts.keys());
 
     let option = contracts
         .get("option-qqq-261225-600-c")
@@ -1064,6 +1152,32 @@ fn live_contract_projection_covers_terms_engine_feed_and_revisions() {
     assert!(perp.spec.ledger.is_none());
     assert_eq!(perp.spec.feed.registration, "perp-btcusdt-perp");
     assert_eq!(perp.spec.feed.subject_prefix, "md.quickstart.perp");
+
+    let eth_spot = contracts
+        .get("spot-ethusdt")
+        .expect("spot ethusdt")
+        .contract
+        .clone();
+    assert_eq!(eth_spot.spec.product, LiveProduct::Spot);
+    assert_eq!(eth_spot.spec.terms.base, "ETH");
+    assert_eq!(eth_spot.spec.terms.quote, "USDT");
+    assert_eq!(eth_spot.spec.feed.registration, "spot-ethusdt");
+    assert_eq!(eth_spot.spec.feed.subject_prefix, "md.quickstart.spot-eth");
+    assert_eq!(eth_spot.spec.feed.stream_base, 2001);
+    assert_eq!(eth_spot.status.phase, LiveContractPhase::Trading);
+
+    let eth_perp = contracts
+        .get("perp-ethusdt-perp")
+        .expect("perp ethusdt")
+        .contract
+        .clone();
+    assert_eq!(eth_perp.spec.product, LiveProduct::Perp);
+    assert_eq!(eth_perp.spec.terms.base, "ETH");
+    assert_eq!(eth_perp.spec.terms.quote, "USDT");
+    assert_eq!(eth_perp.spec.feed.registration, "perp-ethusdt-perp");
+    assert_eq!(eth_perp.spec.feed.subject_prefix, "md.quickstart.perp-eth");
+    assert_eq!(eth_perp.spec.feed.stream_base, 2001);
+    assert_eq!(eth_perp.status.phase, LiveContractPhase::Trading);
 
     // An unchanged projection writes nothing.
     let existing: BTreeMap<String, _> = contracts

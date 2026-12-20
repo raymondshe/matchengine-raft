@@ -17,10 +17,10 @@ use crate::model::{
     Cell, DeploymentState, LedgerService, LiveContract, LiveProduct, MarketDataService,
     MarketDataTransportMode, OptionContractBinding, OptionExpiry, OptionLedgerService,
     OptionSeries, OptionUnderlying, OptionWorkerMode, OptionsRiskPolicy, OrderSystem,
-    OrderSystemProduct, PackingMode, PerpLedgerService, Phase, RAFT_PORT_OFFSET, Resources,
-    ShardClass, SymbolDeployment, SymbolShard, TradingSymbol, TradingTerminal,
+    OrderSystemProduct, PERP_MARK_PORT, PackingMode, PerpLedgerService, Phase, RAFT_PORT_OFFSET,
+    Resources, ShardClass, SymbolDeployment, SymbolShard, TradingSymbol, TradingTerminal,
     aeron_channel_endpoint, dns_label, fingerprint, is_multicast_ipv4, option_expiry_phase,
-    port_name,
+    perp_mark_service_name, perp_mark_service_url, perp_worker_name, port_name,
 };
 use crate::store::Catalog;
 use crate::validate::validate_bundle;
@@ -5115,6 +5115,7 @@ struct PerpLedgerCtx<'a> {
     cell: &'a Cell,
     namespace: String,
     spot_addr: String,
+    mark_nats_url: Option<String>,
     markets: Vec<ResolvedPerpMarket>,
 }
 
@@ -5628,6 +5629,329 @@ fn perp_ledger_worker_deployment(
     })
 }
 
+fn perp_risk_selector(app_name: &str, worker_name: &str) -> BTreeMap<String, String> {
+    BTreeMap::from([
+        ("app.kubernetes.io/name".to_string(), app_name.to_string()),
+        (
+            "app.kubernetes.io/instance".to_string(),
+            worker_name.to_string(),
+        ),
+    ])
+}
+
+fn perp_risk_labels(
+    ctx: &PerpLedgerCtx<'_>,
+    app_name: &str,
+    worker_name: &str,
+    role: &str,
+    instrument: u32,
+    target: u64,
+) -> BTreeMap<String, String> {
+    let mut labels = perp_risk_selector(app_name, worker_name);
+    labels.insert(
+        "app.kubernetes.io/managed-by".to_string(),
+        MANAGED_BY.to_string(),
+    );
+    labels.insert(
+        PERP_LEDGER_SERVICE_LABEL.to_string(),
+        ctx.service.name.clone(),
+    );
+    labels.insert("matching.io/cell".to_string(), ctx.cell.name.clone());
+    labels.insert(
+        "matching.io/cluster-id".to_string(),
+        ctx.cell.spec.cluster_id.clone(),
+    );
+    labels.insert("matching.io/perp-role".to_string(), role.to_string());
+    labels.insert("matching.io/instrument".to_string(), instrument.to_string());
+    labels.insert("matching.io/target".to_string(), target.to_string());
+    labels
+}
+
+struct PerpRiskWorker<'a> {
+    app_name: &'a str,
+    worker_name: &'a str,
+    role: &'a str,
+    container_name: &'a str,
+    binary: &'a str,
+    instrument: u32,
+    target: u64,
+    args: Vec<Value>,
+    http_port: Option<u16>,
+}
+
+fn perp_risk_deployment(ctx: &PerpLedgerCtx<'_>, worker: PerpRiskWorker<'_>) -> Value {
+    let PerpRiskWorker {
+        app_name,
+        worker_name,
+        role,
+        container_name,
+        binary,
+        instrument,
+        target,
+        args,
+        http_port,
+    } = worker;
+    let labels = perp_risk_labels(ctx, app_name, worker_name, role, instrument, target);
+    let selector = perp_risk_selector(app_name, worker_name);
+    let resources = perp_ledger_worker_resources(ctx);
+    let mut container = json!({
+        "name": container_name,
+        "image": ctx.service.spec.image,
+        "imagePullPolicy": "IfNotPresent",
+        "command": [format!("/usr/local/bin/{binary}")],
+        "args": args,
+        "env": [{ "name": "RUST_LOG", "value": "warn" }],
+        "resources": {
+            "requests": {
+                "cpu": resources.requests.cpu,
+                "memory": resources.requests.memory,
+            },
+            "limits": {
+                "cpu": resources.limits.cpu,
+                "memory": resources.limits.memory,
+            },
+        },
+        "securityContext": {
+            "allowPrivilegeEscalation": false,
+            "readOnlyRootFilesystem": true,
+            "capabilities": { "drop": ["ALL"] },
+        },
+    });
+    if let Some(port) = http_port {
+        container["ports"] = json!([{ "name": "http", "containerPort": port }]);
+        container["readinessProbe"] = json!({
+            "httpGet": { "path": "/ready", "port": "http" },
+            "initialDelaySeconds": 3,
+            "periodSeconds": 5,
+        });
+        container["livenessProbe"] = json!({
+            "httpGet": { "path": "/health", "port": "http" },
+            "initialDelaySeconds": 5,
+            "periodSeconds": 15,
+        });
+    }
+    json!({
+        "apiVersion": "apps/v1",
+        "kind": "Deployment",
+        "metadata": {
+            "name": worker_name,
+            "namespace": ctx.namespace,
+            "labels": labels_value(&labels),
+        },
+        "spec": {
+            "replicas": 1,
+            "selector": { "matchLabels": labels_value(&selector) },
+            "template": {
+                "metadata": { "labels": labels_value(&labels) },
+                "spec": {
+                    "automountServiceAccountToken": false,
+                    "enableServiceLinks": false,
+                    "securityContext": {
+                        "runAsNonRoot": true,
+                        "runAsUser": 10001,
+                        "runAsGroup": 10001,
+                        "seccompProfile": { "type": "RuntimeDefault" },
+                    },
+                    "containers": [container],
+                },
+            },
+        },
+    })
+}
+
+/// Per-market mark/index, funding and liquidation workers derived from the
+/// declared `PerpLedgerService.spec.markets` list.
+///
+/// The manager only declares markets; the operator owns every runtime
+/// workload a market needs, including the live mark Service that both
+/// `MarketDataService.markSources` and the risk workers address.
+fn perp_ledger_risk_objects(ctx: &PerpLedgerCtx<'_>) -> Vec<Value> {
+    let spec = &ctx.service.spec;
+    if spec.paused || spec.markets.is_empty() {
+        return Vec::new();
+    }
+    let ledger_addr = format!(
+        "{}.{}.svc.cluster.local:{}",
+        ctx.name(),
+        ctx.namespace,
+        ctx.api_port()
+    );
+    let nats_prefix = spec.mark_nats_prefix(&ctx.cell.name, &ctx.service.name);
+    let mut objects = Vec::new();
+    for resolved in &ctx.markets {
+        let market = &resolved.market;
+        let mark = &market.mark;
+        let mark_name = perp_mark_service_name(&ctx.service.name, market.target);
+        let mark_url = perp_mark_service_url(&ctx.service.name, &ctx.namespace, market.target);
+        if spec.workers.mark {
+            let base = resolved.base.to_ascii_uppercase();
+            let quote = resolved.quote.to_ascii_uppercase();
+            let venues = if mark.venues.is_empty() {
+                vec![
+                    "binance".to_string(),
+                    "bybit".to_string(),
+                    "gate".to_string(),
+                ]
+            } else {
+                mark.venues.clone()
+            };
+            let binance_symbol = if mark.binance_symbol.trim().is_empty() {
+                format!("{base}{quote}")
+            } else {
+                mark.binance_symbol.trim().to_string()
+            };
+            let bybit_symbol = if mark.bybit_symbol.trim().is_empty() {
+                format!("{base}{quote}")
+            } else {
+                mark.bybit_symbol.trim().to_string()
+            };
+            let gate_contract = if mark.gate_contract.trim().is_empty() {
+                format!("{base}_{quote}")
+            } else {
+                mark.gate_contract.trim().to_string()
+            };
+            let mut args = vec![
+                json!("--ledger-addr"),
+                json!(ledger_addr),
+                json!("--instrument"),
+                json!(market.instrument.to_string()),
+                json!("--listen"),
+                json!(format!("0.0.0.0:{PERP_MARK_PORT}")),
+                json!("--live"),
+                json!("--venues"),
+                json!(venues.join(",")),
+                json!("--binance-symbol"),
+                json!(binance_symbol),
+                json!("--bybit-symbol"),
+                json!(bybit_symbol),
+                json!("--gate-contract"),
+                json!(gate_contract),
+                json!("--min-sources"),
+                json!(mark.min_sources.unwrap_or(2).to_string()),
+                json!("--checkpoint-ms"),
+                json!("2000"),
+                json!("--risk-ms"),
+                json!("2000"),
+                json!("--trigger"),
+            ];
+            if let Some(url) = &ctx.mark_nats_url {
+                args.push(json!("--nats-url"));
+                args.push(json!(url));
+                args.push(json!("--nats-subject-prefix"));
+                args.push(json!(nats_prefix));
+            }
+            if !mark.proxy.trim().is_empty() {
+                args.push(json!("--proxy"));
+                args.push(json!(mark.proxy.trim()));
+            }
+            objects.push(perp_risk_deployment(
+                ctx,
+                PerpRiskWorker {
+                    app_name: "match-perp-mark",
+                    worker_name: &mark_name,
+                    role: "mark",
+                    container_name: "mark",
+                    binary: "perp-mark",
+                    instrument: market.instrument,
+                    target: market.target,
+                    args,
+                    http_port: Some(PERP_MARK_PORT),
+                },
+            ));
+            let labels = perp_risk_labels(
+                ctx,
+                "match-perp-mark",
+                &mark_name,
+                "mark",
+                market.instrument,
+                market.target,
+            );
+            let selector = perp_risk_selector("match-perp-mark", &mark_name);
+            objects.push(json!({
+                "apiVersion": "v1",
+                "kind": "Service",
+                "metadata": {
+                    "name": mark_name,
+                    "namespace": ctx.namespace,
+                    "labels": labels_value(&labels),
+                },
+                "spec": {
+                    "selector": labels_value(&selector),
+                    "ports": [{
+                        "name": "http",
+                        "port": PERP_MARK_PORT,
+                        "targetPort": "http",
+                    }],
+                },
+            }));
+        }
+        if spec.workers.funding {
+            let funding_name = perp_worker_name(&ctx.service.name, "funding", market.target);
+            let args = vec![
+                json!("--ledger-addr"),
+                json!(ledger_addr),
+                json!("--mark-addr"),
+                json!(mark_url),
+                json!("--instrument"),
+                json!(market.instrument.to_string()),
+                json!("--tick-ms"),
+                json!("1000"),
+                json!("--chunk"),
+                json!("1000"),
+                json!("--rate"),
+                json!("0.0001"),
+                json!("--settle-on-start"),
+            ];
+            objects.push(perp_risk_deployment(
+                ctx,
+                PerpRiskWorker {
+                    app_name: "match-perp-risk",
+                    worker_name: &funding_name,
+                    role: "funding",
+                    container_name: "funding",
+                    binary: "perp-funding",
+                    instrument: market.instrument,
+                    target: market.target,
+                    args,
+                    http_port: None,
+                },
+            ));
+        }
+        if spec.workers.liquidator {
+            let liquidator_name = perp_worker_name(&ctx.service.name, "liquidator", market.target);
+            let args = vec![
+                json!("--ledger-addr"),
+                json!(ledger_addr),
+                json!("--mark-addr"),
+                json!(mark_url),
+                json!("--instrument"),
+                json!(market.instrument.to_string()),
+                json!("--interval-ms"),
+                json!("1000"),
+                json!("--limit"),
+                json!("128"),
+                json!("--budget"),
+                json!("32"),
+            ];
+            objects.push(perp_risk_deployment(
+                ctx,
+                PerpRiskWorker {
+                    app_name: "match-perp-risk",
+                    worker_name: &liquidator_name,
+                    role: "liquidator",
+                    container_name: "liquidator",
+                    binary: "perp-liquidator",
+                    instrument: market.instrument,
+                    target: market.target,
+                    args,
+                    http_port: None,
+                },
+            ));
+        }
+    }
+    objects
+}
+
 fn perp_ledger_worker_objects(ctx: &PerpLedgerCtx<'_>) -> Vec<Value> {
     let spec = &ctx.service.spec;
     if spec.paused || spec.markets.is_empty() {
@@ -5721,6 +6045,7 @@ fn perp_ledger_worker_objects(ctx: &PerpLedgerCtx<'_>) -> Vec<Value> {
             true,
         ));
     }
+    objects.extend(perp_ledger_risk_objects(ctx));
     objects
 }
 
@@ -5989,11 +6314,20 @@ pub fn render_perp_ledger_service(
             qty_step: symbol.spec.base_lot.clone(),
         });
     }
+    let mark_nats_url = catalog
+        .market_data_services
+        .values()
+        .filter(|md| md.spec.cell == service.spec.cell && !md.spec.paused)
+        .filter_map(|md| md.spec.transport.nats_url.as_deref())
+        .map(str::trim)
+        .find(|url| !url.is_empty())
+        .map(str::to_string);
     let ctx = PerpLedgerCtx {
         service,
         cell,
         namespace,
         spot_addr,
+        mark_nats_url,
         markets,
     };
     let mut objects = perp_ledger_services(&ctx);
