@@ -8,10 +8,12 @@
 use std::sync::Arc;
 use std::time::Duration;
 
+use openraft::TryAsRef;
 use openraft::async_runtime::WatchReceiver;
 use openraft::error::ClientWriteError;
 use openraft::error::ForwardToLeader;
 use openraft::error::RaftError;
+use openraft::errors::LinearizableReadError;
 use serde::Deserialize;
 use serde::Serialize;
 use tonic::Request;
@@ -285,7 +287,7 @@ impl MatchEngineApi for MatchEngineApiService {
             .linearizer(&self.app.raft, ReadPath::Events)
             .await
             .map_err(|error| Status::internal(error.to_string()))?;
-        let linearizer = ret.map_err(|error| Status::failed_precondition(error.to_string()))?;
+        let linearizer = ret.map_err(linearizable_read_status)?;
         linearizer
             .await_ready(&self.app.raft)
             .await
@@ -356,17 +358,29 @@ fn map_write_error(
     }
 }
 
+fn linearizable_read_status(error: LinearizableReadError<MatchEngineTypeConfig>) -> Status {
+    let mut status = Status::failed_precondition(error.to_string());
+    if let Some(forward) = error.try_as_ref() {
+        add_forward_metadata(&mut status, forward);
+    }
+    status
+}
+
 fn forward_status(forward: ForwardToLeader<MatchEngineTypeConfig>) -> Status {
     let mut status = Status::failed_precondition("not leader");
+    add_forward_metadata(&mut status, &forward);
+    status
+}
+
+fn add_forward_metadata(status: &mut Status, forward: &ForwardToLeader<MatchEngineTypeConfig>) {
     if let Some(leader_id) = forward.leader_id
         && let Ok(value) = MetadataValue::try_from(leader_id.to_string())
     {
         status.metadata_mut().insert("leader-id", value);
     }
-    if let Some(node) = forward.leader_node
+    if let Some(node) = &forward.leader_node
         && let Ok(value) = MetadataValue::try_from(node.addr.as_str())
     {
         status.metadata_mut().insert("leader-addr", value);
     }
-    status
 }

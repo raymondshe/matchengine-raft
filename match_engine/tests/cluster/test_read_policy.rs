@@ -525,6 +525,33 @@ fn grpc_follower_reads_and_event_streams_anchor_on_the_leader() {
             .into_inner();
         assert!(read.value.contains("100"), "{}", read.value);
 
+        // MatchEngineApi.Events is leader-only, and its follower rejection
+        // carries the redirect metadata clients need to follow a new leader.
+        let events_err = api
+            .events(matchengine_raft::network::grpc::pb::EventsQuery {
+                after_log_index: None,
+                after_ordinal: None,
+                limit: Some(10),
+                wait_ms: None,
+            })
+            .await
+            .unwrap_err();
+        assert_eq!(events_err.code(), tonic::Code::FailedPrecondition);
+        assert_eq!(
+            events_err
+                .metadata()
+                .get("leader-id")
+                .and_then(|value| value.to_str().ok()),
+            Some(leader.to_string().as_str())
+        );
+        assert_eq!(
+            events_err
+                .metadata()
+                .get("leader-addr")
+                .and_then(|value| value.to_str().ok()),
+            Some(addrs[(leader - 1) as usize].as_str())
+        );
+
         // A read member can wait for the write's log index without a leader
         // hop; the local state machine has usually applied it already.
         let read = api

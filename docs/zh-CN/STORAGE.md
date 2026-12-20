@@ -4,7 +4,7 @@
 
 Raft 日志追加写入 `log/NNNNNNNNNN.wal` 分段文件：
 
-- 每条记录格式为 `[len: u32 LE][crc32: u32 LE][postcard 负载]`；启动时逐段扫描，遇到撕裂或校验失败的尾部直接截断，而不是当作有效记录解析。
+- 每条记录格式为 `[len: u32 LE][crc32: u32 LE][postcard 负载]`；启动时逐段扫描，遇到撕裂或校验失败的尾部直接截断，而不是当作有效记录解析，同时拒绝日志索引空洞（openraft 要求日志无空洞）。
 - `append()` 把 openraft 批次编码为按字节有界的多个 chunk（`StorageConfig::max_wal_append_bytes`，默认 8 MiB）并在一次磁盘锁内写入、共用一次 fsync；条目本身不会被拆分，单个超大条目会单独写入。某个 chunk 写入或 fsync 失败时，活跃分段回滚到批次开始位置，并删除该失败批次新建的分段，恢复不会看到半个批次。`0` 表示禁用切分。fsync 由 `RAFT_WAL_FSYNC_MS` 控制：未设置 = 不 fsync（默认），`0` = 每次追加 fsync，`N > 0` = 每 N ms 周期 fsync。
 - 读取使用 `pread`（`read_at`）和缓存的文件句柄，复制任务可以在追加进行时并发读取，磁盘 IO 期间不持有全局锁。
 - 所有阻塞 IO 都放在 `spawn_blocking` 中执行，异步运行时只负责编解码。
@@ -31,8 +31,8 @@ OpenRaft 只按条目数限制批次（`max_payload_entries = 300`），不按�
 
 - 未设置：不 fsync（默认）。
 - `0`：每次追加批次 fsync。
-- `N > 0`：Tokio `wal-fsync` 任务每 N ms fsync 活跃分段；阻塞的 `sync_data` 在
-  `spawn_blocking` 上执行。
+- `N > 0`：Tokio `wal-fsync` 任务每 N ms fsync 活跃分段；它在短锁内克隆活跃文件句柄，再在
+  `spawn_blocking` 上对克隆句柄执行 `sync_data`，因此追加不会在 fsync 期间等待磁盘锁。
 
 只有每次追加 fsync 完全满足 `RaftLogStorage::append` 的持久性契约。不 fsync 或周期 fsync 时，
 崩溃可能丢失自上次 fsync 以来的已确认写入（周期模式下最多约 N ms）。
@@ -56,7 +56,8 @@ p99 2.2-3.0ms），不作为生产选择。详见 [`PERFORMANCE.md`](./PERFORMAN
 `/change-membership` 会拒绝更小的集合，`/write`/`/write_batch` 在达到 4 个成员前返回 `503`。
 4 个投票成员使一条已提交日志至少存在于 3 个节点上，单个节点丢失未 fsync 的尾部后仍至少保留 2 份。
 启动 4 个节点后，用包含全部 4 个 `[id, addr]` 的 `/init` 请求初始化；单节点 `[]` 形式会被拒绝。
-演示脚本默认设置 `RAFT_WAL_FSYNC_MS=0`，因此三节点和单节点示例仍然可用。
+演示脚本默认设置 `RAFT_WAL_FSYNC_MS=0`，因此三节点和单节点示例仍然可用。手动 bootstrap、
+扩缩容以及账本的投票规则见 [`VOTER_SIZING.md`](../VOTER_SIZING.md)。
 
 ### 异步 WAL 原型（`async-wal` feature）
 

@@ -32,7 +32,7 @@ IMAGES=(
 # @sha256 pins so scripts/check-pins.py
 # stays green; preload into the local Docker store to avoid BuildKit's ~120 s
 # remote metadata/resolve stalls.
-BASE_RUST="rust:1.93-bookworm@sha256:7c4ae649a84014c467d79319bbf17ce2632ae8b8be123ac2fb2ea5be46823f31"
+BASE_RUST="rust:1.100.1-bookworm@sha256:ee8a3230f0354f37138a93947f3e75893448215e160623e125340aa2da114b1d"
 BASE_NODE="node:22-alpine@sha256:2dcba0c1231f6aeb65339ab6c76a46f4c1e5f697de5a48243abdcbf50edbc498"
 BASE_DEBIAN="debian:bookworm-slim@sha256:e67eeead736ff7bbe258ef088bff683635c561b1fcfefad0806c1df4ab49ce0e"
 BASE_NGINX="ghcr.io/nginxinc/nginx-unprivileged:1.27-alpine@sha256:e234d4f7e346c098f7b22245690372382aded5be988611eb2c53ae62231eece7"

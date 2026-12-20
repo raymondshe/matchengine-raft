@@ -80,6 +80,27 @@
 - WAL 追加不再逐条 clone entry；恢复时顺序扫描 segment；连续日志读取合并为一次 `pread`；快照编码/写盘在状态机锁之外执行，快照 body 通过增量 CRC writer 直接流式写盘。
 - gRPC 服务故障对 `run()` 是致命的：先停止 HTTP、回收后台任务并关闭 Raft，再返回错误；HTTP 请求只记录一次日志。
 
+## 期权账本 10 万/100 万持仓验收（#57）
+
+2026-12-18 在 Apple M4 开发主机（10 核、25 GiB、Rust 1.93.1、release bench profile）上使用
+`options_ledger/benches/positions.rs` 测得：128 个合约，50% 多头 / 50% 空头未平仓，100 万持仓
+fixture 的规范快照为 61.1 MiB，包含 4,000 次下单写入、每种读 10,000 次以及四读者锁竞争。完整
+方法以及 146 合约的实时 BFF 冷缓存 / worker 滚动检查见
+[`options/OPTIONS_LEDGER_ACCEPTANCE.md`](../options/OPTIONS_LEDGER_ACCEPTANCE.md)。
+
+| 检查项 | 10 万持仓 | 100 万持仓 |
+|---|---:|---:|
+| 快照编码 + 写盘 | 26.6 ms · 6.2 MiB | 206.9 ms · 61.1 MiB |
+| 恢复 / 重建 / 校验 | 40.7 ms | 829.2 ms |
+| 状态机快照总计 | 22.8 ms | 213.4 ms |
+| 重叠 apply COW 复制 | 2.59 ms | 88–152 ms |
+| `PlaceOptionIntent` apply p99，无竞争 | 3.8 µs | 3.9 µs |
+| `PlaceOptionIntent` apply p99，四读者竞争 | 42.2 µs | 35.7 µs |
+| apply 锁等待 p99，四读者竞争 | 32 µs | 28 µs |
+| `positions_by_contract(128)` 读 p99 | 5.75 µs | 9.92 µs |
+| `contract_risk` 读 p99 | 125 ns | 125 ns |
+| 全量 128 合约风险扫描 | 25.7 ms | 313.9 ms |
+
 ## 四节点无 fsync 基线（2026-11-07）
 
 `cargo bench --bench cluster_e2e -- --rounds 3` 在 loopback 上启动四个同进程投票节点

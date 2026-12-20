@@ -14,6 +14,8 @@
 use std::collections::BTreeMap;
 use std::collections::HashMap;
 use std::fmt;
+use std::sync::Arc;
+use std::sync::Mutex;
 use std::time::Duration;
 
 use futures::Future;
@@ -30,8 +32,10 @@ use matchengine_raft::network::grpc::pb::match_engine_api_client::MatchEngineApi
 use matchengine_raft::network::raft_addr_from_http;
 use matchengine_raft::order_book::OrderSide;
 use tokio::time::sleep;
+use tonic::Status;
 use tonic::transport::Channel;
 use tonic::transport::Endpoint;
+use tracing::info;
 use tracing::warn;
 
 use crate::client::ClientError;
@@ -46,6 +50,7 @@ use crate::types::PostingRole;
 use crate::types::TargetId;
 
 const RPC_TIMEOUT: Duration = Duration::from_secs(5);
+const ENGINE_CLIENT_ATTEMPTS: usize = 3;
 const UNBOUND_RETRY: Duration = Duration::from_millis(10);
 const UNBOUND_GRACE: Duration = Duration::from_secs(5);
 
@@ -85,25 +90,105 @@ pub struct IngestStats {
     pub halted: bool,
 }
 
+struct EngineEventClient {
+    http_addr: String,
+    client: MatchEngineApiClient<Channel>,
+}
+
+struct EngineEventsState {
+    seed_http_addr: String,
+    current: EngineEventClient,
+}
+
+/// Leader-aware gRPC client for the engine event log.
+///
+/// A long-lived `tonic` channel stays bound to the endpoint it first reached,
+/// even when the Kubernetes leader Service moves or an in-cluster Raft leader
+/// changes. The client therefore follows the `leader-addr` metadata returned
+/// by follower `FailedPrecondition` statuses and rebuilds the channel back to
+/// its configured seed address after transport failures.
 #[derive(Clone)]
 pub struct EngineEvents {
-    client: MatchEngineApiClient<Channel>,
+    state: Arc<Mutex<EngineEventsState>>,
+}
+
+fn engine_event_client(http_addr: &str) -> Result<MatchEngineApiClient<Channel>, IngestError> {
+    let grpc_addr =
+        raft_addr_from_http(http_addr).map_err(|error| IngestError::Config(error.to_string()))?;
+    let endpoint = Endpoint::from_shared(format!("http://{grpc_addr}"))
+        .map_err(|error| IngestError::Config(error.to_string()))?
+        .timeout(RPC_TIMEOUT)
+        .connect_timeout(RPC_TIMEOUT)
+        .tcp_nodelay(true);
+    Ok(MatchEngineApiClient::new(endpoint.connect_lazy())
+        .max_decoding_message_size(MAX_MESSAGE_SIZE)
+        .max_encoding_message_size(MAX_MESSAGE_SIZE))
+}
+
+fn engine_leader_hint(status: &Status) -> (Option<u64>, Option<String>) {
+    let id = status
+        .metadata()
+        .get("leader-id")
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| value.parse().ok());
+    let addr = status
+        .metadata()
+        .get("leader-addr")
+        .and_then(|value| value.to_str().ok())
+        .map(ToOwned::to_owned);
+    (id, addr)
+}
+
+fn is_transport_status(status: &Status) -> bool {
+    matches!(
+        status.code(),
+        tonic::Code::Unavailable
+            | tonic::Code::Cancelled
+            | tonic::Code::Unknown
+            | tonic::Code::DeadlineExceeded
+    )
 }
 
 impl EngineEvents {
     pub fn connect(http_addr: &str) -> Result<Self, IngestError> {
-        let grpc_addr = raft_addr_from_http(http_addr)
-            .map_err(|error| IngestError::Config(error.to_string()))?;
-        let endpoint = Endpoint::from_shared(format!("http://{grpc_addr}"))
-            .map_err(|error| IngestError::Config(error.to_string()))?
-            .timeout(RPC_TIMEOUT)
-            .connect_timeout(RPC_TIMEOUT)
-            .tcp_nodelay(true);
+        let client = engine_event_client(http_addr)?;
         Ok(Self {
-            client: MatchEngineApiClient::new(endpoint.connect_lazy())
-                .max_decoding_message_size(MAX_MESSAGE_SIZE)
-                .max_encoding_message_size(MAX_MESSAGE_SIZE),
+            state: Arc::new(Mutex::new(EngineEventsState {
+                seed_http_addr: http_addr.to_string(),
+                current: EngineEventClient {
+                    http_addr: http_addr.to_string(),
+                    client,
+                },
+            })),
         })
+    }
+
+    fn current_client(&self) -> (String, MatchEngineApiClient<Channel>) {
+        let state = self.state.lock().expect("engine events client lock");
+        (
+            state.current.http_addr.clone(),
+            state.current.client.clone(),
+        )
+    }
+
+    fn set_client(&self, http_addr: &str) -> Result<(), IngestError> {
+        let client = engine_event_client(http_addr)?;
+        let mut state = self.state.lock().expect("engine events client lock");
+        state.current = EngineEventClient {
+            http_addr: http_addr.to_string(),
+            client,
+        };
+        Ok(())
+    }
+
+    fn reset_to_seed(&self) {
+        let seed = {
+            let state = self.state.lock().expect("engine events client lock");
+            state.seed_http_addr.clone()
+        };
+        if let Err(error) = self.set_client(&seed) {
+            warn!(%error, seed = %seed, "could not recreate engine event client");
+        }
     }
 
     pub async fn events(
@@ -112,26 +197,59 @@ impl EngineEvents {
         limit: usize,
         wait_ms: u64,
     ) -> Result<EventsResponse, IngestError> {
-        let mut client = self.client.clone();
-        let response = tokio::time::timeout(
-            RPC_TIMEOUT,
-            client.events(EventsQuery {
-                after_log_index: after.map(|event| event.log_index),
-                after_ordinal: after.map(|event| event.ordinal),
-                limit: Some(limit.clamp(1, 1000) as u32),
-                wait_ms: Some(wait_ms.min(1000) as u32),
-            }),
-        )
-        .await
-        .map_err(|_| IngestError::Engine("engine events timed out".to_string()))?
-        .map_err(|status| IngestError::Engine(status.to_string()))?
-        .into_inner();
-        postcard::from_bytes(&response.payload)
-            .map_err(|error| IngestError::Engine(format!("decode event page: {error}")))
+        let query = EventsQuery {
+            after_log_index: after.map(|event| event.log_index),
+            after_ordinal: after.map(|event| event.ordinal),
+            limit: Some(limit.clamp(1, 1000) as u32),
+            wait_ms: Some(wait_ms.min(1000) as u32),
+        };
+        let mut last_error = None;
+        for _ in 0..ENGINE_CLIENT_ATTEMPTS {
+            let (http_addr, mut client) = self.current_client();
+            let status = match tokio::time::timeout(RPC_TIMEOUT, client.events(query)).await {
+                Err(_) => {
+                    self.reset_to_seed();
+                    return Err(IngestError::Engine("engine events timed out".to_string()));
+                }
+                Ok(Ok(response)) => {
+                    let response = response.into_inner();
+                    return postcard::from_bytes(&response.payload).map_err(|error| {
+                        IngestError::Engine(format!("decode event page: {error}"))
+                    });
+                }
+                Ok(Err(status)) => status,
+            };
+            if status.code() == tonic::Code::FailedPrecondition {
+                let (leader_id, leader_addr) = engine_leader_hint(&status);
+                if let Some(leader_addr) = leader_addr
+                    && leader_addr != http_addr
+                {
+                    self.set_client(&leader_addr)?;
+                    info!(
+                        from = %http_addr,
+                        to = %leader_addr,
+                        leader_id = ?leader_id,
+                        "perp ingestor followed engine leader redirect"
+                    );
+                    last_error = Some(IngestError::Engine(status.to_string()));
+                    continue;
+                }
+                return Err(IngestError::Engine(status.to_string()));
+            }
+            if is_transport_status(&status) {
+                last_error = Some(IngestError::Engine(status.to_string()));
+                self.reset_to_seed();
+                continue;
+            }
+            return Err(IngestError::Engine(status.to_string()));
+        }
+        Err(last_error.unwrap_or_else(|| {
+            IngestError::Engine("engine event client could not follow the leader".to_string())
+        }))
     }
 
     pub async fn status(&self) -> Result<EventsStatus, IngestError> {
-        let mut client = self.client.clone();
+        let (_, mut client) = self.current_client();
         let response = tokio::time::timeout(RPC_TIMEOUT, client.events_status(Empty {}))
             .await
             .map_err(|_| IngestError::Engine("engine event status timed out".to_string()))?
@@ -1263,6 +1381,23 @@ pub async fn verify_instrument(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn engine_leader_hint_reads_redirect_metadata() {
+        let mut status = Status::failed_precondition("not leader");
+        status
+            .metadata_mut()
+            .insert("leader-id", "7".parse().unwrap());
+        status
+            .metadata_mut()
+            .insert("leader-addr", "127.0.0.1:21001".parse().unwrap());
+        assert_eq!(
+            engine_leader_hint(&status),
+            (Some(7), Some("127.0.0.1:21001".to_string()))
+        );
+        assert!(is_transport_status(&Status::unavailable("transport")));
+    }
+
     use crate::types::OrderSide as PerpSide;
 
     fn event(

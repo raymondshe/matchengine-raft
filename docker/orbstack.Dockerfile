@@ -22,7 +22,7 @@
 # ---------------------------------------------------------------------------
 # Rust toolchain + build dependencies (shared by all Rust targets)
 # ---------------------------------------------------------------------------
-FROM rust:1.93-bookworm@sha256:7c4ae649a84014c467d79319bbf17ce2632ae8b8be123ac2fb2ea5be46823f31 AS rust_toolchain
+FROM rust:1.100.1-bookworm@sha256:ee8a3230f0354f37138a93947f3e75893448215e160623e125340aa2da114b1d AS rust_toolchain
 
 RUN apt-get update \
     && apt-get install -y --no-install-recommends \
@@ -76,6 +76,7 @@ COPY perp_ledger/benches ./perp_ledger/benches
 COPY options_ledger/Cargo.toml options_ledger/Cargo.lock options_ledger/build.rs ./options_ledger/
 COPY options_ledger/proto ./options_ledger/proto
 COPY options_ledger/src ./options_ledger/src
+COPY options_ledger/benches ./options_ledger/benches
 
 COPY order_system/Cargo.toml order_system/Cargo.lock ./order_system/
 COPY order_system/src ./order_system/src

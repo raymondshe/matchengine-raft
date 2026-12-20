@@ -1,10 +1,11 @@
 # Ledger user-ID sharding and user-data migration — design
 
-**Status:** revised design proposal, 2026-12-17, after the adversarial review in
-[`LEDGER_USER_SHARDING_DEBATE.md`](./LEDGER_USER_SHARDING_DEBATE.md). No implementation is landed.
-The review verdict is **directionally right, not sign-off ready**: this revision keeps the
-user-range/cell architecture, adds the **sharded but stateless, HPA-scaled order-system BFF** design
-(§3.6, §6.11, §6.12, §7), and records the debate's P0/P1 corrections inline and in §10. The
+**Status:** revised design proposal, 2026-12-19, after the adversarial review in
+[`LEDGER_USER_SHARDING_DEBATE.md`](./LEDGER_USER_SHARDING_DEBATE.md) and the second review in §11.
+No implementation is landed. The review verdict is **directionally right, not sign-off ready**:
+this revision keeps the user-range/cell architecture, adds the **sharded but stateless,
+HPA-scaled order-system BFF** design (§3.6, §6.11, §6.12, §7), records the debate's P0/P1
+corrections inline and in §10, and incorporates the second-review enhancements E1–E14 in §11. The
 in-tree debate ends at R12 with `<!-- PART3 -->`; later debate sections (including its proposed §10
 edits) were not present in the tree and are not cited or invented here. This document extends the
 accepted [`LEDGER_SCALE_DESIGN.md`](./LEDGER_SCALE_DESIGN.md) (`#43`, implementation deferred) with
@@ -118,6 +119,25 @@ current contracts in [`ledger/README.md`](../ledger/README.md),
     (`--order-entry inline`) are forbidden in sharded mode. BFF shard range changes and rollback
     are stateless routing/Deployment changes with no data migration; ledger range migrations keep
     the shadow/fence/activation protocol.
+12. **Reference observations are epoch-and-digest fenced.** Every family-wide reference broadcast
+    (`SetMarkCheckpoint`, `BeginFundingSweep`, `SetRiskCheckpoint`, `SetContractStatus`,
+    `SettleExpiryBatch`, bridge backing) carries a monotonic `reference_epoch` and a canonical
+    payload digest. A shard accepts only the next epoch (or an identical retry), rejects a lower
+    epoch (`StaleReference`) and rejects the same epoch with a different digest
+    (`ReferenceConflict`); the projector/console compares digests across shards. A lease-fenced
+    coordinator is the only writer; a missed broadcast leaves the shard stale and blocks dependent
+    risk, never silently divergent.
+13. **Family backup, shard retirement and shortfall accounting are explicit protocols.** A family
+    backup is taken at a journal barrier (per-shard `(seq, journal_cursor)` recorded and the
+    journal segment retained) so cross-shard fills/transfers are not half-backed-up. An empty shard
+    is decommissioned only after clearing is zero, insurance is swept by receipt-proofed paired
+    transfers, and fee/external/bad-debt balances are reconciled. A shortfall that cannot be
+    collected is booked to an explicit internal `BadDebt`/claim account (negative internal balance
+    allowed), never to a user balance; the projector sums claims globally.
+14. **Public JSON encodes every u64 as a decimal string.** Catalog/API/WS JSON carries user IDs,
+    sequence numbers, epochs and 18-scale amounts as decimal strings (never JavaScript numbers),
+    with contract tests; Rust serde helpers do the conversion. This applies to range bounds,
+    `RouteStamp`, cursors, status URLs and migration manifests.
 
 ---
 
@@ -215,6 +235,10 @@ current contracts in [`ledger/README.md`](../ledger/README.md),
 | I17 | Pending intents become durable in the ledger before the `202` response; retrying the same user/client key on any BFF replica or after a route refresh is idempotent and returns the original intent, never a second one. |
 | I18 | Private streams and listen keys have no ownership lease. In multi-replica/sharded mode listen keys/revocations use the shared NATS JetStream KV store; reconnect to any replica is safe (cursor backfill or `RESYNC`+`SNAPSHOT`, with event-id/seq dedupe). |
 | I19 | Cross-shard history/wallet merges carry per-section route stamps and per-shard barriers; `seq` is never compared across shards, and a cursor from a superseded route fails explicitly rather than mixing epochs. |
+| I20 | Reference state is epoch-and-digest fenced: a shard never accepts a lower `reference_epoch` or a conflicting payload for the current epoch; all shards of a family converge to one digest per epoch or fail closed. |
+| I21 | A family backup records a journal barrier: every shard's `(seq, journal_cursor)` and the journal segment covering the barrier are captured together, and restore replays or refuses to serve an inconsistent family. |
+| I22 | A shard is retired only when it owns no ranges and its internal balances (clearing, insurance, fee, external, bad-debt/claims) are zero or explicitly transferred/assigned; no value is deleted with a retired shard. |
+| I23 | Public JSON never encodes a u64 as a JavaScript number: user IDs, seqs, epochs, cursors and fixed amounts are decimal strings with schema tests. |
 
 ### 2.5 Assumptions
 
@@ -350,15 +374,36 @@ shard. Reserved/pinned users are listed separately and always win over range loo
 }
 ```
 
-The catalog is served by the control plane (and emitted as a watchable ConfigMap/JSON file for
-workers/BFFs, like `targets.json`/`options-targets.json`, with a monotonic `catalogRevision` that
-rejects reverted/stale files). A **single writer** (the control-plane migration controller using
-the API server's resourceVersion/CRD status or the manager's own consensus-backed store) updates
-it; components never compute ownership independently. Bounds are half-open `[fromUser, toUser)`;
-`toUser` may be `2^64`, so catalog JSON encodes 64-bit bounds as decimal strings where JavaScript
-number precision would be lost (the sketch shows the final bound as a string and pinned users are
-listed explicitly; a range lookup treats a pinned user as owned by its pinned shard regardless of
-range coverage, and range entries must not conflict with the reserved block).
+The catalog is served by the control plane. The authoritative transport is a watchable
+`LedgerFamily` CRD/manager API (resourceVersion/monotonic `catalogRevision`, atomic replace,
+reverted revisions rejected); a ConfigMap/JSON file is a small/degraded mirror for demos and
+workers, not the only transport, because Kubernetes ConfigMaps are capped at ~1 MiB and a family
+with many ranges/migrations can exceed that. A **single writer** (the control-plane migration
+controller using the API server's resourceVersion/CRD status or the manager's own
+consensus-backed store) updates it; components never compute ownership independently. Bounds are
+half-open `[fromUser, toUser)`. **All u64 values in catalog/API/WS JSON are decimal strings**
+(user IDs, seqs, epochs, cursors and 18-scale amounts), not only `toUser = 2^64`; the sketch below
+is illustrative and a schema test enforces the string form. A range lookup treats a pinned user as
+owned by its pinned shard regardless of range coverage, and range entries must not conflict with
+the reserved block.
+
+**Catalog availability and fail-closed semantics (E2):** in sharded mode, every consumer (shard,
+worker, router, BFF, edge) persists its last accepted `(catalogRevision, catalog_epoch, digest)`
+and accepts a catalog only if the revision is monotonic, the range partition is complete/disjoint,
+no range overlaps the pinned block, and the digest matches. A lower/reverted revision, malformed
+partition, or digest mismatch is rejected without replacing the last good catalog. A consumer
+starting without a valid catalog within a bounded bootstrap timeout is not-ready and rejects
+user writes; a running consumer whose watch is unavailable keeps serving from its last good
+catalog only while within a bounded staleness lease (marking catalog-stale metrics/alerts) and
+fails closed for writes that cannot be route-validated. The single writer commits catalog
+mutations with `expectedRevision`/CAS and only after the shard acknowledgement; if its catalog
+status write fails after target activation it leaves `CutoverPending` and retries the same
+mutation, never rolls the catalog back. A ConfigMap/JSON mirror is non-authoritative: it is
+accepted only when its revision/digest matches the authority observation, or in documented
+single-replica/dev mode; it is never the sole transport for a production family because the
+~1 MiB ConfigMap cap can truncate many ranges/migrations. A sharding-disabled single-shard
+deployment keeps its built-in `shard_id=0`/`[0,2^64)` configuration and needs no external
+catalog.
 
 A **BFF catalog** (proposed; separate from the family ledger catalogs and owned by the same
 single-writer control plane) maps users to stateless order-system BFF shards (§3.6). It carries
@@ -441,7 +486,10 @@ Rules:
   existing). BFF maps `RangeMigrating` to a retryable `503`/`423` with `Retry-After` and
   `WrongShard`/`StaleEpoch` to an internal refresh/retry (never a user-visible idempotency-consuming
   failure). For user-facing history cursors, a cursor from a superseded route returns a typed
-  `stale_cursor`/`resync_required` response carrying the current route stamp (§6.12).
+  `stale_cursor`/`resync_required` response carrying the current route stamp (§6.12). Reference
+  and journal supervision errors (`StaleReference`, `ReferenceConflict`, `FencedRangePosting`)
+  are distinct from these user-route errors and are handled by the coordinator/operator paths
+  in §6.4 and §8.4.
 - **BFF route resolution:** the edge resolves `user_id → BFF shard` from the BFF catalog and
   forwards to any ready replica of that shard; the BFF pod then resolves each requested product's
   ledger `RouteStamp` from its cached family catalog. The two resolutions are independent: a user's
@@ -454,6 +502,11 @@ Rules:
   idempotent writes with the same client key. In-flight writes rejected by a fence are safe to
   retry on the target; an already-committed write returns its original result or is observable via
   the durable intent/status endpoint.
+- **Catalog staleness fails closed (E2):** a shard, worker, router, BFF or edge that has not
+  validated a fresh catalog within its staleness lease stops accepting new user writes for
+  affected routes (`503`/typed stale-catalog error; reads may continue from last known state) and
+  reports not-ready where the dependency is required. Retries after a catalog reload reuse the
+  same client key; the ledger fence still rejects any stale route stamp.
 
 ### 3.5 Rebalancing, split, merge and planner
 
@@ -599,6 +652,13 @@ user-range key space**:
    global id scheme is added, O23). Multi-user batches group items by owning route and return
    per-item results with no cross-shard atomicity, respecting the shared submit limits (128
    commands / 256 weight; `DEFAULT_ENTRIES_PER_WRITE = 8`).
+8. **BFF-shard affinity is an optimization, not a correctness requirement.** The edge resolves
+   `user_id → BFF shard` to improve locality/capacity isolation, but every BFF replica can serve
+   every user (the ledger route is resolved inside the pod). A deployment without an authenticated
+   edge (#40a) may run BFF shards in **spread mode**: the Service/Ingress load-balances across all
+   BFF shards, each pod serves any user, and per-shard HPA still isolates capacity. Spread mode
+   changes no ledger fence and no BFF state; it only gives up the locality/affinity optimization.
+   The BFF catalog/edge route can be enabled later without a data migration.
 
 ```json
 {
@@ -646,7 +706,11 @@ rendering per shard and adds the edge route + BFF catalog. Exact CRD field names
    instruments (perp), contracts/policies/checkpoints (options), mark/funding state, contract
    statuses, target close-only gates, reference schemas/asset ids and risk parameters. These are
    bootstrapped on a new target from control plane/current source snapshot and kept in sync by
-   broadcast commands with monotonic epochs. They are **read-only for user commands**.
+   broadcast commands with monotonic epochs. Each broadcast carries `(reference_epoch, digest)`; a
+   shard accepts only the next epoch or an identical retry, rejects a lower epoch
+   (`StaleReference`) and same-epoch/different-digest (`ReferenceConflict`), and alerts. The
+   coordinator is lease-fenced; bootstrap validates the same digest. They are **read-only for user
+   commands**.
 3. **Family mutable shared (not replicated as a live balance):** insurance pools and any
    family-wide risk/clearing exposure. Each shard keeps its own balanced sub-ledger; a stateless
    coordinator/rebalancer moves value with idempotent paired postings and completion records.
@@ -654,7 +718,9 @@ rendering per shard and adds the edge route + BFF catalog. Exact CRD field names
 4. **Cross-shard/cross-product references:** engine sequences/bindings, per-shard clearing
    accounts, cross-shard transfer records, completion records, bridge transfer references,
    external refs and router cursors. These are explicitly keyed by shard/generation/event id and
-   reconciled by the router/projector/coordinator.
+   reconciled by the router/projector/coordinator. `PostingReceipt`s are retained on the shard that
+   applied the side (not moved with a user) through the completion/audit retention window; they are
+   read by fill key, not user range.
 
 The current in-memory structures are small enough to inspect; the tables below name the exact
 state fields to classify. New per-user dedupe indexes/keys are a required snapshot change (§7).
@@ -663,8 +729,8 @@ state fields to classify. New per-user dedupe indexes/keys are a required snapsh
 
 | State field | Class | Treatment on migration / sharding |
 |---|---|---|
-| `accounts` (`AccountOwner::User(u)`) | User-scoped | Move rows for users in range with holds. `External`/`Fee`/`Suspense` and new per-shard clearing rows stay local shard accounts (not moved; each shard balanced). |
-| `holds` (`hold.user`) | User-scoped | Must have no open-order holds after drain; move remaining explicit/withdrawal holds if allowed by drain policy (or block while non-order holds exist). |
+| `accounts` (`AccountOwner::User(u)`) | User-scoped | Move rows for users in range with holds. `External`/`Fee`/`Suspense`/`BadDebt(family)` and new per-shard clearing rows stay local shard accounts (not moved; each shard balanced; `BadDebt` may be negative internal). |
+| `holds` (`hold.user`) | User-scoped | Must have no open-order holds after drain; a non-order hold (withdrawal in progress, manual/suspense reservation) **blocks** the migration until it is completed or released — never move a hold tied to an in-flight external operation. |
 | `orders` (`OrderIntent.user`, incl. `pending_amend`, `engine_order`) | User-scoped | All working orders must be terminal after drain; move retained terminal order rows and their `client_order_ids`; remap sequence numbers on import. |
 | `client_orders` `(user,target,client_key)`; `client_order_ids` (`OrderId→String`) | User-scoped | Move; retry after cutover returns original result or conflicts identically. |
 | `outbox`, `outbox_leases` per order | User-scoped (must be drained) | No Pending/Quarantined/active-lease records for migrated orders at cutover; Done/Dead records move with order history. Target shadow never claims. |
@@ -686,7 +752,7 @@ unchanged.
 
 | State field | Class | Treatment |
 |---|---|---|
-| `accounts` (`User(u)`), `holds` (`hold.user`) | User-scoped | Move available/held collateral for range; `External`/`Fee`/`Clearing`/`Funding`/`Insurance(pool)` are local shard internal accounts. |
+| `accounts` (`User(u)`), `holds` (`hold.user`) | User-scoped | Move available/held collateral for range; `External`/`Fee`/`Clearing`/`Funding`/`Insurance(pool)`/`BadDebt(family)` are local shard internal accounts. `BadDebt`/claim rows may be negative (internal only) and are never user balances; global claims are summed by the projector. |
 | `positions` `(user,instrument)`, derived `user_positions`, `reduce_reserved` | User-scoped | Move open/closed positions and reserved reduce-only volume (drained/no open reduce orders after drain; assert reservations zero or move consistently). `risk_index`/`instrument_positions`/`position_counts`/`open_interest` are local derived indexes rebuilt/summed per shard. |
 | `orders`, `client_keys`, `client_order_ids`, `conditionals`, `conditional_client_keys` | User-scoped | Drain working orders/triggered conditionals; cancel pending conditionals and release holds; move terminal/history rows. |
 | `decisions`, `decision_queue`, `active_liquidations`, `active_adls` | User-scoped + retention | Block migration while an active liquidation/ADL order/position is `Liquidating`; move retained decision history for the user. `adl_index` is derived local (rebuilt); cross-shard ADL uses a coordinator query, not a moved global index. |
@@ -710,7 +776,7 @@ sub-account that funds bankruptcy-price backstop orders.
 
 | State field | Class | Treatment |
 |---|---|---|
-| `accounts` (`AccountKey::User(u,asset)`), `holds` (`hold.user`) | User-scoped | Move user collateral/holds; `External`, `Fee`, `Clearing`, `Insurance(pool,asset)` stay local shard sub-ledgers. |
+| `accounts` (`AccountKey::User(u,asset)`), `holds` (`hold.user`) | User-scoped | Move user collateral/holds; `External`, `Fee`, `Clearing`, `Insurance(pool,asset)` and `BadDebt(family)` stay local shard sub-ledgers. `BadDebt` may be negative (internal only); user buckets never are. |
 | `positions` `(user,contract)`, `user_positions`, `reduce_reserved` | User-scoped | Move positions; derived `contract_positions`, `contract_open` (OI/count) are local and family totals are sums. Block migration while the user's contract is in `Settling`/mid-expiry page. |
 | `orders`, `client_keys`, `client_order_ids`, orders indexes (`user_orders`, `user_open_orders`, `contract_*`, `orders_recent`), `outbox`, leases, pending index, `sequence_orders` | User-scoped + local derived | Drain working orders/outbox; move terminal history and user/contract order rows; rebuild indexes; target starts with current `target_status`. |
 | `fill_records` `(log_index,ordinal,order_id)` and derived `user_contract_fills` | User-scoped history | Move fill records for the user (and rebuild derived index); archive/retention applies per shard; target keeps user trade history queries. |
@@ -745,6 +811,15 @@ shard by the family expiry coordinator (§6.7).
   catalog generation (R1); fill completion lives in the replicated per-family router control group
   plus readable per-shard `PostingReceipt`s (R2). Per-user dedupe keys/retention are schema-level
   requirements for spot/perp/options (R5).
+- **Posting receipts are retained, not moved.** A `PostingReceipt` is owned by the shard that
+  applied that side and is keyed by `(fill_key, role)`; it stays on that shard through the
+  completion/audit retention window even if the user later migrates, so repair/reopen can still
+  prove the side applied. Receipts are read by fill key, not by user range; `ReleaseRange` retains
+  receipts referenced by an open `FillCompletion` or audit record (E14).
+- **Reference state is digest-fenced.** Every shard stores `ReferenceState { epoch, digest,
+  payload }`; a bootstrap/import validates the same digest, and a broadcast accepts only the next
+  epoch or an identical retry. Same-epoch/different-digest is `ReferenceConflict` and alerts
+  (E1).
 - **Bridge references** use namespaced external refs (`BRIDGE_REF_NAMESPACE | transfer_id`) and
   pinned escrow/backstop users; the user-facing leg is routed to the user's spot shard while the
   escrow leg is routed to the pinned escrow shard.
@@ -773,8 +848,10 @@ shard by the family expiry coordinator (§6.7).
 - **No open-order handoff in v1.** Live engine orders are drained; the engine event log is
   consumed through their terminal lifecycle events before the fence. The target therefore never
   receives a live engine order, and old engine sequence bindings never need a live cutover.
-- **Shadow + fenced export/import.** Target staging is chunked and resumable; the final import
-  commits as one Raft entry after the source is fenced and all chunks/digest are present.
+- **Shadow + fenced export/import.** Target staging is chunked and resumable in the target's
+  `LedgerStore`; bounded shadow-apply batches populate an invisible overlay, and the final
+  `FinalizeMigrationImport` is the single atomic visibility point after the source is fenced and
+  all chunks/digest are present (E4).
 - **Deterministic resequencing.** Source row ids/sequence fields are preserved in the export
   bundle for verification, but target history is re-sequenced into a fresh target block so
   target `seq`/terminal-retention indexes remain valid and post-import writes are strictly newer.
@@ -796,7 +873,7 @@ stateDiagram-v2
     Draining --> Aborting: timeout/operator abort/unrecoverable drain blocker
     Fenced --> Exporting: stream filtered user bundle at barrier
     Exporting --> Importing: manifest+chunks staged on target (retryable)
-    Importing --> Verified: CommitMigrationImport + digest/invariant checks match
+    Importing --> Verified: ApplyMigrationImportBatch + FinalizeMigrationImport; digest/invariants match
     Importing --> Aborting: digest/invariant mismatch/import failure
     Verified --> Activating: ActivateRange(E+1) committed on target
     Activating --> CuttingOver: catalog publishes owner=target, range_epoch=E+1
@@ -817,13 +894,13 @@ single-cell target is padded with its existing config.
 |---|---|---|---|
 | 1. Preflight | Planner/controller | Validate range ownership, target capacity, no overlapping migration, target release compatible, reserved IDs excluded, migration plan stored in catalog (`Planned`). | Catalog write is the recovery anchor; no shard writes yet. |
 | 2. Prepare target | Controller/operator | Create new shard cell (3 voters, empty WAL, unique data dir/generation) or select existing target; bootstrap `SetShardConfig {role: shadow, pending_ranges}`; sync reference state (instruments/contracts/policies/checkpoints/mark/funding/settlement records/target gates) from control plane/current source snapshot with epoch markers; verify reference digest. | Reference sync commands idempotent by epoch; target rejects user rows until import. Crash resumes from `Preparing`. |
-| 3. Drain source | Source shard + dispatcher/BFF | `BeginMigration`/`SetRangeState(Draining)` committed on source for the range (new Place/Amend/conditional rejected `RangeMigrating`; cancels/reduce of existing positions? cancels allowed, new orders blocked; bridge/transfer initiation blocked). Source dispatcher (ledger-side, never a BFF pod) claims/drives cancels for all working orders with deterministic keys; waits for terminal events, outbox Done/Dead, leases expired/released, no `active_liquidations`/`active_adls`/prepared ADL or backstop orders, no incomplete funding sweep affecting the range, no pending bridge/cross-shard transfer, no quarantine. Any BFF replica serving the user maps the rejection to retryable 503/423 with `Retry-After`, keeps pending intents durable in the ledger, and exposes migration status to the UI/console. | Every command is in the source Raft log; if source leader dies, new leader resumes; leases expire/reclaim. Crash resumes `Draining`. If blocked, `Aborting` unfreezes source. BFF pod loss/scale-down changes nothing: BFFs are stateless and any replica can answer status. |
-| 4. Fence & barrier | Source shard | When drained, commit `FreezeRange {migration_id, range, epoch:E+1}`. Source rejects all ordinary mutations for the range (`RangeMigrating`/`StaleEpoch`) including new cancels (none should remain); reads still served at barrier seq. Record `source_barrier_seq` and capture per-target `barrier_cursors` (current applied engine cursors for every family target) from the router control journal, target gate status, and the exact fence epoch `E+1`. Engine-event postings for others users on the same shard continue; a posting for the fenced range is rejected with a fatal range error that closes the target rather than silently dropping state (R9). | Fence is replicated and requires quorum. If source loses quorum, migration stalls; target is not activated. Abort before activation: `UnfreezeRange` restores active serving at current epoch. BFF/edge catalog refresh after cutover; private streams resync/reconnect. |
+| 3. Drain source | Source shard + dispatcher/BFF | `BeginMigration`/`SetRangeState(Draining)` committed on source for the range (new Place/Amend/conditional rejected `RangeMigrating`; cancels and reduce-only/reduce-position requests allowed; new risk blocked; bridge/transfer initiation blocked). Source dispatcher (ledger-side, never a BFF pod) claims/drives cancels for all working orders with deterministic keys; waits for terminal events, outbox Done/Dead, leases expired/released, no `active_liquidations`/`active_adls`/prepared ADL or backstop orders, no incomplete funding sweep affecting the range, no pending bridge/cross-shard transfer, no quarantine, no pending non-order hold/withdrawal/suspense/external operation, and **no incomplete `FillCompletion`/`PostingReceipt` whose user/order is in the range** (a half-applied cross-shard fill blocks the move until the missing side applies or an audited compensating posting is committed). It records a **drain watermark** per target: the maximum engine sequence of every terminal event (fill/cancel/reject/amend ack) for the drained orders; fence requires the router journal's applied cursor for that target to be at or after that watermark. Any BFF replica serving the user maps the rejection to retryable 503/423 with `Retry-After`, keeps pending intents durable in the ledger, and exposes migration status to the UI/console. | Every command is in the source Raft log; if source leader dies, new leader resumes; leases expire/reclaim. Crash resumes `Draining`. If blocked, `Aborting` unfreezes source. BFF pod loss/scale-down changes nothing: BFFs are stateless and any replica can answer status. |
+| 4. Fence & barrier | Source shard | When drained (including the drain watermark and no incomplete posting for the range), commit `FreezeRange {migration_id, range, epoch:E+1}`. Source rejects all ordinary mutations for the range (`RangeMigrating`/`StaleEpoch`) including new cancels (none should remain); reads still served at barrier seq. Record `source_barrier_seq` and capture per-target `barrier_cursors` (current applied engine cursors for every family target) from the router control journal, target gate status, and the exact fence epoch `E+1`. **Pin the journal from the barrier cursor** (`PinJournal { migration_id, from_cursor }`) so retention cannot prune pages needed until activation/cleanup; the pin is released on activation completion or abort. Engine-event postings for other users on the same shard continue; a posting for the fenced range is rejected with a fatal range error that closes the target rather than silently dropping state (R9). | Fence is replicated and requires quorum. If source loses quorum, migration stalls; target is not activated. Abort before activation: `UnfreezeRange` restores active serving at a **new** epoch (`E+2`), never reusing `E+1` (E8). BFF/edge catalog refresh after cutover; private streams resync/reconnect. |
 | 5. Export | Source leader/tool | Produce `ExportManifest { migration_id, family_id, source_shard, generation, range, source_barrier_seq, fence_epoch, row_counts, logical_digest, reference_digest, chunks }`; stream chunks filtered by user range (accounts/holds/orders/positions/records/keys/records; no live orders). For large ranges, a pre-copy at an earlier seq is allowed during drain; final export/delta at the barrier is authoritative. | Export is read-only at a consistent snapshot/checkpoint (`LedgerStore` snapshot for scale; filtered state copy for small cells). Manifest/digest retained; retry produces identical bundle/digest for the same barrier. |
-| 6. Stage import | Target shard | Controller streams chunks to `ImportMigrationChunk { migration_id, chunk_index, chunk_count, rows, crc }`; target stores them in `MigrationStaging` keyed by migration id, invisible to reads/writes and excluded from active indexes; duplicates skip by chunk index/CRC; conflicts reject. Chunks bounded (e.g. ≤1000 rows or ≤4 MiB). | Staging is in the target Raft log/snapshot; crash/controller retry resumes from next missing chunk. `Abort` deletes staging. |
-| 7. Commit import | Target shard | Once `row_counts`/chunks/digest match manifest, submit `CommitMigrationImport { migration_id, range, source_shard, source_generation, fence_epoch:E+1, expected_logical_digest, barrier_cursors, target_start_seq }`. One Raft entry validates staging completeness, verifies logical digest/digests, applies rows to state with deterministic sequence resequencing, installs terminal bindings/dedupe, sets `barrier_cursors` for all family targets, initializes derived indexes, sets range state `shadow-ready` at epoch `E+1` and records `import_seq`. | Atomic: if validation fails no live rows change; staging may be retried/dropped. Duplicate commit returns same status; different payload conflicts. |
+| 6. Stage import | Target shard | Controller streams chunks to `ImportMigrationChunk { migration_id, chunk_index, chunk_count, rows, crc }`; target stores them in `MigrationStaging` keyed by migration id, invisible to reads/writes and excluded from active indexes; duplicates skip by chunk index/CRC; conflicts reject. Chunks bounded (e.g. ≤1000 rows or ≤4 MiB); total staging is bounded by `max_staging_bytes` and stored in the target's `LedgerStore` (disk) for large ranges, not only heap. | Staging is in the target Raft log/snapshot; crash/controller retry resumes from next missing chunk. `Abort` deletes staging. |
+| 7. Apply import | Target shard | Once `row_counts`/chunks are present, submit bounded `ApplyMigrationImportBatch { migration_id, chunk_index, rows, ... }` commands that write into a **shadow overlay** (invisible to reads, indexes, risk scans, outbox claims and router queries) with deterministic resequencing; each batch is idempotent by `(migration_id, chunk_index)` and validated against the manifest. After all batches, submit `FinalizeMigrationImport { migration_id, range, source_shard, source_generation, fence_epoch:E+1, expected_logical_digest, barrier_cursors, target_start_seq }`, a small atomic entry that validates counts/digest, installs terminal bindings/dedupe, sets `barrier_cursors` for all family targets, initializes derived indexes, sets range state `shadow-ready` at epoch `E+1` and records `import_seq`. | Each batch is atomic and crash-safe; a failed batch leaves the shadow overlay unchanged; retries skip by chunk index. `Finalize` is the single visibility/validation point; duplicate finalize returns the same status; different payload conflicts. `Abort` drops the overlay/staging. |
 | 8. Verify | Controller/operator | Compare source export digest vs target post-import logical digest (same canonical encoding with source sequence fields retained for the logical digest), check per-shard invariants: zero-sum per asset, non-negative user buckets, holds/positions reconcile, no open orders/outbox/pending work, permissions/ids, reference state/epoch equality, barrier cursors match all targets. Optionally run `ledger-probe`/per-product reconcile. | Failure → `Aborting` (target staging/shadow dropped, source unfrozen). No epoch/catalog cutover yet. |
-| 9. Activate target | Controller | Commit `ActivateRange { migration_id, range, epoch:E+1 }` on target. Target adds the range to its active owned ranges (accepts ordinary writes with route stamp epoch `E+1`/catalog). Existing target users are unaffected. | Activation is idempotent by migration/epoch. Crash before commit retries; after commit controller must finish catalog publish (target already active, source fenced). |
+| 9. Activate target | Controller | Commit `ActivateRange { migration_id, range, epoch:E+1 }` on target. Target adds the range to its active owned ranges (accepts ordinary writes with route stamp epoch `E+1`/catalog). Activation first verifies the journal-applied cursor for every family target is at or after the barrier/drain watermark and that **no journaled posting for the migrating range exists between barrier and activation**; any such posting is a fatal `FencedRangePosting` that aborts/compensates before activation. Existing target users are unaffected. | Activation is idempotent by migration/epoch. Crash before commit retries; after commit controller must finish catalog publish (target already active, source fenced). |
 | 10. Publish catalog | Control plane | Update catalog: range owner = target, generation, `range_epoch = E+1`, `catalog_epoch = E+2`, migration phase `CuttingOver/Active`. BFF pods, edge routes, routers and workers reload by monotonic revision/epoch and re-route; BFF local caches keyed by the old route tuple are dropped; private streams carry the new route and send `RESYNC`+fresh `SNAPSHOT` (or close 1012 for reconnect) when their route epoch is superseded; source range state becomes `released-pending`/`fenced`. BFF shards themselves have no state to update: only the edge/BFF catalog and Deployment routing may change. | Catalog write is authoritative. Crash after target activation but before catalog publish leaves source rejecting `RangeMigrating` and target maybe accepting only direct epoch-E+1 admin/retry requests; controller retries publish. No old writes are accepted; BFF retries idempotently with the same client key; pending intents stay ledger-side. |
 | 11. Resume & cleanup | Target/source/controller | Target serves range; router/workers refresh bindings/cursors/gates; source commits `ReleaseRange { migration_id, range, epoch }` after cutover audit: removes user-scoped rows for the range (or archives them per retention), marks tombstones/expiring bindings, keeps reference state. Retain export bundle, audit record, source snapshot/WAL until retention expires; then compact/delete empty retired shard data dir and remove catalog shard. BFF/edge route changes for a user range are just stateless Deployment/backing-Service updates; old BFF pods drain sockets and can be scaled to zero/removed without a state migration. | Cleanup is idempotent and deferred; a source with remaining ranges stays active for them. Deletion waits for retention and projector reconciliation of affected clearing/insurance/transfer records. |
 
@@ -837,6 +914,11 @@ single-cell target is padded with its existing config.
   retry after refresh routes to the target with `E+1`. A client that caches a catalog pointing at
   the source is also rejected after fence until refresh; no target write requires the catalog to
   be published first because the target is already active.
+- **Abort/retry epoch (E8):** an abort before activation commits `UnfreezeRange { epoch: E+2 }`
+  and bumps `catalog_epoch`; the source serves again at `E+2`, and `E+1` is never published or
+  reused. A retried migration gets a new `migration_id` and reserves an epoch greater than any
+  epoch ever observed (the catalog's `next_range_epoch` counter is authoritative). Every stamp
+  from the failed attempt is stale instead of ambiguously valid.
 - **Catalog publication is not the fence.** Shard-replicated state is the safety authority; the
   catalog is the routing directory. Recovery always inspects shard migration state when catalog
   and shard disagree.
@@ -880,15 +962,19 @@ A range is not fenced until all of these hold:
 
 | Product | Must be resolved before `FreezeRange` |
 |---|---|
-| Spot | No working/partially filled orders in range; no Pending/Quarantined outbox records or active leases; no non-order holds/withdrawal pending; no open `CancelIntent`/amend race; no pending bridge/transfer records for the user (if spot user is bridge source/escrow side, transfer must complete/fail or escrow pinned range cannot migrate); all terminal fills/cancels applied to cursor. |
-| Perp | No working orders/active leases/quarantined outbox; no pending/triggered conditionals (cancel them and release holds); no `active_liquidations`/`active_adls`/`PositionState::Liquidating` orders; no coordinator-prepared ADL/backstop/liquidation orders or held/non-claimable IOC outbox rows (cancel idempotently and release); no incomplete funding sweep covering the user's positions (complete sweep epoch or wait for `EndFundingSweep`); no pending bridge transfers or cross-shard transfers; no `BridgeTransfer` in a non-terminal stage. Open positions are allowed and move. |
-| Options | No working orders/leases/quarantines; no pending bridge/cross-shard transfers; no contract in `Settling`/mid-`SettleExpiryBatch` touching the user's position (coordinate with expiry worker; settle or wait until the contract is `Settled`/`Delisted` or the user's row is settled); optional risk decisions pending (`margin_decisions`/`liquidation_decisions`) resolved. Open long/short positions are allowed and move; risk checkpoint/epoch is reference state. |
-| All | Source range not close-only blocked by an external incident; target reference state epoch/digest matches; target capacity below envelope; no conflicting migration. |
+| Spot | No working/partially filled orders in range; no Pending/Quarantined outbox records or active leases; no non-order hold/withdrawal/suspense/external operation pending; no open `CancelIntent`/amend race; no pending bridge/transfer records for the user (if spot user is bridge source/escrow side, transfer must complete/fail or escrow pinned range cannot migrate); all terminal fills/cancels applied to cursor; no incomplete `FillCompletion`/`PostingReceipt` for the user's orders. |
+| Perp | No working orders/active leases/quarantined outbox; no pending/triggered conditionals (cancel them and release holds); no `active_liquidations`/`active_adls`/`PositionState::Liquidating` orders; no coordinator-prepared ADL/backstop/liquidation orders or held/non-claimable IOC outbox rows (cancel idempotently and release); no incomplete funding sweep covering the user's positions (complete sweep epoch or wait for `EndFundingSweep`); no pending bridge transfers or cross-shard transfers; no `BridgeTransfer` in a non-terminal stage; no incomplete `FillCompletion`/`PostingReceipt` for the user's orders. Open positions are allowed and move. |
+| Options | No working orders/leases/quarantines; no pending bridge/cross-shard transfers; no contract in `Settling`/mid-`SettleExpiryBatch` touching the user's position (coordinate with expiry worker; settle or wait until the contract is `Settled`/`Delisted` or the user's row is settled); pending risk decisions (`margin_decisions`/`liquidation_decisions`) resolved; no incomplete `FillCompletion`/`PostingReceipt` for the user's orders. Open long/short positions are allowed and move; risk checkpoint/epoch is reference state. |
+| All | Source range not close-only blocked by an external incident; drain watermark per target is applied by the router journal; journal pin from the barrier is held; target reference state epoch/digest matches; no incomplete `FillCompletion`/`PostingReceipt` touching the range; target capacity below envelope; no conflicting migration. |
 
 A **blocked migration** is visible with per-blocker counts (open orders, pending outbox,
-quarantined, active liquidation, funding sweep epoch, settling contracts, pending transfers) and
-never silently skips a row. The drain timeout is configurable; on timeout the operator chooses
-`abort` or extend.
+quarantined, active liquidation, funding sweep epoch, settling contracts, pending transfers,
+incomplete postings, non-order holds) and never silently skips a row. Blockers are complete for
+both data-loss and lost-value risks: non-order holds/withdrawals/suspense and incomplete
+cross-shard postings block the move rather than being exported (E5). Blockers are re-evaluated
+continuously: a funding sweep/expiry starting during drain pauses the fence (it is not an abort)
+until it completes or is excluded; an operator sees the new blocker and the migration remains
+`Draining`. The drain timeout is configurable; on timeout the operator chooses `abort` or extend.
 
 ### 5.5 Import bundle, staging and resequencing
 
@@ -926,16 +1012,23 @@ namespace) but follows a common envelope:
 
 Rules:
 
-1. **Canonical order & digest:** rows are sorted by their canonical keys before streaming; the
-   logical digest covers the canonical bundle with original source ids/seqs (so source and target
-   can compare without remapping). Row counts and chunk CRCs are checked before commit.
+1. **Canonical order & digest:** rows are sorted by their canonical keys before streaming and
+   encoded with a versioned deterministic binary encoding (fixed-width integers, no floats, sorted
+   maps; e.g. postcard/BCS); the logical digest covers the canonical bundle with original source
+   ids/seqs (so source and target can compare without remapping). Row counts and chunk CRCs are
+   checked before applying/finalizing.
 2. **Staging:** `ImportMigrationChunk` stores rows in a namespaced staging area with a
    `(migration_id, chunk_index)` idempotency key. Staging rows are never visible to reads,
-   indexes, risk scans, outbox claims or router queries. Snapshots include staging so a target
-   restart mid-import resumes; abort drops it.
-3. **Atomic commit:** `CommitMigrationImport` validates all chunks/digest, reference digest and
-   barrier cursors, then applies live rows, installs derived indexes, and writes migration state in
-   one Raft entry. It also records `target_start_seq`/`import_seq`.
+   indexes, risk scans, outbox claims or router queries; large-range staging is persisted in
+   `LedgerStore` under a staging prefix with a byte cap (`max_staging_bytes`), not only heap.
+   Snapshots include staging so a target restart mid-import resumes; abort drops it.
+3. **Staged apply and atomic finalize (E4):** `ApplyMigrationImportBatch` writes each chunk into a
+   shadow overlay (invisible to reads/indexes/risk/outbox/router) in bounded Raft entries,
+   idempotent by `(migration_id, chunk_index)`. `FinalizeMigrationImport` validates all
+   chunks/digest, reference digest and barrier cursors, then atomically flips the shadow into live
+   state, installs derived indexes, and writes migration state. It also records
+   `target_start_seq`/`import_seq`. A single giant commit entry is not required and is explicitly
+   avoided for large ranges; small cells may still use one combined commit if within bounds.
 4. **Resequencing:** target assigns imported rows new target `seq` values in ascending original
    `(source_seq, id)` order from its `next_seq` block, preserving ordering among the user's rows
    and making them older than all post-import commands. References inside the bundle (hold→order,
@@ -950,12 +1043,14 @@ Rules:
 6. **Bindings/dedupe/cursors:** no live order bindings exist; retained terminal bindings and
    user-scoped fill/settlement dedupe rows move so post-import duplicate retries/late replays
    cannot double-apply. Every family target's barrier cursor is installed on target so the router
-   sees all shards at the same page boundary. After activation, new bindings on target carry the
-   target shard/generation; source bindings for migrated users are tombstoned/retained until the
-   binding watermark prunes them.
-7. **Read-your-writes:** the commit returns `import_seq`; BFF/controller records it as the target
-   barrier. A client that had a source barrier must drop it after catalog refresh; target reads
-   wait for at least `import_seq`.
+   sees all shards at the same page boundary. The router journal is pinned from the barrier
+   (`PinJournal`, E3) until activation/cleanup; a shard prunes bindings only below the minimum
+   binding watermark reported by every router. After activation, new bindings on target carry the
+   target shard/generation; source bindings for migrated users are tombstoned/retained until that
+   watermark prunes them.
+7. **Read-your-writes:** `FinalizeMigrationImport` returns `import_seq`; BFF/controller records it
+   as the target barrier. A client that had a source barrier must drop it after catalog refresh;
+   target reads wait for at least `import_seq`.
 
 ### 5.6 Crash, partition, rollback and reverse migration
 
@@ -964,11 +1059,11 @@ Rules:
 | Controller crash in any phase | Restart reads catalog migration record + queries `migration_status` on source/target; reissues idempotent commands from the last committed phase. `Planned`/`Preparing`/`Draining`/`Fenced`/`Exporting`/`Importing`/`Verified` before activation can abort cleanly. |
 | Source leader/voter failure during drain/fence | Raft elects a new leader and resumes; replicated leases expire/reclaim; barrier/cursors read from new leader. If quorum is lost, the controller cannot commit fence/activation; migration stalls and alerts, with no target activation. |
 | Source crash after fence | Source is frozen in replicated log; reads continue from quorum; target not activated until controller has verified import. If source cannot recover before activation, operator may abort once quorum returns (unfreeze) or rebuild from backup; never activate without fence committed. |
-| Target crash during staging import | Staging is replicated; retry missing chunks by index; commit is atomic. A committed import is never half-applied. |
+| Target crash during staging/import | Staging and the shadow overlay are replicated; retry missing batches by index; `FinalizeMigrationImport` is atomic. A finalized import is never half-applied. |
 | Crash between target activation and catalog publish | Target is active at `E+1`, source is fenced; no old writes can be accepted. Controller retries catalog publish; BFFs with old catalog receive `RangeMigrating` from source and refresh/retry. Operator never rolls catalog back to source. |
 | Network partition controller↔shard | Admin commands retry until acknowledged; catalog is updated only after activation ack; shards enforce state locally, so a stale catalog cannot create two writers. |
 | Client in-flight at fence | Old shard rejects with `RangeMigrating`/`StaleEpoch`; BFF refreshes catalog and retries with the same client key. Because all working orders were drained, no open-order operation is lost; a retry to target finds the imported client key or applies once after activation. |
-| Abort before activation | Allowed from `Draining`/`Fenced`/`Exporting`/`Importing`/`Verified`: controller commits `AbortMigration`/`UnfreezeRange` on source (restores active service, same range epoch or next monotonic epoch), `DropMigrationImport` on target, clears catalog migration, retains audit; target shadow deleted. |
+| Abort before activation | Allowed from `Draining`/`Fenced`/`Exporting`/`Importing`/`Verified`: controller commits `AbortMigration`/`UnfreezeRange { epoch: E+2 }` on source (restores active service at a **new** epoch, never reusing `E+1`; E8), `DropMigrationImport` on target, releases the journal pin, clears catalog migration, retains audit; target shadow/staging deleted. |
 | Rollback after target activation | **Not allowed.** If catalog publish fails, complete forward. If a post-cutover defect requires returning users, run a reverse migration using the target as source and the old source (or a fresh shard) as target, with a new migration id/epoch. |
 | Source/target shard partition from each other | They never talk directly; controller orchestrates all state transitions. Partition only stalls the controller; no split brain because source fence/target activation are single-Raft commands. |
 | Crash during cleanup | `ReleaseRange` is idempotent; already-removed rows are skipped; retention/audit record prevents premature shard deletion. |
@@ -979,13 +1074,25 @@ Rules:
   migrated range's user-scoped rows (accounts, holds, orders, positions, keys, history, bindings,
   dedupe; any cross-shard completion record still needed is retained in a compact tombstone/audit
   table). Reference state, target gates and shared indexes remain for the source's remaining users.
+  `PostingReceipt`s are retained on the applying shard (not moved) while referenced by an open
+  `FillCompletion` or audit record (E14); the journal pin from the barrier is released only after
+  cleanup is confirmed (E3).
 - Retain the export bundle digest/manifest, migration audit record, source snapshot/WAL and cutover
   metadata for a configurable retention window (default 7 days minimum, 30 days recommended)
   after projector reconciliation of affected clearing/insurance/transfer records. The retained
   bundle is checksummed and access-controlled.
-- When a source shard owns no ranges, mark it `retired`/read-only, stop dispatchers/ingesters for
-  it, keep its PVC/backup until retention, then delete the StatefulSet/PVC and remove it from the
-  catalog. Never reuse its `shard_id` with retained data; a new group gets a new generation/id.
+- **Decommission an empty shard only after internal balances are swept (E6):** clearing must be
+  zero (or its claims explicitly assigned), insurance sub-pools are moved by receipt-proofed
+  `DebitInsurance`/`CreditInsurance` transfers, fee/external balances are swept by treasury
+  withdrawal/transfer, suspense/unknown rows are reconciled, and bad-debt claims are assigned to
+  the family claim account. `DecommissionShard` records the final `(seq, digest, balances)` and is
+  idempotent; the shard is marked `retired` only after the projector confirms the family sums.
+  Never delete a shard with a non-zero internal balance, an open `FillCompletion`, or a retained
+  receipt still referenced by audit. Never reuse its `shard_id` with retained data; a new group
+  gets a new generation/id.
+- When a source shard owns no ranges, stop dispatchers/ingesters for it, keep its PVC/backup until
+  retention, then delete the StatefulSet/PVC and remove it from the catalog after
+  `DecommissionShard` succeeds.
 - Terminal history pruning continues per shard under existing caps/archive; migrated users'
   pruned terminal rows are archived like local rows.
 
@@ -1089,9 +1196,12 @@ by `transfer_id` including payload equality (same id with different `to`/amount/
    rejects `WrongShard`; coordinator refreshes catalog and sends `Receive` to the new owner. A
    user with a non-terminal transfer cannot migrate unless the coordinator completes/aborts it
    during drain; both source and target retain the transfer/receipt records for the same
-   retention window (R11). Latency: source send + target receive + completion; user-visible
-   transfer is pending until `Completed` (BFF polls the status URL on any stateless replica, like
-   intents).
+   retention window (R11). If a user migrates after `Received` but before `Completed` (where the
+   drain allowed a terminal-only record move), the received record/receipt moves with the user;
+   `Complete` resolves the current owner from the catalog and binds the completion to the
+   record's `(shard, generation, seq)` chain (E13). Latency: source send + target receive +
+   completion; user-visible transfer is pending until `Completed` (BFF polls the status URL on any
+   stateless replica, like intents).
 
 This is the explicit coordinator/clearing transfer deferred in `#43`; internal user-to-user value
 movement is never silently netted. The same verifiable-receipt proof pattern applies to
@@ -1123,15 +1233,28 @@ owner.
   watermark advances piggyback on the next real posting/command, or coalesce into a bounded
   `AdvanceCursor` batch when lag approaches the journal retention bound. This removes the S×T
   empty-cursor replicated-write tax (R7) and the false "one shard down stalls all healthy shards"
-  behavior. Journal retention is sized to the expected catch-up/backlog window with per-shard lag
-  alerts; only if the journal cannot retain a lagging shard's backlog does risk entry for orders on
-  that lagging shard (or a systemic breach) close. A shard that is down still keeps its users'
-  balances safe; its users cannot spend unsettled held funds until its pages apply.
+  behavior. Journal retention is sized to at least `max(engine retained window, shard-outage
+  catch-up SLO, active migration pin window)` with per-shard lag alerts; an active migration pins
+  pages from its barrier (below); only if the journal cannot retain a lagging shard's backlog does
+  risk entry for orders on that lagging shard (or a systemic breach) close. A shard that is down
+  still keeps its users' balances safe; its users cannot spend unsettled held funds until its
+  pages apply.
   - **Honest availability boundary:** the per-target router still consumes the engine stream in
     order once; a router/control-group quorum loss stalls that target's ingestion globally until
     leadership recovers. "Other shards continue" applies to unrelated targets and to healthy
     shards' processing of already-journaled pages, not to a new page while a shard is merely slow
     (the journal decouples that case) or to a target whose router control group has no quorum.
+- **Journal pin and activation gate (E3).** A migration pins the journal from its barrier cursor
+  (`PinJournal { migration_id, from_cursor }`) until activation cleanup or abort, so retention
+  cannot prune pages the target or audit still needs. Before `ActivateRange`, the target/controller
+  verifies (a) the journal-applied cursor for every family target is at/after the drain watermark
+  and barrier, and (b) no journaled posting for the migrating range exists between barrier and
+  activation; any such posting is a fatal `FencedRangePosting` and the migration aborts or
+  compensates before activation. The pin is released by `ReleaseRange` or abort; a long-lived pin
+  is capped by the journal capacity and alerts before eviction.
+- **Binding watermark retention (E3).** Shards prune bindings only below the minimum binding
+  watermark reported by the router control group for every target; a migration imports terminal
+  bindings and tombstones source rows after the router has consumed them, never before.
 - **Per-page classification (R4).** The router resolves each event by `(target, engine_sequence)`
   from the shards' binding logs (perp `RouterBinding`/`bindings_page` exists; spot/options gain
   equivalent binding logs) and classifies:
@@ -1323,20 +1446,30 @@ Cross-shard ADL counterparties and insurance/clawback are coordinated with deter
 - Every shard snapshot includes its `ShardConfig` (owned ranges, role, epochs, generation),
   migration staging/metadata, product reference state, and user-scoped state. Old snapshots load
   with default single-shard config (`shard=0`, `[0,2^64)`, epoch 0).
-- A **family backup** captures the catalog (CRs/manager state + catalog JSON) and one backup per
-  shard at a consistent catalog epoch; each shard backup records its `(shard_id,generation,
-  catalog_epoch, state_digest)`. The existing checksummed `raft-backup` bundle format is reused
-  per shard; a family manifest adds the catalog and per-shard digests. `backup-verify` checks each
-  shard digest and that the catalog's range partition is complete/disjoint.
-- **Restore rules:** restore a family as a unit (catalog + all shards at the same epoch), or a
-  single shard into a missing/empty scratch directory while keeping the catalog epoch ≥ backup
-  epoch; never restore an old shard snapshot under a newer catalog that assigns its range
-  elsewhere without fencing (the shard rejects writes as soon as its restored config is superseded;
-  operator must reconcile). Migration staging survives backup and resumes; an exported migration
-  bundle is an external checksummed artifact and is not required for normal shard restore.
+- A **family backup** is taken at a **journal barrier (E10)**: the catalog at its epoch, one
+  backup per shard recording `(shard_id, generation, catalog_epoch, state_digest, seq,
+  journal_cursor, binding_watermark)`, the per-target barrier cursors, and the router control
+  group journal segment covering the barrier (with barrier pages pinned until the backup
+  completes). The existing checksummed `raft-backup` bundle format is reused per shard; a family
+  manifest adds the catalog, shard digests/cursors and the journal segment digest.
+  `backup-verify` checks each shard digest, that the catalog's range partition is complete/
+  disjoint, that every target's barrier cursor matches the manifest, and that the journal segment
+  verifies and contains every post-barrier page referenced by an in-flight cross-shard fill or
+  transfer. A backup missing its journal segment is incomplete, never "family-consistent".
+- **Restore rules:** restore a family as a unit (catalog + all shards at the same epoch + the
+  covering journal segment) or, for a scratch restore that is not serving, a single shard into a
+  missing/empty directory while keeping the catalog epoch ≥ backup epoch. On family restore,
+  replay journal pages after each shard's recorded `seq`/cursor to a common applied watermark
+  and refuse to serve (read-only/not-ready with an alert) if any shard, journal segment or cursor
+  is missing or mismatched. Never restore an old shard snapshot under a newer catalog that assigns
+  its range elsewhere without fencing (the shard rejects writes as soon as its restored config is
+  superseded; operator must reconcile). Migration staging survives backup and resumes; an exported
+  migration bundle is an external checksummed artifact and is not required for normal shard
+  restore.
 - Backup/restore drills repeat for multi-shard families: cross-shard fill zero-sum, transfer
-  completion, insurance/clearing claims, migration mid-phase resume, and a restored source never
-  accepts stale-epoch writes.
+  completion, insurance/clearing claims, migration mid-phase resume, a restored source never
+  accepts stale-epoch writes, and missing/corrupt journal-segment restore fails closed instead of
+  serving half a family.
 
 ### 6.10 Observability and audit
 
@@ -1344,10 +1477,11 @@ Cross-shard ADL counterparties and insurance/clawback are coordinated with deter
   `shard_id`, `generation`, `family_id`, owned range(s), role, `catalog_epoch`, fence/activation
   epochs, migration phase, imported sequence and logical digest.
 - **Family coordinator metrics:** cross-shard posting lag/completion, target router journal lag/
-  backlog/pages/cross-cell fills/unbound retries/graded close-only, transfer states/receipt
-  failures, bridge pending/backing, funding sweep shards done, expiry settlement shards done, risk
-  auction/claim/insurance rebalance states, catalog refresh/rejections. See §7.4 for the alert
-  list.
+  backlog/pages/cross-cell fills/unbound retries/graded close-only, journal pin age/retention,
+  transfer states/receipt failures, bridge pending/backing, funding sweep shards done, expiry
+  settlement shards done, risk auction/claim/insurance rebalance states, reference epoch/digest
+  conflicts, migration staging/finalize state, shard decommission pending balances, catalog
+  refresh/rejections. See §7.4 for the alert list.
 - **BFF tier metrics (new):** per BFF shard labels `bff_shard`, `bff_generation`, plus existing
   `order_*` metrics (HTTP admission/shed, private sockets/hub/shared-poll, targets/readiness),
   catalog revision/staleness, route refreshes/retries, `WrongShard`/`StaleEpoch` retries,
@@ -1700,15 +1834,15 @@ its typed rows).
 | Area | New command / read key (per ledger where applicable) |
 |---|---|
 | Shard/catalog config | `SetShardConfig { family_id, shard_id, generation, ranges, catalog_epoch, role, fence_epochs }`; read `shard_status`, `shard_ranges`, `range_owner:<user>`, `catalog_epoch` (admin/status). `Routed { stamp, command }` wrapper. |
-| Migration admin | `BeginMigration { migration_id, kind, range, source_shard, source_generation, target_shard, target_generation, target_epoch, drain_policy }`; `SetRangeState { range, state, epoch, migration_id }`; `FreezeRange { migration_id, range, epoch }`; `UnfreezeRange { migration_id, range, epoch }`; `ImportMigrationChunk { migration_id, chunk_index, chunk_count, payload, crc32 }`; `CommitMigrationImport { migration_id, range, source_shard, source_generation, epoch, expected_logical_digest, barrier_cursors }`; `ActivateRange { migration_id, range, epoch }`; `ReleaseRange { migration_id, range, epoch }`; `AbortMigration { migration_id, range, epoch }`; `DropMigrationImport { migration_id }`. Reads: `migration_status:<id>`, `migration_staging:<id>`, `export_manifest:<id>`. |
-| Reference sync | `SyncReferenceState` / product-specific `ApplyReferenceSnapshot` carrying instruments/contracts/policies/risk/mark checkpoints/funding state/contract statuses/expiry settlement records + monotonic epochs + digest; read `reference_state`/`reference_digest`. Spot may only need asset/target metadata. |
+| Migration admin | `BeginMigration { migration_id, kind, range, source_shard, source_generation, target_shard, target_generation, target_epoch, drain_policy }`; `SetRangeState { range, state, epoch, migration_id }`; `FreezeRange { migration_id, range, epoch }`; `PinJournal { migration_id, from_cursor }`; `UnfreezeRange { migration_id, range, epoch }`; `ImportMigrationChunk { migration_id, chunk_index, chunk_count, payload, crc32 }`; `ApplyMigrationImportBatch { migration_id, chunk_index, rows, ... }`; `FinalizeMigrationImport { migration_id, range, source_shard, source_generation, fence_epoch, expected_logical_digest, barrier_cursors, target_start_seq }`; `ActivateRange { migration_id, range, epoch }`; `ReleaseRange { migration_id, range, epoch }`; `AbortMigration { migration_id, range, epoch }`; `DropMigrationImport { migration_id }`; `DecommissionShard { shard_id, generation, expected_seq, expected_digest, balances }`. Reads: `migration_status:<id>`, `migration_staging:<id>`, `export_manifest:<id>`, `shard_decommission_status:<shard>`. |
+| Reference sync | `SyncReferenceState` / product-specific `ApplyReferenceSnapshot` carrying instruments/contracts/policies/risk/mark checkpoints/funding state/contract statuses/expiry settlement records + monotonic `reference_epoch` + canonical payload `digest`; read `reference_state`/`reference_digest`; rejects lower epoch (`StaleReference`) and same-epoch/different-digest (`ReferenceConflict`). Spot may only need asset/target metadata. |
 | Routing/bindings | Extend perp `BindPerpOrder` with an appended `BindPerpOrderRouted { ..., cell, generation, range_epoch }` (keep existing variant); add spot `BindOrderRouted`/options `BindOptionOrderRouted` and a `bindings_page:<after>:<limit>` read analog, or a common binding record per ledger. Add `BindingsUpdated`/binding watermark if not present. |
 | Cross-shard fills | Perp already has `ApplyPerpPostings { target, engine_id, cursor, postings }`. Add spot `ApplySpotPostings` and options `ApplyOptionPostings` with the same `(event_id, kind, sequence, counterparty, side, price, volume, notional, fee, fee_asset/role)` semantics and page cursor. Add completion/read keys `fill_completion:<target>:<log_index>:<ordinal>` (projector/coordinator), `posting` reads for missing side diagnostics. |
 | Cross-shard transfers | `BeginCrossShardTransfer` (payload-equality idempotency), `SendCrossShardTransfer` (atomic hold→clearing + `SentReceipt`), `ReceiveCrossShardTransfer` (requires/validates verifiable source receipt against catalog generation), `CompleteCrossShardTransfer` (retains completion/tombstone), `AbortCrossShardTransfer` (rejected after `Sent` by state machine); reads `transfer:<id>`, `transfer_receipt:<id>`, `pending_transfers:<limit>`. (Same-shard `Transfer` stays.) |
-| Router journal / completion | Per-family router control group commands (page append/cursor/completion) and read keys `fill_completion:<target>:<log_index>:<ordinal>`, `target_ingest_cursor:<target>`, per-shard `posting_receipt:<fill_key>:<role>`, `posting_lag`, `posting_cursor`; router journal retention/backlog metrics; per-shard `AdvanceCursor` batch for lag. |
-| Risk/insurance/funding | `DebitInsurance`/`CreditInsurance` paired pool transfers with source send receipts; `PrepareAdlOrder`/`ActivateLiquidation` (or product-specific auction prepare/activate), `ApplyRiskClawback { decision_id, user, kind, max_amount }`, `RecordShortfall`; per-shard funding commands already exist and are broadcast (`BeginFundingSweep`/`SettleFundingChunk`/`EndFundingSweep`); per-shard options `SettleExpiryBatch` already exists and is broadcast with identical price/epoch; bridge backing observation uses an **appended variant** (e.g. `SetBridgeBackingObservation { asset, spot_escrow, liability, backed, observation_epoch, observed_at_ms }`) rather than mutating existing `SetBridgeBacking` fields; `BridgeLiabilityGlobal` read/coordinator. |
-| Errors | Append `WrongShard`, `StaleEpoch`, `RangeMigrating`, `ShardFrozen`, `MigrationConflict`, `UnknownMigration`, `ImportPending`, `StaleBacking` (as applicable per product; reuse existing `TransferConflict`, `TargetClosed`, etc.). |
-| Snapshot fields | `ShardConfig { family_id, shard_id, generation, owned_ranges, role, catalog_epoch, fence_epochs }`; `MigrationStaging`/`MigrationMeta`; `RangeState`; `TransferCompletion`/`SentReceipt`/`PostingReceipt` records; per-user bounded dedupe indexes/keys (`seen_external (user,kind,ref)`; `seen_fills (user,role/order,event_id)` ring/watermark anchored to target cursor — replaces spot's unbounded global map); router bindings for spot/options; `reference_epoch`/`reference_digest`. Canonical state hash includes all deterministic fields except transient derived indexes/staging (staging included while present or explicitly excluded with deterministic rules). Router control group has its own small snapshot (journal/cursors/completions) in its family release. |
+| Router journal / completion | Per-family router control group commands (page append/cursor/completion/pin) and read keys `fill_completion:<target>:<log_index>:<ordinal>`, `target_ingest_cursor:<target>`, per-shard `posting_receipt:<fill_key>:<role>`, `posting_lag`, `posting_cursor`, `journal_pin:<migration_id>`, `journal_retention`; router journal retention/backlog metrics; per-shard `AdvanceCursor` batch for lag. |
+| Risk/insurance/funding | `DebitInsurance`/`CreditInsurance` paired pool transfers with source send receipts; `PrepareAdlOrder`/`ActivateLiquidation` (or product-specific auction prepare/activate), `ApplyRiskClawback { decision_id, user, kind, max_amount }`, `RecordShortfall` (to internal `BadDebt(family)`/claim, never a user bucket; appended owner/account variant, negative internal balance allowed); per-shard funding commands already exist and are broadcast (`BeginFundingSweep`/`SettleFundingChunk`/`EndFundingSweep`); per-shard options `SettleExpiryBatch` already exists and is broadcast with identical price/epoch; bridge backing observation uses an **appended variant** (e.g. `SetBridgeBackingObservation { asset, spot_escrow, liability, backed, observation_epoch, observed_at_ms }`) rather than mutating existing `SetBridgeBacking` fields; `BridgeLiabilityGlobal` read/coordinator. |
+| Errors | Append `WrongShard`, `StaleEpoch`, `RangeMigrating`, `ShardFrozen`, `MigrationConflict`, `UnknownMigration`, `ImportPending`, `StaleBacking`, `StaleReference`, `ReferenceConflict`, `FencedRangePosting` (as applicable per product; reuse existing `TransferConflict`, `TargetClosed`, etc.). |
+| Snapshot fields | `ShardConfig { family_id, shard_id, generation, owned_ranges, role, catalog_epoch, fence_epochs }`; `MigrationStaging`/`MigrationShadow`/`MigrationMeta`; `RangeState`; `TransferCompletion`/`SentReceipt`/`PostingReceipt`/`FillCompletion` records; `ReferenceState { reference_epoch, digest, payload }` and `reference_digest`; per-user bounded dedupe indexes/keys (`seen_external (user,kind,ref)`; `seen_fills (user,role/order,event_id)` ring/watermark anchored to target cursor — replaces spot's unbounded global map); `BadDebt(family)` internal account/claim rows (appended `AccountOwner`/`AccountKey` variant); router bindings for spot/options; per-target `barrier_cursors`/binding watermarks. Canonical state hash includes all deterministic fields except transient derived indexes/staging (staging included while present or explicitly excluded with deterministic rules). Router control group has its own small snapshot (journal/cursors/completions/pins) in its family release. |
 
 **Route stamp wire shape:** new `RouteStamp` fields are fixed-width (`family_id: u64`, `shard_id:
 u32`, `generation: u64`, `range_epoch: u64`, optional `catalog_epoch: u64`) and are carried in the
@@ -1730,7 +1864,9 @@ server-generated/worker broadcast commands carry the target shard's current epoc
 - **OrderSystem BFF shards (proposed):** extend `OrderSystem.spec` with a `bffShards[]` catalog
   (`name`, `generation`, half-open `ranges[]`, per-shard autoscaling/min/max/CPU-normalized HPA
   policy, optional ingress host/edge route, release/image) and a watchable BFF catalog
-  revision/ConfigMap; in sharded mode the renderer emits one Deployment/Service/PDB/HPA per BFF
+  revision (control-plane CRD/manager API authoritative; a ConfigMap/JSON mirror only where
+  digest/revision-verified or small/dev); in sharded mode the renderer emits one
+  Deployment/Service/PDB/HPA per BFF
   shard plus the edge/gateway route (or updates the existing edge CR/config) and base/alias
   Ingresses; `OrderSystem.status.shards[]` reports per-BFF-shard replicas/ready/catalog
   revision/range. The edge/gateway consumes the BFF catalog (and its own auth contract, #40a);
@@ -1802,7 +1938,9 @@ server-generated/worker broadcast commands carry the target shard's current epoc
 
 ### 7.4 Metrics and alerts
 
-Per-shard labels: `family`, `product`, `shard_id`, `generation`.
+Per-shard labels: `family`, `product`, `shard_id`, `generation`. The table includes the
+second-review metrics for catalog/reference, pin/staging, decommission and BFF fallback/drain
+(E11).
 
 | Metric | Purpose |
 |---|---|
@@ -1815,32 +1953,41 @@ Per-shard labels: `family`, `product`, `shard_id`, `generation`.
 | `ledger_insurance_pool_balance{shard,pool,asset}`, `ledger_risk_claim_pending`, `ledger_risk_claim_age_seconds`, `ledger_adl_prepared_orders`, `ledger_funding_sweep_shards_done`, `ledger_expiry_settlement_shards_done` | Shared pools, funding, expiry, liquidation |
 | `ledger_target_close_only{shard,target}`, `ledger_router_unbound_retries`, `ledger_router_failures` | Routing/gates |
 | `ledger_router_journal_lag_seconds{family,target}`, `ledger_router_journal_backlog_pages`, `ledger_router_posting_pending{shard}`, `ledger_router_control_leader`, `ledger_posting_receipt_missing_total` | Router journal/decoupled apply/per-shard lag |
-| `order_bff_shard_info{bff_shard,generation,ranges}`, `order_bff_catalog_revision`, `order_bff_catalog_stale`, `order_bff_catalog_reload_seconds` | BFF shard/catalog watch health (per pod/shard) |
-| `order_bff_route_refresh_total`, `order_bff_wrong_shard_retries_total`, `order_bff_range_migrating_responses_total`, `order_bff_route_lookup_seconds` | Route staleness/failover impact |
+| `ledger_catalog_revision{family}`, `ledger_catalog_load_failures_total{component}`, `ledger_catalog_unavailable_components{component}`, `ledger_catalog_rejected_revisions_total{reason}`, `ledger_reference_epoch{family,shard}`, `ledger_reference_conflict_total`, `ledger_reference_stale_rejections_total`, `ledger_reference_digest_mismatch_total` | Catalog/reference convergence, fail-closed staleness and epoch/digest fencing (E1/E2) |
+| `ledger_migration_staging_bytes{shard}`, `ledger_migration_shadow_batches_total`, `ledger_migration_finalize_seconds`, `ledger_migration_abort_total`, `ledger_router_journal_pin_count{family}`, `ledger_router_journal_oldest_pin_age_seconds{family,migration_id}`, `ledger_router_journal_pinned_bytes{family}`, `ledger_binding_watermark_lag_seconds{family,shard}` | Staging/shadow/finalize, journal-pin retention and binding-watermark backpressure (E3/E4/E8) |
+| `ledger_shard_decommission_pending_balance{family,shard,owner,asset}`, `ledger_shard_decommission_age_seconds{family,shard}`, `ledger_bad_debt_claims{family,asset}` | Empty-shard sweep/decommission and family-wide claim sums (E6) |
+| `order_bff_shard_info{bff_shard,generation,ranges}`, `order_bff_catalog_revision`, `order_bff_catalog_stale`, `order_bff_catalog_reload_seconds`, `order_bff_catalog_rejected_revisions_total` | BFF shard/catalog watch health (per pod/shard) (E2) |
+| `order_bff_route_refresh_total`, `order_bff_wrong_shard_retries_total`, `order_bff_range_migrating_responses_total`, `order_bff_route_lookup_seconds`, `order_bff_spread_fallback_total`, `order_bff_hpa_desired_replicas{bff_shard}`, `order_bff_drain_over_grace_total` | Route staleness/failover, stateless spread fallback, HPA and drain (E7/E9) |
 | `order_private_socket_active{bff_shard}`, `order_private_socket_drain_total`, `order_private_socket_reconnect_resync_total`, `order_private_socket_rejected_total`, `order_bff_history_fanout_seconds` | Private-stream HPA/drain/resync and cross-shard history latency |
 
 Alerts: `LedgerMigrationStalledOrExceededFreezeBudget`, `LedgerMigrationDigestMismatch`,
 `LedgerWrongShardSpike`, `LedgerMissingCrossShardPosting`/`LedgerClearingImbalance`,
 `LedgerTransferStuck`, `LedgerBridgeUnderBacked`/`BridgeBackingStale`, `LedgerRiskClaimStuck`,
 `LedgerFundingSweepIncomplete`, `LedgerExpirySettlementIncomplete`,
-`LedgerShardSnapshotNearCap`, `LedgerCatalogRevisionRevert`, `LedgerRouterJournalBacklog`,
+`LedgerShardSnapshotNearCap`, `LedgerCatalogRevisionRevert`,
+`LedgerCatalogRejectedRevision`, `LedgerCatalogUnavailableStale`,
+`LedgerReferenceConflict`, `LedgerReferenceDigestDivergence`,
+`LedgerRouterJournalBacklog`, `LedgerRouterJournalPinNearRetention`,
+`LedgerMigrationStagingNearCap`, `LedgerShardDecommissionBalanceRemaining`,
 `LedgerFencedRangePosting`, `OrderBffCatalogStale`, `OrderBffRouteRejectSpike`,
-`OrderBffShardUnavailable`, `OrderBffPrivateReconnectStorm`, `OrderBffHistoryFanoutSlow`.
+`OrderBffShardUnavailable`, `OrderBffPrivateReconnectStorm`,
+`OrderBffSpreadFallbackSpike`, `OrderBffDrainOverGrace`, `OrderBffHistoryFanoutSlow`.
 
 ### 7.5 Acceptance and fault-injection tests
 
 | Level | Required coverage |
 |---|---|
-| Unit/property | Catalog lookup and range split/carve/merge invariants; route stamp epoch/generation validation; shard config transitions; bundle canonicalization/digest/resequencing; import staging idempotency/conflict; per-product invariant checks; user-scoped dedupe keys; broadcast reference idempotency/conflicts. |
+| Unit/property | Catalog lookup and range split/carve/merge invariants; catalog validation/JSON u64 decimal-string schema round-trip for every ID/seq/epoch/amount/cursor; route stamp epoch/generation validation; shard config transitions; bundle canonicalization/digest/resequencing; import staging/shadow-batch idempotency/conflict and `FinalizeMigrationImport` single visibility point; per-product invariant checks; user-scoped dedupe keys; broadcast reference next-epoch/identical-retry/lower-epoch/conflicting-digest matrix; `BadDebt` negative-internal/never-user invariant. |
 | Spot multi-shard | Two/three-shard lab: same-shard and cross-shard fills; `ApplySpotPostings` duplicate/retry; router leader kill; missing posting close-only broadcast + operator reopen; user transfer same/cross shard; bridge with user spot shard + pinned escrow; snapshot/restore digest. |
 | Perp multi-shard | Existing D21 two-cell/router tests extended to catalog routes/generations; cross-shard fills/clearing; funding sweep across shards with mismatch/catch-up and capped payer shortfall; liquidation/ADL local + coordinated cross-shard prepare/activate, fallback waterfall, clawback/insurance claims; bridge/backstop pinned user; conditionals/risk gates; migration with open positions/conditionals/cancelled orders/quarantines. |
 | Options multi-shard | New router/`ApplyOptionPostings` cross-shard fills; margin/risk checkpoint broadcast and stale rejection; expiry settlement paged across shards with identical price record and shortfall/insurance; liquidation/risk close; fill/settlement history; migration with positions in `Settling` blocked then completed; bridge. |
-| Migration fault injection | Kill/restart controller, source leader, target leader, and client at each phase; crash before/after fence, between chunks, before/after commit, after activation before catalog publish, during cleanup; network partition source/target/controller; duplicate admin/import commands; catalog revert rejection; abort before activation; reverse migration after writes; split/merge/carve single user; target capacity/reference mismatch. |
-| Cross-shard ops | User transfer crash/retry/duplicate; missing/forged/stale-generation source receipt rejection (R1); bridge crash between every leg and across a user spot migration; insurance rebalance paired transfer with receipt proof; funding/expiry partial shard failure and resume; projector zero-sum/fill-completion reconstruction; router journal replay/retention/backpressure; backup/restore family at every migration phase. |
-| BFF sharding & stateless HPA | Two+ BFF shards with overlapping target/ledger routes: edge/catalog `user_id` routing, any replica serves any user, cross-shard stateless fallback, no sticky session; HPA scale-up/scale-down/pod kill/rolling update while REST calls and private WebSocket streams are active — reconnect to another pod yields `SNAPSHOT`/cursor backfill or `RESYNC` without data loss; shared NATS KV listen keys/revocation across pods; process-local fallback rejected in multi-replica mode; per-pod cache route-key invalidation and stale-catalog refresh (`WrongShard`/`StaleEpoch` retry once, `RangeMigrating` 503/423 `Retry-After`); `--order-entry inline` rejected; pending intent durable across BFF pod death and any-replica status polling; listen-key expiry closes all pods' sockets; rate/private limiter aggregate behavior documented/tested; draining pod stops accepting and closes sockets within grace. |
+| Migration fault injection | Kill/restart controller, source leader, target leader, and client at each phase; crash before/after fence, between chunks, during shadow-apply batches, before/after `FinalizeMigrationImport`, after activation before catalog publish, during cleanup; network partition source/target/controller; duplicate admin/import/finalize commands; catalog replicate/revert/CAS failure keeps `CutoverPending` and never rolls back; catalog watch outage/stale lease fail-closed; abort before activation never reuses `E+1` (`UnfreezeRange E+2`), retry epoch exceeds every observed epoch; stale stamps from the aborted attempt rejected; split/merge/carve single user; target capacity/reference mismatch; journal pin prevents prune and activation gate raises `FencedRangePosting` on a barrier→activation posting; staging byte cap rejection. |
+| Cross-shard ops | User transfer crash/retry/duplicate; missing/forged/stale-generation source receipt and signed-receipt key rotation rejection (R1/E9); transfer `Received` then user migration then `Complete` binds current owner/record chain (E13); bridge crash between every leg and across a user spot migration; insurance rebalance paired transfer with receipt proof and shard decommission sweep (E6); funding/expiry partial shard failure and resume; projector zero-sum/fill-completion/claim reconstruction; router journal replay/retention/backpressure, pin release only after cleanup, binding prune only below min watermark (E3); `PostingReceipt` stays on applying shard through user migration/`ReleaseRange` while referenced (E14); backup/restore family at every migration phase including journal-barrier manifest and missing-segment restore refusal (E10). |
+| BFF sharding & stateless HPA | Two+ BFF shards with overlapping target/ledger routes: edge/catalog `user_id` routing, any replica serves any user, cross-shard stateless fallback, spread mode with no authenticated edge, no sticky session; HPA scale-up/scale-down/pod kill/rolling update while REST calls and private WebSocket streams are active — reconnect to another pod yields `SNAPSHOT`/cursor backfill or `RESYNC` without data loss; shared NATS KV listen keys/revocation across pods; process-local fallback rejected in multi-replica mode; per-pod cache route-key invalidation and stale-catalog refresh (`WrongShard`/`StaleEpoch` retry once, `RangeMigrating` 503/423 `Retry-After`); catalog watch outage/expired staleness fails closed with last-good catalog retained/alerts; `--order-entry inline` rejected; pending intent durable across BFF pod death and any-replica status polling; listen-key expiry closes all pods' sockets; rate/private limiter aggregate behavior documented/tested; draining pod stops accepting and closes sockets within grace; unauthenticated/admin service command and cross-user `user_id`/route forgery rejected; u64 JSON is string-encoded in BFF responses/cursors/status URLs. |
 | History aggregation & cursors | Single-family user history reads owning shard only; cross-product wallet/transfers and multi-underlying options fan-out merges deterministically with per-section route stamps/barriers; route-stamped cursors reject stale/source-route cursors after migration; partial/failure policy; public market data unaffected; operator/projector reads page per shard; no cross-shard `seq` comparison. |
 | Debate P0/P1 fixes | R1 receipt proof (signed or catalog-generation-validated source read, fenced-source reads/export); R2 router control group/journal + per-shard `PostingReceipt` recovery/reopen reads; R3 graded close-only/reopen proof; R4 spot/options posting pre-validation contract + undo journal + property test (two single-side postings equal two-sided); R5 user-scoped bounded dedupe schema/export/digest; R6 journal-decoupled slow shard + honest target-router stall; R7 no mandatory empty cursor writes + batching/watermark; R9 draining/fenced command matrix + prepared ADL blockers + fenced-range posting error; R10 posting/terminal-settlement interleaving property test/late-fill never-negative; R11 atomic transfer steps/payload conflict/abort-after-Sent/retention; R12 negative local Fee allowed and fee asset/role tested; appended `SetBridgeBackingObservation`/field-change rule. |
-| Performance/scale | Cross-shard posting p99/lag at 10 shards × targets; router journal throughput/per-shard watermark overhead (no O(S×T) empty writes); migration export/import throughput/freeze window on 1M-row/per-position fixtures; read budget cancellation; snapshot size/restart with sharding metadata; BFF route lookup/fan-out latency and HPA socket drain/reconnect; no regression on one-shard path. |
+| Second-review enhancements (E1–E14; E12 gates) | Catalog fail-closed/bootstrap-timeout/last-good staleness and ConfigMap-mirror non-authority (E2); reference epoch/digest convergence and missed-broadcast blocking (E1/E11); journal pin retention/pruning/activation gate and binding watermark (E3); staging byte cap, shadow overlay atomic finalize, abort drop (E4); non-order hold/incomplete posting blockers and continuous re-evaluation (E5); decommission residual-balance sweep, receipt-proofed insurance transfer, `BadDebt` claims summed by projector (E6); planner skew/headroom/staging/journal/BFF capacity checks (E7); abort E+2/retry epoch monotonicity (E8); admin/operator RBAC, internal listener auth, signed/read-verified receipts, export/staging encryption/ACL, audit actor/WORM sink (E9); journal-barrier family backup and fail-closed partial restore (E10); new catalog/reference/pin/staging/decommission/BFF metrics and `LedgerReferenceConflict`/`LedgerRouterJournalPinNearRetention`/`LedgerShardDecommissionBalanceRemaining` alerts (E11); transfer migration after `Received` (E13); posting-receipt retention across release (E14). |
+| Performance/scale | Cross-shard posting p99/lag at 10 shards × targets; router journal throughput/per-shard watermark overhead (no O(S×T) empty writes) and pinned-retention headroom; migration export/import throughput/freeze window on 1M-row/per-position fixtures including staging byte cap/backpressure and shadow finalize; skew/top-K planner carve-out planning; read budget cancellation; snapshot size/restart with sharding metadata including reference/staging/pins; BFF route lookup/fan-out latency, spread mode and HPA socket drain/reconnect; catalog stale/fail-closed overhead; no regression on one-shard path. |
 
 ---
 
@@ -1895,6 +2042,19 @@ Alerts: `LedgerMigrationStalledOrExceededFreezeBudget`, `LedgerMigrationDigestMi
 - Per-shard memory/snapshot/restart budgets are product-specific as in `#43`/`PERPETUAL_SCALE_AUDIT`;
   migration staging is bounded (chunks capped, staging excluded from hot indexes, aborted/dropped
   on failure), and source export uses checkpoint/range scans rather than cloning the whole cell.
+- **Capacity, skew and migration headroom (E7):** split/rebalance decisions use measured
+  per-shard envelopes (rows, snapshot/`LedgerStore` bytes, apply/read budgets, outbox/live
+  orders, open positions, sockets) rather than user counts, and require at least 20% headroom
+  after the planned move plus staging/receipt/journal-pin overhead. The planner tracks top-K
+  user/range share of rows, positions, events and sockets; sustained skew above threshold
+  triggers a carve-out under R8 hysteresis/cooldown, and a single user that alone exceeds the
+  envelope gets a dedicated shard instead of repeated splits. Migration budgets export/import
+  rate and `max_staging_bytes` so foreground `#43` envelopes hold; journal retention covers
+  `max(engine window, outage catch-up SLO, pinned migration window)` with headroom; at most one
+  migration per target by default (configurable), scheduled operator-approved (O16). BFF shard
+  sizing is separate: per-pod socket/watcher/poll ceilings, min replicas ≥ 2 where socket
+  continuity matters (O22), node headroom for HPA max, catalog validation of BFF ranges, and
+  spread mode as the no-edge/edge-failure fallback.
 - **BFF tier planning targets (proposed):** catalog publish→edge/BFF reload p99 ≤ 5 s (stale
   entries self-correct via one refresh/retry); cached route resolution overhead ≤ 1 ms; private
   reconnect + snapshot/resync p99 ≤ 2–3 s on a healthy replica; HPA scale-up readiness within the
@@ -1912,19 +2072,36 @@ Alerts: `LedgerMigrationStalledOrExceededFreezeBudget`, `LedgerMigrationDigestMi
   production auth is a prerequisite). The gateway must supply the authenticated `user_id`; the
   ledger validates that a user-scoped request's route stamp matches the command's `user`, and that
   reserved/pinned IDs cannot be used as user accounts.
-- Catalog/migration/export admin APIs are control-plane/operator only: Kubernetes RBAC and
+- Catalog/migration/export admin APIs are control-plane/operator only (E9): Kubernetes RBAC and
   NetworkPolicy restrict shard admin commands, export streams and staging import to the migration
   controller/operator identities; the manager GUI exposes guarded actions/audit, and node console
-  stays read-only.
-- Migration export bundles contain private user data: restrict storage/access, encrypt at rest/in
-  transit where required, retain only the configured window, and keep user data within the
-  family's region/jurisdiction (catalog validates target shard placement). Do not put raw export
-  bundles in config maps or logs.
+  stays read-only. Mutating migration/catalog actions require an explicit operator/service role
+  and are rejected on the public/user listener; the shard admin surface listens on a separate
+  internal port protected by mTLS or equivalent service identity and NetworkPolicy.
+- Coordinator/router/worker commands (`ReceiveCrossShardTransfer`, posting retries, `DebitInsurance`/
+  `CreditInsurance`, risk decisions/reference broadcasts) are accepted only from authenticated
+  service identities (mTLS/workload identity or signed command), never from a BFF or arbitrary
+  engine client. Verifiable receipts bind `(family, source shard/generation, seq, fence epoch,
+  payload digest)`: either the target reads/validates the source-applied state while the source is
+  reachable/frozen, or checks a signature/MAC from a per-family-generation key rotated on shard
+  generation/retire. Receipt/reference epoch conflicts fail closed and alert.
+- Audit records include the authenticated actor/service identity, request id, migration id,
+  digests and outcome, and are shipped to an append-only/WORM sink; gaps or failed audit delivery
+  alert and block unauthenticated/unaudited admin progress where policy requires. Backups,
+  receipts and journal segments use the same access control and checksums as exports.
+- Migration export bundles and target staging/import data contain private user data (E9):
+  restrict storage/access with least-privilege service identities and short-lived download
+  paths, encrypt at rest/in transit where required (object-store/PVC/KMS envelope encryption),
+  retain only the configured window and verify deletion after expiry, and keep user data within
+  the family's region/jurisdiction (catalog validates target shard placement). Do not put raw
+  export bundles, staging rows or listen keys in ConfigMaps, status objects, logs or metrics.
 - Route stamps are authorization/consistency metadata, not a substitute for auth; a malicious
   client cannot choose another user's shard because the BFF derives `user_id` from auth and the
-  ledger rejects mismatches (`WrongShard`/range check). Cross-shard internal commands
-  (`ReceiveCrossShardTransfer`, `PrepareAdlOrder`, reference broadcasts) are accepted only from
-  authorized coordinator/worker identities (NetworkPolicy + service auth).
+  ledger rejects mismatches (`WrongShard`/range check). The gateway strips/ignores any client
+  supplied `user_id`/`userId` header except in explicitly enabled demo mode; the BFF trusts
+  identity only from the authenticated gateway (mTLS/service identity), and direct BFF pod
+  access is blocked by NetworkPolicy. Pinned/reserved system IDs cannot authenticate as ordinary
+  users or submit user commands.
 - Console/operator reads can span shards; user-facing reads are always scoped to the authenticated
   user's shard/state. Backup artifacts and audit logs are access-controlled and checksummed.
 - **BFF/edge:** the authenticated edge/gateway (#40a) owns user authentication and supplies the
@@ -1943,17 +2120,17 @@ Alerts: `LedgerMigrationStalledOrExceededFreezeBudget`, `LedgerMigrationDigestMi
 
 | ID | Decision | Recommended default |
 |---|---|---|
-| O1 | Catalog authority/schema | New `LedgerFamily` control-plane object/API (single writer, CRD/manager stored, rendered watchable catalog file); never connect ledgers directly to etcd. Approve exact CRD/shape before implementation. |
+| O1 | Catalog authority/schema | New `LedgerFamily` control-plane object/API (single writer, CAS/revisioned CRD/manager API authoritative; rendered ConfigMap/JSON mirror only when small/digest-verified); never connect ledgers directly to etcd. Reject reverted/malformed/digest-mismatched revisions and fail closed on catalog staleness (E2). Approve exact CRD/shape before implementation. |
 | O2 | `LedgerStore` prerequisite | Land `#43c` (or at least range-keyed snapshots/export on `LedgerStore`) before multi-million-row migrations; allow in-memory reference for small cells/drills. Implement spot first, then perp, then options. |
 | O3 | Route stamp placement | Replicated appended `Routed { stamp, command }` wrapper plus gRPC metadata; validate in every state machine; keep old commands valid in single-shard mode. |
 | O4 | Ranges per shard | Allow a shard to own a sorted set of ranges (coalesce adjacent); default contiguous split; document range-list semantics in catalog. |
 | O5 | Open-order handling | Default cancel-and-drain with explicit `block` policy; live open-order handoff deferred until a separate binding/order-migration design proves safe. |
 | O6 | Sequence resequencing on import | Deterministic target sequence block; reset `terminal_watermark=0`; retain source seqs only in audit/export. Confirm canonical digest excludes remapped sequence fields. |
-| O7 | Cursor/binding import and router journal | Initialize all-target barrier cursors and terminal mappings in `CommitMigrationImport`; adopt the replicated per-family router control group/journal with per-shard applied watermarks and no mandatory empty cursor writes from v1 (R6/R7). Confirm journal retention/backlog SLO and control-group release management. |
+| O7 | Cursor/binding import and router journal | Initialize all-target barrier cursors and terminal mappings in `FinalizeMigrationImport` after `ApplyMigrationImportBatch`; adopt the replicated per-family router control group/journal with barrier `PinJournal`, per-shard applied watermarks and no mandatory empty cursor writes from v1 (R6/R7/E3/E4). Confirm journal retention/backlog SLO and control-group release management. |
 | O8 | Insurance pooling | Per-shard `Insurance(pool)` sub-ledgers + family coordinator/rebalancer (or pinned backstop vault); choose pre-funding share and claim/rebalance cadence. |
 | O9 | Cross-shard perp ADL | Target full prepare/activate auction coordinator; allow local-shard ADL + global waterfall as an explicit interim flag only with sign-off and acceptance tests. |
 | O10 | Cross-shard user transfer | Reserve→send→receive→complete through clearing; user-visible pending status; no hidden netting. Define latency/UX before enabling. |
-| O11 | Reference sync transport | Broadcast idempotent product commands with monotonic epochs/digest from control plane/workers; target validates at bootstrap/import. |
+| O11 | Reference sync transport | Broadcast idempotent product commands with monotonic `reference_epoch`/payload `digest` from control plane/workers; reject lower-epoch/conflicting-digest observations (`StaleReference`/`ReferenceConflict`) and block dependent risk until caught up; target validates digest at bootstrap/import (E1). |
 | O12 | Drain UX/SLO | Migration freezes only the affected range; default cancel working orders; publish freeze SLO and operator approval/automation policy. |
 | O13 | Reserved/system IDs | Pin escrow/backstop/reserved IDs to designated shard(s) in catalog; reject overlap and client use. Decide whether the pinned block is `u64::MAX - k..=u64::MAX` or explicit ids. |
 | O14 | Options family key | One family per underlying `OptionLedgerService`; a user is in one shard per family. Multiple underlyings aggregate at BFF; cross-underlying margin remains out of scope. |
@@ -1964,16 +2141,16 @@ Alerts: `LedgerMigrationStalledOrExceededFreezeBudget`, `LedgerMigrationDigestMi
 | O19 | Cross-pod private replay and event fan-out | Default to reconnect-safe `RESYNC`+`SNAPSHOT` / engine-window backfill on any pod; optionally add a shared NATS JetStream per-user replay ring and/or one shared target/options event feed fan-out (avoid N× engine/ledger polls at high BFF replica count). Neither is a per-user ownership lease. |
 | O20 | Shared listen-key, rate-limit and socket-limiter backend | Make shared NATS JetStream KV listen keys + revocation bus mandatory for multi-replica/sharded BFF mode (process-local only dev); decide whether per-identity REST rate limits and aggregate per-user private-socket caps move to a shared store or edge enforcement so HPA/sharding does not multiply limits. Document per-pod ceilings vs aggregate guarantees. |
 | O21 | Cross-shard history cursor/partial policy | Opaque route-stamped cursor + explicit `stale_cursor`/resync vs stable keyset IDs across migration; default failure policy for multi-section reads (all-or-nothing retryable 503 vs optional `X-Partial`); projector/global-view paging; response route/barrier metadata. |
-| O22 | BFF shard HPA/availability policy | Per-shard HPA metric (CPU 70% default plus optional RPS/active-socket metric), min replicas per shard (recommend ≥2 when socket continuity matters), PDB, edge fallback, lifecycle drain codes/grace, and whether per-shard Deployment or shared template is rendered. |
+| O22 | BFF shard HPA/availability policy | Per-shard HPA metric (CPU 70% default plus optional RPS/active-socket metric), min replicas per shard (recommend ≥2 when socket continuity matters), PDB, edge fallback/spread-mode behavior, lifecycle drain codes/grace, node headroom for HPA max, and whether per-shard Deployment or shared template is rendered. |
 | O23 | Intent/order ID uniqueness and status lookup | Require globally unique intent/order IDs or deterministic `(user,target,client_order_id)` IDs/nonce across BFF shards/pods; include owner user/route in `status_url`/lookup; cancel/amend/status reject missing route key; define directory/projector lookup for admin IDs. |
 
 ### 8.6 Phased implementation plan and reuse/gaps
 
 | Phase | Scope | Exit gate |
 |---|---|---|
-| **M0 — Design sign-off** | This document + link updates; resolve O1–O23; resolve the debate P0/P1 findings listed in §10 (R1 receipt proof, R2 durable completion/journal, R3 graded close-only/reopen, R4 posting contract, R6 journal-decoupled apply) before any implementation is enabled. | Review signs off on family catalog/route stamp, drain/cancel default, resequencing, per-shard pools, cross-shard coordinator policies, router journal, and the stateless sharded BFF/edge contract. |
-| **M1 — Foundations (reuse `#43c`)** | `LedgerStore`/range-keyed snapshots (land `#43` single-group first and measure the envelope); `ShardConfig`/catalog/route stamp; reference sync; new read/admin keys; feature gate; per-user bounded dedupe schema/export/digest; router control group/journal skeleton + `PostingReceipt` read keys; family backup manifest; single-shard no-op tests; BFF catalog/edge route schema (single-shard default, feature-gated) + shared NATS listen-key requirement. | Single-shard behavior/benchmarks unchanged; catalog/fence state-machine property tests; snapshot/backup round trip incl. old snapshot load with default shard config; BFF single-shard regression unchanged; debate P0 fixes covered by unit/property tests. |
-| **M2 — Spot two-shard slice** | Spot router + `ApplySpotPostings`/bindings + shared posting validation contract/undo journal; clearing cross-shard fills via router journal/postings receipts; cross-shard user transfer with source receipts; bridge routing with pinned escrow and appended backing-observation command; shadow split/carve migration drill (in-memory/small + `LedgerStore` benchmark); BFF sharded rollout pilot (one/two BFF shards, edge route, HPA, private drain/resync, route-stamped history cursors, inline disabled). | Two/three-shard lab: cross-shard fills, router/leader-kill + slow-shard journal catch-up, graded close-only/reopen, transfer retry/receipt forgery rejection, migration at every phase/rollback/reverse, digest/invariants/zero-sum; BFF HPA scale-down/pod-kill stream reconnect, any-replica status/pending intent durability, cross-shard history merge/cursor. |
+| **M0 — Design sign-off** | This document + link updates; resolve O1–O23; resolve the debate P0/P1 findings listed in §10 (R1 receipt proof, R2 durable completion/journal, R3 graded close-only/reopen, R4 posting contract, R6 journal-decoupled apply) and assign the second-review E1–E14 gate items (§11) before any implementation is enabled. | Review signs off on family catalog/route stamp, drain/cancel default, resequencing, per-shard pools, cross-shard coordinator policies, router journal, data-governance/security boundaries, and the stateless sharded BFF/edge contract. |
+| **M1 — Foundations (reuse `#43c`)** | `LedgerStore`/range-keyed snapshots (land `#43` single-group first and measure the envelope); `ShardConfig`/catalog/route stamp; reference sync; new read/admin keys; feature gate; per-user bounded dedupe schema/export/digest; router control group/journal skeleton + `PostingReceipt` read keys; family backup manifest; single-shard no-op tests; BFF catalog/edge route schema (single-shard default, feature-gated) + shared NATS listen-key requirement. | Single-shard behavior/benchmarks unchanged; catalog/fence state-machine property tests; catalog fail-closed/revision/digest rules and JSON u64 schema tests; reference epoch/digest fencing; staging byte cap/shadow finalize skeleton; snapshot/backup round trip incl. old snapshot load with default shard config and family journal-barrier manifest check; BFF single-shard regression unchanged; debate P0 fixes and E1/E2/E4/E10 foundations covered by unit/property tests. |
+| **M2 — Spot two-shard slice** | Spot router + `ApplySpotPostings`/bindings + shared posting validation contract/undo journal; clearing cross-shard fills via router journal/postings receipts; cross-shard user transfer with source receipts; bridge routing with pinned escrow and appended backing-observation command; shadow split/carve migration drill (in-memory/small + `LedgerStore` benchmark); BFF sharded rollout pilot (one/two BFF shards, edge route, HPA, private drain/resync, route-stamped history cursors, inline disabled). | Two/three-shard lab: cross-shard fills, router/leader-kill + slow-shard journal catch-up, journal pin/activation gate, graded close-only/reopen, transfer retry/receipt forgery rejection and migration-after-Received completion, posting-receipt retention, migration at every phase/rollback/reverse incl. abort E+2/retry epoch monotonicity, shadow finalize/atomicity and decommission balance sweep/`BadDebt`, digest/invariants/zero-sum; BFF HPA scale-down/pod-kill stream reconnect, spread mode/no-edge fallback, any-replica status/pending intent durability, cross-shard history merge/cursor. |
 | **M3 — Perp slice** | Port existing D21 router/postings to catalog generations/router journal; sharded funding broadcast/sweeps; per-shard insurance + receipt-proofed rebalance/claims; cross-shard liquidation/ADL coordinator + fallback waterfall (interim flag if deferred per O9); bridge; migration with positions/conditionals/liquidations/funding; backstop pinning. | Perp two/three-shard integration + leader-kill + mass-liquidation/funding/shortfall/ADL drills; migration with open positions/prepared ADL blockers; no zero-sum/shortfall regressions. |
 | **M4 — Options slice** | Options router + `ApplyOptionPostings`/bindings (per-side validation contract/property proof); reference broadcast (contracts/policies/checkpoints/expiry records); per-shard paged expiry settlement + coordinator; risk/liquidation across shards; bridge; migration with positions/`Settling` blocker; multi-underlying history fan-out. | Options two/three-shard lab: cross-shard fills, risk gates, expiry settlement exactness/idempotency, migration/rollback/fault injection, history cursor/resync. |
 | **M5 — Operations & automation** | Control-plane `LedgerFamily`/BFF-shard CRD/API/GUI, migration controller, planner/rebalancer with hysteresis/notice, operator CLI/runbook, family backup/DR, metrics/alerts/dashboards, scale/SLO benchmarks. | Planner split/merge/carve dry runs; automated migration only with approval gate; documented SLOs and operator drills pass; `check-docs`/runbooks updated. |
@@ -1993,11 +2170,13 @@ replicated per-family router control group/journal + per-shard `PostingReceipt`s
 watermarks; spot/options router + postings + binding logs + pre-validation/undo contracts;
 per-shard insurance sub-ledgers + coordinator rebalancing/claims with receipt proofs;
 cross-shard transfers with source receipts; cross-shard perp ADL prepare/activate and risk
-clawback; sharded funding/expiry/bridge coordinators; family backup/restore manifest;
-metrics/alerts/CLI/control-plane UI; BFF catalog + edge/gateway user-range routing + per-shard
+clawback; sharded funding/expiry/bridge coordinators; family backup/restore manifest at a
+journal barrier; catalog fail-closed loader/digest validation; reference epoch/digest fencing;
+shadow-apply overlay/atomic finalize; journal pin/binding-watermark/gate; `BadDebt`/decommission
+sweep; BFF catalog + edge/gateway user-range routing + spread/no-edge mode + per-shard
 stateless Deployment/PDB/HPA rendering + shared listen-key/limit/replay semantics + route-stamped
-cross-shard history cursors/aggregation + BFF drain/readiness/SLO drills; performance/
-fault-injection matrix. The debate recommends piloting on spot after `#43` single-group storage,
+cross-shard history cursors/aggregation + BFF drain/readiness/SLO drills; authorization/audit
+and export-encryption controls; performance/fault-injection matrix. The debate recommends piloting on spot after `#43` single-group storage,
 not starting perp/options cross-shard settlement/ADL complexity in v1.
 
 ---
@@ -2006,7 +2185,8 @@ not starting perp/options cross-shard settlement/ADL complexity in v1.
 
 - [`LEDGER_USER_SHARDING_DEBATE.md`](./LEDGER_USER_SHARDING_DEBATE.md) — adversarial review
   (R1–R12 available in tree; ends at `<!-- PART3 -->`) whose verdict is directionally right, not
-  sign-off ready; this revision applies its P0/P1 corrections and adds the stateless sharded BFF.
+  sign-off ready; this revision applies its P0/P1 corrections, adds the stateless sharded BFF,
+  and records the second review's enhancements E1–E14 in §11.
 - [`LEDGER_USER_SHARDING_ARCHITECTURE.html`](./LEDGER_USER_SHARDING_ARCHITECTURE.html) and its
   provenance sidecar `ledger_user_sharding_architecture.delivery.json` — generated architecture
   overview, including the sharded stateless BFF layer.
@@ -2076,3 +2256,35 @@ and no catalog; submit limits are 128 commands/256 weight/8 entries per write; n
 PostgreSQL projector exists. The **BFF sharding requirement** extends the debate's BFF evidence
 row: the BFF becomes a stateless sharded deployment tier (§3.6, §6.11, §6.12) without reintroducing
 stateful ownership/session affinity, preserving HPA and reconnectable private streams.
+
+---
+
+## 11. Second review enhancements (E1–E14)
+
+A second pass over this revision against the in-tree contracts and the rollout rules identified
+fourteen refinements. None changes the core range/cell/fence architecture or turns the verdict into
+sign-off ready: O1–O23 and the debate P0/P1 items remain open for M0. The debate still ends at R12
+with `<!-- PART3 -->`; the items below are this design's own enhancements, not invented debate
+sections. Each is integrated inline (tagged where noted) and mapped here for traceability:
+
+| ID | Gap found in the second pass | Enhancement in this design |
+|---|---|---|
+| **E1** | Family-wide reference broadcasts could be applied out of order, replayed with a new payload, or silently missed on a shard, leaving stale risk inputs. | Every reference state carries `(reference_epoch, digest, payload)`. Shards accept only the next epoch or an identical retry, reject a lower epoch (`StaleReference`) and same-epoch/different-digest (`ReferenceConflict`), and a lease-fenced coordinator is the sole writer; projector/console compares digests; missed broadcasts block dependent risk. Invariant I20, §1 #12, §4.1, §4.5, §5.3 step 2, §6.4, §7.2, §7.4. |
+| **E2** | Catalog transport relied on a ConfigMap/JSON file (capped around 1 MiB) and did not define consumer behavior when the catalog is missing, stale, reverted or split-read. | `LedgerFamily` CRD/manager API is the authoritative watchable catalog with single-writer CAS/`expectedRevision`, monotonic revision and digest validation; ConfigMap/JSON is a non-authoritative mirror only. Consumers persist the last good catalog, start not-ready without a valid one, keep serving reads only within a bounded staleness lease, fail closed for unresolvable writes, and reject reverted/malformed/digest-mismatched revisions without replacing the last good copy. Controller failure after activation leaves `CutoverPending` and retries the same write, never rolls back. Invariant, §3.3, §3.4, §7.3, §8.1, O1. |
+| **E3** | Journal retention could prune pages from a migration barrier; activation did not verify the journal applied the drain watermark; bindings could be pruned before routers consumed them. | `PinJournal { migration_id, from_cursor }` at fence, released only after cleanup or abort; before `ActivateRange` the controller/target verifies every target's journal-applied cursor is at/after the drain watermark/barrier and that no barrier→activation posting exists for the range (otherwise fatal `FencedRangePosting` aborts/compensates before activation). Shards prune bindings only below the minimum binding watermark. §5.3 steps 4/9, §5.5 rule 6, §5.7, §6.4, §7.2, §7.4. |
+| **E4** | A single `CommitMigrationImport` Raft entry could exceed entry/snapshot bounds on large ranges, and staging only in memory could not hold large imports. | Staging is persisted in target `LedgerStore` with `max_staging_bytes`; bounded idempotent `ApplyMigrationImportBatch` entries write an invisible shadow overlay (no reads/indexes/risk/outbox/router visibility); one small atomic `FinalizeMigrationImport` is the only visibility/validation point; batches retry by `(migration_id, chunk_index)`, abort drops shadow/staging. §5.1, §5.2, §5.3 steps 6/7, §5.5 rules 2/3, §5.6, §7.2. |
+| **E5** | Drain blockers omitted non-order holds/withdrawals/suspense and in-flight cross-shard `FillCompletion`/`PostingReceipt` work, and blockers could appear mid-drain without defined behavior. | All listed blockers block `FreezeRange` rather than being exported; blockers are re-evaluated continuously (a sweep/expiry starting during drain pauses the fence as `Draining`, not an abort); visibility includes per-blocker counts. §5.3 step 3, §5.4, §6.3. |
+| **E6** | Retiring an empty shard could delete residual clearing/insurance/fee/external balances or leave shortfalls with no legal non-user destination. | Empty-shard decommission requires zero/assigned clearing, receipt-proofed `DebitInsurance`/`CreditInsurance` sweeps, reconciled fee/external/suspense and assigned claims; `DecommissionShard` is idempotent with final `(seq, digest, balances)` and projector confirmation; shortfalls book to an internal negative-allowed `BadDebt(family)`/claim account (never a user balance, global sum projected); never delete with non-zero internal balance, open completion or referenced receipt; never reuse a shard id with retained data. §4.2–§4.4, §5.7, §7.2, §7.4. |
+| **E7** | Split trigger had no measured headroom/skew model, migration resource budgets or BFF shard sizing guardrails. | Planner uses measured per-shard envelopes with ≥20% post-move headroom, top-K skew/carve-out rules (R8 hysteresis/cooldown), dedicated-shard handling for a single envelope-exceeding user, staging/journal-pin/export-import budgets, bounded migration concurrency/approval, and separate BFF per-pod ceiling/min-replica/node-headroom/spread-mode planning. §3.5, §8.3, O16, O22. |
+| **E8** | Abort could restore service at the same or ambiguous epoch, and a retry could reuse attack/stale stamps from the failed attempt. | Abort before activation commits `UnfreezeRange { epoch: E+2 }` and bumps `catalog_epoch`; `E+1` is never published or reused. A retried migration gets a new id and resolves an epoch from the catalog's monotonic `next_range_epoch` greater than every observed epoch; stale stamps from the aborted attempt stay rejected. §5.3 step 4/epoch rules, §5.6, §7.2, §7.5. |
+| **E9** | Security text did not make admin/service identities, receipt proof/keying, export/staging key management or audit guarantees concrete. | Operator RBAC + separate internal admin listener with mTLS/service identity; coordinator/router/receipt/reference commands accepted only from authenticated service identities; receipts are read-verified from source/frozen state or signed/MACed with per-family-generation keys rotated on generation/retire; exports/staging encrypted at rest/in transit, least-privilege/short-lived, purged on retention, excluded from ConfigMaps/logs/metrics; audit records actor/service/request/migration/digests to an append-only sink with gap alerts; BFF trusts only gateway identity and route stamps are never auth. §8.4, §6.3, §6.5, §7.3. |
+| **E10** | Family backup could capture only one side of a cross-shard fill/transfer and a restore could serve a half-restored family. | Family backup is taken at a journal barrier, recording per-shard `(seq, journal_cursor, binding_watermark)` plus per-target barrier cursors and the covering router-control journal segment (pages pinned until backup completes). Verify checks catalog partition, digests, cursor match and segment coverage; restore replays to a common applied watermark or refuses to serve (read-only/not-ready alert). Invariant I21, §6.4, §6.9, §7.5. |
+| **E11** | New failure states (catalog staleness, reference divergence, journal pin age, staging pressure, decommission residuals, BFF spread/drain) had no metrics/alerts. | Added catalog/reference, staging/shadow/pin, decommission/`BadDebt`, BFF spread/HPA/drain metrics and alerts (`LedgerReferenceConflict`, `LedgerReferenceDigestDivergence`, `LedgerRouterJournalPinNearRetention`, `LedgerMigrationStagingNearCap`, `LedgerShardDecommissionBalanceRemaining`, `LedgerCatalogRejectedRevision`, `OrderBffSpreadFallbackSpike`, `OrderBffDrainOverGrace`). §6.10, §7.4. |
+| **E12** | Acceptance/fault/performance matrix did not gate the new epoch/retention/shadow/catalog/security/backup invariants. | Added the second-review test row plus expanded unit/property, migration fault-injection, cross-shard, BFF and performance rows covering catalog fail-closed, JSON u64 strings, reference conflicts, journal pins/gate, shadow batching/finalize, abort epoch non-reuse, decommission/`BadDebt`, transfer-after-`Received`, receipt retention, security and journal-barrier backup restore. §7.5, §8.6 M0–M2 gates. |
+| **E13** | A user who migrated between transfer `Received` and `Completed` could leave completion bound to the old shard owner/chain. | Migration moves only terminal completed records normally; if a terminal-only received record moves, `Complete` resolves the current owner from the catalog and binds completion to the record's `(shard, generation, seq)` chain; stale/duplicate retries are rejected/idempotent as defined. §6.3, §7.5. |
+| **E14** | `PostingReceipt`s proving an applied fill side could move with the user or be deleted by `ReleaseRange`, breaking repair/reopen after migration. | Receipts stay owned by the applying shard (not moved with users), keyed by `(fill_key, role)` and read by fill key, not user range; `ReleaseRange` retains receipts referenced by an open `FillCompletion` or audit record through the retention window, and the journal pin releases only after cleanup. §4.1, §4.5, §5.7, §6.4, §7.2, §7.5. |
+
+**JSON u64 contract (cross-cutting):** the second pass also tightened invariant I23: every u64
+appearing in public catalog/API/WS JSON (user IDs, sequence numbers, epochs, cursors, route stamps
+and 18-scale fixed amounts) is encoded as a decimal string, never a JavaScript number, with
+contract tests; Rust serde helpers perform the conversion (§1 #14, §2.4, §3.3, §7.5).

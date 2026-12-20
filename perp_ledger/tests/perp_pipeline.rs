@@ -33,7 +33,9 @@ use matchengine_raft::default_raft_config;
 use matchengine_raft::order_book::FeeAssetPolicy;
 use matchengine_raft::order_book::Fixed;
 use matchengine_raft::order_book::Order;
+use matchengine_raft::order_book::OrderSide as EngineOrderSide;
 use matchengine_raft::order_book::SymbolConfig;
+use matchengine_raft::store::MatchEngineRequest;
 use openraft::async_runtime::WatchReceiver;
 
 const ENGINE_ADDR: &str = "127.0.0.1:25001";
@@ -1120,6 +1122,9 @@ async fn liquidation_auction_pairs_engine_adl_before_the_book() {
 
 const ENGINE_A: &str = "127.0.0.1:25011";
 const ENGINE_B: &str = "127.0.0.1:25012";
+const ENGINE_LEADER_A: &str = "127.0.0.1:25015";
+const ENGINE_LEADER_B: &str = "127.0.0.1:25016";
+const ENGINE_LEADER_C: &str = "127.0.0.1:25017";
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn multi_target_dispatcher_and_ingestor_set_share_one_process() {
@@ -1345,4 +1350,172 @@ async fn multi_target_dispatcher_and_ingestor_set_share_one_process() {
     let _ = engine_a.shutdown().await;
     let _ = engine_b.shutdown().await;
     raft.shutdown().await.unwrap();
+}
+
+async fn wait_engine_cluster_leader(nodes: &[Option<matchengine_raft::MatchEngineNode>]) -> u64 {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(15);
+    loop {
+        for node in nodes.iter().flatten() {
+            let metrics = node.raft.metrics();
+            let guard = metrics.borrow_watched();
+            if let Some(leader) = guard.current_leader
+                && guard.state == openraft::ServerState::Leader
+            {
+                return leader;
+            }
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "engine cluster did not elect a leader"
+        );
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn ingestor_event_client_follows_leader_redirect_and_transport_reset() {
+    let addrs = [ENGINE_LEADER_A, ENGINE_LEADER_B, ENGINE_LEADER_C];
+    let engine_dir = unique_dir("engine-leader-redirect");
+    std::fs::create_dir_all(&engine_dir).unwrap();
+    let storage = StorageConfig::new(&engine_dir).with_instance_prefix("perp-ingest-leader");
+    let mut nodes: Vec<Option<matchengine_raft::MatchEngineNode>> = Vec::new();
+    for (index, addr) in addrs.iter().enumerate() {
+        nodes.push(Some(
+            build_match_engine_node(
+                index as u64 + 1,
+                addr.to_string(),
+                default_raft_config(),
+                storage.clone(),
+            )
+            .await
+            .unwrap(),
+        ));
+    }
+    let members: BTreeMap<u64, openraft::BasicNode> = addrs
+        .iter()
+        .enumerate()
+        .map(|(index, addr)| (index as u64 + 1, openraft::BasicNode::new(addr.to_string())))
+        .collect();
+    nodes[0]
+        .as_ref()
+        .unwrap()
+        .raft
+        .initialize(members)
+        .await
+        .unwrap();
+    let leader_id = wait_engine_cluster_leader(&nodes).await;
+    let leader_addr = addrs[(leader_id - 1) as usize];
+    let symbol = SymbolConfig::new(1, 2, 4)
+        .unwrap()
+        .with_fee_asset_policy(FeeAssetPolicy::Quote);
+    let leader_client =
+        MatchEngineClient::<MatchEngineTypeConfig>::new(leader_id, leader_addr.to_string());
+    let provisioned = leader_client.provision_symbol(symbol).await.unwrap();
+    assert!(provisioned.is_ok(), "provision failed: {provisioned:?}");
+
+    let mut first_order = Order::new(EngineOrderSide::Buy, 100.0, 1.0, 0);
+    first_order.symbol_id = 1;
+    leader_client
+        .write(&MatchEngineRequest::place(first_order))
+        .await
+        .unwrap()
+        .unwrap();
+
+    let events = EngineEvents::connect(leader_addr).unwrap();
+    let first = events.events(None, 10, 0).await.unwrap();
+    assert!(!first.events.is_empty());
+    let cursor = first.next_after.or(first.last_event_id).expect("cursor");
+
+    // Transfer leadership while the old leader stays alive as a follower, so
+    // the ingestor gets the leader-addr redirect from the cached channel.
+    let target_id = if leader_id == 1 { 2 } else { 1 };
+    let transfer = nodes[(leader_id - 1) as usize]
+        .as_ref()
+        .unwrap()
+        .raft
+        .trigger()
+        .transfer_leader(target_id)
+        .await;
+    assert!(transfer.is_ok(), "transfer failed: {transfer:?}");
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(15);
+    loop {
+        let target_ready = {
+            let metrics = nodes[(target_id - 1) as usize]
+                .as_ref()
+                .unwrap()
+                .raft
+                .metrics();
+            let guard = metrics.borrow_watched();
+            guard.current_leader == Some(target_id) && guard.state == openraft::ServerState::Leader
+        };
+        let old_ready = {
+            let metrics = nodes[(leader_id - 1) as usize]
+                .as_ref()
+                .unwrap()
+                .raft
+                .metrics();
+            let guard = metrics.borrow_watched();
+            guard.current_leader == Some(target_id)
+        };
+        if target_ready && old_ready {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "leader transfer did not settle"
+        );
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+
+    let target_addr = addrs[(target_id - 1) as usize];
+    let target_client =
+        MatchEngineClient::<MatchEngineTypeConfig>::new(target_id, target_addr.to_string());
+    let mut second_order = Order::new(EngineOrderSide::Sell, 101.0, 1.0, 0);
+    second_order.symbol_id = 1;
+    let second = target_client
+        .write(&MatchEngineRequest::place(second_order))
+        .await
+        .unwrap()
+        .unwrap();
+    let second_sequence = second.data.sequence.expect("second sequence");
+    let page = events.events(Some(cursor), 10, 0).await.unwrap();
+    assert!(
+        page.events
+            .iter()
+            .any(|event| event.order_sequence == second_sequence),
+        "redirected ingestor did not see the new leader's event"
+    );
+    let cursor = page.next_after.or(page.last_event_id).expect("cursor");
+
+    // Kill the endpoint the ingestor switched to. The transport failure must
+    // rebuild the channel from the seed address and then follow any redirect
+    // to the surviving leader.
+    let target_index = (target_id - 1) as usize;
+    let target_node = nodes[target_index].take().unwrap();
+    target_node.shutdown().await.unwrap();
+    let next_leader = wait_engine_cluster_leader(&nodes).await;
+    assert_ne!(next_leader, target_id);
+    let next_addr = addrs[(next_leader - 1) as usize];
+    let next_client =
+        MatchEngineClient::<MatchEngineTypeConfig>::new(next_leader, next_addr.to_string());
+    let mut third_order = Order::new(EngineOrderSide::Buy, 99.0, 1.0, 0);
+    third_order.symbol_id = 1;
+    let third = next_client
+        .write(&MatchEngineRequest::place(third_order))
+        .await
+        .unwrap()
+        .unwrap();
+    let third_sequence = third.data.sequence.expect("third sequence");
+    let page = events.events(Some(cursor), 10, 0).await.unwrap();
+    assert!(
+        page.events
+            .iter()
+            .any(|event| event.order_sequence == third_sequence),
+        "ingestor did not reset to the seed after a transport failure"
+    );
+
+    for node in nodes.into_iter().flatten() {
+        node.shutdown().await.unwrap();
+    }
+    let _ = std::fs::remove_dir_all(&engine_dir);
 }

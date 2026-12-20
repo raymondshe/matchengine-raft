@@ -301,7 +301,10 @@ position + margin + entry/realized/unrealized PnL
   `ORDER_TRADE_UPDATE` frames.
 - **Ingestor:** `perp-ingestor` consumes the engine event log through the gRPC
   `MatchEngineApi.Events` RPC, converts `MatchEvent` pages to `ApplyPerpEvents`
-  and persists the cursor. It confirms a pending amend when the replicated
+  and persists the cursor. Its event client follows `leader-addr` redirect
+  metadata when engine leadership moves and reconnects from the configured
+  seed address after transport failures, so a long-lived channel cannot stay
+  pinned to a stale leader. It confirms a pending amend when the replicated
   `Amended` event matches, and binds a re-priced order under its new sequence.
   `PerpIngestorSet` runs many per-target ingestors in one process with a
   bounded poll fan-out; the binary takes repeated
