@@ -40,6 +40,8 @@ use matchengine_options_ledger::types::UserOverviewView;
 use matchengine_options_ledger::types::UserStateView;
 use matchengine_options_ledger::wire::decode_value;
 use matchengine_raft::order_book::Fixed;
+use matchengine_service::Backoff;
+use matchengine_service::FailureLog;
 use serde::Deserialize;
 use serde_json::Value;
 use serde_json::json;
@@ -1495,10 +1497,15 @@ fn binance_status(state: OrderState) -> &'static str {
 
 async fn feed_loop(state: web::Data<OptionsPrivateState>, client: OptionLedgerClient) {
     let mut after_seq = 0u64;
+    let mut backoff = Backoff::new(Duration::from_millis(500), Duration::from_secs(5));
+    let mut failures = FailureLog::new(Duration::from_secs(30));
     loop {
         match client.stream_user_events(after_seq, 0, 0).await {
             Ok(mut stream) => {
+                let opened_at = Instant::now();
+                let mut delivered = false;
                 while let Ok(Some(batch)) = stream.message().await {
+                    delivered = true;
                     if batch.resync {
                         state
                             .hub
@@ -1519,12 +1526,31 @@ async fn feed_loop(state: web::Data<OptionsPrivateState>, client: OptionLedgerCl
                     }
                     dispatch_batch(&state, &client, events, batch.seq).await;
                 }
+                if delivered || opened_at.elapsed() >= Duration::from_secs(5) {
+                    if let Some(recovered) = failures.succeed() {
+                        eprintln!(
+                            "options private stream: ledger feed recovered after {} attempt(s) ({} ms, {} suppressed)",
+                            recovered.attempts, recovered.elapsed_ms, recovered.suppressed
+                        );
+                    }
+                    backoff.reset();
+                } else if let Some(notice) = failures.fail() {
+                    eprintln!(
+                        "options private stream: ledger feed closed; reconnecting (attempts={}, elapsed_ms={}, suppressed={})",
+                        notice.attempts, notice.elapsed_ms, notice.suppressed
+                    );
+                }
             }
             Err(error) => {
-                eprintln!("options private stream: ledger feed unavailable: {error}");
+                if let Some(notice) = failures.fail() {
+                    eprintln!(
+                        "options private stream: ledger feed unavailable: {error} (attempts={}, elapsed_ms={}, suppressed={})",
+                        notice.attempts, notice.elapsed_ms, notice.suppressed
+                    );
+                }
             }
         }
-        tokio::time::sleep(Duration::from_millis(500)).await;
+        tokio::time::sleep(backoff.next_delay()).await;
     }
 }
 

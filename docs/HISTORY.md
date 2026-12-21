@@ -2,6 +2,61 @@
 
 Completed work record moved out of [`TODO.md`](../TODO.md). Newest first; `git log -- TODO.md` preserves the full inline record from earlier revisions.
 
+- **2026-12-21 — #62f worker reconnect and ledger-roll resilience (complete).**
+  - **Shared gRPC endpoint profile:** added `matchengine-ledger-kit::grpc_client::GrpcClientProfile`
+    (5 s request timeout, 2 s connect timeout, HTTP/2 keepalive every 5 s with a 3 s timeout while
+    idle, TCP keepalive 30 s / 10 s / 3 retries, `TCP_NODELAY`) and applied it to the spot, perp and
+    options ledger clients, every ledger/perp/options dispatcher/ingestor engine client, the
+    `ledger-cli` engine read, the order-BFF `EngineGrpcClient`, and the engine follower-read gRPC
+    linearizer. Half-open HTTP/2 connections are now detected instead of pinning a worker/BFF to a
+    replaced pod.
+  - **Leader/channel recovery:** the BFF engine client and engine linearizer evict cached channels
+    on transport failures/timeouts before rediscovering the leader; the spot `LedgerClient` now
+    treats `DeadlineExceeded`/`Cancelled`/`Unknown` like `Unavailable` on the cached-leader path so
+    a timed-out old leader falls back to the seed Service instead of failing the write. Existing
+    perp/options `with_leader` redirect/retry loops now run over keepalive channels.
+  - **Router replay hardening:** spot and perp routers now remember an amended
+    order's new engine sequence for the rest of the page (and ignore unbound
+    `Amended` events like the ledger state machine) so a fill against the amended
+    sequence in the same page cannot move the target close-only during replay.
+  - **Worker backoff and warning throttling:** added `matchengine-service::retry::{Backoff,
+    FailureLog}` (bounded exponential delays plus first-warning / interval / suppressed-count /
+    recovery notices). Applied to spot/perp/options dispatchers and routers, spot/perp/options
+    ingestors, `perp-mark` (risk/trigger/checkpoint/NATS), `perp-funding`, `perp-liquidator`,
+    `options-pricer` checkpoint submissions, `options-expiry` failure classes, the shared bridge
+    worker, the spot retention monitor and the BFF options private feed. Transient connection
+    failures now log one warning per 30 s window with `attempts`/`elapsed_ms`/`suppressed` and one
+    recovery line instead of one line per failed poll.
+  - **Old perp voter investigation:** the old single-voter perp pod could be stale yet `Running`/
+    unready while its readiness/startup probe timed out (live events showed repeated
+    `Readiness probe failed ... context deadline exceeded`). `rollout_perp_ledger_services` and
+    `rollout_option_ledger_services` required all replicas `Ready` before replacing a stale pod,
+    and `pod_needs_recovery` only classified `OOMKilled`/`CrashLoopBackOff`/`Error`/`Failed`, so the
+    operator waited until kubelet escalated the pod into crash backoff before replacing it. Added
+    `stale_unready_voter_for_rollout`: an unready stale voter is recreated when the remaining ready
+    voters still form a quorum (or the cell is single-voter and has no other recovery path) and no
+    target-revision replacement is still unready.
+  - **Tests:** shared `retry` and `grpc_client` unit tests; `ledger/tests/client_redirect.rs::
+    a_dead_cached_leader_reconnects_after_restart`; `order_system/src/engine_grpc.rs::
+    grpc_client_evicts_a_dead_channel_and_reconnects`; `k8s_control_plane/src/operator.rs::
+    stale_unready_voter_is_replaced_only_when_quorum_safe`; perp router
+    `amended_sequence_can_be_filled_later_in_the_same_page`. Full `shared`, `ledger`, `perp_ledger`,
+    `options_ledger`, `order_system`, `k8s_control_plane`, `match_engine --lib` tests and clippy pass.
+  - **Live `match-quickstart`:** rolled the order BFF onto the `0.0.41-roll` overlay (3/3 pods
+    ready, `/ready` true with 150 targets, terminal bundle 200, no BFF warnings/errors or stale
+    backend state). Restarted spot router target 1; it replayed the amended-order page, recovered
+    target 1 from close-only and settled probe order
+    `35388949743979055771827680035907848051` as `FILLED` with spot outbox pending 0. Rolled the
+    options worker supervisor and pricer deployments: both replacement pods became ready, the
+    options ledger kept its leader and drained pending outbox back to 0, the chain stayed at
+    146/146 marked (20 trading), the overview sequence advanced from 6,774,903 to 6,777,301 and
+    the pricer returned to `ready`/`healthy` with 146 marks. Spot, perp and options ledgers all
+    reported pending outbox 0 and a leader; no dropped settlements or stale terminal/BFF state
+    were observed. The updated ledger/perp/options overlay images were not rolled because local
+    Docker builds exhausted host memory and triggered probe timeouts; their fixes are covered by
+    the tests above, and the live spot router is left at `--page-limit 100` until a fixed ledger
+    image can be deployed.
+
 - **2026-12-21 — Options target close-only recovery and terminal local-time display.**
   - **Options close-only root cause:** target 19's ingestor page at cursor
     `EventId { log_index: 50002, ordinal: 0 }` contained fill `52479` vs maker `52478` (log

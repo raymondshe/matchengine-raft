@@ -31,6 +31,8 @@ use matchengine_perp_ledger::types::FundingState;
 use matchengine_perp_ledger::types::InstrumentSpec;
 use matchengine_perp_ledger::types::PerpOutcome;
 use matchengine_raft::order_book::Fixed;
+use matchengine_service::Backoff;
+use matchengine_service::FailureLog;
 use tokio::time::MissedTickBehavior;
 use tracing::info;
 use tracing::warn;
@@ -71,6 +73,8 @@ struct Opt {
 struct InstrumentState {
     spec: InstrumentSpec,
     next_due: u64,
+    failures: FailureLog,
+    retry_backoff: Backoff,
 }
 
 #[tokio::main(flavor = "multi_thread")]
@@ -117,7 +121,12 @@ async fn main() -> anyhow::Result<()> {
             normalize = !opt.no_normalize,
             "funding worker tracking instrument"
         );
-        instruments.push(InstrumentState { spec, next_due });
+        instruments.push(InstrumentState {
+            spec,
+            next_due,
+            failures: FailureLog::new(Duration::from_secs(30)),
+            retry_backoff: Backoff::new(Duration::from_millis(250), Duration::from_secs(5)),
+        });
     }
 
     let mut ticker = tokio::time::interval(Duration::from_millis(opt.tick_ms));
@@ -140,27 +149,53 @@ async fn main() -> anyhow::Result<()> {
             } else {
                 state.spec.funding_interval_ms
             };
-            let Some(view) = load_view(&mark, state.spec.instrument_id).await else {
-                state.next_due = now + 5_000;
-                continue;
+            let view = match load_view(&mark, state.spec.instrument_id).await {
+                Ok(view) => view,
+                Err(error) => {
+                    state.next_due =
+                        now.saturating_add(state.retry_backoff.next_delay().as_millis() as u64);
+                    if let Some(notice) = state.failures.fail() {
+                        warn!(
+                            instrument = state.spec.instrument_id,
+                            %error,
+                            attempts = notice.attempts,
+                            elapsed_ms = notice.elapsed_ms,
+                            suppressed = notice.suppressed,
+                            "funding tick deferred; retrying with backoff"
+                        );
+                    }
+                    continue;
+                }
             };
             let current = match client.funding(state.spec.instrument_id).await {
                 Ok(Some(current)) => current,
                 Ok(None) => {
-                    warn!(
-                        instrument = state.spec.instrument_id,
-                        "funding state missing; retrying"
-                    );
-                    state.next_due = now + 5_000;
+                    state.next_due =
+                        now.saturating_add(state.retry_backoff.next_delay().as_millis() as u64);
+                    if let Some(notice) = state.failures.fail() {
+                        warn!(
+                            instrument = state.spec.instrument_id,
+                            attempts = notice.attempts,
+                            elapsed_ms = notice.elapsed_ms,
+                            suppressed = notice.suppressed,
+                            "funding state missing; retrying with backoff"
+                        );
+                    }
                     continue;
                 }
                 Err(error) => {
-                    warn!(
-                        instrument = state.spec.instrument_id,
-                        %error,
-                        "funding state read failed; retrying"
-                    );
-                    state.next_due = now + 5_000;
+                    state.next_due =
+                        now.saturating_add(state.retry_backoff.next_delay().as_millis() as u64);
+                    if let Some(notice) = state.failures.fail() {
+                        warn!(
+                            instrument = state.spec.instrument_id,
+                            %error,
+                            attempts = notice.attempts,
+                            elapsed_ms = notice.elapsed_ms,
+                            suppressed = notice.suppressed,
+                            "funding state read failed; retrying with backoff"
+                        );
+                    }
                     continue;
                 }
             };
@@ -177,15 +212,31 @@ async fn main() -> anyhow::Result<()> {
                 interval,
                 !opt.no_normalize,
             ) else {
-                warn!(
-                    instrument = state.spec.instrument_id,
-                    "funding plan rejected (stale epoch or unhealthy view); retrying"
-                );
-                state.next_due = now + 5_000;
+                state.next_due =
+                    now.saturating_add(state.retry_backoff.next_delay().as_millis() as u64);
+                if let Some(notice) = state.failures.fail() {
+                    warn!(
+                        instrument = state.spec.instrument_id,
+                        attempts = notice.attempts,
+                        elapsed_ms = notice.elapsed_ms,
+                        suppressed = notice.suppressed,
+                        "funding plan rejected (stale epoch or unhealthy view); retrying with backoff"
+                    );
+                }
                 continue;
             };
             match settle(&client, &state.spec, &current, &plan, opt.chunk).await {
                 Ok(settled) => {
+                    state.retry_backoff.reset();
+                    if let Some(recovered) = state.failures.succeed() {
+                        info!(
+                            instrument = state.spec.instrument_id,
+                            attempts = recovered.attempts,
+                            elapsed_ms = recovered.elapsed_ms,
+                            suppressed = recovered.suppressed,
+                            "funding worker recovered"
+                        );
+                    }
                     info!(
                         instrument = state.spec.instrument_id,
                         epoch = plan.epoch,
@@ -199,13 +250,19 @@ async fn main() -> anyhow::Result<()> {
                     state.next_due = now.saturating_add(interval);
                 }
                 Err(error) => {
-                    warn!(
-                        instrument = state.spec.instrument_id,
-                        epoch = plan.epoch,
-                        %error,
-                        "funding sweep failed; retrying"
-                    );
-                    state.next_due = now + 5_000;
+                    state.next_due =
+                        now.saturating_add(state.retry_backoff.next_delay().as_millis() as u64);
+                    if let Some(notice) = state.failures.fail() {
+                        warn!(
+                            instrument = state.spec.instrument_id,
+                            epoch = plan.epoch,
+                            %error,
+                            attempts = notice.attempts,
+                            elapsed_ms = notice.elapsed_ms,
+                            suppressed = notice.suppressed,
+                            "funding sweep failed; retrying with backoff"
+                        );
+                    }
                 }
             }
         }
@@ -215,24 +272,12 @@ async fn main() -> anyhow::Result<()> {
 async fn load_view(
     mark: &MarkHttpClient,
     instrument: u32,
-) -> Option<matchengine_perp_ledger::mark::MarkView> {
+) -> Result<matchengine_perp_ledger::mark::MarkView, String> {
     match mark.view(instrument).await {
-        Ok(Some(view)) => {
-            if view.healthy {
-                Some(view)
-            } else {
-                warn!(instrument, reason = %view.reason, "funding skipped: mark unhealthy");
-                None
-            }
-        }
-        Ok(None) => {
-            warn!(instrument, "funding skipped: mark not published");
-            None
-        }
-        Err(error) => {
-            warn!(instrument, %error, "funding skipped: mark unavailable");
-            None
-        }
+        Ok(Some(view)) if view.healthy => Ok(view),
+        Ok(Some(view)) => Err(format!("mark unhealthy: {}", view.reason)),
+        Ok(None) => Err("mark not published".to_string()),
+        Err(error) => Err(format!("mark unavailable: {error}")),
     }
 }
 
@@ -303,11 +348,22 @@ async fn wait_for_instrument(
     instrument: u32,
 ) -> anyhow::Result<InstrumentSpec> {
     let mut backoff = Duration::from_millis(250);
+    let mut failures = FailureLog::new(Duration::from_secs(30));
     loop {
         match client.instrument(instrument).await {
             Ok(Some(spec)) => return Ok(spec),
             Ok(None) => {}
-            Err(error) => warn!(%error, "waiting for perp instrument"),
+            Err(error) => {
+                if let Some(notice) = failures.fail() {
+                    warn!(
+                        %error,
+                        attempts = notice.attempts,
+                        elapsed_ms = notice.elapsed_ms,
+                        suppressed = notice.suppressed,
+                        "waiting for perp instrument"
+                    );
+                }
+            }
         }
         tokio::time::sleep(backoff).await;
         backoff = (backoff * 2).min(Duration::from_secs(5));

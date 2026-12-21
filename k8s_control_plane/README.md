@@ -232,7 +232,9 @@ expiry/series/symbol/deployment/route CRs (and, with `placement.shardPerExpiry`,
 one `<target>-<YYMMDD>` supervisor shard per date, where `target` is `placement.shard` and
 `placement.templateShard` names the clone template), appends the ledger
 binding and publishes `status.chain` (revision, next listing, per-expiry ready/phase) with
-`ListingPartial`/`ChainReady` conditions. The static 12-25 chain is
+`ListingPartial`/`ChainReady` conditions. A paused `OptionLedgerService` freezes listing
+materialization and retirement as well as scaling its voters/workers to zero, so shutting down
+a paused cell does not recreate chains. The static 12-25 chain is
 `quick-options-261225`; `spec.workloadName: quick-options` pins its existing
 StatefulSet/Services/PVCs so the catalog rename adopted the live engine data in place, and
 generated dates never inherit the pin. Generated bindings use `engineId: 0`
@@ -774,6 +776,7 @@ provides search, state filters and paged rows instead of a 150-row table.
 | `POST` | `/api/v1/shards` | reserve an empty shard from a `SymbolShard` body |
 | `POST` | `/api/v1/shards/{name}/upgrade` | write `spec.image` and `spec.release` to a shard; rejects incompatible releases and per-deployment image overrides; the operator performs the one-pod-at-a-time roll |
 | `POST` | `/api/v1/shards/{name}/drop` | drop an idle shard; for a materialized shard `retainStorage` (default `true`) keeps the PVCs so it can be brought up again, `false` deletes them; a reserved never-materialized shard reports no `pvcs` and emits no storage step |
+| `POST` | `/api/v1/shards/{name}/pause`, `/resume` | pause or resume operator membership/image mutations for one shard; pausing leaves running pods in place (shut down symbols to make the shard `Reserved`), while resuming lets the operator reconcile and roll the shard |
 | `GET` | `/api/v1/shards/{name}` | shard detail, deployments, symbols, routes, status-derived observation (`observationSource` is `live`; `?scenario=…` explicitly requests a simulated demo/preview observation), `slots`/`freeSlots`/`empty`, a shard-scoped `shardValidation`, and per-process `engineConsoles` (`pod`/`podName`/`leaderAddr` from CR status, `url` and `proxyUrl`) |
 | `GET/POST` | `/api/v1/shards/{name}/processes/{symbol}/pods/{pod}/console/*` | reverse proxy to that engine's `/console/` assets, JSON APIs and guarded actions; `/init`, `/write`, `/read` and Raft RPCs are never reachable |
 | `GET` | `/api/v1/shards/{name}/manifests` | rendered `v1/List`; `?profile=local\|production` |

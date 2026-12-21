@@ -956,6 +956,18 @@ fn should_retire_option(
 /// generated deployment/route/series/expiry CRs are deleted and the binding is
 /// removed; the ledger settlement history is never deleted. Market-data
 /// registrations disappear through the normal render/prune path.
+/// Whether an OptionLedgerService's listing planner should materialize or
+/// retire chains during this reconcile. Pausing the options cell must freeze
+/// its generated chains as well as its voters/workers.
+fn option_listing_enabled_for_operator(service: &crate::model::OptionLedgerService) -> bool {
+    !service.spec.paused
+        && service
+            .spec
+            .listing
+            .as_ref()
+            .is_some_and(|listing| listing.enabled && !listing.dry_run)
+}
+
 async fn retire_option_chains(client: &Client, catalog: &Catalog) -> (bool, BTreeSet<String>) {
     let http = reqwest::Client::builder()
         .timeout(std::time::Duration::from_secs(2))
@@ -965,12 +977,12 @@ async fn retire_option_chains(client: &Client, catalog: &Catalog) -> (bool, BTre
     let mut changed = false;
     let mut failed = BTreeSet::new();
     for service in catalog.option_ledger_services.values() {
+        if !option_listing_enabled_for_operator(service) {
+            continue;
+        }
         let Some(listing) = service.spec.listing.as_ref() else {
             continue;
         };
-        if !listing.enabled || listing.dry_run {
-            continue;
-        }
         let namespace = namespace_or_default(&service.namespace);
         let Some(statuses) = fetch_option_ledger_statuses(&http, service, namespace).await else {
             continue;
@@ -1268,10 +1280,7 @@ async fn materialize_option_chains(
     // slots for the next plan in this reconcile.
     let mut planning_catalog = catalog.clone();
     for service in catalog.option_ledger_services.values() {
-        let Some(listing) = service.spec.listing.as_ref() else {
-            continue;
-        };
-        if !listing.enabled || listing.dry_run {
+        if !option_listing_enabled_for_operator(service) {
             continue;
         }
         let anchor = match resolve_chain_anchor(catalog, service).await {
@@ -2862,6 +2871,10 @@ async fn post_json_with_header(
     Ok(value)
 }
 
+fn shard_actuation_allowed(shard: &crate::model::SymbolShard) -> bool {
+    !shard.spec.paused
+}
+
 async fn actuate_catalog(
     catalog: &Catalog,
     observations: &Observations,
@@ -2870,6 +2883,12 @@ async fn actuate_catalog(
     let http = reqwest::Client::new();
     let mut stats = ActuationStats::default();
     for shard in catalog.shards.values() {
+        if !shard_actuation_allowed(shard) {
+            // A paused shard suppresses membership/image mutations. Skipping
+            // it here also prevents empty/zero-replica paused shards from
+            // retrying /init against pods that do not exist.
+            continue;
+        }
         for deployment in catalog.shard_deployments(&shard.name) {
             if deployment.spec.desired_state != DeploymentState::Active {
                 continue;
@@ -4793,6 +4812,56 @@ fn failed_voter_for_recovery<'a>(
     best.map(|(pod, _, _)| pod)
 }
 
+/// Selects an unready stale voter when the remaining ready voters still form a
+/// quorum (or the cell is single-voter and has no other way to recover).
+///
+/// A stale voter whose readiness/startup probe is failing can sit in
+/// `Running`/unready for a long time before kubelet reaches `CrashLoopBackOff`.
+/// Waiting for every replica to be ready in that state deadlocks the roll: the
+/// old pod cannot become healthy and the operator will not replace it. This
+/// candidate is only returned when replacing it cannot take a multi-voter cell
+/// below quorum and no target-revision replacement is still starting.
+fn stale_unready_voter_for_rollout<'a>(
+    pods: &'a [Pod],
+    update_revision: &str,
+    desired_image: Option<&str>,
+    desired_memory_limit_bytes: Option<u64>,
+    replicas: usize,
+) -> Option<&'a Pod> {
+    if replicas == 0 {
+        return None;
+    }
+    let ready = pods.iter().filter(|pod| pod_ready(pod)).count();
+    if ready >= replicas {
+        return None;
+    }
+    let quorum = replicas / 2 + 1;
+    if replicas > 1 && ready < quorum {
+        return None;
+    }
+    let target_unready = pods.iter().any(|pod| {
+        !pod_ready(pod)
+            && !pod_stale_for_rollout(
+                pod,
+                update_revision,
+                desired_image,
+                desired_memory_limit_bytes,
+            )
+    });
+    if target_unready {
+        return None;
+    }
+    pods.iter().find(|pod| {
+        !pod_ready(pod)
+            && pod_stale_for_rollout(
+                pod,
+                update_revision,
+                desired_image,
+                desired_memory_limit_bytes,
+            )
+    })
+}
+
 struct LedgerResourceTarget {
     kind: CrdKind,
     name: String,
@@ -5832,8 +5901,32 @@ async fn rollout_perp_ledger_services(client: &Client, catalog: &Catalog) -> Res
             actions += 1;
             continue;
         }
+        let replicas = service.spec.replicas as usize;
         let ready = voter_pods.iter().filter(|pod| pod_ready(pod)).count();
-        if ready < service.spec.replicas as usize {
+        if ready < replicas {
+            if let Some(pod) = stale_unready_voter_for_rollout(
+                &voter_pods,
+                &update_revision,
+                desired_image,
+                desired_memory,
+                replicas,
+            ) && let Some(pod_name) = pod.metadata.name.clone()
+            {
+                Api::<Pod>::namespaced(client.clone(), namespace)
+                    .delete(&pod_name, &DeleteParams::default())
+                    .await
+                    .with_context(|| {
+                        format!(
+                            "delete unready stale perp voter {namespace}/{pod_name} for rollout"
+                        )
+                    })?;
+                info!(
+                    namespace,
+                    name = %pod_name,
+                    "deleted unready stale perp voter for one-at-a-time rollout"
+                );
+                actions += 1;
+            }
             continue;
         }
         let stale = voter_pods.iter().find(|pod| {
@@ -6028,8 +6121,32 @@ async fn rollout_option_ledger_services(client: &Client, catalog: &Catalog) -> R
             actions += 1;
             continue;
         }
+        let replicas = service.spec.replicas as usize;
         let ready = voter_pods.iter().filter(|pod| pod_ready(pod)).count();
-        if ready < service.spec.replicas as usize {
+        if ready < replicas {
+            if let Some(pod) = stale_unready_voter_for_rollout(
+                &voter_pods,
+                &update_revision,
+                desired_image,
+                desired_memory,
+                replicas,
+            ) && let Some(pod_name) = pod.metadata.name.clone()
+            {
+                Api::<Pod>::namespaced(client.clone(), namespace)
+                    .delete(&pod_name, &DeleteParams::default())
+                    .await
+                    .with_context(|| {
+                        format!(
+                            "delete unready stale option voter {namespace}/{pod_name} for rollout"
+                        )
+                    })?;
+                info!(
+                    namespace,
+                    name = %pod_name,
+                    "deleted unready stale option voter for one-at-a-time rollout"
+                );
+                actions += 1;
+            }
             continue;
         }
         let stale = voter_pods.iter().find(|pod| {
@@ -9457,6 +9574,83 @@ mod tests {
     }
 
     #[test]
+    fn stale_unready_voter_is_replaced_only_when_quorum_safe() {
+        use k8s_openapi::api::core::v1::{PodCondition, PodStatus};
+
+        let make_pod = |name: &str, revision: &str, ready: bool| Pod {
+            metadata: k8s_openapi::apimachinery::pkg::apis::meta::v1::ObjectMeta {
+                name: Some(name.to_string()),
+                labels: Some(std::collections::BTreeMap::from([(
+                    "controller-revision-hash".to_string(),
+                    revision.to_string(),
+                )])),
+                ..Default::default()
+            },
+            status: Some(PodStatus {
+                conditions: Some(vec![PodCondition {
+                    type_: "Ready".to_string(),
+                    status: if ready { "True" } else { "False" }.to_string(),
+                    ..PodCondition::default()
+                }]),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+
+        // A single-voter cell has no quorum to preserve: replace its stale
+        // unready pod instead of waiting forever for it to become Ready.
+        let single = [make_pod("quick-perp-ledger-0", "old-rev", false)];
+        assert_eq!(
+            stale_unready_voter_for_rollout(&single, "new-rev", None, None, 1)
+                .and_then(|pod| pod.metadata.name.as_deref()),
+            Some("quick-perp-ledger-0")
+        );
+
+        // Three voters with two Ready: replacing the unready stale third keeps
+        // quorum (2/3).
+        let two_ready = [
+            make_pod("quick-perp-ledger-0", "old-rev", true),
+            make_pod("quick-perp-ledger-1", "old-rev", true),
+            make_pod("quick-perp-ledger-2", "old-rev", false),
+        ];
+        assert_eq!(
+            stale_unready_voter_for_rollout(&two_ready, "new-rev", None, None, 3)
+                .and_then(|pod| pod.metadata.name.as_deref()),
+            Some("quick-perp-ledger-2")
+        );
+
+        // Only one Ready voter left: deleting the unready stale pod would take
+        // the cell below quorum, so the rollout must wait.
+        let one_ready = [
+            make_pod("quick-perp-ledger-0", "old-rev", true),
+            make_pod("quick-perp-ledger-1", "old-rev", false),
+            make_pod("quick-perp-ledger-2", "old-rev", false),
+        ];
+        assert!(stale_unready_voter_for_rollout(&one_ready, "new-rev", None, None, 3).is_none());
+
+        // A target-revision replacement that is still unready blocks deleting
+        // another voter in the same window, even when the rest are quorate.
+        let replacement_starting = [
+            make_pod("quick-perp-ledger-0", "new-rev", true),
+            make_pod("quick-perp-ledger-1", "new-rev", true),
+            make_pod("quick-perp-ledger-2", "new-rev", true),
+            make_pod("quick-perp-ledger-3", "old-rev", false),
+            make_pod("quick-perp-ledger-4", "new-rev", false),
+        ];
+        assert!(
+            stale_unready_voter_for_rollout(&replacement_starting, "new-rev", None, None, 5)
+                .is_none()
+        );
+
+        let all_ready = [
+            make_pod("quick-perp-ledger-0", "old-rev", true),
+            make_pod("quick-perp-ledger-1", "old-rev", true),
+            make_pod("quick-perp-ledger-2", "old-rev", true),
+        ];
+        assert!(stale_unready_voter_for_rollout(&all_ready, "new-rev", None, None, 3).is_none());
+    }
+
+    #[test]
     fn pod_ready_reads_the_ready_condition() {
         use k8s_openapi::api::core::v1::{PodCondition, PodStatus};
 
@@ -9905,6 +10099,46 @@ mod tests {
             ledger_aware_phase(Phase::Settled, Some(Phase::Expired), String::new()).0,
             Phase::Settling
         );
+    }
+
+    #[test]
+    fn paused_option_ledger_service_skips_listing_materialization() {
+        use crate::model::OptionLedgerService;
+        let service: OptionLedgerService = serde_json::from_value(json!({
+            "name": "options-qqq",
+            "namespace": "match-eu-1",
+            "spec": {
+                "cell": "eu-1",
+                "image": "matchengine-options-ledger:test",
+                "spotLedger": "ledger-ha",
+                "listing": {
+                    "enabled": true,
+                    "dryRun": false,
+                    "underlying": "qqq",
+                    "placement": {
+                        "shard": "qqq-options",
+                        "templateShard": "qqq-options-template",
+                        "firstContractId": 600000000
+                    }
+                }
+            }
+        }))
+        .unwrap();
+        assert!(option_listing_enabled_for_operator(&service));
+        let mut paused = service.clone();
+        paused.spec.paused = true;
+        assert!(!option_listing_enabled_for_operator(&paused));
+        let mut disabled = service;
+        disabled.spec.listing.as_mut().unwrap().enabled = false;
+        assert!(!option_listing_enabled_for_operator(&disabled));
+    }
+
+    #[test]
+    fn paused_shard_is_not_actuated() {
+        let mut catalog = demo_catalog();
+        assert!(shard_actuation_allowed(&catalog.shards["fx-eu-01"]));
+        catalog.shards.get_mut("fx-eu-01").unwrap().spec.paused = true;
+        assert!(!shard_actuation_allowed(&catalog.shards["fx-eu-01"]));
     }
 
     #[test]

@@ -29,6 +29,7 @@ use matchengine_perp_ledger::types::InstrumentSpec;
 use matchengine_perp_ledger::types::PerpCommand;
 use matchengine_perp_ledger::types::PerpOutcome;
 use matchengine_raft::order_book::Fixed;
+use matchengine_service::FailureLog;
 use tokio::time::MissedTickBehavior;
 use tracing::debug;
 use tracing::info;
@@ -107,6 +108,8 @@ async fn submit_pending(
     skipped: &mut usize,
     cell_submitted: &mut usize,
     notional_left: &mut Option<Fixed>,
+    ledger_failures: &mut FailureLog,
+    ledger_failed: &mut bool,
 ) {
     if pending.is_empty() {
         return;
@@ -166,12 +169,18 @@ async fn submit_pending(
             refund_pending(notional_left, pending);
         }
         Err(error) => {
-            warn!(
-                instrument,
-                decisions = count,
-                %error,
-                "liquidation batch submission failed"
-            );
+            *ledger_failed = true;
+            if let Some(notice) = ledger_failures.fail() {
+                warn!(
+                    instrument,
+                    decisions = count,
+                    %error,
+                    attempts = notice.attempts,
+                    elapsed_ms = notice.elapsed_ms,
+                    suppressed = notice.suppressed,
+                    "liquidation batch submission failed; retrying"
+                );
+            }
             *skipped += count;
             refund_pending(notional_left, pending);
         }
@@ -247,6 +256,9 @@ async fn main() -> anyhow::Result<()> {
     let mut last_attempt: HashMap<(u32, u64), u64> = HashMap::new();
     let mut risk_first_seen: HashMap<String, u64> = HashMap::new();
     let mut last_risk_sweep = 0u64;
+    let mut mark_failures = FailureLog::new(Duration::from_secs(30));
+    let mut ledger_failures = FailureLog::new(Duration::from_secs(30));
+    let mut sweep_failures = FailureLog::new(Duration::from_secs(30));
     let mut ticker = tokio::time::interval(Duration::from_millis(opt.interval_ms));
     ticker.set_missed_tick_behavior(MissedTickBehavior::Delay);
     loop {
@@ -268,35 +280,69 @@ async fn main() -> anyhow::Result<()> {
             if opt.cell_budget > 0 && cell_submitted >= opt.cell_budget {
                 break;
             }
+            let mut ledger_failed = false;
             let view = match mark.view(spec.instrument_id).await {
                 Ok(Some(view)) => view,
                 Ok(None) => {
-                    warn!(
-                        instrument = spec.instrument_id,
-                        "mark not published; scan skipped"
-                    );
+                    if let Some(notice) = mark_failures.fail() {
+                        warn!(
+                            instrument = spec.instrument_id,
+                            attempts = notice.attempts,
+                            elapsed_ms = notice.elapsed_ms,
+                            suppressed = notice.suppressed,
+                            "mark not published; scan skipped"
+                        );
+                    }
                     continue;
                 }
                 Err(error) => {
-                    warn!(instrument = spec.instrument_id, %error, "mark unavailable; scan skipped");
+                    if let Some(notice) = mark_failures.fail() {
+                        warn!(
+                            instrument = spec.instrument_id,
+                            %error,
+                            attempts = notice.attempts,
+                            elapsed_ms = notice.elapsed_ms,
+                            suppressed = notice.suppressed,
+                            "mark unavailable; scan skipped"
+                        );
+                    }
                     continue;
                 }
             };
             if !view.healthy {
-                warn!(
-                    instrument = spec.instrument_id,
-                    reason = %view.reason,
-                    "mark unhealthy; new liquidation decisions halted"
-                );
+                if let Some(notice) = mark_failures.fail() {
+                    warn!(
+                        instrument = spec.instrument_id,
+                        reason = %view.reason,
+                        attempts = notice.attempts,
+                        elapsed_ms = notice.elapsed_ms,
+                        suppressed = notice.suppressed,
+                        "mark unhealthy; new liquidation decisions halted"
+                    );
+                }
                 continue;
             }
             if !view.fresh_at(now, spec.max_mark_age_ms) {
-                warn!(
-                    instrument = spec.instrument_id,
-                    max_mark_age_ms = spec.max_mark_age_ms,
-                    "mark stale; new liquidation decisions halted"
-                );
+                if let Some(notice) = mark_failures.fail() {
+                    warn!(
+                        instrument = spec.instrument_id,
+                        max_mark_age_ms = spec.max_mark_age_ms,
+                        attempts = notice.attempts,
+                        elapsed_ms = notice.elapsed_ms,
+                        suppressed = notice.suppressed,
+                        "mark stale; new liquidation decisions halted"
+                    );
+                }
                 continue;
+            }
+            if let Some(recovered) = mark_failures.succeed() {
+                info!(
+                    instrument = spec.instrument_id,
+                    attempts = recovered.attempts,
+                    elapsed_ms = recovered.elapsed_ms,
+                    suppressed = recovered.suppressed,
+                    "mark view recovered"
+                );
             }
             let candidates = match client
                 .liquidations(spec.instrument_id, view.mark, opt.limit)
@@ -304,7 +350,16 @@ async fn main() -> anyhow::Result<()> {
             {
                 Ok(candidates) => candidates,
                 Err(error) => {
-                    warn!(instrument = spec.instrument_id, %error, "liquidation scan failed");
+                    if let Some(notice) = ledger_failures.fail() {
+                        warn!(
+                            instrument = spec.instrument_id,
+                            %error,
+                            attempts = notice.attempts,
+                            elapsed_ms = notice.elapsed_ms,
+                            suppressed = notice.suppressed,
+                            "liquidation scan failed; retrying"
+                        );
+                    }
                     continue;
                 }
             };
@@ -338,12 +393,18 @@ async fn main() -> anyhow::Result<()> {
                         continue;
                     }
                     Err(error) => {
-                        warn!(
-                            instrument = spec.instrument_id,
-                            user = risk.user,
-                            %error,
-                            "liquidation candidate read failed"
-                        );
+                        ledger_failed = true;
+                        if let Some(notice) = ledger_failures.fail() {
+                            warn!(
+                                instrument = spec.instrument_id,
+                                user = risk.user,
+                                %error,
+                                attempts = notice.attempts,
+                                elapsed_ms = notice.elapsed_ms,
+                                suppressed = notice.suppressed,
+                                "liquidation candidate read failed"
+                            );
+                        }
                         skipped += 1;
                         if matches!(
                             &error,
@@ -422,6 +483,8 @@ async fn main() -> anyhow::Result<()> {
                         &mut skipped,
                         &mut cell_submitted,
                         &mut notional_left,
+                        &mut ledger_failures,
+                        &mut ledger_failed,
                     )
                     .await;
                 }
@@ -435,8 +498,19 @@ async fn main() -> anyhow::Result<()> {
                 &mut skipped,
                 &mut cell_submitted,
                 &mut notional_left,
+                &mut ledger_failures,
+                &mut ledger_failed,
             )
             .await;
+            if !ledger_failed && let Some(recovered) = ledger_failures.succeed() {
+                info!(
+                    instrument = spec.instrument_id,
+                    attempts = recovered.attempts,
+                    elapsed_ms = recovered.elapsed_ms,
+                    suppressed = recovered.suppressed,
+                    "liquidation ledger recovered"
+                );
+            }
             if submitted > 0 || skipped > 0 {
                 info!(
                     instrument = spec.instrument_id,
@@ -468,6 +542,7 @@ async fn main() -> anyhow::Result<()> {
                 &mut risk_first_seen,
                 now,
                 opt.risk_order_ttl_ms,
+                &mut sweep_failures,
             )
             .await;
         }
@@ -480,14 +555,26 @@ async fn sweep_stale_risk_orders(
     first_seen: &mut HashMap<String, u64>,
     now: u64,
     ttl_ms: u64,
+    sweep_failures: &mut FailureLog,
 ) {
     let horizon = ttl_ms.saturating_mul(4).max(60_000);
     first_seen.retain(|_, at| now.saturating_sub(*at) < horizon);
+    let mut failed = false;
     for spec in instruments {
         let orders = match client.risk_orders(spec.instrument_id, 256).await {
             Ok(orders) => orders,
             Err(error) => {
-                warn!(instrument = spec.instrument_id, %error, "risk-order sweep failed");
+                failed = true;
+                if let Some(notice) = sweep_failures.fail() {
+                    warn!(
+                        instrument = spec.instrument_id,
+                        %error,
+                        attempts = notice.attempts,
+                        elapsed_ms = notice.elapsed_ms,
+                        suppressed = notice.suppressed,
+                        "risk-order sweep failed"
+                    );
+                }
                 continue;
             }
         };
@@ -511,15 +598,29 @@ async fn sweep_stale_risk_orders(
                     );
                 }
                 Err(error) => {
-                    warn!(
-                        instrument = spec.instrument_id,
-                        order = %order.id,
-                        %error,
-                        "stale auction cancel failed"
-                    );
+                    failed = true;
+                    if let Some(notice) = sweep_failures.fail() {
+                        warn!(
+                            instrument = spec.instrument_id,
+                            order = %order.id,
+                            %error,
+                            attempts = notice.attempts,
+                            elapsed_ms = notice.elapsed_ms,
+                            suppressed = notice.suppressed,
+                            "stale auction cancel failed"
+                        );
+                    }
                 }
             }
         }
+    }
+    if !failed && let Some(recovered) = sweep_failures.succeed() {
+        info!(
+            attempts = recovered.attempts,
+            elapsed_ms = recovered.elapsed_ms,
+            suppressed = recovered.suppressed,
+            "risk-order sweep recovered"
+        );
     }
 }
 
@@ -528,11 +629,22 @@ async fn wait_for_instrument(
     instrument: u32,
 ) -> anyhow::Result<InstrumentSpec> {
     let mut backoff = Duration::from_millis(250);
+    let mut failures = FailureLog::new(Duration::from_secs(30));
     loop {
         match client.instrument(instrument).await {
             Ok(Some(spec)) => return Ok(spec),
             Ok(None) => {}
-            Err(error) => warn!(%error, "waiting for perp instrument"),
+            Err(error) => {
+                if let Some(notice) = failures.fail() {
+                    warn!(
+                        %error,
+                        attempts = notice.attempts,
+                        elapsed_ms = notice.elapsed_ms,
+                        suppressed = notice.suppressed,
+                        "waiting for perp instrument"
+                    );
+                }
+            }
         }
         tokio::time::sleep(backoff).await;
         backoff = (backoff * 2).min(Duration::from_secs(5));

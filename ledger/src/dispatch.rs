@@ -18,6 +18,7 @@ use std::time::SystemTime;
 use std::time::UNIX_EPOCH;
 
 use futures::StreamExt;
+use matchengine_ledger_kit::grpc_client::GrpcClientProfile;
 use matchengine_raft::match_result::MatchEventKind;
 use matchengine_raft::network::api::EventsStatus;
 use matchengine_raft::network::grpc::MAX_MESSAGE_SIZE;
@@ -30,10 +31,11 @@ use matchengine_raft::network::grpc::pb::match_engine_api_client::MatchEngineApi
 use matchengine_raft::network::raft_addr_from_http;
 use matchengine_raft::store::MatchEngineRequest;
 use matchengine_raft::store::MatchEngineResponse;
+use matchengine_service::Backoff;
+use matchengine_service::FailureLog;
 use serde::Deserialize;
 use tokio::time::sleep;
 use tonic::transport::Channel;
-use tonic::transport::Endpoint;
 use tracing::warn;
 
 use crate::client::ClientError;
@@ -52,6 +54,8 @@ use crate::types::engine_cancel_key;
 const RPC_TIMEOUT: Duration = Duration::from_secs(5);
 const DEFAULT_LEASE_MS: u64 = 30_000;
 const RETENTION_REMARK: Duration = Duration::from_secs(30);
+const WORKER_LOG_INTERVAL: Duration = Duration::from_secs(30);
+const WORKER_RECONNECT_BACKOFF_MAX: Duration = Duration::from_secs(5);
 /// Matches the engine's `MatchEngineRequest::Batch` edge cap.
 const MAX_ENGINE_BATCH: usize = 128;
 
@@ -226,10 +230,10 @@ impl TargetClient {
     pub fn new(target: EngineTarget) -> Result<Self, DispatchError> {
         let grpc_addr = raft_addr_from_http(&target.http_addr)
             .map_err(|error| DispatchError::Config(error.to_string()))?;
-        let endpoint = Endpoint::from_shared(format!("http://{grpc_addr}"))
-            .map_err(|error| DispatchError::Config(error.to_string()))?
-            .timeout(RPC_TIMEOUT)
-            .connect_timeout(RPC_TIMEOUT);
+        let endpoint = GrpcClientProfile::default()
+            .with_request_timeout(RPC_TIMEOUT)
+            .endpoint(&grpc_addr)
+            .map_err(DispatchError::Config)?;
         Ok(Self {
             target,
             grpc_addr,
@@ -242,10 +246,10 @@ impl TargetClient {
     fn set_http_addr(&mut self, http_addr: String) -> Result<(), DispatchError> {
         let grpc_addr = raft_addr_from_http(&http_addr)
             .map_err(|error| DispatchError::Config(error.to_string()))?;
-        let endpoint = Endpoint::from_shared(format!("http://{grpc_addr}"))
-            .map_err(|error| DispatchError::Config(error.to_string()))?
-            .timeout(RPC_TIMEOUT)
-            .connect_timeout(RPC_TIMEOUT);
+        let endpoint = GrpcClientProfile::default()
+            .with_request_timeout(RPC_TIMEOUT)
+            .endpoint(&grpc_addr)
+            .map_err(DispatchError::Config)?;
         self.target.http_addr = http_addr;
         self.grpc_addr = grpc_addr;
         self.client = MatchEngineApiClient::new(endpoint.connect_lazy())
@@ -310,10 +314,10 @@ impl TargetClient {
         &self,
         grpc_addr: &str,
     ) -> Result<MatchEngineApiClient<Channel>, DispatchError> {
-        let endpoint = Endpoint::from_shared(format!("http://{grpc_addr}"))
-            .map_err(|error| DispatchError::Config(error.to_string()))?
-            .timeout(RPC_TIMEOUT)
-            .connect_timeout(RPC_TIMEOUT);
+        let endpoint = GrpcClientProfile::default()
+            .with_request_timeout(RPC_TIMEOUT)
+            .endpoint(grpc_addr)
+            .map_err(DispatchError::Config)?;
         Ok(MatchEngineApiClient::new(endpoint.connect_lazy())
             .max_decoding_message_size(MAX_MESSAGE_SIZE)
             .max_encoding_message_size(MAX_MESSAGE_SIZE))
@@ -494,6 +498,10 @@ pub struct Dispatcher {
     seen: HashMap<(u128, OutboxKind), Instant>,
     deferred: Vec<(Instant, OutboxRecord)>,
     last_attempt: HashMap<(u128, OutboxKind), Instant>,
+    poll_failures: FailureLog,
+    poll_backoff: Backoff,
+    await_failures: FailureLog,
+    retention_failures: FailureLog,
     stats: DispatchStats,
 }
 
@@ -529,6 +537,13 @@ impl Dispatcher {
             seen: HashMap::new(),
             deferred: Vec::new(),
             last_attempt: HashMap::new(),
+            poll_failures: FailureLog::new(WORKER_LOG_INTERVAL),
+            poll_backoff: Backoff::new(
+                idle.max(Duration::from_millis(25)),
+                WORKER_RECONNECT_BACKOFF_MAX,
+            ),
+            await_failures: FailureLog::new(WORKER_LOG_INTERVAL),
+            retention_failures: FailureLog::new(WORKER_LOG_INTERVAL),
             stats: DispatchStats::default(),
         })
     }
@@ -607,6 +622,9 @@ impl Dispatcher {
         self.last_retention_check = Some(Instant::now());
         let mut targets = self.targets.keys().copied().collect::<Vec<_>>();
         targets.sort_unstable();
+        let mut window_failures = 0usize;
+        let mut cursor_failures = 0usize;
+        let mut close_failures = 0usize;
         for target_id in targets {
             let Some(mut target) = self.targets.remove(&target_id) else {
                 continue;
@@ -616,12 +634,8 @@ impl Dispatcher {
             self.targets.insert(target_id, target);
             let status = match status {
                 Ok(status) => status,
-                Err(error) => {
-                    warn!(
-                        target = target_id,
-                        ?error,
-                        "retention monitor could not read the engine window"
-                    );
+                Err(_) => {
+                    window_failures += 1;
                     continue;
                 }
             };
@@ -630,12 +644,8 @@ impl Dispatcher {
             };
             let cursor = match self.ledger.cursor(target_id, engine_id).await {
                 Ok(cursor) => cursor,
-                Err(error) => {
-                    warn!(
-                        target = target_id,
-                        ?error,
-                        "retention monitor could not read the ledger cursor"
-                    );
+                Err(_) => {
+                    cursor_failures += 1;
                     continue;
                 }
             };
@@ -675,13 +685,29 @@ impl Dispatcher {
                         "retention monitor closed a stale target"
                     );
                 }
-                Ok(response) => {
-                    warn!(target = target_id, ?response.outcome, "retention monitor close rejected");
-                }
-                Err(error) => {
-                    warn!(target = target_id, ?error, "retention monitor close failed");
-                }
+                Ok(_) => close_failures += 1,
+                Err(_) => close_failures += 1,
             }
+        }
+        if window_failures + cursor_failures + close_failures == 0 {
+            if let Some(recovered) = self.retention_failures.succeed() {
+                tracing::info!(
+                    attempts = recovered.attempts,
+                    elapsed_ms = recovered.elapsed_ms,
+                    suppressed = recovered.suppressed,
+                    "retention monitor recovered"
+                );
+            }
+        } else if let Some(notice) = self.retention_failures.fail() {
+            warn!(
+                window_failures,
+                cursor_failures,
+                close_failures,
+                attempts = notice.attempts,
+                elapsed_ms = notice.elapsed_ms,
+                suppressed = notice.suppressed,
+                "retention monitor failed; will retry"
+            );
         }
     }
 
@@ -712,10 +738,26 @@ impl Dispatcher {
             .await
         {
             Ok(records) if records.is_empty() => {
+                if let Some(recovered) = self.await_failures.succeed() {
+                    tracing::info!(
+                        attempts = recovered.attempts,
+                        elapsed_ms = recovered.elapsed_ms,
+                        suppressed = recovered.suppressed,
+                        "ledger dispatcher await_pending recovered"
+                    );
+                }
                 self.stats.await_timeouts = self.stats.await_timeouts.saturating_add(1);
                 true
             }
             Ok(_) => {
+                if let Some(recovered) = self.await_failures.succeed() {
+                    tracing::info!(
+                        attempts = recovered.attempts,
+                        elapsed_ms = recovered.elapsed_ms,
+                        suppressed = recovered.suppressed,
+                        "ledger dispatcher await_pending recovered"
+                    );
+                }
                 self.stats.await_ready = self.stats.await_ready.saturating_add(1);
                 true
             }
@@ -727,7 +769,15 @@ impl Dispatcher {
             }
             Err(error) => {
                 self.stats.await_errors = self.stats.await_errors.saturating_add(1);
-                warn!(?error, "await_pending failed; falling back to idle polling");
+                if let Some(notice) = self.await_failures.fail() {
+                    warn!(
+                        ?error,
+                        attempts = notice.attempts,
+                        elapsed_ms = notice.elapsed_ms,
+                        suppressed = notice.suppressed,
+                        "await_pending failed; falling back to idle polling"
+                    );
+                }
                 false
             }
         }
@@ -1415,6 +1465,18 @@ impl Dispatcher {
         }
     }
 
+    fn note_poll_success(&mut self) {
+        self.poll_backoff.reset();
+        if let Some(recovered) = self.poll_failures.succeed() {
+            tracing::info!(
+                attempts = recovered.attempts,
+                elapsed_ms = recovered.elapsed_ms,
+                suppressed = recovered.suppressed,
+                "ledger dispatcher poll recovered"
+            );
+        }
+    }
+
     pub async fn run_until<F>(&mut self, shutdown: F)
     where
         F: std::future::Future<Output = ()> + Send,
@@ -1428,14 +1490,23 @@ impl Dispatcher {
                 () = &mut shutdown => break,
                 result = self.run_once() => match result {
                     Ok(0) => {
+                        self.note_poll_success();
                         if !self.wait_for_work().await {
                             sleep(self.idle).await;
                         }
                     }
-                    Ok(_) => {}
+                    Ok(_) => self.note_poll_success(),
                     Err(error) => {
-                        warn!(?error, "ledger dispatcher poll failed");
-                        sleep(self.idle).await;
+                        if let Some(notice) = self.poll_failures.fail() {
+                            warn!(
+                                ?error,
+                                attempts = notice.attempts,
+                                elapsed_ms = notice.elapsed_ms,
+                                suppressed = notice.suppressed,
+                                "ledger dispatcher poll failed; retrying with backoff"
+                            );
+                        }
+                        sleep(self.poll_backoff.next_delay()).await;
                     }
                 }
             }

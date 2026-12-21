@@ -35,10 +35,14 @@ has its own Raft ledger, order lifecycle and risk model, while all three share t
 engine, market-data plane, order-entry BFF, React trading terminal and control plane.
 
 **Status:** Spot, Perpetual V1 and Options V1 are implemented end to end and exercised in the
-OrbStack lab. Production-hardening items are tracked in [`TODO.md`](./TODO.md).
+OrbStack lab. **Delivery futures (COIN-M-style inverse quarterly contracts) are the next priority
+product** — the V1 architecture and implementation plan are in
+[`docs/delivery/DELIVERY_FUTURES_DESIGN.md`](./docs/delivery/DELIVERY_FUTURES_DESIGN.md)
+(design proposal; no implementation has landed yet). Production-hardening items are tracked in
+[`TODO.md`](./TODO.md).
 
-**This page:** ☁️ [Cloud-native](#cloud-native-by-design) · 📈 [Options](#options-service) ·
-♾️ [Perpetual](#perpetual-service) · 💱 [Spot](#spot-service) ·
+**This page:** ☁️ [Cloud-native](#cloud-native-by-design) · 🚚 [Delivery futures](#delivery-futures-next-priority) ·
+📈 [Options](#options-service) · ♾️ [Perpetual](#perpetual-service) · 💱 [Spot](#spot-service) ·
 🧱 [Shared platform](#shared-foundation-for-all-services) · 🏗️ [Architecture](#architecture) ·
 🚀 [Quick start](#quick-start) · 📊 [Performance](#performance) ·
 📚 [Documentation](#documentation-and-testing).
@@ -107,6 +111,21 @@ container. The control plane, lifecycle and operations are declarative and cloud
 
 **Liquidity:** [liquidity-rs](https://github.com/raymondshe/liquidity-rs) is the liquidity solution
 for the exchange, covering the spot, perpetual and options markets.
+
+<a name="delivery-futures-next-priority"></a>
+## 🚚 Delivery futures — next priority product
+
+Delivery futures are the **next priority product**: dated, cash-settled, inverse (coin-margined)
+quarterly contracts modelled on Binance COIN-M (`BTCUSD_QUARTER` / `BTCUSD_YYMMDD`), with
+base-coin collateral and PnL, a quarterly expiry calendar, 30-minute index-average settlement,
+close-only cutoff and no funding. The V1 architecture, decisions D1–D16, ledger/state machine,
+workers, control plane, BFF/API and phased delivery plan are in
+[`DELIVERY_FUTURES_DESIGN.md`](./docs/delivery/DELIVERY_FUTURES_DESIGN.md); the product mechanics
+are in [`DELIVERY_FUTURES_SURVEY.md`](./docs/delivery/DELIVERY_FUTURES_SURVEY.md), the source-code
+reuse map in [`DELIVERY_FUTURES_REUSE_MAP.md`](./docs/delivery/DELIVERY_FUTURES_REUSE_MAP.md), and
+the overview in [`docs/delivery/README.md`](./docs/delivery/README.md). This is a design proposal
+only — no `delivery_ledger` crate, CRD, wire version, worker, BFF target or engine configuration
+has been added yet.
 
 <a name="options-service"></a>
 ## 📈 Options — ledger, pricing, control plane and terminal
@@ -783,6 +802,7 @@ bridge for engine/market-data `/metrics`. Installation, verification and the oth
 ## 📚 Documentation and testing
 
 **Services and products**
+- [Delivery futures design (next priority product)](./docs/delivery/DELIVERY_FUTURES_DESIGN.md) — COIN-M-style inverse quarterly futures: architecture, decisions D1–D16, ledger/state machine, workers, control plane, BFF/API and phased delivery; see the [delivery docs index](./docs/delivery/README.md), [survey](./docs/delivery/DELIVERY_FUTURES_SURVEY.md) and [reuse map](./docs/delivery/DELIVERY_FUTURES_REUSE_MAP.md).
 - [Spot service](./ledger/README.md) — accounts/holds, order intents/outbox, dispatcher, ingestor, HA, reconciliation and scaling.
 - [Spot documentation](./docs/spot/README.md) — fee deduction, ledger design, recovery matrix and latency.
 - [Perpetual service](./perp_ledger/README.md) — ledger, margin/risk, mark, funding, liquidation/ADL, router, bridge, API and commands.

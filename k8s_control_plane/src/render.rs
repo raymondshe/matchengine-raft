@@ -2845,6 +2845,11 @@ struct OrderSystemCtx<'a> {
     cell: &'a Cell,
     namespace: String,
     targets: Vec<OrderSystemTargetResolved>,
+    /// Monotonic revision for the reloadable options target ConfigMap. Uses
+    /// the OptionLedgerService chain revision because per-family revisions can
+    /// decrease when a chain is removed, while the BFF reloader rejects an
+    /// older root revision.
+    options_catalog_revision: u64,
 }
 
 fn order_system_labels(ctx: &OrderSystemCtx<'_>, shard: Option<&str>) -> BTreeMap<String, String> {
@@ -3360,11 +3365,13 @@ fn order_system_options_config_map(
     options: &[OrderSystemTargetResolved],
 ) -> Value {
     let targets: Vec<Value> = options.iter().map(order_system_target_value).collect();
-    let catalog_revision = options
-        .iter()
-        .map(|target| target.chain_revision)
-        .max()
-        .unwrap_or(0);
+    let catalog_revision = ctx.options_catalog_revision.max(
+        options
+            .iter()
+            .map(|target| target.chain_revision)
+            .max()
+            .unwrap_or(0),
+    );
     let body = serde_json::to_string_pretty(&json!({
         "catalogRevision": catalog_revision,
         "groups": order_system_option_groups(options),
@@ -4247,11 +4254,32 @@ pub fn render_order_system_with_live(
             ));
         }
     }
+    let options_catalog_revision = system
+        .spec
+        .options_discovery
+        .iter()
+        .filter_map(|discovery| {
+            catalog
+                .option_ledger_services
+                .get(discovery.ledger_service.trim())
+        })
+        .filter_map(|service| service.status.chain.as_ref())
+        .map(|chain| chain.revision)
+        .max()
+        .unwrap_or(0)
+        .max(
+            options_targets
+                .iter()
+                .map(|target| target.chain_revision)
+                .max()
+                .unwrap_or(0),
+        );
     let ctx = OrderSystemCtx {
         system,
         cell,
         namespace,
         targets,
+        options_catalog_revision,
     };
     let config = order_system_config(&ctx);
     let mut objects = vec![order_system_config_map(&ctx, &config)];
@@ -12739,7 +12767,21 @@ mod tests {
         );
 
         // OrderSystem.spec.optionsDiscovery resolves the same contract set into
-        // a separate, unhashed dynamic target file (#56/D1b/D2).
+        // a separate, unhashed dynamic target file (#56/D1b/D2). The root
+        // catalogRevision must be monotonic when a chain is removed, so it uses
+        // the ledger chain revision rather than the max per-family revision.
+        catalog
+            .option_ledger_services
+            .get_mut("options-qqq")
+            .unwrap()
+            .status
+            .chain = Some(crate::model::OptionChainStatus {
+            revision: 777,
+            next_listing_at_ms: 0,
+            expiries: Vec::new(),
+            ready_contracts: 0,
+            total_contracts: 0,
+        });
         let system: OrderSystem = serde_json::from_value(json!({
             "name": "orders-qqq",
             "namespace": "match-eu-1",
@@ -12768,6 +12810,7 @@ mod tests {
             .and_then(|object| object["data"]["options-targets.json"].as_str())
             .expect("dynamic options targets");
         let dynamic: Value = serde_json::from_str(dynamic).unwrap();
+        assert_eq!(dynamic["catalogRevision"], 777);
         let rows = dynamic["targets"].as_array().unwrap();
         assert_eq!(82, rows.len());
         assert!(rows.iter().all(|row| row["product"] == "options"));

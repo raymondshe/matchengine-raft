@@ -43,12 +43,21 @@ async fn leader_client(raft_addr: &str) -> Result<Client, Status> {
         .map_err(|error| Status::invalid_argument(error.to_string()))?
         .timeout(RPC_TIMEOUT)
         .connect_timeout(RPC_TIMEOUT)
+        .tcp_nodelay(true)
+        .tcp_keepalive(Some(Duration::from_secs(30)))
+        .http2_keep_alive_interval(Duration::from_secs(5))
+        .keep_alive_timeout(Duration::from_secs(3))
+        .keep_alive_while_idle(true)
         .connect_lazy();
     let client = MatchEngineApiClient::new(endpoint)
         .max_decoding_message_size(MAX_MESSAGE_SIZE)
         .max_encoding_message_size(MAX_MESSAGE_SIZE);
     clients.insert(raft_addr.to_string(), client.clone());
     Ok(client)
+}
+
+async fn evict_leader_client(raft_addr: &str) {
+    LEADER_CLIENTS.lock().await.remove(raft_addr);
 }
 
 /// Ensures this node has applied a linearizer anchored by the current leader.
@@ -112,15 +121,29 @@ pub async fn ensure_ready(app: &MatchEngineApp, path: ReadPath) -> Result<(), St
 
 async fn fetch_and_wait(app: &MatchEngineApp, leader_raft_addr: &str) -> Result<(), Status> {
     let mut client = leader_client(leader_raft_addr).await?;
-    let response = tokio::time::timeout(RPC_TIMEOUT, client.get_linearizer(Empty {}))
-        .await
-        .map_err(|_| Status::deadline_exceeded("leader linearizer request timed out"))?
-        .map_err(|status| match status.code() {
-            tonic::Code::Unavailable | tonic::Code::DeadlineExceeded => {
-                Status::unavailable(status.message())
+    let response = match tokio::time::timeout(RPC_TIMEOUT, client.get_linearizer(Empty {})).await {
+        Ok(Ok(response)) => response,
+        Ok(Err(status)) => {
+            if matches!(
+                status.code(),
+                tonic::Code::Unavailable | tonic::Code::DeadlineExceeded
+            ) {
+                evict_leader_client(leader_raft_addr).await;
             }
-            _ => status,
-        })?;
+            return Err(match status.code() {
+                tonic::Code::Unavailable | tonic::Code::DeadlineExceeded => {
+                    Status::unavailable(status.message())
+                }
+                _ => status,
+            });
+        }
+        Err(_) => {
+            evict_leader_client(leader_raft_addr).await;
+            return Err(Status::deadline_exceeded(
+                "leader linearizer request timed out",
+            ));
+        }
+    };
     let data: LinearizerData = postcard::from_bytes(&response.into_inner().payload)
         .map_err(|error| Status::internal(error.to_string()))?;
     let linearizer: Linearizer<C> =

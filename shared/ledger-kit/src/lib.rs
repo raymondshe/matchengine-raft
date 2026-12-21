@@ -12,6 +12,8 @@
 //!   snapshot chunking/staging and tonic service, generic over each product's
 //!   generated protobuf package (which keeps its existing package/service
 //!   name);
+//! - [`grpc_client`]: shared tonic endpoint profile (timeouts, HTTP/2 keepalive
+//!   and TCP keepalive) for ledger API, engine API and worker clients;
 //! - [`submit`]: concurrent submit coalescing and group commit, parameterised
 //!   by the product's command/response batch hooks;
 //! - [`api`]: leader-address derivation and `not leader` redirect metadata;
@@ -22,6 +24,7 @@ pub mod api;
 pub mod bootstrap;
 pub mod bridge;
 pub mod bridge_cli;
+pub mod grpc_client;
 pub mod network;
 pub mod raft_grpc;
 pub mod submit;

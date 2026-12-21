@@ -44,6 +44,7 @@ use matchengine_ledger::wire::encode_response;
 use matchengine_ledger::wire::encode_value;
 use matchengine_raft::order_book::Fixed;
 use tokio::net::TcpListener;
+use tokio::sync::oneshot;
 use tokio_stream::wrappers::TcpListenerStream;
 use tonic::Request;
 use tonic::Response;
@@ -410,14 +411,44 @@ where
 {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
+    (addr, serve_listener(listener, service))
+}
+
+async fn serve_controlled<S>(
+    addr: Option<SocketAddr>,
+    service: S,
+) -> (SocketAddr, oneshot::Sender<()>, tokio::task::JoinHandle<()>)
+where
+    S: LedgerApi + Send + Sync + 'static,
+{
+    let listener = TcpListener::bind(addr.unwrap_or_else(|| "127.0.0.1:0".parse().unwrap()))
+        .await
+        .unwrap();
+    let addr = listener.local_addr().unwrap();
+    let (shutdown_tx, shutdown_rx) = oneshot::channel();
     let task = tokio::spawn(async move {
+        tonic::transport::Server::builder()
+            .add_service(LedgerApiServer::new(service))
+            .serve_with_incoming_shutdown(TcpListenerStream::new(listener), async {
+                let _ = shutdown_rx.await;
+            })
+            .await
+            .unwrap();
+    });
+    (addr, shutdown_tx, task)
+}
+
+fn serve_listener<S>(listener: TcpListener, service: S) -> tokio::task::JoinHandle<()>
+where
+    S: LedgerApi + Send + Sync + 'static,
+{
+    tokio::spawn(async move {
         tonic::transport::Server::builder()
             .add_service(LedgerApiServer::new(service))
             .serve_with_incoming(TcpListenerStream::new(listener))
             .await
             .unwrap();
-    });
-    (addr, task)
+    })
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -454,6 +485,59 @@ async fn a_follower_redirect_is_followed_and_cached() {
     assert_eq!(2, leader_hits.load(Ordering::SeqCst));
 
     leader_task.abort();
+    follower_task.abort();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_dead_cached_leader_reconnects_after_restart() {
+    let leader_hits = Arc::new(AtomicU32::new(0));
+    let follower_hits = Arc::new(AtomicU32::new(0));
+    let (leader_addr, leader_shutdown, leader_task) = serve_controlled(
+        None,
+        Leader {
+            hits: leader_hits.clone(),
+            account_hits: Arc::new(AtomicU32::new(0)),
+        },
+    )
+    .await;
+    let (follower_addr, follower_task) = serve(Follower {
+        leader: leader_addr.to_string(),
+        hits: follower_hits.clone(),
+    })
+    .await;
+
+    let mut client = LedgerClient::connect_uri(&follower_addr.to_string())
+        .await
+        .unwrap();
+    let deposit = || LedgerCommand::Deposit {
+        user: 1,
+        asset: 1,
+        amount: Fixed::from_units(1),
+        external_ref: 1,
+    };
+    client.submit(&deposit()).await.unwrap();
+    assert_eq!(leader_hits.load(Ordering::SeqCst), 1);
+    assert_eq!(follower_hits.load(Ordering::SeqCst), 1);
+
+    // Replace the cached leader at the same address. The old HTTP/2
+    // connection is dead; the next call must not stay pinned to it.
+    let _ = leader_shutdown.send(());
+    let _ = leader_task.await;
+    let replacement_hits = Arc::new(AtomicU32::new(0));
+    let (_, replacement_shutdown, replacement) = serve_controlled(
+        Some(leader_addr),
+        Leader {
+            hits: replacement_hits.clone(),
+            account_hits: Arc::new(AtomicU32::new(0)),
+        },
+    )
+    .await;
+
+    client.submit(&deposit()).await.unwrap();
+    assert_eq!(replacement_hits.load(Ordering::SeqCst), 1);
+
+    let _ = replacement_shutdown.send(());
+    let _ = replacement.await;
     follower_task.abort();
 }
 

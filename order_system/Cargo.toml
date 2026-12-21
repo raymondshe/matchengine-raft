@@ -19,6 +19,7 @@ env_logger = "0.11.12"
 futures = "0.3.34"
 getrandom = "0.4.4"
 matchengine-service = { path = "../shared/service" }
+matchengine-ledger-kit = { path = "../shared/ledger-kit" }
 matchengine-raft = { path = "../match_engine" }
 matchengine-ledger = { path = "../ledger" }
 matchengine-perp-ledger = { path = "../perp_ledger" }

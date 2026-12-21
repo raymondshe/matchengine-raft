@@ -18,12 +18,12 @@ use matchengine_ledger::reconcile;
 use matchengine_ledger::reconcile::ReconcileReport;
 use matchengine_ledger::types::LedgerCommand;
 use matchengine_ledger::types::asset_id;
+use matchengine_ledger_kit::grpc_client::GrpcClientProfile;
 use matchengine_raft::match_result::EventId;
 use matchengine_raft::network::grpc::pb::ReadCommand;
 use matchengine_raft::network::grpc::pb::match_engine_api_client::MatchEngineApiClient;
 use matchengine_raft::order_book::Fixed;
 use matchengine_raft::order_book::Order;
-use tonic::transport::Endpoint;
 
 #[derive(Parser, Debug)]
 #[command(about = "Administrative CLI for the Raft-replicated asset ledger")]
@@ -394,10 +394,9 @@ async fn main() -> anyhow::Result<()> {
 async fn engine_read(engine_http: &str, key: &str) -> anyhow::Result<String> {
     let grpc = matchengine_raft::network::raft_addr_from_http(engine_http)
         .map_err(|error| anyhow::anyhow!(error))?;
-    let endpoint = Endpoint::from_shared(format!("http://{grpc}"))
-        .context("engine gRPC endpoint")?
-        .timeout(std::time::Duration::from_secs(5))
-        .connect_timeout(std::time::Duration::from_secs(5));
+    let endpoint = GrpcClientProfile::default()
+        .endpoint(&grpc)
+        .map_err(|error| anyhow::anyhow!("engine gRPC endpoint: {error}"))?;
     let mut client = MatchEngineApiClient::connect(endpoint)
         .await
         .context("connect engine gRPC")?;

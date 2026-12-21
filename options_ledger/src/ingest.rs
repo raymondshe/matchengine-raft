@@ -18,6 +18,7 @@ use std::time::Duration;
 
 use futures::Future;
 use futures::StreamExt;
+use matchengine_ledger_kit::grpc_client::GrpcClientProfile;
 use matchengine_raft::match_result::EventId;
 use matchengine_raft::match_result::MatchEvent;
 use matchengine_raft::match_result::MatchEventKind;
@@ -29,9 +30,11 @@ use matchengine_raft::network::grpc::pb::EventsQuery;
 use matchengine_raft::network::grpc::pb::match_engine_api_client::MatchEngineApiClient;
 use matchengine_raft::network::raft_addr_from_http;
 use matchengine_raft::order_book::OrderSide;
+use matchengine_service::Backoff;
+use matchengine_service::FailureLog;
 use tokio::time::sleep;
 use tonic::transport::Channel;
-use tonic::transport::Endpoint;
+use tracing::info;
 use tracing::warn;
 
 use crate::client::ClientError;
@@ -51,6 +54,8 @@ const UNBOUND_RETRY_MAX: Duration = Duration::from_millis(250);
 /// racing the dispatcher's bind/outbox replay; five seconds was too tight and
 /// turned that race into a spurious target close-only gate.
 pub const DEFAULT_UNKNOWN_SEQUENCE_GRACE: Duration = Duration::from_secs(30);
+const WORKER_LOG_INTERVAL: Duration = Duration::from_secs(30);
+const WORKER_RECONNECT_BACKOFF_MAX: Duration = Duration::from_secs(2);
 
 #[derive(Debug)]
 pub enum IngestError {
@@ -110,11 +115,10 @@ impl EngineEvents {
     fn connection(http_addr: &str) -> Result<EngineConnection, IngestError> {
         let grpc_addr = raft_addr_from_http(http_addr)
             .map_err(|error| IngestError::Config(format!("engine address {http_addr}: {error}")))?;
-        let endpoint = Endpoint::from_shared(format!("http://{grpc_addr}"))
-            .map_err(|error| IngestError::Config(error.to_string()))?
-            .timeout(RPC_TIMEOUT)
-            .connect_timeout(RPC_TIMEOUT)
-            .tcp_nodelay(true);
+        let endpoint = GrpcClientProfile::default()
+            .with_request_timeout(RPC_TIMEOUT)
+            .endpoint(&grpc_addr)
+            .map_err(IngestError::Config)?;
         Ok(EngineConnection {
             http_addr: http_addr.to_string(),
             client: MatchEngineApiClient::new(endpoint.connect_lazy())
@@ -269,6 +273,9 @@ pub struct OptionIngestor {
     poll: Duration,
     unknown_sequence_grace: Duration,
     cursor: Option<EventId>,
+    engine_failures: FailureLog,
+    ledger_failures: FailureLog,
+    retry_backoff: Backoff,
     stats: IngestStats,
 }
 
@@ -281,6 +288,10 @@ impl OptionIngestor {
         page_limit: usize,
         poll: Duration,
     ) -> Self {
+        let retry_backoff = Backoff::new(
+            poll.max(Duration::from_millis(25)),
+            WORKER_RECONNECT_BACKOFF_MAX,
+        );
         Self {
             ledger,
             engine,
@@ -290,6 +301,9 @@ impl OptionIngestor {
             poll,
             unknown_sequence_grace: DEFAULT_UNKNOWN_SEQUENCE_GRACE,
             cursor: None,
+            engine_failures: FailureLog::new(WORKER_LOG_INTERVAL),
+            ledger_failures: FailureLog::new(WORKER_LOG_INTERVAL),
+            retry_backoff,
             stats: IngestStats::default(),
         }
     }
@@ -380,15 +394,36 @@ impl OptionIngestor {
             .events(self.cursor, self.page_limit, self.poll.as_millis() as u64)
             .await
         {
-            Ok(page) => page,
+            Ok(page) => {
+                if let Some(recovered) = self.engine_failures.succeed() {
+                    info!(
+                        target = self.target,
+                        attempts = recovered.attempts,
+                        elapsed_ms = recovered.elapsed_ms,
+                        suppressed = recovered.suppressed,
+                        "option ingestor engine read recovered"
+                    );
+                }
+                page
+            }
             Err(error) => {
                 self.stats.failures += 1;
-                warn!(%error, target = self.target, "option ingestor could not read events");
-                sleep(self.poll).await;
+                if let Some(notice) = self.engine_failures.fail() {
+                    warn!(
+                        %error,
+                        target = self.target,
+                        attempts = notice.attempts,
+                        elapsed_ms = notice.elapsed_ms,
+                        suppressed = notice.suppressed,
+                        "option ingestor could not read events; retrying with backoff"
+                    );
+                }
+                sleep(self.retry_backoff.next_delay()).await;
                 return;
             }
         };
         if page.events.is_empty() {
+            self.retry_backoff.reset();
             if self.cursor.is_none() {
                 self.cursor = page.last_event_id;
             }
@@ -426,6 +461,16 @@ impl OptionIngestor {
                         self.stats.applied += u64::from(applied);
                         self.stats.skipped += u64::from(skipped);
                         self.cursor = page.next_after.or(page.last_event_id).or(self.cursor);
+                        self.retry_backoff.reset();
+                        if let Some(recovered) = self.ledger_failures.succeed() {
+                            info!(
+                                target = self.target,
+                                attempts = recovered.attempts,
+                                elapsed_ms = recovered.elapsed_ms,
+                                suppressed = recovered.suppressed,
+                                "option ingestor ledger apply recovered"
+                            );
+                        }
                         return;
                     }
                     OptionOutcome::Rejected {
@@ -456,8 +501,17 @@ impl OptionIngestor {
                 },
                 Err(error) => {
                     self.stats.failures += 1;
-                    warn!(%error, target = self.target, "option ingestor ledger apply failed");
-                    sleep(self.poll).await;
+                    if let Some(notice) = self.ledger_failures.fail() {
+                        warn!(
+                            %error,
+                            target = self.target,
+                            attempts = notice.attempts,
+                            elapsed_ms = notice.elapsed_ms,
+                            suppressed = notice.suppressed,
+                            "option ingestor ledger apply failed; retrying with backoff"
+                        );
+                    }
+                    sleep(self.retry_backoff.next_delay()).await;
                     return;
                 }
             }

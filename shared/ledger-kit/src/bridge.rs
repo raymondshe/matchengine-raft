@@ -34,9 +34,13 @@ use tokio::time::sleep;
 use tracing::info;
 use tracing::warn;
 
+use matchengine_service::Backoff;
+use matchengine_service::FailureLog;
 pub use matchengine_service::now_ms;
 
 const MAX_REASON: usize = 512;
+const WORKER_LOG_INTERVAL: Duration = Duration::from_secs(30);
+const WORKER_RECONNECT_BACKOFF_MAX: Duration = Duration::from_secs(5);
 
 /// Copyable amounts (the ledgers use the engine's exact fixed-point type).
 pub trait BridgeAmount:
@@ -285,6 +289,10 @@ where
     limit: usize,
     reconcile_every: Duration,
     stuck_after: Duration,
+    read_failures: FailureLog,
+    step_failures: FailureLog,
+    reconcile_failures: FailureLog,
+    retry_backoff: Backoff,
     stats: BridgeWorkerStats,
 }
 
@@ -303,6 +311,10 @@ where
             limit: 64,
             reconcile_every: Duration::from_secs(10),
             stuck_after: Duration::from_secs(60),
+            read_failures: FailureLog::new(WORKER_LOG_INTERVAL),
+            step_failures: FailureLog::new(WORKER_LOG_INTERVAL),
+            reconcile_failures: FailureLog::new(WORKER_LOG_INTERVAL),
+            retry_backoff: Backoff::new(Duration::from_millis(250), WORKER_RECONNECT_BACKOFF_MAX),
             stats: BridgeWorkerStats::default(),
         }
     }
@@ -320,6 +332,10 @@ where
 
     pub fn with_poll(mut self, poll: Duration) -> Self {
         self.poll = poll.max(Duration::from_millis(1));
+        self.retry_backoff = Backoff::new(
+            self.poll.max(Duration::from_millis(25)),
+            WORKER_RECONNECT_BACKOFF_MAX,
+        );
         self
     }
 
@@ -353,26 +369,54 @@ where
     /// Processes at most one stage of every currently pending transfer.
     pub async fn tick(&mut self) {
         let transfers = match self.product.pending_bridge_transfers(self.limit).await {
-            Ok(transfers) => transfers,
+            Ok(transfers) => {
+                if let Some(recovered) = self.read_failures.succeed() {
+                    info!(
+                        attempts = recovered.attempts,
+                        elapsed_ms = recovered.elapsed_ms,
+                        suppressed = recovered.suppressed,
+                        "{} bridge pending-transfer read recovered",
+                        P::PRODUCT
+                    );
+                }
+                transfers
+            }
             Err(error) => {
                 self.stats.failures += 1;
-                warn!(%error, "bridge could not read pending transfers");
+                if let Some(notice) = self.read_failures.fail() {
+                    warn!(
+                        %error,
+                        attempts = notice.attempts,
+                        elapsed_ms = notice.elapsed_ms,
+                        suppressed = notice.suppressed,
+                        "{} bridge could not read pending transfers; retrying",
+                        P::PRODUCT
+                    );
+                }
                 return;
             }
         };
+        let mut retry_failed = false;
         for transfer in transfers {
             self.stats.steps += 1;
             match self.process_step(&transfer).await {
                 Ok(state) if state == P::complete_state() => self.stats.completed += 1,
                 Ok(_) => {}
                 Err(StepError::Retry(reason)) => {
+                    retry_failed = true;
                     self.stats.failures += 1;
-                    warn!(
-                        transfer_id = P::transfer_id(&transfer),
-                        state = P::state_label(P::transfer_state(&transfer)),
-                        reason,
-                        "bridge step will retry"
-                    );
+                    if let Some(notice) = self.step_failures.fail() {
+                        warn!(
+                            transfer_id = P::transfer_id(&transfer),
+                            state = P::state_label(P::transfer_state(&transfer)),
+                            reason,
+                            attempts = notice.attempts,
+                            elapsed_ms = notice.elapsed_ms,
+                            suppressed = notice.suppressed,
+                            "{} bridge step will retry",
+                            P::PRODUCT
+                        );
+                    }
                 }
                 Err(StepError::Fatal(reason)) => {
                     self.stats.failed += 1;
@@ -384,6 +428,18 @@ where
                     );
                     self.fail(P::transfer_id(&transfer), &reason).await;
                 }
+            }
+        }
+        if !retry_failed {
+            self.retry_backoff.reset();
+            if let Some(recovered) = self.step_failures.succeed() {
+                info!(
+                    attempts = recovered.attempts,
+                    elapsed_ms = recovered.elapsed_ms,
+                    suppressed = recovered.suppressed,
+                    "{} bridge step recovered",
+                    P::PRODUCT
+                );
             }
         }
     }
@@ -689,18 +745,51 @@ where
         tokio::pin!(shutdown);
         if let Err(error) = self.reconcile().await {
             self.stats.failures += 1;
-            warn!(%error, "bridge initial reconciliation failed");
+            if let Some(notice) = self.reconcile_failures.fail() {
+                warn!(
+                    %error,
+                    attempts = notice.attempts,
+                    elapsed_ms = notice.elapsed_ms,
+                    suppressed = notice.suppressed,
+                    "bridge initial reconciliation failed; retrying"
+                );
+            }
         }
         let mut next_reconcile = tokio::time::Instant::now() + self.reconcile_every;
         loop {
+            let delay = if self.read_failures.is_failing() || self.step_failures.is_failing() {
+                self.retry_backoff.next_delay()
+            } else {
+                self.poll
+            };
             tokio::select! {
                 _ = &mut shutdown => break,
-                _ = sleep(self.poll) => {
+                _ = sleep(delay) => {
                     self.tick().await;
                     if tokio::time::Instant::now() >= next_reconcile {
-                        if let Err(error) = self.reconcile().await {
-                            self.stats.failures += 1;
-                            warn!(%error, "bridge reconciliation failed");
+                        match self.reconcile().await {
+                            Ok(_) => {
+                                if let Some(recovered) = self.reconcile_failures.succeed() {
+                                    info!(
+                                        attempts = recovered.attempts,
+                                        elapsed_ms = recovered.elapsed_ms,
+                                        suppressed = recovered.suppressed,
+                                        "bridge reconciliation recovered"
+                                    );
+                                }
+                            }
+                            Err(error) => {
+                                self.stats.failures += 1;
+                                if let Some(notice) = self.reconcile_failures.fail() {
+                                    warn!(
+                                        %error,
+                                        attempts = notice.attempts,
+                                        elapsed_ms = notice.elapsed_ms,
+                                        suppressed = notice.suppressed,
+                                        "bridge reconciliation failed; retrying"
+                                    );
+                                }
+                            }
                         }
                         next_reconcile = tokio::time::Instant::now() + self.reconcile_every;
                     }

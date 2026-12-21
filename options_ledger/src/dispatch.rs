@@ -15,6 +15,7 @@ use std::time::SystemTime;
 use std::time::UNIX_EPOCH;
 
 use futures::Future;
+use matchengine_ledger_kit::grpc_client::GrpcClientProfile;
 use matchengine_raft::match_result::MatchEventKind;
 use matchengine_raft::network::grpc::MAX_MESSAGE_SIZE;
 use matchengine_raft::network::grpc::app::EngineWriteResult;
@@ -25,9 +26,11 @@ use matchengine_raft::network::raft_addr_from_http;
 use matchengine_raft::order_book::RejectReason;
 use matchengine_raft::store::MatchEngineRequest;
 use matchengine_raft::store::MatchEngineResponse;
+use matchengine_service::Backoff;
+use matchengine_service::FailureLog;
 use tokio::time::sleep;
 use tonic::transport::Channel;
-use tonic::transport::Endpoint;
+use tracing::info;
 use tracing::warn;
 
 use crate::client::ClientError;
@@ -43,6 +46,8 @@ use crate::types::OutboxState;
 use crate::types::TargetId;
 
 const RPC_TIMEOUT: Duration = Duration::from_secs(5);
+const WORKER_LOG_INTERVAL: Duration = Duration::from_secs(30);
+const WORKER_RECONNECT_BACKOFF_MAX: Duration = Duration::from_secs(5);
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct EngineTarget {
@@ -100,23 +105,24 @@ pub struct TargetClient {
     target: EngineTarget,
     grpc_addr: String,
     client: MatchEngineApiClient<Channel>,
+    write_failures: FailureLog,
 }
 
 impl TargetClient {
     pub fn new(target: EngineTarget) -> Result<Self, DispatchError> {
         let grpc_addr = raft_addr_from_http(&target.http_addr)
             .map_err(|error| DispatchError::Config(error.to_string()))?;
-        let endpoint = Endpoint::from_shared(format!("http://{grpc_addr}"))
-            .map_err(|error| DispatchError::Config(error.to_string()))?
-            .timeout(RPC_TIMEOUT)
-            .connect_timeout(RPC_TIMEOUT)
-            .tcp_nodelay(true);
+        let endpoint = GrpcClientProfile::default()
+            .with_request_timeout(RPC_TIMEOUT)
+            .endpoint(&grpc_addr)
+            .map_err(DispatchError::Config)?;
         Ok(Self {
             target,
             grpc_addr,
             client: MatchEngineApiClient::new(endpoint.connect_lazy())
                 .max_decoding_message_size(MAX_MESSAGE_SIZE)
                 .max_encoding_message_size(MAX_MESSAGE_SIZE),
+            write_failures: FailureLog::new(WORKER_LOG_INTERVAL),
         })
     }
 
@@ -171,10 +177,10 @@ impl TargetClient {
     fn set_http_addr(&mut self, http_addr: String) -> Result<(), DispatchError> {
         let grpc_addr = raft_addr_from_http(&http_addr)
             .map_err(|error| DispatchError::Config(error.to_string()))?;
-        let endpoint = Endpoint::from_shared(format!("http://{grpc_addr}"))
-            .map_err(|error| DispatchError::Config(error.to_string()))?
-            .timeout(RPC_TIMEOUT)
-            .connect_timeout(RPC_TIMEOUT);
+        let endpoint = GrpcClientProfile::default()
+            .with_request_timeout(RPC_TIMEOUT)
+            .endpoint(&grpc_addr)
+            .map_err(DispatchError::Config)?;
         self.target.http_addr = http_addr;
         self.grpc_addr = grpc_addr;
         self.client = MatchEngineApiClient::new(endpoint.connect_lazy())
@@ -235,6 +241,10 @@ pub struct OptionDispatcher {
     await_pending: Duration,
     worker: u64,
     lease_ms: u64,
+    claim_failures: FailureLog,
+    claim_backoff: Backoff,
+    prepare_failures: FailureLog,
+    ledger_failures: FailureLog,
     stats: DispatchStats,
 }
 
@@ -257,6 +267,13 @@ impl OptionDispatcher {
             await_pending: Duration::from_millis(1_000),
             worker: default_worker_id(),
             lease_ms: DEFAULT_LEASE_MS,
+            claim_failures: FailureLog::new(WORKER_LOG_INTERVAL),
+            claim_backoff: Backoff::new(
+                idle.max(Duration::from_millis(25)),
+                WORKER_RECONNECT_BACKOFF_MAX,
+            ),
+            prepare_failures: FailureLog::new(WORKER_LOG_INTERVAL),
+            ledger_failures: FailureLog::new(WORKER_LOG_INTERVAL),
             stats: DispatchStats::default(),
         })
     }
@@ -337,20 +354,45 @@ impl OptionDispatcher {
                 match self.ledger.pending_outbox(self.page_limit).await {
                     Ok(records) => records,
                     Err(error) => {
-                        warn!(%error, "option dispatcher could not read pending outbox");
                         self.stats.failures += 1;
-                        sleep(self.idle).await;
+                        if let Some(notice) = self.claim_failures.fail() {
+                            warn!(
+                                %error,
+                                attempts = notice.attempts,
+                                elapsed_ms = notice.elapsed_ms,
+                                suppressed = notice.suppressed,
+                                "option dispatcher could not read pending outbox; retrying with backoff"
+                            );
+                        }
+                        sleep(self.claim_backoff.next_delay()).await;
                         return;
                     }
                 }
             }
             Err(error) => {
-                warn!(%error, "option dispatcher could not claim outbox");
                 self.stats.failures += 1;
-                sleep(self.idle).await;
+                if let Some(notice) = self.claim_failures.fail() {
+                    warn!(
+                        %error,
+                        attempts = notice.attempts,
+                        elapsed_ms = notice.elapsed_ms,
+                        suppressed = notice.suppressed,
+                        "option dispatcher could not claim outbox; retrying with backoff"
+                    );
+                }
+                sleep(self.claim_backoff.next_delay()).await;
                 return;
             }
         };
+        self.claim_backoff.reset();
+        if let Some(recovered) = self.claim_failures.succeed() {
+            info!(
+                attempts = recovered.attempts,
+                elapsed_ms = recovered.elapsed_ms,
+                suppressed = recovered.suppressed,
+                "option dispatcher outbox claim recovered"
+            );
+        }
         if records.is_empty() {
             sleep(self.idle).await;
             return;
@@ -382,11 +424,27 @@ impl OptionDispatcher {
             }
             Err(error) => {
                 self.stats.failures += 1;
-                warn!(%error, "option dispatcher could not read claimed orders");
-                sleep(self.idle).await;
+                if let Some(notice) = self.prepare_failures.fail() {
+                    warn!(
+                        %error,
+                        attempts = notice.attempts,
+                        elapsed_ms = notice.elapsed_ms,
+                        suppressed = notice.suppressed,
+                        "option dispatcher could not read claimed orders; retrying with backoff"
+                    );
+                }
+                sleep(self.claim_backoff.next_delay()).await;
                 return;
             }
         };
+        if let Some(recovered) = self.prepare_failures.succeed() {
+            info!(
+                attempts = recovered.attempts,
+                elapsed_ms = recovered.elapsed_ms,
+                suppressed = recovered.suppressed,
+                "option dispatcher order read recovered"
+            );
+        }
         let mut order_views: HashMap<OrderId, Option<OrderView>> =
             order_ids.into_iter().zip(views).collect();
         let contract_ids: Vec<u32> = order_views
@@ -410,7 +468,16 @@ impl OptionDispatcher {
                     }
                     Ok(None) => {}
                     Err(error) => {
-                        warn!(%error, contract, "option dispatcher could not read a contract");
+                        if let Some(notice) = self.prepare_failures.fail() {
+                            warn!(
+                                %error,
+                                contract,
+                                attempts = notice.attempts,
+                                elapsed_ms = notice.elapsed_ms,
+                                suppressed = notice.suppressed,
+                                "option dispatcher could not read a contract"
+                            );
+                        }
                     }
                 }
             }
@@ -427,7 +494,15 @@ impl OptionDispatcher {
                 Ok(None) => {}
                 Err(error) => {
                     self.stats.failures += 1;
-                    warn!(%error, "option dispatcher could not prepare a record");
+                    if let Some(notice) = self.prepare_failures.fail() {
+                        warn!(
+                            %error,
+                            attempts = notice.attempts,
+                            elapsed_ms = notice.elapsed_ms,
+                            suppressed = notice.suppressed,
+                            "option dispatcher could not prepare a record"
+                        );
+                    }
                 }
             }
         }
@@ -572,12 +647,32 @@ impl OptionDispatcher {
             client.write(&MatchEngineRequest::Batch { requests }).await
         };
         let result = match response {
-            Ok(result) => result,
+            Ok(result) => {
+                if let Some(recovered) = client.write_failures.succeed() {
+                    info!(
+                        target,
+                        attempts = recovered.attempts,
+                        elapsed_ms = recovered.elapsed_ms,
+                        suppressed = recovered.suppressed,
+                        "option engine dispatch recovered"
+                    );
+                }
+                result
+            }
             Err(error) => {
                 // The lease expires and another tick retries; deterministic
                 // engine keys make a duplicate write safe.
                 self.stats.failures += 1;
-                warn!(target, ?error, "batched option engine dispatch failed");
+                if let Some(notice) = client.write_failures.fail() {
+                    warn!(
+                        target,
+                        ?error,
+                        attempts = notice.attempts,
+                        elapsed_ms = notice.elapsed_ms,
+                        suppressed = notice.suppressed,
+                        "batched option engine dispatch failed; retrying with backoff"
+                    );
+                }
                 return;
             }
         };
@@ -599,10 +694,30 @@ impl OptionDispatcher {
             let mut commands = Vec::new();
             for item in prepared {
                 let response = match client.write(&item.request).await {
-                    Ok(result) => result.response,
+                    Ok(result) => {
+                        if let Some(recovered) = client.write_failures.succeed() {
+                            info!(
+                                target,
+                                attempts = recovered.attempts,
+                                elapsed_ms = recovered.elapsed_ms,
+                                suppressed = recovered.suppressed,
+                                "option engine dispatch recovered"
+                            );
+                        }
+                        result.response
+                    }
                     Err(error) => {
                         self.stats.failures += 1;
-                        warn!(target, ?error, "per-record option engine dispatch failed");
+                        if let Some(notice) = client.write_failures.fail() {
+                            warn!(
+                                target,
+                                ?error,
+                                attempts = notice.attempts,
+                                elapsed_ms = notice.elapsed_ms,
+                                suppressed = notice.suppressed,
+                                "per-record option engine dispatch failed"
+                            );
+                        }
                         continue;
                     }
                 };
@@ -631,11 +746,22 @@ impl OptionDispatcher {
         match commands.len() {
             0 => {}
             1 => {
-                if let Some(command) = commands.into_iter().next()
-                    && let Err(error) = self.ledger.submit(&command).await
-                {
-                    self.stats.failures += 1;
-                    warn!(%error, "option ledger dispatch command failed");
+                if let Some(command) = commands.into_iter().next() {
+                    match self.ledger.submit(&command).await {
+                        Ok(_) => self.note_ledger_success(),
+                        Err(error) => {
+                            self.stats.failures += 1;
+                            if let Some(notice) = self.ledger_failures.fail() {
+                                warn!(
+                                    %error,
+                                    attempts = notice.attempts,
+                                    elapsed_ms = notice.elapsed_ms,
+                                    suppressed = notice.suppressed,
+                                    "option ledger dispatch command failed; retrying"
+                                );
+                            }
+                        }
+                    }
                 }
             }
             _ => {
@@ -648,6 +774,7 @@ impl OptionDispatcher {
                 // would be nested and rejected as `InvalidBatch`.
                 match self.ledger.submit_batch(&commands).await {
                     Ok(responses) if responses.len() == count => {
+                        self.note_ledger_success();
                         for (command, item) in fallback.into_iter().zip(responses) {
                             if !item.is_ok() {
                                 self.stats.failures += 1;
@@ -665,13 +792,32 @@ impl OptionDispatcher {
                     }
                     Err(error) => {
                         self.stats.failures += 1;
-                        warn!(%error, "option ledger dispatch batch failed; retrying individually");
+                        if let Some(notice) = self.ledger_failures.fail() {
+                            warn!(
+                                %error,
+                                attempts = notice.attempts,
+                                elapsed_ms = notice.elapsed_ms,
+                                suppressed = notice.suppressed,
+                                "option ledger dispatch batch failed; retrying individually"
+                            );
+                        }
                         for command in fallback {
                             let _ = self.ledger.submit(&command).await;
                         }
                     }
                 }
             }
+        }
+    }
+
+    fn note_ledger_success(&mut self) {
+        if let Some(recovered) = self.ledger_failures.succeed() {
+            info!(
+                attempts = recovered.attempts,
+                elapsed_ms = recovered.elapsed_ms,
+                suppressed = recovered.suppressed,
+                "option ledger dispatch recovered"
+            );
         }
     }
 }

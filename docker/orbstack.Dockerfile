@@ -95,58 +95,82 @@ COPY k8s_control_plane/static ./k8s_control_plane/static
 # libraries and dependencies instead of building each crate in its own tree.
 # Cache mounts survive RUN-layer invalidation; the binaries are copied to /out
 # in the same RUN so runtime stages can COPY --from=rust_builder.
+#
+# RUST_TARGETS is set by scripts/publish-images.sh from the selected image
+# targets so a subset build does not compile unrelated crates. The default
+# `all` preserves the full eight-image build; `none` is for terminal-only.
+ARG RUST_TARGETS=all
+ARG CARGO_BUILD_JOBS=
 ENV CARGO_TARGET_DIR=/src/target
+ENV CARGO_PROFILE_RELEASE_DEBUG=0
+ENV CARGO_PROFILE_RELEASE_STRIP=debuginfo
 RUN --mount=type=cache,target=/usr/local/cargo/registry,sharing=locked \
     --mount=type=cache,target=/usr/local/cargo/git,sharing=locked \
     --mount=type=cache,target=/src/target,sharing=locked \
-    cargo build --release --locked --manifest-path order_system/Cargo.toml \
-    && cargo build --release --locked --manifest-path market_data_system/Cargo.toml \
-    && cargo build --release --locked --manifest-path ledger/Cargo.toml \
-        --bin ledger --bin ingestor --bin dispatcher --bin ledger-cli --bin ledger-probe \
-    && cargo build --release --locked --manifest-path perp_ledger/Cargo.toml \
+    set -eu; \
+    if [ -n "${CARGO_BUILD_JOBS:-}" ]; then export CARGO_BUILD_JOBS; fi; \
+    build_all=0; \
+    case ",${RUST_TARGETS:-all}," in *,all,*) build_all=1 ;; esac; \
+    want() { \
+      if [ "$build_all" -eq 1 ]; then return 0; fi; \
+      case ",${RUST_TARGETS:-}," in *,"$1",*) return 0 ;; esac; \
+      return 1; \
+    }; \
+    bins=""; \
+    add_bins() { bins="${bins}${bins:+ }$*"; }; \
+    if want order_system; then \
+      cargo build --release --locked --manifest-path order_system/Cargo.toml \
+        --bin matchengine-raft-demo; \
+      add_bins matchengine-raft-demo; \
+    fi; \
+    if want marketdata; then \
+      cargo build --release --locked --manifest-path market_data_system/Cargo.toml \
+        --bin matchengine-marketdata --bin market-data-register; \
+      add_bins matchengine-marketdata market-data-register; \
+    fi; \
+    if want ledger; then \
+      cargo build --release --locked --manifest-path ledger/Cargo.toml \
+        --bin ledger --bin ingestor --bin dispatcher --bin ledger-cli --bin ledger-probe; \
+      add_bins ledger ingestor dispatcher ledger-cli ledger-probe; \
+    fi; \
+    if want perp_ledger; then \
+      cargo build --release --locked --manifest-path perp_ledger/Cargo.toml \
         --bin perp-ledger --bin perp-dispatcher --bin perp-ingestor --bin perp-bridge \
-        --bin perp-cli --bin perp-mark --bin perp-funding --bin perp-liquidator \
-    && cargo build --release --locked --manifest-path options_ledger/Cargo.toml \
+        --bin perp-cli --bin perp-mark --bin perp-funding --bin perp-liquidator; \
+      add_bins perp-ledger perp-dispatcher perp-ingestor perp-bridge \
+        perp-cli perp-mark perp-funding perp-liquidator; \
+    fi; \
+    if want options_ledger; then \
+      cargo build --release --locked --manifest-path options_ledger/Cargo.toml \
         --bin options-ledger --bin options-dispatcher --bin options-ingestor \
         --bin options-bridge --bin options-cli --bin options-pricer \
-        --bin options-expiry --bin options-risk --bin options-worker-supervisor \
-    && cargo build --release --locked --manifest-path match_engine/Cargo.toml \
+        --bin options-expiry --bin options-risk --bin options-worker-supervisor; \
+      add_bins options-ledger options-dispatcher options-ingestor options-bridge \
+        options-cli options-pricer options-expiry options-risk options-worker-supervisor; \
+    fi; \
+    if want raft; then \
+      cargo build --release --locked --manifest-path match_engine/Cargo.toml \
         --features market-data-nats \
-        --bin matchengine-raft --bin match_supervisor --bin raft-backup \
-    && cargo build --release --locked --manifest-path k8s_control_plane/Cargo.toml \
-        --bin k8s-control-plane --bin match-operator \
-    && mkdir -p /out \
-    && cp /src/target/release/matchengine-raft-demo \
-          /src/target/release/matchengine-marketdata \
-          /src/target/release/market-data-register \
-          /src/target/release/ledger \
-          /src/target/release/ingestor \
-          /src/target/release/dispatcher \
-          /src/target/release/ledger-cli \
-          /src/target/release/ledger-probe \
-          /src/target/release/perp-ledger \
-          /src/target/release/perp-dispatcher \
-          /src/target/release/perp-ingestor \
-          /src/target/release/perp-bridge \
-          /src/target/release/perp-cli \
-          /src/target/release/perp-mark \
-          /src/target/release/perp-funding \
-          /src/target/release/perp-liquidator \
-          /src/target/release/options-ledger \
-          /src/target/release/options-dispatcher \
-          /src/target/release/options-ingestor \
-          /src/target/release/options-bridge \
-          /src/target/release/options-cli \
-          /src/target/release/options-pricer \
-          /src/target/release/options-expiry \
-          /src/target/release/options-risk \
-          /src/target/release/options-worker-supervisor \
-          /src/target/release/matchengine-raft \
-          /src/target/release/match_supervisor \
-          /src/target/release/raft-backup \
-          /src/target/release/k8s-control-plane \
-          /src/target/release/match-operator \
-          /out/
+        --bin matchengine-raft --bin match_supervisor --bin raft-backup; \
+      add_bins matchengine-raft match_supervisor raft-backup; \
+    elif want ledger || want perp_ledger || want options_ledger; then \
+      cargo build --release --locked --manifest-path match_engine/Cargo.toml \
+        --bin raft-backup; \
+      add_bins raft-backup; \
+    fi; \
+    if want k8s_control_plane; then \
+      cargo build --release --locked --manifest-path k8s_control_plane/Cargo.toml \
+        --bin k8s-control-plane --bin match-operator; \
+      add_bins k8s-control-plane match-operator; \
+    fi; \
+    mkdir -p /out; \
+    for bin in $bins; do \
+      if [ ! -f "/src/target/release/$bin" ]; then \
+        echo "error: expected built binary /src/target/release/$bin is missing" >&2; \
+        exit 1; \
+      fi; \
+      cp "/src/target/release/$bin" "/out/$bin"; \
+    done
 
 # ---------------------------------------------------------------------------
 # React/Vite terminal builder (independent of Rust)

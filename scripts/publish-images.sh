@@ -8,6 +8,10 @@
 #
 # Builds are the default action. Pass --load/--push/--pin without --build/--save
 # to run only that action.
+#
+# The Rust builder only compiles the crates needed by the selected image
+# targets (--only/positional targets) and defaults to 4 Cargo jobs so the
+# OrbStack VM is not oversubscribed; override with --jobs/BAKE_JOBS.
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
@@ -16,6 +20,8 @@ OUT="$ROOT/dist/images"
 DOCKERFILE="docker/orbstack.Dockerfile"
 DEFAULT_PLATFORM="linux/arm64"
 PROGRESS="${BAKE_PROGRESS:-plain}"
+JOBS="${BAKE_JOBS:-${CARGO_BUILD_JOBS:-4}}"
+PUSH_JOBS="${BAKE_PUSH_JOBS:-4}"
 
 IMAGES=(
   "matchengine-k8s-control-plane|$DOCKERFILE|.|k8s_control_plane"
@@ -76,6 +82,8 @@ Options:
   --only TARGETS       Select images by image name or Dockerfile stage;
                        comma-separated and repeatable (positional TARGETs work too)
   --platform PLATFORM  Target platform (default: PLATFORM or linux/arm64)
+  --jobs N             Cargo jobs for the Rust builder (default: BAKE_JOBS or
+                       CARGO_BUILD_JOBS or 4; 0 = Cargo auto)
   --progress MODE      BuildKit progress mode for bake (default: plain;
                        also settable via the BAKE_PROGRESS environment variable)
   --dry-run, --print   Print version, selection, base-image checks, bake HCL,
@@ -155,6 +163,15 @@ while [ $# -gt 0 ]; do
       PLATFORM="${1#--platform=}"
       shift
       ;;
+    --jobs)
+      [ $# -ge 2 ] || { echo "error: --jobs needs a value" >&2; exit 2; }
+      JOBS="$2"
+      shift 2
+      ;;
+    --jobs=*)
+      JOBS="${1#--jobs=}"
+      shift
+      ;;
     --progress)
       [ $# -ge 2 ] || { echo "error: --progress needs a mode" >&2; exit 2; }
       PROGRESS="$2"
@@ -228,6 +245,23 @@ case "$PLATFORM" in
     exit 1
     ;;
 esac
+case "$JOBS" in
+  ''|*[!0-9]*)
+    echo "error: --jobs must be a non-negative integer" >&2
+    exit 1
+    ;;
+esac
+case "$PUSH_JOBS" in
+  ''|*[!0-9]*)
+    echo "error: BAKE_PUSH_JOBS must be a positive integer" >&2
+    exit 1
+    ;;
+esac
+JOBS=$((10#$JOBS))
+PUSH_JOBS=$((10#$PUSH_JOBS))
+if [ "$PUSH_JOBS" -lt 1 ]; then
+  PUSH_JOBS=1
+fi
 
 SELECTED_LIST=""
 
@@ -319,6 +353,39 @@ if [ "${#SELECTED_SPECS[@]}" -eq 0 ]; then
   exit 2
 fi
 
+# The Dockerfile's shared rust_builder stage only compiles the crates needed by
+# the selected runtime targets. `all` keeps the default full-build command
+# stable; `none` is used when only the non-Rust terminal image is selected.
+RUST_TARGETS_ARG="none"
+RUST_TARGETS_LIST=""
+RUST_SELECTED=0
+RUST_TOTAL=0
+for spec in "${IMAGES[@]}"; do
+  IFS='|' read -r name _dockerfile _context target <<<"$spec"
+  if [ "$target" != "trading_terminal" ]; then
+    RUST_TOTAL=$((RUST_TOTAL + 1))
+  fi
+done
+for spec in "${SELECTED_SPECS[@]}"; do
+  IFS='|' read -r name _dockerfile _context target <<<"$spec"
+  if [ "$target" = "trading_terminal" ]; then
+    continue
+  fi
+  RUST_SELECTED=$((RUST_SELECTED + 1))
+  if [ -n "$RUST_TARGETS_LIST" ]; then
+    RUST_TARGETS_LIST="$RUST_TARGETS_LIST,$target"
+  else
+    RUST_TARGETS_LIST="$target"
+  fi
+done
+if [ "$RUST_SELECTED" -eq 0 ]; then
+  RUST_TARGETS_ARG="none"
+elif [ "$RUST_SELECTED" -eq "$RUST_TOTAL" ]; then
+  RUST_TARGETS_ARG="all"
+else
+  RUST_TARGETS_ARG="$RUST_TARGETS_LIST"
+fi
+
 NEED_RUST=0
 NEED_NODE=0
 NEED_DEBIAN=0
@@ -377,6 +444,14 @@ write_bake_file() {
       printf '  target     = "%s"\n' "$target"
       printf '  platforms  = ["%s"]\n' "$PLATFORM"
       printf '  tags       = ["%s:%s"]\n' "$name" "$VERSION"
+      if [ "$target" != "trading_terminal" ]; then
+        echo '  args       = {'
+        printf '    "RUST_TARGETS"     = "%s"\n' "$RUST_TARGETS_ARG"
+        if [ "$JOBS" -gt 0 ]; then
+          printf '    "CARGO_BUILD_JOBS" = "%s"\n' "$JOBS"
+        fi
+        echo '  }'
+      fi
       echo '}'
     done
   } >"$path"
@@ -386,6 +461,7 @@ print_summary() {
   local spec name dockerfile context target
   echo "version=$VERSION platform=$PLATFORM output=$OUT"
   echo "dockerfile=$DOCKERFILE"
+  echo "jobs=$JOBS rust_targets=$RUST_TARGETS_ARG"
   echo "selected images (${#SELECTED_SPECS[@]}):"
   for spec in "${SELECTED_SPECS[@]}"; do
     IFS='|' read -r name dockerfile context target <<<"$spec"
@@ -461,13 +537,28 @@ if [ "$BUILD" -eq 1 ] || [ "$LOAD" -eq 1 ] || [ "$PUSH" -eq 1 ]; then
   }
 fi
 
+base_local_digest_matches() {
+  local repo_tag="$1" digest="$2" repo
+  # RepoDigests entries are `repo@sha256:...` (no tag). Strip the tag from
+  # `repo:tag`; registries with a port still end in `:tag`.
+  repo="${repo_tag%:*}"
+  docker image inspect --format '{{range .RepoDigests}}{{println .}}{{end}}' "$repo_tag" 2>/dev/null \
+    | grep -Fxq "$repo@$digest"
+}
+
 preload_base_images() {
-  local ref repo_tag image_id tag_id
+  local ref repo_tag digest image_id tag_id
   log "checking ${#NEEDED_BASES[@]} pinned base image(s)"
   for ref in "${NEEDED_BASES[@]}"; do
     repo_tag="${ref%%@*}"
+    digest="${ref#*@}"
     if docker image inspect "$ref" >/dev/null 2>&1; then
       echo "  ok    $ref (local)"
+    elif docker image inspect "$repo_tag" >/dev/null 2>&1 \
+      && base_local_digest_matches "$repo_tag" "$digest"; then
+      # A local tag carrying the pinned repo digest is already what BuildKit
+      # needs; skip a slow registry pull even if inspect-by-digest-ref misses.
+      echo "  ok    $repo_tag (local, pinned digest)"
     else
       echo "  pull  $ref (missing from local Docker store)"
       if ! docker pull "$ref"; then
@@ -475,7 +566,9 @@ preload_base_images() {
         echo "hint: preload it once manually with: docker pull '$ref'" >&2
         exit 1
       fi
-      if ! docker image inspect "$ref" >/dev/null 2>&1; then
+      if ! docker image inspect "$ref" >/dev/null 2>&1 \
+        && ! { docker image inspect "$repo_tag" >/dev/null 2>&1 \
+          && base_local_digest_matches "$repo_tag" "$digest"; }; then
         echo "error: $ref is still missing after docker pull" >&2
         exit 1
       fi
@@ -486,7 +579,8 @@ preload_base_images() {
     # elsewhere (or is absent) it stalls on a remote registry lookup. Keep
     # the local tag aligned with the pinned digest so the bake solve starts
     # immediately with no network metadata wait.
-    image_id="$(docker image inspect --format '{{.Id}}' "$ref")"
+    image_id="$(docker image inspect --format '{{.Id}}' "$ref" 2>/dev/null \
+      || docker image inspect --format '{{.Id}}' "$repo_tag")"
     tag_id="$(docker image inspect --format '{{.Id}}' "$repo_tag" 2>/dev/null || true)"
     if [ "$tag_id" != "$image_id" ]; then
       if ! docker tag "$image_id" "$repo_tag"; then
@@ -510,7 +604,8 @@ if [ "$BUILD" -eq 1 ]; then
   write_bake_file "$BAKE_FILE"
   print_summary
   preload_base_images
-  log "building ${#SELECTED_SPECS[@]} image(s) in one bake solve"
+  log "building ${#SELECTED_SPECS[@]} image(s) in one bake solve (rust_targets=$RUST_TARGETS_ARG, jobs=$JOBS)"
+  build_started="$(date +%s)"
   bake_cmd=(docker buildx bake -f "$BAKE_FILE" --load --progress="$PROGRESS")
   if ! "${bake_cmd[@]}"; then
     echo "error: docker buildx bake failed" >&2
@@ -526,6 +621,7 @@ if [ "$BUILD" -eq 1 ]; then
     fi
     echo "built $image ($image_id)"
   done
+  log "build finished in $(( $(date +%s) - build_started ))s"
 fi
 
 if [ "$SAVE" -eq 1 ]; then
@@ -566,11 +662,12 @@ fi
 
 if [ "$PUSH" -eq 1 ]; then
   mkdir -p "$OUT"
-  log "pushing ${#SELECTED_SPECS[@]} image(s) to $REGISTRY"
+  log "pushing ${#SELECTED_SPECS[@]} image(s) to $REGISTRY (parallel=$PUSH_JOBS)"
+  push_started="$(date +%s)"
   new_digests="$TMP_DIR/digests.new"
   : >"$new_digests"
-  for spec in "${SELECTED_SPECS[@]}"; do
-    name="${spec%%|*}"
+  push_one() {
+    local name="$1" remote digest
     remote="$REGISTRY/$name:$VERSION"
     docker tag "$name:$VERSION" "$remote"
     docker push "$remote" >/dev/null
@@ -578,8 +675,45 @@ if [ "$PUSH" -eq 1 ]; then
     if [ -z "$digest" ]; then
       digest="$(docker inspect --format '{{index .RepoDigests 0}}' "$remote" | sed 's/.*@//' || true)"
     fi
-    printf '%s=%s\n' "$name" "$digest" >>"$new_digests"
+    printf '%s=%s\n' "$name" "$digest" >"$TMP_DIR/digest.$name"
     echo "pushed $remote digest=$digest"
+  }
+  pids=""
+  pid_count=0
+  push_failed=0
+  for spec in "${SELECTED_SPECS[@]}"; do
+    name="${spec%%|*}"
+    ( push_one "$name" ) &
+    pids="$pids $!"
+    pid_count=$((pid_count + 1))
+    if [ "$pid_count" -ge "$PUSH_JOBS" ]; then
+      for pid in $pids; do
+        if ! wait "$pid"; then
+          push_failed=1
+        fi
+      done
+      pids=""
+      pid_count=0
+    fi
+  done
+  if [ -n "$pids" ]; then
+    for pid in $pids; do
+      if ! wait "$pid"; then
+        push_failed=1
+      fi
+    done
+  fi
+  if [ "$push_failed" -ne 0 ]; then
+    echo "error: one or more image pushes failed" >&2
+    exit 1
+  fi
+  for spec in "${SELECTED_SPECS[@]}"; do
+    name="${spec%%|*}"
+    if [ ! -f "$TMP_DIR/digest.$name" ]; then
+      echo "error: missing digest for $name after push" >&2
+      exit 1
+    fi
+    cat "$TMP_DIR/digest.$name" >>"$new_digests"
   done
   python3 - "$OUT/digests.env" "$new_digests" <<'PY'
 import pathlib, sys
@@ -596,6 +730,7 @@ for line in new_path.read_text().splitlines():
         digests[key] = value
 env_path.write_text(''.join(f'{key}={value}\n' for key, value in digests.items()))
 PY
+  log "push finished in $(( $(date +%s) - push_started ))s"
 fi
 
 if [ "$PIN" -eq 1 ]; then

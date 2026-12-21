@@ -25,6 +25,7 @@ use std::time::Duration;
 use std::time::Instant;
 
 use async_trait::async_trait;
+use matchengine_ledger_kit::grpc_client::GrpcClientProfile;
 use matchengine_raft::MatchEngineTypeConfig;
 use matchengine_raft::client::MatchEngineClient;
 use matchengine_raft::match_result::EventId;
@@ -39,10 +40,11 @@ use matchengine_raft::network::grpc::pb::event_service_client::EventServiceClien
 use matchengine_raft::network::grpc::pb::match_engine_api_client::MatchEngineApiClient;
 use matchengine_raft::order_book::FeeAsset;
 use matchengine_raft::order_book::VolumeUnit;
+use matchengine_service::Backoff;
+use matchengine_service::FailureLog;
 use tokio::time::sleep;
 use tonic::Streaming;
 use tonic::transport::Channel;
-use tonic::transport::Endpoint;
 use tracing::info;
 use tracing::warn;
 
@@ -145,6 +147,8 @@ pub struct GrpcEventSource {
 /// one linearizable read; the age bound keeps a follower/removed node from
 /// serving a stale tail indefinitely.
 const STREAM_MAX_AGE: Duration = Duration::from_secs(10);
+const ROUTER_LOG_INTERVAL: Duration = Duration::from_secs(30);
+const ROUTER_RECONNECT_BACKOFF_MAX: Duration = Duration::from_secs(2);
 
 /// Initial `EventsStatus` lookups can race an election or a rolling Service.
 const TAIL_STATUS_TIMEOUT: Duration = Duration::from_secs(10);
@@ -152,20 +156,18 @@ const TAIL_RETRY_INITIAL: Duration = Duration::from_millis(100);
 const TAIL_RETRY_MAX: Duration = Duration::from_secs(2);
 
 fn event_client(raft_addr: &str) -> Result<EventServiceClient<Channel>, IngestError> {
-    let endpoint = Endpoint::from_shared(format!("http://{raft_addr}"))
-        .map_err(|error| IngestError::Engine(error.to_string()))?
-        .timeout(Duration::from_secs(5))
-        .connect_timeout(Duration::from_secs(5));
+    let endpoint = GrpcClientProfile::default()
+        .endpoint(raft_addr)
+        .map_err(IngestError::Engine)?;
     Ok(EventServiceClient::new(endpoint.connect_lazy())
         .max_decoding_message_size(MAX_MESSAGE_SIZE)
         .max_encoding_message_size(MAX_MESSAGE_SIZE))
 }
 
 fn engine_api_client(raft_addr: &str) -> Result<MatchEngineApiClient<Channel>, IngestError> {
-    let endpoint = Endpoint::from_shared(format!("http://{raft_addr}"))
-        .map_err(|error| IngestError::Engine(error.to_string()))?
-        .timeout(Duration::from_secs(5))
-        .connect_timeout(Duration::from_secs(5));
+    let endpoint = GrpcClientProfile::default()
+        .endpoint(raft_addr)
+        .map_err(IngestError::Engine)?;
     Ok(MatchEngineApiClient::new(endpoint.connect_lazy())
         .max_decoding_message_size(MAX_MESSAGE_SIZE)
         .max_encoding_message_size(MAX_MESSAGE_SIZE))
@@ -710,6 +712,9 @@ pub struct SpotRouter<E: EngineEventSource> {
     poll: Duration,
     cursor: Option<EventId>,
     bindings: std::collections::HashMap<u64, u32>,
+    engine_failures: FailureLog,
+    ledger_failures: FailureLog,
+    retry_backoff: Backoff,
     stats: SpotRouterStats,
     unbound_grace: Duration,
     unbound_retry: Duration,
@@ -747,6 +752,12 @@ impl<E: EngineEventSource> SpotRouter<E> {
             poll,
             cursor: None,
             bindings: std::collections::HashMap::new(),
+            engine_failures: FailureLog::new(ROUTER_LOG_INTERVAL),
+            ledger_failures: FailureLog::new(ROUTER_LOG_INTERVAL),
+            retry_backoff: Backoff::new(
+                poll.max(Duration::from_millis(25)),
+                ROUTER_RECONNECT_BACKOFF_MAX,
+            ),
             stats: SpotRouterStats::default(),
             unbound_grace: Duration::from_secs(5),
             unbound_retry: Duration::from_millis(25),
@@ -863,24 +874,33 @@ impl<E: EngineEventSource> SpotRouter<E> {
                 EngineEventKind::Amended => {
                     let previous = event.previous_sequence.unwrap_or(event.order_sequence);
                     let sequence = if self.bindings.contains_key(&event.order_sequence) {
-                        event.order_sequence
+                        Some(event.order_sequence)
                     } else if self.bindings.contains_key(&previous) {
-                        previous
+                        Some(previous)
                     } else {
                         match self.resolve_cell(event.order_sequence).await {
-                            Ok(Some(_)) => event.order_sequence,
+                            Ok(Some(_)) => Some(event.order_sequence),
                             Ok(None) => match self.resolve_cell(previous).await {
-                                Ok(Some(_)) => previous,
-                                Ok(None) => return Err(event.order_sequence),
+                                Ok(Some(_)) => Some(previous),
+                                Ok(None) => None,
                                 Err(_) => return Err(event.order_sequence),
                             },
                             Err(_) => return Err(event.order_sequence),
                         }
                     };
+                    let Some(sequence) = sequence else {
+                        // The ledger state machine ignores an amendment for an
+                        // order it never bound; do not stall the target on one.
+                        continue;
+                    };
                     let cell = match self.bindings.get(&sequence).copied() {
                         Some(cell) => cell,
                         None => return Err(event.order_sequence),
                     };
+                    // The engine may fill the amended order later in this same
+                    // page. Remember its new sequence locally until the page
+                    // applies the amendment and persists the new binding.
+                    self.bindings.insert(event.order_sequence, cell);
                     let mut posting = spot_posting_for(
                         event,
                         event.order_sequence,
@@ -976,15 +996,36 @@ impl<E: EngineEventSource> SpotRouter<E> {
             )
             .await
         {
-            Ok(page) => page,
+            Ok(page) => {
+                if let Some(recovered) = self.engine_failures.succeed() {
+                    info!(
+                        target = self.target,
+                        attempts = recovered.attempts,
+                        elapsed_ms = recovered.elapsed_ms,
+                        suppressed = recovered.suppressed,
+                        "spot router engine read recovered"
+                    );
+                }
+                page
+            }
             Err(error) => {
                 self.stats.failures = self.stats.failures.saturating_add(1);
-                warn!(%error, target = self.target, "spot router could not read events");
-                sleep(self.poll).await;
+                if let Some(notice) = self.engine_failures.fail() {
+                    warn!(
+                        %error,
+                        target = self.target,
+                        attempts = notice.attempts,
+                        elapsed_ms = notice.elapsed_ms,
+                        suppressed = notice.suppressed,
+                        "spot router could not read events; retrying with backoff"
+                    );
+                }
+                sleep(self.retry_backoff.next_delay()).await;
                 return;
             }
         };
         if page.events.is_empty() {
+            self.retry_backoff.reset();
             if self.cursor.is_none() {
                 self.cursor = page.last_event_id;
             }
@@ -1061,8 +1102,18 @@ impl<E: EngineEventSource> SpotRouter<E> {
                     }
                     Err(error) => {
                         self.stats.failures = self.stats.failures.saturating_add(1);
-                        warn!(cell, %error, target = self.target, "spot router shard apply failed");
-                        sleep(self.poll).await;
+                        if let Some(notice) = self.ledger_failures.fail() {
+                            warn!(
+                                cell,
+                                %error,
+                                target = self.target,
+                                attempts = notice.attempts,
+                                elapsed_ms = notice.elapsed_ms,
+                                suppressed = notice.suppressed,
+                                "spot router shard apply failed; retrying with backoff"
+                            );
+                        }
+                        sleep(self.retry_backoff.next_delay()).await;
                         return;
                     }
                 }
@@ -1080,6 +1131,16 @@ impl<E: EngineEventSource> SpotRouter<E> {
             self.stats.cross_cell = self.stats.cross_cell.saturating_add(cross_cell);
             self.stats.applied = self.stats.applied.saturating_add(events.len() as u64);
             self.cursor = Some(page_cursor);
+            self.retry_backoff.reset();
+            if let Some(recovered) = self.ledger_failures.succeed() {
+                info!(
+                    target = self.target,
+                    attempts = recovered.attempts,
+                    elapsed_ms = recovered.elapsed_ms,
+                    suppressed = recovered.suppressed,
+                    "spot router shard apply recovered"
+                );
+            }
             return;
         }
     }

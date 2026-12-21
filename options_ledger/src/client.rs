@@ -17,6 +17,7 @@ use std::time::Duration;
 
 use serde::de::DeserializeOwned;
 
+use matchengine_ledger_kit::grpc_client::GrpcClientProfile;
 use tokio::sync::RwLock;
 use tonic::Code;
 use tonic::transport::Channel;
@@ -160,7 +161,7 @@ impl OptionLedgerClient {
         let members = uris
             .iter()
             .map(|uri| {
-                let endpoint = endpoint(uri)?.timeout(Duration::from_secs(5));
+                let endpoint = endpoint(uri)?;
                 Ok(api_client(endpoint.connect_lazy()))
             })
             .collect::<Result<Vec<_>, ClientError>>()?;
@@ -242,7 +243,7 @@ impl OptionLedgerClient {
         if Self::is_not_leader(&status)
             && let Some(addr) = Self::leader_hint(&status).1
         {
-            let endpoint = endpoint(&addr)?.timeout(Duration::from_secs(5));
+            let endpoint = endpoint(&addr)?;
             let client = api_client(endpoint.connect_lazy());
             *self.leader.write().await = Some(LeaderClient {
                 client: client.clone(),
@@ -1444,16 +1445,9 @@ impl OptionLedgerClient {
 }
 
 fn endpoint(uri: &str) -> Result<Endpoint, ClientError> {
-    let uri = uri.trim();
-    let uri = if uri.contains("://") {
-        uri.to_string()
-    } else {
-        format!("http://{uri}")
-    };
-    Ok(Endpoint::from_shared(uri)
-        .map_err(|error| ClientError::Transport(error.to_string()))?
-        .connect_timeout(Duration::from_secs(2))
-        .tcp_nodelay(true))
+    GrpcClientProfile::default()
+        .endpoint(uri)
+        .map_err(ClientError::Transport)
 }
 
 fn api_client(channel: Channel) -> LedgerApiClient<Channel> {

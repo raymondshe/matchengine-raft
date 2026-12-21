@@ -32,6 +32,7 @@ use matchengine_options_ledger::expiry::ExpiryConfigFile;
 use matchengine_options_ledger::expiry::ExpiryWorkerSet;
 use matchengine_options_ledger::expiry::SettlementSource;
 use matchengine_raft::order_book::Fixed;
+use matchengine_service::FailureLog;
 use tokio::time::MissedTickBehavior;
 
 #[derive(Parser, Debug)]
@@ -167,6 +168,7 @@ async fn main() -> anyhow::Result<()> {
     // One phase per contract: a chain-wide 146-contract child logs only the
     // transitions, never one line per contract per poll.
     let mut last_phase: BTreeMap<u32, String> = BTreeMap::new();
+    let mut failure_logs: BTreeMap<String, FailureLog> = BTreeMap::new();
     loop {
         tokio::select! {
             _ = matchengine_options_ledger::shutdown_signal() => break,
@@ -203,8 +205,41 @@ async fn main() -> anyhow::Result<()> {
                         }
                     }
                 }
+                let mut active_classes = std::collections::BTreeSet::new();
                 for (error, (contract, contracts)) in failure_classes {
-                    tracing::warn!(contract, contracts, %error, "expiry tick failed");
+                    active_classes.insert(error.clone());
+                    let log = failure_logs
+                        .entry(error.clone())
+                        .or_insert_with(|| FailureLog::new(Duration::from_secs(30)));
+                    if let Some(notice) = log.fail() {
+                        tracing::warn!(
+                            contract,
+                            contracts,
+                            %error,
+                            attempts = notice.attempts,
+                            elapsed_ms = notice.elapsed_ms,
+                            suppressed = notice.suppressed,
+                            "expiry tick failed; retrying"
+                        );
+                    }
+                }
+                failure_logs.retain(|error, log| {
+                    if active_classes.contains(error) {
+                        return true;
+                    }
+                    if let Some(recovered) = log.succeed() {
+                        tracing::info!(
+                            %error,
+                            attempts = recovered.attempts,
+                            elapsed_ms = recovered.elapsed_ms,
+                            suppressed = recovered.suppressed,
+                            "expiry tick recovered"
+                        );
+                    }
+                    false
+                });
+                if failure_logs.len() > 64 {
+                    failure_logs.clear();
                 }
                 if opt.once {
                     if rows.len() == 1 && failures.is_empty() {

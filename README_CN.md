@@ -33,11 +33,13 @@ Matchengine Raft 是一套**云原生（cloud-native）交易所技术栈**：�
 产品各自拥有独立的 Raft 账本、订单生命周期和风险模型，同时共用同一套撮合引擎、行情链路、
 下单 BFF、React 交易终端和控制平面。
 
-**状态：** 现货、永续 V1 和期权 V1 已端到端实现，并在 OrbStack 实验室验证。生产加固事项见
-[`TODO.md`](./TODO.md)。
+**状态：** 现货、永续 V1 和期权 V1 已端到端实现，并在 OrbStack 实验室验证。**交割合约（COIN-M
+风格反向季度合约）是下一优先产品**——V1 架构与实现计划见
+[`docs/delivery/DELIVERY_FUTURES_DESIGN.md`](./docs/delivery/DELIVERY_FUTURES_DESIGN.md)
+（目前仅为设计提案，尚未落地实现）。生产加固事项见 [`TODO.md`](./TODO.md)。
 
-**本页导航：** ☁️ [云原生设计](#云原生设计) · 📈 [期权](#期权服务) ·
-♾️ [永续](#永续服务) · 💱 [现货](#现货服务) ·
+**本页导航：** ☁️ [云原生设计](#云原生设计) · 🚚 [交割合约](#交割合约下一优先产品) ·
+📈 [期权](#期权服务) · ♾️ [永续](#永续服务) · 💱 [现货](#现货服务) ·
 🧱 [共享平台](#所有服务共用的基础) · 🏗️ [架构](#架构) · 🚀 [快速开始](#快速开始) ·
 📊 [性能](#性能) · 📚 [文档与测试](#文档与测试)。
 
@@ -94,6 +96,19 @@ Matchengine Raft 按 Kubernetes 原生平台构建，而不是把一组进程简
 
 **流动性：** [liquidity-rs](https://github.com/raymondshe/liquidity-rs) 是本交易所的流动性方案，
 覆盖现货、永续和期权市场。
+
+<a name="交割合约下一优先产品"></a>
+## 🚚 交割合约——下一优先产品
+
+交割合约是**下一优先产品**：参考 Binance COIN-M 的带到期日、现金交割、反向（币本位保证金）季度
+合约（如 `BTCUSD_QUARTER` / `BTCUSD_YYMMDD`），以标的币作为保证金与盈亏结算资产，采用季度到期
+日历、最后 30 分钟指数均值结算、到期前 close-only 且无 funding。V1 架构、决策 D1–D16、账本/
+状态机、worker、控制平面、BFF/API 与分阶段交付计划见
+[`DELIVERY_FUTURES_DESIGN.md`](./docs/delivery/DELIVERY_FUTURES_DESIGN.md)；产品机制见
+[`DELIVERY_FUTURES_SURVEY.md`](./docs/delivery/DELIVERY_FUTURES_SURVEY.md)，源码复用映射见
+[`DELIVERY_FUTURES_REUSE_MAP.md`](./docs/delivery/DELIVERY_FUTURES_REUSE_MAP.md)，总览见
+[`docs/delivery/README.md`](./docs/delivery/README.md)。目前仅为设计提案——尚未新增
+`delivery_ledger` crate、CRD、wire 版本、worker、BFF target 或引擎配置。
 
 <a name="期权服务"></a>
 ## 📈 期权——账本、定价、控制平面与交易终端
@@ -697,6 +712,7 @@ HTTP API 和 gRPC 监听器（HTTP 端口 + 1000、Raft、`MatchEngineApi` 和 e
 ## 📚 文档与测试
 
 **服务与产品**
+- [交割合约设计（下一优先产品）](./docs/delivery/DELIVERY_FUTURES_DESIGN.md) — COIN-M 风格反向季度合约：架构、决策 D1–D16、账本/状态机、worker、控制平面、BFF/API 和分阶段交付；另见 [交割合约文档索引](./docs/delivery/README.md)、[调研](./docs/delivery/DELIVERY_FUTURES_SURVEY.md) 和 [复用映射](./docs/delivery/DELIVERY_FUTURES_REUSE_MAP.md)。
 - [现货服务](./ledger/README.md) — 账户/冻结、order intent/outbox、dispatcher、ingestor、HA、对账和扩展。
 - [现货文档](./docs/spot/README.md) — 手续费、账本设计、恢复矩阵和延迟。
 - [永续服务](./perp_ledger/README.md) — 账本、保证金/风险、mark、funding、liquidation/ADL、router、bridge、API 和命令。

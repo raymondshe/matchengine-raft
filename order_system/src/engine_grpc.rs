@@ -10,6 +10,7 @@ use std::sync::Mutex;
 use std::time::Duration;
 
 use actix_web::http::StatusCode;
+use matchengine_ledger_kit::grpc_client::GrpcClientProfile;
 use matchengine_raft::network::api::EventsResponse;
 use matchengine_raft::network::grpc::MAX_MESSAGE_SIZE;
 use matchengine_raft::network::grpc::app::EngineWriteResult;
@@ -26,7 +27,6 @@ use matchengine_raft::store::MatchEngineRequest;
 use tokio::sync::Mutex as AsyncMutex;
 use tonic::Status;
 use tonic::transport::Channel;
-use tonic::transport::Endpoint;
 
 use crate::state::ApiError;
 
@@ -97,10 +97,10 @@ impl EngineGrpcClient {
         }
         let grpc_addr = raft_addr_from_http(addr)
             .map_err(|error| ApiError::decode(format!("engine address {addr}: {error}")))?;
-        let endpoint = Endpoint::from_shared(format!("http://{grpc_addr}"))
-            .map_err(|error| ApiError::decode(error.to_string()))?
-            .timeout(RPC_TIMEOUT)
-            .connect_timeout(RPC_TIMEOUT);
+        let endpoint = GrpcClientProfile::default()
+            .with_request_timeout(RPC_TIMEOUT)
+            .endpoint(&grpc_addr)
+            .map_err(ApiError::decode)?;
         let channel = endpoint.connect_lazy();
         let client = MatchEngineApiClient::new(channel)
             .max_decoding_message_size(MAX_MESSAGE_SIZE)
@@ -109,13 +109,28 @@ impl EngineGrpcClient {
         Ok(client)
     }
 
+    /// Drops a cached channel after a transport failure or timeout. The next
+    /// request builds a fresh endpoint, forcing a new connection/DNS lookup
+    /// instead of reusing a channel that may still be bound to a dead pod.
+    async fn evict_client(&self, addr: &str) {
+        self.clients.lock().await.remove(addr);
+    }
+
     async fn status_from(&self, addr: &str) -> Result<NodeStatusReply, ApiError> {
         let mut client = self.client(addr).await?;
-        tokio::time::timeout(RPC_TIMEOUT, client.node_status(Empty {}))
-            .await
-            .map_err(|_| ApiError::unavailable("engine status timed out"))?
-            .map(|response| response.into_inner())
-            .map_err(grpc_error)
+        match tokio::time::timeout(RPC_TIMEOUT, client.node_status(Empty {})).await {
+            Ok(Ok(response)) => Ok(response.into_inner()),
+            Ok(Err(status)) => {
+                if Self::transport(&status) {
+                    self.evict_client(addr).await;
+                }
+                Err(grpc_error(status))
+            }
+            Err(_) => {
+                self.evict_client(addr).await;
+                Err(ApiError::unavailable("engine status timed out"))
+            }
+        }
     }
 
     /// Refreshes the leader hint from the member set.
@@ -160,13 +175,18 @@ impl EngineGrpcClient {
         }
     }
 
-    fn retryable(status: &Status) -> bool {
+    fn transport(status: &Status) -> bool {
         matches!(
             status.code(),
             tonic::Code::Unavailable
-                | tonic::Code::FailedPrecondition
+                | tonic::Code::Cancelled
+                | tonic::Code::Unknown
                 | tonic::Code::DeadlineExceeded
         )
+    }
+
+    fn retryable(status: &Status) -> bool {
+        Self::transport(status) || status.code() == tonic::Code::FailedPrecondition
     }
 
     fn leader_hint(status: &Status) -> Option<(u64, String)> {
@@ -204,6 +224,9 @@ impl EngineGrpcClient {
                         .map_err(|error| ApiError::decode(error.to_string()));
                 }
                 Ok(Err(status)) => {
+                    if Self::transport(&status) {
+                        self.evict_client(&addr).await;
+                    }
                     if let Some((leader_id, leader_addr)) = Self::leader_hint(&status) {
                         self.set_current(leader_id, leader_addr);
                     } else if Self::retryable(&status) {
@@ -215,6 +238,7 @@ impl EngineGrpcClient {
                     last = Some(status);
                 }
                 Err(_) => {
+                    self.evict_client(&addr).await;
                     last = Some(Status::deadline_exceeded("engine write timed out"));
                     let _ = self.discover().await;
                 }
@@ -251,6 +275,9 @@ impl EngineGrpcClient {
             {
                 Ok(Ok(response)) => return Ok(response.into_inner().value),
                 Ok(Err(status)) => {
+                    if Self::transport(&status) {
+                        self.evict_client(&addr).await;
+                    }
                     if let Some((leader_id, leader_addr)) = Self::leader_hint(&status) {
                         self.set_current(leader_id, leader_addr);
                     } else if Self::retryable(&status) {
@@ -262,6 +289,7 @@ impl EngineGrpcClient {
                     last = Some(status);
                 }
                 Err(_) => {
+                    self.evict_client(&addr).await;
                     last = Some(Status::deadline_exceeded("engine read timed out"));
                     let _ = self.discover().await;
                 }
@@ -298,6 +326,9 @@ impl EngineGrpcClient {
             {
                 Ok(Ok(response)) => return Ok(response.into_inner().value),
                 Ok(Err(status)) => {
+                    if Self::transport(&status) {
+                        self.evict_client(&addr).await;
+                    }
                     if let Some((leader_id, leader_addr)) = Self::leader_hint(&status) {
                         self.set_current(leader_id, leader_addr);
                     } else if Self::retryable(&status) {
@@ -309,6 +340,7 @@ impl EngineGrpcClient {
                     last = Some(status);
                 }
                 Err(_) => {
+                    self.evict_client(&addr).await;
                     last = Some(Status::deadline_exceeded(
                         "engine linearizable read timed out",
                     ));
@@ -345,6 +377,9 @@ impl EngineGrpcClient {
                         .map_err(|error| ApiError::decode(error.to_string()));
                 }
                 Ok(Err(status)) => {
+                    if Self::transport(&status) {
+                        self.evict_client(&addr).await;
+                    }
                     if let Some((leader_id, leader_addr)) = Self::leader_hint(&status) {
                         self.set_current(leader_id, leader_addr);
                     } else if Self::retryable(&status) {
@@ -356,6 +391,7 @@ impl EngineGrpcClient {
                     last = Some(status);
                 }
                 Err(_) => {
+                    self.evict_client(&addr).await;
                     last = Some(Status::deadline_exceeded("engine events timed out"));
                     let _ = self.discover().await;
                 }
@@ -378,6 +414,9 @@ impl EngineGrpcClient {
                         .map_err(|error| ApiError::decode(error.to_string()));
                 }
                 Ok(Err(status)) => {
+                    if Self::transport(&status) {
+                        self.evict_client(&addr).await;
+                    }
                     if let Some((leader_id, leader_addr)) = Self::leader_hint(&status) {
                         self.set_current(leader_id, leader_addr);
                     } else if Self::retryable(&status) {
@@ -389,6 +428,7 @@ impl EngineGrpcClient {
                     last = Some(status);
                 }
                 Err(_) => {
+                    self.evict_client(&addr).await;
                     last = Some(Status::deadline_exceeded("engine status timed out"));
                     let _ = self.discover().await;
                 }
@@ -472,6 +512,76 @@ mod tests {
             "matchengine-order-grpc-{label}-{}-{nanos}",
             std::process::id()
         ))
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn grpc_client_evicts_a_dead_channel_and_reconnects() {
+        let addr = "127.0.0.1:21991";
+        let temp = unique_dir("reconnect");
+        let storage = StorageConfig::new(&temp).with_instance_prefix("order-grpc-reconnect");
+        let node =
+            build_match_engine_node(1, addr.to_string(), default_raft_config(), storage.clone())
+                .await
+                .unwrap();
+        node.raft
+            .initialize(std::collections::BTreeMap::from([(
+                1,
+                openraft::BasicNode::new(addr),
+            )]))
+            .await
+            .unwrap();
+        for _ in 0..200 {
+            if node.raft.metrics().borrow_watched().current_leader == Some(1) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+
+        let client = EngineGrpcClient::new(1, addr.to_string(), Vec::new());
+        assert_eq!(client.node_status().await.unwrap().leader_id, Some(1));
+        assert_eq!(client.clients.lock().await.len(), 1);
+
+        // Stop the engine: the cached channel is now bound to a dead peer.
+        node.shutdown().await.unwrap();
+        let error = client.node_status().await.unwrap_err();
+        assert_eq!(error.status, StatusCode::SERVICE_UNAVAILABLE);
+        assert!(
+            client.clients.lock().await.is_empty(),
+            "a transport failure must evict the cached channel"
+        );
+
+        // A replacement engine on the same address is reached through a fresh
+        // channel instead of the dead cached one.
+        let replacement_temp = unique_dir("reconnect-replacement");
+        let replacement = build_match_engine_node(
+            1,
+            addr.to_string(),
+            default_raft_config(),
+            StorageConfig::new(&replacement_temp)
+                .with_instance_prefix("order-grpc-reconnect-replacement"),
+        )
+        .await
+        .unwrap();
+        replacement
+            .raft
+            .initialize(std::collections::BTreeMap::from([(
+                1,
+                openraft::BasicNode::new(addr),
+            )]))
+            .await
+            .unwrap();
+        for _ in 0..200 {
+            if replacement.raft.metrics().borrow_watched().current_leader == Some(1) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert_eq!(client.node_status().await.unwrap().leader_id, Some(1));
+        assert_eq!(client.clients.lock().await.len(), 1);
+
+        replacement.shutdown().await.unwrap();
+        let _ = std::fs::remove_dir_all(temp);
+        let _ = std::fs::remove_dir_all(replacement_temp);
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

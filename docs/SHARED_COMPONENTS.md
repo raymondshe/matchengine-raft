@@ -15,8 +15,8 @@ own `Cargo.toml`, lockfile, binary and release train.
 
 | Crate | Location | Contents | Consumers |
 | --- | --- | --- | --- |
-| `matchengine-service` | `shared/service/` | Kubernetes `Lease` client + per-symbol manager, `now_ms`, SIGINT/SIGTERM `shutdown_signal`/`shutdown_signal_io`, action-header/Origin guard | `ledger`, `market_data_system`, `perp_ledger`, `options_ledger`, `match_engine`, `order_system` |
-| `matchengine-ledger-kit` | `shared/ledger-kit/` | Versioned postcard wire framing, generic Raft gRPC transport + channel profiles + stream-append/snapshot staging, the three unchanged Raft proto packages, no-op network, submit coalescer/group commit, redirect helpers, generic bridge worker state machine, snapshot-timer bootstrap helper | `ledger`, `perp_ledger`, `options_ledger` (and transitively `order_system`) |
+| `matchengine-service` | `shared/service/` | Kubernetes `Lease` client + per-symbol manager, `now_ms`, SIGINT/SIGTERM `shutdown_signal`/`shutdown_signal_io`, action-header/Origin guard, bounded retry backoff and rate-limited failure warning helpers (`Backoff`/`FailureLog`) | `ledger`, `market_data_system`, `perp_ledger`, `options_ledger`, `match_engine`, `order_system` |
+| `matchengine-ledger-kit` | `shared/ledger-kit/` | Versioned postcard wire framing, generic Raft gRPC transport + channel profiles + stream-append/snapshot staging, the three unchanged Raft proto packages, shared gRPC client endpoint profile (timeouts, HTTP/2/TCP keepalive), no-op network, submit coalescer/group commit, redirect helpers, generic bridge worker state machine, snapshot-timer bootstrap helper | `ledger`, `perp_ledger`, `options_ledger` (and transitively `order_system`) |
 
 Deliberate boundaries:
 
@@ -41,6 +41,8 @@ Resolved duplication in this slice:
 | --- | --- | --- |
 | Kubernetes `Lease` client | `ledger/src/lease.rs` + `market_data_system/src/history/lease.rs` (~878 + 978 lines, 87% similar) | One implementation in `matchengine-service::lease`; ledger keeps only `LeasedLedger`, history re-exports the module |
 | Raft gRPC transport | `ledger` / `perp_ledger` / `options_ledger` `network/grpc.rs` (~816-831 lines each, 98-100% similar) + three copies of `ledger_raft.proto` | Generic `matchengine-ledger-kit::raft_grpc` plus one shared proto source per package name; product modules are thin aliases/wrappers |
+| gRPC client transport policy | Spot/perp/options/engine clients each built a bare tonic `Endpoint` with request/connect timeouts only | Shared `matchengine-ledger-kit::grpc_client::GrpcClientProfile` adds HTTP/2 keepalive (5 s interval / 3 s timeout while idle), TCP keepalive and `TCP_NODELAY` to every ledger/engine/BFF/worker channel; product clients still own typed errors and leader discovery |
+| Worker retry/log throttling | Per-worker ad-hoc backoff and warning loops (connection-refused floods during rolls) | Shared `matchengine-service::retry::{Backoff, FailureLog}`: bounded exponential reconnect delays plus first-warning/interval/suppressed/recovery reporting across spot/perp/options dispatchers, ingestors, routers, risk/mark/funding/liquidator workers, bridge worker, options pricer/expiry and the BFF options private feed |
 | Raft no-op network | 3 copies of `network/mod.rs` (86 lines) | Generic `matchengine-ledger-kit::network` |
 | Wire framing | 3 copies of the postcard framing helpers (~112-120 lines) | Generic `WireCodec<const VERSION: u8>` in `matchengine-ledger-kit::wire`; versions and product types stay local |
 | Submit coalescer/group commit | 3 copies of `submit.rs` (~487-488 lines) | Generic `matchengine-ledger-kit::submit` with product `SubmitCommand`/`SubmitResponse` hooks |
@@ -147,7 +149,7 @@ rows are kept for history with their replacement location.
 | 4 | Action header guard | engine console, ledger console, order_system | **Resolved:** `matchengine-service::action_guard` | — |
 | 5 | Snapshot framing and atomic write | engine, ledgers | Still per-crate (different versions/readers) | Durability/staging fixes applied per crate; high coupling |
 | 6 | Domain enums in the control plane | `k8s_control_plane/src/model.rs` | Still copied from engine (`AssetClass`, `FeeAssetPolicy`, `StpMode`, `AssetId`) | CRD admission can diverge from engine; needs `matchengine-types` |
-| 7 | Leader-aware clients | engine HTTP, spot/perp/options gRPC, order-system engine gRPC | Still separate retry/leader policies; product clients share the redirect metadata produced by `matchengine-ledger-kit::api` | Needs a trait-based client kit after types/wire settle |
+| 7 | Leader-aware clients | engine HTTP, spot/perp/options gRPC, order-system engine gRPC | Transport policy is now shared in `matchengine-ledger-kit::grpc_client` (keepalive/timeouts) and worker backoff/log throttling in `matchengine-service::retry`; typed leader/redirect loops remain product-local because error mappings and write semantics differ | Needs a trait-based client kit after types/wire settle |
 | 8 | Service lifecycle / `now_ms` | several local helpers remain in workers/test modules | **Partially resolved:** shared lifecycle used by ledgers, market-data main and engine main; worker modules still have local `now_ms` helpers | Low; can migrate opportunistically |
 | 9 | Fee/freeze estimates | `order_system/src/freeze.rs` vs ledger settlement | Still separate pure calculation (demo estimate) | Needs shared fee/types slice |
 | 10 | Test harness | engine `tests/cluster/common.rs`; ledgers use per-test dirs/ports | Still separate | Testkit proposal (`matchengine-testkit`) remains |
@@ -181,7 +183,7 @@ decoupling those remains the `matchengine-types` and
 | `matchengine-ledger-kit` | ledger wire framing, Raft transport/network, submit coalescer, bridge state machine, redirect/bootstrap helpers, Raft protos | **Implemented** in `shared/ledger-kit/` |
 | `matchengine-types` | `Fixed`, `AssetId`, `AssetClass`, `FeeAssetPolicy`, `StpMode`, `SymbolConfig`, ... | Follow-up; removes control-plane copies and enables lightweight market-data dependency |
 | `matchengine-marketdata-wire` | Market-data wire structs, `encode`/`decode`, golden tests, `DepthLevel` | Follow-up |
-| `matchengine-client` | Leader-aware engine/ledger gRPC clients, shared redirect/backoff policy | Follow-up; product error mappings must stay typed |
+| `matchengine-client` | Leader-aware engine/ledger gRPC clients, shared redirect/backoff policy | Follow-up; the low-level endpoint/keepalive profile now lives in `matchengine-ledger-kit::grpc_client` and retry/log helpers in `matchengine-service::retry`; product error mappings and leader loops stay typed/local |
 | `matchengine-raftkit` | Engine+ledger shared Raft transport/snapshot staging/atomic write | Engine transport remains out of scope until wire freeze |
 | `matchengine-testkit` | Temp dirs, port offsets, `wait_secs`, node spawn helpers | Follow-up |
 

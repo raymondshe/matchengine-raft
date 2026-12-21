@@ -47,6 +47,7 @@ use matchengine_options_ledger::types::OptionRight;
 use matchengine_options_ledger::types::OptionRiskCheckpoint;
 use matchengine_options_ledger::types::OptionRiskPolicy;
 use matchengine_raft::order_book::Fixed;
+use matchengine_service::FailureLog;
 use serde::Deserialize;
 use serde::Serialize;
 use serde_json::Value;
@@ -663,6 +664,7 @@ async fn run_loop(
     let mut last_source_warn_at = 0u64;
     let mut last_source_warn_error: Option<String> = None;
     let mut suppressed_source_warns = 0u64;
+    let mut checkpoint_failures = FailureLog::new(Duration::from_secs(30));
     let refresh = Duration::from_millis(opt.refresh_ms.max(100));
     let mut tick = tokio::time::interval(refresh);
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
@@ -991,6 +993,14 @@ async fn run_loop(
                             {
                                 Ok(response) => match response.outcome {
                                     OptionOutcome::RiskCheckpoint { .. } => {
+                                        if let Some(recovered) = checkpoint_failures.succeed() {
+                                            tracing::info!(
+                                                attempts = recovered.attempts,
+                                                elapsed_ms = recovered.elapsed_ms,
+                                                suppressed = recovered.suppressed,
+                                                "risk checkpoint submit recovered"
+                                            );
+                                        }
                                         epoch.store(next_epoch.saturating_add(1), Ordering::Release);
                                         last_checkpoint = Some(tokio::time::Instant::now());
                                         last_hash = Some(hash);
@@ -1017,7 +1027,15 @@ async fn run_loop(
                                 },
                                 Err(error) => {
                                     metrics.checkpoint_errors.fetch_add(1, Ordering::Relaxed);
-                                    tracing::warn!(%error, "risk checkpoint submit failed");
+                                    if let Some(notice) = checkpoint_failures.fail() {
+                                        tracing::warn!(
+                                            %error,
+                                            attempts = notice.attempts,
+                                            elapsed_ms = notice.elapsed_ms,
+                                            suppressed = notice.suppressed,
+                                            "risk checkpoint submit failed; retrying"
+                                        );
+                                    }
                                 }
                             },
                             Err(error) => {

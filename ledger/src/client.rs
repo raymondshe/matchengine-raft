@@ -5,8 +5,8 @@ use std::net::SocketAddr;
 use std::sync::Arc;
 use std::sync::atomic::AtomicU64;
 use std::sync::atomic::Ordering;
-use std::time::Duration;
 
+use matchengine_ledger_kit::grpc_client::GrpcClientProfile;
 use tokio::sync::RwLock;
 use tonic::transport::Channel;
 use tonic::transport::Endpoint;
@@ -118,7 +118,7 @@ impl LedgerClient {
     /// `http(s)://` URI. Unlike [`Self::connect`], this accepts Kubernetes
     /// service DNS names.
     pub async fn connect_uri(uri: &str) -> Result<Self, ClientError> {
-        let endpoint = endpoint(uri)?.timeout(Duration::from_secs(5));
+        let endpoint = endpoint(uri)?;
         let channel = endpoint
             .connect()
             .await
@@ -134,7 +134,7 @@ impl LedgerClient {
 
     /// Lazy variant of [`Self::connect_uri`].
     pub fn connect_lazy_uri(uri: &str) -> Result<Self, ClientError> {
-        let endpoint = endpoint(uri)?.timeout(Duration::from_secs(5));
+        let endpoint = endpoint(uri)?;
         Ok(Self::from_channel(endpoint.connect_lazy()))
     }
 
@@ -259,7 +259,7 @@ impl LedgerClient {
                 Err(status) => {
                     let follow = Self::is_not_leader(&status);
                     self.clear_leader().await;
-                    if !follow && status.code() != tonic::Code::Unavailable {
+                    if !follow && !Self::is_transport(&status) {
                         return Err(ClientError::Status(status));
                     }
                 }
@@ -276,7 +276,7 @@ impl LedgerClient {
                 let Some(addr) = Self::leader_hint(&status).1 else {
                     return Err(ClientError::Status(status));
                 };
-                let endpoint = endpoint(&addr)?.timeout(Duration::from_secs(5));
+                let endpoint = endpoint(&addr)?;
                 let mut client = api_client(endpoint.connect_lazy());
                 let response = client.submit_batch(request.clone()).await?.into_inner();
                 *self.leader.write().await = Some(LeaderClient { client });
@@ -301,6 +301,16 @@ impl LedgerClient {
         status.code() == tonic::Code::FailedPrecondition && Self::leader_hint(status).1.is_some()
     }
 
+    fn is_transport(status: &tonic::Status) -> bool {
+        matches!(
+            status.code(),
+            tonic::Code::Unavailable
+                | tonic::Code::Cancelled
+                | tonic::Code::Unknown
+                | tonic::Code::DeadlineExceeded
+        )
+    }
+
     /// Sends one encoded command, following one leader hint when the serving
     /// node is a follower. The cache makes subsequent writes go straight to the
     /// leader; a leader change clears it on the next redirect.
@@ -321,7 +331,7 @@ impl LedgerClient {
                 Err(status) => {
                     let follow = Self::is_not_leader(&status);
                     self.clear_leader().await;
-                    if !follow && status.code() != tonic::Code::Unavailable {
+                    if !follow && !Self::is_transport(&status) {
                         return Err(ClientError::Status(status));
                     }
                 }
@@ -348,7 +358,7 @@ impl LedgerClient {
                 let Some(addr) = Self::leader_hint(&status).1 else {
                     return Err(ClientError::Status(status));
                 };
-                let endpoint = endpoint(&addr)?.timeout(Duration::from_secs(5));
+                let endpoint = endpoint(&addr)?;
                 let mut client = api_client(endpoint.connect_lazy());
                 let response = client
                     .submit(SubmitRequest {
@@ -762,7 +772,7 @@ impl LedgerClient {
                 Err(status) => {
                     let follow = Self::is_not_leader(&status);
                     self.clear_leader().await;
-                    if !follow && status.code() != tonic::Code::Unavailable {
+                    if !follow && !Self::is_transport(&status) {
                         return Err(ClientError::Status(status));
                     }
                 }
@@ -877,20 +887,14 @@ impl LedgerClient {
         if Self::is_not_leader(&status)
             && let Some(addr) = Self::leader_hint(&status).1
         {
-            let endpoint = endpoint(&addr)?.timeout(Duration::from_secs(5));
+            let endpoint = endpoint(&addr)?;
             return Ok(api_client(endpoint.connect_lazy()));
         }
         // A leader that was replaced can fail with Unavailable/Unknown and no
         // redirect metadata. The cached client is then pinned to a pod IP that
         // no longer exists, so drop it and retry once against the configured
         // seed endpoint (a Service DNS name, which re-resolves on reconnect).
-        if matches!(
-            status.code(),
-            tonic::Code::Unavailable
-                | tonic::Code::Cancelled
-                | tonic::Code::Unknown
-                | tonic::Code::DeadlineExceeded
-        ) {
+        if Self::is_transport(&status) {
             self.clear_leader().await;
             return Ok(self.inner.clone());
         }
@@ -920,13 +924,9 @@ fn api_client(channel: Channel) -> LedgerApiClient<Channel> {
 }
 
 fn endpoint(uri: &str) -> Result<Endpoint, ClientError> {
-    let uri = uri.trim();
-    let uri = if uri.starts_with("http://") || uri.starts_with("https://") {
-        uri.to_string()
-    } else {
-        format!("http://{uri}")
-    };
-    Endpoint::from_shared(uri).map_err(|error| ClientError::Transport(error.to_string()))
+    GrpcClientProfile::default()
+        .endpoint(uri)
+        .map_err(ClientError::Transport)
 }
 
 /// Re-exported for callers that build commands from a wire payload.
@@ -989,6 +989,21 @@ mod tests {
         assert!(
             client.leader.read().await.is_none(),
             "the dead leader must be evicted from the cache"
+        );
+
+        // A half-open HTTP/2 connection fails with DeadlineExceeded rather than
+        // Unavailable; it must evict the cached leader too.
+        *client.leader.write().await = Some(LeaderClient {
+            client: api_client(endpoint("http://127.0.0.1:2").unwrap().connect_lazy()),
+        });
+        let fallback = client
+            .redirect_leader(tonic::Status::deadline_exceeded("leader timed out"))
+            .await
+            .expect("a timed-out leader must fall back to the seed");
+        drop(fallback);
+        assert!(
+            client.leader.read().await.is_none(),
+            "a timed-out leader must be evicted from the cache"
         );
     }
 }

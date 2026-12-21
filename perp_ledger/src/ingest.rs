@@ -20,6 +20,7 @@ use std::time::Duration;
 
 use futures::Future;
 use futures::StreamExt;
+use matchengine_ledger_kit::grpc_client::GrpcClientProfile;
 use matchengine_raft::match_result::EventId;
 use matchengine_raft::match_result::MatchEvent;
 use matchengine_raft::match_result::MatchEventKind;
@@ -31,10 +32,11 @@ use matchengine_raft::network::grpc::pb::EventsQuery;
 use matchengine_raft::network::grpc::pb::match_engine_api_client::MatchEngineApiClient;
 use matchengine_raft::network::raft_addr_from_http;
 use matchengine_raft::order_book::OrderSide;
+use matchengine_service::Backoff;
+use matchengine_service::FailureLog;
 use tokio::time::sleep;
 use tonic::Status;
 use tonic::transport::Channel;
-use tonic::transport::Endpoint;
 use tracing::info;
 use tracing::warn;
 
@@ -53,6 +55,8 @@ const RPC_TIMEOUT: Duration = Duration::from_secs(5);
 const ENGINE_CLIENT_ATTEMPTS: usize = 3;
 const UNBOUND_RETRY: Duration = Duration::from_millis(10);
 const UNBOUND_GRACE: Duration = Duration::from_secs(5);
+const WORKER_LOG_INTERVAL: Duration = Duration::from_secs(30);
+const WORKER_RECONNECT_BACKOFF_MAX: Duration = Duration::from_secs(2);
 
 #[derive(Debug)]
 pub enum IngestError {
@@ -115,11 +119,10 @@ pub struct EngineEvents {
 fn engine_event_client(http_addr: &str) -> Result<MatchEngineApiClient<Channel>, IngestError> {
     let grpc_addr =
         raft_addr_from_http(http_addr).map_err(|error| IngestError::Config(error.to_string()))?;
-    let endpoint = Endpoint::from_shared(format!("http://{grpc_addr}"))
-        .map_err(|error| IngestError::Config(error.to_string()))?
-        .timeout(RPC_TIMEOUT)
-        .connect_timeout(RPC_TIMEOUT)
-        .tcp_nodelay(true);
+    let endpoint = GrpcClientProfile::default()
+        .with_request_timeout(RPC_TIMEOUT)
+        .endpoint(&grpc_addr)
+        .map_err(IngestError::Config)?;
     Ok(MatchEngineApiClient::new(endpoint.connect_lazy())
         .max_decoding_message_size(MAX_MESSAGE_SIZE)
         .max_encoding_message_size(MAX_MESSAGE_SIZE))
@@ -268,6 +271,9 @@ pub struct PerpIngestor {
     page_limit: usize,
     poll: Duration,
     cursor: Option<EventId>,
+    engine_failures: FailureLog,
+    ledger_failures: FailureLog,
+    retry_backoff: Backoff,
     stats: IngestStats,
 }
 
@@ -280,6 +286,10 @@ impl PerpIngestor {
         page_limit: usize,
         poll: Duration,
     ) -> Self {
+        let retry_backoff = Backoff::new(
+            poll.max(Duration::from_millis(25)),
+            WORKER_RECONNECT_BACKOFF_MAX,
+        );
         Self {
             ledger,
             engine,
@@ -288,6 +298,9 @@ impl PerpIngestor {
             page_limit: page_limit.clamp(1, 1000),
             poll,
             cursor: None,
+            engine_failures: FailureLog::new(WORKER_LOG_INTERVAL),
+            ledger_failures: FailureLog::new(WORKER_LOG_INTERVAL),
+            retry_backoff,
             stats: IngestStats::default(),
         }
     }
@@ -353,15 +366,36 @@ impl PerpIngestor {
             .events(self.cursor, self.page_limit, self.poll.as_millis() as u64)
             .await
         {
-            Ok(page) => page,
+            Ok(page) => {
+                if let Some(recovered) = self.engine_failures.succeed() {
+                    info!(
+                        target = self.target,
+                        attempts = recovered.attempts,
+                        elapsed_ms = recovered.elapsed_ms,
+                        suppressed = recovered.suppressed,
+                        "perp ingestor engine read recovered"
+                    );
+                }
+                page
+            }
             Err(error) => {
                 self.stats.failures += 1;
-                warn!(%error, target = self.target, "perp ingestor could not read events");
-                sleep(self.poll).await;
+                if let Some(notice) = self.engine_failures.fail() {
+                    warn!(
+                        %error,
+                        target = self.target,
+                        attempts = notice.attempts,
+                        elapsed_ms = notice.elapsed_ms,
+                        suppressed = notice.suppressed,
+                        "perp ingestor could not read events; retrying with backoff"
+                    );
+                }
+                sleep(self.retry_backoff.next_delay()).await;
                 return;
             }
         };
         if page.events.is_empty() {
+            self.retry_backoff.reset();
             if self.cursor.is_none() {
                 self.cursor = page.last_event_id;
             }
@@ -397,6 +431,16 @@ impl PerpIngestor {
                         self.stats.applied += u64::from(applied);
                         self.stats.skipped += u64::from(skipped);
                         self.cursor = page.next_after.or(page.last_event_id).or(self.cursor);
+                        self.retry_backoff.reset();
+                        if let Some(recovered) = self.ledger_failures.succeed() {
+                            info!(
+                                target = self.target,
+                                attempts = recovered.attempts,
+                                elapsed_ms = recovered.elapsed_ms,
+                                suppressed = recovered.suppressed,
+                                "perp ingestor ledger apply recovered"
+                            );
+                        }
                         return;
                     }
                     PerpOutcome::Rejected {
@@ -425,8 +469,17 @@ impl PerpIngestor {
                 },
                 Err(error) => {
                     self.stats.failures += 1;
-                    warn!(%error, target = self.target, "perp ingestor ledger apply failed");
-                    sleep(self.poll).await;
+                    if let Some(notice) = self.ledger_failures.fail() {
+                        warn!(
+                            %error,
+                            target = self.target,
+                            attempts = notice.attempts,
+                            elapsed_ms = notice.elapsed_ms,
+                            suppressed = notice.suppressed,
+                            "perp ingestor ledger apply failed; retrying with backoff"
+                        );
+                    }
+                    sleep(self.retry_backoff.next_delay()).await;
                     return;
                 }
             }
@@ -725,20 +778,22 @@ fn posting_for(
 fn route_page(
     events: &[PerpEvent],
     bindings: &HashMap<u64, crate::types::RouterBinding>,
+    overrides: &mut HashMap<u64, u32>,
 ) -> Result<BTreeMap<u32, Vec<RouterOp>>, u64> {
+    let cell_for = |sequence: u64, overrides: &HashMap<u64, u32>| {
+        overrides
+            .get(&sequence)
+            .copied()
+            .or_else(|| bindings.get(&sequence).map(|binding| binding.cell))
+    };
     let mut ops: BTreeMap<u32, Vec<RouterOp>> = BTreeMap::new();
     for event in events {
         match event.kind {
             PerpEventKind::Fill => {
-                let taker = bindings
-                    .get(&event.order_sequence)
-                    .map(|binding| binding.cell)
-                    .ok_or(event.order_sequence)?;
+                let taker =
+                    cell_for(event.order_sequence, overrides).ok_or(event.order_sequence)?;
                 let maker_sequence = event.counterparty_sequence.ok_or(event.order_sequence)?;
-                let maker = bindings
-                    .get(&maker_sequence)
-                    .map(|binding| binding.cell)
-                    .ok_or(maker_sequence)?;
+                let maker = cell_for(maker_sequence, overrides).ok_or(maker_sequence)?;
                 if taker == maker {
                     push_event(&mut ops, taker, *event);
                 } else {
@@ -764,16 +819,22 @@ fn route_page(
                 // unknown. Before the bind lands, route through the old
                 // binding, but keep both sequences on the posting so the cell
                 // can still record the new binding when it applies the amend.
-                let cell = if let Some(binding) = bindings.get(&event.order_sequence) {
-                    binding.cell
+                let cell = if let Some(cell) = cell_for(event.order_sequence, overrides) {
+                    cell
                 } else if let Some(previous) = event
                     .previous_sequence
-                    .and_then(|sequence| bindings.get(&sequence))
+                    .and_then(|sequence| cell_for(sequence, overrides))
                 {
-                    previous.cell
+                    previous
                 } else {
-                    return Err(event.order_sequence);
+                    // The ledger state machine ignores an amendment for an
+                    // order it never bound; do not stall the target on one.
+                    continue;
                 };
+                // A fill for the amended sequence can appear later in the same
+                // page, before this amendment has updated the replicated
+                // binding log. Track it for the remainder of this page.
+                overrides.insert(event.order_sequence, cell);
                 let posting = posting_for(
                     event,
                     event.order_sequence,
@@ -782,7 +843,7 @@ fn route_page(
                 );
                 push_posting(&mut ops, cell, posting);
             }
-            PerpEventKind::Rejected if !bindings.contains_key(&event.order_sequence) => {
+            PerpEventKind::Rejected if cell_for(event.order_sequence, overrides).is_none() => {
                 // Unbound rejections (an order refused at intake, or a refused
                 // cancel/amend whose request sequence was never bound) have no
                 // ledger state to update. The single-cell path tolerates them;
@@ -790,10 +851,7 @@ fn route_page(
                 // binding that will never appear.
             }
             _ => {
-                let cell = bindings
-                    .get(&event.order_sequence)
-                    .map(|binding| binding.cell)
-                    .ok_or(event.order_sequence)?;
+                let cell = cell_for(event.order_sequence, overrides).ok_or(event.order_sequence)?;
                 let posting = posting_for(
                     event,
                     event.order_sequence,
@@ -882,6 +940,9 @@ pub struct PerpRouter {
     /// Per-cell append order of retained bindings, used to prune the map by
     /// the replicated watermark without scanning every binding each tick.
     binding_log: Vec<std::collections::VecDeque<crate::types::RouterBinding>>,
+    engine_failures: FailureLog,
+    ledger_failures: FailureLog,
+    retry_backoff: Backoff,
     stats: RouterStats,
 }
 
@@ -926,6 +987,12 @@ impl PerpRouter {
             binding_log: (0..cell_count)
                 .map(|_| std::collections::VecDeque::new())
                 .collect(),
+            engine_failures: FailureLog::new(WORKER_LOG_INTERVAL),
+            ledger_failures: FailureLog::new(WORKER_LOG_INTERVAL),
+            retry_backoff: Backoff::new(
+                poll.max(Duration::from_millis(25)),
+                WORKER_RECONNECT_BACKOFF_MAX,
+            ),
             stats: RouterStats::default(),
         })
     }
@@ -1063,8 +1130,17 @@ impl PerpRouter {
         }
         if let Err(error) = self.refresh_bindings().await {
             self.stats.failures += 1;
-            warn!(%error, target = self.target, "perp router could not read cell bindings");
-            sleep(self.poll).await;
+            if let Some(notice) = self.ledger_failures.fail() {
+                warn!(
+                    %error,
+                    target = self.target,
+                    attempts = notice.attempts,
+                    elapsed_ms = notice.elapsed_ms,
+                    suppressed = notice.suppressed,
+                    "perp router could not read cell bindings; retrying with backoff"
+                );
+            }
+            sleep(self.retry_backoff.next_delay()).await;
             return;
         }
         let page = match self
@@ -1072,15 +1148,36 @@ impl PerpRouter {
             .events(self.cursor, self.page_limit, self.poll.as_millis() as u64)
             .await
         {
-            Ok(page) => page,
+            Ok(page) => {
+                if let Some(recovered) = self.engine_failures.succeed() {
+                    info!(
+                        target = self.target,
+                        attempts = recovered.attempts,
+                        elapsed_ms = recovered.elapsed_ms,
+                        suppressed = recovered.suppressed,
+                        "perp router engine read recovered"
+                    );
+                }
+                page
+            }
             Err(error) => {
                 self.stats.failures += 1;
-                warn!(%error, target = self.target, "perp router could not read events");
-                sleep(self.poll).await;
+                if let Some(notice) = self.engine_failures.fail() {
+                    warn!(
+                        %error,
+                        target = self.target,
+                        attempts = notice.attempts,
+                        elapsed_ms = notice.elapsed_ms,
+                        suppressed = notice.suppressed,
+                        "perp router could not read events; retrying with backoff"
+                    );
+                }
+                sleep(self.retry_backoff.next_delay()).await;
                 return;
             }
         };
         if page.events.is_empty() {
+            self.retry_backoff.reset();
             if self.cursor.is_none() {
                 self.cursor = page.last_event_id;
             }
@@ -1110,7 +1207,8 @@ impl PerpRouter {
                 }
                 Ok(ops)
             } else {
-                route_page(events.as_slice(), &self.bindings)
+                let mut overrides = HashMap::new();
+                route_page(events.as_slice(), &self.bindings, &mut overrides)
             };
             let ops = match ops {
                 Ok(ops) => ops,
@@ -1120,7 +1218,16 @@ impl PerpRouter {
                     grace = grace.saturating_sub(self.unbound_retry);
                     if let Err(error) = self.refresh_bindings().await {
                         self.stats.failures += 1;
-                        warn!(%error, target = self.target, "perp router refresh failed");
+                        if let Some(notice) = self.ledger_failures.fail() {
+                            warn!(
+                                %error,
+                                target = self.target,
+                                attempts = notice.attempts,
+                                elapsed_ms = notice.elapsed_ms,
+                                suppressed = notice.suppressed,
+                                "perp router refresh failed"
+                            );
+                        }
                     }
                     continue;
                 }
@@ -1198,8 +1305,18 @@ impl PerpRouter {
             }
             if let Some((cell, error)) = transport_failure {
                 self.stats.failures += 1;
-                warn!(cell, %error, target = self.target, "perp router cell apply failed");
-                sleep(self.poll).await;
+                if let Some(notice) = self.ledger_failures.fail() {
+                    warn!(
+                        cell,
+                        %error,
+                        target = self.target,
+                        attempts = notice.attempts,
+                        elapsed_ms = notice.elapsed_ms,
+                        suppressed = notice.suppressed,
+                        "perp router cell apply failed; retrying with backoff"
+                    );
+                }
+                sleep(self.retry_backoff.next_delay()).await;
                 return;
             }
             if let Some((cell, code)) = rejection {
@@ -1209,7 +1326,16 @@ impl PerpRouter {
                     grace = grace.saturating_sub(self.unbound_retry);
                     if let Err(error) = self.refresh_bindings().await {
                         self.stats.failures += 1;
-                        warn!(%error, target = self.target, "perp router refresh failed");
+                        if let Some(notice) = self.ledger_failures.fail() {
+                            warn!(
+                                %error,
+                                target = self.target,
+                                attempts = notice.attempts,
+                                elapsed_ms = notice.elapsed_ms,
+                                suppressed = notice.suppressed,
+                                "perp router refresh failed"
+                            );
+                        }
                     }
                     continue;
                 }
@@ -1233,6 +1359,16 @@ impl PerpRouter {
             }
             self.stats.events_applied += events.len() as u64;
             self.cursor = Some(page_cursor);
+            self.retry_backoff.reset();
+            if let Some(recovered) = self.ledger_failures.succeed() {
+                info!(
+                    target = self.target,
+                    attempts = recovered.attempts,
+                    elapsed_ms = recovered.elapsed_ms,
+                    suppressed = recovered.suppressed,
+                    "perp router ledger apply recovered"
+                );
+            }
             return;
         }
     }
@@ -1423,6 +1559,14 @@ mod tests {
         }
     }
 
+    fn route_test(
+        events: &[PerpEvent],
+        bindings: &HashMap<u64, crate::types::RouterBinding>,
+    ) -> Result<BTreeMap<u32, Vec<RouterOp>>, u64> {
+        let mut overrides = HashMap::new();
+        route_page(events, bindings, &mut overrides)
+    }
+
     fn binding(engine_sequence: u64, cell: u32) -> crate::types::RouterBinding {
         crate::types::RouterBinding {
             target: 1,
@@ -1512,13 +1656,13 @@ mod tests {
 
             // Warm the BTreeMap/allocator path before timing either shape.
             for bindings in &targets {
-                let _ = route_page(&events, bindings).unwrap();
+                let _ = route_test(&events, bindings).unwrap();
             }
             let mut durations = Vec::with_capacity(TARGETS * PAGES);
             for _ in 0..PAGES {
                 for bindings in &targets {
                     let start = Instant::now();
-                    let ops = route_page(&events, bindings).unwrap();
+                    let ops = route_test(&events, bindings).unwrap();
                     assert_eq!(ops.len(), cells as usize);
                     durations.push(start.elapsed());
                 }
@@ -1591,7 +1735,7 @@ mod tests {
     #[test]
     fn same_cell_fill_stays_an_atomic_event_page() {
         let bindings = HashMap::from([(1, binding(1, 10)), (2, binding(2, 10))]);
-        let ops = route_page(
+        let ops = route_test(
             &[event(PerpEventKind::Fill, 1, Some(2), PerpSide::Buy, 1, 2)],
             &bindings,
         )
@@ -1606,7 +1750,7 @@ mod tests {
     #[test]
     fn cross_cell_fill_becomes_one_posting_per_cell() {
         let bindings = HashMap::from([(1, binding(1, 10)), (2, binding(2, 20))]);
-        let ops = route_page(
+        let ops = route_test(
             &[event(PerpEventKind::Fill, 1, Some(2), PerpSide::Buy, 1, 2)],
             &bindings,
         )
@@ -1645,7 +1789,7 @@ mod tests {
         let bindings = HashMap::from([(1, binding(1, 10)), (2, binding(2, 10))]);
         let mut amended = event(PerpEventKind::Amended, 2, None, PerpSide::Buy, 0, 0);
         amended.previous_sequence = Some(1);
-        let ops = route_page(&[amended], &bindings).unwrap();
+        let ops = route_test(&[amended], &bindings).unwrap();
         match &ops[&10][0] {
             RouterOp::Postings(postings) => {
                 assert_eq!(postings[0].order_sequence, 2);
@@ -1660,7 +1804,7 @@ mod tests {
         let bindings = HashMap::from([(1, binding(1, 10))]);
         let mut amended = event(PerpEventKind::Amended, 2, None, PerpSide::Buy, 0, 0);
         amended.previous_sequence = Some(1);
-        let ops = route_page(&[amended], &bindings).unwrap();
+        let ops = route_test(&[amended], &bindings).unwrap();
         match &ops[&10][0] {
             RouterOp::Postings(postings) => {
                 assert_eq!(postings[0].order_sequence, 2);
@@ -1673,7 +1817,7 @@ mod tests {
     #[test]
     fn unbound_fill_reports_the_missing_sequence() {
         let bindings = HashMap::from([(1, binding(1, 10))]);
-        let error = route_page(
+        let error = route_test(
             &[event(PerpEventKind::Fill, 1, Some(2), PerpSide::Buy, 0, 0)],
             &bindings,
         )
@@ -1687,7 +1831,7 @@ mod tests {
         // multi-cell router must skip it like the single-cell ingestor instead
         // of closing the target after the grace window.
         let bindings = HashMap::from([(1, binding(1, 10))]);
-        let ops = route_page(
+        let ops = route_test(
             &[
                 event(PerpEventKind::Rejected, 2, None, PerpSide::Buy, 0, 0),
                 event(PerpEventKind::Cancelled, 1, None, PerpSide::Buy, 0, 0),
@@ -1706,9 +1850,40 @@ mod tests {
     }
 
     #[test]
+    fn amended_sequence_can_be_filled_later_in_the_same_page() {
+        // The engine can amend an order and fill the new sequence in one page
+        // before the replicated binding log has the new sequence. The router
+        // tracks the new sequence locally so the page does not stall.
+        let bindings = HashMap::from([(1, binding(1, 10)), (3, binding(3, 20))]);
+        let mut amended = event(PerpEventKind::Amended, 2, None, PerpSide::Buy, 0, 0);
+        amended.previous_sequence = Some(1);
+        let fill = event(PerpEventKind::Fill, 3, Some(2), PerpSide::Sell, 1, 2);
+        let ops = route_test(&[amended, fill], &bindings).unwrap();
+        assert_eq!(ops.len(), 2);
+        match &ops[&10][0] {
+            RouterOp::Postings(postings) => {
+                assert_eq!(postings.len(), 2);
+                assert_eq!(postings[0].order_sequence, 2);
+                assert_eq!(postings[0].previous_sequence, Some(1));
+                assert_eq!(postings[1].order_sequence, 2);
+                assert_eq!(postings[1].role, PostingRole::Maker);
+            }
+            other => panic!("expected amend and maker postings, got {other:?}"),
+        }
+        match &ops[&20][0] {
+            RouterOp::Postings(postings) => {
+                assert_eq!(postings.len(), 1);
+                assert_eq!(postings[0].order_sequence, 3);
+                assert_eq!(postings[0].role, PostingRole::Taker);
+            }
+            other => panic!("expected taker posting, got {other:?}"),
+        }
+    }
+
+    #[test]
     fn lifecycle_event_routes_to_the_owning_cell() {
         let bindings = HashMap::from([(9, binding(9, 20))]);
-        let ops = route_page(
+        let ops = route_test(
             &[event(
                 PerpEventKind::Cancelled,
                 9,

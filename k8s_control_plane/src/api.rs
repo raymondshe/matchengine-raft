@@ -46,7 +46,10 @@ use crate::render::{
 };
 use crate::request_id;
 use crate::store::{AuditEntry, Catalog, Store, now_epoch};
-use crate::validate::{Report, per_pod_totals, validate_bundle, validate_catalog, validate_symbol};
+use crate::validate::{
+    Report, per_pod_totals, shard_validation_scope, validate_bundle, validate_catalog,
+    validate_symbol,
+};
 
 /// Options for the engine and ledger console reverse proxies.
 #[derive(Debug, Clone, Default)]
@@ -84,6 +87,8 @@ pub fn router_with_options(store: Arc<Store>, console: ConsoleOptions) -> Router
         .route("/api/v1/shards/{name}", get(shard_detail))
         .route("/api/v1/shards/{name}/upgrade", post(upgrade_shard))
         .route("/api/v1/shards/{name}/drop", post(drop_shard))
+        .route("/api/v1/shards/{name}/pause", post(pause_shard))
+        .route("/api/v1/shards/{name}/resume", post(resume_shard))
         .route("/api/v1/shards/{name}/manifests", get(manifests))
         .route(
             "/api/v1/shards/{name}/plan",
@@ -892,6 +897,98 @@ async fn drop_shard(
         })
         .await?;
     Ok(Json(json!({ "drop": drop })))
+}
+
+async fn pause_shard(
+    State(store): State<Arc<Store>>,
+    Path(name): Path<String>,
+) -> Result<Json<Value>, ApiError> {
+    set_shard_paused(store, name, true).await
+}
+
+async fn resume_shard(
+    State(store): State<Arc<Store>>,
+    Path(name): Path<String>,
+) -> Result<Json<Value>, ApiError> {
+    set_shard_paused(store, name, false).await
+}
+
+async fn set_shard_paused(
+    store: Arc<Store>,
+    name: String,
+    paused: bool,
+) -> Result<Json<Value>, ApiError> {
+    let action = if paused {
+        "pause-shard"
+    } else {
+        "resume-shard"
+    };
+    let mut result = Value::Null;
+    store
+        .mutate(|catalog| {
+            let shard = catalog.shards.get(&name).cloned().ok_or_else(|| {
+                ApiError::not_found("shard_not_found", format!("unknown shard {name}"))
+            })?;
+            if shard.spec.paused == paused {
+                catalog.audit(
+                    "api",
+                    action,
+                    &name,
+                    format!(
+                        "unchanged; shard {name} is already {}",
+                        if paused { "paused" } else { "running" }
+                    ),
+                );
+                result = json!({
+                    "shard": name,
+                    "paused": paused,
+                    "changed": false,
+                    "notes": [if paused {
+                        "the shard is already paused"
+                    } else {
+                        "the shard is already running"
+                    }],
+                });
+                return Ok(());
+            }
+            if let Some(target) = catalog.shards.get_mut(&name) {
+                target.spec.paused = paused;
+                target.status.phase = crate::model::Phase::Pending;
+                target.status.conditions.clear();
+            }
+            let report = validate_catalog(catalog);
+            let scope = shard_validation_scope(catalog, &name);
+            let scoped = report.scoped(&scope);
+            if !scoped.is_ok() {
+                return Err(ApiError::unprocessable(scoped));
+            }
+            catalog.audit(
+                "api",
+                action,
+                &name,
+                format!(
+                    "{} shard {name} ({} replicas, image {})",
+                    if paused { "paused" } else { "resumed" },
+                    shard.spec.replicas,
+                    shard.spec.image
+                ),
+            );
+            result = json!({
+                "shard": name,
+                "paused": paused,
+                "changed": true,
+                "replicas": shard.spec.replicas,
+                "image": shard.spec.image,
+                "notes": [if paused {
+                    "the operator stops membership and image mutations; running pods are unchanged until their symbols are shut down or the shard is resized"
+                } else {
+                    "the operator resumes reconciliation and rollout checks; wait for SymbolShard.status.phase=Ready"
+                }],
+            });
+            Ok(())
+        })
+        .await?;
+    Ok(Json(result))
 }
 
 async fn create_symbol(
@@ -8621,6 +8718,55 @@ mod tests {
             "matchengine-raft@sha256:abc"
         );
         assert_eq!(detail["shard"]["spec"]["release"]["wireVersion"], 7);
+    }
+
+    #[tokio::test]
+    async fn shard_pause_and_resume_endpoints_toggle_paused_and_audit() {
+        let store = Arc::new(Store::in_memory(true));
+        store
+            .mutate(|catalog| {
+                // An unrelated invalid shard must not block pausing/resuming
+                // the healthy shard.
+                catalog.shards.get_mut("fx-eu-02").unwrap().spec.replicas = 1;
+                Ok(())
+            })
+            .await
+            .unwrap();
+        let app = router(store.clone());
+        let (status, body) =
+            post_json_to(app.clone(), "/api/v1/shards/fx-eu-01/pause", json!({})).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["shard"], "fx-eu-01");
+        assert_eq!(body["paused"], true);
+        assert_eq!(body["changed"], true);
+        assert!(store.snapshot().shards["fx-eu-01"].spec.paused);
+
+        let (status, again) =
+            post_json_to(app.clone(), "/api/v1/shards/fx-eu-01/pause", json!({})).await;
+        assert_eq!(status, StatusCode::OK, "{again}");
+        assert_eq!(again["changed"], false);
+
+        let (status, resumed) =
+            post_json_to(app.clone(), "/api/v1/shards/fx-eu-01/resume", json!({})).await;
+        assert_eq!(status, StatusCode::OK, "{resumed}");
+        assert_eq!(resumed["paused"], false);
+        assert_eq!(resumed["changed"], true);
+        assert!(!store.snapshot().shards["fx-eu-01"].spec.paused);
+
+        let (status, missing) =
+            post_json_to(app.clone(), "/api/v1/shards/nope/pause", json!({})).await;
+        assert_eq!(status, StatusCode::NOT_FOUND, "{missing}");
+        assert_eq!(missing["error"], "shard_not_found");
+
+        let (_, audit) = get_json_from(app, "/api/v1/audit?limit=100").await;
+        let actions: Vec<&str> = audit["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|entry| entry["action"].as_str())
+            .collect();
+        assert!(actions.contains(&"pause-shard"), "{audit}");
+        assert!(actions.contains(&"resume-shard"), "{audit}");
     }
 
     #[tokio::test]

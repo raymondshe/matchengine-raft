@@ -47,6 +47,8 @@ use matchengine_perp_ledger::mark::parse_quotes;
 use matchengine_perp_ledger::mark::trigger_once;
 use matchengine_perp_ledger::types::InstrumentRiskView;
 use matchengine_raft::order_book::Fixed;
+use matchengine_service::Backoff;
+use matchengine_service::FailureLog;
 use serde_json::Value;
 use serde_json::json;
 use tokio::net::TcpListener;
@@ -263,11 +265,32 @@ async fn main() -> anyhow::Result<()> {
         Some(tokio::spawn(async move {
             let mut ticker = tokio::time::interval(Duration::from_millis(risk_ms));
             ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            let mut failures = FailureLog::new(Duration::from_secs(30));
             loop {
                 ticker.tick().await;
                 match client.instrument_risk(instrument).await {
-                    Ok(risk) => *cache.write().expect("risk cache") = risk,
-                    Err(error) => warn!(%error, "mark risk snapshot failed; keeping the last one"),
+                    Ok(risk) => {
+                        if let Some(recovered) = failures.succeed() {
+                            info!(
+                                attempts = recovered.attempts,
+                                elapsed_ms = recovered.elapsed_ms,
+                                suppressed = recovered.suppressed,
+                                "mark risk snapshot recovered"
+                            );
+                        }
+                        *cache.write().expect("risk cache") = risk;
+                    }
+                    Err(error) => {
+                        if let Some(notice) = failures.fail() {
+                            warn!(
+                                %error,
+                                attempts = notice.attempts,
+                                elapsed_ms = notice.elapsed_ms,
+                                suppressed = notice.suppressed,
+                                "mark risk snapshot failed; keeping the last one"
+                            );
+                        }
+                    }
                 }
             }
         }))
@@ -284,6 +307,11 @@ async fn main() -> anyhow::Result<()> {
         let max_age_ms = config.max_age_ms;
         Some(tokio::spawn(async move {
             let mut last_checkpoint_ms = 0u64;
+            let mut next_checkpoint_attempt_ms = 0u64;
+            let mut checkpoint_backoff =
+                Backoff::new(Duration::from_secs(1), Duration::from_secs(10));
+            let mut trigger_failures = FailureLog::new(Duration::from_secs(30));
+            let mut checkpoint_failures = FailureLog::new(Duration::from_secs(30));
             loop {
                 if view_rx.changed().await.is_err() {
                     break;
@@ -295,15 +323,43 @@ async fn main() -> anyhow::Result<()> {
                 let now = now_ms();
                 if trigger && view.healthy && view.fresh_at(now, max_age_ms) {
                     match trigger_once(&client, instrument, &view, trigger_limit).await {
-                        Ok(0) => {}
+                        Ok(0) => {
+                            if let Some(recovered) = trigger_failures.succeed() {
+                                info!(
+                                    attempts = recovered.attempts,
+                                    elapsed_ms = recovered.elapsed_ms,
+                                    suppressed = recovered.suppressed,
+                                    "mark trigger pass recovered"
+                                );
+                            }
+                        }
                         Ok(triggered) => {
+                            if let Some(recovered) = trigger_failures.succeed() {
+                                info!(
+                                    attempts = recovered.attempts,
+                                    elapsed_ms = recovered.elapsed_ms,
+                                    suppressed = recovered.suppressed,
+                                    "mark trigger pass recovered"
+                                );
+                            }
                             info!(triggered, epoch = view.epoch, "mark conditionals triggered")
                         }
-                        Err(error) => warn!(%error, "mark trigger pass failed"),
+                        Err(error) => {
+                            if let Some(notice) = trigger_failures.fail() {
+                                warn!(
+                                    %error,
+                                    attempts = notice.attempts,
+                                    elapsed_ms = notice.elapsed_ms,
+                                    suppressed = notice.suppressed,
+                                    "mark trigger pass failed; retrying"
+                                );
+                            }
+                        }
                     }
                 }
                 if checkpoint_ms > 0
                     && view.healthy
+                    && now >= next_checkpoint_attempt_ms
                     && now.saturating_sub(last_checkpoint_ms) >= checkpoint_ms
                 {
                     match client
@@ -312,13 +368,44 @@ async fn main() -> anyhow::Result<()> {
                     {
                         Ok(response) if response.is_ok() => {
                             last_checkpoint_ms = now;
+                            next_checkpoint_attempt_ms = 0;
+                            checkpoint_backoff.reset();
+                            if let Some(recovered) = checkpoint_failures.succeed() {
+                                info!(
+                                    attempts = recovered.attempts,
+                                    elapsed_ms = recovered.elapsed_ms,
+                                    suppressed = recovered.suppressed,
+                                    "mark checkpoint recovered"
+                                );
+                            }
                             info!(epoch = view.epoch, "mark checkpoint written");
                         }
-                        Ok(response) => warn!(
-                            ?response.outcome,
-                            "mark checkpoint rejected; will retry"
-                        ),
-                        Err(error) => warn!(%error, "mark checkpoint failed; will retry"),
+                        Ok(response) => {
+                            next_checkpoint_attempt_ms =
+                                now + checkpoint_backoff.next_delay().as_millis() as u64;
+                            if let Some(notice) = checkpoint_failures.fail() {
+                                warn!(
+                                    ?response.outcome,
+                                    attempts = notice.attempts,
+                                    elapsed_ms = notice.elapsed_ms,
+                                    suppressed = notice.suppressed,
+                                    "mark checkpoint rejected; will retry with backoff"
+                                );
+                            }
+                        }
+                        Err(error) => {
+                            next_checkpoint_attempt_ms =
+                                now + checkpoint_backoff.next_delay().as_millis() as u64;
+                            if let Some(notice) = checkpoint_failures.fail() {
+                                warn!(
+                                    %error,
+                                    attempts = notice.attempts,
+                                    elapsed_ms = notice.elapsed_ms,
+                                    suppressed = notice.suppressed,
+                                    "mark checkpoint failed; will retry with backoff"
+                                );
+                            }
+                        }
                     }
                 }
             }
@@ -326,6 +413,7 @@ async fn main() -> anyhow::Result<()> {
     } else {
         None
     };
+    let mut mark_failures = FailureLog::new(Duration::from_secs(30));
     loop {
         tokio::select! {
             _ = ticker.tick() => {}
@@ -373,6 +461,15 @@ async fn main() -> anyhow::Result<()> {
             view.mark = view.index;
         }
         if view.healthy {
+            if let Some(recovered) = mark_failures.succeed() {
+                info!(
+                    instrument = view.instrument,
+                    attempts = recovered.attempts,
+                    elapsed_ms = recovered.elapsed_ms,
+                    suppressed = recovered.suppressed,
+                    "mark healthy again"
+                );
+            }
             info!(
                 instrument = view.instrument,
                 epoch = view.epoch,
@@ -381,11 +478,14 @@ async fn main() -> anyhow::Result<()> {
                 sources = ?view.sources,
                 "mark published"
             );
-        } else {
+        } else if let Some(notice) = mark_failures.fail() {
             warn!(
                 instrument = view.instrument,
                 epoch = view.epoch,
                 reason = %view.reason,
+                attempts = notice.attempts,
+                elapsed_ms = notice.elapsed_ms,
+                suppressed = notice.suppressed,
                 "mark unhealthy"
             );
         }
@@ -430,11 +530,22 @@ async fn wait_for_instrument(
     instrument: u32,
 ) -> anyhow::Result<matchengine_perp_ledger::types::InstrumentSpec> {
     let mut backoff = Duration::from_millis(250);
+    let mut failures = FailureLog::new(Duration::from_secs(30));
     loop {
         match client.instrument(instrument).await {
             Ok(Some(spec)) => return Ok(spec),
             Ok(None) => {}
-            Err(error) => warn!(%error, "waiting for perp instrument"),
+            Err(error) => {
+                if let Some(notice) = failures.fail() {
+                    warn!(
+                        %error,
+                        attempts = notice.attempts,
+                        elapsed_ms = notice.elapsed_ms,
+                        suppressed = notice.suppressed,
+                        "waiting for perp instrument"
+                    );
+                }
+            }
         }
         tokio::time::sleep(backoff).await;
         backoff = (backoff * 2).min(Duration::from_secs(5));
@@ -810,9 +921,20 @@ async fn publish_mark_feed(
     subject: String,
     mut views: watch::Receiver<Option<MarkView>>,
 ) {
+    let mut backoff = Backoff::new(Duration::from_secs(1), Duration::from_secs(30));
+    let mut connect_failures = FailureLog::new(Duration::from_secs(30));
     loop {
         match async_nats::connect(&url).await {
             Ok(client) => {
+                backoff.reset();
+                if let Some(recovered) = connect_failures.succeed() {
+                    info!(
+                        attempts = recovered.attempts,
+                        elapsed_ms = recovered.elapsed_ms,
+                        suppressed = recovered.suppressed,
+                        "mark NATS publisher connect recovered"
+                    );
+                }
                 info!(%url, %subject, "mark NATS publisher connected");
                 let mut failed = false;
                 let initial = { views.borrow_and_update().clone() };
@@ -836,10 +958,19 @@ async fn publish_mark_feed(
                 }
             }
             Err(error) => {
-                warn!(%url, %error, "mark NATS publisher connect failed; retrying");
+                if let Some(notice) = connect_failures.fail() {
+                    warn!(
+                        %url,
+                        %error,
+                        attempts = notice.attempts,
+                        elapsed_ms = notice.elapsed_ms,
+                        suppressed = notice.suppressed,
+                        "mark NATS publisher connect failed; retrying with backoff"
+                    );
+                }
             }
         }
-        tokio::time::sleep(Duration::from_secs(1)).await;
+        tokio::time::sleep(backoff.next_delay()).await;
     }
 }
 

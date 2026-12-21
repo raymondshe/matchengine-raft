@@ -16,7 +16,7 @@ use crate::model::{
     SymbolShard, TradingSymbol, dns_label, perp_mark_nats_subject, perp_mark_service_url,
 };
 use crate::store::Catalog;
-use crate::validate::validate_catalog;
+use crate::validate::{shard_validation_scope, validate_catalog};
 
 /// Trading product a newly placed symbol should be bound to.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -414,8 +414,10 @@ pub fn upgrade_shard(
         target.status.conditions.clear();
     }
     let report = validate_catalog(&candidate);
-    if !report.is_ok() {
-        return Err(ApiError::unprocessable(report));
+    let scope = shard_validation_scope(&candidate, shard_name);
+    let scoped = report.scoped(&scope);
+    if !scoped.is_ok() {
+        return Err(ApiError::unprocessable(scoped));
     }
 
     *catalog = candidate;
@@ -631,8 +633,10 @@ fn apply_market_data_image(
         target.status.conditions.clear();
     }
     let report = validate_catalog(&candidate);
-    if !report.is_ok() {
-        return Err(ApiError::unprocessable(report));
+    let scope = BTreeSet::from([service_name.to_string()]);
+    let scoped = report.scoped(&scope);
+    if !scoped.is_ok() {
+        return Err(ApiError::unprocessable(scoped));
     }
 
     *catalog = candidate;
@@ -3252,6 +3256,92 @@ mod tests {
         )
         .unwrap_err();
         assert_eq!(err.code, "deployment_image_override");
+    }
+
+    #[test]
+    fn upgrade_shard_scopes_validation_to_the_target_shard() {
+        let mut catalog = demo_catalog();
+        // An unrelated paused/invalid option shard must not block an upgrade
+        // of the healthy shard.
+        catalog.shards.get_mut("fx-eu-02").unwrap().spec.replicas = 1;
+        assert!(
+            validate_catalog(&catalog)
+                .errors
+                .iter()
+                .any(|issue| issue.object == "fx-eu-02")
+        );
+        let result = upgrade_shard(
+            &mut catalog,
+            "fx-eu-01",
+            "matchengine-raft@sha256:abc".to_string(),
+            Release::default(),
+        )
+        .unwrap();
+        assert!(result.changed);
+
+        // A validation error on the upgraded shard itself is still rejected.
+        let mut broken = demo_catalog();
+        broken.shards.get_mut("fx-eu-01").unwrap().spec.replicas = 1;
+        let error = upgrade_shard(
+            &mut broken,
+            "fx-eu-01",
+            "matchengine-raft@sha256:abc".to_string(),
+            Release::default(),
+        )
+        .unwrap_err();
+        assert_eq!(error.code, "validation_failed");
+        assert!(
+            error
+                .issues
+                .iter()
+                .any(|issue| issue.object == "fx-eu-01" && issue.code == "replicas")
+        );
+    }
+
+    #[test]
+    fn market_data_upgrade_scopes_validation_to_the_service() {
+        let mut catalog = demo_catalog();
+        let service: MarketDataService = serde_json::from_value(serde_json::json!({
+            "name": "btc-marketdata",
+            "namespace": "match-eu-1",
+            "spec": {
+                "cell": "eu-1",
+                "image": "matchengine-marketdata@sha256:abc",
+                "replicas": 1,
+                "feedGroups": [{
+                    "name": "btc",
+                    "symbols": ["btcusdt"],
+                    "streamBase": 2001
+                }],
+                "transport": {
+                    "mode": "multicast",
+                    "channel": "aeron:udp?endpoint=239.1.2.51:24001|interface={pod_ip}|ttl=1"
+                }
+            }
+        }))
+        .unwrap();
+        catalog
+            .market_data_services
+            .insert(service.name.clone(), service);
+        catalog.shards.get_mut("fx-eu-02").unwrap().spec.replicas = 1;
+        assert!(
+            validate_catalog(&catalog)
+                .errors
+                .iter()
+                .any(|issue| issue.object == "fx-eu-02")
+        );
+        let result = upgrade_market_data_service(
+            &mut catalog,
+            "btc-marketdata",
+            "matchengine-marketdata@sha256:def".to_string(),
+            Release::default(),
+        )
+        .unwrap();
+        assert!(result.changed);
+        assert_eq!(
+            catalog.market_data_services["btc-marketdata"].spec.image,
+            "matchengine-marketdata@sha256:def"
+        );
     }
 
     #[test]

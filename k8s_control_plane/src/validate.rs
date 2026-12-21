@@ -179,6 +179,40 @@ pub fn validate_catalog(catalog: &Catalog) -> Report {
     report
 }
 
+/// Object names that participate in one shard's scoped validation.
+///
+/// Lifecycle and upgrade actions on one shard must not be blocked by
+/// validation errors on unrelated shards or services (for example a paused
+/// option shard that is intentionally scaled outside its normal replica set).
+pub fn shard_validation_scope(catalog: &Catalog, shard_name: &str) -> BTreeSet<String> {
+    let mut scope = BTreeSet::new();
+    let Some(shard) = catalog.shards.get(shard_name) else {
+        return scope;
+    };
+    scope.insert(shard.name.clone());
+    if !shard.spec.workload_name.trim().is_empty() {
+        scope.insert(shard.spec.workload_name.trim().to_string());
+    }
+    if let Some(cell) = catalog.cells.get(&shard.spec.cell) {
+        scope.insert(cell.name.clone());
+    }
+    for deployment in catalog.shard_deployments(shard_name) {
+        scope.insert(deployment.name.clone());
+        scope.insert(deployment.spec.symbol_ref.clone());
+        if let Some(symbol) = catalog.symbols.get(&deployment.spec.symbol_ref) {
+            scope.insert(symbol.name.clone());
+        }
+        for route in catalog
+            .routes
+            .values()
+            .filter(|route| route.spec.symbol_ref == deployment.spec.symbol_ref)
+        {
+            scope.insert(route.name.clone());
+        }
+    }
+    scope
+}
+
 fn validate_market_data_services(catalog: &Catalog, report: &mut Report) {
     let mut ws_ports: BTreeMap<(&str, u16), &str> = BTreeMap::new();
     for service in catalog.market_data_services.values() {
