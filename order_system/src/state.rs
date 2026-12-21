@@ -212,6 +212,11 @@ pub struct TargetSpec {
     /// Stable ledger target id. Defaults to a hash of `id`.
     #[serde(default)]
     pub ledger_target: Option<u64>,
+    /// Routed spot-ledger shard endpoints with half-open user ranges. When
+    /// present, `ledger_addr` stays the primary/legacy endpoint and user
+    /// requests route to the shard that owns the user.
+    #[serde(default)]
+    pub ledger_shards: Vec<crate::routing::ShardEndpoint>,
     /// Per-target override for the mutation path. `auto` (the default) uses
     /// the ledger outbox whenever `ledgerAddr` is set, otherwise the legacy
     /// inline engine write.
@@ -221,6 +226,10 @@ pub struct TargetSpec {
     /// `ledgerAddr`; a single BFF process can carry both.
     #[serde(default)]
     pub perp_ledger_addr: Option<String>,
+    /// Routed perp-ledger shard endpoints with half-open user ranges. When
+    /// present, `perp_ledger_addr` stays the primary/legacy endpoint.
+    #[serde(default)]
+    pub perp_ledger_shards: Vec<crate::routing::ShardEndpoint>,
     /// Replicated perp instrument id. Defaults to 1 for the demo.
     #[serde(default)]
     pub perp_instrument: Option<u32>,
@@ -765,26 +774,50 @@ impl EngineBackend {
             .ledger_target
             .unwrap_or_else(|| default_ledger_target(&target.id));
         let ledger = if target.product == Product::Spot {
-            target.ledger_addr.map(|addr| {
-                LedgerEnforcement::new(&addr, ledger_target, target.engine_id)
-                    .expect("ledger endpoint address is valid")
-            })
+            if target.ledger_shards.is_empty() {
+                target.ledger_addr.map(|addr| {
+                    LedgerEnforcement::new(&addr, ledger_target, target.engine_id)
+                        .expect("ledger endpoint address is valid")
+                })
+            } else {
+                Some(
+                    LedgerEnforcement::new_routed(
+                        &target.ledger_shards,
+                        ledger_target,
+                        target.engine_id,
+                    )
+                    .expect("ledger shard endpoints are valid"),
+                )
+            }
         } else {
             None
         };
         let perp = if target.product == Product::Perpetual {
-            target.perp_ledger_addr.as_deref().map(|addr| {
-                let perp_target = target.perp_target.unwrap_or(ledger_target);
-                let instrument = target.perp_instrument.unwrap_or(1);
-                PerpEnforcement::new(
-                    addr,
-                    target.perp_mark_addr.as_deref(),
-                    perp_target,
-                    instrument,
-                    target.engine_id,
+            let perp_target = target.perp_target.unwrap_or(ledger_target);
+            let instrument = target.perp_instrument.unwrap_or(1);
+            if target.perp_ledger_shards.is_empty() {
+                target.perp_ledger_addr.as_deref().map(|addr| {
+                    PerpEnforcement::new(
+                        addr,
+                        target.perp_mark_addr.as_deref(),
+                        perp_target,
+                        instrument,
+                        target.engine_id,
+                    )
+                    .expect("perp ledger endpoint address is valid")
+                })
+            } else {
+                Some(
+                    PerpEnforcement::new_routed(
+                        &target.perp_ledger_shards,
+                        target.perp_mark_addr.as_deref(),
+                        perp_target,
+                        instrument,
+                        target.engine_id,
+                    )
+                    .expect("perp ledger shard endpoints are valid"),
                 )
-                .expect("perp ledger endpoint address is valid")
-            })
+            }
         } else {
             None
         };
@@ -6714,6 +6747,8 @@ mod tests {
             quantity_step: None,
             quote_decimals: None,
             order_entry: None,
+            ledger_shards: Vec::new(),
+            perp_ledger_shards: Vec::new(),
         }
     }
 

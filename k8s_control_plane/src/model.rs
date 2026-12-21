@@ -1664,10 +1664,20 @@ pub struct OrderSystemTarget {
     /// `ledger_addr` is set so a restarted BFF and the ingestor agree.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ledger_target: Option<u64>,
+    /// Optional routed spot-ledger shard list. When present, user-scoped
+    /// requests resolve to the shard owning the user ID; `ledger_addr` stays
+    /// the primary/legacy address.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub ledger_shards: Vec<OrderSystemLedgerShard>,
     /// Perp-ledger API address for a perpetual target. Spot targets use
     /// `ledger_addr`; the same order system can carry both products.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub perp_ledger_addr: Option<String>,
+    /// Optional routed perp-ledger shard list. When present, user-scoped
+    /// requests resolve to the shard owning the user ID; `perp_ledger_addr`
+    /// stays the primary/legacy address.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub perp_ledger_shards: Vec<OrderSystemLedgerShard>,
     /// Replicated perp instrument id. Defaults to 1 when the perp ledger is
     /// enabled.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1861,6 +1871,10 @@ pub struct LedgerServiceSpec {
     /// One engine target per ingestor. The dispatcher gets every target.
     #[serde(default)]
     pub targets: Vec<LedgerTarget>,
+    /// User-ID ranges owned by this shard (`[fromUser, toUser)`). Empty keeps
+    /// the legacy single-shard behavior (every user accepted).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub user_ranges: Vec<UserRangeSpec>,
     #[serde(default)]
     pub workers: LedgerWorkers,
     /// Fsync the ledger WAL every N ms instead of on every append. Omitted or
@@ -2094,6 +2108,18 @@ pub struct PerpLedgerServiceSpec {
     /// `TradingSymbol` and an engine target id.
     #[serde(default)]
     pub markets: Vec<PerpMarket>,
+    /// Numeric shard id (`0` is the legacy single-cell shard). Recorded on
+    /// perp dispatcher binds so the shared router can resolve sequences.
+    #[serde(default)]
+    pub shard_id: u32,
+    /// User-ID ranges owned by this shard (`[fromUser, toUser)`). Empty keeps
+    /// the legacy single-shard behavior (every user accepted).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub user_ranges: Vec<UserRangeSpec>,
+    /// Spot-ledger shards the collateral bridge should route through. Empty
+    /// keeps the legacy single `spotLedger` address.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub spot_routes: Vec<SpotLedgerRoute>,
     #[serde(default)]
     pub workers: PerpLedgerWorkers,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -2452,6 +2478,128 @@ where
         }
     }
     deserializer.deserialize_any(U64Visitor)
+}
+
+fn serialize_optional_u64_string<S>(value: &Option<u64>, serializer: S) -> Result<S::Ok, S::Error>
+where
+    S: Serializer,
+{
+    match value {
+        Some(value) => serializer.serialize_some(&value.to_string()),
+        None => serializer.serialize_none(),
+    }
+}
+
+fn deserialize_optional_u64_flexible<'de, D>(deserializer: D) -> Result<Option<u64>, D::Error>
+where
+    D: de::Deserializer<'de>,
+{
+    struct OptionalU64Visitor;
+    impl<'de> Visitor<'de> for OptionalU64Visitor {
+        type Value = Option<u64>;
+        fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            formatter.write_str("an optional u64, decimal string or max")
+        }
+        fn visit_none<E: de::Error>(self) -> Result<Option<u64>, E> {
+            Ok(None)
+        }
+        fn visit_unit<E: de::Error>(self) -> Result<Option<u64>, E> {
+            Ok(None)
+        }
+        fn visit_some<D: de::Deserializer<'de>>(
+            self,
+            deserializer: D,
+        ) -> Result<Option<u64>, D::Error> {
+            deserialize_u64_flexible(deserializer).map(Some)
+        }
+        fn visit_u64<E: de::Error>(self, value: u64) -> Result<Option<u64>, E> {
+            Ok(Some(value))
+        }
+        fn visit_i64<E: de::Error>(self, value: i64) -> Result<Option<u64>, E> {
+            u64::try_from(value)
+                .map(Some)
+                .map_err(|_| E::custom("user range bound must be non-negative"))
+        }
+        fn visit_str<E: de::Error>(self, value: &str) -> Result<Option<u64>, E> {
+            let value = value.trim();
+            if value.is_empty() || value.eq_ignore_ascii_case("max") || value == "*" {
+                return Ok(None);
+            }
+            value
+                .parse::<u64>()
+                .map(Some)
+                .map_err(|_| E::custom("user range bound must be a decimal u64 or max"))
+        }
+        fn visit_string<E: de::Error>(self, value: String) -> Result<Option<u64>, E> {
+            self.visit_str(&value)
+        }
+    }
+    deserializer.deserialize_any(OptionalU64Visitor)
+}
+
+/// One half-open `[fromUser, toUser)` user-ID range owned by a ledger shard.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UserRangeSpec {
+    #[serde(
+        serialize_with = "serialize_u64_string",
+        deserialize_with = "deserialize_u64_flexible"
+    )]
+    pub from_user: u64,
+    #[serde(
+        default,
+        serialize_with = "serialize_optional_u64_string",
+        deserialize_with = "deserialize_optional_u64_flexible",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub to_user: Option<u64>,
+}
+
+impl UserRangeSpec {
+    pub fn arg(&self) -> String {
+        match self.to_user {
+            Some(to) => format!("{}:{to}", self.from_user),
+            None => format!("{}:", self.from_user),
+        }
+    }
+}
+
+/// One spot-ledger shard route used by a risk-ledger bridge worker.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SpotLedgerRoute {
+    pub ledger_service: String,
+    #[serde(
+        serialize_with = "serialize_u64_string",
+        deserialize_with = "deserialize_u64_flexible"
+    )]
+    pub from_user: u64,
+    #[serde(
+        default,
+        serialize_with = "serialize_optional_u64_string",
+        deserialize_with = "deserialize_optional_u64_flexible",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub to_user: Option<u64>,
+}
+
+/// One shard endpoint in an `OrderSystemTarget` route list.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OrderSystemLedgerShard {
+    pub addr: String,
+    #[serde(
+        serialize_with = "serialize_u64_string",
+        deserialize_with = "deserialize_u64_flexible"
+    )]
+    pub from_user: u64,
+    #[serde(
+        default,
+        serialize_with = "serialize_optional_u64_string",
+        deserialize_with = "deserialize_optional_u64_flexible",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub to_user: Option<u64>,
 }
 
 fn default_perp_asset() -> String {
@@ -3339,6 +3487,10 @@ pub struct OptionLedgerServiceSpec {
     /// Contract bindings. Each contract has one dedicated engine shard.
     #[serde(default)]
     pub contracts: Vec<OptionContractBinding>,
+    /// Spot-ledger shards the collateral bridge should route through. Empty
+    /// keeps the legacy single `spotLedger` address.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub spot_routes: Vec<SpotLedgerRoute>,
     /// Optional daily/weekly chain planner. Disabled by default so an existing
     /// cell renders exactly as before.
     #[serde(default, skip_serializing_if = "Option::is_none")]

@@ -31,7 +31,7 @@ import {
   writeStorage,
   writeStoredSymbol,
 } from "../lib/persistence";
-import { formatUtcDateTime, formatUtcTime } from "../lib/time";
+import { formatLocalDateTime, formatLocalTime } from "../lib/time";
 import type { DeskBackends, MarkPriceFrame, MdInfo, StatusFrame, TradeFrame } from "../lib/types";
 import { useLiveTab } from "./useLiveTab";
 
@@ -398,8 +398,8 @@ export function MarketFeedProvider({ children }: { children: ReactNode }) {
         tradesRef.current = [
           {
             id,
-            time: formatUtcTime(ts),
-            title: `${formatUtcDateTime(ts)}`,
+            time: formatLocalTime(ts),
+            title: `${formatLocalDateTime(ts)}`,
             side: (trade.m ? "SELL" : "BUY") as "BUY" | "SELL",
             price: trade.p,
             qty: trade.q,

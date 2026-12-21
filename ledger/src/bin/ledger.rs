@@ -82,6 +82,11 @@ struct Opt {
     /// Idle wait per engine event request in milliseconds (0..=1000).
     #[arg(long, default_value_t = 250)]
     ingest_idle_ms: u64,
+    /// User-ID range owned by this shard (`from:to`, half-open; omit `to` or
+    /// use `max` for an unbounded end). Repeat for pinned users or carve-outs.
+    /// Omit on a single-shard deployment.
+    #[arg(long = "user-range")]
+    user_ranges: Vec<String>,
 }
 
 #[tokio::main(flavor = "multi_thread")]
@@ -155,11 +160,19 @@ async fn main() -> anyhow::Result<()> {
     let raft_server = spawn_server(raft.clone(), opt.raft_addr)
         .await
         .context("serve Raft transport")?;
-    let api_server = api::spawn_at(
+    let user_ranges = api::UserRangeSet::new(
+        opt.user_ranges
+            .iter()
+            .map(|spec| api::UserRangeSet::parse(spec))
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|error| std::io::Error::new(std::io::ErrorKind::InvalidInput, error))?,
+    );
+    let api_server = api::spawn_at_with_user_ranges(
         raft.clone(),
         state_machine.clone(),
         opt.api_addr,
         api_port_offset,
+        user_ranges,
     )
     .await
     .context("serve ledger API")?;

@@ -21,6 +21,7 @@ mod private_events;
 mod private_limits;
 mod private_stream;
 mod rate_limit;
+mod routing;
 mod shared_kv;
 mod state;
 mod user_data;
@@ -342,6 +343,8 @@ async fn main() -> anyhow::Result<()> {
             quantity_decimals: None,
             quantity_step: None,
             quote_decimals: None,
+            ledger_shards: Vec::new(),
+            perp_ledger_shards: Vec::new(),
         }];
         if let Some(engine) = opt.perp_engine.clone() {
             targets.push(TargetSpec {
@@ -380,6 +383,8 @@ async fn main() -> anyhow::Result<()> {
                 quantity_decimals: None,
                 quantity_step: None,
                 quote_decimals: None,
+                ledger_shards: Vec::new(),
+                perp_ledger_shards: Vec::new(),
             });
         }
         if let Some(engine) = opt.options_engine.clone() {
@@ -419,6 +424,8 @@ async fn main() -> anyhow::Result<()> {
                 quantity_decimals: None,
                 quantity_step: None,
                 quote_decimals: None,
+                ledger_shards: Vec::new(),
+                perp_ledger_shards: Vec::new(),
             });
         }
         targets

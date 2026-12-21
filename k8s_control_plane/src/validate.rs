@@ -2341,6 +2341,9 @@ mod tests {
                     market_data_addr: None,
                     market_data_symbol: None,
                     options_underlying: None,
+
+                    ledger_shards: Vec::new(),
+                    perp_ledger_shards: Vec::new(),
                 }],
                 shards: Vec::new(),
                 ingress: String::new(),
@@ -2403,6 +2406,9 @@ mod tests {
                     market_data_addr: None,
                     market_data_symbol: None,
                     options_underlying: None,
+
+                    ledger_shards: Vec::new(),
+                    perp_ledger_shards: Vec::new(),
                 }],
                 shards: vec![OrderSystemShard {
                     name: "users-0".to_string(),
@@ -2529,6 +2535,9 @@ mod tests {
                     market_data_addr: None,
                     market_data_symbol: None,
                     options_underlying: None,
+
+                    ledger_shards: Vec::new(),
+                    perp_ledger_shards: Vec::new(),
                 }],
                 shards: vec![OrderSystemShard {
                     name: "users-0".to_string(),

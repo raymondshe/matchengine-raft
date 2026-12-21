@@ -78,7 +78,7 @@ options bottom sheet), and a hotkey sheet (`?`, Alt+1–4, Alt+B/S), quick 25/50
 skip link, page headings, labelled inputs, aria-live/status banners and focus-visible styles are
 present. Operational telemetry (frame count, engine address, feed source, raw book notes) sits
 behind the Debug toggle/`?debug=1`, and user-facing errors/time formats go through shared
-formatters (UTC dates/times, consistent separators and humanized error copy). `#60s` Phase 3
+formatters (local dates/times, consistent separators and humanized error copy). `#60s` Phase 3
 enhancements (indicators, drawings, alerts, multi-layout, saved workspaces, localization) remain
 open.
 

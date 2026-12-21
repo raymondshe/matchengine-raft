@@ -21,6 +21,8 @@ use matchengine_ledger::ingest::GrpcEventSource;
 use matchengine_ledger::ingest::IngestConfig;
 use matchengine_ledger::ingest::Ingestor;
 use matchengine_ledger::ingest::LedgerSink;
+use matchengine_ledger::ingest::SpotRouter;
+use matchengine_ledger::ingest::SpotRouterCell;
 use matchengine_ledger::ingest_status;
 use matchengine_ledger::ingest_status::SharedIngestSnapshot;
 use matchengine_ledger::lease::LeaseConfig;
@@ -107,6 +109,27 @@ struct Opt {
     /// How often the holder renews the Lease.
     #[arg(long, env = "INGESTOR_LEASE_RENEW_MS", default_value_t = 5_000)]
     lease_renew_ms: u64,
+    /// Repeatable router shard mapping `cell=ledger_addr`. When present, runs
+    /// the multi-shard spot router instead of a single-shard ingestor.
+    #[arg(long = "cell", value_parser = parse_cell)]
+    cell: Vec<(u32, String)>,
+}
+
+fn parse_cell(value: &str) -> Result<(u32, String), String> {
+    let mut parts = value.split('=');
+    let cell = parts
+        .next()
+        .ok_or_else(|| "cell must be cell=ledger_addr".to_string())?
+        .parse::<u32>()
+        .map_err(|error| format!("invalid cell: {error}"))?;
+    let addr = parts
+        .next()
+        .ok_or_else(|| "cell must be cell=ledger_addr".to_string())?
+        .to_string();
+    if parts.next().is_some() || addr.is_empty() {
+        return Err("cell must be cell=ledger_addr".to_string());
+    }
+    Ok((cell, addr))
 }
 
 #[tokio::main(flavor = "multi_thread")]
@@ -141,6 +164,10 @@ async fn main() -> anyhow::Result<()> {
             && opt.lease_renew_ms < opt.lease_ttl_secs.saturating_mul(1_000),
         "--lease-renew-ms must be at least 1000 and below the lease TTL"
     );
+
+    if !opt.cell.is_empty() {
+        return run_spot_router(opt).await;
+    }
 
     let ledger = LedgerClient::connect_uri(&opt.ledger_addr)
         .await
@@ -249,6 +276,76 @@ async fn main() -> anyhow::Result<()> {
         status.shutdown().await;
     }
     result
+}
+
+async fn run_spot_router(opt: Opt) -> anyhow::Result<()> {
+    anyhow::ensure!(
+        matches!(opt.transport, Transport::Grpc),
+        "the multi-shard router requires --transport grpc"
+    );
+    let source = GrpcEventSource::connect(&opt.engine_addr)
+        .await
+        .context("connect engine gRPC event stream")?
+        .with_persistent_stream(opt.persistent_event_stream);
+    let mut cells = Vec::with_capacity(opt.cell.len());
+    for (cell, addr) in &opt.cell {
+        let ledger = LedgerClient::connect_uri(addr)
+            .await
+            .with_context(|| format!("connect spot shard {cell} at {addr}"))?;
+        cells.push(SpotRouterCell {
+            cell: *cell,
+            ledger,
+        });
+    }
+    let start_at_tail = if opt.start_at_tail {
+        GrpcEventSource::tail_with_timeout(
+            &opt.engine_addr,
+            Duration::from_millis(opt.events_status_timeout_ms),
+        )
+        .await
+        .context("read engine events status over gRPC")?
+    } else {
+        None
+    };
+    let mut router = SpotRouter::new(
+        source,
+        cells,
+        opt.target,
+        opt.engine_id,
+        opt.page_limit,
+        Duration::from_millis(opt.idle_wait_ms),
+    )
+    .map_err(|error| anyhow::anyhow!(error.to_string()))?
+    .with_unbound_grace(Duration::from_millis(opt.unknown_sequence_grace_ms));
+    router
+        .start(start_at_tail)
+        .await
+        .context("restore spot shard cursors")?;
+    println!(
+        "spot router: target={} engine={} cells={} cursor={:?} grace_ms={}",
+        opt.target,
+        opt.engine_id,
+        opt.cell.len(),
+        router.cursor(),
+        opt.unknown_sequence_grace_ms
+    );
+    router
+        .run_until(matchengine_service::shutdown_signal())
+        .await;
+    let stats = router.stats();
+    println!(
+        "spot router stopped: pages={} events={} applied={} postings={} cross_cell={} skipped={} failures={} unbound_retries={} halted={}",
+        stats.pages,
+        stats.events,
+        stats.applied,
+        stats.postings,
+        stats.cross_cell,
+        stats.skipped,
+        stats.failures,
+        stats.unbound_retries,
+        stats.halted
+    );
+    Ok(())
 }
 
 fn parse_status_addr(value: &str) -> anyhow::Result<SocketAddr> {

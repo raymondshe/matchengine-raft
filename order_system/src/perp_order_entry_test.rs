@@ -321,6 +321,8 @@ async fn bff_serves_a_perp_target_and_binds_the_perp_intent() {
         quantity_step: None,
         quote_decimals: None,
         order_entry: Some(OrderEntryMode::Ledger),
+        ledger_shards: Vec::new(),
+        perp_ledger_shards: Vec::new(),
     }];
     let replica_targets = targets.clone();
     let app = DemoApp::new_with_config(targets, OrderEntryMode::Auto, Duration::ZERO);
@@ -409,6 +411,8 @@ async fn bff_serves_a_perp_target_and_binds_the_perp_intent() {
         quantity_step: None,
         quote_decimals: None,
         order_entry: Some(OrderEntryMode::Ledger),
+        ledger_shards: Vec::new(),
+        perp_ledger_shards: Vec::new(),
     }];
     let bad_app = DemoApp::new_with_config(mismatched, OrderEntryMode::Auto, Duration::ZERO);
     let error = match bad_app.place(ticket("perp-bad-target")).await {
@@ -1509,6 +1513,8 @@ async fn perp_state_cache_follows_out_of_process_dispatcher_and_oco_cancel() {
         quantity_step: None,
         quote_decimals: None,
         order_entry: Some(OrderEntryMode::Ledger),
+        ledger_shards: Vec::new(),
+        perp_ledger_shards: Vec::new(),
     };
     let app = DemoApp::new_with_config(vec![target], OrderEntryMode::Auto, Duration::ZERO);
 

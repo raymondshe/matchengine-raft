@@ -18,7 +18,7 @@
 [![License: MIT](https://img.shields.io/badge/license-MIT-green.svg)](./LICENSE)
 [![Snapshot v11](https://img.shields.io/badge/snapshot-v11-blue.svg)](./docs)
 [![Market-data wire v7](https://img.shields.io/badge/marketdata%20wire-v7-blue.svg)](./docs/MARKET_DATA_PLAN.md)
-[![Spot ledger wire v6](https://img.shields.io/badge/spot%20ledger%20wire-v6-blue.svg)](./ledger/README.md)
+[![Spot ledger wire v6](https://img.shields.io/badge/spot%20ledger%20wire-v7-blue.svg)](./ledger/README.md)
 [![Perp wire/snapshot v8](https://img.shields.io/badge/perp%20wire%2Fsnapshot-v8-blue.svg)](./perp_ledger/README.md)
 [![Options wire/snapshot v3](https://img.shields.io/badge/options%20wire%2Fsnapshot-v3-blue.svg)](./options_ledger/README.md)
 [![WAL fsync: configurable](https://img.shields.io/badge/WAL%20fsync-configurable-blue.svg)](./docs/STORAGE.md)
@@ -66,7 +66,7 @@ OrbStack lab. Production-hardening items are tracked in [`TODO.md`](./TODO.md).
 | | 📈 **Options service** | ♾️ **Perpetual service** | 💱 **Spot service** |
 |---|---|---|---|
 | **Product** | European, cash-settled single-leg options on a liquid ETF/fiat underlying (QQQ/USD reference) | USDT-margined linear perpetuals with isolated margin and mark-price risk | Spot trading with pre-trade holds, maker/taker fees and asset-aware settlement |
-| **Ledger** | [`options_ledger/`](./options_ledger/README.md) — separate OpenRaft group, wire **v3**, snapshot **v5** | [`perp_ledger/`](./perp_ledger/README.md) — separate OpenRaft group, wire **v8**, snapshot **v9** | [`ledger/`](./ledger/README.md) — separate OpenRaft group, wire **v6**, snapshot **v8** |
+| **Ledger** | [`options_ledger/`](./options_ledger/README.md) — separate OpenRaft group, wire **v3**, snapshot **v5** | [`perp_ledger/`](./perp_ledger/README.md) — separate OpenRaft group, wire **v8**, snapshot **v9** | [`ledger/`](./ledger/README.md) — separate OpenRaft group, wire **v7**, snapshot **v9** |
 | **Order path** | `PlaceOptionIntent` → dispatcher → engine → ingestor → position | `PlacePerpIntent` → `perp-dispatcher` → engine → `perp-ingestor`/D21 router → position | `PlaceIntent` → dispatcher → engine → ingestor → holds/fees |
 | **Risk model** | Stress IM/MM, 5×/8× writer caps, close-only and forced liquidation | Isolated margin, leverage tiers, mark, funding, liquidation/ADL/insurance | Pre-trade holds, exact fee deduction, no position risk |
 | **Highlights** | Chain-first terminal, windowed 500-strike chain, daily expiry rotation, Binance-compatible API | Mark-triggered TP/SL, multi-venue mark, engine-order ADL + backstop auction, spot↔perp collateral bridge | Coalesced `Submit` batching, `SubmitBatch`, claim/lease outbox, exact 18-decimal accounting |

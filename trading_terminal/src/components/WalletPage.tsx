@@ -25,7 +25,7 @@ import {
   WALLET_TO_KEY,
   writeStorage,
 } from "../lib/persistence";
-import { formatUtcDateTime, formatUtcTime } from "../lib/time";
+import { formatLocalDateTime, formatLocalTime } from "../lib/time";
 import { csvCell, downloadCsv } from "../lib/deskHistory";
 import {
   filterTransferHistory,
@@ -83,7 +83,7 @@ function shortId(id: string): string {
 }
 
 function timeOf(ms: number): string {
-  return formatUtcDateTime(ms);
+  return formatLocalDateTime(ms);
 }
 
 function positionUpnl(entry: DeskPerpPosition): number | null {
@@ -425,14 +425,14 @@ export function WalletPage({
       ...all.map((entry) => {
         const accounts = transferRouteAccounts(entry);
         return [
-          formatUtcDateTime(entry.created_ms),
+          formatLocalDateTime(entry.created_ms),
           entry.transfer_id,
           `${accounts.from}->${accounts.to}`,
           entry.amount,
           accounts.to === "options" || entry.account === "options" ? optionsAsset : perpAsset,
           legStateLabel(entry.state),
           entry.reason ?? "",
-          formatUtcDateTime(entry.updated_ms),
+          formatLocalDateTime(entry.updated_ms),
         ];
       }),
     ];
@@ -585,7 +585,7 @@ export function WalletPage({
         <div className="wallet-updated muted small">
           <span>user {userId}</span>
           {wallet.updatedAt
-            ? `updated ${formatUtcTime(wallet.updatedAt)} UTC`
+            ? `updated ${formatLocalTime(wallet.updatedAt)}`
             : catalogError && !backends
               ? "order desk unavailable"
               : wallet.loading

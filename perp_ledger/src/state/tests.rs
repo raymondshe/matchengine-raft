@@ -2221,6 +2221,112 @@ fn cross_cell_postings_resolve_a_superseded_sequence() {
 }
 
 #[test]
+fn cross_cell_amend_posting_binds_the_new_sequence_before_the_dispatcher_rebind() {
+    let mut state = two_user_state();
+    assert!(
+        state
+            .apply(&place(100, 7, OrderSide::Buy, 100, 2, 10, false, 101, 20))
+            .is_ok()
+    );
+    assert!(state.apply(&bind(100, 1)).is_ok());
+    assert!(
+        state
+            .apply(&PerpCommand::AmendPerpIntent {
+                order_id: 100,
+                new_price: Fixed::from_units(101),
+                new_volume: Fixed::from_units(1),
+                new_hold_amount: Fixed::from_units(11),
+            })
+            .is_ok()
+    );
+    assert!(
+        state
+            .apply(&PerpCommand::AckAmendDispatch { order_id: 100 })
+            .is_ok()
+    );
+
+    // The router saw the Amended event before the dispatcher's rebind, so it
+    // routed the posting through the old binding but still carried the new
+    // engine sequence. Applying it must confirm the terms and bind sequence 3.
+    let amended_posting = PerpPosting {
+        event_id: EventId {
+            log_index: 1,
+            ordinal: 0,
+        },
+        kind: PerpEventKind::Amended,
+        order_sequence: 3,
+        counterparty_sequence: None,
+        previous_sequence: Some(1),
+        side: OrderSide::Buy,
+        price: Fixed::from_units(101),
+        volume: Fixed::from_units(1),
+        notional: Fixed::ZERO,
+        fee: Fixed::ZERO,
+        role: PostingRole::Taker,
+    };
+    let response = state.apply(&PerpCommand::ApplyPerpPostings {
+        target: 1,
+        engine_id: 1,
+        cursor: EventId {
+            log_index: 1,
+            ordinal: 0,
+        },
+        postings: vec![amended_posting],
+    });
+    assert!(
+        matches!(
+            response.outcome,
+            PerpOutcome::PostingsIngested { applied: 1, .. }
+        ),
+        "{response:?}"
+    );
+    let order = state.order(100).unwrap();
+    assert_eq!(order.price, Fixed::from_units(101));
+    assert_eq!(order.volume, Fixed::from_units(1));
+    assert_eq!(order.engine_sequence, Some(3));
+    assert!(order.pending_amend.is_none());
+    assert!(state.binding(1, 3).is_some());
+
+    let fill_posting = PerpPosting {
+        event_id: EventId {
+            log_index: 2,
+            ordinal: 0,
+        },
+        kind: PerpEventKind::Fill,
+        order_sequence: 3,
+        counterparty_sequence: None,
+        previous_sequence: None,
+        side: OrderSide::Buy,
+        price: Fixed::from_units(101),
+        volume: Fixed::from_units(1),
+        notional: Fixed::from_units(101),
+        fee: Fixed::ZERO,
+        role: PostingRole::Taker,
+    };
+    let response = state.apply(&PerpCommand::ApplyPerpPostings {
+        target: 1,
+        engine_id: 1,
+        cursor: EventId {
+            log_index: 2,
+            ordinal: 0,
+        },
+        postings: vec![fill_posting],
+    });
+    assert!(
+        matches!(
+            response.outcome,
+            PerpOutcome::PostingsIngested { applied: 1, .. }
+        ),
+        "{response:?}"
+    );
+    assert_eq!(
+        state.order(100).unwrap().filled_volume,
+        Fixed::from_units(1)
+    );
+    state.validate().unwrap();
+}
+
+#[test]
 fn terminal_amend_restores_terms_for_late_fills_after_early_cancel() {
     let mut state = two_user_state();
     assert!(

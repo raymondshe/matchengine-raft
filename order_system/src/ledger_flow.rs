@@ -6,6 +6,8 @@
 //! immediately after the write response, and the ledger settlement ingestor is
 //! the recovery path if the BFF dies between the two calls.
 
+use std::collections::BTreeMap;
+use std::collections::HashMap;
 use std::sync::Mutex;
 use std::sync::atomic::AtomicU64;
 use std::sync::atomic::Ordering;
@@ -39,6 +41,8 @@ use matchengine_raft::order_book::VolumeUnit;
 
 use crate::freeze::OrderEconomics;
 use crate::freeze::Product;
+use crate::routing::RoutedClient;
+use crate::routing::ShardEndpoint;
 use crate::state::ApiError;
 
 /// BFF poll cadence while waiting for the dispatcher to commit an outcome.
@@ -83,11 +87,12 @@ pub(crate) fn validate_spot_order_terms(
 }
 
 pub struct LedgerEnforcement {
-    client: LedgerClient,
+    clients: RoutedClient<LedgerClient>,
     target: u64,
     engine_id: u64,
     next_id: AtomicU64,
     id_lock: Mutex<u128>,
+    order_shards: Mutex<HashMap<u128, usize>>,
 }
 
 pub struct LedgerIntent {
@@ -116,19 +121,127 @@ impl LedgerEnforcement {
         let client = LedgerClient::connect_lazy_uri(addr)
             .map_err(|error| ApiError::decode(format!("ledger client: {error}")))?
             .with_read_mode(LedgerReadMode::PreferFollower);
-        Ok(Self {
-            client,
+        Ok(Self::with_clients(
+            RoutedClient::single(client),
+            target,
+            engine_id,
+        ))
+    }
+
+    pub fn new_routed(
+        shards: &[ShardEndpoint],
+        target: u64,
+        engine_id: u64,
+    ) -> Result<Self, ApiError> {
+        let clients = RoutedClient::from_endpoints(shards, |addr| {
+            Ok(LedgerClient::connect_lazy_uri(addr)
+                .map_err(|error| ApiError::decode(format!("ledger client: {error}")))?
+                .with_read_mode(LedgerReadMode::PreferFollower))
+        })?;
+        Ok(Self::with_clients(clients, target, engine_id))
+    }
+
+    fn with_clients(clients: RoutedClient<LedgerClient>, target: u64, engine_id: u64) -> Self {
+        Self {
+            clients,
             target,
             engine_id,
             next_id: AtomicU64::new(1),
             id_lock: Mutex::new(0),
-        })
+            order_shards: Mutex::new(HashMap::new()),
+        }
+    }
+
+    fn remember_order(&self, order_id: u128, index: usize) {
+        let mut cache = self
+            .order_shards
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if cache.len() >= 16_384 {
+            cache.clear();
+        }
+        cache.insert(order_id, index);
+    }
+
+    fn forget_order(&self, order_id: u128) {
+        self.order_shards
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .remove(&order_id);
+    }
+
+    fn cached_order_shard(&self, order_id: u128) -> Option<usize> {
+        self.order_shards
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .get(&order_id)
+            .copied()
+    }
+
+    async fn locate_order(&self, order_id: u128) -> Result<Option<(usize, OrderView)>, ApiError> {
+        if let Some(index) = self.cached_order_shard(order_id) {
+            let view = self
+                .clients
+                .client_at(index)
+                .order_shared_leader(order_id)
+                .await
+                .map_err(ledger_client_error)?;
+            if let Some(view) = view.filter(|view| view.order.target == self.target) {
+                return Ok(Some((index, view)));
+            }
+            self.forget_order(order_id);
+        }
+        for (index, route) in self.clients.routes().iter().enumerate() {
+            if self.cached_order_shard(order_id) == Some(index) {
+                continue;
+            }
+            if let Some(view) = route
+                .client
+                .order_shared_leader(order_id)
+                .await
+                .map_err(ledger_client_error)?
+                .filter(|view| view.order.target == self.target)
+            {
+                self.remember_order(order_id, index);
+                return Ok(Some((index, view)));
+            }
+        }
+        Ok(None)
+    }
+
+    async fn order_shard_or_primary(&self, order_id: u128) -> Result<usize, ApiError> {
+        Ok(self
+            .locate_order(order_id)
+            .await?
+            .map_or(0, |(index, _)| index))
+    }
+
+    async fn submit_on(
+        &self,
+        index: usize,
+        command: LedgerCommand,
+    ) -> Result<matchengine_ledger::types::LedgerResponse, ApiError> {
+        self.clients
+            .client_at(index)
+            .submit_shared(&command)
+            .await
+            .map_err(ledger_client_error)
     }
 
     /// Replicated close-only gate for this target. Used by the BFF to make
     /// lifecycle phase surfaces reflect the ledger's actual admission gate.
     pub async fn target_status(&self) -> Result<Option<TargetStatus>, LedgerClientError> {
-        self.client.target_status(self.target).await
+        let mut first = None;
+        for route in self.clients.routes() {
+            let status = route.client.target_status(self.target).await?;
+            if status.as_ref().is_some_and(|status| status.close_only) {
+                return Ok(status);
+            }
+            if first.is_none() {
+                first = status;
+            }
+        }
+        Ok(first)
     }
 
     /// Reads the user's ledger balances for the symbol's base and quote
@@ -139,14 +252,14 @@ impl LedgerEnforcement {
         user: u64,
         symbol: &SymbolConfig,
     ) -> Result<Vec<AssetBalance>, ApiError> {
+        let client = self.clients.for_user(user)?;
         let (base, quote) = asset_ids(symbol);
         let mut balances = Vec::with_capacity(2);
         for (code, asset_id) in [
             (symbol.base_asset.code.clone(), base),
             (symbol.quote_asset.code.clone(), quote),
         ] {
-            let view = self
-                .client
+            let view = client
                 .account_shared(user, asset_id)
                 .await
                 .map_err(ledger_client_error)?;
@@ -168,6 +281,7 @@ impl LedgerEnforcement {
         user: u64,
         codes: &[String],
     ) -> Result<Vec<AssetBalance>, ApiError> {
+        let client = self.clients.for_user(user)?;
         let mut balances = Vec::new();
         let mut seen = std::collections::HashSet::new();
         for code in codes {
@@ -175,8 +289,7 @@ impl LedgerEnforcement {
             if code.is_empty() || !seen.insert(code.to_ascii_uppercase()) {
                 continue;
             }
-            let view = self
-                .client
+            let view = client
                 .account_shared(user, asset_id(code))
                 .await
                 .map_err(ledger_client_error)?;
@@ -201,8 +314,11 @@ impl LedgerEnforcement {
     ) -> Result<LedgerIntent, ApiError> {
         let command =
             self.place_command(user, client_order_id, order, symbol, economics, product)?;
-        let response = self.submit(command).await?;
-        Self::intent_from_response(response)
+        let index = self.clients.index_for_user(user)?;
+        let response = self.submit_on(index, command).await?;
+        let intent = Self::intent_from_response(response)?;
+        self.remember_order(intent.order_id, index);
+        Ok(intent)
     }
 
     /// Builds the `PlaceIntent` command without submitting it. The caller can
@@ -294,14 +410,47 @@ impl LedgerEnforcement {
         &self,
         commands: &[LedgerCommand],
     ) -> Result<Vec<Result<LedgerIntent, ApiError>>, ApiError> {
-        let responses = self
-            .client
-            .submit_batch_shared(commands)
-            .await
-            .map_err(ledger_client_error)?;
-        Ok(responses
+        let mut groups: BTreeMap<usize, Vec<(usize, LedgerCommand)>> = BTreeMap::new();
+        for (position, command) in commands.iter().enumerate() {
+            let user = match command {
+                LedgerCommand::PlaceIntent { user, .. }
+                | LedgerCommand::PlaceIntentWithClientOrderId { user, .. } => *user,
+                _ => {
+                    return Err(ApiError::bad_request(
+                        "place_intents only accepts PlaceIntent commands",
+                    ));
+                }
+            };
+            let index = self.clients.index_for_user(user)?;
+            groups
+                .entry(index)
+                .or_default()
+                .push((position, command.clone()));
+        }
+        let mut results: Vec<Option<Result<LedgerIntent, ApiError>>> =
+            (0..commands.len()).map(|_| None).collect();
+        for (index, group) in groups {
+            let batch: Vec<LedgerCommand> =
+                group.iter().map(|(_, command)| command.clone()).collect();
+            let responses = self
+                .clients
+                .client_at(index)
+                .submit_batch_shared(&batch)
+                .await
+                .map_err(ledger_client_error)?;
+            for ((position, _), response) in group.into_iter().zip(responses) {
+                let result = Self::intent_from_response(response);
+                if let Ok(intent) = &result {
+                    self.remember_order(intent.order_id, index);
+                }
+                results[position] = Some(result);
+            }
+        }
+        Ok(results
             .into_iter()
-            .map(Self::intent_from_response)
+            .map(|result| {
+                result.unwrap_or_else(|| Err(ApiError::decode("missing ledger response")))
+            })
             .collect())
     }
 
@@ -320,12 +469,16 @@ impl LedgerEnforcement {
     }
 
     pub async fn bind(&self, order_id: u128, sequence: u64) -> Result<(), ApiError> {
+        let index = self.order_shard_or_primary(order_id).await?;
         let response = self
-            .submit(LedgerCommand::BindOrder {
-                order_id,
-                engine_id: self.engine_id,
-                engine_sequence: sequence,
-            })
+            .submit_on(
+                index,
+                LedgerCommand::BindOrder {
+                    order_id,
+                    engine_id: self.engine_id,
+                    engine_sequence: sequence,
+                },
+            )
             .await?;
         match response.outcome {
             LedgerOutcome::Intent { .. } => Ok(()),
@@ -341,19 +494,32 @@ impl LedgerEnforcement {
         if binds.is_empty() {
             return Ok(());
         }
-        let response = self
-            .submit(LedgerCommand::BindOrders {
-                engine_id: self.engine_id,
-                binds: binds.to_vec(),
-            })
-            .await?;
-        match response.outcome {
-            LedgerOutcome::Intent { .. } => Ok(()),
-            LedgerOutcome::Rejected { code } => Err(ledger_error(code)),
-            other => Err(ApiError::decode(format!(
-                "unexpected ledger BindOrders response: {other:?}"
-            ))),
+        let mut groups: BTreeMap<usize, Vec<(u128, u64)>> = BTreeMap::new();
+        for &(order_id, sequence) in binds {
+            let index = self.order_shard_or_primary(order_id).await?;
+            groups.entry(index).or_default().push((order_id, sequence));
         }
+        for (index, group) in groups {
+            let response = self
+                .submit_on(
+                    index,
+                    LedgerCommand::BindOrders {
+                        engine_id: self.engine_id,
+                        binds: group,
+                    },
+                )
+                .await?;
+            match response.outcome {
+                LedgerOutcome::Intent { .. } => {}
+                LedgerOutcome::Rejected { code } => return Err(ledger_error(code)),
+                other => {
+                    return Err(ApiError::decode(format!(
+                        "unexpected ledger BindOrders response: {other:?}"
+                    )));
+                }
+            }
+        }
+        Ok(())
     }
 
     /// Records the engine sequence and finishes a no-fill order atomically.
@@ -366,13 +532,17 @@ impl LedgerEnforcement {
         sequence: u64,
         state: OrderState,
     ) -> Result<(), ApiError> {
+        let index = self.order_shard_or_primary(order_id).await?;
         let response = self
-            .submit(LedgerCommand::BindAndFinish {
-                order_id,
-                engine_id: self.engine_id,
-                engine_sequence: sequence,
-                state,
-            })
+            .submit_on(
+                index,
+                LedgerCommand::BindAndFinish {
+                    order_id,
+                    engine_id: self.engine_id,
+                    engine_sequence: sequence,
+                    state,
+                },
+            )
             .await?;
         match response.outcome {
             LedgerOutcome::Intent { .. } => Ok(()),
@@ -384,7 +554,10 @@ impl LedgerEnforcement {
     }
 
     pub async fn reject(&self, order_id: u128) -> Result<(), ApiError> {
-        let response = self.submit(LedgerCommand::RejectOrder { order_id }).await?;
+        let index = self.order_shard_or_primary(order_id).await?;
+        let response = self
+            .submit_on(index, LedgerCommand::RejectOrder { order_id })
+            .await?;
         match response.outcome {
             LedgerOutcome::Rejected { code } => Err(ledger_error(code)),
             _ => Ok(()),
@@ -401,22 +574,37 @@ impl LedgerEnforcement {
         if order_ids.is_empty() {
             return Ok(Vec::new());
         }
-        let commands: Vec<LedgerCommand> = order_ids
-            .iter()
-            .map(|order_id| LedgerCommand::RejectOrder {
-                order_id: *order_id,
-            })
-            .collect();
-        let responses = self
-            .client
-            .submit_batch_shared(&commands)
-            .await
-            .map_err(ledger_client_error)?;
-        Ok(responses
+        let mut groups: BTreeMap<usize, Vec<(usize, u128)>> = BTreeMap::new();
+        for (position, order_id) in order_ids.iter().enumerate() {
+            let index = self.order_shard_or_primary(*order_id).await?;
+            groups.entry(index).or_default().push((position, *order_id));
+        }
+        let mut results: Vec<Option<Result<(), ApiError>>> =
+            (0..order_ids.len()).map(|_| None).collect();
+        for (index, group) in groups {
+            let commands: Vec<LedgerCommand> = group
+                .iter()
+                .map(|(_, order_id)| LedgerCommand::RejectOrder {
+                    order_id: *order_id,
+                })
+                .collect();
+            let responses = self
+                .clients
+                .client_at(index)
+                .submit_batch_shared(&commands)
+                .await
+                .map_err(ledger_client_error)?;
+            for ((position, _), response) in group.into_iter().zip(responses) {
+                results[position] = Some(match response.outcome {
+                    LedgerOutcome::Rejected { code } => Err(ledger_error(code)),
+                    _ => Ok(()),
+                });
+            }
+        }
+        Ok(results
             .into_iter()
-            .map(|response| match response.outcome {
-                LedgerOutcome::Rejected { code } => Err(ledger_error(code)),
-                _ => Ok(()),
+            .map(|result| {
+                result.unwrap_or_else(|| Err(ApiError::decode("missing ledger response")))
             })
             .collect())
     }
@@ -426,21 +614,16 @@ impl LedgerEnforcement {
     /// different target is reported as absent so a BFF cannot expose another
     /// engine's order through its own status route.
     pub async fn order(&self, order_id: u128) -> Result<Option<OrderView>, ApiError> {
-        let view = self
-            .client
-            .order_shared_leader(order_id)
-            .await
-            .map_err(ledger_client_error)?;
-        Ok(view.filter(|view| view.order.target == self.target))
+        Ok(self.locate_order(order_id).await?.map(|(_, view)| view))
     }
 
     /// All retained spot intents (open and terminal) for one user, oldest
     /// first. Uses the reconciliation projection for filtering and fetches the
     /// full views (including durable client ids) in bounded batches.
     pub async fn orders_for_user(&self, user: u64) -> Result<Vec<OrderView>, ApiError> {
-        let (compact, _) = self
-            .client
-            .list_orders(self.target, true, 100_000, self.client.last_seq())
+        let client = self.clients.for_user(user)?;
+        let (compact, _) = client
+            .list_orders(self.target, true, 100_000, client.last_seq())
             .await
             .map_err(ledger_client_error)?;
         let ids: Vec<u128> = compact
@@ -450,11 +633,7 @@ impl LedgerEnforcement {
             .collect();
         let mut views = Vec::with_capacity(ids.len());
         for chunk in ids.chunks(256) {
-            let batch = self
-                .client
-                .orders(chunk)
-                .await
-                .map_err(ledger_client_error)?;
+            let batch = client.orders(chunk).await.map_err(ledger_client_error)?;
             views.extend(batch.into_iter().flatten());
         }
         views.sort_by(|left, right| {
@@ -479,10 +658,18 @@ impl LedgerEnforcement {
     /// Full intent view by engine sequence, including the durable client
     /// order id mapping.
     pub async fn view_by_sequence(&self, sequence: u64) -> Result<Option<OrderView>, ApiError> {
-        self.client
-            .order_by_sequence_shared_leader(self.target, sequence)
-            .await
-            .map_err(ledger_client_error)
+        for (index, route) in self.clients.routes().iter().enumerate() {
+            if let Some(view) = route
+                .client
+                .order_by_sequence_shared_leader(self.target, sequence)
+                .await
+                .map_err(ledger_client_error)?
+            {
+                self.remember_order(view.order.id, index);
+                return Ok(Some(view));
+            }
+        }
+        Ok(None)
     }
 
     /// Non-erroring sequence lookup for the Binance-compatible query.
@@ -580,8 +767,9 @@ impl LedgerEnforcement {
     }
 
     pub async fn cancel_intent(&self, order_id: u128) -> Result<(), ApiError> {
+        let index = self.order_shard_or_primary(order_id).await?;
         let response = self
-            .submit(LedgerCommand::CancelIntent { order_id })
+            .submit_on(index, LedgerCommand::CancelIntent { order_id })
             .await?;
         match response.outcome {
             LedgerOutcome::Rejected { code } => Err(ledger_error(code)),
@@ -598,22 +786,37 @@ impl LedgerEnforcement {
         if order_ids.is_empty() {
             return Ok(Vec::new());
         }
-        let commands: Vec<LedgerCommand> = order_ids
-            .iter()
-            .map(|order_id| LedgerCommand::CancelIntent {
-                order_id: *order_id,
-            })
-            .collect();
-        let responses = self
-            .client
-            .submit_batch_shared(&commands)
-            .await
-            .map_err(ledger_client_error)?;
-        Ok(responses
+        let mut groups: BTreeMap<usize, Vec<(usize, u128)>> = BTreeMap::new();
+        for (position, order_id) in order_ids.iter().enumerate() {
+            let index = self.order_shard_or_primary(*order_id).await?;
+            groups.entry(index).or_default().push((position, *order_id));
+        }
+        let mut results: Vec<Option<Result<(), ApiError>>> =
+            (0..order_ids.len()).map(|_| None).collect();
+        for (index, group) in groups {
+            let commands: Vec<LedgerCommand> = group
+                .iter()
+                .map(|(_, order_id)| LedgerCommand::CancelIntent {
+                    order_id: *order_id,
+                })
+                .collect();
+            let responses = self
+                .clients
+                .client_at(index)
+                .submit_batch_shared(&commands)
+                .await
+                .map_err(ledger_client_error)?;
+            for ((position, _), response) in group.into_iter().zip(responses) {
+                results[position] = Some(match response.outcome {
+                    LedgerOutcome::Rejected { code } => Err(ledger_error(code)),
+                    _ => Ok(()),
+                });
+            }
+        }
+        Ok(results
             .into_iter()
-            .map(|response| match response.outcome {
-                LedgerOutcome::Rejected { code } => Err(ledger_error(code)),
-                _ => Ok(()),
+            .map(|result| {
+                result.unwrap_or_else(|| Err(ApiError::decode("missing ledger response")))
             })
             .collect())
     }
@@ -625,13 +828,17 @@ impl LedgerEnforcement {
         new_open_volume: Fixed,
         new_hold_amount: Fixed,
     ) -> Result<(), ApiError> {
+        let index = self.order_shard_or_primary(order_id).await?;
         let response = self
-            .submit(LedgerCommand::AmendIntent {
-                order_id,
-                new_price,
-                new_volume: new_open_volume,
-                new_hold_amount,
-            })
+            .submit_on(
+                index,
+                LedgerCommand::AmendIntent {
+                    order_id,
+                    new_price,
+                    new_volume: new_open_volume,
+                    new_hold_amount,
+                },
+            )
             .await?;
         match response.outcome {
             LedgerOutcome::Rejected { code } => Err(ledger_error(code)),
@@ -640,8 +847,9 @@ impl LedgerEnforcement {
     }
 
     pub async fn ack_amend_dispatch(&self, order_id: u128) -> Result<(), ApiError> {
+        let index = self.order_shard_or_primary(order_id).await?;
         let response = self
-            .submit(LedgerCommand::AckAmendDispatch { order_id })
+            .submit_on(index, LedgerCommand::AckAmendDispatch { order_id })
             .await?;
         match response.outcome {
             LedgerOutcome::Intent { .. } => Ok(()),
@@ -654,8 +862,9 @@ impl LedgerEnforcement {
 
     #[allow(dead_code)]
     pub async fn confirm_amend(&self, order_id: u128) -> Result<(), ApiError> {
+        let index = self.order_shard_or_primary(order_id).await?;
         let response = self
-            .submit(LedgerCommand::ConfirmAmend { order_id })
+            .submit_on(index, LedgerCommand::ConfirmAmend { order_id })
             .await?;
         match response.outcome {
             LedgerOutcome::Rejected { code } => Err(ledger_error(code)),
@@ -664,21 +873,14 @@ impl LedgerEnforcement {
     }
 
     pub async fn reject_amend(&self, order_id: u128) -> Result<(), ApiError> {
-        let response = self.submit(LedgerCommand::RejectAmend { order_id }).await?;
+        let index = self.order_shard_or_primary(order_id).await?;
+        let response = self
+            .submit_on(index, LedgerCommand::RejectAmend { order_id })
+            .await?;
         match response.outcome {
             LedgerOutcome::Rejected { code } => Err(ledger_error(code)),
             _ => Ok(()),
         }
-    }
-
-    async fn submit(
-        &self,
-        command: LedgerCommand,
-    ) -> Result<matchengine_ledger::types::LedgerResponse, ApiError> {
-        self.client
-            .submit_shared(&command)
-            .await
-            .map_err(ledger_client_error)
     }
 
     fn new_order_id(&self, user: u64, client_order_id: Option<&str>) -> u128 {

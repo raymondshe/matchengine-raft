@@ -45,7 +45,12 @@ use crate::types::TargetId;
 
 const RPC_TIMEOUT: Duration = Duration::from_secs(5);
 const UNBOUND_RETRY: Duration = Duration::from_millis(10);
-const UNBOUND_GRACE: Duration = Duration::from_secs(5);
+const UNBOUND_RETRY_MAX: Duration = Duration::from_millis(250);
+/// Default retry window for an engine page that references an order sequence
+/// the dispatcher has not bound yet. A worker restart can leave the ingestor
+/// racing the dispatcher's bind/outbox replay; five seconds was too tight and
+/// turned that race into a spurious target close-only gate.
+pub const DEFAULT_UNKNOWN_SEQUENCE_GRACE: Duration = Duration::from_secs(30);
 
 #[derive(Debug)]
 pub enum IngestError {
@@ -262,6 +267,7 @@ pub struct OptionIngestor {
     engine_id: u64,
     page_limit: usize,
     poll: Duration,
+    unknown_sequence_grace: Duration,
     cursor: Option<EventId>,
     stats: IngestStats,
 }
@@ -282,9 +288,17 @@ impl OptionIngestor {
             engine_id,
             page_limit: page_limit.clamp(1, 1000),
             poll,
+            unknown_sequence_grace: DEFAULT_UNKNOWN_SEQUENCE_GRACE,
             cursor: None,
             stats: IngestStats::default(),
         }
+    }
+
+    /// Overrides how long an `UnknownSequence` page rejection is retried
+    /// before the target is moved close-only.
+    pub fn with_unknown_sequence_grace(mut self, grace: Duration) -> Self {
+        self.unknown_sequence_grace = grace;
+        self
     }
 
     pub fn stats(&self) -> IngestStats {
@@ -340,8 +354,26 @@ impl OptionIngestor {
 
     pub async fn tick(&mut self) {
         if self.stats.halted {
-            sleep(self.poll).await;
-            return;
+            // An operator `open-target` clears the replicated gate. Resume
+            // without requiring a worker pod restart so a recovered cursor can
+            // replay the page that previously failed.
+            match self.ledger.target_status(self.target).await {
+                Ok(status) => {
+                    if status.is_some_and(|status| status.close_only) {
+                        sleep(self.poll).await;
+                        return;
+                    }
+                    self.stats.halted = false;
+                    warn!(
+                        target = self.target,
+                        "option ingestor resuming after target close-only was cleared"
+                    );
+                }
+                Err(_) => {
+                    sleep(self.poll).await;
+                    return;
+                }
+            }
         }
         let page = match self
             .engine
@@ -383,7 +415,8 @@ impl OptionIngestor {
             engine_id: self.engine_id,
             events,
         };
-        let mut grace = UNBOUND_GRACE;
+        let mut grace = self.unknown_sequence_grace;
+        let mut retry = UNBOUND_RETRY;
         loop {
             match self.ledger.submit(&command).await {
                 Ok(response) => match response.outcome {
@@ -399,8 +432,10 @@ impl OptionIngestor {
                         code: OptionErrorCode::UnknownSequence,
                     } if !grace.is_zero() => {
                         self.stats.unbound_retries += 1;
-                        sleep(UNBOUND_RETRY).await;
-                        grace = grace.saturating_sub(UNBOUND_RETRY);
+                        let wait = retry.min(grace);
+                        sleep(wait).await;
+                        grace = grace.saturating_sub(wait);
+                        retry = (retry * 2).min(UNBOUND_RETRY_MAX);
                     }
                     OptionOutcome::Rejected { code } => {
                         self.close_only(&format!(

@@ -3290,6 +3290,8 @@ mod tests {
             quantity_step: None,
             quote_decimals: None,
             order_entry: Some(OrderEntryMode::Inline),
+            ledger_shards: Vec::new(),
+            perp_ledger_shards: Vec::new(),
         }];
         let app = web::Data::new(DemoApp::new_with_config(
             targets,

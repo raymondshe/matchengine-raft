@@ -2610,14 +2610,20 @@ spec:
   cell: quickstart
   image: matchengine-ledger:0.0.41
   release:
-    wireVersion: 6
-    snapshotVersion: 7
+    wireVersion: 7
+    snapshotVersion: 9
   replicas: 1
   storage:
     className: local-path
     size: 1Gi
   apiPort: 7100
   instancePrefix: ledger
+  userRanges:
+    - fromUser: 0
+      toUser: 1000
+    - fromUser: 4294967295
+      toUser: 4294967296
+    - fromUser: "18446744073709551615"
   targets:
     - target: 1
       engineAddr: quick-spot-slot-0.match-quickstart.svc.cluster.local:21001
@@ -2628,7 +2634,9 @@ spec:
       engineId: 0
       startAtTail: true
   workers:
-    ingestor: true
+    # Shared per-target routers consume each engine stream once and split
+    # cross-shard fills. Per-shard dispatchers still own their local outbox.
+    ingestor: false
     dispatcher: true
     dispatcherBatchMax: 128
     ingestorMaxReplicas: 1
@@ -2644,10 +2652,63 @@ spec:
   resources:
     requests:
       cpu: 50m
-      memory: 1Gi
+      memory: 512Mi
     limits:
       cpu: 500m
       memory: 4Gi
+  paused: false
+
+
+---
+
+apiVersion: matching.io/v1
+kind: LedgerService
+metadata:
+  name: quick-spot-ledger-1
+  namespace: match-quickstart
+spec:
+  cell: quickstart
+  image: matchengine-ledger:0.0.41
+  release:
+    wireVersion: 7
+    snapshotVersion: 9
+  replicas: 1
+  storage:
+    className: local-path
+    size: 1Gi
+  apiPort: 7110
+  instancePrefix: ledger1
+  userRanges:
+    - fromUser: 1000
+      toUser: "18446744073709551615"
+  targets:
+    - target: 1
+      engineAddr: quick-spot-slot-0.match-quickstart.svc.cluster.local:21001
+      engineId: 0
+      startAtTail: true
+    - target: 5
+      engineAddr: quick-spot-slot-1.match-quickstart.svc.cluster.local:21002
+      engineId: 0
+      startAtTail: true
+  workers:
+    ingestor: false
+    dispatcher: true
+    dispatcherBatchMax: 128
+    resources:
+      requests:
+        cpu: 10m
+        memory: 16Mi
+      limits:
+        cpu: 250m
+        memory: 128Mi
+  walFsyncMs: 2
+  resources:
+    requests:
+      cpu: 50m
+      memory: 256Mi
+    limits:
+      cpu: 500m
+      memory: 2Gi
   paused: false
 
 
@@ -2663,18 +2724,35 @@ spec:
   image: matchengine-perp-ledger:0.0.41
   release:
     wireVersion: 8
-    snapshotVersion: 8
+    snapshotVersion: 9
   replicas: 1
   storage:
     className: local-path
     size: 1Gi
   apiPort: 7200
   instancePrefix: perp
+  shardId: 0
   spotLedger: quick-spot-ledger
   escrowUser: 4294967295
   asset: USDT
   markNatsSubjectPrefix: md.quickstart.perp
   walSync: false
+  userRanges:
+    - fromUser: 0
+      toUser: 1000
+    - fromUser: "18446744073709551614"
+  spotRoutes:
+    - ledgerService: quick-spot-ledger
+      fromUser: 0
+      toUser: 1000
+    - ledgerService: quick-spot-ledger
+      fromUser: 4294967295
+      toUser: 4294967296
+    - ledgerService: quick-spot-ledger
+      fromUser: "18446744073709551615"
+    - ledgerService: quick-spot-ledger-1
+      fromUser: 1000
+      toUser: "18446744073709551615"
   markets:
     - symbol: btcusdt-perp
       target: 1
@@ -2712,7 +2790,9 @@ spec:
       maxMarkDeviationBps: 500
   workers:
     dispatcher: true
-    ingestor: true
+    # Shared per-target router consumes each engine stream once across both
+    # perp shards; each shard keeps its own outbox dispatcher.
+    ingestor: false
     bridge: true
     pollMs: 100
     pageLimit: 128
@@ -2727,7 +2807,106 @@ spec:
   resources:
     requests:
       cpu: 50m
-      memory: 512Mi
+      memory: 256Mi
+    limits:
+      cpu: 500m
+      memory: 2Gi
+  paused: false
+
+
+---
+
+apiVersion: matching.io/v1
+kind: PerpLedgerService
+metadata:
+  name: quick-perp-ledger-1
+  namespace: match-quickstart
+spec:
+  cell: quickstart
+  image: matchengine-perp-ledger:0.0.41
+  release:
+    wireVersion: 8
+    snapshotVersion: 9
+  replicas: 1
+  storage:
+    className: local-path
+    size: 1Gi
+  apiPort: 7210
+  instancePrefix: perp1
+  shardId: 1
+  spotLedger: quick-spot-ledger
+  escrowUser: 4294967295
+  asset: USDT
+  markNatsSubjectPrefix: md.quickstart.perp1
+  walSync: false
+  userRanges:
+    - fromUser: 1000
+      toUser: "18446744073709551614"
+  spotRoutes:
+    - ledgerService: quick-spot-ledger
+      fromUser: 0
+      toUser: 1000
+    - ledgerService: quick-spot-ledger
+      fromUser: 4294967295
+      toUser: 4294967296
+    - ledgerService: quick-spot-ledger
+      fromUser: "18446744073709551615"
+    - ledgerService: quick-spot-ledger-1
+      fromUser: 1000
+      toUser: "18446744073709551615"
+  markets:
+    - symbol: btcusdt-perp
+      target: 1
+      instrument: 1
+      maxLeverage: 20
+      makerFee: "0"
+      takerFee: "0"
+      maxPosition: "1000000"
+      maxOrder: "100000"
+      maintenanceMargin: "0.01"
+      priceBandBps: 500
+      insurancePool: 1
+      fundingIntervalMs: 28800000
+      fundingRateCap: "0.01"
+      interestRate: "0"
+      liquidationFeeRate: "0"
+      maxMarkAgeMs: 5000
+      maxMarkDeviationBps: 500
+    - symbol: ethusdt-perp
+      target: 3
+      instrument: 3
+      maxLeverage: 20
+      makerFee: "0"
+      takerFee: "0"
+      maxPosition: "1000000"
+      maxOrder: "100000"
+      maintenanceMargin: "0.01"
+      priceBandBps: 500
+      insurancePool: 1
+      fundingIntervalMs: 28800000
+      fundingRateCap: "0.01"
+      interestRate: "0"
+      liquidationFeeRate: "0"
+      maxMarkAgeMs: 5000
+      maxMarkDeviationBps: 500
+  workers:
+    dispatcher: true
+    ingestor: false
+    bridge: true
+    pollMs: 100
+    pageLimit: 128
+    startAtOldest: false
+    resources:
+      requests:
+        cpu: 10m
+        memory: 16Mi
+      limits:
+        cpu: 250m
+        memory: 128Mi
+  resources:
+    requests:
+      cpu: 50m
+      memory: 256Mi
     limits:
       cpu: 500m
       memory: 2Gi
@@ -2753,6 +2932,18 @@ spec:
   spotLedger: quick-spot-ledger
   escrowUser: "18446744073709551615"
   asset: USD
+  spotRoutes:
+    - ledgerService: quick-spot-ledger
+      fromUser: 0
+      toUser: 1000
+    - ledgerService: quick-spot-ledger
+      fromUser: 4294967295
+      toUser: 4294967296
+    - ledgerService: quick-spot-ledger
+      fromUser: "18446744073709551615"
+    - ledgerService: quick-spot-ledger-1
+      fromUser: 1000
+      toUser: "18446744073709551615"
   walSync: false
   riskPolicy: qqq-policy
   # #56 daily chain: the operator materializes the next trading dates from
@@ -2954,6 +3145,240 @@ spec:
 ---
 
 # ---------------------------------------------------------------------------
+# Shared sharded ledger routers: consume each engine event stream once and
+# route each fill to its owning shard (same-shard atomic, cross-shard postings).
+# ---------------------------------------------------------------------------
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: quick-spot-router-1
+  namespace: match-quickstart
+  labels:
+    app.kubernetes.io/name: match-ledger
+    app.kubernetes.io/instance: quick-spot-router-1
+    app.kubernetes.io/part-of: matchengine-quickstart
+    matching.io/ledger-role: router
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: match-ledger
+      app.kubernetes.io/instance: quick-spot-router-1
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: match-ledger
+        app.kubernetes.io/instance: quick-spot-router-1
+        app.kubernetes.io/part-of: matchengine-quickstart
+        matching.io/ledger-role: router
+    spec:
+      automountServiceAccountToken: false
+      enableServiceLinks: false
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 10001
+        runAsGroup: 10001
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: router
+          image: matchengine-ledger:0.0.41
+          imagePullPolicy: IfNotPresent
+          command: ["/usr/local/bin/ingestor"]
+          args:
+            - --cell
+            - 0=quick-spot-ledger.match-quickstart.svc.cluster.local:7100
+            - --cell
+            - 1=quick-spot-ledger-1.match-quickstart.svc.cluster.local:7110
+            - --engine-addr
+            - quick-spot-slot-0.match-quickstart.svc.cluster.local:21001
+            - --engine-id
+            - "0"
+            - --target
+            - "1"
+            - --page-limit
+            - "1000"
+            - --idle-wait-ms
+            - "250"
+            - --unknown-sequence-grace-ms
+            - "5000"
+            - --start-at-tail
+          resources:
+            requests:
+              cpu: 10m
+              memory: 16Mi
+            limits:
+              cpu: 250m
+              memory: 128Mi
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+          volumeMounts:
+            - name: tmp
+              mountPath: /tmp
+      volumes:
+        - name: tmp
+          emptyDir: {}
+
+
+---
+
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: quick-spot-router-5
+  namespace: match-quickstart
+  labels:
+    app.kubernetes.io/name: match-ledger
+    app.kubernetes.io/instance: quick-spot-router-5
+    app.kubernetes.io/part-of: matchengine-quickstart
+    matching.io/ledger-role: router
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: match-ledger
+      app.kubernetes.io/instance: quick-spot-router-5
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: match-ledger
+        app.kubernetes.io/instance: quick-spot-router-5
+        app.kubernetes.io/part-of: matchengine-quickstart
+        matching.io/ledger-role: router
+    spec:
+      automountServiceAccountToken: false
+      enableServiceLinks: false
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 10001
+        runAsGroup: 10001
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: router
+          image: matchengine-ledger:0.0.41
+          imagePullPolicy: IfNotPresent
+          command: ["/usr/local/bin/ingestor"]
+          args:
+            - --cell
+            - 0=quick-spot-ledger.match-quickstart.svc.cluster.local:7100
+            - --cell
+            - 1=quick-spot-ledger-1.match-quickstart.svc.cluster.local:7110
+            - --engine-addr
+            - quick-spot-slot-1.match-quickstart.svc.cluster.local:21002
+            - --engine-id
+            - "0"
+            - --target
+            - "5"
+            - --page-limit
+            - "1000"
+            - --idle-wait-ms
+            - "250"
+            - --unknown-sequence-grace-ms
+            - "5000"
+            - --start-at-tail
+          resources:
+            requests:
+              cpu: 10m
+              memory: 16Mi
+            limits:
+              cpu: 250m
+              memory: 128Mi
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+          volumeMounts:
+            - name: tmp
+              mountPath: /tmp
+      volumes:
+        - name: tmp
+          emptyDir: {}
+
+
+---
+
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: quick-perp-router
+  namespace: match-quickstart
+  labels:
+    app.kubernetes.io/name: match-perp-ledger
+    app.kubernetes.io/instance: quick-perp-router
+    app.kubernetes.io/part-of: matchengine-quickstart
+    matching.io/perp-role: router
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: match-perp-ledger
+      app.kubernetes.io/instance: quick-perp-router
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: match-perp-ledger
+        app.kubernetes.io/instance: quick-perp-router
+        app.kubernetes.io/part-of: matchengine-quickstart
+        matching.io/perp-role: router
+    spec:
+      automountServiceAccountToken: false
+      enableServiceLinks: false
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 10001
+        runAsGroup: 10001
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: router
+          image: matchengine-perp-ledger:0.0.41
+          imagePullPolicy: IfNotPresent
+          command: ["/usr/local/bin/perp-ingestor"]
+          args:
+            - --ledger-addr
+            - quick-perp-ledger.match-quickstart.svc.cluster.local:7200
+            - --cell
+            - 0=quick-perp-ledger.match-quickstart.svc.cluster.local:7200
+            - --cell
+            - 1=quick-perp-ledger-1.match-quickstart.svc.cluster.local:7210
+            - --ingest
+            - 1=quick-perp-slot-0.match-quickstart.svc.cluster.local:21101=1=1
+            - --ingest
+            - 3=quick-perp-slot-1.match-quickstart.svc.cluster.local:21102=3=3
+            - --page-limit
+            - "128"
+            - --poll-ms
+            - "100"
+            - --cell-concurrency
+            - "16"
+          resources:
+            requests:
+              cpu: 10m
+              memory: 64Mi
+            limits:
+              cpu: 250m
+              memory: 1Gi
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+          volumeMounts:
+            - name: tmp
+              mountPath: /tmp
+      volumes:
+        - name: tmp
+          emptyDir: {}
+
+
+---
+
+# ---------------------------------------------------------------------------
 # Order entry and terminal
 # ---------------------------------------------------------------------------
 apiVersion: matching.io/v1
@@ -2992,11 +3417,32 @@ spec:
       symbol: gbpusd
       ledgerAddr: quick-spot-ledger.match-quickstart.svc.cluster.local:7100
       ledgerTarget: 1
+      ledgerShards:
+        - addr: quick-spot-ledger.match-quickstart.svc.cluster.local:7100
+          fromUser: 0
+          toUser: 1000
+        - addr: quick-spot-ledger.match-quickstart.svc.cluster.local:7100
+          fromUser: 4294967295
+          toUser: 4294967296
+        - addr: quick-spot-ledger.match-quickstart.svc.cluster.local:7100
+          fromUser: "18446744073709551615"
+        - addr: quick-spot-ledger-1.match-quickstart.svc.cluster.local:7110
+          fromUser: 1000
+          toUser: "18446744073709551615"
     - product: perpetual
       label: BTC/USDT Perp
       symbol: btcusdt-perp
       perpLedgerAddr: quick-perp-ledger.match-quickstart.svc.cluster.local:7200
       perpTarget: 1
+      perpLedgerShards:
+        - addr: quick-perp-ledger.match-quickstart.svc.cluster.local:7200
+          fromUser: 0
+          toUser: 1000
+        - addr: quick-perp-ledger.match-quickstart.svc.cluster.local:7200
+          fromUser: "18446744073709551614"
+        - addr: quick-perp-ledger-1.match-quickstart.svc.cluster.local:7210
+          fromUser: 1000
+          toUser: "18446744073709551614"
       perpInstrument: 1
       perpMarkAddr: http://quick-perp-ledger-mark-1.match-quickstart.svc.cluster.local:7300
     - product: perpetual
@@ -3004,6 +3450,15 @@ spec:
       symbol: ethusdt-perp
       perpLedgerAddr: quick-perp-ledger.match-quickstart.svc.cluster.local:7200
       perpTarget: 3
+      perpLedgerShards:
+        - addr: quick-perp-ledger.match-quickstart.svc.cluster.local:7200
+          fromUser: 0
+          toUser: 1000
+        - addr: quick-perp-ledger.match-quickstart.svc.cluster.local:7200
+          fromUser: "18446744073709551614"
+        - addr: quick-perp-ledger-1.match-quickstart.svc.cluster.local:7210
+          fromUser: 1000
+          toUser: "18446744073709551614"
       perpInstrument: 3
       perpMarkAddr: http://quick-perp-ledger-mark-3.match-quickstart.svc.cluster.local:7300
     - product: spot
@@ -3011,6 +3466,18 @@ spec:
       symbol: solusdt
       ledgerAddr: quick-spot-ledger.match-quickstart.svc.cluster.local:7100
       ledgerTarget: 5
+      ledgerShards:
+        - addr: quick-spot-ledger.match-quickstart.svc.cluster.local:7100
+          fromUser: 0
+          toUser: 1000
+        - addr: quick-spot-ledger.match-quickstart.svc.cluster.local:7100
+          fromUser: 4294967295
+          toUser: 4294967296
+        - addr: quick-spot-ledger.match-quickstart.svc.cluster.local:7100
+          fromUser: "18446744073709551615"
+        - addr: quick-spot-ledger-1.match-quickstart.svc.cluster.local:7110
+          fromUser: 1000
+          toUser: "18446744073709551615"
   # Daily-chain dynamic targets. The operator resolves every active contract in
   # quick-options-ledger into a separate, unhashed options-targets.json; a new
   # date updates that file without rolling this Deployment (#56/D2).

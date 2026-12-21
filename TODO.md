@@ -13,7 +13,7 @@ local-lease reads, bounded admission and Aeron/NATS market-data egress. One proc
 trades one symbol; multi-symbol isolation is deployment-level.
 
 The spot ledger, perp ledger and options ledger are separate OpenRaft services:
-`ledger/` (wire 6, snapshot 7), `perp_ledger/` (wire 8, snapshot 8) and `options_ledger/`
+`ledger/` (wire 7, snapshot 9), `perp_ledger/` (wire 8, snapshot 9) and `options_ledger/`
 (own wire/snapshot release train). The spot and perp ledgers implement order intents, replicated
 outbox leases, ordered engine-event application, settlement and the spot escrow bridge.
 Perpetual V1 is live (isolated-margin positions, mark/funding, liquidation/ADL/backstop,
@@ -27,8 +27,8 @@ the chain-first terminal. The #53 `LiveContract` read model is live; only the op
 The Kubernetes control plane (`k8s_control_plane/`) manages the `matching.io/v1` CRDs through the
 API server with a Lease-elected operator, one-pod-at-a-time rolls, release/capacity gates,
 scheduled signed backups and a manager GUI/API. The quickstart lab (`match-quickstart`) runs the
-146-contract options chain across four expiries plus spot/perp/options ledgers, the shared order
-BFF, market-data service and terminal. The React terminal (`trading_terminal/`) is the shared
+146-contract options chain across four expiries plus two spot and two perp user-range ledger
+shards, the options ledger, the shared order BFF, market-data service and terminal. The React terminal (`trading_terminal/`) is the shared
 chain-first spot/perp/options desk; open live-terminal review follow-ups are #64m–#64o
 below.
 
@@ -40,7 +40,7 @@ polish/enhancement items. Keep the P0 internal-security gates and
 blocked/multi-host evidence (#1a/#1c/#1d/#1e, #9/#10) in the production-gate track and postponed
 user-auth items out of the queue.
 
-The ledger scale implementation (#43c/#43e) and direct-etcd billboard service (#53e) are deferred.
+The ledger scale storage implementation (#43c) and the remaining #43e migration/fencing pieces are deferred; the static two-shard spot/perp user-range slice landed on 2026-12-20. The direct-etcd billboard service (#53e) is deferred.
 User-management and user-facing authentication work (#1b, #37g, #40b, #18d) is postponed until an
 identity service exists. Parent IDs stay stable (`#1`, `#45`, ...); pieces are `#<parent><letter>`,
 and a parent closes when every piece closes.
@@ -68,7 +68,7 @@ also deferred, but it is **P2** (P1 when its trigger fires), not P3. Internal se
 identity/TLS, secret rotation, namespace RBAC, operator approvals and ledger service auth are not
 user-management features and stay in the security queue. Ledger accounts keyed by a numeric user
 id do not require registration, login or sessions; user-ID-keyed partitioning (#43e) has its own
-deferred implementation note below.
+implementation note below.
 
 | Piece | Scope | Status | Revisit condition |
 |---|---|---|---|
@@ -86,18 +86,25 @@ tests for session isolation, key permissions, withdrawal idempotency and audit.
 
 ## Deferred: ledger scale implementation (#43c/#43e)
 
-**Decision (2026-12-09).** The shared spot/perp scale and storage design is complete in
-[`docs/LEDGER_SCALE_DESIGN.md`](./docs/LEDGER_SCALE_DESIGN.md), and the #43d 1M-account
-restart/soak is good enough for the current planning horizon. The implementation is deferred to a
-later phase; keep the design and sizing in `docs/` as the reference. Do not start the RocksDB
-`LedgerStore`, range router or shadow migration ad hoc.
+**Decision (2026-12-09; amended 2026-12-20).** The shared spot/perp scale and storage design is
+complete in [`docs/LEDGER_SCALE_DESIGN.md`](./docs/LEDGER_SCALE_DESIGN.md), and the #43d 1M-account
+restart/soak is good enough for the current planning horizon. The static two-shard spot/perp
+user-range slice (user-range guards, routers, cross-shard clearing postings, bridge/BFF routing and
+the quickstart two-shard deployment) landed on 2026-12-20 per
+[`docs/LEDGER_USER_SHARDING_DESIGN.md`](./docs/LEDGER_USER_SHARDING_DESIGN.md); the replicated
+catalog, fencing, migration protocol, router journal/receipts and the RocksDB `LedgerStore` remain
+deferred. Keep the design and sizing in `docs/` as the reference and do not start the remaining
+storage/migration pieces ad hoc.
 
 Deferred pieces:
 
 - **#43c (deferred — P3 implementation)** — RocksDB/LSM `LedgerStore` under OpenRaft, snapshot
   checkpoints and crash/replay benchmark.
-- **#43e (deferred — P3 implementation)** — product-scoped user-range cells, sequence→cell router,
-  cross-cell clearing postings and shadow-cell migration drill.
+- **#43e (partial — static two-shard slice landed 2026-12-20; remaining P3 implementation
+deferred)** — product-scoped user-range cells, sequence→cell router and cross-cell clearing
+  postings are implemented for spot and perp in the quickstart lab; the replicated catalog,
+  `ShardConfig`/`RouteStamp` fencing, posting receipts, router journal and shadow-cell migration
+  drill remain deferred.
 - The perp-facing user-range routing residual in #46g follows this deferral.
 
 **Revisit trigger:** any of:
@@ -220,8 +227,9 @@ user accounts and stay queued.
 - **#1e (P0; open)** — Destructive-action approvals and audit for transfer-leader, snapshot, purge-log, rebind, cancel-intent and quarantine. Done when the audit chain verifies and approval/denial paths are tested.
 
 **#46 — perpetual markets and position management (P0 strategic priority)**
-Remaining #46 work: the design gate #46a, user-range routing (deferred with #43e), D19 portfolio
-margin (P3) and compliance/KYC residuals (postponed with user management). #46c's external-oracle
+Remaining #46 work: the design gate #46a, remaining user-range routing pieces (graded close-only,
+router journal/migration; the static two-shard slice landed with #43e), D19 portfolio margin (P3)
+and compliance/KYC residuals (postponed with user management). #46c's external-oracle
 evidence remains lab-limited.
 
 - **#46a (P2; open, design; D1, D2, D4, D6, D8, D11, D18 and D21 decided/recorded)** — D1 is settled: separate perp ledger + bridge. D2 is settled: isolated margin v1; cross/portfolio margin is a later phase tracked with D19. D4, D6 and D8 are recorded at MVP scope (mark, funding, liquidation/insurance/ADL). D11 is settled: user-range sharding aligned with the spot/order-system shards, engine per symbol. D21 is settled: one cell v1 with the sequence→cell router and cross-cell postings for sharding. D18 is settled: an idempotent bridge worker with a durable transfer table in the perp ledger and the existing spot `Deposit`/`Withdraw` primitives. Sign off the remaining [`PERPETUAL_DESIGN.md`](./docs/perp/PERPETUAL_DESIGN.md) decisions D3–D10, D12–D17 and D19–D20: one-way vs hedge, collateral, linear/inverse, oracle/mark and mark transport/WAL budget (D20), funding, liquidation/insurance/ADL, leverage tiers, reduce-only, perp shard routing details, performance target, independent wire/snapshot rollout, fees, chart of accounts, cross-product margin, compliance (postponed with user management) and API scope. The scale audit for thousands of symbols and ~1M positions is [`docs/perp/PERPETUAL_SCALE_AUDIT.md`](./docs/perp/PERPETUAL_SCALE_AUDIT.md); the competitive review is [`docs/perp/PERPETUAL_INDUSTRY_NOTES.md`](./docs/perp/PERPETUAL_INDUSTRY_NOTES.md), and its practices (three-reference mark, price bands, grouped insurance, incremental liquidation, portfolio-margin gap) are folded into the design. Done when the decisions are recorded, the capacity budget is published, and the v1 contract spec is versioned.
@@ -230,8 +238,9 @@ evidence remains lab-limited.
   (D19) are deliberately deferred; revisit after the isolated perp market, bridge and liquidation
   path are proven. Do not add cross-margin fields to the v1 wire/snapshot. See
   [`docs/perp/LIQUIDATION_AND_FUNDING.md`](./docs/perp/LIQUIDATION_AND_FUNDING.md).
-- **#46g (deferred/postponed pieces only)** — portfolio margin (D19), user-range routing (D11,
-  deferred with #43e) and compliance remain deferred/postponed.
+- **#46g (deferred/postponed pieces only)** — portfolio margin (D19), remaining user-range routing
+  pieces (D11, static two-shard slice landed; fencing/migration deferred with #43e) and compliance
+  remain deferred/postponed.
 
 **Options V1**
 Optional deferred alternatives remain #53e (direct-etcd billboard) and multi-book engine grouping.
@@ -291,12 +300,14 @@ folded into #60s and the #64 pieces.
 - **#60s (P3; open, partial)** — review roadmap Phase 3 enhancements plus the 2026-12-17 report backlogs: charting suite (indicators/MA/EMA/BOLL/VWAP, drawings, fullscreen, crosshair, more intervals, mark/index overlay), depth/heatmap and deeper book levels (20+)/grouping presets/visible depth scale/show-more/cumulative labels/sticky mobile ladder, trade analytics and compare, one-click trading/keyboard submit and remembered preference, order-type parity (STP selector, trailing stop, peg, market-to-limit, spot OCO/bracket, perp last-price triggers/STOP_MARKET/TAKE_PROFIT_MARKET, GTD presets; align ticket support with advertised exchangeInfo types), position management (partial/limit close, inline TP/SL edit, per-position margin add/remove, realized PnL column, leverage/margin-mode editing, reduce-only prefill; options partial close/manual exercise when supported), options combo/strategy batch-leg execution, chain-row amend/cancel hover actions, watchlist/favorite strikes, cross-expiry all view, Greeks toggle, payoff/exercise/close-at-expiry hints, recent trades/book-depth aggregation, direct contract search, richer history filters/export, expiry countdown/auto-switch/settled history, wallet valuation/hide-zero/copy IDs/export-import/direct perp↔options route progress/optional deposits-withdrawals, notification per-user/target buckets, browser notification/webhook, MM alert grouping/mute/fill-size threshold/sound coalescing, session/build-reload persistence and Reload notice, chart accessibility alternatives, MM bulk cancel/select/flatten, quote controls (post-only default, bps offset, mass amend, pause quoting) and risk dashboard (net Greeks by expiry/underlying, aggregate margin/free collateral, stress loss), mobile bottom dock/card rows/calls-puts toggle/landscape; fee-tier preview and localization.
 The 2026-12-17 report backlog is consolidated into this item.
 
-**#43 — ledger scale and storage (P1; design complete, implementation deferred)**
+**#43 — ledger scale and storage (P1; design complete; static two-shard slice landed, storage/migration deferred)**
 Shared spot/perp design: [`docs/LEDGER_SCALE_DESIGN.md`](./docs/LEDGER_SCALE_DESIGN.md). The
-implementation is deferred (see the Deferred section).
+static two-shard spot/perp user-range slice landed on 2026-12-20
+([`docs/LEDGER_USER_SHARDING_DESIGN.md`](./docs/LEDGER_USER_SHARDING_DESIGN.md)); the storage and
+migration implementation remains deferred (see the Deferred section).
 
 - **#43c (deferred — P3 implementation)** — RocksDB/LSM `LedgerStore` under OpenRaft, checkpoint snapshots and crash/replay benchmark. Design decision recorded; implementation and 10M-row evidence deferred.
-- **#43e (deferred — P3 implementation)** — Product-scoped user-range cells, sequence→cell router, clearing-account postings and shadow-cell migration. Design decision recorded; two-cell/cutover drill deferred.
+- **#43e (partial — static two-shard slice landed 2026-12-20; remaining P3 implementation deferred)** — Product-scoped user-range cells, sequence→cell router and clearing-account postings landed for spot/perp (quickstart runs two shards each). Replicated catalog, fencing, posting receipts, router journal and shadow-cell/cutover migration drill remain deferred.
 
 **#38 — PostgreSQL projection and reconciliation (P1)**
 
@@ -371,8 +382,8 @@ P0 defect priority; #17 is the open P2 historical-bar item here.
 - **Options priority:** options remains the top product track; the ledger, discovery, pricer,
   BFF/REST, workers, control plane, terminal and worker supervisors are live. Options-ledger
   acceptance evidence is in `docs/options/OPTIONS_LEDGER_ACCEPTANCE.md`. Do not start the deferred
-  ledger scale (#43c/#43e), user management or optional perp-depth work ahead of unblocked P0/P1
-  items.
+  ledger scale storage/migration (#43c/#43e remaining), user management or optional perp-depth
+  work ahead of unblocked P0/P1 items.
 - **Live-terminal reviews (#64; 2026-12-17):** open residuals from the three 2026-12-17 live
   terminal reviews are #64m–#64o; #62e covers the pricer/index-feed outage, with
   observability/fault-injection facets in #62g/#62h. `liquidity-rs` simulator user-ID changes are

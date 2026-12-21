@@ -3,6 +3,7 @@
 // remains in the ticket.
 
 import { useMemo } from "react";
+import { formatLocalDateTime } from "../../lib/time";
 import { countdown, expiryLabel, expiryTabLabel, ivLabel, usd } from "../../lib/optionFormat";
 import type { OptionLifecycleStatus } from "../../lib/historicalOptions";
 
@@ -82,7 +83,7 @@ export function OptionsHeader({
   const chainTitle = chainDegraded
     ? [
         chainLastGoodAt !== null
-          ? `Showing last good chain snapshot from ${new Date(chainLastGoodAt).toISOString()}`
+          ? `Showing last good chain snapshot from ${formatLocalDateTime(chainLastGoodAt)}`
           : "Waiting for a chain snapshot",
         chainCircuitOpen
           ? "automatic retries backed off to 30s"

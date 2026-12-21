@@ -346,8 +346,15 @@ pub fn project_with_current(
         });
     }
 
+    // User-range shards each carry the same market list so every shard can
+    // configure its instruments, but a market is one contract on the
+    // billboard: project it once from the first (name-ordered) service.
+    let mut projected_perp_symbols = std::collections::BTreeSet::new();
     for service in catalog.perp_ledger_services.values() {
         for market in &service.spec.markets {
+            if !projected_perp_symbols.insert(market.symbol.clone()) {
+                continue;
+            }
             let Some(symbol) = catalog.symbols.get(&market.symbol) else {
                 continue;
             };

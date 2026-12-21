@@ -108,7 +108,11 @@ signed position + premium/margin accounting
   reduce-only working volume is reserved through a derived index.
 - **Risk gates:** a stale/missing checkpoint blocks new short risk (a paid-in-full buy still works),
   an explicit under-backed bridge observation blocks new risk, and a close-only target allows only
-  cancels/reductions.
+  cancels/reductions. The ordered ingestor retries a page that references an unbound engine
+  sequence for `--unknown-sequence-grace-ms` (default 30 s, `0..=60000`) before writing the
+  close-only gate; a worker restart can otherwise race the dispatcher's bind replay. An operator
+  `open-target` clears the gate and the halted ingestor resumes on its next poll without a pod
+  restart, replaying the page from its persisted cursor.
 
 ## ♾️ The ledger
 
@@ -472,8 +476,9 @@ From `options_ledger/`:
     positions, amend through the engine (the ingestor confirms and binds the `Amended` sequence),
     release holds on cancel, and settle at expiry; a post-only engine rejection reaches
     `RejectOptionOrder` and releases its hold, a superseded amend is idempotent after a fill, an
-    expired ingestor cursor moves the target close-only, and a cancel after an acknowledged amend
-    still retires the amended engine order when no ingestor applies the `Amended` event.
+    expired ingestor cursor moves the target close-only and `open-target` resumes the halted
+    ingestor without a restart, and a cancel after an acknowledged amend still retires the amended
+    engine order when no ingestor applies the `Amended` event.
   - `options_ha.rs`: three-voter leader kill and one-to-three voter growth with the leader-aware
     client, replicated claims and `SubmitBatch`, a real pending-outbox claim after failover, a
     late learner installing the purged-log snapshot, quorum-loss fail-closed writes, and an

@@ -2,6 +2,112 @@
 
 Completed work record moved out of [`TODO.md`](../TODO.md). Newest first; `git log -- TODO.md` preserves the full inline record from earlier revisions.
 
+- **2026-12-21 — Options target close-only recovery and terminal local-time display.**
+  - **Options close-only root cause:** target 19's ingestor page at cursor
+    `EventId { log_index: 50002, ordinal: 0 }` contained fill `52479` vs maker `52478` (log
+    `50004`) while the dispatcher binds for `52478`/`52479` landed at ledger seq
+    `5967235`/`5967236`, just after target 19 was moved close-only at seq `5967127` by the old
+    5 s unbound-sequence grace during a worker restart. The ledger therefore missed the fill and
+    kept stale open orders/positions for users 2 and 3 on contract 19 (the engine had already
+    closed them); the BFF projected `CLOSE_ONLY` for the target and terminal row selection cleared
+    the ticket instead of seeding a reduce-only close. Recovering with the old worker also exposed
+    the same race on target 2 (cursor `14819:1`, fill `15665`/`15666` at log `14820`).
+  - **Options ingestor fix:** `options-ingestor` now has `--unknown-sequence-grace-ms` (default
+    30 s, `0..=60000`) with exponential retry up to 250 ms before writing the close-only gate, and
+    a halted ingestor polls the replicated target status and resumes automatically after an
+    operator `open-target` clears the gate without a pod restart (replaying from the persisted
+    cursor). `options_pipeline.rs` now covers the open-target resume path; `options_ledger` fmt,
+    clippy and full tests pass.
+  - **Terminal close-only fix:** `optionReduceOnlySeed` seeds a reduce-only opposite-side ticket
+    when a close-only/expiry-halt position row or reducing chain click is selected; the `Close`
+    button path remains the same. `trading_terminal` tests cover the helper.
+  - **Terminal local time:** replaced the UTC formatters in `lib/time.ts` with local-time
+    formatters and updated trades, order/fill history, wallet, notifications, options transfers
+    and chain-snapshot copy (headers are now `Time`, not `Time (UTC)`). `Chart` and `OptionsChart`
+    shift epoch seconds by the browser's local UTC offset before passing them to
+    lightweight-charts and supply local `tickMarkFormatter`/`timeFormatter`, so historical
+    `/md/klines` bars, live candles, crosshair and underlying samples display local wall-clock
+    time with local day boundaries like Binance; option contract expiry dates remain UTC calendar
+    dates because the date is part of the contract symbol. `tests/time.test.ts` covers the shift
+    and formatters; `npm run check`, `npm test` and `npm run build` pass.
+  - **Live `match-quickstart`:** rolled `quick-terminal` to
+    `matchengine-trading-terminal:0.0.41-local1` (bundle `index-aLMRnxLS.js`); browser check showed
+    the trades tape at `08:44:03` local and the `1s` chart with `HISTORY 500` at
+    `08:43`/`08:43:13`/`08:43:26`/`08:43:39`/`08:44` local. Built a minimal overlay image
+    `matchengine-options-ledger:0.0.41-close1` (overlaying options binaries onto the existing
+    runtime image; the full bake was canceled after host memory pressure destabilized OrbStack
+    probes), patched `OptionLedgerService quick-options-ledger` to it and rolled
+    `quick-options-ledger-0` + `quick-options-ledger-worker-supervisor`; opened target 19 (replayed
+    `50004..50013`, orders `52478`/`52479` Filled, users 2/3 contract-19 positions flat) and later
+    opened target 2 (ingestor logged `resuming after target close-only was cleared`, orders
+    `15665`/`15666` Filled at seq `14820`). All active targets 1–20 are open, no pending outbox,
+    BFF shows contracts 2/17/19 `TRADING`; repo manifests keep image tag `0.0.41`, working tree
+    only, not committed. `scripts/check-docs.py`, `scripts/check-pins.py` and `git diff --check`
+    pass.
+
+- **2026-12-20 — Ledger user-ID sharding: static two-shard spot/perp slice and live quickstart deployment.**
+  - **Design/scope:** implemented the pragmatic static two-shard slice from
+    [`LEDGER_USER_SHARDING_DESIGN.md`](./LEDGER_USER_SHARDING_DESIGN.md) for spot and perp.
+    Replicated catalog, `ShardConfig`/`RouteStamp` fencing, migration protocol, router
+    journal/posting receipts and options sharding remain open.
+  - **Spot ledger:** wire v7 / snapshot v9 with a v8 snapshot loader; appended
+    `LedgerCommand::ApplySpotPostings`, `PostingRole`, `LedgerOutcome::PostingsIngested` and
+    `AccountOwner::Clearing`; batch validation/undo and cursor advance for cross-shard postings;
+    `UserRangeSet` + `--user-range` admission guard; `RoutedLedgerClient` (`--spot-route`) for
+    bridges; standalone `ledger ingestor --cell` router; console `clearing` label; cross-shard and
+    wrong-shard tests.
+  - **Perp ledger:** `UserRangeSet` + `--user-range` guard; router resumes mixed empty/applied
+    cell cursors from the minimum cursor; `route_page` now skips unbound `Rejected` events so an
+    order rejected at intake (which never receives a dispatcher binding) no longer moves targets
+    close-only after the grace window; `Amended` postings keep the new engine sequence and the
+    old sequence separately when the router falls back to the old binding before the dispatcher
+    rebind, so applying the amendment still records the new sequence binding instead of losing
+    it (which previously left a later fill unbound and moved target 1 close-only); tests for user
+    ranges, cursor recovery, unbound rejections and the pre-rebind amendment path.
+  - **BFF/control plane:** `order_system/src/routing.rs` shard route resolver and routed
+    enforcement with order-id shard cache/scan; target config carries `ledgerShards` /
+    `perpLedgerShards`. Control-plane model/render/validation gained user ranges, shard routes,
+    perp `shardId`, spot/perp routers and order-system shard lists. `billboard::project` projects
+    each perp market once across user-range shard CRs (previously duplicate `PerpLedgerService`
+    market lists alternated `source.projectedFrom` on perp `LiveContract`s, bumping
+    `metadata.generation` every reconcile and driving the operator into a self-sustaining loop at
+    its 250m CPU limit, ~25% of a core; after rolling `0.0.41-shard2` the operator sits at ~1m /
+    <1% CPU with 60s reconciles). Quickstart `platform.yaml` now
+    declares two spot CRs (`quick-spot-ledger`, `quick-spot-ledger-1`), two perp CRs
+    (`quick-perp-ledger`, `quick-perp-ledger-1`), standalone spot routers (targets 1/5) and
+    `quick-perp-router`, per-CR ingestors disabled, bridge/options `spotRoutes` with pinned
+    escrows, and order-system shard lists.
+  - **Live `match-quickstart`:** rolled spot shard 0 (existing PVC/snapshot retained) and fresh
+    spot shard 1 on `matchengine-ledger:0.0.41-shard`; perp shard 0 (retained PVC/snapshot) and
+    fresh perp shard 1 on `matchengine-perp-ledger:0.0.41-shard`; spot routers
+    `quick-spot-router-1`/`-5`; `quick-perp-router` (memory raised to 64Mi request/1Gi limit;
+    image `matchengine-perp-ledger:0.0.41-shard3` with the unbound-rejection and amended-sequence
+    fixes); options rolled
+    with the spot routes and options escrow pinned to spot shard 0; `quick-orders` unpaused at 3
+    replicas on `matchengine-order-system:0.0.41-shard`; operator/manager rolled to
+    `matchengine-k8s-control-plane:0.0.41-shard2`. Repo manifests keep image tag `0.0.41`.
+  - **Verification:** all pods Running/Ready; existing users 1/2/3 balances and orders preserved;
+    wrong-shard writes rejected (`wrong_shard`); user 1000 deposits on shard 1 and the BFF reads
+    them from shard 1; cross-shard spot fills on `gbpusd` (user 1000 against shard-0 liquidity)
+    and `solusdt` produced exact-opposite clearing balances on the two shards (GBP ±2.5212256,
+    USD ∓2); perp cross-shard fill engine sequences 896329/896324 applied on both shards (user
+    1000 position on shard 1); user 1000 spot→perp transfer complete with escrow `4294967295` on
+    spot shard 0; user 1000 spot→options transfer complete, options bridge `backed: true` and
+    escrow `18446744073709551615` at 2,050,010; spot routers caught up (target 1 log 1034107,
+    target 5 log 48), perp router caught up with target 1 open (repaired the missed sequence
+    897064 binding on shard 0 via `BindPerpOrder`, reopened target 1, then applied the previously
+    blocked fill at engine sequence 896865/order 897064 and the later cancel at 896879); post-fix
+    live checks placed a new cross-shard perp fill (engine sequences 897969/897970 applied on
+    shards 0/1) and a resting order amend/cancel (898082→898085) with target 1 remaining open and
+    no router warnings; terminal/BFF views for `gbpusd`, `solusdt`, `btcusdt-perp`,
+    `ethusdt-perp` and `qqq-680c` (contract 17) OK.
+  - **Checks:** `ledger`, `perp_ledger`, `order_system`, `options_ledger` and `k8s_control_plane`
+    fmt/clippy/tests pass (including updated `quickstart` tests and new billboard/router tests);
+    MSRV 1.89 `cargo check --all-targets --locked` passes for `shared`, `match_engine` and
+    `k8s_control_plane`; perp positions SLO bench passes; `scripts/check-docs.py`,
+    `scripts/check-pins.py`, `git diff --check` and kustomize renders for `deploy`,
+    `deploy/quickstart` and `overlays/lab` pass. Working tree only, not committed.
+
 - **2026-12-20 — OrbStack quickstart CPU root cause and snapshot/probe fixes.**
   - **Root cause:** the host (24 GB) was overcommitted by the 12.3 GB OrbStack VM plus
     `OrbStack`'s GUI/main process holding ~9.2 GB of mostly swapped malloc allocations and

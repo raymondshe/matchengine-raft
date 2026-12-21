@@ -215,6 +215,8 @@ fn target(ledger_addr: String) -> TargetSpec {
         quantity_step: None,
         quote_decimals: None,
         order_entry: Some(OrderEntryMode::Ledger),
+        ledger_shards: Vec::new(),
+        perp_ledger_shards: Vec::new(),
     }
 }
 

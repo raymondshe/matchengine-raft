@@ -302,6 +302,8 @@ async fn ledger_only_place_is_submitted_once_by_the_dispatcher() {
         quantity_step: None,
         quote_decimals: None,
         order_entry: Some(OrderEntryMode::Ledger),
+        ledger_shards: Vec::new(),
+        perp_ledger_shards: Vec::new(),
     }];
     let app = DemoApp::new_with_config(
         targets.clone(),
@@ -1565,6 +1567,8 @@ async fn state_cache_follows_out_of_process_dispatcher_bind_cancel_and_amend() {
         quantity_step: None,
         quote_decimals: None,
         order_entry: Some(OrderEntryMode::Ledger),
+        ledger_shards: Vec::new(),
+        perp_ledger_shards: Vec::new(),
     };
     let app = DemoApp::new_with_config(
         vec![target.clone()],

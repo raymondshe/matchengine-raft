@@ -99,6 +99,10 @@ struct Opt {
         default_value_t = DEFAULT_READ_UNITS_PER_SEC
     )]
     read_units_per_sec: usize,
+    /// User-ID range owned by this shard (`from:to`, half-open; omit `to` or
+    /// use `max` for unbounded). Repeat for pinned users or carve-outs.
+    #[arg(long = "user-range")]
+    user_ranges: Vec<String>,
 }
 
 #[tokio::main(flavor = "multi_thread")]
@@ -177,12 +181,20 @@ async fn main() -> anyhow::Result<()> {
         max_inflight_units: opt.max_inflight_read_units,
         units_per_sec: opt.read_units_per_sec,
     }));
-    let api_server = api::spawn_at_with_read_budget(
+    let user_ranges = api::UserRangeSet::new(
+        opt.user_ranges
+            .iter()
+            .map(|spec| api::UserRangeSet::parse(spec))
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|error| std::io::Error::new(std::io::ErrorKind::InvalidInput, error))?,
+    );
+    let api_server = api::spawn_at_with_read_budget_and_user_ranges(
         raft.clone(),
         state_machine.clone(),
         opt.api_addr,
         api_port_offset,
         read_budget,
+        user_ranges,
     )
     .await
     .context("serve perp ledger API")?;

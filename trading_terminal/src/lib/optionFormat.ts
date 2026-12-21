@@ -1,7 +1,7 @@
 // Display helpers for option Fixed decimals, IVs, Greeks and expiry times.
 
 import { formatAmount, formatAmountCompact } from "./format";
-import { formatUtcDate, formatUtcDateTime } from "./time";
+import { formatContractDate, formatLocalDateTime } from "./time";
 
 export function numberValue(value: string | number | null | undefined): number {
   if (value === null || value === undefined) return Number.NaN;
@@ -122,7 +122,8 @@ export function greekTitle(
 
 export function expiryLabel(ts: number): string {
   if (!ts) return "—";
-  return formatUtcDate(ts);
+  // Contract expiry is a UTC calendar date (the date is encoded in the symbol).
+  return formatContractDate(ts);
 }
 
 export function expiryTabLabel(ts: number): string {
@@ -145,7 +146,7 @@ export function countdown(target: number, now = Date.now()): string {
 
 export function timestamp(ms: number | null | undefined): string {
   if (!ms || !Number.isFinite(ms) || ms <= 0) return "—";
-  return formatUtcDateTime(ms);
+  return formatLocalDateTime(ms);
 }
 
 export function orderStateLabel(state: string): string {

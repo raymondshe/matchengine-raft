@@ -17,7 +17,7 @@ Agent operating guide. Detailed contracts live in crate READMEs and `docs/`; kee
   | Component | Wire | Snapshot | Compatibility / rollout |
   | --- | --- | --- | --- |
   | Engine | market-data **v7** | **v11** | v11 rejects older files; wipe pre-change dev `--data-dir`. Raft/gRPC payloads are version-coupled. |
-  | Spot ledger | **v6** | **v8** | See `ledger/README.md` for the append-only roll. |
+  | Spot ledger | **v7** | **v9** | See `ledger/README.md` for the append-only roll. |
   | Perp ledger | **v8** | **v9** | `MRPPSNAP`; unreadable by older voters. |
   | Options ledger | **v3** | **v5** | `MROPTSNP`; separate schema/release train. |
 

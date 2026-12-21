@@ -42,8 +42,10 @@ use crate::types::OutboxKind;
 use crate::types::OutboxRecord;
 use crate::types::OutboxState;
 use crate::types::PendingAmend;
+use crate::types::PostingRole;
 use crate::types::ReconcileOrder;
 use crate::types::SettlementId;
+use crate::types::SpotPosting;
 use crate::types::TargetId;
 use crate::types::TargetStatus;
 use crate::types::UserId;
@@ -63,6 +65,10 @@ pub enum AccountOwner {
     External,
     Suspense,
     Fee,
+    /// Per-asset contra account for cross-shard fills. Each shard posts its
+    /// local user's leg against Clearing; the two sides net to zero across the
+    /// family. Appended after the legacy owners so old snapshots decode.
+    Clearing,
 }
 
 /// The two user buckets. Internal accounts use `Available`.
@@ -94,6 +100,15 @@ impl AccountKey {
     pub const fn external(asset: AssetId) -> Self {
         Self {
             owner: AccountOwner::External,
+            asset,
+            bucket: Bucket::Available,
+        }
+    }
+
+    /// Per-asset clearing account used by cross-shard fill postings.
+    pub const fn clearing(asset: AssetId) -> Self {
+        Self {
+            owner: AccountOwner::Clearing,
             asset,
             bucket: Bucket::Available,
         }
@@ -1151,6 +1166,12 @@ impl LedgerState {
                 engine_id,
                 events,
             } => self.apply_engine_events(*target, *engine_id, events, seq),
+            LedgerCommand::ApplySpotPostings {
+                target,
+                engine_id,
+                cursor,
+                postings,
+            } => self.apply_postings(*target, *engine_id, *cursor, postings, seq),
             LedgerCommand::SettleFill {
                 event,
                 taker_order,
@@ -2450,6 +2471,463 @@ impl LedgerState {
         Ok(())
     }
 
+    /// Applies one shard's side of a routed engine page. Every posting is
+    /// pre-validated before any state changes; the batch undo journal rolls
+    /// back on any rejection so the cursor and postings commit atomically.
+    fn apply_postings(
+        &mut self,
+        target: TargetId,
+        engine_id: u64,
+        cursor: EventId,
+        postings: &[SpotPosting],
+        seq: u64,
+    ) -> Result<LedgerOutcome, LedgerErrorCode> {
+        let cursor_key = (target, engine_id);
+        let previous_cursor = self.engine_cursors.get(&cursor_key).copied();
+        if previous_cursor.is_some_and(|previous| cursor < previous) {
+            return Err(LedgerErrorCode::EventOutOfOrder);
+        }
+        let mut seen_in_page = FxHashSet::default();
+        let mut last_order = None;
+        for posting in postings {
+            let key = (
+                engine_id,
+                posting.event_id.log_index,
+                posting.event_id.ordinal,
+            );
+            if previous_cursor.is_some_and(|previous| posting.event_id <= previous) {
+                continue;
+            }
+            if let Some(last) = last_order
+                && posting.event_id <= last
+            {
+                return Err(LedgerErrorCode::EventOutOfOrder);
+            }
+            last_order = Some(posting.event_id);
+            if !seen_in_page.insert(key) {
+                return Err(LedgerErrorCode::DuplicateEvent);
+            }
+            if let Some(existing) = self.seen_fills.get(&key).copied() {
+                if posting.kind == EngineEventKind::Fill && existing != posting_fill_hash(posting) {
+                    return Err(LedgerErrorCode::DuplicateEvent);
+                }
+                continue;
+            }
+            if posting.kind != EngineEventKind::Fill {
+                continue;
+            }
+            let order_id = self
+                .sequence_orders
+                .get(&(target, posting.order_sequence))
+                .copied()
+                .ok_or(LedgerErrorCode::UnknownSequence)?;
+            let order = self
+                .orders
+                .get(&order_id)
+                .ok_or(LedgerErrorCode::OrderNotFound)?;
+            let expected_side = match posting.role {
+                PostingRole::Taker => posting.side,
+                PostingRole::Maker => posting.side.opposite(),
+            };
+            if order.side != expected_side
+                || order.target != target
+                || order.engine_id.is_some_and(|bound| bound != engine_id)
+                || order.state.is_terminal()
+                || posting.price <= Fixed::ZERO
+                || posting.volume <= Fixed::ZERO
+                || posting.notional <= Fixed::ZERO
+                || Fixed::notional(posting.price, posting.volume) != Some(posting.notional)
+                || posting.volume > open_volume(order)?
+            {
+                return Err(LedgerErrorCode::InvalidFill);
+            }
+            if posting.fee != Fixed::ZERO
+                && fee_asset(order, posting.fee_leg) != order.base_asset
+                && fee_asset(order, posting.fee_leg) != order.quote_asset
+            {
+                return Err(LedgerErrorCode::InvalidFill);
+            }
+        }
+
+        self.begin_batch_undo();
+        let result = (|| {
+            let mut applied = 0u32;
+            let mut skipped = 0u32;
+            let mut last = previous_cursor;
+            for posting in postings {
+                let key = (
+                    engine_id,
+                    posting.event_id.log_index,
+                    posting.event_id.ordinal,
+                );
+                if last.is_some_and(|cursor| posting.event_id <= cursor) {
+                    skipped = skipped.saturating_add(1);
+                    continue;
+                }
+                if let Some(existing) = self.seen_fills.get(&key).copied() {
+                    if posting.kind == EngineEventKind::Fill
+                        && existing != posting_fill_hash(posting)
+                    {
+                        return Err(LedgerErrorCode::DuplicateEvent);
+                    }
+                    skipped = skipped.saturating_add(1);
+                    last = Some(posting.event_id);
+                    continue;
+                }
+                self.apply_spot_posting(target, engine_id, posting, seq)?;
+                applied = applied.saturating_add(1);
+                last = Some(posting.event_id);
+            }
+            let final_cursor = last.map_or(cursor, |last| last.max(cursor));
+            Ok((applied, skipped, final_cursor))
+        })();
+        match result {
+            Ok((applied, skipped, cursor)) => {
+                self.commit_batch_undo();
+                self.engine_cursors.insert(cursor_key, cursor);
+                self.prune_terminal_orders();
+                self.prune_done_outbox();
+                Ok(LedgerOutcome::PostingsIngested {
+                    applied,
+                    skipped,
+                    cursor,
+                })
+            }
+            Err(error) => {
+                self.rollback_batch_undo();
+                Err(error)
+            }
+        }
+    }
+
+    fn apply_spot_posting(
+        &mut self,
+        target: TargetId,
+        engine_id: u64,
+        posting: &SpotPosting,
+        seq: u64,
+    ) -> Result<(), LedgerErrorCode> {
+        let key = (
+            engine_id,
+            posting.event_id.log_index,
+            posting.event_id.ordinal,
+        );
+        match posting.kind {
+            EngineEventKind::Fill => {
+                let order_id = self.sequence_order(target, posting.order_sequence)?;
+                let order = *self
+                    .orders
+                    .get(&order_id)
+                    .ok_or(LedgerErrorCode::OrderNotFound)?;
+                let expected_side = match posting.role {
+                    PostingRole::Taker => posting.side,
+                    PostingRole::Maker => posting.side.opposite(),
+                };
+                if order.side != expected_side
+                    || order.target != target
+                    || order.engine_id.is_some_and(|bound| bound != engine_id)
+                    || order.state.is_terminal()
+                    || posting.price <= Fixed::ZERO
+                    || posting.volume <= Fixed::ZERO
+                    || posting.notional <= Fixed::ZERO
+                    || Fixed::notional(posting.price, posting.volume) != Some(posting.notional)
+                    || posting.volume > open_volume(&order)?
+                {
+                    return Err(LedgerErrorCode::InvalidFill);
+                }
+                let (
+                    debit_asset,
+                    quote_fee,
+                    base_fee,
+                    quote_debit,
+                    base_credit,
+                    quote_credit,
+                    base_debit,
+                ) = match order.side {
+                    OrderSide::Buy => {
+                        let quote_fee = if posting.fee_leg == FeeLeg::Quote {
+                            posting.fee
+                        } else {
+                            Fixed::ZERO
+                        };
+                        let base_fee = if posting.fee_leg == FeeLeg::Base {
+                            posting.fee
+                        } else {
+                            Fixed::ZERO
+                        };
+                        let quote_debit = add_fixed(posting.notional, quote_fee)?;
+                        let base_credit = sub_fixed(posting.volume, base_fee)?;
+                        if quote_debit < Fixed::ZERO || base_credit < Fixed::ZERO {
+                            return Err(LedgerErrorCode::InvalidFill);
+                        }
+                        (
+                            order.quote_asset,
+                            quote_fee,
+                            base_fee,
+                            quote_debit,
+                            base_credit,
+                            Fixed::ZERO,
+                            Fixed::ZERO,
+                        )
+                    }
+                    OrderSide::Sell => {
+                        let base_fee = if posting.fee_leg == FeeLeg::Base {
+                            posting.fee
+                        } else {
+                            Fixed::ZERO
+                        };
+                        let quote_fee = if posting.fee_leg == FeeLeg::Quote {
+                            posting.fee
+                        } else {
+                            Fixed::ZERO
+                        };
+                        let base_debit = add_fixed(posting.volume, base_fee)?;
+                        let quote_credit = sub_fixed(posting.notional, quote_fee)?;
+                        if base_debit < Fixed::ZERO || quote_credit < Fixed::ZERO {
+                            return Err(LedgerErrorCode::InvalidFill);
+                        }
+                        (
+                            order.base_asset,
+                            quote_fee,
+                            base_fee,
+                            Fixed::ZERO,
+                            Fixed::ZERO,
+                            quote_credit,
+                            base_debit,
+                        )
+                    }
+                };
+                let debit = match order.side {
+                    OrderSide::Buy => quote_debit,
+                    OrderSide::Sell => base_debit,
+                };
+                let expected_hold = match order.side {
+                    OrderSide::Buy => order.quote_asset,
+                    OrderSide::Sell => order.base_asset,
+                };
+                if order.hold_asset != expected_hold {
+                    return Err(LedgerErrorCode::InvalidFill);
+                }
+                let hold = self
+                    .holds
+                    .get(&order.hold_id)
+                    .copied()
+                    .ok_or(LedgerErrorCode::HoldNotFound)?;
+                if hold.order_id != Some(order.id)
+                    || hold.user != order.user
+                    || hold.asset != expected_hold
+                {
+                    return Err(LedgerErrorCode::InsufficientHold);
+                }
+                let shortfall = hold_shortfall(hold.remaining, order.hold_amount, debit);
+                if shortfall > Fixed::ZERO && self.available(order.user, debit_asset) < shortfall {
+                    return Err(LedgerErrorCode::InsufficientHold);
+                }
+                self.fund_hold_shortfall(&order, debit_asset, shortfall)?;
+                match order.side {
+                    OrderSide::Buy => {
+                        self.post(
+                            AccountOwner::User(order.user),
+                            order.quote_asset,
+                            Bucket::Held,
+                            neg(quote_debit),
+                        )?;
+                        self.post(
+                            AccountOwner::Fee,
+                            order.quote_asset,
+                            Bucket::Available,
+                            quote_fee,
+                        )?;
+                        self.post(
+                            AccountOwner::Clearing,
+                            order.quote_asset,
+                            Bucket::Available,
+                            posting.notional,
+                        )?;
+                        self.post(
+                            AccountOwner::Clearing,
+                            order.base_asset,
+                            Bucket::Available,
+                            neg(posting.volume),
+                        )?;
+                        self.post(
+                            AccountOwner::User(order.user),
+                            order.base_asset,
+                            Bucket::Available,
+                            base_credit,
+                        )?;
+                        self.post(
+                            AccountOwner::Fee,
+                            order.base_asset,
+                            Bucket::Available,
+                            base_fee,
+                        )?;
+                    }
+                    OrderSide::Sell => {
+                        self.post(
+                            AccountOwner::User(order.user),
+                            order.base_asset,
+                            Bucket::Held,
+                            neg(base_debit),
+                        )?;
+                        self.post(
+                            AccountOwner::Fee,
+                            order.base_asset,
+                            Bucket::Available,
+                            base_fee,
+                        )?;
+                        self.post(
+                            AccountOwner::Clearing,
+                            order.base_asset,
+                            Bucket::Available,
+                            posting.volume,
+                        )?;
+                        self.post(
+                            AccountOwner::Clearing,
+                            order.quote_asset,
+                            Bucket::Available,
+                            neg(posting.notional),
+                        )?;
+                        self.post(
+                            AccountOwner::User(order.user),
+                            order.quote_asset,
+                            Bucket::Available,
+                            quote_credit,
+                        )?;
+                        self.post(
+                            AccountOwner::Fee,
+                            order.quote_asset,
+                            Bucket::Available,
+                            quote_fee,
+                        )?;
+                    }
+                }
+                self.consume_hold(order.hold_id, debit)?;
+                let filled = add_fixed(order.filled_volume, posting.volume)?;
+                let state = fill_state(filled, order.volume);
+                self.apply_fill_to_order(order, filled, state, debit, engine_id, seq)?;
+                self.journal_seen_fill(key);
+                self.seen_fills.insert(key, posting_fill_hash(posting));
+            }
+            EngineEventKind::Rested => {
+                if let Some(order_id) = self
+                    .sequence_orders
+                    .get(&(target, posting.order_sequence))
+                    .copied()
+                {
+                    let state = self
+                        .orders
+                        .get(&order_id)
+                        .map(|order| order.state)
+                        .ok_or(LedgerErrorCode::OrderNotFound)?;
+                    if matches!(state, OrderState::PendingSubmit | OrderState::Unknown) {
+                        self.journal_order(order_id);
+                        if let Some(order) = self.orders.get_mut(&order_id) {
+                            order.state = OrderState::Open;
+                            order.updated_seq = seq;
+                        }
+                    }
+                }
+            }
+            EngineEventKind::Cancelled => {
+                if let Some(order_id) = self
+                    .sequence_orders
+                    .get(&(target, posting.order_sequence))
+                    .copied()
+                {
+                    self.finish_order(order_id, OrderState::Cancelled, seq)?;
+                }
+            }
+            EngineEventKind::Expired => {
+                if let Some(order_id) = self
+                    .sequence_orders
+                    .get(&(target, posting.order_sequence))
+                    .copied()
+                {
+                    self.finish_order(order_id, OrderState::Expired, seq)?;
+                }
+            }
+            EngineEventKind::Triggered => {}
+            EngineEventKind::Rejected => {
+                if let Some(order_id) = self
+                    .sequence_orders
+                    .get(&(target, posting.order_sequence))
+                    .copied()
+                {
+                    let order = *self
+                        .orders
+                        .get(&order_id)
+                        .ok_or(LedgerErrorCode::OrderNotFound)?;
+                    if order.state.is_terminal() {
+                        return Ok(());
+                    }
+                    if matches!(order.state, OrderState::PendingSubmit | OrderState::Unknown) {
+                        self.finish_order(order_id, OrderState::Rejected, seq)?;
+                        return Ok(());
+                    }
+                    if order.cancel_pending {
+                        self.journal_order(order_id);
+                        if let Some(current) = self.orders.get_mut(&order_id) {
+                            current.cancel_pending = false;
+                            current.updated_seq = seq;
+                        }
+                        self.mark_outbox(order_id, OutboxKind::Cancel, OutboxState::Dead);
+                    }
+                    if order.pending_amend.is_some() {
+                        self.reject_amend(order_id, seq)?;
+                    }
+                }
+            }
+            EngineEventKind::Amended => {
+                let previous_sequence = posting.previous_sequence.unwrap_or(posting.order_sequence);
+                let order_id = match self.sequence_order(target, previous_sequence) {
+                    Ok(order_id) => Some(order_id),
+                    Err(LedgerErrorCode::UnknownSequence) => {
+                        match self.sequence_order(target, posting.order_sequence) {
+                            Ok(order_id) => Some(order_id),
+                            Err(LedgerErrorCode::UnknownSequence) => None,
+                            Err(error) => return Err(error),
+                        }
+                    }
+                    Err(error) => return Err(error),
+                };
+                let Some(order_id) = order_id else {
+                    return Ok(());
+                };
+                let order = *self
+                    .orders
+                    .get(&order_id)
+                    .ok_or(LedgerErrorCode::OrderNotFound)?;
+                if order.state.is_terminal() {
+                    if order.pending_amend.is_some() {
+                        self.journal_order(order_id);
+                        if let Some(current) = self.orders.get_mut(&order_id) {
+                            current.pending_amend = None;
+                            current.updated_seq = seq;
+                        }
+                        self.mark_outbox(order_id, OutboxKind::Amend, OutboxState::Done);
+                    }
+                    return Ok(());
+                }
+                if let Some(pending) = order.pending_amend
+                    && pending.new_price == posting.price
+                    && pending.new_volume == posting.volume
+                {
+                    self.confirm_amend(order_id, seq)?;
+                }
+                if posting.order_sequence != previous_sequence
+                    && !(self.orders.get(&order_id).is_some_and(|order| {
+                        order.engine_sequence == Some(posting.order_sequence)
+                            && order.engine_id == Some(engine_id)
+                    }))
+                {
+                    self.bind_order(order_id, engine_id, posting.order_sequence, seq)?;
+                }
+            }
+        }
+        Ok(())
+    }
+
     fn sequence_order(&self, target: TargetId, sequence: u64) -> Result<OrderId, LedgerErrorCode> {
         self.sequence_orders
             .get(&(target, sequence))
@@ -3331,6 +3809,30 @@ const MAX_DONE_OUTBOX: usize = 4096;
 const MAX_TERMINAL_ORDERS: usize = 100_000;
 /// Prune in batches so a terminal transition does not scan the whole map.
 const TERMINAL_PRUNE_SLACK: usize = 1_000;
+
+fn posting_fill_hash(posting: &SpotPosting) -> u64 {
+    let mut hash = 0xcbf2_9ce4_8422_2325u64;
+    let mut mix = |bytes: &[u8]| {
+        for byte in bytes {
+            hash ^= u64::from(*byte);
+            hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+        }
+    };
+    mix(&posting.order_sequence.to_le_bytes());
+    mix(&[match posting.role {
+        PostingRole::Taker => 0,
+        PostingRole::Maker => 1,
+    }]);
+    mix(&posting.price.raw().to_le_bytes());
+    mix(&posting.volume.raw().to_le_bytes());
+    mix(&posting.notional.raw().to_le_bytes());
+    mix(&posting.fee.raw().to_le_bytes());
+    mix(&[match posting.fee_leg {
+        FeeLeg::Base => 0,
+        FeeLeg::Quote => 1,
+    }]);
+    hash
+}
 
 fn fee_asset(order: &OrderIntent, leg: FeeLeg) -> AssetId {
     match leg {
@@ -4537,6 +5039,187 @@ mod tests {
         );
         assert_eq!(state.held(7, QUOTE), Fixed::from_units(600));
         state.validate().unwrap();
+    }
+
+    #[test]
+    fn cross_shard_postings_match_two_sided_fill_and_roll_back_invalid_pages() {
+        let event = engine_fill(5, 0, 10, 20, 100, 4, 1, 2);
+
+        let mut both = LedgerState::default();
+        deposit(&mut both, 7, QUOTE, 10_000, 1);
+        deposit(&mut both, 8, BASE, 10, 2);
+        place_buy(&mut both, 100, 900, 7, 100, 10, 1_000);
+        place_sell(&mut both, 200, 901, 8, 100, 10);
+        bind(&mut both, 100, 7, 10);
+        bind(&mut both, 200, 7, 20);
+        let two_sided = apply_events(&mut both, vec![event]);
+        assert!(
+            matches!(
+                two_sided.outcome,
+                LedgerOutcome::Ingested {
+                    applied: 1,
+                    skipped: 0,
+                    ..
+                }
+            ),
+            "{two_sided:?}"
+        );
+        both.validate().unwrap();
+
+        let mut buyer_shard = LedgerState::default();
+        deposit(&mut buyer_shard, 7, QUOTE, 10_000, 1);
+        place_buy(&mut buyer_shard, 100, 900, 7, 100, 10, 1_000);
+        bind(&mut buyer_shard, 100, 7, 10);
+
+        let mut seller_shard = LedgerState::default();
+        deposit(&mut seller_shard, 8, BASE, 10, 2);
+        place_sell(&mut seller_shard, 200, 901, 8, 100, 10);
+        bind(&mut seller_shard, 200, 7, 20);
+
+        let taker = SpotPosting {
+            event_id: event.event_id,
+            kind: EngineEventKind::Fill,
+            order_sequence: 10,
+            counterparty_sequence: Some(20),
+            previous_sequence: None,
+            side: OrderSide::Buy,
+            price: event.price,
+            volume: event.volume,
+            notional: event.notional,
+            fee: event.taker_fee,
+            fee_leg: event.taker_fee_leg,
+            role: PostingRole::Taker,
+        };
+        let maker = SpotPosting {
+            order_sequence: 20,
+            side: OrderSide::Buy,
+            fee: event.maker_fee,
+            fee_leg: event.maker_fee_leg,
+            role: PostingRole::Maker,
+            ..taker
+        };
+        let apply_postings = |state: &mut LedgerState, postings: Vec<SpotPosting>| {
+            state.apply(&LedgerCommand::ApplySpotPostings {
+                target: 1,
+                engine_id: 7,
+                cursor: event.event_id,
+                postings,
+            })
+        };
+
+        let buyer_result = apply_postings(&mut buyer_shard, vec![taker]);
+        assert!(
+            matches!(
+                buyer_result.outcome,
+                LedgerOutcome::PostingsIngested {
+                    applied: 1,
+                    skipped: 0,
+                    ..
+                }
+            ),
+            "{buyer_result:?}"
+        );
+        let seller_result = apply_postings(&mut seller_shard, vec![maker]);
+        assert!(
+            matches!(
+                seller_result.outcome,
+                LedgerOutcome::PostingsIngested {
+                    applied: 1,
+                    skipped: 0,
+                    ..
+                }
+            ),
+            "{seller_result:?}"
+        );
+        buyer_shard.validate().unwrap();
+        seller_shard.validate().unwrap();
+
+        for user in [7, 8] {
+            for asset in [BASE, QUOTE] {
+                assert_eq!(
+                    buyer_shard.available(user, asset) + seller_shard.available(user, asset),
+                    both.available(user, asset)
+                );
+                assert_eq!(
+                    buyer_shard.held(user, asset) + seller_shard.held(user, asset),
+                    both.held(user, asset)
+                );
+            }
+        }
+        for asset in [BASE, QUOTE] {
+            assert_eq!(
+                buyer_shard.balance(AccountOwner::Fee, asset, Bucket::Available)
+                    + seller_shard.balance(AccountOwner::Fee, asset, Bucket::Available),
+                both.balance(AccountOwner::Fee, asset, Bucket::Available)
+            );
+            assert_eq!(
+                buyer_shard.balance(AccountOwner::Clearing, asset, Bucket::Available)
+                    + seller_shard.balance(AccountOwner::Clearing, asset, Bucket::Available),
+                Fixed::ZERO
+            );
+        }
+        assert_eq!(buyer_shard.engine_cursor(1, 7), Some(event.event_id));
+        assert_eq!(seller_shard.engine_cursor(1, 7), Some(event.event_id));
+
+        // Replaying the same posting is a skipped no-op.
+        let replay = apply_postings(&mut buyer_shard, vec![taker]);
+        assert!(
+            matches!(
+                replay.outcome,
+                LedgerOutcome::PostingsIngested {
+                    applied: 0,
+                    skipped: 1,
+                    ..
+                }
+            ),
+            "{replay:?}"
+        );
+
+        // Two postings that each fit the open volume, but together overfill,
+        // reject atomically and leave the cursor and order unchanged.
+        let mut rollback = LedgerState::default();
+        deposit(&mut rollback, 7, QUOTE, 10_000, 1);
+        place_buy(&mut rollback, 100, 900, 7, 100, 10, 1_000);
+        bind(&mut rollback, 100, 7, 10);
+        let first = SpotPosting {
+            event_id: EventId {
+                log_index: 6,
+                ordinal: 0,
+            },
+            volume: Fixed::from_units(6),
+            notional: Fixed::from_units(600),
+            fee: Fixed::ZERO,
+            ..taker
+        };
+        let second = SpotPosting {
+            event_id: EventId {
+                log_index: 7,
+                ordinal: 0,
+            },
+            volume: Fixed::from_units(6),
+            notional: Fixed::from_units(600),
+            fee: Fixed::ZERO,
+            ..taker
+        };
+        let rejected = rollback.apply(&LedgerCommand::ApplySpotPostings {
+            target: 1,
+            engine_id: 7,
+            cursor: EventId {
+                log_index: 7,
+                ordinal: 0,
+            },
+            postings: vec![first, second],
+        });
+        assert_eq!(
+            rejected.outcome,
+            LedgerOutcome::Rejected {
+                code: LedgerErrorCode::InvalidFill
+            }
+        );
+        assert_eq!(rollback.engine_cursor(1, 7), None);
+        assert_eq!(rollback.order(100).unwrap().filled_volume, Fixed::ZERO);
+        assert_eq!(rollback.held(7, QUOTE), Fixed::from_units(1_000));
+        rollback.validate().unwrap();
     }
 
     #[test]

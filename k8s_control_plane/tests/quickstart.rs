@@ -518,19 +518,37 @@ fn quickstart_perp_supervisor_uses_slot_services() {
     let catalog = catalog();
     let objects = render_perp_ledger_service(&catalog, "quick-perp-ledger", None)
         .expect("render perp ledger");
-    let ingestor = objects
-        .iter()
-        .find(|object| {
+    assert!(
+        !objects.iter().any(|object| {
             object["kind"] == "Deployment"
                 && object["metadata"]["name"] == "quick-perp-ledger-ingestor"
+        }),
+        "the quickstart runs the shared router instead of a per-shard ingestor"
+    );
+    let text = include_str!("../deploy/quickstart/platform.yaml");
+    let router = serde_yaml::Deserializer::from_str(text)
+        .filter_map(|document| serde_yaml::Value::deserialize(document).ok())
+        .map(|yaml| serde_json::to_value(yaml).unwrap())
+        .find(|value| {
+            value["kind"] == "Deployment" && value["metadata"]["name"] == "quick-perp-router"
         })
-        .expect("perp ledger ingestor Deployment");
-    let args = ingestor["spec"]["template"]["spec"]["containers"][0]["args"]
+        .expect("quick-perp-router Deployment");
+    let args = router["spec"]["template"]["spec"]["containers"][0]["args"]
         .as_array()
         .unwrap()
         .iter()
         .map(|arg| arg.as_str().unwrap())
         .collect::<Vec<_>>();
+    for expected in [
+        "0=quick-perp-ledger.match-quickstart.svc.cluster.local:7200",
+        "1=quick-perp-ledger-1.match-quickstart.svc.cluster.local:7210",
+    ] {
+        assert!(
+            args.windows(2)
+                .any(|pair| pair[0] == "--cell" && pair[1] == expected),
+            "missing router cell {expected}: {args:?}"
+        );
+    }
     for expected in [
         "1=quick-perp-slot-0.match-quickstart.svc.cluster.local:21101=1=1",
         "3=quick-perp-slot-1.match-quickstart.svc.cluster.local:21102=3=3",

@@ -48,7 +48,8 @@ const SNAPSHOT_MAGIC: &[u8; 8] = b"MRLGSNAP";
 /// `order_id -> clientOrderId` mapping. v4/v5/v6/v7 bodies use their explicit
 /// canonical shapes because postcard has no field defaults; the migrations
 /// set the newer fields empty.
-const SNAPSHOT_VERSION: u32 = 8;
+const SNAPSHOT_VERSION: u32 = 9;
+const SNAPSHOT_VERSION_V8: u32 = 8;
 const SNAPSHOT_VERSION_V7: u32 = 7;
 const SNAPSHOT_VERSION_V6: u32 = 6;
 const SNAPSHOT_VERSION_V5: u32 = 5;
@@ -549,6 +550,7 @@ fn read_snapshot<C: RaftTypeConfig>(dir: &Path) -> io::Result<Option<SnapshotRec
             .expect("slice length checked"),
     );
     if version != SNAPSHOT_VERSION
+        && version != SNAPSHOT_VERSION_V8
         && version != SNAPSHOT_VERSION_V7
         && version != SNAPSHOT_VERSION_V6
         && version != SNAPSHOT_VERSION_V5
@@ -603,6 +605,8 @@ fn read_snapshot<C: RaftTypeConfig>(dir: &Path) -> io::Result<Option<SnapshotRec
             LedgerState::from_canonical(payload.state.into()),
         )
     } else {
+        // v8 and v9 share the CanonicalState shape; v9 adds the Clearing
+        // account owner and routed posting command without changing fields.
         let payload: SnapshotFile<C> = postcard::from_bytes(body)
             .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
         (payload.meta, LedgerState::from_canonical(payload.state))

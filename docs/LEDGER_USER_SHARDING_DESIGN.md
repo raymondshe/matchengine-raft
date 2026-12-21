@@ -2,7 +2,7 @@
 
 **Status:** revised design proposal, 2026-12-19, after the adversarial review in
 [`LEDGER_USER_SHARDING_DEBATE.md`](./LEDGER_USER_SHARDING_DEBATE.md) and the second review in §11.
-No implementation is landed. The review verdict is **directionally right, not sign-off ready**:
+No full implementation is landed. A static two-shard spot/perp slice (spot `ApplySpotPostings`/`AccountOwner::Clearing` with wire v7/snapshot v9, perp cross-cell postings, user-range API guards, spot/perp routers, BFF and bridge shard routing, and the quickstart two-shard deployment — live in `match-quickstart` with two shards each for spot and perp) is implemented; the replicated catalog, `ShardConfig`/`RouteStamp` fencing, migration protocol, router control group/journal, posting receipts and options sharding remain open. The review verdict is **directionally right, not sign-off ready**:
 this revision keeps the user-range/cell architecture, adds the **sharded but stateless,
 HPA-scaled order-system BFF** design (§3.6, §6.11, §6.12, §7), records the debate's P0/P1
 corrections inline and in §10, and incorporates the second-review enhancements E1–E14 in §11. The

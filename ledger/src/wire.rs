@@ -10,7 +10,7 @@ use matchengine_ledger_kit::wire::WireCodec;
 use crate::types::LedgerCommand;
 use crate::types::LedgerResponse;
 
-pub const WIRE_VERSION: u8 = 6;
+pub const WIRE_VERSION: u8 = 7;
 pub type WireError = matchengine_ledger_kit::wire::WireError;
 
 const CODEC: WireCodec<WIRE_VERSION> = WireCodec::new("ledger");

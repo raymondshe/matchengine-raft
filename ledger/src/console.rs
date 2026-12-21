@@ -930,6 +930,7 @@ fn owner_label(owner: AccountOwner) -> String {
         AccountOwner::External => "external".to_string(),
         AccountOwner::Suspense => "suspense".to_string(),
         AccountOwner::Fee => "fee".to_string(),
+        AccountOwner::Clearing => "clearing".to_string(),
     }
 }
 

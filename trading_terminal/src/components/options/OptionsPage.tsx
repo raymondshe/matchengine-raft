@@ -55,6 +55,7 @@ import {
   firstPositivePrice,
   nearestOptionRow,
   optionCloseSeed,
+  optionReduceOnlySeed,
   optionSeedPrice,
   optionSelectionBlocked,
   parseOptionDeepLink,
@@ -75,6 +76,7 @@ import {
   lifecycleBlockingNotice,
   optionExpiryBadgeLabel,
   optionStatusAllowsNewRisk,
+  optionStatusAllowsReduction,
   optionStatusLabel,
   resolveOptionLifecycle,
   resolvePositionOption,
@@ -844,6 +846,42 @@ export function OptionsPage({ targets, ready, catalogError = null, userId, debug
   const select = useCallback(
     (row: OptionChainRow, side: OptionSide, price?: string) => {
       if (!optionRowTradable(row)) {
+        // CloseOnly/ExpiryHalt rows still allow a reduce-only close. Seed the
+        // opposite side from the user's live position instead of clearing the
+        // ticket into a new-risk-blocked state.
+        const size = Number(
+          overview?.positions?.find(
+            (view) => view.position.contract === row.contract,
+          )?.position.size ?? "0",
+        );
+        const reduction =
+          optionStatusAllowsReduction(optionRowLifecycle(row))
+            ? optionReduceOnlySeed(
+                size,
+                side,
+                row.bid ?? "",
+                row.ask ?? "",
+                row.mark ?? "",
+                price,
+              )
+            : null;
+        if (reduction) {
+          const explicitPrice = firstPositivePrice(price);
+          setUserCleared(false);
+          setSelection({
+            contract: row.contract,
+            side: reduction.side,
+            price: reduction.price,
+          });
+          seedCounter.current += 1;
+          setSeed({
+            ...reduction,
+            nonce: seedCounter.current,
+            syncPrice: !explicitPrice,
+          });
+          revealTicket();
+          return;
+        }
         setUserCleared(false);
         setSelection({ contract: row.contract, side, price: "" });
         setSeed(null);
@@ -863,7 +901,7 @@ export function OptionsPage({ targets, ready, catalogError = null, userId, debug
       });
       revealTicket();
     },
-    [optionRowTradable, revealTicket],
+    [optionRowTradable, optionRowLifecycle, overview?.positions, revealTicket],
   );
 
   const openMargin = useCallback(

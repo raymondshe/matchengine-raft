@@ -231,6 +231,31 @@ export interface OptionCloseSeed {
 }
 
 /**
+ * Build a reduce-only seed for an explicit side when it reduces an open
+ * position. A close-only/expiry-halt chain click or position-row selection
+ * uses this instead of the new-risk seed so the ticket never opens blocked.
+ */
+export function optionReduceOnlySeed(
+  size: number,
+  side: OptionSide,
+  bid: string,
+  ask: string,
+  mark: string,
+  explicitPrice?: string,
+): OptionCloseSeed | null {
+  if (!Number.isFinite(size) || size === 0) return null;
+  const reducing = side === "Sell" ? size > 0 : size < 0;
+  if (!reducing) return null;
+  const preferred = side === "Sell" ? bid : ask;
+  return {
+    side,
+    price: firstPositivePrice(explicitPrice, preferred, mark),
+    volume: String(Math.abs(size)),
+    reduceOnly: true,
+  };
+}
+
+/**
  * Build the reduce-only Close ticket from a signed position size and the
  * contract's current bid/ask/mark.
  */
@@ -242,11 +267,5 @@ export function optionCloseSeed(
 ): OptionCloseSeed | null {
   if (!Number.isFinite(size) || size === 0) return null;
   const side: OptionSide = size > 0 ? "Sell" : "Buy";
-  const preferred = side === "Sell" ? bid : ask;
-  return {
-    side,
-    price: firstPositivePrice(preferred, mark),
-    volume: String(Math.abs(size)),
-    reduceOnly: true,
-  };
+  return optionReduceOnlySeed(size, side, bid, ask, mark);
 }

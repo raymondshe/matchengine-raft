@@ -6,7 +6,7 @@ import {
   notificationAccountLabel,
   type NotificationScope,
 } from "../lib/notifications";
-import { formatUtcDateTime } from "../lib/time";
+import { formatLocalDateTime } from "../lib/time";
 import { midDecimalStrings, subtractDecimalStrings } from "../lib/decimal";
 import { listedOptionTarget } from "../lib/optionLifecycle";
 import { displayForInfo, displayForTarget, formatSymbolPrice, mergeDisplay } from "../lib/symbolFormat";
@@ -349,7 +349,7 @@ export function Header({
                     </div>
                     <span>{item.message}</span>
                     <span className="muted small">
-                      user {item.userId} · {formatUtcDateTime(item.ts)}
+                      user {item.userId} · {formatLocalDateTime(item.ts)}
                     </span>
                   </div>
                 ))

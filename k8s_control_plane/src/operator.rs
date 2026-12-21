@@ -10303,6 +10303,8 @@ mod tests {
                 wal_fsync_ms: None,
                 resources: None,
                 paused: false,
+
+                user_ranges: Vec::new(),
             },
             status: Default::default(),
         };

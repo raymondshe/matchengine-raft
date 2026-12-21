@@ -18,10 +18,18 @@ import {
   type IChartApi,
   type IPriceLine,
   type ISeriesApi,
+  type TickMarkType,
+  type Time,
   type UTCTimestamp,
 } from "lightweight-charts";
 import { useMarketFeed } from "../hooks/useMarketFeed";
 import { chartPriceFormat, type ChartPriceFormat } from "../lib/chartPrice";
+import {
+  formatChartTick,
+  formatChartTime,
+  localChartShiftSeconds,
+  toChartTime,
+} from "../lib/time";
 
 interface Props {
   /** Engine SymbolConfig.price_tick (the order book's price increment). */
@@ -82,6 +90,9 @@ export function Chart({ priceTick = null, priceDecimals = null }: Props = {}) {
         vertLines: { color: "rgba(42, 46, 55, 0.6)" },
         horzLines: { color: "rgba(42, 46, 55, 0.6)" },
       },
+      localization: {
+        timeFormatter: (time: Time) => formatChartTime(time),
+      },
       rightPriceScale: { borderColor: "#2b3139" },
       timeScale: {
         borderColor: "#2b3139",
@@ -89,6 +100,8 @@ export function Chart({ priceTick = null, priceDecimals = null }: Props = {}) {
         secondsVisible: true,
         rightOffset: 6,
         barSpacing: 6,
+        tickMarkFormatter: (time: Time, tickMarkType: TickMarkType, locale: string) =>
+          formatChartTick(time, tickMarkType, locale),
       },
       crosshair: {
         mode: 0,
@@ -210,9 +223,10 @@ export function Chart({ priceTick = null, priceDecimals = null }: Props = {}) {
 
     const unsubscribe = subscribeBars(interval, (bars) => {
       if (!aliveRef.current || chartRef.current !== chart) return;
+      const shift = localChartShiftSeconds();
       candles.setData(
         bars.map((bar) => ({
-          time: bar.time as UTCTimestamp,
+          time: toChartTime(bar.time, shift) as UTCTimestamp,
           open: bar.open,
           high: bar.high,
           low: bar.low,
@@ -221,7 +235,7 @@ export function Chart({ priceTick = null, priceDecimals = null }: Props = {}) {
       );
       volume.setData(
         bars.map((bar) => ({
-          time: bar.time as UTCTimestamp,
+          time: toChartTime(bar.time, shift) as UTCTimestamp,
           value: bar.volume,
           color: bar.close >= bar.open ? "rgba(46, 189, 133, 0.45)" : "rgba(246, 70, 93, 0.45)",
         })),

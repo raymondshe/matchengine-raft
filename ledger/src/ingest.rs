@@ -18,6 +18,7 @@
 //! cursor older than the engine's retained window stops the worker without
 //! advancing the cursor. The page is retried; it is never silently skipped.
 
+use std::collections::BTreeMap;
 use std::fmt;
 use std::future::Future;
 use std::time::Duration;
@@ -55,8 +56,11 @@ use crate::types::EngineEventKind;
 use crate::types::FeeLeg;
 use crate::types::LedgerCommand;
 use crate::types::LedgerErrorCode;
+use crate::types::LedgerOutcome;
 use crate::types::LedgerResponse;
 use crate::types::OrderSide;
+use crate::types::PostingRole;
+use crate::types::SpotPosting;
 use crate::{LedgerRaft, LedgerStateMachine};
 
 /// One engine-event page source.
@@ -623,6 +627,491 @@ pub struct IngestReport {
     pub applied: u32,
     pub skipped: u32,
     pub cursor: Option<EventId>,
+}
+
+/// One spot shard the multi-shard router can post into.
+pub struct SpotRouterCell {
+    pub cell: u32,
+    pub ledger: LedgerClient,
+}
+
+#[derive(Debug, Clone, Copy, Default)]
+pub struct SpotRouterStats {
+    pub pages: u64,
+    pub events: u64,
+    pub applied: u64,
+    pub postings: u64,
+    pub cross_cell: u64,
+    pub skipped: u64,
+    pub failures: u64,
+    pub unbound_retries: u64,
+    pub halted: bool,
+}
+
+#[derive(Debug, Clone)]
+enum SpotRouterOp {
+    /// Same-shard fills keep the atomic two-sided settlement path.
+    Events(Vec<EngineEvent>),
+    /// One shard's side of a cross-shard fill or lifecycle event.
+    Postings(Vec<SpotPosting>),
+}
+
+fn push_spot_event(ops: &mut BTreeMap<u32, Vec<SpotRouterOp>>, cell: u32, event: EngineEvent) {
+    let list = ops.entry(cell).or_default();
+    if let Some(SpotRouterOp::Events(events)) = list.last_mut() {
+        events.push(event);
+    } else {
+        list.push(SpotRouterOp::Events(vec![event]));
+    }
+}
+
+fn push_spot_posting(ops: &mut BTreeMap<u32, Vec<SpotRouterOp>>, cell: u32, posting: SpotPosting) {
+    let list = ops.entry(cell).or_default();
+    if let Some(SpotRouterOp::Postings(postings)) = list.last_mut() {
+        postings.push(posting);
+    } else {
+        list.push(SpotRouterOp::Postings(vec![posting]));
+    }
+}
+
+fn spot_posting_for(
+    event: &EngineEvent,
+    order_sequence: u64,
+    fee: matchengine_raft::order_book::Fixed,
+    fee_leg: FeeLeg,
+    role: PostingRole,
+) -> SpotPosting {
+    SpotPosting {
+        event_id: event.event_id,
+        kind: event.kind,
+        order_sequence,
+        counterparty_sequence: event.counterparty_sequence,
+        previous_sequence: event.previous_sequence,
+        side: event.side,
+        price: event.price,
+        volume: event.volume,
+        notional: event.notional,
+        fee,
+        fee_leg,
+        role,
+    }
+}
+
+/// Spot sequence→shard router. Consumes each engine target stream once,
+/// resolves sequences through the shards' replicated order tables, keeps
+/// same-shard fills atomic, and splits cross-shard fills into one clearing
+/// posting per shard.
+pub struct SpotRouter<E: EngineEventSource> {
+    engine: E,
+    cells: Vec<SpotRouterCell>,
+    target: u64,
+    engine_id: u64,
+    page_limit: usize,
+    poll: Duration,
+    cursor: Option<EventId>,
+    bindings: std::collections::HashMap<u64, u32>,
+    stats: SpotRouterStats,
+    unbound_grace: Duration,
+    unbound_retry: Duration,
+}
+
+impl<E: EngineEventSource> SpotRouter<E> {
+    pub fn new(
+        engine: E,
+        cells: Vec<SpotRouterCell>,
+        target: u64,
+        engine_id: u64,
+        page_limit: usize,
+        poll: Duration,
+    ) -> Result<Self, IngestError> {
+        if cells.is_empty() {
+            return Err(IngestError::Ledger(
+                "spot router needs at least one shard".to_string(),
+            ));
+        }
+        let mut seen = std::collections::HashSet::new();
+        for cell in &cells {
+            if !seen.insert(cell.cell) {
+                return Err(IngestError::Ledger(format!(
+                    "duplicate spot router cell {}",
+                    cell.cell
+                )));
+            }
+        }
+        Ok(Self {
+            engine,
+            cells,
+            target,
+            engine_id,
+            page_limit: page_limit.clamp(1, 1000),
+            poll,
+            cursor: None,
+            bindings: std::collections::HashMap::new(),
+            stats: SpotRouterStats::default(),
+            unbound_grace: Duration::from_secs(5),
+            unbound_retry: Duration::from_millis(25),
+        })
+    }
+
+    pub fn with_unbound_grace(mut self, grace: Duration) -> Self {
+        self.unbound_grace = grace;
+        self
+    }
+
+    pub fn stats(&self) -> SpotRouterStats {
+        self.stats
+    }
+
+    pub fn cursor(&self) -> Option<EventId> {
+        self.cursor
+    }
+
+    /// Restores the router cursor. Existing shards keep their cursor; a newly
+    /// added shard without a cursor replays from the anchor cursor with empty
+    /// postings until it catches up.
+    pub async fn start(&mut self, start_at_tail: Option<EventId>) -> Result<(), IngestError> {
+        let mut cursors = Vec::with_capacity(self.cells.len());
+        for cell in &mut self.cells {
+            cursors.push(
+                cell.ledger
+                    .cursor(self.target, self.engine_id)
+                    .await
+                    .map_err(IngestError::from_client)?,
+            );
+        }
+        self.cursor = cursors.iter().flatten().min().copied();
+        if self.cursor.is_none() {
+            self.cursor = start_at_tail;
+        }
+        Ok(())
+    }
+
+    pub async fn run_until(&mut self, shutdown: impl Future<Output = ()>) {
+        tokio::pin!(shutdown);
+        loop {
+            tokio::select! {
+                _ = &mut shutdown => break,
+                _ = self.tick() => {}
+            }
+        }
+    }
+
+    async fn resolve_cell(&mut self, sequence: u64) -> Result<Option<u32>, IngestError> {
+        if let Some(cell) = self.bindings.get(&sequence).copied() {
+            return Ok(Some(cell));
+        }
+        for index in 0..self.cells.len() {
+            let cell = self.cells[index].cell;
+            let found = self.cells[index]
+                .ledger
+                .order_by_sequence_shared(self.target, sequence)
+                .await
+                .map_err(IngestError::from_client)?;
+            if found.is_some() {
+                self.bindings.insert(sequence, cell);
+                return Ok(Some(cell));
+            }
+        }
+        Ok(None)
+    }
+
+    async fn route_page(
+        &mut self,
+        events: &[EngineEvent],
+    ) -> Result<(BTreeMap<u32, Vec<SpotRouterOp>>, u64), u64> {
+        let mut ops: BTreeMap<u32, Vec<SpotRouterOp>> = BTreeMap::new();
+        let mut cross_cell = 0u64;
+        for event in events {
+            match event.kind {
+                EngineEventKind::Fill => {
+                    let taker = match self.resolve_cell(event.order_sequence).await {
+                        Ok(Some(cell)) => cell,
+                        Ok(None) => return Err(event.order_sequence),
+                        Err(_) => return Err(event.order_sequence),
+                    };
+                    let maker_sequence = match event.counterparty_sequence {
+                        Some(sequence) => sequence,
+                        None => return Err(event.order_sequence),
+                    };
+                    let maker = match self.resolve_cell(maker_sequence).await {
+                        Ok(Some(cell)) => cell,
+                        Ok(None) => return Err(maker_sequence),
+                        Err(_) => return Err(maker_sequence),
+                    };
+                    if taker == maker {
+                        push_spot_event(&mut ops, taker, *event);
+                    } else {
+                        cross_cell += 1;
+                        let taker_posting = spot_posting_for(
+                            event,
+                            event.order_sequence,
+                            event.taker_fee,
+                            event.taker_fee_leg,
+                            PostingRole::Taker,
+                        );
+                        let maker_posting = spot_posting_for(
+                            event,
+                            maker_sequence,
+                            event.maker_fee,
+                            event.maker_fee_leg,
+                            PostingRole::Maker,
+                        );
+                        push_spot_posting(&mut ops, taker, taker_posting);
+                        push_spot_posting(&mut ops, maker, maker_posting);
+                    }
+                }
+                EngineEventKind::Amended => {
+                    let previous = event.previous_sequence.unwrap_or(event.order_sequence);
+                    let sequence = if self.bindings.contains_key(&event.order_sequence) {
+                        event.order_sequence
+                    } else if self.bindings.contains_key(&previous) {
+                        previous
+                    } else {
+                        match self.resolve_cell(event.order_sequence).await {
+                            Ok(Some(_)) => event.order_sequence,
+                            Ok(None) => match self.resolve_cell(previous).await {
+                                Ok(Some(_)) => previous,
+                                Ok(None) => return Err(event.order_sequence),
+                                Err(_) => return Err(event.order_sequence),
+                            },
+                            Err(_) => return Err(event.order_sequence),
+                        }
+                    };
+                    let cell = match self.bindings.get(&sequence).copied() {
+                        Some(cell) => cell,
+                        None => return Err(event.order_sequence),
+                    };
+                    let mut posting = spot_posting_for(
+                        event,
+                        event.order_sequence,
+                        matchengine_raft::order_book::Fixed::ZERO,
+                        FeeLeg::Quote,
+                        PostingRole::Taker,
+                    );
+                    posting.previous_sequence = Some(previous);
+                    push_spot_posting(&mut ops, cell, posting);
+                }
+                _ => {
+                    let cell = match self.resolve_cell(event.order_sequence).await {
+                        Ok(Some(cell)) => cell,
+                        Ok(None) => return Err(event.order_sequence),
+                        Err(_) => return Err(event.order_sequence),
+                    };
+                    let posting = spot_posting_for(
+                        event,
+                        event.order_sequence,
+                        matchengine_raft::order_book::Fixed::ZERO,
+                        FeeLeg::Quote,
+                        PostingRole::Taker,
+                    );
+                    push_spot_posting(&mut ops, cell, posting);
+                }
+            }
+        }
+        Ok((ops, cross_cell))
+    }
+
+    async fn apply_cell_page(
+        &mut self,
+        index: usize,
+        ops: Vec<SpotRouterOp>,
+        page_cursor: EventId,
+    ) -> Result<u64, IngestError> {
+        let mut posted = 0u64;
+        for op in ops {
+            let command = match op {
+                SpotRouterOp::Events(events) => LedgerCommand::ApplyEngineEvents {
+                    target: self.target,
+                    engine_id: self.engine_id,
+                    events,
+                },
+                SpotRouterOp::Postings(postings) => {
+                    posted += postings.len() as u64;
+                    let cursor = postings
+                        .last()
+                        .map_or(page_cursor, |posting| posting.event_id);
+                    LedgerCommand::ApplySpotPostings {
+                        target: self.target,
+                        engine_id: self.engine_id,
+                        cursor,
+                        postings,
+                    }
+                }
+            };
+            let response = self.cells[index]
+                .ledger
+                .submit(&command)
+                .await
+                .map_err(IngestError::from_client)?;
+            check_spot_response(response)?;
+        }
+        // Advance the shard cursor to the page boundary after every local op
+        // in the page has applied. This keeps an uninvolved shard aligned
+        // without a mandatory empty cursor write for every page.
+        let response = self.cells[index]
+            .ledger
+            .submit(&LedgerCommand::ApplySpotPostings {
+                target: self.target,
+                engine_id: self.engine_id,
+                cursor: page_cursor,
+                postings: Vec::new(),
+            })
+            .await
+            .map_err(IngestError::from_client)?;
+        check_spot_response(response)?;
+        Ok(posted)
+    }
+
+    pub async fn tick(&mut self) {
+        if self.stats.halted {
+            sleep(self.poll).await;
+            return;
+        }
+        let page = match self
+            .engine
+            .page(
+                self.cursor,
+                self.page_limit,
+                self.poll.as_millis().min(1000) as u64,
+            )
+            .await
+        {
+            Ok(page) => page,
+            Err(error) => {
+                self.stats.failures = self.stats.failures.saturating_add(1);
+                warn!(%error, target = self.target, "spot router could not read events");
+                sleep(self.poll).await;
+                return;
+            }
+        };
+        if page.events.is_empty() {
+            if self.cursor.is_none() {
+                self.cursor = page.last_event_id;
+            }
+            return;
+        }
+        if let (Some(cursor), Some(oldest)) = (self.cursor, page.oldest_event_id)
+            && oldest > cursor
+        {
+            self.close_only(&format!(
+                "router cursor {cursor:?} is older than the retained event window starting at {oldest:?}"
+            ))
+            .await;
+            return;
+        }
+        self.stats.pages = self.stats.pages.saturating_add(1);
+        self.stats.events = self.stats.events.saturating_add(page.events.len() as u64);
+        let Some(page_cursor) = page.next_after.or(page.last_event_id).or(self.cursor) else {
+            return;
+        };
+        let mut events = Vec::with_capacity(page.events.len());
+        for event in &page.events {
+            match engine_event_from_match(event) {
+                Ok(event) => events.push(event),
+                Err(error) => {
+                    self.stats.failures = self.stats.failures.saturating_add(1);
+                    self.close_only(&error.to_string()).await;
+                    return;
+                }
+            }
+        }
+        let mut grace = self.unbound_grace;
+        loop {
+            let routed = match self.route_page(&events).await {
+                Ok(routed) => routed,
+                Err(sequence) if !grace.is_zero() => {
+                    self.stats.unbound_retries = self.stats.unbound_retries.saturating_add(1);
+                    sleep(self.unbound_retry).await;
+                    grace = grace.saturating_sub(self.unbound_retry);
+                    if grace.is_zero() {
+                        self.close_only(&format!(
+                            "router could not resolve engine sequence {sequence} within the grace window"
+                        ))
+                        .await;
+                        return;
+                    }
+                    continue;
+                }
+                Err(sequence) => {
+                    self.close_only(&format!(
+                        "router could not resolve engine sequence {sequence}"
+                    ))
+                    .await;
+                    return;
+                }
+            };
+            let (ops, cross_cell) = routed;
+            let mut page_ok = true;
+            for index in 0..self.cells.len() {
+                let cell = self.cells[index].cell;
+                let cell_ops = ops.get(&cell).cloned().unwrap_or_default();
+                match self.apply_cell_page(index, cell_ops, page_cursor).await {
+                    Ok(posted) => {
+                        self.stats.postings = self.stats.postings.saturating_add(posted);
+                    }
+                    Err(IngestError::Rejected(LedgerErrorCode::UnknownSequence))
+                        if !grace.is_zero() =>
+                    {
+                        self.bindings.clear();
+                        self.stats.unbound_retries = self.stats.unbound_retries.saturating_add(1);
+                        sleep(self.unbound_retry).await;
+                        grace = grace.saturating_sub(self.unbound_retry);
+                        page_ok = false;
+                        break;
+                    }
+                    Err(error) => {
+                        self.stats.failures = self.stats.failures.saturating_add(1);
+                        warn!(cell, %error, target = self.target, "spot router shard apply failed");
+                        sleep(self.poll).await;
+                        return;
+                    }
+                }
+            }
+            if !page_ok {
+                if grace.is_zero() {
+                    self.close_only(&format!(
+                        "router shard rejected page {page_cursor:?} with unknown sequence"
+                    ))
+                    .await;
+                    return;
+                }
+                continue;
+            }
+            self.stats.cross_cell = self.stats.cross_cell.saturating_add(cross_cell);
+            self.stats.applied = self.stats.applied.saturating_add(events.len() as u64);
+            self.cursor = Some(page_cursor);
+            return;
+        }
+    }
+
+    async fn close_only(&mut self, reason: &str) {
+        self.stats.halted = true;
+        self.stats.failures = self.stats.failures.saturating_add(1);
+        warn!(
+            target = self.target,
+            reason, "spot router moved target close-only"
+        );
+        for cell in &mut self.cells {
+            let _ = cell
+                .ledger
+                .submit(&LedgerCommand::SetTargetStatus {
+                    target: self.target,
+                    close_only: true,
+                    reason: reason.to_string(),
+                })
+                .await;
+        }
+    }
+}
+
+fn check_spot_response(response: LedgerResponse) -> Result<(), IngestError> {
+    match response.outcome {
+        LedgerOutcome::Ingested { .. } | LedgerOutcome::PostingsIngested { .. } => Ok(()),
+        LedgerOutcome::Rejected { code } => Err(IngestError::Rejected(code)),
+        other => Err(IngestError::Ledger(format!(
+            "unexpected spot router response: {other:?}"
+        ))),
+    }
 }
 
 pub struct Ingestor<S, L> {

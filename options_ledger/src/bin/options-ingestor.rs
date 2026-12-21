@@ -54,6 +54,10 @@ struct Opt {
     /// Idle wait per page in milliseconds (0..=1000).
     #[arg(long, default_value_t = 250)]
     poll_ms: u64,
+    /// Retry window for an engine page that references an unbound order
+    /// sequence before the target is moved close-only (0..=60000).
+    #[arg(long, default_value_t = 30_000)]
+    unknown_sequence_grace_ms: u64,
     /// Maximum target loops polled concurrently in multi-target mode.
     #[arg(long, default_value_t = 256)]
     max_inflight: usize,
@@ -95,6 +99,7 @@ async fn build_ingestor(
     entry: &OptionTargetEntry,
     page_limit: usize,
     poll: Duration,
+    unknown_sequence_grace: Duration,
     at_tail_if_empty: bool,
 ) -> anyhow::Result<OptionIngestor> {
     matchengine_options_ledger::ingest::verify_contract(ledger, entry.contract, entry.target)
@@ -113,7 +118,8 @@ async fn build_ingestor(
         entry.engine_id,
         page_limit,
         poll,
-    );
+    )
+    .with_unknown_sequence_grace(unknown_sequence_grace);
     ingestor
         .start(at_tail_if_empty)
         .await
@@ -132,6 +138,10 @@ async fn main() -> anyhow::Result<()> {
         "--page-limit must be 1..=1000"
     );
     anyhow::ensure!(opt.poll_ms <= 1000, "--poll-ms must be 0..=1000");
+    anyhow::ensure!(
+        opt.unknown_sequence_grace_ms <= 60_000,
+        "--unknown-sequence-grace-ms must be 0..=60000"
+    );
     anyhow::ensure!(opt.max_inflight > 0, "--max-inflight must be positive");
     let ledger = OptionLedgerClient::connect_lazy_uri(&opt.ledger_addr)
         .context("build option ledger client")?;
@@ -146,8 +156,18 @@ async fn main() -> anyhow::Result<()> {
         let mut pending: std::collections::BTreeMap<TargetId, OptionTargetEntry> =
             std::collections::BTreeMap::new();
         let poll = Duration::from_millis(opt.poll_ms);
+        let unknown_sequence_grace = Duration::from_millis(opt.unknown_sequence_grace_ms);
         for entry in &file.targets {
-            match build_ingestor(&ledger, entry, opt.page_limit, poll, !opt.start_at_oldest).await {
+            match build_ingestor(
+                &ledger,
+                entry,
+                opt.page_limit,
+                poll,
+                unknown_sequence_grace,
+                !opt.start_at_oldest,
+            )
+            .await
+            {
                 Ok(ingestor) => {
                     current.insert(
                         entry.target,
@@ -272,6 +292,7 @@ async fn main() -> anyhow::Result<()> {
                             &entry,
                             opt.page_limit,
                             poll,
+                            unknown_sequence_grace,
                             !opt.start_at_oldest,
                         )
                         .await
@@ -329,7 +350,8 @@ async fn main() -> anyhow::Result<()> {
                 *engine_id,
                 opt.page_limit,
                 Duration::from_millis(opt.poll_ms),
-            );
+            )
+            .with_unknown_sequence_grace(Duration::from_millis(opt.unknown_sequence_grace_ms));
             ingestor
                 .start(!opt.start_at_oldest)
                 .await
@@ -379,7 +401,8 @@ async fn main() -> anyhow::Result<()> {
         engine_id,
         opt.page_limit,
         Duration::from_millis(opt.poll_ms),
-    );
+    )
+    .with_unknown_sequence_grace(Duration::from_millis(opt.unknown_sequence_grace_ms));
     ingestor
         .start(!opt.start_at_oldest)
         .await

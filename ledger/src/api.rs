@@ -95,6 +95,90 @@ pub(crate) static AWAIT_PENDING_TIMEOUTS: AtomicU64 = AtomicU64::new(0);
 /// Applied-sequence wakeups observed while waiting.
 pub(crate) static AWAIT_PENDING_WAKEUPS: AtomicU64 = AtomicU64::new(0);
 
+/// Half-open user-ID ranges owned by one ledger shard. An empty set keeps the
+/// legacy single-shard behavior (every user is accepted).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct UserRangeSet {
+    ranges: Vec<(u64, Option<u64>)>,
+}
+
+impl UserRangeSet {
+    pub fn new(ranges: Vec<(u64, Option<u64>)>) -> Self {
+        Self { ranges }
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.ranges.is_empty()
+    }
+
+    /// Parses `from:to` where `to` is exclusive; an empty/`max` upper bound is
+    /// unbounded (includes `u64::MAX`).
+    pub fn parse(spec: &str) -> Result<(u64, Option<u64>), String> {
+        let (from, to) = spec
+            .split_once(':')
+            .ok_or_else(|| format!("user range {spec:?} must be from:to"))?;
+        let from = from
+            .trim()
+            .parse::<u64>()
+            .map_err(|error| format!("invalid range start in {spec:?}: {error}"))?;
+        let to = to.trim();
+        let to = if to.is_empty() || to.eq_ignore_ascii_case("max") || to == "*" {
+            None
+        } else {
+            Some(
+                to.parse::<u64>()
+                    .map_err(|error| format!("invalid range end in {spec:?}: {error}"))?,
+            )
+        };
+        if to.is_some_and(|end| end <= from) {
+            return Err(format!("user range {spec:?} is empty or reversed"));
+        }
+        Ok((from, to))
+    }
+
+    pub fn contains(&self, user: u64) -> bool {
+        self.ranges.is_empty()
+            || self
+                .ranges
+                .iter()
+                .any(|(from, to)| user >= *from && to.is_none_or(|end| user < end))
+    }
+
+    fn check_user(&self, user: u64) -> Result<(), Status> {
+        if self.contains(user) {
+            Ok(())
+        } else {
+            Err(Status::failed_precondition(format!(
+                "wrong_shard: user {user} is not owned by this ledger shard"
+            )))
+        }
+    }
+
+    fn check_command(&self, command: &LedgerCommand) -> Result<(), Status> {
+        if self.is_empty() {
+            return Ok(());
+        }
+        match command {
+            LedgerCommand::PlaceIntent { user, .. }
+            | LedgerCommand::PlaceIntentWithClientOrderId { user, .. }
+            | LedgerCommand::Deposit { user, .. }
+            | LedgerCommand::Withdraw { user, .. }
+            | LedgerCommand::Reserve { user, .. } => self.check_user(*user),
+            LedgerCommand::Transfer { from, to, .. } => {
+                self.check_user(*from)?;
+                self.check_user(*to)
+            }
+            LedgerCommand::Batch { commands } => {
+                for command in commands {
+                    self.check_command(command)?;
+                }
+                Ok(())
+            }
+            _ => Ok(()),
+        }
+    }
+}
+
 #[derive(Clone)]
 pub struct LedgerApiService {
     raft: LedgerRaft,
@@ -111,6 +195,7 @@ pub struct LedgerApiService {
     /// node; a follower's batch fails with a leader redirect like any other
     /// `client_write`.
     batcher: SubmitBatcher,
+    user_ranges: UserRangeSet,
 }
 
 impl LedgerApiService {
@@ -121,12 +206,31 @@ impl LedgerApiService {
         api_port_offset: u16,
         batcher: SubmitBatcher,
     ) -> Self {
+        Self::with_user_ranges(
+            raft,
+            state_machine,
+            api_port,
+            api_port_offset,
+            batcher,
+            UserRangeSet::default(),
+        )
+    }
+
+    pub fn with_user_ranges(
+        raft: LedgerRaft,
+        state_machine: LedgerStateMachine,
+        api_port: u16,
+        api_port_offset: u16,
+        batcher: SubmitBatcher,
+        user_ranges: UserRangeSet,
+    ) -> Self {
         Self {
             raft,
             state_machine,
             api_port,
             api_port_offset,
             batcher,
+            user_ranges,
         }
     }
 
@@ -199,6 +303,7 @@ impl LedgerApi for LedgerApiService {
     ) -> Result<Response<SubmitResponse>, Status> {
         let command = decode_command(request.get_ref().command.as_ref())
             .map_err(|error| Status::invalid_argument(error.to_string()))?;
+        self.user_ranges.check_command(&command)?;
 
         let response = self.batcher.submit(command).await?;
         let mut buffer = Vec::with_capacity(64);
@@ -235,6 +340,7 @@ impl LedgerApi for LedgerApiService {
                     "nested Batch commands are not accepted; send their commands directly",
                 ));
             }
+            self.user_ranges.check_command(&command)?;
             weight = weight.saturating_add(crate::submit::command_weight(&command));
             commands.push(command);
         }
@@ -644,11 +750,36 @@ pub async fn spawn_at(
     addr: SocketAddr,
     api_port_offset: u16,
 ) -> io::Result<ApiHandle> {
+    spawn_at_with_user_ranges(
+        raft,
+        state_machine,
+        addr,
+        api_port_offset,
+        UserRangeSet::default(),
+    )
+    .await
+}
+
+/// Serves `LedgerApi` with a configured user-ID ownership filter.
+pub async fn spawn_at_with_user_ranges(
+    raft: LedgerRaft,
+    state_machine: LedgerStateMachine,
+    addr: SocketAddr,
+    api_port_offset: u16,
+    user_ranges: UserRangeSet,
+) -> io::Result<ApiHandle> {
     let listener = TcpListener::bind(addr).await?;
     let addr = listener.local_addr()?;
     let (shutdown_tx, shutdown_rx) = oneshot::channel();
     let batcher = SubmitBatcher::spawn(raft.clone(), addr.port(), api_port_offset);
-    let service = LedgerApiService::new(raft, state_machine, addr.port(), api_port_offset, batcher);
+    let service = LedgerApiService::with_user_ranges(
+        raft,
+        state_machine,
+        addr.port(),
+        api_port_offset,
+        batcher,
+        user_ranges,
+    );
 
     let join = tokio::spawn(async move {
         Server::builder()
@@ -691,7 +822,47 @@ pub fn decode_cursor(
 
 #[cfg(test)]
 mod tests {
+    use super::UserRangeSet;
     use super::api_addr_from_raft;
+    use crate::types::LedgerCommand;
+    use matchengine_raft::order_book::Fixed;
+
+    #[test]
+    fn user_ranges_accept_owned_users_and_reject_wrong_shard_writes() {
+        let ranges = UserRangeSet::new(vec![
+            UserRangeSet::parse("0:1000").unwrap(),
+            UserRangeSet::parse("4294967295:4294967296").unwrap(),
+            UserRangeSet::parse("18446744073709551615:").unwrap(),
+        ]);
+        assert!(ranges.contains(0));
+        assert!(ranges.contains(999));
+        assert!(!ranges.contains(1000));
+        assert!(ranges.contains(4_294_967_295));
+        assert!(ranges.contains(u64::MAX));
+        let allowed = LedgerCommand::Deposit {
+            user: 999,
+            asset: 1,
+            amount: Fixed::from_units(1),
+            external_ref: 1,
+        };
+        assert!(ranges.check_command(&allowed).is_ok());
+        let rejected = LedgerCommand::Deposit {
+            user: 1000,
+            asset: 1,
+            amount: Fixed::from_units(1),
+            external_ref: 2,
+        };
+        assert!(ranges.check_command(&rejected).is_err());
+        let transfer = LedgerCommand::Transfer {
+            from: 1,
+            to: 1000,
+            asset: 1,
+            amount: Fixed::from_units(1),
+        };
+        assert!(ranges.check_command(&transfer).is_err());
+        assert!(UserRangeSet::parse("10:10").is_err());
+        assert!(UserRangeSet::parse("1000:1000").is_err());
+    }
 
     #[test]
     fn redirect_uses_the_raft_port_offset() {

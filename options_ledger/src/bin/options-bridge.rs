@@ -9,7 +9,7 @@ use anyhow::Context;
 use anyhow::Result;
 use clap::Parser;
 use clap::Subcommand;
-use matchengine_ledger::client::LedgerClient;
+use matchengine_ledger::bridge::RoutedLedgerClient;
 use matchengine_ledger_kit::bridge_cli;
 use matchengine_ledger_kit::bridge_cli::BridgeRunConfig;
 use matchengine_options_ledger::client::OptionLedgerClient;
@@ -22,9 +22,15 @@ struct Opt {
     /// Option ledger API address (`host:port` or an `http://` URI).
     #[arg(long, default_value = "127.0.0.1:7200", global = true)]
     options_addr: String,
-    /// Spot ledger API address (`host:port` or an `http://` URI).
+    /// Spot ledger API address (`host:port` or an `http://` URI). Used when
+    /// `--spot-route` is omitted.
     #[arg(long, default_value = "127.0.0.1:7000", global = true)]
     spot_addr: String,
+    /// Repeatable routed spot shard mapping `from:to=addr` (half-open user
+    /// range; omit `to` or use `max` for unbounded). When present, replaces
+    /// `--spot-addr` for user and escrow routing.
+    #[arg(long = "spot-route", global = true)]
+    spot_routes: Vec<String>,
     /// Reserved spot user id that holds the option escrow balance.
     #[arg(long, default_value_t = u64::MAX, global = true)]
     escrow_user: u64,
@@ -92,9 +98,14 @@ async fn main() -> Result<()> {
     let _ = tracing_subscriber::fmt().with_env_filter(filter).try_init();
     let opt = Opt::parse();
     let asset = bridge_cli::parse_asset(&opt.asset, asset_id);
+    let spot_addr = if opt.spot_routes.is_empty() {
+        opt.spot_addr.clone()
+    } else {
+        opt.spot_routes.join(";")
+    };
     let config = BridgeRunConfig {
         product_addr: opt.options_addr.clone(),
-        spot_addr: opt.spot_addr.clone(),
+        spot_addr,
         escrow_user: opt.escrow_user,
         asset,
         poll_ms: opt.poll_ms,
@@ -104,10 +115,10 @@ async fn main() -> Result<()> {
     };
     match &opt.command {
         Command::Run => {
-            bridge_cli::run_bridge::<OptionLedgerClient, LedgerClient>(&config).await?;
+            bridge_cli::run_bridge::<OptionLedgerClient, RoutedLedgerClient>(&config).await?;
         }
         Command::Reconcile => {
-            bridge_cli::reconcile_bridge::<OptionLedgerClient, LedgerClient>(&config).await?;
+            bridge_cli::reconcile_bridge::<OptionLedgerClient, RoutedLedgerClient>(&config).await?;
         }
         Command::Deposit {
             transfer_id,

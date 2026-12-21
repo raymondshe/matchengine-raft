@@ -2581,6 +2581,8 @@ mod tests {
                     console_host: String::new(),
                     resources: None,
                     paused: false,
+
+                    user_ranges: Vec::new(),
                 },
                 status: Default::default(),
             },
@@ -2615,6 +2617,10 @@ mod tests {
                     workers: Default::default(),
                     resources: None,
                     paused: false,
+
+                    shard_id: 0,
+                    user_ranges: Vec::new(),
+                    spot_routes: Vec::new(),
                 },
                 status: Default::default(),
             },
@@ -2649,6 +2655,8 @@ mod tests {
                     workers: Default::default(),
                     resources: None,
                     paused: false,
+
+                    spot_routes: Vec::new(),
                 },
                 status: Default::default(),
             },

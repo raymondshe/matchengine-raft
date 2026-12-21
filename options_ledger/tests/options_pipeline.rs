@@ -696,6 +696,24 @@ async fn dispatcher_and_ingestor_turn_fills_into_positions_then_settle() {
     stale.tick().await;
     let target: serde_json::Value = option.read_json("target:1").await.unwrap();
     assert_eq!(target["close_only"], true, "{target}");
+    assert!(stale.stats().halted);
+
+    // Operator reopen clears the gate; the halted ingestor resumes without a
+    // worker restart and replays from the replicated cursor.
+    let reopen = OptionLedgerClient::connect_lazy_uri(&options_api.addr.to_string()).unwrap();
+    reopen
+        .set_target_status(TARGET, false, "test reopen")
+        .await
+        .unwrap();
+    let cursor = reopen.cursor(TARGET, ENGINE_ID).await.unwrap();
+    stale.set_cursor(cursor);
+    stale.tick().await;
+    assert!(
+        !stale.stats().halted,
+        "ingestor must resume after open-target"
+    );
+    let target: serde_json::Value = option.read_json("target:1").await.unwrap();
+    assert_eq!(target["close_only"], false, "{target}");
 
     let _ = ingest_tx.send(());
     let _ = ingest_task.await;

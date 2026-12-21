@@ -761,30 +761,33 @@ fn route_page(
                 // the engine amend. Prefer that new binding: the old sequence is
                 // removed from `sequence_orders` by the same bind, so routing the
                 // amendment through the old sequence would be rejected as
-                // unknown. Before the bind lands, fall back to the old sequence
-                // and retry within the grace window.
-                let sequence = if bindings.contains_key(&event.order_sequence) {
-                    event.order_sequence
+                // unknown. Before the bind lands, route through the old
+                // binding, but keep both sequences on the posting so the cell
+                // can still record the new binding when it applies the amend.
+                let cell = if let Some(binding) = bindings.get(&event.order_sequence) {
+                    binding.cell
                 } else if let Some(previous) = event
                     .previous_sequence
-                    .filter(|sequence| bindings.contains_key(sequence))
+                    .and_then(|sequence| bindings.get(&sequence))
                 {
-                    previous
+                    previous.cell
                 } else {
                     return Err(event.order_sequence);
                 };
-                let cell = bindings
-                    .get(&sequence)
-                    .map(|binding| binding.cell)
-                    .ok_or(sequence)?;
-                let mut posting = posting_for(
+                let posting = posting_for(
                     event,
-                    sequence,
+                    event.order_sequence,
                     matchengine_raft::order_book::Fixed::ZERO,
                     PostingRole::Taker,
                 );
-                posting.previous_sequence = Some(sequence);
                 push_posting(&mut ops, cell, posting);
+            }
+            PerpEventKind::Rejected if !bindings.contains_key(&event.order_sequence) => {
+                // Unbound rejections (an order refused at intake, or a refused
+                // cancel/amend whose request sequence was never bound) have no
+                // ledger state to update. The single-cell path tolerates them;
+                // a multi-cell router must not stall or close the target on a
+                // binding that will never appear.
             }
             _ => {
                 let cell = bindings
@@ -966,15 +969,9 @@ impl PerpRouter {
         // A crash can leave one cell one page ahead of the others because the
         // router applies cells sequentially. Resume from the minimum cursor
         // and skip pages a cell already applied; its cursor only advances after
-        // a fully successful local apply, so skipping is safe. A cell with no
-        // cursor while another has one is a new-cell migration, which needs an
-        // explicit backfill instead of silent tail-following.
-        if cursors.iter().any(Option::is_none) && cursors.iter().any(Option::is_some) {
-            return Err(IngestError::Config(format!(
-                "router cells have mixed empty/applied cursors for target {}: {:?}",
-                self.target, cursors
-            )));
-        }
+        // a fully successful local apply, so skipping is safe. A newly added
+        // shard with no cursor replays from the anchor cursor with empty
+        // postings until it catches up.
         self.cell_cursors = cursors;
         self.cursor = self.cell_cursors.iter().flatten().min().copied();
         if self.cursor.is_none() && at_tail_if_empty {
@@ -1652,7 +1649,7 @@ mod tests {
         match &ops[&10][0] {
             RouterOp::Postings(postings) => {
                 assert_eq!(postings[0].order_sequence, 2);
-                assert_eq!(postings[0].previous_sequence, Some(2));
+                assert_eq!(postings[0].previous_sequence, Some(1));
             }
             other => panic!("expected amend posting, got {other:?}"),
         }
@@ -1665,7 +1662,10 @@ mod tests {
         amended.previous_sequence = Some(1);
         let ops = route_page(&[amended], &bindings).unwrap();
         match &ops[&10][0] {
-            RouterOp::Postings(postings) => assert_eq!(postings[0].order_sequence, 1),
+            RouterOp::Postings(postings) => {
+                assert_eq!(postings[0].order_sequence, 2);
+                assert_eq!(postings[0].previous_sequence, Some(1));
+            }
             other => panic!("expected amend posting, got {other:?}"),
         }
     }
@@ -1679,6 +1679,30 @@ mod tests {
         )
         .unwrap_err();
         assert_eq!(error, 2);
+    }
+
+    #[test]
+    fn unbound_rejection_is_skipped() {
+        // An order rejected at intake never receives a dispatcher binding. The
+        // multi-cell router must skip it like the single-cell ingestor instead
+        // of closing the target after the grace window.
+        let bindings = HashMap::from([(1, binding(1, 10))]);
+        let ops = route_page(
+            &[
+                event(PerpEventKind::Rejected, 2, None, PerpSide::Buy, 0, 0),
+                event(PerpEventKind::Cancelled, 1, None, PerpSide::Buy, 0, 0),
+            ],
+            &bindings,
+        )
+        .unwrap();
+        assert_eq!(ops.len(), 1);
+        match &ops[&10][0] {
+            RouterOp::Postings(postings) => {
+                assert_eq!(postings.len(), 1);
+                assert_eq!(postings[0].kind, PerpEventKind::Cancelled);
+            }
+            other => panic!("expected lifecycle posting, got {other:?}"),
+        }
     }
 
     #[test]

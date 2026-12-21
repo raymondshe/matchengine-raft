@@ -2804,7 +2804,9 @@ struct OrderSystemTargetResolved {
     engine_members: Vec<(u64, String)>,
     ledger_addr: Option<String>,
     ledger_target: Option<u64>,
+    ledger_shards: Vec<crate::model::OrderSystemLedgerShard>,
     perp_ledger_addr: Option<String>,
+    perp_ledger_shards: Vec<crate::model::OrderSystemLedgerShard>,
     perp_instrument: Option<u32>,
     perp_target: Option<u64>,
     perp_mark_addr: Option<String>,
@@ -2882,6 +2884,17 @@ fn order_system_meta_labels(
     labels
 }
 
+fn order_system_shard_value(shard: &crate::model::OrderSystemLedgerShard) -> Value {
+    let mut entry = json!({
+        "addr": shard.addr,
+        "fromUser": shard.from_user,
+    });
+    if let Some(to) = shard.to_user {
+        entry["toUser"] = json!(to);
+    }
+    entry
+}
+
 fn order_system_target_value(target: &OrderSystemTargetResolved) -> Value {
     let mut entry = json!({
         "id": target.id,
@@ -2901,8 +2914,26 @@ fn order_system_target_value(target: &OrderSystemTargetResolved) -> Value {
     if let Some(id) = target.ledger_target {
         entry["ledgerTarget"] = json!(id);
     }
+    if !target.ledger_shards.is_empty() {
+        entry["ledgerShards"] = Value::Array(
+            target
+                .ledger_shards
+                .iter()
+                .map(order_system_shard_value)
+                .collect(),
+        );
+    }
     if let Some(addr) = &target.perp_ledger_addr {
         entry["perpLedgerAddr"] = json!(addr);
+    }
+    if !target.perp_ledger_shards.is_empty() {
+        entry["perpLedgerShards"] = Value::Array(
+            target
+                .perp_ledger_shards
+                .iter()
+                .map(order_system_shard_value)
+                .collect(),
+        );
     }
     if let Some(id) = target.perp_instrument {
         entry["perpInstrument"] = json!(id);
@@ -3198,7 +3229,9 @@ fn order_system_options_targets(
                 engine_members,
                 ledger_addr: None,
                 ledger_target: None,
+                ledger_shards: Vec::new(),
                 perp_ledger_addr: None,
+                perp_ledger_shards: Vec::new(),
                 perp_instrument: None,
                 perp_target: None,
                 perp_mark_addr: None,
@@ -3865,6 +3898,32 @@ pub fn render_order_system_with_live(
                 ),
             ));
         }
+        if !target.ledger_shards.is_empty() && target.product != OrderSystemProduct::Spot {
+            return Err(market_data_error(
+                "order_system_ledger",
+                name,
+                format!(
+                    "target {} uses spot ledgerShards with a non-spot product",
+                    target.symbol
+                ),
+            ));
+        }
+        for shard in &target.ledger_shards {
+            if shard.addr.trim().is_empty() {
+                return Err(market_data_error(
+                    "order_system_ledger",
+                    name,
+                    format!("target {} has an empty ledgerShards addr", target.symbol),
+                ));
+            }
+            if shard.to_user.is_some_and(|to| to <= shard.from_user) {
+                return Err(market_data_error(
+                    "order_system_ledger",
+                    name,
+                    format!("target {} has an empty ledgerShards range", target.symbol),
+                ));
+            }
+        }
         if target.perp_ledger_addr.is_some() && target.product != OrderSystemProduct::Perpetual {
             return Err(market_data_error(
                 "order_system_ledger",
@@ -3874,6 +3933,39 @@ pub fn render_order_system_with_live(
                     target.symbol
                 ),
             ));
+        }
+        if !target.perp_ledger_shards.is_empty() && target.product != OrderSystemProduct::Perpetual
+        {
+            return Err(market_data_error(
+                "order_system_ledger",
+                name,
+                format!(
+                    "target {} uses perpLedgerShards with a non-perpetual product",
+                    target.symbol
+                ),
+            ));
+        }
+        for shard in &target.perp_ledger_shards {
+            if shard.addr.trim().is_empty() {
+                return Err(market_data_error(
+                    "order_system_ledger",
+                    name,
+                    format!(
+                        "target {} has an empty perpLedgerShards addr",
+                        target.symbol
+                    ),
+                ));
+            }
+            if shard.to_user.is_some_and(|to| to <= shard.from_user) {
+                return Err(market_data_error(
+                    "order_system_ledger",
+                    name,
+                    format!(
+                        "target {} has an empty perpLedgerShards range",
+                        target.symbol
+                    ),
+                ));
+            }
         }
         let perp_ledger_addr = target
             .perp_ledger_addr
@@ -4088,7 +4180,9 @@ pub fn render_order_system_with_live(
             engine_members,
             ledger_addr: target.ledger_addr.clone(),
             ledger_target: target.ledger_target,
+            ledger_shards: target.ledger_shards.clone(),
             perp_ledger_addr,
+            perp_ledger_shards: target.perp_ledger_shards.clone(),
             perp_instrument,
             perp_target,
             perp_mark_addr,
@@ -4188,6 +4282,85 @@ struct LedgerCtx<'a> {
     service: &'a LedgerService,
     cell: &'a Cell,
     namespace: String,
+}
+
+/// A spot-ledger shard resolved from `spec.spotRoutes` for a risk-ledger
+/// bridge worker.
+#[derive(Debug, Clone)]
+struct ResolvedSpotRoute {
+    from_user: u64,
+    to_user: Option<u64>,
+    addr: String,
+}
+
+impl ResolvedSpotRoute {
+    fn spec(&self) -> String {
+        format!(
+            "{}:{}={}",
+            self.from_user,
+            self.to_user.map(|to| to.to_string()).unwrap_or_default(),
+            self.addr
+        )
+    }
+}
+
+fn resolve_spot_routes(
+    catalog: &Catalog,
+    namespace: &str,
+    routes: &[crate::model::SpotLedgerRoute],
+    code: &str,
+    name: &str,
+) -> Result<Vec<ResolvedSpotRoute>, ApiError> {
+    let mut resolved = Vec::with_capacity(routes.len());
+    for route in routes {
+        let ledger_name = route.ledger_service.trim();
+        if ledger_name.is_empty() {
+            return Err(market_data_error(
+                code,
+                name,
+                "spotRoutes entries need ledgerService",
+            ));
+        }
+        if route.to_user.is_some_and(|to| to <= route.from_user) {
+            return Err(market_data_error(
+                code,
+                name,
+                format!("spotRoutes range for {ledger_name} is empty or reversed"),
+            ));
+        }
+        let ledger = catalog.ledger_services.get(ledger_name).ok_or_else(|| {
+            market_data_error(
+                code,
+                name,
+                format!("spot ledger {ledger_name} is not in the catalog"),
+            )
+        })?;
+        let ledger_namespace = if ledger.namespace.is_empty() {
+            namespace.to_string()
+        } else {
+            ledger.namespace.clone()
+        };
+        if ledger_namespace != namespace {
+            return Err(market_data_error(
+                code,
+                name,
+                format!(
+                    "spot ledger {ledger_name} is in namespace {ledger_namespace}; the bridge requires {namespace}"
+                ),
+            ));
+        }
+        resolved.push(ResolvedSpotRoute {
+            from_user: route.from_user,
+            to_user: route.to_user,
+            addr: format!(
+                "{}.{}.svc.cluster.local:{}",
+                dns_label(&ledger.name),
+                ledger_namespace,
+                ledger.spec.api_port
+            ),
+        });
+    }
+    Ok(resolved)
 }
 
 impl LedgerCtx<'_> {
@@ -4493,7 +4666,7 @@ fn ledger_stateful_set(ctx: &LedgerCtx<'_>) -> Value {
         .collect::<Vec<_>>()
         .join(",");
     let script = format!(
-        "set -eu\nmembers=\"{members}\"\nset -- --id \"${{POD_ORDINAL}}\" \\\n  --api-addr 0.0.0.0:{api} \\\n  --raft-addr 0.0.0.0:{raft} \\\n  --status-addr 0.0.0.0:{status} \\\n  --data-dir /data \\\n  --instance-prefix {prefix} \\\n  --members \"${{members}}\"{wal_fsync}\nif [ \"${{POD_ORDINAL}}\" = \"0\" ]; then\n  set -- \"$@\" --init\nfi\nexec /usr/local/bin/ledger \"$@\"",
+        "set -eu\nmembers=\"{members}\"\nset -- --id \"${{POD_ORDINAL}}\" \\\n  --api-addr 0.0.0.0:{api} \\\n  --raft-addr 0.0.0.0:{raft} \\\n  --status-addr 0.0.0.0:{status} \\\n  --data-dir /data \\\n  --instance-prefix {prefix} \\\n  --members \"${{members}}\"{wal_fsync}{user_ranges}\nif [ \"${{POD_ORDINAL}}\" = \"0\" ]; then\n  set -- \"$@\" --init\nfi\nexec /usr/local/bin/ledger \"$@\"",
         prefix = ctx.service.spec.instance_prefix,
         wal_fsync = ctx
             .service
@@ -4501,6 +4674,13 @@ fn ledger_stateful_set(ctx: &LedgerCtx<'_>) -> Value {
             .wal_fsync_ms
             .map(|ms| format!(" \\\n  --wal-fsync-ms {ms}"))
             .unwrap_or_default(),
+        user_ranges = ctx
+            .service
+            .spec
+            .user_ranges
+            .iter()
+            .map(|range| format!(" \\\n  --user-range {}", range.arg()))
+            .collect::<String>(),
     );
     json!({
         "apiVersion": "apps/v1",
@@ -5129,6 +5309,7 @@ struct PerpLedgerCtx<'a> {
     cell: &'a Cell,
     namespace: String,
     spot_addr: String,
+    spot_routes: Vec<ResolvedSpotRoute>,
     mark_nats_url: Option<String>,
     markets: Vec<ResolvedPerpMarket>,
 }
@@ -5318,6 +5499,12 @@ fn perp_ledger_network_policy(ctx: &PerpLedgerCtx<'_>) -> Value {
                     "ports": [{ "port": api, "protocol": "TCP" }],
                 },
                 {
+                    // Shared sharded router: consumes each engine stream once
+                    // and posts to every perp shard.
+                    "from": [{ "podSelector": { "matchLabels": { "matching.io/perp-role": "router" } } }],
+                    "ports": [{ "port": api, "protocol": "TCP" }],
+                },
+                {
                     // The manager's ledger-console proxy reaches the status
                     // port from the control-plane namespace.
                     "from": [{ "namespaceSelector": { "matchLabels": { "matching.io/role": "control-plane" } } }],
@@ -5419,8 +5606,15 @@ fn perp_ledger_stateful_set(ctx: &PerpLedgerCtx<'_>) -> Value {
         " \\\n  --wal-sync false".to_string()
     };
     let read_budget = &ctx.service.spec.read_budget;
+    let user_ranges = ctx
+        .service
+        .spec
+        .user_ranges
+        .iter()
+        .map(|range| format!(" \\\n  --user-range {}", range.arg()))
+        .collect::<String>();
     let script = format!(
-        "set -eu\nmembers=\"{members}\"\nset -- --id \"${{POD_ORDINAL}}\" \\\n  --api-addr 0.0.0.0:{api} \\\n  --raft-addr 0.0.0.0:{raft} \\\n  --status-addr 0.0.0.0:{status} \\\n  --data-dir /data \\\n  --instance-prefix {prefix} \\\n  --bootstrap-instruments /etc/perp/instruments.json \\\n  --snapshot-logs {snapshot_logs} \\\n  --snapshot-interval-ms {snapshot_interval_ms} \\\n  --max-snapshot-bytes {max_snapshot_bytes} \\\n  --max-inflight-reads {max_inflight_reads} \\\n  --max-inflight-read-units {max_inflight_read_units} \\\n  --read-units-per-sec {read_units_per_sec} \\\n  --members \"${{members}}\"{wal_sync}\nif [ \"${{POD_ORDINAL}}\" = \"0\" ]; then\n  set -- \"$@\" --init\nfi\nexec /usr/local/bin/perp-ledger \"$@\"",
+        "set -eu\nmembers=\"{members}\"\nset -- --id \"${{POD_ORDINAL}}\" \\\n  --api-addr 0.0.0.0:{api} \\\n  --raft-addr 0.0.0.0:{raft} \\\n  --status-addr 0.0.0.0:{status} \\\n  --data-dir /data \\\n  --instance-prefix {prefix} \\\n  --bootstrap-instruments /etc/perp/instruments.json \\\n  --snapshot-logs {snapshot_logs} \\\n  --snapshot-interval-ms {snapshot_interval_ms} \\\n  --max-snapshot-bytes {max_snapshot_bytes} \\\n  --max-inflight-reads {max_inflight_reads} \\\n  --max-inflight-read-units {max_inflight_read_units} \\\n  --read-units-per-sec {read_units_per_sec} \\\n  --members \"${{members}}\"{wal_sync}{user_ranges}\nif [ \"${{POD_ORDINAL}}\" = \"0\" ]; then\n  set -- \"$@\" --init\nfi\nexec /usr/local/bin/perp-ledger \"$@\"",
         prefix = ctx.service.spec.instance_prefix,
         snapshot_logs = ctx.service.spec.snapshot_logs,
         snapshot_interval_ms = ctx.service.spec.snapshot_interval_ms,
@@ -5987,7 +6181,7 @@ fn perp_ledger_worker_objects(ctx: &PerpLedgerCtx<'_>) -> Vec<Value> {
             json!("--poll-ms"),
             json!(spec.workers.poll_ms.to_string()),
             json!("--cell"),
-            json!("0"),
+            json!(spec.shard_id.to_string()),
         ];
         for resolved in &ctx.markets {
             args.push(json!("--engine"));
@@ -6037,7 +6231,7 @@ fn perp_ledger_worker_objects(ctx: &PerpLedgerCtx<'_>) -> Vec<Value> {
         ));
     }
     if spec.workers.bridge {
-        let args = vec![
+        let mut args = vec![
             json!("--perp-addr"),
             json!(ledger_addr),
             json!("--spot-addr"),
@@ -6048,8 +6242,12 @@ fn perp_ledger_worker_objects(ctx: &PerpLedgerCtx<'_>) -> Vec<Value> {
             json!(spec.asset),
             json!("--poll-ms"),
             json!(spec.workers.poll_ms.to_string()),
-            json!("run"),
         ];
+        for route in &ctx.spot_routes {
+            args.push(json!("--spot-route"));
+            args.push(json!(route.spec()));
+        }
+        args.push(json!("run"));
         objects.push(perp_ledger_worker_deployment(
             ctx,
             &format!("{}-bridge", ctx.name()),
@@ -6215,6 +6413,13 @@ pub fn render_perp_ledger_service(
         spot_namespace,
         spot.spec.api_port
     );
+    let spot_routes = resolve_spot_routes(
+        catalog,
+        &namespace,
+        &service.spec.spot_routes,
+        "perp_ledger_service_spot_ledger",
+        name,
+    )?;
     let mut targets = BTreeSet::new();
     let mut instruments = BTreeSet::new();
     let mut markets = Vec::new();
@@ -6352,6 +6557,7 @@ pub fn render_perp_ledger_service(
         cell,
         namespace,
         spot_addr,
+        spot_routes,
         mark_nats_url,
         markets,
     };
@@ -6390,6 +6596,7 @@ struct OptionLedgerCtx<'a> {
     cell: &'a Cell,
     namespace: String,
     spot_addr: String,
+    spot_routes: Vec<ResolvedSpotRoute>,
     contracts: Vec<ResolvedOptionContract>,
     policy: Option<&'a OptionsRiskPolicy>,
     /// `(ledger service, contract, target)` index built once per render.
@@ -7662,7 +7869,7 @@ fn option_bridge_args(
     ledger_addr: &str,
     workers: &crate::model::OptionLedgerWorkers,
 ) -> Vec<Value> {
-    vec![
+    let mut args = vec![
         json!("--options-addr"),
         json!(ledger_addr),
         json!("--spot-addr"),
@@ -7673,8 +7880,13 @@ fn option_bridge_args(
         json!(ctx.service.spec.asset),
         json!("--poll-ms"),
         json!(workers.poll_ms.to_string()),
-        json!("run"),
-    ]
+    ];
+    for route in &ctx.spot_routes {
+        args.push(json!("--spot-route"));
+        args.push(json!(route.spec()));
+    }
+    args.push(json!("run"));
+    args
 }
 
 fn option_ledger_worker_objects(ctx: &OptionLedgerCtx<'_>) -> Vec<Value> {
@@ -8075,6 +8287,13 @@ pub fn render_option_ledger_service_with_live(
         spot_namespace,
         spot.spec.api_port
     );
+    let spot_routes = resolve_spot_routes(
+        catalog,
+        &namespace,
+        &service.spec.spot_routes,
+        "option_ledger_service_spot_ledger",
+        name,
+    )?;
     let mut contracts = Vec::with_capacity(service.spec.contracts.len());
     let mut contract_ids = BTreeSet::new();
     let mut targets = BTreeSet::new();
@@ -8327,6 +8546,7 @@ pub fn render_option_ledger_service_with_live(
         cell,
         namespace,
         spot_addr,
+        spot_routes,
         contracts,
         policy,
         live_by_target,
@@ -10390,6 +10610,9 @@ mod tests {
                     market_data_addr: None,
                     market_data_symbol: None,
                     options_underlying: None,
+
+                    ledger_shards: Vec::new(),
+                    perp_ledger_shards: Vec::new(),
                 }],
                 shards: vec![crate::model::OrderSystemShard {
                     name: "users-0".to_string(),
@@ -10502,6 +10725,9 @@ mod tests {
                     market_data_addr: None,
                     market_data_symbol: None,
                     options_underlying: None,
+
+                    ledger_shards: Vec::new(),
+                    perp_ledger_shards: Vec::new(),
                 }],
                 shards: vec![OrderSystemShard {
                     name: "users-0".to_string(),
@@ -10585,6 +10811,9 @@ mod tests {
                     market_data_addr: None,
                     market_data_symbol: None,
                     options_underlying: None,
+
+                    ledger_shards: Vec::new(),
+                    perp_ledger_shards: Vec::new(),
                 }],
                 shards: vec![crate::model::OrderSystemShard {
                     name: "users-0".to_string(),
@@ -10644,6 +10873,9 @@ mod tests {
                     market_data_addr: None,
                     market_data_symbol: None,
                     options_underlying: None,
+
+                    ledger_shards: Vec::new(),
+                    perp_ledger_shards: Vec::new(),
                 }],
                 shards: vec![crate::model::OrderSystemShard {
                     name: "users-0".to_string(),
@@ -10711,6 +10943,9 @@ mod tests {
                         market_data_addr: None,
                         market_data_symbol: None,
                         options_underlying: None,
+
+                        ledger_shards: Vec::new(),
+                        perp_ledger_shards: Vec::new(),
                     },
                     OrderSystemTarget {
                         symbol: "btcusdt".to_string(),
@@ -10729,6 +10964,9 @@ mod tests {
                         market_data_addr: None,
                         market_data_symbol: None,
                         options_underlying: None,
+
+                        ledger_shards: Vec::new(),
+                        perp_ledger_shards: Vec::new(),
                     },
                 ],
                 shards: vec![
@@ -11000,6 +11238,9 @@ mod tests {
                     market_data_addr: None,
                     market_data_symbol: None,
                     options_underlying: None,
+
+                    ledger_shards: Vec::new(),
+                    perp_ledger_shards: Vec::new(),
                 }],
                 shards: vec![OrderSystemShard {
                     name: "users-0".to_string(),
@@ -11877,6 +12118,8 @@ mod tests {
                 wal_fsync_ms: Some(2),
                 resources: None,
                 paused: false,
+
+                user_ranges: Vec::new(),
             },
             status: Default::default(),
         };

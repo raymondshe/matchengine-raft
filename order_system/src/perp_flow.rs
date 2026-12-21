@@ -47,6 +47,8 @@ use matchengine_raft::order_book::Order;
 use matchengine_raft::order_book::OrderSide;
 
 use crate::freeze::OrderEconomics;
+use crate::routing::RoutedClient;
+use crate::routing::ShardEndpoint;
 use crate::state::ApiError;
 
 /// Reject an order that cannot satisfy the engine's symbol precision rules
@@ -192,12 +194,13 @@ const USER_STATE_CACHE_TTL: Duration = Duration::from_millis(1_000);
 const USER_STATE_CACHE_MAX_USERS: usize = 4_096;
 
 pub struct PerpEnforcement {
-    client: PerpLedgerClient,
+    clients: RoutedClient<PerpLedgerClient>,
     mark: Option<MarkClient>,
     target: u64,
     instrument: u32,
     engine_id: u64,
     next_id: AtomicU64,
+    order_shards: std::sync::Mutex<HashMap<u128, usize>>,
     /// Per-user poll cache. One `GetUserState` RPC per user per second backs
     /// `/state`, `/assets`, `/perp/positions`, `/perp/conditionals` and the
     /// wallet transfer history.
@@ -231,16 +234,153 @@ impl PerpEnforcement {
         let client = PerpLedgerClient::connect_lazy_uri(addr)
             .map_err(|error| ApiError::decode(format!("perp ledger client: {error}")))?;
         let mark = mark_addr.map(MarkClient::new).transpose()?;
-        Ok(Self {
-            client,
+        Ok(Self::with_clients(
+            RoutedClient::single(client),
+            mark,
+            target,
+            instrument,
+            engine_id,
+        ))
+    }
+
+    pub fn new_routed(
+        shards: &[ShardEndpoint],
+        mark_addr: Option<&str>,
+        target: u64,
+        instrument: u32,
+        engine_id: u64,
+    ) -> Result<Self, ApiError> {
+        let clients = RoutedClient::from_endpoints(shards, |addr| {
+            PerpLedgerClient::connect_lazy_uri(addr)
+                .map_err(|error| ApiError::decode(format!("perp ledger client: {error}")))
+        })?;
+        let mark = mark_addr.map(MarkClient::new).transpose()?;
+        Ok(Self::with_clients(
+            clients, mark, target, instrument, engine_id,
+        ))
+    }
+
+    fn with_clients(
+        clients: RoutedClient<PerpLedgerClient>,
+        mark: Option<MarkClient>,
+        target: u64,
+        instrument: u32,
+        engine_id: u64,
+    ) -> Self {
+        Self {
+            clients,
             mark,
             target,
             instrument,
             engine_id,
             next_id: AtomicU64::new(1),
+            order_shards: std::sync::Mutex::new(HashMap::new()),
             user_state_cache: tokio::sync::Mutex::new(HashMap::new()),
             user_state_locks: tokio::sync::Mutex::new(HashMap::new()),
-        })
+        }
+    }
+
+    fn remember_order(&self, order_id: u128, index: usize) {
+        let mut cache = self
+            .order_shards
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if cache.len() >= 16_384 {
+            cache.clear();
+        }
+        cache.insert(order_id, index);
+    }
+
+    fn forget_order(&self, order_id: u128) {
+        self.order_shards
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .remove(&order_id);
+    }
+
+    fn cached_order_shard(&self, order_id: u128) -> Option<usize> {
+        self.order_shards
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .get(&order_id)
+            .copied()
+    }
+
+    async fn locate_order(&self, order_id: u128) -> Result<Option<(usize, OrderView)>, ApiError> {
+        if let Some(index) = self.cached_order_shard(order_id) {
+            let view = self
+                .clients
+                .client_at(index)
+                .order(order_id)
+                .await
+                .map_err(perp_client_error)?;
+            if let Some(view) = view {
+                return Ok(Some((index, view)));
+            }
+            self.forget_order(order_id);
+        }
+        for (index, route) in self.clients.routes().iter().enumerate() {
+            if self.cached_order_shard(order_id) == Some(index) {
+                continue;
+            }
+            if let Some(view) = route
+                .client
+                .order(order_id)
+                .await
+                .map_err(perp_client_error)?
+            {
+                self.remember_order(order_id, index);
+                return Ok(Some((index, view)));
+            }
+        }
+        Ok(None)
+    }
+
+    async fn order_shard_or_primary(&self, order_id: u128) -> Result<usize, ApiError> {
+        Ok(self
+            .locate_order(order_id)
+            .await?
+            .map_or(0, |(index, _)| index))
+    }
+
+    async fn locate_conditional(
+        &self,
+        order_id: u128,
+    ) -> Result<Option<(usize, ConditionalOrderView)>, ApiError> {
+        if let Some(index) = self.cached_order_shard(order_id) {
+            let view = self
+                .clients
+                .client_at(index)
+                .conditional(order_id)
+                .await
+                .map_err(perp_client_error)?;
+            if let Some(view) = view {
+                return Ok(Some((index, view)));
+            }
+            self.forget_order(order_id);
+        }
+        for (index, route) in self.clients.routes().iter().enumerate() {
+            if self.cached_order_shard(order_id) == Some(index) {
+                continue;
+            }
+            if let Some(view) = route
+                .client
+                .conditional(order_id)
+                .await
+                .map_err(perp_client_error)?
+            {
+                self.remember_order(order_id, index);
+                return Ok(Some((index, view)));
+            }
+        }
+        Ok(None)
+    }
+
+    async fn conditional_shard_or_primary(&self, order_id: u128) -> Result<usize, ApiError> {
+        Ok(self
+            .locate_conditional(order_id)
+            .await?
+            .map_or(0, |(index, _)| index))
     }
 
     /// Pre-trade risk gate for a risk-increasing order.
@@ -323,12 +463,25 @@ impl PerpEnforcement {
     /// (#63h). `Err` carries the tonic code so `Unimplemented` keeps the
     /// static catalog phase and transport failures report `unavailable`.
     pub async fn target_close_only(&self) -> Result<Option<bool>, tonic::Code> {
-        match self.client.target_status(self.target).await {
-            Ok(Some(status)) => Ok(Some(status.close_only)),
-            Ok(None) => Ok(None),
-            Err(matchengine_perp_ledger::client::ClientError::Status(status)) => Err(status.code()),
-            Err(_) => Err(tonic::Code::Unavailable),
+        let mut first = None;
+        for route in self.clients.routes() {
+            match route.client.target_status(self.target).await {
+                Ok(Some(status)) => {
+                    if status.close_only {
+                        return Ok(Some(true));
+                    }
+                    if first.is_none() {
+                        first = Some(false);
+                    }
+                }
+                Ok(None) => {}
+                Err(matchengine_perp_ledger::client::ClientError::Status(status)) => {
+                    return Err(status.code());
+                }
+                Err(_) => return Err(tonic::Code::Unavailable),
+            }
         }
+        Ok(first)
     }
 
     /// Reserve isolated margin and create the durable perp intent. Idempotent
@@ -402,15 +555,20 @@ impl PerpEnforcement {
                 engine_order: *order,
             }
         };
+        let index = self.clients.index_for_user(user)?;
         let response = self
-            .client
+            .clients
+            .client_at(index)
             .submit(&command)
             .await
             .map_err(perp_client_error)?;
         match response.outcome {
             PerpOutcome::Intent {
                 order_id, state, ..
-            } => Ok(PerpIntent { order_id, state }),
+            } => {
+                self.remember_order(order_id, index);
+                Ok(PerpIntent { order_id, state })
+            }
             PerpOutcome::Rejected { code } => Err(perp_error(code)),
             other => Err(ApiError::decode(format!(
                 "unexpected perp PlacePerpIntent response: {other:?}"
@@ -442,8 +600,10 @@ impl PerpEnforcement {
         let client_key = client_order_id.map_or(order_id, |client_order_id| {
             matchengine_perp_ledger::client::client_key(user, self.target, client_order_id)
         });
+        let index = self.clients.index_for_user(user)?;
         let response = self
-            .client
+            .clients
+            .client_at(index)
             .place_conditional(PerpCommand::PlacePerpConditional {
                 order_id,
                 client_key,
@@ -464,7 +624,10 @@ impl PerpEnforcement {
         match response.outcome {
             PerpOutcome::Conditional {
                 order_id, state, ..
-            } => Ok(ConditionalIntent { order_id, state }),
+            } => {
+                self.remember_order(order_id, index);
+                Ok(ConditionalIntent { order_id, state })
+            }
             PerpOutcome::Rejected { code } => Err(perp_error(code)),
             other => Err(ApiError::decode(format!(
                 "unexpected perp PlacePerpConditional response: {other:?}"
@@ -476,10 +639,10 @@ impl PerpEnforcement {
         &self,
         order_id: u128,
     ) -> Result<Option<ConditionalOrderView>, ApiError> {
-        self.client
-            .conditional(order_id)
-            .await
-            .map_err(perp_client_error)
+        Ok(self
+            .locate_conditional(order_id)
+            .await?
+            .map(|(_, view)| view))
     }
 
     pub async fn conditionals(
@@ -498,16 +661,22 @@ impl PerpEnforcement {
     }
 
     pub async fn cancel_conditional(&self, order_id: u128) -> Result<(), ApiError> {
+        let index = self.conditional_shard_or_primary(order_id).await?;
         self.expect_ok(
-            self.client.cancel_conditional(order_id).await,
+            self.clients
+                .client_at(index)
+                .cancel_conditional(order_id)
+                .await,
             "CancelPerpConditional",
         )
         .await
     }
 
     pub async fn bind(&self, order_id: u128, engine_sequence: u64) -> Result<(), ApiError> {
+        let index = self.order_shard_or_primary(order_id).await?;
         self.expect_ok(
-            self.client
+            self.clients
+                .client_at(index)
                 .bind(order_id, self.engine_id, engine_sequence)
                 .await,
             "BindPerpOrder",
@@ -516,13 +685,18 @@ impl PerpEnforcement {
     }
 
     pub async fn reject(&self, order_id: u128) -> Result<(), ApiError> {
-        self.expect_ok(self.client.reject(order_id).await, "RejectPerpOrder")
-            .await
+        let index = self.order_shard_or_primary(order_id).await?;
+        self.expect_ok(
+            self.clients.client_at(index).reject(order_id).await,
+            "RejectPerpOrder",
+        )
+        .await
     }
 
     pub async fn cancel_intent(&self, order_id: u128) -> Result<(), ApiError> {
+        let index = self.order_shard_or_primary(order_id).await?;
         self.expect_ok(
-            self.client.cancel_intent(order_id).await,
+            self.clients.client_at(index).cancel_intent(order_id).await,
             "CancelPerpIntent",
         )
         .await
@@ -538,8 +712,10 @@ impl PerpEnforcement {
         new_open_volume: Fixed,
         new_hold_amount: Fixed,
     ) -> Result<(), ApiError> {
+        let index = self.order_shard_or_primary(order_id).await?;
         self.expect_ok(
-            self.client
+            self.clients
+                .client_at(index)
                 .amend_intent(order_id, new_price, new_open_volume, new_hold_amount)
                 .await,
             "AmendPerpIntent",
@@ -567,7 +743,8 @@ impl PerpEnforcement {
             .instrument()
             .await?
             .ok_or_else(|| ApiError::bad_request("perp instrument is not configured"))?;
-        let remaining_hold = match self.client.hold_remaining(intent.hold_id).await {
+        let client = self.clients.for_user(intent.user)?;
+        let remaining_hold = match client.hold_remaining(intent.hold_id).await {
             Ok(remaining) => remaining,
             Err(PerpClientError::Status(status))
                 if status.code() == tonic::Code::InvalidArgument =>
@@ -582,19 +759,31 @@ impl PerpEnforcement {
     }
 
     pub async fn cancel_order(&self, order_id: u128) -> Result<(), ApiError> {
-        self.expect_ok(self.client.cancel_order(order_id).await, "CancelPerpOrder")
-            .await
+        let index = self.order_shard_or_primary(order_id).await?;
+        self.expect_ok(
+            self.clients.client_at(index).cancel_order(order_id).await,
+            "CancelPerpOrder",
+        )
+        .await
     }
 
     pub async fn order(&self, order_id: u128) -> Result<Option<OrderView>, ApiError> {
-        self.client.order(order_id).await.map_err(perp_client_error)
+        Ok(self.locate_order(order_id).await?.map(|(_, view)| view))
     }
 
     pub async fn order_by_sequence(&self, sequence: u64) -> Result<Option<OrderView>, ApiError> {
-        self.client
-            .order_by_sequence(self.target, sequence)
-            .await
-            .map_err(perp_client_error)
+        for (index, route) in self.clients.routes().iter().enumerate() {
+            if let Some(view) = route
+                .client
+                .order_by_sequence(self.target, sequence)
+                .await
+                .map_err(perp_client_error)?
+            {
+                self.remember_order(view.order.id, index);
+                return Ok(Some(view));
+            }
+        }
+        Ok(None)
     }
 
     pub async fn find_by_client_key(
@@ -603,7 +792,8 @@ impl PerpEnforcement {
         client_order_id: &str,
     ) -> Result<Option<OrderView>, ApiError> {
         let key = matchengine_perp_ledger::client::client_key(user, self.target, client_order_id);
-        self.client
+        self.clients
+            .for_user(user)?
             .order_by_client_key(user, key)
             .await
             .map_err(perp_client_error)
@@ -664,21 +854,30 @@ impl PerpEnforcement {
     /// ledger drops its live sequence mapping, but the router binding log and
     /// terminal order row remain readable for the private-stream projector).
     pub async fn order_for_sequence(&self, sequence: u64) -> Result<Option<OrderView>, ApiError> {
-        if let Some(view) = self.order_by_sequence(sequence).await? {
-            return Ok(Some(view));
+        for (index, route) in self.clients.routes().iter().enumerate() {
+            if let Some(view) = route
+                .client
+                .order_by_sequence(self.target, sequence)
+                .await
+                .map_err(perp_client_error)?
+            {
+                self.remember_order(view.order.id, index);
+                return Ok(Some(view));
+            }
+            if let Some(binding) = route
+                .client
+                .binding(self.target, sequence)
+                .await
+                .map_err(perp_client_error)?
+            {
+                return route
+                    .client
+                    .order(binding.order_id)
+                    .await
+                    .map_err(perp_client_error);
+            }
         }
-        let Some(binding) = self
-            .client
-            .binding(self.target, sequence)
-            .await
-            .map_err(perp_client_error)?
-        else {
-            return Ok(None);
-        };
-        self.client
-            .order(binding.order_id)
-            .await
-            .map_err(perp_client_error)
+        Ok(None)
     }
 
     /// One coherent per-user read, cached for the BFF poll interval. The
@@ -700,15 +899,15 @@ impl PerpEnforcement {
                 .clone()
         };
         let _single_flight = user_lock.lock().await;
+        let client = self.clients.for_user(user)?;
         let now = Instant::now();
         if let Some((fetched_at, view)) = self.user_state_cache.lock().await.get(&user)
             && now.duration_since(*fetched_at) < USER_STATE_CACHE_TTL
-            && view.seq >= self.client.last_seq()
+            && view.seq >= client.last_seq()
         {
             return Ok(view.clone());
         }
-        let view = self
-            .client
+        let view = client
             .user_state(user, asset, self.instrument, 256, 256)
             .await
             .map_err(perp_client_error)?;
@@ -729,7 +928,8 @@ impl PerpEnforcement {
         user: u64,
         asset: u32,
     ) -> Result<matchengine_perp_ledger::types::UserStateView, ApiError> {
-        self.client
+        self.clients
+            .for_user(user)?
             .user_state(user, asset, self.instrument, 256, 256)
             .await
             .map_err(perp_client_error)
@@ -744,7 +944,8 @@ impl PerpEnforcement {
     }
 
     pub async fn instrument(&self) -> Result<Option<InstrumentSpec>, ApiError> {
-        self.client
+        self.clients
+            .primary()
             .instrument(self.instrument)
             .await
             .map_err(perp_client_error)
@@ -760,7 +961,8 @@ impl PerpEnforcement {
 
     /// Replicated perp risk view (mark checkpoint, funding, OI, insurance).
     pub async fn instrument_risk(&self) -> Result<Option<InstrumentRiskView>, ApiError> {
-        self.client
+        self.clients
+            .primary()
             .instrument_risk(self.instrument)
             .await
             .map_err(perp_client_error)
@@ -773,7 +975,8 @@ impl PerpEnforcement {
         before_seq: u64,
         limit: usize,
     ) -> Result<Vec<OrderView>, ApiError> {
-        self.client
+        self.clients
+            .for_user(user)?
             .orders_for_user(user, before_seq, limit)
             .await
             .map_err(perp_client_error)
@@ -786,7 +989,8 @@ impl PerpEnforcement {
         limit: usize,
     ) -> Result<Vec<matchengine_perp_ledger::types::BridgeTransfer>, ApiError> {
         let value = self
-            .client
+            .clients
+            .for_user(user)?
             .read_json(&format!("bridges:user:{user}:{}", limit.clamp(1, 4096)))
             .await
             .map_err(perp_client_error)?;
@@ -829,8 +1033,8 @@ impl PerpEnforcement {
             .instrument()
             .await?
             .ok_or_else(|| ApiError::bad_request("perp instrument is not configured"))?;
-        let response = self
-            .client
+        let client = self.clients.for_user(user)?;
+        let response = client
             .begin_bridge_transfer(
                 transfer_id,
                 user,
@@ -842,8 +1046,7 @@ impl PerpEnforcement {
             .await
             .map_err(perp_client_error)?;
         match response.outcome {
-            PerpOutcome::BridgeTransfer { .. } => self
-                .client
+            PerpOutcome::BridgeTransfer { .. } => client
                 .bridge_transfer(transfer_id)
                 .await
                 .map_err(perp_client_error)?
@@ -861,10 +1064,17 @@ impl PerpEnforcement {
         &self,
         transfer_id: u128,
     ) -> Result<Option<matchengine_perp_ledger::types::BridgeTransfer>, ApiError> {
-        self.client
-            .bridge_transfer(transfer_id)
-            .await
-            .map_err(perp_client_error)
+        for route in self.clients.routes() {
+            if let Some(transfer) = route
+                .client
+                .bridge_transfer(transfer_id)
+                .await
+                .map_err(perp_client_error)?
+            {
+                return Ok(Some(transfer));
+            }
+        }
+        Ok(None)
     }
 
     /// Recent transfers for one user, newest first.

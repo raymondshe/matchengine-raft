@@ -92,6 +92,15 @@ pub enum OrderSide {
     Sell,
 }
 
+impl OrderSide {
+    pub const fn opposite(self) -> Self {
+        match self {
+            Self::Buy => Self::Sell,
+            Self::Sell => Self::Buy,
+        }
+    }
+}
+
 /// Lifecycle state of an order intent.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum OrderState {
@@ -308,6 +317,34 @@ pub struct EngineEvent {
     pub maker_fee_leg: FeeLeg,
 }
 
+/// Which side of an engine fill a routed posting belongs to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum PostingRole {
+    Taker,
+    Maker,
+}
+
+/// One shard's side of a routed engine event. Same-shard fills stay atomic via
+/// `ApplyEngineEvents`; a cross-shard fill becomes one posting per shard.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SpotPosting {
+    pub event_id: EventId,
+    pub kind: EngineEventKind,
+    pub order_sequence: u64,
+    pub counterparty_sequence: Option<u64>,
+    pub previous_sequence: Option<u64>,
+    /// Taker side of the engine event; a maker posting's local order is the
+    /// opposite side.
+    pub side: OrderSide,
+    pub price: Fixed,
+    pub volume: Fixed,
+    pub notional: Fixed,
+    /// Fee charged to this shard's local user.
+    pub fee: Fixed,
+    pub fee_leg: FeeLeg,
+    pub role: PostingRole,
+}
+
 /// One direct settlement instruction for `SettleBatch`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FillInstruction {
@@ -506,6 +543,16 @@ pub enum LedgerCommand {
         client_order_id: String,
         engine_order: Order,
     },
+    /// Apply one shard's side of routed engine events. A cross-shard fill is
+    /// posted to each owning shard against its clearing account; `cursor` is
+    /// the page boundary every shard advances to. Appended last so existing
+    /// postcard variant indices stay stable.
+    ApplySpotPostings {
+        target: TargetId,
+        engine_id: u64,
+        cursor: EventId,
+        postings: Vec<SpotPosting>,
+    },
 }
 
 /// Replicated close-only gate for one engine target.
@@ -642,6 +689,14 @@ pub enum LedgerOutcome {
     Batch {
         applied: u32,
     },
+    /// One shard's side of a routed engine page applied (or skipped as a
+    /// duplicate) and advanced its per-target cursor. Appended last so
+    /// existing postcard variant indices stay stable.
+    PostingsIngested {
+        applied: u32,
+        skipped: u32,
+        cursor: EventId,
+    },
 }
 
 impl LedgerResponse {
@@ -662,6 +717,7 @@ impl LedgerResponse {
                 | LedgerOutcome::Settled { .. }
                 | LedgerOutcome::BatchSettled { .. }
                 | LedgerOutcome::Ingested { .. }
+                | LedgerOutcome::PostingsIngested { .. }
                 | LedgerOutcome::TargetStatus { .. }
                 | LedgerOutcome::OutboxClaimed
                 | LedgerOutcome::Batch { .. }
@@ -772,6 +828,16 @@ impl std::fmt::Display for LedgerCommand {
             Self::AckAmendDispatch { order_id } => {
                 write!(f, "ack_amend_dispatch(order={order_id})")
             }
+            Self::ApplySpotPostings {
+                target,
+                engine_id,
+                postings,
+                ..
+            } => write!(
+                f,
+                "apply_spot_postings(target={target},engine={engine_id},postings={})",
+                postings.len()
+            ),
         }
     }
 }
@@ -827,6 +893,15 @@ impl std::fmt::Display for LedgerResponse {
             } => write!(
                 f,
                 "ingested(seq={},applied={applied},skipped={skipped},cursor={}:{})",
+                self.seq, cursor.log_index, cursor.ordinal
+            ),
+            LedgerOutcome::PostingsIngested {
+                applied,
+                skipped,
+                cursor,
+            } => write!(
+                f,
+                "postings_ingested(seq={},applied={applied},skipped={skipped},cursor={}:{})",
                 self.seq, cursor.log_index, cursor.ordinal
             ),
             LedgerOutcome::Empty => write!(f, "empty(seq={})", self.seq),

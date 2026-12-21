@@ -21,7 +21,7 @@ import {
 } from "../lib/deskHistory";
 import { formatAmount, formatAmountCompact } from "../lib/format";
 import { humanizeDeskError } from "../lib/deskErrors";
-import { formatUtcDateTime } from "../lib/time";
+import { formatLocalDateTime } from "../lib/time";
 import type { SymbolDisplay } from "../lib/symbolFormat";
 import {
   formatSymbolPrice,
@@ -353,7 +353,7 @@ export function DeskHistoryPanel({
         <table className="data-table history-table">
           <thead>
             <tr>
-              <th>Time (UTC)</th>
+              <th>Time</th>
               <th>Symbol</th>
               <th>Side</th>
               <th>Role</th>
@@ -375,7 +375,7 @@ export function DeskHistoryPanel({
             ) : (
               filteredTrades.map((row) => (
                 <tr key={`${row.id}:${row.orderId}`}>
-                  <td className="mono muted">{formatUtcDateTime(row.time)}</td>
+                  <td className="mono muted">{formatLocalDateTime(row.time)}</td>
                   <td>{row.symbol || symbolLabel}</td>
                   <td className={row.side === "BUY" ? "buy" : "sell"}>{row.side}</td>
                   <td>{row.role}</td>
@@ -400,7 +400,7 @@ export function DeskHistoryPanel({
         <table className="data-table history-table">
           <thead>
             <tr>
-              <th>Time (UTC)</th>
+              <th>Time</th>
               <th>Symbol</th>
               <th>Side</th>
               <th>Type</th>
@@ -422,7 +422,7 @@ export function DeskHistoryPanel({
             ) : (
               filteredOrders.map((row) => (
                 <tr key={`${row.orderId}:${row.time}`}>
-                  <td className="mono muted">{formatUtcDateTime(row.time)}</td>
+                  <td className="mono muted">{formatLocalDateTime(row.time)}</td>
                   <td>{row.symbol || symbolLabel}</td>
                   <td className={row.side === "BUY" ? "buy" : "sell"}>{row.side}</td>
                   <td>{row.type}</td>

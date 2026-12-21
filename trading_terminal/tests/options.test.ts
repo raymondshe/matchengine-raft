@@ -12,6 +12,7 @@ import {
   firstPositivePrice,
   nearestOptionRow,
   optionCloseSeed,
+  optionReduceOnlySeed,
   optionSeedPrice,
   optionSelectionBlocked,
   parseOptionDeepLink,
@@ -235,6 +236,30 @@ test("Close seeds a reduce-only opposite-side ticket", () => {
   });
   assert.equal(optionCloseSeed(0, "10", "11", "10.5"), null);
   assert.equal(optionCloseSeed(Number.NaN, "10", "11", "10.5"), null);
+});
+
+test("Close-only selection seeds a reduce-only opposite-side ticket", () => {
+  assert.deepEqual(optionReduceOnlySeed(-1, "Buy", "2.97", "3.06", "3.01"), {
+    side: "Buy",
+    price: "3.06",
+    volume: "1",
+    reduceOnly: true,
+  });
+  assert.deepEqual(optionReduceOnlySeed(2, "Sell", "10.24", "10.3", "10.27", "10.2"), {
+    side: "Sell",
+    price: "10.2",
+    volume: "2",
+    reduceOnly: true,
+  });
+  assert.deepEqual(optionReduceOnlySeed(-3, "Buy", "", "", "10.27"), {
+    side: "Buy",
+    price: "10.27",
+    volume: "3",
+    reduceOnly: true,
+  });
+  // Same-side clicks increase risk and stay blocked outside trading.
+  assert.equal(optionReduceOnlySeed(-1, "Sell", "2.97", "3.06", "3.01"), null);
+  assert.equal(optionReduceOnlySeed(0, "Buy", "2.97", "3.06", "3.01"), null);
 });
 
 test("Add margin posts a deposit or withdraw to the options wallet route", async () => {

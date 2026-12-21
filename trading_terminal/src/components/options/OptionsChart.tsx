@@ -13,10 +13,18 @@ import {
   createChart,
   type IChartApi,
   type ISeriesApi,
+  type TickMarkType,
+  type Time,
   type UTCTimestamp,
 } from "lightweight-charts";
 import type { BarInterval } from "../../lib/bars";
 import { chartPriceFormat, type ChartPriceFormat } from "../../lib/chartPrice";
+import {
+  formatChartTick,
+  formatChartTime,
+  localChartShiftSeconds,
+  toChartTime,
+} from "../../lib/time";
 import type { OptionsMarketState } from "../../hooks/useOptionsMarket";
 
 export interface UnderlyingSample {
@@ -76,6 +84,9 @@ export function OptionsChart({
         vertLines: { color: "rgba(42, 46, 55, 0.6)" },
         horzLines: { color: "rgba(42, 46, 55, 0.6)" },
       },
+      localization: {
+        timeFormatter: (time: Time) => formatChartTime(time),
+      },
       rightPriceScale: { borderColor: "#2b3139" },
       timeScale: {
         borderColor: "#2b3139",
@@ -83,6 +94,8 @@ export function OptionsChart({
         secondsVisible: interval === "1s",
         rightOffset: 6,
         barSpacing: 7,
+        tickMarkFormatter: (time: Time, tickMarkType: TickMarkType, locale: string) =>
+          formatChartTick(time, tickMarkType, locale),
       },
       crosshair: {
         mode: 0,
@@ -148,9 +161,10 @@ export function OptionsChart({
     let painted = false;
     const unsubscribe = market.subscribeBars(interval, (bars) => {
       if (!active || !aliveRef.current || chartRef.current !== chart) return;
+      const shift = localChartShiftSeconds();
       series.setData(
         bars.map((bar) => ({
-          time: bar.time as UTCTimestamp,
+          time: toChartTime(bar.time, shift) as UTCTimestamp,
           open: bar.open,
           high: bar.high,
           low: bar.low,
@@ -183,9 +197,10 @@ export function OptionsChart({
   // ---- underlying samples ----
   useEffect(() => {
     if (!aliveRef.current || mode !== "underlying" || !areaRef.current) return;
+    const shift = localChartShiftSeconds();
     areaRef.current.setData(
       underlyingSamples.map((sample) => ({
-        time: sample.time as UTCTimestamp,
+        time: toChartTime(sample.time, shift) as UTCTimestamp,
         value: sample.value,
       })),
     );

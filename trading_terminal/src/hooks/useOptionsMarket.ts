@@ -13,7 +13,7 @@ import { BarStore, type Bar, type BarInterval } from "../lib/bars";
 import { DepthBook, isBookTickerFrame, mergeBbo, type Bbo, type BookView } from "../lib/book";
 import type { FeedStatus } from "../lib/feed";
 import { isTransientFeedError } from "../lib/feedErrors";
-import { formatUtcDateTime, formatUtcTime } from "../lib/time";
+import { formatLocalDateTime, formatLocalTime } from "../lib/time";
 import type { OptionChainRow, OptionContract } from "../lib/options";
 import {
   getOptionDepth,
@@ -73,8 +73,8 @@ function tapeEntry(row: {
 }): TapeEntry {
   return {
     id: row.id,
-    time: formatUtcTime(row.time),
-    title: formatUtcDateTime(row.time),
+    time: formatLocalTime(row.time),
+    title: formatLocalDateTime(row.time),
     side: row.side,
     price: row.price,
     qty: row.qty,

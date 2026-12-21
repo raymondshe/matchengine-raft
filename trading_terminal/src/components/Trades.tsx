@@ -69,7 +69,7 @@ export function Trades({
       <table className="tape-table">
         <thead>
           <tr>
-            <th>Time (UTC)</th>
+            <th>Time</th>
             <th>Side</th>
             <th className="num">Price</th>
             <th className="num">Qty</th>
