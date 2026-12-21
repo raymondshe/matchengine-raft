@@ -2,6 +2,62 @@
 
 Completed work record moved out of [`TODO.md`](../TODO.md). Newest first; `git log -- TODO.md` preserves the full inline record from earlier revisions.
 
+- **2026-12-21 — #61 P2 control-plane/operator console follow-ups (#61j–#61o, OPS-10–OPS-15 complete).**
+  - **#61j (OPS-11) error contract and scoped validation:** `request_context` now wraps every non-JSON
+    manager API error (malformed JSON, wrong Content-Type, query/path extractor rejections, 404/405)
+    in the shared `ErrorBody` envelope with `error`, `message`, `requestId` and `issues`; explicit
+    `not_found`/`method_not_allowed` fallbacks and cross-origin errors use the same shape.
+    `create_empty_shard` validates the candidate and reports only new issues versus the baseline
+    catalog, so pre-existing unrelated errors do not block a safe reservation. Validation issues
+    carry a best-effort `field` path and the GUI renders expandable field-level issue details.
+  - **#61k (OPS-12) live refresh and routing:** the 2 s live tick now refreshes options ledger
+    services; order systems without an Ingress show the quickstart order-desk front-door hint
+    (`:18081/demo/` on loopback, `orders.<domain>` for console hosts).
+  - **#61l (OPS-13) list scaling and search:** every list endpoint accepts `q`, `phase`, `state`,
+    `family`, `expiry`, `group`, `limit`, `offset`, `page`/`pageSize` and returns `total`,
+    `hasMore`, `nextOffset` and `groups`; `/api/v1/symbols` classifies state/family, and the new
+    `/api/v1/option-ledger-services/{name}/contracts` endpoint searches/filters/groups contracts by
+    expiry with paging. The options GUI adds a server-backed contract explorer, renders
+    chain/conditions and expiry metadata, removes the bogus spot-ledger discovery line, skips
+    whole-table rerenders via HTML signatures, and adds a global search palette backed by
+    `/api/v1/search` (`⌘K`/`Ctrl+K`).
+  - **#61m (OPS-14) readiness and observability:** `/api/v1/health` reports component status for
+    validation, Kubernetes API reachability, all 16 CRD watches, the operator Lease holder/renew
+    heartbeat/last successful reconcile (annotated on the Lease by the operator) and published
+    backup freshness; `/api/v1/ready` returns 200/503 from the same snapshot and manager probes use
+    it. Added the `quickstart-operator-metrics` Service plus `/api/v1/operator/metrics` proxy and
+    health links, pod log view `/api/v1/logs`, and a clickable GUI health modal, validation drawer,
+    status/conditions card with `observedGeneration`, and per-process pod-log buttons. Operator
+    Prometheus metrics now include last reconcile/success/failure timestamps and last duration.
+  - **#61n (OPS-15) concurrency and idempotency:** mutation middleware records every manager API
+    mutation as an operation resource (`/api/v1/operations`, `/{id}`, `/{id}/events` SSE),
+    enforces `Idempotency-Key` replay/conflict semantics (including concurrent duplicate
+    serialization), and honors `If-Match`, `X-Resource-Version` and `?resourceVersion=`
+    preconditions with `409 resource_version_conflict`; detail responses include `resourceVersion`.
+    CRD persistence compensates already-applied changes in reverse order on failure, and
+    Kubernetes API errors map 400/401/403/404/409/422 to typed manager errors (409
+    `kubernetes_conflict`, 422 `kubernetes_invalid` with an issue) instead of a blanket 503.
+    Tests cover idempotent replay/conflict, operation/SSE, stale and concurrent preconditioned
+    mutations, and exclusive operator Lease contention until expiry.
+  - **#61o (OPS-10) lifecycle completeness:** added validated, audited `PUT`/`DELETE` endpoints for
+    shards, market-data services, order systems, spot ledgers, perp ledgers and trading terminals
+    (with typed delete confirmation and ledger reference protection; option ledger already had
+    guarded `PUT`/`DELETE`). The embedded GUI adds a guarded CR JSON editor with field-level diff
+    preview, optional `If-Match`, reason/approval headers and typed confirmation, plus delete
+    actions and `+ new` entry points for every service family.
+  - **Live `match-quickstart` rollout:** built `matchengine-k8s-control-plane:0.0.41-p2`,
+    applied the updated quickstart control-plane manifest (operator metrics Service and `/ready`
+    probe) and RBAC (`pods/log` + `leases` read for the manager), and rolled
+    `quickstart-operator`/`quickstart-manager`. Both pods are Ready; `/api/v1/ready` returns 200,
+    `/api/v1/health` reports 16/16 CRD watches ok, Kubernetes API ok, operator lease/reconcile ok,
+    validation 0 errors (backup `not-configured` is non-fatal because quickstart has no backup
+    Job), `/api/v1/operator/metrics` proxies operator metrics, `/api/v1/logs` returns manager pod
+    logs, global search/contracts endpoints return live data, and unknown API routes return the
+    JSON error envelope with `requestId`.
+  - **Checks:** `k8s_control_plane` fmt, clippy and full tests (unit + integration), Rust 1.89
+    checks, kustomize renders for all four targets, `scripts/check-docs.py`, `scripts/check-pins.py`
+    and `git diff --check` pass.
+
 - **2026-12-21 — Router skipped-event fixes and close-only operator reporting.**
   - **Perp router cursor ordering:** `perp_ledger/src/ingest.rs::router_commands` now advances each
     non-empty `ApplyPerpPostings` only to its last posting's event id and sends a final empty

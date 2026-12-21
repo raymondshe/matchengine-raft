@@ -13,6 +13,7 @@ use std::time::Instant;
 use axum::body::{Body, Bytes};
 use axum::extract::{Path, Query, Request, State};
 use axum::http::{HeaderMap, HeaderName, HeaderValue, Method, StatusCode, header};
+use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{any, get, post};
 use axum::{Extension, Json, Router};
@@ -25,6 +26,7 @@ use serde_json::{Value, json};
 
 use crate::backup;
 use crate::bundle::ShardBundle;
+use crate::crd::CrdKind;
 use crate::dryrun::DryRunRequest;
 use crate::error::ApiError;
 use crate::model::dns_label;
@@ -45,7 +47,7 @@ use crate::render::{
     render_perp_ledger_service, render_shard, render_trading_terminal,
 };
 use crate::request_id;
-use crate::store::{AuditEntry, Catalog, Store, now_epoch};
+use crate::store::{AuditEntry, Catalog, OperationRecord, Store, StoredIdempotency, now_epoch};
 use crate::validate::{
     Report, per_pod_totals, shard_validation_scope, validate_bundle, validate_catalog,
     validate_symbol,
@@ -72,11 +74,15 @@ pub fn router(store: Arc<Store>) -> Router {
 
 /// Build the manager router with an explicit engine-console proxy setup.
 pub fn router_with_options(store: Arc<Store>, console: ConsoleOptions) -> Router {
+    let mutation_store = store.clone();
     Router::new()
         .route("/", get(crate::gui::index))
         .route("/console", get(crate::gui::index))
         .route("/console/", get(crate::gui::index))
         .route("/api/v1/health", get(health))
+        .route("/api/v1/ready", get(ready))
+        .route("/api/v1/operator/metrics", get(operator_metrics))
+        .route("/api/v1/logs", get(pod_logs))
         .route("/api/v1/catalog", get(catalog))
         .route("/api/v1/backup-status", get(backup_status))
         .route("/api/v1/backup/runbook", get(backup_runbook))
@@ -84,7 +90,10 @@ pub fn router_with_options(store: Arc<Store>, console: ConsoleOptions) -> Router
         .route("/api/v1/dry-run", post(dry_run))
         .route("/api/v1/cells", get(cells))
         .route("/api/v1/shards", get(shards).post(create_shard))
-        .route("/api/v1/shards/{name}", get(shard_detail))
+        .route(
+            "/api/v1/shards/{name}",
+            get(shard_detail).put(update_shard).delete(delete_shard),
+        )
         .route("/api/v1/shards/{name}/upgrade", post(upgrade_shard))
         .route("/api/v1/shards/{name}/drop", post(drop_shard))
         .route("/api/v1/shards/{name}/pause", post(pause_shard))
@@ -119,7 +128,9 @@ pub fn router_with_options(store: Arc<Store>, console: ConsoleOptions) -> Router
         )
         .route(
             "/api/v1/market-data-services/{name}",
-            get(market_data_service_detail).put(edit_market_data_service),
+            get(market_data_service_detail)
+                .put(edit_market_data_service)
+                .delete(delete_market_data_service),
         )
         .route(
             "/api/v1/market-data-services/{name}/manifests",
@@ -149,7 +160,12 @@ pub fn router_with_options(store: Arc<Store>, console: ConsoleOptions) -> Router
             "/api/v1/order-systems",
             get(order_systems).post(create_order_system),
         )
-        .route("/api/v1/order-systems/{name}", get(order_system_detail))
+        .route(
+            "/api/v1/order-systems/{name}",
+            get(order_system_detail)
+                .put(update_order_system)
+                .delete(delete_order_system),
+        )
         .route(
             "/api/v1/order-systems/{name}/manifests",
             get(order_system_manifests),
@@ -170,7 +186,12 @@ pub fn router_with_options(store: Arc<Store>, console: ConsoleOptions) -> Router
             "/api/v1/ledger-services",
             get(ledger_services).post(create_ledger_service),
         )
-        .route("/api/v1/ledger-services/{name}", get(ledger_service_detail))
+        .route(
+            "/api/v1/ledger-services/{name}",
+            get(ledger_service_detail)
+                .put(update_ledger_service)
+                .delete(delete_ledger_service),
+        )
         .route(
             "/api/v1/ledger-services/{name}/console",
             get(ledger_console_index),
@@ -205,7 +226,9 @@ pub fn router_with_options(store: Arc<Store>, console: ConsoleOptions) -> Router
         )
         .route(
             "/api/v1/perp-ledger-services/{name}",
-            get(perp_ledger_service_detail),
+            get(perp_ledger_service_detail)
+                .put(update_perp_ledger_service)
+                .delete(delete_perp_ledger_service),
         )
         .route(
             "/api/v1/perp-ledger-services/{name}/console",
@@ -254,6 +277,10 @@ pub fn router_with_options(store: Arc<Store>, console: ConsoleOptions) -> Router
             any(option_ledger_console_proxy),
         )
         .route(
+            "/api/v1/option-ledger-services/{name}/contracts",
+            get(option_ledger_service_contracts),
+        )
+        .route(
             "/api/v1/option-ledger-services/{name}/manifests",
             get(option_ledger_service_manifests),
         )
@@ -287,7 +314,9 @@ pub fn router_with_options(store: Arc<Store>, console: ConsoleOptions) -> Router
         )
         .route(
             "/api/v1/trading-terminals/{name}",
-            get(trading_terminal_detail),
+            get(trading_terminal_detail)
+                .put(update_trading_terminal)
+                .delete(delete_trading_terminal),
         )
         .route(
             "/api/v1/trading-terminals/{name}/manifests",
@@ -301,13 +330,46 @@ pub fn router_with_options(store: Arc<Store>, console: ConsoleOptions) -> Router
             "/api/v1/trading-terminals/{name}/rollback",
             post(rollback_trading_terminal),
         )
+        .route("/api/v1/search", get(global_search))
+        .route("/api/v1/operations", get(operations_list))
+        .route("/api/v1/operations/{id}", get(operation_detail))
+        .route("/api/v1/operations/{id}/events", get(operation_events))
         .route("/api/v1/validate", get(validate))
         .route("/api/v1/bundles", post(upsert_bundle))
         .route("/api/v1/audit", get(audit))
         .route("/api/v1/audit/export", get(audit_export))
+        .fallback(api_not_found)
+        .method_not_allowed_fallback(api_method_not_allowed)
+        .layer(axum::middleware::from_fn_with_state(
+            mutation_store,
+            mutation_guard,
+        ))
         .layer(axum::middleware::from_fn(request_context))
         .layer(Extension(console))
         .with_state(store)
+}
+
+async fn api_not_found(request: Request) -> ApiError {
+    ApiError::not_found(
+        "not_found",
+        format!(
+            "no API route for {} {}",
+            request.method(),
+            request.uri().path()
+        ),
+    )
+}
+
+async fn api_method_not_allowed(request: Request) -> ApiError {
+    ApiError::new(
+        StatusCode::METHOD_NOT_ALLOWED,
+        "method_not_allowed",
+        format!(
+            "method {} is not allowed for {}",
+            request.method(),
+            request.uri().path()
+        ),
+    )
 }
 
 /// Rejects browser cross-origin mutations. Non-browser clients without an
@@ -354,6 +416,229 @@ fn origin_allowed(request: &Request) -> bool {
         .next()
         .unwrap_or(origin);
     origin_host.eq_ignore_ascii_case(host)
+}
+
+fn precondition_value(headers: &HeaderMap, query: Option<&str>) -> Option<String> {
+    if let Some(value) = headers
+        .get(header::IF_MATCH)
+        .or_else(|| headers.get("x-resource-version"))
+        .and_then(|value| value.to_str().ok())
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+    {
+        let value = value.trim_start_matches("W/").trim_matches('"').trim();
+        if !value.is_empty() {
+            return Some(value.to_string());
+        }
+    }
+    query.and_then(|query| {
+        query.split('&').find_map(|pair| {
+            let (key, value) = pair.split_once('=')?;
+            if key == "resourceVersion" || key == "resource_version" {
+                let value = value.trim_matches('"');
+                (!value.is_empty()).then(|| value.to_string())
+            } else {
+                None
+            }
+        })
+    })
+}
+
+fn precondition_target(path: &str) -> Option<(CrdKind, String)> {
+    let segments: Vec<&str> = path.trim_matches('/').split('/').collect();
+    if segments.len() < 4 || segments[0] != "api" || segments[1] != "v1" {
+        return None;
+    }
+    let kind = match segments[2] {
+        "cells" => CrdKind::Cell,
+        "shards" => CrdKind::Shard,
+        "symbols" => CrdKind::Symbol,
+        "deployments" => CrdKind::Deployment,
+        "routes" => CrdKind::Route,
+        "market-data-services" => CrdKind::MarketData,
+        "order-systems" => CrdKind::OrderSystem,
+        "ledger-services" => CrdKind::LedgerService,
+        "perp-ledger-services" => CrdKind::PerpLedgerService,
+        "option-ledger-services" => CrdKind::OptionLedgerService,
+        "trading-terminals" => CrdKind::TradingTerminal,
+        _ => return None,
+    };
+    let name = segments[3].trim();
+    if name.is_empty() {
+        return None;
+    }
+    Some((kind, name.to_string()))
+}
+
+/// Mutation middleware: creates one operation resource per manager API
+/// mutation, enforces `Idempotency-Key` replay/conflict semantics, and checks
+/// optional `If-Match` / `X-Resource-Version` / `?resourceVersion=` optimistic
+/// concurrency preconditions before the handler runs.
+async fn mutation_guard(
+    State(store): State<Arc<Store>>,
+    request: Request,
+    next: axum::middleware::Next,
+) -> Response {
+    let method = request.method().clone();
+    let mutation = matches!(
+        method,
+        Method::POST | Method::PUT | Method::PATCH | Method::DELETE
+    );
+    let path = request.uri().path().to_string();
+    if !mutation || !path.starts_with("/api/") || path.contains("/console") {
+        return next.run(request).await;
+    }
+    let path_and_query = request
+        .uri()
+        .path_and_query()
+        .map(|value| value.as_str().to_string())
+        .unwrap_or_else(|| path.clone());
+    let request_id = request
+        .headers()
+        .get("x-request-id")
+        .and_then(|value| value.to_str().ok())
+        .unwrap_or_default()
+        .to_string();
+    let actor = attribution_header(
+        request.headers(),
+        &["x-actor", "x-forwarded-user", "x-auth-request-user"],
+        128,
+    );
+
+    let expected_precondition = precondition_value(request.headers(), request.uri().query());
+    let idempotency_key_header = request
+        .headers()
+        .get("idempotency-key")
+        .or_else(|| request.headers().get("x-idempotency-key"))
+        .and_then(|value| value.to_str().ok())
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(str::to_string);
+    if let Some(key) = &idempotency_key_header
+        && !request_id::valid_text(key, 128)
+    {
+        return ApiError::bad_request(
+            "invalid_idempotency_key",
+            "Idempotency-Key must be a bounded printable value of at most 128 bytes",
+        )
+        .into_response();
+    }
+    let _request_guard = if expected_precondition.is_some() || idempotency_key_header.is_some() {
+        Some(store.lock_request_guard().await)
+    } else {
+        None
+    };
+    if let Some(expected) = expected_precondition
+        && expected != "*"
+        && let Some((kind, name)) = precondition_target(&path)
+        && let Some(current) = store.object_resource_version(kind, "", &name)
+    {
+        let current = current.trim_matches('"').to_string();
+        if current != expected {
+            return ApiError::conflict(
+                "resource_version_conflict",
+                format!(
+                    "resourceVersion mismatch for {name}: expected {expected}, current {current}"
+                ),
+            )
+            .into_response();
+        }
+    }
+
+    let mut request = request;
+    let mut fingerprint = String::new();
+    let mut idempotency_key = String::new();
+    if let Some(key) = idempotency_key_header {
+        let (parts, body) = request.into_parts();
+        let bytes = match axum::body::to_bytes(body, 2 * 1024 * 1024).await {
+            Ok(bytes) => bytes,
+            Err(error) => {
+                return ApiError::bad_request(
+                    "invalid_request_body",
+                    format!("cannot read request body: {error}"),
+                )
+                .into_response();
+            }
+        };
+        let mut hasher = blake3::Hasher::new();
+        hasher.update(method.as_str().as_bytes());
+        hasher.update(b" ");
+        hasher.update(path_and_query.as_bytes());
+        hasher.update(b"\0");
+        hasher.update(&bytes);
+        fingerprint = hasher.finalize().to_hex().to_string();
+        idempotency_key = key;
+        if let Some(stored) =
+            store.cached_idempotent(method.as_str(), &path_and_query, &idempotency_key)
+        {
+            if stored.fingerprint != fingerprint {
+                return ApiError::conflict(
+                    "idempotency_key_conflict",
+                    "Idempotency-Key was already used with a different request body or path",
+                )
+                .into_response();
+            }
+            let status =
+                StatusCode::from_u16(stored.status).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
+            let mut response = (status, Json(stored.body)).into_response();
+            if let Ok(value) = HeaderValue::from_str(&stored.operation_id) {
+                response
+                    .headers_mut()
+                    .insert(HeaderName::from_static("x-operation-id"), value);
+            }
+            response.headers_mut().insert(
+                HeaderName::from_static("idempotency-replayed"),
+                HeaderValue::from_static("true"),
+            );
+            return response;
+        }
+        request = Request::from_parts(parts, Body::from(bytes));
+    }
+
+    let operation = store.start_operation(
+        &request_id,
+        &idempotency_key,
+        method.as_str(),
+        &path_and_query,
+        &actor,
+    );
+    if let Ok(value) = HeaderValue::from_str(&operation.id) {
+        request
+            .headers_mut()
+            .insert(HeaderName::from_static("x-operation-id"), value);
+    }
+    let response = next.run(request).await;
+    let status = response.status();
+    let (mut parts, body) = response.into_parts();
+    let bytes = axum::body::to_bytes(body, 4 * 1024 * 1024)
+        .await
+        .unwrap_or_default();
+    let body_value: Value = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
+    store.finish_operation(
+        &operation.id,
+        status.as_u16(),
+        &body_value,
+        !status.is_success(),
+    );
+    if !idempotency_key.is_empty() {
+        store.store_idempotent(
+            method.as_str(),
+            &path_and_query,
+            &idempotency_key,
+            StoredIdempotency {
+                fingerprint,
+                status: status.as_u16(),
+                body: body_value,
+                operation_id: operation.id.clone(),
+            },
+        );
+    }
+    if let Ok(value) = HeaderValue::from_str(&operation.id) {
+        parts
+            .headers
+            .insert(HeaderName::from_static("x-operation-id"), value);
+    }
+    Response::from_parts(parts, Body::from(bytes))
 }
 
 /// Adds the request correlation ID, baseline browser headers, request logging
@@ -407,18 +692,33 @@ async fn request_context(mut request: Request, next: axum::middleware::Next) -> 
     let mut response = if mutation && path.starts_with("/api/") && !origin_allowed(&request) {
         (
             StatusCode::FORBIDDEN,
-            Json(json!({
-                "error": {
-                    "code": "cross_origin_mutation",
-                    "message": "cross-origin mutation refused",
-                    "requestId": id,
-                }
-            })),
+            Json(crate::error::ErrorBody::new(
+                "cross_origin_mutation",
+                "cross-origin mutation refused",
+                id.clone(),
+            )),
         )
             .into_response()
     } else {
         request_id::scope_context(context, next.run(request)).await
     };
+
+    // Framework rejections (malformed JSON, missing query parameters, wrong
+    // Content-Type, unknown route, wrong method) are plain-text responses by
+    // default. Wrap every non-JSON manager API error in the shared envelope so
+    // clients always see `error`/`message`/`requestId`/`issues`. Console proxy
+    // responses are pass-through and keep their upstream content type.
+    if path.starts_with("/api/")
+        && !path.contains("/console")
+        && (response.status().is_client_error() || response.status().is_server_error())
+        && !response
+            .headers()
+            .get(header::CONTENT_TYPE)
+            .and_then(|value| value.to_str().ok())
+            .is_some_and(|value| value.starts_with("application/json"))
+    {
+        response = wrap_plain_error(response, &id).await;
+    }
 
     apply_security_headers(&mut response);
     response.headers_mut().insert(header_name, header_value);
@@ -536,6 +836,37 @@ fn attribution_header(headers: &HeaderMap, names: &[&str], max_len: usize) -> St
     String::new()
 }
 
+async fn wrap_plain_error(response: Response, request_id: &str) -> Response {
+    let status = response.status();
+    let code = crate::error::status_code(status);
+    let mut headers = response.headers().clone();
+    let body = response
+        .into_body()
+        .collect()
+        .await
+        .map(|collected| collected.to_bytes())
+        .unwrap_or_default();
+    let detail = String::from_utf8_lossy(&body);
+    let detail = detail.trim();
+    let message = if detail.is_empty() {
+        status
+            .canonical_reason()
+            .unwrap_or("request failed")
+            .to_string()
+    } else {
+        detail.chars().take(2048).collect()
+    };
+    let mut wrapped = Json(crate::error::ErrorBody::new(code, message, request_id)).into_response();
+    *wrapped.status_mut() = status;
+    headers.remove(header::CONTENT_LENGTH);
+    headers.insert(
+        header::CONTENT_TYPE,
+        HeaderValue::from_static("application/json"),
+    );
+    *wrapped.headers_mut() = headers;
+    wrapped
+}
+
 fn apply_security_headers(response: &mut Response) {
     let headers = response.headers_mut();
     headers.insert(
@@ -553,11 +884,32 @@ fn apply_security_headers(response: &mut Response) {
     );
 }
 
-async fn health(State(store): State<Arc<Store>>) -> Json<Value> {
+async fn health_snapshot(store: &Store) -> Value {
     let catalog = store.snapshot();
     let report = validate_catalog(&catalog);
-    Json(json!({
-        "status": "ok",
+    let runtime = store.runtime_health(&catalog).await;
+    let validation = crate::store::HealthComponent::new(
+        if report.is_ok() { "ok" } else { "degraded" },
+        if report.is_ok() {
+            format!("catalog valid with {} warning(s)", report.warnings.len())
+        } else {
+            format!(
+                "catalog has {} error(s) and {} warning(s)",
+                report.errors.len(),
+                report.warnings.len()
+            )
+        },
+    )
+    .with_field("errors", report.errors.len())
+    .with_field("warnings", report.warnings.len());
+    let ready = report.is_ok()
+        && !runtime.kubernetes_api.is_fatal()
+        && !runtime.crd_watches.is_fatal()
+        && !runtime.operator.is_fatal()
+        && !runtime.backup.is_fatal();
+    json!({
+        "status": if ready { "ok" } else { "degraded" },
+        "ready": ready,
         "version": env!("CARGO_PKG_VERSION"),
         "store": store.mode(),
         "cell": if catalog.cells.len() == 1 {
@@ -568,7 +920,86 @@ async fn health(State(store): State<Arc<Store>>) -> Json<Value> {
         "counts": counts(&catalog),
         "errors": report.errors.len(),
         "warnings": report.warnings.len(),
-    }))
+        "components": {
+            "validation": validation,
+            "kubernetesApi": runtime.kubernetes_api,
+            "crdWatches": runtime.crd_watches,
+            "operator": runtime.operator,
+            "backup": runtime.backup,
+        },
+        "links": runtime.links,
+    })
+}
+
+async fn health(State(store): State<Arc<Store>>) -> Json<Value> {
+    Json(health_snapshot(&store).await)
+}
+
+async fn ready(State(store): State<Arc<Store>>) -> (StatusCode, Json<Value>) {
+    let snapshot = health_snapshot(&store).await;
+    let status = if snapshot["ready"].as_bool() == Some(true) {
+        StatusCode::OK
+    } else {
+        StatusCode::SERVICE_UNAVAILABLE
+    };
+    (status, Json(snapshot))
+}
+
+async fn operator_metrics(State(store): State<Arc<Store>>) -> Result<Response, ApiError> {
+    let text = store.operator_metrics().await?;
+    Ok((
+        [(
+            header::CONTENT_TYPE,
+            "text/plain; version=0.0.4; charset=utf-8",
+        )],
+        text,
+    )
+        .into_response())
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct LogsQuery {
+    #[serde(default)]
+    namespace: Option<String>,
+    #[serde(default)]
+    pod: Option<String>,
+    #[serde(default)]
+    container: Option<String>,
+    #[serde(default)]
+    tail: Option<usize>,
+}
+
+async fn pod_logs(
+    State(store): State<Arc<Store>>,
+    Query(query): Query<LogsQuery>,
+) -> Result<Response, ApiError> {
+    let pod = query.pod.as_deref().map(str::trim).unwrap_or_default();
+    if pod.is_empty() {
+        return Err(ApiError::bad_request(
+            "logs_query",
+            "pass ?pod=<pod-name>[&namespace=...&container=...&tail=200]",
+        ));
+    }
+    let namespace = query
+        .namespace
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(str::to_string)
+        .or_else(|| {
+            let catalog = store.snapshot();
+            catalog
+                .cells
+                .values()
+                .next()
+                .map(|cell| cell.namespace.clone())
+        })
+        .unwrap_or_default();
+    let tail = query.tail.unwrap_or(200).clamp(1, 2000);
+    let text = store
+        .pod_logs(&namespace, pod, query.container.as_deref(), tail)
+        .await?;
+    Ok(([(header::CONTENT_TYPE, "text/plain; charset=utf-8")], text).into_response())
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -796,6 +1227,116 @@ fn catalog_value(catalog: &Catalog, report: &Report) -> Value {
     })
 }
 
+/// Common query parameters accepted by every list endpoint for server-side
+/// search, filtering, grouping and paging. Clients that pass none keep the
+/// historical full-list behavior (bounded by the default page size).
+#[derive(Debug, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ListQuery {
+    #[serde(default)]
+    q: Option<String>,
+    #[serde(default)]
+    limit: Option<usize>,
+    #[serde(default)]
+    offset: Option<usize>,
+    #[serde(default)]
+    page: Option<usize>,
+    #[serde(default)]
+    page_size: Option<usize>,
+    #[serde(default)]
+    phase: Option<String>,
+    #[serde(default)]
+    state: Option<String>,
+    #[serde(default)]
+    family: Option<String>,
+    #[serde(default)]
+    expiry: Option<String>,
+    #[serde(default, alias = "groupBy")]
+    group: Option<String>,
+}
+
+fn list_limit(query: &ListQuery) -> usize {
+    query
+        .limit
+        .or(query.page_size)
+        .unwrap_or(200)
+        .clamp(1, 1000)
+}
+
+fn list_offset(query: &ListQuery, limit: usize) -> usize {
+    query
+        .page
+        .map(|page| page.saturating_mul(limit))
+        .unwrap_or_else(|| query.offset.unwrap_or(0))
+}
+
+fn search_tokens(query: &ListQuery) -> Vec<String> {
+    query
+        .q
+        .as_deref()
+        .unwrap_or_default()
+        .split_whitespace()
+        .map(str::to_ascii_lowercase)
+        .filter(|token| !token.is_empty())
+        .collect()
+}
+
+fn matches_tokens(tokens: &[String], haystack: &str) -> bool {
+    if tokens.is_empty() {
+        return true;
+    }
+    let haystack = haystack.to_ascii_lowercase();
+    tokens.iter().all(|token| haystack.contains(token))
+}
+
+fn optional_filter_matches(filter: &Option<String>, value: &str) -> bool {
+    filter
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .is_none_or(|expected| value.eq_ignore_ascii_case(expected))
+}
+
+fn paged_list(
+    items: Vec<Value>,
+    query: &ListQuery,
+    mut groups: BTreeMap<String, BTreeMap<String, usize>>,
+) -> Value {
+    let total = items.len();
+    let limit = list_limit(query);
+    let offset = list_offset(query, limit).min(total);
+    let page_items: Vec<Value> = items.into_iter().skip(offset).take(limit).collect();
+    let has_more = offset + page_items.len() < total;
+    if let Some(group) = query
+        .group
+        .as_deref()
+        .map(str::trim)
+        .filter(|g| !g.is_empty())
+    {
+        groups.insert(
+            "group".to_string(),
+            BTreeMap::from([(group.to_string(), total)]),
+        );
+    }
+    json!({
+        "items": page_items,
+        "total": total,
+        "offset": offset,
+        "limit": limit,
+        "hasMore": has_more,
+        "nextOffset": has_more.then_some(offset + limit),
+        "groups": groups,
+    })
+}
+
+fn count_group(groups: &mut BTreeMap<String, BTreeMap<String, usize>>, kind: &str, key: &str) {
+    *groups
+        .entry(kind.to_string())
+        .or_default()
+        .entry(key.to_string())
+        .or_default() += 1;
+}
+
 async fn cells(State(store): State<Arc<Store>>) -> Json<Value> {
     let catalog = store.snapshot();
     let report = validate_catalog(&catalog);
@@ -805,53 +1346,83 @@ async fn cells(State(store): State<Arc<Store>>) -> Json<Value> {
     }))
 }
 
-async fn shards(State(store): State<Arc<Store>>) -> Json<Value> {
+async fn shards(State(store): State<Arc<Store>>, Query(query): Query<ListQuery>) -> Json<Value> {
     let catalog = store.snapshot();
     let report = validate_catalog(&catalog);
-    let items: Vec<Value> = catalog
-        .shards
-        .values()
-        .map(|shard| {
-            let all_deployments = catalog.shard_deployments(&shard.name);
-            let deployments: Vec<&SymbolDeployment> = all_deployments
-                .iter()
-                .copied()
-                .filter(|d| d.spec.desired_state != DeploymentState::Disabled)
-                .collect();
-            let symbols: Vec<String> = deployments
-                .iter()
-                .map(|d| d.spec.symbol_ref.clone())
-                .collect();
-            let totals = per_pod_totals(shard, &deployments);
-            json!({
-                "name": shard.name,
-                "namespace": shard.namespace,
-                "cell": shard.spec.cell,
-                "class": shard.spec.class,
-                "environment": shard.spec.environment,
-                "replicas": shard.spec.replicas,
-                "image": shard.spec.image,
-                "paused": shard.spec.paused,
-                "processes": totals.processes,
-                "disabledProcesses": all_deployments.len() - deployments.len(),
-                "slots": shard.spec.packing.max_processes_per_pod,
-                "freeSlots": shard
-                    .spec
-                    .packing
-                    .max_processes_per_pod
-                    .saturating_sub(all_deployments.len() as u16),
-                "symbols": symbols,
-                "perPod": {
-                    "cpuRequestMillis": totals.cpu_request_millis,
-                    "cpuRequest": format_cpu(totals.cpu_request_millis),
-                    "memoryRequestBytes": totals.memory_request_bytes,
-                    "memoryRequest": format_bytes(totals.memory_request_bytes),
-                },
-                "phase": shard.status.phase,
-            })
-        })
-        .collect();
-    Json(json!({ "items": items, "validation": report }))
+    let tokens = search_tokens(&query);
+    let mut groups: BTreeMap<String, BTreeMap<String, usize>> = BTreeMap::new();
+    let mut items = Vec::new();
+    for shard in catalog.shards.values() {
+        let all_deployments = catalog.shard_deployments(&shard.name);
+        let deployments: Vec<&SymbolDeployment> = all_deployments
+            .iter()
+            .copied()
+            .filter(|d| d.spec.desired_state != DeploymentState::Disabled)
+            .collect();
+        let symbols: Vec<String> = deployments
+            .iter()
+            .map(|d| d.spec.symbol_ref.clone())
+            .collect();
+        let phase = if shard.spec.paused {
+            "Paused".to_string()
+        } else {
+            format!("{:?}", shard.status.phase)
+        };
+        let state = if shard.spec.paused {
+            "paused"
+        } else {
+            "active"
+        };
+        if !optional_filter_matches(&query.phase, &phase)
+            || !optional_filter_matches(&query.state, state)
+        {
+            continue;
+        }
+        let haystack = format!(
+            "{} {} {:?} {} {} {}",
+            shard.name,
+            shard.spec.cell,
+            shard.spec.class,
+            shard.spec.environment,
+            shard.spec.image,
+            symbols.join(" ")
+        );
+        if !matches_tokens(&tokens, &haystack) {
+            continue;
+        }
+        let totals = per_pod_totals(shard, &deployments);
+        count_group(&mut groups, "phase", &phase);
+        count_group(&mut groups, "state", state);
+        items.push(json!({
+            "name": shard.name,
+            "namespace": shard.namespace,
+            "cell": shard.spec.cell,
+            "class": shard.spec.class,
+            "environment": shard.spec.environment,
+            "replicas": shard.spec.replicas,
+            "image": shard.spec.image,
+            "paused": shard.spec.paused,
+            "processes": totals.processes,
+            "disabledProcesses": all_deployments.len() - deployments.len(),
+            "slots": shard.spec.packing.max_processes_per_pod,
+            "freeSlots": shard
+                .spec
+                .packing
+                .max_processes_per_pod
+                .saturating_sub(all_deployments.len() as u16),
+            "symbols": symbols,
+            "perPod": {
+                "cpuRequestMillis": totals.cpu_request_millis,
+                "cpuRequest": format_cpu(totals.cpu_request_millis),
+                "memoryRequestBytes": totals.memory_request_bytes,
+                "memoryRequest": format_bytes(totals.memory_request_bytes),
+            },
+            "phase": shard.status.phase,
+        }));
+    }
+    let mut page = paged_list(items, &query, groups);
+    page["validation"] = json!(report);
+    Json(page)
 }
 
 async fn create_shard(
@@ -2573,6 +3144,7 @@ async fn shard_detail(
             "memoryRequest": format_bytes(totals.memory_request_bytes),
             "storageRequest": shard.spec.storage.size,
         },
+        "resourceVersion": store.object_resource_version(CrdKind::Shard, &shard.namespace, &shard.name),
         "validation": validation,
         "shardValidation": shard_validation,
     })))
@@ -2855,30 +3427,82 @@ async fn simulate(
     Ok(Json(result))
 }
 
-async fn symbols(State(store): State<Arc<Store>>) -> Json<Value> {
+async fn symbols(State(store): State<Arc<Store>>, Query(query): Query<ListQuery>) -> Json<Value> {
     let catalog = store.snapshot();
-    let items: Vec<Value> = catalog
-        .symbols
+    let labels = catalog.symbol_labels();
+    let option_symbols: BTreeSet<&str> = catalog
+        .option_series
         .values()
-        .map(|symbol| {
-            let deployment = catalog
-                .deployments
-                .values()
-                .find(|d| d.spec.symbol_ref == symbol.name);
-            let shard = deployment.and_then(|d| catalog.shards.get(&d.spec.shard_ref));
-            let route = catalog.route_for_symbol(&symbol.name);
-            let validation = validate_symbol(symbol);
-            json!({
-                "symbol": symbol,
-                "deployment": deployment,
-                "shard": shard.map(|s| s.name.clone()),
-                "shardClass": shard.map(|s| s.spec.class),
-                "route": route,
-                "validation": validation,
-            })
-        })
+        .map(|series| series.spec.symbol.as_str())
         .collect();
-    Json(json!({ "items": items }))
+    let perp_symbols: BTreeSet<&str> = catalog
+        .perp_ledger_services
+        .values()
+        .flat_map(|service| service.spec.markets.iter())
+        .map(|market| market.symbol.as_str())
+        .collect();
+    let tokens = search_tokens(&query);
+    let mut groups: BTreeMap<String, BTreeMap<String, usize>> = BTreeMap::new();
+    let mut items = Vec::new();
+    for symbol in catalog.symbols.values() {
+        let deployment = catalog
+            .deployments
+            .values()
+            .find(|d| d.spec.symbol_ref == symbol.name);
+        let shard = deployment.and_then(|d| catalog.shards.get(&d.spec.shard_ref));
+        let route = catalog.route_for_symbol(&symbol.name);
+        let family = if option_symbols.contains(symbol.name.as_str()) {
+            "option"
+        } else if perp_symbols.contains(symbol.name.as_str()) {
+            "perp"
+        } else {
+            "spot"
+        };
+        let state = match deployment.map(|d| d.spec.desired_state) {
+            Some(DeploymentState::Disabled) => "disabled",
+            Some(DeploymentState::Active) => "active",
+            Some(DeploymentState::Draining) => "draining",
+            Some(DeploymentState::Shadow) => "shadow",
+            None => "unassigned",
+        };
+        if !optional_filter_matches(&query.family, family)
+            || !optional_filter_matches(&query.state, state)
+        {
+            continue;
+        }
+        let label = labels.get(&symbol.name).cloned().unwrap_or_default();
+        let haystack = format!(
+            "{} {} {} {} {} {} {}",
+            symbol.name,
+            label,
+            family,
+            state,
+            shard.map(|s| s.name.as_str()).unwrap_or(""),
+            shard
+                .map(|s| format!("{:?}", s.spec.class))
+                .unwrap_or_default(),
+            route.map(|r| r.name.as_str()).unwrap_or(""),
+        );
+        if !matches_tokens(&tokens, &haystack) {
+            continue;
+        }
+        let validation = validate_symbol(symbol);
+        count_group(&mut groups, "family", family);
+        count_group(&mut groups, "state", state);
+        items.push(json!({
+            "name": symbol.name,
+            "label": label,
+            "family": family,
+            "state": state,
+            "symbol": symbol,
+            "deployment": deployment,
+            "shard": shard.map(|s| s.name.clone()),
+            "shardClass": shard.map(|s| s.spec.class),
+            "route": route,
+            "validation": validation,
+        }));
+    }
+    Json(paged_list(items, &query, groups))
 }
 
 async fn deployments(State(store): State<Arc<Store>>) -> Json<Value> {
@@ -2895,18 +3519,53 @@ async fn routes(State(store): State<Arc<Store>>) -> Json<Value> {
     }))
 }
 
-async fn market_data_services(State(store): State<Arc<Store>>) -> Json<Value> {
+async fn market_data_services(
+    State(store): State<Arc<Store>>,
+    Query(query): Query<ListQuery>,
+) -> Json<Value> {
     let catalog = store.snapshot();
-    let items: Vec<Value> = catalog
-        .market_data_services
-        .values()
-        .map(|service| {
-            let mut value = serde_json::to_value(service).unwrap_or(Value::Null);
-            value["sources"] = Value::Array(market_data_sources(&catalog, service));
-            value
-        })
-        .collect();
-    Json(json!({ "items": items }))
+    let tokens = search_tokens(&query);
+    let mut groups: BTreeMap<String, BTreeMap<String, usize>> = BTreeMap::new();
+    let mut items = Vec::new();
+    for service in catalog.market_data_services.values() {
+        let phase = if service.spec.paused {
+            "Paused".to_string()
+        } else {
+            format!("{:?}", service.status.phase)
+        };
+        let state = if service.spec.paused {
+            "paused"
+        } else {
+            "active"
+        };
+        if !optional_filter_matches(&query.phase, &phase)
+            || !optional_filter_matches(&query.state, state)
+        {
+            continue;
+        }
+        let sources = market_data_sources(&catalog, service);
+        let haystack = format!(
+            "{} {} {} {} {}",
+            service.name,
+            service.spec.cell,
+            service.spec.image,
+            service.spec.symbols.join(" "),
+            sources
+                .iter()
+                .filter_map(|source| source["shard"].as_str())
+                .collect::<Vec<_>>()
+                .join(" ")
+        );
+        if !matches_tokens(&tokens, &haystack) {
+            continue;
+        }
+        count_group(&mut groups, "phase", &phase);
+        count_group(&mut groups, "state", state);
+        let mut value = serde_json::to_value(service).unwrap_or(Value::Null);
+        value["sources"] = Value::Array(sources);
+        items.push(value);
+    }
+    Json(paged_list(items, &query, groups))
 }
 
 /// Engine shards that currently publish the symbols served by this fan-out tier.
@@ -3077,6 +3736,7 @@ async fn market_data_service_detail(
     let fast_only = service.spec.websocket.fast_only;
     Ok(Json(json!({
         "marketDataService": service,
+        "resourceVersion": store.object_resource_version(CrdKind::MarketData, &service.namespace, &name),
         "sources": market_data_sources(&catalog, service),
         "endpoint": if fast_only {
             fast_endpoint.clone()
@@ -3846,26 +4506,62 @@ async fn market_data_manifests(
     Ok(Json(list))
 }
 
-async fn order_systems(State(store): State<Arc<Store>>) -> Json<Value> {
+async fn order_systems(
+    State(store): State<Arc<Store>>,
+    Query(query): Query<ListQuery>,
+) -> Json<Value> {
     let catalog = store.snapshot();
-    let items: Vec<Value> = catalog
-        .order_systems
-        .values()
-        .map(|system| {
-            let mut item = serde_json::to_value(system).unwrap_or_else(|_| json!({}));
-            match order_system_options_discovery_summary(&catalog, system) {
-                Ok(options) => {
-                    item["resolvedOptions"] = Value::Array(options);
-                }
-                Err(error) => {
-                    item["resolvedOptions"] = json!([]);
-                    item["resolvedOptionsError"] = json!(error.message);
-                }
+    let tokens = search_tokens(&query);
+    let mut groups: BTreeMap<String, BTreeMap<String, usize>> = BTreeMap::new();
+    let mut items = Vec::new();
+    for system in catalog.order_systems.values() {
+        let phase = if system.spec.paused {
+            "Paused".to_string()
+        } else {
+            format!("{:?}", system.status.phase)
+        };
+        let state = if system.spec.paused {
+            "paused"
+        } else {
+            "active"
+        };
+        if !optional_filter_matches(&query.phase, &phase)
+            || !optional_filter_matches(&query.state, state)
+        {
+            continue;
+        }
+        let mut item = serde_json::to_value(system).unwrap_or_else(|_| json!({}));
+        match order_system_options_discovery_summary(&catalog, system) {
+            Ok(options) => {
+                item["resolvedOptions"] = Value::Array(options);
             }
-            item
-        })
-        .collect();
-    Json(json!({ "items": items }))
+            Err(error) => {
+                item["resolvedOptions"] = json!([]);
+                item["resolvedOptionsError"] = json!(error.message);
+            }
+        }
+        let target_symbols: Vec<&str> = system
+            .spec
+            .targets
+            .iter()
+            .map(|target| target.symbol.as_str())
+            .collect();
+        let haystack = format!(
+            "{} {} {} {} {}",
+            system.name,
+            system.spec.cell,
+            system.spec.image,
+            system.spec.ingress,
+            target_symbols.join(" ")
+        );
+        if !matches_tokens(&tokens, &haystack) {
+            continue;
+        }
+        count_group(&mut groups, "phase", &phase);
+        count_group(&mut groups, "state", state);
+        items.push(item);
+    }
+    Json(paged_list(items, &query, groups))
 }
 
 async fn create_order_system(
@@ -4005,6 +4701,7 @@ async fn order_system_detail(
     };
     let mut body = json!({
         "orderSystem": system,
+        "resourceVersion": store.object_resource_version(CrdKind::OrderSystem, &system.namespace, &name),
         "service": service,
         "url": url,
         "shards": shards,
@@ -4249,11 +4946,52 @@ fn trading_terminal_upstreams(terminal: &TradingTerminal) -> Value {
 }
 
 /// Stateless SPA terminals, with the advertised URL and proxied upstreams for each one.
-async fn ledger_services(State(store): State<Arc<Store>>) -> Json<Value> {
+async fn ledger_services(
+    State(store): State<Arc<Store>>,
+    Query(query): Query<ListQuery>,
+) -> Json<Value> {
     let catalog = store.snapshot();
-    Json(json!({
-        "items": catalog.ledger_services.values().collect::<Vec<_>>(),
-    }))
+    let tokens = search_tokens(&query);
+    let mut groups: BTreeMap<String, BTreeMap<String, usize>> = BTreeMap::new();
+    let mut items = Vec::new();
+    for service in catalog.ledger_services.values() {
+        let phase = if service.spec.paused {
+            "Paused".to_string()
+        } else {
+            format!("{:?}", service.status.phase)
+        };
+        let state = if service.spec.paused {
+            "paused"
+        } else {
+            "active"
+        };
+        if !optional_filter_matches(&query.phase, &phase)
+            || !optional_filter_matches(&query.state, state)
+        {
+            continue;
+        }
+        let haystack = format!(
+            "{} {} {} {} {}",
+            service.name,
+            service.spec.cell,
+            service.spec.image,
+            service.spec.instance_prefix,
+            service
+                .spec
+                .targets
+                .iter()
+                .map(|target| format!("{} {}", target.target, target.engine_addr))
+                .collect::<Vec<_>>()
+                .join(" ")
+        );
+        if !matches_tokens(&tokens, &haystack) {
+            continue;
+        }
+        count_group(&mut groups, "phase", &phase);
+        count_group(&mut groups, "state", state);
+        items.push(serde_json::to_value(service).unwrap_or(Value::Null));
+    }
+    Json(paged_list(items, &query, groups))
 }
 
 fn validate_ledger_service_spec(service: &LedgerService) -> Result<(), ApiError> {
@@ -4416,6 +5154,7 @@ async fn ledger_service_detail(
     );
     Ok(Json(json!({
         "ledgerService": service,
+        "resourceVersion": store.object_resource_version(CrdKind::LedgerService, &service.namespace, &name),
         "urls": {
             "api": api,
             "raft": raft,
@@ -4662,11 +5401,53 @@ async fn rollback_ledger_service(
     Ok(Json(result))
 }
 
-async fn perp_ledger_services(State(store): State<Arc<Store>>) -> Json<Value> {
+async fn perp_ledger_services(
+    State(store): State<Arc<Store>>,
+    Query(query): Query<ListQuery>,
+) -> Json<Value> {
     let catalog = store.snapshot();
-    Json(json!({
-        "items": catalog.perp_ledger_services.values().collect::<Vec<_>>(),
-    }))
+    let tokens = search_tokens(&query);
+    let mut groups: BTreeMap<String, BTreeMap<String, usize>> = BTreeMap::new();
+    let mut items = Vec::new();
+    for service in catalog.perp_ledger_services.values() {
+        let phase = if service.spec.paused {
+            "Paused".to_string()
+        } else {
+            format!("{:?}", service.status.phase)
+        };
+        let state = if service.spec.paused {
+            "paused"
+        } else {
+            "active"
+        };
+        if !optional_filter_matches(&query.phase, &phase)
+            || !optional_filter_matches(&query.state, state)
+        {
+            continue;
+        }
+        let haystack = format!(
+            "{} {} {} {} {} {}",
+            service.name,
+            service.spec.cell,
+            service.spec.image,
+            service.spec.spot_ledger,
+            service.spec.instance_prefix,
+            service
+                .spec
+                .markets
+                .iter()
+                .map(|market| market.symbol.as_str())
+                .collect::<Vec<_>>()
+                .join(" ")
+        );
+        if !matches_tokens(&tokens, &haystack) {
+            continue;
+        }
+        count_group(&mut groups, "phase", &phase);
+        count_group(&mut groups, "state", state);
+        items.push(serde_json::to_value(service).unwrap_or(Value::Null));
+    }
+    Json(paged_list(items, &query, groups))
 }
 
 fn validate_perp_ledger_service_spec(service: &PerpLedgerService) -> Result<(), ApiError> {
@@ -4844,6 +5625,7 @@ async fn perp_ledger_service_detail(
         });
     Ok(Json(json!({
         "perpLedgerService": service,
+        "resourceVersion": store.object_resource_version(CrdKind::PerpLedgerService, &service.namespace, &name),
         "urls": {
             "api": api,
             "raft": raft,
@@ -5039,10 +5821,467 @@ async fn rollback_perp_ledger_service(
     Ok(Json(result))
 }
 
-async fn option_ledger_services(State(store): State<Arc<Store>>) -> Json<Value> {
+async fn option_ledger_services(
+    State(store): State<Arc<Store>>,
+    Query(query): Query<ListQuery>,
+) -> Json<Value> {
     let catalog = store.snapshot();
+    let labels = catalog.symbol_labels();
+    let tokens = search_tokens(&query);
+    let mut groups: BTreeMap<String, BTreeMap<String, usize>> = BTreeMap::new();
+    let mut items = Vec::new();
+    for service in catalog.option_ledger_services.values() {
+        let phase = if service.spec.paused {
+            "Paused".to_string()
+        } else {
+            format!("{:?}", service.status.phase)
+        };
+        let state = if service.spec.paused {
+            "paused"
+        } else {
+            "active"
+        };
+        if !optional_filter_matches(&query.phase, &phase)
+            || !optional_filter_matches(&query.state, state)
+        {
+            continue;
+        }
+        let contract_names: Vec<String> = service
+            .spec
+            .contracts
+            .iter()
+            .map(|contract| {
+                format!(
+                    "{} {}",
+                    contract.series,
+                    labels.get(&contract.series).cloned().unwrap_or_default()
+                )
+            })
+            .collect();
+        let haystack = format!(
+            "{} {} {} {} {} {}",
+            service.name,
+            service.spec.cell,
+            service.spec.image,
+            service.spec.spot_ledger,
+            service.spec.instance_prefix,
+            contract_names.join(" ")
+        );
+        if !matches_tokens(&tokens, &haystack) {
+            continue;
+        }
+        count_group(&mut groups, "phase", &phase);
+        count_group(&mut groups, "state", state);
+        items.push(serde_json::to_value(service).unwrap_or(Value::Null));
+    }
+    Json(paged_list(items, &query, groups))
+}
+
+/// Server-side contract explorer for one options ledger cell: search/filter
+/// by expiry or lifecycle phase, with per-expiry group counts and paging.
+async fn option_ledger_service_contracts(
+    State(store): State<Arc<Store>>,
+    Path(name): Path<String>,
+    Query(query): Query<ListQuery>,
+) -> Result<Json<Value>, ApiError> {
+    let catalog = store.snapshot();
+    let service = catalog.option_ledger_services.get(&name).ok_or_else(|| {
+        ApiError::not_found(
+            "option_ledger_service_not_found",
+            format!("unknown option ledger service {name}"),
+        )
+    })?;
+    let labels = catalog.symbol_labels();
+    let tokens = search_tokens(&query);
+    let mut rows: Vec<(u64, u32, String, Value)> = Vec::new();
+    let mut groups: BTreeMap<String, (u64, u32, BTreeMap<String, usize>, String)> = BTreeMap::new();
+    for contract in &service.spec.contracts {
+        let listing = service
+            .status
+            .listings
+            .iter()
+            .find(|listing| listing.series == contract.series);
+        let label = labels
+            .get(&contract.series)
+            .cloned()
+            .unwrap_or_else(|| contract.series.clone());
+        let phase = listing
+            .map(|listing| format!("{:?}", listing.phase))
+            .unwrap_or_else(|| "Pending".to_string());
+        let series_expiry = catalog
+            .option_series
+            .get(&contract.series)
+            .map(|series| series.spec.expiry.as_str())
+            .unwrap_or("");
+        let expiry_ts = listing
+            .map(|listing| listing.expiry_ts)
+            .filter(|value| *value > 0)
+            .or_else(|| {
+                catalog
+                    .option_expiries
+                    .get(series_expiry)
+                    .map(|expiry| expiry.spec.expiry_ts)
+            })
+            .unwrap_or(0);
+        let expiry_code = label.split('-').take(2).collect::<Vec<_>>().join("-");
+        let expiry_key = if expiry_code.matches('-').count() == 1 {
+            expiry_code
+        } else if !series_expiry.is_empty() {
+            series_expiry.to_string()
+        } else {
+            "unknown".to_string()
+        };
+        if let Some(filter) = query
+            .expiry
+            .as_deref()
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            && !expiry_key.eq_ignore_ascii_case(filter)
+            && !series_expiry.eq_ignore_ascii_case(filter)
+            && !expiry_key
+                .to_ascii_lowercase()
+                .contains(&filter.to_ascii_lowercase())
+        {
+            continue;
+        }
+        if !optional_filter_matches(&query.phase, &phase) {
+            continue;
+        }
+        let haystack = format!(
+            "{} {} {} {} {} {} {}",
+            label,
+            contract.series,
+            contract.contract,
+            contract.target,
+            contract.engine_id,
+            expiry_key,
+            phase
+        );
+        if !matches_tokens(&tokens, &haystack) {
+            continue;
+        }
+        let entry = groups
+            .entry(expiry_key.clone())
+            .or_insert_with(|| (expiry_ts, 0, BTreeMap::new(), expiry_key.clone()));
+        entry.0 = entry
+            .0
+            .min(if expiry_ts == 0 { u64::MAX } else { expiry_ts });
+        entry.1 += 1;
+        *entry.2.entry(phase.clone()).or_default() += 1;
+        rows.push((
+            expiry_ts,
+            contract.contract,
+            expiry_key.clone(),
+            json!({
+                "contract": contract.contract,
+                "target": contract.target,
+                "series": contract.series,
+                "label": label,
+                "engineId": contract.engine_id,
+                "expiry": expiry_key,
+                "expiryTs": expiry_ts,
+                "phase": phase,
+                "message": listing.map(|listing| listing.message.clone()).unwrap_or_default(),
+            }),
+        ));
+    }
+    rows.sort_by(|a, b| a.0.cmp(&b.0).then(a.1.cmp(&b.1)).then(a.2.cmp(&b.2)));
+    let items: Vec<Value> = rows.into_iter().map(|(_, _, _, row)| row).collect();
+    let total = items.len();
+    let limit = list_limit(&query);
+    let offset = list_offset(&query, limit).min(total);
+    let page_items: Vec<Value> = items.into_iter().skip(offset).take(limit).collect();
+    let has_more = offset + page_items.len() < total;
+    let mut group_values: Vec<Value> = groups
+        .into_values()
+        .map(|(expiry_ts, count, phases, key)| {
+            json!({
+                "key": key,
+                "expiry": key,
+                "expiryTs": if expiry_ts == u64::MAX { 0 } else { expiry_ts },
+                "count": count,
+                "phases": phases,
+            })
+        })
+        .collect();
+    group_values.sort_by_key(|group| group["expiryTs"].as_u64().unwrap_or(0));
+    Ok(Json(json!({
+        "service": service.name,
+        "items": page_items,
+        "total": total,
+        "offset": offset,
+        "limit": limit,
+        "hasMore": has_more,
+        "nextOffset": has_more.then_some(offset + limit),
+        "groups": group_values,
+        "chain": service.status.chain,
+        "conditions": service.status.conditions,
+    })))
+}
+
+/// Global search palette endpoint. Returns grouped, bounded hits across every
+/// resource family plus recent audit entries; each hit carries the view and
+/// optional shard to navigate to in the console.
+async fn global_search(
+    State(store): State<Arc<Store>>,
+    Query(query): Query<ListQuery>,
+) -> Json<Value> {
+    let catalog = store.snapshot();
+    let labels = catalog.symbol_labels();
+    let tokens = search_tokens(&query);
+    let limit = query.limit.unwrap_or(10).clamp(1, 50);
+    let mut groups: BTreeMap<String, Vec<Value>> = BTreeMap::new();
+    let mut push_hit = |kind: &str,
+                        name: &str,
+                        title: String,
+                        subtitle: String,
+                        view: &str,
+                        shard: Option<String>,
+                        href: Option<String>| {
+        let entries = groups.entry(kind.to_string()).or_default();
+        if entries.len() >= limit {
+            return;
+        }
+        entries.push(json!({
+            "kind": kind,
+            "name": name,
+            "title": title,
+            "subtitle": subtitle,
+            "view": view,
+            "shard": shard,
+            "href": href,
+        }));
+    };
+    for shard in catalog.shards.values() {
+        let haystack = format!(
+            "{} {} {:?} {}",
+            shard.name, shard.spec.cell, shard.spec.class, shard.spec.image
+        );
+        if matches_tokens(&tokens, &haystack) {
+            push_hit(
+                "shard",
+                &shard.name,
+                shard.name.clone(),
+                format!("shard · {} · {:?}", shard.spec.cell, shard.status.phase),
+                "engine",
+                Some(shard.name.clone()),
+                None,
+            );
+        }
+    }
+    for symbol in catalog.symbols.values() {
+        let label = labels.get(&symbol.name).cloned().unwrap_or_default();
+        let deployment = catalog
+            .deployments
+            .values()
+            .find(|deployment| deployment.spec.symbol_ref == symbol.name);
+        let shard = deployment.map(|deployment| deployment.spec.shard_ref.clone());
+        let haystack = format!(
+            "{} {} {} {}",
+            symbol.name,
+            label,
+            shard.clone().unwrap_or_default(),
+            deployment
+                .map(|deployment| format!("{:?}", deployment.spec.desired_state))
+                .unwrap_or_default()
+        );
+        if matches_tokens(&tokens, &haystack) {
+            push_hit(
+                "symbol",
+                &symbol.name,
+                if label.is_empty() {
+                    symbol.name.clone()
+                } else {
+                    label
+                },
+                format!(
+                    "symbol · {}{}",
+                    symbol.name,
+                    shard
+                        .as_deref()
+                        .map(|shard| format!(" · shard {shard}"))
+                        .unwrap_or_default()
+                ),
+                "engine",
+                shard,
+                None,
+            );
+        }
+    }
+    for service in catalog.market_data_services.values() {
+        let haystack = format!(
+            "{} {} {} {}",
+            service.name,
+            service.spec.cell,
+            service.spec.image,
+            service.spec.symbols.join(" ")
+        );
+        if matches_tokens(&tokens, &haystack) {
+            push_hit(
+                "marketData",
+                &service.name,
+                service.name.clone(),
+                format!(
+                    "market data · {} · {:?}",
+                    service.spec.cell, service.status.phase
+                ),
+                "marketdata",
+                None,
+                None,
+            );
+        }
+    }
+    for system in catalog.order_systems.values() {
+        let targets = system
+            .spec
+            .targets
+            .iter()
+            .map(|target| format!("{} {}", target.symbol, target.label))
+            .collect::<Vec<_>>()
+            .join(" ");
+        let haystack = format!(
+            "{} {} {} {}",
+            system.name, system.spec.cell, system.spec.image, targets
+        );
+        if matches_tokens(&tokens, &haystack) {
+            push_hit(
+                "orderSystem",
+                &system.name,
+                system.name.clone(),
+                format!(
+                    "order system · {} · {:?}",
+                    system.spec.cell, system.status.phase
+                ),
+                "ordersystem",
+                None,
+                None,
+            );
+        }
+    }
+    for service in catalog.ledger_services.values() {
+        let haystack = format!(
+            "{} {} {} {}",
+            service.name, service.spec.cell, service.spec.image, service.spec.instance_prefix
+        );
+        if matches_tokens(&tokens, &haystack) {
+            push_hit(
+                "ledger",
+                &service.name,
+                service.name.clone(),
+                format!(
+                    "spot ledger · {} · {:?}",
+                    service.spec.cell, service.status.phase
+                ),
+                "ledger",
+                None,
+                None,
+            );
+        }
+    }
+    for service in catalog.perp_ledger_services.values() {
+        let markets = service
+            .spec
+            .markets
+            .iter()
+            .map(|market| market.symbol.as_str())
+            .collect::<Vec<_>>()
+            .join(" ");
+        let haystack = format!(
+            "{} {} {} {}",
+            service.name, service.spec.cell, service.spec.image, markets
+        );
+        if matches_tokens(&tokens, &haystack) {
+            push_hit(
+                "perp",
+                &service.name,
+                service.name.clone(),
+                format!(
+                    "perp ledger · {} · {:?}",
+                    service.spec.cell, service.status.phase
+                ),
+                "perp",
+                None,
+                None,
+            );
+        }
+    }
+    for service in catalog.option_ledger_services.values() {
+        let contracts = service
+            .spec
+            .contracts
+            .iter()
+            .map(|contract| {
+                format!(
+                    "{} {}",
+                    contract.series,
+                    labels.get(&contract.series).cloned().unwrap_or_default()
+                )
+            })
+            .collect::<Vec<_>>()
+            .join(" ");
+        let haystack = format!(
+            "{} {} {} {}",
+            service.name, service.spec.cell, service.spec.image, contracts
+        );
+        if matches_tokens(&tokens, &haystack) {
+            push_hit(
+                "optionLedger",
+                &service.name,
+                service.name.clone(),
+                format!(
+                    "options ledger · {} · {:?}",
+                    service.spec.cell, service.status.phase
+                ),
+                "options",
+                None,
+                None,
+            );
+        }
+    }
+    for terminal in catalog.trading_terminals.values() {
+        let haystack = format!(
+            "{} {} {} {}",
+            terminal.name, terminal.spec.cell, terminal.spec.image, terminal.spec.ingress
+        );
+        if matches_tokens(&tokens, &haystack) {
+            push_hit(
+                "tradingTerminal",
+                &terminal.name,
+                terminal.name.clone(),
+                format!(
+                    "trading terminal · {} · {:?}",
+                    terminal.spec.cell, terminal.status.phase
+                ),
+                "tradingterminal",
+                None,
+                None,
+            );
+        }
+    }
+    for entry in catalog.audit_newest_first().into_iter().take(500) {
+        let haystack = format!(
+            "{} {} {} {} {}",
+            entry.actor, entry.action, entry.target, entry.detail, entry.request_id
+        );
+        if matches_tokens(&tokens, &haystack) {
+            push_hit(
+                "audit",
+                &entry.target,
+                format!("{} · {}", entry.action, entry.target),
+                format!("audit · {} · {}", entry.actor, entry.detail),
+                "audit",
+                None,
+                None,
+            );
+        }
+    }
+    let total: usize = groups.values().map(Vec::len).sum();
+    let hits: Vec<Value> = groups.values().flatten().cloned().collect();
     Json(json!({
-        "items": catalog.option_ledger_services.values().collect::<Vec<_>>(),
+        "q": query.q.unwrap_or_default(),
+        "total": total,
+        "groups": groups,
+        "hits": hits,
     }))
 }
 
@@ -5720,6 +6959,7 @@ async fn option_ledger_service_detail(
         .collect();
     Ok(Json(json!({
         "optionLedgerService": service,
+        "resourceVersion": store.object_resource_version(CrdKind::OptionLedgerService, &service.namespace, &name),
         "urls": {
             "api": api,
             "raft": raft,
@@ -5986,24 +7226,54 @@ async fn rollback_option_ledger_service(
     Ok(Json(result))
 }
 
-async fn trading_terminals(State(store): State<Arc<Store>>) -> Json<Value> {
+async fn trading_terminals(
+    State(store): State<Arc<Store>>,
+    Query(query): Query<ListQuery>,
+) -> Json<Value> {
     let catalog = store.snapshot();
-    let items: Vec<Value> = catalog
-        .trading_terminals
-        .values()
-        .map(|terminal| {
-            let mut value = serde_json::to_value(terminal).unwrap_or(Value::Null);
-            let cell = catalog
-                .cells
-                .get(&terminal.spec.cell)
-                .map(|cell| cell.name.as_str());
-            value["service"] = Value::String(dns_label(&terminal.name));
-            value["url"] = Value::String(trading_terminal_url(terminal, cell));
-            value["upstreams"] = trading_terminal_upstreams(terminal);
-            value
-        })
-        .collect();
-    Json(json!({ "items": items }))
+    let tokens = search_tokens(&query);
+    let mut groups: BTreeMap<String, BTreeMap<String, usize>> = BTreeMap::new();
+    let mut items = Vec::new();
+    for terminal in catalog.trading_terminals.values() {
+        let phase = if terminal.spec.paused {
+            "Paused".to_string()
+        } else {
+            format!("{:?}", terminal.status.phase)
+        };
+        let state = if terminal.spec.paused {
+            "paused"
+        } else {
+            "active"
+        };
+        if !optional_filter_matches(&query.phase, &phase)
+            || !optional_filter_matches(&query.state, state)
+        {
+            continue;
+        }
+        let haystack = format!(
+            "{} {} {} {} {}",
+            terminal.name,
+            terminal.spec.cell,
+            terminal.spec.image,
+            terminal.spec.ingress,
+            terminal.spec.md_upstream
+        );
+        if !matches_tokens(&tokens, &haystack) {
+            continue;
+        }
+        count_group(&mut groups, "phase", &phase);
+        count_group(&mut groups, "state", state);
+        let mut value = serde_json::to_value(terminal).unwrap_or(Value::Null);
+        let cell = catalog
+            .cells
+            .get(&terminal.spec.cell)
+            .map(|cell| cell.name.as_str());
+        value["service"] = Value::String(dns_label(&terminal.name));
+        value["url"] = Value::String(trading_terminal_url(terminal, cell));
+        value["upstreams"] = trading_terminal_upstreams(terminal);
+        items.push(value);
+    }
+    Json(paged_list(items, &query, groups))
 }
 
 async fn create_trading_terminal(
@@ -6106,6 +7376,7 @@ async fn trading_terminal_detail(
         .map(|cell| cell.name.as_str());
     Ok(Json(json!({
         "tradingTerminal": terminal,
+        "resourceVersion": store.object_resource_version(CrdKind::TradingTerminal, &terminal.namespace, &name),
         "service": dns_label(&terminal.name),
         "url": trading_terminal_url(terminal, cell),
         "upstreams": trading_terminal_upstreams(terminal),
@@ -6286,6 +7557,698 @@ async fn rollback_trading_terminal(
         })
         .await?;
     Ok(Json(json!({ "upgrade": result })))
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct DeleteResourceQuery {
+    #[serde(default)]
+    confirm: Option<String>,
+    #[serde(default)]
+    retain_storage: Option<bool>,
+}
+
+fn require_delete_confirmation(
+    name: &str,
+    query: &DeleteResourceQuery,
+    headers: &HeaderMap,
+    what: &str,
+) -> Result<(), ApiError> {
+    let header_confirm = headers
+        .get("x-confirm-name")
+        .and_then(|value| value.to_str().ok())
+        .map(str::trim);
+    let confirmed =
+        query.confirm.as_deref().map(str::trim) == Some(name) || header_confirm == Some(name);
+    if !confirmed {
+        return Err(ApiError::bad_request(
+            "confirmation_required",
+            format!(
+                "deleting {what} {name} requires typed confirmation (?confirm={name} or X-Confirm-Name: {name})"
+            ),
+        ));
+    }
+    Ok(())
+}
+
+fn validate_order_system_input(system: &OrderSystem) -> Result<(), ApiError> {
+    if system.name.trim().is_empty() {
+        return Err(ApiError::bad_request(
+            "invalid_name",
+            "order-system name is required",
+        ));
+    }
+    if system.spec.cell.trim().is_empty() {
+        return Err(ApiError::bad_request(
+            "cell_required",
+            "spec.cell is required",
+        ));
+    }
+    if system.spec.image.trim().is_empty() {
+        return Err(ApiError::bad_request(
+            "image_required",
+            "spec.image is required",
+        ));
+    }
+    if system.spec.replicas == 0 {
+        return Err(ApiError::bad_request(
+            "invalid_replicas",
+            "spec.replicas must be greater than zero",
+        ));
+    }
+    if system.spec.shards.is_empty() {
+        return Err(ApiError::bad_request(
+            "shard_required",
+            "declare at least one user-ID shard",
+        ));
+    }
+    if system.spec.targets.is_empty() {
+        return Err(ApiError::bad_request(
+            "target_required",
+            "declare at least one engine/symbol target",
+        ));
+    }
+    Ok(())
+}
+
+fn validate_trading_terminal_input(terminal: &TradingTerminal) -> Result<(), ApiError> {
+    if terminal.name.trim().is_empty() {
+        return Err(ApiError::bad_request(
+            "invalid_name",
+            "trading terminal name is required",
+        ));
+    }
+    if terminal.spec.cell.trim().is_empty() {
+        return Err(ApiError::bad_request(
+            "cell_required",
+            "spec.cell is required",
+        ));
+    }
+    if terminal.spec.image.trim().is_empty() {
+        return Err(ApiError::bad_request(
+            "image_required",
+            "spec.image is required",
+        ));
+    }
+    let ingress = terminal.spec.ingress.trim().trim_end_matches('.');
+    if !ingress.is_empty()
+        && (ingress.contains("://")
+            || ingress.contains('/')
+            || ingress.contains(char::is_whitespace)
+            || !ingress.split('.').all(|label| !label.is_empty()))
+    {
+        return Err(ApiError::bad_request(
+            "invalid_ingress",
+            "spec.ingress must be a bare DNS host, not a URL or a path",
+        ));
+    }
+    Ok(())
+}
+
+async fn update_shard(
+    State(store): State<Arc<Store>>,
+    Path(name): Path<String>,
+    Json(mut shard): Json<SymbolShard>,
+) -> Result<Json<Value>, ApiError> {
+    let body_name = shard.name.trim();
+    if !body_name.is_empty() && body_name != name {
+        return Err(ApiError::bad_request(
+            "name_mismatch",
+            format!("body name {body_name} does not match path name {name}"),
+        ));
+    }
+    shard.name = name.clone();
+    let baseline = validate_catalog(&store.snapshot());
+    let mut updated = None;
+    store
+        .mutate(|catalog| {
+            let existing = catalog.shards.get(&name).cloned().ok_or_else(|| {
+                ApiError::not_found("shard_not_found", format!("unknown shard {name}"))
+            })?;
+            if shard.namespace.trim().is_empty() {
+                shard.namespace = existing.namespace.clone();
+            }
+            shard.status = existing.status.clone();
+            catalog.shards.insert(name.clone(), shard.clone());
+            let scope = shard_validation_scope(catalog, &name);
+            let report = validate_catalog(catalog)
+                .new_issues_since(&baseline)
+                .scoped(&scope);
+            if !report.is_ok() {
+                return Err(ApiError::unprocessable(report));
+            }
+            catalog.audit(
+                "api",
+                "update-shard",
+                &name,
+                format!(
+                    "updated shard spec ({} replicas, image {})",
+                    shard.spec.replicas, shard.spec.image
+                ),
+            );
+            updated = Some(shard.clone());
+            Ok(())
+        })
+        .await?;
+    Ok(Json(json!({ "shard": updated })))
+}
+
+async fn delete_shard(
+    State(store): State<Arc<Store>>,
+    Path(name): Path<String>,
+    Query(query): Query<DeleteResourceQuery>,
+    headers: HeaderMap,
+) -> Result<Json<Value>, ApiError> {
+    require_delete_confirmation(&name, &query, &headers, "shard")?;
+    let retain = query.retain_storage.unwrap_or(true);
+    let mut drop = None;
+    store
+        .mutate(|catalog| {
+            drop = Some(provision::drop_shard(catalog, &name, retain)?);
+            Ok(())
+        })
+        .await?;
+    Ok(Json(json!({ "deleted": name, "drop": drop })))
+}
+
+async fn delete_market_data_service(
+    State(store): State<Arc<Store>>,
+    Path(name): Path<String>,
+    Query(query): Query<DeleteResourceQuery>,
+    headers: HeaderMap,
+) -> Result<Json<Value>, ApiError> {
+    require_delete_confirmation(&name, &query, &headers, "market-data service")?;
+    store
+        .mutate(|catalog| {
+            let removed = catalog.market_data_services.remove(&name).ok_or_else(|| {
+                ApiError::not_found(
+                    "market_data_not_found",
+                    format!("unknown market-data service {name}"),
+                )
+            })?;
+            catalog.audit(
+                "api",
+                "delete-market-data",
+                &name,
+                format!(
+                    "deleted market-data service in cell {} ({} replicas)",
+                    removed.spec.cell, removed.spec.replicas
+                ),
+            );
+            Ok(())
+        })
+        .await?;
+    Ok(Json(json!({ "deleted": name })))
+}
+
+async fn update_order_system(
+    State(store): State<Arc<Store>>,
+    Path(name): Path<String>,
+    Json(mut system): Json<OrderSystem>,
+) -> Result<Json<Value>, ApiError> {
+    let body_name = system.name.trim();
+    if !body_name.is_empty() && body_name != name {
+        return Err(ApiError::bad_request(
+            "name_mismatch",
+            format!("body name {body_name} does not match path name {name}"),
+        ));
+    }
+    system.name = name.clone();
+    validate_order_system_input(&system)?;
+    let baseline = validate_catalog(&store.snapshot());
+    let mut updated = None;
+    store
+        .mutate(|catalog| {
+            let existing = catalog.order_systems.get(&name).cloned().ok_or_else(|| {
+                ApiError::not_found(
+                    "order_system_not_found",
+                    format!("unknown order system {name}"),
+                )
+            })?;
+            if system.namespace.trim().is_empty() {
+                system.namespace = existing.namespace.clone();
+            }
+            system.status = existing.status.clone();
+            catalog.order_systems.insert(name.clone(), system.clone());
+            let report = validate_catalog(catalog)
+                .new_issues_since(&baseline)
+                .scoped(&BTreeSet::from([name.clone()]));
+            if !report.is_ok() {
+                return Err(ApiError::unprocessable(report));
+            }
+            catalog.audit(
+                "api",
+                "update-order-system",
+                &name,
+                format!(
+                    "updated order system spec ({} replicas, {} targets)",
+                    system.spec.replicas,
+                    system.spec.targets.len()
+                ),
+            );
+            updated = Some(system.clone());
+            Ok(())
+        })
+        .await?;
+    Ok(Json(json!({ "orderSystem": updated })))
+}
+
+async fn delete_order_system(
+    State(store): State<Arc<Store>>,
+    Path(name): Path<String>,
+    Query(query): Query<DeleteResourceQuery>,
+    headers: HeaderMap,
+) -> Result<Json<Value>, ApiError> {
+    require_delete_confirmation(&name, &query, &headers, "order system")?;
+    store
+        .mutate(|catalog| {
+            let removed = catalog.order_systems.remove(&name).ok_or_else(|| {
+                ApiError::not_found(
+                    "order_system_not_found",
+                    format!("unknown order system {name}"),
+                )
+            })?;
+            catalog.audit(
+                "api",
+                "delete-order-system",
+                &name,
+                format!(
+                    "deleted order system in cell {} ({} user shards)",
+                    removed.spec.cell,
+                    removed.spec.shards.len()
+                ),
+            );
+            Ok(())
+        })
+        .await?;
+    Ok(Json(json!({ "deleted": name })))
+}
+
+async fn update_ledger_service(
+    State(store): State<Arc<Store>>,
+    Path(name): Path<String>,
+    Json(mut service): Json<LedgerService>,
+) -> Result<Json<Value>, ApiError> {
+    let body_name = service.name.trim();
+    if !body_name.is_empty() && body_name != name {
+        return Err(ApiError::bad_request(
+            "name_mismatch",
+            format!("body name {body_name} does not match path name {name}"),
+        ));
+    }
+    service.name = name.clone();
+    validate_ledger_service_spec(&service)?;
+    let baseline = validate_catalog(&store.snapshot());
+    let mut updated = None;
+    store
+        .mutate(|catalog| {
+            let existing = catalog.ledger_services.get(&name).cloned().ok_or_else(|| {
+                ApiError::not_found(
+                    "ledger_service_not_found",
+                    format!("unknown ledger service {name}"),
+                )
+            })?;
+            if service.namespace.trim().is_empty() {
+                service.namespace = existing.namespace.clone();
+            }
+            service.status = existing.status.clone();
+            catalog
+                .ledger_services
+                .insert(name.clone(), service.clone());
+            let report = validate_catalog(catalog)
+                .new_issues_since(&baseline)
+                .scoped(&BTreeSet::from([name.clone()]));
+            if !report.is_ok() {
+                return Err(ApiError::unprocessable(report));
+            }
+            catalog.audit(
+                "api",
+                "update-ledger-service",
+                &name,
+                format!(
+                    "updated spot ledger spec ({} replicas, {} targets)",
+                    service.spec.replicas,
+                    service.spec.targets.len()
+                ),
+            );
+            updated = Some(service.clone());
+            Ok(())
+        })
+        .await?;
+    Ok(Json(json!({ "ledgerService": updated })))
+}
+
+async fn delete_ledger_service(
+    State(store): State<Arc<Store>>,
+    Path(name): Path<String>,
+    Query(query): Query<DeleteResourceQuery>,
+    headers: HeaderMap,
+) -> Result<Json<Value>, ApiError> {
+    require_delete_confirmation(&name, &query, &headers, "ledger service")?;
+    store
+        .mutate(|catalog| {
+            let removed = catalog.ledger_services.get(&name).cloned().ok_or_else(|| {
+                ApiError::not_found(
+                    "ledger_service_not_found",
+                    format!("unknown ledger service {name}"),
+                )
+            })?;
+            let mut references = Vec::new();
+            for perp in catalog.perp_ledger_services.values() {
+                if perp.spec.spot_ledger == name {
+                    references.push(format!("PerpLedgerService/{}", perp.name));
+                }
+            }
+            for options in catalog.option_ledger_services.values() {
+                if options.spec.spot_ledger == name {
+                    references.push(format!("OptionLedgerService/{}", options.name));
+                }
+            }
+            if !references.is_empty() {
+                return Err(ApiError::conflict(
+                    "ledger_referenced",
+                    format!(
+                        "ledger service {name} is still referenced by {}",
+                        references.join(", ")
+                    ),
+                ));
+            }
+            catalog.ledger_services.remove(&name);
+            catalog.audit(
+                "api",
+                "delete-ledger-service",
+                &name,
+                format!(
+                    "deleted spot ledger service in cell {} ({} voters)",
+                    removed.spec.cell, removed.spec.replicas
+                ),
+            );
+            Ok(())
+        })
+        .await?;
+    Ok(Json(json!({ "deleted": name })))
+}
+
+async fn update_perp_ledger_service(
+    State(store): State<Arc<Store>>,
+    Path(name): Path<String>,
+    Json(mut service): Json<PerpLedgerService>,
+) -> Result<Json<Value>, ApiError> {
+    let body_name = service.name.trim();
+    if !body_name.is_empty() && body_name != name {
+        return Err(ApiError::bad_request(
+            "name_mismatch",
+            format!("body name {body_name} does not match path name {name}"),
+        ));
+    }
+    service.name = name.clone();
+    validate_perp_ledger_service_spec(&service)?;
+    let baseline = validate_catalog(&store.snapshot());
+    let mut updated = None;
+    store
+        .mutate(|catalog| {
+            let existing = catalog
+                .perp_ledger_services
+                .get(&name)
+                .cloned()
+                .ok_or_else(|| {
+                    ApiError::not_found(
+                        "perp_ledger_service_not_found",
+                        format!("unknown perp ledger service {name}"),
+                    )
+                })?;
+            if service.namespace.trim().is_empty() {
+                service.namespace = existing.namespace.clone();
+            }
+            service.status = existing.status.clone();
+            catalog
+                .perp_ledger_services
+                .insert(name.clone(), service.clone());
+            let report = validate_catalog(catalog)
+                .new_issues_since(&baseline)
+                .scoped(&BTreeSet::from([name.clone()]));
+            if !report.is_ok() {
+                return Err(ApiError::unprocessable(report));
+            }
+            catalog.audit(
+                "api",
+                "update-perp-ledger-service",
+                &name,
+                format!(
+                    "updated perp ledger spec ({} replicas, {} markets)",
+                    service.spec.replicas,
+                    service.spec.markets.len()
+                ),
+            );
+            updated = Some(service.clone());
+            Ok(())
+        })
+        .await?;
+    Ok(Json(json!({ "perpLedgerService": updated })))
+}
+
+async fn delete_perp_ledger_service(
+    State(store): State<Arc<Store>>,
+    Path(name): Path<String>,
+    Query(query): Query<DeleteResourceQuery>,
+    headers: HeaderMap,
+) -> Result<Json<Value>, ApiError> {
+    require_delete_confirmation(&name, &query, &headers, "perp ledger service")?;
+    store
+        .mutate(|catalog| {
+            let removed = catalog.perp_ledger_services.remove(&name).ok_or_else(|| {
+                ApiError::not_found(
+                    "perp_ledger_service_not_found",
+                    format!("unknown perp ledger service {name}"),
+                )
+            })?;
+            catalog.audit(
+                "api",
+                "delete-perp-ledger-service",
+                &name,
+                format!(
+                    "deleted perp ledger service in cell {} ({} voters, {} markets)",
+                    removed.spec.cell,
+                    removed.spec.replicas,
+                    removed.spec.markets.len()
+                ),
+            );
+            Ok(())
+        })
+        .await?;
+    Ok(Json(json!({ "deleted": name })))
+}
+
+async fn update_trading_terminal(
+    State(store): State<Arc<Store>>,
+    Path(name): Path<String>,
+    Json(mut terminal): Json<TradingTerminal>,
+) -> Result<Json<Value>, ApiError> {
+    let body_name = terminal.name.trim();
+    if !body_name.is_empty() && body_name != name {
+        return Err(ApiError::bad_request(
+            "name_mismatch",
+            format!("body name {body_name} does not match path name {name}"),
+        ));
+    }
+    terminal.name = name.clone();
+    terminal.spec.ingress = terminal
+        .spec
+        .ingress
+        .trim()
+        .trim_end_matches('.')
+        .to_string();
+    validate_trading_terminal_input(&terminal)?;
+    let baseline = validate_catalog(&store.snapshot());
+    let mut updated = None;
+    store
+        .mutate(|catalog| {
+            let existing = catalog
+                .trading_terminals
+                .get(&name)
+                .cloned()
+                .ok_or_else(|| {
+                    ApiError::not_found(
+                        "trading_terminal_not_found",
+                        format!("unknown trading terminal {name}"),
+                    )
+                })?;
+            if terminal.namespace.trim().is_empty() {
+                terminal.namespace = existing.namespace.clone();
+            }
+            terminal.status = existing.status.clone();
+            catalog
+                .trading_terminals
+                .insert(name.clone(), terminal.clone());
+            let report = validate_catalog(catalog)
+                .new_issues_since(&baseline)
+                .scoped(&BTreeSet::from([name.clone()]));
+            if !report.is_ok() {
+                return Err(ApiError::unprocessable(report));
+            }
+            catalog.audit(
+                "api",
+                "update-trading-terminal",
+                &name,
+                format!(
+                    "updated trading terminal spec ({} replicas, image {})",
+                    terminal.spec.replicas, terminal.spec.image
+                ),
+            );
+            updated = Some(terminal.clone());
+            Ok(())
+        })
+        .await?;
+    Ok(Json(json!({ "tradingTerminal": updated })))
+}
+
+async fn delete_trading_terminal(
+    State(store): State<Arc<Store>>,
+    Path(name): Path<String>,
+    Query(query): Query<DeleteResourceQuery>,
+    headers: HeaderMap,
+) -> Result<Json<Value>, ApiError> {
+    require_delete_confirmation(&name, &query, &headers, "trading terminal")?;
+    store
+        .mutate(|catalog| {
+            let removed = catalog.trading_terminals.remove(&name).ok_or_else(|| {
+                ApiError::not_found(
+                    "trading_terminal_not_found",
+                    format!("unknown trading terminal {name}"),
+                )
+            })?;
+            catalog.audit(
+                "api",
+                "delete-trading-terminal",
+                &name,
+                format!(
+                    "deleted trading terminal in cell {} ({} replicas)",
+                    removed.spec.cell, removed.spec.replicas
+                ),
+            );
+            Ok(())
+        })
+        .await?;
+    Ok(Json(json!({ "deleted": name })))
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct OperationsQuery {
+    #[serde(default)]
+    limit: Option<usize>,
+    #[serde(default)]
+    offset: Option<usize>,
+    #[serde(default)]
+    state: Option<String>,
+    #[serde(default)]
+    method: Option<String>,
+    #[serde(default)]
+    path: Option<String>,
+    #[serde(default)]
+    q: Option<String>,
+}
+
+async fn operations_list(
+    State(store): State<Arc<Store>>,
+    Query(query): Query<OperationsQuery>,
+) -> Json<Value> {
+    let tokens = query
+        .q
+        .as_deref()
+        .unwrap_or_default()
+        .split_whitespace()
+        .map(str::to_ascii_lowercase)
+        .filter(|token| !token.is_empty())
+        .collect::<Vec<_>>();
+    let filtered: Vec<OperationRecord> = store
+        .operations(500)
+        .into_iter()
+        .filter(|record| {
+            optional_filter_matches(&query.state, &record.state)
+                && optional_filter_matches(&query.method, &record.method)
+                && query
+                    .path
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|value| !value.is_empty())
+                    .is_none_or(|expected| record.path.contains(expected))
+                && matches_tokens(
+                    &tokens,
+                    &format!(
+                        "{} {} {} {} {} {}",
+                        record.id,
+                        record.request_id,
+                        record.method,
+                        record.path,
+                        record.actor,
+                        record.error
+                    ),
+                )
+        })
+        .collect();
+    let total = filtered.len();
+    let limit = query.limit.unwrap_or(50).clamp(1, 200);
+    let offset = query.offset.unwrap_or(0).min(total);
+    let items: Vec<OperationRecord> = filtered.into_iter().skip(offset).take(limit).collect();
+    let has_more = offset + items.len() < total;
+    Json(json!({
+        "items": items,
+        "total": total,
+        "offset": offset,
+        "limit": limit,
+        "hasMore": has_more,
+        "nextOffset": has_more.then_some(offset + limit),
+    }))
+}
+
+async fn operation_detail(
+    State(store): State<Arc<Store>>,
+    Path(id): Path<String>,
+) -> Result<Json<OperationRecord>, ApiError> {
+    store.operation(&id).map(Json).ok_or_else(|| {
+        ApiError::not_found("operation_not_found", format!("unknown operation {id}"))
+    })
+}
+
+async fn operation_events(
+    State(store): State<Arc<Store>>,
+    Path(id): Path<String>,
+) -> Result<Sse<impl futures::Stream<Item = Result<Event, std::convert::Infallible>>>, ApiError> {
+    let record = store.operation(&id).ok_or_else(|| {
+        ApiError::not_found("operation_not_found", format!("unknown operation {id}"))
+    })?;
+    let receiver = store.subscribe_operations();
+    let stream =
+        futures::stream::unfold((receiver, Some(record)), move |(mut receiver, initial)| {
+            let id = id.clone();
+            async move {
+                if let Some(record) = initial {
+                    let data = serde_json::to_string(&record).unwrap_or_default();
+                    let event = Event::default().event("operation").data(data);
+                    return Some((
+                        Ok::<Event, std::convert::Infallible>(event),
+                        (receiver, None),
+                    ));
+                }
+                loop {
+                    match receiver.recv().await {
+                        Ok(record) if record.id == id => {
+                            let data = serde_json::to_string(&record).unwrap_or_default();
+                            let event = Event::default().event("operation").data(data);
+                            return Some((
+                                Ok::<Event, std::convert::Infallible>(event),
+                                (receiver, None),
+                            ));
+                        }
+                        Ok(_) => continue,
+                        Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
+                        Err(tokio::sync::broadcast::error::RecvError::Closed) => return None,
+                    }
+                }
+            }
+        });
+    Ok(Sse::new(stream).keep_alive(KeepAlive::default()))
 }
 
 async fn validate(State(store): State<Arc<Store>>) -> Json<Value> {
@@ -7185,6 +9148,224 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn health_ready_components_logs_and_metrics_contract() {
+        let (status, body) = get_json("/api/v1/health").await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["status"], "ok");
+        assert_eq!(body["ready"], true);
+        assert_eq!(body["components"]["validation"]["status"], "ok");
+        assert_eq!(body["components"]["validation"]["fields"]["errors"], 0);
+        assert_eq!(body["components"]["operator"]["status"], "not-applicable");
+        assert_eq!(body["components"]["backup"]["status"], "not-applicable");
+        assert_eq!(body["components"]["crdWatches"]["status"], "not-applicable");
+
+        let (status, ready) = get_json("/api/v1/ready").await;
+        assert_eq!(status, StatusCode::OK, "{ready}");
+        assert_eq!(ready["ready"], true);
+
+        let (status, logs) = get_json("/api/v1/logs?pod=fx-eu-01-0").await;
+        assert_eq!(status, StatusCode::NOT_IMPLEMENTED, "{logs}");
+        assert_eq!(logs["error"], "logs_unavailable");
+
+        let (status, logs) = get_json("/api/v1/logs").await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{logs}");
+        assert_eq!(logs["error"], "logs_query");
+
+        let (status, metrics) = get_json("/api/v1/operator/metrics").await;
+        assert_eq!(status, StatusCode::NOT_IMPLEMENTED, "{metrics}");
+        assert_eq!(metrics["error"], "operator_metrics_unavailable");
+    }
+
+    #[tokio::test]
+    async fn mutations_record_operations_and_replay_idempotency_keys() {
+        use futures::StreamExt;
+
+        let store = Arc::new(Store::in_memory(true));
+        let app = || router(store.clone());
+        let mut shard = store.snapshot().shards["fx-eu-01"].clone();
+        shard.name = "fx-eu-09".to_string();
+        shard.spec.network.http_base_port = 21201;
+        shard.status = Default::default();
+        let body = serde_json::to_value(&shard).unwrap();
+        let send = |body: Value, key: Option<&str>| {
+            let app = app();
+            let key = key.map(str::to_string);
+            async move {
+                let mut builder = Request::builder()
+                    .method("POST")
+                    .uri("/api/v1/shards")
+                    .header("content-type", "application/json")
+                    .header("x-request-id", "trace-op-create");
+                if let Some(key) = key {
+                    builder = builder.header("idempotency-key", key);
+                }
+                let response = app
+                    .oneshot(builder.body(Body::from(body.to_string())).unwrap())
+                    .await
+                    .unwrap();
+                let status = response.status();
+                let operation_id = response
+                    .headers()
+                    .get("x-operation-id")
+                    .and_then(|value| value.to_str().ok())
+                    .unwrap_or_default()
+                    .to_string();
+                let replayed = response
+                    .headers()
+                    .get("idempotency-replayed")
+                    .and_then(|value| value.to_str().ok())
+                    .map(str::to_string);
+                let bytes = response.into_body().collect().await.unwrap().to_bytes();
+                let body: Value = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
+                (status, body, operation_id, replayed)
+            }
+        };
+
+        let (status, first, op_id, replayed) = send(body.clone(), Some("create-fx-eu-09")).await;
+        assert_eq!(status, StatusCode::OK, "{first}");
+        assert!(op_id.starts_with("op-"), "{op_id}");
+        assert!(replayed.is_none());
+        assert_eq!(first["shard"]["name"], "fx-eu-09");
+
+        let (status, second, replay_op, replayed) =
+            send(body.clone(), Some("create-fx-eu-09")).await;
+        assert_eq!(status, StatusCode::OK, "{second}");
+        assert_eq!(second, first);
+        assert_eq!(replay_op, op_id);
+        assert_eq!(replayed.as_deref(), Some("true"));
+        assert_eq!(store.snapshot().shards.len(), 4);
+
+        let mut other = body.clone();
+        other["name"] = json!("fx-eu-10");
+        other["spec"]["network"]["httpBasePort"] = json!(21221);
+        let (status, conflict, _, _) = send(other, Some("create-fx-eu-09")).await;
+        assert_eq!(status, StatusCode::CONFLICT, "{conflict}");
+        assert_eq!(conflict["error"], "idempotency_key_conflict");
+
+        let long_key = "k".repeat(129);
+        let (status, invalid, _, _) = send(body, Some(&long_key)).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{invalid}");
+        assert_eq!(invalid["error"], "invalid_idempotency_key");
+
+        let (status, operations) = get_json_from(app(), "/api/v1/operations?limit=10").await;
+        assert_eq!(status, StatusCode::OK, "{operations}");
+        let operation = operations["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|item| item["id"] == op_id.as_str())
+            .expect("operation recorded");
+        assert_eq!(operation["state"], "succeeded");
+        assert_eq!(operation["status"], 200);
+        assert_eq!(operation["method"], "POST");
+        assert_eq!(operation["path"], "/api/v1/shards");
+        assert_eq!(operation["requestId"], "trace-op-create");
+        assert_eq!(operation["idempotencyKey"], "create-fx-eu-09");
+        assert_eq!(operation["result"]["shard"]["name"], "fx-eu-09");
+
+        let (status, detail) = get_json_from(app(), &format!("/api/v1/operations/{op_id}")).await;
+        assert_eq!(status, StatusCode::OK, "{detail}");
+        assert_eq!(detail["id"], op_id.as_str());
+
+        let (status, missing) = get_json_from(app(), "/api/v1/operations/nope").await;
+        assert_eq!(status, StatusCode::NOT_FOUND, "{missing}");
+        assert_eq!(missing["error"], "operation_not_found");
+
+        let response = app()
+            .oneshot(
+                Request::builder()
+                    .uri(format!("/api/v1/operations/{op_id}/events"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        assert!(
+            response
+                .headers()
+                .get("content-type")
+                .and_then(|value| value.to_str().ok())
+                .unwrap_or_default()
+                .starts_with("text/event-stream")
+        );
+        let mut stream = response.into_body().into_data_stream();
+        let frame = tokio::time::timeout(std::time::Duration::from_secs(2), stream.next())
+            .await
+            .expect("SSE event before timeout")
+            .expect("stream item")
+            .expect("frame bytes");
+        let text = String::from_utf8_lossy(&frame);
+        assert!(text.contains("event: operation"), "{text}");
+        assert!(text.contains(&op_id), "{text}");
+    }
+
+    #[tokio::test]
+    async fn resource_version_preconditions_reject_stale_writes_and_serialize_concurrency() {
+        let store = Arc::new(Store::in_memory(true));
+        let app = || router(store.clone());
+        let (status, detail) = get_json_from(app(), "/api/v1/shards/fx-eu-01").await;
+        assert_eq!(status, StatusCode::OK, "{detail}");
+        let rv1 = detail["resourceVersion"].as_str().unwrap().to_string();
+        assert!(!rv1.is_empty());
+
+        let send_upgrade = |rv: String, image: &'static str| {
+            let app = app();
+            async move {
+                let response = app
+                    .oneshot(
+                        Request::builder()
+                            .method("POST")
+                            .uri("/api/v1/shards/fx-eu-01/upgrade")
+                            .header("content-type", "application/json")
+                            .header("if-match", rv)
+                            .body(Body::from(
+                                json!({
+                                    "image": image,
+                                    "release": {
+                                        "wireVersion": 7,
+                                        "snapshotVersion": 11,
+                                        "mixedVersionSafe": false
+                                    }
+                                })
+                                .to_string(),
+                            ))
+                            .unwrap(),
+                    )
+                    .await
+                    .unwrap();
+                let status = response.status();
+                let bytes = response.into_body().collect().await.unwrap().to_bytes();
+                let body: Value = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
+                (status, body)
+            }
+        };
+
+        let (status, upgraded) = send_upgrade(rv1.clone(), "matchengine-raft@sha256:abc").await;
+        assert_eq!(status, StatusCode::OK, "{upgraded}");
+
+        let (status, stale) = send_upgrade(rv1.clone(), "matchengine-raft@sha256:def").await;
+        assert_eq!(status, StatusCode::CONFLICT, "{stale}");
+        assert_eq!(stale["error"], "resource_version_conflict");
+
+        let (_, detail) = get_json_from(app(), "/api/v1/shards/fx-eu-01").await;
+        let rv2 = detail["resourceVersion"].as_str().unwrap().to_string();
+        assert_ne!(rv2, rv1);
+
+        let (first, second) = tokio::join!(
+            send_upgrade(rv2.clone(), "matchengine-raft@sha256:aaa"),
+            send_upgrade(rv2.clone(), "matchengine-raft@sha256:bbb"),
+        );
+        let mut statuses = [first.0, second.0];
+        statuses.sort();
+        assert_eq!(
+            statuses,
+            [StatusCode::OK, StatusCode::CONFLICT],
+            "exactly one concurrent preconditioned upgrade must win: {first:?} {second:?}"
+        );
+    }
+
+    #[tokio::test]
     async fn backup_status_reports_not_configured_for_a_known_shard() {
         let (status, body) = get_json("/api/v1/backup-status").await;
         assert_eq!(status, StatusCode::BAD_REQUEST);
@@ -7511,6 +9692,172 @@ mod tests {
         )
         .await;
         assert_eq!(status, StatusCode::OK, "{body}");
+    }
+
+    #[tokio::test]
+    async fn service_family_update_and_delete_endpoints_validate_confirm_and_audit() {
+        let app = app();
+        create_btc_market_data(app.clone()).await;
+        create_order_system(app.clone()).await;
+
+        async fn send(
+            app: Router,
+            method: &str,
+            uri: &str,
+            body: Option<Value>,
+        ) -> (StatusCode, Value) {
+            let mut builder = Request::builder().method(method).uri(uri);
+            if body.is_some() {
+                builder = builder.header("content-type", "application/json");
+            }
+            let response = app
+                .oneshot(
+                    builder
+                        .body(
+                            body.map(|value| Body::from(value.to_string()))
+                                .unwrap_or_else(Body::empty),
+                        )
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            let status = response.status();
+            let bytes = response.into_body().collect().await.unwrap().to_bytes();
+            (
+                status,
+                serde_json::from_slice(&bytes).unwrap_or(Value::Null),
+            )
+        }
+
+        // Market data: PUT edits the spec, DELETE requires typed confirmation.
+        let (_, detail) =
+            get_json_from(app.clone(), "/api/v1/market-data-services/btc-marketdata").await;
+        let mut spec = detail["marketDataService"]["spec"].clone();
+        spec["replicas"] = json!(3);
+        let (status, updated) = send(
+            app.clone(),
+            "PUT",
+            "/api/v1/market-data-services/btc-marketdata",
+            Some(json!({ "spec": spec })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{updated}");
+        assert_eq!(updated["marketDataService"]["spec"]["replicas"], 3);
+        let (status, denied) = send(
+            app.clone(),
+            "DELETE",
+            "/api/v1/market-data-services/btc-marketdata",
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{denied}");
+        assert_eq!(denied["error"], "confirmation_required");
+        let (status, deleted) = send(
+            app.clone(),
+            "DELETE",
+            "/api/v1/market-data-services/btc-marketdata?confirm=btc-marketdata",
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{deleted}");
+        assert_eq!(deleted["deleted"], "btc-marketdata");
+
+        // Order system: PUT updates spec, DELETE removes it.
+        let (_, detail) = get_json_from(app.clone(), "/api/v1/order-systems/orders").await;
+        let mut system = detail["orderSystem"].clone();
+        system["spec"]["ingress"] = json!("orders2.match-eu-1.example");
+        let (status, updated) = send(
+            app.clone(),
+            "PUT",
+            "/api/v1/order-systems/orders",
+            Some(system),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{updated}");
+        assert_eq!(
+            updated["orderSystem"]["spec"]["ingress"],
+            "orders2.match-eu-1.example"
+        );
+        let (status, deleted) = send(
+            app.clone(),
+            "DELETE",
+            "/api/v1/order-systems/orders?confirm=orders",
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{deleted}");
+
+        // Trading terminal: PUT updates spec, DELETE removes it.
+        create_trading_terminal(app.clone()).await;
+        let (_, detail) = get_json_from(app.clone(), "/api/v1/trading-terminals/terminal").await;
+        let mut terminal = detail["tradingTerminal"].clone();
+        terminal["spec"]["replicas"] = json!(2);
+        let (status, updated) = send(
+            app.clone(),
+            "PUT",
+            "/api/v1/trading-terminals/terminal",
+            Some(terminal),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{updated}");
+        assert_eq!(updated["tradingTerminal"]["spec"]["replicas"], 2);
+        let (status, deleted) = send(
+            app.clone(),
+            "DELETE",
+            "/api/v1/trading-terminals/terminal?confirm=terminal",
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{deleted}");
+
+        // Shard: PUT updates mutable spec fields; a reserved shard can be deleted.
+        let (_, detail) = get_json_from(app.clone(), "/api/v1/shards/fx-eu-01").await;
+        let mut shard = detail["shard"].clone();
+        shard["spec"]["raft"]["snapshot"]["everyMinutes"] = json!(45);
+        let (status, updated) =
+            send(app.clone(), "PUT", "/api/v1/shards/fx-eu-01", Some(shard)).await;
+        assert_eq!(status, StatusCode::OK, "{updated}");
+        assert_eq!(
+            updated["shard"]["spec"]["raft"]["snapshot"]["everyMinutes"],
+            45
+        );
+        let mut reserved = updated["shard"].clone();
+        reserved["name"] = json!("fx-eu-09");
+        reserved["spec"]["network"]["httpBasePort"] = json!(21241);
+        reserved["status"] = json!({});
+        let (status, created) = post_json_to(app.clone(), "/api/v1/shards", reserved).await;
+        assert_eq!(status, StatusCode::OK, "{created}");
+        let (status, deleted) = send(
+            app.clone(),
+            "DELETE",
+            "/api/v1/shards/fx-eu-09?confirm=fx-eu-09",
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{deleted}");
+        assert_eq!(deleted["deleted"], "fx-eu-09");
+
+        let (_, audit) = get_json_from(app, "/api/v1/audit?limit=100").await;
+        let actions: Vec<&str> = audit["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|entry| entry["action"].as_str())
+            .collect();
+        for expected in [
+            "edit-market-data",
+            "delete-market-data",
+            "update-order-system",
+            "delete-order-system",
+            "update-trading-terminal",
+            "delete-trading-terminal",
+            "update-shard",
+        ] {
+            assert!(
+                actions.contains(&expected),
+                "missing audit action {expected}"
+            );
+        }
     }
 
     #[tokio::test]
@@ -9570,6 +11917,125 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn list_endpoints_support_search_filter_grouping_and_paging() {
+        let (status, body) = get_json("/api/v1/symbols?family=spot&limit=1&offset=1").await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["total"], 3);
+        assert_eq!(body["limit"], 1);
+        assert_eq!(body["offset"], 1);
+        assert_eq!(body["items"].as_array().unwrap().len(), 1);
+        assert_eq!(body["hasMore"], true);
+        assert_eq!(body["nextOffset"], 2);
+        assert_eq!(body["groups"]["family"]["spot"], 3);
+        assert_eq!(body["items"][0]["family"], "spot");
+
+        let (status, body) = get_json("/api/v1/symbols?q=btc&family=spot").await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["total"], 1);
+        assert_eq!(body["items"][0]["name"], "btcusdt");
+
+        let (status, body) = get_json("/api/v1/shards?q=fx&limit=1").await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["total"], 2);
+        assert_eq!(body["items"].as_array().unwrap().len(), 1);
+
+        let (status, body) = get_json("/api/v1/search?q=btc&limit=5").await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert!(body["total"].as_u64().unwrap() >= 2);
+        assert!(
+            body["hits"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|hit| hit["kind"] == "symbol" && hit["name"] == "btcusdt")
+        );
+        assert!(
+            body["hits"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|hit| hit["kind"] == "shard" && hit["name"] == "me-btcusdt")
+        );
+    }
+
+    #[tokio::test]
+    async fn option_ledger_contracts_endpoint_filters_groups_and_pages() {
+        let store = Arc::new(Store::in_memory(true));
+        store
+            .mutate(|catalog| {
+                let service: crate::model::OptionLedgerService =
+                    serde_json::from_value(json!({
+                        "name": "options-qqq",
+                        "namespace": "match-eu-1",
+                        "spec": {
+                            "cell": "eu-1",
+                            "image": "matchengine-options-ledger:v1",
+                            "spotLedger": "spot-ledger",
+                            "contracts": [
+                                { "contract": 1, "target": 31, "series": "qqq-261218-500-c", "engineId": 1 },
+                                { "contract": 2, "target": 32, "series": "qqq-261225-500-c", "engineId": 2 },
+                                { "contract": 3, "target": 33, "series": "qqq-261225-550-c", "engineId": 3 }
+                            ]
+                        },
+                        "status": {
+                            "phase": "Ready",
+                            "listings": [
+                                { "contract": 1, "target": 31, "series": "qqq-261218-500-c", "phase": "Settled", "expiryTs": 1797000000000_u64, "message": "settled" },
+                                { "contract": 2, "target": 32, "series": "qqq-261225-500-c", "phase": "Trading", "expiryTs": 1797600000000_u64, "message": "trading" },
+                                { "contract": 3, "target": 33, "series": "qqq-261225-550-c", "phase": "Trading", "expiryTs": 1797600000000_u64, "message": "trading" }
+                            ],
+                            "chain": {
+                                "revision": 4,
+                                "totalContracts": 3,
+                                "readyContracts": 2,
+                                "expiries": []
+                            }
+                        }
+                    }))
+                    .unwrap();
+                catalog
+                    .option_ledger_services
+                    .insert(service.name.clone(), service);
+                Ok(())
+            })
+            .await
+            .unwrap();
+        let app = router(store);
+
+        let (status, body) = get_json_from(
+            app.clone(),
+            "/api/v1/option-ledger-services/options-qqq/contracts",
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["total"], 3);
+        assert_eq!(body["groups"].as_array().unwrap().len(), 2);
+        assert_eq!(body["chain"]["revision"], 4);
+        assert_eq!(body["items"][0]["phase"], "Settled");
+
+        let (status, body) = get_json_from(
+            app.clone(),
+            "/api/v1/option-ledger-services/options-qqq/contracts?expiry=qqq-261225&limit=1",
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["total"], 2);
+        assert_eq!(body["items"].as_array().unwrap().len(), 1);
+        assert_eq!(body["hasMore"], true);
+        assert_eq!(body["groups"].as_array().unwrap().len(), 1);
+        assert_eq!(body["groups"][0]["count"], 2);
+
+        let (status, body) = get_json_from(
+            app.clone(),
+            "/api/v1/option-ledger-services/options-qqq/contracts?phase=Settled&q=500",
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["total"], 1);
+        assert_eq!(body["items"][0]["contract"], 1);
+    }
+
+    #[tokio::test]
     async fn unknown_shard_is_404() {
         let (status, body) = get_json("/api/v1/shards/nope/manifests").await;
         assert_eq!(status, StatusCode::NOT_FOUND);
@@ -9752,6 +12218,112 @@ mod tests {
                 .any(|entry| entry["action"] == "upsert-bundle"
                     && entry["requestId"] == "trace-audit-1")
         );
+    }
+
+    #[tokio::test]
+    async fn framework_rejections_use_the_json_error_envelope() {
+        let store = Arc::new(Store::in_memory(true));
+        let app = || router(store.clone());
+
+        // Unknown API route -> 404 envelope with request ID.
+        let response = app()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/v1/does-not-exist")
+                    .header("x-request-id", "trace-404")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::NOT_FOUND);
+        assert_eq!(response.headers().get("x-request-id").unwrap(), "trace-404");
+        let bytes = response.into_body().collect().await.unwrap().to_bytes();
+        let body: Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(body["error"], "not_found");
+        assert_eq!(body["requestId"], "trace-404");
+        assert!(
+            body["message"]
+                .as_str()
+                .unwrap()
+                .contains("/api/v1/does-not-exist")
+        );
+
+        // Wrong method -> 405 envelope.
+        let response = app()
+            .oneshot(
+                Request::builder()
+                    .method("DELETE")
+                    .uri("/api/v1/health")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::METHOD_NOT_ALLOWED);
+        let bytes = response.into_body().collect().await.unwrap().to_bytes();
+        let body: Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(body["error"], "method_not_allowed");
+        assert!(body["requestId"].as_str().unwrap().starts_with("req-"));
+
+        // Malformed JSON body -> 400 envelope.
+        let response = app()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/v1/shards")
+                    .header("content-type", "application/json")
+                    .header("x-request-id", "trace-json")
+                    .body(Body::from("{"))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+        let bytes = response.into_body().collect().await.unwrap().to_bytes();
+        let body: Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(body["error"], "bad_request");
+        assert_eq!(body["requestId"], "trace-json");
+        assert!(
+            body["message"]
+                .as_str()
+                .unwrap()
+                .to_lowercase()
+                .contains("json")
+        );
+
+        // Wrong Content-Type -> 415 envelope.
+        let response = app()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/v1/shards")
+                    .header("content-type", "text/plain")
+                    .body(Body::from("not json"))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::UNSUPPORTED_MEDIA_TYPE);
+        let bytes = response.into_body().collect().await.unwrap().to_bytes();
+        let body: Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(body["error"], "unsupported_media_type");
+
+        // Query extractor rejection -> 400 envelope.
+        let response = app()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/v1/audit?limit=not-a-number")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+        let bytes = response.into_body().collect().await.unwrap().to_bytes();
+        let body: Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(body["error"], "bad_request");
+        assert!(body["requestId"].as_str().unwrap().starts_with("req-"));
     }
 
     #[tokio::test]

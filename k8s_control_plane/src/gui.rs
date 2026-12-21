@@ -715,4 +715,53 @@ mod tests {
         assert!(INDEX.contains("backup-status --bundle-dir"));
         assert!(INDEX.contains("BACKUP_KIND"));
     }
+
+    #[test]
+    fn control_plane_p2_observability_scaling_and_lifecycle_ui() {
+        // #61j field-level expandable issues.
+        assert!(INDEX.contains("details class=\"issue"));
+        assert!(INDEX.contains("issue.field"));
+        assert!(INDEX.contains("function issueHtml("));
+        // #61k options live refresh and quickstart order-desk front door hint.
+        assert!(INDEX.contains("currentView === \"options\" && liveTicks % 3 === 0"));
+        assert!(INDEX.contains("function orderDeskFallbackUrl("));
+        assert!(INDEX.contains("quickstart front door"));
+        assert!(INDEX.contains("18081/demo/"));
+        // #61l server-side contract explorer, conditions/chain, cache, search palette.
+        assert!(INDEX.contains("optionContractsView"));
+        assert!(INDEX.contains("/contracts?"));
+        assert!(INDEX.contains("function renderOptionChain("));
+        assert!(INDEX.contains("function renderConditions("));
+        assert!(INDEX.contains("function setHtmlIfChanged("));
+        assert!(INDEX.contains("function openSearchPalette("));
+        assert!(INDEX.contains("/api/v1/search?q="));
+        assert!(INDEX.contains("searchPaletteModal"));
+        assert!(!INDEX.contains("discovery ${status.discoveryReady"));
+        // #61m health/readiness, validation drawer, conditions and log views.
+        assert!(INDEX.contains("id=\"healthBadge\""));
+        assert!(INDEX.contains("function openHealthModal("));
+        assert!(INDEX.contains("function openValidationModal("));
+        assert!(INDEX.contains("function openPodLogs("));
+        assert!(INDEX.contains("statusConditions"));
+        assert!(INDEX.contains("observedGeneration"));
+        assert!(INDEX.contains("/api/v1/logs?"));
+        // #61o guarded CR JSON editor and delete actions for every service family.
+        assert!(INDEX.contains("id=\"crEditorModal\""));
+        assert!(INDEX.contains("const CR_FAMILIES = {"));
+        assert!(INDEX.contains("function openCrEditor("));
+        assert!(INDEX.contains("function previewCrEditorDiff("));
+        assert!(INDEX.contains("function openResourceDelete("));
+        assert!(INDEX.contains("newOrderSystemBtn"));
+        assert!(INDEX.contains("newLedgerBtn"));
+        assert!(INDEX.contains("newPerpBtn"));
+        assert!(INDEX.contains("newOptionLedgerBtn"));
+        assert!(INDEX.contains("newTradingTerminalBtn"));
+        assert!(INDEX.contains("editShardBtn"));
+        assert!(INDEX.contains("data-md-delete"));
+        assert!(INDEX.contains("data-order-delete"));
+        assert!(INDEX.contains("data-ledger-delete"));
+        assert!(INDEX.contains("data-perp-delete"));
+        assert!(INDEX.contains("data-terminal-delete"));
+        assert!(INDEX.contains("data-option-cr"));
+    }
 }

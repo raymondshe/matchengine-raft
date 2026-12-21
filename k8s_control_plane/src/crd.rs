@@ -11,8 +11,10 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use futures::StreamExt;
+use k8s_openapi::api::coordination::v1::Lease;
+use k8s_openapi::api::core::v1::Pod;
 use kube::Client;
-use kube::api::{Api, ApiResource, DeleteParams, DynamicObject, ListParams, PostParams};
+use kube::api::{Api, ApiResource, DeleteParams, DynamicObject, ListParams, LogParams, PostParams};
 use kube::runtime::watcher::{self, Event};
 use serde::Serialize;
 use serde::de::DeserializeOwned;
@@ -27,7 +29,7 @@ use crate::model::{
     OptionSeries, OptionUnderlying, OptionsRiskPolicy, OrderSystem, PerpLedgerService,
     SymbolDeployment, SymbolRoute, SymbolShard, TradingSymbol, TradingTerminal,
 };
-use crate::store::{Catalog, CatalogStore};
+use crate::store::{Catalog, CatalogStore, HealthComponent, RuntimeHealth};
 
 /// CRD API group. The version is deliberately one shared version for every catalog kind.
 pub const GROUP: &str = "matching.io";
@@ -1108,6 +1110,44 @@ pub fn diff_catalog(
 }
 
 fn kube_error(action: &str, error: kube::Error) -> ApiError {
+    if let kube::Error::Api(status) = &error {
+        let detail = if status.message.trim().is_empty() {
+            format!("{action}: Kubernetes API error {}", status.code)
+        } else {
+            format!("{action}: {}", status.message)
+        };
+        return match status.code {
+            400 => ApiError::bad_request("kubernetes_bad_request", detail),
+            401 => ApiError::new(
+                axum::http::StatusCode::UNAUTHORIZED,
+                "kubernetes_unauthorized",
+                detail,
+            ),
+            403 => ApiError::forbidden("kubernetes_forbidden", detail),
+            404 => ApiError::not_found("kubernetes_not_found", detail),
+            409 => ApiError::conflict("kubernetes_conflict", detail),
+            422 => {
+                let mut error = ApiError::new(
+                    axum::http::StatusCode::UNPROCESSABLE_ENTITY,
+                    "kubernetes_invalid",
+                    detail.clone(),
+                );
+                error.issues.push(crate::validate::Issue {
+                    severity: crate::validate::Severity::Error,
+                    code: "kubernetes_invalid".to_string(),
+                    object: action.to_string(),
+                    message: status.message.clone(),
+                    field: None,
+                });
+                error
+            }
+            _ => ApiError::new(
+                axum::http::StatusCode::SERVICE_UNAVAILABLE,
+                "kubernetes_api",
+                detail,
+            ),
+        };
+    }
     ApiError::new(
         axum::http::StatusCode::SERVICE_UNAVAILABLE,
         "kubernetes_api",
@@ -1158,12 +1198,22 @@ fn catalog_api(client: &Client, kind: CrdKind, namespace: &str) -> Api<DynamicOb
 }
 
 /// CRD-backed catalog store.
+#[derive(Debug, Clone, Default)]
+struct WatchHealth {
+    initialized: bool,
+    healthy: bool,
+    last_event_at: u64,
+    restarts: u64,
+    last_error: Option<String>,
+}
+
 pub struct CrdCatalogStore {
     client: Client,
     default_namespace: String,
     backup_status_namespace: String,
     state: Arc<RwLock<Catalog>>,
     resource_versions: Arc<RwLock<BTreeMap<ObjectKey, String>>>,
+    watch_health: Arc<RwLock<BTreeMap<String, WatchHealth>>>,
     status_throttle: StatusWriteThrottle,
 }
 
@@ -1191,6 +1241,7 @@ impl CrdCatalogStore {
             backup_status_namespace,
             state,
             resource_versions: Arc::new(RwLock::new(BTreeMap::new())),
+            watch_health: Arc::new(RwLock::new(BTreeMap::new())),
             status_throttle: StatusWriteThrottle::new(status_interval),
         };
         store.bootstrap().await?;
@@ -1230,6 +1281,7 @@ impl CrdCatalogStore {
             let client = self.client.clone();
             let state = self.state.clone();
             let resource_versions = self.resource_versions.clone();
+            let watch_health = self.watch_health.clone();
             let default_namespace = self.default_namespace.clone();
             tokio::spawn(async move {
                 loop {
@@ -1256,6 +1308,7 @@ impl CrdCatalogStore {
                                         &default_namespace,
                                     );
                                 }
+                                mark_watch_event(&watch_health, kind, false);
                             }
                             Ok(Event::InitDone) => {
                                 if let Some(buffer) = init.take() {
@@ -1267,6 +1320,7 @@ impl CrdCatalogStore {
                                         &default_namespace,
                                     );
                                 }
+                                mark_watch_event(&watch_health, kind, true);
                             }
                             Ok(Event::Apply(object)) => {
                                 apply_watch_object(
@@ -1276,6 +1330,7 @@ impl CrdCatalogStore {
                                     &object,
                                     &default_namespace,
                                 );
+                                mark_watch_event(&watch_health, kind, false);
                             }
                             Ok(Event::Delete(object)) => {
                                 remove_watch_object(
@@ -1285,9 +1340,15 @@ impl CrdCatalogStore {
                                     &object,
                                     &default_namespace,
                                 );
+                                mark_watch_event(&watch_health, kind, false);
                             }
                             Err(error) => {
                                 warn!(?kind, %error, "CRD watch failed; reconnecting");
+                                let mut health = watch_health.write().unwrap();
+                                let entry = health.entry(kind.kind().to_string()).or_default();
+                                entry.healthy = false;
+                                entry.restarts = entry.restarts.saturating_add(1);
+                                entry.last_error = Some(error.to_string());
                                 break;
                             }
                         }
@@ -1425,13 +1486,130 @@ impl CatalogStore for CrdCatalogStore {
         &self.backup_status_namespace
     }
 
+    fn object_resource_version(
+        &self,
+        kind: CrdKind,
+        namespace: &str,
+        name: &str,
+    ) -> Option<String> {
+        let namespace = if namespace.trim().is_empty() {
+            self.default_namespace.as_str()
+        } else {
+            namespace
+        };
+        let key = ObjectKey {
+            kind,
+            namespace: namespace.to_string(),
+            name: name.to_string(),
+        };
+        self.resource_versions.read().unwrap().get(&key).cloned()
+    }
+
     async fn persist(&self, before: &Catalog, after: &Catalog) -> Result<(), ApiError> {
-        for change in diff_catalog(before, after, &self.default_namespace) {
-            match change {
-                ObjectChange::Create(object) => self.create_object(object).await?,
-                ObjectChange::Update(object) => self.update_object(object).await?,
-                ObjectChange::Status(object) => self.update_status(object).await?,
-                ObjectChange::Delete(key) => self.delete_object(&key).await?,
+        enum Rollback {
+            Delete(ObjectKey),
+            Restore(Option<DynamicObject>),
+            RestoreStatus(Option<DynamicObject>),
+        }
+        let before_objects = objects_by_key(before, &self.default_namespace);
+        let changes = diff_catalog(before, after, &self.default_namespace);
+        let mut applied: Vec<Rollback> = Vec::with_capacity(changes.len());
+        for change in changes {
+            let result = match change {
+                ObjectChange::Create(object) => {
+                    let key = ObjectKey::from_object(
+                        object
+                            .types
+                            .as_ref()
+                            .and_then(|types| CrdKind::from_kind(&types.kind))
+                            .unwrap_or(CrdKind::Cell),
+                        &object,
+                        &self.default_namespace,
+                    );
+                    match self.create_object(object).await {
+                        Ok(()) => {
+                            if let Some(key) = key {
+                                applied.push(Rollback::Delete(key));
+                            }
+                            Ok(())
+                        }
+                        Err(error) => Err(error),
+                    }
+                }
+                ObjectChange::Update(object) => {
+                    let key = ObjectKey::from_object(
+                        object
+                            .types
+                            .as_ref()
+                            .and_then(|types| CrdKind::from_kind(&types.kind))
+                            .unwrap_or(CrdKind::Cell),
+                        &object,
+                        &self.default_namespace,
+                    );
+                    let previous = key
+                        .as_ref()
+                        .and_then(|key| before_objects.get(key).cloned());
+                    match self.update_object(object).await {
+                        Ok(()) => {
+                            if key.is_some() {
+                                applied.push(Rollback::Restore(previous));
+                            }
+                            Ok(())
+                        }
+                        Err(error) => Err(error),
+                    }
+                }
+                ObjectChange::Status(object) => {
+                    let key = ObjectKey::from_object(
+                        object
+                            .types
+                            .as_ref()
+                            .and_then(|types| CrdKind::from_kind(&types.kind))
+                            .unwrap_or(CrdKind::Cell),
+                        &object,
+                        &self.default_namespace,
+                    );
+                    let previous = key
+                        .as_ref()
+                        .and_then(|key| before_objects.get(key).cloned());
+                    match self.update_status(object).await {
+                        Ok(()) => {
+                            if key.is_some() {
+                                applied.push(Rollback::RestoreStatus(previous));
+                            }
+                            Ok(())
+                        }
+                        Err(error) => Err(error),
+                    }
+                }
+                ObjectChange::Delete(key) => {
+                    let previous = before_objects.get(&key).cloned();
+                    match self.delete_object(&key).await {
+                        Ok(()) => {
+                            applied.push(Rollback::Restore(previous));
+                            Ok(())
+                        }
+                        Err(error) => Err(error),
+                    }
+                }
+            };
+            if let Err(error) = result {
+                // Kubernetes has no multi-object transaction. Compensate the
+                // changes already applied in reverse order so the cache and the
+                // API server converge instead of leaving a half-applied catalog.
+                for rollback in applied.into_iter().rev() {
+                    let outcome = match rollback {
+                        Rollback::Delete(key) => self.delete_object(&key).await,
+                        Rollback::Restore(Some(object)) => self.update_object(object).await,
+                        Rollback::Restore(None) => Ok(()),
+                        Rollback::RestoreStatus(Some(object)) => self.update_status(object).await,
+                        Rollback::RestoreStatus(None) => Ok(()),
+                    };
+                    if let Err(rollback_error) = outcome {
+                        warn!(%rollback_error, "failed to roll back partial CRD persistence");
+                    }
+                }
+                return Err(error);
             }
         }
         Ok(())
@@ -1468,6 +1646,399 @@ impl CatalogStore for CrdCatalogStore {
     ) -> Option<crate::observe::LiveObservation<crate::reconcile::MarketDataObservation>> {
         Some(crate::observe::observe_market_data(Some(&self.client), catalog, service).await)
     }
+
+    async fn runtime_health(
+        &self,
+        catalog: &Catalog,
+        operator_lease_namespace: &str,
+        operator_lease_name: &str,
+    ) -> RuntimeHealth {
+        let now = crate::store::now_epoch();
+        let kubernetes_api = match self.client.apiserver_version().await {
+            Ok(info) => {
+                let version = info.git_version.clone();
+                HealthComponent::new(
+                    "ok",
+                    if version.is_empty() {
+                        "Kubernetes API is reachable".to_string()
+                    } else {
+                        format!("Kubernetes API {version} is reachable")
+                    },
+                )
+                .with_field("version", &info)
+            }
+            Err(error) => HealthComponent::new(
+                "unavailable",
+                format!("Kubernetes API is unreachable: {error}"),
+            ),
+        };
+
+        let crd_watches = {
+            let health = self.watch_health.read().unwrap();
+            let total = CrdKind::ALL.len();
+            let mut healthy = 0usize;
+            let mut watches = serde_json::Map::new();
+            let mut unhealthy = Vec::new();
+            for kind in CrdKind::ALL {
+                let entry = health.get(kind.kind());
+                let ready = entry.is_some_and(|entry| entry.healthy && entry.initialized);
+                if ready {
+                    healthy += 1;
+                } else {
+                    unhealthy.push(kind.kind());
+                }
+                watches.insert(
+                    kind.kind().to_string(),
+                    json!({
+                        "healthy": entry.is_some_and(|entry| entry.healthy),
+                        "initialized": entry.is_some_and(|entry| entry.initialized),
+                        "lastEventAt": entry.map(|entry| entry.last_event_at).unwrap_or(0),
+                        "restarts": entry.map(|entry| entry.restarts).unwrap_or(0),
+                        "lastError": entry.and_then(|entry| entry.last_error.clone()),
+                    }),
+                );
+            }
+            let component = if healthy == total {
+                HealthComponent::new(
+                    "ok",
+                    format!("{healthy}/{total} CRD watches initialized and connected"),
+                )
+            } else {
+                HealthComponent::new(
+                    "degraded",
+                    format!(
+                        "{healthy}/{total} CRD watches healthy; waiting or reconnecting: {}",
+                        unhealthy.join(", ")
+                    ),
+                )
+            };
+            component
+                .with_field("healthy", healthy)
+                .with_field("total", total)
+                .with_field("watches", watches)
+        };
+
+        let operator = self
+            .operator_health(operator_lease_namespace, operator_lease_name, now)
+            .await;
+
+        let backup = self.backup_health(catalog, now).await;
+
+        let operator_metrics_service = if operator_lease_name == "quickstart-operator" {
+            "quickstart-operator-metrics"
+        } else if operator_lease_name == "match-engine-operator" {
+            "match-operator-metrics"
+        } else {
+            "operator-metrics"
+        };
+        let mut links = BTreeMap::new();
+        links.insert(
+            "operatorMetrics".to_string(),
+            "/api/v1/operator/metrics".to_string(),
+        );
+        links.insert(
+            "operatorMetricsService".to_string(),
+            format!("{operator_lease_namespace}/{operator_metrics_service}"),
+        );
+        links.insert(
+            "operatorMetricsUrl".to_string(),
+            format!(
+                "http://{operator_metrics_service}.{operator_lease_namespace}.svc.cluster.local:9091/metrics"
+            ),
+        );
+        links.insert("validation".to_string(), "/api/v1/validate".to_string());
+        links.insert(
+            "backupRunbook".to_string(),
+            "/api/v1/backup/runbook".to_string(),
+        );
+        RuntimeHealth {
+            kubernetes_api,
+            crd_watches,
+            operator,
+            backup,
+            links,
+        }
+    }
+
+    async fn pod_logs(
+        &self,
+        namespace: &str,
+        pod: &str,
+        container: Option<&str>,
+        tail: usize,
+    ) -> Result<String, ApiError> {
+        let namespace = namespace.trim();
+        let pod = pod.trim();
+        if namespace.is_empty() || pod.is_empty() {
+            return Err(ApiError::bad_request(
+                "logs_query",
+                "namespace and pod are required",
+            ));
+        }
+        let api = Api::<Pod>::namespaced(self.client.clone(), namespace);
+        let params = LogParams {
+            container: container
+                .map(str::trim)
+                .filter(|value| !value.is_empty())
+                .map(str::to_string),
+            tail_lines: Some(tail.clamp(1, 2000) as i64),
+            ..LogParams::default()
+        };
+        api.logs(pod, &params)
+            .await
+            .map_err(|error| kube_error(&format!("read logs for pod {namespace}/{pod}"), error))
+    }
+
+    async fn operator_metrics(&self, namespace: &str, service: &str) -> Result<String, ApiError> {
+        if namespace.trim().is_empty() || service.trim().is_empty() {
+            return Err(ApiError::new(
+                axum::http::StatusCode::SERVICE_UNAVAILABLE,
+                "operator_metrics_unavailable",
+                "operator metrics service is not configured",
+            ));
+        }
+        let url = format!(
+            "http://{}.{}.svc.cluster.local:9091/metrics",
+            service.trim(),
+            namespace.trim()
+        );
+        let client = reqwest::Client::builder()
+            .timeout(Duration::from_secs(2))
+            .build()
+            .map_err(|error| ApiError::internal(format!("build metrics client: {error}")))?;
+        let response = client.get(&url).send().await.map_err(|error| {
+            ApiError::new(
+                axum::http::StatusCode::SERVICE_UNAVAILABLE,
+                "operator_metrics_unavailable",
+                format!("GET {url}: {error}"),
+            )
+        })?;
+        if !response.status().is_success() {
+            return Err(ApiError::new(
+                axum::http::StatusCode::SERVICE_UNAVAILABLE,
+                "operator_metrics_unavailable",
+                format!("GET {url}: HTTP {}", response.status()),
+            ));
+        }
+        response.text().await.map_err(|error| {
+            ApiError::new(
+                axum::http::StatusCode::SERVICE_UNAVAILABLE,
+                "operator_metrics_unavailable",
+                format!("read {url}: {error}"),
+            )
+        })
+    }
+}
+
+impl CrdCatalogStore {
+    async fn operator_health(&self, namespace: &str, name: &str, now: u64) -> HealthComponent {
+        if namespace.trim().is_empty() || name.trim().is_empty() {
+            return HealthComponent::new(
+                "not-configured",
+                "operator Lease namespace/name are not configured",
+            );
+        }
+        let api = Api::<Lease>::namespaced(self.client.clone(), namespace);
+        match api.get_opt(name).await {
+            Ok(None) => HealthComponent::new(
+                "degraded",
+                format!("operator Lease {namespace}/{name} was not found"),
+            )
+            .with_field("leaseName", name)
+            .with_field("leaseNamespace", namespace),
+            Err(error) => HealthComponent::new(
+                "unavailable",
+                format!("cannot read operator Lease {namespace}/{name}: {error}"),
+            ),
+            Ok(Some(lease)) => {
+                let spec = lease.spec.unwrap_or_default();
+                let holder = spec.holder_identity.unwrap_or_default();
+                let renew_at = spec
+                    .renew_time
+                    .map(|time| time.0.as_second().max(0) as u64)
+                    .unwrap_or(0);
+                let duration = spec.lease_duration_seconds.unwrap_or(0).max(0) as u64;
+                let lease_age_secs = if renew_at > 0 {
+                    now.saturating_sub(renew_at)
+                } else {
+                    u64::MAX
+                };
+                let valid = !holder.is_empty() && renew_at > 0 && lease_age_secs < duration;
+                let annotations = lease.metadata.annotations.unwrap_or_default();
+                let last_reconcile_at = annotations
+                    .get("matching.io/last-reconcile-at")
+                    .and_then(|value| value.parse::<u64>().ok());
+                let last_success_at = annotations
+                    .get("matching.io/last-reconcile-success-at")
+                    .and_then(|value| value.parse::<u64>().ok());
+                let last_duration_ms = annotations
+                    .get("matching.io/last-reconcile-duration-ms")
+                    .and_then(|value| value.parse::<u64>().ok());
+                let last_error = annotations
+                    .get("matching.io/last-reconcile-error")
+                    .cloned()
+                    .unwrap_or_default();
+                let stale_after = duration.saturating_mul(4).max(120);
+                let reconcile_fresh =
+                    last_success_at.is_some_and(|at| now.saturating_sub(at) <= stale_after);
+                let (status, message) = if !valid {
+                    (
+                        "degraded",
+                        if holder.is_empty() {
+                            "operator Lease has no holder".to_string()
+                        } else if renew_at == 0 {
+                            format!("operator Lease holder {holder} has no renewTime")
+                        } else {
+                            format!(
+                                "operator Lease for {holder} is stale ({lease_age_secs}s old, duration {duration}s)"
+                            )
+                        },
+                    )
+                } else if !reconcile_fresh {
+                    (
+                        "degraded",
+                        match last_success_at {
+                            Some(at) => format!(
+                                "operator {holder} holds the Lease but last succeeded {}s ago (limit {stale_after}s)",
+                                now.saturating_sub(at)
+                            ),
+                            None => format!(
+                                "operator {holder} holds the Lease but has not published a reconcile heartbeat"
+                            ),
+                        },
+                    )
+                } else {
+                    (
+                        "ok",
+                        format!("operator {holder} holds the Lease and is reconciling"),
+                    )
+                };
+                HealthComponent::new(status, message)
+                    .with_field("holderIdentity", holder)
+                    .with_field("leader", valid)
+                    .with_field("leaseName", name)
+                    .with_field("leaseNamespace", namespace)
+                    .with_field("leaseAgeSecs", lease_age_secs.min(now))
+                    .with_field("leaseDurationSecs", duration)
+                    .with_field("leaseTransitions", spec.lease_transitions.unwrap_or(0))
+                    .with_field("lastReconcileAt", last_reconcile_at)
+                    .with_field("lastReconcileSuccessAt", last_success_at)
+                    .with_field(
+                        "lastReconcileAgeSecs",
+                        last_reconcile_at.map(|at| now.saturating_sub(at)),
+                    )
+                    .with_field("lastReconcileDurationMs", last_duration_ms)
+                    .with_field("lastReconcileError", last_error)
+            }
+        }
+    }
+
+    async fn backup_health(&self, catalog: &Catalog, now: u64) -> HealthComponent {
+        let expected: Vec<String> = catalog
+            .shards
+            .keys()
+            .chain(catalog.ledger_services.keys())
+            .chain(catalog.perp_ledger_services.keys())
+            .chain(catalog.option_ledger_services.keys())
+            .cloned()
+            .collect();
+        let statuses = match crate::backup::read_all_backup_statuses(
+            &self.client,
+            &self.backup_status_namespace,
+        )
+        .await
+        {
+            Ok(statuses) => statuses,
+            Err(error) => {
+                return HealthComponent::new(
+                    "degraded",
+                    format!("cannot read backup status ConfigMap: {error:#}"),
+                );
+            }
+        };
+        let configured = statuses.len();
+        let mut fresh = 0usize;
+        let mut stale = Vec::new();
+        for (name, record) in &statuses {
+            let view = crate::backup::view_backup_status(name, Some(record), now);
+            if view.ok {
+                fresh += 1;
+            } else {
+                stale.push(name.clone());
+            }
+        }
+        let mut missing: Vec<String> = expected
+            .iter()
+            .filter(|name| !statuses.contains_key(*name))
+            .cloned()
+            .collect();
+        missing.sort();
+        missing.dedup();
+        stale.sort();
+        let expected_count = expected.len();
+        let (status, message) = if expected_count == 0 {
+            (
+                "not-applicable",
+                "no backup targets in the catalog".to_string(),
+            )
+        } else if configured == 0 {
+            (
+                "not-configured",
+                format!(
+                    "no backup status has been published for {expected_count} target(s); apply deploy/backup.yaml and run the backup Job"
+                ),
+            )
+        } else if !stale.is_empty() {
+            (
+                "degraded",
+                format!(
+                    "{} backup target(s) are stale: {}",
+                    stale.len(),
+                    stale.join(", ")
+                ),
+            )
+        } else if !missing.is_empty() {
+            (
+                "warning",
+                format!(
+                    "{fresh} backup target(s) are fresh; {} target(s) have no published status: {}",
+                    missing.len(),
+                    missing.join(", ")
+                ),
+            )
+        } else {
+            (
+                "ok",
+                format!("all {expected_count} backup target(s) are fresh"),
+            )
+        };
+        HealthComponent::new(status, message)
+            .with_field("expected", expected_count)
+            .with_field("configured", configured)
+            .with_field("fresh", fresh)
+            .with_field("stale", stale)
+            .with_field("missing", missing)
+            .with_field(
+                "statusAgeSecs",
+                statuses
+                    .values()
+                    .map(|record| now.saturating_sub(record.published_at))
+                    .max(),
+            )
+    }
+}
+
+fn mark_watch_event(
+    health: &Arc<RwLock<BTreeMap<String, WatchHealth>>>,
+    kind: CrdKind,
+    initialized: bool,
+) {
+    let mut health = health.write().unwrap();
+    let entry = health.entry(kind.kind().to_string()).or_default();
+    entry.healthy = true;
+    entry.initialized |= initialized;
+    entry.last_event_at = crate::store::now_epoch();
+    entry.last_error = None;
 }
 
 fn apply_watch_object(

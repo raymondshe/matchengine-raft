@@ -1345,6 +1345,40 @@ pub async fn publish_backup_status(
 }
 
 /// Read the status published for one shard from the manager-readable ConfigMap.
+/// Read every target status key from the shared backup-status ConfigMap.
+pub async fn read_all_backup_statuses(
+    client: &Client,
+    namespace: &str,
+) -> Result<BTreeMap<String, PublishedBackupStatus>> {
+    let api: Api<ConfigMap> = Api::namespaced(client.clone(), namespace);
+    let Some(configmap) = api
+        .get_opt(BACKUP_STATUS_CONFIGMAP)
+        .await
+        .with_context(|| format!("read ConfigMap {namespace}/{BACKUP_STATUS_CONFIGMAP}"))?
+    else {
+        return Ok(BTreeMap::new());
+    };
+    let mut statuses = BTreeMap::new();
+    for (name, text) in configmap.data.unwrap_or_default() {
+        match serde_json::from_str::<PublishedBackupStatus>(&text) {
+            Ok(status) if status.format == BACKUP_STATUS_FORMAT => {
+                statuses.insert(name, status);
+            }
+            Ok(status) => {
+                tracing::warn!(
+                    name = %name,
+                    format = %status.format,
+                    "ignoring backup status with unsupported format"
+                );
+            }
+            Err(error) => {
+                tracing::warn!(name = %name, %error, "ignoring unparsable backup status entry");
+            }
+        }
+    }
+    Ok(statuses)
+}
+
 pub async fn read_backup_status(
     client: &Client,
     namespace: &str,

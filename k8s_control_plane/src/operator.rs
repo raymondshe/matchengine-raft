@@ -114,7 +114,7 @@ pub async fn run(client: Client, options: OperatorOptions, metrics: Arc<Metrics>
         lease = %format!("{}/{}", options.lease_namespace, options.lease_name),
         "cell operator starting"
     );
-    let mut keeper = LeaseKeeper::acquire(client.clone(), &options).await?;
+    let mut keeper = LeaseKeeper::acquire(client.clone(), &options, metrics.clone()).await?;
     metrics.set_leader(true);
     info!("leader lease acquired; starting CRD watches");
     let mut apply_cache = ApplyCache::default();
@@ -196,17 +196,21 @@ struct LeaseKeeper {
 }
 
 impl LeaseKeeper {
-    async fn acquire(client: Client, options: &OperatorOptions) -> Result<Self> {
+    async fn acquire(
+        client: Client,
+        options: &OperatorOptions,
+        metrics: Arc<Metrics>,
+    ) -> Result<Self> {
         let api = Api::<Lease>::namespaced(client.clone(), &options.lease_namespace);
         loop {
-            match try_acquire(&api, options).await {
+            match try_acquire(&api, options, &metrics).await {
                 Ok(Some(lease)) => {
                     info!(
                         holder = options.identity,
                         resource_version = ?lease.metadata.resource_version,
                         "leader lease acquired"
                     );
-                    return Ok(Self::spawn_renewal(api, lease, options.clone()));
+                    return Ok(Self::spawn_renewal(api, lease, options.clone(), metrics));
                 }
                 Ok(None) => {
                     debug!("leader lease held by another operator; waiting");
@@ -220,7 +224,12 @@ impl LeaseKeeper {
         }
     }
 
-    fn spawn_renewal(api: Api<Lease>, _initial: Lease, options: OperatorOptions) -> Self {
+    fn spawn_renewal(
+        api: Api<Lease>,
+        _initial: Lease,
+        options: OperatorOptions,
+        metrics: Arc<Metrics>,
+    ) -> Self {
         let (tx, rx) = watch::channel(false);
         tokio::spawn(async move {
             let mut ticker = tokio::time::interval(options.lease_renew);
@@ -232,6 +241,7 @@ impl LeaseKeeper {
                     &options.lease_name,
                     &options.identity,
                     options.lease_duration,
+                    &metrics,
                 )
                 .await
                 {
@@ -261,15 +271,34 @@ impl LeaseKeeper {
     }
 }
 
-async fn try_acquire(api: &Api<Lease>, options: &OperatorOptions) -> Result<Option<Lease>> {
+fn annotate_lease(lease: &mut Lease, metrics: &Metrics) {
+    let annotations = lease.metadata.annotations.get_or_insert_with(BTreeMap::new);
+    annotations.insert(
+        "matching.io/last-reconcile-at".to_string(),
+        metrics.last_reconcile_at().to_string(),
+    );
+    annotations.insert(
+        "matching.io/last-reconcile-success-at".to_string(),
+        metrics.last_reconcile_success_at().to_string(),
+    );
+    annotations.insert(
+        "matching.io/last-reconcile-duration-ms".to_string(),
+        metrics.last_reconcile_duration_ms().to_string(),
+    );
+}
+
+async fn try_acquire(
+    api: &Api<Lease>,
+    options: &OperatorOptions,
+    metrics: &Metrics,
+) -> Result<Option<Lease>> {
     let now = Timestamp::now();
     let duration = lease_seconds(options.lease_duration);
     match api.get(&options.lease_name).await {
         Ok(mut lease) => {
             let spec = lease.spec.get_or_insert_with(LeaseSpec::default);
             let same_holder = spec.holder_identity.as_deref() == Some(options.identity.as_str());
-            let expired = lease_expired(spec, now.as_second());
-            if !same_holder && !expired {
+            if !lease_acquisition_allowed(spec, &options.identity, now.as_second()) {
                 return Ok(None);
             }
             let previous_holder = spec.holder_identity.clone();
@@ -280,6 +309,7 @@ async fn try_acquire(api: &Api<Lease>, options: &OperatorOptions) -> Result<Opti
             spec.holder_identity = Some(options.identity.clone());
             spec.lease_duration_seconds = Some(duration);
             spec.renew_time = Some(MicroTime(now));
+            annotate_lease(&mut lease, metrics);
             let updated = api
                 .replace(&options.lease_name, &PostParams::default(), &lease)
                 .await
@@ -288,7 +318,7 @@ async fn try_acquire(api: &Api<Lease>, options: &OperatorOptions) -> Result<Opti
             Ok(Some(updated))
         }
         Err(kube::Error::Api(error)) if error.code == 404 => {
-            let lease = Lease {
+            let mut lease = Lease {
                 metadata: ObjectMeta {
                     name: Some(options.lease_name.clone()),
                     namespace: Some(options.lease_namespace.clone()),
@@ -303,6 +333,7 @@ async fn try_acquire(api: &Api<Lease>, options: &OperatorOptions) -> Result<Opti
                     ..LeaseSpec::default()
                 }),
             };
+            annotate_lease(&mut lease, metrics);
             match api.create(&PostParams::default(), &lease).await {
                 Ok(lease) => Ok(Some(lease)),
                 Err(kube::Error::Api(error)) if error.code == 409 => Ok(None),
@@ -318,6 +349,7 @@ async fn renew_once(
     lease_name: &str,
     identity: &str,
     duration: Duration,
+    metrics: &Metrics,
 ) -> Result<bool> {
     let mut lease = api.get(lease_name).await.context("get leader lease")?;
     let spec = lease.spec.get_or_insert_with(LeaseSpec::default);
@@ -326,6 +358,7 @@ async fn renew_once(
     }
     spec.renew_time = Some(MicroTime(Timestamp::now()));
     spec.lease_duration_seconds = Some(lease_seconds(duration));
+    annotate_lease(&mut lease, metrics);
     api.replace(lease_name, &PostParams::default(), &lease)
         .await
         .context("renew leader lease")?;
@@ -334,6 +367,11 @@ async fn renew_once(
 
 fn lease_seconds(duration: Duration) -> i32 {
     i32::try_from(duration.as_secs()).unwrap_or(i32::MAX)
+}
+
+fn lease_acquisition_allowed(spec: &LeaseSpec, identity: &str, now_secs: i64) -> bool {
+    let same_holder = spec.holder_identity.as_deref() == Some(identity);
+    same_holder || lease_expired(spec, now_secs)
 }
 
 fn lease_expired(spec: &LeaseSpec, now_secs: i64) -> bool {
@@ -8550,6 +8588,27 @@ mod tests {
         assert!(!lease_expired(&spec, now));
         assert!(lease_expired(&spec, now + 16));
         assert!(lease_expired(&LeaseSpec::default(), now));
+    }
+
+    #[test]
+    fn concurrent_operator_lease_contention_is_exclusive_until_expiry() {
+        let now = 1_000;
+        let mut spec = LeaseSpec {
+            holder_identity: Some("operator-a".to_string()),
+            renew_time: Some(MicroTime(Timestamp::from_second(now).unwrap())),
+            lease_duration_seconds: Some(15),
+            lease_transitions: Some(1),
+            ..LeaseSpec::default()
+        };
+        // The current holder may renew, a second replica must wait, and a
+        // takeover is only allowed once the lease has expired.
+        assert!(lease_acquisition_allowed(&spec, "operator-a", now + 5));
+        assert!(!lease_acquisition_allowed(&spec, "operator-b", now + 5));
+        assert!(!lease_acquisition_allowed(&spec, "operator-b", now + 14));
+        assert!(lease_acquisition_allowed(&spec, "operator-b", now + 15));
+        // A missing renewTime is immediately expired and reclaimable.
+        spec.renew_time = None;
+        assert!(lease_acquisition_allowed(&spec, "operator-b", now));
     }
 
     #[test]

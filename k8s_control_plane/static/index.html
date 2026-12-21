@@ -246,6 +246,12 @@
   .issue { border-left: 3px solid var(--bad); background: #1d1418; padding: 8px 10px; border-radius: 0 7px 7px 0; font-size: 12px; }
   .issue.warning { border-left-color: var(--warn); background: #1d1a12; }
   .issue code { color: var(--muted); font: 10px/1.4 var(--mono); margin-right: 8px; }
+  details.issue summary { cursor: pointer; list-style: none; display: flex; gap: 8px; align-items: baseline; }
+  details.issue summary::-webkit-details-marker { display: none; }
+  details.issue summary::before { content: "▸"; color: var(--muted); font-size: 10px; }
+  details.issue[open] summary::before { content: "▾"; }
+  .issue-detail { margin-top: 7px; padding-top: 7px; border-top: 1px solid var(--border); color: var(--muted); font: 10.5px/1.6 var(--mono); }
+  .issue-detail b { color: var(--text); font-weight: 600; }
   .rollout-progress { height: 6px; margin: 8px 0 5px; border-radius: 999px; background: var(--border); overflow: hidden; }
   .rollout-progress > span { display: block; height: 100%; background: var(--warn); transition: width .35s ease; }
   pre {
@@ -313,6 +319,14 @@
   .choice small { display: block; color: var(--muted); font-size: 11px; line-height: 1.4; margin-top: 2px; }
   .form-actions { display: flex; align-items: center; justify-content: flex-end; gap: 8px; margin-top: 18px; flex-wrap: wrap; }
   .form-actions .muted { margin-right: auto; font-size: 11px; }
+  .palette-result { display: flex; flex-direction: column; gap: 2px; width: 100%; text-align: left; padding: 9px 10px; border: 1px solid transparent; border-radius: 7px; background: transparent; }
+  .palette-result:hover, .palette-result:focus-visible { border-color: var(--accent-dim); background: var(--panel-2); outline: none; }
+  .palette-result .kind { font: 10px/1.2 var(--mono); color: var(--muted); text-transform: uppercase; letter-spacing: .6px; }
+  .palette-group { font: 10px/1.4 var(--mono); color: var(--muted); text-transform: uppercase; letter-spacing: .8px; margin: 12px 0 4px; }
+  .chain-summary { margin-top: 5px; padding: 5px 7px; border: 1px solid var(--border); border-radius: 6px; background: var(--panel); font: 10px/1.5 var(--mono); color: var(--muted); }
+  .chain-summary b { color: var(--text); font-weight: 600; }
+  .condition-row { display: flex; flex-wrap: wrap; gap: 4px; margin-top: 5px; }
+  .condition-row .badge { cursor: help; }
   @media (max-width: 860px) {
     main { grid-template-columns: 1fr; }
     aside { border-right: none; border-bottom: 1px solid var(--border); }
@@ -325,7 +339,9 @@
   <h1>match<span>engine</span> · control plane</h1>
   <span class="tag" id="storeMode" title="desired-state backend">demo</span>
   <span class="tag live" id="liveState" title="auto-refreshing every 2 seconds">live</span>
-  <span id="validation" class="badge">validating…</span>
+  <span id="healthBadge" class="badge" role="button" tabindex="0" title="Open manager readiness and component health" style="cursor:pointer">health…</span>
+  <span id="validation" class="badge" role="button" tabindex="0" title="Open the full catalog validation report" style="cursor:pointer">validating…</span>
+  <button id="searchPaletteBtn" type="button" class="tag" title="Global search (⌘K / Ctrl+K)" style="cursor:pointer">search ⌘K</button>
   <nav class="views" aria-label="Control-plane sections">
     <button class="view active" type="button" data-view="engine" aria-selected="true">matching engine</button>
     <button class="view" type="button" data-view="marketdata" aria-selected="false" title="Terminal and fast WebSocket fan-out tiers">market data</button>
@@ -360,6 +376,7 @@
     <div class="headline">
       <h2 id="shardName">loading…</h2>
       <span class="sub" id="shardSub"></span>
+      <button id="editShardBtn" type="button" title="Edit the SymbolShard spec with the guarded CR JSON editor" disabled>edit CR</button>
       <button class="danger" id="dropShardBtn" type="button" title="Stop every engine before dropping the shard" disabled>drop shard</button>
     </div>
     <div id="issueBox"></div>
@@ -390,6 +407,10 @@
           <thead><tr><th>Symbol</th><th>Pod</th><th>Leader address</th><th>Ready</th></tr></thead>
           <tbody id="leaderRows"></tbody>
         </table>
+      </div>
+      <div class="card" style="margin-top:12px">
+        <h3>Status &amp; conditions</h3>
+        <div id="statusConditions"></div>
       </div>
     </div>
 
@@ -650,6 +671,7 @@
     <div class="headline">
       <h2>Order systems</h2>
       <span class="sub">user-ID sharded order-entry BFFs</span>
+      <button id="newOrderSystemBtn" class="primary" title="Create an OrderSystem with the guarded CR JSON editor">+ new</button>
       <button id="orderSystemRefresh" title="Reload the order-system list" style="margin-left:auto">refresh</button>
     </div>
     <div class="grid" id="orderSystemCards" style="margin-bottom:14px"></div>
@@ -679,6 +701,7 @@
     <div class="headline">
       <h2>Spot ledger services</h2>
       <span class="sub">Raft-replicated spot asset cells and clearing workers</span>
+      <button id="newLedgerBtn" class="primary" title="Create a LedgerService with the guarded CR JSON editor">+ new</button>
       <button id="ledgerRefresh" title="Reload the spot-ledger list" style="margin-left:auto">refresh</button>
     </div>
     <div class="grid" id="ledgerCards" style="margin-bottom:14px"></div>
@@ -702,6 +725,7 @@
     <div class="headline">
       <h2>Perpetual ledger services</h2>
       <span class="sub">isolated-margin cells, collateral bridge and order workers</span>
+      <button id="newPerpBtn" class="primary" title="Create a PerpLedgerService with the guarded CR JSON editor">+ new</button>
       <button id="perpRefresh" title="Reload the perp-ledger list" style="margin-left:auto">refresh</button>
     </div>
     <div class="grid" id="perpCards" style="margin-bottom:14px"></div>
@@ -725,6 +749,7 @@
     <div class="headline">
       <h2>Options ledger services</h2>
       <span class="sub">contract-family cells, expiry settlement and risk-close workers</span>
+      <button id="newOptionLedgerBtn" class="primary" title="Create an OptionLedgerService with the guarded CR JSON editor">+ new</button>
       <button id="optionsRefresh" title="Reload the options-ledger list" style="margin-left:auto">refresh</button>
     </div>
     <div class="grid" id="optionsCards" style="margin-bottom:14px"></div>
@@ -741,6 +766,49 @@
       </div>
       <div id="optionsRows"></div>
     </div>
+    <div class="card" style="margin-top:12px">
+      <div class="aside-head">
+        <div>
+          <h3>Contract explorer</h3>
+          <p class="muted" style="margin:0">Server-side search, expiry/phase filters, grouping by expiry and paging for a single options cell.</p>
+        </div>
+        <label class="field">Service
+          <select id="optionsContractService"></select>
+        </label>
+      </div>
+      <div class="actions" style="margin:12px 0">
+        <label class="field">Search
+          <input id="optionsContractSearch" type="search" placeholder="contract, symbol, target…" autocomplete="off" spellcheck="false">
+        </label>
+        <label class="field">Expiry
+          <select id="optionsContractExpiry"><option value="">all expiries</option></select>
+        </label>
+        <label class="field">Phase
+          <select id="optionsContractPhase">
+            <option value="">all phases</option>
+            <option value="Trading">Trading</option>
+            <option value="Listed">Listed</option>
+            <option value="CloseOnly">CloseOnly</option>
+            <option value="Expired">Expired</option>
+            <option value="Settling">Settling</option>
+            <option value="Settled">Settled</option>
+            <option value="Delisted">Delisted</option>
+          </select>
+        </label>
+        <label class="field">Rows
+          <select id="optionsContractLimit">
+            <option value="25">25</option>
+            <option value="50" selected>50</option>
+            <option value="100">100</option>
+          </select>
+        </label>
+        <span class="muted mono" id="optionsContractInfo"></span>
+        <button id="optionsContractPrev" type="button">prev</button>
+        <button id="optionsContractNext" type="button">next</button>
+      </div>
+      <div id="optionsContractGroups" class="condition-row" style="margin-bottom:8px"></div>
+      <div id="optionsContractRows"></div>
+    </div>
   </section>
 </main>
 
@@ -749,6 +817,7 @@
     <div class="headline">
       <h2>Trading terminal</h2>
       <span class="sub">stateless React SPA behind nginx</span>
+      <button id="newTradingTerminalBtn" class="primary" title="Create a TradingTerminal with the guarded CR JSON editor">+ new</button>
       <a id="tradingTerminalOpen" class="primary" href="#" target="_blank" rel="noreferrer" title="Open the trading terminal" hidden>open terminal ↗</a>
       <button id="tradingTerminalRefresh" title="Reload the trading terminal list" style="margin-left:auto">refresh</button>
     </div>
@@ -1171,6 +1240,38 @@
   </div>
 </div>
 
+<div id="crEditorModal" class="modal" aria-hidden="true">
+  <div class="modal-card" style="width:min(920px,100%)">
+    <div class="modal-head">
+      <h2 id="crEditorTitle">CR JSON editor</h2>
+      <button class="close" type="button" data-close="crEditorModal" aria-label="Close">×</button>
+    </div>
+    <p class="muted" id="crEditorIntro" style="margin-top:0"></p>
+    <textarea id="crEditorText" rows="18" spellcheck="false" style="width:100%;font:11px/1.5 var(--mono);background:#0a0f14;color:var(--text);border:1px solid var(--border);border-radius:8px;padding:10px"></textarea>
+    <div class="actions" style="margin:10px 0">
+      <button type="button" id="crEditorPreview">Preview diff</button>
+      <span class="muted" id="crEditorDiffLabel">Edit the JSON and preview the changed fields before applying.</span>
+    </div>
+    <pre id="crEditorDiff" style="display:none;max-height:220px">—</pre>
+    <div class="form-grid" style="margin-top:10px;grid-template-columns:repeat(2,minmax(0,1fr))">
+      <label class="field">Change reason / ticket (optional)
+        <input id="crEditorReason" placeholder="OPS ticket, incident, change reason" spellcheck="false">
+      </label>
+      <label class="field">Approval ID (optional second operator)
+        <input id="crEditorApproval" placeholder="CHG-1234" spellcheck="false">
+      </label>
+    </div>
+    <label class="field" style="margin-top:10px"><span>Type <code id="crEditorConfirmName"></code> to confirm</span>
+      <input id="crEditorConfirmInput" autocomplete="off" spellcheck="false" placeholder="resource name">
+    </label>
+    <p class="muted mono" id="crEditorStatus" style="min-height:1.2em;margin:8px 0 0"></p>
+    <div class="form-actions">
+      <button type="button" data-close="crEditorModal">Cancel</button>
+      <button type="submit" class="primary" id="crEditorSubmit" disabled>Apply</button>
+    </div>
+  </div>
+</div>
+
 <div id="guardModal" class="modal" aria-hidden="true">
   <div class="modal-card">
     <div class="modal-head">
@@ -1204,6 +1305,60 @@
         <button type="submit" class="danger" id="guardSubmit" disabled>Confirm</button>
       </div>
     </form>
+  </div>
+</div>
+
+<div id="validationModal" class="modal" aria-hidden="true">
+  <div class="modal-card" style="width:min(860px,100%)">
+    <div class="modal-head">
+      <h2>Catalog validation</h2>
+      <button class="close" type="button" data-close="validationModal" aria-label="Close">×</button>
+    </div>
+    <p class="muted" id="validationModalSummary" style="margin-top:0"></p>
+    <div id="validationModalIssues"></div>
+    <div class="form-actions">
+      <a class="mono" href="/api/v1/validate" target="_blank">raw JSON ↗</a>
+      <button type="button" data-close="validationModal">Close</button>
+    </div>
+  </div>
+</div>
+
+<div id="healthModal" class="modal" aria-hidden="true">
+  <div class="modal-card" style="width:min(900px,100%)">
+    <div class="modal-head">
+      <h2>Manager health &amp; readiness</h2>
+      <button class="close" type="button" data-close="healthModal" aria-label="Close">×</button>
+    </div>
+    <div id="healthModalBody"></div>
+    <div class="form-actions">
+      <a class="mono" href="/api/v1/health" target="_blank">raw health JSON ↗</a>
+      <button type="button" data-close="healthModal">Close</button>
+    </div>
+  </div>
+</div>
+
+<div id="logModal" class="modal" aria-hidden="true">
+  <div class="modal-card" style="width:min(1000px,100%)">
+    <div class="modal-head">
+      <h2 id="logModalTitle">Pod logs</h2>
+      <button class="close" type="button" data-close="logModal" aria-label="Close">×</button>
+    </div>
+    <pre id="logModalBody" style="max-height:70vh;white-space:pre-wrap">—</pre>
+    <div class="form-actions">
+      <button type="button" data-close="logModal">Close</button>
+    </div>
+  </div>
+</div>
+
+<div id="searchPaletteModal" class="modal" aria-hidden="true">
+  <div class="modal-card" style="width:min(720px,100%);padding:14px">
+    <div class="modal-head" style="margin-bottom:10px">
+      <h2>Global search</h2>
+      <button class="close" type="button" data-close="searchPaletteModal" aria-label="Close">×</button>
+    </div>
+    <input id="searchPaletteInput" type="search" placeholder="Search shards, symbols, services, contracts, audit…" autocomplete="off" spellcheck="false" style="width:100%;font-size:14px;padding:10px 12px">
+    <p class="muted mono" id="searchPaletteStatus" style="margin:8px 0 0;font-size:10px">Type to search the catalog.</p>
+    <div id="searchPaletteResults" style="max-height:60vh;overflow:auto;margin-top:6px"></div>
   </div>
 </div>
 
@@ -1260,6 +1415,7 @@ async function api(path, options) {
     error.code = body.error || ("http_" + response.status);
     error.status = response.status;
     error.requestId = requestId;
+    error.issues = Array.isArray(body.issues) ? body.issues : [];
     throw error;
   }
   return body;
@@ -1272,6 +1428,41 @@ function toast(message, error = false) {
   el.style.display = "block";
   clearTimeout(el._timer);
   el._timer = setTimeout(() => { el.style.display = "none"; }, 4200);
+}
+
+const htmlCache = new Map();
+function setHtmlIfChanged(id, html) {
+  if (htmlCache.get(id) === html) return false;
+  htmlCache.set(id, html);
+  const el = $(id);
+  if (el) el.innerHTML = html;
+  return true;
+}
+
+function renderConditions(conditions, limit = 8) {
+  const list = Array.isArray(conditions) ? conditions : [];
+  if (!list.length) return "";
+  return `<div class="condition-row">${list.slice(0, limit).map((condition) => {
+    const ok = condition.status === "True";
+    const cls = ok ? "ok" : condition.status === "False" ? "err" : "warn";
+    const title = [condition.reason, condition.message].filter(Boolean).join(" · ");
+    return `<span class="badge ${cls}" title="${esc(title)}">${esc(condition.type)}=${esc(condition.status)}</span>`;
+  }).join("")}${list.length > limit ? `<span class="badge">+${list.length - limit}</span>` : ""}</div>`;
+}
+
+function renderOptionChain(chain) {
+  if (!chain) return "";
+  const expiries = Array.isArray(chain.expiries) ? chain.expiries : [];
+  const expiryText = expiries.map((expiry) =>
+    `${esc(expiry.expiry || "—")} ${esc(expiry.phase || "—")} ${esc(expiry.ready ?? 0)}/${esc(expiry.contracts ?? 0)}`).join(" · ");
+  const next = Number(chain.nextListingAtMs || 0) > 0
+    ? new Date(Number(chain.nextListingAtMs)).toISOString().replace(".000Z", "Z")
+    : "—";
+  return `<div class="chain-summary" title="${esc(expiryText)}">
+    <b>chain</b> rev ${esc(chain.revision ?? 0)} · ${esc(chain.readyContracts ?? 0)}/${esc(chain.totalContracts ?? 0)} ready
+    · next listing ${esc(next)} · ${expiries.length} expiry${expiries.length === 1 ? "" : "s"}
+    ${expiryText ? `<div class="muted mono">${expiryText}</div>` : ""}
+  </div>`;
 }
 
 function renderHeader() {
@@ -1301,6 +1492,8 @@ let perpItems = [];
 let perpLoading = false;
 let optionItems = [];
 let optionLoading = false;
+let optionContractLoading = false;
+const optionContractsView = { service: "", q: "", expiry: "", phase: "", limit: 50, offset: 0 };
 let tradingTerminalItems = [];
 let tradingTerminalLoading = false;
 
@@ -1687,14 +1880,14 @@ function renderMarketDataCards(items, kind, cardsId) {
     (count, service) => count + (service.status?.symbols || []).reduce((n, symbol) => n + Number(symbol.subscribers || 0), 0), 0);
   const shards = new Set(items.flatMap((service) =>
     (service.sources || []).map((source) => source.shard).filter(Boolean)));
-  $(cardsId).innerHTML = [
+  setHtmlIfChanged(cardsId, [
     ["services", items.length, `${ready} ready`],
     ["symbols", `${readySymbols}/${symbols}`, "feed-ready"],
     ["subscribers", subscribers, "WebSocket"],
     ["source shards", shards.size, kind === "terminal" ? "all feeds" : "one per shard"],
   ].map(([label, value, note]) =>
     `<div class="card"><h3>${esc(label)}</h3><div style="font:600 22px/1.1 var(--mono)">${esc(value)}</div><div class="muted">${esc(note)}</div></div>`
-  ).join("");
+  ).join(""));
 }
 
 function renderMarketDataTable(items, kind, rowsId) {
@@ -1761,6 +1954,8 @@ function renderMarketDataTable(items, kind, rowsId) {
         ${webUi ? `<div><a class="mono" href="${esc(webUi)}" target="_blank" rel="noopener" title="Open the market-data WebUI">web ui</a></div>` : ""}
         <div style="margin-top:6px;display:flex;gap:6px;flex-wrap:wrap">
           <button type="button" data-md-edit="${esc(service.name)}" style="padding:4px 8px;font:11px/1.2 var(--mono)" title="Edit the desired spec (image and release stay managed by upgrade/rollback)">edit</button>
+          <button type="button" data-md-cr="${esc(service.name)}" style="padding:4px 8px;font:11px/1.2 var(--mono)" title="Edit the full MarketDataService spec as guarded JSON with a diff preview">CR JSON</button>
+          <button type="button" data-md-delete="${esc(service.name)}" style="padding:4px 8px;font:11px/1.2 var(--mono)" title="Delete this market-data service">delete</button>
           <button type="button" data-md-scale="${esc(service.name)}" style="padding:4px 8px;font:11px/1.2 var(--mono)" title="Change replicas and HPA bounds">scale</button>
           <button type="button" data-md-upgrade="${esc(service.name)}" style="padding:4px 8px;font:11px/1.2 var(--mono)" title="Roll a new image on this stateless market-data service">upgrade</button>
           <button type="button" data-md-rollback="${esc(service.name)}" style="padding:4px 8px;font:11px/1.2 var(--mono)" title="Restore the image saved by the last upgrade (reversible)" ${status.previousImage ? "" : "disabled"}>rollback</button>
@@ -1779,12 +1974,16 @@ function renderMarketDataTable(items, kind, rowsId) {
     : `No fast <span class="mono">MarketDataService</span> objects. Set
        <span class="mono">websocket.fastOnly=true</span> to serve only
        <span class="mono">/ws/&lt;symbol&gt;@&lt;stream&gt;</span> per shard.`;
-  $(rowsId).innerHTML = rows
+  setHtmlIfChanged(rowsId, rows
     ? `<div class="table-scroll"><table class="market-table"><thead><tr><th>Service</th><th>Transport / source</th><th>Ready</th><th>${kind === "terminal" ? "Terminal" : "Fast"} WebSocket</th><th>Feed groups / symbols</th><th>Phase</th></tr></thead><tbody>${rows}</tbody></table></div>`
-    : `<div class="muted" style="padding:18px 0">${empty}</div>`;
+    : `<div class="muted" style="padding:18px 0">${empty}</div>`);
 }
 
+let marketDataRenderSignature = "";
 function renderMarketData() {
+  const signature = JSON.stringify(marketDataItems);
+  if (signature === marketDataRenderSignature) return;
+  marketDataRenderSignature = signature;
   const terminal = terminalMarketDataItems();
   const fast = fastMarketDataItems();
   renderMarketDataCards(terminal, "terminal", "terminalMarketDataCards");
@@ -1802,6 +2001,12 @@ function renderMarketData() {
   });
   document.querySelectorAll("[data-md-rollback]").forEach((button) => {
     button.addEventListener("click", () => rollbackMarketData(button.dataset.mdRollback));
+  });
+  document.querySelectorAll("[data-md-cr]").forEach((button) => {
+    button.addEventListener("click", () => openCrEditor("marketData", button.dataset.mdCr));
+  });
+  document.querySelectorAll("[data-md-delete]").forEach((button) => {
+    button.addEventListener("click", () => openResourceDelete("marketData", button.dataset.mdDelete));
   });
 }
 
@@ -2425,9 +2630,9 @@ function renderLedgerServices() {
     ["engine targets", targets, "workers"],
     ["leader", ledgerItems.map((service) => service.status?.leaderPod).filter(Boolean).length, "reported"],
   ];
-  $("ledgerCards").innerHTML = cards.map(([label, value, note]) =>
+  setHtmlIfChanged("ledgerCards", cards.map(([label, value, note]) =>
     `<div class="card"><h3>${esc(label)}</h3><div style="font:600 22px/1.1 var(--mono)">${esc(value)}</div><div class="muted">${esc(note)}</div></div>`
-  ).join("");
+  ).join(""));
   const rows = ledgerItems.map((service) => {
     const spec = service.spec || {};
     const status = service.status || {};
@@ -2447,6 +2652,8 @@ function renderLedgerServices() {
         <div style="margin-top:6px;display:flex;gap:4px;flex-wrap:wrap">
           <button type="button" data-ledger-upgrade="${esc(service.name)}" style="padding:4px 8px;font:11px/1.2 var(--mono)">upgrade</button>
           <button type="button" data-ledger-rollback="${esc(service.name)}" style="padding:4px 8px;font:11px/1.2 var(--mono)" ${status.previousImage ? "" : "disabled"} title="${status.previousImage ? "Restore the previous ledger image" : "No previous image is recorded"}">rollback</button>
+          <button type="button" data-ledger-cr="${esc(service.name)}" style="padding:4px 8px;font:11px/1.2 var(--mono)" title="Edit the full LedgerService spec as guarded JSON with a diff preview">edit CR</button>
+          <button type="button" data-ledger-delete="${esc(service.name)}" style="padding:4px 8px;font:11px/1.2 var(--mono)" title="Delete this spot ledger service">delete</button>
         </div></td>
       <td>${esc(status.readyReplicas ?? 0)}/${esc(status.replicas ?? spec.replicas ?? 0)} voters</td>
       <td>${targetRows || "—"}</td>
@@ -2454,18 +2661,25 @@ function renderLedgerServices() {
       <td>${backupCellHtml("ledger", service.name, backupCache.get(backupCacheKey("ledger", service.name))?.status || null)}</td>
       <td><span class="badge ${phaseClass}">${esc(phase)}</span>
         <div class="muted">${esc(status.message || "")}</div>
-        <div class="muted mono">discovery ${status.discoveryReady ? "ready" : "pending"} · ${esc(status.registeredContracts ?? 0)}/${esc((spec.contracts || []).length)} registered</div></td>
+        ${renderConditions(status.conditions)}</td>
     </tr>`;
   }).join("");
-  $("ledgerRows").innerHTML = rows
+  const changed = setHtmlIfChanged("ledgerRows", rows
     ? `<div class="table-scroll"><table class="market-table ledger-table"><thead><tr><th>Service</th><th>Voters</th><th>Engine targets</th><th>Leader</th><th>Backup</th><th>Phase</th></tr></thead><tbody>${rows}</tbody></table></div>`
     : `<div class="muted" style="padding:18px 0">No <span class="mono">LedgerService</span> objects yet. Create one with
-       <span class="mono">POST /api/v1/ledger-services</span>.</div>`;
+       <span class="mono">POST /api/v1/ledger-services</span>.</div>`);
+  if (!changed) return;
   document.querySelectorAll("[data-ledger-upgrade]").forEach((button) => {
     button.addEventListener("click", () => upgradeLedgerService(button.dataset.ledgerUpgrade));
   });
   document.querySelectorAll("[data-ledger-rollback]").forEach((button) => {
     button.addEventListener("click", () => rollbackLedgerService(button.dataset.ledgerRollback));
+  });
+  document.querySelectorAll("[data-ledger-cr]").forEach((button) => {
+    button.addEventListener("click", () => openCrEditor("ledger", button.dataset.ledgerCr));
+  });
+  document.querySelectorAll("[data-ledger-delete]").forEach((button) => {
+    button.addEventListener("click", () => openResourceDelete("ledger", button.dataset.ledgerDelete));
   });
 }
 
@@ -2637,9 +2851,9 @@ function renderPerpLedgerServices() {
     ["markets", markets, "instruments"],
     ["bridges", bridges, "spot escrow"],
   ];
-  $("perpCards").innerHTML = cards.map(([label, value, note]) =>
+  setHtmlIfChanged("perpCards", cards.map(([label, value, note]) =>
     `<div class="card"><h3>${esc(label)}</h3><div style="font:600 22px/1.1 var(--mono)">${esc(value)}</div><div class="muted">${esc(note)}</div></div>`
-  ).join("");
+  ).join(""));
   const rows = perpItems.map((service) => {
     const spec = service.spec || {};
     const status = service.status || {};
@@ -2661,24 +2875,34 @@ function renderPerpLedgerServices() {
         <div style="margin-top:6px;display:flex;gap:4px;flex-wrap:wrap">
           <button type="button" data-perp-upgrade="${esc(service.name)}" style="padding:4px 8px;font:11px/1.2 var(--mono)">upgrade</button>
           <button type="button" data-perp-rollback="${esc(service.name)}" style="padding:4px 8px;font:11px/1.2 var(--mono)" ${status.previousImage ? "" : "disabled"} title="${status.previousImage ? "Restore the previous ledger image" : "No previous image is recorded"}">rollback</button>
+          <button type="button" data-perp-cr="${esc(service.name)}" style="padding:4px 8px;font:11px/1.2 var(--mono)" title="Edit the full PerpLedgerService spec as guarded JSON with a diff preview">edit CR</button>
+          <button type="button" data-perp-delete="${esc(service.name)}" style="padding:4px 8px;font:11px/1.2 var(--mono)" title="Delete this perpetual ledger service">delete</button>
         </div></td>
       <td>${esc(status.readyReplicas ?? 0)}/${esc(status.replicas ?? spec.replicas ?? 0)} voters</td>
       <td>${marketRows || "—"}</td>
       <td>${esc(workers)}<div class="muted mono">escrow ${esc(spec.spotLedger || "—")}</div></td>
       <td>${backupCellHtml("perp-ledger", service.name, backupCache.get(backupCacheKey("perp-ledger", service.name))?.status || null)}</td>
       <td><span class="badge ${phaseClass}">${esc(phase)}</span>
-        <div class="muted">${esc(status.message || "")}</div></td>
+        <div class="muted">${esc(status.message || "")}</div>
+        ${renderConditions(status.conditions)}</td>
     </tr>`;
   }).join("");
-  $("perpRows").innerHTML = rows
+  const changed = setHtmlIfChanged("perpRows", rows
     ? `<div class="table-scroll"><table class="market-table perp-ledger-table"><thead><tr><th>Service</th><th>Voters</th><th>Markets</th><th>Workers</th><th>Backup</th><th>Phase</th></tr></thead><tbody>${rows}</tbody></table></div>`
     : `<div class="muted" style="padding:18px 0">No <span class="mono">PerpLedgerService</span> objects yet. Create one with
-       <span class="mono">POST /api/v1/perp-ledger-services</span>.</div>`;
+       <span class="mono">POST /api/v1/perp-ledger-services</span>.</div>`);
+  if (!changed) return;
   document.querySelectorAll("[data-perp-upgrade]").forEach((button) => {
     button.addEventListener("click", () => upgradePerpLedgerService(button.dataset.perpUpgrade));
   });
   document.querySelectorAll("[data-perp-rollback]").forEach((button) => {
     button.addEventListener("click", () => rollbackPerpLedgerService(button.dataset.perpRollback));
+  });
+  document.querySelectorAll("[data-perp-cr]").forEach((button) => {
+    button.addEventListener("click", () => openCrEditor("perp", button.dataset.perpCr));
+  });
+  document.querySelectorAll("[data-perp-delete]").forEach((button) => {
+    button.addEventListener("click", () => openResourceDelete("perp", button.dataset.perpDelete));
   });
 }
 
@@ -2696,12 +2920,111 @@ async function loadOptionLedgerServices() {
   try {
     const result = await api("/api/v1/option-ledger-services");
     optionItems = result.items || [];
+    syncOptionContractServices();
     await ensureBackupStatuses("option-ledger", optionItems.map((service) => service.name));
     renderOptionLedgerServices();
+    if (optionContractsView.service) loadOptionContracts();
   } catch (error) {
     $("optionsRows").innerHTML = `<div class="issue warning">cannot load option ledger services: ${esc(error.message)}</div>`;
   } finally {
     optionLoading = false;
+  }
+}
+
+function syncOptionContractServices() {
+  const select = $("optionsContractService");
+  if (!select) return;
+  const names = optionItems.map((service) => service.name);
+  if (!optionContractsView.service || !names.includes(optionContractsView.service)) {
+    optionContractsView.service = names[0] || "";
+    optionContractsView.offset = 0;
+  }
+  const options = names.map((name) =>
+    `<option value="${esc(name)}">${esc(name)}</option>`).join("");
+  if (select.dataset.options !== options) {
+    select.dataset.options = options;
+    select.innerHTML = options;
+  }
+  select.value = optionContractsView.service;
+}
+
+function renderOptionContracts(result) {
+  const groups = Array.isArray(result.groups) ? result.groups : [];
+  const expirySelect = $("optionsContractExpiry");
+  const expiryOptions = `<option value="">all expiries</option>` + groups.map((group) =>
+    `<option value="${esc(group.key)}">${esc(group.key)} · ${esc(group.count)} contract${Number(group.count) === 1 ? "" : "s"}</option>`).join("");
+  if (expirySelect.dataset.options !== expiryOptions) {
+    expirySelect.dataset.options = expiryOptions;
+    expirySelect.innerHTML = expiryOptions;
+  }
+  expirySelect.value = optionContractsView.expiry;
+  const groupHtml = groups.map((group) => {
+    const phases = Object.entries(group.phases || {}).map(([phase, count]) =>
+      `${phase}:${count}`).join(" · ");
+    const active = optionContractsView.expiry === group.key ? "ok" : "";
+    return `<button type="button" class="badge ${active}" data-contract-expiry="${esc(group.key)}" title="${esc(phases)}">${esc(group.key)} · ${esc(group.count)}</button>`;
+  }).join("");
+  const groupsChanged = setHtmlIfChanged("optionsContractGroups", groupHtml || `<span class="muted">no contracts match</span>`);
+  if (groupsChanged) {
+    document.querySelectorAll("[data-contract-expiry]").forEach((button) => {
+      button.addEventListener("click", () => {
+        optionContractsView.expiry = optionContractsView.expiry === button.dataset.contractExpiry ? "" : button.dataset.contractExpiry;
+        optionContractsView.offset = 0;
+        loadOptionContracts();
+      });
+    });
+  }
+  const items = result.items || [];
+  const rows = items.map((contract) => {
+    const phase = contract.phase || "Pending";
+    const cls = phase === "Trading" ? "ok" : phase === "CloseOnly" || phase === "Listed" ? "warn" : phase === "Settled" || phase === "Delisted" ? "" : "warn";
+    const expiryTs = Number(contract.expiryTs || 0);
+    const expiry = expiryTs > 0 ? new Date(expiryTs).toISOString().replace(".000Z", "Z") : "—";
+    return `<tr>
+      <td class="mono">${esc(contract.contract ?? "—")}</td>
+      <td><div class="mono">${esc(contract.label || contract.series || "—")}</div><div class="muted mono">${esc(contract.series || "")}</div></td>
+      <td class="mono">${esc(contract.expiry || "—")}<div class="muted mono">${esc(expiry)}</div></td>
+      <td><span class="badge ${cls}">${esc(phase)}</span><div class="muted">${esc(contract.message || "")}</div></td>
+      <td class="mono">target ${esc(contract.target ?? "—")} · engine ${esc(contract.engineId ?? "—")}</td>
+    </tr>`;
+  }).join("");
+  setHtmlIfChanged("optionsContractRows", rows
+    ? `<div class="table-scroll"><table class="market-table"><thead><tr><th>#</th><th>Symbol</th><th>Expiry</th><th>Phase</th><th>Target</th></tr></thead><tbody>${rows}</tbody></table></div>`
+    : `<div class="muted" style="padding:12px 0">No contracts match the current filters.</div>`);
+  const total = Number(result.total || 0);
+  const offset = Number(result.offset || 0);
+  const shown = items.length;
+  $("optionsContractInfo").textContent = total
+    ? `${offset + 1}–${offset + shown} of ${total} · ${groups.length} expir${groups.length === 1 ? "y" : "ies"}`
+    : "0 contracts";
+  $("optionsContractPrev").disabled = offset <= 0;
+  $("optionsContractNext").disabled = !result.hasMore;
+}
+
+async function loadOptionContracts() {
+  if (optionContractLoading) return;
+  const service = optionContractsView.service;
+  if (!service) {
+    setHtmlIfChanged("optionsContractRows", `<div class="muted" style="padding:12px 0">No options ledger service selected.</div>`);
+    setHtmlIfChanged("optionsContractGroups", "");
+    $("optionsContractInfo").textContent = "";
+    return;
+  }
+  optionContractLoading = true;
+  try {
+    const params = new URLSearchParams();
+    if (optionContractsView.q.trim()) params.set("q", optionContractsView.q.trim());
+    if (optionContractsView.expiry) params.set("expiry", optionContractsView.expiry);
+    if (optionContractsView.phase) params.set("phase", optionContractsView.phase);
+    params.set("limit", String(optionContractsView.limit));
+    params.set("offset", String(optionContractsView.offset));
+    const result = await api(`/api/v1/option-ledger-services/${encodeURIComponent(service)}/contracts?${params.toString()}`);
+    renderOptionContracts(result);
+  } catch (error) {
+    setHtmlIfChanged("optionsContractRows", `<div class="issue warning">cannot load contracts: ${esc(error.message)}</div>`);
+    $("optionsContractInfo").textContent = "";
+  } finally {
+    optionContractLoading = false;
   }
 }
 
@@ -2717,9 +3040,9 @@ function renderOptionLedgerServices() {
     ["contracts", contracts, `${registered} registered`],
     ["risk workers", risks, "forced close"],
   ];
-  $("optionsCards").innerHTML = cards.map(([label, value, note]) =>
+  setHtmlIfChanged("optionsCards", cards.map(([label, value, note]) =>
     `<div class="card"><h3>${esc(label)}</h3><div style="font:600 22px/1.1 var(--mono)">${esc(value)}</div><div class="muted">${esc(note)}</div></div>`
-  ).join("");
+  ).join(""));
   const rows = optionItems.map((service) => {
     const spec = service.spec || {};
     const status = service.status || {};
@@ -2751,6 +3074,7 @@ function renderOptionLedgerServices() {
           <button type="button" data-option-scale="${esc(service.name)}" style="padding:4px 8px;font:11px/1.2 var(--mono)">scale</button>
           <button type="button" data-option-rollback="${esc(service.name)}" style="padding:4px 8px;font:11px/1.2 var(--mono)" ${status.previousImage ? "" : "disabled"} title="${status.previousImage ? "Restore the previous image and release" : "No previous image is recorded"}">rollback</button>
           <button type="button" data-option-pause="${esc(service.name)}" style="padding:4px 8px;font:11px/1.2 var(--mono)" title="${spec.paused ? "Restore options voters and workers" : "Scale options voters and workers to zero"}">${spec.paused ? "resume" : "pause"}</button>
+          <button type="button" data-option-cr="${esc(service.name)}" style="padding:4px 8px;font:11px/1.2 var(--mono)" title="Edit the full OptionLedgerService spec as guarded JSON with a diff preview">edit CR</button>
           <button type="button" data-option-delete="${esc(service.name)}" style="padding:4px 8px;font:11px/1.2 var(--mono)" ${spec.paused ? "" : "disabled"} title="${spec.paused ? "Delete this paused option ledger" : "Pause the option ledger before deleting"}">delete</button>
         </div></td>
       <td>${esc(status.readyReplicas ?? 0)}/${esc(status.replicas ?? spec.replicas ?? 0)} voters</td>
@@ -2758,13 +3082,16 @@ function renderOptionLedgerServices() {
       <td>${esc(workers)}<div class="muted mono">escrow ${esc(spec.spotLedger || "—")}</div></td>
       <td>${backupCellHtml("option-ledger", service.name, backupCache.get(backupCacheKey("option-ledger", service.name))?.status || null)}</td>
       <td><span class="badge ${phaseClass}">${esc(phase)}</span>
-        <div class="muted">${esc(status.message || "")}</div></td>
+        <div class="muted">${esc(status.message || "")}</div>
+        ${renderOptionChain(status.chain)}
+        ${renderConditions(status.conditions)}</td>
     </tr>`;
   }).join("");
-  $("optionsRows").innerHTML = rows
+  const changed = setHtmlIfChanged("optionsRows", rows
     ? `<div class="table-scroll"><table class="market-table option-ledger-table"><thead><tr><th>Service</th><th>Voters</th><th>Contracts</th><th>Workers</th><th>Backup</th><th>Phase</th></tr></thead><tbody>${rows}</tbody></table></div>`
     : `<div class="muted" style="padding:18px 0">No <span class="mono">OptionLedgerService</span> objects yet. Create one with
-       <span class="mono">POST /api/v1/option-ledger-services</span>.</div>`;
+       <span class="mono">POST /api/v1/option-ledger-services</span>.</div>`);
+  if (!changed) return;
   document.querySelectorAll("[data-option-upgrade]").forEach((button) => {
     button.addEventListener("click", () => upgradeOptionLedgerService(button.dataset.optionUpgrade));
   });
@@ -2782,6 +3109,9 @@ function renderOptionLedgerServices() {
   });
   document.querySelectorAll("[data-option-delete]").forEach((button) => {
     button.addEventListener("click", () => openOptionLedgerDelete(button.dataset.optionDelete));
+  });
+  document.querySelectorAll("[data-option-cr]").forEach((button) => {
+    button.addEventListener("click", () => openCrEditor("optionLedger", button.dataset.optionCr));
   });
 }
 
@@ -2927,6 +3257,20 @@ function orderSystemWebuiUrl(spec) {
   return `${scheme}://${ingress}/demo/`;
 }
 
+// Quickstart runs the order desk behind its local Docker front door
+// (console :8099 -> order BFF :18081). When a system has no Ingress, point
+// operators at that front door instead of leaving a dead "no ingress" cell.
+function orderDeskFallbackUrl() {
+  const host = location.hostname;
+  if (host.startsWith("console.")) {
+    return `${location.protocol}//orders.${host.slice("console.".length)}/demo/`;
+  }
+  if (host === "127.0.0.1" || host === "localhost" || host === "[::1]") {
+    return `${location.protocol}//${host}:18081/demo/`;
+  }
+  return "";
+}
+
 function optionExpiryCode(ts) {
   const value = Number(ts || 0);
   if (!Number.isFinite(value) || value <= 0) return "—";
@@ -2986,9 +3330,9 @@ function renderOrderSystems() {
     ["options contracts", optionContracts, `${optionEntries} discovery`],
     ["ready replicas", replicas, "all shards"],
   ];
-  $("orderSystemCards").innerHTML = cards.map(([label, value, note]) =>
+  setHtmlIfChanged("orderSystemCards", cards.map(([label, value, note]) =>
     `<div class="card"><h3>${esc(label)}</h3><div style="font:600 22px/1.1 var(--mono)">${esc(value)}</div><div class="muted">${esc(note)}</div></div>`
-  ).join("");
+  ).join(""));
   const rows = orderSystemItems.map((system) => {
     const spec = system.spec || {};
     const status = system.status || {};
@@ -3012,9 +3356,14 @@ function renderOrderSystems() {
     const serviceRows = (status.shards || []).map((shard) =>
       `${esc(shard.name)} ${esc(shard.readyReplicas ?? 0)}/${esc(shard.replicas ?? 0)}`).join("<br>");
     const webuiUrl = orderSystemWebuiUrl(spec);
+    const deskFallback = orderDeskFallbackUrl();
     const webuiRows = webuiUrl
       ? `<a class="mono" href="${esc(webuiUrl)}" target="_blank" rel="noreferrer" title="${esc(webuiUrl)}">Demo order desk</a>`
-      : `<span class="muted">no ingress —</span>`;
+      : deskFallback
+        ? `<span class="muted">no ingress — quickstart front door</span>
+           <div><a class="mono" href="${esc(deskFallback)}" target="_blank" rel="noreferrer" title="${esc(deskFallback)}">Demo order desk ↗</a></div>
+           <div class="muted mono" style="font-size:10px">${esc(deskFallback)}</div>`
+        : `<span class="muted">no ingress —</span>`;
     const minReplicas = spec.autoscaling?.minReplicas ?? 1;
     const maxReplicas = spec.autoscaling?.maxReplicas || spec.replicas || minReplicas;
     const hpa = spec.paused
@@ -3061,19 +3410,23 @@ function renderOrderSystems() {
         <div style="margin-top:6px;display:flex;gap:6px;flex-wrap:wrap">
           <button type="button" data-order-state="${stateAction}" data-order-name="${esc(system.name)}" style="padding:4px 8px;font:11px/1.2 var(--mono)" title="${esc(stateTitle)}">${stateLabel}</button>
           <button type="button" data-order-upgrade="${esc(system.name)}" style="padding:4px 8px;font:11px/1.2 var(--mono)" title="Roll a new image to every user shard"${spec.paused ? " disabled" : ""}>upgrade</button>
+          <button type="button" data-order-cr="${esc(system.name)}" style="padding:4px 8px;font:11px/1.2 var(--mono)" title="Edit the full OrderSystem spec as guarded JSON with a diff preview">edit CR</button>
+          <button type="button" data-order-delete="${esc(system.name)}" style="padding:4px 8px;font:11px/1.2 var(--mono)" title="Delete this order system">delete</button>
         </div></td>
       <td>${shardRows || "—"}</td>
       <td>${targetCell}</td>
       <td>${serviceRows || "—"}${hpa}${observedHpa}${pdb}${hpaIssue}${pdbIssue}</td>
       <td>${webuiRows || "—"}</td>
       <td><span class="badge ${phaseClass}">${esc(phase)}</span>
-        <div class="muted">${esc(status.message || "")}</div></td>
+        <div class="muted">${esc(status.message || "")}</div>
+        ${renderConditions(status.conditions)}</td>
     </tr>`;
   }).join("");
-  $("orderSystemRows").innerHTML = rows
+  const changed = setHtmlIfChanged("orderSystemRows", rows
     ? `<div class="table-scroll"><table class="market-table order-system-table"><thead><tr><th>Service</th><th>User-ID shards</th><th>Engine targets</th><th>Ready</th><th>Order desk</th><th>Phase</th></tr></thead><tbody>${rows}</tbody></table></div>`
     : `<div class="muted" style="padding:18px 0">No <span class="mono">OrderSystem</span> objects yet. Create one with
-       <span class="mono">POST /api/v1/order-systems</span>.</div>`;
+       <span class="mono">POST /api/v1/order-systems</span>.</div>`);
+  if (!changed) return;
   document.querySelectorAll("[data-order-upgrade]").forEach((button) => {
     button.addEventListener("click", () => upgradeOrderSystem(button.dataset.orderUpgrade));
   });
@@ -3082,6 +3435,12 @@ function renderOrderSystems() {
       button.dataset.orderName,
       button.dataset.orderState === "start",
     ));
+  });
+  document.querySelectorAll("[data-order-cr]").forEach((button) => {
+    button.addEventListener("click", () => openCrEditor("orderSystem", button.dataset.orderCr));
+  });
+  document.querySelectorAll("[data-order-delete]").forEach((button) => {
+    button.addEventListener("click", () => openResourceDelete("orderSystem", button.dataset.orderDelete));
   });
 }
 
@@ -3279,9 +3638,9 @@ function renderTradingTerminals() {
     ["cells", cells, "deployments"],
     ["image rolls", tradingTerminalItems.filter((terminal) => terminal.spec?.previousImage).length, "previous image kept"],
   ];
-  $("tradingTerminalCards").innerHTML = cards.map(([label, value, note]) =>
+  setHtmlIfChanged("tradingTerminalCards", cards.map(([label, value, note]) =>
     `<div class="card"><h3>${esc(label)}</h3><div style="font:600 22px/1.1 var(--mono)">${esc(value)}</div><div class="muted">${esc(note)}</div></div>`
-  ).join("");
+  ).join(""));
   const rows = tradingTerminalItems.map((terminal) => {
     const spec = terminal.spec || {};
     const status = terminal.status || {};
@@ -3306,12 +3665,15 @@ function renderTradingTerminals() {
         <div style="margin-top:6px;display:flex;gap:4px;flex-wrap:wrap">
           <button type="button" data-terminal-upgrade="${esc(terminal.name)}" style="padding:4px 8px;font:11px/1.2 var(--mono)" title="Roll a new stateless terminal image">upgrade</button>
           <button type="button" data-terminal-rollback="${esc(terminal.name)}" style="padding:4px 8px;font:11px/1.2 var(--mono)" ${spec.previousImage ? "" : "disabled"} title="${spec.previousImage ? "Restore the previous terminal image" : "No previous image is recorded"}">rollback</button>
+          <button type="button" data-terminal-cr="${esc(terminal.name)}" style="padding:4px 8px;font:11px/1.2 var(--mono)" title="Edit the full TradingTerminal spec as guarded JSON with a diff preview">edit CR</button>
+          <button type="button" data-terminal-delete="${esc(terminal.name)}" style="padding:4px 8px;font:11px/1.2 var(--mono)" title="Delete this trading terminal">delete</button>
         </div></td>
       <td>${upstreamRows}</td>
       <td>${webui}</td>
       <td>${esc(status.readyReplicas ?? 0)}/${esc(status.replicas ?? spec.replicas ?? 0)}${hpa}</td>
       <td><span class="badge ${phaseClass}">${esc(phase)}</span>
-        <div class="muted">${esc(status.message || "")}</div></td>
+        <div class="muted">${esc(status.message || "")}</div>
+        ${renderConditions(status.conditions)}</td>
     </tr>`;
   }).join("");
   const emptyRows = fallbackUrl
@@ -3325,14 +3687,21 @@ function renderTradingTerminals() {
       </div>`
     : `<div class="muted" style="padding:18px 0">No <span class="mono">TradingTerminal</span> objects yet. Create one with
        <span class="mono">POST /api/v1/trading-terminals</span>.</div>`;
-  $("tradingTerminalRows").innerHTML = rows
+  const changed = setHtmlIfChanged("tradingTerminalRows", rows
     ? `<div class="table-scroll"><table class="market-table"><thead><tr><th>Terminal</th><th>Proxied upstreams</th><th>WebUI</th><th>Ready</th><th>Phase</th></tr></thead><tbody>${rows}</tbody></table></div>`
-    : emptyRows;
+    : emptyRows);
+  if (!changed) return;
   document.querySelectorAll("[data-terminal-upgrade]").forEach((button) => {
     button.addEventListener("click", () => upgradeTradingTerminal(button.dataset.terminalUpgrade));
   });
   document.querySelectorAll("[data-terminal-rollback]").forEach((button) => {
     button.addEventListener("click", () => rollbackTradingTerminal(button.dataset.terminalRollback));
+  });
+  document.querySelectorAll("[data-terminal-cr]").forEach((button) => {
+    button.addEventListener("click", () => openCrEditor("tradingTerminal", button.dataset.terminalCr));
+  });
+  document.querySelectorAll("[data-terminal-delete]").forEach((button) => {
+    button.addEventListener("click", () => openResourceDelete("tradingTerminal", button.dataset.terminalDelete));
   });
 }
 
@@ -3660,17 +4029,34 @@ function chipFor(severity) {
   return severity === "warning" ? "warn" : "err";
 }
 
-function renderIssues(report) {
+function issueHtml(issue) {
+  const field = issue.field || issue.code || "issue";
+  const severity = issue.severity || "error";
+  const details = [
+    `<div><b>severity</b> ${esc(severity)}</div>`,
+    `<div><b>field</b> ${esc(issue.field || "—")}</div>`,
+    `<div><b>code</b> ${esc(issue.code || "—")}</div>`,
+    `<div><b>object</b> ${esc(issue.object || "—")}</div>`,
+    `<div><b>message</b> ${esc(issue.message || "—")}</div>`,
+  ].join("");
+  return `<details class="issue ${severity === "warning" ? "warning" : ""}">
+    <summary><code>${esc(field)} · ${esc(issue.object || "")}</code><span>${esc(issue.message || "")}</span></summary>
+    <div class="issue-detail">${details}</div>
+  </details>`;
+}
+
+function renderIssues(report, targetId = "issueBox") {
+  const target = $(targetId);
+  if (!target) return;
   const issues = [...(report?.errors || []), ...(report?.warnings || [])];
-  if (!issues.length) { $("issueBox").innerHTML = ""; return; }
-  $("issueBox").innerHTML = `<div class="issues">${issues.map((issue) =>
-    `<div class="issue ${issue.severity === "warning" ? "warning" : ""}">
-      <code>${esc(issue.code)} · ${esc(issue.object)}</code>${esc(issue.message)}
-    </div>`).join("")}</div>`;
+  if (!issues.length) { target.innerHTML = ""; return; }
+  target.innerHTML = `<div class="issues">${issues.map(issueHtml).join("")}</div>`;
 }
 
 function renderOverview() {
   const shard = detail.shard;
+  const editShardBtn = $("editShardBtn");
+  if (editShardBtn) editShardBtn.disabled = !shard?.name;
   const resources = detail.perPod || {};
   const validation = detail.shardValidation || detail.validation || {};
   const errors = (validation.errors || []).length;
@@ -3779,7 +4165,7 @@ function renderOverview() {
       <td class="mono">${esc(deployment.spec.placement.httpPort)}</td>
       <td class="mono">${esc(deployment.spec.placement.httpPort + 1000)}</td>
       <td class="mono">${esc(deployment.spec.configHash || "derived")}</td>
-      <td class="mono">${entry ? `<a href="${esc(entry.proxyUrl || entry.url)}" target="_blank" rel="noreferrer" title="Open the engine console on pod ${esc(entry.pod)}${entry.leader ? " (leader)" : ""} through the manager">open ↗</a>` : "—"}</td>
+      <td class="mono">${entry ? `<a href="${esc(entry.proxyUrl || entry.url)}" target="_blank" rel="noreferrer" title="Open the engine console on pod ${esc(entry.pod)}${entry.leader ? " (leader)" : ""} through the manager">open ↗</a> <button type="button" data-logs-pod="${esc(entry.podName || "")}" data-logs-container="${esc(detail.shard.spec.packing.mode === "supervisor" ? "supervisor" : deployment.spec.symbolRef)}" style="padding:3px 6px;font:10px/1.2 var(--mono)" title="Show recent pod logs">logs</button>` : "—"}</td>
       <td>${action}</td>
     </tr>`;
   }).join("") : `<tr><td colspan="9" class="muted">No engine processes — this shard is reserved. Use <button class="primary" type="button" data-action="open-symbol">+ symbol</button> to bind the first symbol and materialize the StatefulSet.</td></tr>`;
@@ -3788,6 +4174,13 @@ function renderOverview() {
   });
   document.querySelectorAll("[data-start]").forEach((button) => {
     button.addEventListener("click", () => startSymbol(button.dataset.start));
+  });
+  document.querySelectorAll("[data-logs-pod]").forEach((button) => {
+    button.addEventListener("click", () => openPodLogs(
+      button.dataset.logsPod,
+      detail.shard.namespace,
+      button.dataset.logsContainer,
+    ));
   });
 
   const observation = detail.observation || { processes: [] };
@@ -3809,6 +4202,29 @@ function renderOverview() {
       <td><span class="badge ${row.ready ? "ok" : "err"}">${row.ready ? "ready" : "not ready"}</span></td>
     </tr>`;
   }).join("") : `<tr><td colspan="4" class="muted">${processes.length ? (observationSource === "simulated" ? `no leader in simulated scenario ${esc(detail.scenario || "scenario")}` : "no leader reported in CR status") : "no processes yet — reserved shard"}</td></tr>`;
+
+  const status = shard.status || {};
+  const conditionRows = (status.conditions || []).map((condition) => {
+    const ok = condition.status === "True";
+    const cls = ok ? "ok" : condition.status === "False" ? "err" : "warn";
+    return `<tr>
+      <td class="mono">${esc(condition.type || "—")}</td>
+      <td><span class="badge ${cls}">${esc(condition.status || "—")}</span></td>
+      <td class="mono">${esc(condition.reason || "—")}</td>
+      <td>${esc(condition.message || "")}</td>
+    </tr>`;
+  }).join("");
+  setHtmlIfChanged("statusConditions", `
+    <dl class="kv">
+      <dt>phase</dt><dd>${esc(status.phase || "—")}</dd>
+      <dt>observedGeneration</dt><dd>${esc(status.observedGeneration ?? "—")}</dd>
+      <dt>membersPerProcess</dt><dd>${esc(status.membersPerProcess ?? "—")}</dd>
+      <dt>conditions</dt><dd>${esc((status.conditions || []).length)}</dd>
+    </dl>
+    ${conditionRows
+      ? `<div class="table-scroll" style="margin-top:8px"><table><thead><tr><th>Type</th><th>Status</th><th>Reason</th><th>Message</th></tr></thead><tbody>${conditionRows}</tbody></table></div>`
+      : `<div class="muted" style="margin-top:8px">No conditions reported by the operator yet.</div>`}
+    <div class="condition-row">${renderConditions(status.conditions)}</div>`);
 
   renderIssues(validation);
 }
@@ -4771,6 +5187,455 @@ async function submitShard(event) {
   }
 }
 
+let lastHealth = null;
+
+function updateHealthBadge(health) {
+  lastHealth = health;
+  const badge = $("healthBadge");
+  if (!badge) return;
+  const ready = health?.ready === true;
+  const status = health?.status || "unknown";
+  badge.className = "badge " + (ready ? "ok" : "err");
+  badge.textContent = `health ${ready ? "ready" : status}`;
+  badge.title = ready
+    ? "Manager readiness checks pass; click for component details"
+    : "Manager is degraded; click for the failing components";
+}
+
+function componentCard(name, component) {
+  if (!component) return "";
+  const status = component.status || "unknown";
+  const cls = status === "ok" ? "ok" : status === "degraded" || status === "unavailable" ? "err" : "warn";
+  const fields = component.fields || {};
+  const fieldRows = Object.entries(fields).map(([key, value]) => {
+    const text = typeof value === "string" ? value : JSON.stringify(value);
+    return `<div class="muted mono" style="overflow-wrap:anywhere"><b>${esc(key)}</b>: ${esc(text)}</div>`;
+  }).join("");
+  return `<div class="card" style="margin-top:10px">
+    <h3>${esc(name)} <span class="badge ${cls}">${esc(status)}</span></h3>
+    <div>${esc(component.message || "")}</div>
+    ${fieldRows ? `<details class="advanced plain" style="margin-top:8px"><summary>details</summary>${fieldRows}</details>` : ""}
+  </div>`;
+}
+
+function renderHealthModal(health) {
+  const components = health?.components || {};
+  const links = health?.links || {};
+  const linkRows = Object.entries(links).map(([label, href]) =>
+    `<a class="mono" href="${esc(href)}" target="_blank" rel="noreferrer">${esc(label)} ↗</a>`).join(" &nbsp; ");
+  $("healthModalBody").innerHTML = `
+    <p class="muted" style="margin-top:0">Status <span class="badge ${health?.ready ? "ok" : "err"}">${esc(health?.status || "unknown")}</span>
+      · version ${esc(health?.version || "—")} · store ${esc(health?.store || "—")} · cell ${esc(health?.cell || "—")}
+      · validation ${esc(health?.errors ?? 0)} error(s), ${esc(health?.warnings ?? 0)} warning(s)</p>
+    ${linkRows ? `<div class="condition-row" style="margin-bottom:8px">${linkRows}</div>` : ""}
+    ${componentCard("Validation", components.validation)}
+    ${componentCard("Kubernetes API", components.kubernetesApi)}
+    ${componentCard("CRD watches", components.crdWatches)}
+    ${componentCard("Operator lease / heartbeat", components.operator)}
+    ${componentCard("Backup freshness", components.backup)}`;
+}
+
+async function openHealthModal() {
+  openModal("healthModal");
+  $("healthModalBody").innerHTML = `<p class="muted">Loading health…</p>`;
+  try {
+    const health = await api("/api/v1/health");
+    updateHealthBadge(health);
+    renderHealthModal(health);
+  } catch (error) {
+    $("healthModalBody").innerHTML = `<div class="issue">cannot load health: ${esc(error.message)}</div>`;
+  }
+}
+
+async function openValidationModal() {
+  openModal("validationModal");
+  $("validationModalSummary").textContent = "Loading validation report…";
+  $("validationModalIssues").innerHTML = "";
+  try {
+    const result = await api("/api/v1/validate");
+    const report = result.report || {};
+    const errors = (report.errors || []).length;
+    const warnings = (report.warnings || []).length;
+    $("validationModalSummary").textContent =
+      `${errors} error(s), ${warnings} warning(s) · click an issue to expand field details`;
+    renderIssues(report, "validationModalIssues");
+  } catch (error) {
+    $("validationModalIssues").innerHTML = `<div class="issue">cannot load validation: ${esc(error.message)}</div>`;
+  }
+}
+
+async function openPodLogs(pod, namespace, container) {
+  $("logModalTitle").textContent = `Logs · ${pod}${container ? ` (${container})` : ""}`;
+  $("logModalBody").textContent = "loading logs…";
+  openModal("logModal");
+  const params = new URLSearchParams({ pod, tail: "200" });
+  if (namespace) params.set("namespace", namespace);
+  if (container) params.set("container", container);
+  try {
+    const response = await fetch(`/api/v1/logs?${params.toString()}`);
+    const text = await response.text();
+    if (!response.ok) {
+      let message = text;
+      try { const body = JSON.parse(text); message = body.message || body.error || text; } catch (_) {}
+      throw new Error(message);
+    }
+    $("logModalBody").textContent = text || "(no log lines)";
+  } catch (error) {
+    $("logModalBody").textContent = `cannot load logs: ${error.message}`;
+  }
+}
+
+let searchPaletteSeq = 0;
+let searchPaletteTimer = null;
+
+function openSearchPalette() {
+  openModal("searchPaletteModal");
+  const input = $("searchPaletteInput");
+  input.focus();
+  input.select();
+  if (input.value.trim()) loadSearchPalette(input.value.trim());
+}
+
+function renderSearchPalette(result) {
+  const hits = Array.isArray(result.hits) ? result.hits : [];
+  const groups = result.groups || {};
+  if (!hits.length) {
+    setHtmlIfChanged("searchPaletteResults", `<div class="muted" style="padding:14px 4px">No matches.</div>`);
+    $("searchPaletteStatus").textContent = "0 results";
+    return;
+  }
+  const html = Object.entries(groups).map(([kind, entries]) => {
+    const rows = entries.map((hit) => {
+      const index = hits.findIndex((candidate) =>
+        candidate.kind === hit.kind && candidate.name === hit.name && candidate.title === hit.title);
+      return `<button type="button" class="palette-result" data-search-index="${index}">
+        <span class="kind">${esc(hit.kind)}</span>
+        <strong>${esc(hit.title || hit.name)}</strong>
+        <span class="muted">${esc(hit.subtitle || "")}</span>
+      </button>`;
+    }).join("");
+    return `<div class="palette-group">${esc(kind)}</div>${rows}`;
+  }).join("");
+  if (setHtmlIfChanged("searchPaletteResults", html)) {
+    document.querySelectorAll("[data-search-index]").forEach((button) => {
+      button.addEventListener("click", () => {
+        const hit = hits[Number(button.dataset.searchIndex)];
+        if (hit) navigateSearchHit(hit);
+      });
+    });
+  }
+  $("searchPaletteStatus").textContent = `${result.total ?? hits.length} result${Number(result.total ?? hits.length) === 1 ? "" : "s"} · Enter/click to open`;
+}
+
+async function loadSearchPalette(query) {
+  const seq = ++searchPaletteSeq;
+  if (!query) {
+    setHtmlIfChanged("searchPaletteResults", "");
+    $("searchPaletteStatus").textContent = "Type to search the catalog.";
+    return;
+  }
+  $("searchPaletteStatus").textContent = "searching…";
+  try {
+    const result = await api(`/api/v1/search?q=${encodeURIComponent(query)}&limit=8`);
+    if (seq !== searchPaletteSeq) return;
+    renderSearchPalette(result);
+  } catch (error) {
+    if (seq !== searchPaletteSeq) return;
+    setHtmlIfChanged("searchPaletteResults", `<div class="issue warning">search failed: ${esc(error.message)}</div>`);
+    $("searchPaletteStatus").textContent = "search failed";
+  }
+}
+
+function navigateSearchHit(hit) {
+  closeModal("searchPaletteModal");
+  if ((hit.kind === "shard" || hit.kind === "symbol") && hit.shard) {
+    selected = hit.shard;
+    setView("engine");
+    renderShards();
+    loadShard();
+    return;
+  }
+  const view = hit.view || "engine";
+  setView(view);
+  if (view === "engine" && hit.shard) {
+    selected = hit.shard;
+    renderShards();
+    loadShard();
+  }
+}
+
+const CR_FAMILIES = {
+  shard: {
+    label: "SymbolShard",
+    plural: "shards",
+    items: () => Object.values(catalog?.shards || {}),
+    reload: async () => {
+      catalog = await api("/api/v1/catalog");
+      renderHeader();
+      renderShards();
+      await loadDetail();
+    },
+  },
+  marketData: {
+    label: "MarketDataService",
+    plural: "market-data-services",
+    items: () => marketDataItems,
+    reload: () => loadMarketData(),
+  },
+  orderSystem: {
+    label: "OrderSystem",
+    plural: "order-systems",
+    items: () => orderSystemItems,
+    reload: () => loadOrderSystems(),
+  },
+  ledger: {
+    label: "LedgerService",
+    plural: "ledger-services",
+    items: () => ledgerItems,
+    reload: () => loadLedgerServices(),
+  },
+  perp: {
+    label: "PerpLedgerService",
+    plural: "perp-ledger-services",
+    items: () => perpItems,
+    reload: () => loadPerpLedgerServices(),
+  },
+  optionLedger: {
+    label: "OptionLedgerService",
+    plural: "option-ledger-services",
+    items: () => optionItems,
+    reload: () => loadOptionLedgerServices(),
+  },
+  tradingTerminal: {
+    label: "TradingTerminal",
+    plural: "trading-terminals",
+    items: () => tradingTerminalItems,
+    reload: () => loadTradingTerminals(),
+  },
+};
+
+let crEditorContext = null;
+
+function crEditableObject(resource) {
+  return {
+    name: resource.name || "",
+    namespace: resource.namespace || "",
+    spec: resource.spec || {},
+  };
+}
+
+function crTemplate(kind, config) {
+  const first = (config.items() || [])[0];
+  const cell = Object.values(catalog?.cells || {})[0];
+  if (first) {
+    const copy = JSON.parse(JSON.stringify(crEditableObject(first)));
+    copy.name = `new-${kind.replace(/[A-Z]/g, (ch) => "-" + ch.toLowerCase())}`;
+    if (!copy.namespace && cell) copy.namespace = cell.namespace || "";
+    if (copy.spec && cell && !copy.spec.cell) copy.spec.cell = cell.name;
+    return copy;
+  }
+  return {
+    name: `new-${kind.replace(/[A-Z]/g, (ch) => "-" + ch.toLowerCase())}`,
+    namespace: cell?.namespace || "",
+    spec: { cell: cell?.name || "", image: "" },
+  };
+}
+
+function jsonDiffLines(before, after, path, out) {
+  if (out.length >= 240) return;
+  if (JSON.stringify(before) === JSON.stringify(after)) return;
+  const isObj = (value) => value && typeof value === "object" && !Array.isArray(value);
+  if (isObj(before) && isObj(after)) {
+    const keys = [...new Set([...Object.keys(before), ...Object.keys(after)])].sort();
+    for (const key of keys) {
+      const nextPath = path ? `${path}.${key}` : key;
+      if (!(key in before)) {
+        out.push(`+ ${nextPath}: ${JSON.stringify(after[key])}`);
+      } else if (!(key in after)) {
+        out.push(`- ${nextPath}: ${JSON.stringify(before[key])}`);
+      } else {
+        jsonDiffLines(before[key], after[key], nextPath, out);
+      }
+    }
+    return;
+  }
+  out.push(`~ ${path || "(root)"}: ${JSON.stringify(before)} → ${JSON.stringify(after)}`);
+}
+
+function updateCrEditorConfirm() {
+  if (!crEditorContext) return;
+  let name = crEditorContext.name;
+  try {
+    const parsed = JSON.parse($("crEditorText").value);
+    if (crEditorContext.mode === "create" && parsed.name) name = String(parsed.name).trim();
+  } catch (_) {}
+  crEditorContext.confirmName = name;
+  $("crEditorConfirmName").textContent = name || "(resource name)";
+  updateCrEditorSubmit();
+}
+
+function updateCrEditorSubmit() {
+  if (!crEditorContext) return;
+  $("crEditorSubmit").disabled =
+    $("crEditorConfirmInput").value.trim() !== crEditorContext.confirmName
+    || !crEditorContext.confirmName;
+}
+
+function previewCrEditorDiff() {
+  if (!crEditorContext) return;
+  let parsed;
+  try {
+    parsed = JSON.parse($("crEditorText").value);
+  } catch (error) {
+    $("crEditorDiff").style.display = "block";
+    $("crEditorDiff").textContent = `JSON parse error: ${error.message}`;
+    $("crEditorDiffLabel").textContent = "Fix the JSON before applying.";
+    return;
+  }
+  const lines = [];
+  jsonDiffLines(crEditorContext.existing || {}, parsed, "", lines);
+  $("crEditorDiff").style.display = "block";
+  $("crEditorDiff").textContent = lines.length ? lines.join("\n") : "No changes.";
+  $("crEditorDiffLabel").textContent = lines.length
+    ? `${lines.length} changed field line(s) — review before applying`
+    : "No changes to apply";
+  updateCrEditorConfirm();
+}
+
+async function openCrEditor(kind, name = null) {
+  const config = CR_FAMILIES[kind];
+  if (!config) return;
+  const existingResource = name ? config.items().find((item) => item.name === name) : null;
+  if (name && !existingResource) {
+    toast(`cannot find ${config.label} ${name}`, true);
+    return;
+  }
+  let resourceVersion = "";
+  if (name) {
+    try {
+      const detail = await api(`/api/v1/${config.plural}/${encodeURIComponent(name)}`);
+      if (detail.resourceVersion) resourceVersion = detail.resourceVersion;
+    } catch (_) {}
+  }
+  const editable = existingResource ? crEditableObject(existingResource) : crTemplate(kind, config);
+  crEditorContext = {
+    kind,
+    family: config,
+    mode: name ? "edit" : "create",
+    name: name || editable.name,
+    existing: name ? editable : {},
+    resourceVersion,
+    confirmName: name || editable.name,
+  };
+  $("crEditorTitle").textContent = name ? `Edit ${config.label} ${name}` : `Create ${config.label}`;
+  $("crEditorIntro").textContent = name
+    ? "Edit the manager resource JSON (name, namespace, spec). A diff preview lists changed fields; applying uses If-Match when a resourceVersion is available, validates the candidate and writes an audit entry with your reason and approval."
+    : "Create a manager resource JSON (name, namespace, spec). Preview the diff, then type the resource name to apply; the manager validates the candidate and writes an audit entry.";
+  $("crEditorText").value = JSON.stringify(editable, null, 2);
+  $("crEditorDiff").style.display = "none";
+  $("crEditorDiff").textContent = "—";
+  $("crEditorDiffLabel").textContent = "Edit the JSON and preview the changed fields before applying.";
+  $("crEditorReason").value = "";
+  $("crEditorApproval").value = "";
+  $("crEditorConfirmInput").value = "";
+  $("crEditorStatus").textContent = "";
+  $("crEditorSubmit").textContent = name ? "Apply update" : "Create";
+  $("crEditorConfirmName").textContent = crEditorContext.confirmName;
+  $("crEditorSubmit").disabled = true;
+  openModal("crEditorModal");
+  previewCrEditorDiff();
+  $("crEditorText").focus();
+}
+
+async function submitCrEditor() {
+  if (!crEditorContext) return;
+  const context = crEditorContext;
+  const confirm = $("crEditorConfirmInput").value.trim();
+  if (confirm !== context.confirmName) {
+    $("crEditorStatus").textContent = `Type ${context.confirmName} to confirm.`;
+    return;
+  }
+  let parsed;
+  try {
+    parsed = JSON.parse($("crEditorText").value);
+  } catch (error) {
+    $("crEditorStatus").textContent = `JSON parse error: ${error.message}`;
+    return;
+  }
+  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+    $("crEditorStatus").textContent = "The resource must be a JSON object.";
+    return;
+  }
+  const name = context.mode === "create"
+    ? String(parsed.name || "").trim()
+    : context.name;
+  if (!name) {
+    $("crEditorStatus").textContent = "The resource needs a non-empty name.";
+    return;
+  }
+  let payload = parsed;
+  if (context.mode === "edit") {
+    payload = { ...parsed, name };
+    delete payload.status;
+    if (context.kind === "marketData") payload = { spec: payload.spec || {} };
+  }
+  const headers = guardedAuditHeaders({
+    reason: $("crEditorReason").value.trim(),
+    approval: $("crEditorApproval").value.trim(),
+  }, { "content-type": "application/json" });
+  if (context.mode === "edit" && context.resourceVersion) {
+    headers["if-match"] = context.resourceVersion;
+  }
+  $("crEditorSubmit").disabled = true;
+  $("crEditorStatus").textContent = context.mode === "create" ? "creating…" : "applying update…";
+  try {
+    const url = context.mode === "create"
+      ? `/api/v1/${context.family.plural}`
+      : `/api/v1/${context.family.plural}/${encodeURIComponent(name)}`;
+    await api(url, {
+      method: context.mode === "create" ? "POST" : "PUT",
+      headers,
+      body: JSON.stringify(payload),
+    });
+    closeModal("crEditorModal");
+    toast(`${context.mode === "create" ? "created" : "updated"} ${context.family.label} ${name}`);
+    await context.family.reload();
+    loadAudit();
+  } catch (error) {
+    $("crEditorSubmit").disabled = false;
+    if (error.issues && error.issues.length) {
+      $("crEditorStatus").innerHTML = `<span>${esc(error.message)}</span><div class="issues">${error.issues.map(issueHtml).join("")}</div>`;
+    } else {
+      $("crEditorStatus").textContent = error.message;
+    }
+  }
+}
+
+function openResourceDelete(kind, name) {
+  const config = CR_FAMILIES[kind];
+  if (!config) return;
+  openGuardedAction({
+    title: `Delete ${config.label} ${name}`,
+    intro: "Deletion removes desired state; the operator prunes the rendered workloads. Data PVCs and backups are not deleted automatically.",
+    target: name,
+    action: `remove ${config.label} from desired state`,
+    impact: `The operator prunes workloads owned by ${config.label}/${name}. Volumes, snapshots and backups remain unless separately deleted.`,
+    diff: `${config.label}/${name}: exists → removed`,
+    confirmName: name,
+    submitLabel: "Delete",
+    primary: false,
+    run: async (values) => {
+      await api(`/api/v1/${config.plural}/${encodeURIComponent(name)}?confirm=${encodeURIComponent(name)}`, {
+        method: "DELETE",
+        headers: guardedAuditHeaders(values),
+      });
+      await config.reload();
+      loadAudit();
+      return `deleted ${config.label} ${name}`;
+    },
+  });
+}
+
 function bind() {
   $("newSymbolBtn").addEventListener("click", openSymbolModal);
   document.addEventListener("click", (event) => {
@@ -4786,6 +5651,18 @@ function bind() {
     }
   });
   $("newShardBtn").addEventListener("click", openShardModal);
+  $("editShardBtn").addEventListener("click", () => {
+    if (selected) openCrEditor("shard", selected);
+  });
+  $("newOrderSystemBtn").addEventListener("click", () => openCrEditor("orderSystem"));
+  $("newLedgerBtn").addEventListener("click", () => openCrEditor("ledger"));
+  $("newPerpBtn").addEventListener("click", () => openCrEditor("perp"));
+  $("newOptionLedgerBtn").addEventListener("click", () => openCrEditor("optionLedger"));
+  $("newTradingTerminalBtn").addEventListener("click", () => openCrEditor("tradingTerminal"));
+  $("crEditorPreview").addEventListener("click", previewCrEditorDiff);
+  $("crEditorSubmit").addEventListener("click", submitCrEditor);
+  $("crEditorText").addEventListener("input", updateCrEditorConfirm);
+  $("crEditorConfirmInput").addEventListener("input", updateCrEditorSubmit);
   $("symbolForm").addEventListener("submit", submitSymbol);
   $("shardForm").addEventListener("submit", submitShard);
   $("dropForm").addEventListener("submit", submitDrop);
@@ -4817,6 +5694,11 @@ function bind() {
     });
   });
   document.addEventListener("keydown", (event) => {
+    if ((event.metaKey || event.ctrlKey) && event.key.toLowerCase() === "k") {
+      event.preventDefault();
+      openSearchPalette();
+      return;
+    }
     if (event.key === "Escape") {
       document.querySelectorAll(".modal.open").forEach((modal) => closeModal(modal.id));
     }
@@ -4895,6 +5777,55 @@ function bind() {
   $("ledgerRefresh").addEventListener("click", loadLedgerServices);
   $("perpRefresh").addEventListener("click", loadPerpLedgerServices);
   $("optionsRefresh").addEventListener("click", loadOptionLedgerServices);
+  $("optionsContractService").addEventListener("change", () => {
+    optionContractsView.service = $("optionsContractService").value;
+    optionContractsView.expiry = "";
+    optionContractsView.offset = 0;
+    loadOptionContracts();
+  });
+  $("optionsContractSearch").addEventListener("input", () => {
+    optionContractsView.q = $("optionsContractSearch").value;
+    optionContractsView.offset = 0;
+    clearTimeout(optionContractsView.timer);
+    optionContractsView.timer = setTimeout(loadOptionContracts, 180);
+  });
+  $("optionsContractExpiry").addEventListener("change", () => {
+    optionContractsView.expiry = $("optionsContractExpiry").value;
+    optionContractsView.offset = 0;
+    loadOptionContracts();
+  });
+  $("optionsContractPhase").addEventListener("change", () => {
+    optionContractsView.phase = $("optionsContractPhase").value;
+    optionContractsView.offset = 0;
+    loadOptionContracts();
+  });
+  $("optionsContractLimit").addEventListener("change", () => {
+    optionContractsView.limit = Number($("optionsContractLimit").value) || 50;
+    optionContractsView.offset = 0;
+    loadOptionContracts();
+  });
+  $("optionsContractPrev").addEventListener("click", () => {
+    optionContractsView.offset = Math.max(0, optionContractsView.offset - optionContractsView.limit);
+    loadOptionContracts();
+  });
+  $("optionsContractNext").addEventListener("click", () => {
+    optionContractsView.offset += optionContractsView.limit;
+    loadOptionContracts();
+  });
+  $("searchPaletteBtn").addEventListener("click", openSearchPalette);
+  $("healthBadge").addEventListener("click", openHealthModal);
+  $("healthBadge").addEventListener("keydown", (event) => {
+    if (event.key === "Enter" || event.key === " ") { event.preventDefault(); openHealthModal(); }
+  });
+  $("validation").addEventListener("click", openValidationModal);
+  $("validation").addEventListener("keydown", (event) => {
+    if (event.key === "Enter" || event.key === " ") { event.preventDefault(); openValidationModal(); }
+  });
+  $("searchPaletteInput").addEventListener("input", () => {
+    const value = $("searchPaletteInput").value.trim();
+    clearTimeout(searchPaletteTimer);
+    searchPaletteTimer = setTimeout(() => loadSearchPalette(value), 140);
+  });
   $("tradingTerminalRefresh").addEventListener("click", loadTradingTerminals);
   document.querySelectorAll(".md-tab").forEach((tab) => {
     tab.addEventListener("click", () => setMarketDataTab(tab.dataset.mdTab));
@@ -4950,6 +5881,7 @@ async function boot() {
         ? `desired state stored as matching.io CRDs in ${health.cell || "the cluster"}; reconciled by the operator`
         : "local JSON demo store";
     }
+    if (health) updateHealthBadge(health);
     syncSimulateAvailability();
     renderHeader();
     const shards = Object.keys(catalog.shards || {});
@@ -5016,8 +5948,13 @@ async function refreshLive() {
     if (currentView === "ordersystem" && liveTicks % 3 === 0) await loadOrderSystems();
     if (currentView === "ledger" && liveTicks % 3 === 0) await loadLedgerServices();
     if (currentView === "perp" && liveTicks % 3 === 0) await loadPerpLedgerServices();
+    if (currentView === "options" && liveTicks % 3 === 0) await loadOptionLedgerServices();
     if (currentView === "tradingterminal" && liveTicks % 3 === 0) await loadTradingTerminals();
     if (currentView === "audit" && liveTicks % 3 === 0) await loadAuditPage();
+    if (liveTicks % 3 === 0) {
+      const health = await api("/api/v1/health").catch(() => null);
+      if (health) updateHealthBadge(health);
+    }
     loadAudit();
     liveTicks += 1;
     setLive(true);

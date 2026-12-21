@@ -274,6 +274,7 @@ pub fn render_shard(
                 code: "cell_missing".to_string(),
                 object: shard.name.clone(),
                 message: format!("cell {} is not registered", shard.spec.cell),
+                field: Some("spec.cell".to_string()),
             }],
             warnings: Vec::new(),
         })
@@ -300,6 +301,7 @@ pub fn render_shard(
                         code: "symbol_missing".to_string(),
                         object: deployment.name.clone(),
                         message: format!("unknown symbol {}", deployment.spec.symbol_ref),
+                        field: Some("spec.symbolRef".to_string()),
                     }],
                     warnings: Vec::new(),
                 })
@@ -1529,6 +1531,7 @@ fn market_data_error(code: &str, object: &str, message: impl Into<String>) -> Ap
             code: code.to_string(),
             object: object.to_string(),
             message: message.into(),
+            field: None,
         }],
         warnings: Vec::new(),
     })

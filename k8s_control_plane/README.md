@@ -749,31 +749,42 @@ provides search, state filters and paged rows instead of a 150-row table.
 | Method | Path | Description |
 |---|---|---|
 | `GET` | `/` | embedded GUI |
-| `GET` | `/api/v1/health` | catalog counts and validation summary |
+| `GET` | `/api/v1/health` | catalog counts, validation summary and readiness components: validation, Kubernetes API reachability, all 16 CRD watches, operator Lease holder/heartbeat/last successful reconcile, backup freshness and links (operator metrics, validation, runbook) |
+| `GET` | `/api/v1/ready` | same snapshot as `/api/v1/health`; returns `200` when ready and `503` when a fatal component is degraded (used by the manager readiness probe) |
+| `GET` | `/api/v1/operator/metrics` | proxy to the operator Prometheus endpoint (`match-operator-metrics`/`quickstart-operator-metrics` Service), returning `503` with a typed error when unreachable |
+| `GET` | `/api/v1/logs?pod={pod}&namespace={ns}&container={c}&tail=200` | bounded tail of one pod's logs through the Kubernetes API (CRD-backed manager; GUI process **logs** button) |
+| `GET` | `/api/v1/operations`, `/{id}`, `/{id}/events` | mutation operation resources (state, method/path, requestId, idempotency key, status, result/error) and an SSE stream of operation updates |
+| `GET` | `/api/v1/search?q={text}&limit=10` | grouped global search hits across shards, symbols, market-data, order systems, ledgers, perps, options, terminals and recent audit entries; powers the GUI search palette |
+| — | list query parameters | every list endpoint accepts `q`, `phase`, `state`, `family`, `expiry`, `group`/`groupBy`, `limit`, `offset`, `page`, `pageSize` and returns `items`, `total`, `offset`, `limit`, `hasMore`, `nextOffset`, `groups` |
+| — | mutation headers | every manager API mutation records an operation (`X-Operation-ID` response header); `Idempotency-Key` replays identical requests (`Idempotency-Replayed: true`) and rejects body/path reuse with `409 idempotency_key_conflict`; `If-Match`, `X-Resource-Version` or `?resourceVersion=` reject stale writes with `409 resource_version_conflict`; detail responses include `resourceVersion` |
 | `GET` | `/api/v1/catalog` | full catalog plus validation report and the internal-symbol → display-label map (`symbolLabels`) |
 | `GET` | `/api/v1/backup-status?kind={shard\|ledger\|perp-ledger\|option-ledger}&name={target}` | newest bundle and signed drill published by the backup/status Jobs, with kind/name, ages, limits, stale reasons and source; legacy `?shard={name}` works; not-configured responses warn that quickstart has no scheduled backups |
 | `GET` | `/api/v1/backup/runbook` | read-only backup/restore runbook Markdown (`?doc=recovery` serves `docs/RAFT_BACKUP_RESTORE.md`) linked from backup views |
 | `GET` | `/api/v1/images?shard={name}`, `?marketDataService={name}` or `?orderSystem={name}` | selectable images from `Node.status.images` and running engine/market-data/order-system pods, merged with catalog references; marks the configured (`current`) and running (`runningHere`) image |
 | `POST` | `/api/v1/dry-run` | read-only candidate change dry-run: `{kind, name, action, spec?|patch?|image?/release?|replicas?|minReplicas?/maxReplicas?, livePlan?}` validates the candidate catalog, renders the target manifests, returns `catalogDiff`, `manifestDiff`, `rendered`, `capacity` and an optional live `livePlan`; never mutates the catalog, applies objects or writes audit rows |
 | `GET/POST` | `/api/v1/market-data-services` | list or upsert a `MarketDataService` desired-state object (feed groups, transport profile, image/release, replicas and WebSocket settings) |
-| `GET` | `/api/v1/market-data-services/{name}` | service detail with the WebSocket endpoint and scoped validation |
+| `GET/PUT/DELETE` | `/api/v1/market-data-services/{name}` | service detail with the WebSocket endpoint and scoped validation; `PUT` edits the spec (preserving image/release), `DELETE ?confirm={name}` removes desired state with audit |
+| `GET` | `/api/v1/option-ledger-services/{name}/contracts` | server-side contract explorer: `q`, `expiry`, `phase`, paging and per-expiry group counts/phase summary plus chain/conditions |
 | `GET` | `/api/v1/market-data-services/{name}/manifests` | read-only rendered Deployment/Service/PDB/NetworkPolicy/ConfigMap/Ingress/HPA list |
 | `GET` | `/api/v1/market-data-services/{name}/symbols` | live symbol monitor: the service's `/discovery/status`, `/ready` and `/metrics`, merged into static/discovered/synthetic rows with feed-ready, history-ready, frame age, subscribers/streams and quarantine reasons, plus top-level `quarantined`, `counters`, `partialErrors` and `summary` (GUI **live symbols** tab) |
 | `GET/POST` | `/api/v1/market-data-services/{name}/plan` | read-only reconcile plan; GET defaults to the live observation (Deployment/pods + `/ready` + `/metrics` + CR status) and counts dynamic discovery symbols, `?scenario=…` selects the secondary synthetic simulator; POST accepts an explicit `observation` or uses live/scenario; returns `observationSource`/`observationOrigin`/`observationWarnings` |
 | `POST` | `/api/v1/market-data-services/{name}/upgrade` | write `spec.image` and optional `spec.release` to a market-data service; validates the source-shard wire version and lets the operator roll the stateless Deployment |
 | `GET/POST` | `/api/v1/order-systems` | list or upsert an `OrderSystem`; `spec.shards` ranges are capacity metadata and `spec.targets` lists every engine symbol the stateless desk may trade, as spot (`ledgerAddr`) or perpetual (`perpLedgerAddr`) targets |
-| `GET` | `/api/v1/order-systems/{name}` | order-system detail with the single service/URL, capacity ranges and scoped validation |
+| `GET/PUT/DELETE` | `/api/v1/order-systems/{name}` | order-system detail with the single service/URL, capacity ranges and scoped validation; `PUT` updates the spec with candidate validation/audit, `DELETE ?confirm={name}` removes desired state |
 | `GET` | `/api/v1/order-systems/{name}/manifests` | rendered ConfigMap, one Deployment/Service/PDB/HPA, and a base-host Ingress plus per-shard alias Ingresses |
 | — | `http://<shard>.<spec.ingress>/demo/` | the order system's own WebUI; the manager **order systems** table links each shard here and does not proxy order entry |
 | `POST` | `/api/v1/order-systems/{name}/upgrade` | write a new `spec.image`; the GUI picker is backed by `GET /api/v1/images?orderSystem={name}`, and the operator rolls one stateless Deployment with `maxUnavailable: 0` and one surge pod |
 | `POST` | `/api/v1/order-systems/{name}/start`, `/pause` | resume the configured replica floor/HPA or scale the stateless order shards to zero; the GUI requires typed confirmation in the guarded-action modal |
 | `GET/POST` | `/api/v1/ledger-services`, `/api/v1/perp-ledger-services`, `/api/v1/option-ledger-services` | list or create a spot/perpetual/options ledger cell (detail, manifests, plan and console proxy siblings) |
+| `GET/PUT/DELETE` | `/api/v1/ledger-services/{name}`, `/api/v1/perp-ledger-services/{name}`, `/api/v1/option-ledger-services/{name}` | detail, validated spec update and guarded delete; spot ledger deletion refuses while referenced by a perp/option ledger, and option-ledger delete keeps its pause/backup guards |
+| `GET/PUT/DELETE` | `/api/v1/trading-terminals/{name}` | detail, validated spec update and guarded delete |
 | `POST` | `/api/v1/ledger-services/{name}/scale`, `/upgrade`, `/rollback` | scale (spot membership remains manual), roll a new image, or restore the previous image recorded by the last upgrade (reversible swap) |
 | `POST` | `/api/v1/perp-ledger-services/{name}/upgrade`, `/rollback`; `/api/v1/trading-terminals/{name}/upgrade`, `/rollback` | roll a new image or swap back to the recorded previous image; option-ledger upgrade/rollback also manages its wire/snapshot release |
 | `POST` | `/api/v1/option-ledger-services/{name}/pause`, `/resume`, `/scale`, `/upgrade`, `/rollback` | pause scales options voters and workers to zero; resume restores them; scale/upgrade/rollback reject paused cells and mark the cell Pending |
 | `DELETE` | `/api/v1/option-ledger-services/{name}?confirm={name}&acknowledgeBackup=true` | guarded delete: requires matching typed confirmation, paused cell, no referencing order-system options target, and fresh verified backup status or explicit backup/data-loss acknowledgement |
 | `GET` | `/api/v1/shards` | shard list with per-pod CPU/memory requests, `slots`, `freeSlots`, phase and paused state |
-| `POST` | `/api/v1/shards` | reserve an empty shard from a `SymbolShard` body |
+| `POST` | `/api/v1/shards` | reserve an empty shard from a `SymbolShard` body; validation is scoped to newly introduced candidate issues so unrelated pre-existing errors do not block reservation |
+| `GET/PUT/DELETE` | `/api/v1/shards/{name}` | detail (with `resourceVersion`), validated spec update, and guarded delete (`?confirm={name}`, `retainStorage` defaults true, delegates to the idle-shard drop guard) |
 | `POST` | `/api/v1/shards/{name}/upgrade` | write `spec.image` and `spec.release` to a shard; rejects incompatible releases and per-deployment image overrides; the operator performs the one-pod-at-a-time roll |
 | `POST` | `/api/v1/shards/{name}/drop` | drop an idle shard; for a materialized shard `retainStorage` (default `true`) keeps the PVCs so it can be brought up again, `false` deletes them; a reserved never-materialized shard reports no `pvcs` and emits no storage step |
 | `POST` | `/api/v1/shards/{name}/pause`, `/resume` | pause or resume operator membership/image mutations for one shard; pausing leaves running pods in place (shut down symbols to make the shard `Reserved`), while resuming lets the operator reconcile and roll the shard |
@@ -792,6 +803,13 @@ provides search, state filters and paged rows instead of a 150-row table.
 | `POST` | `/api/v1/bundles` | validate and upsert a `ShardBundle` |
 | `GET` | `/api/v1/audit` | filtered, paginated audit history: `actor`, `action`, `target`, `q`, `requestId`, `operationId`, `approvalId`, `from`/`to` (Unix seconds), `limit` (1–500), `offset`; returns `items`, `total`, `offset`, `limit`, `hasMore`, `nextOffset`, `persistent` |
 | `GET` | `/api/v1/audit/export` | export the same filtered audit history as `csv` (default), `jsonl`/`ndjson` or `json` (`?format=`) |
+
+The embedded GUI exposes expandable field-level validation issues, a clickable validation
+drawer, a health/readiness modal, conditions/`observedGeneration` and pod-log views, a global
+search palette (`⌘K`/`Ctrl+K`), a server-backed options contract explorer and a guarded CR JSON
+editor with a diff preview for every service family. Manager API framework rejections (malformed
+JSON, wrong Content-Type, extractor errors, unknown routes and wrong methods) use the same
+`error`/`message`/`requestId`/`issues` JSON envelope as handler errors.
 
 ### Create a symbol, reserve a shard, migrate
 

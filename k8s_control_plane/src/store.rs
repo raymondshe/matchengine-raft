@@ -338,6 +338,110 @@ pub fn now_epoch() -> u64 {
         .unwrap_or(0)
 }
 
+/// One manager mutation operation exposed at `/api/v1/operations`. Operations
+/// are created for every manager API mutation (and keyed by `Idempotency-Key`
+/// when supplied) so clients can inspect progress/result and stream updates.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OperationRecord {
+    pub id: String,
+    pub request_id: String,
+    #[serde(default)]
+    pub idempotency_key: String,
+    pub method: String,
+    pub path: String,
+    #[serde(default)]
+    pub actor: String,
+    /// `running`, `succeeded` or `failed`.
+    pub state: String,
+    #[serde(default)]
+    pub status: u16,
+    #[serde(default)]
+    pub error: String,
+    pub started_at: u64,
+    #[serde(default)]
+    pub finished_at: Option<u64>,
+    #[serde(default)]
+    pub result: Value,
+}
+
+#[derive(Debug, Clone)]
+pub struct StoredIdempotency {
+    pub fingerprint: String,
+    pub status: u16,
+    pub body: Value,
+    pub operation_id: String,
+}
+
+/// One manager-observability component in `/api/v1/health` and `/api/v1/ready`.
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HealthComponent {
+    /// `ok`, `warning`, `degraded`, `unavailable`, `not-configured` or
+    /// `not-applicable`.
+    pub status: String,
+    pub message: String,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub fields: BTreeMap<String, Value>,
+}
+
+impl HealthComponent {
+    pub fn new(status: &str, message: impl Into<String>) -> Self {
+        Self {
+            status: status.to_string(),
+            message: message.into(),
+            fields: BTreeMap::new(),
+        }
+    }
+
+    pub fn with_field(mut self, key: &str, value: impl Serialize) -> Self {
+        self.fields.insert(
+            key.to_string(),
+            serde_json::to_value(value).unwrap_or(Value::Null),
+        );
+        self
+    }
+
+    pub fn is_fatal(&self) -> bool {
+        matches!(self.status.as_str(), "degraded" | "unavailable")
+    }
+}
+
+/// Runtime health reported by the store backend. Offline stores report
+/// `not-applicable` components; the CRD backend probes the API server, its
+/// informer watches, the operator Lease and published backup freshness.
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RuntimeHealth {
+    pub kubernetes_api: HealthComponent,
+    pub crd_watches: HealthComponent,
+    pub operator: HealthComponent,
+    pub backup: HealthComponent,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub links: BTreeMap<String, String>,
+}
+
+impl RuntimeHealth {
+    pub fn offline() -> Self {
+        let offline = || {
+            HealthComponent::new(
+                "not-applicable",
+                "offline store: Kubernetes API, watches and operator Lease are not used",
+            )
+        };
+        Self {
+            kubernetes_api: offline(),
+            crd_watches: offline(),
+            operator: offline(),
+            backup: HealthComponent::new(
+                "not-applicable",
+                "offline store: backup status ConfigMap is not used",
+            ),
+            links: BTreeMap::new(),
+        }
+    }
+}
+
 /// Persistence contract behind [`Store`].
 ///
 /// The manager always mutates an in-memory cache first; this backend receives the previous and
@@ -397,6 +501,51 @@ pub trait CatalogStore: Send + Sync {
     ) -> Option<crate::observe::LiveObservation<crate::reconcile::MarketDataObservation>> {
         None
     }
+
+    /// Current Kubernetes `metadata.resourceVersion` for one CRD object.
+    fn object_resource_version(
+        &self,
+        _kind: crate::crd::CrdKind,
+        _namespace: &str,
+        _name: &str,
+    ) -> Option<String> {
+        None
+    }
+
+    /// Readiness/observability snapshot for the manager health endpoints.
+    async fn runtime_health(
+        &self,
+        _catalog: &Catalog,
+        _operator_lease_namespace: &str,
+        _operator_lease_name: &str,
+    ) -> RuntimeHealth {
+        RuntimeHealth::offline()
+    }
+
+    /// Read pod logs (bounded tail) through the Kubernetes API. Offline stores
+    /// report that logs require the CRD backend.
+    async fn pod_logs(
+        &self,
+        _namespace: &str,
+        _pod: &str,
+        _container: Option<&str>,
+        _tail: usize,
+    ) -> Result<String, ApiError> {
+        Err(ApiError::new(
+            axum::http::StatusCode::NOT_IMPLEMENTED,
+            "logs_unavailable",
+            "pod logs require the CRD-backed manager",
+        ))
+    }
+
+    /// Fetch the operator's Prometheus text endpoint through the cluster network.
+    async fn operator_metrics(&self, _namespace: &str, _service: &str) -> Result<String, ApiError> {
+        Err(ApiError::new(
+            axum::http::StatusCode::NOT_IMPLEMENTED,
+            "operator_metrics_unavailable",
+            "operator metrics require the CRD-backed manager",
+        ))
+    }
 }
 
 /// No-op backend used by tests and the offline demo.
@@ -441,6 +590,13 @@ pub struct Store {
     backend: Arc<dyn CatalogStore>,
     mutation: tokio::sync::Mutex<()>,
     audit_log: Option<Arc<crate::audit::AuditLog>>,
+    operator_lease_namespace: String,
+    operator_lease_name: String,
+    operator_metrics_service: String,
+    operations: Arc<RwLock<Vec<OperationRecord>>>,
+    idempotency: Arc<RwLock<BTreeMap<String, StoredIdempotency>>>,
+    operation_tx: tokio::sync::broadcast::Sender<OperationRecord>,
+    request_guard: tokio::sync::Mutex<()>,
 }
 
 /// One audit row recorded outside the catalog mutation model, such as a
@@ -490,6 +646,13 @@ impl Store {
             backend: Arc::new(MemoryCatalogStore),
             mutation: tokio::sync::Mutex::new(()),
             audit_log,
+            operator_lease_namespace: String::new(),
+            operator_lease_name: String::new(),
+            operator_metrics_service: String::new(),
+            operations: Arc::new(RwLock::new(Vec::new())),
+            idempotency: Arc::new(RwLock::new(BTreeMap::new())),
+            operation_tx: tokio::sync::broadcast::channel(64).0,
+            request_guard: tokio::sync::Mutex::new(()),
         })
     }
 
@@ -539,6 +702,13 @@ impl Store {
             backend,
             mutation: tokio::sync::Mutex::new(()),
             audit_log,
+            operator_lease_namespace: String::new(),
+            operator_lease_name: String::new(),
+            operator_metrics_service: String::new(),
+            operations: Arc::new(RwLock::new(Vec::new())),
+            idempotency: Arc::new(RwLock::new(BTreeMap::new())),
+            operation_tx: tokio::sync::broadcast::channel(64).0,
+            request_guard: tokio::sync::Mutex::new(()),
         })
     }
 
@@ -591,16 +761,55 @@ impl Store {
         let backend = crate::crd::CrdCatalogStore::new(
             client,
             state.clone(),
-            default_namespace,
+            default_namespace.clone(),
             backup_status_namespace,
             std::time::Duration::from_secs(1),
         )
         .await?;
+        let operator_lease_namespace = std::env::var("OPERATOR_LEASE_NAMESPACE")
+            .ok()
+            .filter(|value| !value.trim().is_empty())
+            .unwrap_or_else(|| {
+                if default_namespace == "match-quickstart" {
+                    default_namespace.clone()
+                } else {
+                    "match-control".to_string()
+                }
+            });
+        let operator_lease_name = std::env::var("OPERATOR_LEASE_NAME")
+            .ok()
+            .filter(|value| !value.trim().is_empty())
+            .unwrap_or_else(|| {
+                if default_namespace == "match-quickstart" {
+                    "quickstart-operator".to_string()
+                } else {
+                    "match-engine-operator".to_string()
+                }
+            });
+        let operator_metrics_service = std::env::var("OPERATOR_METRICS_SERVICE")
+            .ok()
+            .filter(|value| !value.trim().is_empty())
+            .unwrap_or_else(|| {
+                if operator_lease_name == "quickstart-operator" {
+                    "quickstart-operator-metrics".to_string()
+                } else if operator_lease_name == "match-engine-operator" {
+                    "match-operator-metrics".to_string()
+                } else {
+                    format!("{operator_lease_name}-metrics")
+                }
+            });
         let store = Self {
             state,
             backend: Arc::new(backend),
             mutation: tokio::sync::Mutex::new(()),
             audit_log,
+            operator_lease_namespace,
+            operator_lease_name,
+            operator_metrics_service,
+            operations: Arc::new(RwLock::new(Vec::new())),
+            idempotency: Arc::new(RwLock::new(BTreeMap::new())),
+            operation_tx: tokio::sync::broadcast::channel(64).0,
+            request_guard: tokio::sync::Mutex::new(()),
         };
         let seedable = {
             let catalog = store.snapshot();
@@ -637,6 +846,240 @@ impl Store {
         shard: &str,
     ) -> Result<Option<crate::backup::PublishedBackupStatus>, ApiError> {
         self.backend.backup_status(shard).await
+    }
+
+    pub fn operator_lease_namespace(&self) -> &str {
+        &self.operator_lease_namespace
+    }
+
+    pub fn operator_lease_name(&self) -> &str {
+        &self.operator_lease_name
+    }
+
+    pub fn operator_metrics_service(&self) -> &str {
+        &self.operator_metrics_service
+    }
+
+    /// Runtime readiness snapshot (Kubernetes API, CRD watches, operator Lease
+    /// and backup freshness) for the manager health/readiness endpoints.
+    pub async fn runtime_health(&self, catalog: &Catalog) -> RuntimeHealth {
+        let mut health = self
+            .backend
+            .runtime_health(
+                catalog,
+                &self.operator_lease_namespace,
+                &self.operator_lease_name,
+            )
+            .await;
+        if !self.operator_lease_namespace.is_empty()
+            && !self.operator_metrics_service.is_empty()
+            && !health.links.contains_key("operatorMetricsService")
+        {
+            health.links.insert(
+                "operatorMetricsService".to_string(),
+                format!(
+                    "{}/{}",
+                    self.operator_lease_namespace, self.operator_metrics_service
+                ),
+            );
+        }
+        health
+    }
+
+    pub async fn pod_logs(
+        &self,
+        namespace: &str,
+        pod: &str,
+        container: Option<&str>,
+        tail: usize,
+    ) -> Result<String, ApiError> {
+        self.backend.pod_logs(namespace, pod, container, tail).await
+    }
+
+    pub async fn operator_metrics(&self) -> Result<String, ApiError> {
+        self.backend
+            .operator_metrics(
+                &self.operator_lease_namespace,
+                &self.operator_metrics_service,
+            )
+            .await
+    }
+
+    /// Resource version for one CRD-shaped object. The CRD backend returns the
+    /// Kubernetes `metadata.resourceVersion`; offline stores use a deterministic
+    /// content hash so optimistic concurrency preconditions are still testable.
+    pub fn object_resource_version(
+        &self,
+        kind: crate::crd::CrdKind,
+        namespace: &str,
+        name: &str,
+    ) -> Option<String> {
+        if let Some(version) = self.backend.object_resource_version(kind, namespace, name) {
+            return Some(version);
+        }
+        let catalog = self.snapshot();
+        let value = match kind {
+            crate::crd::CrdKind::Cell => serde_json::to_value(catalog.cells.get(name)?).ok()?,
+            crate::crd::CrdKind::Shard => serde_json::to_value(catalog.shards.get(name)?).ok()?,
+            crate::crd::CrdKind::Symbol => serde_json::to_value(catalog.symbols.get(name)?).ok()?,
+            crate::crd::CrdKind::Deployment => {
+                serde_json::to_value(catalog.deployments.get(name)?).ok()?
+            }
+            crate::crd::CrdKind::Route => serde_json::to_value(catalog.routes.get(name)?).ok()?,
+            crate::crd::CrdKind::MarketData => {
+                serde_json::to_value(catalog.market_data_services.get(name)?).ok()?
+            }
+            crate::crd::CrdKind::OrderSystem => {
+                serde_json::to_value(catalog.order_systems.get(name)?).ok()?
+            }
+            crate::crd::CrdKind::LedgerService => {
+                serde_json::to_value(catalog.ledger_services.get(name)?).ok()?
+            }
+            crate::crd::CrdKind::PerpLedgerService => {
+                serde_json::to_value(catalog.perp_ledger_services.get(name)?).ok()?
+            }
+            crate::crd::CrdKind::OptionUnderlying => {
+                serde_json::to_value(catalog.option_underlyings.get(name)?).ok()?
+            }
+            crate::crd::CrdKind::OptionExpiry => {
+                serde_json::to_value(catalog.option_expiries.get(name)?).ok()?
+            }
+            crate::crd::CrdKind::OptionSeries => {
+                serde_json::to_value(catalog.option_series.get(name)?).ok()?
+            }
+            crate::crd::CrdKind::OptionsRiskPolicy => {
+                serde_json::to_value(catalog.options_risk_policies.get(name)?).ok()?
+            }
+            crate::crd::CrdKind::OptionLedgerService => {
+                serde_json::to_value(catalog.option_ledger_services.get(name)?).ok()?
+            }
+            crate::crd::CrdKind::TradingTerminal => {
+                serde_json::to_value(catalog.trading_terminals.get(name)?).ok()?
+            }
+            crate::crd::CrdKind::LiveContract => return None,
+        };
+        let bytes = serde_json::to_vec(&value).ok()?;
+        let digest = blake3::hash(&bytes);
+        Some(digest.to_hex()[..16].to_string())
+    }
+
+    /// Create a running operation record and broadcast it.
+    pub fn start_operation(
+        &self,
+        request_id: &str,
+        idempotency_key: &str,
+        method: &str,
+        path: &str,
+        actor: &str,
+    ) -> OperationRecord {
+        let id = format!("op-{}", &crate::request_id::generate()[4..]);
+        let record = OperationRecord {
+            id,
+            request_id: request_id.to_string(),
+            idempotency_key: idempotency_key.to_string(),
+            method: method.to_string(),
+            path: path.to_string(),
+            actor: actor.to_string(),
+            state: "running".to_string(),
+            status: 0,
+            error: String::new(),
+            started_at: now_epoch(),
+            finished_at: None,
+            result: Value::Null,
+        };
+        {
+            let mut operations = self.operations.write().unwrap();
+            operations.insert(0, record.clone());
+            operations.truncate(500);
+        }
+        let _ = self.operation_tx.send(record.clone());
+        record
+    }
+
+    /// Complete an operation record and broadcast the terminal state.
+    pub fn finish_operation(
+        &self,
+        id: &str,
+        status: u16,
+        body: &Value,
+        failed: bool,
+    ) -> Option<OperationRecord> {
+        let updated = {
+            let mut operations = self.operations.write().unwrap();
+            let record = operations.iter_mut().find(|record| record.id == id)?;
+            record.state = if failed { "failed" } else { "succeeded" }.to_string();
+            record.status = status;
+            record.finished_at = Some(now_epoch());
+            record.result = body.clone();
+            if failed {
+                record.error = body
+                    .get("message")
+                    .and_then(Value::as_str)
+                    .or_else(|| body.get("error").and_then(Value::as_str))
+                    .unwrap_or("request failed")
+                    .to_string();
+            }
+            record.clone()
+        };
+        let _ = self.operation_tx.send(updated.clone());
+        Some(updated)
+    }
+
+    pub fn operations(&self, limit: usize) -> Vec<OperationRecord> {
+        self.operations
+            .read()
+            .unwrap()
+            .iter()
+            .take(limit.clamp(1, 500))
+            .cloned()
+            .collect()
+    }
+
+    pub fn operation(&self, id: &str) -> Option<OperationRecord> {
+        self.operations
+            .read()
+            .unwrap()
+            .iter()
+            .find(|record| record.id == id)
+            .cloned()
+    }
+
+    pub fn subscribe_operations(&self) -> tokio::sync::broadcast::Receiver<OperationRecord> {
+        self.operation_tx.subscribe()
+    }
+
+    /// Serialize requests that carry a resourceVersion precondition or an
+    /// Idempotency-Key so concurrent duplicates see each other's result and
+    /// stale optimistic-concurrency checks cannot race past the handler.
+    pub async fn lock_request_guard(&self) -> tokio::sync::MutexGuard<'_, ()> {
+        self.request_guard.lock().await
+    }
+
+    pub fn cached_idempotent(
+        &self,
+        method: &str,
+        path_and_query: &str,
+        key: &str,
+    ) -> Option<StoredIdempotency> {
+        let cache_key = format!("{method} {path_and_query} {key}");
+        self.idempotency.read().unwrap().get(&cache_key).cloned()
+    }
+
+    pub fn store_idempotent(
+        &self,
+        method: &str,
+        path_and_query: &str,
+        key: &str,
+        stored: StoredIdempotency,
+    ) {
+        let cache_key = format!("{method} {path_and_query} {key}");
+        let mut cache = self.idempotency.write().unwrap();
+        if cache.len() >= 1000
+            && let Some(first) = cache.keys().next().cloned()
+        {
+            cache.remove(&first);
+        }
+        cache.insert(cache_key, stored);
     }
 
     /// Live observation for one shard: Kubernetes pods + engine probes when the backend has a

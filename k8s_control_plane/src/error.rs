@@ -18,6 +18,42 @@ pub struct ErrorBody {
     pub request_id: String,
 }
 
+impl ErrorBody {
+    pub fn new(
+        code: impl Into<String>,
+        message: impl Into<String>,
+        request_id: impl Into<String>,
+    ) -> Self {
+        Self {
+            error: code.into(),
+            message: message.into(),
+            issues: Vec::new(),
+            request_id: request_id.into(),
+        }
+    }
+}
+
+/// Stable error code for framework-generated HTTP rejections (extractor,
+/// body/content-type, 404/405) that do not pass through [`ApiError`].
+pub fn status_code(status: StatusCode) -> &'static str {
+    match status.as_u16() {
+        400 => "bad_request",
+        401 => "unauthorized",
+        403 => "forbidden",
+        404 => "not_found",
+        405 => "method_not_allowed",
+        408 => "request_timeout",
+        409 => "conflict",
+        412 => "precondition_failed",
+        413 => "payload_too_large",
+        415 => "unsupported_media_type",
+        422 => "unprocessable_entity",
+        429 => "rate_limited",
+        500..=599 => "internal",
+        _ => "request_failed",
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct ApiError {
     pub status: StatusCode,
@@ -46,6 +82,14 @@ impl ApiError {
 
     pub fn conflict(code: &str, message: impl Into<String>) -> Self {
         Self::new(StatusCode::CONFLICT, code, message)
+    }
+
+    pub fn precondition_failed(code: &str, message: impl Into<String>) -> Self {
+        Self::new(StatusCode::PRECONDITION_FAILED, code, message)
+    }
+
+    pub fn forbidden(code: &str, message: impl Into<String>) -> Self {
+        Self::new(StatusCode::FORBIDDEN, code, message)
     }
 
     pub fn unprocessable(report: Report) -> Self {

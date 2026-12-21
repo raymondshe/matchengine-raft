@@ -279,9 +279,10 @@ pub fn create_empty_shard(
         ..Default::default()
     };
 
+    let baseline = validate_catalog(catalog);
     let mut candidate = catalog.clone();
     candidate.shards.insert(shard.name.clone(), shard.clone());
-    let report = validate_catalog(&candidate);
+    let report = validate_catalog(&candidate).new_issues_since(&baseline);
     if !report.is_ok() {
         return Err(ApiError::unprocessable(report));
     }
@@ -2464,7 +2465,7 @@ mod tests {
     #[test]
     fn create_empty_shard_sets_reserved_phase() {
         let mut catalog = demo_catalog();
-        let mut shard = catalog.shards["fx-eu-02"].clone();
+        let mut shard = catalog.shards["fx-eu-01"].clone();
         shard.name = "fx-eu-03".to_string();
         shard.spec.network.http_base_port = 21061;
         shard.status = Default::default();
@@ -2477,6 +2478,36 @@ mod tests {
                 .iter()
                 .any(|entry| entry.action == "create-shard" && entry.target == "fx-eu-03")
         );
+    }
+
+    #[test]
+    fn create_empty_shard_ignores_preexisting_unrelated_validation_errors() {
+        let mut catalog = demo_catalog();
+        // An unrelated shard is already invalid; reserving a new shard must
+        // still be allowed because the candidate introduces no new issues.
+        catalog.shards.get_mut("fx-eu-02").unwrap().spec.replicas = 1;
+        assert!(
+            validate_catalog(&catalog)
+                .errors
+                .iter()
+                .any(|issue| issue.object == "fx-eu-02")
+        );
+        let mut shard = catalog.shards["fx-eu-01"].clone();
+        shard.name = "fx-eu-03".to_string();
+        shard.spec.network.http_base_port = 21061;
+        shard.status = Default::default();
+        let created = create_empty_shard(&mut catalog, shard).unwrap();
+        assert_eq!(created.name, "fx-eu-03");
+
+        // A new candidate error (port collision with fx-eu-02) is still rejected.
+        let mut colliding = catalog.shards["fx-eu-01"].clone();
+        colliding.name = "fx-eu-04".to_string();
+        colliding.spec.replicas = 1;
+        colliding.spec.network.http_base_port = 21161;
+        colliding.status = Default::default();
+        let error = create_empty_shard(&mut catalog, colliding).unwrap_err();
+        assert_eq!(error.code, "validation_failed");
+        assert!(!error.issues.is_empty());
     }
 
     fn product_catalog() -> Catalog {

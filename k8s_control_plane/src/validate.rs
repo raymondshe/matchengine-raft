@@ -32,6 +32,160 @@ pub struct Issue {
     pub code: String,
     pub object: String,
     pub message: String,
+    /// Best-effort schema field path derived from the issue code. The GUI
+    /// shows this as the field-level summary and expands to the full issue.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub field: Option<String>,
+}
+
+/// Map stable validation codes to a human-friendly field path without
+/// rewriting every validation call site. Unknown codes stay `None`.
+fn issue_field(code: &str) -> Option<String> {
+    let field = match code {
+        "shard_name"
+        | "market_data_name"
+        | "order_system_name"
+        | "ledger_service_name"
+        | "perp_ledger_service_name"
+        | "trading_terminal_name" => "metadata.name",
+        "cell_name" | "cell_namespace" | "cell_capacity" | "cell_max_shards"
+        | "cell_storage_class" => "spec",
+        "shard_workload_name" | "shard_workload_duplicate" | "shard_workload_shadow" => {
+            "spec.workloadName"
+        }
+        "market_data_image"
+        | "order_system_image"
+        | "ledger_service_image"
+        | "perp_ledger_service_image"
+        | "trading_terminal_image"
+        | "image" => "spec.image",
+        "market_data_cell"
+        | "order_system_cell"
+        | "ledger_service_cell"
+        | "perp_ledger_service_cell"
+        | "trading_terminal_cell" => "spec.cell",
+        "market_data_replicas"
+        | "order_system_replicas"
+        | "ledger_service_replicas"
+        | "perp_ledger_service_replicas"
+        | "trading_terminal_replicas"
+        | "replicas" => "spec.replicas",
+        "market_data_min_replicas"
+        | "order_system_min_replicas"
+        | "trading_terminal_min_replicas" => "spec.autoscaling.minReplicas",
+        "market_data_max_replicas"
+        | "order_system_max_replicas"
+        | "trading_terminal_max_replicas" => "spec.autoscaling.maxReplicas",
+        "market_data_target_cpu" | "order_system_target_cpu" | "trading_terminal_target_cpu" => {
+            "spec.autoscaling.targetCpuUtilization"
+        }
+        "market_data_ws_port" | "market_data_ws_port_conflict" => "spec.websocket.port",
+        "market_data_ws_connections" => "spec.websocket.maxConnections",
+        "market_data_ws_streams" => "spec.websocket.maxStreamsPerConnection",
+        "market_data_channel"
+        | "market_data_channel_even"
+        | "market_data_channel_interface"
+        | "market_data_channel_ttl"
+        | "market_data_channel_unicast" => "spec.transport.multicast",
+        "market_data_nats_url" | "market_data_nats_group" | "market_data_nats_stream_conflict" => {
+            "spec.transport.nats"
+        }
+        "market_data_stream_base" | "market_data_stream_overlap" => "spec.feedGroups",
+        "market_data_symbol" | "market_data_symbol_duplicate" | "market_data_symbols" => {
+            "spec.symbols"
+        }
+        "market_data_history_keep" => "spec.history.keepDays",
+        "market_data_history_replica" => "spec.history.replica",
+        "market_data_history_vgroups" => "spec.history.vgroups",
+        "market_data_options_url" => "spec.optionsMark.pricerUrl",
+        "market_data_options_underlying" => "spec.optionsMark.underlying",
+        "market_data_options_underlying_id" => "spec.optionsMark.underlyingId",
+        "market_data_options_subject" => "spec.optionsMark.natsSubject",
+        "market_data_options_oi_url" => "spec.optionsMark.oiUrl",
+        "market_data_options_source" => "spec.optionsMark",
+        "order_system_port" | "order_system_port_conflict" => "spec.port",
+        "order_system_ingress" => "spec.ingress",
+        "order_system_shard"
+        | "order_system_shard_name"
+        | "order_system_user_overlap"
+        | "order_system_user_range" => "spec.shards",
+        "order_system_targets"
+        | "order_system_target_duplicate"
+        | "order_system_symbol"
+        | "order_system_ledger_required"
+        | "order_system_deployment" => "spec.targets",
+        "order_system_shared_listen_keys" => "spec.optionsListenKeyBucket",
+        "ledger_service_port" => "spec.apiPort",
+        "ledger_service_instance_prefix" => "spec.instancePrefix",
+        "ledger_service_storage" => "spec.storage",
+        "ledger_service_target" | "ledger_service_no_targets" => "spec.targets",
+        "ledger_service_ingestor_replicas" => "spec.workers.ingestorMaxReplicas",
+        "ledger_service_ingestor_cpu" => "spec.workers.ingestorCpuPercent",
+        "perp_ledger_service_port" => "spec.apiPort",
+        "perp_ledger_service_instance_prefix" => "spec.instancePrefix",
+        "perp_ledger_service_storage" => "spec.storage",
+        "perp_ledger_service_spot_ledger" => "spec.spotLedger",
+        "perp_ledger_service_markets"
+        | "perp_ledger_service_market"
+        | "perp_ledger_service_symbol"
+        | "perp_ledger_service_symbol_id" => "spec.markets",
+        "perp_ledger_service_shard" => "spec.shardId",
+        "perp_ledger_service_mark_prefix"
+        | "perp_ledger_service_mark_sources"
+        | "perp_ledger_service_mark_symbol"
+        | "perp_ledger_service_mark_venues"
+        | "perp_ledger_service_mark_proxy" => "spec.mark",
+        "perp_ledger_service_workers" => "spec.workers",
+        "perp_ledger_service_snapshot_cap" => "spec.snapshot",
+        "trading_terminal_port" | "trading_terminal_port_conflict" => "spec.port",
+        "trading_terminal_ingress" | "trading_terminal_ingress_conflict" => "spec.ingress",
+        "trading_terminal_md_upstream" => "spec.mdUpstream",
+        "trading_terminal_desk_upstream" => "spec.deskUpstream",
+        "port_conflict" | "port_convention" | "port_range" | "raft_port_conflict" => "spec.network",
+        "http_base_port" => "spec.network.httpBasePort",
+        "slot_conflict" | "slot_range" | "packing" => "spec.packing",
+        "dedicated_packing" | "dedicated_symbols" => "spec.class",
+        "storage" => "spec.storage",
+        "supervisor_isolation"
+        | "supervisor_resources"
+        | "cpu_request"
+        | "cpu_limit"
+        | "memory_request"
+        | "memory_limit"
+        | "cpu_quantity"
+        | "memory_quantity" => "spec.defaultProcessResources",
+        "max_events" | "max_inflight_writes" => "spec.quotas.perProcess",
+        "symbol_id" | "symbol_name" | "asset_class" | "asset_code" | "asset_decimals"
+        | "price_decimals" | "price_tick" | "base_lot" | "fee_asset_policy" => "spec",
+        "deployment_shard"
+        | "deployment_symbol"
+        | "deployment_generation"
+        | "deployment_image"
+        | "symbol_deployment" => "spec",
+        "route_symbol" | "route_deployment" | "route_name" | "route_duplicate"
+        | "route_dangling" | "route_previous" => "spec",
+        "generation" => "metadata.generation",
+        "cluster_id" => "spec.clusterId",
+        "a" | "b" | "c" => "spec",
+        _ => {
+            if code.ends_with("_image_tag") || code.ends_with("_image") {
+                "spec.image"
+            } else if code.ends_with("_name") {
+                "metadata.name"
+            } else if code.ends_with("_replicas") {
+                "spec.replicas"
+            } else if code.ends_with("_port") || code.ends_with("_port_conflict") {
+                "spec.port"
+            } else if code.ends_with("_storage") {
+                "spec.storage"
+            } else if code.ends_with("_cell") {
+                "spec.cell"
+            } else {
+                return None;
+            }
+        }
+    };
+    Some(field.to_string())
 }
 
 #[derive(Debug, Clone, Default, Serialize)]
@@ -57,6 +211,7 @@ impl Report {
             code: code.to_string(),
             object: object.to_string(),
             message: message.into(),
+            field: issue_field(code),
         });
     }
 
@@ -66,7 +221,32 @@ impl Report {
             code: code.to_string(),
             object: object.to_string(),
             message: message.into(),
+            field: issue_field(code),
         });
+    }
+
+    /// Keep only issues that did not already exist in `baseline`.
+    ///
+    /// Used by candidate-scoped mutations (for example reserving a new shard)
+    /// so pre-existing unrelated catalog errors do not block an otherwise safe
+    /// change while new errors introduced by the candidate are still reported.
+    pub fn new_issues_since(&self, baseline: &Report) -> Report {
+        fn subtract(current: &[Issue], baseline: &[Issue]) -> Vec<Issue> {
+            let mut remaining: Vec<&Issue> = baseline.iter().collect();
+            let mut out = Vec::new();
+            for issue in current {
+                if let Some(index) = remaining.iter().position(|candidate| *candidate == issue) {
+                    remaining.swap_remove(index);
+                } else {
+                    out.push(issue.clone());
+                }
+            }
+            out
+        }
+        Report {
+            errors: subtract(&self.errors, &baseline.errors),
+            warnings: subtract(&self.warnings, &baseline.warnings),
+        }
     }
 
     /// Keep only issues whose `object` is in `scope`.

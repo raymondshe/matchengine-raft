@@ -65,7 +65,7 @@ spec:
               containerPort: 8099
           readinessProbe:
             httpGet:
-              path: /api/v1/health
+              path: /api/v1/ready
               port: http
             initialDelaySeconds: 3
             periodSeconds: 10

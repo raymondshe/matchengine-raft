@@ -24,6 +24,17 @@ pub struct Metrics {
     rollouts: AtomicU64,
     action_failures: AtomicU64,
     leader: AtomicU64,
+    last_reconcile_at: AtomicU64,
+    last_success_at: AtomicU64,
+    last_failure_at: AtomicU64,
+    last_duration_ms: AtomicU64,
+}
+
+fn now_epoch() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|duration| duration.as_secs())
+        .unwrap_or(0)
 }
 
 impl Metrics {
@@ -41,6 +52,10 @@ impl Metrics {
         elapsed: Duration,
     ) {
         let ms = elapsed.as_millis().min(u64::MAX as u128) as u64;
+        let now = now_epoch();
+        self.last_reconcile_at.store(now, Ordering::Relaxed);
+        self.last_success_at.store(now, Ordering::Relaxed);
+        self.last_duration_ms.store(ms, Ordering::Relaxed);
         self.reconciles.fetch_add(1, Ordering::Relaxed);
         self.duration_ms_sum.fetch_add(ms, Ordering::Relaxed);
         self.duration_ms_max.fetch_max(ms, Ordering::Relaxed);
@@ -54,7 +69,21 @@ impl Metrics {
     }
 
     pub fn observe_failure(&self) {
+        self.last_reconcile_at.store(now_epoch(), Ordering::Relaxed);
+        self.last_failure_at.store(now_epoch(), Ordering::Relaxed);
         self.failures.fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub fn last_reconcile_at(&self) -> u64 {
+        self.last_reconcile_at.load(Ordering::Relaxed)
+    }
+
+    pub fn last_reconcile_success_at(&self) -> u64 {
+        self.last_success_at.load(Ordering::Relaxed)
+    }
+
+    pub fn last_reconcile_duration_ms(&self) -> u64 {
+        self.last_duration_ms.load(Ordering::Relaxed)
     }
 
     pub fn render(&self) -> String {
@@ -131,6 +160,30 @@ impl Metrics {
             self.leader.load(Ordering::Relaxed),
             "1 while this replica holds the operator Lease.",
         );
+        gauge(
+            &mut out,
+            "match_operator_last_reconcile_timestamp_seconds",
+            self.last_reconcile_at.load(Ordering::Relaxed),
+            "Unix timestamp of the last reconcile attempt.",
+        );
+        gauge(
+            &mut out,
+            "match_operator_last_reconcile_success_timestamp_seconds",
+            self.last_success_at.load(Ordering::Relaxed),
+            "Unix timestamp of the last successful reconcile.",
+        );
+        gauge(
+            &mut out,
+            "match_operator_last_reconcile_failure_timestamp_seconds",
+            self.last_failure_at.load(Ordering::Relaxed),
+            "Unix timestamp of the last failed reconcile.",
+        );
+        gauge(
+            &mut out,
+            "match_operator_reconcile_duration_ms_last",
+            self.last_duration_ms.load(Ordering::Relaxed),
+            "Duration of the last successful reconcile in milliseconds.",
+        );
         out
     }
 }
@@ -168,5 +221,12 @@ mod tests {
         assert!(text.contains("match_operator_rollouts_total 1"));
         assert!(text.contains("match_operator_leader 1"));
         assert!(text.contains("# TYPE match_operator_rollouts_total counter"));
+        assert!(text.contains("match_operator_last_reconcile_timestamp_seconds "));
+        assert!(text.contains("match_operator_last_reconcile_success_timestamp_seconds "));
+        assert!(text.contains("match_operator_last_reconcile_failure_timestamp_seconds "));
+        assert!(text.contains("match_operator_reconcile_duration_ms_last 60"));
+        assert!(m.last_reconcile_at() > 0);
+        assert!(m.last_reconcile_success_at() > 0);
+        assert_eq!(m.last_reconcile_duration_ms(), 60);
     }
 }
