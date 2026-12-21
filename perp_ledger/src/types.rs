@@ -1063,12 +1063,12 @@ pub enum PerpCommand {
     },
     /// Apply one cell's side of routed engine events. Each posting carries its
     /// own fee and idempotency key; a cross-cell fill appears once in each cell.
+    /// A non-empty batch advances the cell's durable engine cursor only to its
+    /// last posting; the router follows it with an empty `ApplyPerpPostings`
+    /// carrying the page boundary so later same-page events are not skipped.
     ApplyPerpPostings {
         target: TargetId,
         engine_id: u64,
-        /// Highest engine event routed in this page. Every owning cell advances
-        /// here even when it has no local posting, so the router has one
-        /// page-aligned cursor per target.
         cursor: EventId,
         postings: Vec<PerpPosting>,
     },

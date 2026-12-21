@@ -865,10 +865,13 @@ fn route_page(
     Ok(ops)
 }
 
-/// Returns the cell's commands and how many non-empty postings they carry. A
-/// cell with no local work still gets one empty `ApplyPerpPostings` so its
-/// cursor advances to the page boundary; a cell that already applied a page or
-/// posting command advanced its cursor there.
+/// Returns the cell's commands and how many non-empty postings they carry.
+///
+/// A non-empty `ApplyPerpPostings` advances the durable cursor only to its own
+/// last posting. The final empty `ApplyPerpPostings` advances the cell to the
+/// page boundary after every local op; advancing a non-empty postings batch to
+/// the whole-page cursor would make a later same-cell `ApplyPerpEvents` in the
+/// same batch look out-of-order and skip its fills.
 fn router_commands(
     target: TargetId,
     engine_id: u64,
@@ -877,7 +880,6 @@ fn router_commands(
 ) -> (Vec<PerpCommand>, usize) {
     let mut commands = Vec::with_capacity(ops.len() + 1);
     let mut posted = 0;
-    let had_ops = !ops.is_empty();
     for op in ops {
         match op {
             RouterOp::Events(events) => commands.push(PerpCommand::ApplyPerpEvents {
@@ -887,23 +889,22 @@ fn router_commands(
             }),
             RouterOp::Postings(postings) => {
                 posted += postings.len();
+                let postings_cursor = postings.last().map_or(cursor, |posting| posting.event_id);
                 commands.push(PerpCommand::ApplyPerpPostings {
                     target,
                     engine_id,
-                    cursor,
+                    cursor: postings_cursor,
                     postings,
                 });
             }
         }
     }
-    if !had_ops {
-        commands.push(PerpCommand::ApplyPerpPostings {
-            target,
-            engine_id,
-            cursor,
-            postings: Vec::new(),
-        });
-    }
+    commands.push(PerpCommand::ApplyPerpPostings {
+        target,
+        engine_id,
+        cursor,
+        postings: Vec::new(),
+    });
     (commands, posted)
 }
 
@@ -1531,7 +1532,12 @@ mod tests {
         assert!(is_transport_status(&Status::unavailable("transport")));
     }
 
+    use crate::state::PerpState;
+    use crate::types::FundingNotional;
+    use crate::types::InstrumentSpec;
+    use crate::types::MarginTier;
     use crate::types::OrderSide as PerpSide;
+    use crate::types::OrderState;
 
     fn event(
         kind: PerpEventKind,
@@ -1903,5 +1909,283 @@ mod tests {
             }
             other => panic!("expected lifecycle posting, got {other:?}"),
         }
+    }
+
+    fn router_test_state(orders: &[(u128, u64, PerpSide, u64, u64, u64)]) -> PerpState {
+        let mut state = PerpState::default();
+        let spec = InstrumentSpec {
+            instrument_id: 1,
+            target: 1,
+            symbol_id: 1,
+            base_asset: 1,
+            quote_asset: 2,
+            settlement_asset: 2,
+            price_tick: matchengine_raft::order_book::Fixed::from_units(1),
+            qty_step: matchengine_raft::order_book::Fixed::from_units(1),
+            max_leverage: 20,
+            margin_tiers: vec![MarginTier {
+                max_notional: matchengine_raft::order_book::Fixed::from_units(1_000_000),
+                max_leverage: 20,
+                maintenance_margin_rate: matchengine_raft::order_book::Fixed::from_units(1)
+                    / matchengine_raft::order_book::Fixed::from_units(100),
+            }],
+            funding_interval_ms: 8 * 60 * 60 * 1000,
+            funding_notional: FundingNotional::Mark,
+            funding_rate_cap: matchengine_raft::order_book::Fixed::from_units(1)
+                / matchengine_raft::order_book::Fixed::from_units(100),
+            interest_rate: matchengine_raft::order_book::Fixed::ZERO,
+            liquidation_fee_rate: matchengine_raft::order_book::Fixed::ZERO,
+            maker_fee_rate: matchengine_raft::order_book::Fixed::ZERO,
+            taker_fee_rate: matchengine_raft::order_book::Fixed::ZERO,
+            max_position: matchengine_raft::order_book::Fixed::from_units(1_000),
+            max_order: matchengine_raft::order_book::Fixed::from_units(1_000),
+            price_band_bps: 500,
+            insurance_pool: 1,
+            max_mark_age_ms: 5_000,
+            max_mark_deviation_bps: 500,
+        };
+        assert!(
+            state
+                .apply(&PerpCommand::ConfigureInstrument { spec })
+                .is_ok()
+        );
+        for (index, user) in [7u64, 8u64].into_iter().enumerate() {
+            assert!(
+                state
+                    .apply(&PerpCommand::CreditCollateral {
+                        transfer_id: index as u128 + 1,
+                        user,
+                        asset: 2,
+                        amount: matchengine_raft::order_book::Fixed::from_units(100_000),
+                    })
+                    .is_ok()
+            );
+        }
+        for (order_id, user, side, price, volume, sequence) in orders {
+            let price = matchengine_raft::order_book::Fixed::from_units(i128::from(*price));
+            let volume = matchengine_raft::order_book::Fixed::from_units(i128::from(*volume));
+            let mut engine_order = matchengine_raft::order_book::Order::new(
+                match side {
+                    PerpSide::Buy => OrderSide::Buy,
+                    PerpSide::Sell => OrderSide::Sell,
+                },
+                price,
+                volume,
+                0,
+            );
+            engine_order.symbol_id = 1;
+            let notional = price * volume;
+            let hold_amount = notional / matchengine_raft::order_book::Fixed::from_units(10);
+            let response = state.apply(&PerpCommand::PlacePerpIntent {
+                order_id: *order_id,
+                client_key: *order_id,
+                user: *user,
+                instrument: 1,
+                side: *side,
+                price,
+                volume,
+                leverage: 10,
+                reduce_only: false,
+                hold_id: *order_id + 1_000,
+                hold_amount,
+                engine_order,
+            });
+            assert!(response.is_ok(), "{response:?}");
+            let response = state.apply(&PerpCommand::BindPerpOrder {
+                order_id: *order_id,
+                engine_id: 1,
+                engine_sequence: *sequence,
+                cell: 0,
+            });
+            assert!(response.is_ok(), "{response:?}");
+        }
+        state
+    }
+
+    fn apply_router_commands(state: &mut PerpState, commands: Vec<PerpCommand>) {
+        for command in commands {
+            let response = state.apply(&command);
+            assert!(response.is_ok(), "{response:?}");
+        }
+    }
+
+    fn assert_router_command_cursors(commands: &[PerpCommand], expected: &[EventId]) {
+        assert_eq!(commands.len(), expected.len(), "{commands:?}");
+        for (command, expected) in commands.iter().zip(expected) {
+            match command {
+                PerpCommand::ApplyPerpPostings { cursor, .. } => assert_eq!(cursor, expected),
+                PerpCommand::ApplyPerpEvents { events, .. } => {
+                    assert_eq!(events.last().map(|event| event.event_id), Some(*expected));
+                }
+                other => panic!("unexpected router command: {other:?}"),
+            }
+        }
+    }
+
+    #[test]
+    fn same_cell_rested_then_fill_does_not_skip_the_fill() {
+        let mut state = router_test_state(&[
+            (10, 7, PerpSide::Buy, 100, 1, 1),
+            (20, 8, PerpSide::Sell, 100, 1, 2),
+        ]);
+        let bindings = HashMap::from([(1, binding(1, 10)), (2, binding(2, 10))]);
+        let mut rested = event(PerpEventKind::Rested, 1, None, PerpSide::Buy, 0, 0);
+        rested.event_id = EventId {
+            log_index: 10,
+            ordinal: 0,
+        };
+        let mut fill = event(PerpEventKind::Fill, 2, Some(1), PerpSide::Sell, 0, 0);
+        fill.event_id = EventId {
+            log_index: 10,
+            ordinal: 1,
+        };
+        let ops = route_test(&[rested, fill], &bindings).unwrap();
+        let (commands, posted) = router_commands(
+            1,
+            1,
+            fill.event_id,
+            ops.get(&10).cloned().unwrap_or_default(),
+        );
+        assert_eq!(posted, 1);
+        assert_router_command_cursors(&commands, &[rested.event_id, fill.event_id, fill.event_id]);
+        apply_router_commands(&mut state, commands);
+        assert!(state.posting_applied(1, 10, 0));
+        assert!(state.posting_applied(1, 10, 1));
+        assert_eq!(state.order(10).unwrap().state, OrderState::Filled);
+        assert_eq!(state.order(20).unwrap().state, OrderState::Filled);
+        assert_eq!(state.engine_cursor(1, 1), Some(fill.event_id));
+    }
+
+    #[test]
+    fn same_cell_amend_then_fill_does_not_skip_the_fill() {
+        let mut state = router_test_state(&[
+            (10, 7, PerpSide::Buy, 100, 2, 1),
+            (20, 8, PerpSide::Sell, 100, 1, 3),
+        ]);
+        assert!(
+            state
+                .apply(&PerpCommand::AmendPerpIntent {
+                    order_id: 10,
+                    new_price: matchengine_raft::order_book::Fixed::from_units(100),
+                    new_volume: matchengine_raft::order_book::Fixed::from_units(1),
+                    new_hold_amount: matchengine_raft::order_book::Fixed::from_units(10),
+                })
+                .is_ok()
+        );
+        assert!(
+            state
+                .apply(&PerpCommand::AckAmendDispatch { order_id: 10 })
+                .is_ok()
+        );
+        let bindings = HashMap::from([(1, binding(1, 10)), (3, binding(3, 10))]);
+        let mut amended = event(PerpEventKind::Amended, 2, None, PerpSide::Buy, 0, 0);
+        amended.previous_sequence = Some(1);
+        amended.event_id = EventId {
+            log_index: 11,
+            ordinal: 0,
+        };
+        let mut fill = event(PerpEventKind::Fill, 3, Some(2), PerpSide::Sell, 0, 0);
+        fill.event_id = EventId {
+            log_index: 11,
+            ordinal: 1,
+        };
+        let ops = route_test(&[amended, fill], &bindings).unwrap();
+        let (commands, posted) = router_commands(
+            1,
+            1,
+            fill.event_id,
+            ops.get(&10).cloned().unwrap_or_default(),
+        );
+        assert_eq!(posted, 1);
+        assert_router_command_cursors(&commands, &[amended.event_id, fill.event_id, fill.event_id]);
+        apply_router_commands(&mut state, commands);
+        assert!(state.posting_applied(1, 11, 0));
+        assert!(state.posting_applied(1, 11, 1));
+        let order = state.order(10).unwrap();
+        assert_eq!(
+            order.volume,
+            matchengine_raft::order_book::Fixed::from_units(1)
+        );
+        assert_eq!(order.state, OrderState::Filled);
+        assert_eq!(state.order(20).unwrap().state, OrderState::Filled);
+        assert_eq!(state.engine_cursor(1, 1), Some(fill.event_id));
+    }
+
+    #[test]
+    fn cross_cell_page_with_same_cell_fills_in_both_orders_keeps_every_fill() {
+        let mut cell10 = router_test_state(&[
+            (10, 7, PerpSide::Buy, 100, 1, 1),
+            (30, 7, PerpSide::Buy, 100, 1, 3),
+            (40, 8, PerpSide::Sell, 100, 1, 4),
+            (60, 8, PerpSide::Sell, 100, 1, 6),
+        ]);
+        let mut cell20 = router_test_state(&[
+            (20, 8, PerpSide::Sell, 100, 1, 2),
+            (50, 7, PerpSide::Buy, 100, 1, 5),
+        ]);
+        let bindings = HashMap::from([
+            (1, binding(1, 10)),
+            (2, binding(2, 20)),
+            (3, binding(3, 10)),
+            (4, binding(4, 10)),
+            (5, binding(5, 20)),
+            (6, binding(6, 10)),
+        ]);
+        let mut first = event(PerpEventKind::Fill, 1, Some(2), PerpSide::Buy, 0, 0);
+        first.event_id = EventId {
+            log_index: 20,
+            ordinal: 0,
+        };
+        let mut middle = event(PerpEventKind::Fill, 3, Some(4), PerpSide::Buy, 0, 0);
+        middle.event_id = EventId {
+            log_index: 20,
+            ordinal: 1,
+        };
+        let mut last = event(PerpEventKind::Fill, 5, Some(6), PerpSide::Buy, 0, 0);
+        last.event_id = EventId {
+            log_index: 20,
+            ordinal: 2,
+        };
+        let ops = route_test(&[first, middle, last], &bindings).unwrap();
+        let (cell10_commands, cell10_posted) = router_commands(
+            1,
+            1,
+            last.event_id,
+            ops.get(&10).cloned().unwrap_or_default(),
+        );
+        assert_eq!(cell10_posted, 2);
+        assert_router_command_cursors(
+            &cell10_commands,
+            &[
+                first.event_id,
+                middle.event_id,
+                last.event_id,
+                last.event_id,
+            ],
+        );
+        apply_router_commands(&mut cell10, cell10_commands);
+        for (log_index, ordinal) in [(20, 0), (20, 1), (20, 2)] {
+            assert!(cell10.posting_applied(1, log_index, ordinal));
+        }
+        for order_id in [10, 30, 40, 60] {
+            assert_eq!(cell10.order(order_id).unwrap().state, OrderState::Filled);
+        }
+        assert_eq!(cell10.engine_cursor(1, 1), Some(last.event_id));
+
+        let (cell20_commands, cell20_posted) = router_commands(
+            1,
+            1,
+            last.event_id,
+            ops.get(&20).cloned().unwrap_or_default(),
+        );
+        assert_eq!(cell20_posted, 2);
+        assert_router_command_cursors(&cell20_commands, &[last.event_id, last.event_id]);
+        apply_router_commands(&mut cell20, cell20_commands);
+        assert!(cell20.posting_applied(1, 20, 0));
+        assert!(cell20.posting_applied(1, 20, 2));
+        for order_id in [20, 50] {
+            assert_eq!(cell20.order(order_id).unwrap().state, OrderState::Filled);
+        }
+        assert_eq!(cell20.engine_cursor(1, 1), Some(last.event_id));
     }
 }

@@ -2700,4 +2700,86 @@ mod tests {
         owned.store(true, Ordering::Release);
         assert!(sink.submit(command).await.is_ok());
     }
+
+    #[tokio::test]
+    async fn spot_router_tracks_two_amends_in_one_page_before_a_fill() {
+        let source = FakeSource {
+            page: page(Vec::new()),
+            last_after: None,
+        };
+        let ledger = LedgerClient::connect_lazy_uri("http://127.0.0.1:1").unwrap();
+        let mut router = SpotRouter::new(
+            source,
+            vec![SpotRouterCell { cell: 1, ledger }],
+            1,
+            7,
+            100,
+            Duration::from_millis(10),
+        )
+        .unwrap();
+        // Only the original order and the resting counterparty are bound
+        // before the page; the two amended sequences become visible locally.
+        router.bindings.insert(1174600, 1);
+        router.bindings.insert(200, 1);
+        let amended =
+            |event_id: EventId, order_sequence: u64, previous_sequence: u64| EngineEvent {
+                event_id,
+                kind: EngineEventKind::Amended,
+                order_sequence,
+                counterparty_sequence: None,
+                previous_sequence: Some(previous_sequence),
+                side: OrderSide::Sell,
+                price: Fixed::from_units(1),
+                volume: Fixed::from_units(1),
+                notional: Fixed::ZERO,
+                taker_fee: Fixed::ZERO,
+                taker_fee_leg: FeeLeg::Quote,
+                maker_fee: Fixed::ZERO,
+                maker_fee_leg: FeeLeg::Quote,
+            };
+        let events = vec![
+            amended(event_id(1174445, 0), 1174618, 1174600),
+            amended(event_id(1174445, 1), 1174650, 1174618),
+            EngineEvent {
+                event_id: event_id(1174445, 2),
+                kind: EngineEventKind::Fill,
+                order_sequence: 1174650,
+                counterparty_sequence: Some(200),
+                previous_sequence: None,
+                side: OrderSide::Sell,
+                price: Fixed::from_units(1),
+                volume: Fixed::from_units(1),
+                notional: Fixed::from_units(1),
+                taker_fee: Fixed::ZERO,
+                taker_fee_leg: FeeLeg::Quote,
+                maker_fee: Fixed::ZERO,
+                maker_fee_leg: FeeLeg::Quote,
+            },
+        ];
+        let (ops, cross_cell) = router.route_page(&events).await.unwrap();
+        assert_eq!(cross_cell, 0);
+        let cell_ops = &ops[&1];
+        assert_eq!(cell_ops.len(), 2, "{cell_ops:?}");
+        match &cell_ops[0] {
+            SpotRouterOp::Postings(postings) => {
+                assert_eq!(postings.len(), 2);
+                assert_eq!(postings[0].order_sequence, 1174618);
+                assert_eq!(postings[0].previous_sequence, Some(1174600));
+                assert_eq!(postings[1].order_sequence, 1174650);
+                assert_eq!(postings[1].previous_sequence, Some(1174618));
+            }
+            other => panic!("expected amend postings, got {other:?}"),
+        }
+        match &cell_ops[1] {
+            SpotRouterOp::Events(events) => {
+                assert_eq!(events.len(), 1);
+                assert_eq!(events[0].kind, EngineEventKind::Fill);
+                assert_eq!(events[0].order_sequence, 1174650);
+                assert_eq!(events[0].counterparty_sequence, Some(200));
+            }
+            other => panic!("expected same-shard fill event, got {other:?}"),
+        }
+        assert_eq!(router.bindings.get(&1174618), Some(&1));
+        assert_eq!(router.bindings.get(&1174650), Some(&1));
+    }
 }

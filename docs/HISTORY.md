@@ -2,6 +2,34 @@
 
 Completed work record moved out of [`TODO.md`](../TODO.md). Newest first; `git log -- TODO.md` preserves the full inline record from earlier revisions.
 
+- **2026-12-21 — Router skipped-event fixes and close-only operator reporting.**
+  - **Perp router cursor ordering:** `perp_ledger/src/ingest.rs::router_commands` now advances each
+    non-empty `ApplyPerpPostings` only to its last posting's event id and sends a final empty
+    `ApplyPerpPostings` at the page boundary. A same-cell `ApplyPerpEvents` later in the same batch
+    can no longer see its fill as out-of-order and silently skip it (the skipped fill left a stale
+    reduce-only order holding margin and caused repeated `400 invalid_order`). Regression tests
+    cover same-cell `[Rested, Fill]`, `[Amended, Fill]`, and cross-cell postings with same-cell
+    fills in both orders.
+  - **Spot router regression:** added a test for two same-page amends
+    (`1174600 -> 1174618 -> 1174650`) followed by a fill, confirming the per-page amended-sequence
+    override keeps the fill routed without moving the target close-only.
+  - **Operator visibility:** `LedgerService.status` now reads `ledger_targets_close_only`; a
+    non-zero count degrades the service and adds a `TargetsOpen=False`/`CloseOnlyTargets` condition
+    with the explicit `ledger-cli open-target`/console reopen hint so a latched target is not left
+    silently down after a router rollout.
+  - **Live state checked and rolled out:** `quick-spot-ledger-0` reported
+    `ledger_targets_close_only 0`, and the previously stuck perp order
+    `7721601332192684802058` is `Cancelled` with `cancel=Done`. Built
+    `matchengine-perp-ledger:0.0.41-routerfix` and
+    `matchengine-k8s-control-plane:0.0.41-closeonly`; rolled `quick-perp-router`,
+    `quickstart-operator` and `quickstart-manager`; all pods ready, operator
+    reconciled with `action_failures=0`, both `LedgerService`s report
+    `TargetsOpen=True (0 targets close-only)`, validation has 0 errors, and the
+    terminal/console/BFF/options-chain endpoints return 200.
+  - **Checks:** `ledger`, `perp_ledger` and `k8s_control_plane` fmt, clippy and full tests pass,
+    including Rust 1.89 checks; `scripts/check-docs.py`, `scripts/check-pins.py` and
+    `git diff --check` pass.
+
 - **2026-12-21 — #62f worker reconnect and ledger-roll resilience (complete).**
   - **Shared gRPC endpoint profile:** added `matchengine-ledger-kit::grpc_client::GrpcClientProfile`
     (5 s request timeout, 2 s connect timeout, HTTP/2 keepalive every 5 s with a 3 s timeout while

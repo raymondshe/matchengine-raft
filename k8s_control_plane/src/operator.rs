@@ -5629,6 +5629,8 @@ struct LedgerObservation {
     leader_id: Option<u64>,
     term: Option<u64>,
     seq: Option<u64>,
+    /// Replicated count of targets latched close-only (`ledger_targets_close_only`).
+    close_only_targets: Option<u64>,
     error: Option<String>,
 }
 
@@ -5720,6 +5722,14 @@ async fn observe_ledger_services(
                     observation.term = ledger_metric_u64(&text, "ledger_raft_term");
                     observation.leader_id = ledger_metric_u64(&text, "ledger_raft_leader_id");
                     observation.seq = ledger_metric_u64(&text, "ledger_seq");
+                    if let Some(close_only) = ledger_metric_u64(&text, "ledger_targets_close_only")
+                    {
+                        observation.close_only_targets = Some(
+                            observation
+                                .close_only_targets
+                                .map_or(close_only, |previous| previous.max(close_only)),
+                        );
+                    }
                     if ledger_metric_is_leader(&text) {
                         observation.leader_pod = pod.metadata.name.clone();
                     }
@@ -5745,13 +5755,15 @@ fn ledger_service_status(
     let replicas = observation.replicas;
     let ready = observation.ready_replicas.min(replicas);
     let missing = observation.pods.is_empty();
+    let close_only_targets = observation.close_only_targets;
+    let close_only_latched = close_only_targets.is_some_and(|count| count > 0);
     let phase = if failed {
         Phase::Failed
     } else if service.spec.paused {
         Phase::Disabled
     } else if missing || replicas == 0 {
         Phase::Pending
-    } else if observation.error.is_some() {
+    } else if observation.error.is_some() || close_only_latched {
         Phase::Degraded
     } else if ready == replicas {
         Phase::Ready
@@ -5765,35 +5777,57 @@ fn ledger_service_status(
         .as_deref()
         .map(|pod| format!("leader {pod}"))
         .unwrap_or_else(|| "no leader reported".to_string());
+    let available_reason = if phase == Phase::Ready {
+        None
+    } else if close_only_latched && ready == replicas {
+        Some("CloseOnlyTargets".to_string())
+    } else {
+        Some("VotersNotReady".to_string())
+    };
+    let mut conditions = vec![
+        Condition {
+            kind: "Available".to_string(),
+            status: if phase == Phase::Ready {
+                "True"
+            } else {
+                "False"
+            }
+            .to_string(),
+            reason: available_reason,
+            message: Some(format!("{ready}/{replicas} voters ready")),
+        },
+        Condition {
+            kind: "LeaderElected".to_string(),
+            status: if observation.leader_pod.is_some() {
+                "True"
+            } else {
+                "False"
+            }
+            .to_string(),
+            reason: observation
+                .leader_pod
+                .is_none()
+                .then(|| "NoLeader".to_string()),
+            message: Some(leader.clone()),
+        },
+    ];
+    if let Some(count) = close_only_targets {
+        conditions.push(Condition {
+            kind: "TargetsOpen".to_string(),
+            status: if count == 0 { "True" } else { "False" }.to_string(),
+            reason: (count > 0).then(|| "CloseOnlyTargets".to_string()),
+            message: Some(if count == 0 {
+                "0 targets close-only".to_string()
+            } else {
+                format!(
+                    "{count} target(s) latched close-only; inspect router logs and reopen explicitly with ledger-cli open-target or the console"
+                )
+            }),
+        });
+    }
     LedgerServiceStatus {
         phase,
-        conditions: vec![
-            Condition {
-                kind: "Available".to_string(),
-                status: if phase == Phase::Ready {
-                    "True"
-                } else {
-                    "False"
-                }
-                .to_string(),
-                reason: (phase != Phase::Ready).then(|| "VotersNotReady".to_string()),
-                message: Some(format!("{ready}/{replicas} voters ready")),
-            },
-            Condition {
-                kind: "LeaderElected".to_string(),
-                status: if observation.leader_pod.is_some() {
-                    "True"
-                } else {
-                    "False"
-                }
-                .to_string(),
-                reason: observation
-                    .leader_pod
-                    .is_none()
-                    .then(|| "NoLeader".to_string()),
-                message: Some(leader.clone()),
-            },
-        ],
+        conditions,
         replicas,
         ready_replicas: ready,
         leader_pod: observation.leader_pod.clone(),
@@ -5806,6 +5840,10 @@ fn ledger_service_status(
             error.clone()
         } else if service.spec.paused {
             "paused by spec".to_string()
+        } else if let Some(count) = close_only_targets.filter(|count| *count > 0) {
+            format!(
+                "{ready}/{replicas} voters ready; {leader}; {count} target(s) latched close-only"
+            )
         } else {
             format!("{ready}/{replicas} voters ready; {leader}")
         },
@@ -10550,6 +10588,7 @@ mod tests {
             leader_id: Some(0),
             term: Some(4),
             seq: Some(90),
+            close_only_targets: None,
             error: None,
         };
         let status = ledger_service_status(&service, &observation, false);
@@ -10560,6 +10599,34 @@ mod tests {
         observation.ready_replicas = 3;
         let status = ledger_service_status(&service, &observation, false);
         assert_eq!(status.phase, Phase::Ready);
+
+        observation.close_only_targets = Some(1);
+        let status = ledger_service_status(&service, &observation, false);
+        assert_eq!(status.phase, Phase::Degraded);
+        assert!(status.message.contains("latched close-only"));
+        let targets = status
+            .conditions
+            .iter()
+            .find(|condition| condition.kind == "TargetsOpen")
+            .expect("close-only target condition");
+        assert_eq!(targets.status, "False");
+        assert_eq!(targets.reason.as_deref(), Some("CloseOnlyTargets"));
+        assert!(
+            targets
+                .message
+                .as_deref()
+                .is_some_and(|message| message.contains("ledger-cli open-target"))
+        );
+
+        observation.close_only_targets = Some(0);
+        let status = ledger_service_status(&service, &observation, false);
+        assert_eq!(status.phase, Phase::Ready);
+        let targets = status
+            .conditions
+            .iter()
+            .find(|condition| condition.kind == "TargetsOpen")
+            .expect("target condition");
+        assert_eq!(targets.status, "True");
 
         let mut paused = service.clone();
         paused.spec.paused = true;
