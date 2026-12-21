@@ -15,6 +15,7 @@
 
 [![CI](https://github.com/raymondshe/matchengine-raft/actions/workflows/ci.yml/badge.svg)](https://github.com/raymondshe/matchengine-raft/actions/workflows/ci.yml)
 [![Rust](https://img.shields.io/badge/rust-%E2%89%A5%201.89-orange.svg)](https://www.rust-lang.org)
+[![Cloud native](https://img.shields.io/badge/cloud--native-Kubernetes%20%2B%20CRDs-blue.svg)](#cloud-native-by-design)
 [![License: MIT](https://img.shields.io/badge/license-MIT-green.svg)](./LICENSE)
 [![Snapshot v11](https://img.shields.io/badge/snapshot-v11-blue.svg)](./docs)
 [![Market-data wire v7](https://img.shields.io/badge/marketdata%20wire-v7-blue.svg)](./docs/MARKET_DATA_PLAN.md)
@@ -28,23 +29,29 @@ European options.**
 
 <sub>[中文 README](./README_CN.md)</sub>
 
-Matchengine Raft is a complete exchange stack you can run on a laptop or on Kubernetes. Each
-product has its own Raft ledger, order lifecycle and risk model, while all three share the same
-matching engine, market-data plane, order-entry BFF, React trading terminal and control plane.
+Matchengine Raft is a **cloud-native exchange stack**: every service is designed to run on
+Kubernetes, and the same production-shaped stack runs on a laptop through OrbStack. Each product
+has its own Raft ledger, order lifecycle and risk model, while all three share the same matching
+engine, market-data plane, order-entry BFF, React trading terminal and control plane.
 
 **Status:** Spot, Perpetual V1 and Options V1 are implemented end to end and exercised in the
 OrbStack lab. Production-hardening items are tracked in [`TODO.md`](./TODO.md).
 
-**This page:** 📈 [Options](#options-service) · ♾️ [Perpetual](#perpetual-service) ·
-💱 [Spot](#spot-service) · 🧱 [Shared platform](#shared-foundation-for-all-services) ·
-🏗️ [Architecture](#architecture) · 🚀 [Quick start](#quick-start) ·
-📊 [Performance](#performance) · 📚 [Documentation](#documentation-and-testing).
+**This page:** ☁️ [Cloud-native](#cloud-native-by-design) · 📈 [Options](#options-service) ·
+♾️ [Perpetual](#perpetual-service) · 💱 [Spot](#spot-service) ·
+🧱 [Shared platform](#shared-foundation-for-all-services) · 🏗️ [Architecture](#architecture) ·
+🚀 [Quick start](#quick-start) · 📊 [Performance](#performance) ·
+📚 [Documentation](#documentation-and-testing).
 
 ## ✨ Why Matchengine Raft
 
 - **One core, three products.** A deterministic price-time engine powers spot, perpetual and
   options markets. Product-specific ledgers and risk models stay isolated behind replicated
   outbox pipelines, so one market's traffic or snapshots never touch another's balances.
+- **Cloud-native by design.** Kubernetes is the control plane, not an afterthought: the
+  `matching.io/v1` CRDs hold desired state in the API server, a Lease-elected operator reconciles
+  workloads with quorum/release/capacity gates, and stateless BFF, terminal, market-data and worker
+  replicas scale independently of the replicated Raft voters.
 - **Exact at exchange scale.** Every price, quantity, fee and PnL uses 18-decimal fixed point from
   API input through matching, events and snapshots—no `f64` in the matching path.
 - **Ledger-first, crash-safe order flow.** The BFF commits a durable reservation and returns `202`;
@@ -59,6 +66,32 @@ OrbStack lab. Production-hardening items are tracked in [`TODO.md`](./TODO.md).
 - **Observable by construction.** Inspect logs, dump snapshots, reproduce fills, watch the book in
   embedded consoles, scrape `/metrics`, and monitor the platform with the provided Grafana and
   alerting stack.
+
+<a name="cloud-native-by-design"></a>
+## ☁️ Cloud-native by design
+
+Matchengine Raft is built as a Kubernetes-native platform, not a set of processes wrapped in a
+container. The control plane, lifecycle and operations are declarative and cloud-native:
+
+- **Desired state in the Kubernetes API server.** The `matching.io/v1` CRDs describe engines,
+  ledgers, options catalogs, market data, order systems and terminals. A Lease-elected operator
+  renders workloads, PDBs, NetworkPolicies, ConfigMaps and Ingresses, bootstraps Raft, applies
+  symbol configuration and writes only the `LiveContract` read-model changes that actually moved.
+  Nothing writes to etcd directly.
+- **Safe, gated rolling operations.** The operator rolls one pod at a time behind readiness,
+  quorum, release and capacity gates, retains expired PVCs for a bounded window, and supports
+  cross-shard cutover/rollback. Per-target Lease/HPA controls, PDBs, graceful drain, signed
+  backup/drill bundles and service state digests are part of the platform contract.
+- **Stateless edges, replicated state.** The order BFF, trading terminal, market-data service and
+  worker supervisors are stateless or leader-elected replicas that scale horizontally; the
+  matching engines and spot/perp/options ledgers keep the replicated state in Raft voters with
+  segmented WALs and atomic snapshots. Workers discover leadership through replicated leases
+  instead of pod-local locks.
+- **One shape from laptop to production.** The OrbStack quickstart runs the same CRDs, operator,
+  ingress front door, market-data history store, BFF and terminal on loopback ports 8080/8099/18081
+  with no port-forward shell; kustomize overlays and digest-pinned images carry the same topology
+  into production clusters. Metrics, `/health`/`/ready` probes, embedded ledger consoles, Grafana
+  dashboards and structured logs make the platform observable by default.
 
 <a name="three-services-one-platform"></a>
 ## 🌐 Three services, one platform
@@ -114,6 +147,21 @@ options ledger's copy-on-write snapshots, indexed reads and history pages are va
 100k/1M positions in the [acceptance table](./docs/options/OPTIONS_LEDGER_ACCEPTANCE.md).
 Combos/RFQ, American exercise, physical delivery and portfolio margin are deliberately later
 phases.
+
+### 🔭 Expiry and settlement outlook
+
+V1 already runs the full expiry lifecycle as deterministic, restart-safe ledger operations:
+cutoff/close-only → expiry halt and working-order cancellation → source-quorum settlement price
+with published evidence → ITM auto-exercise → exact cash postings, fees and insurance/shortfall
+waterfall → immutable settlement record, delisting and retention cleanup. Daily dates materialize
+and retire through the same operator and supervisor shard. The forecast below is directional and
+is tracked as a planning slate in [`TODO.md`](./TODO.md) (not a release commitment):
+
+| Horizon | Focus | Direction |
+|---|---|---|
+| **Now — V1 baseline** | Single-leg European cash settlement | Daily expiry rotation, close-only/expiry halt, source-quorum settlement, auto-exercise, zero-sum cash postings, insurance/shortfall waterfall, settlement evidence and tombstone retention |
+| **Next — P2 forecast** | Settlement transparency and operator tooling | Publish and monitor settlement-index sources/quorum/fallback, add missing-source/dispute/recovery drills and alerts, expiry/settlement notifications and terminal previews (expected intrinsic, exercise/settlement history), cash-secured put policy, large-chain expiry/settlement soak and options-ledger user-range sharding |
+| **Later — P3 forecast** | Product depth | Multi-leg/combo exercise and settlement netting with RFQ/block/combo execution, American exercise or physical delivery if product demand requires it, options on futures/perpetuals and multi-underlying chains, portfolio/SPAN cross-product margin and on-chain mechanics |
 
 <p align="center"><strong>📈 Options architecture</strong></p>
 

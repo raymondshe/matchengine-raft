@@ -15,6 +15,7 @@
 
 [![CI](https://github.com/raymondshe/matchengine-raft/actions/workflows/ci.yml/badge.svg)](https://github.com/raymondshe/matchengine-raft/actions/workflows/ci.yml)
 [![Rust](https://img.shields.io/badge/rust-%E2%89%A5%201.89-orange.svg)](https://www.rust-lang.org)
+[![云原生](https://img.shields.io/badge/%E4%BA%91%E5%8E%9F%E7%94%9F-Kubernetes%20%2B%20CRD-blue.svg)](#云原生设计)
 [![License: MIT](https://img.shields.io/badge/license-MIT-green.svg)](./LICENSE)
 [![快照 v11](https://img.shields.io/badge/%E5%BF%AB%E7%85%A7-v11-blue.svg)](./docs)
 [![行情线格式 v7](https://img.shields.io/badge/%E8%A1%8C%E6%83%85%20wire-v7-blue.svg)](./docs/MARKET_DATA_PLAN.md)
@@ -27,21 +28,26 @@
 
 <sub>[English README](./README.md)</sub>
 
-Matchengine Raft 是一套可在笔记本或 Kubernetes 上运行的完整交易所技术栈。三套产品各自拥有
-独立的 Raft 账本、订单生命周期和风险模型，同时共用同一套撮合引擎、行情链路、下单 BFF、
-React 交易终端和控制平面。
+Matchengine Raft 是一套**云原生（cloud-native）交易所技术栈**：所有服务按 Kubernetes 原生方式
+设计，同一套接近生产形态的栈既能在 OrbStack 笔记本上运行，也能部署到生产 Kubernetes 集群。三套
+产品各自拥有独立的 Raft 账本、订单生命周期和风险模型，同时共用同一套撮合引擎、行情链路、
+下单 BFF、React 交易终端和控制平面。
 
 **状态：** 现货、永续 V1 和期权 V1 已端到端实现，并在 OrbStack 实验室验证。生产加固事项见
 [`TODO.md`](./TODO.md)。
 
-**本页导航：** 📈 [期权](#期权服务) · ♾️ [永续](#永续服务) · 💱 [现货](#现货服务) ·
+**本页导航：** ☁️ [云原生设计](#云原生设计) · 📈 [期权](#期权服务) ·
+♾️ [永续](#永续服务) · 💱 [现货](#现货服务) ·
 🧱 [共享平台](#所有服务共用的基础) · 🏗️ [架构](#架构) · 🚀 [快速开始](#快速开始) ·
-📊 [性能](#性能) · 📚 [文档](#文档与测试)。
+📊 [性能](#性能) · 📚 [文档与测试](#文档与测试)。
 
 ## ✨ 为什么选择 Matchengine Raft
 
 - **一套核心，三套产品。** 确定性价格-时间撮合引擎同时服务现货、永续和期权市场；各产品独立的
   账本与风险模型通过复制 outbox 流水线隔离，一个市场的流量或快照不会触碰另一个市场的余额。
+- **云原生设计。** Kubernetes 是控制平面，而不是事后包装：`matching.io/v1` CRD 在 API server
+  中保存期望状态，Lease 选举的 operator 在 quorum/release/capacity 门禁下协调 workload，无状态的
+  BFF、终端、行情和 worker 副本与 Raft 投票者各自独立扩缩容。
 - **交易所级精确记账。** 价格、数量、手续费和 PnL 从 API 输入到撮合、事件和快照都使用 18 位
   定点数，撮合路径没有 `f64`。
 - **Ledger-first、崩溃安全的订单流。** BFF 提交持久预留后返回 `202`；复制 lease 选出唯一
@@ -52,6 +58,27 @@ React 交易终端和控制平面。
   QQQ/USD 期权链，以及行情、交易终端、历史存储和 Kubernetes 控制平面。
 - **天然可观测。** 可查看日志、导出快照、复现成交、在内嵌控制台实时观察订单簿、抓取
   `/metrics`，并使用提供的 Grafana 与告警栈监控整个平台。
+
+<a name="云原生设计"></a>
+## ☁️ 云原生设计
+
+Matchengine Raft 按 Kubernetes 原生平台构建，而不是把一组进程简单塞进容器。控制平面、生命周期
+和运维都是声明式、云原生的：
+
+- **期望状态保存在 Kubernetes API server。** `matching.io/v1` CRD 描述引擎、账本、期权目录、
+  行情、下单系统和终端。Lease 选举的 operator 渲染 workload、PDB、NetworkPolicy、ConfigMap 和
+  Ingress，引导 Raft、应用 symbol 配置，并且只在 `LiveContract` 只读模型真正变化时写入；没有任何
+  组件直接写 etcd。
+- **带门禁的安全滚动运维。** operator 在 readiness、quorum、release 和 capacity 门禁后逐 Pod
+  滚动，在有限窗口内保留过期 PVC，并支持跨 shard cutover/rollback。按 target 的 Lease/HPA 控制、
+  PDB、优雅 drain、签名备份/演练 bundle 和服务状态 digest 都是平台契约的一部分。
+- **无状态边缘，复制状态。** 下单 BFF、交易终端、行情服务和 worker supervisor 是无状态或
+  leader 选举副本，可水平扩展；撮合引擎和现货/永续/期权账本把复制状态保存在带分段 WAL 和原子
+  快照的 Raft 投票者中。worker 通过复制 lease 发现领导权，而不是依赖 Pod 本地锁。
+- **从笔记本到生产同构。** OrbStack quickstart 在回环端口 8080/8099/18081 上运行同一套 CRD、
+  operator、ingress 前门、行情历史存储、BFF 和终端，无需保持端口转发 shell；kustomize overlay
+  和 digest 固定的镜像把同一拓扑带到生产集群。指标、`/health`/`/ready` 探针、内嵌账本控制台、
+  Grafana dashboard 和结构化日志让平台默认可观测。
 
 <a name="three-services-one-platform"></a>
 ## 🌐 三套服务，一套平台
@@ -98,6 +125,20 @@ risk 与 expiry 作为一个 `options-worker-supervisor` pod 的批处理子进�
 已退役的模板只暂停。期权账本的 copy-on-write 快照、索引化读和历史分页已在
 [验收表](./docs/options/OPTIONS_LEDGER_ACCEPTANCE.md) 中通过 100k/1M 仓位验证。组合单/RFQ、
 美式行权、实物交割和组合保证金明确放在后续阶段。
+
+### 🔭 到期与结算前景
+
+V1 已经把完整到期生命周期实现为确定性、可重启恢复的账本操作：cutoff/close-only → 到期 halt
+并撤销工作订单 → 来源 quorum 结算价与已发布证据 → ITM 自动行权 → 精确现金记账、手续费和
+insurance/shortfall 瀑布 → 不可变结算记录、退市和保留期清理。每日日期通过同一个 operator 和
+supervisor shard 物化与退役。以下预测是方向性的，并在 [`TODO.md`](./TODO.md) 中作为规划清单跟踪
+（不构成发布承诺）：
+
+| 阶段 | 重点 | 方向 |
+|---|---|---|
+| **当前 — V1 基线** | 单腿欧式现金结算 | 每日到期轮换、close-only/到期 halt、来源 quorum 结算、自动行权、零和现金记账、insurance/shortfall 瀑布、结算证据与 tombstone 保留 |
+| **近期 — P2 预测** | 结算透明度和运维工具 | 发布并监控结算指数来源/quorum/兜底规则，增加缺源/争议/恢复演练与告警、到期/结算通知和终端预览（预期内在价值、行权/结算历史）、cash-secured put 策略、大链到期/结算 soak 以及期权账本用户范围分片 |
+| **远期 — P3 预测** | 产品深度 | 多腿/组合行权与结算净额、RFQ/block/组合执行；如有产品需求再评估美式行权或实物交割；期货/永续期权和多标的链；组合/SPAN 跨产品保证金和链上机制 |
 
 <p align="center"><strong>📈 期权架构</strong></p>
 

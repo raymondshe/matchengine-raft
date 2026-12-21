@@ -1,6 +1,6 @@
 # TODO
 
-Last reviewed: 2026-12-20. Working roadmap only; completed work lives in
+Last reviewed: 2026-12-21. Working roadmap only; completed work lives in
 [`docs/HISTORY.md`](./docs/HISTORY.md) and git history (`git log -- TODO.md`). Measurements remain
 in [`docs/PERFORMANCE.md`](./docs/PERFORMANCE.md). See `AGENTS.md` for commands and the current
 branch state.
@@ -24,9 +24,10 @@ the chain-first terminal. The #53 `LiveContract` read model is live; only the op
 #53e remains deferred. Options-ledger scale and acceptance evidence is in
 [`docs/options/OPTIONS_LEDGER_ACCEPTANCE.md`](./docs/options/OPTIONS_LEDGER_ACCEPTANCE.md).
 
-The Kubernetes control plane (`k8s_control_plane/`) manages the `matching.io/v1` CRDs through the
-API server with a Lease-elected operator, one-pod-at-a-time rolls, release/capacity gates,
-scheduled signed backups and a manager GUI/API. The quickstart lab (`match-quickstart`) runs the
+The cloud-native Kubernetes control plane (`k8s_control_plane/`) manages the `matching.io/v1`
+CRDs through the API server with a Lease-elected operator, one-pod-at-a-time rolls,
+release/capacity gates, scheduled signed backups and a manager GUI/API. The quickstart lab
+(`match-quickstart`) runs the
 146-contract options chain across four expiries plus two spot and two perp user-range ledger
 shards, the options ledger, the shared order BFF, market-data service and terminal. The React terminal (`trading_terminal/`) is the shared
 chain-first spot/perp/options desk; open live-terminal review follow-ups are #64m–#64o
@@ -246,6 +247,36 @@ evidence remains lab-limited.
 Optional deferred alternatives remain #53e (direct-etcd billboard) and multi-book engine grouping.
 Current contracts live in [`docs/options/README.md`](./docs/options/README.md).
 
+**#65 — options expiry and settlement forecast (planning slate; P2/P3)**
+The expiry/settlement outlook in the READMEs is tracked here as a directional forecast, not a
+release commitment and not part of the ranked queue until scheduled. The V1 baseline is live:
+single-leg European cash settlement, daily expiry rotation, cutoff/close-only → expiry halt and
+order cancellation, source-quorum settlement price with evidence, ITM auto-exercise, zero-sum cash
+postings, fees, insurance/shortfall waterfall, immutable settlement record and tombstone/retention
+cleanup.
+
+- **#65a (P2; forecast)** — Settlement-index transparency, source-quorum observability and
+  dispute/recovery drills: publish the settlement sources/window/quorum/fallback rule, expose
+  stale or divergent sources in metrics/alerts, add missing-source, delayed-settlement and
+  price-dispute runbook drills, and keep the no-invented-price guarantee explicit.
+- **#65b (P2; forecast)** — Expiry/settlement analytics, notifications and terminal previews:
+  expiry calendar and countdown/auto-switch, expected intrinsic/settlement preview, settlement
+  record and exercise-history export, user notifications and manager visibility; coordinate with
+  #60s and #63n.
+- **#65c (P2; forecast)** — Cash-secured put policy and near-expiry stress: land the O8
+  cash-secured put policy slice, near-expiry margin/stress scenarios and auto-exercise/assignment
+  previews with ledger tests.
+- **#65d (P2; forecast)** — Large-chain expiry/settlement soak and options-ledger user-range
+  sharding: exercise expiry/settlement workers and rotation across many contracts and expiries,
+  and align options user-range cells with the #43e design only when scheduled.
+- **#65e (P3; forecast)** — Multi-leg/combo exercise and settlement netting with RFQ/block/combo
+  execution: define combo/RFQ netting and settlement rules and build on a later combo service,
+  not the single-leg matcher.
+- **#65f (P3; forecast)** — American exercise and physical delivery if product demand requires;
+  keep European cash-settled V1 unchanged until then.
+- **#65g (P3; forecast)** — Options on futures/perpetuals, multi-underlying chains,
+  portfolio/SPAN cross-product margin (coordinate #46 D19) and on-chain mechanics.
+
 **#64 — live terminal trader/market-maker review follow-ups (P2/P3; 2026-12-17 reviews)**
 Open review follow-ups are #64m–#64o below. Environment noise (pod rolls/503 bursts, test-account
 limits, simulator IDs) is out of scope except #64o; the multi-leg strategy workspace is
@@ -381,9 +412,10 @@ P0 defect priority; #17 is the open P2 historical-bar item here.
 
 - **Options priority:** options remains the top product track; the ledger, discovery, pricer,
   BFF/REST, workers, control plane, terminal and worker supervisors are live. Options-ledger
-  acceptance evidence is in `docs/options/OPTIONS_LEDGER_ACCEPTANCE.md`. Do not start the deferred
-  ledger scale storage/migration (#43c/#43e remaining), user management or optional perp-depth
-  work ahead of unblocked P0/P1 items.
+  acceptance evidence is in `docs/options/OPTIONS_LEDGER_ACCEPTANCE.md`. The expiry/settlement
+  forecast (#65) is a planning slate and does not preempt ranked P0/P1 work. Do not start the
+  deferred ledger scale storage/migration (#43c/#43e remaining), user management or optional
+  perp-depth work ahead of unblocked P0/P1 items.
 - **Live-terminal reviews (#64; 2026-12-17):** open residuals from the three 2026-12-17 live
   terminal reviews are #64m–#64o; #62e covers the pricer/index-feed outage, with
   observability/fault-injection facets in #62g/#62h. `liquidity-rs` simulator user-ID changes are
