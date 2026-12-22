@@ -6893,6 +6893,7 @@ struct ResolvedDeliveryContract {
     engine_addr: String,
     engine_id: u64,
     engine_release: String,
+    engine_wire_version: u16,
     generation: u32,
     feed: Option<feed::SymbolFeed>,
 }
@@ -8232,6 +8233,7 @@ pub fn render_delivery_ledger_service(
             engine_addr,
             engine_id: contract.engine_id(),
             engine_release,
+            engine_wire_version: shard.spec.release.wire_version,
             generation: symbol.spec.generation,
             feed,
         });
@@ -8309,7 +8311,7 @@ fn delivery_registrations(ctx: &DeliveryLedgerCtx<'_>) -> Vec<Value> {
             let mut feed_spec = json!({
                 "transport": feed.transport_label(),
                 "stream_base": feed.stream_base,
-                "wire_version": ctx.service.spec.release.wire_version.min(u16::from(u8::MAX)) as u8,
+                "wire_version": resolved.engine_wire_version.min(u16::from(u8::MAX)) as u8,
                 "snapshot_every_ms": 5000,
             });
             if let Some(prefix) = &feed.subject_prefix {

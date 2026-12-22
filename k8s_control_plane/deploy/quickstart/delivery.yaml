@@ -115,7 +115,9 @@ spec:
   # Delivery contracts are registered through MarketDataRegistration; the
   # supervisor appends the slot to the publisher prefix.
   marketDataNatsUrl: nats://nats.match-quickstart.svc.cluster.local:4222
-  marketDataNatsSubjectPrefix: md.quickstart.quickstart-marketdata
+  # Keep delivery feeds on their own subject tree; the options chain uses the
+  # same global market-data service under md.quickstart.quickstart-marketdata.
+  marketDataNatsSubjectPrefix: md.quickstart.quick-delivery
   marketDataStreamBase: 2001
   defaultProcessResources:
     requests:

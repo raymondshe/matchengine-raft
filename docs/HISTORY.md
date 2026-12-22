@@ -2,6 +2,28 @@
 
 Completed work record moved out of [`TODO.md`](../TODO.md). Newest first; `git log -- TODO.md` preserves the full inline record from earlier revisions.
 
+- **2026-12-22 — Full OrbStack rollout of `9a3405f` images and delivery-feed fix.**
+  - **Build/rollout:** rebuilt all nine images from the committed tree through
+    `scripts/publish-images.sh --build` (control-plane `1b1c9acf…`, raft `734ed017…`,
+    market-data `c3c51139…`, order-system `60145c8c…`, spot `3ba01814…`, perp `0f2ad87a…`,
+    options `de5094b5…`, delivery `bce78acb…`, terminal `215df64b…`) and rolled them through the
+    manager/operator: control-plane manager/operator bootstrap, manager API upgrades for
+    `quickstart-marketdata`, `quick-orders`, both spot ledgers, both perp ledgers, options and
+    delivery ledgers, terminal, and active engine shards; static router/pricer Deployments were
+    updated to the new digests. Updated the `MarketDataService` spec via the manager API to drop
+    the old explicit delivery feed groups/mark sources and updated `quick-delivery` with the new
+    NATS publisher fields.
+  - **#66e fixes found by live rollout:** delivery `MarketDataRegistration.feed.wire_version`
+    now uses the engine shard release (`7`) rather than the delivery-ledger release (`1`), and
+    the quickstart delivery supervisor uses its own NATS prefix
+    `md.quickstart.quick-delivery` instead of colliding with the options chain prefix
+    `md.quickstart.quickstart-marketdata`. Updated `render.rs`, quickstart tests and manifests;
+    rebuilt/rolled the control-plane and restarted market-data to clear the collision quarantine.
+  - **Verification:** all active CRs report `Ready`, every active pod runs the new digest,
+    `MarketDataService` and `OptionLedgerService` are `Ready` (delivery/options feeds healthy),
+    the manager reports validation 0 errors, and the terminal/BFF/control-plane endpoints stay
+    healthy. `cargo test --test quickstart` (15/15) passes. Hotfix changes remain uncommitted.
+
 - **2026-12-22 — #60s terminal image rollout and Quickstart TradingTerminal CR migration.**
   - Built `matchengine-trading-terminal:0.0.41` through
     `scripts/publish-images.sh --only matchengine-trading-terminal` from the #60s tree

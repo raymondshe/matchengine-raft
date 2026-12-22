@@ -690,9 +690,10 @@ fn quickstart_delivery_registrations_and_mark_sources_are_projected() {
         assert_eq!(registration["spec"]["quote_asset"], "USD");
         assert_eq!(
             registration["spec"]["feed"]["subject_prefix"],
-            format!("md.quickstart.quickstart-marketdata.{slot}")
+            format!("md.quickstart.quick-delivery.{slot}")
         );
         assert_eq!(registration["spec"]["feed"]["stream_base"], stream_base);
+        assert_eq!(registration["spec"]["feed"]["wire_version"], 7);
         assert_eq!(registration["spec"]["feed"]["transport"], "nats");
         assert_eq!(registration["spec"]["contract"]["phase"], "trading");
     }
@@ -1522,8 +1523,9 @@ fn live_contract_projection_covers_terms_engine_feed_and_revisions() {
         );
         assert_eq!(
             delivery.spec.feed.subject_prefix,
-            format!("md.quickstart.quickstart-marketdata.{slot}")
+            format!("md.quickstart.quick-delivery.{slot}")
         );
+        assert_eq!(delivery.spec.feed.wire_version, 7);
         assert_eq!(delivery.spec.feed.stream_base, 2001 + slot * 10);
         let ledger = delivery.spec.ledger.as_ref().expect("delivery ledger");
         assert_eq!(ledger.kind, "delivery");
