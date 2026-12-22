@@ -391,7 +391,7 @@ Run the normal repository CI matrix for touched crates, including:
 - `k8s_control_plane`: fmt, clippy, `cargo test --locked` and kustomize render checks for
   `deploy/`, `deploy/quickstart/`, and overlays;
 - `scripts/check-docs.py`, `scripts/check-pins.py`, `git diff --check`;
-- MSRV (`rustup run 1.89 cargo check ... --all-targets --locked`) for `order_system` and
+- MSRV (`rustup run 1.95.0 cargo check ... --all-targets --locked`) for `order_system` and
   `k8s_control_plane`;
 - no terminal or ledger changes unless a response/error contract changes; if it does, run the
   affected crate/terminal checks as well.

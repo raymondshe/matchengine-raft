@@ -174,9 +174,9 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
-      - uses: dtolnay/rust-toolchain@e7034d06f556bc56f6786eea364de027532b4da5 # 1.89.0
+      - uses: dtolnay/rust-toolchain@79536f047a033aa558f358128a1e991ee36b3583 # 1.95.0
         with:
-          toolchain: 1.89.0
+          toolchain: 1.95.0
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
       - name: Check shared crates MSRV
         run: cargo check --manifest-path shared/Cargo.toml --workspace --all-targets --locked

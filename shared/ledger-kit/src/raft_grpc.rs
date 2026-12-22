@@ -29,7 +29,6 @@ use openraft::Raft;
 use openraft::RaftTypeConfig;
 use openraft::base::BoxFuture;
 use openraft::base::BoxStream;
-use openraft::entry::RaftEntry;
 use openraft::error::NetworkError;
 use openraft::error::RPCError;
 use openraft::error::RaftError;
@@ -54,7 +53,6 @@ use openraft::storage::RaftStateMachine;
 use openraft::type_config::alias::SnapshotMetaOf;
 use openraft::type_config::alias::SnapshotOf;
 use openraft::type_config::alias::VoteOf;
-use openraft_legacy::network_v1::AppendEntriesResponse;
 use tokio::net::TcpListener;
 use tokio::sync::mpsc;
 use tokio::sync::oneshot;
@@ -355,12 +353,6 @@ where
         rpc: AppendEntriesRequest<C>,
         option: RPCOption,
     ) -> Result<AppendResult<C>, RPCError<C>> {
-        let prev_log_id = rpc.prev_log_id.clone();
-        let last_log_id = rpc
-            .entries
-            .last()
-            .map(RaftEntry::log_id)
-            .or_else(|| prev_log_id.clone());
         let payload = postcard::to_allocvec(&rpc)
             .map_err(|error| RPCError::Network(NetworkError::new(&error)))?;
         let mut client = self.client()?;
@@ -371,12 +363,13 @@ where
                 client.append_entries(P::append_request(payload)),
             )
             .await?;
-        let result: Result<AppendEntriesResponse<C>, RaftError<C>> =
+        let result: Result<StreamAppendResult<C>, RaftError<C>> =
             postcard::from_bytes(P::append_response_payload(&response))
                 .map_err(|error| RPCError::Network(NetworkError::new(&error)))?;
-        result
-            .map(|response| response.into_append_result(prev_log_id, last_log_id))
-            .map_err(|error| RPCError::Network(NetworkError::new(&error)))
+        match result {
+            Ok(result) => Ok(result.map_err(AppendError::from)),
+            Err(error) => Err(RPCError::Network(NetworkError::new(&error))),
+        }
     }
 
     /// Pipelined AppendEntries over one bidirectional gRPC stream.
@@ -714,7 +707,7 @@ where
             .raft
             .append_entries(rpc)
             .await
-            .map(AppendEntriesResponse::from);
+            .map(|result| result.map_err(StreamAppendError::from));
         postcard::to_allocvec(&result).map_err(|error| Status::internal(error.to_string()))
     }
 

@@ -33,7 +33,7 @@ worker。永续 funding 与 liquidator worker 默认关闭（`--risk-workers` �
 
 **前置条件**
 
-- Rust 1.89+，且 `cargo` 在 `PATH` 中。
+- Rust 1.95+，且 `cargo` 在 `PATH` 中。
 - `curl`、`python3` 和 POSIX shell。
 - 只有使用 `--terminal` 时才需要 Node/npm（先在 `trading_terminal/` 中运行一次 `npm install`）。
 - 不需要 Docker、OrbStack、Kubernetes、NATS 或 TDengine。
@@ -354,7 +354,7 @@ lsof -nP -iTCP:24900 -sTCP:LISTEN
 解释每个子系统；本节是通向可用终端的最短路径。
 
 **前置条件。** 已启用 Kubernetes 的 OrbStack、指向 OrbStack 的 Docker CLI 和 `kubectl`、Rust
-1.89+（下面的 CRD/管理器 CLI 命令）、`curl` 和 `python3`（仅可选的 K 线种子数据）。不需要镜像
+1.95+（下面的 CRD/管理器 CLI 命令）、`curl` 和 `python3`（仅可选的 K 线种子数据）。不需要镜像
 仓库：OrbStack 与节点共享本机 Docker 镜像库，manifest 使用 `imagePullPolicy: IfNotPresent`。
 预留数 GB 磁盘空间——触发 `DiskPressure` 后 kubelet 会清理仅存在于本机的镜像 tag，Pod 随即进入
 `ImagePullBackOff`。`./scripts/publish-images.sh --save` 会把带版本的 `docker save` tar 包写入

@@ -3,6 +3,7 @@ name = "matchengine-raft-fuzz"
 version = "0.0.21"
 publish = false
 edition = "2024"
+rust-version = "1.95"
 
 [package.metadata]
 cargo-fuzz = true

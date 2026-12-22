@@ -1365,7 +1365,7 @@ OrbStack runner.
 The crate is standalone (`[workspace]` in its `Cargo.toml`) but has a dedicated
 `k8s-control-plane` job in `.github/workflows/ci.yml` that runs fmt, Clippy and
 `cargo test --locked`. The `msrv` job also runs `cargo check --all-targets --locked` against this
-crate on Rust 1.89.
+crate on Rust 1.95.
 
 ## ⚠️ Deliberate limitations
 

@@ -147,7 +147,7 @@ pub struct Order {
 - **Hot path:** fixed-size arithmetic; in local tests roughly 2–4x slower than `rust_decimal` for
   small add/multiply/compare, still far faster than heap-based arbitrary precision.
 - **Version note:** `fastnum 0.7.5` requires Rust 1.94; `0.7.4` supports Rust 1.88. The project's
-  current MSRV is 1.89, so pin `=0.7.4` unless the MSRV is raised.
+  current MSRV is 1.95, so `0.7.5` is compatible (`=0.7.4` remains the choice for lower toolchains).
 - **Fit here:** best fixed-size option when 28 digits are insufficient.
 
 ### 4. `bigdecimal` 0.4.x

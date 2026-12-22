@@ -14,7 +14,7 @@
 </p>
 
 [![CI](https://github.com/raymondshe/matchengine-raft/actions/workflows/ci.yml/badge.svg)](https://github.com/raymondshe/matchengine-raft/actions/workflows/ci.yml)
-[![Rust](https://img.shields.io/badge/rust-%E2%89%A5%201.89-orange.svg)](https://www.rust-lang.org)
+[![Rust](https://img.shields.io/badge/rust-%E2%89%A5%201.95-orange.svg)](https://www.rust-lang.org)
 [![Cloud native](https://img.shields.io/badge/cloud--native-Kubernetes%20%2B%20CRDs-blue.svg)](#cloud-native-by-design)
 [![License: MIT](https://img.shields.io/badge/license-MIT-green.svg)](./LICENSE)
 [![Snapshot v11](https://img.shields.io/badge/snapshot-v11-blue.svg)](./docs)
@@ -752,7 +752,7 @@ cargo build --release
 cargo run --release --bin matchengine-raft -- --id 1 --http-addr 127.0.0.1:21001
 ```
 
-`protoc` is not required: the build script vendors it. Rust 1.89 or later is required (edition 2024).
+`protoc` is not required: the build script vendors it. Rust 1.95 or later is required (edition 2024).
 
 ### Start a local cluster
 

@@ -37,7 +37,7 @@ with **10 BTC** and **1,000,000 USDT** on the spot ledger.
 
 **Prerequisites**
 
-- Rust 1.89+ with `cargo` on `PATH`.
+- Rust 1.95+ with `cargo` on `PATH`.
 - `curl`, `python3` and a POSIX shell.
 - Node/npm only if you use `--terminal` (run `npm install` once in `trading_terminal/`).
 - No Docker, OrbStack, Kubernetes, NATS or TDengine is required.
@@ -382,7 +382,7 @@ only on a lab cluster you are willing to reset. The detailed sections below expl
 this is the shortest path that ends with a working terminal.
 
 **Prerequisites.** OrbStack with Kubernetes enabled, Docker CLI on the OrbStack context, `kubectl`
-on that context, Rust 1.89+ (the CRD/manager CLI commands below), `curl` and `python3` (only for the
+on that context, Rust 1.95+ (the CRD/manager CLI commands below), `curl` and `python3` (only for the
 optional bar seeding). No registry is needed: OrbStack shares the local Docker image store with its
 node, and the manifests use `imagePullPolicy: IfNotPresent`. Keep several GB of disk headroom —
 `DiskPressure` image GC removes local-only tags and pods then fall into `ImagePullBackOff`.

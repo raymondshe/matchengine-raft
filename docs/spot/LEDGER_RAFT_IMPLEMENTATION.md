@@ -61,7 +61,7 @@ clearing accounts reconciled to zero by the projector. The v1 deployment is a si
 
 | Engine piece | Reuse mode | Notes |
 |---|---|---|
-| OpenRaft pins (`0.10.2`, serde/type-alias/legacy/runtime crates) | Exact pins | Migration is deliberate and cluster-wide |
+| OpenRaft pins (`0.10.2`, serde/type-alias/runtime crates) | Exact pins | Migration is deliberate and cluster-wide; Raft append replies use the native `StreamAppendResult` wire |
 | `LogStore<C>` (`src/store/log_store.rs`) | **Direct dependency** | Same segmented WAL, CRC/torn-tail recovery, purge/truncate; no second WAL; ledger dir `<data-dir>/<prefix>-<id>/log` |
 | WAL fsync policy | Adapted | Ledger default every append (`Some(Duration::ZERO)`); periodic/no-fsync only lab override with warning |
 | State machine/snapshot | Pattern only | New `LedgerStateMachine`, magic `MRLGSNAP`, snapshot version, state hash |

@@ -2,7 +2,7 @@
 name = "matchengine-raft"
 version = "0.0.21"
 edition = "2024"
-rust-version = "1.89"
+rust-version = "1.95"
 authors = [
     "Raymond <rshen.sy@gmail.com>"
 ]
@@ -83,9 +83,6 @@ openraft = { version = "=0.10.2", features = ["serde", "type-alias"] }
 # notification-channel and transport APIs are not mix-and-match across 0.10.x.
 openraft-rt = "=0.10.2"
 openraft-rt-tokio = "=0.10.2"
-# 0.10.2 moved the serde AppendEntriesResponse used by the gRPC wire mirror
-# into the legacy crate.
-openraft-legacy = { version = "=0.10.2", features = ["serde"] }
 futures = "0.3.34"
 i256 = "0.2.5"
 libc = "0.2.191"

@@ -421,7 +421,7 @@ by framework magic.
 | Timers | `tokio::time::{interval, sleep_until, Instant}` | conflation, ping, pong timeout, 24 h rotation; the subscriber/publisher threads use their own idle strategies |
 | Shared buffers | `bytes::Bytes` | serialize once, refcount everywhere |
 | Locks | one `std::sync::Mutex` for the service's stream registry, never held across `.await` | everything else is single-owner task state, `watch`, or atomics |
-| MSRV | Rust 1.89, edition 2024 | the feature-gated rusteron deps and the new crate must satisfy the CI `msrv` job |
+| MSRV | Rust 1.95, edition 2024 | the feature-gated rusteron deps and the new crate must satisfy the CI `msrv` job |
 
 No `spawn_blocking` anywhere in the data path: both threads (publisher, subscriber) are dedicated
 OS threads that never run async code; all async work is pure tokio tasks.
@@ -1144,7 +1144,7 @@ differ) behind one load balancer — multi-instance fleets work from day one (§
   supervised process in production). This is U7's operational decision, now forced by this design;
   the feature flag keeps it opt-in.
 - **rusteron maturity and `!Send`.** Handles are confined to dedicated threads on both sides; the
-  `FrameSource`/`start_with_sink` seams keep everything else testable without Aeron. MSRV 1.89
+  `FrameSource`/`start_with_sink` seams keep everything else testable without Aeron. MSRV 1.95
   must hold for the feature-gated deps.
 - **Flow-control strategy.** The default multicast Max strategy lets slow instances fall behind
   (then re-sync from a periodic snapshot); a Min strategy would stall the publisher for everyone

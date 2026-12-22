@@ -95,22 +95,22 @@ shares only HTTP/WebSocket conventions, not Rust code.
 
 ## 2. Shared external frameworks
 
-The service lockfiles remain independent (now nine tracked lockfiles including
+The service lockfiles remain independent (10 tracked lockfiles including
 `shared/Cargo.lock`), but the main pins stay aligned:
 
 | Framework | Used by | Pin |
 | --- | --- | --- |
-| OpenRaft | engine, three ledgers; generated client in order_system | `=0.10.2` plus `openraft-rt`, `openraft-rt-tokio`, `openraft-legacy` `=0.10.2` |
-| tonic / prost | engine, three ledgers, order_system, `shared/ledger-kit` | 0.14.9 / 0.14.6 |
-| tokio | all Rust crates | 1.54.1 |
-| serde / postcard | all Rust crates | 1.0.229 / 1.2.0 |
+| OpenRaft | engine, four ledgers, `shared/ledger-kit`; generated client in order_system | `=0.10.2` plus `openraft-rt`, `openraft-rt-tokio` `=0.10.2` |
+| tonic / prost | engine, ledgers, order_system, `shared/ledger-kit` | 0.14.11 / 0.14.6 |
+| tokio | all Rust crates | 1.55.0 |
+| serde / postcard | all Rust crates | 1.0.230 / 1.2.0 |
 | clap | all binaries | 4.6.10 |
-| actix-web | engine, order_system, market_data_system | 4.22.0 |
-| axum | three ledgers, k8s_control_plane | 0.8.9 |
-| reqwest | ledger, three ledgers' shared service, market_data_system, k8s_control_plane | 0.13.5 |
-| tracing / tracing-subscriber | ledgers, shared crates, market_data_system, k8s_control_plane | 0.1.44 / 0.3.23 |
-| env_logger | engine, order_system | 0.11.x |
-| kube / k8s-openapi | k8s_control_plane; `Lease` coordination uses the shared lightweight HTTP client | 5.0.0 / 0.29.0 |
+| actix-web | engine, order_system, market_data_system | 4.24.2 |
+| axum | ledgers, k8s_control_plane | 0.8.9 |
+| reqwest | ledger, four ledgers' shared service, market_data_system, k8s_control_plane | 0.13.5 |
+| tracing / tracing-subscriber | ledgers, shared crates, market_data_system, k8s_control_plane | 0.1.45 / 0.3.24 |
+| env_logger | engine, order_system | 0.11.13 |
+| kube / k8s-openapi | k8s_control_plane; `Lease` coordination uses the shared lightweight HTTP client | 5.3.0 / 0.29.0 |
 | TDengine (`taos` + REST) | market_data_system history only | — |
 
 ## 3. Reuse that already works

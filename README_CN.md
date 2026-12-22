@@ -14,7 +14,7 @@
 </p>
 
 [![CI](https://github.com/raymondshe/matchengine-raft/actions/workflows/ci.yml/badge.svg)](https://github.com/raymondshe/matchengine-raft/actions/workflows/ci.yml)
-[![Rust](https://img.shields.io/badge/rust-%E2%89%A5%201.89-orange.svg)](https://www.rust-lang.org)
+[![Rust](https://img.shields.io/badge/rust-%E2%89%A5%201.95-orange.svg)](https://www.rust-lang.org)
 [![云原生](https://img.shields.io/badge/%E4%BA%91%E5%8E%9F%E7%94%9F-Kubernetes%20%2B%20CRD-blue.svg)](#云原生设计)
 [![License: MIT](https://img.shields.io/badge/license-MIT-green.svg)](./LICENSE)
 [![快照 v11](https://img.shields.io/badge/%E5%BF%AB%E7%85%A7-v11-blue.svg)](./docs)
@@ -659,7 +659,7 @@ cargo build --release
 cargo run --release --bin matchengine-raft -- --id 1 --http-addr 127.0.0.1:21001
 ```
 
-无需 `protoc`：build script 会自带。需要 Rust 1.89 或更高（edition 2024）。
+无需 `protoc`：build script 会自带。需要 Rust 1.95 或更高（edition 2024）。
 
 ### 启动本地集群
 

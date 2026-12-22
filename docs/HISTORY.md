@@ -2,6 +2,25 @@
 
 Completed work record moved out of [`TODO.md`](../TODO.md). Newest first; `git log -- TODO.md` preserves the full inline record from earlier revisions.
 
+- **2026-12-22 — Raise Rust MSRV to 1.95.**
+  - The locked dependency graph (`lock_api@0.5.0`, `parking_lot@0.13.0`,
+    `parking_lot_core@0.10.0`) requires Rust 1.95, so the CI MSRV job and all crate
+    `rust-version` fields moved from 1.89 to 1.95 (including `order_system`/fuzz declarations),
+    with the `dtolnay/rust-toolchain` pin updated to the 1.95.0 commit.
+  - Updated `AGENTS.md`, EN/CN README badges and prerequisites, runbooks, `k8s_control_plane`
+    README and market-data/order-system/decimal docs; Rust 1.95 MSRV `cargo check --locked`
+    checks pass for `shared`, `match_engine`, `k8s_control_plane` and `delivery_ledger`.
+  - Ran `cargo update` across every standalone crate/workspace (`shared`, engine/fuzz, spot/perp/
+    options/delivery ledgers, order system, market data and control plane) to select the highest
+    Rust 1.95-compatible lockfile versions (`tokio` 1.55, `actix-web` 4.24.2, `tonic` 0.14.11,
+    `serde` 1.0.230, `aws-lc-sys` 0.48.0, `kube` 5.3.0, `lock_api` 0.5.0, etc.). The kube 5.3
+    upgrade resolves RUSTSEC-2026-0600, so the local `.cargo/audit.toml` ignore was removed.
+  - Removed the `openraft-legacy` dependency from the engine, `shared/ledger-kit` and all ledgers.
+    The gRPC wire mirror now carries OpenRaft's native `StreamAppendResult` directly (hard
+    cutover; no local compatibility shim), documented in `ledger/README.md` and
+    `docs/SHARED_COMPONENTS.md`; lockfiles no longer include `openraft-legacy` or its exclusive
+    transitive dependencies.
+
 - **2026-12-22 — Delivery/options live-safety fixes, delivery console branding and digest rollout.**
   - **Delivery mark fail-closed (`delivery_ledger/`, `order_system/`):** `delivery-mark --live`
     no longer falls back to `mockIndex`; fetch failures publish an unhealthy error view (preserving

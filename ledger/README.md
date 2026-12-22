@@ -657,10 +657,12 @@ development node across this layout change. There is no mixed wire-version clust
 
 ## 📌 Dependency pins
 
-OpenRaft `0.10.2` is pinned exactly, together with `openraft-rt = "=0.10.2"`,
-`openraft-rt-tokio = "=0.10.2"` and `openraft-legacy = { version = "=0.10.2", features = ["serde"] }`.
-The runtime and legacy crates must stay on the same release as the core crate; the 0.10.x
-sub-crates are not mix-and-match.
+OpenRaft `0.10.2` is pinned exactly, together with `openraft-rt = "=0.10.2"` and
+`openraft-rt-tokio = "=0.10.2"`. The runtime crates must stay on the same release as the core
+crate; the 0.10.x sub-crates are not mix-and-match. The Raft gRPC wire mirror carries OpenRaft's
+native `StreamAppendResult` directly (matching the streaming append path), so no
+`openraft-legacy` crate or local compatibility response is needed. This is a hard-cutover wire
+change: upgrade every voter in the group together (or stop the group first).
 
 ## 🗂️ Layout
 

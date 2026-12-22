@@ -51,7 +51,7 @@ NATS market-data bus, the market-data/TDengine plane and the Kubernetes control 
 
 ## 🚀 Build and run
 
-Rust 1.89 or later is required (edition 2024). `protoc` is not required: the build script vendors it.
+Rust 1.95 or later is required (edition 2024). `protoc` is not required: the build script vendors it.
 
 ```shell
 cargo build --release

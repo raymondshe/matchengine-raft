@@ -7,8 +7,9 @@ Agent operating guide. Detailed contracts live in crate READMEs and `docs/`; kee
 - **Do not commit unless the user explicitly asks.** Leave changes in the working tree and summarize them.
 - **Please use operator public API to roll out new images onto OrbStack lab and deploy new feature to it. If it can't, we'd rather implement those features.**
 - **Before any commit, run the local CI matrix for touched crates and fix failures** (full matrix
-  `.github/workflows/ci.yml`). Include `--locked` where CI uses it, Rust 1.89 checks (`rustup run
-  1.89 cargo check --all-targets --locked` for `shared/`, `match_engine/`, `k8s_control_plane/`),
+  `.github/workflows/ci.yml`). Include `--locked` where CI uses it, Rust 1.95.0 checks (`rustup run
+  1.95.0 cargo check --all-targets --locked` for `shared/`, `match_engine/`, `k8s_control_plane/`,
+  `delivery_ledger/`),
   `python3 scripts/check-docs.py`, `python3 scripts/check-pins.py` and `git diff --check`. CI sets
   `MATCHENGINE_TEST_TIMEOUT_SCALE=2` for engine tests.
 - **Respect rollout contracts.** No mixed-version rolling upgrades for the engine or perp/options
@@ -33,7 +34,7 @@ Agent operating guide. Detailed contracts live in crate READMEs and `docs/`; kee
 
 ## Commands
 
-All Rust crates are edition 2024; keep them Rust 1.89-compatible. Run in a crate directory or with
+All Rust crates are edition 2024; keep them Rust 1.95-compatible. Run in a crate directory or with
 `--manifest-path <crate>/Cargo.toml`. Engine paths (`src/`, `tests/`, `benches/`, `fuzz/`, `proto/`)
 are relative to `match_engine/`; scripts are in `scripts/`. OrbStack tools live in
 `/Applications/OrbStack.app/Contents/MacOS/xbin/`.

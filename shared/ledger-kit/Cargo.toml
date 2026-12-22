@@ -2,7 +2,7 @@
 name = "matchengine-ledger-kit"
 version = "0.0.21"
 edition = "2024"
-rust-version = "1.89"
+rust-version = "1.95"
 publish = false
 
 [dependencies]
@@ -12,7 +12,6 @@ async-trait = "0.1.92"
 futures = "0.3.34"
 matchengine-service = { path = "../service" }
 openraft = { version = "=0.10.2", features = ["serde", "type-alias"] }
-openraft-legacy = { version = "=0.10.2", features = ["serde"] }
 postcard = { version = "1.2.0", features = ["use-std"] }
 prost = "0.14.6"
 serde = { version = "1.0.229", features = ["derive"] }

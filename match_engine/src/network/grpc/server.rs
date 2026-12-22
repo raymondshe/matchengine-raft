@@ -26,7 +26,6 @@ use openraft::raft::StreamAppendError;
 use openraft::raft::StreamAppendResult;
 use openraft::raft::TransferLeaderRequest;
 use openraft::raft::VoteRequest;
-use openraft_legacy::network_v1::AppendEntriesResponse;
 use tokio::io::AsyncWriteExt;
 use tokio::sync::Semaphore;
 use tonic::Request;
@@ -314,7 +313,7 @@ impl RaftService for RaftGrpcService {
             .raft
             .append_entries(req)
             .await
-            .map(AppendEntriesResponse::from);
+            .map(|result| result.map_err(StreamAppendError::from));
         let payload = encode(&result)
             .map_err(|e| Status::internal(format!("encode AppendEntries response: {e}")))?;
 

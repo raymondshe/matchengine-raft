@@ -18,7 +18,6 @@ use openraft::alias::SnapshotOf;
 use openraft::alias::VoteOf;
 use openraft::base::BoxFuture;
 use openraft::base::BoxStream;
-use openraft::entry::RaftEntry;
 use openraft::errors::NetworkError;
 use openraft::errors::RPCError;
 use openraft::errors::ReplicationClosed;
@@ -36,7 +35,6 @@ use openraft::raft::TransferLeaderRequest;
 use openraft::raft::TransferLeaderResponse;
 use openraft::raft::VoteRequest;
 use openraft::raft::VoteResponse;
-use openraft_legacy::network_v1::AppendEntriesResponse;
 use tokio::sync::mpsc;
 use tokio_stream::wrappers::ReceiverStream;
 use tonic::Code;
@@ -314,20 +312,12 @@ where
             )
             .await?;
 
-        let result: Result<AppendEntriesResponse<C>, openraft::errors::RaftError<C>> =
+        let result: Result<StreamAppendResult<C>, openraft::errors::RaftError<C>> =
             decode(&resp.payload).map_err(|e| RPCError::Network(NetworkError::new(&e)))?;
-        let prev_log_id = req.prev_log_id;
-        let last_log_id = req
-            .entries
-            .last()
-            .map(|entry| {
-                let (leader_id, index) = entry.log_id_parts();
-                openraft::LogId::new(leader_id.clone(), index)
-            })
-            .or_else(|| prev_log_id.clone());
-        result
-            .map(|response| response.into_append_result(prev_log_id, last_log_id))
-            .map_err(|e| RPCError::Network(NetworkError::new(&e)))
+        match result {
+            Ok(result) => Ok(result.map_err(AppendError::from)),
+            Err(error) => Err(RPCError::Network(NetworkError::new(&error))),
+        }
     }
 
     #[tracing::instrument(level = "debug", skip_all, err(Debug))]

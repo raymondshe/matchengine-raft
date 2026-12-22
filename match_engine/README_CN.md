@@ -34,7 +34,7 @@ Raft group，每个 symbol 一个进程。可交互、带源码引用的
 
 ## 🚀 构建与运行
 
-需要 Rust 1.89+（edition 2024）。构建脚本自带 `protoc`，无需系统安装。
+需要 Rust 1.95+（edition 2024）。构建脚本自带 `protoc`，无需系统安装。
 
 ```shell
 cargo build --release

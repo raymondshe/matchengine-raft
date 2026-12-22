@@ -2,7 +2,7 @@
 name = "matchengine-perp-ledger"
 version = "0.0.21"
 edition = "2024"
-rust-version = "1.89"
+rust-version = "1.95"
 publish = false
 
 [workspace]
@@ -25,7 +25,6 @@ openraft = { version = "=0.10.2", features = ["serde", "type-alias"] }
 # the 0.10.x sub-crates are not mix-and-match.
 openraft-rt = "=0.10.2"
 openraft-rt-tokio = "=0.10.2"
-openraft-legacy = { version = "=0.10.2", features = ["serde"] }
 postcard = { version = "1.2.0", features = ["use-std"] }
 reqwest = { version = "0.13.5", features = ["json"] }
 rustc-hash = "2.1.4"
