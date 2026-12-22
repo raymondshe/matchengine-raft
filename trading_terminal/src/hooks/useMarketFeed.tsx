@@ -127,9 +127,11 @@ function seedSymbol(backends: DeskBackends, info: MdInfo, stored: string | null)
   const preferred =
     view === "perp" || view === "perpetuals"
       ? "perpetual"
-      : view === "spot" || view === "trade"
-        ? "spot"
-        : null;
+      : view === "delivery" || view === "deliveries"
+        ? "delivery"
+        : view === "spot" || view === "trade"
+          ? "spot"
+          : null;
   const targets = backends.targets;
   const symbolOfTarget = (target: (typeof targets)[number]) =>
     target.market_data_symbol?.trim() || target.id;
@@ -241,6 +243,7 @@ export function MarketFeedProvider({ children }: { children: ReactNode }) {
         entry.contractId ?? null,
         entry.base_asset,
         entry.quote_asset,
+        entry.product ?? null,
         entry.priceDecimals ?? null,
         entry.priceTick ?? null,
         entry.quantityDecimals ?? null,
@@ -253,6 +256,11 @@ export function MarketFeedProvider({ children }: { children: ReactNode }) {
         entry.multiplier ?? null,
         entry.phase ?? null,
         entry.chainRevision ?? null,
+        entry.tradingStatus ?? null,
+        entry.lastTradeTs ?? null,
+        entry.settlementTs ?? null,
+        entry.contractType ?? null,
+        entry.displayAlias ?? null,
       ]),
       streams: loaded.info.streams,
       fastOnly: loaded.info.fast_only,
@@ -268,11 +276,20 @@ export function MarketFeedProvider({ children }: { children: ReactNode }) {
         target.quantity_decimals ?? null,
         target.quantity_step ?? null,
         target.quote_decimals ?? null,
+        target.tradingStatus ?? null,
+        target.status ?? null,
         target.options_contract ?? null,
         target.options_symbol ?? null,
         target.options_expiry_ts ?? null,
         target.options_strike ?? null,
         target.options_right ?? null,
+        target.delivery_contract ?? null,
+        target.delivery_contract_type ?? null,
+        target.delivery_display_alias ?? null,
+        target.delivery_expiry_ts ?? null,
+        target.delivery_last_trade_ts ?? null,
+        target.delivery_settlement_ts ?? null,
+        target.delivery_multiplier ?? null,
       ]),
     });
     if (key === lastCatalogKey.current) return;
@@ -573,12 +590,18 @@ export function MarketFeedProvider({ children }: { children: ReactNode }) {
     return () => controller.abort();
   }, [symbol, interval_, baseActive]);
 
-  // ---- one wanted set: the active spot/perp symbol plus extra sockets ----
+  // ---- one wanted set: the active spot/perp/delivery symbol plus extra sockets ----
   const syncWanted = useCallback(() => {
     const feed = feedRef.current;
     if (!feed) return;
     const advertised = new Set(info?.streams ?? []);
     const wanted = new Set<string>();
+    const activeTarget = (backends?.targets ?? []).find(
+      (entry) =>
+        (entry.market_data_symbol?.trim() || entry.id) === symbol ||
+        entry.id === symbol,
+    );
+    const activeProduct = activeTarget?.product;
     if (baseActive && symbol) {
       for (const stream of TERMINAL_STREAMS) {
         if (stream === "kline_1s" || stream === "kline_1m") {
@@ -587,7 +610,12 @@ export function MarketFeedProvider({ children }: { children: ReactNode }) {
           }
           continue;
         }
-        if (!advertised.size || advertised.has(stream)) {
+        // Delivery mark/index updates ride the same `markPrice@1s` stream as
+        // perpetuals. Subscribe even if an older market-data `/info` omitted
+        // the mark stream from delivery's advertised set.
+        const deliveryMark =
+          stream === "markPrice@1s" && activeProduct === "delivery";
+        if (!advertised.size || advertised.has(stream) || deliveryMark) {
           wanted.add(streamName(symbol, stream));
         }
       }
@@ -612,7 +640,7 @@ export function MarketFeedProvider({ children }: { children: ReactNode }) {
       for (const stream of streams) wanted.add(stream);
     }
     feed.setWanted(wanted);
-  }, [info, symbol, baseActive, interval_]);
+  }, [info, symbol, baseActive, interval_, backends]);
 
   useEffect(() => {
     intervalRef.current = interval_;

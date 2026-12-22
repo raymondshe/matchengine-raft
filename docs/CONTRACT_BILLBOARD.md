@@ -95,7 +95,7 @@ directly: runtime paths consume the operator-rendered target files and `MarketDa
 
 ### 2.1 Kubernetes CRDs are already etcd-backed
 
-The control plane has fifteen catalog CRDs plus the auxiliary `MarketDataRegistration` CRD. They
+The control plane has sixteen catalog CRDs plus the auxiliary `MarketDataRegistration` CRD. They
 are stored by the Kubernetes API server in etcd; the manager, operator, market-data service and
 workers never open an etcd client. The operator writes status through `/status`; readers use the
 API server's list/watch and RBAC. [`ETCD_STORAGE.md`](./ETCD_STORAGE.md) maps the keyspace.
@@ -122,6 +122,12 @@ the common contract, ledger, risk, grouping and settlement state.
 - **Perpetual:** the same engine placement objects plus `PerpLedgerService` (markets, instrument
   bootstrap ConfigMap, dispatcher/ingestor/bridge/mark/funding/liquidator workers). The instrument
   list is rendered into `instruments.json`; feed groups are static.
+- **Delivery futures:** the same engine placement objects plus `DeliveryLedgerService` (static
+  current/next-quarter contracts, bootstrap ConfigMap, one worker supervisor hosting
+  dispatcher/ingestor/bridge/mark/expiry/liquidator children), static delivery `OrderSystem`
+  targets and `MarketDataService` feed groups/mark sources. There is no delivery
+  `LiveContract`/`MarketDataRegistration` projection yet; that remains the main billboard gap for
+  this product.
 - **Options:** the catalog CRDs plus `OptionLedgerService` (contract/risk bootstrap, workers),
   per-contract `MarketDataRegistration`, and the options ledger's replicated
   `ConfigureContract`/`SetRiskPolicy` state. `OptionExpiry`/`OptionSeries` status and
@@ -481,7 +487,7 @@ catalog plus engine/market-data/ledger observations once per reconcile.
 | `terms` | `TradingSymbol` + `OptionSeries`/`OptionExpiry` + options-ledger contract spec / perp instrument |
 | `engine` | `SymbolDeployment`/`SymbolRoute` leader and readiness; family-shard membership/member ports; engine `/health`/`/pretrade/status` |
 | `feed` | `MarketDataRegistration` + market-data `/discovery/status`/`/ready` |
-| `ledger` | `LedgerService`/`PerpLedgerService`/`OptionLedgerService` + ledger `GetStateDigest`/applied seq |
+| `ledger` | `LedgerService`/`PerpLedgerService`/`DeliveryLedgerService`/`OptionLedgerService` + ledger `GetStateDigest`/applied seq |
 | `risk` | options/perp risk checkpoint/mark reads |
 | `grouping` | `OptionUnderlying` + `OptionExpiry` + `OptionSeries`; perp instrument group |
 | `status` | operator phase machine + worker status |

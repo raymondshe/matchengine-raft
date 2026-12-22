@@ -2542,6 +2542,22 @@ spec:
       streamBase: 2001
       symbols:
         - solusdt
+    - name: delivery-btcusd-261225
+      streamBase: 2001
+      symbols:
+        - btcusd-261225
+    - name: delivery-btcusd-270326
+      streamBase: 2001
+      symbols:
+        - btcusd-270326
+    - name: delivery-ethusd-261225
+      streamBase: 2001
+      symbols:
+        - ethusd-261225
+    - name: delivery-ethusd-270326
+      streamBase: 2001
+      symbols:
+        - ethusd-270326
   discovery:
     k8s: true
     namespace: match-quickstart
@@ -2558,6 +2574,26 @@ spec:
       instrument: 3
       url: http://quick-perp-ledger-mark-3.match-quickstart.svc.cluster.local:7300
       natsSubject: md.quickstart.perp.mark.3
+      pollMs: 1000
+    - symbol: btcusd-261225
+      instrument: 1
+      url: http://delivery-btc-mark.match-quickstart.svc.cluster.local:7505
+      natsSubject: md.quickstart.delivery.btc.mark.1
+      pollMs: 1000
+    - symbol: btcusd-270326
+      instrument: 2
+      url: http://delivery-btc-mark.match-quickstart.svc.cluster.local:7505
+      natsSubject: md.quickstart.delivery.btc.mark.2
+      pollMs: 1000
+    - symbol: ethusd-261225
+      instrument: 1
+      url: http://delivery-eth-mark.match-quickstart.svc.cluster.local:7505
+      natsSubject: md.quickstart.delivery.eth.mark.1
+      pollMs: 1000
+    - symbol: ethusd-270326
+      instrument: 2
+      url: http://delivery-eth-mark.match-quickstart.svc.cluster.local:7505
+      natsSubject: md.quickstart.delivery.eth.mark.2
       pollMs: 1000
   # Options marks: the pricer publishes one MarkView per underlying; the
   # market-data service routes each entry to the discovered contract symbol,
@@ -3478,6 +3514,58 @@ spec:
         - addr: quick-spot-ledger-1.match-quickstart.svc.cluster.local:7110
           fromUser: 1000
           toUser: "18446744073709551615"
+    - product: delivery
+      label: BTC/USD Current Quarter
+      symbol: btcusd-261225
+      deliveryLedgerAddr: delivery-btc.match-quickstart.svc.cluster.local:7500
+      deliveryMarkAddr: http://delivery-btc-mark.match-quickstart.svc.cluster.local:7505
+      deliveryContract: 1
+      deliveryTarget: 1
+      deliveryExpiryTs: 1798185600000
+      deliveryLastTradeTs: 1798185600000
+      deliverySettlementTs: 1798185605000
+      deliveryContractType: currentQuarter
+      deliveryDisplayAlias: BTCUSD_QUARTER
+      deliveryMultiplier: "100"
+    - product: delivery
+      label: BTC/USD Next Quarter
+      symbol: btcusd-270326
+      deliveryLedgerAddr: delivery-btc.match-quickstart.svc.cluster.local:7500
+      deliveryMarkAddr: http://delivery-btc-mark.match-quickstart.svc.cluster.local:7505
+      deliveryContract: 2
+      deliveryTarget: 2
+      deliveryExpiryTs: 1806048000000
+      deliveryLastTradeTs: 1806048000000
+      deliverySettlementTs: 1806048005000
+      deliveryContractType: nextQuarter
+      deliveryDisplayAlias: BTCUSD_NEXT_QUARTER
+      deliveryMultiplier: "100"
+    - product: delivery
+      label: ETH/USD Current Quarter
+      symbol: ethusd-261225
+      deliveryLedgerAddr: delivery-eth.match-quickstart.svc.cluster.local:7510
+      deliveryMarkAddr: http://delivery-eth-mark.match-quickstart.svc.cluster.local:7505
+      deliveryContract: 1
+      deliveryTarget: 1
+      deliveryExpiryTs: 1798185600000
+      deliveryLastTradeTs: 1798185600000
+      deliverySettlementTs: 1798185605000
+      deliveryContractType: currentQuarter
+      deliveryDisplayAlias: ETHUSD_QUARTER
+      deliveryMultiplier: "100"
+    - product: delivery
+      label: ETH/USD Next Quarter
+      symbol: ethusd-270326
+      deliveryLedgerAddr: delivery-eth.match-quickstart.svc.cluster.local:7510
+      deliveryMarkAddr: http://delivery-eth-mark.match-quickstart.svc.cluster.local:7505
+      deliveryContract: 2
+      deliveryTarget: 2
+      deliveryExpiryTs: 1806048000000
+      deliveryLastTradeTs: 1806048000000
+      deliverySettlementTs: 1806048005000
+      deliveryContractType: nextQuarter
+      deliveryDisplayAlias: ETHUSD_NEXT_QUARTER
+      deliveryMultiplier: "100"
   # Daily-chain dynamic targets. The operator resolves every active contract in
   # quick-options-ledger into a separate, unhashed options-targets.json; a new
   # date updates that file without rolling this Deployment (#56/D2).
@@ -4261,8 +4349,8 @@ spec:
 ---
 
 # ---------------------------------------------------------------------------
-# Demo balances: users 0-9 get USD, GBP, USDT and ETH on the spot ledger.
-# Perp/options collateral is moved through the terminal wallet bridge.
+# Demo balances: users 0-9 get USD, GBP, USDT, BTC and ETH on the spot ledger.
+# Perp/options/delivery collateral is moved through the terminal wallet bridge.
 # ---------------------------------------------------------------------------
 apiVersion: batch/v1
 kind: Job
@@ -4322,6 +4410,7 @@ spec:
                 done
               }
               seed eth --users 0-9 --fund ETH=1000
+              seed btc --users 0-9 --fund BTC=10
               seed usd --users 0-9 --fund USD=1000000
               seed gbp --users 0-9 --fund GBP=1000000
               seed usdt --users 0-9 --fund USDT=1000000

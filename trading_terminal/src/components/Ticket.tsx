@@ -11,6 +11,7 @@ import { humanizeDeskError, isTargetClosedError } from "../lib/deskErrors";
 import { PENDING_REJECTED_COPY, rejectedOrderCopy } from "../lib/orderReasons";
 import { cancelReasonText } from "../lib/notifications";
 import { perpPriceBandError } from "../lib/orderValidation";
+import { targetForFeedSymbol } from "../lib/catalog";
 import { deskSessionKey } from "../lib/session";
 import { phaseBlockedBanner, phaseBlocksTrading } from "../lib/marketPhase";
 import { formatAmount, formatAmountCompact } from "../lib/format";
@@ -124,10 +125,10 @@ function buildPlaceBody(
     return { error: `Leverage must be between 1 and ${isPerp ? 20 : 100}` };
   }
   if (isPerp && form.stopPrice.trim()) {
-    return { error: "Perp stop orders are not supported yet; use a reduce-only close" };
+    return { error: "Stop orders are not supported on derivative tickets yet; use a reduce-only close" };
   }
   if (isPerp && form.iceberg) {
-    return { error: "Perp iceberg orders are not supported yet" };
+    return { error: "Iceberg orders are not supported on derivative tickets yet" };
   }
   const body: PlaceBody = {
     side: form.side,
@@ -195,6 +196,12 @@ function formatStep(value: number, decimals: number): string {
   return value.toFixed(decimals).replace(/(\.\d*?)0+$/, "$1").replace(/\.$/, "");
 }
 
+/** Plain decimal (never exponent notation) for local inverse estimates. */
+function plainNumber(value: number): string {
+  if (!Number.isFinite(value) || value <= 0) return "0";
+  return value.toFixed(8).replace(/(\.\d*?)0+$/, "$1").replace(/\.$/, "");
+}
+
 export function Ticket({ desk, userId, pendingPrice, onConsumePrice, debug = false }: Props) {
   const { bbo, markPrice, symbol } = useMarketFeed();
   const [form, setForm] = useState<TicketForm>(DEFAULT_FORM);
@@ -209,12 +216,15 @@ export function Ticket({ desk, userId, pendingPrice, onConsumePrice, debug = fal
     [config?.base_lot, config?.price_tick, config?.base_asset.code],
   );
   const target = symbol ?? "";
-  const activeTarget = (desk.backends?.targets ?? []).find((entry) => entry.id === target);
+  const activeTarget = targetForFeedSymbol(desk.backends?.targets ?? [], target);
   const isPerp = activeTarget?.product === "perpetual";
+  const isDelivery = activeTarget?.product === "delivery";
+  const isDerivative = isPerp || isDelivery;
+  const multiplier = Number(activeTarget?.delivery_multiplier ?? 0);
   const marketPhase = activeTarget?.phase;
   const phaseBlocksRisk = phaseBlocksTrading(marketPhase);
-  const phaseBanner = phaseBlockedBanner(marketPhase, isPerp);
-  const sessionKey = `${deskSessionKey(target, userId)}:${isPerp ? "perp" : "spot"}`;
+  const phaseBanner = phaseBlockedBanner(marketPhase, isDerivative);
+  const sessionKey = `${deskSessionKey(target, userId)}:${isDelivery ? "delivery" : isPerp ? "perp" : "spot"}`;
   const sessionRef = useRef(sessionKey);
 
   const [submitting, setSubmitting] = useState(false);
@@ -257,16 +267,16 @@ export function Ticket({ desk, userId, pendingPrice, onConsumePrice, debug = fal
     onConsumePrice();
   }, [pendingPrice, onConsumePrice]);
 
-  // The perp engine rejects stop/iceberg and quote-volume shapes. Clear any
-  // values carried over from a spot ticket when switching markets.
+  // The derivative engine rejects stop/iceberg and quote-volume shapes. Clear
+  // any values carried over from a spot ticket when switching markets.
   useEffect(() => {
-    if (!isPerp) return;
+    if (!isDerivative) return;
     setForm((previous) =>
       previous.stopPrice || previous.iceberg || previous.volumeUnit !== "base"
         ? { ...previous, stopPrice: "", iceberg: false, displayVolume: "", volumeUnit: "base" }
         : previous,
     );
-  }, [isPerp]);
+  }, [isDerivative]);
 
   const update = <K extends keyof TicketForm>(key: K, value: TicketForm[K]) => {
     setConfirmation(null);
@@ -338,18 +348,24 @@ export function Ticket({ desk, userId, pendingPrice, onConsumePrice, debug = fal
 
   const previewBody = useMemo(() => {
     if (!target || !userId || userId < 0) return null;
-    const built = buildPlaceBody(form, userId, target, false, isPerp, steps);
+    const built = buildPlaceBody(form, userId, target, false, isDerivative, steps);
     return built.body ?? null;
-  }, [form, userId, target, isPerp, steps]);
+  }, [form, userId, target, isDerivative, steps]);
 
   const preview = useFreezePreview(previewBody, Boolean(config));
 
-  const reduceOnlyException = isPerp && form.reduceOnly;
+  const reduceOnlyException = isDerivative && form.reduceOnly;
   const tradingBlocked = phaseBlocksRisk && !reduceOnlyException;
-  const spotGateClosed = phaseBlocksRisk && !isPerp;
+  const spotGateClosed = phaseBlocksRisk && !isDerivative;
 
   const symbolLabel =
-    config ? `${config.base_asset.code}/${config.quote_asset.code}` : target.toUpperCase();
+    config
+      ? `${config.base_asset.code}/${config.quote_asset.code}${
+          isDelivery && activeTarget?.delivery_display_alias
+            ? ` ${activeTarget.delivery_display_alias}`
+            : ""
+        }`
+      : target.toUpperCase();
 
   const prepare = (event: React.FormEvent) => {
     event.preventDefault();
@@ -364,7 +380,7 @@ export function Ticket({ desk, userId, pendingPrice, onConsumePrice, debug = fal
       });
       return;
     }
-    if (isPerp && form.conditional) {
+    if (isDerivative && form.conditional) {
       const volume = form.volume.trim();
       const price = form.price.trim();
       const trigger = form.triggerPrice.trim();
@@ -449,41 +465,63 @@ export function Ticket({ desk, userId, pendingPrice, onConsumePrice, debug = fal
       };
       const cross =
         (form.side === "Buy") === (form.triggerKind === "stop_loss") ? "≥" : "≤";
+      const conditionalBaseNotional =
+        isDelivery &&
+        multiplier > 0 &&
+        Number(referencePrice) > 0 &&
+        Number(volume) > 0
+          ? (Number(volume) * multiplier) / Number(referencePrice)
+          : null;
+      const conditionalNotional = isDelivery
+        ? conditionalBaseNotional
+        : Number(referencePrice) * Number(volume);
+      const conditionalMargin =
+        conditionalBaseNotional !== null
+          ? conditionalBaseNotional / Math.max(1, Math.floor(form.leverage))
+          : null;
+      const conditionalLines: Array<[string, string]> = [
+        ["Side", form.side],
+        ["Symbol", symbolLabel],
+        ["Conditional", form.triggerKind === "take_profit" ? "Take profit" : "Stop loss"],
+        ["Execution", marketConditional ? `Market at mark ${cross} trigger` : "Limit at trigger"],
+        ["Trigger (mark)", `${formatSymbolPrice(trigger, display)} ${quote}`],
+        [
+          marketConditional ? "Reference (mark)" : "Limit price",
+          `${formatSymbolPrice(referencePrice, display)} ${quote}`,
+        ],
+        ["Amount", `${formatAmount(volume)} ${isDelivery ? "contracts" : base}`],
+      ];
+      if (conditionalNotional !== null && Number.isFinite(conditionalNotional) && conditionalNotional > 0) {
+        conditionalLines.push([
+          "Notional",
+          isDelivery
+            ? `${formatAmount(plainNumber(conditionalNotional))} ${base}`
+            : `${formatSymbolQuote(String(conditionalNotional), display)} ${quote}`,
+        ]);
+      }
+      if (conditionalMargin !== null) {
+        conditionalLines.push([
+          "Est. initial margin",
+          `${formatAmount(plainNumber(conditionalMargin))} ${base}`,
+        ]);
+      }
+      conditionalLines.push(["Leverage", `${form.leverage}x`]);
+      conditionalLines.push(["Reduce-only", form.reduceOnly ? "Yes" : "No"]);
       setConfirmation({
         kind: "conditional",
         conditional,
         side: form.side,
         symbol: symbolLabel,
-        lines: [
-          ["Side", form.side],
-          ["Symbol", symbolLabel],
-          ["Conditional", form.triggerKind === "take_profit" ? "Take profit" : "Stop loss"],
-          ["Execution", marketConditional ? `Market at mark ${cross} trigger` : "Limit at trigger"],
-          ["Trigger (mark)", `${formatSymbolPrice(trigger, display)} ${quote}`],
-          [
-            marketConditional ? "Reference (mark)" : "Limit price",
-            `${formatSymbolPrice(referencePrice, display)} ${quote}`,
-          ],
-          ["Amount", `${volume} ${base}`],
-          [
-            "Notional",
-            `${formatSymbolQuote(
-              String(Number(referencePrice) * Number(volume)),
-              display,
-            )} ${quote}`,
-          ],
-          ["Leverage", `${form.leverage}x`],
-          ["Reduce-only", form.reduceOnly ? "Yes" : "No"],
-        ],
+        lines: conditionalLines,
       });
       return;
     }
-    const built = buildPlaceBody(form, userId, target, true, isPerp, steps);
+    const built = buildPlaceBody(form, userId, target, true, isDerivative, steps);
     if (built.error || !built.body) {
       setResult({ ok: false, title: "Invalid ticket", text: built.error ?? "invalid ticket" });
       return;
     }
-    if (isPerp && form.type === "Limit") {
+    if (isDerivative && form.type === "Limit") {
       const mark =
         desk.state?.perp?.risk?.mark?.mark ??
         desk.state?.perp?.mark?.mark ??
@@ -508,18 +546,49 @@ export function Ticket({ desk, userId, pendingPrice, onConsumePrice, debug = fal
         "Price",
         form.type === "Market" ? "Market" : `${formatSymbolPrice(form.price, display)} ${quote}`,
       ],
-      ["Amount", `${formatAmount(form.volume)} ${effectiveUnit === "quote" ? quote : base}`],
+      [
+        "Amount",
+        `${formatAmount(form.volume)} ${
+          isDelivery ? "contracts" : effectiveUnit === "quote" ? quote : base
+        }`,
+      ],
     ];
-    if (total !== null && Number.isFinite(total)) {
+    if (isDelivery) {
+      if (preview.delivery) {
+        const terms = preview.delivery;
+        lines.push([
+          "Notional",
+          `${formatAmount(terms.notional_base)} ${terms.fee.asset}`,
+        ]);
+        if (!form.reduceOnly) {
+          lines.push([
+            "Est. initial margin",
+            `${formatAmount(terms.initial_margin)} ${terms.fee.asset}`,
+          ]);
+        }
+      } else {
+        const reference = Number(form.price || (form.side === "Buy" ? bbo.ask : bbo.bid) || 0);
+        if (multiplier > 0 && reference > 0 && Number(form.volume) > 0) {
+          const baseNotional = (Number(form.volume) * multiplier) / reference;
+          lines.push(["Est. notional", `${formatAmount(plainNumber(baseNotional))} ${base}`]);
+          lines.push([
+            "Est. initial margin",
+            `${formatAmount(
+              plainNumber(baseNotional / Math.max(1, Math.floor(form.leverage))),
+            )} ${base}`,
+          ]);
+        }
+      }
+    } else if (total !== null && Number.isFinite(total)) {
       lines.push(["Notional", `${formatSymbolQuote(String(total), display)} ${quote}`]);
     }
-    if (isPerp) {
+    if (isDerivative) {
       lines.push(["Leverage", `${form.leverage}x`]);
       lines.push(["Reduce-only", form.reduceOnly ? "Yes" : "No"]);
     }
     if (preview.freeze) {
       lines.push([
-        isPerp ? (form.reduceOnly ? "Est. fee" : "Est. margin + fee") : "Est. freeze",
+        isDerivative ? (form.reduceOnly ? "Est. fee" : "Est. margin + fee") : "Est. freeze",
         `${formatAmount(form.reduceOnly && preview.perpetual ? preview.perpetual.fee.amount : preview.freeze.amount)} ${
           form.reduceOnly && preview.perpetual
             ? preview.perpetual.fee.asset
@@ -619,26 +688,25 @@ export function Ticket({ desk, userId, pendingPrice, onConsumePrice, debug = fal
   const market = form.type === "Market";
   const quote = config?.quote_asset.code ?? "quote";
   const base = config?.base_asset.code ?? "base";
-  const effectiveUnit = isPerp ? "base" : form.volumeUnit;
-  const total =
-    form.price && form.volume && effectiveUnit === "base"
+  const effectiveUnit = isDerivative ? "base" : form.volumeUnit;
+  const total = isDelivery
+    ? null
+    : form.price && form.volume && effectiveUnit === "base"
       ? Number(form.price) * Number(form.volume)
       : effectiveUnit === "quote" && form.volume
         ? Number(form.volume)
         : null;
 
-  // Binance-style `Avbl`: the balance of the asset the order spends (quote for
-  // a buy, base for a sell) and a `Max` button that floors to the lot/tick.
+  // Binance-style `Avbl`: the balance of the asset the order spends. Perp
+  // margin is quote collateral; inverse delivery collateral is the base coin.
   const balances = desk.assets?.balances ?? [];
   const enforced = desk.assets?.enforced === true;
-  // Perp margin is quote collateral for both a long and a short. Spot spends
-  // quote on a buy and base on a sell.
-  const spendAsset = isPerp ? quote : form.side === "Buy" ? quote : base;
+  const spendAsset = isDelivery ? base : isPerp ? quote : form.side === "Buy" ? quote : base;
   const spendBalance = balances.find((balance) => balance.asset === spendAsset) ?? null;
   const spendFree = Number(spendBalance?.free ?? "0");
   const referencePrice = Number(form.price || (form.side === "Buy" ? bbo.ask : bbo.bid) || 0);
-  const perpAccount = isPerp ? desk.state?.perp?.account ?? null : null;
-  const accountRisk = isPerp ? desk.state?.perp?.account_risk ?? null : null;
+  const perpAccount = isDerivative ? desk.state?.perp?.account ?? null : null;
+  const accountRisk = isDerivative ? desk.state?.perp?.account_risk ?? null : null;
   const marginBalance =
     perpAccount !== null
       ? Number(perpAccount.available) + Number(perpAccount.held) + Number(accountRisk?.unrealized_pnl ?? 0)
@@ -648,13 +716,17 @@ export function Ticket({ desk, userId, pendingPrice, onConsumePrice, debug = fal
     marginBalance !== null && marginBalance > 0 && maintenanceMargin !== null
       ? (maintenanceMargin / marginBalance) * 100
       : null;
+  const marginFormat = (value: number): string =>
+    isDelivery
+      ? `${formatAmount(String(value))} ${base}`
+      : `${formatSymbolQuote(String(value), display)} ${quote}`;
   const reducePosition = form.reduceOnly
     ? (desk.positions ?? []).find((entry) => {
         const size = Number(entry.position.size);
         return form.side === "Buy" ? size < 0 : size > 0;
       }) ?? null
     : null;
-  const maxDisabled = isPerp
+  const maxDisabled = isDerivative
     ? !enforced ||
       (form.reduceOnly
         ? !reducePosition
@@ -671,10 +743,15 @@ export function Ticket({ desk, userId, pendingPrice, onConsumePrice, debug = fal
 
   const fillFraction = (fraction: number) => {
     if (maxDisabled || fraction <= 0) return;
-    if (isPerp) {
+    if (isDerivative) {
       const raw = form.reduceOnly
         ? Math.abs(Number(reducePosition?.position.size ?? 0)) * fraction
-        : (spendFree * Math.max(1, Math.floor(form.leverage)) * fraction) / referencePrice;
+        : isDelivery
+          ? multiplier > 0 && referencePrice > 0
+            ? (spendFree * referencePrice * Math.max(1, Math.floor(form.leverage)) * fraction) /
+              multiplier
+            : spendFree * Math.max(1, Math.floor(form.leverage)) * fraction
+          : (spendFree * Math.max(1, Math.floor(form.leverage)) * fraction) / referencePrice;
       const amount = floorToStep(raw, config?.base_lot);
       if (amount > 0) update("volume", formatStep(amount, stepDecimals(config?.base_lot)));
       return;
@@ -692,12 +769,31 @@ export function Ticket({ desk, userId, pendingPrice, onConsumePrice, debug = fal
     }
   };
   const fillMax = () => fillFraction(1);
+  const deliveryTerms = isDelivery ? preview.delivery : null;
+  const estimateFee = deliveryTerms?.fee ?? preview.perpetual?.fee ?? null;
+  const deliveryBaseNotional =
+    deliveryTerms?.notional_base ??
+    (isDelivery && multiplier > 0 && referencePrice > 0 && Number(form.volume) > 0
+      ? plainNumber((Number(form.volume) * multiplier) / referencePrice)
+      : null);
+  const deliveryInitialMargin =
+    deliveryTerms?.initial_margin ??
+    (deliveryBaseNotional !== null
+      ? plainNumber(Number(deliveryBaseNotional) / Math.max(1, Math.floor(form.leverage)))
+      : null);
+  const deliveryAsset = deliveryTerms?.fee.asset ?? base;
 
   return (
     <div className="panel ticket-panel">
       <div className="ticket-account">
         <span className="muted small">user {userId}</span>
-        <span className="muted small">{isPerp ? "Isolated · perpetual" : "Spot"}</span>
+        <span className="muted small">
+          {isDelivery
+            ? "Inverse · delivery"
+            : isPerp
+              ? "Isolated · perpetual"
+              : "Spot"}
+        </span>
       </div>
 
       {phaseBanner ? (
@@ -710,18 +806,25 @@ export function Ticket({ desk, userId, pendingPrice, onConsumePrice, debug = fal
         </div>
       ) : null}
 
-      {isPerp && marginBalance !== null ? (
+      {isDerivative && marginBalance !== null ? (
         <div className="ticket-risk" aria-label="Margin account">
           <div>
-            <span className="muted small">Margin balance</span>
-            <strong className="mono">
-              {formatSymbolQuote(String(marginBalance), display)} {quote}
-            </strong>
+            <span className="muted small">
+              {isDelivery ? `${base} collateral` : "Margin balance"}
+            </span>
+            <strong className="mono">{marginFormat(marginBalance)}</strong>
           </div>
           <div>
             <span className="muted small">Maint. margin</span>
-            <strong className="mono" title={maintenanceMargin !== null ? formatSymbolQuote(String(maintenanceMargin), display) : undefined}>
-              {maintenanceMargin !== null ? formatSymbolQuote(String(maintenanceMargin), display) : "—"}
+            <strong
+              className="mono"
+              title={
+                maintenanceMargin !== null
+                  ? marginFormat(maintenanceMargin)
+                  : undefined
+              }
+            >
+              {maintenanceMargin !== null ? marginFormat(maintenanceMargin) : "—"}
             </strong>
           </div>
           <div>
@@ -740,7 +843,7 @@ export function Ticket({ desk, userId, pendingPrice, onConsumePrice, debug = fal
           disabled={spotGateClosed}
           onClick={() => update("side", "Buy" as Side)}
         >
-          Buy{isPerp ? " / Long" : ""}
+          Buy{isDerivative ? " / Long" : ""}
         </button>
         <button
           type="button"
@@ -748,7 +851,7 @@ export function Ticket({ desk, userId, pendingPrice, onConsumePrice, debug = fal
           disabled={spotGateClosed}
           onClick={() => update("side", "Sell" as Side)}
         >
-          Sell{isPerp ? " / Short" : ""}
+          Sell{isDerivative ? " / Short" : ""}
         </button>
       </div>
 
@@ -761,12 +864,12 @@ export function Ticket({ desk, userId, pendingPrice, onConsumePrice, debug = fal
             onChange={(event) => update("type", event.target.value as OrderType)}
           >
             <option value="Limit">Limit</option>
-            <option value="Market">{isPerp && form.conditional ? "Market at trigger" : "Market"}</option>
+            <option value="Market">{isDerivative && form.conditional ? "Market at trigger" : "Market"}</option>
           </select>
-          <span className="type-hint">{isPerp ? `${form.leverage}x` : "Spot"}</span>
+          <span className="type-hint">{isDerivative ? `${form.leverage}x` : "Spot"}</span>
         </div>
 
-        {isPerp ? (
+        {isDerivative ? (
           <label className="check">
             <input
               type="checkbox"
@@ -777,7 +880,7 @@ export function Ticket({ desk, userId, pendingPrice, onConsumePrice, debug = fal
           </label>
         ) : null}
 
-        {isPerp && form.conditional ? (
+        {isDerivative && form.conditional ? (
           <>
             <label className="line-field">
               <span className="line-label">Trigger price</span>
@@ -814,7 +917,7 @@ export function Ticket({ desk, userId, pendingPrice, onConsumePrice, debug = fal
           </>
         ) : null}
 
-        {isPerp ? (
+        {isDerivative ? (
           <label className="line-field">
             <span className="line-label">Leverage</span>
             <input
@@ -832,7 +935,7 @@ export function Ticket({ desk, userId, pendingPrice, onConsumePrice, debug = fal
           </label>
         ) : null}
 
-        {isPerp ? (
+        {isDerivative ? (
           <label className="check">
             <input
               type="checkbox"
@@ -845,7 +948,7 @@ export function Ticket({ desk, userId, pendingPrice, onConsumePrice, debug = fal
 
         {market ? (
           <div className="market-note muted small">
-            {isPerp && form.conditional
+            {isDerivative && form.conditional
               ? "Executes at market when the mark trigger crosses; the live mark sizes the margin hold."
               : "Executes immediately against the book; the unfilled remainder is cancelled."}
           </div>
@@ -885,11 +988,11 @@ export function Ticket({ desk, userId, pendingPrice, onConsumePrice, debug = fal
           />
           <span className="line-unit">
             <select
-              value={isPerp ? "base" : form.volumeUnit}
-              disabled={isPerp}
+              value={isDerivative ? "base" : form.volumeUnit}
+              disabled={isDerivative}
               onChange={(event) => update("volumeUnit", event.target.value as VolumeUnit)}
             >
-              <option value="base">{base}</option>
+              <option value="base">{isDelivery ? "contracts" : base}</option>
               <option value="quote">{quote}</option>
             </select>
           </span>
@@ -932,46 +1035,121 @@ export function Ticket({ desk, userId, pendingPrice, onConsumePrice, debug = fal
             <span className="muted small">{desk.assets ? "balances unavailable" : ""}</span>
           )}
         </div>
-        {total !== null && Number.isFinite(total) ? (
+        {isDelivery ? (
+          <>
+            {deliveryBaseNotional !== null && Number(deliveryBaseNotional) > 0 ? (
+              <div className="total-row">
+                <span className="muted small">
+                  {deliveryTerms ? "Notional (base)" : "Est. notional (base)"}
+                </span>
+                <span className="num">
+                  {formatAmount(deliveryBaseNotional)} {deliveryAsset}
+                </span>
+              </div>
+            ) : null}
+            {!form.reduceOnly &&
+            deliveryInitialMargin !== null &&
+            Number(deliveryInitialMargin) > 0 ? (
+              <div className="total-row">
+                <span className="muted small">
+                  {deliveryTerms ? "Initial margin" : "Est. initial margin"}
+                </span>
+                <span className="num">
+                  {formatAmount(deliveryInitialMargin)} {deliveryAsset}
+                </span>
+              </div>
+            ) : null}
+          </>
+        ) : total !== null && Number.isFinite(total) ? (
           <div className="total-row">
             <span className="muted small">{isPerp ? "Cost" : "Total"}</span>
             <span className="num">{formatSymbolQuote(String(total), display)} {quote}</span>
           </div>
         ) : null}
 
-        {isPerp && preview.perpetual ? (
+        {isDelivery && deliveryTerms ? (
           <div className="perp-terms">
             <div>
               <span>{form.reduceOnly ? "Reduce-only" : "Position"}</span>
               <strong>
                 {form.reduceOnly
                   ? "yes"
-                  : preview.perpetual.position.charAt(0).toUpperCase() + preview.perpetual.position.slice(1)}
+                  : deliveryTerms.position.charAt(0).toUpperCase() +
+                    deliveryTerms.position.slice(1)}
+              </strong>
+            </div>
+            <div>
+              <span>Leverage</span>
+              <strong>{deliveryTerms.leverage}x</strong>
+            </div>
+            {!form.reduceOnly ? (
+              <div>
+                <span>Initial margin (inverse)</span>
+                <strong>
+                  {formatAmount(deliveryTerms.initial_margin)} {deliveryTerms.fee.asset}
+                </strong>
+              </div>
+            ) : null}
+            <div>
+              <span>Notional (base)</span>
+              <strong>
+                {formatAmount(deliveryTerms.notional_base)} {deliveryTerms.fee.asset}
+              </strong>
+            </div>
+            <div>
+              <span>Multiplier</span>
+              <strong>
+                {formatAmount(deliveryTerms.multiplier)} {quote}/contract
+              </strong>
+            </div>
+            <div>
+              <span>Fee</span>
+              <strong>
+                {formatAmount(deliveryTerms.fee.amount)} {deliveryTerms.fee.asset}
+              </strong>
+            </div>
+          </div>
+        ) : isPerp && preview.perpetual ? (
+          <div className="perp-terms">
+            <div>
+              <span>{form.reduceOnly ? "Reduce-only" : "Position"}</span>
+              <strong>
+                {form.reduceOnly
+                  ? "yes"
+                  : preview.perpetual.position.charAt(0).toUpperCase() +
+                    preview.perpetual.position.slice(1)}
               </strong>
             </div>
             {!form.reduceOnly ? (
               <>
                 <div>
                   <span>Initial margin</span>
-                  <strong>{formatAmount(preview.perpetual.initial_margin)} {preview.perpetual.fee.asset}</strong>
+                  <strong>
+                    {formatAmount(preview.perpetual.initial_margin)}{" "}
+                    {preview.perpetual.fee.asset}
+                  </strong>
                 </div>
                 <div>
                   <span>Notional</span>
-                  <strong>{formatAmount(preview.perpetual.notional)} {preview.perpetual.fee.asset}</strong>
+                  <strong>
+                    {formatAmount(preview.perpetual.notional)} {preview.perpetual.fee.asset}
+                  </strong>
                 </div>
               </>
             ) : null}
             <div>
               <span>Fee</span>
-              <strong>{formatAmount(preview.perpetual.fee.amount)} {preview.perpetual.fee.asset}</strong>
+              <strong>
+                {formatAmount(preview.perpetual.fee.amount)} {preview.perpetual.fee.asset}
+              </strong>
             </div>
           </div>
         ) : null}
 
         <details className="advanced">
-          <summary className="muted small">{isPerp ? "Advanced — TIF, post-only, fees" : "Advanced — TIF, post-only, iceberg, stop, fees"}</summary>
+          <summary className="muted small">{isDerivative ? "Advanced — TIF, post-only, fees" : "Advanced — TIF, post-only, iceberg, stop, fees"}</summary>
           <div className="advanced-body">
-            {!(isPerp && form.conditional && form.type === "Market") ? (
+            {!(isDerivative && form.conditional && form.type === "Market") ? (
               <>
                 <label className="line-field">
                   <span className="line-label">TIF</span>
@@ -998,7 +1176,7 @@ export function Ticket({ desk, userId, pendingPrice, onConsumePrice, debug = fal
                   <input type="checkbox" checked={form.postOnly} onChange={(event) => update("postOnly", event.target.checked)} />
                   Post-only (maker only, refuses to cross)
                 </label>
-                {!isPerp ? (
+                {!isDerivative ? (
                   <>
                     <label className="check">
                       <input type="checkbox" checked={form.iceberg} onChange={(event) => update("iceberg", event.target.checked)} />
@@ -1015,7 +1193,7 @@ export function Ticket({ desk, userId, pendingPrice, onConsumePrice, debug = fal
                 ) : null}
               </>
             ) : null}
-            {!isPerp ? (
+            {!isDerivative ? (
               <label className="line-field">
                 <span className="line-label">Stop trigger</span>
                 <input
@@ -1045,14 +1223,22 @@ export function Ticket({ desk, userId, pendingPrice, onConsumePrice, debug = fal
         <div className="freeze-preview">
           <div className="freeze-row">
             <span className="muted small">
-              {isPerp ? (form.reduceOnly ? "Estimated fee" : "Estimated margin + fee") : "Estimated freeze"}
+              {isDerivative
+                ? form.reduceOnly
+                  ? "Estimated fee"
+                  : isDelivery
+                    ? "Estimated margin + fee (inverse)"
+                    : "Estimated margin + fee"
+                : "Estimated freeze"}
             </span>
             <span className="freeze-value mono">
-              {form.reduceOnly && preview.perpetual
-                ? `${preview.perpetual.fee.amount} ${preview.perpetual.fee.asset}`
+              {form.reduceOnly && estimateFee
+                ? `${estimateFee.amount} ${estimateFee.asset}`
                 : preview.freeze
                   ? `${preview.freeze.amount} ${preview.freeze.asset}`
-                  : "—"}
+                  : estimateFee
+                    ? `${estimateFee.amount} ${estimateFee.asset}`
+                    : "—"}
             </span>
           </div>
           <div className="muted small">
@@ -1065,11 +1251,13 @@ export function Ticket({ desk, userId, pendingPrice, onConsumePrice, debug = fal
                 : "Fill the ticket to preview the order-system freeze."}
           </div>
           <div className="muted small">
-            {isPerp
-              ? "isolated margin · held by the perp ledger"
-              : desk.assets?.ledger
-                ? "ledger-backed · funds reserved by the spot ledger"
-                : "demo estimate · engine holds no balances"}
+            {isDelivery
+              ? `${base} collateral · inverse coin-margined · held by the delivery ledger`
+              : isPerp
+                ? "isolated margin · held by the perp ledger"
+                : desk.assets?.ledger
+                  ? "ledger-backed · funds reserved by the spot ledger"
+                  : "demo estimate · engine holds no balances"}
           </div>
         </div>
 
@@ -1078,7 +1266,7 @@ export function Ticket({ desk, userId, pendingPrice, onConsumePrice, debug = fal
           className={`submit ${form.side === "Buy" ? "buy" : "sell"}`}
           disabled={submitting || tradingBlocked || confirmation !== null}
         >
-          {submitting ? "Submitting…" : `Review ${form.side === "Buy" ? "Buy" : "Sell"} ${base}${isPerp ? ` · ${form.leverage}x` : ""}`}
+          {submitting ? "Submitting…" : `Review ${form.side === "Buy" ? "Buy" : "Sell"} ${isDelivery ? "contracts" : base}${isDerivative ? ` · ${form.leverage}x` : ""}`}
         </button>
         </fieldset>
         {confirmation ? (

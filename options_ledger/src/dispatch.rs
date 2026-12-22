@@ -35,6 +35,8 @@ use tracing::warn;
 
 use crate::client::ClientError;
 use crate::client::OptionLedgerClient;
+use crate::types::ContractStatus;
+use crate::types::OptionCommand;
 use crate::types::OptionContractSpec;
 use crate::types::OrderId;
 use crate::types::OrderIntent;
@@ -89,6 +91,9 @@ pub struct DispatchStats {
     pub cancelled: u64,
     pub rejected: u64,
     pub amended: u64,
+    /// Orders terminalized in the ledger because their target was removed and
+    /// the contract is expired/retired (no engine write).
+    pub expired: u64,
     pub failures: u64,
     pub batches: u64,
     /// Idle `AwaitPending` calls (local reads).
@@ -345,8 +350,9 @@ impl OptionDispatcher {
     }
 
     pub async fn tick(&mut self) {
+        let now_ms = unix_ms();
         let target_filter: Vec<TargetId> = self.targets.keys().copied().collect();
-        let records = match self.claimable_page(&target_filter).await {
+        let records = match self.claimable_page(&target_filter, now_ms).await {
             Ok(records) => records,
             Err(ClientError::Status(status)) if status.code() == tonic::Code::Unimplemented => {
                 // Older option ledgers expose only the pending page. Keep the
@@ -483,12 +489,36 @@ impl OptionDispatcher {
             }
         }
         let mut groups: HashMap<TargetId, Vec<Prepared>> = HashMap::new();
+        let mut missing_target_commands = HashMap::new();
         for record in records {
             let view = order_views.remove(&record.order_id).flatten();
             match self.prepare(record, view, &mut specs).await {
                 Ok(Some(prepared)) => {
                     if self.targets.contains_key(&prepared.target) {
                         groups.entry(prepared.target).or_default().push(prepared);
+                    } else if specs
+                        .get(&prepared.intent.contract)
+                        .is_some_and(|spec| contract_cleanup_eligible(spec, now_ms))
+                    {
+                        // The target/engine is gone and the contract is
+                        // expired or retired: settle the intent in the ledger
+                        // instead of filtering it out and stranding the hold
+                        // and outbox record forever.
+                        let command = missing_target_command(&prepared);
+                        let order_id = prepared.intent.id;
+                        match missing_target_commands.get_mut(&order_id) {
+                            Some((existing, priority)) => {
+                                let new_priority = cleanup_priority(&command);
+                                if new_priority > *priority {
+                                    *existing = command;
+                                    *priority = new_priority;
+                                }
+                            }
+                            None => {
+                                let priority = cleanup_priority(&command);
+                                missing_target_commands.insert(order_id, (command, priority));
+                            }
+                        }
                     }
                 }
                 Ok(None) => {}
@@ -506,6 +536,19 @@ impl OptionDispatcher {
                 }
             }
         }
+        if !missing_target_commands.is_empty() {
+            let mut commands = Vec::with_capacity(missing_target_commands.len());
+            for (command, _) in missing_target_commands.into_values() {
+                match &command {
+                    OptionCommand::CancelOptionOrder { .. } => self.stats.cancelled += 1,
+                    OptionCommand::RejectOptionOrder { .. } => self.stats.rejected += 1,
+                    OptionCommand::ExpireOptionOrder { .. } => self.stats.expired += 1,
+                    _ => {}
+                }
+                commands.push(command);
+            }
+            self.submit_commands(commands).await;
+        }
         for (target, prepared) in groups {
             for chunk in prepared.chunks(MAX_ENGINE_BATCH) {
                 self.dispatch_group(target, chunk).await;
@@ -519,6 +562,7 @@ impl OptionDispatcher {
     async fn claimable_page(
         &mut self,
         targets: &[TargetId],
+        now_ms: u64,
     ) -> Result<Vec<OutboxRecord>, ClientError> {
         if !self.await_pending.is_zero() {
             let wait_ms = self.await_pending.as_millis().min(5_000) as u64;
@@ -527,7 +571,7 @@ impl OptionDispatcher {
                 .ledger
                 .await_pending(
                     self.worker,
-                    unix_ms(),
+                    now_ms,
                     wait_ms,
                     self.page_limit as u32,
                     targets,
@@ -553,7 +597,7 @@ impl OptionDispatcher {
         self.ledger
             .claim_outbox(
                 self.worker,
-                unix_ms(),
+                now_ms,
                 self.lease_ms,
                 self.page_limit as u32,
                 targets,
@@ -933,6 +977,40 @@ fn apply_response(
         }
     }
     applied
+}
+
+fn contract_cleanup_eligible(spec: &OptionContractSpec, now_ms: u64) -> bool {
+    matches!(
+        spec.status,
+        ContractStatus::ExpiryHalt
+            | ContractStatus::Settling
+            | ContractStatus::Settled
+            | ContractStatus::Delisted
+    ) || now_ms >= spec.last_trade_ts
+}
+
+/// Terminal ledger command for an intent whose engine target was removed.
+fn missing_target_command(item: &Prepared) -> OptionCommand {
+    let order_id = item.intent.id;
+    match item.record.kind {
+        OutboxKind::Cancel => OptionCommand::CancelOptionOrder { order_id },
+        OutboxKind::Submit if item.intent.cancel_pending => {
+            OptionCommand::CancelOptionOrder { order_id }
+        }
+        OutboxKind::Submit => OptionCommand::RejectOptionOrder { order_id },
+        OutboxKind::Amend if item.intent.cancel_pending => {
+            OptionCommand::CancelOptionOrder { order_id }
+        }
+        OutboxKind::Amend => OptionCommand::ExpireOptionOrder { order_id },
+    }
+}
+
+fn cleanup_priority(command: &OptionCommand) -> u8 {
+    match command {
+        OptionCommand::CancelOptionOrder { .. } => 2,
+        OptionCommand::ExpireOptionOrder { .. } => 1,
+        _ => 0,
+    }
 }
 
 fn batch_request(intent: &OrderIntent, kind: OutboxKind) -> Option<MatchEngineRequest> {

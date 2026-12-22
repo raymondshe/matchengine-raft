@@ -60,6 +60,12 @@ jobs:
         run: cargo clippy --manifest-path options_ledger/Cargo.toml --all-targets -- -D warnings
       - name: Options-ledger test
         run: cargo test --manifest-path options_ledger/Cargo.toml --locked
+      - name: Delivery-ledger format
+        run: cargo fmt --manifest-path delivery_ledger/Cargo.toml --all -- --check
+      - name: Delivery-ledger clippy
+        run: cargo clippy --manifest-path delivery_ledger/Cargo.toml --all-targets --locked -- -D warnings
+      - name: Delivery-ledger test
+        run: cargo test --manifest-path delivery_ledger/Cargo.toml --locked
       - name: Market-data format
         run: cargo fmt --manifest-path market_data_system/Cargo.toml -- --check
       - name: Market-data clippy
@@ -178,3 +184,5 @@ jobs:
         run: cargo check --manifest-path match_engine/Cargo.toml --all-targets --locked
       - name: Check control-plane MSRV
         run: cargo check --manifest-path k8s_control_plane/Cargo.toml --all-targets --locked
+      - name: Check delivery-ledger MSRV
+        run: cargo check --manifest-path delivery_ledger/Cargo.toml --all-targets --locked

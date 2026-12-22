@@ -1,0 +1,632 @@
+# Inverse COIN-M quarterly delivery futures for the quickstart lab.
+#
+# Two collateral cells (BTC and ETH) each own current + next quarter contracts.
+# The contracts share one packed supervisor engine shard; one worker supervisor
+# pod runs the ledger/engine/bridge/mark/expiry/liquidator children for both
+# cells, keeping the lab small.
+
+# ---------------------------------------------------------------------------
+# Engine symbols: current + next quarter per collateral coin
+# ---------------------------------------------------------------------------
+apiVersion: matching.io/v1
+kind: TradingSymbol
+metadata:
+  name: btcusd-261225
+  namespace: match-quickstart
+spec:
+  symbolId: 101
+  base:
+    code: BTC
+    class: crypto
+    decimals: 8
+  quote:
+    code: USD
+    class: fiat
+    decimals: 2
+  priceDecimals: 2
+  priceTick: "0.1"
+  baseLot: "1"
+  feeAssetPolicy: quote
+  stp: cancel_resting
+  owner: quickstart
+  generation: 1
+---
+apiVersion: matching.io/v1
+kind: TradingSymbol
+metadata:
+  name: btcusd-270326
+  namespace: match-quickstart
+spec:
+  symbolId: 102
+  base:
+    code: BTC
+    class: crypto
+    decimals: 8
+  quote:
+    code: USD
+    class: fiat
+    decimals: 2
+  priceDecimals: 2
+  priceTick: "0.1"
+  baseLot: "1"
+  feeAssetPolicy: quote
+  stp: cancel_resting
+  owner: quickstart
+  generation: 1
+---
+apiVersion: matching.io/v1
+kind: TradingSymbol
+metadata:
+  name: ethusd-261225
+  namespace: match-quickstart
+spec:
+  symbolId: 103
+  base:
+    code: ETH
+    class: crypto
+    decimals: 8
+  quote:
+    code: USD
+    class: fiat
+    decimals: 2
+  priceDecimals: 2
+  priceTick: "0.1"
+  baseLot: "1"
+  feeAssetPolicy: quote
+  stp: cancel_resting
+  owner: quickstart
+  generation: 1
+---
+apiVersion: matching.io/v1
+kind: TradingSymbol
+metadata:
+  name: ethusd-270326
+  namespace: match-quickstart
+spec:
+  symbolId: 104
+  base:
+    code: ETH
+    class: crypto
+    decimals: 8
+  quote:
+    code: USD
+    class: fiat
+    decimals: 2
+  priceDecimals: 2
+  priceTick: "0.1"
+  baseLot: "1"
+  feeAssetPolicy: quote
+  stp: cancel_resting
+  owner: quickstart
+  generation: 1
+---
+apiVersion: matching.io/v1
+kind: SymbolShard
+metadata:
+  name: quick-delivery
+  namespace: match-quickstart
+spec:
+  cell: quickstart
+  environment: lab
+  class: Packed
+  image: matchengine-raft:0.0.41
+  replicas: 3
+  httpWrites: false
+  defaultProcessResources:
+    requests:
+      cpu: 25m
+      memory: 96Mi
+    limits:
+      cpu: 500m
+      memory: 512Mi
+  network:
+    httpBasePort: 21301
+  packing:
+    mode: supervisor
+    maxProcessesPerPod: 4
+    resourcesSizedForAggregate: true
+  raft:
+    readPolicy: local_lease
+    walFsync:
+      mode: every
+    snapshot:
+      everyMinutes: 30
+  quotas:
+    perProcess:
+      maxEvents: 32768
+      maxInflightWrites: 256
+  storage:
+    className: local-path
+    size: 1Gi
+  release:
+    wireVersion: 7
+    snapshotVersion: 11
+    mixedVersionSafe: false
+  paused: false
+---
+apiVersion: matching.io/v1
+kind: SymbolDeployment
+metadata:
+  name: btcusd-261225-q1
+  namespace: match-quickstart
+spec:
+  symbolRef: btcusd-261225
+  generation: 1
+  shardRef: quick-delivery
+  placement:
+    slot: 0
+    httpPort: 21301
+  desiredState: Active
+---
+apiVersion: matching.io/v1
+kind: SymbolRoute
+metadata:
+  name: btcusd-261225
+  namespace: match-quickstart
+spec:
+  symbolRef: btcusd-261225
+  cellRef: quickstart
+  activeDeploymentRef: btcusd-261225-q1
+  state: Active
+---
+apiVersion: matching.io/v1
+kind: SymbolDeployment
+metadata:
+  name: btcusd-270326-q1
+  namespace: match-quickstart
+spec:
+  symbolRef: btcusd-270326
+  generation: 1
+  shardRef: quick-delivery
+  placement:
+    slot: 1
+    httpPort: 21302
+  desiredState: Active
+---
+apiVersion: matching.io/v1
+kind: SymbolRoute
+metadata:
+  name: btcusd-270326
+  namespace: match-quickstart
+spec:
+  symbolRef: btcusd-270326
+  cellRef: quickstart
+  activeDeploymentRef: btcusd-270326-q1
+  state: Active
+---
+apiVersion: matching.io/v1
+kind: SymbolDeployment
+metadata:
+  name: ethusd-261225-q1
+  namespace: match-quickstart
+spec:
+  symbolRef: ethusd-261225
+  generation: 1
+  shardRef: quick-delivery
+  placement:
+    slot: 2
+    httpPort: 21303
+  desiredState: Active
+---
+apiVersion: matching.io/v1
+kind: SymbolRoute
+metadata:
+  name: ethusd-261225
+  namespace: match-quickstart
+spec:
+  symbolRef: ethusd-261225
+  cellRef: quickstart
+  activeDeploymentRef: ethusd-261225-q1
+  state: Active
+---
+apiVersion: matching.io/v1
+kind: SymbolDeployment
+metadata:
+  name: ethusd-270326-q1
+  namespace: match-quickstart
+spec:
+  symbolRef: ethusd-270326
+  generation: 1
+  shardRef: quick-delivery
+  placement:
+    slot: 3
+    httpPort: 21304
+  desiredState: Active
+---
+apiVersion: matching.io/v1
+kind: SymbolRoute
+metadata:
+  name: ethusd-270326
+  namespace: match-quickstart
+spec:
+  symbolRef: ethusd-270326
+  cellRef: quickstart
+  activeDeploymentRef: ethusd-270326-q1
+  state: Active
+
+# ---------------------------------------------------------------------------
+---
+# ---------------------------------------------------------------------------
+# Delivery ledger cells: one per collateral coin, managed by the operator
+# ---------------------------------------------------------------------------
+apiVersion: matching.io/v1
+kind: DeliveryLedgerService
+metadata:
+  name: delivery-btc
+  namespace: match-quickstart
+  labels:
+    app.kubernetes.io/part-of: matchengine-quickstart
+spec:
+  cell: quickstart
+  image: matchengine-delivery-ledger:0.0.41
+  release:
+    wireVersion: 1
+    snapshotVersion: 1
+  replicas: 1
+  storage:
+    className: local-path
+    size: 1Gi
+  apiPort: 7500
+  instancePrefix: delivery-btc
+  spotLedger: quick-spot-ledger
+  escrowUser: "4294967295"
+  asset: BTC
+  walSync: false
+  snapshotLogs: 100000
+  snapshotIntervalMs: 1800000
+  maxSnapshotBytes: 268435456
+  contracts:
+    - symbol: btcusd-261225
+      target: 1
+      contract: 1
+      contractType: currentQuarter
+      displayAlias: BTCUSD_QUARTER
+      multiplier: "100"
+      priceTick: "0.1"
+      qtyStep: "1"
+      minOrder: "1"
+      maxOrder: "1000000"
+      maxPosition: "1000000"
+      maxLeverage: 20
+      makerFee: "0.0002"
+      takerFee: "0.0005"
+      settlementFee: "0.0005"
+      liquidationFee: "0.01"
+      maintenanceMargin: "0.01"
+      maintenanceAmount: "0"
+      priceBandBps: 500
+      insurancePool: 1
+      expiryTs: 1798185600000
+      lastTradeTs: 1798185600000
+      settlementTs: 1798185605000
+      cutoffBeforeExpiryMs: 600000
+      settlementWindowMs: 1800000
+      minSettlementSamples: 1800
+      settlementSources: []
+      delistAfterMs: 0
+      status: Trading
+      maxMarkAgeMs: 5000
+      maxMarkDeviationBps: 500
+      mark:
+        live: true
+        mockIndex: "60000"
+      marginTiers:
+        - maxNotionalBase: "1000000"
+          maxLeverage: 20
+          maintenanceMarginRate: "0.01"
+          maintenanceAmountBase: "0"
+    - symbol: btcusd-270326
+      target: 2
+      contract: 2
+      contractType: nextQuarter
+      displayAlias: BTCUSD_NEXT_QUARTER
+      multiplier: "100"
+      priceTick: "0.1"
+      qtyStep: "1"
+      minOrder: "1"
+      maxOrder: "1000000"
+      maxPosition: "1000000"
+      maxLeverage: 20
+      makerFee: "0.0002"
+      takerFee: "0.0005"
+      settlementFee: "0.0005"
+      liquidationFee: "0.01"
+      maintenanceMargin: "0.01"
+      maintenanceAmount: "0"
+      priceBandBps: 500
+      insurancePool: 1
+      expiryTs: 1806048000000
+      lastTradeTs: 1806048000000
+      settlementTs: 1806048005000
+      cutoffBeforeExpiryMs: 600000
+      settlementWindowMs: 1800000
+      minSettlementSamples: 1800
+      settlementSources: []
+      delistAfterMs: 0
+      status: Trading
+      maxMarkAgeMs: 5000
+      maxMarkDeviationBps: 500
+      mark:
+        live: true
+        mockIndex: "60000"
+      marginTiers:
+        - maxNotionalBase: "1000000"
+          maxLeverage: 20
+          maintenanceMarginRate: "0.01"
+          maintenanceAmountBase: "0"
+  spotRoutes:
+    - ledgerService: quick-spot-ledger
+      fromUser: 0
+      toUser: 1000
+    - ledgerService: quick-spot-ledger
+      fromUser: 4294967295
+      toUser: 4294967296
+    - ledgerService: quick-spot-ledger
+      fromUser: "18446744073709551615"
+    - ledgerService: quick-spot-ledger-1
+      fromUser: 1000
+      toUser: "18446744073709551615"
+  workers:
+    dispatcher: true
+    ingestor: true
+    bridge: true
+    mark: true
+    expiry: true
+    liquidator: true
+    pollMs: 100
+    pageLimit: 128
+    expiryIntervalMs: 5000
+    expiryMaxPositions: 1000
+    liquidatorIntervalMs: 2000
+    maxDecisions: 32
+    markIntervalMs: 1000
+    markCheckpointMs: 2000
+    reconcileMs: 10000
+  resources:
+    requests:
+      cpu: 25m
+      memory: 64Mi
+    limits:
+      cpu: 500m
+      memory: 512Mi
+  paused: false
+---
+apiVersion: matching.io/v1
+kind: DeliveryLedgerService
+metadata:
+  name: delivery-eth
+  namespace: match-quickstart
+  labels:
+    app.kubernetes.io/part-of: matchengine-quickstart
+spec:
+  cell: quickstart
+  image: matchengine-delivery-ledger:0.0.41
+  release:
+    wireVersion: 1
+    snapshotVersion: 1
+  replicas: 1
+  storage:
+    className: local-path
+    size: 1Gi
+  apiPort: 7510
+  instancePrefix: delivery-eth
+  spotLedger: quick-spot-ledger
+  escrowUser: "4294967295"
+  asset: ETH
+  walSync: false
+  snapshotLogs: 100000
+  snapshotIntervalMs: 1800000
+  maxSnapshotBytes: 268435456
+  contracts:
+    - symbol: ethusd-261225
+      target: 1
+      contract: 1
+      contractType: currentQuarter
+      displayAlias: ETHUSD_QUARTER
+      multiplier: "100"
+      priceTick: "0.1"
+      qtyStep: "1"
+      minOrder: "1"
+      maxOrder: "1000000"
+      maxPosition: "1000000"
+      maxLeverage: 20
+      makerFee: "0.0002"
+      takerFee: "0.0005"
+      settlementFee: "0.0005"
+      liquidationFee: "0.01"
+      maintenanceMargin: "0.01"
+      maintenanceAmount: "0"
+      priceBandBps: 500
+      insurancePool: 1
+      expiryTs: 1798185600000
+      lastTradeTs: 1798185600000
+      settlementTs: 1798185605000
+      cutoffBeforeExpiryMs: 600000
+      settlementWindowMs: 1800000
+      minSettlementSamples: 1800
+      settlementSources: []
+      delistAfterMs: 0
+      status: Trading
+      maxMarkAgeMs: 5000
+      maxMarkDeviationBps: 500
+      mark:
+        live: true
+        mockIndex: "3000"
+      marginTiers:
+        - maxNotionalBase: "1000000"
+          maxLeverage: 20
+          maintenanceMarginRate: "0.01"
+          maintenanceAmountBase: "0"
+    - symbol: ethusd-270326
+      target: 2
+      contract: 2
+      contractType: nextQuarter
+      displayAlias: ETHUSD_NEXT_QUARTER
+      multiplier: "100"
+      priceTick: "0.1"
+      qtyStep: "1"
+      minOrder: "1"
+      maxOrder: "1000000"
+      maxPosition: "1000000"
+      maxLeverage: 20
+      makerFee: "0.0002"
+      takerFee: "0.0005"
+      settlementFee: "0.0005"
+      liquidationFee: "0.01"
+      maintenanceMargin: "0.01"
+      maintenanceAmount: "0"
+      priceBandBps: 500
+      insurancePool: 1
+      expiryTs: 1806048000000
+      lastTradeTs: 1806048000000
+      settlementTs: 1806048005000
+      cutoffBeforeExpiryMs: 600000
+      settlementWindowMs: 1800000
+      minSettlementSamples: 1800
+      settlementSources: []
+      delistAfterMs: 0
+      status: Trading
+      maxMarkAgeMs: 5000
+      maxMarkDeviationBps: 500
+      mark:
+        live: true
+        mockIndex: "3000"
+      marginTiers:
+        - maxNotionalBase: "1000000"
+          maxLeverage: 20
+          maintenanceMarginRate: "0.01"
+          maintenanceAmountBase: "0"
+  spotRoutes:
+    - ledgerService: quick-spot-ledger
+      fromUser: 0
+      toUser: 1000
+    - ledgerService: quick-spot-ledger
+      fromUser: 4294967295
+      toUser: 4294967296
+    - ledgerService: quick-spot-ledger
+      fromUser: "18446744073709551615"
+    - ledgerService: quick-spot-ledger-1
+      fromUser: 1000
+      toUser: "18446744073709551615"
+  workers:
+    dispatcher: true
+    ingestor: true
+    bridge: true
+    mark: true
+    expiry: true
+    liquidator: true
+    pollMs: 100
+    pageLimit: 128
+    expiryIntervalMs: 5000
+    expiryMaxPositions: 1000
+    liquidatorIntervalMs: 2000
+    maxDecisions: 32
+    markIntervalMs: 1000
+    markCheckpointMs: 2000
+    reconcileMs: 10000
+  resources:
+    requests:
+      cpu: 25m
+      memory: 64Mi
+    limits:
+      cpu: 500m
+      memory: 512Mi
+  paused: false
+---
+# Additive policies: delivery workers may use the packed engine, the delivery
+# bridge may use the spot ledger escrow, and market-data may poll delivery-mark.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: quick-delivery-extra-clients
+  namespace: match-quickstart
+  labels:
+    app.kubernetes.io/part-of: matchengine-quickstart
+spec:
+  podSelector:
+    matchLabels:
+      app.kubernetes.io/name: match-engine
+      matching.io/cluster: quick-delivery
+  policyTypes:
+    - Ingress
+  ingress:
+    - from:
+        - podSelector:
+            matchLabels:
+              app.kubernetes.io/name: match-delivery-ledger
+      ports:
+        - protocol: TCP
+          port: 21301
+          endPort: 21304
+        - protocol: TCP
+          port: 22301
+          endPort: 22304
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: quick-spot-ledger-delivery-bridge
+  namespace: match-quickstart
+  labels:
+    app.kubernetes.io/part-of: matchengine-quickstart
+spec:
+  podSelector:
+    matchLabels:
+      app.kubernetes.io/instance: quick-spot-ledger
+      app.kubernetes.io/name: match-ledger
+  policyTypes:
+    - Ingress
+  ingress:
+    - from:
+        - podSelector:
+            matchLabels:
+              app.kubernetes.io/name: match-delivery-ledger
+      ports:
+        - protocol: TCP
+          port: 7100
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: quick-spot-ledger-1-delivery-bridge
+  namespace: match-quickstart
+  labels:
+    app.kubernetes.io/part-of: matchengine-quickstart
+spec:
+  podSelector:
+    matchLabels:
+      app.kubernetes.io/instance: quick-spot-ledger-1
+      app.kubernetes.io/name: match-ledger
+  policyTypes:
+    - Ingress
+  ingress:
+    - from:
+        - podSelector:
+            matchLabels:
+              app.kubernetes.io/name: match-delivery-ledger
+      ports:
+        - protocol: TCP
+          port: 7110
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: quickstart-marketdata-delivery-mark
+  namespace: match-quickstart
+  labels:
+    app.kubernetes.io/part-of: matchengine-quickstart
+spec:
+  podSelector:
+    matchLabels:
+      app.kubernetes.io/name: match-marketdata
+      matching.io/market-data: quickstart-marketdata
+  policyTypes:
+    - Egress
+  egress:
+    - to:
+        - podSelector:
+            matchLabels:
+              app.kubernetes.io/name: match-delivery-ledger
+      ports:
+        - protocol: TCP
+          port: 7505

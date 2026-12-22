@@ -172,7 +172,7 @@ export function Chart({ priceTick = null, priceDecimals = null }: Props = {}) {
     candles.applyOptions({ priceFormat });
   }, [priceFormat]);
 
-  // ---- mark-price line (perp only; the stream is silent for spot) ----
+  // ---- mark-price line (perp and delivery; the stream is silent for spot) ----
   useEffect(() => {
     const candles = candlesRef.current;
     if (!aliveRef.current || !candles) return;

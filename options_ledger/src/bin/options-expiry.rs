@@ -141,6 +141,7 @@ async fn main() -> anyhow::Result<()> {
             serde_json::from_str(&text).with_context(|| format!("parse {}", path.display()))?;
         ExpiryWorkerSet::from_file(client, file, opt.page_limit, opt.max_positions)
             .map_err(|error| anyhow::anyhow!("{error}"))?
+            .with_discovery()
     } else {
         let sources = template_sources(&opt)?;
         let template = ExpiryConfig {
@@ -157,6 +158,7 @@ async fn main() -> anyhow::Result<()> {
         };
         ExpiryWorkerSet::from_template(client, opt.contract.clone(), template, sources)
             .map_err(|error| anyhow::anyhow!("{error}"))?
+            .with_discovery()
     };
     println!(
         "options-expiry: contracts={:?} ledger={}",

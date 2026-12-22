@@ -2,7 +2,7 @@
 // A response from an older target or user must never overwrite the current
 // desk snapshot, even if it resolves after the new session started.
 
-export type TerminalViewName = "spot" | "perp" | "options" | "wallet";
+export type TerminalViewName = "spot" | "perp" | "delivery" | "options" | "wallet";
 
 const OPTIONS_ONLY_PARAMS = ["underlying", "expiry", "contract", "tab"] as const;
 
@@ -36,6 +36,7 @@ export function resolveInitialView(
   const view = params.get("view");
   if (view === "options") return "options";
   if (view === "wallet") return "wallet";
+  if (view === "delivery" || view === "deliveries") return "delivery";
   if (view === "perp" || view === "perpetuals") return "perp";
   if (view === "spot" || view === "spots" || view === "trade") return "spot";
   if (pathname === "/options") return "options";

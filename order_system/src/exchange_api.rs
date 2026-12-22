@@ -229,18 +229,30 @@ impl From<ApiError> for ExchangeError {
                 504,
                 "Timeout waiting for response from backend server. Send status unknown; execution status unknown.".to_string(),
             ),
-            "perp_read_budget" => (429, message),
-            "perp_mark_stale" | "perp_mark_unhealthy" | "perp_mark_unavailable" => {
+            "perp_read_budget" | "delivery_read_budget" => (429, message),
+            "perp_mark_stale"
+            | "perp_mark_unhealthy"
+            | "perp_mark_unavailable"
+            | "delivery_mark_stale"
+            | "delivery_mark_unhealthy"
+            | "delivery_mark_unavailable" => (503, message),
+            "perp_ledger_error" | "delivery_ledger_error" | "delivery_ledger_unavailable" => {
                 (503, message)
             }
-            "perp_ledger_error" => (503, message),
-            "perp_price_band" => (400, message),
+            "perp_price_band" | "delivery_price_band" => (400, message),
             "perp_target_mismatch"
             | "perp_instrument_missing"
+            | "delivery_target_mismatch"
+            | "delivery_contract_missing"
             | "unknown_instrument"
             | "ledger_not_enabled"
-            | "perp_order_not_found" => (error.status.as_u16(), message),
-            "perp_conflict" => (409, message),
+            | "perp_order_not_found"
+            | "delivery_order_not_found"
+            | "delivery_unknown_contract"
+            | "delivery_contract_not_trading" => (error.status.as_u16(), message),
+            "perp_conflict" | "delivery_conflict" | "delivery_amend_pending" => {
+                (409, message)
+            }
             "insufficient_collateral" | "options_insufficient_collateral" => (400, message),
             "bridge_not_backed" => (503, message),
             "bad_request" => (400, message),
@@ -3270,6 +3282,17 @@ mod tests {
             perp_instrument: None,
             perp_target: None,
             perp_mark_addr: None,
+            delivery_ledger_addr: None,
+            delivery_ledger_shards: Vec::new(),
+            delivery_contract: None,
+            delivery_target: None,
+            delivery_mark_addr: None,
+            delivery_expiry_ts: None,
+            delivery_last_trade_ts: None,
+            delivery_settlement_ts: None,
+            delivery_contract_type: None,
+            delivery_display_alias: None,
+            delivery_multiplier: None,
             options_ledger_addr: None,
             options_contract: None,
             options_target: None,

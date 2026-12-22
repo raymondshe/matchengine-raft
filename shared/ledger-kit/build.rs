@@ -3,6 +3,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         "proto/raft_ledger.proto",
         "proto/raft_perp.proto",
         "proto/raft_options.proto",
+        "proto/raft_delivery.proto",
     ] {
         println!("cargo:rerun-if-changed={proto}");
     }
@@ -20,6 +21,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 "proto/raft_ledger.proto",
                 "proto/raft_perp.proto",
                 "proto/raft_options.proto",
+                "proto/raft_delivery.proto",
             ],
             &["proto"],
         )?;

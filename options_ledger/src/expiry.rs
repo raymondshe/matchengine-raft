@@ -13,6 +13,7 @@
 //! quorum agrees; a missing source never invents a price. The first proposer's
 //! price wins in the ledger; another replica adopts the replicated record.
 
+use std::collections::BTreeSet;
 use std::fmt;
 use std::sync::Arc;
 use std::time::Duration;
@@ -809,12 +810,43 @@ fn default_max_source_age_ms() -> u64 {
     5_000
 }
 
+/// How often a discovery-enabled worker set re-reads the ledger's contracts to
+/// adopt near/past-expiry contracts missing from its rendered config.
+const DISCOVERY_REFRESH_MS: u64 = 30_000;
+
+/// A contract missing from the rendered expiry config still needs a driver
+/// when its cutoff/expiry is near or past, or it is already in an expiry
+/// lifecycle phase. Delisted contracts are terminal; settled contracts only
+/// need a driver when delisting is configured.
+fn expiry_contract_needs_driver(
+    spec: &OptionContractSpec,
+    now_ms: u64,
+    template: &ExpiryConfig,
+) -> bool {
+    match spec.status {
+        ContractStatus::Delisted => false,
+        ContractStatus::CloseOnly | ContractStatus::ExpiryHalt | ContractStatus::Settling => true,
+        ContractStatus::Settled => template.delist_after_ms > 0,
+        ContractStatus::Draft | ContractStatus::Listed | ContractStatus::Trading => {
+            let cutoff = spec
+                .last_trade_ts
+                .saturating_sub(template.cutoff_before_last_trade_ms);
+            now_ms >= cutoff
+        }
+    }
+}
+
 /// One batched expiry process: every contract gets an independent phase
 /// machine (settlement start, frozen price and spec cache) but shares one
 /// ledger client and HTTP pool. A failing contract is reported and does not
 /// block the rest of the cell.
 pub struct ExpiryWorkerSet {
     workers: Vec<ExpiryWorker>,
+    client: OptionLedgerClient,
+    http: reqwest::Client,
+    discovery_template: Option<(ExpiryConfig, Vec<SettlementSource>)>,
+    discovery: bool,
+    last_discovery_ms: Option<u64>,
 }
 
 impl ExpiryWorkerSet {
@@ -874,7 +906,10 @@ impl ExpiryWorkerSet {
             .timeout(Duration::from_secs(3))
             .build()
             .map_err(|error| ExpiryError::Config(format!("http client: {error}")))?;
-        let mut seen = std::collections::BTreeSet::new();
+        let discovery_template = entries
+            .first()
+            .map(|(config, sources)| (config.clone(), sources.clone()));
+        let mut seen = BTreeSet::new();
         let mut workers = Vec::with_capacity(entries.len());
         for (config, sources) in entries {
             if !seen.insert(config.contract) {
@@ -890,7 +925,78 @@ impl ExpiryWorkerSet {
                 http.clone(),
             )?);
         }
-        Ok(Self { workers })
+        Ok(Self {
+            workers,
+            client,
+            http,
+            discovery_template,
+            discovery: false,
+            last_discovery_ms: None,
+        })
+    }
+
+    /// Enables ledger-driven discovery of near/past-expiry contracts that are
+    /// missing from the rendered worker config (for example after a target or
+    /// worker rotation drops an expired chain). Discovered contracts reuse the
+    /// first configured contract's timing and settlement sources.
+    pub fn with_discovery(mut self) -> Self {
+        self.discovery = self.discovery_template.is_some();
+        self
+    }
+
+    /// Re-read the ledger's contract catalog and add workers for any
+    /// near/past-expiry contract not already configured. Returns the number of
+    /// newly adopted contracts; ledger failures keep the existing workers
+    /// running and are retried on the next discovery interval.
+    pub async fn discover(&mut self, now_ms: u64) -> usize {
+        let Some((template, sources)) = self.discovery_template.clone() else {
+            return 0;
+        };
+        let specs = match self.client.contracts().await {
+            Ok(specs) => specs,
+            Err(error) => {
+                tracing::warn!(%error, "expiry contract discovery failed");
+                return 0;
+            }
+        };
+        let mut known: BTreeSet<ContractId> =
+            self.workers.iter().map(ExpiryWorker::contract).collect();
+        let mut added = 0;
+        for spec in specs {
+            if known.contains(&spec.contract_id)
+                || !expiry_contract_needs_driver(&spec, now_ms, &template)
+            {
+                continue;
+            }
+            let config = ExpiryConfig {
+                contract: spec.contract_id,
+                ..template.clone()
+            };
+            match ExpiryWorker::new_with_http(
+                self.client.clone(),
+                config,
+                sources.clone(),
+                self.http.clone(),
+            ) {
+                Ok(worker) => {
+                    tracing::info!(
+                        contract = spec.contract_id,
+                        "expiry worker adopted unconfigured near/past-expiry contract"
+                    );
+                    known.insert(spec.contract_id);
+                    self.workers.push(worker);
+                    added += 1;
+                }
+                Err(error) => {
+                    tracing::warn!(
+                        contract = spec.contract_id,
+                        %error,
+                        "expiry contract discovery skipped"
+                    );
+                }
+            }
+        }
+        added
     }
 
     pub fn contracts(&self) -> Vec<ContractId> {
@@ -924,6 +1030,15 @@ impl ExpiryWorkerSet {
         concurrency: usize,
     ) -> Vec<(ContractId, Result<ExpiryStats, ExpiryError>)> {
         use futures::StreamExt;
+
+        if self.discovery
+            && self
+                .last_discovery_ms
+                .is_none_or(|last| now_ms.saturating_sub(last) >= DISCOVERY_REFRESH_MS)
+        {
+            self.discover(now_ms).await;
+            self.last_discovery_ms = Some(now_ms);
+        }
 
         let mut rows: Vec<(usize, ContractId, Result<ExpiryStats, ExpiryError>)> =
             futures::stream::iter(self.workers.iter_mut().enumerate())

@@ -74,7 +74,14 @@ const MESSAGE_MAP: Array<[RegExp, string]> = [
   [/perp_mark_stale/i, "The perpetual mark is stale; new risk is disabled until a fresh mark arrives."],
   [/perp_mark_unhealthy/i, "The perpetual mark source is unhealthy; new risk is disabled until the index recovers."],
   [/perp_mark_unavailable/i, "The perpetual mark source is unavailable; try again shortly."],
-  [/perp_read_budget|resource_exhausted/i, "The ledger is busy. Please retry in a moment."],
+  [/delivery_mark_stale/i, "The delivery mark is stale; new risk is disabled until a fresh mark arrives."],
+  [/delivery_mark_unhealthy/i, "The delivery mark source is unhealthy; new risk is disabled until the index recovers."],
+  [/delivery_mark_unavailable/i, "The delivery mark source is unavailable; try again shortly."],
+  [/delivery_contract_not_trading|delivery_contract_missing|delivery_unknown_contract/i, "This delivery contract is not accepting new risk. Reduce-only closes and cancellations may remain available."],
+  [/delivery_price_band|price_band/i, "The limit price is outside the allowed band around the current mark. Move it closer to the mark."],
+  [/delivery_read_budget|perp_read_budget|resource_exhausted/i, "The ledger is busy. Please retry in a moment."],
+  [/delivery_invalid_order/i, "The delivery contract rejected the order shape. Check contract quantity, price tick and leverage."],
+  [/delivery_contract_settling|delivery_settlement_conflict|delivery_target_mismatch/i, "The delivery contract is settling or its catalog changed. Refresh the contract before retrying."],
   [/insufficient_collateral/i, "There is not enough available collateral for this order or transfer."],
   [/insufficient_funds|insufficient_hold|insufficient balance/i, "There is not enough available balance for this request."],
   [/duplicate_client_key|duplicate order id/i, "This client order id was already used with different order parameters."],
@@ -109,7 +116,7 @@ export function humanizeDeskError(error: unknown): string {
   // Strip technical prefixes such as "options rejected:" while preserving a
   // human-written backend sentence.
   const cleaned = raw
-    .replace(/^(options|perp|spot)\s+rejected:\s*/i, "")
+    .replace(/^(options|perp|spot|delivery)\s+rejected:\s*/i, "")
     .replace(/^Error:\s*/i, "")
     .trim();
   if (!cleaned) return "The request failed. Please retry.";

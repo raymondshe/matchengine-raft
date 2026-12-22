@@ -1,9 +1,15 @@
 # Delivery futures architecture and V1 design
 
-> **Status (2026-12-21): design proposal, no implementation landed.** This document owns the
-> architecture, decisions, data contracts, lifecycle flows, failure/recovery invariants, tests and
-> phased delivery for COIN-M-style delivery futures. Product mechanics and the Binance comparison
-> are in [`DELIVERY_FUTURES_SURVEY.md`](./DELIVERY_FUTURES_SURVEY.md); exact source-code reuse is in
+> **Status (2026-12-21): V1 implemented end to end in the OrbStack lab.** The
+> [`delivery_ledger/`](../../delivery_ledger/README.md) crate ships the inverse ledger **and** all
+> worker binaries (wire **v1** / snapshot **v1**, `MRDLVSNAP`); `order_system/` adds
+> `Product::Delivery` and `/delivery/v1`; `trading_terminal/` adds the Delivery page; and
+> `k8s_control_plane/` manages `DeliveryLedgerService` cells, worker supervisors and `OrderSystem`
+> delivery targets. Automatic quarterly listing/rollover, SMA-basis/multi-venue index refinement,
+> `/dapi/v1` compatibility and scale/failure-drill hardening remain planned (see
+> [`README.md`](./README.md#current-implementation)). This document remains the owning
+> architecture record. Product mechanics and the Binance comparison are in
+> [`DELIVERY_FUTURES_SURVEY.md`](./DELIVERY_FUTURES_SURVEY.md); source-code reuse is in
 > [`DELIVERY_FUTURES_REUSE_MAP.md`](./DELIVERY_FUTURES_REUSE_MAP.md). Existing contracts remain
 > authoritative for spot, perpetual and options; this proposal does not change them.
 
@@ -23,12 +29,15 @@
 - **Margin V1:** isolated per `(user, contract)`, one-way net position, tiered leverage with
   base-coin notional brackets and tax-bracket maintenance amount; base-coin collateral accounts and
   holds; reduce-only with sibling-volume reservation.
-- **Mark/settlement:** `delivery-mark` index + 30s SMA basis; final 30 minutes running index
-  average; settlement price = 1,800 one-second index samples over 07:30–08:00 UTC; fallback source
-  quorum for lab/DR; mark checkpoints/triggers off the ledger.
+- **Mark/settlement:** `delivery-mark` index/mark service with `--live` Binance spot quotes;
+  live fetch failures publish an unhealthy error view and are never checkpointed, and `mockIndex`
+  is used only in offline mode without `--live`. Rolling 1,800-sample/30-minute settlement mean
+  and `/v1/settlement`. V1 publishes `mark = index` with funding/basis fields zero; 30-second SMA
+  basis and multi-venue USD index aggregation remain planned refinements.
 - **Lifecycle:** Listed → Trading → CloseOnly (T-10m) → ExpiryHalt/cancel → Settling (paged,
-  immutable price record) → Settled → Delisted; automatic next-quarter listing/rollover via the
-  existing operator planner.
+  immutable price record) → Settled → Delisted; static current/next-quarter contracts are managed
+  through `DeliveryLedgerService` in V1, with the automatic quarterly listing/rollover planner
+  still planned.
 - **Order path:** BFF reserves base-coin hold via `PlaceDeliveryIntent`; `delivery-dispatcher` is
   the sole engine writer; `delivery-ingestor`/router applies ordered fills; engine order fee rates
   are zero and the ledger computes base-coin fees; V1 supports limit/market (GTC/IOC/FOK),
@@ -375,8 +384,10 @@ engine fills/lifecycle
        └─ settle fee in base coin, apply signed position/margin/PnL, update risk index
 ```
 
-- Reduce-only orders post only fee hold (or zero if perp pattern) and reserve sibling volume; the
-  fill path rejects a reduce-only fill that would flip the position.
+- Reduce-only orders post no initial margin and hold only the worst-case base-coin fee reserve
+  (BFF ticket economics and ledger placement/conditional/amend enforce the fee-only hold; any
+  larger submitted hold is clamped to the reserve) and reserve sibling volume; the fill path
+  rejects a reduce-only fill that would flip the position.
 - Cancel/amend/expiry release unused holds and amend deltas; amend confirmation applies ordered
   engine events (an earlier fill uses old terms, then `Amended` binds new sequence/open volume).
 - A late fill on a terminal order settles volume/position without reopening the order (same perp
@@ -691,9 +702,12 @@ CURRENT_QUARTER/NEXT_QUARTER; `deliveryDate`; settlement price/history; close-on
 - **No negative balances / conservation:** every mutation preserves balanced accounts and
   `validate()`; shortfall draws insurance and is recorded; insurance pool/backstop hold returns on
   cancel; bridge backing gate blocks new risk when spot escrow < liability.
-- **Mark/oracle safety:** stale/unhealthy/outlier index blocks new risk and triggers; mark never
-  clamped; settlement fails closed if 30-min window missing/unhealthy/insufficient samples; fallback
-  source quorum only when configured; evidence recorded.
+- **Mark/oracle safety:** stale/unhealthy/outlier index blocks new risk and triggers; live fetch
+  failures never publish or checkpoint `mockIndex`; live-mode mock-only provenance is rejected by
+  the publisher, BFF guard and liquidator; mark checkpoints and recent BFF marks reject jumps over
+  `max_mark_deviation_bps`; mark never clamped; settlement fails closed if 30-min window
+  missing/unhealthy/insufficient samples; fallback source quorum only when configured; evidence
+  recorded.
 - **Expiry safety:** close-only T-10m enforced in BFF and ledger; halt/cancel grace prevents
   stranded holds; settlement refused while orders remain; liquidator stops in `ExpiryHalt`;
   `Settling` refuses all orders.
@@ -729,19 +743,23 @@ docs/API/ETCD/BILLBOARD/CRD counts updated; existing spot/perp/options suites un
 
 1. **Phase 0 — documents and decisions (this set).** Confirm D1–D16, open questions in
    [`README.md`](./README.md), index source strategy and API scope.
-2. **Phase 1 — ledger core.** Create `delivery_ledger` crate from `perp_ledger` template; add
-   `math.rs`, delivery types/spec/status/settlement, inverse state/margin/PnL/liquidation/
-   settlement, snapshot/wire v1, CLI, unit/invariant tests. No engine/BFF yet.
-3. **Phase 2 — engine/BFF/risk vertical slice.** Copy/adapt dispatcher/ingestor/bridge/API/client/
-   bootstrap/status/read budget; add `delivery_flow.rs` and `Product::Delivery` target; delivery
-   mark service + liquidator; end-to-end trade/close/liquidation tests; quickstart bridge/order.
-4. **Phase 3 — expiry/listing/control plane.** Expiry worker + settlement window + listing planner;
-   `DeliveryLedgerService` CRD/model/render/API/GUI/store/backup/dryrun/provision/billboard; worker
-   supervisor; `LiveContract`/`MarketDataRegistration`; market data/terminal/API surfaces; CRD
-   counts/docs/check-docs.
-5. **Phase 4 — hardening.** Scale/perf/soak, failure drills, backup/restore, quickstart expiry
-   demo, API compatibility (`/dapi/v1`) if approved, shared-extraction cleanup, documentation and
-   acceptance evidence.
+2. **Phase 1 — ledger core (landed).** Created `delivery_ledger` from the `perp_ledger` template
+   with `math.rs`, delivery contract/status/settlement types, inverse state/margin/PnL/liquidation/
+   settlement, snapshot/wire v1 (`MRDLVSNAP`), bootstrap/API/client/status/CLI and unit/invariant
+   tests.
+3. **Phase 2 — engine/BFF/risk vertical slice (landed).** Added dispatcher, ingestor, bridge,
+   mark, expiry and liquidator binaries; `delivery_flow.rs`, `Product::Delivery` target and native
+   `/delivery/v1`; inverse BFF freeze/economics, contract-status/mark gates and quickstart lab
+   bridge/orders. The mark currently equals the index (live Binance spot quote, or `mockIndex`
+   in offline mode; live failures are unhealthy) and keeps the rolling settlement window.
+4. **Phase 3 — expiry/listing/control plane (landed except planner).** Added worker supervisor,
+   `DeliveryLedgerService` CRD/model/render/status/catalog/GUI wiring, cell StatefulSets/services/
+   policies and per-cell worker supervisors; added terminal Delivery workspace, delivery targets
+   and quickstart catalog entries. The automatic quarterly listing/rollover planner and
+   `/dapi/v1` compatibility remain deferred.
+5. **Phase 4 — hardening (planned/ongoing).** Scale/perf/soak, failure drills, delivery backup/
+   restore kind, quickstart expiry demo, optional `/dapi/v1` adapter, shared-extraction cleanup,
+   documentation and acceptance evidence.
 
 ## 11. Open questions and risks
 

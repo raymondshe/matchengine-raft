@@ -6,13 +6,14 @@ import {
   notificationAccountLabel,
   type NotificationScope,
 } from "../lib/notifications";
-import { formatLocalDateTime } from "../lib/time";
+import { formatContractDate, formatLocalDateTime } from "../lib/time";
 import { midDecimalStrings, subtractDecimalStrings } from "../lib/decimal";
 import { listedOptionTarget } from "../lib/optionLifecycle";
+import { feedSymbolForTarget } from "../lib/catalog";
 import { displayForInfo, displayForTarget, formatSymbolPrice, mergeDisplay } from "../lib/symbolFormat";
 import type { DeskTarget } from "../lib/types";
 
-export type TerminalView = "spot" | "perp" | "options" | "wallet";
+export type TerminalView = "spot" | "perp" | "delivery" | "options" | "wallet";
 
 export function Header({
   targets,
@@ -53,7 +54,12 @@ export function Header({
   const unread = unreadFor(notificationScope);
 
   const info = symbols.find((entry) => entry.symbol === symbol);
-  const targetById = new Map(targets.map((target) => [target.id, target]));
+  const targetById = new Map<string, DeskTarget>();
+  for (const target of targets) {
+    targetById.set(target.id, target);
+    const feedSymbol = feedSymbolForTarget(target);
+    if (feedSymbol) targetById.set(feedSymbol, target);
+  }
   const display = mergeDisplay(
     displayForInfo(info),
     displayForTarget(targetById.get(symbol ?? "")),
@@ -64,10 +70,18 @@ export function Header({
   // page poll `/demo/api/*` and klines with `target=!index` (400).
   const spotSymbols = symbols.filter((entry) => {
     const target = targetById.get(entry.symbol);
-    return target !== undefined && target.product !== "perpetual" && target.product !== "options";
+    return (
+      target !== undefined &&
+      target.product !== "perpetual" &&
+      target.product !== "options" &&
+      target.product !== "delivery"
+    );
   });
   const perpSymbols = symbols.filter(
     (entry) => targetById.get(entry.symbol)?.product === "perpetual",
+  );
+  const deliverySymbols = symbols.filter(
+    (entry) => targetById.get(entry.symbol)?.product === "delivery",
   );
   const optionsTargets = targets.filter((target) => target.product === "options");
   const listedOptions = optionsTargets.filter((target) =>
@@ -96,16 +110,39 @@ export function Header({
   const isWallet = view === "wallet";
   const isOptions = view === "options";
   const isPerp = view === "perp";
-  const tradeView = view === "spot" || view === "perp";
-  const tradeSymbols = isPerp ? perpSymbols : spotSymbols;
+  const isDelivery = view === "delivery";
+  const tradeView = view === "spot" || view === "perp" || view === "delivery";
+  const tradeSymbols = isPerp
+    ? perpSymbols
+    : isDelivery
+      ? deliverySymbols
+      : spotSymbols;
+  const activeTarget = targetById.get(symbol ?? "") ?? null;
   const selectValue = tradeSymbols.some((entry) => entry.symbol === symbol)
     ? symbol ?? ""
     : tradeSymbols[0]?.symbol ?? "";
+  const deliveryMeta = (() => {
+    if (!isDelivery) return "";
+    const alias =
+      activeTarget?.delivery_display_alias?.trim() || info?.displayAlias || "";
+    const expiry =
+      activeTarget?.delivery_expiry_ts ?? info?.expiryDate ?? null;
+    const bits = [
+      alias || "delivery",
+      expiry ? `exp ${formatLocalDateTime(expiry)}` : null,
+    ].filter(Boolean);
+    return bits.join(" · ");
+  })();
   const selectView = (next: TerminalView) => {
     if (next === "spot" && !spotSymbols.some((entry) => entry.symbol === symbol)) {
       if (spotSymbols[0]) setSymbol(spotSymbols[0].symbol);
     } else if (next === "perp" && !perpSymbols.some((entry) => entry.symbol === symbol)) {
       if (perpSymbols[0]) setSymbol(perpSymbols[0].symbol);
+    } else if (
+      next === "delivery" &&
+      !deliverySymbols.some((entry) => entry.symbol === symbol)
+    ) {
+      if (deliverySymbols[0]) setSymbol(deliverySymbols[0].symbol);
     }
     onView(next);
   };
@@ -115,8 +152,28 @@ export function Header({
       <div className="brand">
         <span className="brand-mark">match</span>
         <span className="brand-rest">terminal</span>
-        <span className={`badge ${isWallet ? "wallet" : isOptions ? "options" : isPerp ? "perp" : ""}`}>
-          {isWallet ? "WALLET" : isOptions ? "OPTIONS" : isPerp ? "PERP" : "SPOT"}
+        <span
+          className={`badge ${
+            isWallet
+              ? "wallet"
+              : isOptions
+                ? "options"
+                : isDelivery
+                  ? "delivery"
+                  : isPerp
+                    ? "perp"
+                    : ""
+          }`}
+        >
+          {isWallet
+            ? "WALLET"
+            : isOptions
+              ? "OPTIONS"
+              : isDelivery
+                ? "DELIVERY"
+                : isPerp
+                  ? "PERP"
+                  : "SPOT"}
         </span>
       </div>
       <div className="terminal-switch page-switch" role="group" aria-label="Terminal page">
@@ -135,6 +192,14 @@ export function Header({
           onClick={() => selectView("perp")}
         >
           Perpetuals
+        </button>
+        <button
+          type="button"
+          className={isDelivery ? "active" : ""}
+          disabled={deliverySymbols.length === 0}
+          onClick={() => selectView("delivery")}
+        >
+          Delivery
         </button>
         <button
           type="button"
@@ -161,21 +226,43 @@ export function Header({
               onChange={(event) => setSymbol(event.target.value)}
               aria-label="Market"
             >
-              {tradeSymbols.map((entry) => (
-                <option key={entry.symbol} value={entry.symbol}>
-                  {entry.base_asset}/{entry.quote_asset}
-                  {isPerp ? " · PERP" : ""}
-                </option>
-              ))}
+              {tradeSymbols.map((entry) => {
+                if (!isDelivery) {
+                  return (
+                    <option key={entry.symbol} value={entry.symbol}>
+                      {entry.base_asset}/{entry.quote_asset}
+                      {isPerp ? " · PERP" : ""}
+                    </option>
+                  );
+                }
+                const target = targetById.get(entry.symbol);
+                const expiry = target?.delivery_expiry_ts ?? entry.expiryDate ?? null;
+                const alias = target?.delivery_display_alias?.trim() || entry.displayAlias?.trim();
+                const pair = `${entry.base_asset}/${entry.quote_asset}`;
+                const label = expiry
+                  ? `${alias || pair} · ${formatContractDate(expiry)}`
+                  : `${alias || pair} · DELIVERY`;
+                return (
+                  <option
+                    key={entry.symbol}
+                    value={entry.symbol}
+                    title={expiry ? `Delivery date (UTC): ${formatContractDate(expiry)}` : undefined}
+                  >
+                    {label}
+                  </option>
+                );
+              })}
             </select>
             <div className="pair-meta muted">
               {debug
                 ? info
-                  ? `id ${info.symbol_id}${isPerp ? " · isolated" : ""}`
+                  ? `id ${info.symbol_id}${isPerp ? " · isolated" : isDelivery ? " · inverse" : ""}`
                   : ""
                 : isPerp
                   ? "isolated"
-                  : ""}
+                  : isDelivery
+                    ? deliveryMeta
+                    : ""}
             </div>
           </div>
           <div className="price-block">
@@ -226,7 +313,7 @@ export function Header({
       ) : (
         <div className="wallet-header-context">
           <strong>Collateral wallet</strong>
-          <span className="muted small">spot · perpetual · options</span>
+          <span className="muted small">spot · perpetual · delivery · options</span>
         </div>
       )}
       <div className="header-chips">

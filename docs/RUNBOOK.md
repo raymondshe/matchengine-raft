@@ -2674,7 +2674,7 @@ with `409 simulate_live_mode`.
 |---|---|
 | Manager pod restarted and the catalog looks like the 3-shard demo | JSON mode only: `/data` is an `emptyDir` or `--state` was not set. Use CRD mode or recreate from the saved catalog/bundles. CRD mode rebuilds from CRDs. |
 | `kubernetes_api` 403 in CRD mode | The manager ServiceAccount lacks RBAC or its token is not mounted. Apply `deploy/rbac.yaml`, set `serviceAccountName: match-manager`, and `automountServiceAccountToken: true`. |
-| `kubernetes_api` 404 in CRD mode | The seventeen `matching.io` CRDs are not installed (sixteen control-plane kinds plus the auxiliary `MarketDataRegistration` CRD). Run `cargo run -- crds \| kubectl apply -f -`. |
+| `kubernetes_api` 404 in CRD mode | The eighteen `matching.io` CRDs are not installed (seventeen control-plane kinds plus the auxiliary `MarketDataRegistration` CRD). Run `cargo run -- crds \| kubectl apply -f -`. |
 | CRD manager starts with an empty catalog | No CRs exist in the listed namespaces, or list/watch RBAC is missing. Restore with `crd-restore` or create symbols/shards through the API. |
 | Operator has no Lease holder | Check `kubectl -n match-control get lease match-engine-operator`; verify the `match-operator` ServiceAccount has `coordination.k8s.io/leases` permissions and the pod token is mounted. |
 | Operator cannot apply workloads | Check the `match-operator` ClusterRole for StatefulSet/Service/ConfigMap/PDB/NetworkPolicy create/update/delete, pods list/watch/patch/delete, and CR `patch`/`update` for migration. |

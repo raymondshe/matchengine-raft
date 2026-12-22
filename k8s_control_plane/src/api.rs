@@ -31,9 +31,10 @@ use crate::dryrun::DryRunRequest;
 use crate::error::ApiError;
 use crate::model::dns_label;
 use crate::model::{
-    Cell, DeploymentState, LedgerService, MarketDataService, MarketDataServiceSpec,
-    OptionLedgerRelease, OptionLedgerService, OrderSystem, PerpLedgerService, Release,
-    ShardSymbolStatus, SymbolDeployment, SymbolRoute, SymbolShard, TradingSymbol, TradingTerminal,
+    Cell, DeliveryLedgerRelease, DeliveryLedgerService, DeploymentState, LedgerService,
+    MarketDataService, MarketDataServiceSpec, OptionLedgerRelease, OptionLedgerService,
+    OrderSystem, PerpLedgerService, Release, ShardSymbolStatus, SymbolDeployment, SymbolRoute,
+    SymbolShard, TradingSymbol, TradingTerminal,
 };
 use crate::options_plan;
 use crate::provision::{self, CreateSymbolRequest};
@@ -42,9 +43,10 @@ use crate::reconcile::{
     Scenario, ShardObservation, summarize,
 };
 use crate::render::{
-    Profile, RenderOptions, as_list, order_system_options_discovery_summary, render_ledger_service,
-    render_market_data_service, render_option_ledger_service, render_order_system,
-    render_perp_ledger_service, render_shard, render_trading_terminal,
+    Profile, RenderOptions, as_list, order_system_options_discovery_summary,
+    render_delivery_ledger_service, render_ledger_service, render_market_data_service,
+    render_option_ledger_service, render_order_system, render_perp_ledger_service, render_shard,
+    render_trading_terminal,
 };
 use crate::request_id;
 use crate::store::{AuditEntry, Catalog, OperationRecord, Store, StoredIdempotency, now_epoch};
@@ -255,6 +257,48 @@ pub fn router_with_options(store: Arc<Store>, console: ConsoleOptions) -> Router
             post(rollback_perp_ledger_service),
         )
         .route(
+            "/api/v1/delivery-ledger-services",
+            get(delivery_ledger_services).post(create_delivery_ledger_service),
+        )
+        .route(
+            "/api/v1/delivery-ledger-services/{name}",
+            get(delivery_ledger_service_detail)
+                .put(update_delivery_ledger_service)
+                .delete(delete_delivery_ledger_service),
+        )
+        .route(
+            "/api/v1/delivery-ledger-services/{name}/console",
+            get(delivery_ledger_console_index),
+        )
+        .route(
+            "/api/v1/delivery-ledger-services/{name}/console/",
+            get(delivery_ledger_console_index),
+        )
+        .route(
+            "/api/v1/delivery-ledger-services/{name}/console/{*path}",
+            any(delivery_ledger_console_proxy),
+        )
+        .route(
+            "/api/v1/delivery-ledger-services/{name}/manifests",
+            get(delivery_ledger_service_manifests),
+        )
+        .route(
+            "/api/v1/delivery-ledger-services/{name}/pause",
+            post(pause_delivery_ledger_service),
+        )
+        .route(
+            "/api/v1/delivery-ledger-services/{name}/resume",
+            post(resume_delivery_ledger_service),
+        )
+        .route(
+            "/api/v1/delivery-ledger-services/{name}/upgrade",
+            post(upgrade_delivery_ledger_service),
+        )
+        .route(
+            "/api/v1/delivery-ledger-services/{name}/rollback",
+            post(rollback_delivery_ledger_service),
+        )
+        .route(
             "/api/v1/option-ledger-services",
             get(option_ledger_services).post(create_option_ledger_service),
         )
@@ -459,6 +503,7 @@ fn precondition_target(path: &str) -> Option<(CrdKind, String)> {
         "order-systems" => CrdKind::OrderSystem,
         "ledger-services" => CrdKind::LedgerService,
         "perp-ledger-services" => CrdKind::PerpLedgerService,
+        "delivery-ledger-services" => CrdKind::DeliveryLedgerService,
         "option-ledger-services" => CrdKind::OptionLedgerService,
         "trading-terminals" => CrdKind::TradingTerminal,
         _ => return None,
@@ -1131,6 +1176,8 @@ struct ImagesQuery {
     #[serde(default)]
     perp_ledger_service: Option<String>,
     #[serde(default)]
+    delivery_ledger_service: Option<String>,
+    #[serde(default)]
     option_ledger_service: Option<String>,
     #[serde(default)]
     trading_terminal: Option<String>,
@@ -1150,13 +1197,14 @@ async fn images(
         query.order_system.is_some(),
         query.ledger_service.is_some(),
         query.perp_ledger_service.is_some(),
+        query.delivery_ledger_service.is_some(),
         query.option_ledger_service.is_some(),
         query.trading_terminal.is_some(),
     ];
     if selectors.iter().filter(|selected| **selected).count() > 1 {
         return Err(ApiError::bad_request(
             "images_query",
-            "pass only one of shard, marketDataService, orderSystem, ledgerService, perpLedgerService, optionLedgerService or tradingTerminal",
+            "pass only one of shard, marketDataService, orderSystem, ledgerService, perpLedgerService, deliveryLedgerService, optionLedgerService or tradingTerminal",
         ));
     }
     let inventory = match (
@@ -1165,18 +1213,24 @@ async fn images(
         query.order_system.as_deref(),
         query.ledger_service.as_deref(),
         query.perp_ledger_service.as_deref(),
+        query.delivery_ledger_service.as_deref(),
         query.option_ledger_service.as_deref(),
         query.trading_terminal.as_deref(),
     ) {
-        (_, Some(name), _, _, _, _, _) => store.available_market_data_images(name).await?,
-        (_, _, Some(name), _, _, _, _) => store.available_order_system_images(name).await?,
-        (_, _, _, Some(name), _, _, _) => store.available_ledger_service_images(name).await?,
-        (_, _, _, _, Some(name), _, _) => store.available_perp_ledger_service_images(name).await?,
-        (_, _, _, _, _, Some(name), _) => {
+        (_, Some(name), _, _, _, _, _, _) => store.available_market_data_images(name).await?,
+        (_, _, Some(name), _, _, _, _, _) => store.available_order_system_images(name).await?,
+        (_, _, _, Some(name), _, _, _, _) => store.available_ledger_service_images(name).await?,
+        (_, _, _, _, Some(name), _, _, _) => {
+            store.available_perp_ledger_service_images(name).await?
+        }
+        (_, _, _, _, _, Some(name), _, _) => {
+            store.available_delivery_ledger_service_images(name).await?
+        }
+        (_, _, _, _, _, _, Some(name), _) => {
             store.available_option_ledger_service_images(name).await?
         }
-        (_, _, _, _, _, _, Some(name)) => store.available_trading_terminal_images(name).await?,
-        (shard, None, None, None, None, None, None) => store.available_images(shard).await?,
+        (_, _, _, _, _, _, _, Some(name)) => store.available_trading_terminal_images(name).await?,
+        (shard, None, None, None, None, None, None, None) => store.available_images(shard).await?,
     };
     Ok(Json(json!(inventory)))
 }
@@ -1197,6 +1251,7 @@ fn counts(catalog: &Catalog) -> Value {
         "orderSystems": catalog.order_systems.len(),
         "ledgerServices": catalog.ledger_services.len(),
         "perpLedgerServices": catalog.perp_ledger_services.len(),
+        "deliveryLedgerServices": catalog.delivery_ledger_services.len(),
         "optionLedgerServices": catalog.option_ledger_services.len(),
         "tradingTerminals": catalog.trading_terminals.len(),
         "processes": active_processes,
@@ -1221,6 +1276,7 @@ fn catalog_value(catalog: &Catalog, report: &Report) -> Value {
         "orderSystems": catalog.order_systems,
         "ledgerServices": catalog.ledger_services,
         "perpLedgerServices": catalog.perp_ledger_services,
+        "deliveryLedgerServices": catalog.delivery_ledger_services,
         "tradingTerminals": catalog.trading_terminals,
         "counts": counts(catalog),
         "validation": report,
@@ -2455,6 +2511,7 @@ fn console_upstream_path(path: &str) -> Result<String, ApiError> {
 enum LedgerConsoleKind {
     Spot,
     Perp,
+    Delivery,
     Options,
 }
 
@@ -2463,6 +2520,7 @@ impl LedgerConsoleKind {
         match self {
             Self::Spot => "spot",
             Self::Perp => "perpetual",
+            Self::Delivery => "delivery",
             Self::Options => "options",
         }
     }
@@ -2471,6 +2529,7 @@ impl LedgerConsoleKind {
         let family = match self {
             Self::Spot => "ledger-services",
             Self::Perp => "perp-ledger-services",
+            Self::Delivery => "delivery-ledger-services",
             Self::Options => "option-ledger-services",
         };
         format!("/api/v1/{family}/{name}/console")
@@ -2552,6 +2611,40 @@ async fn perp_ledger_console_proxy(
     .await
 }
 
+async fn delivery_ledger_console_index(
+    State(store): State<Arc<Store>>,
+    Extension(options): Extension<ConsoleOptions>,
+    Path(name): Path<String>,
+    request: Request,
+) -> Result<Response, ApiError> {
+    proxy_ledger_console(
+        &store,
+        &options,
+        LedgerConsoleKind::Delivery,
+        &name,
+        "",
+        request,
+    )
+    .await
+}
+
+async fn delivery_ledger_console_proxy(
+    State(store): State<Arc<Store>>,
+    Extension(options): Extension<ConsoleOptions>,
+    Path((name, path)): Path<(String, String)>,
+    request: Request,
+) -> Result<Response, ApiError> {
+    proxy_ledger_console(
+        &store,
+        &options,
+        LedgerConsoleKind::Delivery,
+        &name,
+        &path,
+        request,
+    )
+    .await
+}
+
 async fn option_ledger_console_index(
     State(store): State<Arc<Store>>,
     Extension(options): Extension<ConsoleOptions>,
@@ -2609,6 +2702,13 @@ async fn proxy_ledger_console(
             )
         }),
         LedgerConsoleKind::Perp => catalog.perp_ledger_services.get(name).map(|service| {
+            (
+                service.namespace.clone(),
+                service.spec.api_port,
+                service.spec.paused,
+            )
+        }),
+        LedgerConsoleKind::Delivery => catalog.delivery_ledger_services.get(name).map(|service| {
             (
                 service.namespace.clone(),
                 service.spec.api_port,
@@ -5821,6 +5921,661 @@ async fn rollback_perp_ledger_service(
     Ok(Json(result))
 }
 
+async fn delivery_ledger_services(
+    State(store): State<Arc<Store>>,
+    Query(query): Query<ListQuery>,
+) -> Json<Value> {
+    let catalog = store.snapshot();
+    let tokens = search_tokens(&query);
+    let mut groups: BTreeMap<String, BTreeMap<String, usize>> = BTreeMap::new();
+    let mut items = Vec::new();
+    for service in catalog.delivery_ledger_services.values() {
+        let phase = if service.spec.paused {
+            "Paused".to_string()
+        } else {
+            format!("{:?}", service.status.phase)
+        };
+        let state = if service.spec.paused {
+            "paused"
+        } else {
+            "active"
+        };
+        if !optional_filter_matches(&query.phase, &phase)
+            || !optional_filter_matches(&query.state, state)
+        {
+            continue;
+        }
+        let contracts = service
+            .spec
+            .contracts
+            .iter()
+            .map(|contract| {
+                format!(
+                    "{} {}",
+                    contract.symbol,
+                    contract.display_alias.as_deref().unwrap_or_default()
+                )
+            })
+            .collect::<Vec<_>>()
+            .join(" ");
+        let haystack = format!(
+            "{} {} {} {} {} {} {}",
+            service.name,
+            service.spec.cell,
+            service.spec.image,
+            service.spec.spot_ledger,
+            service.spec.asset,
+            service.spec.instance_prefix,
+            contracts
+        );
+        if !matches_tokens(&tokens, &haystack) {
+            continue;
+        }
+        count_group(&mut groups, "phase", &phase);
+        count_group(&mut groups, "state", state);
+        items.push(serde_json::to_value(service).unwrap_or(Value::Null));
+    }
+    Json(paged_list(items, &query, groups))
+}
+
+fn validate_delivery_ledger_service_spec(service: &DeliveryLedgerService) -> Result<(), ApiError> {
+    if service.name.trim().is_empty() {
+        return Err(ApiError::bad_request(
+            "invalid_name",
+            "delivery-ledger-service name is required",
+        ));
+    }
+    if service.spec.cell.trim().is_empty() {
+        return Err(ApiError::bad_request(
+            "cell_required",
+            "spec.cell is required",
+        ));
+    }
+    if service.spec.image.trim().is_empty() {
+        return Err(ApiError::bad_request(
+            "image_required",
+            "spec.image is required",
+        ));
+    }
+    if service.spec.image.chars().any(char::is_whitespace) {
+        return Err(ApiError::bad_request(
+            "invalid_image",
+            "spec.image must be one image reference without whitespace",
+        ));
+    }
+    if service.spec.replicas == 0
+        || service.spec.replicas.is_multiple_of(2)
+        || service.spec.replicas > 9
+    {
+        return Err(ApiError::bad_request(
+            "invalid_replicas",
+            "spec.replicas must be an odd number from 1 to 9",
+        ));
+    }
+    if service.spec.api_port < 1024 || u32::from(service.spec.api_port) + 2 > u32::from(u16::MAX) {
+        return Err(ApiError::bad_request(
+            "invalid_port",
+            "spec.apiPort must leave room for the derived raft and status ports",
+        ));
+    }
+    if service.spec.instance_prefix.trim().is_empty() {
+        return Err(ApiError::bad_request(
+            "invalid_instance_prefix",
+            "spec.instancePrefix is required",
+        ));
+    }
+    if service.spec.storage.size.trim().is_empty() {
+        return Err(ApiError::bad_request(
+            "storage_required",
+            "spec.storage.size is required",
+        ));
+    }
+    if service.spec.spot_ledger.trim().is_empty() {
+        return Err(ApiError::bad_request(
+            "spot_ledger_required",
+            "spec.spotLedger is required",
+        ));
+    }
+    if service.spec.asset.trim().is_empty() {
+        return Err(ApiError::bad_request(
+            "asset_required",
+            "spec.asset is required",
+        ));
+    }
+    if service.spec.contracts.is_empty() {
+        return Err(ApiError::bad_request(
+            "contracts_required",
+            "declare at least one delivery contract",
+        ));
+    }
+    if service.spec.workers.page_limit == 0 || service.spec.workers.page_limit > 128 {
+        return Err(ApiError::bad_request(
+            "invalid_page_limit",
+            "spec.workers.pageLimit must be 1..=128",
+        ));
+    }
+    if service.spec.workers.poll_ms > 60_000 {
+        return Err(ApiError::bad_request(
+            "invalid_poll_ms",
+            "spec.workers.pollMs must be at most 60000",
+        ));
+    }
+    Ok(())
+}
+
+async fn create_delivery_ledger_service(
+    State(store): State<Arc<Store>>,
+    Json(mut service): Json<DeliveryLedgerService>,
+) -> Result<Json<Value>, ApiError> {
+    service.name = service.name.trim().to_string();
+    validate_delivery_ledger_service_spec(&service)?;
+    let name = service.name.clone();
+    store
+        .mutate(|catalog| {
+            if !catalog.cells.contains_key(&service.spec.cell) {
+                return Err(ApiError::bad_request(
+                    "unknown_cell",
+                    format!("cell {} is not in the catalog", service.spec.cell),
+                ));
+            }
+            if service.namespace.is_empty() {
+                service.namespace = catalog
+                    .cells
+                    .get(&service.spec.cell)
+                    .map(|cell| cell.namespace.clone())
+                    .unwrap_or_default();
+            }
+            if catalog.delivery_ledger_services.contains_key(&name) {
+                return Err(ApiError::bad_request(
+                    "duplicate_name",
+                    format!("delivery ledger service {name} already exists"),
+                ));
+            }
+            catalog
+                .delivery_ledger_services
+                .insert(name.clone(), service.clone());
+            let report = validate_catalog(catalog);
+            let scope = BTreeSet::from([name.clone()]);
+            let scoped = report.scoped(&scope);
+            if !scoped.is_ok() {
+                return Err(ApiError::unprocessable(scoped));
+            }
+            render_delivery_ledger_service(catalog, &name, None)?;
+            catalog.audit(
+                "api",
+                "create-delivery-ledger-service",
+                &name,
+                format!(
+                    "created delivery ledger service in cell {} ({} voters, api port {}, {} contracts, asset {}, spot ledger {})",
+                    service.spec.cell,
+                    service.spec.replicas,
+                    service.spec.api_port,
+                    service.spec.contracts.len(),
+                    service.spec.asset,
+                    service.spec.spot_ledger
+                ),
+            );
+            Ok(())
+        })
+        .await?;
+    Ok(Json(json!({ "deliveryLedgerService": service })))
+}
+
+async fn delivery_ledger_service_detail(
+    State(store): State<Arc<Store>>,
+    Path(name): Path<String>,
+) -> Result<Json<Value>, ApiError> {
+    let catalog = store.snapshot();
+    let service = catalog.delivery_ledger_services.get(&name).ok_or_else(|| {
+        ApiError::not_found(
+            "delivery_ledger_service_not_found",
+            format!("unknown delivery ledger service {name}"),
+        )
+    })?;
+    let report = validate_catalog(&catalog);
+    let scope = BTreeSet::from([name.clone()]);
+    let namespace = if service.namespace.is_empty() {
+        catalog
+            .cells
+            .get(&service.spec.cell)
+            .map(|cell| cell.namespace.clone())
+            .unwrap_or_default()
+    } else {
+        service.namespace.clone()
+    };
+    let label = dns_label(&service.name);
+    let api = format!(
+        "{}.{}.svc.cluster.local:{}",
+        label, namespace, service.spec.api_port
+    );
+    let raft = format!(
+        "{}-headless.{}.svc.cluster.local:{}",
+        label,
+        namespace,
+        service.spec.api_port.saturating_add(1)
+    );
+    let mark = format!(
+        "{}-mark.{}.svc.cluster.local:{}",
+        label,
+        namespace,
+        crate::model::DELIVERY_MARK_PORT
+    );
+    let spot = catalog
+        .ledger_services
+        .get(&service.spec.spot_ledger)
+        .map(|spot| {
+            format!(
+                "{}.{}.svc.cluster.local:{}",
+                dns_label(&spot.name),
+                spot.namespace,
+                spot.spec.api_port
+            )
+        });
+    Ok(Json(json!({
+        "deliveryLedgerService": service,
+        "resourceVersion": store.object_resource_version(CrdKind::DeliveryLedgerService, &service.namespace, &name),
+        "urls": {
+            "api": api,
+            "raft": raft,
+            "mark": mark,
+            "spotLedger": spot,
+            "console": format!("/api/v1/delivery-ledger-services/{name}/console/"),
+        },
+        "validation": report.scoped(&scope),
+    })))
+}
+
+async fn delivery_ledger_service_manifests(
+    State(store): State<Arc<Store>>,
+    Path(name): Path<String>,
+) -> Result<Json<Value>, ApiError> {
+    let catalog = store.snapshot();
+    let objects = render_delivery_ledger_service(&catalog, &name, None)?;
+    let mut list = as_list(objects);
+    list["metadata"] = json!({
+        "name": format!("{name}-manifests"),
+        "annotations": { "matching.io/rendered-by": "k8s_control_plane" },
+    });
+    Ok(Json(list))
+}
+
+async fn update_delivery_ledger_service(
+    State(store): State<Arc<Store>>,
+    Path(name): Path<String>,
+    Json(mut service): Json<DeliveryLedgerService>,
+) -> Result<Json<Value>, ApiError> {
+    let body_name = service.name.trim();
+    if !body_name.is_empty() && body_name != name {
+        return Err(ApiError::bad_request(
+            "name_mismatch",
+            format!("body name {body_name} does not match path name {name}"),
+        ));
+    }
+    service.name = name.clone();
+    validate_delivery_ledger_service_spec(&service)?;
+    let baseline = validate_catalog(&store.snapshot());
+    let mut updated = None;
+    store
+        .mutate(|catalog| {
+            let existing = catalog
+                .delivery_ledger_services
+                .get(&name)
+                .cloned()
+                .ok_or_else(|| {
+                    ApiError::not_found(
+                        "delivery_ledger_service_not_found",
+                        format!("unknown delivery ledger service {name}"),
+                    )
+                })?;
+            if service.namespace.trim().is_empty() {
+                service.namespace = existing.namespace.clone();
+            }
+            service.status = existing.status.clone();
+            catalog
+                .delivery_ledger_services
+                .insert(name.clone(), service.clone());
+            let report = validate_catalog(catalog)
+                .new_issues_since(&baseline)
+                .scoped(&BTreeSet::from([name.clone()]));
+            if !report.is_ok() {
+                return Err(ApiError::unprocessable(report));
+            }
+            render_delivery_ledger_service(catalog, &name, None)?;
+            catalog.audit(
+                "api",
+                "update-delivery-ledger-service",
+                &name,
+                format!(
+                    "updated delivery ledger spec ({} replicas, {} contracts, asset {})",
+                    service.spec.replicas,
+                    service.spec.contracts.len(),
+                    service.spec.asset
+                ),
+            );
+            updated = Some(service.clone());
+            Ok(())
+        })
+        .await?;
+    Ok(Json(json!({ "deliveryLedgerService": updated })))
+}
+
+async fn delete_delivery_ledger_service(
+    State(store): State<Arc<Store>>,
+    Path(name): Path<String>,
+    Query(query): Query<DeleteResourceQuery>,
+    headers: HeaderMap,
+) -> Result<Json<Value>, ApiError> {
+    require_delete_confirmation(&name, &query, &headers, "delivery ledger service")?;
+    store
+        .mutate(|catalog| {
+            let removed = catalog
+                .delivery_ledger_services
+                .remove(&name)
+                .ok_or_else(|| {
+                    ApiError::not_found(
+                        "delivery_ledger_service_not_found",
+                        format!("unknown delivery ledger service {name}"),
+                    )
+                })?;
+            catalog.audit(
+                "api",
+                "delete-delivery-ledger-service",
+                &name,
+                format!(
+                    "deleted delivery ledger service in cell {} ({} voters, {} contracts)",
+                    removed.spec.cell,
+                    removed.spec.replicas,
+                    removed.spec.contracts.len()
+                ),
+            );
+            Ok(())
+        })
+        .await?;
+    Ok(Json(json!({ "deleted": name })))
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct UpgradeDeliveryLedgerServiceRequest {
+    image: String,
+    #[serde(default)]
+    release: Option<DeliveryLedgerRelease>,
+}
+
+async fn upgrade_delivery_ledger_service(
+    State(store): State<Arc<Store>>,
+    Path(name): Path<String>,
+    Json(request): Json<UpgradeDeliveryLedgerServiceRequest>,
+) -> Result<Json<Value>, ApiError> {
+    let image = request.image.trim().to_string();
+    if image.is_empty() {
+        return Err(ApiError::bad_request(
+            "image_required",
+            "target image must not be empty",
+        ));
+    }
+    let mut result = Value::Null;
+    store
+        .mutate(|catalog| {
+            let service = catalog
+                .delivery_ledger_services
+                .get(&name)
+                .cloned()
+                .ok_or_else(|| {
+                    ApiError::not_found(
+                        "delivery_ledger_service_not_found",
+                        format!("unknown delivery ledger service {name}"),
+                    )
+                })?;
+            if service.spec.paused {
+                return Err(ApiError::conflict(
+                    "delivery_ledger_service_paused",
+                    format!(
+                        "delivery ledger service {name} is paused; resume it before upgrading"
+                    ),
+                ));
+            }
+            if let Some(release) = request.release
+                && !service.spec.release.can_roll_to(&release)
+            {
+                return Err(ApiError::conflict(
+                    "delivery_ledger_release_incompatible",
+                    format!(
+                        "wire/snapshot {}/{} cannot roll to {}/{}; upgrade all delivery voters and workers together or stop the group",
+                        service.spec.release.wire_version,
+                        service.spec.release.snapshot_version,
+                        release.wire_version,
+                        release.snapshot_version,
+                    ),
+                ));
+            }
+            if service.spec.image == image && request.release.is_none() {
+                catalog.audit(
+                    "api",
+                    "upgrade-delivery-ledger-service",
+                    &name,
+                    format!(
+                        "unchanged; delivery ledger service {name} already has image {image}"
+                    ),
+                );
+                result = json!({
+                    "deliveryLedgerService": name,
+                    "image": image,
+                    "changed": false,
+                    "steps": [],
+                    "notes": ["the delivery ledger service already has this image"],
+                });
+                return Ok(());
+            }
+            if let Some(target) = catalog.delivery_ledger_services.get_mut(&name) {
+                target.spec.image = image.clone();
+                if let Some(release) = request.release {
+                    target.spec.release = release;
+                }
+                target.status.previous_image = Some(service.spec.image.clone());
+                target.status.phase = crate::model::Phase::Pending;
+                target.status.message =
+                    "image update requested; operator rolling the delivery voters".to_string();
+                target.status.conditions.clear();
+            }
+            render_delivery_ledger_service(catalog, &name, None)?;
+            catalog.audit(
+                "api",
+                "upgrade-delivery-ledger-service",
+                &name,
+                format!(
+                    "{image} on delivery ledger service {name}; previous {}; rolling voters together",
+                    service.spec.image
+                ),
+            );
+            result = json!({
+                "deliveryLedgerService": name,
+                "image": image,
+                "previousImage": service.spec.image,
+                "changed": true,
+                "steps": [
+                    "apply the new delivery-ledger image to the StatefulSet and worker supervisor",
+                    "delete voters one at a time only while the group stays quorate",
+                    "verify /api Service, /ready and the contract bootstrap"
+                ],
+            });
+            Ok(())
+        })
+        .await?;
+    Ok(Json(result))
+}
+
+async fn rollback_delivery_ledger_service(
+    State(store): State<Arc<Store>>,
+    Path(name): Path<String>,
+) -> Result<Json<Value>, ApiError> {
+    let mut result = Value::Null;
+    store
+        .mutate(|catalog| {
+            let service = catalog
+                .delivery_ledger_services
+                .get(&name)
+                .cloned()
+                .ok_or_else(|| {
+                    ApiError::not_found(
+                        "delivery_ledger_service_not_found",
+                        format!("unknown delivery ledger service {name}"),
+                    )
+                })?;
+            if service.spec.paused {
+                return Err(ApiError::conflict(
+                    "delivery_ledger_service_paused",
+                    format!(
+                        "delivery ledger service {name} is paused; resume it before rolling back"
+                    ),
+                ));
+            }
+            let Some(previous_image) = service
+                .status
+                .previous_image
+                .clone()
+                .filter(|image| !image.trim().is_empty())
+            else {
+                return Err(ApiError::conflict(
+                    "no_previous_image",
+                    format!(
+                        "delivery ledger service {name} has no previous image to roll back to"
+                    ),
+                ));
+            };
+            if let Some(target) = catalog.delivery_ledger_services.get_mut(&name) {
+                target.spec.image = previous_image.clone();
+                target.status.previous_image = Some(service.spec.image.clone());
+                target.status.phase = crate::model::Phase::Pending;
+                target.status.message =
+                    "rollback requested; operator rolling the delivery voters".to_string();
+                target.status.conditions.clear();
+            }
+            render_delivery_ledger_service(catalog, &name, None)?;
+            catalog.audit(
+                "api",
+                "rollback-delivery-ledger-service",
+                &name,
+                format!(
+                    "rolled back delivery ledger service from {} to {previous_image}; rolling voters together",
+                    service.spec.image
+                ),
+            );
+            result = json!({
+                "deliveryLedgerService": name,
+                "image": previous_image,
+                "previousImage": service.spec.image,
+                "changed": true,
+                "steps": [
+                    "restore the previous image",
+                    "roll one voter at a time while the group stays quorate",
+                    "verify /api Service and /ready on every voter"
+                ],
+            });
+            Ok(())
+        })
+        .await?;
+    Ok(Json(result))
+}
+
+async fn pause_delivery_ledger_service(
+    State(store): State<Arc<Store>>,
+    Path(name): Path<String>,
+) -> Result<Json<Value>, ApiError> {
+    set_delivery_ledger_paused(store, name, true).await
+}
+
+async fn resume_delivery_ledger_service(
+    State(store): State<Arc<Store>>,
+    Path(name): Path<String>,
+) -> Result<Json<Value>, ApiError> {
+    set_delivery_ledger_paused(store, name, false).await
+}
+
+async fn set_delivery_ledger_paused(
+    store: Arc<Store>,
+    name: String,
+    paused: bool,
+) -> Result<Json<Value>, ApiError> {
+    let action = if paused {
+        "pause-delivery-ledger-service"
+    } else {
+        "resume-delivery-ledger-service"
+    };
+    let mut result = Value::Null;
+    store
+        .mutate(|catalog| {
+            let service = catalog
+                .delivery_ledger_services
+                .get(&name)
+                .cloned()
+                .ok_or_else(|| {
+                    ApiError::not_found(
+                        "delivery_ledger_service_not_found",
+                        format!("unknown delivery ledger service {name}"),
+                    )
+                })?;
+            if service.spec.paused == paused {
+                catalog.audit(
+                    "api",
+                    action,
+                    &name,
+                    format!(
+                        "unchanged; delivery ledger service {name} is already {}",
+                        if paused { "paused" } else { "running" }
+                    ),
+                );
+                result = json!({
+                    "deliveryLedgerService": name,
+                    "paused": paused,
+                    "changed": false,
+                    "notes": [if paused {
+                        "the delivery ledger service is already paused"
+                    } else {
+                        "the delivery ledger service is already running"
+                    }],
+                });
+                return Ok(());
+            }
+            if let Some(target) = catalog.delivery_ledger_services.get_mut(&name) {
+                target.spec.paused = paused;
+                target.status.phase = crate::model::Phase::Pending;
+                target.status.message = if paused {
+                    "paused; operator scales the delivery voters and worker supervisor to zero"
+                } else {
+                    "resumed; operator restores the delivery voters and worker supervisor"
+                }
+                .to_string();
+                target.status.conditions.clear();
+            }
+            render_delivery_ledger_service(catalog, &name, None)?;
+            catalog.audit(
+                "api",
+                action,
+                &name,
+                format!(
+                    "{} delivery ledger service {name} ({} voters, {} contracts)",
+                    if paused { "paused" } else { "resumed" },
+                    service.spec.replicas,
+                    service.spec.contracts.len()
+                ),
+            );
+            result = json!({
+                "deliveryLedgerService": name,
+                "paused": paused,
+                "changed": true,
+                "notes": [if paused {
+                    "the operator scales the delivery voters and worker supervisor to zero; existing state stays on the PVCs"
+                } else {
+                    "the operator restores the configured delivery voters and workers; wait for DeliveryLedgerService.status.phase=Ready"
+                }],
+            });
+            Ok(())
+        })
+        .await?;
+    Ok(Json(result))
+}
+
 async fn option_ledger_services(
     State(store): State<Arc<Store>>,
     Query(query): Query<ListQuery>,
@@ -6200,6 +6955,46 @@ async fn global_search(
                     service.spec.cell, service.status.phase
                 ),
                 "perp",
+                None,
+                None,
+            );
+        }
+    }
+    for service in catalog.delivery_ledger_services.values() {
+        let contracts = service
+            .spec
+            .contracts
+            .iter()
+            .map(|contract| {
+                format!(
+                    "{} {} {} {}",
+                    contract.symbol,
+                    contract.display_alias.as_deref().unwrap_or_default(),
+                    labels.get(&contract.symbol).cloned().unwrap_or_default(),
+                    contract.status.as_str()
+                )
+            })
+            .collect::<Vec<_>>()
+            .join(" ");
+        let haystack = format!(
+            "{} {} {} {} {} {}",
+            service.name,
+            service.spec.cell,
+            service.spec.image,
+            service.spec.asset,
+            service.spec.spot_ledger,
+            contracts
+        );
+        if matches_tokens(&tokens, &haystack) {
+            push_hit(
+                "delivery",
+                &service.name,
+                service.name.clone(),
+                format!(
+                    "delivery futures · {} · {:?}",
+                    service.spec.cell, service.status.phase
+                ),
+                "delivery",
                 None,
                 None,
             );
@@ -14346,6 +15141,171 @@ mod tests {
                 .as_str()
                 .unwrap()
                 .contains("acknowledged")
+        );
+    }
+
+    #[tokio::test]
+    async fn delivery_ledger_service_can_be_created_paused_upgraded_and_rendered() {
+        let store = store_with_console_services().await;
+        let app = router(store.clone());
+        let body = json!({
+            "name": "delivery-btc",
+            "namespace": "match-eu-1",
+            "spec": {
+                "cell": "eu-1",
+                "image": "matchengine-delivery-ledger:v1",
+                "replicas": 1,
+                "storage": { "className": "local-path", "size": "1Gi" },
+                "apiPort": 7500,
+                "instancePrefix": "delivery",
+                "spotLedger": "ledger-ha",
+                "asset": "BTC",
+                "contracts": [{
+                    "symbol": "btcusdt",
+                    "target": 1,
+                    "contract": 1,
+                    "expiryTs": 1798185600000_u64,
+                    "mark": { "mockIndex": "60000" }
+                }]
+            }
+        });
+        let (status, created) =
+            post_json_to(app.clone(), "/api/v1/delivery-ledger-services", body).await;
+        assert_eq!(status, StatusCode::OK, "{created}");
+        assert_eq!(created["deliveryLedgerService"]["name"], "delivery-btc");
+
+        let (status, list) = get_json_from(app.clone(), "/api/v1/delivery-ledger-services").await;
+        assert_eq!(status, StatusCode::OK, "{list}");
+        assert_eq!(list["total"], 1);
+        assert_eq!(list["items"][0]["name"], "delivery-btc");
+
+        let (status, search) =
+            get_json_from(app.clone(), "/api/v1/search?q=delivery-btc&limit=5").await;
+        assert_eq!(status, StatusCode::OK, "{search}");
+        assert!(
+            search["hits"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|hit| hit["kind"] == "delivery"
+                    && hit["name"] == "delivery-btc"
+                    && hit["view"] == "delivery"),
+            "missing delivery search hit: {search}"
+        );
+
+        let (status, catalog) = get_json_from(app.clone(), "/api/v1/catalog").await;
+        assert_eq!(status, StatusCode::OK, "{catalog}");
+        assert_eq!(catalog["counts"]["deliveryLedgerServices"], 1);
+        assert_eq!(
+            catalog["deliveryLedgerServices"]["delivery-btc"]["spec"]["asset"],
+            "BTC"
+        );
+
+        let (status, detail) =
+            get_json_from(app.clone(), "/api/v1/delivery-ledger-services/delivery-btc").await;
+        assert_eq!(status, StatusCode::OK, "{detail}");
+        assert_eq!(
+            detail["urls"]["api"],
+            "delivery-btc.match-eu-1.svc.cluster.local:7500"
+        );
+        assert_eq!(
+            detail["urls"]["raft"],
+            "delivery-btc-headless.match-eu-1.svc.cluster.local:7501"
+        );
+        assert_eq!(
+            detail["urls"]["mark"],
+            "delivery-btc-mark.match-eu-1.svc.cluster.local:7505"
+        );
+        assert_eq!(
+            detail["urls"]["console"],
+            "/api/v1/delivery-ledger-services/delivery-btc/console/"
+        );
+
+        let (status, manifests) = get_json_from(
+            app.clone(),
+            "/api/v1/delivery-ledger-services/delivery-btc/manifests",
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{manifests}");
+        let items = manifests["items"].as_array().unwrap();
+        for (kind, name) in [
+            ("StatefulSet", "delivery-btc"),
+            ("ConfigMap", "delivery-btc-contracts"),
+            ("ConfigMap", "delivery-btc-workers"),
+            ("Deployment", "delivery-btc-workers"),
+            ("Service", "delivery-btc-mark"),
+            ("PodDisruptionBudget", "delivery-btc"),
+            ("NetworkPolicy", "delivery-btc"),
+        ] {
+            assert!(
+                items
+                    .iter()
+                    .any(|item| item["kind"] == kind && item["metadata"]["name"] == name),
+                "missing {kind}/{name}: {manifests}"
+            );
+        }
+        let contracts = items
+            .iter()
+            .find(|item| item["metadata"]["name"] == "delivery-btc-contracts")
+            .unwrap()["data"]["contracts.json"]
+            .as_str()
+            .unwrap();
+        assert!(contracts.contains("\"symbolId\": 3"), "{contracts}");
+        assert!(contracts.contains("\"base\": \"BTC\""), "{contracts}");
+        assert!(contracts.contains("60000"), "{contracts}");
+
+        let (status, paused) = post_json_to(
+            app.clone(),
+            "/api/v1/delivery-ledger-services/delivery-btc/pause",
+            json!({}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{paused}");
+        assert_eq!(paused["paused"], true);
+        let (status, manifests) = get_json_from(
+            app.clone(),
+            "/api/v1/delivery-ledger-services/delivery-btc/manifests",
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{manifests}");
+        let sts = manifests["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|item| item["kind"] == "StatefulSet")
+            .unwrap();
+        assert_eq!(sts["spec"]["replicas"], 0);
+
+        let (status, resumed) = post_json_to(
+            app.clone(),
+            "/api/v1/delivery-ledger-services/delivery-btc/resume",
+            json!({}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{resumed}");
+        assert_eq!(resumed["paused"], false);
+
+        let (status, upgraded) = post_json_to(
+            app.clone(),
+            "/api/v1/delivery-ledger-services/delivery-btc/upgrade",
+            json!({ "image": "matchengine-delivery-ledger:v2" }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{upgraded}");
+        assert_eq!(upgraded["previousImage"], "matchengine-delivery-ledger:v1");
+        let (status, rolled) = post_json_to(
+            app.clone(),
+            "/api/v1/delivery-ledger-services/delivery-btc/rollback",
+            json!({}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{rolled}");
+        assert_eq!(rolled["image"], "matchengine-delivery-ledger:v1");
+        assert_eq!(
+            store.snapshot().delivery_ledger_services["delivery-btc"]
+                .spec
+                .image,
+            "matchengine-delivery-ledger:v1"
         );
     }
 }

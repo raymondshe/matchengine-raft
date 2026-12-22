@@ -180,6 +180,11 @@ def check_versions() -> None:
         "options_ledger/src/store/state_machine.rs",
         r"const SNAPSHOT_VERSION: u32 = (\d+);",
     )
+    delivery_wire = constant("delivery_ledger/src/wire.rs", r"pub const WIRE_VERSION: u8 = (\d+);")
+    delivery_snapshot = constant(
+        "delivery_ledger/src/store/state_machine.rs",
+        r"const SNAPSHOT_VERSION: u32 = (\d+);",
+    )
 
     api = read("docs/API.md")
     require(api, f"Snapshot v{engine_snapshot}/wire v{engine_wire}", "docs/API.md")
@@ -196,6 +201,9 @@ def check_versions() -> None:
 
     options_doc = read("options_ledger/README.md")
     require(options_doc, f"Wire v{options_wire} / snapshot v{options_snapshot}", "options_ledger/README.md")
+
+    delivery_doc = read("delivery_ledger/README.md")
+    require(delivery_doc, f"Wire v{delivery_wire} / snapshot v{delivery_snapshot}", "delivery_ledger/README.md")
 
     # Paired EN/CN badges are easy to forget when only one release train moves.
     require(readme_badge("README.md", "badge/snapshot"), f"v{engine_snapshot}", "README.md badge")
@@ -217,6 +225,11 @@ def check_versions() -> None:
     require(
         readme_badge("README.md", "badge/options%20wire%2Fsnapshot"),
         f"v{options_wire}",
+        "README.md badge",
+    )
+    require(
+        readme_badge("README.md", "badge/delivery%20wire%2Fsnapshot"),
+        f"v{delivery_wire}",
         "README.md badge",
     )
 
@@ -243,6 +256,11 @@ def check_versions() -> None:
     require(
         readme_badge("README_CN.md", "badge/%E6%9C%9F%E6%9D%83%20wire%2Fsnapshot"),
         f"v{options_wire}",
+        "README_CN.md badge",
+    )
+    require(
+        readme_badge("README_CN.md", "badge/%E4%BA%A4%E5%89%B2%20wire%2Fsnapshot"),
+        f"v{delivery_wire}",
         "README_CN.md badge",
     )
 

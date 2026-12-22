@@ -4,7 +4,7 @@
 
 import { useEffect, useRef, useState } from "react";
 import * as desk from "../lib/desk";
-import type { PlaceBody } from "../lib/types";
+import type { DeliveryEstimate, PlaceBody } from "../lib/types";
 
 export interface FreezePreviewState {
   loading: boolean;
@@ -26,9 +26,17 @@ export interface FreezePreviewState {
     fee: { amount: string; asset: string };
     buffer: string;
   } | null;
+  delivery: DeliveryEstimate | null;
 }
 
-const EMPTY: FreezePreviewState = { loading: false, error: null, freeze: null, maker: false, perpetual: null };
+const EMPTY: FreezePreviewState = {
+  loading: false,
+  error: null,
+  freeze: null,
+  maker: false,
+  perpetual: null,
+  delivery: null,
+};
 
 export function useFreezePreview(body: PlaceBody | null, enabled: boolean): FreezePreviewState {
   const [preview, setPreview] = useState<FreezePreviewState>(EMPTY);
@@ -49,16 +57,24 @@ export function useFreezePreview(body: PlaceBody | null, enabled: boolean): Free
         const response = await desk.freezePreview(body);
         if (id !== seq.current) return;
         const economics = response.economics;
-        if (!economics || !economics.freeze) {
-          setPreview({ loading: false, error: response.reason ?? "No estimate available.", freeze: null, maker: false, perpetual: null });
+        if (!economics || (!economics.freeze && !economics.perpetual && !economics.delivery)) {
+          setPreview({
+            loading: false,
+            error: response.reason ?? "No estimate available.",
+            freeze: null,
+            maker: false,
+            perpetual: null,
+            delivery: null,
+          });
           return;
         }
         setPreview({
           loading: false,
           error: null,
-          freeze: economics.freeze,
+          freeze: economics.freeze ?? null,
           maker: Boolean(economics.maker),
           perpetual: economics.perpetual ?? null,
+          delivery: economics.delivery ?? null,
         });
       } catch (error) {
         if (id !== seq.current) return;
@@ -68,6 +84,7 @@ export function useFreezePreview(body: PlaceBody | null, enabled: boolean): Free
           freeze: null,
           maker: false,
           perpetual: null,
+          delivery: null,
         });
       }
     }, 250);

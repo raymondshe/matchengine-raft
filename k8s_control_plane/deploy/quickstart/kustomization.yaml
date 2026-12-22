@@ -21,3 +21,4 @@ resources:
   - ingress.yaml
   - tdengine.yaml
   - platform.yaml
+  - delivery.yaml

@@ -1,9 +1,9 @@
 #!/usr/bin/env bash
-# Minimal OrbStack quickstart: one namespace with spot, perpetual, options and
-# the control plane.
+# Minimal OrbStack quickstart: one namespace with spot, perpetual, delivery,
+# options and the control plane.
 #
 #   ./scripts/quickstart-orbstack.sh              # deploy and publish the ingress URLs
-#   ./scripts/quickstart-orbstack.sh --build      # build the eight local images first
+#   ./scripts/quickstart-orbstack.sh --build      # build the local images first
 #   ./scripts/quickstart-orbstack.sh --no-forward # deploy without the ingress front door
 #   ./scripts/quickstart-orbstack.sh status       # show pods, CR phases and URLs
 #   ./scripts/quickstart-orbstack.sh down         # delete the namespace, demo data and front door
@@ -36,6 +36,7 @@ IMAGES=(
   "matchengine-order-system:$VERSION"
   "matchengine-ledger:$VERSION"
   "matchengine-perp-ledger:$VERSION"
+  "matchengine-delivery-ledger:$VERSION"
   "matchengine-options-ledger:$VERSION"
 )
 
@@ -359,11 +360,12 @@ up() {
   wait_rollout deployment quickstart-operator
   wait_statefulset nats
   wait_rollout deployment tdengine
-  for name in quick-spot quick-perp quick-options \
-    quick-spot-ledger quick-perp-ledger quick-options-ledger; do
+  for name in quick-spot quick-perp quick-delivery quick-options \
+    quick-spot-ledger quick-perp-ledger delivery-btc delivery-eth quick-options-ledger; do
     wait_statefulset "$name"
   done
-  for name in quickstart-marketdata quick-orders quick-terminal quick-options-pricer; do
+  for name in quickstart-marketdata quick-orders quick-terminal quick-options-pricer \
+    delivery-btc-workers delivery-eth-workers; do
     wait_rollout deployment "$name"
   done
   warm_market_data
@@ -373,6 +375,8 @@ up() {
   for pair in \
     "ledgerservice/quick-spot-ledger" \
     "perp-ledgerservice/quick-perp-ledger" \
+    "delivery-ledgerservice/delivery-btc" \
+    "delivery-ledgerservice/delivery-eth" \
     "option-ledgerservice/quick-options-ledger" \
     "marketdataservice/quickstart-marketdata" \
     "ordersystem/quick-orders"; do
@@ -390,10 +394,11 @@ quickstart is ready.
   Control plane  http://127.0.0.1:$CONSOLE_PORT/
   Order BFF      http://127.0.0.1:$ORDERS_PORT/  (demo UI: http://127.0.0.1:$ORDERS_PORT/demo/)
 
-Demo users 0-9 have 1,000,000 USD, GBP and USDT plus 1,000 ETH on the spot
-ledger. Use the
-terminal Wallet page to bridge USDT to the perpetual ledger and USD to the
-options ledger. The option chain has 10 calls and 10 puts at strikes 600-690.
+Demo users 0-9 have 1,000,000 USD, GBP and USDT plus 1,000 ETH and 10 BTC on
+the spot ledger. Use the terminal Wallet page to bridge USDT to the perpetual
+ledger, BTC/ETH to the delivery cell and USD to the options ledger. The
+delivery page is at /?view=delivery; the option chain has 10 calls and 10 puts
+at strikes 600-690.
 
 EOF
   if [ "$NO_FORWARD" -eq 0 ]; then

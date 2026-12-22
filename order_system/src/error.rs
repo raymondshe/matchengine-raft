@@ -70,15 +70,23 @@ pub(crate) fn binance_code_for_api(error: &ApiError) -> i64 {
         | "options_unknown_underlying"
         | "perp_instrument_missing"
         | "perp_target_mismatch"
-        | "unknown_instrument" => -1121,
+        | "unknown_instrument"
+        | "delivery_contract_missing"
+        | "delivery_target_mismatch"
+        | "delivery_unknown_contract"
+        | "delivery_unknown_target" => -1121,
         "order_not_found"
         | "hold_not_found"
         | "conditional_not_found"
         | "intent_not_found"
-        | "perp_order_not_found" => -2011,
+        | "perp_order_not_found"
+        | "delivery_order_not_found" => -2011,
         "options_unknown_order" => -2013,
         "insufficient_collateral" | "options_insufficient_collateral" => -2018,
-        "options_invalid_order" | "perp_price_band" => -1013,
+        "options_invalid_order"
+        | "perp_price_band"
+        | "delivery_price_band"
+        | "delivery_invalid_order" => -1013,
         "duplicate_client_key"
         | "order_already_exists"
         | "hold_already_exists"
@@ -103,6 +111,10 @@ pub(crate) fn binance_code_for_api(error: &ApiError) -> i64 {
         | "options_target_mismatch"
         | "bridge_not_backed"
         | "perp_conflict"
+        | "delivery_conflict"
+        | "delivery_contract_not_trading"
+        | "delivery_amend_pending"
+        | "delivery_settlement_conflict"
         | "symbol_locked"
         | "conflict"
         | "insufficient_funds"
@@ -110,6 +122,11 @@ pub(crate) fn binance_code_for_api(error: &ApiError) -> i64 {
         "perp_mark_stale"
         | "perp_mark_unhealthy"
         | "perp_mark_unavailable"
+        | "delivery_mark_stale"
+        | "delivery_mark_unhealthy"
+        | "delivery_mark_unavailable"
+        | "delivery_ledger_error"
+        | "delivery_ledger_unavailable"
         | "market_data_unavailable"
         | "stale_mark"
         | "options_pricer_unavailable"
@@ -118,7 +135,7 @@ pub(crate) fn binance_code_for_api(error: &ApiError) -> i64 {
         | "unavailable"
         | "transport"
         | "decode" => -1001,
-        "perp_read_budget" | "admission" => -1003,
+        "perp_read_budget" | "delivery_read_budget" | "admission" => -1003,
         "timeout" => -1007,
         "bad_request" | "transfer_asset_mismatch" => -1100,
         _ => -1000,
@@ -184,7 +201,12 @@ impl ErrorEnvelope {
         let retryable = retryable_status(status)
             || matches!(
                 kind.as_str(),
-                "admission" | "order_limit" | "unavailable" | "timeout" | "perp_read_budget"
+                "admission"
+                    | "order_limit"
+                    | "unavailable"
+                    | "timeout"
+                    | "perp_read_budget"
+                    | "delivery_read_budget"
             );
         let retry_after_ms = retry_after_ms_for(status, &kind);
         Self {

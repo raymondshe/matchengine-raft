@@ -28,13 +28,19 @@ export function AssetsPanel({ desk, userId }: Props) {
   const balances = assets?.balances ?? [];
   const ledger = assets?.ledger === true;
   const isPerp = desk.isPerp;
-  const asset = balances[0]?.asset ?? "USDT";
-  const decimals = useMemo(
-    () =>
-      desk.backends?.targets.find((target) => target.product === "perpetual")
-        ?.quote_decimals ?? 2,
-    [desk.backends],
-  );
+  const isDelivery = desk.isDelivery;
+  const derivativeProduct = isDelivery ? "delivery" : "perpetual";
+  const asset =
+    balances[0]?.asset ??
+    (isDelivery ? desk.state?.symbol.config?.base_asset.code : undefined) ??
+    (isDelivery ? "base" : "USDT");
+  const decimals = useMemo(() => {
+    const target = desk.backends?.targets.find(
+      (entry) => entry.product === derivativeProduct,
+    );
+    if (isDelivery) return 8;
+    return target?.quote_decimals ?? 2;
+  }, [desk.backends, derivativeProduct, isDelivery]);
   const [amount, setAmount] = useState("");
   const [busy, setBusy] = useState(false);
   const [hint, setHint] = useState<string | null>(null);
@@ -131,7 +137,9 @@ export function AssetsPanel({ desk, userId }: Props) {
         <div className="wallet-bridge">
           <div className="wallet-bridge-head">
             <span className="muted small">Collateral transfer</span>
-            <span className="muted small">spot escrow ↔ perp</span>
+            <span className="muted small">
+              spot escrow ↔ {isDelivery ? "delivery" : "perp"}
+            </span>
           </div>
           <div className="wallet-bridge-controls">
             <input
@@ -161,16 +169,16 @@ export function AssetsPanel({ desk, userId }: Props) {
               type="button"
               className="ghost"
               disabled={!ledger || busy || maxFor("withdraw") === "0"}
-              title={`Max perp ${maxFor("withdraw")} ${asset}`}
+              title={`Max ${isDelivery ? "delivery" : "perp"} ${maxFor("withdraw")} ${asset}`}
               onClick={() => {
                 setAmount(maxFor("withdraw"));
                 setHint(null);
               }}
             >
-              Max perp
+              Max {isDelivery ? "delivery" : "perp"}
             </button>
             <button type="button" disabled={!ledger || busy} onClick={() => void transfer("deposit")}>
-              To Perp
+              To {isDelivery ? "Delivery" : "Perp"}
             </button>
             <button type="button" className="ghost" disabled={!ledger || busy} onClick={() => void transfer("withdraw")}>
               To Spot
@@ -178,7 +186,7 @@ export function AssetsPanel({ desk, userId }: Props) {
           </div>
           <div className="muted small wallet-hint" role="status" aria-live="polite">
             {hint ??
-              `Spot ${asset} available ${formatAmountCompact(sourceBalance("deposit"), decimals)} · perp available ${formatAmountCompact(sourceBalance("withdraw"), decimals)}`}
+              `Spot ${asset} available ${formatAmountCompact(sourceBalance("deposit"), decimals)} · ${isDelivery ? "delivery" : "perp"} available ${formatAmountCompact(sourceBalance("withdraw"), decimals)}`}
           </div>
           <table className="data-table assets-table transfer-table">
             <thead>

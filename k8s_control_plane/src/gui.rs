@@ -764,4 +764,52 @@ mod tests {
         assert!(INDEX.contains("data-terminal-delete"));
         assert!(INDEX.contains("data-option-cr"));
     }
+
+    #[test]
+    fn delivery_view_lists_cells_contracts_workers_and_actions() {
+        assert!(INDEX.contains("data-view=\"delivery\""));
+        assert!(INDEX.contains(">delivery</button>"));
+        assert!(INDEX.contains("id=\"deliveryView\""));
+        assert!(INDEX.contains("id=\"deliveryCards\""));
+        assert!(INDEX.contains("id=\"deliveryRows\""));
+        assert!(INDEX.contains("id=\"deliveryRefresh\""));
+        assert!(INDEX.contains("id=\"newDeliveryLedgerBtn\""));
+        assert!(INDEX.contains("let deliveryItems = [];"));
+        assert!(INDEX.contains("function loadDeliveryLedgerServices"));
+        assert!(INDEX.contains("function renderDeliveryLedgerServices"));
+        assert!(INDEX.contains("function deliveryContractRows"));
+        assert!(INDEX.contains("function deliveryWorkersSummary"));
+        assert!(INDEX.contains("/api/v1/delivery-ledger-services"));
+        assert!(INDEX.contains("function upgradeDeliveryLedgerService"));
+        assert!(INDEX.contains("function rollbackDeliveryLedgerService"));
+        assert!(INDEX.contains("function toggleDeliveryLedgerPaused"));
+        assert!(INDEX.contains("function openDeliveryLedgerDelete"));
+        assert!(INDEX.contains("data-delivery-upgrade="));
+        assert!(INDEX.contains("data-delivery-rollback="));
+        assert!(INDEX.contains("data-delivery-pause="));
+        assert!(INDEX.contains("data-delivery-cr="));
+        assert!(INDEX.contains("data-delivery-delete="));
+        assert!(INDEX.contains(
+            "/api/v1/delivery-ledger-services/${encodeURIComponent(service.name)}/manifests"
+        ));
+        assert!(INDEX.contains(
+            "/api/v1/delivery-ledger-services/${encodeURIComponent(service.name)}/console/"
+        ));
+        assert!(INDEX.contains("deliveryLedger: {"));
+        assert!(INDEX.contains("deliveryLedgerService"));
+        assert!(INDEX.contains("currentView === \"delivery\""));
+        assert!(INDEX.contains("view === \"delivery\""));
+        assert!(INDEX.contains("location.hash === \"#delivery\""));
+        assert!(INDEX.contains("requestedView === \"delivery\""));
+        assert!(INDEX.contains(
+            "if (currentView === \"delivery\" && liveTicks % 3 === 0) await loadDeliveryLedgerServices();"
+        ));
+        assert!(INDEX.contains("delivery-ledger-table"));
+        assert!(INDEX.contains("backup kind pending"));
+        assert!(INDEX.contains("target.deliveryDisplayAlias"));
+        assert!(INDEX.contains("target.deliveryExpiryTs"));
+        assert!(INDEX.contains("target.deliveryLedgerAddr"));
+        assert!(INDEX.contains("target.deliveryMarkAddr"));
+        assert!(INDEX.contains("esc(symbolLabel(target.symbol))"));
+    }
 }

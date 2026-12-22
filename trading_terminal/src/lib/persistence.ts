@@ -119,14 +119,21 @@ export function writeStoredSymbol(
   writeStoredString(TERMINAL_SYMBOL_KEY, symbol, storage);
 }
 
-export type StoredTerminalView = "spot" | "perp" | "options" | "wallet";
-const STORED_VIEWS: readonly StoredTerminalView[] = ["spot", "perp", "options", "wallet"];
+export type StoredTerminalView = "spot" | "perp" | "delivery" | "options" | "wallet";
+const STORED_VIEWS: readonly StoredTerminalView[] = [
+  "spot",
+  "perp",
+  "delivery",
+  "options",
+  "wallet",
+];
 
 export function parseStoredView(raw: string | null): StoredTerminalView | null {
   const value = parseStoredString(raw);
   if (!value) return null;
   if (value === "spots" || value === "trade") return "spot";
   if (value === "perpetuals") return "perp";
+  if (value === "deliveries" || value === "delivery_futures") return "delivery";
   return STORED_VIEWS.includes(value as StoredTerminalView)
     ? (value as StoredTerminalView)
     : null;

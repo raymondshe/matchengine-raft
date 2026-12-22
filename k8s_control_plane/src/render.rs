@@ -14,13 +14,14 @@ use crate::bundle::ShardBundle;
 use crate::error::ApiError;
 use crate::feed;
 use crate::model::{
-    Cell, DeploymentState, LedgerService, LiveContract, LiveProduct, MarketDataService,
-    MarketDataTransportMode, OptionContractBinding, OptionExpiry, OptionLedgerService,
-    OptionSeries, OptionUnderlying, OptionWorkerMode, OptionsRiskPolicy, OrderSystem,
-    OrderSystemProduct, PERP_MARK_PORT, PackingMode, PerpLedgerService, Phase, RAFT_PORT_OFFSET,
-    Resources, ShardClass, SymbolDeployment, SymbolShard, TradingSymbol, TradingTerminal,
-    aeron_channel_endpoint, dns_label, fingerprint, is_multicast_ipv4, option_expiry_phase,
-    perp_mark_service_name, perp_mark_service_url, perp_worker_name, port_name,
+    Cell, DELIVERY_MARK_PORT, DeliveryContractSpec, DeliveryLedgerService, DeploymentState,
+    LedgerService, LiveContract, LiveProduct, MarketDataService, MarketDataTransportMode,
+    OptionContractBinding, OptionExpiry, OptionLedgerService, OptionSeries, OptionUnderlying,
+    OptionWorkerMode, OptionsRiskPolicy, OrderSystem, OrderSystemProduct, PERP_MARK_PORT,
+    PackingMode, PerpLedgerService, Phase, RAFT_PORT_OFFSET, Resources, ShardClass,
+    SymbolDeployment, SymbolShard, TradingSymbol, TradingTerminal, aeron_channel_endpoint,
+    dns_label, fingerprint, is_multicast_ipv4, option_expiry_phase, perp_mark_service_name,
+    perp_mark_service_url, perp_worker_name, port_name,
 };
 use crate::store::Catalog;
 use crate::validate::validate_bundle;
@@ -2820,6 +2821,17 @@ struct OrderSystemTargetResolved {
     market_data_addr: Option<String>,
     market_data_symbol: Option<String>,
     options_underlying: Option<String>,
+    delivery_ledger_addr: Option<String>,
+    delivery_ledger_shards: Vec<crate::model::OrderSystemLedgerShard>,
+    delivery_contract: Option<u32>,
+    delivery_target: Option<u64>,
+    delivery_mark_addr: Option<String>,
+    delivery_expiry_ts: Option<u64>,
+    delivery_last_trade_ts: Option<u64>,
+    delivery_settlement_ts: Option<u64>,
+    delivery_contract_type: Option<String>,
+    delivery_display_alias: Option<String>,
+    delivery_multiplier: Option<String>,
     /// Option series terms so the BFF can map an API symbol to a target
     /// without probing every backend's contract.
     options_expiry_ts: Option<u64>,
@@ -2993,6 +3005,45 @@ fn order_system_target_value(target: &OrderSystemTargetResolved) -> Value {
     }
     if let Some(ts) = target.options_cutoff_time {
         entry["optionsCutoffTime"] = json!(ts);
+    }
+    if let Some(addr) = &target.delivery_ledger_addr {
+        entry["deliveryLedgerAddr"] = json!(addr);
+    }
+    if !target.delivery_ledger_shards.is_empty() {
+        entry["deliveryLedgerShards"] = Value::Array(
+            target
+                .delivery_ledger_shards
+                .iter()
+                .map(order_system_shard_value)
+                .collect(),
+        );
+    }
+    if let Some(contract) = target.delivery_contract {
+        entry["deliveryContract"] = json!(contract);
+    }
+    if let Some(target_id) = target.delivery_target {
+        entry["deliveryTarget"] = json!(target_id);
+    }
+    if let Some(addr) = &target.delivery_mark_addr {
+        entry["deliveryMarkAddr"] = json!(addr);
+    }
+    if let Some(ts) = target.delivery_expiry_ts {
+        entry["deliveryExpiryTs"] = json!(ts);
+    }
+    if let Some(ts) = target.delivery_last_trade_ts {
+        entry["deliveryLastTradeTs"] = json!(ts);
+    }
+    if let Some(ts) = target.delivery_settlement_ts {
+        entry["deliverySettlementTs"] = json!(ts);
+    }
+    if let Some(value) = &target.delivery_contract_type {
+        entry["deliveryContractType"] = json!(value);
+    }
+    if let Some(value) = &target.delivery_display_alias {
+        entry["deliveryDisplayAlias"] = json!(value);
+    }
+    if let Some(value) = &target.delivery_multiplier {
+        entry["deliveryMultiplier"] = json!(value);
     }
     if let Some(decimals) = target.price_decimals {
         entry["priceDecimals"] = json!(decimals);
@@ -3264,6 +3315,17 @@ fn order_system_options_targets(
                         .last_trade_ts
                         .saturating_sub(expiry.spec.cutoff_ms),
                 ),
+                delivery_ledger_addr: None,
+                delivery_ledger_shards: Vec::new(),
+                delivery_contract: None,
+                delivery_target: None,
+                delivery_mark_addr: None,
+                delivery_expiry_ts: None,
+                delivery_last_trade_ts: None,
+                delivery_settlement_ts: None,
+                delivery_contract_type: None,
+                delivery_display_alias: None,
+                delivery_multiplier: None,
                 price_decimals: live
                     .and_then(|live| live.spec.terms.price_decimals)
                     .or_else(|| crate::validate::decimal_places(&series.spec.price_tick)),
@@ -4069,6 +4131,98 @@ pub fn render_order_system_with_live(
                 ));
             }
         }
+        let delivery_ledger_addr = target
+            .delivery_ledger_addr
+            .as_deref()
+            .map(str::trim)
+            .filter(|addr| !addr.is_empty())
+            .map(str::to_string);
+        if target.delivery_ledger_addr.is_some() && delivery_ledger_addr.is_none() {
+            return Err(market_data_error(
+                "order_system_delivery",
+                name,
+                format!("target {} has an empty deliveryLedgerAddr", target.symbol),
+            ));
+        }
+        if delivery_ledger_addr.is_some() && target.product != OrderSystemProduct::Delivery {
+            return Err(market_data_error(
+                "order_system_delivery",
+                name,
+                format!(
+                    "target {} uses deliveryLedgerAddr with a non-delivery product",
+                    target.symbol
+                ),
+            ));
+        }
+        if !target.delivery_ledger_shards.is_empty()
+            && target.product != OrderSystemProduct::Delivery
+        {
+            return Err(market_data_error(
+                "order_system_delivery",
+                name,
+                format!(
+                    "target {} uses deliveryLedgerShards with a non-delivery product",
+                    target.symbol
+                ),
+            ));
+        }
+        for shard in &target.delivery_ledger_shards {
+            if shard.addr.trim().is_empty() {
+                return Err(market_data_error(
+                    "order_system_delivery",
+                    name,
+                    format!(
+                        "target {} has an empty deliveryLedgerShards addr",
+                        target.symbol
+                    ),
+                ));
+            }
+            if shard.to_user.is_some_and(|to| to <= shard.from_user) {
+                return Err(market_data_error(
+                    "order_system_delivery",
+                    name,
+                    format!(
+                        "target {} has an empty deliveryLedgerShards range",
+                        target.symbol
+                    ),
+                ));
+            }
+        }
+        if target.product == OrderSystemProduct::Delivery
+            && (delivery_ledger_addr.is_none() || target.delivery_contract.unwrap_or(0) == 0)
+        {
+            return Err(market_data_error(
+                "order_system_delivery",
+                name,
+                format!(
+                    "target {} is a delivery product and needs deliveryLedgerAddr and a positive deliveryContract",
+                    target.symbol
+                ),
+            ));
+        }
+        let delivery_mark_addr = target
+            .delivery_mark_addr
+            .as_deref()
+            .map(str::trim)
+            .filter(|addr| !addr.is_empty())
+            .map(str::to_string);
+        if target.delivery_mark_addr.is_some() && delivery_mark_addr.is_none() {
+            return Err(market_data_error(
+                "order_system_delivery",
+                name,
+                format!("target {} has an empty deliveryMarkAddr", target.symbol),
+            ));
+        }
+        if target.delivery_mark_addr.is_some() && target.product != OrderSystemProduct::Delivery {
+            return Err(market_data_error(
+                "order_system_delivery",
+                name,
+                format!(
+                    "target {} uses deliveryMarkAddr with a non-delivery product",
+                    target.symbol
+                ),
+            ));
+        }
         let symbol = catalog.symbols.get(&target.symbol).ok_or_else(|| {
             market_data_error(
                 "order_system_symbol",
@@ -4212,6 +4366,19 @@ pub fn render_order_system_with_live(
             options_last_trade_ts: None,
             options_settlement_ts: None,
             options_cutoff_time: None,
+            delivery_ledger_addr: delivery_ledger_addr.clone(),
+            delivery_ledger_shards: target.delivery_ledger_shards.clone(),
+            delivery_contract: target.delivery_contract,
+            delivery_target: target
+                .delivery_target
+                .or(delivery_ledger_addr.as_ref().map(|_| 1)),
+            delivery_mark_addr: delivery_mark_addr.clone(),
+            delivery_expiry_ts: target.delivery_expiry_ts,
+            delivery_last_trade_ts: target.delivery_last_trade_ts,
+            delivery_settlement_ts: target.delivery_settlement_ts,
+            delivery_contract_type: target.delivery_contract_type.clone(),
+            delivery_display_alias: target.delivery_display_alias.clone(),
+            delivery_multiplier: target.delivery_multiplier.clone(),
         });
     }
     if system.spec.require_ledger
@@ -4225,6 +4392,7 @@ pub fn render_order_system_with_live(
                 }
                 OrderSystemProduct::Perpetual => target.perp_ledger_addr.is_none(),
                 OrderSystemProduct::Options => target.options_ledger_addr.is_none(),
+                OrderSystemProduct::Delivery => target.delivery_ledger_addr.is_none(),
             })
     {
         return Err(market_data_error(
@@ -6612,6 +6780,1385 @@ pub fn render_perp_ledger_service(
         ));
     }
     objects.extend(perp_ledger_worker_objects(&ctx));
+    Ok(objects)
+}
+
+// ---------------------------------------------------------------------------
+// Delivery ledger service
+// ---------------------------------------------------------------------------
+
+/// Label that ties delivery voters and worker supervisors to one
+/// `DeliveryLedgerService`.
+pub const DELIVERY_LEDGER_SERVICE_LABEL: &str = "matching.io/delivery-ledger-service";
+
+struct DeliveryLedgerCtx<'a> {
+    service: &'a DeliveryLedgerService,
+    cell: &'a Cell,
+    namespace: String,
+    spot_addr: String,
+    spot_routes: Vec<ResolvedSpotRoute>,
+    contracts: Vec<ResolvedDeliveryContract>,
+    worker_id: u64,
+}
+
+struct ResolvedDeliveryContract {
+    spec: DeliveryContractSpec,
+    symbol_id: u32,
+    base: String,
+    quote: String,
+    engine_addr: String,
+    engine_id: u64,
+}
+
+impl DeliveryLedgerCtx<'_> {
+    fn name(&self) -> String {
+        dns_label(&self.service.name)
+    }
+
+    fn api_port(&self) -> u16 {
+        self.service.spec.api_port
+    }
+
+    fn raft_port(&self) -> u16 {
+        self.service.spec.api_port.saturating_add(1)
+    }
+
+    fn status_port(&self) -> u16 {
+        self.service.spec.api_port.saturating_add(2)
+    }
+
+    fn headless(&self) -> String {
+        format!("{}-headless", self.name())
+    }
+
+    fn ledger_addr(&self) -> String {
+        format!(
+            "{}.{}.svc.cluster.local:{}",
+            self.name(),
+            self.namespace,
+            self.api_port()
+        )
+    }
+}
+
+fn delivery_ledger_selector(ctx: &DeliveryLedgerCtx<'_>) -> BTreeMap<String, String> {
+    BTreeMap::from([
+        (
+            "app.kubernetes.io/name".to_string(),
+            "match-delivery-ledger".to_string(),
+        ),
+        (
+            "app.kubernetes.io/instance".to_string(),
+            ctx.service.name.clone(),
+        ),
+    ])
+}
+
+fn delivery_ledger_labels(ctx: &DeliveryLedgerCtx<'_>) -> BTreeMap<String, String> {
+    let mut labels = delivery_ledger_selector(ctx);
+    labels.insert(
+        DELIVERY_LEDGER_SERVICE_LABEL.to_string(),
+        ctx.service.name.clone(),
+    );
+    labels.insert("matching.io/cell".to_string(), ctx.cell.name.clone());
+    labels.insert(
+        "matching.io/cluster-id".to_string(),
+        ctx.cell.spec.cluster_id.clone(),
+    );
+    labels
+}
+
+fn delivery_ledger_meta_labels(ctx: &DeliveryLedgerCtx<'_>) -> BTreeMap<String, String> {
+    let mut labels = delivery_ledger_labels(ctx);
+    labels.insert(
+        "app.kubernetes.io/managed-by".to_string(),
+        MANAGED_BY.to_string(),
+    );
+    labels
+}
+
+fn delivery_worker_labels(ctx: &DeliveryLedgerCtx<'_>) -> BTreeMap<String, String> {
+    let mut labels = delivery_ledger_labels(ctx);
+    labels.insert(
+        "app.kubernetes.io/component".to_string(),
+        "worker-supervisor".to_string(),
+    );
+    labels
+}
+
+fn delivery_worker_selector(ctx: &DeliveryLedgerCtx<'_>) -> BTreeMap<String, String> {
+    let mut selector = delivery_ledger_selector(ctx);
+    selector.insert(
+        "app.kubernetes.io/component".to_string(),
+        "worker-supervisor".to_string(),
+    );
+    selector
+}
+
+fn delivery_worker_meta_labels(ctx: &DeliveryLedgerCtx<'_>) -> BTreeMap<String, String> {
+    let mut labels = delivery_worker_labels(ctx);
+    labels.insert(
+        "app.kubernetes.io/managed-by".to_string(),
+        MANAGED_BY.to_string(),
+    );
+    labels
+}
+
+fn delivery_ledger_resources(ctx: &DeliveryLedgerCtx<'_>) -> Resources {
+    normalize_ledger_voter_resources(ctx.service.spec.resources.as_ref())
+}
+
+fn delivery_supervisor_resources(ctx: &DeliveryLedgerCtx<'_>) -> Resources {
+    ctx.service
+        .spec
+        .workers
+        .supervisor_resources
+        .clone()
+        .or_else(|| ctx.service.spec.workers.resources.clone())
+        .unwrap_or_else(|| Resources::new("50m", "128Mi", "750m", "768Mi"))
+}
+
+fn delivery_ledger_services(ctx: &DeliveryLedgerCtx<'_>) -> Vec<Value> {
+    let name = ctx.name();
+    let headless = ctx.headless();
+    let selector = labels_value(&delivery_ledger_selector(ctx));
+    let labels = labels_value(&delivery_ledger_meta_labels(ctx));
+    let api = ctx.api_port();
+    let raft = ctx.raft_port();
+    let status = ctx.status_port();
+    let mut objects = vec![
+        json!({
+            "apiVersion": "v1",
+            "kind": "Service",
+            "metadata": {
+                "name": headless,
+                "namespace": ctx.namespace,
+                "labels": labels,
+            },
+            "spec": {
+                "clusterIP": "None",
+                "publishNotReadyAddresses": true,
+                "selector": selector,
+                "ports": [
+                    { "name": "api", "port": api, "targetPort": "api" },
+                    { "name": "raft", "port": raft, "targetPort": "raft" },
+                    { "name": "status", "port": status, "targetPort": "status" },
+                ],
+            },
+        }),
+        json!({
+            "apiVersion": "v1",
+            "kind": "Service",
+            "metadata": {
+                "name": name,
+                "namespace": ctx.namespace,
+                "labels": labels,
+            },
+            "spec": {
+                "selector": selector,
+                "ports": [
+                    { "name": "api", "port": api, "targetPort": "api" },
+                ],
+            },
+        }),
+    ];
+    if ctx.service.spec.workers.mark {
+        let mark_selector = labels_value(&delivery_worker_selector(ctx));
+        let mut mark_labels = delivery_worker_meta_labels(ctx);
+        mark_labels.insert("matching.io/delivery-role".to_string(), "mark".to_string());
+        objects.push(json!({
+            "apiVersion": "v1",
+            "kind": "Service",
+            "metadata": {
+                "name": format!("{name}-mark"),
+                "namespace": ctx.namespace,
+                "labels": labels_value(&mark_labels),
+            },
+            "spec": {
+                "selector": mark_selector,
+                "ports": [{
+                    "name": "mark",
+                    "port": DELIVERY_MARK_PORT,
+                    "targetPort": "mark",
+                }],
+            },
+        }));
+    }
+    objects
+}
+
+fn delivery_ledger_pdb(ctx: &DeliveryLedgerCtx<'_>) -> Value {
+    json!({
+        "apiVersion": "policy/v1",
+        "kind": "PodDisruptionBudget",
+        "metadata": {
+            "name": ctx.name(),
+            "namespace": ctx.namespace,
+            "labels": labels_value(&delivery_ledger_meta_labels(ctx)),
+        },
+        "spec": {
+            "minAvailable": ctx.service.spec.replicas.saturating_sub(1).max(1),
+            "selector": { "matchLabels": labels_value(&delivery_ledger_selector(ctx)) },
+        },
+    })
+}
+
+fn delivery_ledger_network_policy(ctx: &DeliveryLedgerCtx<'_>) -> Value {
+    let selector = labels_value(&delivery_ledger_selector(ctx));
+    let api = ctx.api_port();
+    let raft = ctx.raft_port();
+    let status = ctx.status_port();
+    json!({
+        "apiVersion": "networking.k8s.io/v1",
+        "kind": "NetworkPolicy",
+        "metadata": {
+            "name": ctx.name(),
+            "namespace": ctx.namespace,
+            "labels": labels_value(&delivery_ledger_meta_labels(ctx)),
+        },
+        "spec": {
+            "podSelector": { "matchLabels": selector },
+            "policyTypes": ["Ingress"],
+            "ingress": [
+                {
+                    "from": [{ "podSelector": { "matchLabels": selector } }],
+                    "ports": [
+                        { "port": api, "protocol": "TCP" },
+                        { "port": raft, "protocol": "TCP" },
+                        { "port": status, "protocol": "TCP" },
+                        { "port": DELIVERY_MARK_PORT, "protocol": "TCP" },
+                        { "port": 9090, "protocol": "TCP" },
+                    ],
+                },
+                {
+                    "from": [{ "podSelector": { "matchLabels": { "app.kubernetes.io/name": "match-order-system" } } }],
+                    "ports": [
+                        { "port": api, "protocol": "TCP" },
+                        { "port": DELIVERY_MARK_PORT, "protocol": "TCP" },
+                    ],
+                },
+                {
+                    // Dispatcher/ingestor/bridge/mark/expiry/liquidator children.
+                    "from": [{ "podSelector": { "matchLabels": { "app.kubernetes.io/name": "match-delivery-ledger" } } }],
+                    "ports": [
+                        { "port": api, "protocol": "TCP" },
+                        { "port": DELIVERY_MARK_PORT, "protocol": "TCP" },
+                    ],
+                },
+                {
+                    "from": [{ "podSelector": { "matchLabels": { "app.kubernetes.io/name": "match-marketdata" } } }],
+                    "ports": [{ "port": DELIVERY_MARK_PORT, "protocol": "TCP" }],
+                },
+                {
+                    "from": [{ "namespaceSelector": { "matchLabels": { "matching.io/role": "control-plane" } } }],
+                    "ports": [
+                        { "port": status, "protocol": "TCP" },
+                        { "port": 9090, "protocol": "TCP" },
+                    ],
+                },
+                {
+                    "from": [{ "namespaceSelector": { "matchLabels": { "kubernetes.io/metadata.name": "match-observability" } } }],
+                    "ports": [{ "port": status, "protocol": "TCP" }],
+                },
+                {
+                    "from": [{ "namespaceSelector": { "matchLabels": { "kubernetes.io/metadata.name": "ingress-nginx" } } }],
+                    "ports": [{ "port": status, "protocol": "TCP" }],
+                },
+            ],
+        },
+    })
+}
+
+fn delivery_ledger_bootstrap_config(ctx: &DeliveryLedgerCtx<'_>) -> Value {
+    let contracts: Vec<Value> = ctx
+        .contracts
+        .iter()
+        .map(|resolved| {
+            let contract = &resolved.spec;
+            let tiers: Vec<Value> = contract
+                .effective_margin_tiers()
+                .into_iter()
+                .map(|tier| {
+                    json!({
+                        "maxNotionalBase": tier.max_notional_base,
+                        "maxLeverage": tier.max_leverage,
+                        "maintenanceMarginRate": tier.maintenance_margin_rate,
+                        "maintenanceAmountBase": tier.maintenance_amount_base,
+                    })
+                })
+                .collect();
+            let mut entry = json!({
+                "contract": contract.contract,
+                "target": contract.target,
+                "symbolId": resolved.symbol_id,
+                "base": resolved.base,
+                "quote": resolved.quote,
+                "multiplier": contract.multiplier,
+                "priceTick": contract.price_tick,
+                "qtyStep": contract.qty_step,
+                "minOrder": contract.min_order,
+                "maxOrder": contract.max_order,
+                "maxPosition": contract.max_position,
+                "maxLeverage": contract.max_leverage,
+                "makerFee": contract.maker_fee,
+                "takerFee": contract.taker_fee,
+                "settlementFee": contract.effective_settlement_fee(),
+                "liquidationFee": contract.liquidation_fee,
+                "maintenanceMargin": contract.maintenance_margin,
+                "maintenanceAmount": contract.maintenance_amount,
+                "priceBandBps": contract.price_band_bps,
+                "insurancePool": contract.insurance_pool,
+                "expiryTs": contract.expiry_ts,
+                "lastTradeTs": contract.effective_last_trade_ts(),
+                "settlementTs": contract.effective_settlement_ts(),
+                "cutoffBeforeExpiryMs": contract.cutoff_before_expiry_ms,
+                "settlementWindowMs": contract.settlement_window_ms,
+                "minSettlementSamples": contract.min_settlement_samples,
+                "settlementSources": contract.settlement_sources,
+                "delistAfterMs": contract.delist_after_ms,
+                "status": contract.status.as_str(),
+                "contractType": contract.contract_type,
+                "displayAlias": contract.display_alias.as_deref().unwrap_or_default(),
+                "maxMarkAgeMs": contract.max_mark_age_ms,
+                "maxMarkDeviationBps": contract.max_mark_deviation_bps,
+                "marginTiers": tiers,
+            });
+            if let Some(mock_index) = contract
+                .mark
+                .mock_index
+                .as_deref()
+                .map(str::trim)
+                .filter(|value| !value.is_empty())
+            {
+                entry["mockIndex"] = json!(mock_index);
+            }
+            entry
+        })
+        .collect();
+    json!({
+        "apiVersion": "v1",
+        "kind": "ConfigMap",
+        "metadata": {
+            "name": format!("{}-contracts", ctx.name()),
+            "namespace": ctx.namespace,
+            "labels": labels_value(&delivery_ledger_meta_labels(ctx)),
+        },
+        "data": {
+            "contracts.json": serde_json::to_string_pretty(&contracts).unwrap_or_default(),
+        },
+    })
+}
+
+fn delivery_ledger_stateful_set(ctx: &DeliveryLedgerCtx<'_>) -> Value {
+    let name = ctx.name();
+    let headless = ctx.headless();
+    let selector = labels_value(&delivery_ledger_selector(ctx));
+    let labels = labels_value(&delivery_ledger_meta_labels(ctx));
+    let template_labels = labels_value(&delivery_ledger_labels(ctx));
+    let resources = delivery_ledger_resources(ctx);
+    let api = ctx.api_port();
+    let raft = ctx.raft_port();
+    let status = ctx.status_port();
+    let replicas = if ctx.service.spec.paused {
+        0
+    } else {
+        ctx.service.spec.replicas
+    };
+    let members = (0..ctx.service.spec.replicas)
+        .map(|ordinal| {
+            format!(
+                "{ordinal}={name}-{ordinal}.{headless}.${{POD_NAMESPACE}}.svc.cluster.local:{raft}"
+            )
+        })
+        .collect::<Vec<_>>()
+        .join(",");
+    let wal_sync = if ctx.service.spec.wal_sync {
+        String::new()
+    } else {
+        " \\\n  --wal-sync false".to_string()
+    };
+    let read_budget = &ctx.service.spec.read_budget;
+    let user_ranges = ctx
+        .service
+        .spec
+        .user_ranges
+        .iter()
+        .map(|range| format!(" \\\n  --user-range {}", range.arg()))
+        .collect::<String>();
+    let script = format!(
+        "set -eu\nmembers=\"{members}\"\nset -- --id \"${{POD_ORDINAL}}\" \\\n  --api-addr 0.0.0.0:{api} \\\n  --raft-addr 0.0.0.0:{raft} \\\n  --status-addr 0.0.0.0:{status} \\\n  --data-dir /data \\\n  --instance-prefix {prefix} \\\n  --bootstrap-contracts /etc/delivery/contracts.json \\\n  --snapshot-logs {snapshot_logs} \\\n  --snapshot-interval-ms {snapshot_interval_ms} \\\n  --max-snapshot-bytes {max_snapshot_bytes} \\\n  --max-inflight-reads {max_inflight_reads} \\\n  --max-inflight-read-units {max_inflight_read_units} \\\n  --read-units-per-sec {read_units_per_sec} \\\n  --members \"${{members}}\"{wal_sync}{user_ranges}\nif [ \"${{POD_ORDINAL}}\" = \"0\" ]; then\n  set -- \"$@\" --init\nfi\nexec /usr/local/bin/delivery-ledger \"$@\"",
+        prefix = ctx.service.spec.instance_prefix,
+        snapshot_logs = ctx.service.spec.snapshot_logs,
+        snapshot_interval_ms = ctx.service.spec.snapshot_interval_ms,
+        max_snapshot_bytes = ctx.service.spec.max_snapshot_bytes,
+        max_inflight_reads = read_budget.max_inflight_reads,
+        max_inflight_read_units = read_budget.max_inflight_read_units,
+        read_units_per_sec = read_budget.read_units_per_sec,
+    );
+    json!({
+        "apiVersion": "apps/v1",
+        "kind": "StatefulSet",
+        "metadata": {
+            "name": name,
+            "namespace": ctx.namespace,
+            "labels": labels,
+        },
+        "spec": {
+            "serviceName": headless,
+            "replicas": replicas,
+            "podManagementPolicy": "Parallel",
+            "updateStrategy": { "type": "OnDelete" },
+            "persistentVolumeClaimRetentionPolicy": {
+                "whenDeleted": "Retain",
+                "whenScaled": "Retain",
+            },
+            "selector": { "matchLabels": selector },
+            "template": {
+                "metadata": {
+                    "labels": template_labels,
+                    "annotations": {
+                        "prometheus.io/scrape": "true",
+                        "prometheus.io/port": status.to_string(),
+                        "prometheus.io/path": "/metrics",
+                        "matching.io/release-wire": ctx.service.spec.release.wire_version.to_string(),
+                        "matching.io/release-snapshot": ctx.service.spec.release.snapshot_version.to_string(),
+                    },
+                },
+                "spec": {
+                    "automountServiceAccountToken": false,
+                    "enableServiceLinks": false,
+                    "terminationGracePeriodSeconds": 30,
+                    "securityContext": {
+                        "runAsNonRoot": true,
+                        "runAsUser": 10001,
+                        "runAsGroup": 10001,
+                        "fsGroup": 10001,
+                        "seccompProfile": { "type": "RuntimeDefault" },
+                    },
+                    "affinity": {
+                        "podAntiAffinity": {
+                            "preferredDuringSchedulingIgnoredDuringExecution": [{
+                                "weight": 100,
+                                "podAffinityTerm": {
+                                    "topologyKey": "kubernetes.io/hostname",
+                                    "labelSelector": { "matchLabels": selector },
+                                },
+                            }],
+                        },
+                    },
+                    "topologySpreadConstraints": [{
+                        "maxSkew": 1,
+                        "topologyKey": "kubernetes.io/hostname",
+                        "whenUnsatisfiable": "ScheduleAnyway",
+                        "labelSelector": { "matchLabels": selector },
+                    }],
+                    "containers": [{
+                        "name": "delivery-ledger",
+                        "image": ctx.service.spec.image,
+                        "imagePullPolicy": "IfNotPresent",
+                        "command": ["/bin/sh", "-c"],
+                        "args": [script],
+                        "env": [
+                            {
+                                "name": "POD_ORDINAL",
+                                "valueFrom": { "fieldRef": { "fieldPath": "metadata.labels['apps.kubernetes.io/pod-index']" } },
+                            },
+                            {
+                                "name": "POD_NAMESPACE",
+                                "valueFrom": { "fieldRef": { "fieldPath": "metadata.namespace" } },
+                            },
+                        ],
+                        "ports": [
+                            { "name": "api", "containerPort": api },
+                            { "name": "raft", "containerPort": raft },
+                            { "name": "status", "containerPort": status },
+                        ],
+                        "startupProbe": {
+                            "httpGet": { "path": "/health", "port": "status" },
+                            "initialDelaySeconds": 2,
+                            "periodSeconds": 5,
+                            "timeoutSeconds": 3,
+                            "failureThreshold": 120
+                        },
+                        "readinessProbe": {
+                            "httpGet": { "path": "/ready", "port": "status" },
+                            "initialDelaySeconds": 2,
+                            "periodSeconds": 2,
+                        },
+                        "livenessProbe": {
+                            "httpGet": { "path": "/health", "port": "status" },
+                            "initialDelaySeconds": 5,
+                            "periodSeconds": 10,
+                            "failureThreshold": 6,
+                        },
+                        "resources": {
+                            "requests": {
+                                "cpu": resources.requests.cpu,
+                                "memory": resources.requests.memory,
+                            },
+                            "limits": {
+                                "cpu": resources.limits.cpu,
+                                "memory": resources.limits.memory,
+                            },
+                        },
+                        "securityContext": {
+                            "allowPrivilegeEscalation": false,
+                            "readOnlyRootFilesystem": true,
+                            "capabilities": { "drop": ["ALL"] },
+                        },
+                        "volumeMounts": [
+                            { "name": "data", "mountPath": "/data" },
+                            { "name": "tmp", "mountPath": "/tmp" },
+                            {
+                                "name": "contracts",
+                                "mountPath": "/etc/delivery",
+                                "readOnly": true,
+                            },
+                        ],
+                    }],
+                    "volumes": [
+                        { "name": "tmp", "emptyDir": {} },
+                        {
+                            "name": "contracts",
+                            "configMap": { "name": format!("{}-contracts", ctx.name()) },
+                        },
+                    ],
+                },
+            },
+            "volumeClaimTemplates": [{
+                "metadata": { "name": "data" },
+                "spec": {
+                    "accessModes": ["ReadWriteOnce"],
+                    "storageClassName": ctx.service.spec.storage.class_name,
+                    "resources": { "requests": { "storage": ctx.service.spec.storage.size } },
+                },
+            }],
+        },
+    })
+}
+
+fn delivery_worker_specs(ctx: &DeliveryLedgerCtx<'_>) -> Vec<Value> {
+    let workers = &ctx.service.spec.workers;
+    let ledger_addr = ctx.ledger_addr();
+    let mark_addr = format!("http://127.0.0.1:{DELIVERY_MARK_PORT}");
+    let mut specs = Vec::new();
+    if workers.dispatcher {
+        let mut args = vec![json!("--ledger-addr"), json!(ledger_addr)];
+        for contract in &ctx.contracts {
+            args.push(json!("--engine"));
+            args.push(json!(format!(
+                "{}={}={}",
+                contract.spec.target, contract.engine_addr, contract.engine_id
+            )));
+        }
+        args.extend([
+            json!("--page-limit"),
+            json!(workers.page_limit.to_string()),
+            json!("--poll-ms"),
+            json!(workers.poll_ms.to_string()),
+            json!("--cell"),
+            json!("0"),
+        ]);
+        specs.push(json!({
+            "name": "dispatcher",
+            "binary": "/usr/local/bin/delivery-dispatcher",
+            "args": args,
+        }));
+    }
+    if workers.ingestor {
+        let mut args = vec![json!("--ledger-addr"), json!(ledger_addr)];
+        for contract in &ctx.contracts {
+            args.push(json!("--ingest"));
+            args.push(json!(format!(
+                "{}={}={}={}",
+                contract.spec.target,
+                contract.engine_addr,
+                contract.engine_id,
+                contract.spec.contract
+            )));
+        }
+        args.extend([
+            json!("--page-limit"),
+            json!(workers.page_limit.to_string()),
+            json!("--poll-ms"),
+            json!(workers.poll_ms.to_string()),
+        ]);
+        specs.push(json!({
+            "name": "ingestor",
+            "binary": "/usr/local/bin/delivery-ingestor",
+            "args": args,
+        }));
+    }
+    if workers.bridge {
+        let mut args = vec![
+            json!("--delivery-addr"),
+            json!(ledger_addr),
+            json!("--spot-addr"),
+            json!(ctx.spot_addr),
+            json!("--escrow-user"),
+            json!(ctx.service.spec.escrow_user.to_string()),
+            json!("--asset"),
+            json!(ctx.service.spec.asset),
+            json!("--poll-ms"),
+            json!("250"),
+            json!("--reconcile-ms"),
+            json!(workers.reconcile_ms.to_string()),
+        ];
+        if ctx.spot_routes.is_empty() {
+            args.push(json!("--spot-route"));
+            args.push(json!(format!("0:max={}", ctx.spot_addr)));
+        } else {
+            for route in &ctx.spot_routes {
+                args.push(json!("--spot-route"));
+                args.push(json!(route.spec()));
+            }
+        }
+        args.push(json!("run"));
+        specs.push(json!({
+            "name": "bridge",
+            "binary": "/usr/local/bin/delivery-bridge",
+            "args": args,
+        }));
+    }
+    if workers.mark {
+        let mut args = vec![
+            json!("--ledger-addr"),
+            json!(ledger_addr),
+            json!("--contracts-file"),
+            json!("/etc/delivery/contracts.json"),
+            json!("--listen"),
+            json!(format!("0.0.0.0:{DELIVERY_MARK_PORT}")),
+            json!("--interval-ms"),
+            json!(workers.mark_interval_ms.to_string()),
+            json!("--checkpoint-ms"),
+            json!(workers.mark_checkpoint_ms.to_string()),
+        ];
+        if ctx.contracts.iter().any(|contract| contract.spec.mark.live) {
+            args.push(json!("--live"));
+        }
+        specs.push(json!({
+            "name": "mark",
+            "binary": "/usr/local/bin/delivery-mark",
+            "args": args,
+        }));
+    }
+    if workers.expiry {
+        let mut args = vec![json!("--ledger-addr"), json!(ledger_addr)];
+        for contract in &ctx.contracts {
+            args.push(json!("--contract"));
+            args.push(json!(contract.spec.contract.to_string()));
+        }
+        let first = ctx.contracts.first().map(|contract| &contract.spec);
+        args.extend([
+            json!("--mark-addr"),
+            json!(mark_addr),
+            json!("--interval-ms"),
+            json!(workers.expiry_interval_ms.to_string()),
+            json!("--max-positions"),
+            json!(workers.expiry_max_positions.to_string()),
+            json!("--page-limit"),
+            json!(workers.page_limit.to_string()),
+            json!("--settlement-window-ms"),
+            json!(
+                first
+                    .map(|spec| spec.settlement_window_ms)
+                    .unwrap_or(1_800_000)
+                    .to_string()
+            ),
+            json!("--settlement-samples"),
+            json!(
+                first
+                    .map(|spec| spec.min_settlement_samples)
+                    .unwrap_or(1_800)
+                    .to_string()
+            ),
+        ]);
+        specs.push(json!({
+            "name": "expiry",
+            "binary": "/usr/local/bin/delivery-expiry",
+            "args": args,
+        }));
+    }
+    if workers.liquidator {
+        let mut args = vec![json!("--ledger-addr"), json!(ledger_addr)];
+        for contract in &ctx.contracts {
+            args.push(json!("--contract"));
+            args.push(json!(contract.spec.contract.to_string()));
+        }
+        args.extend([
+            json!("--mark-addr"),
+            json!(mark_addr),
+            json!("--interval-ms"),
+            json!(workers.liquidator_interval_ms.to_string()),
+            json!("--page-limit"),
+            json!(workers.page_limit.to_string()),
+            json!("--max-decisions"),
+            json!(workers.max_decisions.to_string()),
+            json!("--worker-id"),
+            json!(ctx.worker_id.to_string()),
+        ]);
+        specs.push(json!({
+            "name": "liquidator",
+            "binary": "/usr/local/bin/delivery-liquidator",
+            "args": args,
+        }));
+    }
+    specs
+}
+
+fn delivery_worker_config(ctx: &DeliveryLedgerCtx<'_>) -> Value {
+    let body = serde_json::to_string_pretty(&json!({
+        "workers": delivery_worker_specs(ctx),
+    }))
+    .unwrap_or_default();
+    json!({
+        "apiVersion": "v1",
+        "kind": "ConfigMap",
+        "metadata": {
+            "name": format!("{}-workers", ctx.name()),
+            "namespace": ctx.namespace,
+            "labels": labels_value(&delivery_worker_meta_labels(ctx)),
+        },
+        "data": {
+            "workers.json": body,
+        },
+    })
+}
+
+fn delivery_worker_deployment(ctx: &DeliveryLedgerCtx<'_>) -> Value {
+    let labels = delivery_worker_labels(ctx);
+    let selector = delivery_worker_selector(ctx);
+    let meta = delivery_worker_meta_labels(ctx);
+    let resources = delivery_supervisor_resources(ctx);
+    let replicas = if ctx.service.spec.paused { 0 } else { 1 };
+    json!({
+        "apiVersion": "apps/v1",
+        "kind": "Deployment",
+        "metadata": {
+            "name": format!("{}-workers", ctx.name()),
+            "namespace": ctx.namespace,
+            "labels": labels_value(&meta),
+        },
+        "spec": {
+            "replicas": replicas,
+            "selector": { "matchLabels": labels_value(&selector) },
+            "template": {
+                "metadata": { "labels": labels_value(&labels) },
+                "spec": {
+                    "automountServiceAccountToken": false,
+                    "enableServiceLinks": false,
+                    "terminationGracePeriodSeconds": 60,
+                    "securityContext": {
+                        "runAsNonRoot": true,
+                        "runAsUser": 10001,
+                        "runAsGroup": 10001,
+                        "seccompProfile": { "type": "RuntimeDefault" },
+                    },
+                    "containers": [{
+                        "name": "worker-supervisor",
+                        "image": ctx.service.spec.image,
+                        "imagePullPolicy": "IfNotPresent",
+                        "command": ["/usr/local/bin/delivery-worker-supervisor"],
+                        "args": [
+                            "--config",
+                            "/etc/delivery-supervisor/workers.json",
+                            "--supervisor-addr",
+                            "0.0.0.0:9090",
+                            "--max-processes",
+                            "64",
+                            "--ready-grace-ms",
+                            "2000"
+                        ],
+                        "ports": [
+                            { "name": "supervisor", "containerPort": 9090, "protocol": "TCP" },
+                            { "name": "mark", "containerPort": DELIVERY_MARK_PORT, "protocol": "TCP" },
+                        ],
+                        "readinessProbe": {
+                            "httpGet": { "path": "/ready", "port": "supervisor" },
+                            "initialDelaySeconds": 3,
+                            "periodSeconds": 2,
+                            "failureThreshold": 5,
+                        },
+                        "livenessProbe": {
+                            "httpGet": { "path": "/health", "port": "supervisor" },
+                            "initialDelaySeconds": 5,
+                            "periodSeconds": 10,
+                            "failureThreshold": 6,
+                        },
+                        "resources": resources_json(&resources),
+                        "securityContext": {
+                            "allowPrivilegeEscalation": false,
+                            "readOnlyRootFilesystem": true,
+                            "capabilities": { "drop": ["ALL"] },
+                        },
+                        "volumeMounts": [
+                            {
+                                "name": "workers",
+                                "mountPath": "/etc/delivery-supervisor",
+                                "readOnly": true,
+                            },
+                            {
+                                "name": "contracts",
+                                "mountPath": "/etc/delivery",
+                                "readOnly": true,
+                            },
+                            { "name": "tmp", "mountPath": "/tmp" },
+                        ],
+                    }],
+                    "volumes": [
+                        {
+                            "name": "workers",
+                            "configMap": { "name": format!("{}-workers", ctx.name()) },
+                        },
+                        {
+                            "name": "contracts",
+                            "configMap": { "name": format!("{}-contracts", ctx.name()) },
+                        },
+                        { "name": "tmp", "emptyDir": {} },
+                    ],
+                },
+            },
+        },
+    })
+}
+
+fn delivery_positive_decimal(value: &str) -> bool {
+    crate::validate::decimal_places(value).is_some() && crate::validate::is_positive_decimal(value)
+}
+
+fn delivery_nonnegative_decimal(value: &str) -> bool {
+    crate::validate::decimal_places(value).is_some()
+}
+
+fn delivery_rate_below_one(value: &str) -> bool {
+    if crate::validate::decimal_places(value).is_none() {
+        return false;
+    }
+    let trimmed = value.trim();
+    trimmed == "0" || trimmed.starts_with("0.")
+}
+
+fn delivery_worker_id(catalog: &Catalog, name: &str) -> u64 {
+    catalog
+        .delivery_ledger_services
+        .keys()
+        .position(|candidate| candidate == name)
+        .map(|index| index as u64 + 1)
+        .unwrap_or(1)
+}
+
+/// Render one delivery ledger cell: voters, API/headless/mark Services, PDB,
+/// NetworkPolicy, the contract bootstrap ConfigMap and one per-cell worker
+/// supervisor Deployment/ConfigMap hosting the dispatcher/ingestor/bridge/
+/// mark/expiry/liquidator children.
+pub fn render_delivery_ledger_service(
+    catalog: &Catalog,
+    name: &str,
+    namespace: Option<&str>,
+) -> Result<Vec<Value>, ApiError> {
+    let service = catalog.delivery_ledger_services.get(name).ok_or_else(|| {
+        ApiError::not_found(
+            "delivery_ledger_service_not_found",
+            format!("unknown delivery ledger service {name}"),
+        )
+    })?;
+    let cell = catalog.cells.get(&service.spec.cell).ok_or_else(|| {
+        market_data_error(
+            "delivery_ledger_service_cell",
+            name,
+            format!("cell {} is not registered", service.spec.cell),
+        )
+    })?;
+    if service.spec.image.trim().is_empty() {
+        return Err(market_data_error(
+            "delivery_ledger_service_image",
+            name,
+            "spec.image is required",
+        ));
+    }
+    if service.spec.image.chars().any(char::is_whitespace) {
+        return Err(market_data_error(
+            "delivery_ledger_service_image",
+            name,
+            "spec.image must be one image reference without whitespace",
+        ));
+    }
+    if !service.spec.console_host.trim().is_empty()
+        && (service.spec.console_host.contains("://") || service.spec.console_host.contains('/'))
+    {
+        return Err(market_data_error(
+            "delivery_ledger_service_console_host",
+            name,
+            "spec.consoleHost must be a host name without a scheme or path",
+        ));
+    }
+    if (
+        service.spec.release.wire_version,
+        service.spec.release.snapshot_version,
+    ) != (1, 1)
+    {
+        return Err(market_data_error(
+            "delivery_ledger_service_release",
+            name,
+            "delivery ledger release must be wireVersion 1 / snapshotVersion 1",
+        ));
+    }
+    if service.spec.replicas == 0 || service.spec.replicas % 2 == 0 || service.spec.replicas > 9 {
+        return Err(market_data_error(
+            "delivery_ledger_service_replicas",
+            name,
+            "spec.replicas must be an odd number from 1 to 9",
+        ));
+    }
+    if service.spec.api_port < 1024 || u32::from(service.spec.api_port) + 2 > u32::from(u16::MAX) {
+        return Err(market_data_error(
+            "delivery_ledger_service_ports",
+            name,
+            "spec.apiPort must leave room for the derived raft and status ports",
+        ));
+    }
+    if service.spec.instance_prefix.trim().is_empty() {
+        return Err(market_data_error(
+            "delivery_ledger_service_instance_prefix",
+            name,
+            "spec.instancePrefix is required",
+        ));
+    }
+    if service.spec.storage.size.trim().is_empty() {
+        return Err(market_data_error(
+            "delivery_ledger_service_storage",
+            name,
+            "spec.storage.size is required",
+        ));
+    }
+    if service.spec.max_snapshot_bytes == 0 {
+        return Err(market_data_error(
+            "delivery_ledger_service_snapshot_cap",
+            name,
+            "spec.maxSnapshotBytes must be positive",
+        ));
+    }
+    let workers = &service.spec.workers;
+    if !(1..=128).contains(&workers.page_limit)
+        || workers.poll_ms > 60_000
+        || workers.mark_interval_ms == 0
+        || workers.expiry_interval_ms == 0
+        || workers.liquidator_interval_ms == 0
+        || workers.expiry_max_positions == 0
+        || workers.max_decisions == 0
+    {
+        return Err(market_data_error(
+            "delivery_ledger_service_workers",
+            name,
+            "worker intervals/limits are invalid",
+        ));
+    }
+    let asset = service.spec.asset.trim();
+    if asset.is_empty() {
+        return Err(market_data_error(
+            "delivery_ledger_service_asset",
+            name,
+            "spec.asset is required",
+        ));
+    }
+    if service.spec.contracts.is_empty() {
+        return Err(market_data_error(
+            "delivery_ledger_service_contracts",
+            name,
+            "declare at least one contract",
+        ));
+    }
+    if service.spec.spot_ledger.trim().is_empty() {
+        return Err(market_data_error(
+            "delivery_ledger_service_spot_ledger",
+            name,
+            "spec.spotLedger is required",
+        ));
+    }
+    let namespace = namespace
+        .map(str::to_string)
+        .filter(|namespace| !namespace.is_empty())
+        .or_else(|| {
+            if service.namespace.is_empty() {
+                Some(cell.namespace.clone())
+            } else {
+                Some(service.namespace.clone())
+            }
+        })
+        .unwrap_or_default();
+    let spot = catalog
+        .ledger_services
+        .get(&service.spec.spot_ledger)
+        .ok_or_else(|| {
+            market_data_error(
+                "delivery_ledger_service_spot_ledger",
+                name,
+                format!(
+                    "spot ledger {} is not in the catalog",
+                    service.spec.spot_ledger
+                ),
+            )
+        })?;
+    let spot_namespace = if spot.namespace.is_empty() {
+        cell.namespace.clone()
+    } else {
+        spot.namespace.clone()
+    };
+    if spot_namespace != namespace {
+        return Err(market_data_error(
+            "delivery_ledger_service_spot_ledger",
+            name,
+            format!(
+                "spot ledger {} is in namespace {spot_namespace}; the bridge requires the same namespace as the delivery ledger ({namespace})",
+                spot.name
+            ),
+        ));
+    }
+    let spot_addr = format!(
+        "{}.{}.svc.cluster.local:{}",
+        dns_label(&spot.name),
+        spot_namespace,
+        spot.spec.api_port
+    );
+    let spot_routes = resolve_spot_routes(
+        catalog,
+        &namespace,
+        &service.spec.spot_routes,
+        "delivery_ledger_service_spot_ledger",
+        name,
+    )?;
+    let mut targets = BTreeSet::new();
+    let mut contracts_seen = BTreeSet::new();
+    let mut symbols_seen = BTreeSet::new();
+    let mut contracts = Vec::with_capacity(service.spec.contracts.len());
+    for contract in &service.spec.contracts {
+        if contract.target == 0 {
+            return Err(market_data_error(
+                "delivery_ledger_service_contract",
+                name,
+                format!("contract {} requires a non-zero target", contract.contract),
+            ));
+        }
+        if contract.contract == 0 {
+            return Err(market_data_error(
+                "delivery_ledger_service_contract",
+                name,
+                format!("symbol {} requires a non-zero contract id", contract.symbol),
+            ));
+        }
+        if !targets.insert(contract.target) {
+            return Err(market_data_error(
+                "delivery_ledger_service_contract",
+                name,
+                format!("target {} is declared more than once", contract.target),
+            ));
+        }
+        if !contracts_seen.insert(contract.contract) {
+            return Err(market_data_error(
+                "delivery_ledger_service_contract",
+                name,
+                format!("contract {} is declared more than once", contract.contract),
+            ));
+        }
+        if !symbols_seen.insert(contract.symbol.clone()) {
+            return Err(market_data_error(
+                "delivery_ledger_service_contract",
+                name,
+                format!("symbol {} is declared more than once", contract.symbol),
+            ));
+        }
+        if contract.expiry_ts == 0 {
+            return Err(market_data_error(
+                "delivery_ledger_service_contract",
+                name,
+                format!(
+                    "contract {} requires a non-zero expiryTs",
+                    contract.contract
+                ),
+            ));
+        }
+        if contract.last_trade_ts > 0 && contract.last_trade_ts > contract.expiry_ts {
+            return Err(market_data_error(
+                "delivery_ledger_service_contract",
+                name,
+                format!(
+                    "contract {} lastTradeTs must not be after expiryTs",
+                    contract.contract
+                ),
+            ));
+        }
+        if contract.settlement_ts > 0 && contract.settlement_ts < contract.expiry_ts {
+            return Err(market_data_error(
+                "delivery_ledger_service_contract",
+                name,
+                format!(
+                    "contract {} settlementTs must not be before expiryTs",
+                    contract.contract
+                ),
+            ));
+        }
+        if contract.cutoff_before_expiry_ms >= contract.expiry_ts {
+            return Err(market_data_error(
+                "delivery_ledger_service_contract",
+                name,
+                format!(
+                    "contract {} cutoffBeforeExpiryMs must be below expiryTs",
+                    contract.contract
+                ),
+            ));
+        }
+        if contract.settlement_window_ms == 0
+            || contract.min_settlement_samples == 0
+            || u64::from(contract.min_settlement_samples) > contract.settlement_window_ms / 1_000
+        {
+            return Err(market_data_error(
+                "delivery_ledger_service_contract",
+                name,
+                format!(
+                    "contract {} minSettlementSamples must be 1..=settlementWindowMs/1000",
+                    contract.contract
+                ),
+            ));
+        }
+        for (field, value) in [
+            ("multiplier", contract.multiplier.as_str()),
+            ("priceTick", contract.price_tick.as_str()),
+            ("qtyStep", contract.qty_step.as_str()),
+            ("minOrder", contract.min_order.as_str()),
+            ("maxOrder", contract.max_order.as_str()),
+            ("maxPosition", contract.max_position.as_str()),
+        ] {
+            if !delivery_positive_decimal(value) {
+                return Err(market_data_error(
+                    "delivery_ledger_service_contract",
+                    name,
+                    format!(
+                        "contract {} {field} must be a positive decimal",
+                        contract.contract
+                    ),
+                ));
+            }
+        }
+        for (field, value) in [
+            ("makerFee", contract.maker_fee.as_str()),
+            ("takerFee", contract.taker_fee.as_str()),
+            ("liquidationFee", contract.liquidation_fee.as_str()),
+            ("maintenanceMargin", contract.maintenance_margin.as_str()),
+        ] {
+            if !delivery_nonnegative_decimal(value) || !delivery_rate_below_one(value) {
+                return Err(market_data_error(
+                    "delivery_ledger_service_contract",
+                    name,
+                    format!(
+                        "contract {} {field} must be a decimal in [0, 1)",
+                        contract.contract
+                    ),
+                ));
+            }
+        }
+        if !delivery_nonnegative_decimal(&contract.maintenance_amount) {
+            return Err(market_data_error(
+                "delivery_ledger_service_contract",
+                name,
+                format!(
+                    "contract {} maintenanceAmount must be a non-negative decimal",
+                    contract.contract
+                ),
+            ));
+        }
+        if let Some(value) = contract
+            .settlement_fee
+            .as_deref()
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            && (!delivery_nonnegative_decimal(value) || !delivery_rate_below_one(value))
+        {
+            return Err(market_data_error(
+                "delivery_ledger_service_contract",
+                name,
+                format!(
+                    "contract {} settlementFee must be a decimal in [0, 1)",
+                    contract.contract
+                ),
+            ));
+        }
+        if contract.max_leverage == 0
+            || contract.price_band_bps == 0
+            || contract.insurance_pool == 0
+            || contract.max_mark_age_ms == 0
+            || contract.max_mark_deviation_bps == 0
+        {
+            return Err(market_data_error(
+                "delivery_ledger_service_contract",
+                name,
+                format!("contract {} bounds must be positive", contract.contract),
+            ));
+        }
+        if let Some(mock_index) = contract
+            .mark
+            .mock_index
+            .as_deref()
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            && !delivery_positive_decimal(mock_index)
+        {
+            return Err(market_data_error(
+                "delivery_ledger_service_contract",
+                name,
+                format!(
+                    "contract {} mark.mockIndex must be a positive decimal",
+                    contract.contract
+                ),
+            ));
+        }
+        for tier in &contract.margin_tiers {
+            if !delivery_positive_decimal(&tier.max_notional_base)
+                || tier.max_leverage == 0
+                || !delivery_nonnegative_decimal(&tier.maintenance_margin_rate)
+                || !delivery_rate_below_one(&tier.maintenance_margin_rate)
+                || !delivery_nonnegative_decimal(&tier.maintenance_amount_base)
+            {
+                return Err(market_data_error(
+                    "delivery_ledger_service_contract",
+                    name,
+                    format!("contract {} marginTiers are invalid", contract.contract),
+                ));
+            }
+        }
+        let symbol = catalog.symbols.get(&contract.symbol).ok_or_else(|| {
+            market_data_error(
+                "delivery_ledger_service_symbol",
+                name,
+                format!("unknown symbol {}", contract.symbol),
+            )
+        })?;
+        if symbol.spec.symbol_id == 0 {
+            return Err(market_data_error(
+                "delivery_ledger_service_symbol",
+                name,
+                format!("symbol {} has symbolId 0", contract.symbol),
+            ));
+        }
+        if !symbol.spec.base.code.trim().eq_ignore_ascii_case(asset) {
+            return Err(market_data_error(
+                "delivery_ledger_service_asset",
+                name,
+                format!(
+                    "symbol {} base {} does not match spec.asset {asset}",
+                    contract.symbol, symbol.spec.base.code
+                ),
+            ));
+        }
+        let deployment = catalog
+            .deployments
+            .values()
+            .find(|deployment| {
+                deployment.spec.symbol_ref == contract.symbol
+                    && deployment.spec.desired_state != DeploymentState::Disabled
+            })
+            .ok_or_else(|| {
+                market_data_error(
+                    "delivery_ledger_service_symbol",
+                    name,
+                    format!("symbol {} has no active engine deployment", contract.symbol),
+                )
+            })?;
+        let shard = catalog
+            .shards
+            .get(&deployment.spec.shard_ref)
+            .ok_or_else(|| {
+                market_data_error(
+                    "delivery_ledger_service_shard",
+                    name,
+                    format!(
+                        "deployment {} references unknown shard {}",
+                        deployment.name, deployment.spec.shard_ref
+                    ),
+                )
+            })?;
+        let shard_namespace = if shard.namespace.is_empty() {
+            cell.namespace.clone()
+        } else {
+            shard.namespace.clone()
+        };
+        if shard_namespace != namespace {
+            return Err(market_data_error(
+                "delivery_ledger_service_shard",
+                name,
+                format!(
+                    "symbol {} engine shard {} is in namespace {shard_namespace}; the delivery ledger must share that namespace",
+                    contract.symbol, shard.name
+                ),
+            ));
+        }
+        let dedicated = shard.spec.class == ShardClass::Dedicated
+            && catalog.shard_deployments(&shard.name).len() == 1;
+        let supervisor = shard.spec.class == ShardClass::Packed
+            && shard.spec.packing.mode == PackingMode::Supervisor;
+        if !(dedicated || supervisor) {
+            return Err(market_data_error(
+                "delivery_ledger_service_shard",
+                name,
+                format!(
+                    "symbol {} must run in a dedicated single-symbol shard or a packed supervisor shard so its engine Service is stable",
+                    contract.symbol
+                ),
+            ));
+        }
+        let engine_addr = if supervisor {
+            slot_service_addr(
+                shard.workload_name(),
+                deployment.spec.placement.slot,
+                &shard_namespace,
+                deployment.spec.placement.http_port,
+            )
+        } else {
+            format!(
+                "{}-leader.{}.svc.cluster.local:{}",
+                dns_label(shard.workload_name()),
+                shard_namespace,
+                deployment.spec.placement.http_port
+            )
+        };
+        contracts.push(ResolvedDeliveryContract {
+            spec: contract.clone(),
+            symbol_id: symbol.spec.symbol_id,
+            base: symbol.spec.base.code.clone(),
+            quote: symbol.spec.quote.code.clone(),
+            engine_addr,
+            engine_id: contract.engine_id(),
+        });
+    }
+    let ctx = DeliveryLedgerCtx {
+        service,
+        cell,
+        namespace,
+        spot_addr,
+        spot_routes,
+        contracts,
+        worker_id: delivery_worker_id(catalog, &service.name),
+    };
+    let mut objects = delivery_ledger_services(&ctx);
+    objects.push(delivery_ledger_pdb(&ctx));
+    objects.push(delivery_ledger_network_policy(&ctx));
+    objects.push(delivery_ledger_bootstrap_config(&ctx));
+    objects.push(delivery_ledger_stateful_set(&ctx));
+    objects.push(ledger_console_service(
+        &ctx.name(),
+        &ctx.namespace,
+        ctx.status_port(),
+        labels_value(&delivery_ledger_meta_labels(&ctx)),
+    ));
+    if !service.spec.console_host.trim().is_empty() {
+        objects.push(ledger_console_ingress(
+            &ctx.name(),
+            &ctx.namespace,
+            service.spec.console_host.trim(),
+            labels_value(&delivery_ledger_meta_labels(&ctx)),
+        ));
+    }
+    objects.push(delivery_worker_config(&ctx));
+    objects.push(delivery_worker_deployment(&ctx));
     Ok(objects)
 }
 
@@ -10641,6 +12188,17 @@ mod tests {
                     market_data_addr: None,
                     market_data_symbol: None,
                     options_underlying: None,
+                    delivery_ledger_addr: None,
+                    delivery_ledger_shards: Vec::new(),
+                    delivery_contract: None,
+                    delivery_target: None,
+                    delivery_mark_addr: None,
+                    delivery_expiry_ts: None,
+                    delivery_last_trade_ts: None,
+                    delivery_settlement_ts: None,
+                    delivery_contract_type: None,
+                    delivery_display_alias: None,
+                    delivery_multiplier: None,
 
                     ledger_shards: Vec::new(),
                     perp_ledger_shards: Vec::new(),
@@ -10756,6 +12314,17 @@ mod tests {
                     market_data_addr: None,
                     market_data_symbol: None,
                     options_underlying: None,
+                    delivery_ledger_addr: None,
+                    delivery_ledger_shards: Vec::new(),
+                    delivery_contract: None,
+                    delivery_target: None,
+                    delivery_mark_addr: None,
+                    delivery_expiry_ts: None,
+                    delivery_last_trade_ts: None,
+                    delivery_settlement_ts: None,
+                    delivery_contract_type: None,
+                    delivery_display_alias: None,
+                    delivery_multiplier: None,
 
                     ledger_shards: Vec::new(),
                     perp_ledger_shards: Vec::new(),
@@ -10842,6 +12411,17 @@ mod tests {
                     market_data_addr: None,
                     market_data_symbol: None,
                     options_underlying: None,
+                    delivery_ledger_addr: None,
+                    delivery_ledger_shards: Vec::new(),
+                    delivery_contract: None,
+                    delivery_target: None,
+                    delivery_mark_addr: None,
+                    delivery_expiry_ts: None,
+                    delivery_last_trade_ts: None,
+                    delivery_settlement_ts: None,
+                    delivery_contract_type: None,
+                    delivery_display_alias: None,
+                    delivery_multiplier: None,
 
                     ledger_shards: Vec::new(),
                     perp_ledger_shards: Vec::new(),
@@ -10904,6 +12484,17 @@ mod tests {
                     market_data_addr: None,
                     market_data_symbol: None,
                     options_underlying: None,
+                    delivery_ledger_addr: None,
+                    delivery_ledger_shards: Vec::new(),
+                    delivery_contract: None,
+                    delivery_target: None,
+                    delivery_mark_addr: None,
+                    delivery_expiry_ts: None,
+                    delivery_last_trade_ts: None,
+                    delivery_settlement_ts: None,
+                    delivery_contract_type: None,
+                    delivery_display_alias: None,
+                    delivery_multiplier: None,
 
                     ledger_shards: Vec::new(),
                     perp_ledger_shards: Vec::new(),
@@ -10974,6 +12565,17 @@ mod tests {
                         market_data_addr: None,
                         market_data_symbol: None,
                         options_underlying: None,
+                        delivery_ledger_addr: None,
+                        delivery_ledger_shards: Vec::new(),
+                        delivery_contract: None,
+                        delivery_target: None,
+                        delivery_mark_addr: None,
+                        delivery_expiry_ts: None,
+                        delivery_last_trade_ts: None,
+                        delivery_settlement_ts: None,
+                        delivery_contract_type: None,
+                        delivery_display_alias: None,
+                        delivery_multiplier: None,
 
                         ledger_shards: Vec::new(),
                         perp_ledger_shards: Vec::new(),
@@ -10995,6 +12597,17 @@ mod tests {
                         market_data_addr: None,
                         market_data_symbol: None,
                         options_underlying: None,
+                        delivery_ledger_addr: None,
+                        delivery_ledger_shards: Vec::new(),
+                        delivery_contract: None,
+                        delivery_target: None,
+                        delivery_mark_addr: None,
+                        delivery_expiry_ts: None,
+                        delivery_last_trade_ts: None,
+                        delivery_settlement_ts: None,
+                        delivery_contract_type: None,
+                        delivery_display_alias: None,
+                        delivery_multiplier: None,
 
                         ledger_shards: Vec::new(),
                         perp_ledger_shards: Vec::new(),
@@ -11269,6 +12882,17 @@ mod tests {
                     market_data_addr: None,
                     market_data_symbol: None,
                     options_underlying: None,
+                    delivery_ledger_addr: None,
+                    delivery_ledger_shards: Vec::new(),
+                    delivery_contract: None,
+                    delivery_target: None,
+                    delivery_mark_addr: None,
+                    delivery_expiry_ts: None,
+                    delivery_last_trade_ts: None,
+                    delivery_settlement_ts: None,
+                    delivery_contract_type: None,
+                    delivery_display_alias: None,
+                    delivery_multiplier: None,
 
                     ledger_shards: Vec::new(),
                     perp_ledger_shards: Vec::new(),
@@ -13361,5 +14985,462 @@ mod tests {
                     && rule["ports"][0]["port"] == 7202
             });
         assert!(manager_admitted, "{policy}");
+    }
+
+    fn delivery_catalog() -> Catalog {
+        let mut catalog = demo_catalog();
+        let ledger: LedgerService = serde_json::from_value(json!({
+            "name": "ledger-ha",
+            "namespace": "match-eu-1",
+            "spec": {
+                "cell": "eu-1",
+                "image": "matchengine-ledger:test",
+                "replicas": 3
+            }
+        }))
+        .unwrap();
+        catalog.ledger_services.insert(ledger.name.clone(), ledger);
+
+        let shard = catalog.shards.get_mut("fx-eu-01").unwrap();
+        shard.spec.packing.mode = PackingMode::Supervisor;
+        shard.spec.packing.max_processes_per_pod = 4;
+
+        let symbol: TradingSymbol = serde_json::from_value(json!({
+            "name": "btcusd-261225",
+            "namespace": "match-eu-1",
+            "spec": {
+                "symbolId": 101,
+                "base": { "code": "BTC", "class": "crypto", "decimals": 8 },
+                "quote": { "code": "USD", "class": "fiat", "decimals": 2 },
+                "priceDecimals": 2,
+                "priceTick": "0.1",
+                "baseLot": "1",
+                "feeAssetPolicy": "quote",
+                "stp": "cancel_resting"
+            }
+        }))
+        .unwrap();
+        catalog.symbols.insert(symbol.name.clone(), symbol);
+        let deployment: SymbolDeployment = serde_json::from_value(json!({
+            "name": "btcusd-261225-g1",
+            "namespace": "match-eu-1",
+            "spec": {
+                "symbolRef": "btcusd-261225",
+                "generation": 1,
+                "shardRef": "fx-eu-01",
+                "placement": { "slot": 2, "httpPort": 21003 },
+                "desiredState": "Active"
+            }
+        }))
+        .unwrap();
+        catalog
+            .deployments
+            .insert(deployment.name.clone(), deployment);
+        let route: crate::model::SymbolRoute = serde_json::from_value(json!({
+            "name": "btcusd-261225",
+            "namespace": "match-eu-1",
+            "spec": {
+                "symbolRef": "btcusd-261225",
+                "cellRef": "eu-1",
+                "activeDeploymentRef": "btcusd-261225-g1",
+                "state": "Active"
+            }
+        }))
+        .unwrap();
+        catalog.routes.insert(route.name.clone(), route);
+
+        let service: DeliveryLedgerService = serde_json::from_value(json!({
+            "name": "delivery-btc",
+            "namespace": "match-eu-1",
+            "spec": {
+                "cell": "eu-1",
+                "image": "matchengine-delivery-ledger:test",
+                "replicas": 1,
+                "storage": { "className": "local-path", "size": "1Gi" },
+                "apiPort": 7500,
+                "instancePrefix": "delivery",
+                "spotLedger": "ledger-ha",
+                "asset": "BTC",
+                "contracts": [
+                    {
+                        "symbol": "btcusdt",
+                        "target": 1,
+                        "contract": 1,
+                        "expiryTs": 1798185600000_u64,
+                        "displayAlias": "BTCUSD_QUARTER",
+                        "mark": { "mockIndex": "60000" }
+                    },
+                    {
+                        "symbol": "btcusd-261225",
+                        "target": 2,
+                        "contract": 2,
+                        "contractType": "nextQuarter",
+                        "displayAlias": "BTCUSD_NEXT_QUARTER",
+                        "expiryTs": 1806048000000_u64,
+                        "mark": { "live": false, "mockIndex": "61000" }
+                    }
+                ]
+            }
+        }))
+        .unwrap();
+        catalog
+            .delivery_ledger_services
+            .insert(service.name.clone(), service);
+        catalog
+    }
+
+    fn find_named<'a>(objects: &'a [Value], kind: &str, name: &str) -> &'a Value {
+        objects
+            .iter()
+            .find(|object| object["kind"] == kind && object["metadata"]["name"] == name)
+            .unwrap_or_else(|| panic!("missing {kind} {name}"))
+    }
+
+    #[test]
+    fn delivery_ledger_renders_voters_contracts_and_worker_supervisor() {
+        let catalog = delivery_catalog();
+        let objects = render_delivery_ledger_service(&catalog, "delivery-btc", None).unwrap();
+
+        let sts = find_named(&objects, "StatefulSet", "delivery-btc");
+        assert_eq!(sts["spec"]["updateStrategy"]["type"], "OnDelete");
+        assert_eq!(sts["spec"]["replicas"], 1);
+        assert_eq!(
+            sts["spec"]["selector"]["matchLabels"],
+            json!({
+                "app.kubernetes.io/name": "match-delivery-ledger",
+                "app.kubernetes.io/instance": "delivery-btc"
+            })
+        );
+        let container = &sts["spec"]["template"]["spec"]["containers"][0];
+        assert_eq!(container["name"], "delivery-ledger");
+        let script = container["args"][0].as_str().unwrap();
+        assert!(script.contains("--id \"${POD_ORDINAL}\""), "{script}");
+        assert!(script.contains("--api-addr 0.0.0.0:7500"), "{script}");
+        assert!(script.contains("--raft-addr 0.0.0.0:7501"), "{script}");
+        assert!(script.contains("--status-addr 0.0.0.0:7502"), "{script}");
+        assert!(
+            script.contains("--bootstrap-contracts /etc/delivery/contracts.json"),
+            "{script}"
+        );
+        assert!(script.contains("--max-inflight-reads 256"), "{script}");
+        assert!(script.contains("--init"), "{script}");
+        assert!(
+            script.contains(
+                "0=delivery-btc-0.delivery-btc-headless.${POD_NAMESPACE}.svc.cluster.local:7501"
+            ),
+            "{script}"
+        );
+        let mounts = container["volumeMounts"].as_array().unwrap();
+        assert!(
+            mounts.iter().any(|mount| {
+                mount["mountPath"] == "/etc/delivery" && mount["readOnly"] == true
+            })
+        );
+        let volumes = sts["spec"]["template"]["spec"]["volumes"]
+            .as_array()
+            .unwrap();
+        assert!(
+            volumes
+                .iter()
+                .any(|volume| { volume["configMap"]["name"] == "delivery-btc-contracts" })
+        );
+
+        for suffix in ["headless", "", "console", "mark"] {
+            let name = if suffix.is_empty() {
+                "delivery-btc".to_string()
+            } else {
+                format!("delivery-btc-{suffix}")
+            };
+            find_named(&objects, "Service", &name);
+        }
+        let headless = find_named(&objects, "Service", "delivery-btc-headless");
+        assert_eq!(headless["spec"]["clusterIP"], "None");
+        assert_eq!(headless["spec"]["publishNotReadyAddresses"], true);
+        let mark = find_named(&objects, "Service", "delivery-btc-mark");
+        assert_eq!(mark["spec"]["ports"][0]["port"], 7505);
+        assert_eq!(mark["spec"]["ports"][0]["name"], "mark");
+        assert_eq!(
+            mark["spec"]["selector"]["app.kubernetes.io/component"],
+            "worker-supervisor"
+        );
+        find_named(&objects, "PodDisruptionBudget", "delivery-btc");
+        find_named(&objects, "NetworkPolicy", "delivery-btc");
+
+        let contracts_cm = find_named(&objects, "ConfigMap", "delivery-btc-contracts");
+        let contracts: Value =
+            serde_json::from_str(contracts_cm["data"]["contracts.json"].as_str().unwrap()).unwrap();
+        let contracts = contracts.as_array().unwrap();
+        assert_eq!(contracts.len(), 2);
+        let first = &contracts[0];
+        assert_eq!(first["contract"], 1);
+        assert_eq!(first["target"], 1);
+        assert_eq!(first["symbolId"], 3);
+        assert_eq!(first["base"], "BTC");
+        assert_eq!(first["quote"], "USDT");
+        assert_eq!(first["multiplier"], "100");
+        assert_eq!(first["priceTick"], "0.1");
+        assert_eq!(first["maxLeverage"], 20);
+        assert_eq!(first["settlementFee"], "0.0005");
+        assert_eq!(first["expiryTs"], 1_798_185_600_000_u64);
+        assert_eq!(first["lastTradeTs"], 1_798_185_600_000_u64);
+        assert_eq!(first["settlementTs"], 1_798_185_605_000_u64);
+        assert_eq!(first["status"], "Trading");
+        assert_eq!(first["contractType"], "currentQuarter");
+        assert_eq!(first["displayAlias"], "BTCUSD_QUARTER");
+        assert_eq!(first["mockIndex"], "60000");
+        let tiers = first["marginTiers"].as_array().unwrap();
+        assert_eq!(tiers.len(), 1);
+        assert_eq!(tiers[0]["maxNotionalBase"], "1000000");
+        assert_eq!(tiers[0]["maxLeverage"], 20);
+        assert_eq!(tiers[0]["maintenanceMarginRate"], "0.01");
+        assert_eq!(tiers[0]["maintenanceAmountBase"], "0");
+        let second = &contracts[1];
+        assert_eq!(second["contract"], 2);
+        assert_eq!(second["contractType"], "nextQuarter");
+        assert_eq!(second["status"], "Trading");
+        assert_eq!(second["mockIndex"], "61000");
+
+        let workers_cm = find_named(&objects, "ConfigMap", "delivery-btc-workers");
+        let workers: Value =
+            serde_json::from_str(workers_cm["data"]["workers.json"].as_str().unwrap()).unwrap();
+        let children = workers["workers"].as_array().unwrap();
+        assert_eq!(children.len(), 6);
+        let child = |name: &str| {
+            children
+                .iter()
+                .find(|child| child["name"] == name)
+                .unwrap_or_else(|| panic!("missing worker {name}"))
+        };
+        let args = |name: &str| -> Vec<String> {
+            child(name)["args"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|arg| arg.as_str().unwrap().to_string())
+                .collect()
+        };
+        assert_eq!(
+            child("dispatcher")["binary"],
+            "/usr/local/bin/delivery-dispatcher"
+        );
+        let dispatcher = args("dispatcher");
+        assert!(
+            dispatcher
+                .contains(&"1=me-btcusdt-leader.match-eu-1.svc.cluster.local:21001=1".to_string()),
+            "{dispatcher:?}"
+        );
+        assert!(
+            dispatcher
+                .contains(&"2=fx-eu-01-slot-2.match-eu-1.svc.cluster.local:21003=2".to_string()),
+            "{dispatcher:?}"
+        );
+        assert!(
+            dispatcher
+                .windows(2)
+                .any(|pair| pair[0] == "--cell" && pair[1] == "0")
+        );
+        let ingestor = args("ingestor");
+        assert!(
+            ingestor.contains(
+                &"1=me-btcusdt-leader.match-eu-1.svc.cluster.local:21001=1=1".to_string()
+            ),
+            "{ingestor:?}"
+        );
+        assert!(
+            ingestor
+                .contains(&"2=fx-eu-01-slot-2.match-eu-1.svc.cluster.local:21003=2=2".to_string()),
+            "{ingestor:?}"
+        );
+        let bridge = args("bridge");
+        assert!(bridge.windows(2).any(|pair| {
+            pair[0] == "--delivery-addr"
+                && pair[1] == "delivery-btc.match-eu-1.svc.cluster.local:7500"
+        }));
+        assert!(bridge.windows(2).any(|pair| {
+            pair[0] == "--spot-addr" && pair[1] == "ledger-ha.match-eu-1.svc.cluster.local:7100"
+        }));
+        assert!(
+            bridge
+                .windows(2)
+                .any(|pair| { pair[0] == "--escrow-user" && pair[1] == "18446744073709551615" })
+        );
+        assert!(
+            bridge
+                .windows(2)
+                .any(|pair| pair[0] == "--asset" && pair[1] == "BTC")
+        );
+        assert!(
+            bridge
+                .windows(2)
+                .any(|pair| pair[0] == "--poll-ms" && pair[1] == "250")
+        );
+        assert!(bridge.windows(2).any(|pair| {
+            pair[0] == "--spot-route"
+                && pair[1] == "0:max=ledger-ha.match-eu-1.svc.cluster.local:7100"
+        }));
+        assert_eq!(bridge.last().map(String::as_str), Some("run"));
+        let mark = args("mark");
+        assert!(mark.windows(2).any(|pair| {
+            pair[0] == "--contracts-file" && pair[1] == "/etc/delivery/contracts.json"
+        }));
+        assert!(
+            mark.windows(2)
+                .any(|pair| pair[0] == "--listen" && pair[1] == "0.0.0.0:7505")
+        );
+        assert!(mark.contains(&"--live".to_string()));
+        let expiry = args("expiry");
+        assert_eq!(expiry.iter().filter(|arg| *arg == "--contract").count(), 2);
+        assert!(
+            expiry
+                .windows(2)
+                .any(|pair| { pair[0] == "--mark-addr" && pair[1] == "http://127.0.0.1:7505" })
+        );
+        assert!(
+            expiry
+                .windows(2)
+                .any(|pair| pair[0] == "--interval-ms" && pair[1] == "5000")
+        );
+        assert!(
+            expiry
+                .windows(2)
+                .any(|pair| pair[0] == "--max-positions" && pair[1] == "1000")
+        );
+        assert!(
+            expiry
+                .windows(2)
+                .any(|pair| { pair[0] == "--settlement-window-ms" && pair[1] == "1800000" })
+        );
+        assert!(
+            expiry
+                .windows(2)
+                .any(|pair| { pair[0] == "--settlement-samples" && pair[1] == "1800" })
+        );
+        let liquidator = args("liquidator");
+        assert_eq!(
+            liquidator.iter().filter(|arg| *arg == "--contract").count(),
+            2
+        );
+        assert!(
+            liquidator
+                .windows(2)
+                .any(|pair| pair[0] == "--worker-id" && pair[1] == "1")
+        );
+        assert!(
+            liquidator
+                .windows(2)
+                .any(|pair| { pair[0] == "--max-decisions" && pair[1] == "32" })
+        );
+
+        let worker = find_named(&objects, "Deployment", "delivery-btc-workers");
+        assert_eq!(worker["spec"]["replicas"], 1);
+        assert_eq!(
+            worker["spec"]["selector"]["matchLabels"],
+            json!({
+                "app.kubernetes.io/name": "match-delivery-ledger",
+                "app.kubernetes.io/instance": "delivery-btc",
+                "app.kubernetes.io/component": "worker-supervisor"
+            })
+        );
+        let wc = &worker["spec"]["template"]["spec"]["containers"][0];
+        assert_eq!(
+            wc["command"][0],
+            "/usr/local/bin/delivery-worker-supervisor"
+        );
+        let wargs: Vec<&str> = wc["args"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|arg| arg.as_str().unwrap())
+            .collect();
+        assert!(wargs.windows(2).any(|pair| {
+            pair[0] == "--config" && pair[1] == "/etc/delivery-supervisor/workers.json"
+        }));
+        assert!(
+            wargs
+                .windows(2)
+                .any(|pair| pair[0] == "--supervisor-addr" && pair[1] == "0.0.0.0:9090")
+        );
+        assert!(
+            wargs
+                .windows(2)
+                .any(|pair| pair[0] == "--max-processes" && pair[1] == "64")
+        );
+        assert_eq!(wc["ports"][1]["containerPort"], 7505);
+        assert_eq!(wc["ports"][1]["name"], "mark");
+        assert_eq!(wc["resources"]["requests"]["cpu"], "50m");
+        assert_eq!(wc["resources"]["requests"]["memory"], "128Mi");
+        assert_eq!(wc["resources"]["limits"]["cpu"], "750m");
+        assert_eq!(wc["resources"]["limits"]["memory"], "768Mi");
+        assert_eq!(wc["securityContext"]["readOnlyRootFilesystem"], true);
+        let wmounts = wc["volumeMounts"].as_array().unwrap();
+        assert!(
+            wmounts
+                .iter()
+                .any(|mount| mount["mountPath"] == "/etc/delivery-supervisor")
+        );
+        assert!(
+            wmounts.iter().any(|mount| {
+                mount["mountPath"] == "/etc/delivery" && mount["readOnly"] == true
+            })
+        );
+    }
+
+    #[test]
+    fn delivery_ledger_paused_scales_voters_and_workers_to_zero() {
+        let mut catalog = delivery_catalog();
+        catalog
+            .delivery_ledger_services
+            .get_mut("delivery-btc")
+            .unwrap()
+            .spec
+            .paused = true;
+        let objects = render_delivery_ledger_service(&catalog, "delivery-btc", None).unwrap();
+        let sts = find_named(&objects, "StatefulSet", "delivery-btc");
+        assert_eq!(sts["spec"]["replicas"], 0);
+        let worker = find_named(&objects, "Deployment", "delivery-btc-workers");
+        assert_eq!(worker["spec"]["replicas"], 0);
+    }
+
+    #[test]
+    fn delivery_ledger_render_validates_contracts_and_engines() {
+        let mut catalog = delivery_catalog();
+        catalog
+            .delivery_ledger_services
+            .get_mut("delivery-btc")
+            .unwrap()
+            .spec
+            .replicas = 2;
+        let error = render_delivery_ledger_service(&catalog, "delivery-btc", None).unwrap_err();
+        assert_eq!(error.issues[0].code, "delivery_ledger_service_replicas");
+
+        let mut catalog = delivery_catalog();
+        catalog
+            .delivery_ledger_services
+            .get_mut("delivery-btc")
+            .unwrap()
+            .spec
+            .asset = "ETH".to_string();
+        let error = render_delivery_ledger_service(&catalog, "delivery-btc", None).unwrap_err();
+        assert_eq!(error.issues[0].code, "delivery_ledger_service_asset");
+
+        let mut catalog = delivery_catalog();
+        let service = catalog
+            .delivery_ledger_services
+            .get_mut("delivery-btc")
+            .unwrap();
+        service.spec.contracts[1].target = service.spec.contracts[0].target;
+        let error = render_delivery_ledger_service(&catalog, "delivery-btc", None).unwrap_err();
+        assert_eq!(error.issues[0].code, "delivery_ledger_service_contract");
+
+        let mut catalog = delivery_catalog();
+        catalog
+            .delivery_ledger_services
+            .get_mut("delivery-btc")
+            .unwrap()
+            .spec
+            .contracts[1]
+            .symbol = "missing-symbol".to_string();
+        let error = render_delivery_ledger_service(&catalog, "delivery-btc", None).unwrap_err();
+        assert_eq!(error.issues[0].code, "delivery_ledger_service_symbol");
     }
 }

@@ -9,18 +9,19 @@ use std::collections::BTreeMap;
 
 use matchengine_k8s_control_plane::billboard;
 use matchengine_k8s_control_plane::model::{
-    Cell, LedgerService, LiveContractPhase, LiveContractSettlement, LiveProduct, MarketDataService,
-    MarketDataSymbolStatus, OptionChainExpiry, OptionExpiry, OptionLedgerService, OptionSeries,
-    OptionUnderlying, OptionsRiskPolicy, OrderSystem, PerpLedgerService, Phase, SymbolDeployment,
-    SymbolRoute, SymbolShard, TradingSymbol,
+    Cell, DeliveryLedgerService, LedgerService, LiveContractPhase, LiveContractSettlement,
+    LiveProduct, MarketDataService, MarketDataSymbolStatus, OptionChainExpiry, OptionExpiry,
+    OptionLedgerService, OptionSeries, OptionUnderlying, OptionsRiskPolicy, OrderSystem,
+    PerpLedgerService, Phase, SymbolDeployment, SymbolRoute, SymbolShard, TradingSymbol,
 };
 use matchengine_k8s_control_plane::operator::{
     DeploymentObservation, Observations, OptionLedgerObservation,
 };
 use matchengine_k8s_control_plane::reconcile::MarketDataObservation;
 use matchengine_k8s_control_plane::render::{
-    render_ledger_service, render_market_data_service, render_option_ledger_service,
-    render_order_system, render_order_system_with_live, render_perp_ledger_service, render_shard,
+    render_delivery_ledger_service, render_ledger_service, render_market_data_service,
+    render_option_ledger_service, render_order_system, render_order_system_with_live,
+    render_perp_ledger_service, render_shard,
 };
 use matchengine_k8s_control_plane::store::Catalog;
 use matchengine_k8s_control_plane::validate::decimal_places;
@@ -30,28 +31,35 @@ use serde::de::DeserializeOwned;
 use serde_json::Value;
 
 fn catalog() -> Catalog {
-    let text = include_str!("../deploy/quickstart/platform.yaml");
     let mut catalog = Catalog::default();
-    for document in serde_yaml::Deserializer::from_str(text) {
-        let yaml = serde_yaml::Value::deserialize(document).unwrap();
-        let value: Value = serde_json::to_value(yaml).unwrap();
-        let kind = value["kind"].as_str().unwrap_or_default();
-        match kind {
-            "Cell" => insert(&mut catalog.cells, model(&value)),
-            "TradingSymbol" => insert(&mut catalog.symbols, model(&value)),
-            "SymbolShard" => insert(&mut catalog.shards, model(&value)),
-            "SymbolDeployment" => insert(&mut catalog.deployments, model(&value)),
-            "SymbolRoute" => insert(&mut catalog.routes, model(&value)),
-            "MarketDataService" => insert(&mut catalog.market_data_services, model(&value)),
-            "LedgerService" => insert(&mut catalog.ledger_services, model(&value)),
-            "PerpLedgerService" => insert(&mut catalog.perp_ledger_services, model(&value)),
-            "OptionUnderlying" => insert(&mut catalog.option_underlyings, model(&value)),
-            "OptionExpiry" => insert(&mut catalog.option_expiries, model(&value)),
-            "OptionSeries" => insert(&mut catalog.option_series, model(&value)),
-            "OptionsRiskPolicy" => insert(&mut catalog.options_risk_policies, model(&value)),
-            "OptionLedgerService" => insert(&mut catalog.option_ledger_services, model(&value)),
-            "OrderSystem" => insert(&mut catalog.order_systems, model(&value)),
-            _ => {}
+    for text in [
+        include_str!("../deploy/quickstart/platform.yaml"),
+        include_str!("../deploy/quickstart/delivery.yaml"),
+    ] {
+        for document in serde_yaml::Deserializer::from_str(text) {
+            let yaml = serde_yaml::Value::deserialize(document).unwrap();
+            let value: Value = serde_json::to_value(yaml).unwrap();
+            let kind = value["kind"].as_str().unwrap_or_default();
+            match kind {
+                "Cell" => insert(&mut catalog.cells, model(&value)),
+                "TradingSymbol" => insert(&mut catalog.symbols, model(&value)),
+                "SymbolShard" => insert(&mut catalog.shards, model(&value)),
+                "SymbolDeployment" => insert(&mut catalog.deployments, model(&value)),
+                "SymbolRoute" => insert(&mut catalog.routes, model(&value)),
+                "MarketDataService" => insert(&mut catalog.market_data_services, model(&value)),
+                "LedgerService" => insert(&mut catalog.ledger_services, model(&value)),
+                "PerpLedgerService" => insert(&mut catalog.perp_ledger_services, model(&value)),
+                "DeliveryLedgerService" => {
+                    insert(&mut catalog.delivery_ledger_services, model(&value))
+                }
+                "OptionUnderlying" => insert(&mut catalog.option_underlyings, model(&value)),
+                "OptionExpiry" => insert(&mut catalog.option_expiries, model(&value)),
+                "OptionSeries" => insert(&mut catalog.option_series, model(&value)),
+                "OptionsRiskPolicy" => insert(&mut catalog.options_risk_policies, model(&value)),
+                "OptionLedgerService" => insert(&mut catalog.option_ledger_services, model(&value)),
+                "OrderSystem" => insert(&mut catalog.order_systems, model(&value)),
+                _ => {}
+            }
         }
     }
     catalog
@@ -99,6 +107,7 @@ named!(
     MarketDataService,
     LedgerService,
     PerpLedgerService,
+    DeliveryLedgerService,
     OptionUnderlying,
     OptionExpiry,
     OptionSeries,
@@ -326,7 +335,12 @@ fn quickstart_catalog_is_valid_and_renders() {
     assert_eq!(history.database, "market_bars");
     assert_eq!(history.replica, 1);
 
-    for name in ["quick-spot", "quick-perp", "quick-options-261225"] {
+    for name in [
+        "quick-spot",
+        "quick-perp",
+        "quick-delivery",
+        "quick-options-261225",
+    ] {
         let objects = render_shard(&catalog, name, &Default::default())
             .unwrap_or_else(|error| panic!("render {name}: {error:?}"));
         assert!(objects.iter().any(|object| object["kind"] == "StatefulSet"));
@@ -362,6 +376,14 @@ fn quickstart_catalog_is_valid_and_renders() {
         (
             "quick-perp-ledger",
             render_perp_ledger_service(&catalog, "quick-perp-ledger", None),
+        ),
+        (
+            "delivery-btc",
+            render_delivery_ledger_service(&catalog, "delivery-btc", None),
+        ),
+        (
+            "delivery-eth",
+            render_delivery_ledger_service(&catalog, "delivery-eth", None),
         ),
         (
             "quick-options-ledger",

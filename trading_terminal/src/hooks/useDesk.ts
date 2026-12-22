@@ -8,6 +8,7 @@ import { useMarketFeed } from "./useMarketFeed";
 import { useNotifications } from "./useNotifications";
 import { usePrivateFeed } from "./usePrivateFeed";
 import { notificationSymbolForTarget } from "../lib/notifications";
+import { feedSymbolForTarget } from "../lib/catalog";
 import * as desk from "../lib/desk";
 import { patchDeskAccountState } from "../lib/deskPatch";
 import {
@@ -64,7 +65,10 @@ export interface DeskSnapshot {
   positions: DeskPerpPosition[] | null;
   transfers: DeskWalletTransfer[];
   conditionals: DeskConditionalOrder[];
+  /** True for leveraged derivatives (perpetual and delivery). */
   isPerp: boolean;
+  /** True when the active target is an inverse coin-margined delivery future. */
+  isDelivery: boolean;
   events: DeskEvent[];
   cursor: { log_index: number; ordinal: number } | null;
   paused: boolean;
@@ -171,7 +175,9 @@ export function useDesk(
   const target = useMemo(() => {
     if (!symbol) return "";
     const targets = backends?.targets ?? [];
-    const match = targets.find((entry) => entry.id === symbol);
+    const match = targets.find(
+      (entry) => entry.id === symbol || feedSymbolForTarget(entry) === symbol,
+    );
     return match ? match.id : symbol;
   }, [symbol, backends]);
   const activeKey = deskSessionKey(target, userId);
@@ -215,16 +221,19 @@ export function useDesk(
   const lastOrderReport =
     lastReport && lastReport.key === activeKey ? lastReport.report : null;
 
-  const isPerp = useMemo(
+  const activeProduct = useMemo(
     () =>
-      (backends?.targets ?? []).some(
-        (entry) => entry.id === target && entry.product === "perpetual",
-      ),
+      (backends?.targets ?? []).find((entry) => entry.id === target || feedSymbolForTarget(entry) === target)
+        ?.product,
     [backends, target],
   );
-  const notificationAccount = isPerp ? "perp" : "spot";
+  const isPerp = activeProduct === "perpetual" || activeProduct === "delivery";
+  const isDelivery = activeProduct === "delivery";
+  const notificationAccount = isDelivery ? "delivery" : isPerp ? "perp" : "spot";
   const targetDisplaySymbol = useMemo(() => {
-    const spec = (backends?.targets ?? []).find((entry) => entry.id === target);
+    const spec = (backends?.targets ?? []).find(
+      (entry) => entry.id === target || feedSymbolForTarget(entry) === target,
+    );
     return notificationSymbolForTarget(spec, target);
   }, [backends, target]);
 
@@ -977,6 +986,7 @@ export function useDesk(
     transfers,
     conditionals,
     isPerp,
+    isDelivery,
     events: privateFeed.events,
     cursor: privateFeed.cursor,
     paused,

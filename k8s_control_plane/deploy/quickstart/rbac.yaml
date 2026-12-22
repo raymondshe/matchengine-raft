@@ -52,6 +52,7 @@ rules:
       - ordersystems
       - ledgerservices
       - perp-ledgerservices
+      - delivery-ledgerservices
       - optionunderlyings
       - optionexpiries
       - optionseries
@@ -120,6 +121,7 @@ rules:
       - ordersystems
       - ledgerservices
       - perp-ledgerservices
+      - delivery-ledgerservices
       - optionunderlyings
       - optionexpiries
       - optionseries
@@ -138,6 +140,7 @@ rules:
       - ordersystems/status
       - ledgerservices/status
       - perp-ledgerservices/status
+      - delivery-ledgerservices/status
       - optionunderlyings/status
       - optionexpiries/status
       - optionseries/status
@@ -190,6 +193,7 @@ rules:
       - ordersystems
       - ledgerservices
       - perp-ledgerservices
+      - delivery-ledgerservices
       - optionunderlyings
       - optionexpiries
       - optionseries
@@ -225,6 +229,7 @@ rules:
       - ordersystems/status
       - ledgerservices/status
       - perp-ledgerservices/status
+      - delivery-ledgerservices/status
       - optionunderlyings/status
       - optionexpiries/status
       - optionseries/status

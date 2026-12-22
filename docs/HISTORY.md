@@ -2,6 +2,134 @@
 
 Completed work record moved out of [`TODO.md`](../TODO.md). Newest first; `git log -- TODO.md` preserves the full inline record from earlier revisions.
 
+- **2026-12-22 — Delivery/options live-safety fixes, delivery console branding and digest rollout.**
+  - **Delivery mark fail-closed (`delivery_ledger/`, `order_system/`):** `delivery-mark --live`
+    no longer falls back to `mockIndex`; fetch failures publish an unhealthy error view (preserving
+    the last positive index), skip settlement sampling/checkpoints, and a defensive publisher gate
+    rejects healthy live observations without non-mock provenance. `MarkView` carries `live`,
+    the liquidator halts without live provenance, the BFF `guard_order` rejects live mock-only or
+    empty-source marks and enforces `maxMarkDeviationBps` against the last accepted mark, and the
+    ledger checkpoint gate adds `DeliveryErrorCode::MarkDeviation` (with a 5-minute re-anchor
+    window). Offline deterministic `mockIndex` mode remains supported.
+  - **Delivery reduce-only fee-only holds (`order_system/`, `delivery_ledger/`):**
+    `estimate_delivery_ticket_economics`/`estimate_delivery_contract_ticket_economics` accept
+    `reduce_only`, `place_delivery`/`preview_freeze` pass the ticket flag, and the ledger's
+    shared `required_order_hold` computes/validates the required hold before the available-balance
+    check and stores only the fee reserve for reduce-only place/conditional/amend. Regression
+    tests cover underfunded/fee-only placement, conditionals, amend, and exact release.
+  - **Options expired-chain cleanup (`options_ledger/`):** target-filtered outbox claims and
+    `AwaitPending` include halted/settling/settled/delisted or past-`last_trade_ts` contracts even
+    when their target was removed; the dispatcher terminalizes those records without an engine
+    write (`CancelOptionOrder`/`RejectOptionOrder`/`ExpireOptionOrder`) and releases holds/outbox.
+    `options-expiry` re-reads the ledger contract catalog every 30 s and adopts missing
+    near/past-cutoff contracts. Tests cover removed-target pending submit/cancel cleanup and
+    expired-worker discovery/settlement.
+  - **Delivery console branding:** the shared read-only ledger console (`ledger/web/console-lite/`)
+    now distinguishes `delivery` alongside options/perp, rendering the **Delivery futures ledger**
+    title/browser title, delivery contract table (alias/type/expiry/status/tick/leverage), cards,
+    contract labels and lookup hint; perp/options behavior is unchanged.
+  - **Options-chain recovery and live rollout:** `options_chain`/`options_plan` recovery keeps
+    active generated bindings and freezes paused generated dates while pruning stale bindings, so
+    `scripts/quickstart-orbstack.sh up` completes with the 62 active QQQ contracts (20 trading + 42
+    listed). Rebuilt images (`matchengine-raft`, market-data, order-system, spot/perp/delivery/options
+    ledgers, control plane) were rolled through the manager's digest-pinned upgrade API for every
+    CRD-managed quickstart cell; all 46 managed pods reached Ready on the new digests, the
+    delivery console and preserved ledger/spot/delivery state were verified, and validation
+    warnings dropped from 24 to 12.
+  - **Docs/cleanup:** updated EN/CN READMEs, `order_system`, `delivery_ledger`, `options_ledger`,
+    `docs/delivery`, `docs/options/OPTIONS_DAILY_EXPIRY.md`, `docs/API_REFERENCE.md`, `TODO.md`
+    and control-plane model comments; removed the three resolved 2026-12-22 report scratch files.
+  - **Checks:** `delivery_ledger` (58 lib + bin tests), `options_ledger` (93 lib + integration
+    suites), `order_system` (198 + 2 ignored), `k8s_control_plane` (437 lib + 9 CLI + integration),
+    fmt/clippy across affected crates, terminal check/test/build, full local CI matrix,
+    `scripts/check-docs.py`, `scripts/check-pins.py` and `git diff --check` pass.
+
+- **2026-12-22 — Delivery futures control-plane GUI, global search and Rust crate version `0.0.21`.**
+  - **Embedded GUI (`k8s_control_plane/static/index.html`):** added the ninth top-level
+    **delivery** view with cells, voters, contract rows (alias, dated symbol, expiry, status, mark,
+    leverage, target/contract), worker-supervisor children, collateral asset/escrow, phase,
+    conditions, manifests/console links and guarded upgrade/rollback/pause/resume/CR-editor/delete
+    actions; the backup column shows `not configured` until the delivery backup kind lands. Order
+    system targets now render the product badge plus delivery contract/expiry/ledger/mark metadata,
+    and the header stats count delivery cells.
+  - **API/catalog:** `/api/v1/search` now returns grouped delivery-ledger hits; `symbolLabels`
+    maps delivery contracts to canonical dated labels such as `BTC-USD-261225`. Docs (EN/CN
+    READMEs, control-plane README and delivery/Kubernetes docs) updated to match.
+  - **Versions:** all Rust crates (including shared, fuzz, perp/options/delivery ledgers) and
+    every `Cargo.lock` moved to `0.0.21`; `trading_terminal/package.json` and quickstart image
+    tags remain `0.0.41`.
+  - **Checks:** `k8s_control_plane` fmt, clippy and full tests pass; `scripts/check-docs.py` and
+    `git diff --check` pass.
+
+- **2026-12-21 — Delivery futures V1 end to end (workers, BFF, terminal, control plane, quickstart and docs).**
+  - **Ledger and workers (`delivery_ledger/`):** added `delivery-dispatcher`, `delivery-ingestor`,
+    `delivery-bridge`, `delivery-mark`, `delivery-expiry`, `delivery-liquidator` and
+    `delivery-worker-supervisor` alongside the wire v1 / snapshot v1 (`MRDLVSNAP`) ledger; inverse
+    margin/PnL, D21 posts, idempotent spot escrow bridge, live Binance spot-index mark with mock
+    fallback, 1,800-sample rolling settlement window, close-only/expiry phase driver and
+    mark-price liquidation proposals. No funding worker/state.
+  - **BFF (`order_system/`):** added `Product::Delivery`, `delivery_flow.rs`, `delivery_api.rs`,
+    inverse base-coin holds/margin/fee economics, contract-status and mark health/price-band gates,
+    shared order/conditional/state/wallet routes (base-coin delivery bridge transfers) and native
+    `/delivery/v1/{contracts,mark/{symbol},positions,account,orders,settlements}` reads.
+  - **Terminal (`trading_terminal/`):** added the Delivery tab with date-qualified contract
+    selector (`BTCUSD_QUARTER · 2026-12-25`), contract/expiry strip, inverse contract ticket,
+    positions/orders, Delivery wallet account and spot↔delivery collateral transfers; refined the
+    responsive header so tabs and selector remain separate.
+  - **Control plane (`k8s_control_plane/`):** added `DeliveryLedgerService`
+    (`delivery-ledgerservices.matching.io`; catalog now 17 control-plane kinds / 18 CRD manifests)
+    with validation, CRD/store/API wiring (`/api/v1/delivery-ledger-services` CRUD, manifests,
+    pause/resume, upgrade/rollback, console proxy), operator status/rollout and rendered ledger
+    StatefulSet/Services/PDB/NetworkPolicy/contracts ConfigMap, plus per-cell worker-supervisor
+    ConfigMap/Deployment and console/mark Services. `OrderSystem` delivery targets carry ledger/mark
+    addresses and contract terms. Billboard skips delivery symbols from the spot projection until a
+    delivery `LiveContract` exists.
+  - **Quickstart:** converted the raw delivery manifests into two `DeliveryLedgerService` CRs
+    (`delivery-btc`, `delivery-eth`), wired the packed `quick-delivery` supervisor shard,
+    `OrderSystem` delivery targets, `MarketDataService` delivery feed groups/mark sources, additive
+    bridge/engine/market-data NetworkPolicies, BTC seed and `matchengine-delivery-ledger` image to
+    the kustomize overlay/script. Live `match-quickstart` migration installed the CRD/RBAC, rolled
+    the control plane to the new image, adopted the existing `delivery-btc`/`delivery-eth` PVCs and
+    ledger state, split the shared worker pod into per-cell supervisors, and repointed BFF/market
+    data at the per-cell mark Services while preserving live positions.
+  - **Docs/artifacts:** copied the standalone architecture diagram to
+    `docs/delivery-futures.html`, exported `docs/delivery-futures.png` (5238×2754) and linked it
+    from both READMEs and the delivery docs index; updated EN/CN READMEs, `delivery_ledger/`,
+    `order_system/`, `trading_terminal/`, `market_data_system/`, `match_engine/`, `ledger/`,
+    `shared/`, control-plane docs, `AGENTS.md`, `TODO.md` and `PROJECT_STRUCTURE.md` for V1.
+  - **Checks:** `delivery_ledger` fmt/clippy/tests pass; `k8s_control_plane` fmt, clippy
+    (`--all-targets --locked -D warnings`) and full tests pass (434 lib + 9 CLI + integration
+    quickstart/backup suites); kustomize quickstart render succeeds; `scripts/check-docs.py`,
+    `scripts/check-pins.py` and `git diff --check` pass. Live OrbStack verification: 17/17 CRD
+    watches healthy, validation 0 errors, delivery cells Ready, per-cell worker supervisors
+    running, BFF `/delivery/v1/contracts|mark|account|positions` healthy and existing positions
+    preserved.
+
+- **2026-12-21 — Delivery futures Phase 1 ledger core (`delivery_ledger/`).**
+  - **New crate:** `matchengine-delivery-ledger` with its own OpenRaft type config, wire **v1** /
+    snapshot **v1** (`MRDLVSNAP`, codec `delivery-ledger`), gRPC API/client/network plumbing,
+    bootstrap ConfigMap loader, status/console listener and `delivery-ledger`/`delivery-cli`
+    binaries. Added the `matchengine.delivery.raft.v1` proto package to `shared/ledger-kit`.
+  - **Inverse math:** new `delivery_ledger/src/math.rs` implements checked base-coin notional,
+    tiered IM/MM with tax-bracket maintenance amount, harmonic entry price, signed inverse PnL,
+    base-coin fees rounded up to base precision, liquidation/bankruptcy prices (including the
+    no-price-liquidation short sentinel) and settlement PnL/fees with golden tests.
+  - **State and lifecycle:** adapted perp state for delivery with base-coin collateral, no funding
+    state/commands, contract status gates (`Listed`/`Trading`/`CloseOnly`/`ExpiryHalt`/`Settling`/
+    `Settled`/`Delisted`), engine-zero-fee ledger-computed base fees, inverse margin/PnL/entry,
+    liquidation/ADL/backstop math, bridge transfers/insurance and contract risk views.
+  - **Settlement:** added immutable `DeliverySettlement`, `DeliverySettlementRecord`, paged
+    `SettleDeliveryBatch` with deterministic user cursor, idempotent retry and conflicting
+    price/epoch rejection, margin release, insurance draw/recorded shortfall with no negative user
+    balance, and canonical/snapshot round-trip plus wire/snapshot tests.
+  - **Docs/CI:** added `delivery_ledger/README.md`, delivery docs status updates, README/README_CN
+    status and badges, `PROJECT_STRUCTURE.md`, `AGENTS.md`, CI format/clippy/test/MSRV steps and
+    `check-docs.py` delivery wire/snapshot checks. Later phases (engine/BFF/workers/control-plane)
+    remain planned.
+  - **Checks:** `delivery_ledger` and `shared` fmt/clippy/tests pass (31 lib tests + 1 binary
+    snapshot test + shared suites), Rust 1.89 checks pass, `scripts/check-docs.py`,
+    `scripts/check-pins.py` and `git diff --check` pass.
+
 - **2026-12-21 — #61 P2 control-plane/operator console follow-ups (#61j–#61o, OPS-10–OPS-15 complete).**
   - **#61j (OPS-11) error contract and scoped validation:** `request_context` now wraps every non-JSON
     manager API error (malformed JSON, wrong Content-Type, query/path extractor rejections, 404/405)

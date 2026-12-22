@@ -193,6 +193,11 @@ pub fn catalog_repositories(catalog: &Catalog) -> BTreeSet<String> {
             repositories.insert(image.repository);
         }
     }
+    for service in catalog.delivery_ledger_services.values() {
+        if let Some(image) = parse_image(&service.spec.image) {
+            repositories.insert(image.repository);
+        }
+    }
     for service in catalog.option_ledger_services.values() {
         if let Some(image) = parse_image(&service.spec.image) {
             repositories.insert(image.repository);
@@ -233,6 +238,9 @@ pub fn merge_catalog(catalog: &Catalog, images: &mut BTreeMap<String, ImageChoic
         insert_reference(images, &service.spec.image);
     }
     for service in catalog.perp_ledger_services.values() {
+        insert_reference(images, &service.spec.image);
+    }
+    for service in catalog.delivery_ledger_services.values() {
         insert_reference(images, &service.spec.image);
     }
     for service in catalog.option_ledger_services.values() {

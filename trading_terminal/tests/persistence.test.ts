@@ -70,6 +70,8 @@ test("user id, symbol, view and filters round-trip through storage", () => {
   assert.equal(readStoredView(store), "perp");
   assert.equal(store.data.get(TERMINAL_VIEW_KEY), "perp");
   assert.equal(parseStoredView("perpetuals"), "perp");
+  assert.equal(parseStoredView("delivery"), "delivery");
+  assert.equal(parseStoredView("deliveries"), "delivery");
   assert.equal(parseStoredView("bogus"), null);
 
   writeStorage(OPTIONS_WINDOW_KEY, "0", store);

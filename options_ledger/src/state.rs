@@ -1188,6 +1188,27 @@ impl OptionState {
         self.pending_outbox_page(Some((worker, now_ms)), limit, targets)
     }
 
+    /// True when a pending outbox record belongs to a contract that no longer
+    /// accepts live trading: it is halted/settling/settled/delisted or past its
+    /// last-trade timestamp. A dispatcher may claim these records even when the
+    /// contract's target is absent from its live target set so it can terminalize
+    /// the order (and release its hold) without an engine write.
+    fn outbox_cleanup_eligible(&self, order_id: OrderId, now_ms: u64) -> bool {
+        let Some(order) = self.orders.get(&order_id) else {
+            return false;
+        };
+        let Some(spec) = self.contracts.get(&order.contract) else {
+            return false;
+        };
+        matches!(
+            spec.status,
+            ContractStatus::ExpiryHalt
+                | ContractStatus::Settling
+                | ContractStatus::Settled
+                | ContractStatus::Delisted
+        ) || now_ms >= spec.last_trade_ts
+    }
+
     fn pending_outbox_page(
         &self,
         claim: Option<(u64, u64)>,
@@ -1209,8 +1230,26 @@ impl OptionState {
             }
         } else {
             // Merge the already ordered per-target indexes lazily so a page of
-            // `limit` records does not materialize and sort every match.
-            let mut cursors: Vec<_> = targets
+            // `limit` records does not materialize and sort every match. Also
+            // include targets that are absent from the live dispatcher target
+            // set when they only carry cleanup-eligible (expired/retired)
+            // records, so a removed chain's pending cancels still drain.
+            let requested: FxHashSet<TargetId> = targets.iter().copied().collect();
+            let now_ms = claim.map_or(0, |(_, now_ms)| now_ms);
+            let mut selected: BTreeSet<TargetId> = requested.iter().copied().collect();
+            for (target, index) in &self.outbox_index {
+                if selected.contains(target) {
+                    continue;
+                }
+                if index
+                    .iter()
+                    .any(|(_, order_id, _)| self.outbox_cleanup_eligible(*order_id, now_ms))
+                {
+                    selected.insert(*target);
+                }
+            }
+            let selected: Vec<TargetId> = selected.into_iter().collect();
+            let mut cursors: Vec<_> = selected
                 .iter()
                 .map(|target| self.outbox_index.get(target).map(|index| index.iter()))
                 .collect();
@@ -1228,6 +1267,10 @@ impl OptionState {
                     && let Some((seq, order_id, kind)) = iter.next()
                 {
                     heap.push(Reverse((*seq, *order_id, *kind, cursor)));
+                }
+                let target = selected[cursor];
+                if !requested.contains(&target) && !self.outbox_cleanup_eligible(order_id, now_ms) {
+                    continue;
                 }
                 let Some(record) = self.outbox.get(&(order_id, kind)) else {
                     continue;
@@ -7485,6 +7528,87 @@ mod tests {
             created_seq: seq,
             penalty: Fixed::ZERO,
         }
+    }
+
+    #[test]
+    fn outbox_claims_include_expired_contracts_for_removed_targets() {
+        let usd = asset_id("USD");
+        let qqq = asset_id("QQQ");
+        let mut state = OptionState::default();
+        state.contracts.insert(1, fee_spec(usd, qqq));
+        assert!(matches!(
+            state
+                .apply(&OptionCommand::CreditCollateral {
+                    transfer_id: 1,
+                    user: 8,
+                    asset: usd,
+                    amount: Fixed::from_units(10_000),
+                })
+                .outcome,
+            OptionOutcome::Applied { .. }
+        ));
+        let price = Fixed::from_units(10);
+        let volume = Fixed::from_units(1);
+        let mut engine_order = Order::new(
+            matchengine_raft::order_book::OrderSide::Buy,
+            price,
+            volume,
+            0,
+        );
+        engine_order.symbol_id = 1;
+        assert!(matches!(
+            state
+                .apply(&OptionCommand::PlaceOptionIntent {
+                    order_id: 99,
+                    client_key: 99,
+                    user: 8,
+                    contract: 1,
+                    side: OrderSide::Buy,
+                    price,
+                    volume,
+                    margin_mode: MarginMode::Standard,
+                    requested_leverage: 0,
+                    expected_risk_epoch: 0,
+                    max_initial_margin: Fixed::ZERO,
+                    reduce_only: false,
+                    hold_id: 99,
+                    now_ms: 1_000,
+                    engine_order,
+                })
+                .outcome,
+            OptionOutcome::Intent { .. }
+        ));
+
+        // A still-active contract is only claimable through its configured target.
+        assert!(
+            state.claimable_outbox(77, 1_000, 10, &[2]).is_empty(),
+            "an active contract must not be claimed for a removed target"
+        );
+
+        // Once the contract is past last trade (or halted), a dispatcher can
+        // claim its records even though its target is no longer configured.
+        let claimed = state.claimable_outbox(77, 1_500, 10, &[2]);
+        assert_eq!(claimed.len(), 1);
+        assert_eq!(claimed[0].order_id, 99);
+
+        let seq = state.seq();
+        let claimed = state.claim_outbox(77, 1_500, 5_000, 10, &[2], seq);
+        assert_eq!(claimed.len(), 1);
+        assert_eq!(claimed[0].order_id, 99);
+        assert!(state.outbox_lease(99, OutboxKind::Submit).is_some());
+
+        // The same worker can still see cleanup records when the contract is
+        // halted even before its last-trade timestamp.
+        assert!(matches!(
+            state
+                .apply(&OptionCommand::SetContractStatus {
+                    contract: 1,
+                    status: ContractStatus::ExpiryHalt,
+                })
+                .outcome,
+            OptionOutcome::ContractStatus { .. }
+        ));
+        assert_eq!(state.claimable_outbox(77, 1_000, 10, &[2]).len(), 1);
     }
 
     #[test]

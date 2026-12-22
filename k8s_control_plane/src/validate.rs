@@ -137,6 +137,23 @@ fn issue_field(code: &str) -> Option<String> {
         | "perp_ledger_service_mark_proxy" => "spec.mark",
         "perp_ledger_service_workers" => "spec.workers",
         "perp_ledger_service_snapshot_cap" => "spec.snapshot",
+        "delivery_ledger_service_port" | "delivery_ledger_service_port_conflict" => "spec.apiPort",
+        "delivery_ledger_service_instance_prefix" => "spec.instancePrefix",
+        "delivery_ledger_service_storage" => "spec.storage",
+        "delivery_ledger_service_release" => "spec.release",
+        "delivery_ledger_service_image" | "delivery_ledger_service_image_tag" => "spec.image",
+        "delivery_ledger_service_asset" => "spec.asset",
+        "delivery_ledger_service_spot_ledger" => "spec.spotLedger",
+        "delivery_ledger_service_spot_route" => "spec.spotRoutes",
+        "delivery_ledger_service_contracts"
+        | "delivery_ledger_service_contract"
+        | "delivery_ledger_service_symbol"
+        | "delivery_ledger_service_symbol_id" => "spec.contracts",
+        "delivery_ledger_service_shard" => "spec.contracts",
+        "delivery_ledger_service_workers" => "spec.workers",
+        "delivery_ledger_service_snapshot_cap" => "spec.maxSnapshotBytes",
+        "delivery_ledger_service_console_host" => "spec.consoleHost",
+        "delivery_ledger_service_mark_prefix" => "spec.markNatsSubjectPrefix",
         "trading_terminal_port" | "trading_terminal_port_conflict" => "spec.port",
         "trading_terminal_ingress" | "trading_terminal_ingress_conflict" => "spec.ingress",
         "trading_terminal_md_upstream" => "spec.mdUpstream",
@@ -355,6 +372,7 @@ pub fn validate_catalog(catalog: &Catalog) -> Report {
     validate_order_systems(catalog, &mut report);
     validate_ledger_services(catalog, &mut report);
     validate_perp_ledger_services(catalog, &mut report);
+    validate_delivery_ledger_services(catalog, &mut report);
     validate_trading_terminals(catalog, &mut report);
     report
 }
@@ -1330,6 +1348,634 @@ fn validate_perp_ledger_services(catalog: &Catalog, report: &mut Report) {
     }
 }
 
+fn validate_delivery_ledger_services(catalog: &Catalog, report: &mut Report) {
+    fn ns(catalog: &Catalog, namespace: &str, cell: &str) -> String {
+        if namespace.is_empty() {
+            catalog
+                .cells
+                .get(cell)
+                .map(|cell| cell.namespace.clone())
+                .unwrap_or_default()
+        } else {
+            namespace.to_string()
+        }
+    }
+    fn positive_decimal(value: &str) -> bool {
+        decimal_places(value).is_some() && is_positive_decimal(value)
+    }
+    fn nonnegative_decimal(value: &str) -> bool {
+        decimal_places(value).is_some()
+    }
+    fn rate_below_one(value: &str) -> bool {
+        if decimal_places(value).is_none() {
+            return false;
+        }
+        let trimmed = value.trim();
+        trimmed == "0" || trimmed.starts_with("0.")
+    }
+    fn decimal_cmp(left: &str, right: &str) -> Option<std::cmp::Ordering> {
+        fn parts(value: &str) -> Option<(String, String)> {
+            decimal_places(value)?;
+            let value = value.trim();
+            let (whole, fraction) = value.split_once('.').unwrap_or((value, ""));
+            let whole = whole.trim_start_matches('0');
+            let whole = if whole.is_empty() { "0" } else { whole };
+            Some((whole.to_string(), fraction.to_string()))
+        }
+        let (left_whole, left_fraction) = parts(left)?;
+        let (right_whole, right_fraction) = parts(right)?;
+        let whole = left_whole
+            .len()
+            .cmp(&right_whole.len())
+            .then_with(|| left_whole.cmp(&right_whole));
+        if whole != std::cmp::Ordering::Equal {
+            return Some(whole);
+        }
+        let fraction_len = left_fraction.len().max(right_fraction.len());
+        let left_fraction = format!("{left_fraction:0<fraction_len$}");
+        let right_fraction = format!("{right_fraction:0<fraction_len$}");
+        Some(left_fraction.cmp(&right_fraction))
+    }
+
+    let mut occupied: Vec<(String, u16, u16, String)> = Vec::new();
+    for ledger in catalog.ledger_services.values() {
+        let start = ledger.spec.api_port;
+        occupied.push((
+            ns(catalog, &ledger.namespace, &ledger.spec.cell),
+            start,
+            start.saturating_add(3),
+            format!("LedgerService/{}", ledger.name),
+        ));
+    }
+    for service in catalog.perp_ledger_services.values() {
+        let start = service.spec.api_port;
+        occupied.push((
+            ns(catalog, &service.namespace, &service.spec.cell),
+            start,
+            start.saturating_add(2),
+            format!("PerpLedgerService/{}", service.name),
+        ));
+    }
+    for service in catalog.option_ledger_services.values() {
+        let start = service.spec.api_port;
+        occupied.push((
+            ns(catalog, &service.namespace, &service.spec.cell),
+            start,
+            start.saturating_add(2),
+            format!("OptionLedgerService/{}", service.name),
+        ));
+    }
+
+    for service in catalog.delivery_ledger_services.values() {
+        let object = &service.name;
+        if service.name.trim().is_empty()
+            || dns_label(&service.name) != service.name
+            || service.name.len() > 63
+        {
+            report.error(
+                "delivery_ledger_service_name",
+                object,
+                "name must be a lowercase DNS label of at most 63 characters",
+            );
+        }
+        if !catalog.cells.contains_key(&service.spec.cell) {
+            report.error(
+                "delivery_ledger_service_cell",
+                object,
+                format!("cell {} is not in the catalog", service.spec.cell),
+            );
+        }
+        if service.spec.image.trim().is_empty() {
+            report.error(
+                "delivery_ledger_service_image",
+                object,
+                "spec.image is required",
+            );
+        } else if !service.spec.image.contains("@sha256:") {
+            report.warn(
+                "delivery_ledger_service_image_tag",
+                object,
+                "pin the delivery-ledger image by digest in production; a mutable tag cannot gate an image roll",
+            );
+        }
+        if !service.spec.console_host.trim().is_empty()
+            && (service.spec.console_host.contains("://")
+                || service.spec.console_host.contains('/'))
+        {
+            report.error(
+                "delivery_ledger_service_console_host",
+                object,
+                "consoleHost must be a host name without a scheme or path",
+            );
+        }
+        if service.spec.release.wire_version != 1 || service.spec.release.snapshot_version != 1 {
+            report.error(
+                "delivery_ledger_service_release",
+                object,
+                "delivery ledger release must be wireVersion 1 / snapshotVersion 1",
+            );
+        }
+        if service.spec.replicas == 0
+            || service.spec.replicas.is_multiple_of(2)
+            || service.spec.replicas > 9
+        {
+            report.error(
+                "delivery_ledger_service_replicas",
+                object,
+                "replicas must be an odd number from 1 to 9",
+            );
+        }
+        let port_valid = service.spec.api_port >= 1024
+            && u32::from(service.spec.api_port) + 2 <= u32::from(u16::MAX);
+        if !port_valid {
+            report.error(
+                "delivery_ledger_service_port",
+                object,
+                "apiPort must leave room for the derived raft and status ports",
+            );
+        }
+        let service_ns = ns(catalog, &service.namespace, &service.spec.cell);
+        if port_valid {
+            let start = service.spec.api_port;
+            let end = start.saturating_add(2);
+            for (other_ns, other_start, other_end, other) in &occupied {
+                if *other_ns == service_ns && start <= *other_end && *other_start <= end {
+                    report.error(
+                        "delivery_ledger_service_port_conflict",
+                        object,
+                        format!(
+                            "apiPort {start} (using {start}-{end}) conflicts with {other} ({other_start}-{other_end}) in namespace {service_ns}"
+                        ),
+                    );
+                }
+            }
+            occupied.push((
+                service_ns.clone(),
+                start,
+                end,
+                format!("DeliveryLedgerService/{}", service.name),
+            ));
+        }
+        if service.spec.instance_prefix.trim().is_empty() {
+            report.error(
+                "delivery_ledger_service_instance_prefix",
+                object,
+                "instancePrefix is required",
+            );
+        }
+        if service.spec.max_snapshot_bytes == 0 {
+            report.error(
+                "delivery_ledger_service_snapshot_cap",
+                object,
+                "maxSnapshotBytes must be positive; the default is 256 MiB",
+            );
+        }
+        if service.spec.storage.size.trim().is_empty() {
+            report.error(
+                "delivery_ledger_service_storage",
+                object,
+                "storage.size is required",
+            );
+        }
+        if service.spec.asset.trim().is_empty() {
+            report.error(
+                "delivery_ledger_service_asset",
+                object,
+                "spec.asset is required",
+            );
+        }
+        if !service.spec.mark_nats_subject_prefix.trim().is_empty()
+            && let Err(error) = crate::render::validate_mark_nats_subject(
+                service.spec.mark_nats_subject_prefix.trim(),
+            )
+        {
+            report.error(
+                "delivery_ledger_service_mark_prefix",
+                object,
+                format!("spec.markNatsSubjectPrefix: {error}"),
+            );
+        }
+        if service.spec.spot_ledger.trim().is_empty() {
+            report.error(
+                "delivery_ledger_service_spot_ledger",
+                object,
+                "spec.spotLedger is required",
+            );
+        } else if let Some(spot) = catalog.ledger_services.get(&service.spec.spot_ledger) {
+            let spot_ns = ns(catalog, &spot.namespace, &spot.spec.cell);
+            if service_ns != spot_ns {
+                report.error(
+                    "delivery_ledger_service_spot_ledger",
+                    object,
+                    format!(
+                        "spot ledger {} is in namespace {spot_ns}; the bridge requires the delivery ledger in the same namespace",
+                        spot.name
+                    ),
+                );
+            }
+        } else {
+            report.error(
+                "delivery_ledger_service_spot_ledger",
+                object,
+                format!(
+                    "spot ledger {} is not in the catalog",
+                    service.spec.spot_ledger
+                ),
+            );
+        }
+        for route in &service.spec.spot_routes {
+            let ledger_name = route.ledger_service.trim();
+            if ledger_name.is_empty() {
+                report.error(
+                    "delivery_ledger_service_spot_route",
+                    object,
+                    "spotRoutes entries need ledgerService",
+                );
+                continue;
+            }
+            if route.to_user.is_some_and(|to| to <= route.from_user) {
+                report.error(
+                    "delivery_ledger_service_spot_route",
+                    object,
+                    format!("spotRoutes range for {ledger_name} is empty or reversed"),
+                );
+            }
+            match catalog.ledger_services.get(ledger_name) {
+                Some(spot) => {
+                    let spot_ns = ns(catalog, &spot.namespace, &spot.spec.cell);
+                    if service_ns != spot_ns {
+                        report.error(
+                            "delivery_ledger_service_spot_route",
+                            object,
+                            format!(
+                                "spot ledger {ledger_name} is in namespace {spot_ns}; the bridge requires {service_ns}"
+                            ),
+                        );
+                    }
+                }
+                None => report.error(
+                    "delivery_ledger_service_spot_route",
+                    object,
+                    format!("spot ledger {ledger_name} is not in the catalog"),
+                ),
+            }
+        }
+        let workers = &service.spec.workers;
+        if !(1..=128).contains(&workers.page_limit) {
+            report.error(
+                "delivery_ledger_service_workers",
+                object,
+                "workers.pageLimit must be 1..=128",
+            );
+        }
+        if workers.poll_ms > 60_000 {
+            report.error(
+                "delivery_ledger_service_workers",
+                object,
+                "workers.pollMs must be at most 60000",
+            );
+        }
+        if workers.mark_interval_ms == 0
+            || workers.expiry_interval_ms == 0
+            || workers.liquidator_interval_ms == 0
+            || workers.expiry_max_positions == 0
+            || workers.expiry_max_positions > 4_096
+            || workers.max_decisions == 0
+        {
+            report.error(
+                "delivery_ledger_service_workers",
+                object,
+                "worker interval/max-position/max-decision bounds are invalid",
+            );
+        }
+        if service.spec.contracts.is_empty() {
+            report.error(
+                "delivery_ledger_service_contracts",
+                object,
+                "declare at least one delivery contract",
+            );
+        }
+        let mut targets = BTreeSet::new();
+        let mut contract_ids = BTreeSet::new();
+        let mut symbols = BTreeSet::new();
+        for contract in &service.spec.contracts {
+            if contract.target == 0 {
+                report.error(
+                    "delivery_ledger_service_contract",
+                    object,
+                    format!("contract {} target must be non-zero", contract.contract),
+                );
+            }
+            if contract.contract == 0 {
+                report.error(
+                    "delivery_ledger_service_contract",
+                    object,
+                    format!("symbol {} contract id must be non-zero", contract.symbol),
+                );
+            }
+            if !targets.insert(contract.target) {
+                report.error(
+                    "delivery_ledger_service_contract",
+                    object,
+                    format!("target {} is declared more than once", contract.target),
+                );
+            }
+            if !contract_ids.insert(contract.contract) {
+                report.error(
+                    "delivery_ledger_service_contract",
+                    object,
+                    format!("contract {} is declared more than once", contract.contract),
+                );
+            }
+            if !symbols.insert(contract.symbol.clone()) {
+                report.error(
+                    "delivery_ledger_service_contract",
+                    object,
+                    format!("symbol {} is declared more than once", contract.symbol),
+                );
+            }
+            let Some(symbol) = catalog.symbols.get(&contract.symbol) else {
+                report.error(
+                    "delivery_ledger_service_symbol",
+                    object,
+                    format!("unknown symbol {}", contract.symbol),
+                );
+                continue;
+            };
+            if symbol.spec.symbol_id == 0 {
+                report.error(
+                    "delivery_ledger_service_symbol_id",
+                    object,
+                    format!("symbol {} has symbolId 0", contract.symbol),
+                );
+            }
+            if !service.spec.asset.trim().is_empty()
+                && !symbol
+                    .spec
+                    .base
+                    .code
+                    .trim()
+                    .eq_ignore_ascii_case(service.spec.asset.trim())
+            {
+                report.error(
+                    "delivery_ledger_service_asset",
+                    object,
+                    format!(
+                        "contract {} base asset {} does not match spec.asset {}",
+                        contract.symbol, symbol.spec.base.code, service.spec.asset
+                    ),
+                );
+            }
+            let Some(deployment) = catalog.deployments.values().find(|deployment| {
+                deployment.spec.symbol_ref == contract.symbol
+                    && deployment.spec.desired_state != DeploymentState::Disabled
+            }) else {
+                report.error(
+                    "delivery_ledger_service_symbol",
+                    object,
+                    format!("symbol {} has no active engine deployment", contract.symbol),
+                );
+                continue;
+            };
+            match catalog.shards.get(&deployment.spec.shard_ref) {
+                None => report.error(
+                    "delivery_ledger_service_shard",
+                    object,
+                    format!(
+                        "deployment {} references unknown shard {}",
+                        deployment.name, deployment.spec.shard_ref
+                    ),
+                ),
+                Some(shard) => {
+                    let dedicated = shard.spec.class == ShardClass::Dedicated
+                        && catalog.shard_deployments(&shard.name).len() == 1;
+                    let supervisor = shard.spec.class == ShardClass::Packed
+                        && shard.spec.packing.mode == PackingMode::Supervisor;
+                    if !(dedicated || supervisor) {
+                        report.error(
+                            "delivery_ledger_service_shard",
+                            object,
+                            format!(
+                                "symbol {} must run in a dedicated single-symbol shard or a packed supervisor shard so its engine Service is stable",
+                                contract.symbol
+                            ),
+                        );
+                    }
+                    let shard_ns = ns(catalog, &shard.namespace, &shard.spec.cell);
+                    if shard_ns != service_ns {
+                        report.error(
+                            "delivery_ledger_service_shard",
+                            object,
+                            format!(
+                                "symbol {} engine shard {} is in namespace {shard_ns}; the delivery ledger is in {service_ns}",
+                                contract.symbol, shard.name
+                            ),
+                        );
+                    }
+                }
+            }
+            for (field, value) in [
+                ("multiplier", contract.multiplier.as_str()),
+                ("priceTick", contract.price_tick.as_str()),
+                ("qtyStep", contract.qty_step.as_str()),
+                ("minOrder", contract.min_order.as_str()),
+                ("maxOrder", contract.max_order.as_str()),
+                ("maxPosition", contract.max_position.as_str()),
+            ] {
+                if !positive_decimal(value) {
+                    report.error(
+                        "delivery_ledger_service_contract",
+                        object,
+                        format!(
+                            "contract {} {field} must be a positive decimal",
+                            contract.contract
+                        ),
+                    );
+                }
+            }
+            if decimal_cmp(&contract.min_order, &contract.max_order)
+                == Some(std::cmp::Ordering::Greater)
+            {
+                report.error(
+                    "delivery_ledger_service_contract",
+                    object,
+                    format!(
+                        "contract {} minOrder must not exceed maxOrder",
+                        contract.contract
+                    ),
+                );
+            }
+            if contract.max_leverage == 0 {
+                report.error(
+                    "delivery_ledger_service_contract",
+                    object,
+                    format!(
+                        "contract {} maxLeverage must be positive",
+                        contract.contract
+                    ),
+                );
+            }
+            for (field, value) in [
+                ("makerFee", contract.maker_fee.as_str()),
+                ("takerFee", contract.taker_fee.as_str()),
+                ("liquidationFee", contract.liquidation_fee.as_str()),
+                ("maintenanceMargin", contract.maintenance_margin.as_str()),
+            ] {
+                if !rate_below_one(value) {
+                    report.error(
+                        "delivery_ledger_service_contract",
+                        object,
+                        format!(
+                            "contract {} {field} must be a decimal in [0, 1)",
+                            contract.contract
+                        ),
+                    );
+                }
+            }
+            if let Some(value) = contract
+                .settlement_fee
+                .as_deref()
+                .map(str::trim)
+                .filter(|value| !value.is_empty())
+                && !rate_below_one(value)
+            {
+                report.error(
+                    "delivery_ledger_service_contract",
+                    object,
+                    format!(
+                        "contract {} settlementFee must be a decimal in [0, 1)",
+                        contract.contract
+                    ),
+                );
+            }
+            if !nonnegative_decimal(&contract.maintenance_amount) {
+                report.error(
+                    "delivery_ledger_service_contract",
+                    object,
+                    format!(
+                        "contract {} maintenanceAmount must be a non-negative decimal",
+                        contract.contract
+                    ),
+                );
+            }
+            if contract.expiry_ts == 0 {
+                report.error(
+                    "delivery_ledger_service_contract",
+                    object,
+                    format!("contract {} expiryTs must be positive", contract.contract),
+                );
+            }
+            let last_trade = contract.effective_last_trade_ts();
+            let settlement = contract.effective_settlement_ts();
+            if contract.expiry_ts > 0 {
+                if last_trade > contract.expiry_ts {
+                    report.error(
+                        "delivery_ledger_service_contract",
+                        object,
+                        format!(
+                            "contract {} lastTradeTs must not be after expiryTs",
+                            contract.contract
+                        ),
+                    );
+                }
+                if settlement < contract.expiry_ts {
+                    report.error(
+                        "delivery_ledger_service_contract",
+                        object,
+                        format!(
+                            "contract {} settlementTs must not be before expiryTs",
+                            contract.contract
+                        ),
+                    );
+                }
+                if contract.cutoff_before_expiry_ms >= contract.expiry_ts {
+                    report.error(
+                        "delivery_ledger_service_contract",
+                        object,
+                        format!(
+                            "contract {} cutoffBeforeExpiryMs must be below expiryTs",
+                            contract.contract
+                        ),
+                    );
+                }
+            }
+            if contract.settlement_window_ms == 0
+                || contract.min_settlement_samples == 0
+                || u64::from(contract.min_settlement_samples)
+                    > contract.settlement_window_ms / 1_000
+            {
+                report.error(
+                    "delivery_ledger_service_contract",
+                    object,
+                    format!(
+                        "contract {} minSettlementSamples must be 1..=settlementWindowMs/1000",
+                        contract.contract
+                    ),
+                );
+            }
+            for source in &contract.settlement_sources {
+                if source.trim().is_empty() {
+                    report.error(
+                        "delivery_ledger_service_contract",
+                        object,
+                        format!(
+                            "contract {} settlementSources must not contain empty entries",
+                            contract.contract
+                        ),
+                    );
+                }
+            }
+            if contract.price_band_bps == 0
+                || contract.insurance_pool == 0
+                || contract.max_mark_age_ms == 0
+                || contract.max_mark_deviation_bps == 0
+            {
+                report.error(
+                    "delivery_ledger_service_contract",
+                    object,
+                    format!(
+                        "contract {} priceBandBps, insurancePool and mark bounds must be positive",
+                        contract.contract
+                    ),
+                );
+            }
+            for tier in &contract.margin_tiers {
+                if !positive_decimal(&tier.max_notional_base)
+                    || tier.max_leverage == 0
+                    || !rate_below_one(&tier.maintenance_margin_rate)
+                    || !nonnegative_decimal(&tier.maintenance_amount_base)
+                {
+                    report.error(
+                        "delivery_ledger_service_contract",
+                        object,
+                        format!(
+                            "contract {} marginTiers must have positive notional/leverage and a maintenance rate in [0, 1)",
+                            contract.contract
+                        ),
+                    );
+                }
+            }
+            if let Some(mock_index) = contract
+                .mark
+                .mock_index
+                .as_deref()
+                .map(str::trim)
+                .filter(|value| !value.is_empty())
+                && !positive_decimal(mock_index)
+            {
+                report.error(
+                    "delivery_ledger_service_contract",
+                    object,
+                    format!(
+                        "contract {} mark.mockIndex must be a positive decimal",
+                        contract.contract
+                    ),
+                );
+            }
+        }
+    }
+}
+
 fn validate_order_systems(catalog: &Catalog, report: &mut Report) {
     let mut ports: BTreeMap<(&str, u16), &str> = BTreeMap::new();
     for system in catalog.order_systems.values() {
@@ -1369,12 +2015,15 @@ fn validate_order_systems(catalog: &Catalog, report: &mut Report) {
                     crate::model::OrderSystemProduct::Options => {
                         target.options_ledger_addr.is_none()
                     }
+                    crate::model::OrderSystemProduct::Delivery => {
+                        target.delivery_ledger_addr.is_none()
+                    }
                 })
         {
             report.error(
                 "order_system_ledger_required",
                 object,
-                "requireLedger is true; spot targets need ledgerAddr/ledgerTarget and perpetual targets need perpLedgerAddr",
+                "requireLedger is true; spot targets need ledgerAddr/ledgerTarget, perpetual targets need perpLedgerAddr, options targets need optionsLedgerAddr and delivery targets need deliveryLedgerAddr",
             );
         }
         if system.spec.replicas == 0 {
@@ -2555,6 +3204,17 @@ mod tests {
                     market_data_addr: None,
                     market_data_symbol: None,
                     options_underlying: None,
+                    delivery_ledger_addr: None,
+                    delivery_ledger_shards: Vec::new(),
+                    delivery_contract: None,
+                    delivery_target: None,
+                    delivery_mark_addr: None,
+                    delivery_expiry_ts: None,
+                    delivery_last_trade_ts: None,
+                    delivery_settlement_ts: None,
+                    delivery_contract_type: None,
+                    delivery_display_alias: None,
+                    delivery_multiplier: None,
 
                     ledger_shards: Vec::new(),
                     perp_ledger_shards: Vec::new(),
@@ -2620,6 +3280,17 @@ mod tests {
                     market_data_addr: None,
                     market_data_symbol: None,
                     options_underlying: None,
+                    delivery_ledger_addr: None,
+                    delivery_ledger_shards: Vec::new(),
+                    delivery_contract: None,
+                    delivery_target: None,
+                    delivery_mark_addr: None,
+                    delivery_expiry_ts: None,
+                    delivery_last_trade_ts: None,
+                    delivery_settlement_ts: None,
+                    delivery_contract_type: None,
+                    delivery_display_alias: None,
+                    delivery_multiplier: None,
 
                     ledger_shards: Vec::new(),
                     perp_ledger_shards: Vec::new(),
@@ -2749,6 +3420,17 @@ mod tests {
                     market_data_addr: None,
                     market_data_symbol: None,
                     options_underlying: None,
+                    delivery_ledger_addr: None,
+                    delivery_ledger_shards: Vec::new(),
+                    delivery_contract: None,
+                    delivery_target: None,
+                    delivery_mark_addr: None,
+                    delivery_expiry_ts: None,
+                    delivery_last_trade_ts: None,
+                    delivery_settlement_ts: None,
+                    delivery_contract_type: None,
+                    delivery_display_alias: None,
+                    delivery_multiplier: None,
 
                     ledger_shards: Vec::new(),
                     perp_ledger_shards: Vec::new(),
@@ -3360,6 +4042,306 @@ mod tests {
                 .any(|issue| issue.code == "market_data_nats_url"),
             "{}",
             report.to_text()
+        );
+    }
+
+    fn delivery_service_catalog() -> Catalog {
+        use crate::model::{DeliveryLedgerService, LedgerService};
+        let mut catalog = crate::store::demo_catalog();
+        let ledger: LedgerService = serde_json::from_value(serde_json::json!({
+            "name": "ledger-ha",
+            "namespace": "match-eu-1",
+            "spec": {
+                "cell": "eu-1",
+                "image": "matchengine-ledger:test",
+                "replicas": 3
+            }
+        }))
+        .unwrap();
+        catalog.ledger_services.insert(ledger.name.clone(), ledger);
+        let service: DeliveryLedgerService = serde_json::from_value(serde_json::json!({
+            "name": "delivery-btc",
+            "namespace": "match-eu-1",
+            "spec": {
+                "cell": "eu-1",
+                "image": "matchengine-delivery-ledger:test",
+                "replicas": 1,
+                "storage": { "className": "local-path", "size": "1Gi" },
+                "apiPort": 7500,
+                "instancePrefix": "delivery",
+                "spotLedger": "ledger-ha",
+                "asset": "BTC",
+                "contracts": [{
+                    "symbol": "btcusdt",
+                    "target": 1,
+                    "contract": 1,
+                    "expiryTs": 1798185600000_u64,
+                    "mark": { "mockIndex": "60000" }
+                }]
+            }
+        }))
+        .unwrap();
+        catalog
+            .delivery_ledger_services
+            .insert(service.name.clone(), service);
+        catalog
+    }
+
+    #[test]
+    fn delivery_ledger_services_validate_shape_and_contracts() {
+        let catalog = delivery_service_catalog();
+        let report = validate_catalog(&catalog);
+        let delivery_errors: Vec<_> = report
+            .errors
+            .iter()
+            .filter(|issue| issue.object == "delivery-btc")
+            .collect();
+        assert!(delivery_errors.is_empty(), "{}", report.to_text());
+
+        let assert_rejects = |mutate: &dyn Fn(&mut Catalog), code: &str| {
+            let mut catalog = delivery_service_catalog();
+            mutate(&mut catalog);
+            let report = validate_catalog(&catalog);
+            assert!(
+                report
+                    .errors
+                    .iter()
+                    .any(|issue| issue.object == "delivery-btc" && issue.code == code),
+                "expected {code} on delivery-btc, got:\n{}",
+                report.to_text()
+            );
+        };
+
+        assert_rejects(
+            &|catalog| {
+                catalog
+                    .delivery_ledger_services
+                    .get_mut("delivery-btc")
+                    .unwrap()
+                    .spec
+                    .replicas = 2;
+            },
+            "delivery_ledger_service_replicas",
+        );
+        assert_rejects(
+            &|catalog| {
+                catalog
+                    .delivery_ledger_services
+                    .get_mut("delivery-btc")
+                    .unwrap()
+                    .spec
+                    .release
+                    .wire_version = 2;
+            },
+            "delivery_ledger_service_release",
+        );
+        assert_rejects(
+            &|catalog| {
+                catalog
+                    .delivery_ledger_services
+                    .get_mut("delivery-btc")
+                    .unwrap()
+                    .spec
+                    .api_port = 7100;
+            },
+            "delivery_ledger_service_port_conflict",
+        );
+        assert_rejects(
+            &|catalog| {
+                catalog
+                    .delivery_ledger_services
+                    .get_mut("delivery-btc")
+                    .unwrap()
+                    .spec
+                    .spot_ledger = "missing".to_string();
+            },
+            "delivery_ledger_service_spot_ledger",
+        );
+        assert_rejects(
+            &|catalog| {
+                let service = catalog
+                    .delivery_ledger_services
+                    .get_mut("delivery-btc")
+                    .unwrap();
+                service.spec.spot_routes = vec![crate::model::SpotLedgerRoute {
+                    ledger_service: "missing".to_string(),
+                    from_user: 0,
+                    to_user: None,
+                }];
+            },
+            "delivery_ledger_service_spot_route",
+        );
+        assert_rejects(
+            &|catalog| {
+                catalog
+                    .delivery_ledger_services
+                    .get_mut("delivery-btc")
+                    .unwrap()
+                    .spec
+                    .asset = "ETH".to_string();
+            },
+            "delivery_ledger_service_asset",
+        );
+        assert_rejects(
+            &|catalog| {
+                catalog
+                    .delivery_ledger_services
+                    .get_mut("delivery-btc")
+                    .unwrap()
+                    .spec
+                    .contracts
+                    .clear();
+            },
+            "delivery_ledger_service_contracts",
+        );
+        assert_rejects(
+            &|catalog| {
+                let service = catalog
+                    .delivery_ledger_services
+                    .get_mut("delivery-btc")
+                    .unwrap();
+                let mut duplicate = service.spec.contracts[0].clone();
+                duplicate.contract = 2;
+                service.spec.contracts.push(duplicate);
+            },
+            "delivery_ledger_service_contract",
+        );
+        assert_rejects(
+            &|catalog| {
+                catalog
+                    .delivery_ledger_services
+                    .get_mut("delivery-btc")
+                    .unwrap()
+                    .spec
+                    .contracts[0]
+                    .symbol = "missing".to_string();
+            },
+            "delivery_ledger_service_symbol",
+        );
+        assert_rejects(
+            &|catalog| {
+                catalog
+                    .delivery_ledger_services
+                    .get_mut("delivery-btc")
+                    .unwrap()
+                    .spec
+                    .contracts[0]
+                    .expiry_ts = 0;
+            },
+            "delivery_ledger_service_contract",
+        );
+        assert_rejects(
+            &|catalog| {
+                catalog
+                    .delivery_ledger_services
+                    .get_mut("delivery-btc")
+                    .unwrap()
+                    .spec
+                    .contracts[0]
+                    .last_trade_ts = 1_798_185_700_000;
+            },
+            "delivery_ledger_service_contract",
+        );
+        assert_rejects(
+            &|catalog| {
+                catalog
+                    .delivery_ledger_services
+                    .get_mut("delivery-btc")
+                    .unwrap()
+                    .spec
+                    .contracts[0]
+                    .settlement_ts = 1_798_185_000_000;
+            },
+            "delivery_ledger_service_contract",
+        );
+        assert_rejects(
+            &|catalog| {
+                catalog
+                    .delivery_ledger_services
+                    .get_mut("delivery-btc")
+                    .unwrap()
+                    .spec
+                    .contracts[0]
+                    .min_settlement_samples = 5_000;
+            },
+            "delivery_ledger_service_contract",
+        );
+        assert_rejects(
+            &|catalog| {
+                catalog
+                    .delivery_ledger_services
+                    .get_mut("delivery-btc")
+                    .unwrap()
+                    .spec
+                    .contracts[0]
+                    .multiplier = "0".to_string();
+            },
+            "delivery_ledger_service_contract",
+        );
+        assert_rejects(
+            &|catalog| {
+                catalog
+                    .delivery_ledger_services
+                    .get_mut("delivery-btc")
+                    .unwrap()
+                    .spec
+                    .contracts[0]
+                    .maker_fee = "1".to_string();
+            },
+            "delivery_ledger_service_contract",
+        );
+        assert_rejects(
+            &|catalog| {
+                catalog
+                    .delivery_ledger_services
+                    .get_mut("delivery-btc")
+                    .unwrap()
+                    .spec
+                    .contracts[0]
+                    .min_order = "2000000".to_string();
+            },
+            "delivery_ledger_service_contract",
+        );
+        assert_rejects(
+            &|catalog| {
+                let service = catalog
+                    .delivery_ledger_services
+                    .get_mut("delivery-btc")
+                    .unwrap();
+                service.spec.contracts[0]
+                    .margin_tiers
+                    .push(crate::model::DeliveryMarginTierSpec {
+                        max_notional_base: "0".to_string(),
+                        max_leverage: 20,
+                        maintenance_margin_rate: "0.01".to_string(),
+                        maintenance_amount_base: "0".to_string(),
+                    });
+            },
+            "delivery_ledger_service_contract",
+        );
+        assert_rejects(
+            &|catalog| {
+                catalog
+                    .delivery_ledger_services
+                    .get_mut("delivery-btc")
+                    .unwrap()
+                    .spec
+                    .contracts[0]
+                    .insurance_pool = 0;
+            },
+            "delivery_ledger_service_contract",
+        );
+        assert_rejects(
+            &|catalog| {
+                catalog
+                    .delivery_ledger_services
+                    .get_mut("delivery-btc")
+                    .unwrap()
+                    .spec
+                    .workers
+                    .page_limit = 0;
+            },
+            "delivery_ledger_service_workers",
         );
     }
 }

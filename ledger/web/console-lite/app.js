@@ -1,5 +1,5 @@
-// Read-only perp/options ledger console. Every value comes from the status
-// listener's summary/lookup endpoints; no writes or actions are exposed.
+// Read-only perp/options/delivery ledger console. Every value comes from the
+// status listener's summary/lookup endpoints; no writes or actions are exposed.
 
 const $ = (id) => document.getElementById(id);
 
@@ -66,11 +66,18 @@ function setChip(id, label, tone) {
 }
 
 function render(data) {
-  const product = data.product === "options" ? "options" : "perp";
+  const product = data.product === "options"
+    ? "options"
+    : data.product === "delivery" ? "delivery" : "perp";
   const node = data.node || {};
   const stats = data.stats || {};
-  $("product-label").textContent = `${product} ledger · read-only`;
-  $("product-title").textContent = product === "options" ? "Options ledger" : "Perpetual ledger";
+  const title = product === "options"
+    ? "Options ledger"
+    : product === "delivery" ? "Delivery futures ledger" : "Perpetual ledger";
+  const productName = product === "delivery" ? "delivery futures ledger" : `${product} ledger`;
+  $("product-label").textContent = `${productName} · read-only`;
+  $("product-title").textContent = title;
+  document.title = `${title} — Read-only Console`;
   $("node-chip").textContent = `node ${text(node.id)}`;
   $("node-meta").textContent =
     `leader ${text(node.leader)} · term ${text(node.term)} · applied ${text(node.applied)} / log ${text(node.last_log)} · seq ${text(stats.seq)}`;
@@ -82,7 +89,9 @@ function render(data) {
 
   const cardKeys = product === "options"
     ? ["seq", "accounts", "holds", "contracts", "contracts_trading", "positions", "orders", "pending_outbox", "outbox_leases", "bridge_pending"]
-    : ["seq", "accounts", "holds", "instruments", "positions", "orders", "conditional_orders", "pending_outbox", "outbox_leases", "bridge_pending"];
+    : product === "delivery"
+      ? ["seq", "accounts", "holds", "contracts", "positions", "orders", "conditional_orders", "settlement_records", "insurance_pools", "liquidations", "pending_outbox", "outbox_leases", "bridge_pending"]
+      : ["seq", "accounts", "holds", "instruments", "positions", "orders", "conditional_orders", "pending_outbox", "outbox_leases", "bridge_pending"];
   const cards = document.createDocumentFragment();
   for (const key of cardKeys) {
     if (!(key in stats)) continue;
@@ -105,7 +114,9 @@ function render(data) {
   ]);
 
   const isOptions = product === "options";
-  $("book-title").textContent = isOptions ? "Contracts" : "Instruments";
+  const isDelivery = product === "delivery";
+  const contractLabel = isOptions || isDelivery ? "contract" : "instrument";
+  $("book-title").textContent = isOptions || isDelivery ? "Contracts" : "Instruments";
   if (isOptions) {
     $("book-meta").textContent = `${(data.contracts || []).length} contract(s)`;
     renderInto("book", data.contracts || [], [
@@ -116,6 +127,18 @@ function render(data) {
       ["expiry", (row) => row.expiry_ts],
       ["status", (row) => row.status],
       ["tick", (row) => row.price_tick],
+    ]);
+  } else if (isDelivery) {
+    $("book-meta").textContent = `${(data.contracts || []).length} contract(s)`;
+    renderInto("book", data.contracts || [], [
+      ["contract", (row) => row.contractId],
+      ["target", (row) => row.target],
+      ["alias", (row) => row.displayAlias],
+      ["type", (row) => row.contractType],
+      ["expiry", (row) => row.expiryTs],
+      ["status", (row) => row.status],
+      ["tick", (row) => row.priceTick],
+      ["leverage", (row) => row.maxLeverage],
     ]);
   } else {
     $("book-meta").textContent = `${(data.instruments || []).length} instrument(s)`;
@@ -149,7 +172,7 @@ function render(data) {
   $("positions-meta").textContent = `${positions.length} row(s)`;
   renderInto("positions", positions, [
     ["user", (row) => (row.position || row).user],
-    [isOptions ? "contract" : "instrument", (row) => (row.position || row).contract ?? (row.position || row).instrument],
+    [contractLabel, (row) => (row.position || row).contract ?? (row.position || row).instrument],
     ["size", (row) => (row.position || row).size],
     ["entry", (row) => (row.position || row).entry_price],
     ["margin", (row) => (row.position || row).margin],
@@ -161,7 +184,7 @@ function render(data) {
   renderInto("orders", data.orders || [], [
     ["id", (row) => (row.order || row).id],
     ["user", (row) => (row.order || row).user],
-    [isOptions ? "contract" : "instrument", (row) => (row.order || row).contract ?? (row.order || row).instrument],
+    [contractLabel, (row) => (row.order || row).contract ?? (row.order || row).instrument],
     ["side", (row) => (row.order || row).side],
     ["price", (row) => (row.order || row).price],
     ["volume", (row) => (row.order || row).volume],

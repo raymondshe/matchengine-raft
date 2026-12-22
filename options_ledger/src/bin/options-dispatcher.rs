@@ -205,12 +205,13 @@ async fn main() -> anyhow::Result<()> {
     }
     let stats = dispatcher.stats();
     println!(
-        "option dispatcher stopped: scanned={} submitted={} cancelled={} amended={} rejected={} failures={} batches={} await_waits={} await_ready={} await_timeouts={} await_errors={}",
+        "option dispatcher stopped: scanned={} submitted={} cancelled={} amended={} rejected={} expired={} failures={} batches={} await_waits={} await_ready={} await_timeouts={} await_errors={}",
         stats.scanned,
         stats.submitted,
         stats.cancelled,
         stats.amended,
         stats.rejected,
+        stats.expired,
         stats.failures,
         stats.batches,
         stats.await_waits,

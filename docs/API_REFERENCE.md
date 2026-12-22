@@ -517,6 +517,36 @@ explicit REST reads.
 
 ---
 
+### 4.4 Delivery futures BFF
+
+Inverse COIN-M quarterly delivery targets (`product: "delivery"`) use the same native
+`/api/v1/state`, `/api/v1/assets`, `/api/v1/orders`, `/api/v1/perp/positions`, conditional and
+wallet-transfer routes as perpetuals, with base-coin collateral and inverse margin/PnL. Contract
+lifecycle status (`listed`, `trading`, `close_only`, `expiry_halt`, `settling`, `settled`,
+`delisted`) gates new risk; reduce-only orders are allowed in `close_only` and post no initial
+margin (only the worst-case base-coin fee reserve is held); delivery ledger engine-order fee rates
+are zero and BFF quotes base-coin holds/fees from the replicated contract spec.
+
+| Method | Path | Notes |
+|---|---|---|
+| `GET` | `/delivery/v1/contracts` | Configured delivery targets with replicated contract metadata (contract/target ids, expiry/cutoff/settlement timestamps, contract type, display alias, multiplier, fees, margin limits and status) |
+| `GET` | `/delivery/v1/mark/{symbol}` | Delivery index/mark view (V1 `mark = index`; basis/funding fields zero; `live` flags live mode and `sources` names the provenance) proxied from the cell's `delivery-mark` service; accepts target id, public symbol, display alias or contract id |
+| `GET` | `/delivery/v1/positions?user_id=…[&target=…\|&symbol=…]` | User delivery positions with inverse entry, margin, liquidation price and mark |
+| `GET` | `/delivery/v1/account?user_id=…[&target=…\|&symbol=…]` | Base-coin delivery collateral account (available/held) |
+| `GET` | `/delivery/v1/orders?user_id=…[&target=…\|&symbol=…]` | Delivery intent/order projection from the ledger outbox |
+| `GET` | `/delivery/v1/settlements?user_id=…[&contract=…]` | Immutable settlement price/records and insurance-pool shortfall projection |
+
+The native `/delivery/v1` surface is read-only in V1; delivery order entry uses the shared
+`/api/v1/orders` contract with `volume_unit: "base"` (integer contracts), `leverage`, optional
+`reduce_only`, and delivery-specific `delivery` freeze economics. `deliveryLedgerAddr`,
+`deliveryContract`, `deliveryTarget`, `deliveryMarkAddr` and contract terms are configured per
+OrderSystem target. Risk-increasing orders reject unhealthy/stale marks, live-mode marks without a
+non-mock source, and recent marks that jump beyond `maxMarkDeviationBps`; `delivery-mark --live`
+publishes an unhealthy error view on fetch failure (retaining the last positive index if any),
+never `mockIndex`, and does not checkpoint it.
+
+---
+
 ## 5. Options BFF
 
 Options are addressed by the canonical Binance-style symbol:

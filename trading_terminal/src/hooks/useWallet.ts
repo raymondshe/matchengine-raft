@@ -15,6 +15,7 @@ import { useNotifications } from "./useNotifications";
 import { usePrivateFeed } from "./usePrivateFeed";
 import * as desk from "../lib/desk";
 import { patchDeskAccountState } from "../lib/deskPatch";
+import { feedSymbolForTarget } from "../lib/catalog";
 import {
   hasPendingTransfers,
   transferNeedsAssetRefresh,
@@ -40,9 +41,13 @@ export interface WalletSnapshot {
   optionsTargets: DeskTarget[];
   optionsTarget: DeskTarget | null;
   setOptionsTarget: (id: string) => void;
+  deliveryTargets: DeskTarget[];
+  deliveryTarget: DeskTarget | null;
+  setDeliveryTarget: (id: string) => void;
   spotTarget: DeskTarget | null;
   assetsByTarget: Record<string, DeskAssets | null>;
   perpAssets: DeskAssets | null;
+  deliveryAssets: DeskAssets | null;
   optionsAssets: DeskAssets | null;
   spotAssets: DeskAssets | null;
   /** Spot balances merged across every spot target (the ledger is shared). */
@@ -50,6 +55,7 @@ export interface WalletSnapshot {
   transfers: DeskWalletTransfer[];
   positions: DeskPerpPosition[];
   perpState: DeskState | null;
+  deliveryState: DeskState | null;
   loading: boolean;
   refreshing: boolean;
   error: string | null;
@@ -81,12 +87,17 @@ export function useWallet(
   userId: number,
   activeTarget: string | null = null,
   activeAssets: DeskAssets | null = null,
+  activeState: DeskState | null = null,
 ): WalletSnapshot {
   const live = useLiveTab();
   const { notifyTransfer, notifyTransferResult } = useNotifications();
   const targets = useMemo(() => backends?.targets ?? [], [backends]);
   const perpTargets = useMemo(
     () => targets.filter((target) => target.product === "perpetual"),
+    [targets],
+  );
+  const deliveryTargets = useMemo(
+    () => targets.filter((target) => target.product === "delivery"),
     [targets],
   );
   const optionsTargets = useMemo(
@@ -116,6 +127,14 @@ export function useWallet(
       optionsTargets[0]
     );
   }, [optionsId, optionsTargets]);
+  const [deliveryId, setDeliveryId] = useState<string | null>(null);
+  const deliveryTarget = useMemo(() => {
+    if (deliveryTargets.length === 0) return null;
+    return (
+      deliveryTargets.find((target) => target.id === deliveryId) ??
+      deliveryTargets[0]
+    );
+  }, [deliveryId, deliveryTargets]);
 
   useEffect(() => {
     if (perpTarget && perpTarget.id !== perpId) setPerpId(perpTarget.id);
@@ -125,10 +144,17 @@ export function useWallet(
       setOptionsId(optionsTarget.id);
     }
   }, [optionsId, optionsTarget]);
+  useEffect(() => {
+    if (deliveryTarget && deliveryTarget.id !== deliveryId) {
+      setDeliveryId(deliveryTarget.id);
+    }
+  }, [deliveryId, deliveryTarget]);
 
   const spotTarget = useMemo(() => {
     if (spotTargets.length === 0) return null;
-    const base = perpTarget?.id.replace(/-perp$/, "");
+    const base =
+      perpTarget?.id.replace(/-perp$/, "") ??
+      deliveryTarget?.id.split(/[-_]/)[0];
     return (
       spotTargets.find((target) => target.id === base) ??
       (perpTarget
@@ -136,12 +162,22 @@ export function useWallet(
         : undefined) ??
       spotTargets[0]
     );
-  }, [perpTarget, spotTargets]);
+  }, [deliveryTarget, perpTarget, spotTargets]);
 
   // The perp desktop socket already carries the same account and shared spot
   // balances when the wallet is embedded beside an active desk market.
-  const perpUsesDesk =
-    Boolean(perpTarget && activeTarget === perpTarget.id && activeAssets);
+  const matchesActive = (target: DeskTarget | null): boolean =>
+    Boolean(
+      target &&
+        (activeTarget === target.id ||
+          activeTarget === feedSymbolForTarget(target)),
+    );
+  const perpUsesDesk = Boolean(
+    perpTarget && matchesActive(perpTarget) && activeAssets,
+  );
+  const deliveryUsesDesk = Boolean(
+    deliveryTarget && matchesActive(deliveryTarget) && activeAssets,
+  );
 
   const userIdRef = useRef(userId);
   userIdRef.current = userId;
@@ -151,6 +187,8 @@ export function useWallet(
   perpIdRef.current = perpTarget?.id ?? null;
   const optionsIdRef = useRef<string | null>(optionsTarget?.id ?? null);
   optionsIdRef.current = optionsTarget?.id ?? null;
+  const deliveryIdRef = useRef<string | null>(deliveryTarget?.id ?? null);
+  deliveryIdRef.current = deliveryTarget?.id ?? null;
   const spotIdRef = useRef<string | null>(spotTarget?.id ?? null);
   spotIdRef.current = spotTarget?.id ?? null;
 
@@ -159,6 +197,7 @@ export function useWallet(
   >({});
   const [transfers, setTransfers] = useState<DeskWalletTransfer[]>([]);
   const [perpState, setPerpState] = useState<DeskState | null>(null);
+  const [deliveryState, setDeliveryState] = useState<DeskState | null>(null);
   const [loading, setLoading] = useState(true);
   const [refreshing, setRefreshing] = useState(false);
   const [error] = useState<string | null>(null);
@@ -264,6 +303,54 @@ export function useWallet(
     }
   }, [live, perpTarget?.id, touch, userId]);
 
+  const loadDeliveryState = useCallback(async () => {
+    const targetId = deliveryTarget?.id;
+    if (!targetId || !live) return;
+    const requestUser = userId;
+    try {
+      const next = await desk.getState(targetId, 1, requestUser);
+      if (
+        requestUser !== userIdRef.current ||
+        targetId !== deliveryIdRef.current ||
+        !liveRef.current
+      ) {
+        return;
+      }
+      setDeliveryState(next);
+      touch();
+    } catch {
+      // Keep the last snapshot; visibility/idle reconciliation retries.
+    } finally {
+      if (requestUser === userIdRef.current && targetId === deliveryIdRef.current) {
+        setLoading(false);
+      }
+    }
+  }, [deliveryTarget?.id, live, touch, userId]);
+
+  const loadDeliveryAssets = useCallback(async () => {
+    const targetId = deliveryTarget?.id;
+    if (!targetId || !live) return;
+    const requestUser = userId;
+    try {
+      const assets = await desk.getAssets(targetId, requestUser);
+      if (
+        requestUser !== userIdRef.current ||
+        targetId !== deliveryIdRef.current ||
+        !liveRef.current
+      ) {
+        return;
+      }
+      setAssetsByTarget((current) => ({ ...current, [targetId]: assets }));
+      touch();
+    } catch {
+      // Adaptive reads keep the last delivery collateral during a BFF roll.
+    } finally {
+      if (requestUser === userIdRef.current && targetId === deliveryIdRef.current) {
+        setLoading(false);
+      }
+    }
+  }, [deliveryTarget?.id, live, touch, userId]);
+
   const loadOptionsAssets = useCallback(async () => {
     const targetId = optionsTarget?.id;
     if (!targetId || !live) return;
@@ -350,10 +437,14 @@ export function useWallet(
 
   const refreshAssetsAfterTransfer = useCallback(() => {
     void loadPerpState();
+    void loadDeliveryState();
+    void loadDeliveryAssets();
     void loadOptionsAssets();
     if (perpTarget) void loadPerpAssets();
     else void loadSpotAssets();
   }, [
+    loadDeliveryAssets,
+    loadDeliveryState,
     loadOptionsAssets,
     loadPerpAssets,
     loadPerpState,
@@ -369,6 +460,7 @@ export function useWallet(
     setAssetsByTarget({});
     setTransfers([]);
     setPerpState(null);
+    setDeliveryState(null);
     setUpdatedAt(null);
     setLoading(true);
     setRefreshing(false);
@@ -382,6 +474,10 @@ export function useWallet(
     setPerpState(null);
     lastPerpStateAt.current = 0;
   }, [perpTarget?.id]);
+
+  useEffect(() => {
+    setDeliveryState(null);
+  }, [deliveryTarget?.id]);
 
   // Seed each account once; push/adaptive triggers below keep it current.
   useEffect(() => {
@@ -398,6 +494,18 @@ export function useWallet(
     if (!live || !optionsTarget) return;
     void loadOptionsAssets();
   }, [live, loadOptionsAssets, optionsTarget?.id, userId]);
+
+  useEffect(() => {
+    if (!live || !deliveryTarget) return;
+    void loadDeliveryState();
+    void loadDeliveryAssets();
+  }, [
+    deliveryTarget?.id,
+    live,
+    loadDeliveryAssets,
+    loadDeliveryState,
+    userId,
+  ]);
 
   // Re-sync the perp account after a reconnect; the initial connect within
   // 2 s of the first read is skipped so it does not duplicate the seed call.
@@ -448,6 +556,8 @@ export function useWallet(
   reconcileRef.current = () => {
     void loadTransfers();
     void loadOptionsAssets();
+    void loadDeliveryState();
+    void loadDeliveryAssets();
     if (!connectedNowRef.current) void loadPerpState();
   };
   useEffect(() => {
@@ -461,6 +571,8 @@ export function useWallet(
       void loadTransfers();
       void loadPerpState();
       void loadOptionsAssets();
+      void loadDeliveryState();
+      void loadDeliveryAssets();
       void loadPerpAssets();
       if (!perpTarget) void loadSpotAssets();
     };
@@ -472,6 +584,8 @@ export function useWallet(
   }, [
     backends,
     live,
+    loadDeliveryAssets,
+    loadDeliveryState,
     loadOptionsAssets,
     loadPerpAssets,
     loadPerpState,
@@ -485,6 +599,13 @@ export function useWallet(
       ? activeAssets
       : assetsByTarget[perpTarget.id] ?? perpFeed.assets ?? null
     : null;
+  const deliveryAssets = deliveryTarget
+    ? deliveryUsesDesk
+      ? activeAssets
+      : assetsByTarget[deliveryTarget.id] ?? null
+    : null;
+  const deliveryStateView =
+    deliveryUsesDesk && activeState ? activeState : deliveryState;
   const optionsAssets = optionsTarget
     ? assetsByTarget[optionsTarget.id] ?? null
     : null;
@@ -532,6 +653,8 @@ export function useWallet(
       loadTransfers(),
       loadPerpState(),
       loadOptionsAssets(),
+      loadDeliveryState(),
+      loadDeliveryAssets(),
       loadPerpAssets(),
     ];
     if (!perpTarget) tasks.push(loadSpotAssets());
@@ -539,6 +662,8 @@ export function useWallet(
   }, [
     backends,
     live,
+    loadDeliveryAssets,
+    loadDeliveryState,
     loadOptionsAssets,
     loadPerpAssets,
     loadPerpState,
@@ -554,26 +679,25 @@ export function useWallet(
         pendingRoute.current?.key === key
           ? pendingRoute.current.clientId
           : desk.newClientId();
-      let result = await desk.walletTransfer({
+      const deliveryTransfer = from === "delivery" || to === "delivery";
+      const makeBody = (clientId: string) => ({
         user_id: userId,
         from,
         to,
         amount,
-        client_transfer_id: clientTransferId,
+        client_transfer_id: clientId,
+        ...(deliveryTransfer && deliveryTarget?.id
+          ? { target: deliveryTarget.id }
+          : {}),
       });
+      let result = await desk.walletTransfer(makeBody(clientTransferId));
       for (
         let attempt = 0;
         result.resume && attempt < RESUME_ATTEMPTS;
         attempt += 1
       ) {
         await delay(RESUME_DELAY_MS);
-        result = await desk.walletTransfer({
-          user_id: userId,
-          from,
-          to,
-          amount,
-          client_transfer_id: clientTransferId,
-        });
+        result = await desk.walletTransfer(makeBody(clientTransferId));
       }
       pendingRoute.current = result.resume
         ? { key, clientId: clientTransferId }
@@ -584,12 +708,17 @@ export function useWallet(
       await loadTransfers();
       await Promise.allSettled([
         loadPerpState(),
+        loadDeliveryState(),
+        loadDeliveryAssets(),
         loadOptionsAssets(),
         perpTarget ? loadPerpAssets() : loadSpotAssets(),
       ]);
       return result;
     },
     [
+      deliveryTarget?.id,
+      loadDeliveryAssets,
+      loadDeliveryState,
       loadOptionsAssets,
       loadPerpAssets,
       loadPerpState,
@@ -604,6 +733,9 @@ export function useWallet(
   const assetsView = {
     ...assetsByTarget,
     ...(perpTarget && perpAssets ? { [perpTarget.id]: perpAssets } : {}),
+    ...(deliveryTarget && deliveryAssets
+      ? { [deliveryTarget.id]: deliveryAssets }
+      : {}),
     ...(optionsTarget && optionsAssets ? { [optionsTarget.id]: optionsAssets } : {}),
     ...(spotTarget && spotAssets ? { [spotTarget.id]: spotAssets } : {}),
   };
@@ -616,15 +748,20 @@ export function useWallet(
     optionsTargets,
     optionsTarget,
     setOptionsTarget: setOptionsId,
+    deliveryTargets,
+    deliveryTarget,
+    setDeliveryTarget: setDeliveryId,
     spotTarget,
     assetsByTarget: assetsView,
     perpAssets,
+    deliveryAssets,
     optionsAssets,
     spotAssets,
     spotBalances,
     transfers,
     positions,
     perpState,
+    deliveryState: deliveryStateView,
     loading,
     refreshing,
     error,

@@ -1,17 +1,18 @@
 # 💱 Spot service — asset ledger
 
 > **Top-level service:** Spot · **Shared peers:** [Perpetual](../README.md#perpetual-service) ·
+> [Delivery futures](../README.md#delivery-futures) ·
 > [matching engine](../match_engine/README.md) · [market data](../market_data_system/README.md) ·
 > [order entry](../order_system/README.md) · [trading terminal](../trading_terminal/README.md) ·
 > [control plane](../k8s_control_plane/README.md)
 
 The Spot service is the balance-owning side of the exchange. This crate (`matchengine-ledger`) is its
 core Raft ledger: it owns balances, holds, order intents and settlement, and it is the authority the
-spot order path writes before the matching engine sees an order. The perpetual and options services
-have their own [`perp_ledger`](../perp_ledger/README.md) and
-[`options_ledger`](../options_ledger/README.md); all three are separate Raft groups with independent
-wire/snapshot versions, so they roll and fail independently. The options ledger is not this spot
-schema (see the
+spot order path writes before the matching engine sees an order. The perpetual, options and delivery
+services have their own [`perp_ledger`](../perp_ledger/README.md),
+[`options_ledger`](../options_ledger/README.md) and [`delivery_ledger`](../delivery_ledger/README.md);
+all four are separate Raft groups with independent wire/snapshot versions, so they roll and fail
+independently. The options ledger is not this spot schema (see the
 [options survey](../docs/options/OPTIONS_SYSTEM_SURVEY.md) and
 [live-contract billboard](../docs/CONTRACT_BILLBOARD.md)).
 
@@ -532,8 +533,8 @@ in the lab). Console actions are leader-forwarded, so a load-balanced Service ma
 the Ingress and NetworkPolicy admit the `ingress-nginx` namespace. The lab URL is
 `http://ledger.match-eu-1.example/console/`.
 
-The spot console's HTML/CSS/JS live in `ledger/web/console/`. The perpetual and options ledgers
-embed the read-only shared assets in `ledger/web/console-lite/`; they only expose their own state
+The spot console's HTML/CSS/JS live in `ledger/web/console/`. The perpetual, options and delivery
+ledgers embed the read-only shared assets in `ledger/web/console-lite/`; they only expose their own state
 (`/console/api/summary` and `/console/api/lookup`), so the spot actions above are never reachable
 from those listeners.
 

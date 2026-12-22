@@ -1673,8 +1673,44 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "3e2e65a1a2e43cfcb47a895c4c8b10d1f4a61097f9f254f183aee60cad9c651d"
 
 [[package]]
+name = "matchengine-delivery-ledger"
+version = "0.0.21"
+dependencies = [
+ "anyhow",
+ "async-stream",
+ "async-trait",
+ "axum",
+ "blake3",
+ "clap",
+ "crc32fast",
+ "futures",
+ "matchengine-ledger",
+ "matchengine-ledger-kit",
+ "matchengine-raft",
+ "matchengine-service",
+ "openraft",
+ "openraft-legacy",
+ "openraft-rt",
+ "openraft-rt-tokio",
+ "postcard",
+ "prost",
+ "protoc-bin-vendored",
+ "reqwest",
+ "rustc-hash",
+ "serde",
+ "serde_json",
+ "tokio",
+ "tokio-stream",
+ "tonic",
+ "tonic-prost",
+ "tonic-prost-build",
+ "tracing",
+ "tracing-subscriber",
+]
+
+[[package]]
 name = "matchengine-ledger"
-version = "0.0.16"
+version = "0.0.21"
 dependencies = [
  "anyhow",
  "async-stream",
@@ -1709,7 +1745,7 @@ dependencies = [
 
 [[package]]
 name = "matchengine-ledger-kit"
-version = "0.0.16"
+version = "0.0.21"
 dependencies = [
  "anyhow",
  "async-stream",
@@ -1733,7 +1769,7 @@ dependencies = [
 
 [[package]]
 name = "matchengine-options-ledger"
-version = "0.0.16"
+version = "0.0.21"
 dependencies = [
  "anyhow",
  "async-nats",
@@ -1770,7 +1806,7 @@ dependencies = [
 
 [[package]]
 name = "matchengine-perp-ledger"
-version = "0.0.16"
+version = "0.0.21"
 dependencies = [
  "anyhow",
  "async-nats",
@@ -1807,7 +1843,7 @@ dependencies = [
 
 [[package]]
 name = "matchengine-raft"
-version = "0.0.16"
+version = "0.0.21"
 dependencies = [
  "actix-web",
  "async-stream",
@@ -1842,7 +1878,7 @@ dependencies = [
 
 [[package]]
 name = "matchengine-raft-demo"
-version = "0.0.16"
+version = "0.0.21"
 dependencies = [
  "actix-web",
  "actix-ws",
@@ -1856,6 +1892,7 @@ dependencies = [
  "getrandom 0.4.4",
  "hex",
  "hmac",
+ "matchengine-delivery-ledger",
  "matchengine-ledger",
  "matchengine-ledger-kit",
  "matchengine-options-ledger",
@@ -1875,7 +1912,7 @@ dependencies = [
 
 [[package]]
 name = "matchengine-service"
-version = "0.0.16"
+version = "0.0.21"
 dependencies = [
  "reqwest",
  "serde",

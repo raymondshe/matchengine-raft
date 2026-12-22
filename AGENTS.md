@@ -5,6 +5,7 @@ Agent operating guide. Detailed contracts live in crate READMEs and `docs/`; kee
 ## Rules
 
 - **Do not commit unless the user explicitly asks.** Leave changes in the working tree and summarize them.
+- **Please use operator public API to roll out new images onto OrbStack lab and deploy new feature to it. If it can't, we'd rather implement those features.**
 - **Before any commit, run the local CI matrix for touched crates and fix failures** (full matrix
   `.github/workflows/ci.yml`). Include `--locked` where CI uses it, Rust 1.89 checks (`rustup run
   1.89 cargo check --all-targets --locked` for `shared/`, `match_engine/`, `k8s_control_plane/`),
@@ -20,6 +21,7 @@ Agent operating guide. Detailed contracts live in crate READMEs and `docs/`; kee
   | Spot ledger | **v7** | **v9** | See `ledger/README.md` for the append-only roll. |
   | Perp ledger | **v8** | **v9** | `MRPPSNAP`; unreadable by older voters. |
   | Options ledger | **v3** | **v5** | `MROPTSNP`; separate schema/release train. |
+  | Delivery ledger | **v1** | **v1** | `MRDLVSNAP`; separate schema/release train; upgrade all voters and workers together or stop the group. |
 
 - **Track lockfiles** (never gitignore `Cargo.lock`). `scripts/check-pins.py` requires 40-hex Action
   SHAs, digest-pinned Dockerfile bases and top-level `contents: read`.
@@ -42,7 +44,7 @@ Standard per crate: `cargo fmt [--all] -- --check`, `cargo clippy --all-targets 
 - `shared/`: use `--manifest-path shared/Cargo.toml`; clippy `--workspace --all-targets --locked`; test `--workspace --locked`.
 - `match_engine/`: `cargo test --test cluster` focuses tests; bench gates `cargo bench --locked --bench apply_path|book_replay|replay_mix -- --check`; async-wal/profiling/fuzz jobs per CI.
 - `ledger/`: optional benches `wire`, `apply_batch`, `accounts`/`grpc_accounts` (`--features bench-support`); `perp_ledger/`: SLO bench `positions` with `PERP_SLO_CHECK=1` (see CI).
-- `options_ledger/`, `order_system/`, `market_data_system/`: test `--locked` (order drain test; market_data `aeron,aeron-precompiled` feature test when touching Aeron).
+- `options_ledger/`, `delivery_ledger/`, `order_system/`, `market_data_system/`: test `--locked` (order drain test; market_data `aeron,aeron-precompiled` feature test when touching Aeron).
 - `k8s_control_plane/`: test `--locked`; render the four kustomize targets CI checks for manifest changes.
 - `trading_terminal/`: `npm run check`, `npm test`, `npm run build`.
 
@@ -51,8 +53,8 @@ Local run: from `match_engine/`, `cargo run --bin matchengine-raft -- --id 1 --h
 ## Invariants and gotchas
 
 - **Engine:** one symbol per process/cluster; wrong symbols rejected at edge and in `apply`. `apply` never reads a clock (intake stamps `Order.timestamp`; event time `(log_index, ordinal)`); prices/fees use 18-scale `Fixed` (`exact_*` accessors; engine holds no balances). `execute_order` is the full lifecycle, `place_order` returns fills; makers keep identity; `Order::new` has `id: 0`; stops are off-book; rejected orders consume a sequence and emit `rejected`; `resting_volume` is authoritative. Market-data tap runs off the matching path (bounded `try_send`; GAP on overflow). Peer transport is gRPC on `port + 1000`; the HTTP/gRPC edge is plaintext/unauthenticated by design. See `docs/MATCHING.md`, `docs/ORDER_TYPES_V11.md`, `docs/STORAGE.md`, `docs/MATCH_RESULTS.md`, `docs/API.md`.
-- **Ledgers/products:** separate OpenRaft group/schema/release train per ledger; intents/outbox/leases/settlement stay ledger-side. Spot has no PostgreSQL projector or clearing-policy service yet (`ledger/README.md`). Perp mark is off-ledger and a full close releases the entire margin claim (`perp_ledger/README.md`). Options is options-native, one contract per engine target in V1, copy-on-write state, off-ledger pricer/risk workers (`options_ledger/README.md`). Order BFF is stateless, ledger-only by default (`--order-entry inline` migration fallback), fails closed on missing shared NATS listen keys in multi-replica mode, shares rate/socket caps, drains `/ready` 503 while `/health` 200, closes private sockets `1012` and uses PDB `maxUnavailable: 1` (`order_system/README.md`, `docs/ORDER_SYSTEM_HPA_PLAN.md`).
-- **Control plane:** the Lease-elected operator reconciles the **sixteen control-plane CRDs** (plus auxiliary `MarketDataRegistration` and operator-written `LiveContract`), renders workloads/PDB/NetworkPolicy/ConfigMap/Ingress and rolls one pod at a time with readiness/quorum/release/capacity gates (`k8s_control_plane/README.md`, `docs/KUBERNETES_CONTROL_PLANE.md`, `docs/CONTRACT_BILLBOARD.md`, `docs/ETCD_STORAGE.md`).
+- **Ledgers/products:** separate OpenRaft group/schema/release train per ledger; intents/outbox/leases/settlement stay ledger-side. Spot has no PostgreSQL projector or clearing-policy service yet (`ledger/README.md`). Perp mark is off-ledger and a full close releases the entire margin claim (`perp_ledger/README.md`). Options is options-native, one contract per engine target in V1, copy-on-write state, off-ledger pricer/risk workers (`options_ledger/README.md`). Delivery futures are inverse, base-coin-margined and no-funding; `delivery_ledger/` ships the ledger and off-ledger dispatcher/ingestor/bridge/mark/expiry/liquidator/supervisor workers, with `DeliveryLedgerService` cells in the control plane (`delivery_ledger/README.md`, `docs/delivery/README.md`). Order BFF is stateless, ledger-only by default (`--order-entry inline` migration fallback), fails closed on missing shared NATS listen keys in multi-replica mode, shares rate/socket caps, drains `/ready` 503 while `/health` 200, closes private sockets `1012` and uses PDB `maxUnavailable: 1` (`order_system/README.md`, `docs/ORDER_SYSTEM_HPA_PLAN.md`).
+- **Control plane:** the Lease-elected operator reconciles the **seventeen control-plane CRDs** (plus auxiliary `MarketDataRegistration` and operator-written `LiveContract`), renders workloads/PDB/NetworkPolicy/ConfigMap/Ingress and rolls one pod at a time with readiness/quorum/release/capacity gates (`k8s_control_plane/README.md`, `docs/KUBERNETES_CONTROL_PLANE.md`, `docs/CONTRACT_BILLBOARD.md`, `docs/ETCD_STORAGE.md`).
 - **Market data/terminal/shared:** `market_data_system/` is the separate Aeron/NATS/JSONL WebSocket and TDengine history service (`rusteron =0.2.13` pin; `docs/MARKET_DATA_*.md`). `trading_terminal/` is a pure React/TS SPA with one `/md/ws` and one private socket. Keep product wire/snapshot schemas local, not in `shared/` (`docs/SHARED_COMPONENTS.md`).
 - **Tests:** unique temp data dirs (never `/tmp/matchengine-raft`); ports in `match_engine/tests/cluster/common.rs` (keep ranges disjoint; `MATCHENGINE_TEST_PORT_OFFSET=N` for parallel runs); kill leftovers with `./scripts/test.sh kill`. External tests are gated by features/env/`#[ignore]` (`NATS_URL`, `TDENGINE_URL`, `aeron`, `async-wal`, `profiling`). Preserve snapshot-test policy assumptions (`LogsSinceLast(10)`, `max_in_snapshot_log_to_keep = 0`), the exact `LinearizableReadError` assertion and post-`/init` leader polling. Replay cases (`tests/replay/run-all.sh`) are manual; fuzz builds nightly; see `docs/TESTING.md`.
 

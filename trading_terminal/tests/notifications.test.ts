@@ -135,11 +135,13 @@ test("display symbols and account labels normalize internal ids", () => {
   assert.equal(notificationAccountForView("spot"), "spot");
   assert.equal(notificationAccountForView("perp"), "perp");
   assert.equal(notificationAccountForView("perpetuals"), "perp");
+  assert.equal(notificationAccountForView("delivery"), "delivery");
   assert.equal(notificationAccountForView("options"), "options");
   assert.equal(notificationAccountForView("wallet"), "wallet");
   assert.equal(notificationAccountForView("unknown"), "spot");
   assert.equal(notificationAccountLabel("spot"), "Spot");
   assert.equal(notificationAccountLabel("perp"), "Perp");
+  assert.equal(notificationAccountLabel("delivery"), "Delivery");
   assert.equal(notificationAccountLabel("options"), "Options");
   assert.equal(notificationAccountLabel("wallet"), "Wallet");
   assert.equal(notificationScopeKey(spotOne), "1:spot");

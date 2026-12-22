@@ -1,8 +1,10 @@
 # ☸️ Kubernetes control plane (reference demo)
 
 > **Shared deployment plane:** renders and operates the [Spot](../README.md#spot-service),
-> [Perpetual](../README.md#perpetual-service) and [Options](../docs/options/README.md)
-> services — `LedgerService` for spot, `PerpLedgerService` for perpetual, `OptionLedgerService` plus
+> [Perpetual](../README.md#perpetual-service),
+> [Delivery futures](../README.md#delivery-futures) and [Options](../docs/options/README.md)
+> services — `LedgerService` for spot, `PerpLedgerService` for perpetual,
+> `DeliveryLedgerService` for inverse COIN-M delivery futures, `OptionLedgerService` plus
 > the option reference-data CRDs for options, plus the shared engine, market-data, order-system and
 > terminal CRDs.
 
@@ -24,13 +26,14 @@ change dry-run/diff. It never connects to etcd directly.
 
 ![Kubernetes control plane manager GUI](../docs/kubernetes-control-plane.png)
 
-The reference manager GUI has eight top-level views: **matching engine** (shard catalog, packing
+The reference manager GUI has nine top-level views: **matching engine** (shard catalog, packing
 mode, validation, preview plan, backup status, image upgrade, manifests, audit and engine-console
-links), **market data**, **order systems**, **spots**, **perpetual**, **options**, **trading
-terminal**, and **audit** (filtered/paginated operation history with actor/request/operation/
-approval IDs, before/after diffs and CSV/JSONL/JSON export). The ledger views list each cell's voters, workers, image actions and a **console** link
-when `spec.consoleHost` is set; the read-only consoles themselves are served by each ledger's own
-status listener (see below). The terminal view lists the nginx-backed WebUI link, pinned md/desk
+links), **market data**, **order systems**, **spots**, **perpetual**, **delivery**, **options**,
+**trading terminal**, and **audit** (filtered/paginated operation history with
+actor/request/operation/approval IDs, before/after diffs and CSV/JSONL/JSON export). The ledger
+views (spots, perpetual, delivery and options) list each cell's voters, workers, contracts or
+targets, image and pause/resume actions and a **console** link through the manager proxy; the
+read-only consoles themselves are served by each ledger's own status listener (see below). The terminal view lists the nginx-backed WebUI link, pinned md/desk
 upstreams, readiness and an image upgrade; it never renders an order ticket or calls engine
 `/write` — order entry stays on the order-system BFF. The market-data view has **terminal**
 (multi-symbol services with `websocket.fastOnly=false`) and **fast** (single-symbol shard services
@@ -47,10 +50,10 @@ the catalog.
 
 The GUI displays one canonical, dash-separated label for every symbol while the underlying
 `TradingSymbol`/`SymbolDeployment` names stay lowercase and Kubernetes-safe: spot is `GBP-USD`,
-perpetual is `BTC-USDT-PERP`, and an option is `QQQ-261225-500-C`
+perpetual is `BTC-USDT-PERP`, delivery is `BTC-USD-261225`, and an option is `QQQ-261225-500-C`
 (`BASE-YYMMDD-STRIKE-C|P`). The mapping is served as `symbolLabels` on
 `GET /api/v1/catalog`; tables keep the internal name in the tooltip. The engine
-process/leader, order-system, market-data and perp-market views all use the same label.
+process/leader, order-system, market-data, perp-market and delivery views all use the same label.
 
 ```
 k8s_control_plane/
@@ -147,6 +150,44 @@ market fills, a reduce-only close and a withdrawal. The namespace hosts are
 `http://console.match-eu-1.example/` (manager/API),
 `http://orders.match-eu-1.example/demo/` (shared order BFF) and
 `ws://ws-perp-btcusdt.match-eu-1.example/ws` (perp market data).
+
+## 🚚 Delivery futures ledger service
+
+`DeliveryLedgerService` deploys an inverse COIN-M quarterly delivery-futures cell independently of
+the spot/perpetual/options ledgers. It declares one collateral `asset` matching the contracts'
+`TradingSymbol` base, a spot `LedgerService` escrow (with optional `spotRoutes` for spot ledger
+sharding), odd `replicas` (`1..=9`), API/Raft/status ports, WAL/snapshot/read-budget settings, and
+static `contracts` (target/contract ids, optional `engineId`, `currentQuarter`/`nextQuarter` type,
+display alias, multiplier/tick/step/bounds, fees, margin tiers, expiry/settlement timestamps and
+window flags, status, mark age/deviation limits, `mark { live, mockIndex }`). The operator renders:
+
+- a delivery-ledger StatefulSet with one PVC per voter, `<name>-headless`/`<name>`/
+  `<name>-console`/`<name>-mark` Services (mark listens on 7505), PDB and NetworkPolicy; the
+  console Service is pod-0 pinned and `spec.consoleHost` adds its Ingress;
+- a `<name>-contracts` ConfigMap with the resolved `contracts.json` bootstrap array (including
+  symbol ids, base/quote codes, margin tiers and mock index) mounted read-only at `/etc/delivery`;
+- one `<name>-workers` ConfigMap and worker-supervisor Deployment per cell, hosting six children
+  (`delivery-dispatcher`, `delivery-ingestor`, `delivery-bridge`, `delivery-mark`,
+  `delivery-expiry`, `delivery-liquidator`; no funding worker) with engine targets resolved from
+  packed supervisor slots or dedicated leader Services;
+- DeliveryLedgerService status (`phase`, conditions, replicas/readyReplicas, contracts, message,
+  previousImage) and one-at-a-time voter rollout. `spec.paused` scales voters and workers to zero.
+
+Contracts run on existing `TradingSymbol`/`SymbolShard`/`SymbolDeployment`/`SymbolRoute` objects
+and reference the cell through the fields above; there is no separate listing CRD yet. Validation
+checks the cell, engine placement, asset/base match, unique target/contract/symbol, spot routes,
+cross-ledger port conflicts, decimal/fee/margin/bounds formats and expiry/settlement ordering.
+The manager exposes `GET/POST /api/v1/delivery-ledger-services`,
+`GET/PUT/DELETE /api/v1/delivery-ledger-services/{name}` (typed confirmation on delete),
+`/manifests`, `/pause`, `/resume`, `/upgrade`, `/rollback`, `/console/*` and
+`GET /api/v1/images?deliveryLedgerService={name}`; the catalog API counts/snapshots delivery
+services. The **delivery** GUI view lists cells, voters, contracts (alias, dated symbol, expiry,
+status and mark), worker supervisor children, collateral asset/escrow, phase/conditions, and
+guarded upgrade/rollback/pause/resume/CR-editor/delete actions with manifests and console
+links; its backup column shows `not configured` until the delivery backup kind lands. Dry-run
+target kind, automatic quarterly listing planner, `LiveContract`/`MarketDataRegistration`
+projection and `backup --kind delivery-ledger` volume target remain follow-ups; catalog bundles
+include delivery services.
 
 ## 📈 Options ledger service
 
@@ -288,15 +329,16 @@ detached Docker front door (`match-quickstart-frontdoor`) that publishes the **t
 `terminal.match-quickstart.example`, `console.match-quickstart.example` and
 `orders.match-quickstart.example` in `deploy/quickstart/ingress.yaml`; the front door rewrites
 `Host` and `Origin` per listener so same-origin browser mutations pass the manager and
-order-system guards. No port-forward shell stays open. The spot, perpetual and options ledger
-tabs link each service to its embedded `/console/` Web UI through the manager; no extra
+order-system guards. No port-forward shell stays open. The spot, perpetual, delivery and options
+ledger tabs link each service to its embedded `/console/` Web UI through the manager. No extra
 port-forward is needed.
 
-The profile runs one spot market (GBP/USD), one perpetual (BTC/USDT) and a 20-contract QQQ
-chain (10 calls + 10 puts, strikes 600-690), with
+The profile runs one spot market (GBP/USD), one perpetual (BTC/USDT), BTC/ETH delivery futures
+(current + next quarter) and a 20-contract QQQ chain (10 calls + 10 puts, strikes 600-690), with
 single-voter ledgers, three small voters per engine shard, one NATS-fed market-data service,
-live external mark/pricer inputs (Binance/Bybit/Gate perp mark and a Yahoo/CNBC QQQ index)
-and perp funding/liquidation workers. The options cell also carries a `spec.listing` preview
+live external mark/pricer inputs (Binance/Bybit/Gate perp mark, Binance spot delivery index and a
+Yahoo/CNBC QQQ index), perp funding/liquidation workers and per-cell delivery worker supervisors.
+The options cell also carries a `spec.listing` preview
 block, so the manager can show the next daily dates/strikes/ids and fail-closed capacity
 conflicts before any D1 materialization. A single-node TDengine stores
 historical bars; there is no Prometheus/Grafana/Loki stack. The manager and operator are
@@ -429,10 +471,10 @@ remains the lab shortcut.
 The manager has two persistence backends behind the `CatalogStore` abstraction:
 
 - **JSON/memory** (default): `serve` or `serve --state <file>` for the offline demo.
-- **CRD**: `serve --crd --crd-namespace <ns>` writes the fifteen desired-state catalog CRs
+- **CRD**: `serve --crd --crd-namespace <ns>` writes the sixteen desired-state catalog CRs
   (`Cell`, `SymbolShard`, `TradingSymbol`, `SymbolDeployment`, `SymbolRoute`,
   `MarketDataService`, `OrderSystem`, `LedgerService`, `PerpLedgerService`,
-  `OptionUnderlying`, `OptionExpiry`, `OptionSeries`, `OptionsRiskPolicy`,
+  `DeliveryLedgerService`, `OptionUnderlying`, `OptionExpiry`, `OptionSeries`, `OptionsRiskPolicy`,
   `OptionLedgerService`, `TradingTerminal`) through the Kubernetes API server. The
   operator additionally writes `MarketDataRegistration` and the `LiveContract` read model
   (`#53a`/`#53c`, including the per-family `status.group` projection); the manager never writes
@@ -513,7 +555,7 @@ manifests, event data or engine payloads in CRs.
 
 ### Backup and restore
 
-`backup` writes one self-verifying bundle: `catalog.json` (all fifteen desired-state catalog CRDs; the derived `LiveContract` read model is not included), `backup.json`
+`backup` writes one self-verifying bundle: `catalog.json` (all sixteen desired-state catalog CRDs; the derived `LiveContract` read model is not included), `backup.json`
 (snapshot names, per-file SHA-256 checksums, restore tests), `SHA256SUMS`, and an optional
 externally produced etcd snapshot. It creates a CSI `VolumeGroupSnapshot`, or one `VolumeSnapshot`
 per PVC with `--mode volume`, then restores each snapshot into a temporary PVC and hashes every
@@ -598,7 +640,7 @@ for installation and the HPA scale verification.
 
 ## ☸️ Cell operator
 
-`match-operator` is the Lease-elected reconciler for a cell. It watches the sixteen control-plane CRDs plus the auxiliary `MarketDataRegistration` CRD, projects the `LiveContract` read model from the catalog and observations, renders
+`match-operator` is the Lease-elected reconciler for a cell. It watches the seventeen control-plane CRDs plus the auxiliary `MarketDataRegistration` CRD, projects the `LiveContract` read model from the catalog and observations, renders
 each shard with the same deterministic renderer as the manager, and reconciles the result:
 
 - **Lease election** — `coordination.k8s.io/v1` Lease, default
@@ -749,12 +791,12 @@ provides search, state filters and paged rows instead of a 150-row table.
 | Method | Path | Description |
 |---|---|---|
 | `GET` | `/` | embedded GUI |
-| `GET` | `/api/v1/health` | catalog counts, validation summary and readiness components: validation, Kubernetes API reachability, all 16 CRD watches, operator Lease holder/heartbeat/last successful reconcile, backup freshness and links (operator metrics, validation, runbook) |
+| `GET` | `/api/v1/health` | catalog counts, validation summary and readiness components: validation, Kubernetes API reachability, all 17 CRD watches, operator Lease holder/heartbeat/last successful reconcile, backup freshness and links (operator metrics, validation, runbook) |
 | `GET` | `/api/v1/ready` | same snapshot as `/api/v1/health`; returns `200` when ready and `503` when a fatal component is degraded (used by the manager readiness probe) |
 | `GET` | `/api/v1/operator/metrics` | proxy to the operator Prometheus endpoint (`match-operator-metrics`/`quickstart-operator-metrics` Service), returning `503` with a typed error when unreachable |
 | `GET` | `/api/v1/logs?pod={pod}&namespace={ns}&container={c}&tail=200` | bounded tail of one pod's logs through the Kubernetes API (CRD-backed manager; GUI process **logs** button) |
 | `GET` | `/api/v1/operations`, `/{id}`, `/{id}/events` | mutation operation resources (state, method/path, requestId, idempotency key, status, result/error) and an SSE stream of operation updates |
-| `GET` | `/api/v1/search?q={text}&limit=10` | grouped global search hits across shards, symbols, market-data, order systems, ledgers, perps, options, terminals and recent audit entries; powers the GUI search palette |
+| `GET` | `/api/v1/search?q={text}&limit=10` | grouped global search hits across shards, symbols, market-data, order systems, spot ledgers, perps, delivery futures, options, terminals and recent audit entries; powers the GUI search palette |
 | — | list query parameters | every list endpoint accepts `q`, `phase`, `state`, `family`, `expiry`, `group`/`groupBy`, `limit`, `offset`, `page`, `pageSize` and returns `items`, `total`, `offset`, `limit`, `hasMore`, `nextOffset`, `groups` |
 | — | mutation headers | every manager API mutation records an operation (`X-Operation-ID` response header); `Idempotency-Key` replays identical requests (`Idempotency-Replayed: true`) and rejects body/path reuse with `409 idempotency_key_conflict`; `If-Match`, `X-Resource-Version` or `?resourceVersion=` reject stale writes with `409 resource_version_conflict`; detail responses include `resourceVersion` |
 | `GET` | `/api/v1/catalog` | full catalog plus validation report and the internal-symbol → display-label map (`symbolLabels`) |
@@ -1346,7 +1388,7 @@ crate on Rust 1.89.
   CSI `VolumeSnapshot`/`VolumeGroupSnapshot` CRDs or snapshot driver, so only the checksummed
   CRD/etcd bundle path is live-validated. Validate the volume path on a snapshot-capable cluster.
   CRD backup/restore and the scheduled CRD drill are tested.
-- The spot, perpetual and options ledgers are rendered as `LedgerService`/`PerpLedgerService`/`OptionLedgerService` (voters, Services, PDB, NetworkPolicy and workers). Remaining: the PostgreSQL projection/failover drill (#38/#39c) and user-range routing (#43e/#46g deferred).
+- The spot, perpetual, delivery-futures and options ledgers are rendered as `LedgerService`/`PerpLedgerService`/`DeliveryLedgerService`/`OptionLedgerService` (voters, Services, PDB, NetworkPolicy and workers). Remaining: the PostgreSQL projection/failover drill (#38/#39c) and user-range routing (#43e/#46g deferred), plus the delivery quarterly listing planner, dry-run target kind and `backup --kind delivery-ledger`.
 - Manager requests carry `X-Request-ID` end to end: accepted or generated at the edge, echoed on every response (including errors), logged with method/path/status/latency, stored on audit rows and error bodies, forwarded to the engine/ledger console proxies, and shown in the GUI audit/error text. Audit rows outside a request use `system`.
 - Audit rows record `actor`, `source` (`manager`/`console`/`system`), `requestId`, `action`,
   `target`, `detail`, `reason`, `operationId`, `approvalId`, `atMs`, and the before/after entity

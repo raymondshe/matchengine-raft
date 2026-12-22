@@ -1,6 +1,7 @@
 //! Options worker integration: expiry phases and the risk-close waterfall.
 
 use std::collections::BTreeMap;
+use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::AtomicU64;
@@ -15,6 +16,8 @@ use matchengine_options_ledger::OptionRaft;
 use matchengine_options_ledger::OptionStateMachine;
 use matchengine_options_ledger::api;
 use matchengine_options_ledger::client::OptionLedgerClient;
+use matchengine_options_ledger::dispatch::EngineTarget;
+use matchengine_options_ledger::dispatch::OptionDispatcher;
 use matchengine_options_ledger::expiry::ExpiryConfig;
 use matchengine_options_ledger::expiry::ExpiryWorker;
 use matchengine_options_ledger::expiry::ExpiryWorkerSet;
@@ -588,6 +591,248 @@ async fn expiry_set_drives_each_configured_contract() {
         result.is_err(),
         "an unconfigured contract is isolated, not fatal"
     );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn expiry_set_discovers_expired_contract_missing_from_worker_config() {
+    let (_dir, _raft, _state_machine, api) = open().await;
+    let mut admin =
+        matchengine_options_ledger::api::pb::ledger_api_client::LedgerApiClient::connect(format!(
+            "http://{}",
+            api.addr
+        ))
+        .await
+        .unwrap();
+    seed_filled_contract(&mut admin).await;
+    // A resting order on contract 1 (configured in the ledger, but not in the
+    // worker set below) must be cancelled/expired by the discovered worker.
+    assert!(matches!(
+        submit(&mut admin, place(30, 7, OrderSide::Buy, 32)).await,
+        OptionOutcome::Intent { .. }
+    ));
+    assert!(
+        submit_ok(
+            &mut admin,
+            OptionCommand::BindOptionOrder {
+                order_id: 30,
+                engine_id: 1,
+                engine_sequence: 3,
+            }
+        )
+        .await
+    );
+
+    let client = OptionLedgerClient::connect_lazy_uri(&api.addr.to_string()).unwrap();
+    let template = ExpiryConfig {
+        contract: 1,
+        open_ts: 0,
+        cutoff_before_last_trade_ms: 5_000,
+        settlement_delay_ms: 0,
+        delist_after_ms: 0,
+        max_positions: 100,
+        min_sources: 1,
+        quorum_bps: 50.0,
+        max_source_age_ms: 5_000,
+        page_limit: 128,
+    };
+    // The rendered config only mentions contract 2; contract 1 is absent like
+    // an expired chain dropped from workers.json after a rotation.
+    let mut set = ExpiryWorkerSet::from_template(
+        client.clone(),
+        vec![2],
+        template,
+        vec![SettlementSource::Static(Fixed::from_units(600))],
+    )
+    .unwrap()
+    .with_discovery();
+    let results = set.tick(NOW + 10_000).await;
+    assert_eq!(set.contracts(), vec![2, 1]);
+    let discovered = results
+        .iter()
+        .find(|(contract, _)| *contract == 1)
+        .expect("discovered contract 1");
+    assert_eq!(discovered.1.as_ref().unwrap().phase, "halting_orders");
+    assert_eq!(
+        client.contract(1).await.unwrap().unwrap().status,
+        matchengine_options_ledger::types::ContractStatus::ExpiryHalt
+    );
+
+    // No dispatcher/engine runs here: the expiry worker force-expires the
+    // stuck working order after the cancel grace and releases its hold/outbox.
+    let forced = set.tick(NOW + 40_000).await;
+    let discovered = forced.iter().find(|(contract, _)| *contract == 1).unwrap();
+    let forced = discovered.1.as_ref().unwrap();
+    assert_eq!(forced.phase, "halting_orders");
+    assert_eq!(forced.open_orders_expired, 1);
+    let order: matchengine_options_ledger::types::OrderView = read(&mut admin, "order:30").await;
+    assert_eq!(
+        order.order.state,
+        matchengine_options_ledger::types::OrderState::Expired
+    );
+    assert!(!order.order.cancel_pending);
+    let account = client.account(7, asset_id("USD")).await.unwrap();
+    assert_eq!(account.held, Fixed::ZERO);
+
+    let settled = set.tick(NOW + 40_000).await;
+    let discovered = settled.iter().find(|(contract, _)| *contract == 1).unwrap();
+    let settled = discovered.1.as_ref().unwrap();
+    assert!(settled.done);
+    assert_eq!(settled.phase, "settled");
+    assert_eq!(
+        client.contract(1).await.unwrap().unwrap().status,
+        matchengine_options_ledger::types::ContractStatus::Settled
+    );
+    let stats = client.read_json("stats").await.unwrap();
+    assert_eq!(stats["pending_outbox"], serde_json::json!(0));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn dispatcher_terminalizes_expired_target_orders_after_target_removal() {
+    let (_dir, _raft, _state_machine, api) = open().await;
+    let mut admin =
+        matchengine_options_ledger::api::pb::ledger_api_client::LedgerApiClient::connect(format!(
+            "http://{}",
+            api.addr
+        ))
+        .await
+        .unwrap();
+    assert!(matches!(
+        submit(
+            &mut admin,
+            OptionCommand::ConfigureContract { spec: spec() }
+        )
+        .await,
+        OptionOutcome::Configured { .. }
+    ));
+    assert!(matches!(
+        submit(
+            &mut admin,
+            OptionCommand::SetRiskPolicy { policy: policy() }
+        )
+        .await,
+        OptionOutcome::RiskPolicy { .. }
+    ));
+    assert!(matches!(
+        submit(
+            &mut admin,
+            OptionCommand::SetRiskCheckpoint {
+                checkpoint: checkpoint()
+            }
+        )
+        .await,
+        OptionOutcome::RiskCheckpoint { .. }
+    ));
+    assert!(matches!(
+        submit(
+            &mut admin,
+            OptionCommand::CreditCollateral {
+                transfer_id: 1,
+                user: 7,
+                asset: asset_id("USD"),
+                amount: Fixed::from_units(100_000),
+            }
+        )
+        .await,
+        OptionOutcome::Applied { .. }
+    ));
+
+    // Order 30 rests at the engine with a pending cancel; order 40 is a
+    // pending submit. Both holds remain reserved.
+    assert!(matches!(
+        submit(&mut admin, place(30, 7, OrderSide::Buy, 32)).await,
+        OptionOutcome::Intent { .. }
+    ));
+    assert!(
+        submit_ok(
+            &mut admin,
+            OptionCommand::BindOptionOrder {
+                order_id: 30,
+                engine_id: 1,
+                engine_sequence: 3,
+            }
+        )
+        .await
+    );
+    assert!(matches!(
+        submit(&mut admin, place(40, 7, OrderSide::Buy, 42)).await,
+        OptionOutcome::Intent { .. }
+    ));
+    assert!(matches!(
+        submit(
+            &mut admin,
+            OptionCommand::CancelOptionIntent { order_id: 30 }
+        )
+        .await,
+        OptionOutcome::Intent { .. }
+    ));
+    // The expiry worker halted the contract after its engine target was gone.
+    assert!(
+        submit_ok(
+            &mut admin,
+            OptionCommand::SetContractStatus {
+                contract: 1,
+                status: matchengine_options_ledger::types::ContractStatus::ExpiryHalt,
+            }
+        )
+        .await
+    );
+    let account = OptionLedgerClient::connect_lazy_uri(&api.addr.to_string())
+        .unwrap()
+        .account(7, asset_id("USD"))
+        .await
+        .unwrap();
+    assert_eq!(account.available, Fixed::from_units(80_000));
+    assert_eq!(account.held, Fixed::from_units(20_000));
+
+    let ledger = OptionLedgerClient::connect_lazy_uri(&api.addr.to_string()).unwrap();
+    let dead_engine = || EngineTarget {
+        http_addr: "127.0.0.1:1".to_string(),
+        engine_id: 1,
+    };
+    let mut dispatcher = OptionDispatcher::new(
+        ledger.clone(),
+        HashMap::from([(1, dead_engine()), (2, dead_engine())]),
+        128,
+        Duration::from_millis(10),
+    )
+    .unwrap()
+    .with_await_pending(Duration::ZERO);
+    // Remove contract 1's target from the dispatcher (its engine cluster is
+    // gone); only target 2 remains configured.
+    dispatcher
+        .set_targets(HashMap::from([(2, dead_engine())]))
+        .unwrap();
+    dispatcher.tick().await;
+
+    let cancelled: matchengine_options_ledger::types::OrderView =
+        read(&mut admin, "order:30").await;
+    assert_eq!(
+        cancelled.order.state,
+        matchengine_options_ledger::types::OrderState::Cancelled
+    );
+    assert!(!cancelled.order.cancel_pending);
+    assert_eq!(
+        cancelled.cancel,
+        Some(matchengine_options_ledger::types::OutboxState::Done)
+    );
+    let rejected: matchengine_options_ledger::types::OrderView = read(&mut admin, "order:40").await;
+    assert_eq!(
+        rejected.order.state,
+        matchengine_options_ledger::types::OrderState::Rejected
+    );
+    assert_eq!(
+        rejected.submit,
+        matchengine_options_ledger::types::OutboxState::Done
+    );
+    let account = ledger.account(7, asset_id("USD")).await.unwrap();
+    assert_eq!(account.available, Fixed::from_units(100_000));
+    assert_eq!(account.held, Fixed::ZERO);
+    let stats = ledger.read_json("stats").await.unwrap();
+    assert_eq!(stats["pending_outbox"], serde_json::json!(0));
+    let dispatch_stats = dispatcher.stats();
+    assert_eq!(dispatch_stats.cancelled, 1);
+    assert_eq!(dispatch_stats.rejected, 1);
+    assert_eq!(dispatch_stats.failures, 0);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

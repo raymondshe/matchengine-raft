@@ -1,16 +1,18 @@
 # 📡 Market-data system
 
 > **Shared service:** the market-data plane for [Spot](../README.md#spot-service),
-> [Perpetual](../README.md#perpetual-service) and [Options](../README.md#options-service). It serves
-> the spot book/trades/history, the public perp `markPrice`/index/funding stream and each discovered
-> option contract's public streams.
+> [Perpetual](../README.md#perpetual-service), [Delivery futures](../README.md#delivery-futures)
+> and [Options](../README.md#options-service). It serves the spot book/trades/history, the public
+> perp and delivery `markPrice`/index streams and each discovered option contract's public streams.
 
 A standalone service that consumes the engine's deterministic market-data feed
 and serves **Binance-style WebSocket streams**. It is a separate process and
 crate; the engine's matching, Raft and storage paths are untouched. Perpetual
-targets add the mark-price stream: the service subscribes to `perp-mark` over
-NATS (HTTP `/v1/mark/{id}` is the fallback) and serves `<symbol>@markPrice` with
-mark/index/funding and source health. Options V1 is implemented: this service carries
+and delivery-futures targets add the mark-price stream: the service subscribes
+to the mark publisher over NATS (HTTP `/v1/mark/{id}` is the fallback) and serves
+`<symbol>@markPrice` with mark/index plus source health; perpetual views carry
+funding while delivery views pin funding/basis fields to zero (V1 mark = index).
+Options V1 is implemented: this service carries
 each option contract's discovered feed and public streams, while the bounded chain/IV/Greeks
 read model lives in `options-pricer`; see the
 [options survey](../docs/options/OPTIONS_SYSTEM_SURVEY.md), the
@@ -586,7 +588,7 @@ restarts.
 | `<symbol>@depth@100ms` / `@1000ms` | conflated `U`..`u` diff depth, absolute levels |
 | `<symbol>@depth5/10/20@100ms` / `@1000ms` | partial book depth (`lastUpdateId`, `bids`, `asks`, plus `s` for raw multi-symbol connections) |
 | `<symbol>@kline_<interval>` | Binance kline: `e`, `E`, `s`, `k.{t,T,s,i,o,c,h,l,v,n,x,q}` |
-| `<symbol>@markPrice` / `@markPrice@1s` | perpetual mark/index/funding: `e` (`markPriceUpdate`), `E`, `s`, `p` (mark), `i` (index), `P` (estimated settle; the index in V1), `r` (funding), `T` (next funding), plus additive `epoch`/`healthy`/`reason`/`sources` |
+| `<symbol>@markPrice` / `@markPrice@1s` | perpetual or delivery mark/index: `e` (`markPriceUpdate`), `E`, `s`, `p` (mark), `i` (index), `P` (estimated settle; the index in V1), `r` (funding; zero for delivery), `T` (next funding; zero for delivery), plus additive `epoch`/`healthy`/`reason`/`sources` |
 | `<underlying>@optionMarkPrice` | one frame per option contract per tick (not conflated; the stream key is the underlying and `s` is the contract): `e`, `E`, `s` (contract symbol), `mp`/`mark`, `last`, `volume`, `i` (underlying index), `iv`, `bidIv`/`askIv`, Greeks, `im`/`mm` (stress margin), `bo`/`ao`/`bq`/`aq` (live BBO), `epoch`, `h` |
 | `<underlying>@optionMarkPrice@batch` | additive batched form of the same tick: `e:"optionMarkPriceBatch"`, `E`, `i` (underlying index), `u`, `epoch`, `h`, `reason`, `marks:[{s, contract, mp/mark, last, volume, iv, bidIv/askIv, Greeks, im/mm, bo/ao/bq/aq}]`; one frame per tick, cached for replay to late subscribers |
 | `!index@arr` | options underlying index array: `[{"e":"indexPriceUpdate","E", "s", "i", "p"}]` |
@@ -613,7 +615,9 @@ streams are sequenced, not latest-value: the terminal profile must not conflate 
 frames into one. A lagging discovery runtime does not drop the frame; it only means the frame has
 no BBO until the runtime catches up. A quiet source republishes the last view with `h:false`; the
 synthetic `<underlying>`/`!index` owners never gate `/ready`. The perpetual `markPrice` stream is the public
-projection of the private `perp-mark` service. The primary path is NATS:
+projection of the private `perp-mark` service; delivery marks come from each cell's
+`delivery-mark` service through the same `markSources` path and publish the same latest-value
+`<symbol>@markPrice` frame. The primary path is NATS:
 `--mark-nats <symbol>:<instrument>:<subject>` (repeatable, with `--nats-url` or
 `--mark-nats-url`), which subscribes to the subject the publisher writes the
 latest `MarkView` to. `--mark-url <symbol>:<instrument>:<base-url>`

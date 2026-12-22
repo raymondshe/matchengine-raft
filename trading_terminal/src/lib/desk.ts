@@ -196,6 +196,15 @@ export function freezePreview(body: PlaceBody): Promise<{
     maker?: unknown;
     taker?: unknown;
     perpetual?: { leverage: number; position: string; notional: string; initial_margin: string; fee: { amount: string; asset: string }; buffer: string };
+    delivery?: {
+      leverage: number;
+      position: string;
+      multiplier: string;
+      notional_base: string;
+      initial_margin: string;
+      fee: { amount: string; asset: string };
+      buffer: string;
+    };
   };
   reason?: string;
 }> {

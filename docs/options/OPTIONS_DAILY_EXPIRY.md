@@ -952,6 +952,13 @@ replicated ledger status (implemented):
   `Settled`/`Delisted`. A declarative re-apply that resets `OptionLedgerService.spec.contracts`
   therefore cannot orphan an unsettled old date's expiry worker; generated objects are deleted
   only by the ledger-gated retirement path.
+- Ledger-side safety net: the dispatcher's target-filtered outbox claim also includes contracts
+  that are halted/settling/settled/delisted or past `last_trade_ts`, and it terminalizes those
+  records without an engine write (`CancelOptionOrder`/`RejectOptionOrder`/`ExpireOptionOrder`)
+  so a removed target cannot strand orders, holds or pending cancels. `options-expiry` also
+  discovers near/past-expiry contracts from the ledger contract catalog when they are missing
+  from its rendered config, reusing the first configured contract's timing and settlement
+  sources.
 
 The operator can reach the options ledger status listener in-cluster; use
 `/console/api/summary` (contract statuses) and `/console/api/lookup?key=settlement:<id>` (immutable

@@ -1712,6 +1712,39 @@ pub struct OrderSystemTarget {
     /// Underlying API code, for example `QQQ`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub options_underlying: Option<String>,
+    /// Delivery-ledger API address for an inverse delivery target.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub delivery_ledger_addr: Option<String>,
+    /// Optional routed delivery-ledger shard list.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub delivery_ledger_shards: Vec<OrderSystemLedgerShard>,
+    /// Replicated delivery contract id served by the target engine.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub delivery_contract: Option<u32>,
+    /// Delivery-ledger engine target id.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub delivery_target: Option<u64>,
+    /// Delivery mark/index service base URL.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub delivery_mark_addr: Option<String>,
+    /// Contract expiry timestamp (Unix ms).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub delivery_expiry_ts: Option<u64>,
+    /// Last-trade timestamp (Unix ms).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub delivery_last_trade_ts: Option<u64>,
+    /// Settlement timestamp (Unix ms).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub delivery_settlement_ts: Option<u64>,
+    /// Quarter classification: currentQuarter or nextQuarter.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub delivery_contract_type: Option<String>,
+    /// Display alias, for example `BTCUSD_QUARTER`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub delivery_display_alias: Option<String>,
+    /// USD multiplier per contract.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub delivery_multiplier: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
@@ -1721,6 +1754,7 @@ pub enum OrderSystemProduct {
     Spot,
     Perpetual,
     Options,
+    Delivery,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -2667,6 +2701,549 @@ fn default_perp_worker_page_limit() -> u32 {
 }
 
 // ---------------------------------------------------------------------------
+// Delivery ledger service (inverse COIN-M quarterly futures)
+// ---------------------------------------------------------------------------
+
+/// A Raft-replicated delivery-futures ledger cell storing collateral,
+/// positions, margin, insurance and settlement for a coin-margined contract
+/// family (current + next quarter).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DeliveryLedgerService {
+    pub name: String,
+    #[serde(default)]
+    pub namespace: String,
+    pub spec: DeliveryLedgerServiceSpec,
+    #[serde(default)]
+    pub status: DeliveryLedgerServiceStatus,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DeliveryLedgerServiceSpec {
+    pub cell: String,
+    pub image: String,
+    /// Optional external host for the delivery ledger's read-only console.
+    #[serde(default)]
+    pub console_host: String,
+    #[serde(default)]
+    pub release: DeliveryLedgerRelease,
+    /// Voter count: 1 for the lab default, odd numbers up to 9 for HA.
+    #[serde(default = "default_delivery_ledger_replicas")]
+    pub replicas: u16,
+    #[serde(default = "default_delivery_ledger_storage")]
+    pub storage: StorageSpec,
+    #[serde(default = "default_delivery_ledger_api_port")]
+    pub api_port: u16,
+    #[serde(default = "default_delivery_ledger_instance_prefix")]
+    pub instance_prefix: String,
+    /// `LedgerService` name holding the spot escrow account.
+    pub spot_ledger: String,
+    /// Reserved spot user that holds the delivery escrow balance.
+    #[serde(
+        default = "default_escrow_user",
+        serialize_with = "serialize_u64_string",
+        deserialize_with = "deserialize_u64_flexible"
+    )]
+    pub escrow_user: u64,
+    /// Collateral/fee/settlement coin (the contracts' base asset, e.g. BTC).
+    #[serde(default)]
+    pub asset: String,
+    /// Optional NATS subject prefix for mark/index fan-out.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub mark_nats_subject_prefix: String,
+    #[serde(default = "default_true")]
+    pub wal_sync: bool,
+    #[serde(default = "default_perp_snapshot_logs")]
+    pub snapshot_logs: u64,
+    #[serde(default = "default_perp_snapshot_interval_ms")]
+    pub snapshot_interval_ms: u64,
+    #[serde(default = "default_perp_max_snapshot_bytes")]
+    pub max_snapshot_bytes: u64,
+    /// Per-cell read admission and weighted query budget (same knobs as perp).
+    #[serde(default)]
+    pub read_budget: DeliveryReadBudget,
+    /// Delivery contracts served by this cell.
+    #[serde(default)]
+    pub contracts: Vec<DeliveryContractSpec>,
+    /// User-ID ranges owned by this shard. Empty keeps single-shard behavior.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub user_ranges: Vec<UserRangeSpec>,
+    /// Spot-ledger shards the collateral bridge routes through. Empty keeps
+    /// the legacy single `spotLedger` address.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub spot_routes: Vec<SpotLedgerRoute>,
+    #[serde(default)]
+    pub workers: DeliveryLedgerWorkers,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resources: Option<Resources>,
+    #[serde(default)]
+    pub paused: bool,
+}
+
+impl DeliveryLedgerServiceSpec {
+    pub fn mark_nats_prefix(&self, cell: &str, service: &str) -> String {
+        let configured = self.mark_nats_subject_prefix.trim().trim_end_matches('.');
+        if !configured.is_empty() {
+            return configured.to_string();
+        }
+        format!("md.{}.{}", dns_label(cell), dns_label(service))
+    }
+}
+
+/// Per-cell read budget shared with the perp ledger knobs.
+pub type DeliveryReadBudget = PerpReadBudget;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DeliveryLedgerRelease {
+    pub wire_version: u16,
+    pub snapshot_version: u16,
+}
+
+impl Default for DeliveryLedgerRelease {
+    fn default() -> Self {
+        Self {
+            wire_version: 1,
+            snapshot_version: 1,
+        }
+    }
+}
+
+impl DeliveryLedgerRelease {
+    pub fn can_roll_to(&self, target: &Self) -> bool {
+        self.wire_version == target.wire_version && self.snapshot_version == target.snapshot_version
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub enum DeliveryContractType {
+    #[default]
+    #[serde(
+        alias = "CurrentQuarter",
+        alias = "current_quarter",
+        alias = "currentquarter"
+    )]
+    CurrentQuarter,
+    #[serde(alias = "NextQuarter", alias = "next_quarter", alias = "nextquarter")]
+    NextQuarter,
+}
+
+/// Contract lifecycle status. Accepts PascalCase, lowercase and snake_case
+/// spellings from CRs/manifests while serializing PascalCase for the ledger
+/// bootstrap file (`Trading`, `CloseOnly`, ...).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Default)]
+#[serde(rename_all = "PascalCase")]
+pub enum DeliveryContractStatus {
+    Listed,
+    #[default]
+    Trading,
+    CloseOnly,
+    ExpiryHalt,
+    Settling,
+    Settled,
+    Delisted,
+}
+
+impl DeliveryContractStatus {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Listed => "Listed",
+            Self::Trading => "Trading",
+            Self::CloseOnly => "CloseOnly",
+            Self::ExpiryHalt => "ExpiryHalt",
+            Self::Settling => "Settling",
+            Self::Settled => "Settled",
+            Self::Delisted => "Delisted",
+        }
+    }
+
+    pub fn parse(value: &str) -> Option<Self> {
+        let normalized: String = value
+            .trim()
+            .chars()
+            .filter(|ch| !matches!(ch, '_' | '-' | ' '))
+            .flat_map(char::to_lowercase)
+            .collect();
+        match normalized.as_str() {
+            "listed" => Some(Self::Listed),
+            "trading" => Some(Self::Trading),
+            "closeonly" => Some(Self::CloseOnly),
+            "expiryhalt" | "expired" => Some(Self::ExpiryHalt),
+            "settling" => Some(Self::Settling),
+            "settled" => Some(Self::Settled),
+            "delisted" => Some(Self::Delisted),
+            _ => None,
+        }
+    }
+}
+
+impl<'de> serde::Deserialize<'de> for DeliveryContractStatus {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        let value = String::deserialize(deserializer)?;
+        Self::parse(&value)
+            .ok_or_else(|| de::Error::custom(format!("unknown delivery contract status {value:?}")))
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DeliveryMarginTierSpec {
+    #[serde(default = "default_delivery_tier_notional")]
+    pub max_notional_base: String,
+    #[serde(default = "default_delivery_max_leverage")]
+    pub max_leverage: u32,
+    #[serde(default = "default_delivery_maintenance_margin")]
+    pub maintenance_margin_rate: String,
+    #[serde(default = "default_zero_decimal")]
+    pub maintenance_amount_base: String,
+}
+
+impl Default for DeliveryMarginTierSpec {
+    fn default() -> Self {
+        Self {
+            max_notional_base: default_delivery_tier_notional(),
+            max_leverage: default_delivery_max_leverage(),
+            maintenance_margin_rate: default_delivery_maintenance_margin(),
+            maintenance_amount_base: default_zero_decimal(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DeliveryMarkConfig {
+    /// Fetch live index prices when true. Live fetch failures publish an
+    /// unhealthy mark and never fall back to `mockIndex`.
+    #[serde(default = "default_true")]
+    pub live: bool,
+    /// Deterministic offline index price consumed by `delivery-mark` only when
+    /// `live` is false.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mock_index: Option<String>,
+}
+
+impl Default for DeliveryMarkConfig {
+    fn default() -> Self {
+        Self {
+            live: true,
+            mock_index: None,
+        }
+    }
+}
+
+/// One inverse delivery contract served by a `DeliveryLedgerService`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DeliveryContractSpec {
+    /// `TradingSymbol` name for the matching engine.
+    pub symbol: String,
+    /// Stable delivery-ledger target id shared by dispatcher, ingestor and BFF.
+    #[serde(default = "default_perp_market_target")]
+    pub target: u64,
+    /// Replicated delivery contract id.
+    #[serde(default = "default_perp_market_instrument")]
+    pub contract: u32,
+    /// Optional engine node id recorded on binds. Defaults to `target`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub engine_id: Option<u64>,
+    #[serde(default)]
+    pub contract_type: DeliveryContractType,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub display_alias: Option<String>,
+    #[serde(default = "default_delivery_multiplier")]
+    pub multiplier: String,
+    #[serde(default = "default_delivery_price_tick")]
+    pub price_tick: String,
+    #[serde(default = "default_one")]
+    pub qty_step: String,
+    #[serde(default = "default_one")]
+    pub min_order: String,
+    #[serde(default = "default_delivery_max_order")]
+    pub max_order: String,
+    #[serde(default = "default_perp_max_position")]
+    pub max_position: String,
+    #[serde(default = "default_delivery_max_leverage")]
+    pub max_leverage: u32,
+    #[serde(default = "default_delivery_maker_fee")]
+    pub maker_fee: String,
+    #[serde(default = "default_delivery_taker_fee")]
+    pub taker_fee: String,
+    /// Defaults to `taker_fee` when absent/empty.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub settlement_fee: Option<String>,
+    #[serde(default = "default_delivery_liquidation_fee")]
+    pub liquidation_fee: String,
+    #[serde(default = "default_delivery_maintenance_margin")]
+    pub maintenance_margin: String,
+    #[serde(default = "default_zero_decimal")]
+    pub maintenance_amount: String,
+    #[serde(default)]
+    pub margin_tiers: Vec<DeliveryMarginTierSpec>,
+    #[serde(default = "default_perp_price_band_bps")]
+    pub price_band_bps: u32,
+    #[serde(default = "default_perp_insurance_pool")]
+    pub insurance_pool: u32,
+    pub expiry_ts: u64,
+    /// Defaults to `expiry_ts` when zero.
+    #[serde(default)]
+    pub last_trade_ts: u64,
+    /// Defaults to `expiry_ts + 5000` when zero.
+    #[serde(default)]
+    pub settlement_ts: u64,
+    #[serde(default = "default_delivery_cutoff_before_expiry_ms")]
+    pub cutoff_before_expiry_ms: u64,
+    #[serde(default = "default_delivery_settlement_window_ms")]
+    pub settlement_window_ms: u64,
+    #[serde(default = "default_delivery_min_settlement_samples")]
+    pub min_settlement_samples: u32,
+    #[serde(default)]
+    pub settlement_sources: Vec<String>,
+    #[serde(default)]
+    pub delist_after_ms: u64,
+    #[serde(default)]
+    pub status: DeliveryContractStatus,
+    #[serde(default = "default_perp_max_mark_age_ms")]
+    pub max_mark_age_ms: u64,
+    #[serde(default = "default_perp_max_mark_deviation_bps")]
+    pub max_mark_deviation_bps: u32,
+    #[serde(default)]
+    pub mark: DeliveryMarkConfig,
+}
+
+impl DeliveryContractSpec {
+    pub fn engine_id(&self) -> u64 {
+        self.engine_id.unwrap_or(self.target)
+    }
+
+    pub fn effective_last_trade_ts(&self) -> u64 {
+        if self.last_trade_ts == 0 {
+            self.expiry_ts
+        } else {
+            self.last_trade_ts
+        }
+    }
+
+    pub fn effective_settlement_ts(&self) -> u64 {
+        if self.settlement_ts == 0 {
+            self.expiry_ts.saturating_add(5_000)
+        } else {
+            self.settlement_ts
+        }
+    }
+
+    pub fn effective_settlement_fee(&self) -> String {
+        self.settlement_fee
+            .clone()
+            .filter(|value| !value.trim().is_empty())
+            .unwrap_or_else(|| self.taker_fee.clone())
+    }
+
+    /// Resolved margin tiers: an explicit list or the single default tier
+    /// derived from `maxLeverage`/`maintenanceMargin`/`maintenanceAmount`.
+    pub fn effective_margin_tiers(&self) -> Vec<DeliveryMarginTierSpec> {
+        if self.margin_tiers.is_empty() {
+            vec![DeliveryMarginTierSpec {
+                max_notional_base: default_delivery_tier_notional(),
+                max_leverage: self.max_leverage,
+                maintenance_margin_rate: self.maintenance_margin.clone(),
+                maintenance_amount_base: self.maintenance_amount.clone(),
+            }]
+        } else {
+            self.margin_tiers.clone()
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DeliveryLedgerWorkers {
+    #[serde(default = "default_true")]
+    pub dispatcher: bool,
+    #[serde(default = "default_true")]
+    pub ingestor: bool,
+    #[serde(default = "default_true")]
+    pub bridge: bool,
+    #[serde(default = "default_true")]
+    pub mark: bool,
+    #[serde(default = "default_true")]
+    pub expiry: bool,
+    #[serde(default = "default_true")]
+    pub liquidator: bool,
+    #[serde(default = "default_delivery_worker_poll_ms")]
+    pub poll_ms: u64,
+    #[serde(default = "default_delivery_page_limit")]
+    pub page_limit: u32,
+    #[serde(default = "default_delivery_expiry_interval_ms")]
+    pub expiry_interval_ms: u64,
+    #[serde(default = "default_option_expiry_max_positions")]
+    pub expiry_max_positions: u32,
+    #[serde(default = "default_delivery_liquidator_interval_ms")]
+    pub liquidator_interval_ms: u64,
+    #[serde(default = "default_delivery_max_decisions")]
+    pub max_decisions: u32,
+    #[serde(default = "default_delivery_mark_interval_ms")]
+    pub mark_interval_ms: u64,
+    #[serde(default = "default_delivery_mark_checkpoint_ms")]
+    pub mark_checkpoint_ms: u64,
+    #[serde(default = "default_delivery_reconcile_ms")]
+    pub reconcile_ms: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub supervisor_resources: Option<Resources>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resources: Option<Resources>,
+}
+
+impl Default for DeliveryLedgerWorkers {
+    fn default() -> Self {
+        Self {
+            dispatcher: true,
+            ingestor: true,
+            bridge: true,
+            mark: true,
+            expiry: true,
+            liquidator: true,
+            poll_ms: default_delivery_worker_poll_ms(),
+            page_limit: default_delivery_page_limit(),
+            expiry_interval_ms: default_delivery_expiry_interval_ms(),
+            expiry_max_positions: default_option_expiry_max_positions(),
+            liquidator_interval_ms: default_delivery_liquidator_interval_ms(),
+            max_decisions: default_delivery_max_decisions(),
+            mark_interval_ms: default_delivery_mark_interval_ms(),
+            mark_checkpoint_ms: default_delivery_mark_checkpoint_ms(),
+            reconcile_ms: default_delivery_reconcile_ms(),
+            supervisor_resources: None,
+            resources: None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct DeliveryLedgerServiceStatus {
+    #[serde(default)]
+    pub phase: Phase,
+    #[serde(default)]
+    pub conditions: Vec<Condition>,
+    #[serde(default)]
+    pub replicas: u16,
+    #[serde(default)]
+    pub ready_replicas: u16,
+    #[serde(default)]
+    pub contracts: u32,
+    #[serde(default)]
+    pub message: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub previous_image: Option<String>,
+}
+
+fn default_delivery_ledger_replicas() -> u16 {
+    1
+}
+
+fn default_delivery_ledger_storage() -> StorageSpec {
+    StorageSpec {
+        class_name: "local-path".to_string(),
+        size: "1Gi".to_string(),
+    }
+}
+
+fn default_delivery_ledger_api_port() -> u16 {
+    7500
+}
+
+fn default_delivery_ledger_instance_prefix() -> String {
+    "delivery".to_string()
+}
+
+fn default_delivery_multiplier() -> String {
+    "100".to_string()
+}
+
+fn default_delivery_price_tick() -> String {
+    "0.1".to_string()
+}
+
+fn default_delivery_max_order() -> String {
+    "1000000".to_string()
+}
+
+fn default_delivery_max_leverage() -> u32 {
+    20
+}
+
+fn default_delivery_maker_fee() -> String {
+    "0.0002".to_string()
+}
+
+fn default_delivery_taker_fee() -> String {
+    "0.0005".to_string()
+}
+
+fn default_delivery_liquidation_fee() -> String {
+    "0.01".to_string()
+}
+
+fn default_delivery_maintenance_margin() -> String {
+    "0.01".to_string()
+}
+
+fn default_delivery_tier_notional() -> String {
+    "1000000".to_string()
+}
+
+fn default_delivery_cutoff_before_expiry_ms() -> u64 {
+    600_000
+}
+
+fn default_delivery_settlement_window_ms() -> u64 {
+    1_800_000
+}
+
+fn default_delivery_min_settlement_samples() -> u32 {
+    1_800
+}
+
+fn default_delivery_worker_poll_ms() -> u64 {
+    100
+}
+
+fn default_delivery_page_limit() -> u32 {
+    128
+}
+
+fn default_delivery_expiry_interval_ms() -> u64 {
+    5_000
+}
+
+fn default_delivery_liquidator_interval_ms() -> u64 {
+    2_000
+}
+
+fn default_delivery_mark_interval_ms() -> u64 {
+    1_000
+}
+
+fn default_delivery_mark_checkpoint_ms() -> u64 {
+    2_000
+}
+
+fn default_delivery_reconcile_ms() -> u64 {
+    10_000
+}
+
+fn default_delivery_max_decisions() -> u32 {
+    32
+}
+
+/// WebSocket/HTTP port exposed by the per-cell delivery mark worker.
+pub const DELIVERY_MARK_PORT: u16 = 7505;
+
+// ---------------------------------------------------------------------------
 // Trading terminal
 // ---------------------------------------------------------------------------
 
@@ -3278,6 +3855,17 @@ pub fn option_display_symbol(
         option_yymmdd(expiry_ts),
         option_strike_text(strike),
         option_right_code(right)
+    )
+}
+
+/// Canonical public delivery label: `BTC-USD-261225`, using the contract's
+/// expiry date in UTC while the CR/engine symbol stays lowercase.
+pub fn delivery_display_symbol(base: &str, quote: &str, expiry_ts: u64) -> String {
+    format!(
+        "{}-{}-{}",
+        base.trim().to_ascii_uppercase(),
+        quote.trim().to_ascii_uppercase(),
+        option_yymmdd(expiry_ts)
     )
 }
 
@@ -4816,6 +5404,18 @@ mod tests {
     }
 
     #[test]
+    fn delivery_display_symbol_uses_the_expiry_date_suffix() {
+        assert_eq!(
+            "BTC-USD-261225",
+            delivery_display_symbol("btc", "usd", 1_798_185_600_000)
+        );
+        assert_eq!(
+            "ETH-USD-270326",
+            delivery_display_symbol("ETH", "USD", 1_806_048_000_000)
+        );
+    }
+
+    #[test]
     fn options_contract_alerts_cover_close_only_and_unsettled() {
         let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("deploy/prometheus/prometheus.yaml");
@@ -4873,5 +5473,117 @@ mod tests {
         assert_eq!(port_name("http", 0), "http-0");
         assert_eq!(port_name("raft", 19), "raft-19");
         assert!(port_name("very-long-prefix", 3).len() <= 15);
+    }
+
+    #[test]
+    fn delivery_models_use_lab_defaults_and_accept_status_spellings() {
+        let contract: DeliveryContractSpec = serde_json::from_value(serde_json::json!({
+            "symbol": "btcusd-261225",
+            "expiryTs": 1798185600000_u64
+        }))
+        .unwrap();
+        assert_eq!(contract.target, 1);
+        assert_eq!(contract.contract, 1);
+        assert_eq!(contract.contract_type, DeliveryContractType::CurrentQuarter);
+        assert_eq!(contract.multiplier, "100");
+        assert_eq!(contract.price_tick, "0.1");
+        assert_eq!(contract.qty_step, "1");
+        assert_eq!(contract.min_order, "1");
+        assert_eq!(contract.max_order, "1000000");
+        assert_eq!(contract.max_position, "1000000");
+        assert_eq!(contract.max_leverage, 20);
+        assert_eq!(contract.maker_fee, "0.0002");
+        assert_eq!(contract.taker_fee, "0.0005");
+        assert_eq!(contract.effective_settlement_fee(), "0.0005");
+        assert_eq!(contract.liquidation_fee, "0.01");
+        assert_eq!(contract.maintenance_margin, "0.01");
+        assert_eq!(contract.maintenance_amount, "0");
+        assert_eq!(contract.price_band_bps, 500);
+        assert_eq!(contract.insurance_pool, 1);
+        assert_eq!(contract.effective_last_trade_ts(), 1798185600000);
+        assert_eq!(contract.effective_settlement_ts(), 1798185605000);
+        assert_eq!(contract.cutoff_before_expiry_ms, 600000);
+        assert_eq!(contract.settlement_window_ms, 1800000);
+        assert_eq!(contract.min_settlement_samples, 1800);
+        assert_eq!(contract.status, DeliveryContractStatus::Trading);
+        assert_eq!(contract.max_mark_age_ms, 5000);
+        assert_eq!(contract.max_mark_deviation_bps, 500);
+        assert!(contract.mark.live);
+        assert_eq!(contract.mark.mock_index, None);
+        let tiers = contract.effective_margin_tiers();
+        assert_eq!(tiers.len(), 1);
+        assert_eq!(tiers[0].max_notional_base, "1000000");
+        assert_eq!(tiers[0].max_leverage, 20);
+        assert_eq!(tiers[0].maintenance_margin_rate, "0.01");
+
+        for spelling in ["Trading", "trading", "TRADING"] {
+            let status: DeliveryContractStatus =
+                serde_json::from_value(serde_json::json!(spelling)).unwrap();
+            assert_eq!(status, DeliveryContractStatus::Trading);
+        }
+        let status: DeliveryContractStatus =
+            serde_json::from_value(serde_json::json!("close_only")).unwrap();
+        assert_eq!(status, DeliveryContractStatus::CloseOnly);
+        assert_eq!(
+            serde_json::to_value(DeliveryContractStatus::ExpiryHalt).unwrap(),
+            serde_json::json!("ExpiryHalt")
+        );
+        let contract_type: DeliveryContractType =
+            serde_json::from_value(serde_json::json!("CurrentQuarter")).unwrap();
+        assert_eq!(contract_type, DeliveryContractType::CurrentQuarter);
+
+        let service: DeliveryLedgerService = serde_json::from_value(serde_json::json!({
+            "name": "delivery-btc",
+            "spec": {
+                "cell": "eu-1",
+                "image": "matchengine-delivery-ledger:test",
+                "spotLedger": "ledger-ha",
+                "asset": "BTC",
+                "escrowUser": "18446744073709551615"
+            }
+        }))
+        .unwrap();
+        assert_eq!(service.spec.release.wire_version, 1);
+        assert_eq!(service.spec.release.snapshot_version, 1);
+        assert_eq!(service.spec.replicas, 1);
+        assert_eq!(service.spec.storage.class_name, "local-path");
+        assert_eq!(service.spec.storage.size, "1Gi");
+        assert_eq!(service.spec.api_port, 7500);
+        assert_eq!(service.spec.instance_prefix, "delivery");
+        assert_eq!(service.spec.escrow_user, u64::MAX);
+        assert!(service.spec.wal_sync);
+        assert_eq!(service.spec.snapshot_logs, 100_000);
+        assert_eq!(service.spec.snapshot_interval_ms, 1_800_000);
+        assert_eq!(service.spec.max_snapshot_bytes, 268_435_456);
+        assert_eq!(service.spec.read_budget.max_inflight_reads, 256);
+        assert_eq!(service.spec.read_budget.max_inflight_read_units, 4096);
+        assert_eq!(service.spec.read_budget.read_units_per_sec, 100_000);
+        assert!(!service.spec.paused);
+        let workers = &service.spec.workers;
+        assert!(
+            workers.dispatcher
+                && workers.ingestor
+                && workers.bridge
+                && workers.mark
+                && workers.expiry
+                && workers.liquidator
+        );
+        assert_eq!(workers.poll_ms, 100);
+        assert_eq!(workers.page_limit, 128);
+        assert_eq!(workers.expiry_interval_ms, 5_000);
+        assert_eq!(workers.expiry_max_positions, 1_000);
+        assert_eq!(workers.liquidator_interval_ms, 2_000);
+        assert_eq!(workers.max_decisions, 32);
+        assert_eq!(workers.mark_interval_ms, 1_000);
+        assert_eq!(workers.mark_checkpoint_ms, 2_000);
+        assert_eq!(workers.reconcile_ms, 10_000);
+        let encoded = serde_json::to_value(&service.spec).unwrap();
+        assert_eq!(encoded["escrowUser"], "18446744073709551615");
+        assert!(
+            service
+                .spec
+                .release
+                .can_roll_to(&DeliveryLedgerRelease::default())
+        );
     }
 }

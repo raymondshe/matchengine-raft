@@ -5,10 +5,15 @@ import { test } from "node:test";
 
 import {
   catalogFromExchangeInfo,
+  deliveryPair,
+  deliverySymbolFromTarget,
+  infoFromTargets,
+  mergeDeliveryTargets,
   optionsTarget,
   perpTarget,
   spotTarget,
 } from "../src/lib/catalog";
+import type { DeskTarget } from "../src/lib/types";
 
 test("spot and perp symbols use the BFF target id and feed name", () => {
   assert.deepEqual(spotTarget({ symbol: "GBPUSD", targetId: "gbpusd", label: "GBP/USD" }), {
@@ -189,4 +194,91 @@ test("exchangeInfo symbol metadata becomes the feed catalog without /md/info", (
   assert.equal(info?.price_decimals, 5);
   assert.equal(info?.price_tick, "0.00001");
   assert.equal(catalog?.info.streams.length, 0);
+});
+
+test("delivery targets map inverse contract terms into the feed catalog", () => {
+  const target: DeskTarget = {
+    id: "btcusd-quarter",
+    label: "BTC/USD Delivery",
+    product: "delivery",
+    market_data_symbol: "btcusd-quarter",
+    phase: "trading",
+    tradingStatus: "TRADING",
+    price_decimals: 2,
+    price_tick: "0.01",
+    quantity_decimals: 0,
+    quantity_step: "1",
+    quote_decimals: 2,
+    delivery_ledger: true,
+    delivery_contract: 11,
+    delivery_target: 3,
+    delivery_expiry_ts: 1798156800000,
+    delivery_last_trade_ts: 1798153200000,
+    delivery_settlement_ts: 1798156860000,
+    delivery_contract_type: "CURRENT_QUARTER",
+    delivery_display_alias: "BTCUSD_QUARTER",
+    delivery_multiplier: "100",
+  };
+  assert.deepEqual(deliveryPair(target), { base: "BTC", quote: "USD" });
+  const info = deliverySymbolFromTarget(target);
+  assert.equal(info.symbol, "btcusd-quarter");
+  assert.equal(info.targetId, "btcusd-quarter");
+  assert.equal(info.product, "delivery");
+  assert.equal(info.apiSymbol, "BTCUSD_QUARTER");
+  assert.equal(info.contractId, 11);
+  assert.equal(info.base_asset, "BTC");
+  assert.equal(info.quote_asset, "USD");
+  assert.equal(info.priceTick, "0.01");
+  assert.equal(info.quantityStep, "1");
+  assert.equal(info.expiryDate, 1798156800000);
+  assert.equal(info.lastTradeTs, 1798153200000);
+  assert.equal(info.settlementTs, 1798156860000);
+  assert.equal(info.multiplier, "100");
+  assert.equal(info.contractType, "CURRENT_QUARTER");
+  assert.equal(info.displayAlias, "BTCUSD_QUARTER");
+  assert.equal(info.tradingStatus, "TRADING");
+});
+
+test("delivery pair falls back to the first id/alias token", () => {
+  assert.deepEqual(
+    deliveryPair({ id: "ethusd-next", label: undefined, delivery_display_alias: "ETHUSD_QUARTER" }),
+    { base: "ETH", quote: "USD" },
+  );
+  assert.deepEqual(
+    deliveryPair({ id: "btc-usd-q", label: "BTC/USD", delivery_display_alias: null }),
+    { base: "BTC", quote: "USD" },
+  );
+});
+
+test("the merged catalog appends delivery targets/symbols from backends", () => {
+  const base = catalogFromExchangeInfo(
+    [{ symbol: "GBPUSD", targetId: "gbpusd", label: "GBP/USD" }],
+    [{ symbol: "BTCUSDT-PERP", targetId: "btcusdt-perp" }],
+    [],
+  );
+  assert.ok(base);
+  const delivery: DeskTarget = {
+    id: "ethusd-delivery",
+    label: "ETH/USD Delivery",
+    product: "delivery",
+    phase: "trading",
+    delivery_contract: 7,
+    delivery_expiry_ts: 1798156800000,
+    delivery_multiplier: "10",
+  };
+  const merged = mergeDeliveryTargets(base, [
+    { id: "gbpusd", product: "spot" },
+    delivery,
+  ]);
+  assert.deepEqual(
+    merged.targets.map((target) => target.id),
+    ["gbpusd", "btcusdt-perp", "ethusd-delivery"],
+  );
+  assert.equal(merged.info.symbols.some((entry) => entry.symbol === "ethusd-delivery"), true);
+  assert.equal(merged.info.symbols.some((entry) => entry.symbol === "gbpusd"), true);
+  // Fallback catalog alone still maps delivery terms.
+  const fallback = infoFromTargets([delivery]).symbols[0];
+  assert.equal(fallback.base_asset, "ETH");
+  assert.equal(fallback.quote_asset, "USD");
+  assert.equal(fallback.expiryDate, 1798156800000);
 });

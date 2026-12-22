@@ -233,6 +233,7 @@ fn catalog_entities(catalog: &Catalog) -> BTreeMap<String, Value> {
     collect_map!("orderSystems", order_systems);
     collect_map!("ledgerServices", ledger_services);
     collect_map!("perpLedgerServices", perp_ledger_services);
+    collect_map!("deliveryLedgerServices", delivery_ledger_services);
     collect_map!("optionUnderlyings", option_underlyings);
     collect_map!("optionExpiries", option_expiries);
     collect_map!("optionSeries", option_series);

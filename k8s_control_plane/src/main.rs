@@ -76,7 +76,7 @@ enum Command {
         #[arg(long, env = "CONTROL_PLANE_AUDIT_LOG")]
         audit_log: Option<PathBuf>,
     },
-    /// Print the sixteen control-plane CustomResourceDefinitions as YAML.
+    /// Print the seventeen control-plane CustomResourceDefinitions as YAML.
     Crds {
         /// Write here instead of stdout.
         #[arg(long)]
@@ -537,6 +537,7 @@ async fn main() -> Result<()> {
                 + manifest.counts.trading_terminals
                 + manifest.counts.ledger_services
                 + manifest.counts.perp_ledger_services
+                + manifest.counts.delivery_ledger_services
                 + manifest.counts.option_ledger_services
                 + manifest.counts.option_underlyings
                 + manifest.counts.option_expiries

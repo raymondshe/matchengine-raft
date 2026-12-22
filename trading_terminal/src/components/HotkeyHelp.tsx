@@ -2,7 +2,7 @@
 
 export const HOTKEYS: Array<{ keys: string; action: string }> = [
   { keys: "?", action: "Open or close this shortcut sheet" },
-  { keys: "Alt + 1 / 2 / 3 / 4", action: "Switch to Spots / Perpetuals / Options / Wallet" },
+  { keys: "Alt + 1 / 2 / 3 / 4 / 5", action: "Switch to Spots / Perpetuals / Delivery / Options / Wallet" },
   { keys: "Alt + B", action: "Select Buy on the active ticket" },
   { keys: "Alt + S", action: "Select Sell on the active ticket" },
   { keys: "Enter", action: "Submit the ticket (opens the confirmation summary)" },

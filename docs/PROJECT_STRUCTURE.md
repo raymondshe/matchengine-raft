@@ -1,7 +1,7 @@
 # Project Structure
 
-The repository is a set of eight sibling projects plus the lightweight `shared/`
-library workspace. Seven service crates each have their own `Cargo.toml`, lockfile and README;
+The repository is a set of nine sibling projects plus the lightweight `shared/`
+library workspace. Eight service crates each have their own `Cargo.toml`, lockfile and README;
 `shared/` is a two-crate Cargo workspace (`matchengine-service` and
 `matchengine-ledger-kit`) with its own `Cargo.lock`; `trading_terminal/` is a standalone React/TS
 frontend with its own Vite build and no Rust dependency. Repository-wide docs, scripts and
@@ -53,6 +53,12 @@ Dockerfiles stay at the root.
 │   ├── proto/                    # perp ledger gRPC service
 │   ├── benches/
 │   └── docker/
+├── delivery_ledger/              # inverse delivery-futures ledger + workers (wire v1/snapshot v1)
+│   ├── Cargo.toml
+│   ├── src/
+│   │   └── bin/                  # delivery ledger/cli/dispatcher/ingestor/bridge/mark/expiry/liquidator/supervisor
+│   ├── proto/
+│   └── README.md
 ├── options_ledger/               # options ledger + off-ledger pricer/risk service
 │   ├── Cargo.toml
 │   ├── src/
@@ -65,15 +71,18 @@ Dockerfiles stay at the root.
 │   ├── src/bin/options-risk.rs    # margin-call/risk-close worker
 │   ├── proto/                    # options ledger gRPC service
 │   └── docker/
-├── order_system/                 # standalone order desk BFF (spot/perp/options)
+├── order_system/                 # standalone order desk BFF (spot/perp/options/delivery)
 │   ├── Cargo.toml
 │   ├── src/
+│   │   ├── delivery_flow.rs      # inverse delivery holds/margin/mark gate/contract status
+│   │   ├── delivery_api.rs       # native /delivery/v1 reads
 │   │   ├── options_flow.rs       # options ledger/pricer client, premium/IM intents
 │   │   ├── options_api.rs        # native /options/v1 reads/mutations
 │   │   └── eapi.rs               # signed Binance-compatible /eapi/v1 REST
 │   └── web/
-├── trading_terminal/             # React/TS spot + perp + options terminal (own Vite build)
+├── trading_terminal/             # React/TS spot + perp + delivery + options terminal (own Vite build)
 │   ├── src/
+│   │   ├── components/            # shared desk + DeliveryInfoBar contract strip
 │   │   ├── components/options/   # chain page, ticket, payoff, bottom tabs
 │   │   ├── lib/options.ts        # native /options/v1 BFF client
 │   │   └── hooks/useOption*.ts   # chain/account/orders/portfolio/mark polls
@@ -82,6 +91,7 @@ Dockerfiles stay at the root.
 ├── docs/                         # common design, API, runbook and performance notes
 │   ├── spot/                     # spot-specific fee, ledger and pipeline docs
 │   ├── perp/                     # perpetual design, MVP, scale, mark and liquidation docs
+│   ├── delivery/                 # delivery-futures design, survey, reuse map and status
 │   └── options/                  # options ledger pointer, survey, API/architecture design and diagrams
 ├── scripts/                      # cluster, lab and demo orchestration
 ├── .github/workflows/            # CI, fuzz and benchmark workflows

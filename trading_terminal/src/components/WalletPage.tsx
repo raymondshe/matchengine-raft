@@ -51,20 +51,23 @@ interface Props {
   userId: number;
   activeTarget?: string | null;
   activeAssets?: DeskAssets | null;
+  activeState?: DeskState | null;
 }
 
 type DirectionFilter = "all" | "deposit" | "withdraw";
 
-const ACCOUNTS: DeskTransferAccount[] = ["spot", "perp", "options"];
+const ACCOUNTS: DeskTransferAccount[] = ["spot", "perp", "delivery", "options"];
 
 function accountShort(account: DeskTransferAccount): string {
   if (account === "perp") return "Perp";
+  if (account === "delivery") return "Delivery";
   if (account === "options") return "Options";
   return "Spot";
 }
 
 function accountTitle(account: DeskTransferAccount): string {
   if (account === "perp") return "Perpetual collateral";
+  if (account === "delivery") return "Delivery collateral";
   if (account === "options") return "Options collateral";
   return "Spot account";
 }
@@ -246,8 +249,9 @@ export function WalletPage({
   userId,
   activeTarget = null,
   activeAssets = null,
+  activeState = null,
 }: Props) {
-  const wallet = useWallet(backends, userId, activeTarget, activeAssets);
+  const wallet = useWallet(backends, userId, activeTarget, activeAssets, activeState);
   const { symbols, subscribeFeed, markPrice: activeMark } = useMarketFeed();
   const [walletMark, setWalletMark] = useState<MarkPriceFrame | null>(null);
   const [from, setFrom] = useState<DeskTransferAccount>("spot");
@@ -270,7 +274,7 @@ export function WalletPage({
   const [routeFilter, setRouteFilter] = useState<"all" | DeskTransferAccount>(() =>
     parseStoredChoice(
       readStorage(WALLET_ROUTE_KEY),
-      ["all", "spot", "perp", "options"] as const,
+      ["all", "spot", "perp", "delivery", "options"] as const,
       "all",
     ),
   );
@@ -306,9 +310,20 @@ export function WalletPage({
   }, [perpFeedSymbol, subscribeFeed]);
 
   const perpQuote = wallet.perpAssets?.balances[0] ?? null;
+  const deliveryQuote = wallet.deliveryAssets?.balances[0] ?? null;
   const optionsQuote = wallet.optionsAssets?.balances[0] ?? null;
   const perpAsset = perpQuote?.asset ?? "USDT";
   const optionsAsset = optionsQuote?.asset ?? "USD";
+  const deliverySymbolInfo = symbols.find(
+    (entry) =>
+      entry.targetId === wallet.deliveryTarget?.id ||
+      entry.symbol === activeTarget,
+  );
+  const deliveryAsset =
+    deliveryQuote?.asset ??
+    deliverySymbolInfo?.base_asset ??
+    wallet.deliveryTarget?.label?.split("/")[0]?.trim().split(/\s+/)[0] ??
+    "base";
   const perpSymbolId = activeTarget ?? wallet.perpTarget?.id ?? null;
   const positionDisplay = useMemo(
     () => displayForInfo(symbols.find((entry) => entry.symbol === perpSymbolId)),
@@ -326,32 +341,58 @@ export function WalletPage({
   // Fall back to the configured derivative account when the default target
   // is absent.
   useEffect(() => {
-    if (to === "perp" && !wallet.perpTarget && wallet.optionsTarget) {
-      setTo("options");
+    if (to === "perp" && !wallet.perpTarget) {
+      if (wallet.deliveryTarget) setTo("delivery");
+      else if (wallet.optionsTarget) setTo("options");
     }
-    if (to === "options" && !wallet.optionsTarget && wallet.perpTarget) {
+    if (to === "delivery" && !wallet.deliveryTarget && wallet.perpTarget) {
       setTo("perp");
     }
-  }, [to, wallet.perpTarget, wallet.optionsTarget]);
+    if (to === "options" && !wallet.optionsTarget) {
+      if (wallet.perpTarget) setTo("perp");
+      else if (wallet.deliveryTarget) setTo("delivery");
+    }
+  }, [
+    to,
+    wallet.deliveryTarget,
+    wallet.optionsTarget,
+    wallet.perpTarget,
+  ]);
 
   const accountPresent = (account: DeskTransferAccount): boolean => {
     if (account === "spot") return Boolean(wallet.spotTarget);
     if (account === "perp") return Boolean(wallet.perpTarget);
+    if (account === "delivery") return Boolean(wallet.deliveryTarget);
     return Boolean(wallet.optionsTarget);
   };
   const accountReady = (account: DeskTransferAccount): boolean => {
     if (account === "spot") return wallet.spotAssets?.ledger === true;
     if (account === "perp") return wallet.perpAssets?.ledger === true;
+    if (account === "delivery") return wallet.deliveryAssets?.ledger === true;
     return wallet.optionsAssets?.ledger === true;
   };
 
   const derivativeAsset = (account: DeskTransferAccount): string | null => {
     if (account === "perp") return perpQuote?.asset ?? null;
+    if (account === "delivery") return deliveryQuote?.asset ?? null;
     if (account === "options") return optionsQuote?.asset ?? null;
     return null;
   };
+  const derivativeBalance = (account: DeskTransferAccount) => {
+    if (account === "perp") return perpQuote;
+    if (account === "delivery") return deliveryQuote;
+    if (account === "options") return optionsQuote;
+    return null;
+  };
+  const derivativeAssetLabel = (account: DeskTransferAccount): string | null => {
+    if (account === "perp") return perpAsset;
+    if (account === "delivery") return deliveryAsset;
+    if (account === "options") return optionsAsset;
+    return null;
+  };
   // The asset follows the derivative account. Spot is the source/destination
-  // for that same asset (USDT for the perp, USD for options).
+  // for that same asset (USDT for perp, BTC/ETH collateral for delivery, USD
+  // for options).
   const moveAsset =
     from === "spot"
       ? derivativeAsset(to) ?? optionsAsset
@@ -359,33 +400,38 @@ export function WalletPage({
   const sourceBalance =
     from === "spot"
       ? wallet.spotBalances.find((balance) => balance.asset === moveAsset) ?? null
-      : from === "perp"
-        ? perpQuote
-        : optionsQuote;
+      : derivativeBalance(from);
   const destinationBalance =
     to === "spot"
       ? wallet.spotBalances.find((balance) => balance.asset === moveAsset) ?? null
-      : to === "perp"
-        ? perpQuote
-        : optionsQuote;
+      : derivativeBalance(to);
   // Each side keeps its own asset label. They match for a valid route; a
   // perp<->options mismatch shows USDT vs USD instead of mislabeling one side.
   const sourceAsset =
-    from === "spot" ? moveAsset : from === "perp" ? perpAsset : optionsAsset;
+    from === "spot" ? moveAsset : derivativeAssetLabel(from) ?? moveAsset;
   const destinationAsset =
-    to === "spot" ? moveAsset : to === "perp" ? perpAsset : optionsAsset;
+    to === "spot" ? moveAsset : derivativeAssetLabel(to) ?? moveAsset;
   const maxAmount = sourceBalance?.free ?? "0";
 
   const crossDerivative =
-    (from === "perp" && to === "options") ||
-    (from === "options" && to === "perp");
+    from !== "spot" && to !== "spot" && from !== to;
+  const unsupportedDeliveryCross =
+    crossDerivative && (from === "delivery" || to === "delivery");
+  const fromDerivativeAsset = derivativeAsset(from);
+  const toDerivativeAsset = derivativeAsset(to);
   const assetMismatch =
     crossDerivative &&
-    Boolean(perpQuote && optionsQuote) &&
-    perpQuote?.asset !== optionsQuote?.asset;
+    !unsupportedDeliveryCross &&
+    fromDerivativeAsset !== null &&
+    toDerivativeAsset !== null &&
+    fromDerivativeAsset !== toDerivativeAsset;
   const ready = accountReady(from) && accountReady(to);
   const blocked =
-    from === to || !accountPresent(from) || !accountPresent(to) || assetMismatch;
+    from === to ||
+    !accountPresent(from) ||
+    !accountPresent(to) ||
+    assetMismatch ||
+    unsupportedDeliveryCross;
 
   // Every contract target in an options cell shares one ledger account. Show
   // a picker only when several underlyings (separate ledgers) are configured.
@@ -411,6 +457,25 @@ export function WalletPage({
     [filter, routeFilter, fromDate, toDate, historyPage, wallet.transfers],
   );
 
+  const assetForTransfer = (entry: DeskWalletTransfer): string => {
+    const accounts = transferRouteAccounts(entry);
+    if (
+      accounts.from === "delivery" ||
+      accounts.to === "delivery" ||
+      entry.account === "delivery"
+    ) {
+      return deliveryAsset;
+    }
+    if (
+      accounts.from === "options" ||
+      accounts.to === "options" ||
+      entry.account === "options"
+    ) {
+      return optionsAsset;
+    }
+    return perpAsset;
+  };
+
   const exportTransfers = () => {
     const all = filterTransferHistory(wallet.transfers, {
       direction: filter,
@@ -429,7 +494,7 @@ export function WalletPage({
           entry.transfer_id,
           `${accounts.from}->${accounts.to}`,
           entry.amount,
-          accounts.to === "options" || entry.account === "options" ? optionsAsset : perpAsset,
+          assetForTransfer(entry),
           legStateLabel(entry.state),
           entry.reason ?? "",
           formatLocalDateTime(entry.updated_ms),
@@ -478,21 +543,33 @@ export function WalletPage({
 
   const assetDecimals = useMemo(() => {
     if (moveAsset === perpAsset) return wallet.perpTarget?.quote_decimals ?? 2;
+    if (moveAsset === deliveryAsset) return 8;
     if (moveAsset === optionsAsset) return wallet.optionsTarget?.quote_decimals ?? 2;
     if (wallet.spotTarget) {
       const quoteCode = wallet.spotTarget.label?.split("/")[1]?.trim().split(/\s+/)[0];
       if (quoteCode === moveAsset) return wallet.spotTarget.quote_decimals ?? 2;
     }
     return 2;
-  }, [moveAsset, perpAsset, optionsAsset, wallet.perpTarget, wallet.optionsTarget, wallet.spotTarget]);
+  }, [
+    moveAsset,
+    perpAsset,
+    deliveryAsset,
+    optionsAsset,
+    wallet.perpTarget,
+    wallet.optionsTarget,
+    wallet.spotTarget,
+  ]);
   const flooredMax = floorMaxAmount(maxAmount, assetDecimals);
   const openPositions = wallet.positions.filter(
+    (entry) => Number(entry.position.size) !== 0,
+  );
+  const openDeliveryPositions = (wallet.deliveryState?.perp?.positions ?? []).filter(
     (entry) => Number(entry.position.size) !== 0,
   );
 
   const accountRows = useMemo(() => {
     const rows: {
-      account: "Spot" | "Perpetual" | "Options";
+      account: "Spot" | "Perpetual" | "Delivery" | "Options";
       asset: string;
       free: string;
       locked: string;
@@ -513,6 +590,14 @@ export function WalletPage({
         locked: balance.locked,
       });
     }
+    for (const balance of wallet.deliveryAssets?.balances ?? []) {
+      rows.push({
+        account: "Delivery",
+        asset: balance.asset,
+        free: balance.free,
+        locked: balance.locked,
+      });
+    }
     for (const balance of wallet.optionsAssets?.balances ?? []) {
       rows.push({
         account: "Options",
@@ -522,7 +607,12 @@ export function WalletPage({
       });
     }
     return rows;
-  }, [wallet.spotBalances, wallet.perpAssets, wallet.optionsAssets]);
+  }, [
+    wallet.spotBalances,
+    wallet.perpAssets,
+    wallet.deliveryAssets,
+    wallet.optionsAssets,
+  ]);
 
   const swap = () => {
     setFrom(to);
@@ -543,9 +633,11 @@ export function WalletPage({
     if (blocked) {
       setNotice({
         tone: "warn",
-        text: assetMismatch
-          ? `Perp collateral is ${perpAsset} and options collateral is ${optionsAsset}; transfer through spot or convert first.`
-          : "Choose two available accounts with the same quote asset.",
+        text: unsupportedDeliveryCross
+          ? "Delivery transfers route through spot; transfer to spot first."
+          : assetMismatch
+            ? `Perp collateral is ${perpAsset} and options collateral is ${optionsAsset}; transfer through spot or convert first.`
+            : "Choose two available accounts with the same quote asset.",
       });
       return;
     }
@@ -580,7 +672,7 @@ export function WalletPage({
       <div className="wallet-page-head">
         <div>
           <h1>Wallet</h1>
-          <p>Spot, perpetual and options collateral with transfers across all three.</p>
+          <p>Spot, perpetual, delivery and options collateral with transfers across all accounts.</p>
         </div>
         <div className="wallet-updated muted small">
           <span>user {userId}</span>
@@ -616,6 +708,24 @@ export function WalletPage({
             {wallet.perpTargets.map((target) => (
               <option key={target.id} value={target.id}>
                 {target.label ?? target.id}
+              </option>
+            ))}
+          </select>
+        </div>
+      ) : null}
+      {wallet.deliveryTargets.length > 1 ? (
+        <div className="wallet-target-row">
+          <span className="muted small">Delivery account</span>
+          <select
+            aria-label="Delivery account"
+            value={wallet.deliveryTarget?.id ?? ""}
+            onChange={(event) => wallet.setDeliveryTarget(event.target.value)}
+          >
+            {wallet.deliveryTargets.map((target) => (
+              <option key={target.id} value={target.id}>
+                {target.delivery_display_alias
+                  ? `${target.delivery_display_alias} · ${target.label ?? target.id}`
+                  : target.label ?? target.id}
               </option>
             ))}
           </select>
@@ -696,6 +806,36 @@ export function WalletPage({
 
         <section className="wallet-card">
           <div className="wallet-card-head">
+            <h3>Delivery collateral</h3>
+            <span className={`badge ${wallet.deliveryAssets?.ledger ? "good" : "warn"}`}>
+              {wallet.deliveryAssets?.ledger ? "active" : "unavailable"}
+            </span>
+          </div>
+          {wallet.deliveryAssets?.balances.length ? (
+            wallet.deliveryAssets.balances.map((balance) => (
+              <div className="wallet-balance-row" key={balance.asset}>
+                <span className="wallet-asset">{balance.asset}</span>
+                <span className="mono" title={formatAmount(balance.free)}>
+                  {formatAmountCompact(balance.free)}
+                </span>
+              </div>
+            ))
+          ) : (
+            <div className="empty small">No delivery collateral for this user.</div>
+          )}
+          <div className="wallet-card-foot muted small">
+            {wallet.deliveryTarget
+              ? `${openDeliveryPositions.length} open position${openDeliveryPositions.length === 1 ? "" : "s"} · ${
+                  wallet.deliveryTarget.delivery_display_alias ??
+                  wallet.deliveryTarget.label ??
+                  wallet.deliveryTarget.id
+                } · inverse ${deliveryAsset} margin`
+              : "configure a delivery target"}
+          </div>
+        </section>
+
+        <section className="wallet-card">
+          <div className="wallet-card-head">
             <h3>Options collateral</h3>
             <span className={`badge ${wallet.optionsAssets?.ledger ? "good" : "warn"}`}>
               {wallet.optionsAssets?.ledger ? "active" : "unavailable"}
@@ -731,8 +871,10 @@ export function WalletPage({
         <div className="panel-head">
           <h2>Fund transfer</h2>
           <span className="muted small">
-            spot · perp · options
-            {crossDerivative && !assetMismatch ? " · routed through spot" : ""}
+            spot · perp · delivery · options
+            {crossDerivative && !assetMismatch && !unsupportedDeliveryCross
+              ? " · routed through spot"
+              : ""}
           </span>
         </div>
         <div className="wallet-transfer-body">
@@ -841,7 +983,12 @@ export function WalletPage({
               {lastTransfer.reason ? ` · ${humanizeDeskError(lastTransfer.reason)}` : ""}
             </div>
           ) : null}
-          {assetMismatch ? (
+          {unsupportedDeliveryCross ? (
+            <div className="wallet-notice warn">
+              Delivery transfers route through spot; a direct delivery ↔ perp or
+              options route is not supported. Transfer to spot first.
+            </div>
+          ) : assetMismatch ? (
             <div className="wallet-notice warn">
               Perp collateral is {perpAsset} but options collateral is{" "}
               {optionsAsset}; a direct transfer cannot change assets. Transfer
@@ -895,6 +1042,7 @@ export function WalletPage({
                 <option value="all">All accounts</option>
                 <option value="spot">Spot</option>
                 <option value="perp">Perp</option>
+                <option value="delivery">Delivery</option>
                 <option value="options">Options</option>
               </select>
               <input
@@ -956,10 +1104,7 @@ export function WalletPage({
                       </td>
                       <td className="num mono" title={formatAmount(entry.amount)}>
                         {formatAmountCompact(entry.amount, assetDecimals)}{" "}
-                        {transferRouteAccounts(entry).to === "options" ||
-                        entry.account === "options"
-                          ? optionsAsset
-                          : perpAsset}
+                        {assetForTransfer(entry)}
                       </td>
                       <td>
                         <span

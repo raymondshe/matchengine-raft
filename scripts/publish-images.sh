@@ -32,6 +32,7 @@ IMAGES=(
   "matchengine-ledger|$DOCKERFILE|.|ledger"
   "matchengine-perp-ledger|$DOCKERFILE|.|perp_ledger"
   "matchengine-options-ledger|$DOCKERFILE|.|options_ledger"
+  "matchengine-delivery-ledger|$DOCKERFILE|.|delivery_ledger"
 )
 
 # Exact digest-pinned base images from docker/orbstack.Dockerfile. Keep
@@ -51,7 +52,7 @@ selected quickstart images in one `docker buildx bake --load` solve.
 Usage:
   ./scripts/publish-images.sh [OPTIONS] [TARGET...]
 
-Builds are the default action: with no options all eight images are built from
+Builds are the default action: with no options all nine images are built from
 docker/orbstack.Dockerfile (BuildKit cache mounts + selective COPYs) and
 loaded into the local Docker store shared by OrbStack Kubernetes. Pass
 --load/--push/--pin without --build/--save to run only that action.
@@ -65,6 +66,7 @@ Images (target = Dockerfile stage):
   matchengine-ledger              stage ledger
   matchengine-perp-ledger         stage perp_ledger
   matchengine-options-ledger      stage options_ledger
+  matchengine-delivery-ledger     stage delivery_ledger
 
 Images are tagged :<VERSION>, where VERSION is read from
 trading_terminal/package.json. Platform defaults to linux/arm64 (or the

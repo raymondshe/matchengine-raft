@@ -1005,13 +1005,13 @@ The global manager's cluster holds the catalog CRDs (`TradingSymbol`, `Cell`, `C
 Each cell holds the runtime CRDs (`SymbolDeployment`, `SymbolRoute`, `SymbolShard`, `Backup`,
 `Operation`) plus a namespaced projection of the `TradingSymbol` it is allowed to run. The manager
 projects a symbol into a cell and a shard; the cell operator never reaches back into the
-management cluster. The reference implementation currently installs sixteen control-plane kinds
+management cluster. The reference implementation currently installs seventeen control-plane kinds
 (`Cell`, `TradingSymbol`, `SymbolShard`, `SymbolDeployment`, `SymbolRoute`,
 `MarketDataService`, `OrderSystem`, `LedgerService`, `PerpLedgerService`,
-`OptionUnderlying`, `OptionExpiry`, `OptionSeries`, `OptionsRiskPolicy`,
-`OptionLedgerService`, `TradingTerminal` and the operator-written
+`DeliveryLedgerService`, `OptionUnderlying`, `OptionExpiry`, `OptionSeries`,
+`OptionsRiskPolicy`, `OptionLedgerService`, `TradingTerminal` and the operator-written
 `LiveContract` read model) plus the auxiliary `MarketDataRegistration` CRD read
-by market data — seventeen CRD manifests in `deploy/crds.yaml`.
+by market data — eighteen CRD manifests in `deploy/crds.yaml`.
 `ClusterTemplate`, `Backup` and `Operation` remain design-level contracts.
 
 `LiveContract` (B1/#53a, group projection B3/#53c, settlement/tombstone B4/#53d) is one operator-written
@@ -1025,7 +1025,9 @@ deleted after retention. Object names are
 `<product>-<contract_id>`; labels carry the product, cell and option family.
 Unchanged reconciles are not written, so a stable revision means the projection
 has not changed. Readers can watch the product/cell slice instead of joining
-the catalog and ledger status themselves.
+the catalog and ledger status themselves. Delivery contracts do not have a
+`LiveContract`/`MarketDataRegistration` projection yet; delivery feed groups and
+mark sources are configured explicitly on `MarketDataService`.
 
 `PerpLedgerService` is the perpetual-market contract. It references a `TradingSymbol` (which must run in a dedicated single-symbol `SymbolShard` or a packed supervisor shard) and a spot `LedgerService` for the escrow account. The operator renders a perp-ledger StatefulSet (API/Raft, one PVC per voter, PDB and NetworkPolicy), an instrument bootstrap ConfigMap mounted at `/etc/perp/instruments.json`, optional `perp-dispatcher`, `perp-ingestor` and `perp-bridge` Deployments, and one mark/index Service plus `perp-mark`, `perp-funding` and `perp-liquidator` Deployments per market (controlled by `spec.workers.mark/funding/liquidator`). Every voter waits until it is the Raft leader and then configures the declared instruments idempotently; `spec.markets[].symbol/target/instrument` resolve the engine leader Service for dedicated shards or the slot Service for packed supervisor shards from the catalog. Each market's `mark` block can override venues/symbols/minSources/proxy, while `spec.markNatsSubjectPrefix` controls the mark fan-out subject. The manager's product-aware symbol creation updates `ledgerService`/`perpLedgerService`, market-data and order-system targets in one catalog mutation. The bridge carries a fixed `matching.io/perp-bridge=true` label so the spot ledger NetworkPolicy can admit the collateral worker, and the engine NetworkPolicy admits `match-perp-ledger` pods on the gRPC listener. The manager exposes `GET/POST /api/v1/perp-ledger-services`, detail/manifests/upgrade endpoints and `GET /api/v1/images?perpLedgerService={name}`; the **perpetual** GUI view lists markets, workers and the spot escrow.
 
@@ -1080,6 +1082,40 @@ underlying/expiry chain, windowed 500-strike body, contract/underlying chart,
 WebSocket book/tape with BFF fallback, margin ticket, add-margin/collateral
 panel, payoff, positions/history panels and a phone bottom sheet.
 #51a/#51b/#51c and the terminal's #52a–#52c are landed.
+
+`DeliveryLedgerService` is the inverse COIN-M quarterly delivery-futures cell contract
+(`delivery-ledgerservices.matching.io`). It declares one collateral `asset` (matching each
+contract's `TradingSymbol` base), a spot `LedgerService` escrow (plus optional `spotRoutes`),
+`replicas` (odd `1..=9`), storage/API/Raft/status ports, `walSync`/snapshot/read-budget settings
+and static `contracts` (target/contract ids, optional `engineId`, `currentQuarter`/`nextQuarter`
+type, display alias, multiplier/tick/step/bounds, maker/taker/settlement/liquidation fees,
+margin tiers, insurance pool, expiry/last-trade/settlement/cutoff/window flags, status,
+`maxMarkAgeMs`/`maxMarkDeviationBps`, and `mark { live, mockIndex }`). The operator renders:
+
+- a delivery-ledger StatefulSet (API/Raft/status ports, one PVC per voter, OnDelete rolling) with
+  `<name>-headless`, `<name>`, pod-0-pinned `<name>-console` (plus an Ingress when `consoleHost`
+  is set) and `<name>-mark` (`7505`, when mark is enabled) Services, a PDB and NetworkPolicy;
+- a `<name>-contracts` ConfigMap carrying the resolved `contracts.json` bootstrap array with
+  symbol ids, base/quote codes, default margin tier and mock index, mounted read-only at
+  `/etc/delivery`;
+- one worker-supervisor ConfigMap `<name>-workers` and Deployment `<name>-workers` per cell
+  hosting the six children (`delivery-dispatcher`, `delivery-ingestor`, `delivery-bridge`,
+  `delivery-mark`, `delivery-expiry`, `delivery-liquidator`; no funding worker), with engine
+  targets resolved from packed supervisor slots or dedicated leader Services;
+- status (`phase`, conditions, replicas/readyReplicas, contracts, message, previousImage) and
+  one-at-a-time voter rollout; `paused: true` scales voters and workers to zero.
+
+Validation checks the cell, contract symbols/engine placement, asset/base match, unique
+target/contract/symbol, spot routes and cross-ledger port conflicts, decimals/fees/margin/bounds
+and expiry/settlement ordering. The manager exposes `GET/POST /api/v1/delivery-ledger-services`,
+`GET/PUT/DELETE /api/v1/delivery-ledger-services/{name}` (typed confirmation on delete),
+`/manifests`, `/pause`, `/resume`, `/upgrade`, `/rollback`, `/console/*` and
+`GET /api/v1/images?deliveryLedgerService={name}`; the catalog API counts and snapshots delivery
+cells. The **delivery** GUI view lists cells, voters, contracts (alias, dated symbol, expiry,
+status and mark), workers/escrow, phase/conditions and guarded upgrade/rollback/pause/resume/
+CR-editor/delete actions with manifests and console links. Automatic quarterly listing/rollover,
+dry-run target kind and a `backup --kind delivery-ledger` volume target remain follow-ups;
+catalog bundles already include delivery services.
 
 `LedgerService` is the ledger cell contract. The operator renders a StatefulSet with one PVC per
 voter, API/headless Services (API, Raft and status/console ports), a PDB and a NetworkPolicy, plus
@@ -1383,7 +1419,7 @@ status:
 ```
 
 The reference CLI writes a self-verifying bundle instead of relying on the `Backup` object alone:
-`catalog.json` (all fifteen desired-state catalog CRD kinds; the derived `LiveContract` read model is not backed up), `backup.json` (snapshot names, per-PVC/process checksums and
+`catalog.json` (all sixteen desired-state catalog CRD kinds; the derived `LiveContract` read model is not backed up), `backup.json` (snapshot names, per-PVC/process checksums and
 restore tests), `SHA256SUMS` and an optional externally produced etcd snapshot. `backup` creates
 one `VolumeGroupSnapshot` (or one `VolumeSnapshot` per PVC), restores each snapshot into a
 temporary PVC, hashes every file and records the result. `backup-verify` checks the bundle, and
@@ -1391,7 +1427,7 @@ temporary PVC, hashes every file and records the result. `backup-verify` checks 
 Snapshots are crash-consistent; the CLI does not quiesce writes, so drain the gateway route first
 when a quiesced point is required.
 
-The desired-state catalog lives in the fifteen desired-state catalog CRDs (etcd via the API server); the operator derives the `LiveContract` read model from them. Postgres stores
+The desired-state catalog lives in the sixteen desired-state catalog CRDs (etcd via the API server); the operator derives the `LiveContract` read model from them. Postgres stores
 approvals, audit events and read-model caches; it is not a second desired-state source of truth.
 
 ### 6.6 Status conditions
@@ -1925,9 +1961,11 @@ the no-direct-etcd rule) are in [`CONTRACT_BILLBOARD.md`](./CONTRACT_BILLBOARD.m
   the manager uses live CRDs (the GUI hides **Apply simulated status**); deleting an
   `OptionLedgerService` requires typed confirmation (`?confirm=<name>` or `X-Confirm-Name`),
   `spec.paused=true` (voters/workers scaled to zero), no referencing `OrderSystem` options target,
-  and either a fresh verified backup status or `?acknowledgeBackup=true`; pause/resume endpoints
-  update the pending state; spot/perp ledgers and terminals expose previous-image
-  `POST .../rollback` alongside option-ledger/market-data rollback (reversible image swap).
+  and either a fresh verified backup status or `?acknowledgeBackup=true`; `DeliveryLedgerService`
+  delete requires typed confirmation and updates paused/upgrade/rollback through the same API
+  controls; pause/resume endpoints update the pending state; spot/perp/delivery ledgers and
+  terminals expose previous-image `POST .../rollback` alongside option-ledger/market-data
+  rollback (reversible image swap).
 
 ### 8.3 API sketch
 

@@ -77,10 +77,111 @@ function splitLabel(label: string | undefined): { base: string; quote: string } 
   };
 }
 
+/**
+ * Resolve the base/quote pair for an inverse delivery target. The BFF label
+ * is usually `BTC/USD Delivery`; older/aliases look like `BTCUSD_QUARTER` or
+ * `btcusd-quarter`, so fall back to the first alphanumeric token.
+ */
+export function deliveryPair(target: Pick<DeskTarget, "id" | "label" | "delivery_display_alias">): {
+  base: string;
+  quote: string;
+} {
+  const fromLabel = splitLabel(target.label);
+  if (fromLabel.base && fromLabel.quote) return fromLabel;
+  const candidates = [target.label, target.delivery_display_alias, target.id];
+  for (const candidate of candidates) {
+    if (!candidate) continue;
+    const tokens = candidate
+      .trim()
+      .split(/[\s/_-]+/)
+      .filter(Boolean);
+    if (tokens.length === 0) continue;
+    if (tokens.length >= 2 && /^(?:USD|USDT|USDC)$/i.test(tokens[1])) {
+      return { base: tokens[0].toUpperCase(), quote: tokens[1].toUpperCase() };
+    }
+    const token = tokens[0].toUpperCase();
+    const match = /^([A-Z0-9]+?)(USDT|USDC|USD)$/.exec(token);
+    if (match?.[1] && match[2]) {
+      return { base: match[1], quote: match[2] };
+    }
+    if (token.length >= 3) {
+      return { base: token, quote: "USD" };
+    }
+  }
+  return { base: "", quote: "USD" };
+}
+
+/** Stable feed/topic key for a BFF target (`market_data_symbol` or id). */
+export function feedSymbolForTarget(target: Pick<DeskTarget, "id" | "market_data_symbol">): string {
+  return target.market_data_symbol?.trim() || target.id;
+}
+
+export function targetForFeedSymbol(
+  targets: readonly DeskTarget[],
+  symbol: string | null | undefined,
+): DeskTarget | undefined {
+  if (!symbol) return undefined;
+  return targets.find(
+    (target) => feedSymbolForTarget(target) === symbol || target.id === symbol,
+  );
+}
+
+function numberOrNull(value: number | string | null | undefined): number | null {
+  if (value === null || value === undefined || value === "") return null;
+  const parsed = Number(value);
+  return Number.isFinite(parsed) ? parsed : null;
+}
+
+/** Build the feed/catalog symbol for an inverse delivery futures target. */
+export function deliverySymbolFromTarget(target: DeskTarget): SymbolInfo {
+  const pair = deliveryPair(target);
+  const feedSymbol = feedSymbolForTarget(target);
+  const priceDecimals = target.price_decimals ?? null;
+  const priceTick = target.price_tick ?? null;
+  const quantityDecimals = target.quantity_decimals ?? null;
+  const quantityStep = target.quantity_step ?? null;
+  const quoteDecimals = target.quote_decimals ?? null;
+  const expiryDate = numberOrNull(target.delivery_expiry_ts);
+  const lastTradeTs = numberOrNull(target.delivery_last_trade_ts ?? target.lastTradeTs);
+  const settlementTs = numberOrNull(
+    target.delivery_settlement_ts ?? target.settlementTs,
+  );
+  return {
+    symbol: feedSymbol,
+    symbol_id: 0,
+    marketDataSymbol: feedSymbol,
+    targetId: target.id,
+    apiSymbol: target.delivery_display_alias?.trim() || target.id.toUpperCase(),
+    contractId: numberOrNull(target.delivery_contract),
+    base_asset: pair.base,
+    quote_asset: pair.quote,
+    product: "delivery",
+    priceDecimals,
+    priceTick,
+    quantityDecimals,
+    quantityStep,
+    quoteDecimals,
+    price_decimals: priceDecimals,
+    price_tick: priceTick,
+    quantity_decimals: quantityDecimals,
+    quantity_step: quantityStep,
+    quote_decimals: quoteDecimals,
+    expiryDate: expiryDate ?? undefined,
+    multiplier: target.delivery_multiplier ?? undefined,
+    phase: target.phase,
+    tradingStatus: target.tradingStatus,
+    lastTradeTs: lastTradeTs ?? undefined,
+    settlementTs: settlementTs ?? undefined,
+    contractType: target.delivery_contract_type ?? undefined,
+    displayAlias: target.delivery_display_alias ?? undefined,
+    registration: null,
+  };
+}
+
 export function symbolFromExchange(
   raw: ExchangeSymbol,
   target: DeskTarget,
-  product: "spot" | "perpetual" | "options",
+  product: "spot" | "perpetual" | "options" | "delivery",
 ): SymbolInfo {
   const feedSymbol =
     target.market_data_symbol?.trim() ||
@@ -94,10 +195,16 @@ export function symbolFromExchange(
         target.options_underlying?.trim() ||
         raw.underlying?.trim() ||
         ""
-      : fallbackPair.base);
+      : product === "delivery"
+        ? deliveryPair(target).base
+        : fallbackPair.base);
   const quoteAsset =
     raw.quoteAsset?.trim() ||
-    (product === "options" ? "USD" : fallbackPair.quote);
+    (product === "options"
+      ? "USD"
+      : product === "delivery"
+        ? deliveryPair(target).quote
+        : fallbackPair.quote);
   const priceDecimals = raw.priceDecimals ?? target.price_decimals ?? null;
   const priceTick = raw.priceTick ?? target.price_tick ?? null;
   const quantityDecimals =
@@ -124,18 +231,38 @@ export function symbolFromExchange(
     quantity_step: quantityStep,
     quote_decimals: quoteDecimals,
     underlying: raw.underlying?.trim() || target.options_underlying?.trim() || undefined,
-    expiryDate: raw.expiryDate ?? target.options_expiry_ts ?? undefined,
+    expiryDate:
+      raw.expiryDate ??
+      target.options_expiry_ts ??
+      (product === "delivery" ? target.delivery_expiry_ts ?? undefined : undefined),
     strikePrice: raw.strikePrice ?? target.options_strike ?? undefined,
     side: raw.side ?? target.options_right ?? undefined,
-    multiplier: raw.multiplier,
+    multiplier:
+      raw.multiplier ??
+      (product === "delivery" ? target.delivery_multiplier ?? undefined : undefined),
     phase: target.phase,
     chainRevision: target.chain_revision,
+    product,
+    tradingStatus: target.tradingStatus,
+    lastTradeTs:
+      product === "delivery"
+        ? target.delivery_last_trade_ts ?? target.lastTradeTs ?? undefined
+        : undefined,
+    settlementTs:
+      product === "delivery"
+        ? target.delivery_settlement_ts ?? target.settlementTs ?? undefined
+        : undefined,
+    contractType:
+      product === "delivery" ? target.delivery_contract_type ?? undefined : undefined,
+    displayAlias:
+      product === "delivery" ? target.delivery_display_alias ?? undefined : undefined,
     registration: null,
   };
 }
 
 export function infoFromTargets(targets: DeskTarget[]): MdInfo {
   const symbols: SymbolInfo[] = targets.map((target) => {
+    if (target.product === "delivery") return deliverySymbolFromTarget(target);
     const pair = splitLabel(target.label);
     const feedSymbol =
       target.market_data_symbol?.trim() || target.id;
@@ -163,6 +290,12 @@ export function infoFromTargets(targets: DeskTarget[]): MdInfo {
       side: target.options_right ?? undefined,
       phase: target.phase,
       chainRevision: target.chain_revision,
+      product:
+        target.product === "spot" ||
+        target.product === "perpetual" ||
+        target.product === "options"
+          ? target.product
+          : undefined,
       registration: null,
     };
   });
@@ -287,12 +420,53 @@ export function catalogFromExchangeInfo(
   };
 }
 
+/**
+ * Merge delivery futures targets from the BFF `/api/v1/backends` catalog into
+ * an exchangeInfo-derived catalog. Delivery is listed on the BFF catalog (not
+ * the three spot/perp/options exchangeInfo documents), so the terminal reads
+ * both and unions the delivery targets/symbols.
+ */
+export function mergeDeliveryTargets(
+  catalog: ExchangeCatalog,
+  targets: readonly DeskTarget[],
+): ExchangeCatalog {
+  const mergedTargets = [...catalog.targets];
+  const mergedSymbols = [...catalog.info.symbols];
+  let changed = false;
+  for (const target of targets) {
+    if (target.product !== "delivery") continue;
+    if (!mergedTargets.some((entry) => entry.id === target.id)) {
+      mergedTargets.push(target);
+      changed = true;
+    }
+    const symbol = deliverySymbolFromTarget(target);
+    if (
+      symbol.symbol &&
+      !mergedSymbols.some((entry) => entry.symbol === symbol.symbol)
+    ) {
+      mergedSymbols.push(symbol);
+      changed = true;
+    }
+  }
+  if (!changed) return catalog;
+  return {
+    ...catalog,
+    targets: mergedTargets,
+    info: { ...catalog.info, symbols: mergedSymbols },
+  };
+}
+
 export async function loadCatalog(): Promise<CatalogLoad> {
-  const [spot, perp, options] = await Promise.allSettled([
+  const [spot, perp, options, backendsResult] = await Promise.allSettled([
     fetchJSON<ExchangeInfo>("/api/v3/exchangeInfo", {}, DISCOVERY_TIMEOUT_MS),
     fetchJSON<ExchangeInfo>("/fapi/v1/exchangeInfo", {}, DISCOVERY_TIMEOUT_MS),
     fetchJSON<ExchangeInfo>("/eapi/v1/exchangeInfo", {}, DISCOVERY_TIMEOUT_MS),
+    getBackends(),
   ]);
+  const backendCatalog =
+    backendsResult.status === "fulfilled" && backendsResult.value
+      ? backendsResult.value
+      : null;
   if (
     spot.status === "fulfilled" &&
     spot.value &&
@@ -308,7 +482,10 @@ export async function loadCatalog(): Promise<CatalogLoad> {
         options.value.optionSymbols ?? [],
       );
       if (catalog) {
-        return { backends: catalog, info: catalog.info, source: "exchangeInfo" };
+        const merged = backendCatalog
+          ? mergeDeliveryTargets(catalog, backendCatalog.targets ?? [])
+          : catalog;
+        return { backends: merged, info: merged.info, source: "exchangeInfo" };
       }
     } catch {
       // A malformed/older discovery document falls through to the BFF
@@ -318,6 +495,6 @@ export async function loadCatalog(): Promise<CatalogLoad> {
   // Older BFF, partial discovery, or a transient product error: the legacy
   // catalog is still authoritative and includes every BFF target. Derive the
   // feed symbol metadata locally so the terminal never needs `/md/info`.
-  const backends = await getBackends();
+  const backends = backendCatalog ?? (await getBackends());
   return { backends, info: infoFromTargets(backends.targets), source: "backends" };
 }

@@ -5,9 +5,9 @@ deployment and the per-product registration objects. It is a logical map of what
 Kubernetes API server persists; the manager, operator, market-data service, ledgers, workers
 and terminal never open an etcd client.
 
-**Status:** current for the fifteen desired-state catalog CRDs, the operator-written
+**Status:** current for the sixteen desired-state catalog CRDs, the operator-written
 `LiveContract` read model, the auxiliary `MarketDataRegistration` CRD and the built-in
-workloads (2026-12-12). The billboard design and B1 details are in
+workloads (2026-12-21). The billboard design and B1 details are in
 [`CONTRACT_BILLBOARD.md`](./CONTRACT_BILLBOARD.md).
 
 ---
@@ -16,9 +16,10 @@ workloads (2026-12-12). The billboard design and B1 details are in
 
 The control plane has one source of truth for desired state:
 
-- the fifteen desired-state `matching.io/v1` catalog custom resources stored by the Kubernetes
+- the sixteen desired-state `matching.io/v1` catalog custom resources stored by the Kubernetes
   API server in etcd;
-- one operator-written `LiveContract` read-model CR per spot, perpetual and option contract;
+- one operator-written `LiveContract` read-model CR per spot, perpetual and option contract
+  (delivery contracts do not have a `LiveContract` projection yet);
 - the auxiliary `MarketDataRegistration` CR used by dynamic market-data discovery;
 - Kubernetes built-in objects (`Deployment`, `StatefulSet`, `Service`, `ConfigMap`, `PDB`,
   `NetworkPolicy`, `Pod`, `PVC`, `Lease`, RBAC) that the manager, operator and kubelet use;
@@ -58,6 +59,7 @@ The catalog CRDs are cluster-scoped definitions stored at
 | `OrderSystem` | `ordersystems` | BFF targets, user shards and autoscaling |
 | `LedgerService` | `ledgerservices` | Spot ledger cell and workers |
 | `PerpLedgerService` | `perp-ledgerservices` | Perp ledger cell, markets and workers |
+| `DeliveryLedgerService` | `delivery-ledgerservices` | Delivery-futures ledger cell, contracts and worker supervisor |
 | `OptionUnderlying` | `optionunderlyings` | Option underlying/reference metadata |
 | `OptionExpiry` | `optionexpiries` | Option expiry calendar/phase |
 | `OptionSeries` | `optionseries` | Option contract terms and engine target |
@@ -121,12 +123,14 @@ Product registration map:
 |---|---|---|---|---|
 | Spot | `TradingSymbol` | `SymbolShard` + `SymbolDeployment` + `SymbolRoute` | `LedgerService` + `OrderSystem.ledgerAddr` | one `MarketDataRegistration` per active deployment (#53b) |
 | Perpetual | `TradingSymbol` | the same placement + `PerpLedgerService.markets` | `PerpLedgerService` + spot escrow/bridge | one registration per active deployment (#53b) |
+| Delivery futures | `TradingSymbol` + `DeliveryLedgerService.contracts` | the same placement (packed supervisor shard) | `DeliveryLedgerService` + spot escrow/bridge | static `MarketDataService` feed group + mark source (delivery `MarketDataRegistration` planned) |
 | Options | `OptionUnderlying` + `OptionExpiry` + `OptionSeries` + options-ledger contract | dedicated `TradingSymbol`/`SymbolShard` + `OptionLedgerService` | `OptionLedgerService` + options bridge | one `MarketDataRegistration` per contract |
 
 The normalized `LiveContract` view that joins these columns is
 [`CONTRACT_BILLBOARD.md`](./CONTRACT_BILLBOARD.md). `MarketDataRegistration` now covers options,
 spot and perpetual (billboard phase B2 / #53b); the registration, engine publisher and
-`LiveContract.feed` share one derivation in `k8s_control_plane/src/feed.rs`.
+`LiveContract.feed` share one derivation in `k8s_control_plane/src/feed.rs`. Delivery futures use
+explicit `MarketDataService` feed groups/mark sources and do not yet project `LiveContract`.
 
 ### 3.1 Core control plane
 
@@ -147,19 +151,23 @@ hold the cell/shard/placement/feed inputs. They do not hold slots or ports insid
 
 ### 3.2 Ledger cells
 
-`LedgerService`, `PerpLedgerService` and `OptionLedgerService` own the ledger topology and
-worker deployment inputs:
+`LedgerService`, `PerpLedgerService`, `DeliveryLedgerService` and `OptionLedgerService` own the
+ledger topology and worker deployment inputs:
 
 - voters/replicas, storage, API/Raft/status ports, image/release, WAL/snapshot policy;
 - spot ledger workers (ingestor/dispatcher) and the escrow user;
 - perp markets (instrument references and engine target ids), the spot escrow, the instrument
   bootstrap ConfigMap and the dispatcher/ingestor/bridge/mark/funding/liquidator workers;
+- delivery contracts (target/contract ids, expiry/settlement terms, fees/margin/mark config), the
+  spot escrow/routes, `contracts.json` and one `<name>-workers` supervisor ConfigMap/Deployment
+  hosting dispatcher/ingestor/bridge/mark/expiry/liquidator children;
 - options contracts/risk policy references and the rendered `contracts.json`/`risk-policy.json`,
   plus dispatcher/ingestor/bridge and per-contract expiry/risk workers.
 
 The ledger's actual balances, positions, orders, outbox, cursor and settlement state live in the
-ledger's Raft log/snapshot on its PVC, **not** in these CRs. A `PerpLedgerService`/`OptionLedgerService`
-reference is a location and configuration, not a copy of the ledger.
+ledger's Raft log/snapshot on its PVC, **not** in these CRs. A
+`PerpLedgerService`/`DeliveryLedgerService`/`OptionLedgerService` reference is a location and
+configuration, not a copy of the ledger.
 
 ### 3.3 Options catalog and listing status
 
@@ -181,9 +189,10 @@ contract spec and settlement record.
 ### 3.4 Order entry and terminal
 
 - `OrderSystem.spec.targets`: one entry per engine/symbol, with optional `ledgerAddr`/`ledgerTarget`
-  (spot), `perpLedgerAddr` (perp) or `optionsLedgerAddr`/`optionsContract`/`optionsTarget`/
-  `optionsUnderlying`/`marketDataAddr` (options). The operator renders `targets.json` and the BFF
-  reads it at start.
+  (spot), `perpLedgerAddr` (perp), `deliveryLedgerAddr`/`deliveryMarkAddr`/`deliveryContract`/
+  `deliveryTarget` and contract terms (delivery), or `optionsLedgerAddr`/`optionsContract`/
+  `optionsTarget`/`optionsUnderlying`/`marketDataAddr` (options). The operator renders
+  `targets.json` and the BFF reads it at start.
 - `OrderSystem.spec.shards`, `autoscaling`, `ingress` and image/release are BFF deployment inputs.
 - `TradingTerminal.spec`: terminal image/replicas/ingress, `mdUpstream`, `deskUpstream`, DNS
   resolver and autoscaling; the operator renders the Deployment/Service/Ingress/PDB/HPA and
@@ -271,7 +280,7 @@ pod-template desired state only:
 | Data | Where it lives |
 |---|---|
 | Engine WAL, snapshots, order book, sequence, retained match events | Engine PVC under `/data/<symbol>-<ordinal>` |
-| Spot/perp/options balances, positions, orders, outbox, cursors | Product ledger Raft log/snapshot on its PVC |
+| Spot/perp/options/delivery balances, positions, orders, outbox, cursors | Product ledger Raft log/snapshot on its PVC |
 | Option contract application/settlement records | Options ledger Raft state; CR status mirrors phases |
 | Market-data feed and JSONL archives | Feed/archive files or object storage |
 | Manager audit/approval history | In-memory in the reference manager; external append-only store in production |

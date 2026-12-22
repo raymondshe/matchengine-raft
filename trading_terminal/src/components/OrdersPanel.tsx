@@ -388,6 +388,7 @@ function OrdersTable({
             const order = entry.order;
             const freeze = entry.economics?.freeze;
             const perpetual = entry.economics?.perpetual;
+            const delivery = entry.economics?.delivery;
             const freezeTitle = freeze
               ? [
                   ...(perpetual
@@ -398,6 +399,18 @@ function OrdersTable({
                           ? `IM ${formatAmount(perpetual.initial_margin)} ${perpetual.fee.asset}`
                           : "reduce-only fee reserve",
                         `fee ${formatAmount(perpetual.fee.amount)} ${perpetual.fee.asset}`,
+                      ]
+                    : []),
+                  ...(delivery
+                    ? [
+                        ...(delivery.leverage !== undefined
+                          ? [`${delivery.leverage}x ${delivery.position ?? ""}`.trim()]
+                          : []),
+                        `notional ${formatAmount(delivery.notional_base)} ${delivery.fee.asset}`,
+                        Number(delivery.initial_margin) > 0
+                          ? `IM ${formatAmount(delivery.initial_margin)} ${delivery.fee.asset}`
+                          : "reduce-only fee reserve",
+                        `fee ${formatAmount(delivery.fee.amount)} ${delivery.fee.asset}`,
                       ]
                     : []),
                   `${freeze.role} ${freeze.basis.replaceAll("_", " ")} · ref ${formatSymbolPrice(freeze.reference_price, display)}`,

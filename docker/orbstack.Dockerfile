@@ -78,6 +78,10 @@ COPY options_ledger/proto ./options_ledger/proto
 COPY options_ledger/src ./options_ledger/src
 COPY options_ledger/benches ./options_ledger/benches
 
+COPY delivery_ledger/Cargo.toml delivery_ledger/Cargo.lock delivery_ledger/build.rs ./delivery_ledger/
+COPY delivery_ledger/proto ./delivery_ledger/proto
+COPY delivery_ledger/src ./delivery_ledger/src
+
 COPY order_system/Cargo.toml order_system/Cargo.lock ./order_system/
 COPY order_system/src ./order_system/src
 COPY order_system/web ./order_system/web
@@ -148,12 +152,20 @@ RUN --mount=type=cache,target=/usr/local/cargo/registry,sharing=locked \
       add_bins options-ledger options-dispatcher options-ingestor options-bridge \
         options-cli options-pricer options-expiry options-risk options-worker-supervisor; \
     fi; \
+    if want delivery_ledger; then \
+      cargo build --release --locked --manifest-path delivery_ledger/Cargo.toml \
+        --bin delivery-ledger --bin delivery-cli --bin delivery-dispatcher \
+        --bin delivery-ingestor --bin delivery-bridge --bin delivery-mark \
+        --bin delivery-expiry --bin delivery-liquidator --bin delivery-worker-supervisor; \
+      add_bins delivery-ledger delivery-cli delivery-dispatcher delivery-ingestor \
+        delivery-bridge delivery-mark delivery-expiry delivery-liquidator delivery-worker-supervisor; \
+    fi; \
     if want raft; then \
       cargo build --release --locked --manifest-path match_engine/Cargo.toml \
         --features market-data-nats \
         --bin matchengine-raft --bin match_supervisor --bin raft-backup; \
       add_bins matchengine-raft match_supervisor raft-backup; \
-    elif want ledger || want perp_ledger || want options_ledger; then \
+    elif want ledger || want perp_ledger || want options_ledger || want delivery_ledger; then \
       cargo build --release --locked --manifest-path match_engine/Cargo.toml \
         --bin raft-backup; \
       add_bins raft-backup; \
@@ -302,3 +314,21 @@ COPY --from=rust_builder /out/raft-backup /usr/local/bin/raft-backup
 ENV HOME=/tmp
 USER 10001:10001
 ENTRYPOINT ["/usr/local/bin/options-ledger"]
+
+FROM runtime_base AS delivery_ledger
+RUN groupadd --gid 10001 delivery \
+    && useradd --uid 10001 --gid 10001 --no-create-home \
+        --shell /usr/sbin/nologin delivery
+COPY --from=rust_builder /out/delivery-ledger /usr/local/bin/delivery-ledger
+COPY --from=rust_builder /out/delivery-cli /usr/local/bin/delivery-cli
+COPY --from=rust_builder /out/delivery-dispatcher /usr/local/bin/delivery-dispatcher
+COPY --from=rust_builder /out/delivery-ingestor /usr/local/bin/delivery-ingestor
+COPY --from=rust_builder /out/delivery-bridge /usr/local/bin/delivery-bridge
+COPY --from=rust_builder /out/delivery-mark /usr/local/bin/delivery-mark
+COPY --from=rust_builder /out/delivery-expiry /usr/local/bin/delivery-expiry
+COPY --from=rust_builder /out/delivery-liquidator /usr/local/bin/delivery-liquidator
+COPY --from=rust_builder /out/delivery-worker-supervisor /usr/local/bin/delivery-worker-supervisor
+COPY --from=rust_builder /out/raft-backup /usr/local/bin/raft-backup
+ENV HOME=/tmp
+USER 10001:10001
+ENTRYPOINT ["/usr/local/bin/delivery-ledger"]

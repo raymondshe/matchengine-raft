@@ -904,7 +904,7 @@ fn order_update_frame(
         "seq": order.engine_sequence_placeholder(sequence),
     });
     match product {
-        Product::Perpetual => json!({
+        Product::Perpetual | Product::Delivery => json!({
             "e": "ORDER_TRADE_UPDATE",
             "E": now,
             "T": now,
@@ -1022,7 +1022,7 @@ async fn normalize_events(
                         now,
                     );
                     updates.entry(user).or_default().push(frame.to_string());
-                    if product == Product::Perpetual {
+                    if matches!(product, Product::Perpetual | Product::Delivery) {
                         perp_users.insert(user);
                     }
                 } else if !seen_users.contains(&user) {
@@ -1055,7 +1055,7 @@ async fn normalize_events(
                         now,
                     );
                     updates.entry(user).or_default().push(frame.to_string());
-                    if product == Product::Perpetual {
+                    if matches!(product, Product::Perpetual | Product::Delivery) {
                         perp_users.insert(user);
                     }
                 } else if !seen_users.contains(&user) {
@@ -1094,7 +1094,7 @@ async fn normalize_events(
                         now,
                     );
                     updates.entry(user).or_default().push(frame.to_string());
-                    if product == Product::Perpetual {
+                    if matches!(product, Product::Perpetual | Product::Delivery) {
                         perp_users.insert(user);
                     }
                 } else if !seen_users.contains(&user) {

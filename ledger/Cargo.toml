@@ -1,6 +1,6 @@
 [package]
 name = "matchengine-ledger"
-version = "0.0.16"
+version = "0.0.21"
 edition = "2024"
 rust-version = "1.89"
 publish = false

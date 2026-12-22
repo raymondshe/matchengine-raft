@@ -202,6 +202,8 @@ pub struct BackupCounts {
     #[serde(default)]
     pub perp_ledger_services: usize,
     #[serde(default)]
+    pub delivery_ledger_services: usize,
+    #[serde(default)]
     pub option_underlyings: usize,
     #[serde(default)]
     pub option_expiries: usize,
@@ -226,6 +228,7 @@ impl BackupCounts {
             trading_terminals: catalog.trading_terminals.len(),
             ledger_services: catalog.ledger_services.len(),
             perp_ledger_services: catalog.perp_ledger_services.len(),
+            delivery_ledger_services: catalog.delivery_ledger_services.len(),
             option_underlyings: catalog.option_underlyings.len(),
             option_expiries: catalog.option_expiries.len(),
             option_series: catalog.option_series.len(),

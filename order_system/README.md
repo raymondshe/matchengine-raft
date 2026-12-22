@@ -1,8 +1,8 @@
-# 🧾 Order entry — Spot, Perpetual and Options
+# 🧾 Order entry — Spot, Perpetual, Options and Delivery futures
 
 > **Shared service:** one stateless order-entry BFF for [Spot](../README.md#spot-service),
-> [Perpetual](../README.md#perpetual-service) and [Options](../README.md#options-service)
-> targets.
+> [Perpetual](../README.md#perpetual-service), [Options](../README.md#options-service) and
+> [Delivery futures](../README.md#delivery-futures) targets.
 
 A standalone order-entry WebUI for a running `matchengine-raft` node. It runs as a **separate
 process** in `order_system/`; the engine binary is not modified. The product-facing REST/WS map is
@@ -29,9 +29,10 @@ The demo has two pieces:
 
 **Multi-product by default.** The BFF is multi-ledger: a spot target uses
 `ledgerAddr`/`ledgerTarget`, a perpetual target uses
-`perpLedgerAddr`/`perpInstrument`/`perpTarget`, and an options target uses
-`optionsLedgerAddr`/`optionsContract`/`optionsTarget`; one process serves all three.
-A perp target uses ledger-only entry by default: `perp-dispatcher` is the sole engine writer and
+`perpLedgerAddr`/`perpInstrument`/`perpTarget`, an options target uses
+`optionsLedgerAddr`/`optionsContract`/`optionsTarget`, and a delivery target uses
+`deliveryLedgerAddr`/`deliveryContract`/`deliveryTarget`/`deliveryMarkAddr`; one process serves all
+four. A perp target uses ledger-only entry by default: `perp-dispatcher` is the sole engine writer and
 `perp-ingestor` applies fills to positions. The inline perp write remains only as the `orderEntry:
 "inline"` migration fallback. The perp ledger provides the position/margin core (isolated margin,
 PnL, liquidation price, per-instrument risk index, funding sweeps, insurance registration), the
@@ -42,14 +43,15 @@ ledger (`PlacePerpConditional`/`CancelPerpConditional`) and triggered by the per
 `type: "Market"` selects market-at-trigger (a positive `price` is the hold reference while the
 stored engine order is a zero-price market order), and `ConditionalOrderView.order_type` reports it.
 The spot `/api/v1/assets` wallet read aggregates every spot-ledger asset advertised by the target
-catalog (including perp bridge USDT and options USD), so the terminal Wallet shows the full spot
+catalog (including perp bridge USDT, options USD and delivery base coin), so the terminal Wallet shows the full spot
 account and validates transfers against the real source balance.
 `perp-bridge` moves collateral between the spot escrow and the perp account with crash-safe
-idempotent legs and a `bridge_not_backed` risk gate. The demo desk has a **Wallet** page backed
+idempotent legs and a `bridge_not_backed` risk gate; `delivery-bridge` does the same for the
+delivery cell's base coin. The demo desk has a **Wallet** page backed
 by `POST /api/v1/wallet/transfer`, `GET /api/v1/wallet/transfers` and
-`GET /api/v1/perp/positions`, covering spot, perpetual and options accounts so a user can
+`GET /api/v1/perp/positions`, covering spot, perpetual, delivery and options accounts so a user can
 deposit, trade and withdraw from the browser. See `trading_terminal/` for the UI; the page polls
-only the spot pairs plus the selected perp/options accounts instead of all 82 option contracts.
+only the spot pairs plus the selected perp/delivery/options accounts instead of all 82 option contracts.
 `GET /api/v1/state` carries the same positions, conditionals and transfers from one cached
 per-user `GetUserState` read; the dedicated endpoints remain API-compatible. The
 full V1 stack is [`scripts/demo-perp-mvp.sh`](../scripts/demo-perp-mvp.sh); see
@@ -63,7 +65,21 @@ dispatcher remains the sole engine writer, and the BFF serves both native `/opti
 a Binance-compatible `/eapi/v1` REST surface. The terminal uses `/eapi/v1/depth|trades` as its
 book/tape fallback when the dedicated options market-data feed is not proxied.
 
-Spot, Perpetual and Options each use **their own engine process and order book**. One engine
+**Delivery futures** use the separate
+[`delivery_ledger/`](../delivery_ledger/README.md) Raft cell per collateral coin with inverse
+(base-coin-margined) accounting and no funding. A delivery target reserves base-coin collateral via
+`PlaceDeliveryIntent`; `delivery-dispatcher` is the sole engine writer and `delivery-ingestor`
+applies ordered fills. The BFF gates new risk on the replicated contract lifecycle
+(`listed`/`trading`/`close_only`/`expiry_halt`/`settling`/`settled`/`delisted`) and the live
+`delivery-mark` health/freshness/provenance/price-band view, rejects live-mode mock-only marks and
+recent mark jumps beyond `maxMarkDeviationBps`, allows reduce-only reduction in `close_only`, and
+quotes inverse initial/maintenance margin plus base-coin fees. Native delivery reads are exposed on
+`/delivery/v1/{contracts,mark/{symbol},positions,account,orders,settlements}`; order entry, cancel,
+amend, conditionals, state and wallet transfers reuse the shared `/api/v1/*` routes with
+`product: "delivery"` and `delivery` economics, and delivery collateral moves through the same
+`/api/v1/wallet/transfer` path (`account: "delivery"`).
+
+Spot, Perpetual, Options and Delivery futures each use **their own engine process and order book**. One engine
 process trades exactly one symbol (one option contract for options), and the pair script's Spot
 EUR/USD uses `fee_asset_policy = received` while the linear Perpetual BTC/USDT uses `quote`, so
 the two cannot share a book.
@@ -217,7 +233,14 @@ Open <http://127.0.0.1:24300/demo/>: the tabs cover the order ticket, the full o
    "optionsTarget":1,"optionsPricerAddr":"127.0.0.1:24810",
    "marketDataAddr":"127.0.0.1:24800","marketDataSymbol":"qqq-options",
    "optionsUnderlying":"QQQ","optionsExpiryTs":1798156800000,
-   "optionsStrike":"600","optionsRight":"call"}
+   "optionsStrike":"600","optionsRight":"call"},
+  {"id":"btcusd-261225","label":"BTCUSD_QUARTER","engine":"127.0.0.1:21301","engineId":1,
+   "product":"delivery","deliveryLedgerAddr":"127.0.0.1:7500","deliveryContract":1,
+   "deliveryTarget":1,"deliveryMarkAddr":"127.0.0.1:7505",
+   "deliveryExpiryTs":1798185600000,"deliveryLastTradeTs":1798185600000,
+   "deliverySettlementTs":1798185605000,"deliveryContractType":"currentQuarter",
+   "deliveryDisplayAlias":"BTCUSD_QUARTER","deliveryMultiplier":"100",
+   "marketDataAddr":"127.0.0.1:24800","marketDataSymbol":"btcusd-261225"}
 ]}
 ```
 
@@ -231,7 +254,11 @@ BFF publishes canonical `symbol`, `targetId`, `contractId`, `marketDataSymbol`, 
 camelCase precision (`priceDecimals`/`priceTick`/`quantityDecimals`/`quantityStep`/`stepSize`/
 `quoteDecimals`) in `/api/v1/backends` and `/api/v1/state` (with the legacy snake_case aliases
 and `id`/`target` kept), resolving effective precision from the replicated symbol config or ledger
-contract when a target file omits it. All three `exchangeInfo` documents expose the same canonical
+contract when a target file omits it. Delivery targets additionally publish `delivery_ledger`,
+`delivery_contract`, `delivery_target`, `delivery_expiry_ts`/`delivery_last_trade_ts`/`delivery_settlement_ts`,
+`delivery_contract_type`, `delivery_display_alias` and `delivery_multiplier` in `/api/v1/backends` and
+`/api/v1/state`; `/delivery/v1/*` resolves a target by id, public symbol, display alias or contract
+id. All three `exchangeInfo` documents expose the same canonical
 identity and precision plus `tradingStatus` (`TRADING`/`CLOSE_ONLY`/`SETTLING`/`EXPIRED`/`HALTED`)
 and, for options, `expiryDate`/`lastTradeTs`/`settlementTs`/`cutoffTime` (from `optionsExpiryTs`/
 `optionsLastTradeTs`/`optionsSettlementTs`/`optionsCutoffTime`). For options the `tradingStatus`
@@ -244,9 +271,14 @@ background coalesced task (bounded concurrency, one shared lazy options-ledger c
 address across the whole chain), so `/api/v1/backends`, `/api/v1/state` and exchangeInfo never
 await a 146-contract ledger fan-out; per-target event watchers also run off the Actix worker
 runtime. `GET /ready` reads the atomic target count and returns immediately. The BFF overlays the
-replicated ledger close-only gate for spot, perp and options onto `phase`/`tradingStatus`; an
+replicated ledger close-only gate for spot, perp, options and delivery onto `phase`/`tradingStatus`; an
 option contract not trading (or past its last-trade cutoff) rejects new risk with `-2010`
-(`reason: contract_not_trading`); `/options/v1/margin/quote` and `/options/v1/orders` apply the
+(`reason: contract_not_trading`); delivery targets enforce the same lifecycle gate and mark
+health/staleness/provenance/deviation/price-band policy before reserving base-coin collateral
+(rejecting mock-only marks and jumps over `maxMarkDeviationBps`), returning typed `delivery_*`
+errors (`delivery_contract_not_trading`, `delivery_mark_stale`, `delivery_mark_unhealthy`,
+`delivery_price_band`, …) with the shared error envelope;
+`/options/v1/margin/quote` and `/options/v1/orders` apply the
 same contract-status gate before quoting or creating an intent (`400 options_contract_not_trading`,
 reduce-only only while the ledger accepts reduction). Native `/options/v1/chain` rows carry
 per-contract `status`/`tradingStatus`, terms and precision plus page `revision`/`updatedSince`, an
@@ -355,6 +387,21 @@ dispatcher binds; the in-memory leverage map remains the fallback for inline dem
 per-cell weighted read budget; an exhausted ledger returns `RESOURCE_EXHAUSTED`, which the BFF maps
 to HTTP `429 perp_read_budget` with the ledger's retry hint.
 
+**Delivery futures.** A Delivery target points at one engine symbol per contract and a
+`DeliveryLedgerService` cell. The BFF reserves base-coin collateral through `PlaceDeliveryIntent`
+before any engine write: initial margin comes from the contract's inverse tier schedule, the
+integer contract count is multiplied by the USD contract multiplier, and the hold covers the
+worst-case base-coin fee (`max(maker, taker)`). Reduce-only delivery orders post no initial margin
+and hold only that worst-case fee reserve in both the ticket freeze estimate and the ledger
+(placement, conditional and amend); the fee reserve is released when the order terminates.
+Limits, tick/step multiples and max leverage come from the replicated contract spec; risk-increasing
+orders are rejected when the contract lifecycle or live mark is unhealthy/stale or outside the
+price band. `close_only` accepts reduce-only orders only, while `settling`/`settled`/`delisted`
+reject new risk. The ticket and state projection carry a `delivery` estimate block with the
+contract side, base-coin margin, fee and hold; resting delivery orders resolve their terms from
+the replicated ledger. The mark is read from `delivery-mark`, and the ledger enforces the same
+contract-status and mark gates.
+
 ## 🧾 Ledger service
 
 The production authority for balances is the separate [`ledger/`](../ledger/README.md) service, not
@@ -397,13 +444,14 @@ failure rules are in [`docs/ENGINE_WRITE_OWNERSHIP.md`](../docs/ENGINE_WRITE_OWN
 
 The standalone spot dispatcher and the inline migration fallback are available; the replicated
 claim/lease is persisted in snapshot v7. A separate clearing policy service and the PostgreSQL
-projector are not implemented yet. **One BFF process can serve all three ledgers:** spot targets use
-`ledgerAddr`, perpetual targets use `perpLedgerAddr`, and options targets use `optionsLedgerAddr`.
-Perp placement is ledger-only by default: the BFF returns the durable pending intent,
-`perp-dispatcher` performs the engine write and binds/rejects it, and `perp-ingestor` applies
-ordered fills to perp positions. `orderEntry: "inline"` keeps the older BFF write→bind fallback for
-a controlled migration. The spot, perpetual and options ledgers keep independent wire/snapshot
-versions. Spot enforcement still requires base-volume orders and a Received/Quote fee policy (a
+projector are not implemented yet. **One BFF process can serve all four ledgers:** spot targets use
+`ledgerAddr`, perpetual targets use `perpLedgerAddr`, options targets use `optionsLedgerAddr`, and
+delivery targets use `deliveryLedgerAddr`/`deliveryMarkAddr`. Perp and delivery placement are
+ledger-only: the BFF returns the durable pending intent, `perp-dispatcher`/`delivery-dispatcher`
+performs the engine write and binds/rejects it, and `perp-ingestor`/`delivery-ingestor` applies
+ordered fills to positions. `orderEntry: "inline"` keeps the older BFF write→bind fallback for
+a controlled migration. The spot, perpetual, options and delivery ledgers keep independent
+wire/snapshot versions. Spot enforcement still requires base-volume orders and a Received/Quote fee policy (a
 Base-policy sell holds quote collateral, which the current spot intent model does not represent). Deposits are an admin/custody
 operation, not a demo route; seed the ledger before enabling enforcement. Existing resting makers
 must also be ledger intents, because a fill for an unmapped maker sequence blocks the ingestor;
@@ -536,16 +584,18 @@ private-stream event refreshes it (250 ms debounce) with a 30 s reconciliation. 
 fan out one state call per contract target.
 
 `POST /api/v1/wallet/transfer` is the unified wallet path. A ticket can carry `target` +
-`direction` (legacy spot↔perp / spot↔options) or explicit `from`/`to` accounts (`spot`, `perp`,
-`options`). It writes `BeginBridgeTransfer` with a deterministic per-user/client transfer id and
-returns the durable `202` record(s); the standalone `perp-bridge`/`options-bridge` workers perform
-the spot escrow legs. A perp↔options ticket is two idempotent legs through spot: the BFF waits
-(bounded) for the source leg to reach `complete`, then creates the destination leg. When the two
-derivative ledgers settle different quote assets the route is rejected with
+`direction` (legacy spot↔perp / spot↔options / spot↔delivery) or explicit `from`/`to` accounts
+(`spot`, `perp`, `delivery`, `options`). It writes `BeginBridgeTransfer` with a deterministic
+per-user/client transfer id and returns the durable `202` record(s); the standalone
+`perp-bridge`/`delivery-bridge`/`options-bridge` workers perform the spot escrow legs. A
+perp↔options ticket is two idempotent legs through spot: the BFF waits (bounded) for the source leg
+to reach `complete`, then creates the destination leg. Delivery transfers route only through
+spot; direct delivery↔perp/options routes are rejected so base and quote collateral cannot mix.
+When the two derivative ledgers settle different quote assets the route is rejected with
 `transfer_asset_mismatch`; a transfer cannot change assets, so use spot or convert first. The
-terminal Wallet page shows spot, perpetual and options accounts, a from/to transfer form and one
-merged history (`GET /api/v1/wallet/transfers` returns the perp and options histories); `/api/v1/assets`
-returns the options ledger's collateral for an options target. `/api/v1/private/assets?target=…&user_id=…`
+terminal Wallet page shows spot, perpetual, delivery and options accounts, a from/to transfer form and one
+merged history (`GET /api/v1/wallet/transfers` returns the perp, delivery and options histories); `/api/v1/assets`
+returns the delivery/options ledger's collateral for that target. `/api/v1/private/assets?target=…&user_id=…`
 is the same-origin balance push socket: the first frame is the `AssetsState` snapshot, later frames
 are sent only when the balance changes, and the shared per-account poll backs off 1 s → 2 s → 4 s → 5 s
 while idle with an immediate wake on match events. `/api/v1/private/events?target=…` is the
@@ -626,7 +676,7 @@ One per-identity limiter backs the Binance-shaped REST surfaces (`/api/v3/*`, `/
 `/eapi/v1/*` and public market-data REST). The identity is the mapped API-key user (or hashed API
 key when unsigned) or demo `userId`; spot, perp and options traffic for one identity accumulates
 into the same bucket. Defaults: 2,400 request weight/minute, 300 orders/10 seconds and 1,200
-orders/minute (`--options-api-max-weight` configures the options weight budget). Every response
+orders/minute (`--options-api-max-weight` configures the weight budget). Every response
 carries `X-MBX-USED-WEIGHT-1M`, `X-MBX-ORDER-COUNT-10S` and `X-MBX-ORDER-COUNT-1M`. Exceeding a
 limit returns the shared error envelope with `429` (`-1003` weight or `-1015` order count),
 `Retry-After: 1` and `retryAfterMs: 1000`; a repeated over-limit request while still over budget

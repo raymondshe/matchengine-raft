@@ -78,5 +78,7 @@ test("initial view prefers an explicit query over pathname and persisted view", 
     "options",
   );
   assert.equal(resolveInitialView("", "/", "perp"), "perp");
+  assert.equal(resolveInitialView("?view=delivery", "/", "spot"), "delivery");
+  assert.equal(resolveInitialView("", "/", "delivery"), "delivery");
   assert.equal(resolveInitialView("", "/", null), "spot");
 });

@@ -150,6 +150,13 @@
   .perp-ledger-table th:nth-child(4), .perp-ledger-table td:nth-child(4) { width: 16%; }
   .perp-ledger-table th:nth-child(5), .perp-ledger-table td:nth-child(5) { width: 15%; }
   .perp-ledger-table th:nth-child(6), .perp-ledger-table td:nth-child(6) { width: 14%; }
+  .delivery-ledger-table { min-width: 1120px; }
+  .delivery-ledger-table th:nth-child(1), .delivery-ledger-table td:nth-child(1) { width: 19%; }
+  .delivery-ledger-table th:nth-child(2), .delivery-ledger-table td:nth-child(2) { width: 8%; }
+  .delivery-ledger-table th:nth-child(3), .delivery-ledger-table td:nth-child(3) { width: 31%; }
+  .delivery-ledger-table th:nth-child(4), .delivery-ledger-table td:nth-child(4) { width: 15%; }
+  .delivery-ledger-table th:nth-child(5), .delivery-ledger-table td:nth-child(5) { width: 13%; }
+  .delivery-ledger-table th:nth-child(6), .delivery-ledger-table td:nth-child(6) { width: 14%; }
   /* An order system can carry every spot, perp and option target, so the
      engine-target column needs more room than the shared market-table gives
      it. Keep the first few visible and collapse the rest into a scroller. */
@@ -348,6 +355,7 @@
     <button class="view" type="button" data-view="ordersystem" aria-selected="false" title="User-ID sharded order-entry services">order systems</button>
     <button class="view" type="button" data-view="ledger" aria-selected="false" title="Raft-replicated spot ledger cells and workers">spots</button>
     <button class="view" type="button" data-view="perp" aria-selected="false" title="Raft-replicated perpetual ledger cells, bridge and workers">perpetual</button>
+    <button class="view" type="button" data-view="delivery" aria-selected="false" title="Inverse COIN-M quarterly delivery futures cells, escrow bridge and workers">delivery</button>
     <button class="view" type="button" data-view="options" aria-selected="false" title="Options ledger cells, expiry and risk-close workers">options</button>
     <button class="view" type="button" data-view="tradingterminal" aria-selected="false" title="Stateless React trading terminal behind nginx">trading terminal</button>
     <button class="view" type="button" data-view="audit" aria-selected="false" title="Append-only manager and console action history">audit</button>
@@ -740,6 +748,33 @@
         </div>
       </div>
       <div id="perpRows"></div>
+    </div>
+  </section>
+</main>
+
+<main id="deliveryView" class="workspace market-view" hidden>
+  <section class="content">
+    <div class="headline">
+      <h2>Delivery futures ledger services</h2>
+      <span class="sub">inverse COIN-M quarterly cells, collateral escrow bridge and settlement workers</span>
+      <button id="newDeliveryLedgerBtn" class="primary" title="Create a DeliveryLedgerService with the guarded CR JSON editor">+ new</button>
+      <button id="deliveryRefresh" title="Reload the delivery ledger list" style="margin-left:auto">refresh</button>
+    </div>
+    <div class="grid" id="deliveryCards" style="margin-bottom:14px"></div>
+    <div class="card">
+      <div class="aside-head">
+        <div>
+          <h3>Delivery ledger cells</h3>
+          <p class="muted" style="margin:0">Each <span class="mono">DeliveryLedgerService</span> renders an
+            inverse COIN-M ledger StatefulSet, contract bootstrap ConfigMap, per-cell worker supervisor
+            (dispatcher, ingestor, bridge, mark, expiry and liquidator; no funding worker), console
+            Service and a mark Service on port 7505. The bridge moves the contract base coin between
+            the referenced spot ledger escrow and delivery collateral; the V1 mark equals the Binance
+            spot-index proxy with per-contract mock fallback. Pause before upgrading or deleting;
+            delivery backup/restore status is not published yet.</p>
+        </div>
+      </div>
+      <div id="deliveryRows"></div>
     </div>
   </section>
 </main>
@@ -1473,6 +1508,7 @@ function renderHeader() {
     ["symbols", counts.symbols],
     ["processes", counts.processes],
     ["market data", counts.marketDataServices],
+    ["delivery", counts.deliveryLedgerServices],
   ].map(([label, value]) => `<div class="stat"><b>${esc(value)}</b><small>${label}</small></div>`).join("");
   const errors = (catalog.validation?.errors || []).length;
   const warnings = (catalog.validation?.warnings || []).length;
@@ -1490,6 +1526,8 @@ let ledgerItems = [];
 let ledgerLoading = false;
 let perpItems = [];
 let perpLoading = false;
+let deliveryItems = [];
+let deliveryLoading = false;
 let optionItems = [];
 let optionLoading = false;
 let optionContractLoading = false;
@@ -1553,6 +1591,8 @@ function setView(view) {
     currentView = "ledger";
   } else if (view === "perp") {
     currentView = "perp";
+  } else if (view === "delivery") {
+    currentView = "delivery";
   } else if (view === "options") {
     currentView = "options";
   } else if (view === "tradingterminal") {
@@ -1572,6 +1612,7 @@ function setView(view) {
   $("orderSystemView").hidden = currentView !== "ordersystem";
   $("ledgerView").hidden = currentView !== "ledger";
   $("perpView").hidden = currentView !== "perp";
+  $("deliveryView").hidden = currentView !== "delivery";
   $("optionsView").hidden = currentView !== "options";
   $("tradingTerminalView").hidden = currentView !== "tradingterminal";
   $("auditView").hidden = currentView !== "audit";
@@ -1588,6 +1629,9 @@ function setView(view) {
   } else if (currentView === "perp") {
     history.replaceState(null, "", "#perp");
     loadPerpLedgerServices();
+  } else if (currentView === "delivery") {
+    history.replaceState(null, "", "#delivery");
+    loadDeliveryLedgerServices();
   } else if (currentView === "options") {
     history.replaceState(null, "", "#options");
     loadOptionLedgerServices();
@@ -2702,6 +2746,13 @@ const LEDGER_FAMILIES = {
     items: () => perpItems,
     reload: () => loadPerpLedgerServices(),
   },
+  delivery: {
+    label: "delivery",
+    plural: "delivery-ledger-services",
+    imagesKey: "deliveryLedgerService",
+    items: () => deliveryItems,
+    reload: () => loadDeliveryLedgerServices(),
+  },
   options: {
     label: "options",
     plural: "option-ledger-services",
@@ -2723,7 +2774,9 @@ function openLedgerUpgrade(family, name) {
     ? "Operator rolls the options-ledger voters one at a time and verifies /ready, the contract bootstrap and the risk policy. Paused cells must be resumed first. A marker-picked or custom image becomes the new rollback target."
     : family === "perp"
       ? "Operator rolls the perpetual-ledger voters one at a time, followers first, waiting for readiness. Paused cells must be resumed first. The current image becomes the rollback target."
-      : "Operator rolls the spot-ledger voters one at a time, followers first, waiting for readiness. Paused cells must be resumed first. The current image becomes the rollback target.";
+      : family === "delivery"
+        ? "Operator rolls the delivery-ledger voters and per-cell worker supervisor together with the v1/v1 release unchanged, then verifies /ready and the contract bootstrap. Paused cells must be resumed first. The current image becomes the rollback target."
+        : "Operator rolls the spot-ledger voters one at a time, followers first, waiting for readiness. Paused cells must be resumed first. The current image becomes the rollback target.";
   const updateDiff = () => {
     const target = guardSelectedImage() || "(choose target image)";
     let diff = `image: ${current} → ${target}`;
@@ -2800,7 +2853,9 @@ function openLedgerRollback(family, name) {
     intro: "The current image becomes the new previous image, so a rollback can be reversed by rolling back again.",
     target: name,
     action: `restore previous ${config.label} ledger image`,
-    impact: `Operator rolls the ${config.label} ledger voters one at a time and waits for readiness. Paused cells must be resumed first.`,
+    impact: family === "delivery"
+      ? "Operator rolls the delivery-ledger voters and worker supervisor together back to the previous image; the v1/v1 release is unchanged. Paused cells must be resumed first."
+      : `Operator rolls the ${config.label} ledger voters one at a time and waits for readiness. Paused cells must be resumed first.`,
     diff,
     confirmName: name,
     submitLabel: "Roll back",
@@ -2912,6 +2967,209 @@ function upgradePerpLedgerService(name) {
 
 function rollbackPerpLedgerService(name) {
   openLedgerRollback("perp", name);
+}
+
+function deliveryDateLabel(ts) {
+  const value = Number(ts || 0);
+  if (!Number.isFinite(value) || value <= 0) return "—";
+  const date = new Date(value);
+  return Number.isNaN(date.getTime()) ? "—" : date.toISOString().slice(0, 10);
+}
+
+function deliveryWorkersSummary(spec) {
+  const workers = spec?.workers || {};
+  return [
+    workers.dispatcher !== false ? "dispatcher" : null,
+    workers.ingestor !== false ? "ingestor" : null,
+    workers.bridge !== false ? "bridge" : null,
+    workers.mark !== false ? "mark" : null,
+    workers.expiry !== false ? "expiry" : null,
+    workers.liquidator !== false ? "liquidator" : null,
+  ].filter(Boolean).join(" · ") || "none";
+}
+
+function deliveryContractRows(spec) {
+  return (spec?.contracts || []).map((contract) => {
+    const status = contract.status || "Listed";
+    const statusClass = status === "Trading" ? "ok" : ["CloseOnly", "ExpiryHalt", "Settling", "Listed"].includes(status) ? "warn" : "";
+    const contractType = String(contract.contractType || "");
+    const typeLabel = contractType === "nextQuarter"
+      ? "next quarter"
+      : contractType === "currentQuarter"
+        ? "current quarter"
+        : contractType || "quarter";
+    const alias = String(contract.displayAlias || "").trim() || symbolLabel(contract.symbol);
+    const mark = contract.mark || {};
+    const markLabel = mark.live === false
+      ? `mock ${mark.mockIndex ?? "—"}`
+      : `live${mark.mockIndex ? ` · mock ${mark.mockIndex}` : ""}`;
+    return `<div class="option-contract-row">
+      <span class="badge ${statusClass}">${esc(status)}</span>
+      <span class="option-contract-symbol" title="${esc(contract.symbol)}">${esc(alias)}</span>
+      <span class="muted mono option-contract-meta">${esc(symbolLabel(contract.symbol))} · ${esc(typeLabel)} · contract ${esc(contract.contract ?? "—")} · target ${esc(contract.target ?? "—")} · exp ${esc(deliveryDateLabel(contract.expiryTs))}</span>
+      <span class="muted mono option-contract-meta">mark ${esc(markLabel)} · max lev ${esc(contract.maxLeverage ?? "—")}x</span>
+    </div>`;
+  }).join("");
+}
+
+async function loadDeliveryLedgerServices() {
+  if (deliveryLoading) return;
+  deliveryLoading = true;
+  try {
+    const result = await api("/api/v1/delivery-ledger-services");
+    deliveryItems = result.items || [];
+    renderDeliveryLedgerServices();
+  } catch (error) {
+    $("deliveryRows").innerHTML = `<div class="issue warning">cannot load delivery ledger services: ${esc(error.message)}</div>`;
+  } finally {
+    deliveryLoading = false;
+  }
+}
+
+function renderDeliveryLedgerServices() {
+  const ready = deliveryItems.filter((service) => (service.status?.phase || "") === "Ready").length;
+  const voters = deliveryItems.reduce((count, service) => count + Number(service.status?.readyReplicas ?? 0), 0);
+  const leases = deliveryItems.reduce((count, service) => count + Number(service.spec?.replicas ?? 0), 0);
+  const contracts = deliveryItems.reduce((count, service) => count + (service.spec?.contracts || []).length, 0);
+  const trading = deliveryItems.reduce((count, service) =>
+    count + (service.spec?.contracts || []).filter((contract) => (contract.status || "Listed") === "Trading").length, 0);
+  const supervisors = deliveryItems.filter((service) => deliveryWorkersSummary(service.spec) !== "none").length;
+  const cards = [
+    ["cells", deliveryItems.length, `${ready} ready`],
+    ["ready voters", voters, `${leases} desired`],
+    ["contracts", contracts, `${trading} trading`],
+    ["worker supervisors", supervisors, "per cell"],
+  ];
+  setHtmlIfChanged("deliveryCards", cards.map(([label, value, note]) =>
+    `<div class="card"><h3>${esc(label)}</h3><div style="font:600 22px/1.1 var(--mono)">${esc(value)}</div><div class="muted">${esc(note)}</div></div>`
+  ).join(""));
+  const rows = deliveryItems.map((service) => {
+    const spec = service.spec || {};
+    const status = service.status || {};
+    const phase = spec.paused ? "Paused" : (status.phase || "Pending");
+    const phaseClass = phase === "Ready" ? "ok" : phase === "Failed" || phase === "Degraded" ? "err" : "warn";
+    const workers = deliveryWorkersSummary(spec);
+    const release = spec.release || {};
+    const paused = Boolean(spec.paused);
+    const upgradeTitle = paused ? "Resume the delivery ledger before upgrading" : "Roll a new delivery-ledger image";
+    const rollbackTitle = paused
+      ? "Resume the delivery ledger before rolling back"
+      : status.previousImage ? "Restore the previous delivery-ledger image" : "No previous image is recorded";
+    return `<tr>
+      <td><div class="service-name">${esc(service.name)}</div>
+        <div class="muted mono">${esc(service.namespace || "")} · ${esc(spec.cell || "—")} · api ${esc(spec.apiPort ?? "—")}</div>
+        <div class="muted mono service-image">${esc(spec.image || "")}</div>
+        <div class="muted mono">wire/snapshot ${esc(release.wireVersion ?? "—")}/${esc(release.snapshotVersion ?? "—")}</div>
+        <a class="mono" href="/api/v1/delivery-ledger-services/${encodeURIComponent(service.name)}/manifests" target="_blank">manifests</a>
+        <a class="mono" href="/api/v1/delivery-ledger-services/${encodeURIComponent(service.name)}/console/" target="_blank" rel="noopener" title="Open the delivery ledger Web UI">web ui</a>
+        <div style="margin-top:6px;display:flex;gap:4px;flex-wrap:wrap">
+          <button type="button" data-delivery-upgrade="${esc(service.name)}" style="padding:4px 8px;font:11px/1.2 var(--mono)" ${paused ? "disabled" : ""} title="${esc(upgradeTitle)}">upgrade</button>
+          <button type="button" data-delivery-rollback="${esc(service.name)}" style="padding:4px 8px;font:11px/1.2 var(--mono)" ${paused || !status.previousImage ? "disabled" : ""} title="${esc(rollbackTitle)}">rollback</button>
+          <button type="button" data-delivery-pause="${esc(service.name)}" style="padding:4px 8px;font:11px/1.2 var(--mono)" title="${paused ? "Restore delivery voters and the worker supervisor" : "Scale delivery voters and the worker supervisor to zero"}">${paused ? "resume" : "pause"}</button>
+          <button type="button" data-delivery-cr="${esc(service.name)}" style="padding:4px 8px;font:11px/1.2 var(--mono)" title="Edit the full DeliveryLedgerService spec as guarded JSON with a diff preview">edit CR</button>
+          <button type="button" data-delivery-delete="${esc(service.name)}" style="padding:4px 8px;font:11px/1.2 var(--mono)" title="Delete this delivery ledger service">delete</button>
+        </div></td>
+      <td>${esc(status.readyReplicas ?? 0)}/${esc(status.replicas ?? spec.replicas ?? 0)} voters</td>
+      <td>${deliveryContractRows(spec) || "—"}</td>
+      <td>${esc(workers)}<div class="muted mono">asset ${esc(spec.asset || "—")} · escrow ${esc(spec.spotLedger || "—")}</div></td>
+      <td><span class="chip">not configured</span><div class="muted mono" style="font-size:10px;margin-top:3px">backup kind pending</div></td>
+      <td><span class="badge ${phaseClass}">${esc(phase)}</span>
+        <div class="muted">${esc(status.message || "")}</div>
+        ${renderConditions(status.conditions)}</td>
+    </tr>`;
+  }).join("");
+  const changed = setHtmlIfChanged("deliveryRows", rows
+    ? `<div class="table-scroll"><table class="market-table delivery-ledger-table"><thead><tr><th>Service</th><th>Voters</th><th>Contracts</th><th>Workers</th><th>Backup</th><th>Phase</th></tr></thead><tbody>${rows}</tbody></table></div>`
+    : `<div class="muted" style="padding:18px 0">No <span class="mono">DeliveryLedgerService</span> objects yet. Create one with
+       <span class="mono">POST /api/v1/delivery-ledger-services</span>.</div>`);
+  if (!changed) return;
+  document.querySelectorAll("[data-delivery-upgrade]").forEach((button) => {
+    button.addEventListener("click", () => upgradeDeliveryLedgerService(button.dataset.deliveryUpgrade));
+  });
+  document.querySelectorAll("[data-delivery-rollback]").forEach((button) => {
+    button.addEventListener("click", () => rollbackDeliveryLedgerService(button.dataset.deliveryRollback));
+  });
+  document.querySelectorAll("[data-delivery-pause]").forEach((button) => {
+    button.addEventListener("click", () => {
+      const service = deliveryItems.find((item) => item.name === button.dataset.deliveryPause);
+      toggleDeliveryLedgerPaused(button.dataset.deliveryPause, !(service?.spec?.paused));
+    });
+  });
+  document.querySelectorAll("[data-delivery-cr]").forEach((button) => {
+    button.addEventListener("click", () => openCrEditor("deliveryLedger", button.dataset.deliveryCr));
+  });
+  document.querySelectorAll("[data-delivery-delete]").forEach((button) => {
+    button.addEventListener("click", () => openDeliveryLedgerDelete(button.dataset.deliveryDelete));
+  });
+}
+
+function upgradeDeliveryLedgerService(name) {
+  openLedgerUpgrade("delivery", name);
+}
+
+function rollbackDeliveryLedgerService(name) {
+  openLedgerRollback("delivery", name);
+}
+
+function toggleDeliveryLedgerPaused(name, paused) {
+  const service = deliveryItems.find((item) => item.name === name);
+  if (!service) return;
+  const spec = service.spec || {};
+  openGuardedAction({
+    title: paused ? `Pause delivery ledger ${name}` : `Resume delivery ledger ${name}`,
+    intro: paused
+      ? "Pausing scales the delivery voters and the per-cell worker supervisor to zero. Collateral, positions, contracts and ledger state remain on the PVCs."
+      : "Resuming restores the configured delivery voters and worker supervisor; wait for DeliveryLedgerService.status.phase=Ready before trading.",
+    target: name,
+    action: paused ? "pause delivery ledger cell" : "resume delivery ledger cell",
+    impact: paused
+      ? "The operator scales the delivery voters and worker supervisor (dispatcher, ingestor, bridge, mark, expiry, liquidator) to zero. Existing collateral, positions and snapshots stay on the PVCs."
+      : "The operator restores the configured delivery voters and worker supervisor and verifies readiness and the contract bootstrap.",
+    diff: `paused: ${Boolean(spec.paused)} → ${paused}`,
+    confirmName: name,
+    submitLabel: paused ? "Pause" : "Resume",
+    primary: !paused,
+    run: async (values) => {
+      const result = await api(`/api/v1/delivery-ledger-services/${encodeURIComponent(name)}/${paused ? "pause" : "resume"}`, {
+        method: "POST",
+        headers: guardedAuditHeaders(values, { "content-type": "application/json" }),
+        body: "{}",
+      });
+      await loadDeliveryLedgerServices();
+      loadAudit();
+      return result.changed
+        ? `${name} ${paused ? "pausing" : "resuming"}`
+        : `${name} is already ${paused ? "paused" : "running"}`;
+    },
+  });
+}
+
+function openDeliveryLedgerDelete(name) {
+  const service = deliveryItems.find((item) => item.name === name);
+  if (!service) return;
+  const spec = service.spec || {};
+  const paused = Boolean(spec.paused);
+  const warning = paused ? "" : "This delivery ledger is active. Pause it first so the operator scales the delivery voters and worker supervisor to zero; deletion removes desired state but existing PVCs and positions remain.";
+  openGuardedAction({
+    title: `Delete delivery ledger ${name}`,
+    intro: "Deletion removes the DeliveryLedgerService from desired state. The delivery backup/restore kind is not published yet, so take an external snapshot/catalog backup before deleting.",
+    target: name,
+    action: "remove DeliveryLedgerService from desired state",
+    impact: `The operator prunes the delivery ledger StatefulSet, contract bootstrap ConfigMap, console/mark Services and worker supervisor (${(spec.contracts || []).length} contracts). Ledger PVCs, collateral, positions and snapshots remain unless separately deleted.`,
+    diff: `deliveryLedgerService/${name}: exists → removed\npaused: ${paused}`,
+    warning,
+    confirmName: name,
+    submitLabel: "Delete delivery ledger",
+    run: async (values) => {
+      await api(`/api/v1/delivery-ledger-services/${encodeURIComponent(name)}?confirm=${encodeURIComponent(name)}`, {
+        method: "DELETE",
+        headers: guardedAuditHeaders(values),
+      });
+      await loadDeliveryLedgerServices();
+      loadAudit();
+      return `deleted delivery ledger ${name}`;
+    },
+  });
 }
 
 async function loadOptionLedgerServices() {
@@ -3339,8 +3597,16 @@ function renderOrderSystems() {
     const shardRows = (spec.shards || []).map((shard) =>
       `${esc(shard.name)}: ${esc(shard.userIdMin)}–${esc(shard.userIdMax)}`).join("<br>");
     const systemTargets = spec.targets || [];
-    const targetRow = (target) =>
-      `<div class="ledger-target-row"><span>${esc(target.label || target.symbol)}</span><span class="muted mono" title="${esc(target.symbol)}">${esc(symbolLabel(target.symbol))}</span></div>`;
+    const targetRow = (target) => {
+      const product = String(target.product || "spot");
+      const delivery = product === "delivery" || Boolean(target.deliveryLedgerAddr);
+      const targetAlias = delivery ? String(target.deliveryDisplayAlias || "").trim() : "";
+      const targetExpiry = delivery && target.deliveryExpiryTs ? deliveryDateLabel(target.deliveryExpiryTs) : "";
+      const deliveryMeta = delivery
+        ? `contract ${target.deliveryContract ?? "—"} · target ${target.deliveryTarget ?? "—"}${targetAlias ? ` · ${targetAlias}` : ""}${targetExpiry ? ` · exp ${targetExpiry}` : ""}${target.deliveryLedgerAddr ? ` · ledger ${target.deliveryLedgerAddr}` : ""}${target.deliveryMarkAddr ? ` · mark ${target.deliveryMarkAddr}` : ""}`
+        : "";
+      return `<div class="ledger-target-row"><span>${esc(target.label || target.symbol)}</span><span class="badge neutral">${esc(product)}</span><span class="muted mono" title="${esc(target.symbol)}">${esc(symbolLabel(target.symbol))}</span>${deliveryMeta ? `<span class="muted mono" style="flex-basis:100%">${esc(deliveryMeta)}</span>` : ""}</div>`;
+    };
     const targetRows = systemTargets.slice(0, 3).map(targetRow).join("");
     const targetMore = systemTargets.length > 3
       ? `<details><summary>+${systemTargets.length - 3} more of ${systemTargets.length}</summary><div class="order-target-list">${systemTargets.slice(3).map(targetRow).join("")}</div></details>`
@@ -5400,6 +5666,12 @@ const CR_FAMILIES = {
     items: () => perpItems,
     reload: () => loadPerpLedgerServices(),
   },
+  deliveryLedger: {
+    label: "DeliveryLedgerService",
+    plural: "delivery-ledger-services",
+    items: () => deliveryItems,
+    reload: () => loadDeliveryLedgerServices(),
+  },
   optionLedger: {
     label: "OptionLedgerService",
     plural: "option-ledger-services",
@@ -5657,6 +5929,7 @@ function bind() {
   $("newOrderSystemBtn").addEventListener("click", () => openCrEditor("orderSystem"));
   $("newLedgerBtn").addEventListener("click", () => openCrEditor("ledger"));
   $("newPerpBtn").addEventListener("click", () => openCrEditor("perp"));
+  $("newDeliveryLedgerBtn").addEventListener("click", () => openCrEditor("deliveryLedger"));
   $("newOptionLedgerBtn").addEventListener("click", () => openCrEditor("optionLedger"));
   $("newTradingTerminalBtn").addEventListener("click", () => openCrEditor("tradingTerminal"));
   $("crEditorPreview").addEventListener("click", previewCrEditorDiff);
@@ -5776,6 +6049,7 @@ function bind() {
   $("orderSystemRefresh").addEventListener("click", loadOrderSystems);
   $("ledgerRefresh").addEventListener("click", loadLedgerServices);
   $("perpRefresh").addEventListener("click", loadPerpLedgerServices);
+  $("deliveryRefresh").addEventListener("click", loadDeliveryLedgerServices);
   $("optionsRefresh").addEventListener("click", loadOptionLedgerServices);
   $("optionsContractService").addEventListener("change", () => {
     optionContractsView.service = $("optionsContractService").value;
@@ -5890,7 +6164,7 @@ async function boot() {
     await loadShard();
     const requestedView = new URLSearchParams(location.search).get("view");
     const initialView = requestedView === "ordersystem" || requestedView === "tradingterminal" || requestedView === "audit"
-      || requestedView === "ledger" || requestedView === "spots" || requestedView === "perp" || requestedView === "options"
+      || requestedView === "ledger" || requestedView === "spots" || requestedView === "perp" || requestedView === "delivery" || requestedView === "options"
       || requestedView === "marketdata-fast" || requestedView === "marketdata-terminal" || requestedView === "engine"
       ? (requestedView === "spots" ? "ledger" : requestedView)
       : location.hash === "#marketdata-fast" ? "marketdata-fast"
@@ -5898,10 +6172,11 @@ async function boot() {
           : location.hash === "#ordersystem" ? "ordersystem"
             : location.hash === "#ledger" || location.hash === "#spots" ? "ledger"
               : location.hash === "#perp" ? "perp"
-                : location.hash === "#options" ? "options"
-                  : location.hash === "#tradingterminal" ? "tradingterminal"
-                    : location.hash === "#audit" ? "audit"
-                      : "engine";
+                : location.hash === "#delivery" ? "delivery"
+                  : location.hash === "#options" ? "options"
+                    : location.hash === "#tradingterminal" ? "tradingterminal"
+                      : location.hash === "#audit" ? "audit"
+                        : "engine";
     setView(initialView);
     loadAudit();
   } catch (error) {
@@ -5948,6 +6223,7 @@ async function refreshLive() {
     if (currentView === "ordersystem" && liveTicks % 3 === 0) await loadOrderSystems();
     if (currentView === "ledger" && liveTicks % 3 === 0) await loadLedgerServices();
     if (currentView === "perp" && liveTicks % 3 === 0) await loadPerpLedgerServices();
+    if (currentView === "delivery" && liveTicks % 3 === 0) await loadDeliveryLedgerServices();
     if (currentView === "options" && liveTicks % 3 === 0) await loadOptionLedgerServices();
     if (currentView === "tradingterminal" && liveTicks % 3 === 0) await loadTradingTerminals();
     if (currentView === "audit" && liveTicks % 3 === 0) await loadAuditPage();

@@ -29,6 +29,11 @@ pub enum Product {
     /// collateral, premium/margin holds, intents and positions; the engine
     /// matches the contract as its configured symbol.
     Options,
+    /// Inverse (base-coin margined) delivery futures contract. The delivery
+    /// ledger owns base-coin collateral, isolated margin holds, intents and
+    /// expiry settlement; the engine matches contract quantity at a USD price.
+    #[serde(rename = "delivery")]
+    Delivery,
 }
 
 /// Direction of the perpetual position opened by the order.
@@ -65,6 +70,9 @@ pub enum FreezeBasis {
     QuoteCollateralPlusFee,
     /// Linear perpetual: initial margin plus the estimated quote fee.
     PerpetualMarginPlusFee,
+    /// Inverse delivery futures: base-coin initial margin plus the estimated
+    /// base-coin fee.
+    DeliveryMarginPlusFee,
 }
 
 /// How clearing funds the fee for this side under the pair's policy.
@@ -83,6 +91,9 @@ pub enum FeeFunding {
     BaseAgainstQuoteCollateral,
     /// Linear perpetual: deduct the quote fee from the frozen margin.
     DeductFromMargin,
+    /// Inverse delivery futures: deduct the base-coin fee from the frozen base
+    /// margin.
+    DeductFromBaseMargin,
 }
 
 /// One asset amount, serialized as an exact decimal string.
@@ -116,6 +127,22 @@ pub struct PerpetualTerms {
     pub buffer: Fixed,
 }
 
+/// Demo-side terms for an inverse delivery-futures order.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct DeliveryTerms {
+    pub leverage: u32,
+    pub position: PositionSide,
+    /// USD per contract (contract multiplier).
+    pub multiplier: Fixed,
+    /// `abs(contracts) * multiplier / price`, denominated in base coin.
+    pub notional_base: Fixed,
+    pub initial_margin: Fixed,
+    pub fee: AssetAmount,
+    /// Explicit maintenance buffer. The current demo uses zero, so the freeze
+    /// is exactly `initial_margin + fee` after rounding.
+    pub buffer: Fixed,
+}
+
 /// Freeze plus maker/taker settlement estimates for one order.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct OrderEconomics {
@@ -129,6 +156,8 @@ pub struct OrderEconomics {
     pub fee_funding: FeeFunding,
     /// Present only for the linear perpetual overlay.
     pub perpetual: Option<PerpetualTerms>,
+    /// Present only for the inverse delivery-futures overlay.
+    pub delivery: Option<DeliveryTerms>,
 }
 
 /// Estimated order-system freeze.
@@ -205,6 +234,112 @@ pub fn estimate_perp_ledger_economics(
         leverage,
         reduce_only,
     )
+}
+
+/// Estimates inverse base-coin economics for a resting delivery-futures order
+/// using the replicated contract multiplier, leverage and reduce-only flag.
+/// Fee rates come from the order payload (generic fallback); contract-backed
+/// callers pass the replicated contract fee rate via the `_with_fee_rate`
+/// variants because delivery engine orders carry zero engine fee rates.
+pub fn estimate_delivery_ledger_economics(
+    order: &Order,
+    symbol: &SymbolConfig,
+    multiplier: Fixed,
+    leverage: u32,
+    reduce_only: bool,
+) -> Option<OrderEconomics> {
+    estimate_delivery(
+        order,
+        symbol,
+        None,
+        false,
+        multiplier,
+        leverage,
+        reduce_only,
+        None,
+    )
+}
+
+/// Contract-backed resting delivery economics using the replicated contract's
+/// worst-case fee rate (`max(maker, taker, 0)`), matching the delivery ledger's
+/// hold requirement.
+pub fn estimate_delivery_contract_ledger_economics(
+    order: &Order,
+    symbol: &SymbolConfig,
+    multiplier: Fixed,
+    leverage: u32,
+    reduce_only: bool,
+    fee_rate: Fixed,
+) -> Option<OrderEconomics> {
+    estimate_delivery(
+        order,
+        symbol,
+        None,
+        false,
+        multiplier,
+        leverage,
+        reduce_only,
+        Some(fee_rate.max(Fixed::ZERO)),
+    )
+}
+
+/// Estimates inverse base-coin economics for a delivery ticket that has not
+/// been submitted yet. A market order may use `fallback_price` as its
+/// reference price; a limit order never borrows the last trade. Reduce-only
+/// tickets post no initial margin, so their freeze is the estimated fee only.
+pub fn estimate_delivery_ticket_economics(
+    order: &Order,
+    symbol: &SymbolConfig,
+    fallback_price: Option<Fixed>,
+    multiplier: Fixed,
+    leverage: u32,
+    reduce_only: bool,
+) -> Option<OrderEconomics> {
+    estimate_delivery(
+        order,
+        symbol,
+        fallback_price,
+        true,
+        multiplier,
+        leverage,
+        reduce_only,
+        None,
+    )
+}
+
+/// Contract-backed delivery ticket economics using the replicated contract's
+/// worst-case fee rate (`max(maker, taker, 0)`). Reduce-only tickets post no
+/// initial margin, so their freeze is the fee reserve only.
+pub fn estimate_delivery_contract_ticket_economics(
+    order: &Order,
+    symbol: &SymbolConfig,
+    fallback_price: Option<Fixed>,
+    multiplier: Fixed,
+    leverage: u32,
+    reduce_only: bool,
+    fee_rate: Fixed,
+) -> Option<OrderEconomics> {
+    estimate_delivery(
+        order,
+        symbol,
+        fallback_price,
+        true,
+        multiplier,
+        leverage,
+        reduce_only,
+        Some(fee_rate.max(Fixed::ZERO)),
+    )
+}
+
+/// One base-asset precision unit (`1e-8`) matching delivery-ledger rounding.
+const DELIVERY_BASE_PRECISION: Fixed = Fixed::from_raw(10_000_000_000);
+
+fn round_up_delivery_base(value: Fixed) -> Fixed {
+    if value <= Fixed::ZERO {
+        Fixed::ZERO
+    } else {
+        value.ceil_to_multiple(DELIVERY_BASE_PRECISION)
+    }
 }
 
 /// Market-order protection buffer: 10 bps above the worst visible level (or
@@ -317,6 +452,18 @@ fn estimate_with_reduce(
     if product == Product::Perpetual {
         return perpetual_economics(order, symbol, &amounts, role, rate, leverage, reduce_only);
     }
+    if product == Product::Delivery {
+        return delivery_economics(
+            order,
+            symbol,
+            &amounts,
+            role,
+            Fixed::from_units(1),
+            leverage,
+            reduce_only,
+            None,
+        );
+    }
 
     let maker = if can_rest {
         Some(settlement_leg(
@@ -344,6 +491,7 @@ fn estimate_with_reduce(
         taker: Some(taker),
         fee_funding: fee_funding(symbol.fee_asset_policy, order.side),
         perpetual: None,
+        delivery: None,
     })
 }
 
@@ -427,6 +575,114 @@ fn perpetual_economics(
             initial_margin,
             fee: AssetAmount {
                 asset: symbol.quote_asset.code.clone(),
+                amount: fee_amount,
+            },
+            buffer,
+        }),
+        delivery: None,
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn estimate_delivery(
+    order: &Order,
+    symbol: &SymbolConfig,
+    fallback_price: Option<Fixed>,
+    worst_case_freeze: bool,
+    multiplier: Fixed,
+    leverage: u32,
+    reduce_only: bool,
+    fee_rate_override: Option<Fixed>,
+) -> Option<OrderEconomics> {
+    let amounts = order_amounts(order, symbol, fallback_price)?;
+    let can_rest = can_rest(order);
+    let (role, _) = selected_rate(
+        can_rest,
+        order.maker_fee_rate,
+        order.taker_fee_rate,
+        worst_case_freeze,
+    );
+    delivery_economics(
+        order,
+        symbol,
+        &amounts,
+        role,
+        multiplier,
+        leverage,
+        reduce_only,
+        fee_rate_override,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn delivery_economics(
+    order: &Order,
+    symbol: &SymbolConfig,
+    amounts: &Amounts,
+    role: FreezeRole,
+    multiplier: Fixed,
+    leverage: u32,
+    reduce_only: bool,
+    fee_rate_override: Option<Fixed>,
+) -> Option<OrderEconomics> {
+    if multiplier <= Fixed::ZERO || leverage == 0 {
+        return None;
+    }
+    // Inverse base-coin notional: |contracts| * multiplier / USD price.
+    let contracts = amounts.base.abs();
+    let notional_base = contracts
+        .checked_mul(multiplier)?
+        .checked_div(amounts.price)?;
+    let initial_margin = if reduce_only {
+        Fixed::ZERO
+    } else {
+        // Round the margin up to base-asset precision, matching the delivery
+        // ledger's `initial_margin`.
+        let margin = notional_base.checked_div(Fixed::from_units(i128::from(leverage)))?;
+        round_up_delivery_base(margin)
+    };
+    // The delivery ledger requires the hold to cover the worst-case
+    // (max maker/taker) fee reserve even for a resting limit order. When a
+    // replicated contract spec is available its fee rate overrides the order
+    // payload (delivery engine orders carry zero engine fee rates).
+    let worst_case_rate = fee_rate_override
+        .unwrap_or_else(|| order.maker_fee_rate.max(order.taker_fee_rate))
+        .max(Fixed::ZERO);
+    let fee_amount = round_up_delivery_base(notional_base.checked_mul(worst_case_rate)?);
+    let buffer = Fixed::ZERO;
+    let amount = if reduce_only {
+        fee_amount.saturating_add(buffer)
+    } else {
+        initial_margin
+            .saturating_add(fee_amount)
+            .saturating_add(buffer)
+    };
+    let position = match order.side {
+        OrderSide::Buy => PositionSide::Long,
+        OrderSide::Sell => PositionSide::Short,
+    };
+    Some(OrderEconomics {
+        product: Product::Delivery,
+        freeze: FreezeEstimate {
+            asset: symbol.base_asset.code.clone(),
+            amount,
+            basis: FreezeBasis::DeliveryMarginPlusFee,
+            role,
+            fee_rate: worst_case_rate,
+            reference_price: amounts.price,
+        },
+        maker: None,
+        taker: None,
+        fee_funding: FeeFunding::DeductFromBaseMargin,
+        perpetual: None,
+        delivery: Some(DeliveryTerms {
+            leverage,
+            position,
+            multiplier,
+            notional_base,
+            initial_margin,
+            fee: AssetAmount {
+                asset: symbol.base_asset.code.clone(),
                 amount: fee_amount,
             },
             buffer,
@@ -1231,6 +1487,147 @@ mod tests {
         // price × volume overflows the scale-18 integer; the estimate must be
         // `None`, never a panic or a wrapped amount.
         assert!(estimate_order_economics(&order, &symbol, Product::Perpetual, 10).is_none());
+    }
+
+    #[test]
+    fn inverse_delivery_freezes_base_margin_plus_worst_case_fee() {
+        let symbol = symbol(FeeAssetPolicy::Quote);
+        let order = order(OrderSide::Buy, 50_000, 1, "0.001", "0.002");
+        let economics =
+            estimate_delivery_ledger_economics(&order, &symbol, Fixed::from_units(100), 10, false)
+                .unwrap();
+        assert_eq!(Product::Delivery, economics.product);
+        assert_eq!("BTC", economics.freeze.asset);
+        assert_eq!(FreezeBasis::DeliveryMarginPlusFee, economics.freeze.basis);
+        assert_eq!("0.000204", economics.freeze.amount.to_string());
+        assert_eq!(FeeFunding::DeductFromBaseMargin, economics.fee_funding);
+        assert!(economics.maker.is_none());
+        assert!(economics.taker.is_none());
+        let terms = economics.delivery.as_ref().expect("delivery terms");
+        assert_eq!(10, terms.leverage);
+        assert_eq!(PositionSide::Long, terms.position);
+        assert_eq!("100", terms.multiplier.to_string());
+        assert_eq!("0.002", terms.notional_base.to_string());
+        assert_eq!("0.0002", terms.initial_margin.to_string());
+        assert_eq!("0.000004", terms.fee.amount.to_string());
+        assert_eq!("BTC", terms.fee.asset);
+        assert_eq!("0", terms.buffer.to_string());
+    }
+
+    #[test]
+    fn inverse_delivery_sell_is_short_and_reduce_only_posts_no_margin() {
+        let symbol = symbol(FeeAssetPolicy::Quote);
+        let order = order(OrderSide::Sell, 50_000, 1, "0.001", "0.002");
+        let normal =
+            estimate_delivery_ledger_economics(&order, &symbol, Fixed::from_units(100), 10, false)
+                .unwrap();
+        assert_eq!(PositionSide::Short, normal.delivery.unwrap().position);
+        let reduce_only =
+            estimate_delivery_ledger_economics(&order, &symbol, Fixed::from_units(100), 10, true)
+                .unwrap();
+        assert_eq!("0.000004", reduce_only.freeze.amount.to_string());
+        let terms = reduce_only.delivery.unwrap();
+        assert_eq!("0", terms.initial_margin.to_string());
+        assert_eq!("0.000004", terms.fee.amount.to_string());
+        assert_eq!("BTC", reduce_only.freeze.asset);
+    }
+
+    #[test]
+    fn inverse_delivery_ticket_uses_fallback_price_for_market_orders() {
+        let symbol = symbol(FeeAssetPolicy::Quote);
+        let mut market = order(OrderSide::Buy, 0, 1, "0", "0");
+        market.live = OrderType::Market;
+        assert!(
+            estimate_delivery_ticket_economics(
+                &market,
+                &symbol,
+                None,
+                Fixed::from_units(100),
+                10,
+                false,
+            )
+            .is_none()
+        );
+        let economics = estimate_delivery_ticket_economics(
+            &market,
+            &symbol,
+            Some(Fixed::from_units(50_000)),
+            Fixed::from_units(100),
+            10,
+            false,
+        )
+        .unwrap();
+        assert_eq!("0.0002", economics.freeze.amount.to_string());
+        // A limit ticket never borrows the last trade price.
+        let mut limit = order(OrderSide::Buy, 0, 1, "0", "0");
+        limit.live = OrderType::Limit;
+        assert!(
+            estimate_delivery_ticket_economics(
+                &limit,
+                &symbol,
+                Some(Fixed::from_units(50_000)),
+                Fixed::from_units(100),
+                10,
+                false,
+            )
+            .is_none()
+        );
+    }
+
+    #[test]
+    fn inverse_delivery_ticket_reduce_only_freezes_only_the_fee_reserve() {
+        let symbol = symbol(FeeAssetPolicy::Quote);
+        let order = order(OrderSide::Sell, 50_000, 1, "0.001", "0.002");
+        let multiplier = Fixed::from_units(100);
+        // Generic ticket: notional 0.002 BTC, fee 0.000004, margin 0.0002.
+        let normal =
+            estimate_delivery_ticket_economics(&order, &symbol, None, multiplier, 10, false)
+                .unwrap();
+        assert_eq!("0.000204", normal.freeze.amount.to_string());
+        let reduce_only =
+            estimate_delivery_ticket_economics(&order, &symbol, None, multiplier, 10, true)
+                .unwrap();
+        assert_eq!("0.000004", reduce_only.freeze.amount.to_string());
+        let terms = reduce_only.delivery.unwrap();
+        assert_eq!("0", terms.initial_margin.to_string());
+        assert_eq!("0.000004", terms.fee.amount.to_string());
+
+        // Contract-backed ticket uses the replicated contract fee rate.
+        let fee_rate: Fixed = "0.002".parse().unwrap();
+        let normal = estimate_delivery_contract_ticket_economics(
+            &order, &symbol, None, multiplier, 10, false, fee_rate,
+        )
+        .unwrap();
+        assert_eq!("0.000204", normal.freeze.amount.to_string());
+        let reduce_only = estimate_delivery_contract_ticket_economics(
+            &order, &symbol, None, multiplier, 10, true, fee_rate,
+        )
+        .unwrap();
+        assert_eq!("0.000004", reduce_only.freeze.amount.to_string());
+        assert_eq!("BTC", reduce_only.freeze.asset);
+        let terms = reduce_only.delivery.unwrap();
+        assert_eq!("0", terms.initial_margin.to_string());
+        assert_eq!("0.000004", terms.fee.amount.to_string());
+    }
+
+    #[test]
+    fn generic_delivery_estimate_is_safe_and_rounds_base_precision() {
+        let symbol = symbol(FeeAssetPolicy::Quote);
+        let ticket = order(OrderSide::Buy, 100, 1, "0", "0.002");
+        let economics = estimate_order_economics(&ticket, &symbol, Product::Delivery, 3).unwrap();
+        assert_eq!(Product::Delivery, economics.product);
+        assert_eq!("BTC", economics.freeze.asset);
+        assert!(economics.delivery.is_some());
+        // multiplier 1: notional 0.01 BTC, margin 0.00333333... -> rounded up
+        // to 1e-8 base precision, fee 0.00002 BTC.
+        assert_eq!(FreezeBasis::DeliveryMarginPlusFee, economics.freeze.basis);
+        let mut huge = order(OrderSide::Buy, 0, 0, "0", "0");
+        huge.price = "100000000000".parse().unwrap();
+        huge.volume = "100000000000".parse().unwrap();
+        let multiplier = Fixed::from_units(100_000);
+        assert!(
+            estimate_delivery_ledger_economics(&huge, &symbol, multiplier, 10, false).is_none()
+        );
     }
 
     #[test]

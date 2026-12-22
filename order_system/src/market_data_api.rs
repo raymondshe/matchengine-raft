@@ -857,7 +857,7 @@ async fn ticker_24hr_inner(
         let backend = match product {
             Product::Spot => resolve_spot(app, symbol),
             Product::Perpetual => resolve_perp(app, symbol),
-            Product::Options => Err(invalid_symbol(symbol)),
+            Product::Options | Product::Delivery => Err(invalid_symbol(symbol)),
         }
         .map_err(api_error_response)?;
         return ticker_row(&backend, now).await.map_err(api_error_response);
@@ -887,7 +887,7 @@ async fn ticker_book_inner(
         let backend = match product {
             Product::Spot => resolve_spot(app, symbol),
             Product::Perpetual => resolve_perp(app, symbol),
-            Product::Options => Err(invalid_symbol(symbol)),
+            Product::Options | Product::Delivery => Err(invalid_symbol(symbol)),
         }
         .map_err(api_error_response)?;
         return book_ticker_row(&backend, now)

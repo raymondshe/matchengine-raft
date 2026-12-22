@@ -66,6 +66,14 @@ export interface SymbolInfo {
   multiplier?: string;
   phase?: string;
   chainRevision?: number;
+  /** Product kind when known from exchangeInfo/BFF discovery. */
+  product?: "spot" | "perpetual" | "options" | "delivery";
+  /** Delivery futures lifecycle/settlement metadata. */
+  lastTradeTs?: number;
+  settlementTs?: number;
+  tradingStatus?: string;
+  contractType?: string;
+  displayAlias?: string;
   /** Runtime discovery metadata for a dynamically registered option. */
   registration?: MdRegistration | null;
 }
@@ -286,12 +294,25 @@ export interface DeskBook {
   depth: { bids: DepthEntry[]; asks: DepthEntry[] };
 }
 
+export interface DeliveryEstimate {
+  leverage: number;
+  position: string;
+  /** USD per contract (contract multiplier). */
+  multiplier: string;
+  /** `abs(contracts) * multiplier / price`, denominated in base coin. */
+  notional_base: string;
+  initial_margin: string;
+  fee: Money;
+  buffer: string;
+}
+
 export type Economics =
   | {
       freeze: Freeze;
       maker: SettlementLeg | null;
       taker: SettlementLeg | null;
       perpetual?: never;
+      delivery?: DeliveryEstimate | null;
       fee_funding?: string;
     }
   | {
@@ -306,6 +327,7 @@ export type Economics =
         fee: Money;
         buffer: string;
       };
+      delivery?: DeliveryEstimate | null;
       fee_funding?: string;
     };
 
@@ -463,7 +485,18 @@ export interface DeskTarget {
   chain_revision?: number;
   /** LiveContract family group (`QQQ-261225`). */
   group?: string;
-  /** Symbol-level accuracy projected from the LiveContract billboard. */
+  /** Inverse COIN-M delivery futures terms (one ledger cell per collateral coin). */
+  delivery_ledger?: boolean;
+  delivery_contract?: number | null;
+  delivery_target?: number | null;
+  delivery_expiry_ts?: number | null;
+  delivery_last_trade_ts?: number | null;
+  delivery_settlement_ts?: number | null;
+  delivery_contract_type?: string | null;
+  delivery_display_alias?: string | null;
+  delivery_multiplier?: string | null;
+  /** Symbol-level accuracy projected from the LiveContract billboard.
+   * Also used for delivery contract discovery from the BFF catalog. */
   price_decimals?: number | null;
   price_tick?: string | null;
   quantity_decimals?: number | null;
@@ -592,18 +625,18 @@ export interface DeskWalletTransfer {
   created_ms: number;
   updated_ms: number;
   updated_seq: number;
-  /** Derivative ledger that owns the transfer (`perp` or `options`). */
-  account?: "perp" | "options";
+  /** Derivative ledger that owns the transfer (`perp`, `delivery` or `options`). */
+  account?: "perp" | "delivery" | "options";
   target?: string;
   /** Spot-hub route labels. */
   from?: DeskTransferAccount;
   to?: DeskTransferAccount;
 }
 
-export type DeskTransferAccount = "spot" | "perp" | "options";
+export type DeskTransferAccount = "spot" | "perp" | "delivery" | "options";
 
 export interface DeskWalletTransferLeg {
-  account: "perp" | "options";
+  account: "perp" | "delivery" | "options";
   target: string;
   direction: "deposit" | "withdraw";
   transfer_id: string;

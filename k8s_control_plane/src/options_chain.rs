@@ -98,11 +98,21 @@ pub fn materialize(
     let existing_series: BTreeSet<String> = catalog.option_series.keys().cloned().collect();
     // Reapplying the checked-in OptionLedgerService manifest replaces its
     // operator-maintained `spec.contracts` with only the static bindings.
-    // Recover generated bindings from the live OptionSeries/TradingSymbol CRs
-    // so the planner still freezes already-created dates instead of shifting
-    // their ladder/contract ids and failing immutable-term validation.
+    // Recover active generated bindings from the live OptionSeries/TradingSymbol
+    // CRs, and use paused generated dates only to freeze their planning dates
+    // without adding invalid bindings to the ledger service.
     let recovered_bindings = recover_generated_bindings(catalog, service);
     let bindings_recovered = recovered_bindings != service.spec.contracts;
+    let mut plan_bindings = recovered_bindings.clone();
+    for binding in paused_generated_bindings(catalog, service) {
+        if !plan_bindings.iter().any(|existing| {
+            existing.series == binding.series
+                || existing.contract == binding.contract
+                || existing.target == binding.target
+        }) {
+            plan_bindings.push(binding);
+        }
+    }
     // In per-expiry mode each date gets its own shard, so the planner's
     // single-shard capacity/slot context would be wrong. Allocate per shard
     // below after the date list and the shard templates are known.
@@ -121,7 +131,7 @@ pub fn materialize(
             now_ms,
             underlying: &listing.underlying,
             anchor,
-            bindings: &recovered_bindings,
+            bindings: &plan_bindings,
             existing_series: &existing_series,
             shard_capacity,
             http_base_port,
@@ -527,10 +537,41 @@ fn recover_generated_bindings(
     catalog: &Catalog,
     service: &OptionLedgerService,
 ) -> Vec<OptionContractBinding> {
-    let mut bindings = service.spec.contracts.clone();
     let Some(listing) = service.spec.listing.as_ref() else {
-        return bindings;
+        return service.spec.contracts.clone();
     };
+    let active_deployment = |series: &str| {
+        catalog.deployments.values().any(|deployment| {
+            deployment.spec.symbol_ref == series
+                && deployment.spec.desired_state != DeploymentState::Disabled
+        })
+    };
+    let generated_series: BTreeSet<&str> = catalog
+        .option_series
+        .values()
+        .filter(|series| series.spec.underlying == listing.underlying)
+        .filter(|series| {
+            catalog
+                .symbols
+                .get(&series.spec.symbol)
+                .is_some_and(|symbol| symbol.spec.owner == service.name)
+        })
+        .map(|series| series.name.as_str())
+        .collect();
+    // A declarative manifest re-apply can leave bindings for generated dates
+    // whose shard was paused (deployments Disabled). Those bindings fail
+    // render validation, so keep only active generated dates and let the
+    // immutable OptionSeries/TradingSymbol CRs freeze paused dates below.
+    let mut bindings: Vec<OptionContractBinding> = service
+        .spec
+        .contracts
+        .iter()
+        .filter(|binding| {
+            !generated_series.contains(binding.series.as_str())
+                || active_deployment(&binding.series)
+        })
+        .cloned()
+        .collect();
     let mut inferred = Vec::new();
     for series in catalog.option_series.values() {
         if series.spec.underlying != listing.underlying {
@@ -547,17 +588,12 @@ fn recover_generated_bindings(
         let Some(_expiry) = catalog.option_expiry(&series.spec.expiry) else {
             continue;
         };
-        // Keep recovering every generated binding whose objects still run,
-        // even after the calendar date's Delisted/Settled phase: the ledger
-        // may still be settling an old date, and retirement
-        // (`retire_option_chains`) deletes the objects only after the ledger
-        // reports Delisted. Dropping the binding on a manifest re-apply would
-        // orphan the expiry worker and strand the settled date forever.
-        let active_deployment = catalog.deployments.values().any(|deployment| {
-            deployment.spec.symbol_ref == series.name
-                && deployment.spec.desired_state != DeploymentState::Disabled
-        });
-        if !active_deployment {
+        // Keep recovering active generated bindings, even after the calendar
+        // date's Delisted/Settled phase: the ledger may still be settling an
+        // old date, and retirement (`retire_option_chains`) deletes the
+        // objects only after the ledger reports Delisted. Paused generated
+        // dates with no active deployment are intentionally left unbound.
+        if !active_deployment(&series.name) {
             continue;
         }
         let contract = symbol.spec.symbol_id;
@@ -583,6 +619,43 @@ fn recover_generated_bindings(
     }
     bindings.extend(inferred);
     bindings
+}
+
+fn paused_generated_bindings(
+    catalog: &Catalog,
+    service: &OptionLedgerService,
+) -> Vec<OptionContractBinding> {
+    let Some(listing) = service.spec.listing.as_ref() else {
+        return Vec::new();
+    };
+    let active_deployment = |series: &str| {
+        catalog.deployments.values().any(|deployment| {
+            deployment.spec.symbol_ref == series
+                && deployment.spec.desired_state != DeploymentState::Disabled
+        })
+    };
+    catalog
+        .option_series
+        .values()
+        .filter(|series| series.spec.underlying == listing.underlying)
+        .filter(|series| catalog.option_expiry(&series.spec.expiry).is_some())
+        .filter(|series| {
+            catalog
+                .symbols
+                .get(&series.spec.symbol)
+                .is_some_and(|symbol| symbol.spec.owner == service.name)
+        })
+        .filter(|series| !active_deployment(&series.name))
+        .filter_map(|series| {
+            let contract = catalog.symbols.get(&series.spec.symbol)?.spec.symbol_id;
+            Some(OptionContractBinding {
+                contract,
+                target: u64::from(contract),
+                series: series.name.clone(),
+                engine_id: 0,
+            })
+        })
+        .collect()
 }
 
 fn service_namespace(catalog: &Catalog, service: &OptionLedgerService) -> String {
@@ -888,6 +961,54 @@ mod tests {
         let again = materialize(&catalog, &restored, now(), Some("650")).unwrap();
         assert!(!again.changed);
         assert_eq!(again.bindings, recovered.bindings);
+    }
+
+    #[test]
+    fn recovers_generated_bindings_for_paused_generated_dates_after_binding_reset() {
+        let service = service();
+        let first = materialize(&test_catalog(), &service, now(), Some("650")).unwrap();
+        let mut catalog = test_catalog();
+        for expiry in &first.expiries {
+            catalog
+                .option_expiries
+                .insert(expiry.name.clone(), expiry.clone());
+        }
+        for series in &first.series {
+            catalog
+                .option_series
+                .insert(series.name.clone(), series.clone());
+        }
+        for symbol in &first.symbols {
+            catalog.symbols.insert(symbol.name.clone(), symbol.clone());
+        }
+        for deployment in &first.deployments {
+            let mut deployment = deployment.clone();
+            deployment.spec.desired_state = DeploymentState::Disabled;
+            catalog
+                .deployments
+                .insert(deployment.name.clone(), deployment);
+        }
+        for route in &first.routes {
+            catalog.routes.insert(route.name.clone(), route.clone());
+        }
+        let mut stale = service.clone();
+        stale.spec.contracts = first.bindings.clone();
+        // A shifted live anchor must not re-center a paused generated date
+        // whose immutable OptionSeries/TradingSymbol CRs still exist, and
+        // stale bindings to its Disabled deployments must be pruned so the
+        // rendered ledger cannot resolve them to an active engine.
+        let recovered = materialize(&catalog, &stale, now(), Some("700")).unwrap();
+        assert!(recovered.changed);
+        assert!(recovered.expiries.is_empty());
+        assert!(recovered.series.is_empty());
+        assert!(recovered.symbols.is_empty());
+        assert!(recovered.bindings.is_empty());
+
+        let mut reset = service.clone();
+        reset.spec.contracts.clear();
+        let again = materialize(&catalog, &reset, now(), Some("700")).unwrap();
+        assert!(!again.changed);
+        assert!(again.bindings.is_empty());
     }
 
     #[test]

@@ -1,6 +1,6 @@
 [package]
 name = "matchengine-raft-demo"
-version = "0.0.16"
+version = "0.0.21"
 edition = "2024"
 publish = false
 
@@ -24,6 +24,7 @@ matchengine-raft = { path = "../match_engine" }
 matchengine-ledger = { path = "../ledger" }
 matchengine-perp-ledger = { path = "../perp_ledger" }
 matchengine-options-ledger = { path = "../options_ledger" }
+matchengine-delivery-ledger = { path = "../delivery_ledger" }
 blake3 = "1.8.9"
 bytes = "1.10.1"
 hex = "0.4.3"

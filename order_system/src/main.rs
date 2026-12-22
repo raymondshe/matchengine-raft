@@ -1,6 +1,8 @@
 #![recursion_limit = "256"]
 
 mod api;
+mod delivery_api;
+mod delivery_flow;
 mod eapi;
 mod engine_grpc;
 mod error;
@@ -324,6 +326,17 @@ async fn main() -> anyhow::Result<()> {
             perp_instrument: None,
             perp_target: None,
             perp_mark_addr: None,
+            delivery_ledger_addr: None,
+            delivery_ledger_shards: Vec::new(),
+            delivery_contract: None,
+            delivery_target: None,
+            delivery_mark_addr: None,
+            delivery_expiry_ts: None,
+            delivery_last_trade_ts: None,
+            delivery_settlement_ts: None,
+            delivery_contract_type: None,
+            delivery_display_alias: None,
+            delivery_multiplier: None,
             options_ledger_addr: None,
             options_contract: None,
             options_target: None,
@@ -364,6 +377,17 @@ async fn main() -> anyhow::Result<()> {
                 perp_instrument: Some(opt.perp_instrument),
                 perp_target: opt.perp_target.or(opt.ledger_target),
                 perp_mark_addr: opt.perp_mark_addr.clone(),
+                delivery_ledger_addr: None,
+                delivery_ledger_shards: Vec::new(),
+                delivery_contract: None,
+                delivery_target: None,
+                delivery_mark_addr: None,
+                delivery_expiry_ts: None,
+                delivery_last_trade_ts: None,
+                delivery_settlement_ts: None,
+                delivery_contract_type: None,
+                delivery_display_alias: None,
+                delivery_multiplier: None,
                 options_ledger_addr: None,
                 options_contract: None,
                 options_target: None,
@@ -405,6 +429,17 @@ async fn main() -> anyhow::Result<()> {
                 perp_instrument: None,
                 perp_target: None,
                 perp_mark_addr: None,
+                delivery_ledger_addr: None,
+                delivery_ledger_shards: Vec::new(),
+                delivery_contract: None,
+                delivery_target: None,
+                delivery_mark_addr: None,
+                delivery_expiry_ts: None,
+                delivery_last_trade_ts: None,
+                delivery_settlement_ts: None,
+                delivery_contract_type: None,
+                delivery_display_alias: None,
+                delivery_multiplier: None,
                 options_ledger_addr: opt.options_ledger_addr.clone(),
                 options_contract: Some(opt.options_contract),
                 options_target: opt.options_target,
@@ -460,6 +495,9 @@ async fn main() -> anyhow::Result<()> {
         }
         if target.engine.trim().is_empty() {
             anyhow::bail!("target {} needs a non-empty engine address", target.id);
+        }
+        if let Err(message) = crate::state::validate_delivery_target(target) {
+            anyhow::bail!(message);
         }
         if target.product == crate::freeze::Product::Spot && target.perp_ledger_addr.is_some() {
             anyhow::bail!("target {} sets perpLedgerAddr on a spot target", target.id);
@@ -825,6 +863,12 @@ async fn main() -> anyhow::Result<()> {
             .service(api::cancel_batch)
             .service(api::amend)
             .service(api::configure_symbol)
+            .service(delivery_api::contracts)
+            .service(delivery_api::mark)
+            .service(delivery_api::positions)
+            .service(delivery_api::account)
+            .service(delivery_api::orders)
+            .service(delivery_api::settlements)
             .service(exchange_api::place_order)
             .service(exchange_api::cancel_replace)
             .service(exchange_api::cancel_order)

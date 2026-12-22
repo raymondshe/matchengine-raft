@@ -16,6 +16,8 @@
 //!
 //! The engine remains single-symbol per process. Packing is N engine containers per pod.
 
+#![recursion_limit = "256"]
+
 pub mod api;
 pub mod audit;
 pub mod backup;

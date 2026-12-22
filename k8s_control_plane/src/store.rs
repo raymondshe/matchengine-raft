@@ -18,10 +18,10 @@ use crate::bundle::ShardBundle;
 use crate::error::ApiError;
 use crate::images::{ImageChoice, ImageInventory};
 use crate::model::{
-    Cell, DeploymentState, LedgerService, MarketDataService, OptionExpiry, OptionLedgerService,
-    OptionSeries, OptionUnderlying, OptionsRiskPolicy, OrderSystem, PerpLedgerService,
-    SymbolDeployment, SymbolRoute, SymbolShard, TradingSymbol, TradingTerminal,
-    option_display_symbol,
+    Cell, DeliveryLedgerService, DeploymentState, LedgerService, MarketDataService, OptionExpiry,
+    OptionLedgerService, OptionSeries, OptionUnderlying, OptionsRiskPolicy, OrderSystem,
+    PerpLedgerService, SymbolDeployment, SymbolRoute, SymbolShard, TradingSymbol, TradingTerminal,
+    delivery_display_symbol, option_display_symbol,
 };
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -83,6 +83,8 @@ pub struct Catalog {
     #[serde(default)]
     pub perp_ledger_services: BTreeMap<String, PerpLedgerService>,
     #[serde(default)]
+    pub delivery_ledger_services: BTreeMap<String, DeliveryLedgerService>,
+    #[serde(default)]
     pub option_underlyings: BTreeMap<String, OptionUnderlying>,
     #[serde(default)]
     pub option_expiries: BTreeMap<String, OptionExpiry>,
@@ -132,6 +134,15 @@ impl Catalog {
         self.option_underlyings.get(name)
     }
 
+    /// Lookup helper used by the console/API proxies.
+    pub fn delivery_ledger_service(&self, name: &str) -> Option<&DeliveryLedgerService> {
+        self.delivery_ledger_services.get(name)
+    }
+
+    pub fn perp_ledger_service(&self, name: &str) -> Option<&PerpLedgerService> {
+        self.perp_ledger_services.get(name)
+    }
+
     pub fn option_expiry(&self, name: &str) -> Option<&OptionExpiry> {
         self.option_expiries.get(name)
     }
@@ -140,7 +151,8 @@ impl Catalog {
     ///
     /// CR names stay lowercase and Kubernetes-safe. The console uses one
     /// dash-separated convention for every product: options are
-    /// `QQQ-261225-500-C`, perps are `BTC-USDT-PERP`, and spot is `GBP-USD`.
+    /// `QQQ-261225-500-C`, perps are `BTC-USDT-PERP`, delivery contracts are
+    /// `BTC-USD-261225`, and spot is `GBP-USD`.
     pub fn symbol_labels(&self) -> BTreeMap<String, String> {
         let option_labels: BTreeMap<&str, String> = self
             .option_series
@@ -170,6 +182,13 @@ impl Catalog {
             .flat_map(|service| service.spec.markets.iter())
             .map(|market| market.symbol.as_str())
             .collect();
+        let delivery_contracts: BTreeMap<&str, u64> = self
+            .delivery_ledger_services
+            .values()
+            .flat_map(|service| service.spec.contracts.iter())
+            .filter(|contract| contract.expiry_ts > 0)
+            .map(|contract| (contract.symbol.as_str(), contract.expiry_ts))
+            .collect();
         self.symbols
             .values()
             .map(|symbol| {
@@ -186,6 +205,8 @@ impl Catalog {
                         symbol.name.clone()
                     } else if perp_symbols.contains(symbol.name.as_str()) {
                         format!("{base}-{quote}-PERP")
+                    } else if let Some(expiry_ts) = delivery_contracts.get(symbol.name.as_str()) {
+                        delivery_display_symbol(&base, &quote, *expiry_ts)
                     } else {
                         format!("{base}-{quote}")
                     }
@@ -326,6 +347,15 @@ impl Catalog {
         }
         for symbol in catalog.symbols.values_mut() {
             symbol.status = Default::default();
+        }
+        for service in catalog.perp_ledger_services.values_mut() {
+            service.status = Default::default();
+        }
+        for service in catalog.delivery_ledger_services.values_mut() {
+            service.status = Default::default();
+        }
+        for service in catalog.option_ledger_services.values_mut() {
+            service.status = Default::default();
         }
         catalog
     }
@@ -938,6 +968,9 @@ impl Store {
             crate::crd::CrdKind::PerpLedgerService => {
                 serde_json::to_value(catalog.perp_ledger_services.get(name)?).ok()?
             }
+            crate::crd::CrdKind::DeliveryLedgerService => {
+                serde_json::to_value(catalog.delivery_ledger_services.get(name)?).ok()?
+            }
             crate::crd::CrdKind::OptionUnderlying => {
                 serde_json::to_value(catalog.option_underlyings.get(name)?).ok()?
             }
@@ -1200,6 +1233,25 @@ impl Store {
             ApiError::not_found(
                 "perp_ledger_service_not_found",
                 format!("unknown perp ledger service {name}"),
+            )
+        })?;
+        let current = Some(service.spec.image.clone());
+        self.available_images_for(&catalog, current, Some(name))
+            .await
+    }
+
+    /// Delivery-ledger images available for an update. The current image is
+    /// the cell's configured image; running voter pods are annotated in the
+    /// same inventory.
+    pub async fn available_delivery_ledger_service_images(
+        &self,
+        name: &str,
+    ) -> Result<ImageInventory, ApiError> {
+        let catalog = self.snapshot();
+        let service = catalog.delivery_ledger_services.get(name).ok_or_else(|| {
+            ApiError::not_found(
+                "delivery_ledger_service_not_found",
+                format!("unknown delivery ledger service {name}"),
             )
         })?;
         let current = Some(service.spec.image.clone());
@@ -1588,6 +1640,43 @@ mod tests {
             .perp_ledger_services
             .insert(perp_service.name.clone(), perp_service);
 
+        let delivery_symbol: crate::model::TradingSymbol = serde_json::from_value(json!({
+            "name": "btcusd-261225",
+            "namespace": "match-eu-1",
+            "spec": {
+                "symbolId": 10,
+                "base": { "code": "BTC", "class": "crypto", "decimals": 8 },
+                "quote": { "code": "USD", "class": "fiat", "decimals": 2 },
+                "priceDecimals": 2,
+                "priceTick": "0.1",
+                "baseLot": "1"
+            }
+        }))
+        .unwrap();
+        let delivery_service: crate::model::DeliveryLedgerService = serde_json::from_value(json!({
+            "name": "delivery-btc",
+            "namespace": "match-eu-1",
+            "spec": {
+                "cell": "eu-1",
+                "image": "matchengine-delivery-ledger:test",
+                "spotLedger": "ledger-ha",
+                "asset": "BTC",
+                "contracts": [{
+                    "symbol": "btcusd-261225",
+                    "target": 1,
+                    "contract": 1,
+                    "expiryTs": 1_798_185_600_000_u64
+                }]
+            }
+        }))
+        .unwrap();
+        catalog
+            .symbols
+            .insert(delivery_symbol.name.clone(), delivery_symbol);
+        catalog
+            .delivery_ledger_services
+            .insert(delivery_service.name.clone(), delivery_service);
+
         let labels = catalog.symbol_labels();
         assert_eq!(
             labels.get("qqq-options"),
@@ -1599,6 +1688,10 @@ mod tests {
         assert_eq!(
             labels.get("btcusdt-perp"),
             Some(&"BTC-USDT-PERP".to_string())
+        );
+        assert_eq!(
+            labels.get("btcusd-261225"),
+            Some(&"BTC-USD-261225".to_string())
         );
         assert_eq!(labels.get("qqq-orphan"), Some(&"qqq-orphan".to_string()));
     }

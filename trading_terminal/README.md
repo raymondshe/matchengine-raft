@@ -1,12 +1,22 @@
 # 🖥️ Trading terminal
 
-> **Shared UI:** one SPA with **Spots / Perpetuals / Options / Wallet** pages for the
+> **Shared UI:** one SPA with **Spots / Perpetuals / Delivery / Options / Wallet** pages for the
 > [services](../README.md#three-services-one-platform).
 
-A Binance-style spot, perpetual **and options** trading terminal for the
+A Binance-style spot, perpetual, **inverse delivery futures** and options trading terminal for the
 matchengine fleet: order book, trade tape, candlestick chart, order ticket,
 ledger wallet, collateral bridge, chain-first option workspace and positions
 panels, deployed to the OrbStack cluster as a static React SPA behind nginx.
+
+**Delivery futures V1 is implemented.** The **Delivery** tab (`?view=delivery`) trades inverse
+COIN-M quarterly contracts with base-coin collateral and no funding. The contract selector shows
+the current/next-quarter alias and delivery date (`BTCUSD_QUARTER · 2026-12-25`), the header keeps
+the tabs and selector separate at narrow desktop widths, and the contract strip shows contract
+type/phase, expiry countdown, expiry/last-trade/settlement timestamps, contract multiplier, margin
+asset and mark/basis. The ticket works in integer contracts with isolated leverage, base-coin
+IM/MM and fee/hold estimates, reduce-only, conditionals and durable 202 orders; the Positions and
+Orders panels reuse the derivative layout and show inverse entry/margin/liquidation/mark. The
+Wallet page adds a **Delivery** account selector and spot↔delivery base-coin bridge.
 
 **Options V1 is implemented.** The chain-first options mode lives in this
 SPA: an underlying/expiry strip, strike filters, a two-sided call/put chain, an option
@@ -105,6 +115,7 @@ ledger/pricer) and shares only their wire contracts:
 | Order entry | `order_system` BFF | `GET /api/v3/exchangeInfo`, `GET /fapi/v1/exchangeInfo`, `GET /eapi/v1/exchangeInfo` for product discovery (with the legacy `GET /api/v1/backends` fallback), `/api/v1/state`, `/api/v1/perp/positions`, `/api/v1/wallet/transfers`, `POST /api/v1/orders`, `/api/v1/orders/cancel`, `/api/v1/orders/amend`, `/api/v1/wallet/transfer`, `/api/v1/freeze` — every POST carries `X-Demo-Action: submit` |
 | Spot/perp private data | `order_system` BFF | `/api/v1/private/stream?target=…&user_id=…` multiplexes `assets`, match `events` and normalized frames on one socket (the wallet reuses it for pushed perp + shared spot balances and `ACCOUNT_UPDATE` position/risk); `/api/v1/private/assets` remains the standalone balance push route; `/api/v1/assets` and `/api/v1/events` remain REST fallbacks |
 | Options | `order_system` BFF + `options-pricer` | `GET /options/v1/contract`, `/chain`, `/mark`, `/state`, `/orders`, `/overview`, `/margin/quote`; `POST /options/v1/orders`; `DELETE /options/v1/orders/{id}`; private `/private/stream`; public `/eapi/v1/depth`, `/trades`, `/klines` |
+| Delivery futures | `order_system` BFF + delivery ledger/mark workers | `GET /delivery/v1/contracts`, `/mark/{symbol}`, `/positions`, `/account`, `/orders`, `/settlements` for reads; shared `/api/v1/state`, `/api/v1/orders*`, conditionals, `/api/v1/wallet/transfer` and `/api/v1/private/stream` for entry/account updates; engine book/tape over the shared `/md/ws` |
 | Options book | global market-data service | the selected contract's `bookTicker`/`depth`/`trade`/`kline_*` streams ride the shared `/md/ws`; `/mdopt/ws` is only a fallback for a deployment whose global feed does not cover the contract, otherwise the page reads BFF `/eapi/v1/depth|trades` |
 
 The browser never talks to the matching engine directly; the order path is
@@ -337,6 +348,42 @@ TERMINAL_DESK_UPSTREAM=http://127.0.0.1:24500 \
 npm run dev -- --port 24600
 ```
 
+### Delivery futures mode
+
+The **Delivery** page (`?view=delivery`) is a client of the delivery targets in the shared BFF
+catalog. Each target maps to a `delivery` product and an inverse contract; the catalog carries
+the contract id/target, expiry, last-trade and settlement timestamps, `currentQuarter`/
+`nextQuarter` type, display alias and multiplier:
+
+- the contract selector lists each delivery target with its alias and UTC delivery date
+  (`BTCUSD_QUARTER · 2026-12-25`, `BTCUSD_NEXT_QUARTER · 2027-03-26`, same for ETH) rather than a
+  plain pair, while the header tabs compact badges/help/debug at narrow widths so tabs and the
+  selector do not overlap;
+- the contract strip (`DeliveryInfoBar`) shows contract alias/id, quarter type, lifecycle phase
+  and trading status, countdown to expiry, expiry/last-trade/settlement timestamps, contract
+  multiplier, base-coin margin asset and live mark/index/basis when the market-data feed is
+  present;
+- the ticket places integer contract quantities with isolated leverage, shows base-coin initial
+  and maintenance margin, worst-case fee and hold, supports reduce-only and conditional TP/SL, and
+  displays a `DELIVERY` derivative badge; limit/IOC/FOK/market shapes are validated against the
+  replicated contract tick/step/min/max. Durable intents poll through `/api/v1/orders/{id}` and
+  report Open/Filled/Rejected after the dispatcher binds and ingestor applies the fill;
+- positions/orders reuse the perp workspace projected from the delivery ledger (inverse entry,
+  mark, uPnL, margin, liquidation price, realized PnL) and a close-only/settling/expired contract
+  disables new risk while allowing reduction where the ledger permits it;
+- the Wallet page has a **Delivery** account selector for the per-cell collateral asset, shows
+  delivery collateral and open positions, and routes base-coin deposits/withdrawals through the
+  spot escrow bridge (`account: "delivery"`); direct delivery↔perp/options transfers are
+  intentionally blocked and show the transfer-to-spot hint.
+
+The OrbStack quickstart serves the page at `http://127.0.0.1:8080/?view=delivery` with BTC and ETH
+current/next-quarter contracts, one packed supervisor engine shard and the per-cell delivery
+worker supervisors.
+
+![Live OrbStack delivery futures terminal with date-qualified BTC/ETH contracts, contract strip, inverse ticket and positions](../docs/delivery/trading-terminal-delivery.png)
+
+*Live BTC/USD and ETH/USD delivery futures terminal on the OrbStack quickstart: date-qualified contract selector, phase/expiry/mark strip, inverse contract ticket, positions/orders and the Delivery wallet bridge.*
+
 ### Options mode
 
 The **Options** page (`?view=options`, deep-linked as
@@ -547,9 +594,7 @@ terminal with `kubectl`; do not apply it while a `TradingTerminal` CR is active,
   exposing freeze/IM/fee economics (with a breakdown tooltip in the Freeze
   column); reduce-only shows only the estimated fee and the ledger remains the
   authority for account holds (#64l).
-- Symbols/targets: the terminal lists markets from the three Binance-style `exchangeInfo` documents (loaded with the shared catalog and refreshed on tab visibility) and pairs each
-  with the order-desk target of the same id (7 targets on the reference
-  fleet). A target whose engine is stopped shows the desk's transport error
+- Symbols/targets: the terminal loads the three Binance-style `exchangeInfo` documents (with the shared catalog and refreshed on tab visibility), merges delivery targets from the BFF `/api/v1/backends`, and pairs each with the order-desk target of the same id. A target whose engine is stopped shows the desk's transport error
   in the warning banner.
 - `client_order_id` is generated per submit, so double-clicks place two
   orders — same semantics as the order desk.

@@ -262,8 +262,19 @@ pub fn project_with_current(
         .flat_map(|service| service.spec.markets.iter())
         .map(|market| market.symbol.as_str())
         .collect();
+    // Delivery contracts do not have a LiveContract projection yet; do not
+    // misclassify their symbols as spot contracts.
+    let delivery_symbols: std::collections::BTreeSet<&str> = catalog
+        .delivery_ledger_services
+        .values()
+        .flat_map(|service| service.spec.contracts.iter())
+        .map(|contract| contract.symbol.as_str())
+        .collect();
     for symbol in catalog.symbols.values() {
-        if is_option_symbol(catalog, &symbol.name) || perp_symbols.contains(symbol.name.as_str()) {
+        if is_option_symbol(catalog, &symbol.name)
+            || perp_symbols.contains(symbol.name.as_str())
+            || delivery_symbols.contains(symbol.name.as_str())
+        {
             continue;
         }
         let deployment = active_deployment(catalog, &symbol.name);

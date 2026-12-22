@@ -1,6 +1,6 @@
 # TODO
 
-Last reviewed: 2026-12-21. Working roadmap only; completed work lives in
+Last reviewed: 2026-12-22. Working roadmap only; completed work lives in
 [`docs/HISTORY.md`](./docs/HISTORY.md) and git history (`git log -- TODO.md`). Measurements remain
 in [`docs/PERFORMANCE.md`](./docs/PERFORMANCE.md). See `AGENTS.md` for commands and the current
 branch state.
@@ -12,52 +12,61 @@ The engine runs OpenRaft 0.10.2 with a segmented WAL, snapshot v11 and wire v7, 
 local-lease reads, bounded admission and Aeron/NATS market-data egress. One process or cluster
 trades one symbol; multi-symbol isolation is deployment-level.
 
-The spot ledger, perp ledger and options ledger are separate OpenRaft services:
-`ledger/` (wire 7, snapshot 9), `perp_ledger/` (wire 8, snapshot 9) and `options_ledger/`
-(own wire/snapshot release train). The spot and perp ledgers implement order intents, replicated
-outbox leases, ordered engine-event application, settlement and the spot escrow bridge.
+The spot, perpetual, options and delivery-futures ledgers are separate OpenRaft services:
+`ledger/` (wire 7, snapshot 9), `perp_ledger/` (wire 8, snapshot 9), `options_ledger/`
+(wire 3, snapshot 5) and `delivery_ledger/` (wire 1, snapshot 1, `MRDLVSNAP`). The spot and perp
+ledgers implement order intents, replicated outbox leases, ordered engine-event application,
+settlement and the spot escrow bridge.
 Perpetual V1 is live (isolated-margin positions, mark/funding, liquidation/ADL/backstop,
 conditionals/routing, workers and the BFF/terminal surface). Options V1 is live: the options
 ledger, dynamic market-data discovery, off-ledger pricer/risk service, BFF/Binance-compatible
 REST surface, expiry/risk workers, control plane, supervisor family shard, worker supervisors and
-the chain-first terminal. The #53 `LiveContract` read model is live; only the optional direct-etcd
-#53e remains deferred. Options-ledger scale and acceptance evidence is in
+the chain-first terminal. Delivery futures V1 is live in the OrbStack lab: `delivery_ledger/`
+with inverse/base-coin margin and paged settlement plus dispatcher/ingestor/bridge/mark/expiry/
+liquidator/supervisor workers, BFF `Product::Delivery` and native `/delivery/v1` reads, the
+terminal Delivery workspace, `DeliveryLedgerService` control-plane cells and per-cell worker
+supervisors, and BTC/ETH current + next quarter quickstart contracts. Remaining delivery
+follow-ups are tracked in #66c–#66g below. The #53 `LiveContract` read model is live; only the
+optional direct-etcd #53e remains deferred. Options-ledger scale and acceptance evidence is in
 [`docs/options/OPTIONS_LEDGER_ACCEPTANCE.md`](./docs/options/OPTIONS_LEDGER_ACCEPTANCE.md).
 
 The cloud-native Kubernetes control plane (`k8s_control_plane/`) manages the `matching.io/v1`
 CRDs through the API server with a Lease-elected operator, one-pod-at-a-time rolls,
 release/capacity gates, scheduled signed backups and a manager GUI/API. The quickstart lab
-(`match-quickstart`) runs the
-146-contract options chain across four expiries plus two spot and two perp user-range ledger
-shards, the options ledger, the shared order BFF, market-data service and terminal. The React terminal (`trading_terminal/`) is the shared
-chain-first spot/perp/options desk; open live-terminal review follow-ups are #64m–#64o
-below.
+(`match-quickstart`) runs the 20-contract static QQQ chain plus the three listing-planner live
+expiries (146 contracts when materialized), two spot and two perp user-range ledger shards, the
+delivery cells `delivery-btc`/`delivery-eth` with per-cell worker supervisors, the options
+ledger, the shared order BFF, market-data service and terminal. The React terminal
+(`trading_terminal/`) is the shared chain-first spot/perp/delivery/options desk; open
+live-terminal review follow-ups are #64m–#64o below.
 
-**Working order (2026-12-18).** The lab-ranked P0 queue is clear; the active queue is
-led by the security/rollout/feed gates (#20a, #7b–#7c, #13a), the PostgreSQL
-projection (#38a–#38e), ledger service auth (#40a/#40c/#39c), the remaining P2 product/evidence
-queue (#33, #41c, #15, #17, #24–#26, #31, #13b, #18c, #46a), and the P3
-polish/enhancement items. Keep the P0 internal-security gates and
-blocked/multi-host evidence (#1a/#1c/#1d/#1e, #9/#10) in the production-gate track and postponed
-user-auth items out of the queue.
+**Working order (2026-12-22).** The active ranked queue contains only unblocked work: the P1
+correctness/security/rollout/projection gates (#13a, #7b–#7c, #40a, #20a, #38a), the P2
+platform/evidence/product queue (#31, #33, #17, #25, #26, #62g, #62h, #15, #24, #13b, #18c,
+#41c, #46a, #66d–#66f), and the P3 polish/hardening/enhancement items. Keep the P0 production
+gates and blocked/multi-host evidence (#1a/#1c/#1d/#1e, #61a, #9/#10), trigger-gated #12,
+benchmark-blocked #32, deferred #34/#43c/#43e/#53e and the #65 forecast in the non-ranked track
+below; postponed user-auth items stay out of the queue.
 
 The ledger scale storage implementation (#43c) and the remaining #43e migration/fencing pieces are deferred; the static two-shard spot/perp user-range slice landed on 2026-12-20. The direct-etcd billboard service (#53e) is deferred.
 User-management and user-facing authentication work (#1b, #37g, #40b, #18d) is postponed until an
 identity service exists. Parent IDs stay stable (`#1`, `#45`, ...); pieces are `#<parent><letter>`,
 and a parent closes when every piece closes.
 
-Priority key: **P0** = known correctness/security defect, do first once its gate infrastructure
-exists; **P1** = production safety, correctness and operability; **P2** = evidence/verification,
-scale, observability and important non-blocking work; **P3** = later/optional. Postponed
-user-management/auth items use P3 sequencing even when their eventual production severity is
-P0/P1. `Rank` is the current working order; `Pri` is production severity. `Lab` says whether the
-full item can be reproduced on the single-host OrbStack lab: **yes** = end-to-end, **partial** = a
-meaningful subset, **no** = needs a second host, external object storage/CSI or a blocked
-benchmark, **n/a** = documentation. Product critical paths are the strategic exception to the
-lab-only ranking rule: options is the current top product priority. Within the lab tier:
-correctness/data integrity, security, rollout/evidence, performance, then docs/optional. Items
-marked **blocked** are production gates: they stay in the queue but do not count as progress in
-this lab.
+Priority key: **P0** = external-exposure, data-integrity, consensus-safety or known
+correctness/security gate; do not expose the service publicly until it is closed. Production-only
+P0 gates sit in the non-ranked track until their lab gate can run. **P1** = required for a safe,
+operable production cell or a committed product slice; **P2** = important follow-up, evidence,
+scale or product-depth work with a working fallback; **P3** = later/optional, hardening or
+deferred work. Postponed user-management/auth items use P3 sequencing even when their eventual
+production severity is P0/P1. `Rank` is the active working order for unblocked, actionable items;
+parked/blocked/deferred/forecast items carry no active rank and do not count as progress in this
+lab. `Pri` is production severity. `Lab` says whether the full item can be reproduced on the
+single-host OrbStack lab: **yes** = end-to-end, **partial** = a meaningful subset, **no** = needs a
+second host, external object storage/CSI or a blocked benchmark, **n/a** = documentation. Product
+critical paths are the strategic exception to the lab-only ranking rule: options and delivery
+futures are the current product tracks. Within the lab tier: correctness/data integrity, security,
+rollout/evidence, performance, then docs/optional.
 
 ## Postponed: user management and user-facing authentication
 
@@ -117,24 +126,25 @@ deferred)** — product-scoped user-range cells, sequence→cell router and cros
 
 ## Ranked queue (authoritative)
 
-**Priority review (2026-12-18).** The lab-ranked P0 queue is clear; the active queue is led by the
-P1 security/rollout/feed/projection/auth gates and the blocked P1 evidence gates #9/#10. P2 covers
-the platform/evidence queue; P3 covers terminal/console polish, enhancements,
-deferred and optional work. Options remains the top product track, but no unblocked P2/P3 item
-precedes an unblocked P1 item. The 2026-12-17 live terminal review findings are consolidated into
-the open #64 items below.
+**Priority review (2026-12-22).** Only unblocked, actionable items carry ranks. P1 covers the
+correctness/security/rollout/projection gates; P2 covers the platform/evidence/product follow-up
+queue; P3 covers optional polish, hardening, deferred experiments and enhancements. Options remains
+the top product track, and delivery V1 follow-ups are now tracked explicitly as #66c–#66g; no
+unblocked P2/P3 item precedes an unblocked P1 item. The 2026-12-17 live terminal review findings
+are consolidated into the open #64 items below. Blocked, trigger-gated, deferred and forecast work
+is listed in the non-ranked track after the active table.
 
 **Priority rubric.** `Pri` is the execution priority for the next rounds, not the size of the item
 or the strategic weight of its parent:
 
-- **P0** — external-exposure, data-integrity or consensus-safety gate; do not expose the service
-  publicly until it is closed.
+- **P0** — external-exposure, data-integrity, consensus-safety or known correctness/security
+  gate; do not expose the service publicly until it is closed.
 - **P1** — required for a safe, operable production cell or a committed product slice; schedule in
   the current or next round. Dependency-gated P1 work stays P1 but waits for its parent.
 - **P2** — important follow-up, evidence or product-depth work with a working fallback; schedule
   after P1.
-- **P3** — optional, deferred by decision, or postponed with user management; revisit only on the
-  stated trigger.
+- **P3** — optional, hardening, deferred by decision, or postponed with user management; revisit
+  only on the stated trigger.
 
 A parent can be P0/P1 strategically while its next slice is P2 (for example #46/#46g and
 #43/#43c/#43e). A child inherits the parent's priority only when it is on the critical path.
@@ -145,64 +155,73 @@ item behind it. Do not start a P2/P3 item while an unblocked P1 item is availabl
 
 | Rank | Piece | Parent | Pri | Class | Scope | Status | Lab | Notes / sources |
 | ---: | ---: | ---: | --- | --- | --- | --- | --- | --- |
-| 1 | #20a | #20 | P1 | Ops | Automated incompatible-upgrade drill | open | yes | One command for backup/drain/stop/apply/restart/verify/re-enable. #45d's verified bundle/restore and the live #37d matrix are the primitives; #20b/#20c follow. |
-| 2 | #13a | #13 | P1 | Feed/Correctness | Aeron image-registration race | open | yes | Concurrent Aeron image registration must be deterministic; the lab has the external-driver IPC/multicast harness. |
-| 3 | #7b | #7 | P1 | Security | Restricted/default-deny namespaces and TDengine policy | open | yes | An unlisted namespace must not reach the services; finish the default-deny matrix and add the TDengine policy, paired with #7c. |
-| 4 | #7c | #7 | P1 | Security | Namespace-scoped bridge/backup RBAC | open | yes | Bridge/backup tokens must not read unrelated namespaces; namespace-scoped RBAC plus a negative probe. |
-| 5 | #38a | #38 | P1 | Scale/Projection | PostgreSQL schema and projector checkpoint | open | partial | Schema/migrations plus projector batch and checkpoint; committed ledger batches project exactly once. Full production verification remains a gate. |
-| 6 | #40a | #40 | P1 | Security | Ledger service mTLS/auth and permission bits | open | partial | Service-to-service authorization for submit/settle/read/admin; every ledger API rejects an unpermitted caller. |
-| 7 | #9 | — | P1 | Ops | Backup, registry and storage close-out | blocked here | no | Remaining: real object-storage cycle, real registry/digest pull and CSI snapshot drill. |
-| 8 | #10 | — | P1 | Evidence | Multi-host fabric and bare-metal evidence | blocked here | no | Remaining: second host, Linux four-voter read/write and lease A/B, real clock drift, Aeron multicast, cgroup v2 isolation and pinned bare-metal workflow. |
-| 9 | #33 | — | P2 | Functional | Aeron leadership-scoped publication lifecycle | open | yes | Close idle publications on leadership loss; embedded-driver test. Real multi-host fabric remains under #10. Source: `MARKET_DATA_PLAN` U10; 2026-12-01 plan review. |
-| 10 | #31 | — | P2 | Func/Sec | Archive/replay durability and trade-ID bounds | open | yes | MDS-S03/S04. Object/PVC retention and checksums, replay through the assembler, archive fsync/rotation semantics and collision-free public trade IDs. |
-| 11 | #25 | — | P2 | Functional | Ordered pre-trade rule pipeline | open | yes | Typed first-failure-wins halt/blacklist/notional/flow/cancel-ratio/STP policy outside the stateless desk and matching core. |
-| 12 | #17 | — | P2 | Functional | Archive importer, reconciler and gap-gated reads | open | yes | `docs/HISTORICAL_BARS.md` P2: checksummed import, source reconciliation, audited revisions and `409` over known holes. |
-| 13 | #26 | — | P2 | Evidence | Raft acceptance evidence and scenario fidelity | open | yes | `docs/RAFT_EDGE_CASE_TEST_MATRIX.md` §6: isolated runs, `--test-threads=4`, ten-repeat P1 runs and recovery p50/p99. Decide whether E02 needs a live partition, E06 a real binary and E20 a process grid. |
-| 14 | #62h | #62 | P2 | Evidence | Resilience fault-injection and recovery soak suite | open | yes | Scripted OrbStack drills for TDengine unavailable/memory pressure, stale or lost external quote feed, BFF health/probe load, ledger voter roll and ingestor restart; add the 2026-12-17 options chain 503/pricer-outage/stale-underlying drill asserting bounded terminal request fanout, REST/last-good fallback and recovery; assert no silent data loss, bounded logs and clean alerts. Overlaps #18a/#18b, #64c. |
-| 15 | #62g | #62 | P2 | Observability | Resilience metrics, alerts and manager degradation truth | partial | yes | Remaining: alerts/panels for quarantine age, history lag/dropped events/bar gaps, BFF probe failures/restarts, pricer source errors/index-feed restarts/stale underlying-mark age and chain 503/fallback request rate, missing-mark warning throttling, worker reconnect failures and terminal data-health/degraded banner state; surface degraded components in manager health instead of green counts; restore the scaled-zero observability stack first. Overlaps #15/#61m/#64c. |
-| 16 | #15 | — | P2 | Ops/Perf | Observability integration | open | yes | Remaining: Grafana panels/alerts and manager status for queue bytes, encode CPU, close/decode/source-loss/history counters; restore the scaled-zero `match-observability` stack first. |
-| 17 | #24 | — | P2 | Performance | CRD scale and soak | open | yes | Thousands of symbols/CRs, status churn, API-server/etcd size, informer memory and workqueue latency. |
-| 18 | #13b | — | P2 | Feed/Evidence | Single-node multi-subscriber behavior | open | yes | Done when two subscribers on one node receive identical frames under load. Source: #13. |
-| 19 | #41c | — | P2 | Performance | Ledger zero-copy codec, buffer pool and dedicated runtime | open | yes | Done when measured against the current baseline; bench first and keep the shared ledger-kit wire shape. |
-| 20 | #18c | — | P2 | Feed/Evidence | Real NATS/Aeron ingestion under load | open | yes | Done when both transports pass the same fan-out shape. |
-| 21 | #46a | #46 | P2 | Perp-Design | Perpetual design decision sign-off and capacity budget | open | yes | D1/D2/D4/D6/D8/D11/D18/D21 are decided/recorded; sign off remaining D3, D5, D7, D9, D10, D12–D17 and D19–D20 (one-way vs hedge, collateral, linear/inverse, funding, liquidation/insurance/ADL, leverage tiers, reduce-only, routing details, performance target, independent rollout, fees, chart of accounts, portfolio margin, compliance postponed, API scope), publish the capacity budget and version the v1 contract spec. See `docs/perp/PERPETUAL_DESIGN.md`. |
-| 22 | #12 | — | P2 | Deferred | Gateway integration | deferred by decision | partial | `docs/GATEWAY_ROUTING.md`: activate only for a secured public edge, a second non-Rust client or automated cutover. Keep keyed retries and typed leader redirects; do not build A/F speculatively. P1 when the public-edge trigger fires. |
+| 1 | #13a | #13 | P1 | Feed/Correctness | Aeron image-registration race | open | yes | Concurrent Aeron image registration must be deterministic; the lab has the external-driver IPC/multicast harness. |
+| 2 | #7b | #7 | P1 | Security | Restricted/default-deny namespaces and TDengine policy | open | yes | An unlisted namespace must not reach the services; finish the default-deny matrix and add the TDengine policy, paired with #7c. |
+| 3 | #7c | #7 | P1 | Security | Namespace-scoped bridge/backup RBAC | open | yes | Bridge/backup tokens must not read unrelated namespaces; namespace-scoped RBAC plus a negative probe. |
+| 4 | #40a | #40 | P1 | Security | Ledger service mTLS/auth and permission bits | open | partial | Service-to-service authorization for submit/settle/read/admin; every ledger API rejects an unpermitted caller. |
+| 5 | #20a | #20 | P1 | Ops | Automated incompatible-upgrade drill | open | yes | One command for backup/drain/stop/apply/restart/verify/re-enable. #45d's verified bundle/restore and the live #37d matrix are the primitives; #20b/#20c follow. |
+| 6 | #38a | #38 | P1 | Scale/Projection | PostgreSQL schema and projector checkpoint | open | partial | Schema/migrations plus projector batch and checkpoint; committed ledger batches project exactly once. Full production verification remains a gate. |
+| 7 | #31 | — | P2 | Func/Sec | Archive/replay durability and trade-ID bounds | open | yes | MDS-S03/S04. Object/PVC retention and checksums, replay through the assembler, archive fsync/rotation semantics and collision-free public trade IDs. |
+| 8 | #33 | — | P2 | Functional | Aeron leadership-scoped publication lifecycle | open | yes | Close idle publications on leadership loss; embedded-driver test. Real multi-host fabric remains under #10. Source: `MARKET_DATA_PLAN` U10; 2026-12-01 plan review. |
+| 9 | #17 | — | P2 | Functional | Archive importer, reconciler and gap-gated reads | open | yes | `docs/HISTORICAL_BARS.md` P2: checksummed import, source reconciliation, audited revisions and `409` over known holes. |
+| 10 | #25 | — | P2 | Functional | Ordered pre-trade rule pipeline | open | yes | Typed first-failure-wins halt/blacklist/notional/flow/cancel-ratio/STP policy outside the stateless desk and matching core. |
+| 11 | #26 | — | P2 | Evidence | Raft acceptance evidence and scenario fidelity | open | yes | `docs/RAFT_EDGE_CASE_TEST_MATRIX.md` §6: isolated runs, `--test-threads=4`, ten-repeat P1 runs and recovery p50/p99. Decide whether E02 needs a live partition, E06 a real binary and E20 a process grid. |
+| 12 | #62g | #62 | P2 | Observability | Resilience metrics, alerts and manager degradation truth | partial | yes | Remaining: alerts/panels for quarantine age, history lag/dropped events/bar gaps, BFF probe failures/restarts, pricer source errors/index-feed restarts/stale underlying-mark age and chain 503/fallback request rate, missing-mark warning throttling, worker reconnect failures and terminal data-health/degraded banner state; surface degraded components in manager health instead of green counts; restore the scaled-zero observability stack first. Builds on completed #61m/#64c; coordinates with #15. |
+| 13 | #62h | #62 | P2 | Evidence | Resilience fault-injection and recovery soak suite | open | yes | Scripted OrbStack drills for TDengine unavailable/memory pressure, stale or lost external quote feed, BFF health/probe load, ledger voter roll and ingestor restart; add the 2026-12-17 options chain 503/pricer-outage/stale-underlying drill asserting bounded terminal request fanout, REST/last-good fallback and recovery; assert no silent data loss, bounded logs and clean alerts. Builds on completed #18a/#18b/#64c; coordinates with #26/#62g. |
+| 14 | #15 | — | P2 | Ops/Perf | Observability integration | open | yes | Remaining: Grafana panels/alerts and manager status for queue bytes, encode CPU, close/decode/source-loss/history counters; restore the scaled-zero `match-observability` stack first. |
+| 15 | #24 | — | P2 | Performance | CRD scale and soak | open | yes | Thousands of symbols/CRs, status churn, API-server/etcd size, informer memory and workqueue latency. |
+| 16 | #13b | — | P2 | Feed/Evidence | Single-node multi-subscriber behavior | open | yes | Done when two subscribers on one node receive identical frames under load. Source: #13. |
+| 17 | #18c | — | P2 | Feed/Evidence | Real NATS/Aeron ingestion under load | open | yes | Done when both transports pass the same fan-out shape. |
+| 18 | #41c | — | P2 | Performance | Ledger zero-copy codec, buffer pool and dedicated runtime | open | yes | Done when measured against the current baseline; bench first and keep the shared ledger-kit wire shape. |
+| 19 | #46a | #46 | P2 | Perp-Design | Perpetual design decision sign-off and capacity budget | open | yes | D1/D2/D4/D6/D8/D11/D18/D21 are decided/recorded. Sign off the remaining V1 decisions D3, D5, D7, D9, D10, D12–D17 and D20 plus API scope, publish the capacity budget and version the v1 contract spec; keep D19 portfolio margin and compliance as deferred/postponed follow-ups rather than blocking this sign-off. See `docs/perp/PERPETUAL_DESIGN.md`. |
+| 20 | #66d | #66 | P2 | Delivery/Control | Quarterly delivery listing/rollover planner | open | yes | Automatic quarterly calendar/listing planner in the operator for current + next quarter: deterministic contract IDs, symbol/shard binding, alias rollover and retirement; static current contracts remain supported until landed. |
+| 21 | #66e | #66 | P2 | Delivery/Platform | Delivery `LiveContract` and `MarketDataRegistration` projections | open | yes | Project delivery contracts into the operator catalog/read models and discovery: `LiveContract` entries, one `MarketDataRegistration` per contract and feed-ready gates; currently delivery feed groups and mark sources are configured explicitly on `MarketDataService`. |
+| 22 | #66f | #66 | P2 | Delivery/Ops | Delivery backup/restore kind and drill | open | yes | Add `backup --kind delivery-ledger` (PVC/catalog labels, `MRDLVSNAP` snapshot verification and restore validation) and a restore/drill acceptance run. |
 | 23 | #29 | — | P3 | Security | Lab-only hardening | open | yes | Root/iptables removal and ingress-nginx Secret scope; keep out of production overlays. |
-| 24 | #27 | — | P3 | Performance | Deferred performance experiments | open | yes | F4b/F6/F7/F8 and A4/B3/B4. Bench first; do not repeat the reverted inline fill buffer, arena allocator, or losing bucket/sorted-vector prototypes without a new measured hypothesis. |
-| 25 | #28 | — | P3 | Docs | GUI, automation, federation and operator runbooks | open | partial | Remaining order-system forms/actions, migration forms, filters/pagination/diffs/SSE, CLI/OpenAPI/admission surface, multi-cell projection and capacity/DR troubleshooting docs. |
-| 26 | #30 | — | P3 | Optional | Engine optional work | open | partial | Remaining: wire negotiation, config exposure, benchmarks/callbacks, transport experiments, backpressure, async-WAL productionization, binary/ITCH/compressed payloads and genuinely required product extensions. |
-| 27 | #60s | #60 | P3 | Trading-UI | Terminal enhancement suite: charting, analytics, order types, MM workflows and options combos | open | partial | Terminal review Phase 3 enhancements plus the 2026-12-17 report backlogs: indicators/drawings/alerts/multi-layout/compare, depth/heatmap and deeper book levels/grouping presets/show-more levels/cumulative Total-vs-Notional labels/sticky mobile ladder, trade analytics, one-click trading/keyboard submit, order-type parity (STP, trailing, peg, market-to-limit, spot OCO, last-price perp triggers/STOP_MARKET/TAKE_PROFIT_MARKET, GTD presets; align ticket support with advertised exchangeInfo types), position management (partial/limit close, inline TP/SL edit, per-position margin, realized PnL, leverage/margin-mode edit, reduce-only prefill; options partial close/manual exercise when supported), options strategy batch-leg execution/combos, chain-row amend/cancel hover actions, watchlist/favourite strikes, cross-expiry all view, Greeks toggle/normalization, payoff/exercise/close-at-expiry hints, recent trades/book-depth aggregation, direct contract search, richer history filters/export, expiry countdown/auto-switch/settled history, wallet valuation/hide-zero/copy IDs/export-import/direct perp↔options route progress/optional deposits-withdrawals, per-user/target notification buckets, browser notification/webhook, MM alert grouping/mute/fill-size thresholds/sound coalescing, session/build-update persistence, chart a11y alternatives, MM bulk cancel/select/flatten, quote controls (post-only default, bps offset, mass amend, pause quoting), risk dashboard (net Greeks by expiry, aggregate margin/free collateral/stress loss), mobile bottom dock/card rows/calls-puts toggle/landscape; fee-tier preview and localization. The 2026-12-17 report backlog is folded into this item. |
-| 28 | #63n | #63 | P3 | Optional | BFF and market-data enhancement suite | open | partial | Remaining optional slices: WebSocket trading API, OCO/order lists, MMP, portfolio/SPAN margin views (coordinate #46a D19), richer options risk analytics and full Binance SDK auth/signing (postponed under #37g/#1b), plus 2026-12-17 report protocol backlog: deeper depth defaults, ETag/304 adoption for discovery/chain polling and options-mark history analytics. Source: interface review §5; live-terminal reports. |
-| 29 | #64m | #64 | P3 | Trading-UI/A11y | Terminal keyboard/accessibility semantics (TMR-10, OPT2-08) | open | yes | Options chain clickable `<td>` price cells lack tab semantics, row shortcuts only target the call row and keyboard users cannot select puts or a specific bid/ask; workspace/bottom/orders/interval tablists lack `role=tab`/`aria-selected`; small 8.5–10 px text and 19–23 px mobile targets; charts/canvas lack keyboard summaries; ensure color is not the only buy/sell cue; focus restoration for mobile sheet/notification popover and aria-live fill/cancel announcements needed. Make cells focusable buttons/grid with arrow nav and put/call shortcuts, add tab semantics/focus mgmt, raise minimum text/target sizes, chart alternative summaries, and test with keyboard/screen reader. Source: TMR-10, OPT2-08, experience P2-6/enhancement 11. |
-| 30 | #64n | #64 | P3 | Trading-UI/History | Spot/perp trade-history chronological ordering (TMR-09) | open | yes | `/api/v3/myTrades` returns order matches in descending trade-id order across mixed timestamps and the terminal renders as received; sort by time descending or return a time cursor on the BFF, with tests covering mixed timestamps. Source: TMR-09. |
-| 31 | #61p | #61 | P3 | Ops-Console | Console proxy depth: /ready, metrics summary, pod selection, action-log shipping (OPS-16) | open | yes | Expose selected read-only `/ready`/metrics summaries through the proxy, ship persisted console action logs to an external sink, allow pod selection per process and tighten per-kind whitelists. Review OPS-16. |
-| 32 | #61q | #61 | P3 | Ops-Console | Control-plane accessibility, focus and dialog semantics (OPS-17) | open | yes | Role=dialog/aria-modal/focus trap+restore for modals, fix nav aria semantics, add reduced-motion support, wrap tables and improve small-screen behavior. Review OPS-17. |
-| 33 | #61r | #61 | P3 | Ops-Console | Operator workflow enhancements (OPS-18) | open | yes | Cell overview/health wall, global search/filter, bulk guarded actions with per-item results, change history/rollback, config diff, secret-reference preflight and SSE live updates. Review OPS-18. |
-| 34 | #64o | #64 | P3 | Ops/Demo | Quickstart demo simulator user-ID isolation and clean-demo-user documentation (P1-3) | open | yes | External `liquidity-rs` simulators use user 1/2/3 and `recover_stale_orders` cancels open orders for `SIM_USER_ID`, so default demo user 1 sees bot orders cancelled/amended and flooded notifications; move simulators to dedicated IDs (e.g. 9001–9003), scope stale-order recovery to bot client ids, reserve 1–4 for traders and document a clean demo user. External repo change plus quickstart seed/docs note. Source: experience P1-3. |
-| 35 | #34 | — | P3 | Deferred | Bar quote volume and wire v8 (U9 residual) | deferred by decision | yes | `BarRecord` has no `quote_volume`; the service derives kline `q` from trades. The wire is already v7, so adding `q` is a v8 break requiring a coordinated engine/service rollout. Revisit when a native consumer needs `q` or at the next wire break. Source: `MARKET_DATA_PLAN` U9; 2026-12-01 plan review. |
-| 36 | #32 | — | P3 | Optional | Optional Aeron profiles | blocked on benchmark | no | Only if NATS misses the latency target and multi-node CNI/VPC tests pass. |
+| 24 | #64n | #64 | P3 | Trading-UI/History | Spot/perp trade-history chronological ordering (TMR-09) | open | yes | `/api/v3/myTrades` returns order matches in descending trade-id order across mixed timestamps and the terminal renders as received; sort by time descending or return a time cursor on the BFF, with tests covering mixed timestamps. Source: TMR-09. |
+| 25 | #64m | #64 | P3 | Trading-UI/A11y | Terminal keyboard/accessibility semantics (TMR-10, OPT2-08) | open | yes | Options chain clickable `<td>` price cells lack tab semantics, row shortcuts only target the call row and keyboard users cannot select puts or a specific bid/ask; workspace/bottom/orders/interval tablists lack `role=tab`/`aria-selected`; small 8.5–10 px text and 19–23 px mobile targets; charts/canvas lack keyboard summaries; ensure color is not the only buy/sell cue; focus restoration for mobile sheet/notification popover and aria-live fill/cancel announcements needed. Make cells focusable buttons/grid with arrow nav and put/call shortcuts, add tab semantics/focus mgmt, raise minimum text/target sizes, chart alternative summaries, and test with keyboard/screen reader. Source: TMR-10, OPT2-08, experience P2-6/enhancement 11. |
+| 26 | #64o | #64 | P3 | Ops/Demo | Quickstart demo simulator user-ID isolation and clean-demo-user documentation (P1-3) | open | yes | External `liquidity-rs` simulators use user 1/2/3 and `recover_stale_orders` cancels open orders for `SIM_USER_ID`, so default demo user 1 sees bot orders cancelled/amended and flooded notifications; move simulators to dedicated IDs (e.g. 9001–9003), scope stale-order recovery to bot client ids, reserve 1–4 for traders and document a clean demo user. External repo change plus quickstart seed/docs note. Source: experience P1-3. |
+| 27 | #61q | #61 | P3 | Ops-Console | Control-plane accessibility, focus and dialog semantics (OPS-17) | open | yes | Role=dialog/aria-modal/focus trap+restore for modals, fix nav aria semantics, add reduced-motion support, wrap tables and improve small-screen behavior. Review OPS-17. |
+| 28 | #61p | #61 | P3 | Ops-Console | Console proxy depth: /ready, metrics summary, pod selection, action-log shipping (OPS-16) | open | yes | Expose selected read-only `/ready`/metrics summaries through the proxy, ship persisted console action logs to an external sink, allow pod selection per process and tighten per-kind whitelists. Review OPS-16. |
+| 29 | #61r | #61 | P3 | Ops-Console | Operator workflow enhancements (OPS-18) | open | yes | Cell overview/health wall, global search/filter, bulk guarded actions with per-item results, change history/rollback, config diff, secret-reference preflight and SSE live updates. Review OPS-18. |
+| 30 | #60s | #60 | P3 | Trading-UI | Terminal enhancement suite: charting, analytics, order types, MM workflows and options combos | open | partial | Terminal review Phase 3 enhancements plus the 2026-12-17 report backlogs: indicators/drawings/alerts/multi-layout/compare, depth/heatmap and deeper book levels/grouping presets/show-more levels/cumulative Total-vs-Notional labels/sticky mobile ladder, trade analytics, one-click trading/keyboard submit, order-type parity (STP, trailing, peg, market-to-limit, spot OCO, last-price perp triggers/STOP_MARKET/TAKE_PROFIT_MARKET, GTD presets; align ticket support with advertised exchangeInfo types), position management (partial/limit close, inline TP/SL edit, per-position margin, realized PnL, leverage/margin-mode edit, reduce-only prefill; options partial close/manual exercise when supported), options strategy batch-leg execution/combos, chain-row amend/cancel hover actions, watchlist/favourite strikes, cross-expiry all view, Greeks toggle/normalization, payoff/exercise/close-at-expiry hints, recent trades/book-depth aggregation, direct contract search, richer history filters/export, expiry countdown/auto-switch/settled history, wallet valuation/hide-zero/copy IDs/export-import/direct perp↔options route progress/optional deposits-withdrawals, per-user/target notification buckets, browser notification/webhook, MM alert grouping/mute/fill-size thresholds/sound coalescing, session/build-update persistence, chart a11y alternatives, MM bulk cancel/select/flatten, quote controls (post-only default, bps offset, mass amend, pause quoting), risk dashboard (net Greeks by expiry, aggregate margin/free collateral/stress loss), mobile bottom dock/card rows/calls-puts toggle/landscape; fee-tier preview and localization. The 2026-12-17 report backlog is folded into this item. |
+| 31 | #63n | #63 | P3 | Optional | BFF and market-data enhancement suite | open | partial | Remaining optional slices: WebSocket trading API, OCO/order lists, MMP, portfolio/SPAN margin views (coordinate #46a D19), richer options risk analytics and full Binance SDK auth/signing (postponed under #37g/#1b), plus 2026-12-17 report protocol backlog: deeper depth defaults, ETag/304 adoption for discovery/chain polling and options-mark history analytics. Source: interface review §5; live-terminal reports. |
+| 32 | #28 | — | P3 | Docs | GUI, automation, federation and operator runbooks | open | partial | Remaining order-system forms/actions, migration forms, filters/pagination/diffs/SSE, CLI/OpenAPI/admission surface, multi-cell projection and capacity/DR troubleshooting docs. |
+| 33 | #30 | — | P3 | Optional | Engine optional work | open | partial | Remaining: wire negotiation, config exposure, benchmarks/callbacks, transport experiments, backpressure, async-WAL productionization, binary/ITCH/compressed payloads and genuinely required product extensions. |
+| 34 | #27 | — | P3 | Performance | Deferred performance experiments | open | yes | F4b/F6/F7/F8 and A4/B3/B4. Bench first; do not repeat the reverted inline fill buffer, arena allocator, or losing bucket/sorted-vector prototypes without a new measured hypothesis. |
+| 35 | #66g | #66 | P3 | Delivery/Mark | Delivery SMA-basis and multi-venue USD index refinement | open | yes | Implement 30-second SMA basis and multi-venue USD index aggregation for `delivery-mark`; current V1 mark equals the Binance spot index proxy in live mode (`mockIndex` only for offline mode; live failures are unhealthy and not checkpointed). |
+| 36 | #66c | #66 | P3 | Delivery/Hardening | Delivery futures Phase 4 hardening | open | yes | Scale/perf/soak, failure/restart drills, quickstart expiry/settlement/rollover demo, optional Binance `/dapi/v1` compatibility, shared extraction cleanup and acceptance evidence. |
 
-The table is **0 P0 (lab-ranked), 8 P1 (6 active/partial, 2 blocked here), 15 P2 (14
-active/partial, 1 deferred by decision) and 14 P3** items. #62g is partial and its note lists
-only the remaining work. Ranked rows point at the Round-sized work breakdown below for active
-pieces and the open #64 items.
+The active table is **0 P0 (lab-ranked), 6 P1, 16 P2 and 14 P3** items. #62g is partial and its
+note lists only the remaining work. Ranked rows point at the Round-sized work breakdown below for
+active pieces and the open #64 items.
 
-Behind them, once their dependencies land: **#20b/#20c** (P1) after #20a; **#38b–#38e** (P1) after
-#38a; **#40c** (P1) after #40a; **#39c** (P1) after #38. #46g compliance is P3 postponed.
-The remaining P3 slices not separately ranked are #53e (direct-etcd billboard deferral) and the
-deferred ledger-scale implementation #43c/#43e.
+Behind the active queue, once their parents land: **#20b/#20c** (P1) after #20a;
+**#38b–#38e** (P1) after #38a; **#40c** (P1) after #40a; **#39c** (P1) after #38. #46g compliance
+is P3 postponed. Delivery follow-ups #66d–#66g are ranked above; the remaining unranked work is
+the non-ranked track below and the deferred sections.
 
-**Production gates (not lab-ranked):** #1a/#1c/#1d/#1e are P0 internal identity/TLS, browser and
-secret hardening; #61a (OPS-01) joins them for manager/console OIDC+RBAC+TLS, session/CSRF and
-authenticated actor attribution (overlaps #1a/#1c/#1d/#1e; #1c's lab-ready abuse probes can run in
-the security round while its console-proxy auth waits for the postponed #1b). The blocked P1
-evidence gates #9/#10 (object storage/CSI and a second host) and trigger-gated #12 (P2, P1 when
-the public-edge trigger fires) are ranked in the table but stay parked until their external
-conditions exist. #8's three-pod NATS cluster removes the lab SPOF; service identity/mTLS
-follows #1a. #38a/#40a are P1 and ranked in the active queue because a meaningful subset is
-reproducible. User-facing auth (#1b), signed API (#37g), withdrawals (#40b)
-and the multi-host TLS run (#18d) are P3 sequencing, postponed with user management; #18d's
-severity remains P1 when it returns.
+### Non-ranked track: production gates, blocked and deferred work
+
+These items remain real work but do not consume active ranks until their trigger or dependency is
+met. User-facing authentication (#1b/#37g/#40b/#18d) remains in the postponed table above.
+
+| Piece | Parent | Pri | Class | State / trigger | Notes / sources |
+| ---: | ---: | --- | --- | --- | --- |
+| #1a | #1 | P0 | Security | production gate | Internal identity/TLS for engine HTTP/gRPC, ledger API/Raft, BFF and market-data services, including certificate issuance/rotation; done when a lab run rejects unauthenticated peers and a rotation drill keeps traffic healthy. |
+| #1c | #1 | P0 | Security | production gate | Console/desk browser hardening: CSP, nonce CSRF, redirect/URL policy, long-poll admission and console-proxy auth (the proxy-auth part waits for postponed #1b); done when the abuse probes pass. |
+| #1d | #1 | P0 | Security | production gate | Secret management and transport TLS for TDengine, Grafana, NATS and backup credentials; done when no manifest contains a literal credential and a rotation drill succeeds. |
+| #1e | #1 | P0 | Security | production gate | Destructive-action approvals and audit for transfer-leader, snapshot, purge-log, rebind, cancel-intent and quarantine; done when the audit chain verifies and approval/denial paths are tested. |
+| #61a | #61 | P0 | Security | production gate | OIDC+PKCE/RBAC/TLS, session+CSRF, internal-only listener and authenticated actor attribution for manager and console actions; overlaps #1a/#1c/#1d/#1e. |
+| #9 | — | P1 | Ops | blocked here | Real object-storage cycle, real registry/digest pull and CSI snapshot drill. |
+| #10 | — | P1 | Evidence | blocked here | Second host, Linux four-voter read/write and lease A/B, real clock drift, Aeron multicast, cgroup v2 isolation and pinned bare-metal workflow. |
+| #12 | — | P2 (P1 on trigger) | Deferred | secured public edge + second non-Rust client or automated cutover | Public gateway integration; keep keyed retries and typed leader redirects; do not build A/F speculatively. |
+| #34 | — | P3 | Deferred | native quote-volume consumer or next wire break | Bar `quote_volume`/wire v8 residual; the service derives kline `q` from trades today. |
+| #32 | — | P3 | Optional | benchmark trigger | Optional Aeron profiles only if NATS misses the latency target and multi-node CNI/VPC tests pass. |
+| #43c/#43e | #43 | P3 | Deferred | 80% envelope, storage incident, multi-cell need or scheduled phase | Remaining RocksDB `LedgerStore`, replicated catalog/fencing/receipts, router journal and shadow-cell migration; see Deferred section. |
+| #53e | #53 | P3 | Deferred | direct-etcd need | Direct-etcd billboard service remains deferred. |
+| #65a–#65d | #65 | P2 | Forecast | scheduled product phase | Options expiry/settlement forecast; not part of the active queue until scheduled. |
+| #65e–#65g | #65 | P3 | Forecast | scheduled product phase | Options combo/American/portfolio trade candidate slate. |
 
 ### Active work breakdown
 
@@ -226,7 +245,7 @@ router journal/migration; the static two-shard slice landed with #43e), D19 port
 and compliance/KYC residuals (postponed with user management). #46c's external-oracle
 evidence remains lab-limited.
 
-- **#46a (P2; open, design; D1, D2, D4, D6, D8, D11, D18 and D21 decided/recorded)** — D1 is settled: separate perp ledger + bridge. D2 is settled: isolated margin v1; cross/portfolio margin is a later phase tracked with D19. D4, D6 and D8 are recorded at MVP scope (mark, funding, liquidation/insurance/ADL). D11 is settled: user-range sharding aligned with the spot/order-system shards, engine per symbol. D21 is settled: one cell v1 with the sequence→cell router and cross-cell postings for sharding. D18 is settled: an idempotent bridge worker with a durable transfer table in the perp ledger and the existing spot `Deposit`/`Withdraw` primitives. Sign off the remaining [`PERPETUAL_DESIGN.md`](./docs/perp/PERPETUAL_DESIGN.md) decisions D3–D10, D12–D17 and D19–D20: one-way vs hedge, collateral, linear/inverse, oracle/mark and mark transport/WAL budget (D20), funding, liquidation/insurance/ADL, leverage tiers, reduce-only, perp shard routing details, performance target, independent wire/snapshot rollout, fees, chart of accounts, cross-product margin, compliance (postponed with user management) and API scope. The scale audit for thousands of symbols and ~1M positions is [`docs/perp/PERPETUAL_SCALE_AUDIT.md`](./docs/perp/PERPETUAL_SCALE_AUDIT.md); the competitive review is [`docs/perp/PERPETUAL_INDUSTRY_NOTES.md`](./docs/perp/PERPETUAL_INDUSTRY_NOTES.md), and its practices (three-reference mark, price bands, grouped insurance, incremental liquidation, portfolio-margin gap) are folded into the design. Done when the decisions are recorded, the capacity budget is published, and the v1 contract spec is versioned.
+- **#46a (P2; open, design; D1, D2, D4, D6, D8, D11, D18 and D21 decided/recorded)** — D1 is settled: separate perp ledger + bridge. D2 is settled: isolated margin v1; cross/portfolio margin is a later phase tracked with D19. D4, D6 and D8 are recorded at MVP scope (mark, funding, liquidation/insurance/ADL). D11 is settled: user-range sharding aligned with the spot/order-system shards, engine per symbol. D21 is settled: one cell v1 with the sequence→cell router and cross-cell postings for sharding. D18 is settled: an idempotent bridge worker with a durable transfer table in the perp ledger and the existing spot `Deposit`/`Withdraw` primitives. Sign off the remaining V1 decisions in [`PERPETUAL_DESIGN.md`](./docs/perp/PERPETUAL_DESIGN.md) — D3, D5, D7, D9, D10, D12–D17 and D20 plus API scope — publish the capacity budget and version the v1 contract spec. Keep D19 portfolio margin and compliance as deferred/postponed follow-ups rather than blocking this sign-off. The scale audit for thousands of symbols and ~1M positions is [`docs/perp/PERPETUAL_SCALE_AUDIT.md`](./docs/perp/PERPETUAL_SCALE_AUDIT.md); the competitive review is [`docs/perp/PERPETUAL_INDUSTRY_NOTES.md`](./docs/perp/PERPETUAL_INDUSTRY_NOTES.md), and its practices (three-reference mark, price bands, grouped insurance, incremental liquidation, portfolio-margin gap) are folded into the design. Done when the V1 decisions are recorded, the capacity budget is published, and the v1 contract spec is versioned.
 
 - **Later margin phases (P3; deferred)** — D2 is isolated v1. Cross margin and portfolio margin
   (D19) are deliberately deferred; revisit after the isolated perp market, bridge and liquidation
@@ -270,6 +289,46 @@ cleanup.
 - **#65g (P3; forecast)** — Options on futures/perpetuals, multi-underlying chains,
   portfolio/SPAN cross-product margin (coordinate #46 D19) and on-chain mechanics.
 
+**#66 — delivery futures (V1 implemented end to end in the OrbStack lab; follow-ups #66c–#66g)**
+The COIN-M-style inverse quarterly delivery-futures design is in
+[`docs/delivery/README.md`](./docs/delivery/README.md) and
+[`docs/delivery/DELIVERY_FUTURES_DESIGN.md`](./docs/delivery/DELIVERY_FUTURES_DESIGN.md).
+V1 includes `delivery_ledger/` (wire v1 / snapshot v1, inverse math, lifecycle, paged settlement,
+ledger + dispatcher/ingestor/bridge/mark/expiry/liquidator/supervisor binaries), `OrderSystem`
+`Product::Delivery` with inverse economics and native `/delivery/v1` reads, terminal Delivery
+workspace, `DeliveryLedgerService` control-plane cell/render/status/validation, delivery targets
+for `OrderSystem`, and a quickstart lab with BTC/ETH current + next quarter contracts, one packed
+supervisor engine shard, per-cell worker supervisors and live Binance spot-index marks
+(`mockIndex` is offline-only; live failures publish unhealthy marks). Post-V1 live safety fixes
+(2026-12-22) also make reduce-only delivery tickets/conditionals/amends hold only the base-coin fee
+reserve, reject live mock-only/empty-source marks and `maxMarkDeviationBps` jumps at the BFF and
+checkpoint gates, and label the delivery ledger console as Delivery futures.
+
+- **#66a (done)** — Phase 2 engine/BFF/risk vertical slice: `delivery-dispatcher`,
+  `delivery-ingestor`, `delivery-bridge`, `delivery-mark` (rolling 1,800-sample window, live spot
+  index with unhealthy-on-failure and offline-only mockIndex; V1 mark equals index), `delivery-liquidator`,
+  `order_system/src/delivery_flow.rs`, `Product::Delivery`/target wiring, `delivery_api.rs` and
+  quickstart bridge/order flows.
+- **#66b (done)** — Phase 3 expiry/control-plane/terminal base landed: `delivery-expiry` and
+  `delivery-worker-supervisor`, `DeliveryLedgerService` CRD/model/render/status/catalog/API,
+  `OrderSystem` delivery targets, native `/delivery/v1`, terminal delivery mode and per-cell
+  quickstart migration. The remaining follow-ups were split out to #66d–#66g.
+- **#66c (P3; open)** — Phase 4 hardening: scale/perf/soak, failure drills, quickstart
+  expiry/settlement/rollover demo, optional `/dapi/v1` compatibility, shared extraction cleanup
+  and acceptance evidence.
+- **#66d (P2; open)** — Automatic quarterly listing/rollover planner in the operator for current +
+  next quarter: deterministic contract IDs, symbol/shard binding, alias rollover and retirement;
+  static contracts remain supported until landed.
+- **#66e (P2; open)** — Delivery `LiveContract` and `MarketDataRegistration` projections: project
+  contracts into the operator read model/discovery with feed-ready gates; currently delivery feed
+  groups and mark sources are configured explicitly on `MarketDataService`.
+- **#66f (P2; open)** — Delivery backup/restore kind: add `backup --kind delivery-ledger`
+  (PVC/catalog labels, `MRDLVSNAP` snapshot verification and restore validation) and a
+  restore/drill acceptance run.
+- **#66g (P3; open)** — Delivery mark refinement: 30-second SMA basis and multi-venue USD index
+  aggregation for `delivery-mark`; V1 currently publishes the Binance spot index proxy in live
+  mode (offline-only per-contract `mockIndex`).
+
 **#64 — live terminal trader/market-maker review follow-ups (P2/P3; 2026-12-17 reviews)**
 Open review follow-ups are #64m–#64o below. Environment noise (pod rolls/503 bursts, test-account
 limits, simulator IDs) is out of scope except #64o; the multi-leg strategy workspace is
@@ -302,8 +361,8 @@ lab-verifiable follow-ups. #61j–#61o (OPS-10–OPS-15) are complete and record
 **#62 — runtime resilience and degradation follow-ups (P2; OrbStack health sweep 2026-12-15)**
 Open/partial residuals from the 2026-12-15 `match-quickstart` health sweep:
 
-- **#62g (P2; partial, overlaps #15/#61m/#64c)** — Resilience metrics, alerts and manager degradation truth: remaining are alerts/panels for quarantine age, history lag/dropped events/bar gaps, BFF probe failures/restarts, pricer source errors/index-feed restarts/stale underlying-mark age and chain 503/fallback request rate, missing-mark warning throttling, worker reconnect failures and terminal data-health/degraded banner state, manager health degradation truth, and restoring the scaled-zero observability stack.
-- **#62h (P2; open, overlaps #18a/#18b, #64c)** — Resilience fault-injection and recovery soak suite: scripted OrbStack drills for TDengine unavailable/memory pressure, stale or lost external quote feed, BFF health/probe load, ledger voter roll and ingestor restart; add the 2026-12-17 options chain 503/pricer-outage/stale-underlying drill asserting bounded terminal request fanout, REST/last-good fallback and recovery; assert no silent data loss, bounded logs and clean alerts.
+- **#62g (P2; partial, builds on completed #61m/#64c; coordinates with #15)** — Resilience metrics, alerts and manager degradation truth: remaining are alerts/panels for quarantine age, history lag/dropped events/bar gaps, BFF probe failures/restarts, pricer source errors/index-feed restarts/stale underlying-mark age and chain 503/fallback request rate, missing-mark warning throttling, worker reconnect failures and terminal data-health/degraded banner state, manager health degradation truth, and restoring the scaled-zero observability stack.
+- **#62h (P2; open, builds on completed #18a/#18b/#64c; coordinates with #26/#62g)** — Resilience fault-injection and recovery soak suite: scripted OrbStack drills for TDengine unavailable/memory pressure, stale or lost external quote feed, BFF health/probe load, ledger voter roll and ingestor restart; add the 2026-12-17 options chain 503/pricer-outage/stale-underlying drill asserting bounded terminal request fanout, REST/last-good fallback and recovery; assert no silent data loss, bounded logs and clean alerts.
 
 **#63 — BFF and market-data interface parity (P3)**
 Remaining optional/deferred slice:
@@ -317,7 +376,7 @@ folded into #60s and the #64 pieces.
 - **#60s (P3; open, partial)** — review roadmap Phase 3 enhancements plus the 2026-12-17 report backlogs: charting suite (indicators/MA/EMA/BOLL/VWAP, drawings, fullscreen, crosshair, more intervals, mark/index overlay), depth/heatmap and deeper book levels (20+)/grouping presets/visible depth scale/show-more/cumulative labels/sticky mobile ladder, trade analytics and compare, one-click trading/keyboard submit and remembered preference, order-type parity (STP selector, trailing stop, peg, market-to-limit, spot OCO/bracket, perp last-price triggers/STOP_MARKET/TAKE_PROFIT_MARKET, GTD presets; align ticket support with advertised exchangeInfo types), position management (partial/limit close, inline TP/SL edit, per-position margin add/remove, realized PnL column, leverage/margin-mode editing, reduce-only prefill; options partial close/manual exercise when supported), options combo/strategy batch-leg execution, chain-row amend/cancel hover actions, watchlist/favorite strikes, cross-expiry all view, Greeks toggle, payoff/exercise/close-at-expiry hints, recent trades/book-depth aggregation, direct contract search, richer history filters/export, expiry countdown/auto-switch/settled history, wallet valuation/hide-zero/copy IDs/export-import/direct perp↔options route progress/optional deposits-withdrawals, notification per-user/target buckets, browser notification/webhook, MM alert grouping/mute/fill-size threshold/sound coalescing, session/build-reload persistence and Reload notice, chart accessibility alternatives, MM bulk cancel/select/flatten, quote controls (post-only default, bps offset, mass amend, pause quoting) and risk dashboard (net Greeks by expiry/underlying, aggregate margin/free collateral, stress loss), mobile bottom dock/card rows/calls-puts toggle/landscape; fee-tier preview and localization.
 The 2026-12-17 report backlog is consolidated into this item.
 
-**#43 — ledger scale and storage (P1; design complete; static two-shard slice landed, storage/migration deferred)**
+**#43 — ledger scale and storage (strategic P1; design complete; static two-shard slice landed, storage/migration deferred to P3)**
 Shared spot/perp design: [`docs/LEDGER_SCALE_DESIGN.md`](./docs/LEDGER_SCALE_DESIGN.md). The
 static two-shard spot/perp user-range slice landed on 2026-12-20
 ([`docs/LEDGER_USER_SHARDING_DESIGN.md`](./docs/LEDGER_USER_SHARDING_DESIGN.md)); the storage and
@@ -380,28 +439,36 @@ the lab. User-facing authentication (#1b), the signed API (#37g) and withdrawals
 postponed with user management. The ranked queue above is authoritative; these passes summarize
 the production-gate sequence.
 
-1. **Platform security/rollout + feed correctness** — #20a automated incompatible-upgrade drill,
-   #7b/#7c namespace/RBAC/default-deny and #13a feed race; #1a/#1c/#1d/#1e remain P0 production
-   gates that cannot be fully verified on one host.
-2. **Projection, service auth and multi-node NATS** — #38a PostgreSQL schema/projector, #40a ledger
-   service auth, then #38b–#38e and #40c; #39c follows #38. #8 multi-node NATS is running.
-3. **Feed evidence** — #33 Aeron publication lifecycle.
-4. **Capacity/performance/product depth** — #18c feed ingestion load, #41c codec/runtime, #13b
-   multi-subscriber, #15/#17/#24–#26/#31 evidence and terminal/perp depth.
-5. **Production-gate track** — #1a/#1c/#1d/#1e (P0), #9/#10 multi-host storage/fabric evidence
-   (P1), #12 gateway decision (P2 deferred; P1 when triggered), and the postponed user-auth items.
+1. **Platform correctness/security and rollout** — #13a feed race, #7b/#7c
+   namespace/RBAC/default-deny, #40a ledger service auth and #20a automated incompatible-upgrade
+   drill; #1a/#1c/#1d/#1e/#61a remain P0 production gates that cannot be fully verified on one
+   host.
+2. **Projection and multi-node NATS** — #38a PostgreSQL schema/projector, then #38b–#38e and #39c;
+   #40c follows #40a. #8 multi-node NATS is running.
+3. **Feed correctness and archive evidence** — #31 archive/trade-ID integrity, #33 Aeron
+   publication lifecycle, #17 archive importer/reconciler and #26 Raft evidence.
+4. **Resilience and observability** — #62g metrics/alerts, #62h fault-injection/soak, #15
+   observability integration, then #18c/#13b feed evidence and #24/#41c capacity/performance.
+5. **Product follow-ups** — #25 pre-trade rules, #46a perp V1 decision sign-off and delivery
+   #66d–#66g planner/projections/backup/mark refinement.
+6. **Production-gate track** — non-ranked #1a/#1c/#1d/#1e/#61a (P0), #9/#10 multi-host
+   storage/fabric evidence (P1), #12 gateway decision (P2 deferred; P1 when triggered), deferred
+   #32/#34/#43c/#43e/#53e, #65 forecast and the postponed user-auth items.
 
 The `P0`–`P5` phases inside the historical-bar design are implementation phases, not this file's
 P0 defect priority; #17 is the open P2 historical-bar item here.
 
 ## Caveats and deferral decisions
 
-- **Options priority:** options remains the top product track; the ledger, discovery, pricer,
-  BFF/REST, workers, control plane, terminal and worker supervisors are live. Options-ledger
-  acceptance evidence is in `docs/options/OPTIONS_LEDGER_ACCEPTANCE.md`. The expiry/settlement
-  forecast (#65) is a planning slate and does not preempt ranked P0/P1 work. Do not start the
-  deferred ledger scale storage/migration (#43c/#43e remaining), user management or optional
-  perp-depth work ahead of unblocked P0/P1 items.
+- **Options and delivery priority:** options remains the top product track; the ledger, discovery, pricer,
+  BFF/REST, workers, control plane, terminal and worker supervisors are live. Delivery futures V1 is
+  live in the OrbStack lab with follow-ups tracked in #66c–#66g. Options-ledger acceptance evidence
+  is in `docs/options/OPTIONS_LEDGER_ACCEPTANCE.md`. The expiry/settlement forecast (#65) is a
+  planning slate and does not preempt ranked P0/P1 work. Do not start the deferred ledger scale
+  storage/migration (#43c/#43e remaining), user management or optional perp-depth work ahead of
+  unblocked P0/P1 items. Removed/expired option targets cannot strand orders or holds: the
+  dispatcher terminalizes halted or past-cutoff records without an engine write and `options-expiry`
+  discovers missing expired contracts from the ledger catalog (2026-12-22 live-safety fix).
 - **Live-terminal reviews (#64; 2026-12-17):** open residuals from the three 2026-12-17 live
   terminal reviews are #64m–#64o; #62e covers the pricer/index-feed outage and #62f covers worker reconnect/ledger-roll resilience (both complete in History), with
   observability/fault-injection facets in #62g/#62h. `liquidity-rs` simulator user-ID changes are

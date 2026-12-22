@@ -1,7 +1,9 @@
 # Delivery futures source-code reuse map
 
-> **Status (2026-12-21): implementation plan, no code landed.** This document maps each proposed
-> delivery-futures module to the existing Matchengine source it should depend on, copy, or adapt.
+> **Status (2026-12-21): V1 implemented.** This map records the source-code reuse behind the landed
+> delivery-futures V1 (ledger, workers, BFF, terminal and control plane); remaining slices are
+> tracked in [`README.md`](./README.md#remaining-work). It maps each delivery-futures module to the
+> existing Matchengine source it should depend on, copy, or adapt.
 > The design is in [`DELIVERY_FUTURES_DESIGN.md`](./DELIVERY_FUTURES_DESIGN.md); product mechanics
 > and the perpetual/options comparison are in
 > [`DELIVERY_FUTURES_SURVEY.md`](./DELIVERY_FUTURES_SURVEY.md). Paths below are relative to the

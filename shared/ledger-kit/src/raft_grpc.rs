@@ -87,6 +87,10 @@ pub mod pb_options {
     tonic::include_proto!("matchengine.options.raft.v1");
 }
 
+pub mod pb_delivery {
+    tonic::include_proto!("matchengine.delivery.raft.v1");
+}
+
 pub const MAX_MESSAGE_SIZE: usize = 64 * 1024 * 1024;
 const SNAPSHOT_CHUNK_SIZE: usize = 256 * 1024;
 const SNAPSHOT_CHUNK_SIZE_MAX: usize = 8 * 1024 * 1024;
@@ -1148,6 +1152,12 @@ define_raft_grpc!(
     OptionsRaftProto,
     OptionsRaftClient,
     pb_options
+);
+define_raft_grpc!(
+    delivery_raft,
+    DeliveryRaftProto,
+    DeliveryRaftClient,
+    pb_delivery
 );
 
 /// Re-export for tests that only need a no-op network.

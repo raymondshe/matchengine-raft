@@ -4,11 +4,12 @@
 import type {
   DeskOrderReport,
   DeskTarget,
+  DeskTransferAccount,
   DeskWalletTransfer,
 } from "./types";
 import { cancelReasonText, orderReasonText, rejectedOrderCopy } from "./orderReasons";
 
-export type NotificationAccount = "spot" | "perp" | "options" | "wallet";
+export type NotificationAccount = "spot" | "perp" | "delivery" | "options" | "wallet";
 
 export interface NotificationScope {
   userId: number;
@@ -20,6 +21,7 @@ export function notificationAccountForView(view: string | null | undefined): Not
   if (normalized === "perp" || normalized === "perpetual" || normalized === "perpetuals") {
     return "perp";
   }
+  if (normalized === "delivery" || normalized === "deliveries") return "delivery";
   if (normalized === "options") return "options";
   if (normalized === "wallet") return "wallet";
   return "spot";
@@ -29,6 +31,8 @@ export function notificationAccountLabel(account: NotificationAccount): string {
   switch (account) {
     case "perp":
       return "Perp";
+    case "delivery":
+      return "Delivery";
     case "options":
       return "Options";
     case "wallet":
@@ -38,11 +42,14 @@ export function notificationAccountLabel(account: NotificationAccount): string {
   }
 }
 
-/** Convert internal lowercase transfer legs (`spot`, `options`) to display labels. */
+/** Convert internal lowercase transfer legs (`spot`, `options`, ...) to display labels. */
 export function notificationRouteLabel(route: string): string {
   const normalized = route.trim().toLowerCase();
   if (normalized === "perp" || normalized === "perpetual" || normalized === "perps") {
     return "Perp";
+  }
+  if (normalized === "delivery" || normalized === "deliveries") {
+    return "Delivery";
   }
   if (normalized === "options" || normalized === "option") return "Options";
   if (normalized === "wallet") return "Wallet";
@@ -61,6 +68,9 @@ export function normalizeNotificationSymbol(raw: string | null | undefined): str
   if (/[A-Z/ ]/.test(text)) return text;
   if (text.toLowerCase().endsWith("-perp")) {
     return `${text.slice(0, -5).toUpperCase()} PERP`;
+  }
+  if (text.toLowerCase().endsWith("-delivery")) {
+    return `${text.slice(0, -9).toUpperCase()} DELIVERY`;
   }
   return text.toUpperCase();
 }
@@ -229,7 +239,7 @@ export function notificationFromTransferResult(
     state: string;
     amount?: string;
     message?: string;
-    route?: Array<"spot" | "perp" | "options">;
+    route?: DeskTransferAccount[];
   },
   asset?: string,
 ): NotificationDraft {

@@ -1,6 +1,6 @@
 //! CRD-backed desired state.
 //!
-//! The manager never talks to etcd. It writes the sixteen catalog CRDs through the Kubernetes API
+//! The manager never talks to etcd. It writes the seventeen catalog CRDs through the Kubernetes API
 //! server, bootstraps its cache from list calls and keeps it fresh with one watcher per kind.
 //! Status is written through the CRD status subresource and is rate-limited; audit history stays
 //! in memory (an external append-only store in production) and is never persisted in etcd.
@@ -25,9 +25,9 @@ use tracing::{debug, warn};
 
 use crate::error::ApiError;
 use crate::model::{
-    Cell, LedgerService, LiveContract, MarketDataService, OptionExpiry, OptionLedgerService,
-    OptionSeries, OptionUnderlying, OptionsRiskPolicy, OrderSystem, PerpLedgerService,
-    SymbolDeployment, SymbolRoute, SymbolShard, TradingSymbol, TradingTerminal,
+    Cell, DeliveryLedgerService, LedgerService, LiveContract, MarketDataService, OptionExpiry,
+    OptionLedgerService, OptionSeries, OptionUnderlying, OptionsRiskPolicy, OrderSystem,
+    PerpLedgerService, SymbolDeployment, SymbolRoute, SymbolShard, TradingSymbol, TradingTerminal,
 };
 use crate::store::{Catalog, CatalogStore, HealthComponent, RuntimeHealth};
 
@@ -36,7 +36,7 @@ pub const GROUP: &str = "matching.io";
 pub const VERSION: &str = "v1";
 pub const DEFAULT_NAMESPACE: &str = "match-eu-1";
 
-/// One of the control-plane CRD kinds. Fifteen are desired-state catalog
+/// One of the control-plane CRD kinds. Sixteen are desired-state catalog
 /// CRDs; `LiveContract` is the operator-written read model.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum CrdKind {
@@ -49,6 +49,7 @@ pub enum CrdKind {
     OrderSystem,
     LedgerService,
     PerpLedgerService,
+    DeliveryLedgerService,
     OptionUnderlying,
     OptionExpiry,
     OptionSeries,
@@ -59,7 +60,7 @@ pub enum CrdKind {
 }
 
 impl CrdKind {
-    pub const ALL: [Self; 16] = [
+    pub const ALL: [Self; 17] = [
         Self::Cell,
         Self::Shard,
         Self::Symbol,
@@ -69,6 +70,7 @@ impl CrdKind {
         Self::OrderSystem,
         Self::LedgerService,
         Self::PerpLedgerService,
+        Self::DeliveryLedgerService,
         Self::OptionUnderlying,
         Self::OptionExpiry,
         Self::OptionSeries,
@@ -89,6 +91,7 @@ impl CrdKind {
             Self::OrderSystem => "OrderSystem",
             Self::LedgerService => "LedgerService",
             Self::PerpLedgerService => "PerpLedgerService",
+            Self::DeliveryLedgerService => "DeliveryLedgerService",
             Self::OptionUnderlying => "OptionUnderlying",
             Self::OptionExpiry => "OptionExpiry",
             Self::OptionSeries => "OptionSeries",
@@ -110,6 +113,7 @@ impl CrdKind {
             Self::OrderSystem => "ordersystems",
             Self::LedgerService => "ledgerservices",
             Self::PerpLedgerService => "perp-ledgerservices",
+            Self::DeliveryLedgerService => "delivery-ledgerservices",
             Self::OptionUnderlying => "optionunderlyings",
             Self::OptionExpiry => "optionexpiries",
             Self::OptionSeries => "optionseries",
@@ -131,6 +135,7 @@ impl CrdKind {
             Self::OrderSystem => "ordersystem",
             Self::LedgerService => "ledgerservice",
             Self::PerpLedgerService => "perp-ledgerservice",
+            Self::DeliveryLedgerService => "delivery-ledgerservice",
             Self::OptionUnderlying => "optionunderlying",
             Self::OptionExpiry => "optionexpiry",
             Self::OptionSeries => "optionseries",
@@ -166,7 +171,7 @@ pub fn object_kind(object: &DynamicObject) -> Option<CrdKind> {
         .and_then(|types| CrdKind::from_kind(&types.kind))
 }
 
-/// Generate the sixteen control-plane CustomResourceDefinition manifests.
+/// Generate the seventeen control-plane CustomResourceDefinition manifests.
 ///
 /// The schema deliberately preserves unknown fields inside `spec`/`status`: the manager already
 /// validates the catalog before writing it, and the exact typed CRD schema is a follow-up. The
@@ -442,6 +447,20 @@ pub fn perp_ledger_service_object(
     )
 }
 
+pub fn delivery_ledger_service_object(
+    service: &DeliveryLedgerService,
+    default_namespace: &str,
+) -> DynamicObject {
+    object_with_spec_status(
+        CrdKind::DeliveryLedgerService,
+        &service.name,
+        &service.namespace,
+        &service.spec,
+        Some(&service.status),
+        default_namespace,
+    )
+}
+
 pub fn option_underlying_object(
     underlying: &OptionUnderlying,
     default_namespace: &str,
@@ -652,6 +671,17 @@ pub fn perp_ledger_service_from_object(object: &DynamicObject) -> Option<PerpLed
     })
 }
 
+pub fn delivery_ledger_service_from_object(
+    object: &DynamicObject,
+) -> Option<DeliveryLedgerService> {
+    Some(DeliveryLedgerService {
+        name: parse_name(object)?,
+        namespace: metadata_namespace(object, DEFAULT_NAMESPACE),
+        spec: parse_spec(object)?,
+        status: parse_status(object),
+    })
+}
+
 pub fn option_underlying_from_object(object: &DynamicObject) -> Option<OptionUnderlying> {
     Some(OptionUnderlying {
         name: parse_name(object)?,
@@ -715,7 +745,7 @@ pub fn live_contract_from_object(object: &DynamicObject) -> Option<LiveContract>
     })
 }
 
-/// Convert a catalog to its fifteen desired-state CRD object sets, used for CRD/etcd backup and restore tests.
+/// Convert a catalog to its sixteen desired-state CRD object sets, used for CRD/etcd backup and restore tests.
 pub fn catalog_to_objects(catalog: &Catalog, default_namespace: &str) -> Vec<DynamicObject> {
     let mut objects = Vec::new();
     objects.extend(
@@ -771,6 +801,12 @@ pub fn catalog_to_objects(catalog: &Catalog, default_namespace: &str) -> Vec<Dyn
             .perp_ledger_services
             .values()
             .map(|service| perp_ledger_service_object(service, default_namespace)),
+    );
+    objects.extend(
+        catalog
+            .delivery_ledger_services
+            .values()
+            .map(|service| delivery_ledger_service_object(service, default_namespace)),
     );
     objects.extend(
         catalog
@@ -898,6 +934,14 @@ fn upsert_object(
                     .insert(service.name.clone(), service);
             }
         }
+        CrdKind::DeliveryLedgerService => {
+            if let Some(mut service) = delivery_ledger_service_from_object(object) {
+                service.namespace = namespace.clone();
+                catalog
+                    .delivery_ledger_services
+                    .insert(service.name.clone(), service);
+            }
+        }
         CrdKind::OptionUnderlying => {
             if let Some(mut underlying) = option_underlying_from_object(object) {
                 underlying.namespace = namespace.clone();
@@ -981,6 +1025,9 @@ fn remove_object(catalog: &mut Catalog, kind: CrdKind, object: &DynamicObject) {
         CrdKind::PerpLedgerService => {
             catalog.perp_ledger_services.remove(name);
         }
+        CrdKind::DeliveryLedgerService => {
+            catalog.delivery_ledger_services.remove(name);
+        }
         CrdKind::OptionUnderlying => {
             catalog.option_underlyings.remove(name);
         }
@@ -1014,6 +1061,7 @@ fn remove_kind(catalog: &mut Catalog, kind: CrdKind) {
         CrdKind::OrderSystem => catalog.order_systems.clear(),
         CrdKind::LedgerService => catalog.ledger_services.clear(),
         CrdKind::PerpLedgerService => catalog.perp_ledger_services.clear(),
+        CrdKind::DeliveryLedgerService => catalog.delivery_ledger_services.clear(),
         CrdKind::OptionUnderlying => catalog.option_underlyings.clear(),
         CrdKind::OptionExpiry => catalog.option_expiries.clear(),
         CrdKind::OptionSeries => catalog.option_series.clear(),
@@ -1939,6 +1987,7 @@ impl CrdCatalogStore {
             .keys()
             .chain(catalog.ledger_services.keys())
             .chain(catalog.perp_ledger_services.keys())
+            .chain(catalog.delivery_ledger_services.keys())
             .chain(catalog.option_ledger_services.keys())
             .cloned()
             .collect();
@@ -2161,6 +2210,70 @@ mod tests {
         assert!(yaml.contains("status: {}"));
         assert!(yaml.contains("marketdataservices.matching.io"));
         assert!(yaml.contains("marketdataregistrations.matching.io"));
+        assert!(yaml.contains("delivery-ledgerservices.matching.io"));
+        assert_eq!(CrdKind::ALL.len(), 17);
+        assert_eq!(
+            CrdKind::DeliveryLedgerService.plural(),
+            "delivery-ledgerservices"
+        );
+        assert_eq!(
+            CrdKind::DeliveryLedgerService.singular(),
+            "delivery-ledgerservice"
+        );
+    }
+
+    #[test]
+    fn delivery_ledger_service_round_trips_through_a_crd_object() {
+        use crate::model::DeliveryLedgerService;
+
+        let service: DeliveryLedgerService = serde_json::from_value(json!({
+            "name": "delivery-btc",
+            "namespace": "match-eu-1",
+            "spec": {
+                "cell": "eu-1",
+                "image": "matchengine-delivery-ledger:v1",
+                "spotLedger": "ledger-ha",
+                "asset": "BTC",
+                "escrowUser": "18446744073709551615",
+                "contracts": [{
+                    "symbol": "btcusdt",
+                    "target": 1,
+                    "contract": 1,
+                    "expiryTs": 1798185600000_u64,
+                    "marginTiers": [{
+                        "maxNotionalBase": "1000000",
+                        "maxLeverage": 20,
+                        "maintenanceMarginRate": "0.01",
+                        "maintenanceAmountBase": "0"
+                    }]
+                }]
+            },
+            "status": {
+                "phase": "Ready",
+                "replicas": 1,
+                "readyReplicas": 1,
+                "contracts": 1,
+                "message": "1/1 voters ready; 1 contract(s)"
+            }
+        }))
+        .unwrap();
+        let object = delivery_ledger_service_object(&service, DEFAULT_NAMESPACE);
+        assert_eq!(object.types.as_ref().unwrap().kind, "DeliveryLedgerService");
+        assert_eq!(object.types.as_ref().unwrap().api_version, "matching.io/v1");
+        let restored = delivery_ledger_service_from_object(&object).unwrap();
+        assert_eq!(restored, service);
+        let mut catalog = Catalog::default();
+        catalog
+            .delivery_ledger_services
+            .insert(restored.name.clone(), restored.clone());
+        let objects = catalog_to_objects(&catalog, DEFAULT_NAMESPACE);
+        assert!(
+            objects
+                .iter()
+                .any(|object| object.types.as_ref().unwrap().kind == "DeliveryLedgerService")
+        );
+        let rebuilt = catalog_from_objects(objects, DEFAULT_NAMESPACE);
+        assert_eq!(rebuilt.delivery_ledger_services["delivery-btc"], restored);
     }
 
     #[test]

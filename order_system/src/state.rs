@@ -53,11 +53,17 @@ use matchengine_raft::order_book::VolumeUnit;
 use matchengine_raft::store::MatchEngineRequest;
 use matchengine_raft::store::MatchEngineResponse;
 
+use crate::delivery_flow::DeliveryEnforcement;
+use crate::delivery_flow::validate_order_shape as validate_delivery_order_shape;
 use crate::engine_grpc::EngineGrpcClient;
 use crate::freeze::AssetFreeze;
 use crate::freeze::FreezeEstimate;
 use crate::freeze::OrderEconomics;
 use crate::freeze::Product;
+use crate::freeze::estimate_delivery_contract_ledger_economics;
+use crate::freeze::estimate_delivery_contract_ticket_economics;
+use crate::freeze::estimate_delivery_ledger_economics;
+use crate::freeze::estimate_delivery_ticket_economics;
 use crate::freeze::estimate_order_economics;
 use crate::freeze::estimate_perp_ledger_economics;
 use crate::freeze::estimate_ticket_economics;
@@ -242,6 +248,37 @@ pub struct TargetSpec {
     /// engine write. The mark itself is never stored on the ledger here.
     #[serde(default)]
     pub perp_mark_addr: Option<String>,
+    /// Delivery-ledger API address for an inverse delivery-futures target.
+    #[serde(default)]
+    pub delivery_ledger_addr: Option<String>,
+    /// Routed delivery-ledger shard endpoints with half-open user ranges. When
+    /// present, `delivery_ledger_addr` stays the primary/legacy endpoint.
+    #[serde(default)]
+    pub delivery_ledger_shards: Vec<crate::routing::ShardEndpoint>,
+    /// Replicated delivery contract id served by this target's engine.
+    #[serde(default)]
+    pub delivery_contract: Option<u32>,
+    /// Delivery-ledger engine target id. Defaults to `ledgerTarget`, then to a
+    /// hash of the target id.
+    #[serde(default)]
+    pub delivery_target: Option<u64>,
+    /// Off-ledger delivery mark service address (`host:port` or an `http://`
+    /// URI). Risk-increasing placements read `/v1/mark/{contract}` and enforce
+    /// health/freshness/price-band gates.
+    #[serde(default)]
+    pub delivery_mark_addr: Option<String>,
+    #[serde(default)]
+    pub delivery_expiry_ts: Option<u64>,
+    #[serde(default)]
+    pub delivery_last_trade_ts: Option<u64>,
+    #[serde(default)]
+    pub delivery_settlement_ts: Option<u64>,
+    #[serde(default)]
+    pub delivery_contract_type: Option<String>,
+    #[serde(default)]
+    pub delivery_display_alias: Option<String>,
+    #[serde(default)]
+    pub delivery_multiplier: Option<String>,
     /// Options-ledger API address for an options target. The options ledger
     /// owns USD collateral, premium/IM holds, intents and positions.
     #[serde(default)]
@@ -437,6 +474,7 @@ pub enum TransferAccount {
     Spot,
     Perp,
     Options,
+    Delivery,
 }
 
 impl TransferAccount {
@@ -445,8 +483,9 @@ impl TransferAccount {
             "spot" => Ok(Self::Spot),
             "perp" | "perpetual" => Ok(Self::Perp),
             "options" | "option" => Ok(Self::Options),
+            "delivery" => Ok(Self::Delivery),
             other => Err(ApiError::bad_request(format!(
-                "unknown transfer account {other:?}; expected spot, perp or options"
+                "unknown transfer account {other:?}; expected spot, perp, options or delivery"
             ))),
         }
     }
@@ -456,6 +495,7 @@ impl TransferAccount {
             Self::Spot => "spot",
             Self::Perp => "perp",
             Self::Options => "options",
+            Self::Delivery => "delivery",
         }
     }
 }
@@ -622,6 +662,53 @@ fn now_ms() -> u64 {
         .map_or(0, |duration| duration.as_millis() as u64)
 }
 
+/// Effective delivery contract trading status combining the replicated
+/// contract status, target phase and expiry timestamps.
+pub(crate) fn delivery_trading_status(
+    contract_status: Option<matchengine_delivery_ledger::types::DeliveryContractStatus>,
+    phase: &str,
+    expiry_ts: u64,
+    last_trade_ts: Option<u64>,
+    settlement_ts: Option<u64>,
+    now_ms: u64,
+) -> &'static str {
+    use matchengine_delivery_ledger::types::DeliveryContractStatus;
+    if let Some(status) = contract_status {
+        match status {
+            DeliveryContractStatus::Listed => return "HALTED",
+            DeliveryContractStatus::CloseOnly => return "CLOSE_ONLY",
+            DeliveryContractStatus::ExpiryHalt => return "HALTED",
+            DeliveryContractStatus::Settling => return "SETTLING",
+            DeliveryContractStatus::Settled | DeliveryContractStatus::Delisted => return "EXPIRED",
+            DeliveryContractStatus::Trading => {}
+        }
+    }
+    let phase_status = trading_status_for_phase(phase);
+    match phase_status {
+        "SETTLING" => return "SETTLING",
+        "EXPIRED" => return "EXPIRED",
+        "HALTED" => return "HALTED",
+        "CLOSE_ONLY" => return "CLOSE_ONLY",
+        _ => {}
+    }
+    if expiry_ts > 0 {
+        if let Some(settlement) = settlement_ts
+            && settlement > 0
+            && now_ms >= settlement
+            && now_ms >= expiry_ts
+        {
+            return "SETTLING";
+        }
+        if now_ms >= expiry_ts {
+            return "EXPIRED";
+        }
+        if last_trade_ts.is_some_and(|last| last > 0 && now_ms >= last) {
+            return "CLOSE_ONLY";
+        }
+    }
+    "TRADING"
+}
+
 /// Normalize an option right (`call`/`put`/`c`/`p`) to the Binance side label.
 fn option_side_label(right: &str) -> Option<String> {
     match right.trim().to_ascii_lowercase().as_str() {
@@ -692,6 +779,19 @@ pub struct EngineBackend {
     perp: Option<PerpEnforcement>,
     /// Options ledger/pricer handles for an option-contract target.
     options: Option<OptionsEnforcement>,
+    /// Delivery ledger handles for an inverse delivery-futures target.
+    delivery: Option<DeliveryEnforcement>,
+    /// Delivery catalog metadata carried in the target file (used before a
+    /// live ledger contract is fetched and for fallback catalog rows).
+    delivery_contract: Option<u32>,
+    delivery_target: Option<u64>,
+    delivery_expiry_ts: Option<u64>,
+    delivery_last_trade_ts: Option<u64>,
+    delivery_settlement_ts: Option<u64>,
+    delivery_contract_type: Option<String>,
+    delivery_display_alias: Option<String>,
+    delivery_multiplier: Option<String>,
+    delivery_multiplier_fixed: Option<Fixed>,
     /// Underlying code or pair used for the Binance option symbol.
     options_underlying: String,
     /// Canonical API symbol derived from the target catalog terms. `None` on
@@ -847,6 +947,47 @@ impl EngineBackend {
         } else {
             None
         };
+        let delivery = if target.product == Product::Delivery {
+            let delivery_target = target.delivery_target.unwrap_or(ledger_target);
+            let contract = target.delivery_contract.unwrap_or(1);
+            if target.delivery_ledger_shards.is_empty() {
+                target.delivery_ledger_addr.as_deref().map(|addr| {
+                    DeliveryEnforcement::new(
+                        addr,
+                        target.delivery_mark_addr.as_deref(),
+                        delivery_target,
+                        contract,
+                        target.engine_id,
+                    )
+                    .expect("delivery ledger endpoint address is valid")
+                })
+            } else {
+                Some(
+                    DeliveryEnforcement::new_routed(
+                        &target.delivery_ledger_shards,
+                        target.delivery_mark_addr.as_deref(),
+                        delivery_target,
+                        contract,
+                        target.engine_id,
+                    )
+                    .expect("delivery ledger shard endpoints are valid"),
+                )
+            }
+        } else {
+            None
+        };
+        let delivery_contract = target.delivery_contract;
+        let delivery_target = target.delivery_target;
+        let delivery_expiry_ts = target.delivery_expiry_ts;
+        let delivery_last_trade_ts = target.delivery_last_trade_ts;
+        let delivery_settlement_ts = target.delivery_settlement_ts;
+        let delivery_contract_type = target.delivery_contract_type.clone();
+        let delivery_display_alias = target.delivery_display_alias.clone();
+        let delivery_multiplier = target.delivery_multiplier.clone();
+        let delivery_multiplier_fixed = delivery_multiplier
+            .as_deref()
+            .and_then(|value| value.trim().parse::<Fixed>().ok())
+            .filter(|value| *value > Fixed::ZERO);
         let options_underlying = target
             .options_underlying
             .clone()
@@ -893,7 +1034,7 @@ impl EngineBackend {
             target
                 .order_entry
                 .unwrap_or(default_mode)
-                .resolve(ledger.is_some() || perp.is_some())
+                .resolve(ledger.is_some() || perp.is_some() || delivery.is_some())
         };
         let members: Vec<(u64, String)> = target
             .engine_members
@@ -927,6 +1068,16 @@ impl EngineBackend {
             ledger,
             perp,
             options,
+            delivery,
+            delivery_contract,
+            delivery_target,
+            delivery_expiry_ts,
+            delivery_last_trade_ts,
+            delivery_settlement_ts,
+            delivery_contract_type,
+            delivery_display_alias,
+            delivery_multiplier,
+            delivery_multiplier_fixed,
             options_underlying,
             options_symbol,
             options_expiry_ts,
@@ -1003,7 +1154,11 @@ impl EngineBackend {
     /// True when this target has a ledger gate whose cached phase is older
     /// than the TTL (or was never probed).
     fn phase_needs_refresh(&self) -> bool {
-        if self.ledger.is_none() && self.perp.is_none() && self.options.is_none() {
+        if self.ledger.is_none()
+            && self.perp.is_none()
+            && self.options.is_none()
+            && self.delivery.is_none()
+        {
             return false;
         }
         let guard = self
@@ -1022,7 +1177,11 @@ impl EngineBackend {
     /// `unavailable` so the BFF never advertises `trading` when admission is
     /// not verified. TTL caching keeps these reads off the hot path.
     async fn refresh_effective_phase(&self, force: bool) {
-        if self.ledger.is_none() && self.perp.is_none() && self.options.is_none() {
+        if self.ledger.is_none()
+            && self.perp.is_none()
+            && self.options.is_none()
+            && self.delivery.is_none()
+        {
             return;
         }
         if !force {
@@ -1059,6 +1218,15 @@ impl EngineBackend {
             }
         } else if let Some(options) = self.options.as_ref() {
             match tokio::time::timeout(LEDGER_PHASE_PROBE_TIMEOUT, options.target_close_only())
+                .await
+            {
+                Ok(Ok(Some(true))) => "close_only".to_string(),
+                Ok(Ok(_)) => self.phase.clone(),
+                Ok(Err(tonic::Code::Unimplemented)) => self.phase.clone(),
+                _ => "unavailable".to_string(),
+            }
+        } else if let Some(delivery) = self.delivery.as_ref() {
+            match tokio::time::timeout(LEDGER_PHASE_PROBE_TIMEOUT, delivery.target_close_only())
                 .await
             {
                 Ok(Ok(Some(true))) => "close_only".to_string(),
@@ -1107,6 +1275,23 @@ impl EngineBackend {
             perp_ledger: self.perp.is_some(),
             perp_instrument: self.perp.as_ref().map(PerpEnforcement::instrument_id),
             perp_target: self.perp.as_ref().map(PerpEnforcement::target),
+            delivery_ledger: self.delivery.is_some(),
+            delivery_contract: self
+                .delivery
+                .as_ref()
+                .map(DeliveryEnforcement::contract_id)
+                .or(self.delivery_contract),
+            delivery_target: self
+                .delivery
+                .as_ref()
+                .map(DeliveryEnforcement::target)
+                .or(self.delivery_target),
+            delivery_expiry_ts: self.delivery_expiry_ts,
+            delivery_last_trade_ts: self.delivery_last_trade_ts,
+            delivery_settlement_ts: self.delivery_settlement_ts,
+            delivery_contract_type: self.delivery_contract_type.clone(),
+            delivery_display_alias: self.delivery_display_alias.clone(),
+            delivery_multiplier: self.delivery_multiplier.clone(),
             options_ledger: self.options.is_some(),
             options_contract: self.options.as_ref().map(OptionsEnforcement::contract_id),
             options_target: self.options.as_ref().map(OptionsEnforcement::target),
@@ -1164,6 +1349,21 @@ impl EngineBackend {
             )
             .to_string();
         }
+        if self.product == Product::Delivery {
+            let contract_status = self
+                .delivery
+                .as_ref()
+                .and_then(DeliveryEnforcement::cached_status);
+            info.trading_status = delivery_trading_status(
+                contract_status,
+                &info.phase,
+                info.delivery_expiry_ts.unwrap_or(0),
+                info.delivery_last_trade_ts,
+                info.delivery_settlement_ts,
+                now_ms(),
+            )
+            .to_string();
+        }
         info.sync_canonical();
         info
     }
@@ -1177,7 +1377,18 @@ impl EngineBackend {
             (Product::Options, Some(options)) => options.contract().await.ok(),
             _ => None,
         };
-        self.info_resolved_with_spec(spec.as_ref()).await
+        let mut info = self.info_resolved_with_spec(spec.as_ref()).await;
+        if self.product == Product::Delivery
+            && let Some(delivery) = self.delivery.as_ref()
+        {
+            let contract =
+                tokio::time::timeout(Duration::from_millis(750), delivery.contract()).await;
+            if let Ok(Ok(Some(contract))) = contract {
+                info.apply_delivery_contract(&contract);
+            }
+        }
+        info.sync_canonical();
+        info
     }
 
     /// Resolved projection using a caller-supplied contract spec (one
@@ -1270,6 +1481,7 @@ impl EngineBackend {
                     info.sync_canonical();
                 }
             }
+            Product::Delivery => {}
         }
         info.sync_canonical();
         info
@@ -1287,6 +1499,14 @@ impl EngineBackend {
 
     pub(crate) fn perp(&self) -> Option<&PerpEnforcement> {
         self.perp.as_ref()
+    }
+
+    pub(crate) fn delivery(&self) -> Option<&DeliveryEnforcement> {
+        self.delivery.as_ref()
+    }
+
+    pub(crate) fn delivery_display_alias(&self) -> Option<&str> {
+        self.delivery_display_alias.as_deref()
     }
 
     pub(crate) fn options_required(&self) -> Result<&OptionsEnforcement, ApiError> {
@@ -1354,25 +1574,16 @@ impl EngineBackend {
         sequence: u64,
     ) -> Result<Option<ExchangeOrderSummary>, ApiError> {
         if let Some(perp) = &self.perp {
-            return Ok(perp.order_for_sequence(sequence).await?.map(|view| {
-                let order = view.order;
-                let state = order.state.as_str().to_string();
-                let status =
-                    lifecycle_status(&state, order.cancel_pending, order.pending_amend.is_some());
-                ExchangeOrderSummary {
-                    intent_id: order.id,
-                    user: order.user,
-                    created_seq: order.created_seq,
-                    engine_sequence: order.engine_sequence,
-                    price: order.price,
-                    volume: order.volume,
-                    filled_volume: order.filled_volume,
-                    status,
-                    client_order_id: view.client_order_id.clone(),
-                    engine_order: order.engine_order,
-                    side_buy: matches!(order.side, matchengine_perp_ledger::types::OrderSide::Buy),
-                }
-            }));
+            return Ok(perp
+                .order_for_sequence(sequence)
+                .await?
+                .map(|view| Self::summary_from_perp_view(&view)));
+        }
+        if let Some(delivery) = &self.delivery {
+            return Ok(delivery
+                .order_for_sequence(sequence)
+                .await?
+                .map(|view| Self::summary_from_perp_view(&view)));
         }
         let Some(ledger) = &self.ledger else {
             return Ok(None);
@@ -1403,25 +1614,16 @@ impl EngineBackend {
         intent_id: u128,
     ) -> Result<Option<ExchangeOrderSummary>, ApiError> {
         if let Some(perp) = &self.perp {
-            return Ok(perp.order(intent_id).await?.map(|view| {
-                let order = view.order;
-                let state = order.state.as_str().to_string();
-                let status =
-                    lifecycle_status(&state, order.cancel_pending, order.pending_amend.is_some());
-                ExchangeOrderSummary {
-                    intent_id: order.id,
-                    user: order.user,
-                    created_seq: order.created_seq,
-                    engine_sequence: order.engine_sequence,
-                    price: order.price,
-                    volume: order.volume,
-                    filled_volume: order.filled_volume,
-                    status,
-                    client_order_id: view.client_order_id.clone(),
-                    engine_order: order.engine_order,
-                    side_buy: matches!(order.side, matchengine_perp_ledger::types::OrderSide::Buy),
-                }
-            }));
+            return Ok(perp
+                .order(intent_id)
+                .await?
+                .map(|view| Self::summary_from_perp_view(&view)));
+        }
+        if let Some(delivery) = &self.delivery {
+            return Ok(delivery
+                .order(intent_id)
+                .await?
+                .map(|view| Self::summary_from_perp_view(&view)));
         }
         let Some(ledger) = &self.ledger else {
             return Ok(None);
@@ -1456,31 +1658,13 @@ impl EngineBackend {
             return Ok(perp
                 .find_by_client_key(user, client_order_id)
                 .await?
-                .map(|view| {
-                    let order = view.order;
-                    let state = order.state.as_str().to_string();
-                    let status = lifecycle_status(
-                        &state,
-                        order.cancel_pending,
-                        order.pending_amend.is_some(),
-                    );
-                    ExchangeOrderSummary {
-                        intent_id: order.id,
-                        user: order.user,
-                        created_seq: order.created_seq,
-                        engine_sequence: order.engine_sequence,
-                        price: order.price,
-                        volume: order.volume,
-                        filled_volume: order.filled_volume,
-                        status,
-                        client_order_id: view.client_order_id.clone(),
-                        engine_order: order.engine_order,
-                        side_buy: matches!(
-                            order.side,
-                            matchengine_perp_ledger::types::OrderSide::Buy
-                        ),
-                    }
-                }));
+                .map(|view| Self::summary_from_perp_view(&view)));
+        }
+        if let Some(delivery) = &self.delivery {
+            return Ok(delivery
+                .find_by_client_key(user, client_order_id)
+                .await?
+                .map(|view| Self::summary_from_perp_view(&view)));
         }
         let Some(intent_id) = self.ledger_intent_id_for(user, client_order_id) else {
             return Ok(None);
@@ -1540,6 +1724,43 @@ impl EngineBackend {
             let mut before = u64::MAX;
             for _ in 0..20 {
                 let views = perp.orders_for_user(user, before, 1_000).await?;
+                let page_len = views.len();
+                let mut last_created = None;
+                for view in &views {
+                    let order = &view.order;
+                    if order.user != user {
+                        continue;
+                    }
+                    if let Some(sequence) = order.engine_sequence {
+                        refs.insert(
+                            sequence,
+                            HistoryOrderRef {
+                                user: order.user,
+                                intent_id: order.id,
+                                client_order_id: view.client_order_id.clone(),
+                                time: order.engine_order.timestamp,
+                            },
+                        );
+                    }
+                    last_created = Some(order.created_seq);
+                }
+                if page_len < 1_000 {
+                    break;
+                }
+                let Some(next) = last_created else {
+                    break;
+                };
+                if next == before {
+                    break;
+                }
+                before = next;
+            }
+            return Ok(Some(refs));
+        }
+        if let Some(delivery) = &self.delivery {
+            let mut before = u64::MAX;
+            for _ in 0..20 {
+                let views = delivery.orders_for_user(user, before, 1_000).await?;
                 let page_len = views.len();
                 let mut last_created = None;
                 for view in &views {
@@ -1681,6 +1902,14 @@ impl EngineBackend {
                 .map(Self::summary_from_perp_view)
                 .collect());
         }
+        if let Some(delivery) = &self.delivery {
+            let views = delivery.orders_for_user(user, before_seq, limit).await?;
+            return Ok(views
+                .iter()
+                .filter(|view| view.order.user == user)
+                .map(Self::summary_from_perp_view)
+                .collect());
+        }
         let Some(ledger) = &self.ledger else {
             return Ok(Vec::new());
         };
@@ -1702,7 +1931,7 @@ impl EngineBackend {
     }
 
     fn remember_leverage(&self, sequence: Option<u64>, leverage: u32) {
-        if self.product != Product::Perpetual {
+        if self.product != Product::Perpetual && self.product != Product::Delivery {
             return;
         }
         if let Some(sequence) = sequence {
@@ -1736,6 +1965,9 @@ impl EngineBackend {
         if let Some(perp) = &self.perp {
             perp.clear_user_state_cache().await;
         }
+        if let Some(delivery) = &self.delivery {
+            delivery.clear_user_state_cache().await;
+        }
     }
 
     /// A resting or parked order plus its product/leverage tag and freeze
@@ -1747,13 +1979,23 @@ impl EngineBackend {
         orders
             .iter()
             .map(|order| {
-                let leverage = if self.product == Product::Perpetual {
-                    leverages.get(&order.sequence).copied()
-                } else {
-                    None
-                };
+                let leverage =
+                    if self.product == Product::Perpetual || self.product == Product::Delivery {
+                        leverages.get(&order.sequence).copied()
+                    } else {
+                        None
+                    };
                 let economics = match (self.product, leverage) {
                     (Product::Perpetual, None) | (Product::Options, _) => None,
+                    (Product::Delivery, None) => None,
+                    (Product::Delivery, Some(leverage)) => estimate_delivery_ledger_economics(
+                        order,
+                        symbol,
+                        self.delivery_multiplier_fixed
+                            .unwrap_or(Fixed::from_units(1)),
+                        leverage,
+                        false,
+                    ),
                     _ => {
                         estimate_order_economics(order, symbol, self.product, leverage.unwrap_or(1))
                     }
@@ -1842,6 +2084,96 @@ impl EngineBackend {
         }
     }
 
+    /// Resolve resting/parked delivery order economics from the delivery
+    /// ledger's authoritative view and replicated contract multiplier.
+    async fn enrich_delivery_economics(&self, entries: &mut [DeskOrder], symbol: &SymbolConfig) {
+        let Some(delivery) = &self.delivery else {
+            return;
+        };
+        if self.product != Product::Delivery || entries.is_empty() {
+            return;
+        }
+        let spec = delivery.contract().await.ok().flatten();
+        let multiplier = spec
+            .as_ref()
+            .map(|spec| spec.contract_multiplier)
+            .or(self.delivery_multiplier_fixed)
+            .unwrap_or(Fixed::from_units(1));
+        let fee_rate = spec.as_ref().map(|spec| {
+            spec.maker_fee_rate
+                .max(spec.taker_fee_rate)
+                .max(Fixed::ZERO)
+        });
+        use futures::StreamExt;
+        let sequences: Vec<u64> = entries.iter().map(|entry| entry.order.sequence).collect();
+        let mut views: HashMap<u64, matchengine_perp_ledger::types::OrderView> = HashMap::new();
+        let mut pending = sequences;
+        let attempts = if self.order_entry == OrderEntryMode::Ledger {
+            4
+        } else {
+            1
+        };
+        for attempt in 0..attempts {
+            if pending.is_empty() {
+                break;
+            }
+            if attempt > 0 {
+                tokio::time::sleep(Duration::from_millis(15)).await;
+            }
+            let fetched: Vec<(u64, Option<matchengine_perp_ledger::types::OrderView>)> =
+                futures::stream::iter(pending)
+                    .map(|sequence| async move {
+                        (
+                            sequence,
+                            delivery.order_by_sequence(sequence).await.ok().flatten(),
+                        )
+                    })
+                    .buffer_unordered(8)
+                    .collect()
+                    .await;
+            let mut missing = Vec::new();
+            for (sequence, view) in fetched {
+                match view {
+                    Some(view) => {
+                        views.insert(sequence, view);
+                    }
+                    None => missing.push(sequence),
+                }
+            }
+            pending = missing;
+        }
+        for entry in entries {
+            let Some(view) = views.get(&entry.order.sequence) else {
+                continue;
+            };
+            let leverage = view.order.leverage;
+            if leverage == 0 {
+                continue;
+            }
+            entry.leverage = Some(leverage);
+            let economics = match fee_rate {
+                Some(fee_rate) => estimate_delivery_contract_ledger_economics(
+                    &entry.order,
+                    symbol,
+                    multiplier,
+                    leverage,
+                    view.order.reduce_only,
+                    fee_rate,
+                ),
+                None => estimate_delivery_ledger_economics(
+                    &entry.order,
+                    symbol,
+                    multiplier,
+                    leverage,
+                    view.order.reduce_only,
+                ),
+            };
+            if let Some(economics) = economics {
+                entry.economics = Some(economics);
+            }
+        }
+    }
+
     /// Returns a cached bounded snapshot for one user (or the legacy all-user
     /// view), gated by the engine event cursor. A cached snapshot is reused
     /// only while the cursor and TTL still match; an out-of-process dispatcher
@@ -1915,6 +2247,25 @@ impl EngineBackend {
                 source_target: self.public_id(),
                 balances: vec![AssetBalance {
                     asset: symbol.quote_asset.code.clone(),
+                    free: view.available,
+                    locked: view.held,
+                }],
+                spot_balances: None,
+            });
+        }
+        if let Some(delivery) = &self.delivery {
+            let symbol: SymbolConfig = self.read_json("symbol_config").await?;
+            let asset = matchengine_delivery_ledger::types::asset_id(&symbol.base_asset.code);
+            let view = delivery.account(user_id, asset).await?;
+            return Ok(AssetsState {
+                schema_version: SCHEMA_VERSION,
+                target: self.public_id(),
+                user_id,
+                enforced: true,
+                ledger: true,
+                source_target: self.public_id(),
+                balances: vec![AssetBalance {
+                    asset: symbol.base_asset.code.clone(),
                     free: view.available,
                     locked: view.held,
                 }],
@@ -1999,6 +2350,29 @@ impl EngineBackend {
                 }
             }
         }
+        if let Some(delivery) = &self.delivery {
+            for attempt in 0..4 {
+                if let Ok(Some(view)) = delivery.order_for_sequence(sequence).await {
+                    let intent_id = Some(view.order.id);
+                    let order = view.order;
+                    return Some(StreamOrder {
+                        user: order.user,
+                        client_key: order.client_key,
+                        intent_id,
+                        client_order_id: view.client_order_id.clone(),
+                        engine_order: order.engine_order,
+                        price: order.price,
+                        volume: order.volume,
+                        filled_volume: order.filled_volume,
+                        remaining: order.open_volume(),
+                        reduce_only: order.reduce_only,
+                    });
+                }
+                if attempt < 3 {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            }
+        }
         if let Some(ledger) = &self.ledger
             && let Ok(Some(view)) = ledger.view_by_sequence(sequence).await
         {
@@ -2049,16 +2423,23 @@ impl EngineBackend {
         user_id: u64,
         event_id: Option<EventId>,
     ) -> Option<Value> {
-        let perp = self.perp.as_ref()?;
         let symbol: SymbolConfig = self.read_json("symbol_config").await.ok()?;
-        let asset = matchengine_ledger::types::asset_id(&symbol.quote_asset.code);
-        let view = perp.user_state_now(user_id, asset).await.ok()?;
+        let (asset_code, view) = if let Some(perp) = self.perp.as_ref() {
+            let asset = matchengine_ledger::types::asset_id(&symbol.quote_asset.code);
+            let view = perp.user_state_now(user_id, asset).await.ok()?;
+            (symbol.quote_asset.code.clone(), view)
+        } else {
+            let delivery = self.delivery.as_ref()?;
+            let asset = matchengine_delivery_ledger::types::asset_id(&symbol.base_asset.code);
+            let view = delivery.user_state_now(user_id, asset).await.ok()?;
+            (symbol.base_asset.code.clone(), view)
+        };
         let now = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map_or(0, |value| value.as_millis() as u64);
         let total = view.account.available + view.account.held;
         let balances = json!([{
-            "a": symbol.quote_asset.code,
+            "a": asset_code,
             "wb": total,
             "cw": view.account.available,
             "bc": 0,
@@ -2119,17 +2500,24 @@ impl EngineBackend {
     /// targets return `None`; a perpetual target with no perp ledger configured
     /// also returns `None`.
     async fn perp_view(&self, user_id: u64) -> Result<Option<PerpStateView>, ApiError> {
-        let Some(perp) = &self.perp else {
+        let symbol: SymbolConfig = self.read_json("symbol_config").await?;
+        let (instrument, view) = if let Some(perp) = &self.perp {
+            let asset = matchengine_ledger::types::asset_id(&symbol.quote_asset.code);
+            // /state is the authoritative desk snapshot: bypass the 1 s poll
+            // cache so an out-of-process ledger mutation (conditional cancel,
+            // fill, bind) is reflected as soon as the engine event cursor
+            // advances.
+            let view = perp.user_state_now(user_id, asset).await?;
+            (perp.instrument_id(), view)
+        } else if let Some(delivery) = &self.delivery {
+            let asset = matchengine_delivery_ledger::types::asset_id(&symbol.base_asset.code);
+            let view = delivery.user_state_now(user_id, asset).await?;
+            (delivery.instrument_id(), view)
+        } else {
             return Ok(None);
         };
-        let symbol: SymbolConfig = self.read_json("symbol_config").await?;
-        let asset = matchengine_ledger::types::asset_id(&symbol.quote_asset.code);
-        // /state is the authoritative desk snapshot: bypass the 1 s poll cache
-        // so an out-of-process ledger mutation (conditional cancel, fill,
-        // bind) is reflected as soon as the engine event cursor advances.
-        let view = perp.user_state_now(user_id, asset).await?;
         Ok(Some(PerpStateView {
-            instrument: perp.instrument_id(),
+            instrument,
             account: view.account,
             positions: view.positions,
             mark: view.mark,
@@ -2301,6 +2689,10 @@ impl EngineBackend {
         let mut all_stops = self.desk_orders(stop_page.orders.as_slice(), &symbol);
         self.enrich_perp_economics(&mut all_orders, &symbol).await;
         self.enrich_perp_economics(&mut all_stops, &symbol).await;
+        self.enrich_delivery_economics(&mut all_orders, &symbol)
+            .await;
+        self.enrich_delivery_economics(&mut all_stops, &symbol)
+            .await;
         // The bounded display page is also the freeze-estimate unit. Ledger
         // balances remain the authority when enforcement is enabled.
         let freeze = freeze_state(&all_orders, &all_stops);
@@ -2404,6 +2796,11 @@ impl EngineBackend {
         self.enrich_perp_economics(&mut all_orders, &symbol).await;
         self.enrich_perp_economics(&mut all_asks, &symbol).await;
         self.enrich_perp_economics(&mut all_stops, &symbol).await;
+        self.enrich_delivery_economics(&mut all_orders, &symbol)
+            .await;
+        self.enrich_delivery_economics(&mut all_asks, &symbol).await;
+        self.enrich_delivery_economics(&mut all_stops, &symbol)
+            .await;
         let freeze = freeze_state(
             &{
                 let mut combined = all_orders.clone();
@@ -2486,6 +2883,9 @@ impl EngineBackend {
         if self.perp.is_some() {
             return self.place_perp(ticket).await;
         }
+        if self.delivery.is_some() {
+            return self.place_delivery(ticket).await;
+        }
         if self.ledger.is_some() {
             return self.place_ledger(ticket).await;
         }
@@ -2520,6 +2920,11 @@ impl EngineBackend {
         if self.perp.is_some() {
             return Err(ApiError::bad_request(
                 "perp batch placement is not supported yet; submit single orders",
+            ));
+        }
+        if self.delivery.is_some() {
+            return Err(ApiError::bad_request(
+                "delivery batch placement is not supported yet; submit single orders",
             ));
         }
         if self.ledger.is_none() {
@@ -2836,6 +3241,9 @@ impl EngineBackend {
         &self,
         ticket: ConditionalTicket,
     ) -> Result<PerpConditionalOutcome, ApiError> {
+        if self.delivery.is_some() {
+            return self.place_delivery_conditional(ticket).await;
+        }
         let perp = self.perp.as_ref().expect("perp checked");
         let Some(spec) = perp.instrument().await? else {
             return Err(ApiError::new(
@@ -3202,6 +3610,614 @@ impl EngineBackend {
             price: Some(view.order.price),
             orig_qty: Some(view.order.volume),
             executed_qty: Some(view.order.filled_volume),
+        }
+    }
+
+    async fn place_delivery_conditional(
+        &self,
+        ticket: ConditionalTicket,
+    ) -> Result<PerpConditionalOutcome, ApiError> {
+        let delivery = self.delivery.as_ref().expect("delivery checked");
+        let Some(spec) = delivery.contract().await? else {
+            return Err(ApiError::new(
+                StatusCode::BAD_REQUEST,
+                "delivery_contract_missing",
+                format!(
+                    "delivery contract {} is not configured on the ledger",
+                    delivery.contract_id()
+                ),
+            ));
+        };
+        if spec.target != delivery.target() {
+            return Err(ApiError::new(
+                StatusCode::BAD_REQUEST,
+                "delivery_target_mismatch",
+                format!(
+                    "delivery contract {} targets {} but the BFF is configured for {}",
+                    delivery.contract_id(),
+                    spec.target,
+                    delivery.target()
+                ),
+            ));
+        }
+        let leverage = ticket.leverage.unwrap_or(1);
+        if leverage == 0 || leverage > spec.max_leverage {
+            return Err(ApiError::bad_request(format!(
+                "delivery leverage must be between 1 and {}",
+                spec.max_leverage
+            )));
+        }
+        let trigger_kind = parse_trigger_kind(&ticket.trigger_kind)?;
+        let symbol: SymbolConfig = self.read_json("symbol_config").await?;
+        validate_product(&symbol, Product::Delivery, leverage)?;
+        let order_ticket = PlaceTicket {
+            side: ticket.side,
+            user_id: ticket.user_id,
+            target: ticket.target.clone(),
+            leverage: Some(leverage),
+            order_type: ticket.order_type,
+            tif: ticket.tif,
+            price: Some(ticket.price),
+            volume: ticket.volume,
+            volume_unit: VolumeUnit::Base,
+            post_only: false,
+            reduce_only: ticket.reduce_only,
+            stop_price: None,
+            display_volume: None,
+            expiry_ms: None,
+            maker_fee_rate: ticket.maker_fee_rate,
+            taker_fee_rate: ticket.taker_fee_rate,
+            client_order_id: ticket.client_order_id.clone(),
+            wait_ms: None,
+        };
+        let mut order = order_ticket.build_order(symbol.symbol_id)?;
+        let reference_price = ticket.price;
+        if order.live == OrderType::Market {
+            if reference_price <= Fixed::ZERO {
+                return Err(ApiError::bad_request(
+                    "market conditional requires a positive reference price",
+                ));
+            }
+            order.price = Fixed::ZERO;
+            order.tif = TimeInForce::Ioc;
+        }
+        validate_delivery_order_shape(&spec, &order)?;
+        delivery
+            .guard_order(&spec, &order, ticket.reduce_only)
+            .await?;
+        let intent = delivery
+            .place_conditional(
+                ticket.user_id,
+                ticket.client_order_id.as_deref(),
+                &order,
+                reference_price,
+                trigger_kind,
+                ticket.trigger_price,
+                leverage,
+                ticket.reduce_only,
+            )
+            .await?;
+        self.invalidate_caches().await;
+        Ok(PerpConditionalOutcome {
+            schema_version: SCHEMA_VERSION,
+            target: self.public_id(),
+            product: self.product,
+            order_id: intent.order_id.to_string(),
+            state: intent.state.as_str().to_string(),
+            status_url: format!(
+                "/api/v1/perp/conditionals/{}?target={}",
+                intent.order_id, self.id
+            ),
+            message: "the conditional is durable; the mark trigger worker submits it when crossed"
+                .to_string(),
+        })
+    }
+
+    fn delivery_result_from_view(
+        &self,
+        view: &matchengine_perp_ledger::types::OrderView,
+    ) -> OrderResult {
+        OrderResult {
+            schema_version: SCHEMA_VERSION,
+            target: self.public_id(),
+            product: self.product,
+            sequence: view.order.engine_sequence,
+            log_index: 0,
+            events: Vec::new(),
+            events_truncated: false,
+            error: None,
+            intent_id: Some(view.order.id.to_string()),
+            state: Some(view.order.state.as_str().to_string()),
+            status: lifecycle_status(
+                view.order.state.as_str(),
+                view.order.cancel_pending,
+                view.order.pending_amend.is_some(),
+            ),
+            client_order_id: view.client_order_id.clone(),
+            price: Some(view.order.price),
+            orig_qty: Some(view.order.volume),
+            executed_qty: Some(view.order.filled_volume),
+        }
+    }
+
+    fn pending_delivery_order(
+        &self,
+        intent_id: u128,
+        state: &str,
+        message: impl Into<String>,
+        client_order_id: Option<String>,
+    ) -> PlaceOutcome {
+        PlaceOutcome::Pending(PendingOrder {
+            schema_version: SCHEMA_VERSION,
+            target: self.public_id(),
+            product: self.product,
+            intent_id: intent_id.to_string(),
+            state: state.to_string(),
+            status: lifecycle_status(state, false, false),
+            engine_sequence: None,
+            status_url: format!("/api/v1/orders/{}?target={}", intent_id, self.id),
+            message: message.into(),
+            client_order_id,
+        })
+    }
+
+    /// Inverse delivery placement: reserve base-coin isolated margin on the
+    /// delivery ledger, perform the engine write inline when configured, then
+    /// bind or reject the durable intent.
+    async fn place_delivery(&self, ticket: PlaceTicket) -> Result<PlaceOutcome, ApiError> {
+        let order_wait = Duration::from_millis(
+            ticket
+                .wait_ms
+                .unwrap_or(self.order_wait.as_millis() as u64)
+                .min(MAX_ORDER_WAIT_MS),
+        );
+        let delivery = self.delivery.as_ref().expect("delivery checked");
+        let Some(spec) = delivery.contract().await? else {
+            return Err(ApiError::new(
+                StatusCode::BAD_REQUEST,
+                "delivery_contract_missing",
+                format!(
+                    "delivery contract {} is not configured on the ledger",
+                    delivery.contract_id()
+                ),
+            ));
+        };
+        if spec.target != delivery.target() {
+            return Err(ApiError::new(
+                StatusCode::BAD_REQUEST,
+                "delivery_target_mismatch",
+                format!(
+                    "delivery contract {} targets {} but the BFF is configured for {}",
+                    delivery.contract_id(),
+                    spec.target,
+                    delivery.target()
+                ),
+            ));
+        }
+        let leverage = ticket.leverage.unwrap_or(1);
+        if leverage == 0 || leverage > spec.max_leverage {
+            return Err(ApiError::bad_request(format!(
+                "delivery leverage must be between 1 and {}",
+                spec.max_leverage
+            )));
+        }
+        if ticket.volume_unit != VolumeUnit::Base {
+            return Err(ApiError::bad_request(
+                "delivery orders use contract volume; set volume_unit=base",
+            ));
+        }
+        if ticket.stop_price.is_some_and(|price| price > Fixed::ZERO) {
+            return Err(ApiError::bad_request(
+                "delivery stop orders are not supported yet; use a reduce-only close",
+            ));
+        }
+        if ticket
+            .display_volume
+            .is_some_and(|volume| volume > Fixed::ZERO)
+        {
+            return Err(ApiError::bad_request(
+                "delivery iceberg orders are not supported yet",
+            ));
+        }
+        let symbol: SymbolConfig = self.read_json("symbol_config").await?;
+        validate_product(&symbol, Product::Delivery, leverage)?;
+        let order = ticket.build_order(symbol.symbol_id)?;
+        validate_delivery_order_shape(&spec, &order)?;
+        delivery
+            .guard_order(&spec, &order, ticket.reduce_only)
+            .await?;
+        let fallback_price = if Self::needs_market_reference(&order) {
+            self.market_reference_price(&order, &symbol).await?
+        } else {
+            None
+        };
+        let economics = estimate_delivery_contract_ticket_economics(
+            &order,
+            &symbol,
+            fallback_price,
+            spec.contract_multiplier,
+            leverage,
+            ticket.reduce_only,
+            spec.maker_fee_rate.max(spec.taker_fee_rate),
+        )
+        .ok_or_else(|| {
+            ApiError::bad_request(
+                "delivery placement needs a reference price and sufficient ticket data",
+            )
+        })?;
+        let intent = delivery
+            .place_intent(
+                ticket.user_id,
+                ticket.client_order_id.as_deref(),
+                &order,
+                &economics,
+                leverage,
+                ticket.reduce_only,
+            )
+            .await?;
+        self.invalidate_caches().await;
+
+        if intent.state != matchengine_delivery_ledger::types::OrderState::PendingSubmit {
+            if let Some(view) = delivery.order(intent.order_id).await?
+                && (view.order.engine_sequence.is_some() || view.order.state.is_terminal())
+            {
+                if !view.order.state.is_terminal() {
+                    self.remember_leverage(view.order.engine_sequence, view.order.leverage);
+                }
+                return Ok(PlaceOutcome::Accepted(
+                    self.delivery_result_from_view(&view),
+                ));
+            }
+            return Ok(self.pending_delivery_order(
+                intent.order_id,
+                intent.state.as_str(),
+                "the delivery intent is still pending bind; poll its status",
+                ticket.client_order_id.clone(),
+            ));
+        }
+
+        if self.order_entry == OrderEntryMode::Ledger {
+            if order_wait.is_zero() {
+                return Ok(self.pending_delivery_order(
+                    intent.order_id,
+                    "pending_submit",
+                    "the delivery intent is durable; the dispatcher submits it asynchronously",
+                    ticket.client_order_id.clone(),
+                ));
+            }
+            let deadline = Instant::now() + order_wait;
+            loop {
+                if let Some(view) = delivery.order(intent.order_id).await?
+                    && (view.order.state.is_terminal() || view.order.engine_sequence.is_some())
+                {
+                    if !view.order.state.is_terminal() {
+                        self.remember_leverage(view.order.engine_sequence, view.order.leverage);
+                    }
+                    return Ok(PlaceOutcome::Accepted(
+                        self.delivery_result_from_view(&view),
+                    ));
+                }
+                if Instant::now() >= deadline {
+                    return Ok(self.pending_delivery_order(
+                        intent.order_id,
+                        "pending_submit",
+                        "the delivery dispatcher has not bound the intent yet",
+                        ticket.client_order_id.clone(),
+                    ));
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        }
+
+        let result = self
+            .write(MatchEngineRequest::Place {
+                order,
+                client_order_id: Some(format!("delivery-intent:{}", intent.order_id)),
+            })
+            .await;
+        match result {
+            Ok(mut result) => {
+                result.intent_id = Some(intent.order_id.to_string());
+                let rejected = result.sequence.is_some_and(|sequence| {
+                    result.events.iter().any(|event| {
+                        event.kind == MatchEventKind::Rejected && event.order_sequence == sequence
+                    })
+                });
+                let terminal = result
+                    .sequence
+                    .and_then(|sequence| terminal_without_fill(&result.events, sequence));
+                if result.error.is_some() || rejected || result.sequence.is_none() {
+                    if let Err(error) = delivery.reject(intent.order_id).await {
+                        result.error = Some(error.message);
+                    }
+                    if rejected {
+                        result.state = Some("rejected".to_string());
+                    }
+                } else if let Some(sequence) = result.sequence {
+                    if let Err(error) = delivery.bind(intent.order_id, sequence).await {
+                        result.state = Some("bind_pending".to_string());
+                        result.error = Some(error.message);
+                    } else if let Some(kind) = terminal {
+                        let _ = delivery.cancel_order(intent.order_id).await;
+                        result.state = Some(
+                            match kind {
+                                MatchEventKind::Cancelled => "cancelled",
+                                MatchEventKind::Expired => "expired",
+                                _ => "terminal",
+                            }
+                            .to_string(),
+                        );
+                        self.take_leverage(sequence);
+                    } else {
+                        self.remember_leverage(Some(sequence), leverage);
+                    }
+                }
+                Ok(PlaceOutcome::Accepted(result))
+            }
+            Err(error) => {
+                let _ = delivery.reject(intent.order_id).await;
+                Err(error)
+            }
+        }
+    }
+
+    async fn cancel_delivery(&self, request: CancelTicket) -> Result<OrderResult, ApiError> {
+        let delivery = self.delivery.as_ref().expect("delivery checked");
+        let view = delivery
+            .order_by_sequence(request.sequence)
+            .await?
+            .ok_or_else(|| {
+                ApiError::new(
+                    StatusCode::NOT_FOUND,
+                    "order_not_found",
+                    format!("no delivery order for sequence {}", request.sequence),
+                )
+            })?;
+        if view.order.user != request.user_id {
+            return Err(ApiError::conflict(
+                "not_order_owner",
+                format!(
+                    "order {} belongs to user {}",
+                    request.sequence, view.order.user
+                ),
+            ));
+        }
+        if view.order.state.is_terminal() {
+            return Err(ApiError::conflict(
+                "order_terminal",
+                format!("order {} is already terminal", request.sequence),
+            ));
+        }
+        let wait = Duration::from_millis(
+            request
+                .wait_ms
+                .unwrap_or(self.order_wait.as_millis() as u64)
+                .min(MAX_ORDER_WAIT_MS),
+        );
+        delivery.cancel_intent(view.order.id).await?;
+        self.invalidate_caches().await;
+        if self.order_entry == OrderEntryMode::Ledger {
+            let settled = match delivery.wait_for_cancel(view.order.id, wait).await {
+                Ok(view) => view,
+                Err(error) => {
+                    let mut result = self.ledger_pending_result(
+                        view.order.id,
+                        view.order.engine_sequence,
+                        "pending_cancel",
+                    );
+                    result.error = Some(error.message);
+                    return Ok(result);
+                }
+            };
+            if settled.cancel == Some(matchengine_perp_ledger::types::OutboxState::Dead)
+                && !settled.order.state.is_terminal()
+                && !settled.order.cancel_pending
+            {
+                return Err(ApiError::conflict(
+                    "cancel_rejected",
+                    "the engine rejected the delivery cancel",
+                ));
+            }
+            let mut result = self.delivery_result_from_view(&settled);
+            if !settled.order.state.is_terminal()
+                && (settled.order.cancel_pending
+                    || settled.cancel == Some(matchengine_perp_ledger::types::OutboxState::Pending))
+            {
+                result.state = Some("pending_cancel".to_string());
+                result.status = "PENDING_CANCEL".to_string();
+            } else {
+                self.take_leverage(request.sequence);
+            }
+            return Ok(result);
+        }
+        let side = match view.order.side {
+            matchengine_perp_ledger::types::OrderSide::Buy => OrderSide::Buy,
+            matchengine_perp_ledger::types::OrderSide::Sell => OrderSide::Sell,
+        };
+        let mut order = Order::new(side, view.order.price, Fixed::ZERO, request.sequence);
+        order.symbol_id = self.symbol_id().await?;
+        let result = self
+            .write(MatchEngineRequest::Cancel {
+                order,
+                client_request_id: Some(engine_cancel_key(&order, view.order.id)),
+            })
+            .await?;
+        if result.error.is_none() {
+            delivery.cancel_order(view.order.id).await?;
+            self.take_leverage(request.sequence);
+        }
+        Ok(result)
+    }
+
+    async fn amend_delivery(&self, request: AmendTicket) -> Result<OrderResult, ApiError> {
+        let delivery = self.delivery.as_ref().expect("delivery checked");
+        let view = delivery
+            .order_by_sequence(request.sequence)
+            .await?
+            .ok_or_else(|| {
+                ApiError::new(
+                    StatusCode::NOT_FOUND,
+                    "order_not_found",
+                    format!("no delivery order for sequence {}", request.sequence),
+                )
+            })?;
+        if view.order.user != request.user_id {
+            return Err(ApiError::conflict(
+                "not_order_owner",
+                format!(
+                    "order {} belongs to user {}",
+                    request.sequence, view.order.user
+                ),
+            ));
+        }
+        if view.order.state.is_terminal() {
+            return Err(ApiError::conflict(
+                "order_terminal",
+                format!("order {} is already terminal", request.sequence),
+            ));
+        }
+        if view.order.cancel_pending || view.order.pending_amend.is_some() {
+            return Err(ApiError::conflict(
+                "amend_pending",
+                format!("order {} has a pending cancel or amend", request.sequence),
+            ));
+        }
+        let new_price = request.new_price.unwrap_or(view.order.price);
+        let new_open = request
+            .new_volume
+            .unwrap_or_else(|| view.order.open_volume());
+        if new_price <= Fixed::ZERO || new_open <= Fixed::ZERO {
+            return Err(ApiError::bad_request(
+                "delivery amend needs a positive price and open volume",
+            ));
+        }
+        let Some(spec) = delivery.contract().await? else {
+            return Err(ApiError::bad_request("delivery contract is not configured"));
+        };
+        let mut probe = view.order.engine_order;
+        probe.price = new_price;
+        probe.volume = new_open;
+        validate_delivery_order_shape(&spec, &probe)?;
+        let old_notional = matchengine_delivery_ledger::math::notional_base(
+            view.order.open_volume(),
+            spec.contract_multiplier,
+            view.order.price,
+        )
+        .unwrap_or(Fixed::ZERO);
+        let new_notional = matchengine_delivery_ledger::math::notional_base(
+            new_open,
+            spec.contract_multiplier,
+            new_price,
+        )
+        .unwrap_or(Fixed::ZERO);
+        if new_open > view.order.open_volume() || new_notional > old_notional {
+            delivery
+                .guard_order(&spec, &probe, view.order.reduce_only)
+                .await?;
+        }
+        let new_hold = delivery
+            .amended_hold(view.order.id, new_price, new_open)
+            .await?;
+        delivery
+            .amend_intent(view.order.id, new_price, new_open, new_hold)
+            .await?;
+        self.invalidate_caches().await;
+        if self.order_entry != OrderEntryMode::Ledger {
+            let side = match view.order.side {
+                matchengine_perp_ledger::types::OrderSide::Buy => OrderSide::Buy,
+                matchengine_perp_ledger::types::OrderSide::Sell => OrderSide::Sell,
+            };
+            let mut order = Order::new(side, view.order.price, Fixed::ZERO, request.sequence);
+            order.symbol_id = self.symbol_id().await?;
+            let request_id = engine_amend_key(
+                &order,
+                view.order.id,
+                view.order.open_volume(),
+                Some(new_price),
+                Some(new_open),
+            );
+            let result = self
+                .write(MatchEngineRequest::Amend {
+                    order,
+                    price: Some(new_price),
+                    volume: Some(new_open),
+                    client_request_id: Some(request_id),
+                })
+                .await;
+            match result {
+                Ok(mut result) => {
+                    result.intent_id = Some(view.order.id.to_string());
+                    let rejected = result.error.is_some()
+                        || result
+                            .events
+                            .iter()
+                            .any(|event| event.kind == MatchEventKind::Rejected);
+                    if rejected {
+                        let _ = delivery.reject_amend(view.order.id).await;
+                        result.state = Some("rejected".to_string());
+                        result.status = "REJECTED".to_string();
+                        return Ok(result);
+                    }
+                    if let Err(error) = delivery.confirm_amend(view.order.id).await {
+                        result.error = Some(error.message);
+                        return Ok(result);
+                    }
+                    let amended = amended_sequence(&result, request.sequence);
+                    if let Some(sequence) = amended
+                        && sequence != request.sequence
+                        && let Err(error) = delivery.bind(view.order.id, sequence).await
+                    {
+                        result.error = Some(error.message);
+                    }
+                    self.take_leverage(request.sequence);
+                    self.remember_leverage(
+                        Some(amended.unwrap_or(request.sequence)),
+                        view.order.leverage,
+                    );
+                    result.state = Some("open".to_string());
+                    result.status = "NEW".to_string();
+                    Ok(result)
+                }
+                Err(error) => {
+                    if is_definite_rejection(&error) {
+                        let _ = delivery.reject_amend(view.order.id).await;
+                    }
+                    Err(error)
+                }
+            }
+        } else {
+            let wait = Duration::from_millis(
+                request
+                    .wait_ms
+                    .unwrap_or(self.order_wait.as_millis() as u64)
+                    .min(MAX_ORDER_WAIT_MS),
+            );
+            let settled = match delivery.wait_for_amend(view.order.id, wait).await {
+                Ok(view) => view,
+                Err(error) => {
+                    let mut result = self.ledger_pending_result(
+                        view.order.id,
+                        view.order.engine_sequence,
+                        "pending_amend",
+                    );
+                    result.error = Some(error.message);
+                    return Ok(result);
+                }
+            };
+            if settled.amend == Some(matchengine_perp_ledger::types::OutboxState::Dead)
+                && !settled.order.state.is_terminal()
+                && settled.order.pending_amend.is_none()
+            {
+                let mut result = self.delivery_result_from_view(&settled);
+                result.error = Some("amend_rejected".to_string());
+                return Ok(result);
+            }
+            let mut result = self.delivery_result_from_view(&settled);
+            if settled.order.pending_amend.is_some() && !settled.order.state.is_terminal() {
+                result.state = Some("pending_amend".to_string());
+                result.status = "PENDING_AMEND".to_string();
+            }
+            Ok(result)
         }
     }
 
@@ -3577,6 +4593,34 @@ impl EngineBackend {
                 client_order_id: view.client_order_id.clone(),
             });
         }
+        if let Some(delivery) = &self.delivery {
+            let view = delivery.order(intent_id).await?.ok_or_else(|| {
+                ApiError::new(
+                    StatusCode::NOT_FOUND,
+                    "order_not_found",
+                    format!("no delivery intent for {intent_id}"),
+                )
+            })?;
+            return Ok(OrderStatusResponse {
+                schema_version: SCHEMA_VERSION,
+                target: self.public_id(),
+                product: self.product,
+                intent_id: view.order.id.to_string(),
+                state: view.order.state.as_str().to_string(),
+                status: lifecycle_status(
+                    view.order.state.as_str(),
+                    view.order.cancel_pending,
+                    view.order.pending_amend.is_some(),
+                ),
+                engine_sequence: view.order.engine_sequence,
+                cancel_pending: view.order.cancel_pending,
+                amend_pending: view.order.pending_amend.is_some(),
+                submit: view.submit.as_str().to_string(),
+                cancel: view.cancel.map(|state| state.as_str().to_string()),
+                amend: view.amend.map(|state| state.as_str().to_string()),
+                client_order_id: view.client_order_id.clone(),
+            });
+        }
         let ledger = self.ledger.as_ref().ok_or_else(|| {
             ApiError::new(
                 StatusCode::NOT_FOUND,
@@ -3629,6 +4673,69 @@ impl EngineBackend {
         } else {
             None
         };
+        if product == Product::Delivery {
+            let contract = match self.delivery.as_ref() {
+                Some(delivery) => {
+                    tokio::time::timeout(Duration::from_millis(750), delivery.contract())
+                        .await
+                        .ok()
+                        .and_then(|result| result.ok())
+                        .flatten()
+                }
+                None => None,
+            };
+            let multiplier = contract
+                .as_ref()
+                .map(|spec| spec.contract_multiplier)
+                .or(self.delivery_multiplier_fixed)
+                .unwrap_or(Fixed::from_units(1));
+            let leverage_ok = leverage > 0
+                && contract
+                    .as_ref()
+                    .is_none_or(|spec| leverage <= spec.max_leverage);
+            let economics = leverage_ok
+                .then(|| match contract.as_ref() {
+                    Some(spec) => estimate_delivery_contract_ticket_economics(
+                        &order,
+                        &symbol,
+                        fallback_price,
+                        multiplier,
+                        leverage,
+                        ticket.reduce_only,
+                        spec.maker_fee_rate.max(spec.taker_fee_rate),
+                    ),
+                    None => estimate_delivery_ticket_economics(
+                        &order,
+                        &symbol,
+                        fallback_price,
+                        multiplier,
+                        leverage,
+                        ticket.reduce_only,
+                    ),
+                })
+                .flatten();
+            let reason = economics.is_none().then(|| {
+                if !leverage_ok {
+                    "leverage must be positive and within the contract maximum".to_string()
+                } else {
+                    match order.live {
+                        OrderType::Market => {
+                            "no reference price: enter a stop price, place a resting opposite \
+                             order, or trade first"
+                                .to_string()
+                        }
+                        _ => "no reference price: enter a limit price".to_string(),
+                    }
+                }
+            });
+            return Ok(FreezePreview {
+                schema_version: SCHEMA_VERSION,
+                target: self.public_id(),
+                product,
+                economics,
+                reason,
+            });
+        }
         let economics =
             estimate_ticket_economics(&order, &symbol, fallback_price, product, leverage);
         let reason = economics.is_none().then(|| {
@@ -3676,6 +4783,9 @@ impl EngineBackend {
         self.reject_options_mutation()?;
         if self.perp.is_some() {
             return self.cancel_perp(request).await;
+        }
+        if self.delivery.is_some() {
+            return self.cancel_delivery(request).await;
         }
         let sequence = request.sequence;
         self.ensure_order_owner(sequence, request.user_id).await?;
@@ -4020,6 +5130,9 @@ impl EngineBackend {
         if self.perp.is_some() {
             return self.amend_perp(request).await;
         }
+        if self.delivery.is_some() {
+            return self.amend_delivery(request).await;
+        }
         let old_sequence = request.sequence;
         self.ensure_order_owner(old_sequence, request.user_id)
             .await?;
@@ -4349,6 +5462,7 @@ pub(crate) fn spot_wallet_asset_codes(
             }
             Product::Perpetual => add(quote),
             Product::Options => {}
+            Product::Delivery => add(base),
         }
     }
     codes
@@ -4549,6 +5663,10 @@ impl DemoApp {
                 .iter()
                 .find(|target| target.product == Product::Options)
                 .cloned(),
+            delivery: targets
+                .iter()
+                .find(|target| target.product == Product::Delivery)
+                .cloned(),
             targets,
         }
     }
@@ -4609,7 +5727,19 @@ impl DemoApp {
                     .and_then(|specs| specs.get(&options.contract_id()))
                     .cloned()
             });
-            async move { target.info_resolved_with_spec(spec.as_ref()).await }
+            async move {
+                let mut info = target.info_resolved_with_spec(spec.as_ref()).await;
+                if target.product == Product::Delivery
+                    && let Some(delivery) = target.delivery()
+                {
+                    let contract =
+                        tokio::time::timeout(Duration::from_millis(750), delivery.contract()).await;
+                    if let Ok(Ok(Some(contract))) = contract {
+                        info.apply_delivery_contract(&contract);
+                    }
+                }
+                info
+            }
         }))
         .buffered(16)
         .collect()
@@ -4746,6 +5876,13 @@ impl DemoApp {
                             .options_symbol
                             .as_deref()
                             .is_some_and(|symbol| symbol.eq_ignore_ascii_case(target)))
+                    || (backend.product == Product::Delivery
+                        && (backend.public_id().eq_ignore_ascii_case(target)
+                            || backend.public_symbol().eq_ignore_ascii_case(target)
+                            || backend
+                                .delivery_display_alias
+                                .as_deref()
+                                .is_some_and(|alias| alias.eq_ignore_ascii_case(target))))
             })
             .cloned()
             .ok_or_else(|| {
@@ -4862,6 +5999,18 @@ impl DemoApp {
                 )
                 .await
             }
+            (TransferAccount::Spot, TransferAccount::Delivery)
+            | (TransferAccount::Delivery, TransferAccount::Spot) => {
+                let delivery = self.transfer_backend(TransferAccount::Delivery, &ticket.target)?;
+                self.single_delivery_transfer(
+                    &ticket,
+                    delivery.as_ref(),
+                    from,
+                    to,
+                    &client_transfer_id,
+                )
+                .await
+            }
             (TransferAccount::Perp, TransferAccount::Options)
             | (TransferAccount::Options, TransferAccount::Perp) => {
                 let perp = self.transfer_backend(TransferAccount::Perp, &ticket.target)?;
@@ -4905,9 +6054,10 @@ impl DemoApp {
                 let account = match backend.product {
                     Product::Perpetual if backend.perp.is_some() => TransferAccount::Perp,
                     Product::Options if backend.options.is_some() => TransferAccount::Options,
+                    Product::Delivery if backend.delivery.is_some() => TransferAccount::Delivery,
                     _ => {
                         return Err(ApiError::bad_request(
-                            "wallet transfers with direction require a perpetual or options target",
+                            "wallet transfers with direction require a perpetual, options or delivery target",
                         ));
                     }
                 };
@@ -4959,6 +6109,9 @@ impl DemoApp {
             }
             TransferAccount::Options => {
                 backend.product == Product::Options && backend.options.is_some()
+            }
+            TransferAccount::Delivery => {
+                backend.product == Product::Delivery && backend.delivery.is_some()
             }
         }
     }
@@ -5032,6 +6185,47 @@ impl DemoApp {
             state: state.as_str().to_string(),
             amount: ticket.amount,
             asset,
+        };
+        Ok(wallet_transfer_result(
+            ticket.user_id,
+            client_ref.to_string(),
+            from,
+            to,
+            vec![leg],
+            String::new(),
+            false,
+        ))
+    }
+
+    async fn single_delivery_transfer(
+        &self,
+        ticket: &WalletTransferTicket,
+        backend: &EngineBackend,
+        from: TransferAccount,
+        to: TransferAccount,
+        client_ref: &str,
+    ) -> Result<WalletTransferResult, ApiError> {
+        let delivery = backend
+            .delivery
+            .as_ref()
+            .ok_or_else(|| ApiError::bad_request("delivery ledger is not configured"))?;
+        let direction = if from == TransferAccount::Spot {
+            BridgeDirection::Deposit
+        } else {
+            BridgeDirection::Withdraw
+        };
+        let transfer_id = wallet_transfer_id(ticket.user_id, &backend.id, client_ref);
+        let transfer = delivery
+            .begin_transfer(transfer_id, ticket.user_id, ticket.amount, direction)
+            .await?;
+        let leg = WalletTransferLeg {
+            account: TransferAccount::Delivery.as_str().to_string(),
+            target: backend.public_id(),
+            direction: direction.as_str().to_string(),
+            transfer_id: transfer.transfer_id.to_string(),
+            state: transfer.state.as_str().to_string(),
+            amount: ticket.amount,
+            asset: transfer.asset,
         };
         Ok(wallet_transfer_result(
             ticket.user_id,
@@ -5217,11 +6411,15 @@ impl DemoApp {
         order_id: u128,
     ) -> Result<Option<ConditionalOrderView>, ApiError> {
         let backend = self.backend(target)?;
-        let perp = backend
-            .perp
-            .as_ref()
-            .ok_or_else(|| ApiError::bad_request("perpetual target required"))?;
-        perp.conditional(order_id).await
+        if let Some(perp) = backend.perp.as_ref() {
+            return perp.conditional(order_id).await;
+        }
+        if let Some(delivery) = backend.delivery.as_ref() {
+            return delivery.conditional(order_id).await;
+        }
+        Err(ApiError::bad_request(
+            "perpetual or delivery target required",
+        ))
     }
 
     pub async fn perp_conditionals(
@@ -5231,11 +6429,15 @@ impl DemoApp {
         limit: usize,
     ) -> Result<Vec<ConditionalOrderView>, ApiError> {
         let backend = self.backend(target)?;
-        let perp = backend
-            .perp
-            .as_ref()
-            .ok_or_else(|| ApiError::bad_request("perpetual target required"))?;
-        perp.conditionals(user_id, limit).await
+        if let Some(perp) = backend.perp.as_ref() {
+            return perp.conditionals(user_id, limit).await;
+        }
+        if let Some(delivery) = backend.delivery.as_ref() {
+            return delivery.conditionals(user_id, limit).await;
+        }
+        Err(ApiError::bad_request(
+            "perpetual or delivery target required",
+        ))
     }
 
     pub async fn cancel_perp_conditional(
@@ -5245,42 +6447,68 @@ impl DemoApp {
         order_id: u128,
     ) -> Result<ConditionalOrderView, ApiError> {
         let backend = self.backend(target)?;
-        let perp = backend
-            .perp
-            .as_ref()
-            .ok_or_else(|| ApiError::bad_request("perpetual target required"))?;
-        let conditional = perp.conditional(order_id).await?.ok_or_else(|| {
-            ApiError::new(
-                StatusCode::NOT_FOUND,
-                "conditional_not_found",
-                "perp conditional is not known to the ledger",
-            )
-        })?;
-        if conditional.user != user_id {
-            return Err(ApiError::conflict(
-                "not_conditional_owner",
-                "the conditional belongs to another user",
-            ));
+        if let Some(perp) = backend.perp.as_ref() {
+            let conditional = perp.conditional(order_id).await?.ok_or_else(|| {
+                ApiError::new(
+                    StatusCode::NOT_FOUND,
+                    "conditional_not_found",
+                    "perp conditional is not known to the ledger",
+                )
+            })?;
+            if conditional.user != user_id {
+                return Err(ApiError::conflict(
+                    "not_conditional_owner",
+                    "the conditional belongs to another user",
+                ));
+            }
+            perp.cancel_conditional(order_id).await?;
+            backend.invalidate_caches().await;
+            return perp.conditional(order_id).await?.ok_or_else(|| {
+                ApiError::decode("perp conditional disappeared after cancellation")
+            });
         }
-        perp.cancel_conditional(order_id).await?;
-        backend.invalidate_caches().await;
-        perp.conditional(order_id)
-            .await?
-            .ok_or_else(|| ApiError::decode("perp conditional disappeared after cancellation"))
+        if let Some(delivery) = backend.delivery.as_ref() {
+            let conditional = delivery.conditional(order_id).await?.ok_or_else(|| {
+                ApiError::new(
+                    StatusCode::NOT_FOUND,
+                    "conditional_not_found",
+                    "delivery conditional is not known to the ledger",
+                )
+            })?;
+            if conditional.user != user_id {
+                return Err(ApiError::conflict(
+                    "not_conditional_owner",
+                    "the conditional belongs to another user",
+                ));
+            }
+            delivery.cancel_conditional(order_id).await?;
+            backend.invalidate_caches().await;
+            return delivery.conditional(order_id).await?.ok_or_else(|| {
+                ApiError::decode("delivery conditional disappeared after cancellation")
+            });
+        }
+        Err(ApiError::bad_request(
+            "perpetual or delivery target required",
+        ))
     }
 
-    /// Current positions for one user on the selected perpetual target.
+    /// Current positions for one user on the selected perpetual or delivery
+    /// target.
     pub async fn perp_positions(
         &self,
         target: &str,
         user_id: u64,
     ) -> Result<Vec<matchengine_perp_ledger::types::PositionView>, ApiError> {
         let backend = self.backend(target)?;
-        let perp = backend
-            .perp
-            .as_ref()
-            .ok_or_else(|| ApiError::bad_request("perp positions require a perpetual target"))?;
-        perp.positions(user_id).await
+        if let Some(perp) = backend.perp.as_ref() {
+            return perp.positions(user_id).await;
+        }
+        if let Some(delivery) = backend.delivery.as_ref() {
+            return delivery.positions(user_id).await;
+        }
+        Err(ApiError::bad_request(
+            "perp positions require a perpetual or delivery target",
+        ))
     }
 
     /// Recent collateral transfers for one user across the perp and options
@@ -5316,6 +6544,39 @@ impl DemoApp {
                     updated_ms: view.updated_ms,
                     updated_seq: view.updated_seq,
                     account: TransferAccount::Perp.as_str().to_string(),
+                    target: backend.public_id(),
+                    from: from.to_string(),
+                    to: to.to_string(),
+                });
+            }
+        }
+        if let Some(backend) = self
+            .targets()
+            .iter()
+            .find(|backend| backend.product == Product::Delivery && backend.delivery.is_some())
+            && let Some(delivery) = backend.delivery.as_ref()
+        {
+            for view in delivery.transfer_views_native(user_id, 256).await? {
+                let (from, to) = match view.direction {
+                    matchengine_delivery_ledger::types::BridgeDirection::Deposit => {
+                        ("spot", "delivery")
+                    }
+                    matchengine_delivery_ledger::types::BridgeDirection::Withdraw => {
+                        ("delivery", "spot")
+                    }
+                };
+                rows.push(WalletTransferRow {
+                    transfer_id: view.transfer_id,
+                    user: view.user,
+                    asset: view.asset,
+                    amount: view.amount,
+                    direction: view.direction.as_str().to_string(),
+                    state: view.state.as_str().to_string(),
+                    reason: view.reason,
+                    created_ms: view.created_ms,
+                    updated_ms: view.updated_ms,
+                    updated_seq: view.updated_seq,
+                    account: TransferAccount::Delivery.as_str().to_string(),
                     target: backend.public_id(),
                     from: from.to_string(),
                     to: to.to_string(),
@@ -5413,8 +6674,8 @@ impl DemoApp {
         let backend = self.backend(target)?;
         let mut state = self.wallet_assets(&backend, user_id).await?;
         if state.ledger {
-            if backend.product == Product::Perpetual {
-                // The perp wallet bridge deposits from the shared spot
+            if backend.product == Product::Perpetual || backend.product == Product::Delivery {
+                // The derivative wallet bridge deposits from the shared spot
                 // escrow. Carry those balances on the same pushed asset frame
                 // so the terminal does not poll the spot target every 5 s.
                 let targets = self.targets();
@@ -5669,11 +6930,112 @@ fn is_definite_rejection(error: &ApiError) -> bool {
     )
 }
 
+/// Validate delivery target configuration invariants. Delivery targets need a
+/// delivery ledger endpoint and positive contract id, and must not mix spot,
+/// perp or options fields; non-delivery targets must not carry delivery fields.
+pub(crate) fn validate_delivery_target(target: &TargetSpec) -> Result<(), String> {
+    if target.product == Product::Delivery {
+        if target
+            .delivery_ledger_addr
+            .as_deref()
+            .is_none_or(|addr| addr.trim().is_empty())
+        {
+            return Err(format!(
+                "delivery target {} needs a non-empty deliveryLedgerAddr",
+                target.id
+            ));
+        }
+        if target.delivery_contract.unwrap_or(0) == 0 {
+            return Err(format!(
+                "delivery target {} needs a positive deliveryContract",
+                target.id
+            ));
+        }
+        if target
+            .delivery_mark_addr
+            .as_deref()
+            .is_some_and(|addr| addr.trim().is_empty())
+        {
+            return Err(format!(
+                "target {} has an empty deliveryMarkAddr",
+                target.id
+            ));
+        }
+        for shard in &target.delivery_ledger_shards {
+            if shard.addr.trim().is_empty() {
+                return Err(format!(
+                    "target {} has an empty deliveryLedgerShards addr",
+                    target.id
+                ));
+            }
+            if shard.to_user.is_some_and(|end| end <= shard.from_user) {
+                return Err(format!(
+                    "target {} has an empty deliveryLedgerShards range",
+                    target.id
+                ));
+            }
+        }
+        if target.ledger_addr.is_some()
+            || target.ledger_target.is_some()
+            || !target.ledger_shards.is_empty()
+            || target.perp_ledger_addr.is_some()
+            || !target.perp_ledger_shards.is_empty()
+            || target.perp_instrument.is_some()
+            || target.perp_target.is_some()
+            || target.perp_mark_addr.is_some()
+            || target.options_ledger_addr.is_some()
+            || target.options_contract.is_some()
+            || target.options_target.is_some()
+            || target.options_pricer_addr.is_some()
+            || target.options_underlying.is_some()
+            || target.options_expiry_ts.is_some()
+            || target.options_strike.is_some()
+            || target.options_right.is_some()
+            || target.options_multiplier.is_some()
+            || target.options_last_trade_ts.is_some()
+            || target.options_settlement_ts.is_some()
+            || target.options_cutoff_time.is_some()
+            || target.market_data_addr.is_some()
+            || target.market_data_symbol.is_some()
+        {
+            return Err(format!(
+                "delivery target {} must not set spot, perp or options fields",
+                target.id
+            ));
+        }
+        return Ok(());
+    }
+    if target.delivery_ledger_addr.is_some()
+        || !target.delivery_ledger_shards.is_empty()
+        || target.delivery_contract.is_some()
+        || target.delivery_target.is_some()
+        || target.delivery_mark_addr.is_some()
+        || target.delivery_expiry_ts.is_some()
+        || target.delivery_last_trade_ts.is_some()
+        || target.delivery_settlement_ts.is_some()
+        || target.delivery_contract_type.is_some()
+        || target.delivery_display_alias.is_some()
+        || target.delivery_multiplier.is_some()
+    {
+        return Err(format!(
+            "target {} sets delivery fields on a non-delivery target",
+            target.id
+        ));
+    }
+    Ok(())
+}
+
 fn validate_product(
     symbol: &SymbolConfig,
     product: Product,
     leverage: u32,
 ) -> Result<(), ApiError> {
+    if product == Product::Delivery {
+        if leverage == 0 {
+            return Err(ApiError::bad_request("leverage must be positive"));
+        }
+        return Ok(());
+    }
     if product != Product::Perpetual {
         return Ok(());
     }
@@ -6182,6 +7544,15 @@ pub struct BackendInfo {
     pub perp_ledger: bool,
     pub perp_instrument: Option<u32>,
     pub perp_target: Option<u64>,
+    pub delivery_ledger: bool,
+    pub delivery_contract: Option<u32>,
+    pub delivery_target: Option<u64>,
+    pub delivery_expiry_ts: Option<u64>,
+    pub delivery_last_trade_ts: Option<u64>,
+    pub delivery_settlement_ts: Option<u64>,
+    pub delivery_contract_type: Option<String>,
+    pub delivery_display_alias: Option<String>,
+    pub delivery_multiplier: Option<String>,
     pub options_ledger: bool,
     pub options_contract: Option<u32>,
     pub options_target: Option<u64>,
@@ -6272,6 +7643,50 @@ impl BackendInfo {
         self.canonical_step_size = self.quantity_step.clone();
         self.canonical_quote_decimals = self.quote_decimals;
     }
+
+    /// Merge live delivery contract terms into the catalog projection.
+    pub(crate) fn apply_delivery_contract(
+        &mut self,
+        spec: &matchengine_delivery_ledger::types::ContractSpec,
+    ) {
+        self.delivery_ledger = true;
+        self.delivery_contract = Some(spec.contract_id);
+        self.delivery_target = Some(spec.target);
+        self.delivery_expiry_ts = Some(spec.expiry_ts);
+        self.delivery_last_trade_ts = Some(spec.last_trade_ts);
+        self.delivery_settlement_ts = Some(spec.settlement_ts);
+        self.delivery_contract_type = Some(
+            serde_json::to_value(spec.contract_type)
+                .ok()
+                .and_then(|value| value.as_str().map(str::to_string))
+                .unwrap_or_else(|| match spec.contract_type {
+                    matchengine_delivery_ledger::types::DeliveryContractType::CurrentQuarter => {
+                        "currentQuarter".to_string()
+                    }
+                    matchengine_delivery_ledger::types::DeliveryContractType::NextQuarter => {
+                        "nextQuarter".to_string()
+                    }
+                }),
+        );
+        self.delivery_display_alias = Some(spec.display_alias.clone());
+        self.delivery_multiplier = Some(spec.contract_multiplier.to_string());
+        self.price_tick = Some(spec.price_tick.to_string());
+        self.price_decimals = Some(fixed_decimal_places(spec.price_tick));
+        self.quantity_step = Some(spec.qty_step.to_string());
+        self.quantity_decimals = Some(fixed_decimal_places(spec.qty_step));
+        let phase = self.phase.clone();
+        self.trading_status = delivery_trading_status(
+            Some(spec.status),
+            &phase,
+            spec.expiry_ts,
+            Some(spec.last_trade_ts),
+            Some(spec.settlement_ts),
+            now_ms(),
+        )
+        .to_string();
+        self.cutoff_time = Some(spec.expiry_ts.saturating_sub(spec.cutoff_before_expiry_ms));
+        self.sync_canonical();
+    }
 }
 
 /// Both demo backends. `perpetual` is `null` when the demo was started without
@@ -6281,6 +7696,7 @@ pub struct BackendsState {
     pub spot: Option<BackendInfo>,
     pub perpetual: Option<BackendInfo>,
     pub options: Option<BackendInfo>,
+    pub delivery: Option<BackendInfo>,
     pub targets: Vec<BackendInfo>,
 }
 
@@ -6727,6 +8143,17 @@ mod tests {
             perp_instrument: None,
             perp_target: None,
             perp_mark_addr: None,
+            delivery_ledger_addr: None,
+            delivery_ledger_shards: Vec::new(),
+            delivery_contract: None,
+            delivery_target: None,
+            delivery_mark_addr: None,
+            delivery_expiry_ts: None,
+            delivery_last_trade_ts: None,
+            delivery_settlement_ts: None,
+            delivery_contract_type: None,
+            delivery_display_alias: None,
+            delivery_multiplier: None,
             options_ledger_addr: None,
             options_contract: None,
             options_target: None,
@@ -7938,5 +9365,82 @@ mod tests {
         let asks = depth_from_orders(&orders, OrderSide::Sell, 10);
         assert_eq!(Fixed::from_units(101), asks[0].price);
         assert_eq!(Fixed::from_units(5), asks[0].volume);
+    }
+    #[test]
+    fn delivery_target_validation_requires_ledger_contract_and_no_foreign_fields() {
+        let mut delivery = target("btcusd-261225", Product::Delivery, 1, "127.0.0.1:21001");
+        assert!(validate_delivery_target(&delivery).is_err());
+        delivery.delivery_ledger_addr = Some("http://127.0.0.1:7500".to_string());
+        assert!(validate_delivery_target(&delivery).is_err());
+        delivery.delivery_contract = Some(1);
+        validate_delivery_target(&delivery).unwrap();
+
+        let mut empty_addr = delivery.clone();
+        empty_addr.delivery_ledger_addr = Some("   ".to_string());
+        assert!(validate_delivery_target(&empty_addr).is_err());
+        let mut zero_contract = delivery.clone();
+        zero_contract.delivery_contract = Some(0);
+        assert!(validate_delivery_target(&zero_contract).is_err());
+        let mut with_spot = delivery.clone();
+        with_spot.ledger_addr = Some("http://127.0.0.1:7000".to_string());
+        assert!(validate_delivery_target(&with_spot).is_err());
+        let mut with_perp = delivery.clone();
+        with_perp.perp_ledger_addr = Some("http://127.0.0.1:7200".to_string());
+        assert!(validate_delivery_target(&with_perp).is_err());
+        let mut with_options = delivery.clone();
+        with_options.options_ledger_addr = Some("http://127.0.0.1:7400".to_string());
+        assert!(validate_delivery_target(&with_options).is_err());
+
+        let mut spot = target("btcusdt", Product::Spot, 1, "127.0.0.1:21001");
+        validate_delivery_target(&spot).unwrap();
+        spot.delivery_ledger_addr = Some("http://127.0.0.1:7500".to_string());
+        assert!(validate_delivery_target(&spot).is_err());
+    }
+
+    #[test]
+    fn delivery_trading_status_tracks_contract_lifecycle() {
+        use matchengine_delivery_ledger::types::DeliveryContractStatus;
+        assert_eq!(
+            "TRADING",
+            delivery_trading_status(Some(DeliveryContractStatus::Trading), "", 0, None, None, 1)
+        );
+        assert_eq!(
+            "CLOSE_ONLY",
+            delivery_trading_status(
+                Some(DeliveryContractStatus::CloseOnly),
+                "",
+                0,
+                None,
+                None,
+                1
+            )
+        );
+        assert_eq!(
+            "HALTED",
+            delivery_trading_status(
+                Some(DeliveryContractStatus::ExpiryHalt),
+                "",
+                0,
+                None,
+                None,
+                1
+            )
+        );
+        assert_eq!(
+            "SETTLING",
+            delivery_trading_status(Some(DeliveryContractStatus::Settling), "", 0, None, None, 1)
+        );
+        assert_eq!(
+            "EXPIRED",
+            delivery_trading_status(Some(DeliveryContractStatus::Settled), "", 0, None, None, 1)
+        );
+        assert_eq!(
+            "CLOSE_ONLY",
+            delivery_trading_status(None, "", 1_000, Some(500), None, 600)
+        );
+        assert_eq!(
+            "EXPIRED",
+            delivery_trading_status(None, "", 1_000, Some(500), None, 1_000)
+        );
     }
 }

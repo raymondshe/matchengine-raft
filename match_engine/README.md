@@ -1,9 +1,10 @@
 # ⚡ match_engine
 
 **Shared foundation for the [Spot](../README.md#spot-service),
-[Perpetual](../README.md#perpetual-service) and
+[Perpetual](../README.md#perpetual-service),
+[Delivery futures](../README.md#delivery-futures) and
 [Options](../README.md#options-service) services.** The engine is the Raft-replicated,
-deterministic matching core all three services run: it owns the replicated order book,
+deterministic matching core all four services run: it owns the replicated order book,
 WAL/snapshots, gRPC Raft transport, event log and market-data feed. It is deliberately balance-agnostic: the
 [spot ledger](../ledger/README.md) and [perp ledger](../perp_ledger/README.md) own balances, holds or
 margin, and settlement.
@@ -12,6 +13,7 @@ margin, and settlement.
 |---|---|
 | ♾️ **Perpetual** | Executes perp limit/market/reduce-only orders; fills feed the perp ingestor and the position/margin core |
 | 💱 **Spot** | Executes spot orders; fills feed the spot ingestor and hold/fee settlement |
+| 🚚 **Delivery futures** | Executes one single-symbol contract per engine process/Raft group, packed into a supervisor shard; fills feed `delivery-ingestor` and inverse position/margin settlement |
 | 📈 **Options** | Runs one contract per engine process/Raft group; fills feed the options ingestor and position/margin core |
 
 See the [root README](../README.md) for the multi-service overview, demos, Kubernetes control plane,
@@ -27,6 +29,13 @@ group is a deferred alternative for a much denser live chain. The
 [grouping note](../docs/options/OPTIONS_ENGINE_GROUPING.md),
 [survey](../docs/options/OPTIONS_SYSTEM_SURVEY.md) and
 [live-contract billboard](../docs/CONTRACT_BILLBOARD.md) cover the shape and reuse map.
+
+**Delivery futures V1 is implemented.** Each delivery contract is one single-symbol engine group;
+the quickstart packs BTC/ETH current+next quarter into one 3-pod packed supervisor shard
+(`processes.json` adds/removes slots without a pod restart), with zero engine fee rates because the
+delivery ledger computes base-coin fees. See the
+[delivery architecture diagram](../docs/delivery-futures.html) and
+[delivery docs](../docs/delivery/README.md).
 
 ## 🏗️ Architecture
 

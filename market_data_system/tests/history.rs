@@ -1504,6 +1504,10 @@ async fn late_trade_redrives_exact_windows_and_audits_revisions() {
         ))))
         .await
         .unwrap();
+    // The writer flushes each interval's pending key independently on a tick,
+    // so wait for the 1s children and the revision audits as well as the
+    // rolled-up rows; otherwise the snapshot can catch the 1m/5m upserts
+    // before the 1s upsert in the same tick.
     let snapshot = mock
         .wait_for(|state| {
             state
@@ -1512,8 +1516,26 @@ async fn late_trade_redrives_exact_windows_and_audits_revisions() {
                 .is_some_and(|row| row.trades == 3 && row.rev == 2)
                 && state
                     .bars
+                    .get(&(MIN_MS, "eurusd".to_string(), base * 1_000))
+                    .is_some_and(|row| row.trades == 1 && row.rev == 0)
+                && state
+                    .bars
                     .get(&(MIN_MS, "eurusd".to_string(), (base + 60_000) * 1_000))
                     .is_some_and(|row| row.trades == 2 && row.rev == 1)
+                && [base + 1_000, base + 60_000, base + 61_000]
+                    .into_iter()
+                    .all(|ts_ms| {
+                        state
+                            .bars
+                            .get(&(SEC_MS, "eurusd".to_string(), ts_ms * 1_000))
+                            .is_some_and(|row| row.trades == 1 && row.rev == 0)
+                    })
+                && state
+                    .statements
+                    .iter()
+                    .filter(|statement| statement.starts_with("INSERT INTO bar_revisions_"))
+                    .count()
+                    == 3
         })
         .await;
 

@@ -173,9 +173,14 @@ signed position + premium/margin accounting
   open volume and binds the new sequence). An unclaimed amend is rejected first; once acked, a
   cancel can address the amended sequence and pending terms directly even if the `Amended` event
   is lost, while an in-flight amend is dispatched before the queued cancel. A full fill retires a
-  pending cancel/amend; cancels and binds are idempotent under deterministic client keys. The
-  expiry worker force-expires working orders after a 30 s cancel grace when the target/engine is
-  gone, finalizing holds and outboxes before settlement.
+  pending cancel/amend; cancels and binds are idempotent under deterministic client keys. A target
+  removed from the dispatcher target file no longer blocks terminal cleanup: records for contracts
+  that are halted/settling/settled/delisted or past `last_trade_ts` are still claimable (and wake
+  `AwaitPending`) and the dispatcher terminalizes them in the ledger without an engine write
+  (`CancelOptionOrder` for cancels, `RejectOptionOrder` for unbound submits, `ExpireOptionOrder`
+  for pending amends), releasing holds and retiring outboxes; active contracts still require a
+  configured target. The expiry worker force-expires working orders after a 30 s cancel grace when
+  the target/engine is gone, finalizing holds and outboxes before settlement.
 - **Fills:** one engine fill event per taker is applied atomically for both sides. The ledger moves
   premium from the buyer's hold to the seller, books fees, updates signed positions and releases or
   keeps margin. Dedupe is by `(target, log_index, ordinal)` with a bounded seen-fill ring. Amend
@@ -368,9 +373,13 @@ wired into the order BFF through each options target's `optionsPricerAddr`.
 
 Run the expiry and risk-close workers. Both binaries accept a repeated `--contract` list and drive
 the contracts in one process; `options-expiry` additionally accepts `--contracts-file` with
-per-contract terms. The risk worker uses the replicated policy/checkpoint and never invents a mark;
-it pages `positions_by_contract`, so each scan reads only the contract's positions and one shared
-`--max-decisions` budget is rotated across contracts:
+per-contract terms. `options-expiry` also re-reads the ledger contract catalog every 30 s and
+adopts any near/past-cutoff (or already halted/settling) contract missing from its rendered config,
+reusing the first configured contract's timing and settlement sources, so a target/worker rotation
+that drops an expired chain cannot leave its orders and settlement behind. The risk worker uses the
+replicated policy/checkpoint and never invents a mark; it pages `positions_by_contract`, so each
+scan reads only the contract's positions and one shared `--max-decisions` budget is rotated across
+contracts:
 
 ```bash
 options-expiry --ledger-addr 127.0.0.1:7200 --contract 1 --contract 2 \
@@ -468,10 +477,12 @@ From `options_ledger/`:
     backup/restore state-digest parity; plus reduce-only side/flip/amend gates, nonzero maker/taker/
     settlement fees with partial and multiple fills, risk-policy caps/open-interest/bridge gates,
     and OTM and no-position expiry.
-  - `workers.rs`: expiry close-only → halt/cancel → settlement across a worker restart, the risk
-    worker's stale-mark skip, bounded health sweep and one-shot forced close, delisting, a
-    stale/failed source leaving the contract unsettled without inventing a price, and adoption of
-    another replica's settlement.
+  - `workers.rs`: expiry close-only → halt/cancel → settlement across a worker restart, discovery
+    of an unconfigured expired contract and its working-order cleanup, dispatcher terminal cleanup
+    after a target is removed while submit/cancel outboxes are pending, the risk worker's
+    stale-mark skip, bounded health sweep and one-shot forced close, delisting, a stale/failed
+    source leaving the contract unsettled without inventing a price, and adoption of another
+    replica's settlement.
   - `options_pipeline.rs`: a real match engine, dispatcher and ingestor turn option intents into
     positions, amend through the engine (the ingestor confirms and binds the `Amended` sequence),
     release holds on cancel, and settle at expiry; a post-only engine rejection reaches

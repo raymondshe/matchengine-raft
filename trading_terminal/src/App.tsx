@@ -2,6 +2,7 @@ import { useCallback, useEffect, useMemo, useState } from "react";
 import { AssetsPanel } from "./components/AssetsPanel";
 import { Chart } from "./components/Chart";
 import { ContractStats } from "./components/ContractStats";
+import { DeliveryInfoBar } from "./components/DeliveryInfoBar";
 import { Header } from "./components/Header";
 import type { TerminalView } from "./components/Header";
 import { HotkeyHelp } from "./components/HotkeyHelp";
@@ -28,6 +29,7 @@ import {
   writeStoredView,
 } from "./lib/persistence";
 import { applyViewToSearch, resolveInitialView } from "./lib/session";
+import { targetForFeedSymbol } from "./lib/catalog";
 import { displayForConfig, displayForInfo, displayForTarget, mergeDisplay } from "./lib/symbolFormat";
 
 // Binance spot-trade-page arrangement:
@@ -86,7 +88,7 @@ export function App() {
   }, [userId, notificationAccount, setActiveScope]);
   // The options and wallet pages own their data feeds; keeping the desk poll
   // (and its private socket) alive while hidden only duplicates traffic.
-  const tradingView = view === "spot" || view === "perp";
+  const tradingView = view === "spot" || view === "perp" || view === "delivery";
   // Desk state is event-driven; discovery/lifecycle metadata is shared from
   // the Binance-style exchangeInfo catalog in `MarketFeedProvider`.
   const desk = useDesk(feed.symbol, userId, tradingView && live);
@@ -136,23 +138,38 @@ export function App() {
   // active product, including when a shared link opens spot/perp directly.
   useEffect(() => {
     if (!feed.symbol || targets.length === 0) return;
-    const targetOf = (id: string) => targets.find((target) => target.id === id);
+    const targetOf = (symbol: string | null) =>
+      targetForFeedSymbol(targets, symbol);
     const product = targetOf(feed.symbol)?.product;
     // A symbol with no desk target (the `!index`/`!optionSymbol` synthetic
     // streams and the option underlying `qqq`) is never a spot or perp
     // selection; switch instead of polling the BFF with an unknown target.
     const validSpot =
-      product !== undefined && product !== "perpetual" && product !== "options";
+      product !== undefined &&
+      product !== "perpetual" &&
+      product !== "options" &&
+      product !== "delivery";
     const validPerp = product === "perpetual";
+    const validDelivery = product === "delivery";
     if (view === "spot" && !validSpot) {
       const next = feed.symbols.find((entry) => {
         const candidate = targetOf(entry.symbol)?.product;
-        return candidate !== undefined && candidate !== "perpetual" && candidate !== "options";
+        return (
+          candidate !== undefined &&
+          candidate !== "perpetual" &&
+          candidate !== "options" &&
+          candidate !== "delivery"
+        );
       });
       if (next) feed.setSymbol(next.symbol);
     } else if (view === "perp" && !validPerp) {
       const next = feed.symbols.find(
         (entry) => targetOf(entry.symbol)?.product === "perpetual",
+      );
+      if (next) feed.setSymbol(next.symbol);
+    } else if (view === "delivery" && !validDelivery) {
+      const next = feed.symbols.find(
+        (entry) => targetOf(entry.symbol)?.product === "delivery",
       );
       if (next) feed.setSymbol(next.symbol);
     }
@@ -183,7 +200,7 @@ export function App() {
     setTradeSheetOpen(false);
   }, [view, feed.symbol, userId, live]);
 
-  // Global hotkeys: `?` opens the shortcut sheet, Alt+1..4 switches views and
+  // Global hotkeys: `?` opens the shortcut sheet, Alt+1..5 switches views and
   // Alt+B/S selects the buy/sell side on the active ticket.
   useEffect(() => {
     const onKeyDown = (event: KeyboardEvent) => {
@@ -217,8 +234,11 @@ export function App() {
         setView("perp");
       } else if (event.key === "3") {
         event.preventDefault();
-        setView("options");
+        setView("delivery");
       } else if (event.key === "4") {
+        event.preventDefault();
+        setView("options");
+      } else if (event.key === "5") {
         event.preventDefault();
         setView("wallet");
       } else if (event.key.toLowerCase() === "b") {
@@ -235,7 +255,8 @@ export function App() {
 
   const config = desk.state?.symbol.config ?? null;
   const feedSpec = feed.symbols.find((entry) => entry.symbol === feed.symbol);
-  const activeTarget = targets.find((target) => target.id === feed.symbol);
+  const activeTarget = targetForFeedSymbol(targets, feed.symbol);
+  const deliveryActive = view === "delivery";
   const display = useMemo(
     () =>
       mergeDisplay(
@@ -293,6 +314,14 @@ export function App() {
         {live && view === "perp" ? (
           <ContractStats openInterest={desk.state?.perp?.risk?.open_interest ?? null} display={display} debug={debug} />
         ) : null}
+        {live && view === "delivery" ? (
+          <DeliveryInfoBar
+            target={activeTarget ?? null}
+            display={display}
+            state={desk.state}
+            debug={debug}
+          />
+        ) : null}
         {!live ? (
           <TerminalInactive onUseHere={takeOver} />
         ) : view === "wallet" ? (
@@ -302,6 +331,7 @@ export function App() {
             userId={userId}
             activeTarget={tradingView ? feed.symbol : null}
             activeAssets={tradingView ? desk.assets : null}
+            activeState={tradingView ? desk.state : null}
           />
         ) : view === "options" ? (
           <OptionsPage
@@ -314,7 +344,12 @@ export function App() {
         ) : (
           <main className="terminal-grid" id="terminal-main">
             <h1 className="sr-only">
-              {view === "perp" ? "Perpetual" : "Spot"} trading workspace
+              {view === "perp"
+                ? "Perpetual"
+                : view === "delivery"
+                  ? "Delivery"
+                  : "Spot"}{" "}
+              trading workspace
             </h1>
             <section className="col market-column">
               <OrderBook
@@ -369,7 +404,7 @@ export function App() {
               : view === "options"
                 ? "options chain · order entry · pricer marks"
                 : view === "wallet"
-                  ? "wallet · spot, perpetual and options collateral"
+                  ? "wallet · spot, perpetual, delivery and options collateral"
                   : desk.reconnecting
                     ? "order desk reconnecting…"
                     : debug && desk.state?.node
@@ -381,7 +416,7 @@ export function App() {
           <div className="trade-mobile-bar">
             <span className="trade-mobile-symbol mono">
               {config
-                ? `${config.base_asset.code}/${config.quote_asset.code}${view === "perp" ? " · PERP" : ""}`
+                ? `${config.base_asset.code}/${config.quote_asset.code}${view === "perp" ? " · PERP" : deliveryActive ? " · DELIVERY" : ""}`
                 : feed.symbol ?? ""}
             </span>
             <button
