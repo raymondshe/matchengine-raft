@@ -2,7 +2,7 @@
 
 > **Status (2026-12-16): design record with the V1 implementation landed.** The perp ledger and
 > its vertical slices are implemented in [`perp_ledger/`](../../perp_ledger/README.md): wire **v8**
-> / snapshot **v8** (v7/v6 snapshots load), instruments, USDT collateral and holds, intents/outbox
+> / snapshot **v9** (v8/v7/v6 snapshots load), instruments, USDT collateral and holds, intents/outbox
 > with replicated claim/lease, `perp-dispatcher` (sole engine writer) and `perp-ingestor`/D21
 > router, isolated position/margin/PnL core, mark checkpoints and the live `perp-mark` trigger
 > worker, funding sweeps and producer, liquidation/insurance/ADL with engine-order ADL and the
@@ -10,12 +10,15 @@
 > `PerpLedgerService` control plane, status/metrics/console and the 100k drill/SLO. The order BFF
 > carries spot/perp/options targets in one process; the full V1 stack is
 > [`scripts/demo-perp-mvp.sh`](../../scripts/demo-perp-mvp.sh) / `demo-local-mvp.sh` and
-> [`PERPETUAL_MVP.md`](./PERPETUAL_MVP.md). **Current implementation contract is owned by
-> [`perp_ledger/README.md`](../../perp_ledger/README.md), [`docs/perp/README.md`](./README.md) and
-> [`AGENTS.md`](../../AGENTS.md)**; this document keeps the decisions, equations, risk/mark
-> contracts and open decision log. Remaining: #46a formal policy sign-offs (see §10), cross-product
-> portfolio margin (D19), user-range cell routing implementation (deferred with #43e), deeper
-> multi-host/no-fsync evidence (#10) and compliance/user-management work.
+> [`PERPETUAL_MVP.md`](./PERPETUAL_MVP.md). **Signed-off V1 product contract:**
+> [`PERPETUAL_V1_CONTRACT.md`](./PERPETUAL_V1_CONTRACT.md) (`perp-v1.0`, 2026-12-22) and the
+> published [`PERPETUAL_CAPACITY_BUDGET.md`](./PERPETUAL_CAPACITY_BUDGET.md). **Current
+> implementation contract is owned by [`perp_ledger/README.md`](../../perp_ledger/README.md),
+> [`docs/perp/README.md`](./README.md) and [`AGENTS.md`](../../AGENTS.md)**; this document keeps
+> the decisions, equations and risk/mark contracts. Remaining: cross-product portfolio margin
+> (D19, deferred), user-range cell migration/routing implementation (deferred with #43e), deeper
+> multi-host/no-fsync evidence (#10), external-oracle evidence (#46c lab-limited) and
+> compliance/user-management work (D15 postponed).
 
 **Date:** 2026-12-05 (position/margin core updated 2026-12-06; condensed 2026-12-16)
 
@@ -294,13 +297,14 @@ mark/epoch/position sequence; normal intents/fills carry none. Ledger clients ar
 (`leader-addr` cache, member fallback, `min_seq`); the BFF uses `PerpLedgerClient`.
 
 **Durability/versioning (current):** perp ledger has its own segmented WAL/snapshots/state hash,
-own wire and snapshot release train. **Wire schema v8 / snapshot v8**: `StartLiquidationAuction`
-and related variants are appended so existing log indices stay stable; snapshot v8 keeps the v7
-body and adds engine-order ADL/backstop auction semantics; v7/v6 snapshots load and v6 load prunes
-terminal history; older snapshots rejected. v7 added terminal/conditional/bridge retention and
-watermark; v8 is not readable by older voters, and the full-close release fix is consensus-affecting
-— **upgrade every perp voter together or stop the group**, and roll dispatcher/ingestor/bridge/mark/
-funding/liquidator/BFF clients together with wire v8. No mixed-version support within perp voters.
+own wire and snapshot release train. **Wire schema v8 / snapshot v9**: `StartLiquidationAuction`
+and related variants are appended so existing log indices stay stable; snapshot v9 preserves the
+v8 body and adds the durable `order_id -> clientOrderId` mapping; snapshot v8 keeps the v7 body
+and applies engine-order ADL/backstop auction semantics; v8/v7/v6 snapshots load, v6 load prunes
+terminal history, and older snapshots are rejected. v7 added terminal/conditional/bridge retention
+and watermark; v8/v9 are not readable by older voters, and a consensus-affecting change requires
+upgrading every perp voter together or stopping the group — roll dispatcher/ingestor/bridge/mark/
+funding/liquidator/BFF clients together with the wire version. No mixed-version support within perp voters.
 Restart = perp snapshot + perp log replay; ingestor resumes replicated cursor; duplicate page
 application idempotent by `(target, log_index, ordinal)`; spot restart independent; PostgreSQL/audit
 projection for perp state is async/off hot path and still a follow-up (`#38`). A PostgreSQL/audit
@@ -370,8 +374,8 @@ projection must cover accounts/positions/funding/insurance; not on the fill path
 
 | Workstream | Status / remaining |
 |---|---|
-| 0. Decisions/contract spec | D1/D2/D4/D6/D8/D11/D18/D21 decided; D3/D5/D7/D9/D10/D12–D17/D19/D20 recorded in §10; #46a formal policy sign-offs/capacity spec versioning remain |
-| 1. Perp ledger foundation | **Landed** (`perp_ledger/`, wire/snapshot v8, instruments, USDT collateral, bridge credit/debit, intents/outbox, apply, mark checkpoints, snapshots, gRPC/read, e2e tests) |
+| 0. Decisions/contract spec | **Signed off `#46a` 2026-12-22:** D1–D21 recorded in §10; normative [`perp-v1.0` contract spec](./PERPETUAL_V1_CONTRACT.md) and [`V1 capacity budget`](./PERPETUAL_CAPACITY_BUDGET.md) published; D19/D15 and remaining `#43e` migration deferred |
+| 1. Perp ledger foundation | **Landed** (`perp_ledger/`, current wire v8 / snapshot v9, instruments, USDT collateral, bridge credit/debit, intents/outbox, apply, mark checkpoints, snapshots, gRPC/read, e2e tests) |
 | 2. Instrument/target registry | **Landed** (bootstrap instruments, ConfigureInstrument/target, control-plane render/validation) |
 | 3. Collateral bridge | **Landed #46b** (reserved spot escrow, existing spot legs, replicated BridgeTransfer, `perp-bridge`, crash-resumable, backing gate, reporting) |
 | 4. Mark/index service | **Landed #46c** (`perp-mark`, multi-venue three-reference mark, quorum/staleness/deviation guards, NATS/HTTP, optional checkpoint/trigger; external-oracle evidence lab-limited) |
@@ -382,7 +386,7 @@ projection must cover accounts/positions/funding/insurance; not on the fill path
 | 9. Liquidation/insurance | **Landed #46f** (auction partial-first, bankruptcy price, engine-order ADL, backstop, insurance pool, clawback/socialized-loss fallback, budgets, risk-order TTL sweep, 100k drill/SLO; future cross-margin/dynamic curves/governance) |
 | 10. BFF/API/UI/market data | **Landed** (perp ticket/positions/margin/PnL/liq/funding/risk/TP-SL/transfer, keyed/paged reads, wallet/positions UI, mark/funding/risk public feeds, private desk stream; 1M UI scale not a goal) |
 | 11. Control plane/ops | **Landed** (`PerpLedgerService` renderer/API/GUI, workers, shard/router, images/rollout/metrics/alerts/runbooks/close-only/kill switch) |
-| 12. Performance/chaos/compliance | **Partial** — scale audit benchmarks, 100k drill/SLO, HA/failover/router/bridge tests landed; multi-host fabric/no-fsync evidence (#10), broader crashes, compliance/KYC/reporting (#46a/postponed) remain |
+| 12. Performance/chaos/compliance | **Partial** — scale audit benchmarks, 100k drill/SLO, HA/failover/router/bridge tests landed; capacity budget published (#46a); multi-host fabric/no-fsync evidence (#10), broader crashes and compliance/KYC/reporting (D15 postponed) remain |
 
 Suggested milestones history: M0 design gate, M1 shadow ledger/bridge/mark/position state, M2
 isolated trading + 1M single-cell or shard trigger, M3 production candidate (funding/liquidation/
@@ -390,43 +394,45 @@ insurance/ADL/bridge/oracle failure/load/chaos), M4 scale (cross margin/hedge/in
 collateral/unified margin) — M0–M2 landed; M3 mostly landed with production evidence/compliance
 gaps; M4 deferred.
 
-## 10. Open decisions (D1–D21, updated status)
+## 10. Decision log (D1–D21, signed off for V1 2026-12-22)
 
-| ID | Decision | Status / options |
+All decisions below are recorded in the versioned [`perp-v1.0` contract
+specification](./PERPETUAL_V1_CONTRACT.md); capacity figures are in the published
+[`V1 capacity budget`](./PERPETUAL_CAPACITY_BUDGET.md).
+
+| ID | Decision | Status (V1 sign-off 2026-12-22) |
 |---|---|---|
-| D1 | Position/collateral authority | **DECIDED 2026-12-05:** separate perp ledger + bridge (unified only if D19 requires) |
-| D2 | Margin mode | **DECIDED 2026-12-06:** isolated v1; cross/portfolio later via D19 |
-| D3 | Position mode | One-way v1 implemented; hedge later; formal #46a sign-off still listed |
-| D4 | Collateral/asset | **DECIDED 2026-12-06 MVP:** USDT-only, perp accounts, reserved spot escrow, idempotent bridge; multi-asset/cross/chain rails deferred |
-| D5 | Contract shape | Linear base-quantity v1 implemented; multiplier/inverse later; formal sign-off listed |
-| D6 | Index/mark price | **DECIDED 2026-12-06 MVP:** Binance USD-M index mark with freshness/health guard; three-reference median implemented as production path; licensed/multi-site/failover/median-vs-index evidence deferred |
-| D7 | Funding | 8h default, 1/2/4h with 8/N normalization, clamped, mark/index notional explicit, cumulative index + periodic cash settlement; implemented; 1M sweep/dynamic curves later |
-| D8 | Liquidation/shortfall | **DECIDED 2026-12-06 MVP:** mark-price partial-first liquidation, bankruptcy settlement, grouped insurance, engine-order ADL + insurance-vault backstop, margin clawback + pro-rata socialized loss fallback; cross-margin/dynamic curves/governance deferred |
-| D9 | Leverage/risk limits | Notional-tiered leverage/margin tiers, OI/position caps, mark-relative price bands, fill-time recheck; implemented as instrument policy params/defaults; production leverage tiers scheduled under #46a |
-| D10 | Reduce-only enforcement | Risk-layer reservation v1 implemented (derived open-volume index + fill flip guard); engine flag revisited only if races material |
-| D11 | Perp-ledger ordering/sharding | **DECIDED 2026-12-05:** user-range cells aligned with spot/order-system, engine per symbol, cross-cell clearing; router implemented, multi-cell cutover deferred (#43e) |
-| D12 | Performance target | 100k fills/s/cell, p99 amortized apply < 10 µs/fill (entry p99 at page size), 1M positions (hypothesis); 100k drill/SLO landed; deeper multi-host evidence remains |
-| D13 | Release/versioning | **Implemented:** independent perp wire/snapshot (now v8), separate `PerpLedgerService`, spot ledger unchanged; upgrade voters together for consensus-affecting change |
-| D14 | Fee policy | Quote maker/taker tiers, liquidation fee to grouped insurance pool, no funding fee; instrument/ledger support landed; fee tier business schedule remains policy |
-| D15 | Compliance/reporting | **Open/postponed with user management:** jurisdiction, KYC, retention, surveillance, tax, private-data isolation |
-| D16 | API/UI scope | Positions/margin/PnL/liq/funding/risk/TP-SL/transfer/mark-price UI landed; advanced/combo order types later |
-| D17 | Perp chart of accounts | Per-instrument clearing + funding pool + grouped insurance + fee accounts, no off-ledger PnL; implemented |
-| D18 | Bridge/escrow model | **DECIDED 2026-12-06:** idempotent perp-bridge + durable transfer table in perp ledger; spot escrow reserved user via existing Deposit/Withdraw; reconciliation gates risk; implemented |
-| D19 | Cross-product margin | **Open/deferred:** separate accounts v1; every major venue offers cross/portfolio margin — define aggregator or unified-ledger fallback before pro/MM launch. Main competitive gap |
-| D20 | Mark transport/WAL budget | **Decided/implemented:** off-ledger mark, decision-only mark/epoch/seq, funding index, optional coarse checkpoint, no tick stream/ordering; external attestation open |
-| D21 | Event routing/cross-cell fills | **DECIDED 2026-12-06:** one cell + multi-target coalescing ingestor; sharded sequence→cell router + two postings/clearing + close-only contract (implemented); engine tag rejected v1 |
+| D1 | Position/collateral authority | **DECIDED v1:** separate perp ledger + bridge (unified only if D19 reopens) |
+| D2 | Margin mode | **DECIDED v1:** isolated margin per `(user, instrument)`; cross/portfolio later via D19 |
+| D3 | Position mode | **DECIDED V1:** one-way net position per `(user, instrument)`; hedge mode deferred to a future major spec |
+| D4 | Collateral/asset | **DECIDED V1:** USDT-only collateral/quote/settlement, perp accounts, reserved spot escrow, idempotent bridge; multi-asset/cross/chain rails deferred |
+| D5 | Contract shape | **DECIDED V1:** linear base-quantity perpetual, multiplier 1, USDT quote/settlement; inverse/quanto/futures/options deferred |
+| D6 | Index/mark price | **DECIDED MVP/V1:** trimmed multi-venue index + three-reference median (`P1`/`P2`/`P3`), source quorum/freshness/deviation guards, mark not clamped; external licensed/multi-site evidence lab-limited |
+| D7 | Funding | **DECIDED V1:** 8h default, 1/2/4h configurable with `8/N` normalization, clamped venue rate + interest, explicit per-instrument `Mark`/`Index` notional (default `Mark`), cumulative price-weighted index, 10k default resumable chunks, no separate funding fee; dynamic premium curves and completed 1M sweep drill remain later work |
+| D8 | Liquidation/shortfall | **DECIDED MVP/V1:** mark-price partial-first liquidation, bankruptcy-price settlement, engine-order ADL + insurance-vault backstop, grouped insurance → ADL margin clawback → pro-rata socialized loss; cross-margin/dynamic curves/governance deferred |
+| D9 | Leverage/risk limits | **DECIDED V1:** replicated notional margin/leverage tiers, `max_leverage`/`max_position`/`max_order`, price band, mark age/deviation guards, fill-time margin recheck; defaults 20×/1% maintenance/500 bps; no protocol global OI cap (listing/operator risk policy bounds it; additive config extension if needed) |
+| D10 | Reduce-only enforcement | **DECIDED V1:** risk-layer derived open-volume reservation (sibling orders + triggered conditionals), flip guards at placement/amend/trigger/fill, engine sees normal reduce-only order; engine flag only if races require it |
+| D11 | Perp-ledger ordering/sharding | **DECIDED V1:** user-range cells aligned with spot/order-system, engine per symbol, cross-cell postings+clearing; static two-shard slice landed; remaining migration/router journal/fencing deferred with `#43e` (one cell default) |
+| D12 | Performance target | **DECIDED V1:** verified 1M-position cell, fill apply p99 < 10 µs/fill entry target (measured ~1.1–1.6 µs), 100k decision SLO p99 ≤ 50 µs / drain ≤ 2 s; `100k fills/s/cell` remains a scale target pending multi-host/fabric evidence (#10), not a V1 single-host guarantee |
+| D13 | Release/versioning | **DECIDED V1:** independent perp ledger **wire v8 / snapshot v9** (`MRPPSNAP`), independent Raft group/`PerpLedgerService`, spot untouched; v6/v7/v8 snapshots load, older rejected; upgrade all voters together or stop the group; roll coupled workers/BFF with wire changes |
+| D14 | Fee policy | **DECIDED V1:** per-instrument maker/taker rates charged by the ledger from its replicated spec (engine order fee rates pinned to zero), no funding fee, liquidation fee charged on liquidation close into the liquidation/insurance waterfall; fees post to `Fee` account; tier/rebate schedule is per-listing business policy |
+| D15 | Compliance/reporting | **Deferred/postponed with user management:** jurisdiction, KYC, retention, surveillance, tax and private-data isolation must be resolved before public user launch; not a technical V1 blocker |
+| D16 | API/UI scope | **DECIDED V1:** native `/api/v1` perp state/positions/conditionals/wallet/order routes, documented `/fapi/v1` subset, public mark/funding/index feeds and private stream; terminal positions/conditionals/wallet/risk panels; combo/advanced order types and full Binance account/alias parity deferred |
+| D17 | Perp chart of accounts | **DECIDED V1:** `User`, `External`, `Clearing(asset)`, `Funding(asset)`, `Fee(asset)`, `Insurance(pool)` accounts; balanced zero-sum postings for fills/funding/fees/liquidation/ADL/socialized loss, no off-ledger PnL |
+| D18 | Bridge/escrow model | **DECIDED V1:** idempotent `perp-bridge` + durable transfer table in perp ledger; spot escrow reserved user via existing `Deposit`/`Withdraw` with namespaced refs; reconciliation gates new risk (`bridge_not_backed`), cancellations/reductions continue |
+| D19 | Cross-product margin | **Deferred out of V1 (P3):** separate accounts in V1; define aggregator/unified fallback before pro/MM launch |
+| D20 | Mark transport/WAL budget | **DECIDED V1:** off-ledger mark; zero mark bytes on normal placements/fills; decisions carry mark/epoch/sequence/evidence; funding carries cumulative index; optional ~60 s coarse checkpoint backs reads/restart and sweeps out-of-band risk-increasing orders (never reduce-only); no tick stream or mark-vs-fill ordering claim; external attestation open |
+| D21 | Event routing/cross-cell fills | **DECIDED V1:** one cell + multi-target coalescing `PerpIngestorSet`; sharded router binding log `(target, engine_sequence, cell)` + `ApplyPerpPostings` two-posting/clearing + close-only completeness contract; engine tag rejected |
 
-### MVP decision scope and remaining sign-offs
+### Sign-off record
 
-The user-facing MVP records D4 (USDT/bridge), D6 (Binance-index mark with guard) and D8 (auction/
-backstop/insurance/fallback) at MVP scope; D20 records the off-ledger/decision-only mark transport.
-The implementation (foundation, margin core, TP/SL decision log, D21 router, bridge, mark service,
-funding/liquidation/ADL, read budget) is landed. TODO `#46a` still tracks the broader formal
-sign-offs and business/risk policy decisions (D3–D10, D12–D17, D19–D20 categories: one-way/hedge,
-collateral, linear/inverse, oracle/mark, funding, liquidation/insurance, leverage tiers, reduce-only,
-routing details, performance target, release, fees, chart of accounts, cross-product margin,
-compliance, API scope) and a versioned v1 contract spec/capacity budget; deferred scenarios are
-under `TODO.md` `#46f`/`#46g`/`#43e` and compliance is postponed with user management.
+The `#46a` design gate is satisfied as of 2026-12-22: remaining decisions D3, D5, D7, D9, D10,
+D12–D17 and D20 plus API scope are signed off above; the V1 capacity budget is published in
+[`PERPETUAL_CAPACITY_BUDGET.md`](./PERPETUAL_CAPACITY_BUDGET.md); and the normative V1 contract
+is versioned as [`perp-v1.0`](./PERPETUAL_V1_CONTRACT.md) (compiled identifier
+`matchengine_perp_ledger::V1_CONTRACT_SPEC_VERSION = "perp-v1.0"`). D19, D15 and the remaining
+user-range migration/router journal pieces (`#43e`) stay deferred; they do not block this V1
+sign-off.
 
 ## 11. Test and acceptance plan (retained, with landed coverage)
 
@@ -449,8 +455,9 @@ under `TODO.md` `#46f`/`#46g`/`#43e` and compliance is postponed with user manag
   decision rate/funding boundary/snapshot/restart/apply/query latency, zero mark bytes on normal
   fills/placements, oracle manipulation/price-band/grouped-pool ADL/cascade/auth/private data/audit.
   Current evidence: `PERFORMANCE.md` (positions/positions bench, 100k drill/SLO), `tests/perp_*.rs`,
-  `tests/perp_ha.rs`, `tests/perp_router_ha.rs`, lab HA matrix; remaining multi-host/fabric,
-  production compliance and live cross-margin/portfolio are tracked in TODO (`#10`, `#46a`, D19).
+  `tests/perp_ha.rs`, `tests/perp_router_ha.rs`, lab HA matrix and the published
+  [`V1 capacity budget`](./PERPETUAL_CAPACITY_BUDGET.md); remaining multi-host/fabric,
+  production compliance and live cross-margin/portfolio are tracked in TODO (`#10`, D15, D19).
 
 ## 12. Main risks and mitigations (kept)
 

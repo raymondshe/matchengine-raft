@@ -266,7 +266,9 @@ async fn submit(
     let mut bytes = Vec::new();
     matchengine_options_ledger::wire::encode_command(&command, &mut bytes).unwrap();
     let response = client
-        .submit(matchengine_options_ledger::api::pb::SubmitRequest { command: bytes })
+        .submit(matchengine_options_ledger::api::pb::SubmitRequest {
+            command: bytes.into(),
+        })
         .await
         .unwrap()
         .into_inner();

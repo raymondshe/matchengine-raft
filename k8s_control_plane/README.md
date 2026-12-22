@@ -156,10 +156,18 @@ market fills, a reduce-only close and a withdrawal. The namespace hosts are
 `DeliveryLedgerService` deploys an inverse COIN-M quarterly delivery-futures cell independently of
 the spot/perpetual/options ledgers. It declares one collateral `asset` matching the contracts'
 `TradingSymbol` base, a spot `LedgerService` escrow (with optional `spotRoutes` for spot ledger
-sharding), odd `replicas` (`1..=9`), API/Raft/status ports, WAL/snapshot/read-budget settings, and
-static `contracts` (target/contract ids, optional `engineId`, `currentQuarter`/`nextQuarter` type,
+sharding), odd `replicas` (`1..=9`), API/Raft/status ports, WAL/snapshot/read-budget settings,
+`contracts` (target/contract ids, optional `engineId`, `currentQuarter`/`nextQuarter` type,
 display alias, multiplier/tick/step/bounds, fees, margin tiers, expiry/settlement timestamps and
-window flags, status, mark age/deviation limits, `mark { live, mockIndex }`). The operator renders:
+window flags, status, mark age/deviation limits, `mark { live, mockIndex }`) and an optional
+`listing` policy. With `listing.enabled` true (and not `dryRun`), the operator materializes
+current + next quarter deterministically (last-Friday Mar/Jun/Sep/Dec expiry, monotonic contract
+and symbol ids from `epochYear`, dated slugs such as `btcusd-261225`, packed supervisor slots),
+rolls aliases on expiry (`BTCUSD_QUARTER` current / `BTCUSD_NEXT_QUARTER` next) and retires the
+obsolete generated symbol/deployment/route. Static `contracts` remain supported when the planner
+is absent/disabled. Existing ledger contract rows are append-only (bootstrap skips existing ids):
+CR/projection/BFF rollover is immediate, while the running ledger keeps its first-bootstrap
+`displayAlias`/`contractType` until a fresh cell or snapshot rebuild. The operator renders:
 
 - a delivery-ledger StatefulSet with one PVC per voter, `<name>-headless`/`<name>`/
   `<name>-console`/`<name>-mark` Services (mark listens on 7505), PDB and NetworkPolicy; the
@@ -174,20 +182,23 @@ window flags, status, mark age/deviation limits, `mark { live, mockIndex }`). Th
   previousImage) and one-at-a-time voter rollout. `spec.paused` scales voters and workers to zero.
 
 Contracts run on existing `TradingSymbol`/`SymbolShard`/`SymbolDeployment`/`SymbolRoute` objects
-and reference the cell through the fields above; there is no separate listing CRD yet. Validation
-checks the cell, engine placement, asset/base match, unique target/contract/symbol, spot routes,
-cross-ledger port conflicts, decimal/fee/margin/bounds formats and expiry/settlement ordering.
-The manager exposes `GET/POST /api/v1/delivery-ledger-services`,
+and reference the cell through the fields above. Each contract gets a `MarketDataRegistration`
+(`product: delivery`) whose feed prefix matches the engine publisher; the market-data renderer
+derives delivery mark sources from the cell and the operator projects one `LiveContract`
+(`product: delivery`) with terms, engine/feed gates, ledger binding, grouping and tombstone
+retirement. Validation checks the cell, engine placement, asset/base match, unique
+target/contract/symbol, spot routes, cross-ledger port conflicts, decimal/fee/margin/bounds
+formats, expiry/settlement ordering and (when enabled) the listing calendar/placement shard
+(`maxProcessesPerPod >= 2`). The manager exposes `GET/POST /api/v1/delivery-ledger-services`,
 `GET/PUT/DELETE /api/v1/delivery-ledger-services/{name}` (typed confirmation on delete),
 `/manifests`, `/pause`, `/resume`, `/upgrade`, `/rollback`, `/console/*` and
 `GET /api/v1/images?deliveryLedgerService={name}`; the catalog API counts/snapshots delivery
 services. The **delivery** GUI view lists cells, voters, contracts (alias, dated symbol, expiry,
 status and mark), worker supervisor children, collateral asset/escrow, phase/conditions, and
-guarded upgrade/rollback/pause/resume/CR-editor/delete actions with manifests and console
-links; its backup column shows `not configured` until the delivery backup kind lands. Dry-run
-target kind, automatic quarterly listing planner, `LiveContract`/`MarketDataRegistration`
-projection and `backup --kind delivery-ledger` volume target remain follow-ups; catalog bundles
-include delivery services.
+guarded upgrade/rollback/pause/resume/CR-editor/delete actions with manifests and console links.
+`backup --kind delivery-ledger` selects `match-delivery-ledger` PVCs with `MRDLVSNAP` snapshot
+files and supports verify/restore drills; a dry-run target kind remains a follow-up. Catalog
+bundles include delivery services.
 
 ## 📈 Options ledger service
 
@@ -585,7 +596,7 @@ uploads a bundle through `rclone`, prunes objects older than `BACKUP_RETENTION`,
 newest bundle or drill is stale. An hourly status CronJob repeats the freshness check from object
 storage. Both Jobs publish the verified result to the `match-backup-status` ConfigMap in
 `match-control` (`data[<target>]`; set `BACKUP_SHARD` to the target name and `BACKUP_KIND` to
-`shard`, `ledger`, `perp-ledger` or `option-ledger` in `match-backup-config`), which the manager
+`shard`, `ledger`, `perp-ledger`, `option-ledger` or `delivery-ledger` in `match-backup-config`), which the manager
 reads. Object storage holds the bundle and
 signed drill records, not the CSI snapshot data; cross-cluster recovery still relies on
 storage-level snapshot replication. Create the `match-backup-rclone` and
@@ -609,7 +620,7 @@ the two Secrets when they are missing and patches the CronJobs in place; `--unin
 The shard **backup** tab and the spot/perpetual/options **Backup** columns report the published
 status for each target: newest bundle id/age/volumes/catalog checksum, newest signed drill
 (kind/age/signer), configured age limits, and the reason list when stale. The API is
-`GET /api/v1/backup-status?kind=<shard|ledger|perp-ledger|option-ledger>&name=<target>`
+`GET /api/v1/backup-status?kind=<shard|ledger|perp-ledger|option-ledger|delivery-ledger>&name=<target>`
 (legacy `?shard=<name>` remains supported) and returns `kind`, `name`, `shard` (name alias),
 `configured`, `status`, `ok`, `message`, `reasons`, `bundle`, `drill`, `source` and age limits.
 The ledger **details** button opens the shared backup modal with bundle/drill/stale details and
@@ -800,7 +811,7 @@ provides search, state filters and paged rows instead of a 150-row table.
 | — | list query parameters | every list endpoint accepts `q`, `phase`, `state`, `family`, `expiry`, `group`/`groupBy`, `limit`, `offset`, `page`, `pageSize` and returns `items`, `total`, `offset`, `limit`, `hasMore`, `nextOffset`, `groups` |
 | — | mutation headers | every manager API mutation records an operation (`X-Operation-ID` response header); `Idempotency-Key` replays identical requests (`Idempotency-Replayed: true`) and rejects body/path reuse with `409 idempotency_key_conflict`; `If-Match`, `X-Resource-Version` or `?resourceVersion=` reject stale writes with `409 resource_version_conflict`; detail responses include `resourceVersion` |
 | `GET` | `/api/v1/catalog` | full catalog plus validation report and the internal-symbol → display-label map (`symbolLabels`) |
-| `GET` | `/api/v1/backup-status?kind={shard\|ledger\|perp-ledger\|option-ledger}&name={target}` | newest bundle and signed drill published by the backup/status Jobs, with kind/name, ages, limits, stale reasons and source; legacy `?shard={name}` works; not-configured responses warn that quickstart has no scheduled backups |
+| `GET` | `/api/v1/backup-status?kind={shard\|ledger\|perp-ledger\|option-ledger\|delivery-ledger}&name={target}` | newest bundle and signed drill published by the backup/status Jobs, with kind/name, ages, limits, stale reasons and source; legacy `?shard={name}` works; not-configured responses warn that quickstart has no scheduled backups |
 | `GET` | `/api/v1/backup/runbook` | read-only backup/restore runbook Markdown (`?doc=recovery` serves `docs/RAFT_BACKUP_RESTORE.md`) linked from backup views |
 | `GET` | `/api/v1/images?shard={name}`, `?marketDataService={name}` or `?orderSystem={name}` | selectable images from `Node.status.images` and running engine/market-data/order-system pods, merged with catalog references; marks the configured (`current`) and running (`runningHere`) image |
 | `POST` | `/api/v1/dry-run` | read-only candidate change dry-run: `{kind, name, action, spec?|patch?|image?/release?|replicas?|minReplicas?/maxReplicas?, livePlan?}` validates the candidate catalog, renders the target manifests, returns `catalogDiff`, `manifestDiff`, `rendered`, `capacity` and an optional live `livePlan`; never mutates the catalog, applies objects or writes audit rows |
@@ -1388,7 +1399,7 @@ crate on Rust 1.95.
   CSI `VolumeSnapshot`/`VolumeGroupSnapshot` CRDs or snapshot driver, so only the checksummed
   CRD/etcd bundle path is live-validated. Validate the volume path on a snapshot-capable cluster.
   CRD backup/restore and the scheduled CRD drill are tested.
-- The spot, perpetual, delivery-futures and options ledgers are rendered as `LedgerService`/`PerpLedgerService`/`DeliveryLedgerService`/`OptionLedgerService` (voters, Services, PDB, NetworkPolicy and workers). Remaining: the PostgreSQL projection/failover drill (#38/#39c) and user-range routing (#43e/#46g deferred), plus the delivery quarterly listing planner, dry-run target kind and `backup --kind delivery-ledger`.
+- The spot, perpetual, delivery-futures and options ledgers are rendered as `LedgerService`/`PerpLedgerService`/`DeliveryLedgerService`/`OptionLedgerService` (voters, Services, PDB, NetworkPolicy and workers). Remaining: the PostgreSQL projection/failover drill (#38/#39c) and user-range routing (#43e/#46g deferred), plus the delivery dry-run target kind.
 - Manager requests carry `X-Request-ID` end to end: accepted or generated at the edge, echoed on every response (including errors), logged with method/path/status/latency, stored on audit rows and error bodies, forwarded to the engine/ledger console proxies, and shown in the GUI audit/error text. Audit rows outside a request use `system`.
 - Audit rows record `actor`, `source` (`manager`/`console`/`system`), `requestId`, `action`,
   `target`, `detail`, `reason`, `operationId`, `approvalId`, `atMs`, and the before/after entity

@@ -40,9 +40,11 @@ and exercised in the OrbStack lab. Delivery futures include the separate
 [`delivery_ledger/`](./delivery_ledger/README.md) Raft ledger and workers (wire **v1** / snapshot
 **v1**, `MRDLVSNAP`), `Product::Delivery` with native `/delivery/v1` reads in
 [`order_system/`](./order_system/README.md), the Delivery workspace in
-[`trading_terminal/`](./trading_terminal/README.md), `DeliveryLedgerService` in the control plane,
-and BTC/ETH current + next quarter contracts in the quickstart lab. Automatic quarterly listing
-rollover, `/dapi/v1` compatibility and production hardening remain planned. The V1 architecture,
+[`trading_terminal/`](./trading_terminal/README.md), `DeliveryLedgerService` in the control plane
+with an opt-in quarterly listing/rollover planner, delivery `LiveContract` /
+`MarketDataRegistration` projections, `backup --kind delivery-ledger`, and BTC/ETH current + next
+quarter contracts in the quickstart lab. `/dapi/v1` compatibility, SMA-basis mark refinement and
+production hardening remain planned. The V1 architecture,
 decisions D1–D16 and remaining work are in
 [`docs/delivery/README.md`](./docs/delivery/README.md) and
 [`docs/delivery/DELIVERY_FUTURES_DESIGN.md`](./docs/delivery/DELIVERY_FUTURES_DESIGN.md).
@@ -176,8 +178,8 @@ The V1 architecture, decisions D1–D16, remaining work and detailed status are 
 [`DELIVERY_FUTURES_DESIGN.md`](./docs/delivery/DELIVERY_FUTURES_DESIGN.md), product mechanics in
 [`DELIVERY_FUTURES_SURVEY.md`](./docs/delivery/DELIVERY_FUTURES_SURVEY.md), and the source-code
 reuse map in [`DELIVERY_FUTURES_REUSE_MAP.md`](./docs/delivery/DELIVERY_FUTURES_REUSE_MAP.md).
-Automatic quarterly listing rollover, SMA-basis/multi-venue index refinement, `/dapi/v1`
-compatibility and scale/failure-drill hardening remain planned.
+The quarterly listing/rollover planner is opt-in (`spec.listing`); `/dapi/v1` compatibility,
+SMA-basis/multi-venue index refinement and scale/failure-drill hardening remain planned.
 
 <a name="options-service"></a>
 ## 📈 Options — ledger, pricing, control plane and terminal
@@ -410,6 +412,8 @@ Run it with `./scripts/demo-perp-mvp.sh` (or `MVP_SMOKE=1 ./scripts/demo-perp-mv
 self-test) or `./scripts/demo-local-mvp.sh --terminal` for spot + perpetual with the terminal.
 Design and operations docs:
 [Perpetual docs](./docs/perp/README.md) ·
+[V1 contract spec](./docs/perp/PERPETUAL_V1_CONTRACT.md) ·
+[capacity budget](./docs/perp/PERPETUAL_CAPACITY_BUDGET.md) ·
 [design record](./docs/perp/PERPETUAL_DESIGN.md) ·
 [MVP walkthrough](./docs/perp/PERPETUAL_MVP.md) ·
 [mark price](./docs/perp/MARK_PRICE.md) ·
@@ -646,13 +650,13 @@ clearing workers use gRPC; `MATCHENGINE_HTTP_WRITES=0` closes the JSON order-wri
 clients have migrated.
 
 **Runtime notes.** `RAFT_CORE_WORKERS` moves RaftCore and the state-machine worker onto a dedicated
-runtime; leader-consistent reads default to `local_lease` with a `ReadIndex` fallback while `/read`
+runtime in the engine and all four ledger binaries; leader-consistent reads default to `local_lease` with a `ReadIndex` fallback while `/read`
 stays local; and market-data egress uses a bounded `try_send` off the consensus path, so a slow
 subscriber never blocks `apply`. On the spot path, the BFF commits a `PlaceIntent` and returns `202`
 as soon as the reservation is durable; on the perp path it commits a `PlacePerpIntent` with margin
 reserved; on the delivery path it commits a `PlaceDeliveryIntent` with base-coin collateral
-reserved. The ledger APIs coalesce concurrent submits, and the outbox dispatcher (replicated
-claim/lease) is the only engine writer.
+reserved. The ledger APIs coalesce concurrent submits, encode pooled zero-copy `Bytes` envelopes
+with the same postcard wire versions, and the outbox dispatcher (replicated claim/lease) is the only engine writer.
 
 <a name="quick-start"></a>
 ## 🚀 Quick start
@@ -879,7 +883,7 @@ bridge for engine/market-data `/metrics`. Installation, verification and the oth
 - [Spot documentation](./docs/spot/README.md) — fee deduction, ledger design, recovery matrix and latency.
 - [Perpetual service](./perp_ledger/README.md) — ledger, margin/risk, mark, funding, liquidation/ADL, router, bridge, API and commands.
 - [Delivery futures ledger and workers](./delivery_ledger/README.md) — inverse ledger, wire v1 / snapshot v1, math, lifecycle, settlement, dispatcher/ingestor/bridge/mark/expiry/liquidator/supervisor binaries and CLI.
-- [Perpetual documentation](./docs/perp/README.md) — design record, MVP walkthrough, scale audit, industry notes, mark price and liquidation/funding.
+- [Perpetual documentation](./docs/perp/README.md) — versioned V1 contract spec, capacity budget, design record, MVP walkthrough, scale audit, industry notes, mark price and liquidation/funding.
 - [Options service](./options_ledger/README.md) — ledger, contracts/risk, premium and stress margin, dispatcher/ingestor/bridge, expiry settlement, API and commands.
 - [Options documentation](./docs/options/README.md) — survey, feature inventory, design principles, API/UI docs and open decisions.
 - [Options ledger acceptance](./docs/options/OPTIONS_LEDGER_ACCEPTANCE.md) — 100k/1M-position scale, snapshot, read/apply, BFF cold-cache and worker-roll evidence.

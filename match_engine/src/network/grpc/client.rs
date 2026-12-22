@@ -59,6 +59,8 @@ use crate::network::grpc::pb::SnapshotResponse as PbSnapshotResponse;
 use crate::network::grpc::pb::TransferLeaderCall;
 use crate::network::grpc::pb::VoteCallRequest;
 use crate::network::grpc::pb::raft_service_client::RaftServiceClient;
+#[cfg(debug_assertions)]
+use crate::network::partition::PartitionControl;
 use crate::network::raft_addr_from_http;
 use crate::store::state_machine::SnapshotData;
 
@@ -73,6 +75,9 @@ where
     metrics: Arc<TransportMetrics>,
     /// `Err` carries a configuration error; every RPC reports it as unreachable.
     channel: Result<Channel, String>,
+    /// Debug-only synthetic network partition shared with the node's server.
+    #[cfg(debug_assertions)]
+    partition: Arc<PartitionControl>,
     /// Debug-only target address, used to scope the snapshot cancel hook to
     /// one learner so concurrent tests cannot interfere.
     #[cfg(debug_assertions)]
@@ -176,6 +181,8 @@ where
             api_addr,
             GrpcChannelRole::Replication,
             TransportMetrics::shared(),
+            #[cfg(debug_assertions)]
+            PartitionControl::new(),
         )
     }
 
@@ -185,6 +192,7 @@ where
         api_addr: &str,
         role: GrpcChannelRole,
         metrics: Arc<TransportMetrics>,
+        #[cfg(debug_assertions)] partition: Arc<PartitionControl>,
     ) -> Self {
         let (raft_addr, channel) = match raft_addr_from_http(api_addr) {
             Ok(addr) => {
@@ -203,12 +211,20 @@ where
             metrics,
             channel,
             #[cfg(debug_assertions)]
+            partition,
+            #[cfg(debug_assertions)]
             api_addr: api_addr.to_string(),
             _p: PhantomData,
         }
     }
 
     fn client(&self) -> Result<RaftServiceClient<Channel>, RPCError<C>> {
+        #[cfg(debug_assertions)]
+        if self.partition.is_isolated() {
+            return Err(RPCError::Unreachable(Unreachable::from_string(
+                PartitionControl::rejected_message(),
+            )));
+        }
         tracing::trace!(role = ?self.role, target = %self.target, "opening gRPC Raft client");
         let channel = self
             .channel
@@ -527,6 +543,10 @@ where
             let heartbeat = self.role == GrpcChannelRole::Heartbeat;
             self.metrics.record_stream(heartbeat);
             let metrics = self.metrics.clone();
+            #[cfg(debug_assertions)]
+            let partition_feed = self.partition.clone();
+            #[cfg(debug_assertions)]
+            let partition_out = self.partition.clone();
 
             // Only time out a wait that has a request behind it. `soft_ttl` is one
             // heartbeat interval, and the heartbeat worker polls for the first
@@ -544,6 +564,10 @@ where
             let request_stream = async_stream::stream! {
                 let mut input = input;
                 while let Some(req) = input.next().await {
+                    #[cfg(debug_assertions)]
+                    if partition_feed.is_isolated() {
+                        break;
+                    }
                     match encode(&req) {
                         Ok(payload) => {
                             inflight_feed.fetch_add(1, Ordering::SeqCst);
@@ -582,6 +606,13 @@ where
 
             let out = async_stream::stream! {
                 loop {
+                    #[cfg(debug_assertions)]
+                    if partition_out.is_isolated() {
+                        yield Err(RPCError::Unreachable(Unreachable::from_string(
+                            PartitionControl::rejected_message(),
+                        )));
+                        break;
+                    }
                     let next = if inflight.load(Ordering::SeqCst) > 0 {
                         match tokio::time::timeout(ttl, stream.next()).await {
                             Ok(next) => next,
@@ -600,7 +631,15 @@ where
                     };
 
                     match next {
-                        None => break,
+                        None => {
+                            #[cfg(debug_assertions)]
+                            if partition_out.is_isolated() {
+                                yield Err(RPCError::Unreachable(Unreachable::from_string(
+                                    PartitionControl::rejected_message(),
+                                )));
+                            }
+                            break;
+                        }
                         Some(Err(status)) => {
                             yield Err(map_status(
                                 status,
@@ -653,6 +692,8 @@ fn decrement_inflight(inflight: &AtomicUsize) {
 pub struct GrpcNetworkFactory {
     local_id: crate::MatchEngineNodeId,
     metrics: Arc<TransportMetrics>,
+    #[cfg(debug_assertions)]
+    partition: Arc<PartitionControl>,
 }
 
 impl GrpcNetworkFactory {
@@ -661,6 +702,8 @@ impl GrpcNetworkFactory {
         Self {
             local_id,
             metrics: TransportMetrics::shared(),
+            #[cfg(debug_assertions)]
+            partition: PartitionControl::new(),
         }
     }
 
@@ -669,7 +712,19 @@ impl GrpcNetworkFactory {
         local_id: crate::MatchEngineNodeId,
         metrics: Arc<TransportMetrics>,
     ) -> Self {
-        Self { local_id, metrics }
+        Self {
+            local_id,
+            metrics,
+            #[cfg(debug_assertions)]
+            partition: PartitionControl::new(),
+        }
+    }
+
+    /// Shares the debug-only partition flag with the node's gRPC server.
+    #[cfg(debug_assertions)]
+    pub fn with_partition(mut self, partition: Arc<PartitionControl>) -> Self {
+        self.partition = partition;
+        self
     }
 }
 
@@ -687,6 +742,8 @@ impl openraft::network::RaftNetworkFactory<crate::MatchEngineTypeConfig> for Grp
             &node.addr,
             GrpcChannelRole::Replication,
             self.metrics.clone(),
+            #[cfg(debug_assertions)]
+            self.partition.clone(),
         )
     }
 
@@ -701,6 +758,8 @@ impl openraft::network::RaftNetworkFactory<crate::MatchEngineTypeConfig> for Grp
             &node.addr,
             GrpcChannelRole::Heartbeat,
             self.metrics.clone(),
+            #[cfg(debug_assertions)]
+            self.partition.clone(),
         )
     }
 
@@ -715,6 +774,8 @@ impl openraft::network::RaftNetworkFactory<crate::MatchEngineTypeConfig> for Grp
             &node.addr,
             GrpcChannelRole::Snapshot,
             self.metrics.clone(),
+            #[cfg(debug_assertions)]
+            self.partition.clone(),
         )
     }
 }

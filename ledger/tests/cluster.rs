@@ -1235,7 +1235,12 @@ async fn same_host_follower_redirect_uses_per_node_api_ports() {
     let advertised = loop {
         let mut command = Vec::new();
         wire::encode_command(&LedgerCommand::Noop, &mut command).unwrap();
-        match raw.submit(SubmitRequest { command }).await {
+        match raw
+            .submit(SubmitRequest {
+                command: command.into(),
+            })
+            .await
+        {
             Err(error) if error.code() == tonic::Code::FailedPrecondition => {
                 if let Some(addr) = error.metadata().get("leader-addr") {
                     break addr.to_str().unwrap().to_string();

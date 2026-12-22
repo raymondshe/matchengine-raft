@@ -1067,6 +1067,9 @@ fn validate_backup_target(
         backup::BackupTargetKind::Ledger => catalog.ledger_services.contains_key(name),
         backup::BackupTargetKind::PerpLedger => catalog.perp_ledger_services.contains_key(name),
         backup::BackupTargetKind::OptionLedger => catalog.option_ledger_services.contains_key(name),
+        backup::BackupTargetKind::DeliveryLedger => {
+            catalog.delivery_ledger_services.contains_key(name)
+        }
     };
     if exists {
         return Ok(());
@@ -1080,13 +1083,17 @@ fn validate_backup_target(
         backup::BackupTargetKind::OptionLedger => {
             ("option_ledger_service_not_found", "option ledger service")
         }
+        backup::BackupTargetKind::DeliveryLedger => (
+            "delivery_ledger_service_not_found",
+            "delivery ledger service",
+        ),
     };
     Err(ApiError::not_found(code, format!("unknown {label} {name}")))
 }
 
 /// Latest backup and signed restore drill published by the backup/status Jobs.
 ///
-/// Accepts legacy `?shard=<name>` or `?kind=<shard|ledger|perp-ledger|option-ledger>&name=<name>`.
+/// Accepts legacy `?shard=<name>` or `?kind=<shard|ledger|perp-ledger|option-ledger|delivery-ledger>&name=<name>`.
 async fn backup_status(
     State(store): State<Arc<Store>>,
     Query(query): Query<BackupStatusQuery>,
@@ -1095,7 +1102,7 @@ async fn backup_status(
         Some(value) => backup::BackupTargetKind::from_query(value).ok_or_else(|| {
             ApiError::bad_request(
                 "backup_status_kind",
-                "kind must be one of shard, ledger, perp-ledger or option-ledger",
+                "kind must be one of shard, ledger, perp-ledger, option-ledger or delivery-ledger",
             )
         })?,
         None => backup::BackupTargetKind::Shard,
@@ -6042,10 +6049,23 @@ fn validate_delivery_ledger_service_spec(service: &DeliveryLedgerService) -> Res
             "spec.asset is required",
         ));
     }
-    if service.spec.contracts.is_empty() {
+    let listing_enabled = service
+        .spec
+        .listing
+        .as_ref()
+        .is_some_and(|listing| listing.enabled);
+    if service.spec.contracts.is_empty() && !listing_enabled {
         return Err(ApiError::bad_request(
             "contracts_required",
-            "declare at least one delivery contract",
+            "declare at least one delivery contract or enable spec.listing",
+        ));
+    }
+    if let Some(listing) = service.spec.listing.as_ref().filter(|_| listing_enabled)
+        && let Err(message) = crate::delivery_plan::validate_listing(listing)
+    {
+        return Err(ApiError::bad_request(
+            "delivery_ledger_service_listing",
+            message,
         ));
     }
     if service.spec.workers.page_limit == 0 || service.spec.workers.page_limit > 128 {
@@ -10208,7 +10228,9 @@ mod tests {
         let store = Arc::new(Store::in_memory(true));
         store
             .mutate(|catalog| {
-                use crate::model::{LedgerService, OptionLedgerService, PerpLedgerService};
+                use crate::model::{
+                    DeliveryLedgerService, LedgerService, OptionLedgerService, PerpLedgerService,
+                };
                 let spot: LedgerService = serde_json::from_value(json!({
                     "name": "ledger-ha",
                     "namespace": "match-eu-1",
@@ -10240,6 +10262,23 @@ mod tests {
                 catalog
                     .option_ledger_services
                     .insert(options.name.clone(), options);
+                let delivery: DeliveryLedgerService = serde_json::from_value(json!({
+                    "name": "delivery-btc",
+                    "namespace": "match-eu-1",
+                    "spec": {
+                        "cell": "eu-1",
+                        "image": "matchengine-delivery-ledger:v1",
+                        "spotLedger": "ledger-ha",
+                        "contracts": [{
+                            "symbol": "btcusd-261225",
+                            "expiryTs": 1798185600000u64
+                        }]
+                    }
+                }))
+                .unwrap();
+                catalog
+                    .delivery_ledger_services
+                    .insert(delivery.name.clone(), delivery);
                 Ok(())
             })
             .await
@@ -10249,6 +10288,7 @@ mod tests {
             ("ledger", "ledger-ha"),
             ("perp-ledger", "perp-btcusdt"),
             ("option-ledger", "options-qqq"),
+            ("delivery-ledger", "delivery-btc"),
         ] {
             let (status, body) = get_json_from(
                 app.clone(),
@@ -10277,6 +10317,7 @@ mod tests {
             ("ledger", "ledger_service_not_found"),
             ("perp-ledger", "perp_ledger_service_not_found"),
             ("option-ledger", "option_ledger_service_not_found"),
+            ("delivery-ledger", "delivery_ledger_service_not_found"),
         ] {
             let (status, body) = get_json_from(
                 app.clone(),
@@ -15145,6 +15186,109 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn delivery_ledger_service_listing_allows_empty_contracts_and_validates_placement() {
+        let store = store_with_console_services().await;
+        let shard: crate::model::SymbolShard = serde_json::from_value(json!({
+            "name": "quick-delivery-test",
+            "namespace": "match-eu-1",
+            "spec": {
+                "cell": "eu-1",
+                "environment": "lab",
+                "class": "Packed",
+                "image": "matchengine-raft:test",
+                "packing": { "mode": "supervisor", "maxProcessesPerPod": 4 },
+                "network": { "httpBasePort": 21301 }
+            }
+        }))
+        .unwrap();
+        store
+            .mutate(|catalog| {
+                catalog.shards.insert(shard.name.clone(), shard);
+                Ok(())
+            })
+            .await
+            .unwrap();
+        let app = router(store);
+        let body = json!({
+            "name": "delivery-listed",
+            "namespace": "match-eu-1",
+            "spec": {
+                "cell": "eu-1",
+                "image": "matchengine-delivery-ledger:v1",
+                "replicas": 1,
+                "storage": { "className": "local-path", "size": "1Gi" },
+                "apiPort": 7520,
+                "instancePrefix": "delivery",
+                "spotLedger": "ledger-ha",
+                "asset": "BTC",
+                "contracts": [],
+                "listing": {
+                    "enabled": true,
+                    "dryRun": false,
+                    "placement": {
+                        "shard": "quick-delivery-test",
+                        "firstContractId": 1,
+                        "firstSymbolId": 101,
+                        "epochYear": 2026
+                    },
+                    "contract": {
+                        "mark": { "live": false, "mockIndex": "60000" }
+                    }
+                }
+            }
+        });
+        let (status, created) = post_json_to(
+            app.clone(),
+            "/api/v1/delivery-ledger-services",
+            body.clone(),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{created}");
+        assert!(
+            created["deliveryLedgerService"]["spec"]["contracts"]
+                .as_array()
+                .unwrap()
+                .is_empty()
+        );
+        let (status, detail) = get_json_from(
+            app.clone(),
+            "/api/v1/delivery-ledger-services/delivery-listed",
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{detail}");
+        assert!(
+            detail["validation"]["errors"]
+                .as_array()
+                .unwrap()
+                .is_empty(),
+            "{detail}"
+        );
+
+        let mut bad = body.clone();
+        bad["name"] = json!("delivery-bad-calendar");
+        bad["spec"]["listing"]["expiryWeekday"] = json!("monday");
+        let (status, error) =
+            post_json_to(app.clone(), "/api/v1/delivery-ledger-services", bad).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{error}");
+        assert_eq!(error["error"], "delivery_ledger_service_listing");
+
+        let mut missing = body;
+        missing["name"] = json!("delivery-missing-shard");
+        missing["spec"]["apiPort"] = json!(7540);
+        missing["spec"]["listing"]["placement"]["shard"] = json!("missing-shard");
+        let (status, error) = post_json_to(app, "/api/v1/delivery-ledger-services", missing).await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{error}");
+        let issues = error["issues"].as_array().unwrap();
+        assert!(
+            issues.iter().any(|issue| {
+                issue["code"] == "delivery_ledger_service_listing"
+                    && issue["field"] == "spec.listing"
+            }),
+            "{error}"
+        );
+    }
+
+    #[tokio::test]
     async fn delivery_ledger_service_can_be_created_paused_upgraded_and_rendered() {
         let store = store_with_console_services().await;
         let app = router(store.clone());
@@ -15164,7 +15308,7 @@ mod tests {
                     "symbol": "btcusdt",
                     "target": 1,
                     "contract": 1,
-                    "expiryTs": 1798185600000_u64,
+                    "expiryTs": 1798185600000u64,
                     "mark": { "mockIndex": "60000" }
                 }]
             }

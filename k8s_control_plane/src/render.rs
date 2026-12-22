@@ -14,14 +14,14 @@ use crate::bundle::ShardBundle;
 use crate::error::ApiError;
 use crate::feed;
 use crate::model::{
-    Cell, DELIVERY_MARK_PORT, DeliveryContractSpec, DeliveryLedgerService, DeploymentState,
-    LedgerService, LiveContract, LiveProduct, MarketDataService, MarketDataTransportMode,
-    OptionContractBinding, OptionExpiry, OptionLedgerService, OptionSeries, OptionUnderlying,
-    OptionWorkerMode, OptionsRiskPolicy, OrderSystem, OrderSystemProduct, PERP_MARK_PORT,
-    PackingMode, PerpLedgerService, Phase, RAFT_PORT_OFFSET, Resources, ShardClass,
-    SymbolDeployment, SymbolShard, TradingSymbol, TradingTerminal, aeron_channel_endpoint,
-    dns_label, fingerprint, is_multicast_ipv4, option_expiry_phase, perp_mark_service_name,
-    perp_mark_service_url, perp_worker_name, port_name,
+    Cell, DELIVERY_MARK_PORT, DeliveryContractSpec, DeliveryContractStatus, DeliveryLedgerService,
+    DeploymentState, LedgerService, LiveContract, LiveProduct, MarketDataService,
+    MarketDataTransportMode, OptionContractBinding, OptionExpiry, OptionLedgerService,
+    OptionSeries, OptionUnderlying, OptionWorkerMode, OptionsRiskPolicy, OrderSystem,
+    OrderSystemProduct, PERP_MARK_PORT, PackingMode, PerpLedgerService, Phase, RAFT_PORT_OFFSET,
+    Resources, ShardClass, SymbolDeployment, SymbolShard, TradingSymbol, TradingTerminal,
+    aeron_channel_endpoint, dns_label, fingerprint, is_multicast_ipv4, option_expiry_phase,
+    perp_mark_service_name, perp_mark_service_url, perp_worker_name, port_name,
 };
 use crate::store::Catalog;
 use crate::validate::validate_bundle;
@@ -1476,6 +1476,11 @@ struct MarketDataCtx<'a> {
     namespace: String,
     /// Resolved symbols with the channel and stream base each one uses.
     symbols: Vec<MarketDataSymbol<'a>>,
+    /// Explicit `spec.markSources` plus operator-derived delivery mark
+    /// sources from `DeliveryLedgerService` cells in the same cell.
+    mark_sources: Vec<crate::model::MarketDataMarkSource>,
+    /// Delivery-derived subset, used for its own NetworkPolicy egress rule.
+    delivery_mark_sources: Vec<crate::model::MarketDataMarkSource>,
     /// False when every declared symbol is stopped; the Deployment then scales to zero.
     has_active_symbols: bool,
 }
@@ -1600,7 +1605,7 @@ fn market_data_config(ctx: &MarketDataCtx<'_>) -> Value {
         "feedGroups": groups,
         "transport": ctx.service.spec.transport,
         "websocket": ctx.service.spec.websocket,
-        "markSources": ctx.service.spec.mark_sources,
+        "markSources": ctx.mark_sources,
         "optionsMark": ctx.service.spec.options_mark,
         "paused": ctx.service.spec.paused,
     })
@@ -1677,7 +1682,7 @@ fn market_data_container(ctx: &MarketDataCtx<'_>) -> Value {
             )));
         }
     }
-    for mark in &ctx.service.spec.mark_sources {
+    for mark in &ctx.mark_sources {
         if let Some(subject) = mark
             .nats_subject
             .as_deref()
@@ -1698,7 +1703,7 @@ fn market_data_container(ctx: &MarketDataCtx<'_>) -> Value {
             )));
         }
     }
-    if let Some(mark) = ctx.service.spec.mark_sources.first() {
+    if let Some(mark) = ctx.mark_sources.first() {
         args.push(json!("--mark-poll-ms"));
         args.push(json!(mark.poll_ms.to_string()));
     }
@@ -2334,6 +2339,19 @@ fn market_data_network_policy(ctx: &MarketDataCtx<'_>) -> Value {
             }));
         }
     }
+    if !ctx.delivery_mark_sources.is_empty() {
+        // Delivery mark workers run under the delivery-ledger pod labels.
+        let ports: Vec<Value> = mark_source_ports(&ctx.delivery_mark_sources)
+            .into_iter()
+            .map(|port| json!({ "protocol": "TCP", "port": port }))
+            .collect();
+        if !ports.is_empty() {
+            egress.push(json!({
+                "to": [{ "podSelector": { "matchLabels": { "app.kubernetes.io/name": "match-delivery-ledger" } } }],
+                "ports": ports,
+            }));
+        }
+    }
     if ctx.service.spec.history.is_some() {
         // taosAdapter is internal only: admit the market-data pods to 6041
         // and nothing else. The DSN is a ClusterIP, never a public endpoint.
@@ -2479,6 +2497,57 @@ fn market_data_discovery_rbac(ctx: &MarketDataCtx<'_>) -> Vec<Value> {
 ///
 /// Fails with 422 when a symbol is missing, its shard release differs from the service release,
 /// the NATS URL is missing, or the Aeron channel is malformed/unsafe.
+/// Derive mark-source poll specs for delivery contracts in enabled delivery
+/// ledger cells of the same cell. This removes the need to enumerate every
+/// quarterly contract in `MarketDataService.spec.markSources`; the mark worker
+/// serves `/v1/mark/<contract>` on the rendered `<cell>-mark` Service.
+fn delivery_mark_sources(
+    catalog: &Catalog,
+    service: &MarketDataService,
+    namespace: &str,
+    poll_ms: u64,
+) -> Vec<crate::model::MarketDataMarkSource> {
+    let mut derived = Vec::new();
+    for ledger in catalog.delivery_ledger_services.values() {
+        if ledger.spec.cell != service.spec.cell || ledger.spec.paused || !ledger.spec.workers.mark
+        {
+            continue;
+        }
+        let ledger_namespace = if ledger.namespace.trim().is_empty() {
+            namespace
+        } else {
+            ledger.namespace.trim()
+        };
+        let url = format!(
+            "http://{}-mark.{}.svc.cluster.local:{}",
+            dns_label(&ledger.name),
+            ledger_namespace,
+            DELIVERY_MARK_PORT
+        );
+        for contract in &ledger.spec.contracts {
+            if service
+                .spec
+                .mark_sources
+                .iter()
+                .any(|mark| mark.symbol == contract.symbol)
+                || derived
+                    .iter()
+                    .any(|mark: &crate::model::MarketDataMarkSource| mark.symbol == contract.symbol)
+            {
+                continue;
+            }
+            derived.push(crate::model::MarketDataMarkSource {
+                symbol: contract.symbol.clone(),
+                instrument: contract.contract,
+                url: url.clone(),
+                nats_subject: None,
+                poll_ms,
+            });
+        }
+    }
+    derived
+}
+
 pub fn render_market_data_service(
     catalog: &Catalog,
     name: &str,
@@ -2494,6 +2563,24 @@ pub fn render_market_data_service(
             format!("cell {} is not registered", service.spec.cell),
         )
     })?;
+    let namespace = namespace
+        .map(str::to_string)
+        .filter(|namespace| !namespace.is_empty())
+        .unwrap_or_else(|| {
+            if service.namespace.is_empty() {
+                cell.namespace.clone()
+            } else {
+                service.namespace.clone()
+            }
+        });
+    let poll_ms = service
+        .spec
+        .mark_sources
+        .first()
+        .map_or(1_000, |mark| mark.poll_ms);
+    let delivery_mark_sources = delivery_mark_sources(catalog, service, &namespace, poll_ms);
+    let mut mark_sources = service.spec.mark_sources.clone();
+    mark_sources.extend(delivery_mark_sources.iter().cloned());
     match service.spec.transport.mode {
         MarketDataTransportMode::Multicast => {
             let groups = service.spec.effective_feed_groups();
@@ -2669,8 +2756,12 @@ pub fn render_market_data_service(
     }
     let mut mark_symbols = std::collections::BTreeSet::new();
     let mut mark_poll_ms = None;
-    for mark in &service.spec.mark_sources {
-        if !symbols.iter().any(|entry| entry.symbol.name == mark.symbol) {
+    for mark in &mark_sources {
+        let declared_active = symbols.iter().any(|entry| entry.symbol.name == mark.symbol);
+        // Discovery-only registrations may create the symbol after startup;
+        // its mark source waits for that runtime (same rule as main.rs).
+        let discovered = service.spec.discovery.k8s && catalog.symbols.contains_key(&mark.symbol);
+        if !declared_active && !discovered {
             return Err(market_data_error(
                 "market_data_mark_symbol",
                 name,
@@ -2754,22 +2845,14 @@ pub fn render_market_data_service(
         }
         mark_poll_ms = Some(mark.poll_ms);
     }
-    let namespace = namespace
-        .map(str::to_string)
-        .filter(|namespace| !namespace.is_empty())
-        .unwrap_or_else(|| {
-            if service.namespace.is_empty() {
-                cell.namespace.clone()
-            } else {
-                service.namespace.clone()
-            }
-        });
     let has_active_symbols = !symbols.is_empty();
     let ctx = MarketDataCtx {
         service,
         cell,
         namespace,
         symbols,
+        mark_sources,
+        delivery_mark_sources,
         has_active_symbols,
     };
     let config = market_data_config(&ctx);
@@ -6806,8 +6889,12 @@ struct ResolvedDeliveryContract {
     symbol_id: u32,
     base: String,
     quote: String,
+    quote_decimals: u8,
     engine_addr: String,
     engine_id: u64,
+    engine_release: String,
+    generation: u32,
+    feed: Option<feed::SymbolFeed>,
 }
 
 impl DeliveryLedgerCtx<'_> {
@@ -7761,11 +7848,16 @@ pub fn render_delivery_ledger_service(
             "spec.asset is required",
         ));
     }
-    if service.spec.contracts.is_empty() {
+    let listing_enabled = service
+        .spec
+        .listing
+        .as_ref()
+        .is_some_and(|listing| listing.enabled);
+    if service.spec.contracts.is_empty() && !listing_enabled {
         return Err(market_data_error(
             "delivery_ledger_service_contracts",
             name,
-            "declare at least one contract",
+            "declare at least one contract or enable spec.listing",
         ));
     }
     if service.spec.spot_ledger.trim().is_empty() {
@@ -8120,13 +8212,28 @@ pub fn render_delivery_ledger_service(
                 deployment.spec.placement.http_port
             )
         };
+        let engine_release = deployment
+            .spec
+            .image
+            .clone()
+            .unwrap_or_else(|| shard.spec.image.clone());
+        let feed = feed::symbol_feed(
+            catalog,
+            shard,
+            &contract.symbol,
+            deployment.spec.placement.slot,
+        );
         contracts.push(ResolvedDeliveryContract {
             spec: contract.clone(),
             symbol_id: symbol.spec.symbol_id,
             base: symbol.spec.base.code.clone(),
             quote: symbol.spec.quote.code.clone(),
+            quote_decimals: symbol.spec.quote.decimals,
             engine_addr,
             engine_id: contract.engine_id(),
+            engine_release,
+            generation: symbol.spec.generation,
+            feed,
         });
     }
     let ctx = DeliveryLedgerCtx {
@@ -8159,7 +8266,112 @@ pub fn render_delivery_ledger_service(
     }
     objects.push(delivery_worker_config(&ctx));
     objects.push(delivery_worker_deployment(&ctx));
+    objects.extend(delivery_registrations(&ctx));
     Ok(objects)
+}
+
+fn delivery_contract_phase(status: DeliveryContractStatus) -> &'static str {
+    match status {
+        DeliveryContractStatus::Listed => "listed",
+        DeliveryContractStatus::Trading => "trading",
+        DeliveryContractStatus::CloseOnly => "close_only",
+        DeliveryContractStatus::ExpiryHalt => "expired",
+        DeliveryContractStatus::Settling => "settling",
+        DeliveryContractStatus::Settled => "settled",
+        DeliveryContractStatus::Delisted => "delisted",
+    }
+}
+
+/// One `MarketDataRegistration` per delivery contract. The feed coordinates
+/// use the same shared derivation as the engine publisher; discovery-only
+/// market-data services no longer need explicit delivery feed groups.
+fn delivery_registrations(ctx: &DeliveryLedgerCtx<'_>) -> Vec<Value> {
+    ctx.contracts
+        .iter()
+        .filter_map(|resolved| {
+            let feed = resolved.feed.as_ref()?;
+            let contract = &resolved.spec;
+            let display_symbol =
+                crate::model::delivery_display_symbol(&resolved.base, &resolved.quote, contract.expiry_ts);
+            let registration_id = feed::registration_name(
+                crate::model::LiveProduct::Delivery,
+                &contract.symbol,
+            );
+            let mut labels = delivery_ledger_meta_labels(ctx);
+            labels.insert(
+                "matching.io/product".to_string(),
+                "delivery".to_string(),
+            );
+            labels.insert(
+                "matching.io/delivery-contract".to_string(),
+                contract.contract.to_string(),
+            );
+            let mut feed_spec = json!({
+                "transport": feed.transport_label(),
+                "stream_base": feed.stream_base,
+                "wire_version": ctx.service.spec.release.wire_version.min(u16::from(u8::MAX)) as u8,
+                "snapshot_every_ms": 5000,
+            });
+            if let Some(prefix) = &feed.subject_prefix {
+                feed_spec["subject_prefix"] = json!(prefix);
+            }
+            if let Some(channel) = &feed.channel {
+                feed_spec["channel"] = json!(channel);
+            }
+            Some(json!({
+                "apiVersion": "matching.io/v1",
+                "kind": "MarketDataRegistration",
+                "metadata": {
+                    "name": registration_id,
+                    "namespace": ctx.namespace,
+                    "labels": labels_value(&labels),
+                },
+                "spec": {
+                    "schema": 1,
+                    "kind": "register",
+                    "registration_id": registration_id,
+                    "generation": resolved.generation.max(1),
+                    "cell": ctx.cell.name,
+                    "family": display_symbol,
+                    "product": "delivery",
+                    "symbol": contract.symbol,
+                    "symbol_id": resolved.symbol_id,
+                    "target_id": contract.symbol,
+                    "contract_id": contract.contract,
+                    "market_data_symbol": contract.symbol,
+                    "api_symbol": display_symbol,
+                    "base_asset": resolved.base,
+                    "quote_asset": resolved.quote,
+                    "price_decimals": crate::validate::decimal_places(&contract.price_tick).unwrap_or(0),
+                    "price_tick": contract.price_tick,
+                    "quantity_decimals": crate::validate::decimal_places(&contract.qty_step).unwrap_or(0),
+                    "quantity_step": contract.qty_step,
+                    "quote_decimals": resolved.quote_decimals,
+                    "feed": feed_spec,
+                    "engine": {
+                        "engine_id": resolved.engine_id.to_string(),
+                        "http_addr": resolved.engine_addr,
+                        "release": resolved.engine_release,
+                    },
+                    "contract": {
+                        "underlying": resolved.base,
+                        "phase": delivery_contract_phase(contract.status),
+                        "expiry_ts": contract.expiry_ts,
+                        "last_trade_ts": contract.effective_last_trade_ts(),
+                        "settlement_ts": contract.effective_settlement_ts(),
+                        "cutoff_before_expiry_ms": contract.cutoff_before_expiry_ms,
+                        "settlement_window_ms": contract.settlement_window_ms,
+                        "contract_type": contract.contract_type.as_str(),
+                        "display_alias": contract.display_alias,
+                        "display_symbol": display_symbol,
+                        "multiplier": contract.multiplier,
+                    },
+                    "heartbeat_ms": 1000,
+                    "started_at_ms": 0,
+                },
+            }))
+        })
+        .collect()
 }
 
 // ---------------------------------------------------------------------------

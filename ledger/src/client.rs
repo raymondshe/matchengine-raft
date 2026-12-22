@@ -41,12 +41,14 @@ use crate::types::OrderId;
 use crate::types::OrderView;
 use crate::types::OutboxRecord;
 use crate::types::TargetStatus;
+use crate::wire::BufferPool;
+use crate::wire::Bytes;
 use crate::wire::WireError;
 use crate::wire::decode_command;
 use crate::wire::decode_response;
 use crate::wire::decode_value;
-use crate::wire::encode_command;
-use crate::wire::encode_value;
+use crate::wire::encode_command_pooled;
+use crate::wire::encode_value_pooled;
 
 #[derive(Debug)]
 pub enum ClientError {
@@ -102,7 +104,7 @@ pub struct LedgerClient {
     leader: Arc<RwLock<Option<LeaderClient>>>,
     read_mode: LedgerReadMode,
     last_seq: AtomicU64,
-    encode_buffer: Vec<u8>,
+    buffers: BufferPool,
 }
 
 struct LeaderClient {
@@ -144,7 +146,7 @@ impl LedgerClient {
             leader: Arc::new(RwLock::new(None)),
             read_mode: LedgerReadMode::Leader,
             last_seq: AtomicU64::new(0),
-            encode_buffer: Vec::with_capacity(64),
+            buffers: BufferPool::default(),
         }
     }
 
@@ -185,21 +187,20 @@ impl LedgerClient {
     }
 
     pub async fn submit(&mut self, command: &LedgerCommand) -> Result<LedgerResponse, ClientError> {
-        encode_command(command, &mut self.encode_buffer)?;
-        let payload = self.encode_buffer.clone();
-        self.submit_payload(&payload).await
+        let payload = encode_command_pooled(command, &self.buffers)?;
+        self.submit_payload(payload).await
     }
 
     /// Submits a command through a cloned tonic client. Unlike [`Self::submit`],
     /// this takes `&self`, so one BFF can issue concurrent requests without a
-    /// process-wide mutex. The small command buffer is allocated per call.
+    /// process-wide mutex. The pooled payload is cheap to clone across leader
+    /// retries and recycles its buffer when the RPC finishes.
     pub async fn submit_shared(
         &self,
         command: &LedgerCommand,
     ) -> Result<LedgerResponse, ClientError> {
-        let mut buffer = Vec::with_capacity(64);
-        encode_command(command, &mut buffer)?;
-        self.submit_payload(&buffer).await
+        let payload = encode_command_pooled(command, &self.buffers)?;
+        self.submit_payload(payload).await
     }
 
     /// Submits 1..=128 commands as one `LedgerCommand::Batch` entry. The
@@ -220,9 +221,7 @@ impl LedgerClient {
     ) -> Result<Vec<LedgerResponse>, ClientError> {
         let mut payloads = Vec::with_capacity(commands.len());
         for command in commands {
-            let mut buffer = Vec::with_capacity(64);
-            encode_command(command, &mut buffer)?;
-            payloads.push(buffer);
+            payloads.push(encode_command_pooled(command, &self.buffers)?);
         }
         let expected = payloads.len();
         let response = self
@@ -314,11 +313,11 @@ impl LedgerClient {
     /// Sends one encoded command, following one leader hint when the serving
     /// node is a follower. The cache makes subsequent writes go straight to the
     /// leader; a leader change clears it on the next redirect.
-    async fn submit_payload(&self, payload: &[u8]) -> Result<LedgerResponse, ClientError> {
+    async fn submit_payload(&self, payload: Bytes) -> Result<LedgerResponse, ClientError> {
         if let Some(mut client) = self.cached_leader().await {
             match client
                 .submit(SubmitRequest {
-                    command: payload.to_vec(),
+                    command: payload.clone(),
                 })
                 .await
             {
@@ -341,7 +340,7 @@ impl LedgerClient {
         let mut base = self.inner.clone();
         match base
             .submit(SubmitRequest {
-                command: payload.to_vec(),
+                command: payload.clone(),
             })
             .await
         {
@@ -362,7 +361,7 @@ impl LedgerClient {
                 let mut client = api_client(endpoint.connect_lazy());
                 let response = client
                     .submit(SubmitRequest {
-                        command: payload.to_vec(),
+                        command: payload.clone(),
                     })
                     .await?;
                 let decoded =
@@ -616,9 +615,7 @@ impl LedgerClient {
     ) -> Result<Vec<Option<OrderView>>, ClientError> {
         let mut encoded = Vec::with_capacity(order_ids.len());
         for order_id in order_ids {
-            let mut buffer = Vec::with_capacity(16);
-            encode_value(order_id, &mut buffer)?;
-            encoded.push(buffer);
+            encoded.push(encode_value_pooled(order_id, &self.buffers)?);
         }
         let request = OrdersByIdRequest {
             order_ids: encoded,
@@ -643,10 +640,8 @@ impl LedgerClient {
         min_seq: u64,
         leader_only: bool,
     ) -> Result<Option<OrderView>, ClientError> {
-        let mut buffer = Vec::with_capacity(16);
-        encode_value(&order_id, &mut buffer)?;
         let request = OrderRequest {
-            order_id: buffer,
+            order_id: encode_value_pooled(&order_id, &self.buffers)?,
             min_seq,
             leader_only,
         };

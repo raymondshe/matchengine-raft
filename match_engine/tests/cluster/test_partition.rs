@@ -41,6 +41,15 @@ const ADDR2: TestAddr = TestAddr::new(21715);
 const ADDR3: TestAddr = TestAddr::new(21716);
 const ADDR4: TestAddr = TestAddr::new(21717);
 
+/// Separate ports for the live partition case so the two E02 tests can run
+/// concurrently under `--test-threads=4`.
+const PARTITION_ADDRS: [TestAddr; 4] = [
+    TestAddr::new(21956),
+    TestAddr::new(21957),
+    TestAddr::new(21958),
+    TestAddr::new(21959),
+];
+
 fn test_config() -> Config {
     let mut config = default_raft_config();
     config.heartbeat_interval = 200;
@@ -170,6 +179,57 @@ fn data_index(metrics: &Value, field: &str) -> u64 {
     metrics["Ok"]["data_metrics"][field]["index"]
         .as_u64()
         .unwrap_or(0)
+}
+
+/// Like [`wait_for_stable_leader`], but requires the agreed leader to be a
+/// different node from the isolated one.
+async fn wait_for_stable_leader_not(
+    clients: &[MatchEngineClient<C>],
+    excluded: u64,
+    deadline: Instant,
+) -> anyhow::Result<u64> {
+    let mut previous = None;
+    loop {
+        let mut leaders = Vec::new();
+        for client in clients {
+            if let Ok(metrics) = client.metrics().await {
+                leaders.push(metrics.current_leader);
+            }
+        }
+        let agreed = leaders.len() == clients.len()
+            && leaders.iter().all(|leader| *leader == leaders[0])
+            && leaders[0].is_some_and(|id| id != excluded);
+        let leader = leaders[0].unwrap_or(0);
+        if agreed && previous == Some(leader) {
+            return Ok(leader);
+        }
+        previous = agreed.then_some(leader);
+        anyhow::ensure!(
+            Instant::now() <= deadline,
+            "no stable leader other than {excluded}: {leaders:?}"
+        );
+        C::sleep(Duration::from_millis(500)).await;
+    }
+}
+
+async fn init_voters(http: &reqwest::Client, addrs: &[TestAddr]) -> anyhow::Result<()> {
+    let membership: Vec<(u64, String)> = addrs
+        .iter()
+        .enumerate()
+        .map(|(index, addr)| (index as u64 + 1, addr.to_string()))
+        .collect();
+    let response = http
+        .post(format!("{}/init", addrs[0].http_url()))
+        .json(&membership)
+        .send()
+        .await?;
+    let status = response.status();
+    let body = response.text().await.unwrap_or_default();
+    anyhow::ensure!(
+        status.is_success(),
+        "four-voter /init failed: {status} {body}"
+    );
+    Ok(())
 }
 
 #[test]
@@ -367,6 +427,275 @@ fn restarted_former_leader_with_stale_log_cannot_disrupt_quorum() {
                 assert_eq!(tape, event_tape(client).await);
             }
 
+            Ok::<(), anyhow::Error>(())
+        })
+        .catch_unwind()
+        .await;
+
+        for node in nodes.into_iter().flatten() {
+            if let Err(error) = node.shutdown().await {
+                eprintln!("node shutdown failed: {error}");
+            }
+        }
+        match result {
+            Ok(Ok(())) => {}
+            Ok(Err(error)) => panic!("test failed: {error:?}"),
+            Err(panic) => std::panic::resume_unwind(panic),
+        }
+    });
+}
+
+/// RAFT-E02 live-partition fidelity (debug-only hook): isolate the running
+/// leader from the other three voters without stopping its process. The
+/// majority elects a new leader, commits more orders, and the isolated leader
+/// neither advances its applied state nor acknowledges a local write. Healing
+/// the transport rejoins it under the majority's term without a term bump
+/// (PreVote), and its uncommitted tail is replaced by the quorum history.
+#[cfg(debug_assertions)]
+#[test]
+fn live_partitioned_leader_heals_without_a_term_bump_and_loses_uncommitted_write() {
+    C::run(async {
+        let temp = TempDir::new("partition-live");
+        let storage = StorageConfig::new(temp.path())
+            .with_instance_prefix("partition-live")
+            .with_wal_fsync(None)
+            .with_snapshot_interval(Duration::ZERO);
+        let mut nodes: Vec<Option<MatchEngineNode>> = Vec::new();
+        for (index, addr) in PARTITION_ADDRS.iter().enumerate() {
+            nodes.push(Some(
+                start_node((index + 1) as u64, *addr, &storage)
+                    .await
+                    .unwrap(),
+            ));
+        }
+        let clients: Vec<MatchEngineClient<C>> = PARTITION_ADDRS
+            .iter()
+            .enumerate()
+            .map(|(index, addr)| client((index + 1) as u64, *addr))
+            .collect();
+        let members: Vec<(u64, String)> = PARTITION_ADDRS
+            .iter()
+            .enumerate()
+            .map(|(index, addr)| ((index + 1) as u64, addr.to_string()))
+            .collect();
+
+        let result = std::panic::AssertUnwindSafe(async {
+            let http = reqwest::Client::builder().no_proxy().build()?;
+            init_voters(&http, &PARTITION_ADDRS).await?;
+            let deadline = Instant::now() + crate::common::wait_secs(20);
+            let initial_leader = wait_for_stable_leader(&clients, 1..=4, deadline).await?;
+
+            let member_client = MatchEngineClient::<C>::with_members(
+                members.clone(),
+                ClientConfig {
+                    timeout: Duration::from_millis(1_500),
+                    max_retries: 2,
+                    max_forward_retries: 6,
+                    ..Default::default()
+                },
+            );
+            for i in 0..20u64 {
+                member_client
+                    .write(&MatchEngineRequest::place(Order::new(
+                        OrderSide::Buy,
+                        100.0 - i as f64 * 0.1,
+                        1.0,
+                        0,
+                    )))
+                    .await??;
+            }
+            let deadline = Instant::now() + crate::common::wait_secs(15);
+            for client in &clients {
+                wait_for_sequence(client, "20", deadline).await?;
+            }
+
+            let deadline = Instant::now() + crate::common::wait_secs(20);
+            let leader = wait_for_stable_leader(&clients, 1..=4, deadline).await?;
+            assert_eq!(initial_leader, leader, "leader changed before the partition");
+            let old_term = clients[(leader - 1) as usize].metrics().await?.current_term;
+            let old_leader_client = &clients[(leader - 1) as usize];
+            let baseline_orders = orders_json(old_leader_client).await;
+
+            println!("E02: partitioning live leader {leader} at term {old_term}");
+            let partitioned = nodes[(leader - 1) as usize].as_ref().unwrap();
+            partitioned.partition_raft();
+            assert!(partitioned.is_raft_partitioned());
+
+            let majority: Vec<MatchEngineClient<C>> = PARTITION_ADDRS
+                .iter()
+                .enumerate()
+                .filter(|(index, _)| (*index + 1) as u64 != leader)
+                .map(|(index, addr)| client((index + 1) as u64, *addr))
+                .collect();
+            let deadline = Instant::now() + crate::common::wait_secs(20);
+            let new_leader = wait_for_stable_leader_not(&majority, leader, deadline).await?;
+            let new_term = clients[(new_leader - 1) as usize].metrics().await?.current_term;
+            assert!(
+                new_term > old_term,
+                "majority did not elect a higher-term leader: old {old_term}, new {new_term}"
+            );
+            println!("E02: majority elected leader {new_leader} at term {new_term}");
+
+            let majority_members: Vec<(u64, String)> = PARTITION_ADDRS
+                .iter()
+                .enumerate()
+                .filter(|(index, _)| (*index + 1) as u64 != leader)
+                .map(|(index, addr)| ((index + 1) as u64, addr.to_string()))
+                .collect();
+            let majority_client = MatchEngineClient::<C>::with_members(
+                majority_members,
+                ClientConfig {
+                    timeout: Duration::from_millis(1_500),
+                    max_retries: 2,
+                    max_forward_retries: 6,
+                    ..Default::default()
+                },
+            );
+            for i in 0..10u64 {
+                majority_client
+                    .write(&MatchEngineRequest::place(Order::new(
+                        OrderSide::Buy,
+                        90.0 - i as f64 * 0.1,
+                        1.0,
+                        0,
+                    )))
+                    .await??;
+            }
+            let deadline = Instant::now() + crate::common::wait_secs(15);
+            for client in &majority {
+                wait_for_sequence(client, "30", deadline).await?;
+            }
+
+            // The isolated old leader kept serving local reads but cannot
+            // commit the majority's new entries.
+            let old_sequence = old_leader_client
+                .read(&"orderbook_sequence".to_string())
+                .await?;
+            assert_eq!(
+                "20", old_sequence,
+                "isolated old leader applied entries without a quorum"
+            );
+            assert_eq!(
+                baseline_orders,
+                orders_json(old_leader_client).await,
+                "isolated old leader's local book changed without a quorum"
+            );
+
+            // A write sent directly to the isolated leader must not be acked.
+            let isolated = MatchEngineClient::<C>::with_config(
+                leader,
+                PARTITION_ADDRS[(leader - 1) as usize].to_string(),
+                ClientConfig {
+                    timeout: Duration::from_millis(500),
+                    max_retries: 0,
+                    max_forward_retries: 0,
+                    ..Default::default()
+                },
+            );
+            let rejected = tokio::time::timeout(
+                crate::common::wait_secs(5),
+                isolated.write(&MatchEngineRequest::place(Order::new(
+                    OrderSide::Buy,
+                    42.0,
+                    1.0,
+                    0,
+                ))),
+            )
+            .await;
+            match rejected {
+                Ok(Ok(Ok(response))) => {
+                    panic!("isolated old leader acknowledged a write: {response:?}")
+                }
+                Ok(Ok(Err(error))) => println!("E02: isolated old leader rejected write: {error}"),
+                Ok(Err(error)) => println!("E02: isolated old leader transport error: {error}"),
+                Err(_) => println!("E02: isolated old leader write timed out as expected"),
+            }
+            C::sleep(Duration::from_millis(300)).await;
+            assert_eq!(
+                "20",
+                old_leader_client
+                    .read(&"orderbook_sequence".to_string())
+                    .await?,
+                "uncommitted write advanced the isolated leader's applied state"
+            );
+            assert_eq!(
+                baseline_orders,
+                orders_json(old_leader_client).await,
+                "uncommitted write changed the isolated leader's local book"
+            );
+
+            // Stabilize the healthy leader before healing and pin its term.
+            let deadline = Instant::now() + crate::common::wait_secs(20);
+            let healthy = wait_for_stable_leader(&majority, 1..=4, deadline).await?;
+            assert_ne!(leader, healthy);
+            let term_before_heal = clients[(healthy - 1) as usize]
+                .metrics()
+                .await?
+                .current_term;
+            nodes[(leader - 1) as usize].as_ref().unwrap().heal_raft();
+            assert!(
+                !nodes[(leader - 1) as usize]
+                    .as_ref()
+                    .unwrap()
+                    .is_raft_partitioned()
+            );
+
+            let deadline = Instant::now() + crate::common::wait_secs(20);
+            let agreed = wait_for_stable_leader(&clients, 1..=4, deadline).await?;
+            assert_eq!(
+                healthy, agreed,
+                "healed node deposed the healthy majority leader"
+            );
+            // Give the healed node time to campaign if PreVote were broken.
+            C::sleep(Duration::from_secs(2)).await;
+            let term_after_heal = clients[(healthy - 1) as usize]
+                .metrics()
+                .await?
+                .current_term;
+            assert_eq!(
+                term_before_heal, term_after_heal,
+                "healed node bumped the term (PreVote proof failed)"
+            );
+
+            let deadline = Instant::now() + crate::common::wait_secs(20);
+            for client in &clients {
+                wait_for_sequence(client, "30", deadline).await?;
+            }
+            let tape = event_tape(&clients[(healthy - 1) as usize]).await;
+            assert_eq!(30, tape.len(), "healed history lost or duplicated events");
+            let orders = orders_json(&clients[(healthy - 1) as usize]).await;
+            for client in &clients {
+                assert_eq!(tape, event_tape(client).await, "event tapes diverged");
+                assert_eq!(orders, orders_json(client).await, "order books diverged");
+            }
+            let healed_metrics = clients[(leader - 1) as usize].metrics().await?;
+            assert_eq!(
+                Some(healthy),
+                healed_metrics.current_leader,
+                "healed node did not follow the majority leader"
+            );
+            // A normal post-heal write commits once on all four nodes.
+            let response = member_client
+                .write(&MatchEngineRequest::place(Order::new(
+                    OrderSide::Buy,
+                    67.0,
+                    1.0,
+                    0,
+                )))
+                .await??;
+            assert_eq!(Some(30), response.data.sequence);
+            let deadline = Instant::now() + crate::common::wait_secs(15);
+            for client in &clients {
+                wait_for_sequence(client, "31", deadline).await?;
+            }
+            let tape = event_tape(&clients[(healthy - 1) as usize]).await;
+            assert_eq!(31, tape.len());
+            for client in &clients {
+                assert_eq!(tape, event_tape(client).await, "post-heal tapes diverged");
+            }
+            println!(
+                "E02: live partition healed on leader {healthy}, term {term_after_heal} stable, sequence 31 identical on all four"
+            );
             Ok::<(), anyhow::Error>(())
         })
         .catch_unwind()

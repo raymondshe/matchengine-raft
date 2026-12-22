@@ -2766,6 +2766,10 @@ pub struct DeliveryLedgerServiceSpec {
     /// Delivery contracts served by this cell.
     #[serde(default)]
     pub contracts: Vec<DeliveryContractSpec>,
+    /// Optional quarterly listing/rollover planner policy. Static `contracts`
+    /// remain supported when absent or disabled.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub listing: Option<DeliveryListingSpec>,
     /// User-ID ranges owned by this shard. Empty keeps single-shard behavior.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub user_ranges: Vec<UserRangeSpec>,
@@ -2828,6 +2832,15 @@ pub enum DeliveryContractType {
     CurrentQuarter,
     #[serde(alias = "NextQuarter", alias = "next_quarter", alias = "nextquarter")]
     NextQuarter,
+}
+
+impl DeliveryContractType {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::CurrentQuarter => "currentQuarter",
+            Self::NextQuarter => "nextQuarter",
+        }
+    }
 }
 
 /// Contract lifecycle status. Accepts PascalCase, lowercase and snake_case
@@ -2934,6 +2947,235 @@ impl Default for DeliveryMarkConfig {
             mock_index: None,
         }
     }
+}
+
+/// Quarterly listing/rollover policy on `DeliveryLedgerService.spec.listing`.
+///
+/// The operator computes the current and next quarter's last-Friday expiry
+/// dates in UTC, deterministic contract/symbol ids and slugs, and materializes
+/// the `TradingSymbol`/`SymbolDeployment`/`SymbolRoute` objects plus the
+/// ledger's `contracts` union. Existing static `contracts` remain supported
+/// when this block is absent or `enabled: false`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DeliveryListingSpec {
+    #[serde(default)]
+    pub enabled: bool,
+    /// Plan and report only; the operator materializer does not write.
+    #[serde(default)]
+    pub dry_run: bool,
+    /// Month numbers whose last Friday is a quarterly expiry.
+    #[serde(default = "default_delivery_quarter_months")]
+    pub quarter_months: Vec<u32>,
+    /// Supported expiry weekday (only `friday` is implemented).
+    #[serde(default = "default_delivery_expiry_weekday")]
+    pub expiry_weekday: String,
+    /// UTC expiry/close time in `HH:MM` (for example `08:00`).
+    #[serde(default = "default_delivery_expiry_time_utc")]
+    pub expiry_time_utc: String,
+    /// Delay after settlement before rollover promotes next quarter and lists
+    /// a new next quarter.
+    #[serde(default = "default_delivery_listing_delay_ms")]
+    pub listing_delay_after_settlement_ms: u64,
+    #[serde(default)]
+    pub placement: DeliveryListingPlacement,
+    #[serde(default)]
+    pub contract: DeliveryListingContract,
+}
+
+impl Default for DeliveryListingSpec {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            dry_run: false,
+            quarter_months: default_delivery_quarter_months(),
+            expiry_weekday: default_delivery_expiry_weekday(),
+            expiry_time_utc: default_delivery_expiry_time_utc(),
+            listing_delay_after_settlement_ms: default_delivery_listing_delay_ms(),
+            placement: DeliveryListingPlacement::default(),
+            contract: DeliveryListingContract::default(),
+        }
+    }
+}
+
+fn default_delivery_quarter_months() -> Vec<u32> {
+    vec![3, 6, 9, 12]
+}
+
+fn default_delivery_expiry_weekday() -> String {
+    "friday".to_string()
+}
+
+fn default_delivery_expiry_time_utc() -> String {
+    "08:00".to_string()
+}
+
+fn default_delivery_listing_delay_ms() -> u64 {
+    3_600_000
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DeliveryListingPlacement {
+    /// Packed supervisor shard that hosts current + next quarter engines.
+    #[serde(default)]
+    pub shard: String,
+    /// First contract/target id at `epoch_year` Q1; ids increase by quarter so
+    /// retired ids/slugs are never reused.
+    #[serde(default = "default_delivery_listing_first_contract_id")]
+    pub first_contract_id: u32,
+    /// First TradingSymbol id at `epoch_year` Q1; ids increase by quarter.
+    #[serde(default = "default_delivery_listing_first_symbol_id")]
+    pub first_symbol_id: u32,
+    /// Quarter-id epoch year; `contractId = firstContractId + quarterOffset`.
+    #[serde(default = "default_delivery_listing_epoch_year")]
+    pub epoch_year: u32,
+}
+
+impl Default for DeliveryListingPlacement {
+    fn default() -> Self {
+        Self {
+            shard: String::new(),
+            first_contract_id: default_delivery_listing_first_contract_id(),
+            first_symbol_id: default_delivery_listing_first_symbol_id(),
+            epoch_year: default_delivery_listing_epoch_year(),
+        }
+    }
+}
+
+fn default_delivery_listing_first_contract_id() -> u32 {
+    1
+}
+
+fn default_delivery_listing_first_symbol_id() -> u32 {
+    101
+}
+
+fn default_delivery_listing_epoch_year() -> u32 {
+    2026
+}
+
+/// Contract template cloned into each planned quarterly `DeliveryContractSpec`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DeliveryListingContract {
+    #[serde(default = "default_delivery_multiplier")]
+    pub multiplier: String,
+    #[serde(default = "default_delivery_price_tick")]
+    pub price_tick: String,
+    #[serde(default = "default_one")]
+    pub qty_step: String,
+    #[serde(default = "default_one")]
+    pub min_order: String,
+    #[serde(default = "default_delivery_max_order")]
+    pub max_order: String,
+    #[serde(default = "default_perp_max_position")]
+    pub max_position: String,
+    #[serde(default = "default_delivery_max_leverage")]
+    pub max_leverage: u32,
+    #[serde(default = "default_delivery_maker_fee")]
+    pub maker_fee: String,
+    #[serde(default = "default_delivery_taker_fee")]
+    pub taker_fee: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub settlement_fee: Option<String>,
+    #[serde(default = "default_delivery_liquidation_fee")]
+    pub liquidation_fee: String,
+    #[serde(default = "default_delivery_maintenance_margin")]
+    pub maintenance_margin: String,
+    #[serde(default = "default_zero_decimal")]
+    pub maintenance_amount: String,
+    #[serde(default)]
+    pub margin_tiers: Vec<DeliveryMarginTierSpec>,
+    #[serde(default = "default_perp_price_band_bps")]
+    pub price_band_bps: u32,
+    #[serde(default = "default_perp_insurance_pool")]
+    pub insurance_pool: u32,
+    #[serde(default = "default_delivery_cutoff_before_expiry_ms")]
+    pub cutoff_before_expiry_ms: u64,
+    #[serde(default = "default_delivery_settlement_window_ms")]
+    pub settlement_window_ms: u64,
+    #[serde(default = "default_delivery_min_settlement_samples")]
+    pub min_settlement_samples: u32,
+    #[serde(default = "default_delivery_settlement_delay_ms")]
+    pub settlement_delay_ms: u64,
+    #[serde(default)]
+    pub settlement_sources: Vec<String>,
+    #[serde(default)]
+    pub delist_after_ms: u64,
+    #[serde(default = "default_perp_max_mark_age_ms")]
+    pub max_mark_age_ms: u64,
+    #[serde(default = "default_perp_max_mark_deviation_bps")]
+    pub max_mark_deviation_bps: u32,
+    #[serde(default)]
+    pub mark: DeliveryMarkConfig,
+    #[serde(default = "default_delivery_base_decimals")]
+    pub base_decimals: u8,
+    #[serde(default = "default_delivery_quote_decimals")]
+    pub quote_decimals: u8,
+    #[serde(default = "default_delivery_listing_fee_asset_policy")]
+    pub fee_asset_policy: FeeAssetPolicy,
+    #[serde(default = "default_delivery_listing_stp")]
+    pub stp: StpMode,
+}
+
+impl Default for DeliveryListingContract {
+    fn default() -> Self {
+        Self {
+            multiplier: default_delivery_multiplier(),
+            price_tick: default_delivery_price_tick(),
+            qty_step: default_one(),
+            min_order: default_one(),
+            max_order: default_delivery_max_order(),
+            max_position: default_perp_max_position(),
+            max_leverage: default_delivery_max_leverage(),
+            maker_fee: default_delivery_maker_fee(),
+            taker_fee: default_delivery_taker_fee(),
+            settlement_fee: None,
+            liquidation_fee: default_delivery_liquidation_fee(),
+            maintenance_margin: default_delivery_maintenance_margin(),
+            maintenance_amount: default_zero_decimal(),
+            margin_tiers: Vec::new(),
+            price_band_bps: default_perp_price_band_bps(),
+            insurance_pool: default_perp_insurance_pool(),
+            cutoff_before_expiry_ms: default_delivery_cutoff_before_expiry_ms(),
+            settlement_window_ms: default_delivery_settlement_window_ms(),
+            min_settlement_samples: default_delivery_min_settlement_samples(),
+            settlement_delay_ms: default_delivery_settlement_delay_ms(),
+            settlement_sources: Vec::new(),
+            delist_after_ms: 0,
+            max_mark_age_ms: default_perp_max_mark_age_ms(),
+            max_mark_deviation_bps: default_perp_max_mark_deviation_bps(),
+            mark: DeliveryMarkConfig {
+                live: false,
+                mock_index: Some("60000".to_string()),
+            },
+            base_decimals: default_delivery_base_decimals(),
+            quote_decimals: default_delivery_quote_decimals(),
+            fee_asset_policy: default_delivery_listing_fee_asset_policy(),
+            stp: default_delivery_listing_stp(),
+        }
+    }
+}
+
+fn default_delivery_settlement_delay_ms() -> u64 {
+    5_000
+}
+
+fn default_delivery_base_decimals() -> u8 {
+    8
+}
+
+fn default_delivery_quote_decimals() -> u8 {
+    2
+}
+
+fn default_delivery_listing_fee_asset_policy() -> FeeAssetPolicy {
+    FeeAssetPolicy::Quote
+}
+
+fn default_delivery_listing_stp() -> StpMode {
+    StpMode::CancelResting
 }
 
 /// One inverse delivery contract served by a `DeliveryLedgerService`.
@@ -4848,6 +5090,7 @@ pub enum LiveProduct {
     Spot,
     Perp,
     Option,
+    Delivery,
 }
 
 impl LiveProduct {
@@ -4856,6 +5099,7 @@ impl LiveProduct {
             Self::Spot => "spot",
             Self::Perp => "perp",
             Self::Option => "option",
+            Self::Delivery => "delivery",
         }
     }
 }
@@ -4989,12 +5233,27 @@ pub struct LiveContractTerms {
     pub exercise_style: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub settlement_style: Option<String>,
+    /// Delivery contract type (`currentQuarter`/`nextQuarter`), additive.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub contract_type: Option<String>,
+    /// Delivery display alias (for example `BTCUSD_QUARTER`), additive.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub display_alias: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub expiry_ts: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_trade_ts: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub settlement_ts: Option<u64>,
+    /// Delivery close-only cutoff before expiry, additive.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cutoff_before_expiry_ms: Option<u64>,
+    /// Delivery rolling settlement window length, additive.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub settlement_window_ms: Option<u64>,
+    /// Delivery settlement fee rate (base coin), additive.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub settlement_fee: Option<String>,
     #[serde(default)]
     pub fee: LiveContractFee,
     #[serde(default, skip_serializing_if = "Option::is_none")]

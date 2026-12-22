@@ -132,6 +132,10 @@ async fn main() {
         "fixture: users={users} accounts={} holds={} snapshot_bytes={snapshot_bytes} setup={setup_elapsed:?}",
         stats.account_rows, stats.holds
     );
+    println!(
+        "runtime: raft_core_workers={} (0=shared runtime)",
+        matchengine_ledger_kit::runtime::core_workers().unwrap_or(0)
+    );
 
     let start = Instant::now();
     let log = LedgerLogStore::open_with_segment_size_and_fsync(dir.join("log"), 1 << 20, None)
@@ -145,7 +149,7 @@ async fn main() {
         snapshot_policy: openraft::SnapshotPolicy::Never,
         ..Default::default()
     };
-    let raft = openraft::Raft::new(
+    let (raft, raft_runtime) = matchengine_ledger_kit::runtime::build_raft(
         1,
         Arc::new(config.validate().unwrap()),
         NoopNetworkFactory,
@@ -237,5 +241,8 @@ async fn main() {
     drop(client);
     api.shutdown().await;
     let _ = raft.shutdown().await;
+    if let Some(runtime) = raft_runtime {
+        runtime.shutdown().await;
+    }
     let _ = std::fs::remove_dir_all(&dir);
 }

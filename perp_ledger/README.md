@@ -19,10 +19,12 @@ latency SLO. The operations path serves `/health`, `/ready`, `/metrics` and a re
 with HTTP probes, scrape annotations, a console Service/Ingress and SIGTERM drain for every perp
 binary. Router/ingestor scale is complete, including the per-cell read admission budget
 (`--max-inflight-reads`, `--max-inflight-read-units`, `--read-units-per-sec`) and bounded read
-pages; the next work is user-range routing and D19 portfolio-margin exploration. The #43 ledger
-scale/storage design is
-shared with the spot ledger (same store/cell/migration contract; separate Raft group, wire/snapshot
-version and release train) and its implementation is deferred:
+pages; the next work is user-range routing and D19 portfolio-margin exploration. The signed-off V1
+product contract is [`docs/perp/PERPETUAL_V1_CONTRACT.md`](../docs/perp/PERPETUAL_V1_CONTRACT.md)
+(`perp-v1.0`, decisions D1–D21 and API scope) with the published
+[`docs/perp/PERPETUAL_CAPACITY_BUDGET.md`](../docs/perp/PERPETUAL_CAPACITY_BUDGET.md). The #43
+ledger scale/storage design is shared with the spot ledger (same store/cell/migration contract;
+separate Raft group, wire/snapshot version and release train) and its implementation is deferred:
 [`docs/LEDGER_SCALE_DESIGN.md`](../docs/LEDGER_SCALE_DESIGN.md). The options service runs on the
 same platform with its own ledger (see the
 [options survey](../docs/options/OPTIONS_SYSTEM_SURVEY.md)); perp work continues alongside.
@@ -652,6 +654,11 @@ cargo bench --bench positions
 PERP_SLO_CHECK=1 cargo bench --bench positions -- --check
 ```
 
+The gRPC API uses zero-copy `Bytes` protobuf envelopes and a bounded pooled postcard buffer path
+through `matchengine-ledger-kit` (wire v8/snapshot v9 unchanged); `RAFT_CORE_WORKERS` optionally
+runs OpenRaft on a dedicated runtime (unset/`0` keeps the shared runtime). The #41c measurements
+are in [`docs/PERFORMANCE.md`](../docs/PERFORMANCE.md#ledger-zero-copy-codec-buffer-pool-and-dedicated-runtime-41c-2026-12-22).
+
 The end-to-end tests cover two paths: the gRPC state-machine path (configure,
 credit, place/bind, apply a fill, read both positions and the risk/funding
 surface, chunked funding, snapshot/restart) and the full
@@ -696,7 +703,10 @@ indexes keep those reads O(rows), not O(cell).
 
 The options V1 surface is complete
 ([design](../docs/options/OPTIONS_SYSTEM_DESIGN.md)); the perp-specific work below continues
-alongside it.
+alongside it. The `#46a` design gate is signed off in
+[`perp-v1.0`](../docs/perp/PERPETUAL_V1_CONTRACT.md) with the published
+[capacity budget](../docs/perp/PERPETUAL_CAPACITY_BUDGET.md); D19, D15 and the deferred `#43e`
+user-range migration remain out of V1.
 
 1. **#46g product depth** — the P2 residual is complete: per-cell read admission/weighted read
    budgets, bounded/indexed read pages, `perp_read_budget_*` metrics and the `PerpLedgerService`

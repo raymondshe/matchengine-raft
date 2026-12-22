@@ -149,6 +149,7 @@ fn issue_field(code: &str) -> Option<String> {
         | "delivery_ledger_service_contract"
         | "delivery_ledger_service_symbol"
         | "delivery_ledger_service_symbol_id" => "spec.contracts",
+        "delivery_ledger_service_listing" => "spec.listing",
         "delivery_ledger_service_shard" => "spec.contracts",
         "delivery_ledger_service_workers" => "spec.workers",
         "delivery_ledger_service_snapshot_cap" => "spec.maxSnapshotBytes",
@@ -1648,12 +1649,64 @@ fn validate_delivery_ledger_services(catalog: &Catalog, report: &mut Report) {
                 "worker interval/max-position/max-decision bounds are invalid",
             );
         }
-        if service.spec.contracts.is_empty() {
+        let listing_enabled = service
+            .spec
+            .listing
+            .as_ref()
+            .is_some_and(|listing| listing.enabled);
+        if service.spec.contracts.is_empty() && !listing_enabled {
             report.error(
                 "delivery_ledger_service_contracts",
                 object,
-                "declare at least one delivery contract",
+                "declare at least one delivery contract or enable spec.listing",
             );
+        }
+        if let Some(listing) = service.spec.listing.as_ref().filter(|_| listing_enabled) {
+            if let Err(message) = crate::delivery_plan::validate_listing(listing) {
+                report.error("delivery_ledger_service_listing", object, message);
+            }
+            let shard_name = listing.placement.shard.trim();
+            match catalog.shards.get(shard_name) {
+                Some(shard) => {
+                    if shard.spec.cell != service.spec.cell {
+                        report.error(
+                            "delivery_ledger_service_listing",
+                            object,
+                            format!(
+                                "listing placement shard {shard_name} is in cell {}; the delivery ledger is in {}",
+                                shard.spec.cell, service.spec.cell
+                            ),
+                        );
+                    }
+                    if ns(catalog, &shard.namespace, &shard.spec.cell)
+                        != ns(catalog, &service.namespace, &service.spec.cell)
+                    {
+                        report.error(
+                            "delivery_ledger_service_listing",
+                            object,
+                            format!(
+                                "listing placement shard {shard_name} must share the delivery ledger namespace"
+                            ),
+                        );
+                    }
+                    if shard.spec.packing.mode != crate::model::PackingMode::Supervisor
+                        || shard.spec.packing.max_processes_per_pod < 2
+                    {
+                        report.error(
+                            "delivery_ledger_service_listing",
+                            object,
+                            format!(
+                                "listing placement shard {shard_name} must be a packed supervisor shard with maxProcessesPerPod >= 2"
+                            ),
+                        );
+                    }
+                }
+                None => report.error(
+                    "delivery_ledger_service_listing",
+                    object,
+                    format!("listing placement shard {shard_name} is not in the catalog"),
+                ),
+            }
         }
         let mut targets = BTreeSet::new();
         let mut contract_ids = BTreeSet::new();
@@ -4342,6 +4395,111 @@ mod tests {
                     .page_limit = 0;
             },
             "delivery_ledger_service_workers",
+        );
+    }
+
+    #[test]
+    fn delivery_listing_allows_empty_contracts_and_validates_placement() {
+        let mut catalog = delivery_service_catalog();
+        let shard: crate::model::SymbolShard = serde_json::from_value(serde_json::json!({
+            "name": "quick-delivery",
+            "namespace": "match-eu-1",
+            "spec": {
+                "cell": "eu-1",
+                "environment": "lab",
+                "class": "Packed",
+                "image": "matchengine-raft:test",
+                "packing": { "mode": "supervisor", "maxProcessesPerPod": 4 },
+                "network": { "httpBasePort": 21301 }
+            }
+        }))
+        .unwrap();
+        catalog.shards.insert(shard.name.clone(), shard);
+        let service = catalog
+            .delivery_ledger_services
+            .get_mut("delivery-btc")
+            .unwrap();
+        service.spec.contracts.clear();
+        service.spec.listing = Some(
+            serde_json::from_value(serde_json::json!({
+                "enabled": true,
+                "dryRun": false,
+                "placement": {
+                    "shard": "quick-delivery",
+                    "firstContractId": 1,
+                    "firstSymbolId": 101,
+                    "epochYear": 2026
+                },
+                "contract": { "mark": { "live": true, "mockIndex": "60000" } }
+            }))
+            .unwrap(),
+        );
+        let report = validate_catalog(&catalog);
+        assert!(
+            !report
+                .errors
+                .iter()
+                .any(|issue| issue.object == "delivery-btc"),
+            "{}",
+            report.to_text()
+        );
+
+        let mut bad = catalog.clone();
+        bad.delivery_ledger_services
+            .get_mut("delivery-btc")
+            .unwrap()
+            .spec
+            .listing
+            .as_mut()
+            .unwrap()
+            .placement
+            .shard = "missing".to_string();
+        let report = validate_catalog(&bad);
+        assert!(
+            report
+                .errors
+                .iter()
+                .any(|issue| issue.object == "delivery-btc"
+                    && issue.code == "delivery_ledger_service_listing"),
+            "{}",
+            report.to_text()
+        );
+
+        let mut bad = catalog.clone();
+        bad.delivery_ledger_services
+            .get_mut("delivery-btc")
+            .unwrap()
+            .spec
+            .listing
+            .as_mut()
+            .unwrap()
+            .expiry_weekday = "monday".to_string();
+        let report = validate_catalog(&bad);
+        assert!(
+            report
+                .errors
+                .iter()
+                .any(|issue| issue.object == "delivery-btc"
+                    && issue.code == "delivery_ledger_service_listing"),
+            "{}",
+            report.to_text()
+        );
+
+        let mut bad = catalog.clone();
+        bad.delivery_ledger_services
+            .get_mut("delivery-btc")
+            .unwrap()
+            .spec
+            .listing = None;
+        let report = validate_catalog(&bad);
+        assert!(
+            report
+                .errors
+                .iter()
+                .any(|issue| issue.object == "delivery-btc"
+                    && issue.code == "delivery_ledger_service_contracts"),
+            "{}",
+            report.to_text()
         );
     }
 }

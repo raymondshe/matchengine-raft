@@ -213,7 +213,9 @@ impl LedgerApi for Leader {
             &mut payload,
         )
         .unwrap();
-        Ok(Response::new(SubmitResponse { response: payload }))
+        Ok(Response::new(SubmitResponse {
+            response: payload.into(),
+        }))
     }
 
     async fn submit_batch(
@@ -234,7 +236,7 @@ impl LedgerApi for Leader {
                 &mut payload,
             )
             .unwrap();
-            responses.push(payload);
+            responses.push(payload.into());
         }
         Ok(Response::new(SubmitBatchResponse { responses, seq: 7 }))
     }
@@ -254,7 +256,9 @@ impl LedgerApi for Leader {
             &mut payload,
         )
         .unwrap();
-        Ok(Response::new(AccountResponse { payload }))
+        Ok(Response::new(AccountResponse {
+            payload: payload.into(),
+        }))
     }
 
     async fn get_state_digest(
@@ -271,7 +275,9 @@ impl LedgerApi for Leader {
             &mut payload,
         )
         .unwrap();
-        Ok(Response::new(StateDigestResponse { payload }))
+        Ok(Response::new(StateDigestResponse {
+            payload: payload.into(),
+        }))
     }
 
     async fn get_order(
@@ -285,7 +291,9 @@ impl LedgerApi for Leader {
             &mut payload,
         )
         .unwrap();
-        Ok(Response::new(OrderResponse { payload }))
+        Ok(Response::new(OrderResponse {
+            payload: payload.into(),
+        }))
     }
 
     async fn get_orders(
@@ -299,7 +307,10 @@ impl LedgerApi for Leader {
             &mut payload,
         )
         .unwrap();
-        Ok(Response::new(OrdersByIdResponse { payload, seq: 7 }))
+        Ok(Response::new(OrdersByIdResponse {
+            payload: payload.into(),
+            seq: 7,
+        }))
     }
 
     async fn get_order_by_sequence(
@@ -320,7 +331,10 @@ impl LedgerApi for Leader {
             &mut payload,
         )
         .unwrap();
-        Ok(Response::new(OrdersResponse { payload, seq: 7 }))
+        Ok(Response::new(OrdersResponse {
+            payload: payload.into(),
+            seq: 7,
+        }))
     }
 
     async fn get_cursor(
@@ -341,7 +355,10 @@ impl LedgerApi for Leader {
             &mut payload,
         )
         .unwrap();
-        Ok(Response::new(TargetStatusResponse { payload, seq: 7 }))
+        Ok(Response::new(TargetStatusResponse {
+            payload: payload.into(),
+            seq: 7,
+        }))
     }
 
     async fn pending_outbox(
@@ -362,7 +379,10 @@ impl LedgerApi for Leader {
             &mut payload,
         )
         .unwrap();
-        Ok(Response::new(OutboxResponse { payload, seq: 0 }))
+        Ok(Response::new(OutboxResponse {
+            payload: payload.into(),
+            seq: 0,
+        }))
     }
 
     async fn claim_outbox(
@@ -376,7 +396,10 @@ impl LedgerApi for Leader {
             &mut payload,
         )
         .unwrap();
-        Ok(Response::new(OutboxResponse { payload, seq: 0 }))
+        Ok(Response::new(OutboxResponse {
+            payload: payload.into(),
+            seq: 0,
+        }))
     }
 
     async fn init(&self, _request: Request<InitRequest>) -> Result<Response<AdminReply>, Status> {

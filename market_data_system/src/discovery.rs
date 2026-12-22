@@ -66,6 +66,7 @@ pub enum Product {
     Spot,
     Perp,
     Option,
+    Delivery,
 }
 
 impl Product {
@@ -74,6 +75,7 @@ impl Product {
             Self::Spot => "spot",
             Self::Perp => "perp",
             Self::Option => "option",
+            Self::Delivery => "delivery",
         }
     }
 }

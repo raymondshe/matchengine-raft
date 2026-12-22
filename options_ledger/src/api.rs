@@ -40,10 +40,12 @@ use crate::types::BridgeTransferView;
 use crate::types::LedgerCommand;
 use crate::types::OrderId;
 use crate::types::TargetId;
+use crate::wire::BufferPool;
+use crate::wire::Bytes;
 use crate::wire::decode_command;
 use crate::wire::decode_value;
-use crate::wire::encode_response;
-use crate::wire::encode_value;
+use crate::wire::encode_response_pooled;
+use crate::wire::encode_value_pooled;
 
 pub mod pb {
     tonic::include_proto!("matchengine.options.v1");
@@ -112,6 +114,9 @@ pub struct LedgerApiService {
     /// node; a follower's batch fails with a leader redirect like any other
     /// `client_write`.
     batcher: SubmitBatcher,
+    /// Reuses response postcard buffers across RPCs (returned when the
+    /// zero-copy `Bytes` response is dropped).
+    buffers: BufferPool,
 }
 
 impl LedgerApiService {
@@ -128,6 +133,7 @@ impl LedgerApiService {
             api_port,
             api_port_offset,
             batcher,
+            buffers: BufferPool::default(),
         }
     }
 
@@ -210,7 +216,7 @@ impl LedgerApiService {
         Status::unavailable(message)
     }
 
-    async fn read_binary(&self, parts: &[&str]) -> Result<Vec<u8>, Status> {
+    async fn read_binary(&self, parts: &[&str]) -> Result<Bytes, Status> {
         match parts {
             ["contract", contract] => {
                 let contract = Self::parse_u32(contract, "contract")?;
@@ -273,8 +279,9 @@ impl LedgerApiService {
     }
 }
 
-fn encode_binary<T: serde::Serialize>(value: &T) -> Result<Vec<u8>, Status> {
+fn encode_binary<T: serde::Serialize>(value: &T) -> Result<Bytes, Status> {
     postcard::to_allocvec(value)
+        .map(Bytes::from)
         .map_err(|error| Status::internal(format!("encode binary read: {error}")))
 }
 
@@ -291,8 +298,7 @@ impl LedgerApi for LedgerApiService {
             .map_err(|error| Status::invalid_argument(error.to_string()))?;
 
         let response = self.batcher.submit(command).await?;
-        let mut buffer = Vec::with_capacity(64);
-        encode_response(&response, &mut buffer)
+        let buffer = encode_response_pooled(&response, &self.buffers)
             .map_err(|error| Status::internal(error.to_string()))?;
         Ok(Response::new(SubmitResponse { response: buffer }))
     }
@@ -353,8 +359,7 @@ impl LedgerApi for LedgerApiService {
         }
         let mut responses = Vec::with_capacity(expected);
         for item in batch.drain(..) {
-            let mut buffer = Vec::with_capacity(64);
-            encode_response(&item, &mut buffer)
+            let buffer = encode_response_pooled(&item, &self.buffers)
                 .map_err(|error| Status::internal(error.to_string()))?;
             responses.push(buffer);
         }
@@ -371,8 +376,8 @@ impl LedgerApi for LedgerApiService {
         let request = request.get_ref();
         self.ensure_read_seq(request.min_seq).await?;
         let view = self.account(request.user, request.asset).await;
-        let mut buffer = Vec::with_capacity(32);
-        encode_value(&view, &mut buffer).map_err(|error| Status::internal(error.to_string()))?;
+        let buffer = encode_value_pooled(&view, &self.buffers)
+            .map_err(|error| Status::internal(error.to_string()))?;
         Ok(Response::new(AccountResponse { payload: buffer }))
     }
 
@@ -398,8 +403,8 @@ impl LedgerApi for LedgerApiService {
             )
             .await;
         let seq = view.seq;
-        let mut buffer = Vec::with_capacity(512);
-        encode_value(&view, &mut buffer).map_err(|error| Status::internal(error.to_string()))?;
+        let buffer = encode_value_pooled(&view, &self.buffers)
+            .map_err(|error| Status::internal(error.to_string()))?;
         Ok(Response::new(UserStateResponse {
             payload: buffer,
             seq,
@@ -426,8 +431,8 @@ impl LedgerApi for LedgerApiService {
             .user_overview(request.user, request.asset, order_limit, transfer_limit)
             .await;
         let seq = view.seq;
-        let mut buffer = Vec::with_capacity(1024);
-        encode_value(&view, &mut buffer).map_err(|error| Status::internal(error.to_string()))?;
+        let buffer = encode_value_pooled(&view, &self.buffers)
+            .map_err(|error| Status::internal(error.to_string()))?;
         Ok(Response::new(UserOverviewResponse {
             payload: buffer,
             seq,
@@ -444,12 +449,12 @@ impl LedgerApi for LedgerApiService {
         let current = self.state_machine.seq().await;
         let min_user = request.min_user;
         let max_user = request.max_user;
+        let buffers = self.buffers.clone();
         let stream = async_stream::try_stream! {
             let mut last = current;
             if request.after_seq != 0 && request.after_seq != current {
                 let empty: Vec<crate::types::OptionUserEvent> = Vec::new();
-                let mut buffer = Vec::with_capacity(16);
-                encode_value(&empty, &mut buffer)
+                let buffer = encode_value_pooled(&empty, &buffers)
                     .map_err(|error| Status::internal(error.to_string()))?;
                 yield UserEventBatch {
                     seq: current,
@@ -463,8 +468,7 @@ impl LedgerApi for LedgerApiService {
                     Ok(batch) => batch,
                     Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
                         let empty: Vec<crate::types::OptionUserEvent> = Vec::new();
-                        let mut buffer = Vec::with_capacity(16);
-                        encode_value(&empty, &mut buffer)
+                        let buffer = encode_value_pooled(&empty, &buffers)
                             .map_err(|error| Status::internal(error.to_string()))?;
                         yield UserEventBatch {
                             seq: last,
@@ -488,8 +492,7 @@ impl LedgerApi for LedgerApiService {
                                 && (max_user == 0 || event.user <= max_user))
                     })
                     .collect();
-                let mut buffer = Vec::with_capacity(64);
-                encode_value(&filtered, &mut buffer)
+                let buffer = encode_value_pooled(&filtered, &buffers)
                     .map_err(|error| Status::internal(error.to_string()))?;
                 yield UserEventBatch {
                     seq: batch.seq,
@@ -512,8 +515,8 @@ impl LedgerApi for LedgerApiService {
         let order_id: OrderId = decode_value(&request.get_ref().order_id)
             .map_err(|error| Status::invalid_argument(error.to_string()))?;
         let view = self.state_machine.order_view(order_id).await;
-        let mut buffer = Vec::with_capacity(128);
-        encode_value(&view, &mut buffer).map_err(|error| Status::internal(error.to_string()))?;
+        let buffer = encode_value_pooled(&view, &self.buffers)
+            .map_err(|error| Status::internal(error.to_string()))?;
         Ok(Response::new(OrderResponse { payload: buffer }))
     }
 
@@ -532,8 +535,8 @@ impl LedgerApi for LedgerApiService {
             return Err(Status::invalid_argument("too many order ids"));
         }
         let views = self.state_machine.order_views(&order_ids).await;
-        let mut buffer = Vec::with_capacity(256);
-        encode_value(&views, &mut buffer).map_err(|error| Status::internal(error.to_string()))?;
+        let buffer = encode_value_pooled(&views, &self.buffers)
+            .map_err(|error| Status::internal(error.to_string()))?;
         Ok(Response::new(OrdersResponse { payload: buffer }))
     }
 
@@ -550,8 +553,8 @@ impl LedgerApi for LedgerApiService {
             .state_machine
             .order_by_sequence(request.target, request.sequence)
             .await;
-        let mut buffer = Vec::with_capacity(128);
-        encode_value(&order, &mut buffer).map_err(|error| Status::internal(error.to_string()))?;
+        let buffer = encode_value_pooled(&order, &self.buffers)
+            .map_err(|error| Status::internal(error.to_string()))?;
         Ok(Response::new(OrderResponse { payload: buffer }))
     }
 
@@ -565,8 +568,8 @@ impl LedgerApi for LedgerApiService {
             .state_machine
             .engine_cursor(request.target, request.engine)
             .await;
-        let mut buffer = Vec::with_capacity(32);
-        encode_value(&cursor, &mut buffer).map_err(|error| Status::internal(error.to_string()))?;
+        let buffer = encode_value_pooled(&cursor, &self.buffers)
+            .map_err(|error| Status::internal(error.to_string()))?;
         Ok(Response::new(CursorResponse { payload: buffer }))
     }
 
@@ -1110,7 +1113,7 @@ impl LedgerApi for LedgerApiService {
         let payload =
             serde_json::to_vec(&value).map_err(|error| Status::internal(error.to_string()))?;
         Ok(Response::new(ReadResponse {
-            payload,
+            payload: payload.into(),
             seq: self.state_machine.seq().await,
         }))
     }
@@ -1124,8 +1127,8 @@ impl LedgerApi for LedgerApiService {
         let limit = request.limit.clamp(1, 4096) as usize;
         let records = self.state_machine.pending_outbox(limit).await;
         let seq = self.state_machine.seq().await;
-        let mut buffer = Vec::with_capacity(records.len() * 32);
-        encode_value(&records, &mut buffer).map_err(|error| Status::internal(error.to_string()))?;
+        let buffer = encode_value_pooled(&records, &self.buffers)
+            .map_err(|error| Status::internal(error.to_string()))?;
         Ok(Response::new(OutboxResponse {
             payload: buffer,
             seq,
@@ -1162,8 +1165,7 @@ impl LedgerApi for LedgerApiService {
                 } else {
                     AWAIT_PENDING_READY.fetch_add(1, Ordering::Relaxed);
                 }
-                let mut buffer = Vec::with_capacity(records.len() * 32);
-                encode_value(&records, &mut buffer)
+                let buffer = encode_value_pooled(&records, &self.buffers)
                     .map_err(|error| Status::internal(error.to_string()))?;
                 return Ok(Response::new(OutboxResponse {
                     payload: buffer,
@@ -1214,8 +1216,7 @@ impl LedgerApi for LedgerApiService {
                 response.outcome
             )));
         }
-        let mut buffer = Vec::with_capacity(response.records.len() * 32);
-        encode_value(&response.records, &mut buffer)
+        let buffer = encode_value_pooled(&response.records, &self.buffers)
             .map_err(|error| Status::internal(error.to_string()))?;
         Ok(Response::new(OutboxResponse {
             payload: buffer,

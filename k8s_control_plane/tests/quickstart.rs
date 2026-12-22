@@ -13,6 +13,7 @@ use matchengine_k8s_control_plane::model::{
     LiveProduct, MarketDataService, MarketDataSymbolStatus, OptionChainExpiry, OptionExpiry,
     OptionLedgerService, OptionSeries, OptionUnderlying, OptionsRiskPolicy, OrderSystem,
     PerpLedgerService, Phase, SymbolDeployment, SymbolRoute, SymbolShard, TradingSymbol,
+    TradingTerminal,
 };
 use matchengine_k8s_control_plane::operator::{
     DeploymentObservation, Observations, OptionLedgerObservation,
@@ -21,7 +22,7 @@ use matchengine_k8s_control_plane::reconcile::MarketDataObservation;
 use matchengine_k8s_control_plane::render::{
     render_delivery_ledger_service, render_ledger_service, render_market_data_service,
     render_option_ledger_service, render_order_system, render_order_system_with_live,
-    render_perp_ledger_service, render_shard,
+    render_perp_ledger_service, render_shard, render_trading_terminal,
 };
 use matchengine_k8s_control_plane::store::Catalog;
 use matchengine_k8s_control_plane::validate::decimal_places;
@@ -58,6 +59,12 @@ fn catalog() -> Catalog {
                 "OptionsRiskPolicy" => insert(&mut catalog.options_risk_policies, model(&value)),
                 "OptionLedgerService" => insert(&mut catalog.option_ledger_services, model(&value)),
                 "OrderSystem" => insert(&mut catalog.order_systems, model(&value)),
+                "TradingTerminal" => {
+                    let terminal: TradingTerminal = model(&value);
+                    catalog
+                        .trading_terminals
+                        .insert(terminal.name.clone(), terminal);
+                }
                 _ => {}
             }
         }
@@ -203,14 +210,8 @@ fn assert_nats_cluster(manifest: &str, namespace: &str) {
 #[test]
 fn quickstart_ingresses_publish_terminal_console_and_orders() {
     let docs = yaml_documents(include_str!("../deploy/quickstart/ingress.yaml"));
-    assert_eq!(docs.len(), 3);
+    assert_eq!(docs.len(), 2);
     let expected = [
-        (
-            "quick-terminal",
-            "terminal.match-quickstart.example",
-            "quick-terminal",
-            80,
-        ),
         (
             "quickstart-manager",
             "console.match-quickstart.example",
@@ -243,6 +244,43 @@ fn quickstart_ingresses_publish_terminal_console_and_orders() {
             "3600"
         );
     }
+
+    // The terminal Ingress/Service/Deployment come from the TradingTerminal CR
+    // in platform.yaml, rendered by the operator.
+    let catalog = catalog();
+    let terminal = catalog
+        .trading_terminals
+        .get("quick-terminal")
+        .expect("quickstart TradingTerminal");
+    assert_eq!(terminal.spec.cell, "quickstart");
+    assert_eq!(terminal.spec.ingress, "terminal.match-quickstart.example");
+    assert_eq!(
+        terminal.spec.md_upstream,
+        "http://quickstart-marketdata.match-quickstart.svc.cluster.local:24804"
+    );
+    assert_eq!(
+        terminal.spec.desk_upstream,
+        "http://quick-orders.match-quickstart.svc.cluster.local:24300"
+    );
+    let objects = render_trading_terminal(&catalog, "quick-terminal", "").unwrap();
+    let ingress = objects
+        .iter()
+        .find(|object| object["kind"] == "Ingress")
+        .expect("rendered terminal Ingress");
+    assert_eq!(ingress["metadata"]["namespace"], "match-quickstart");
+    let rule = &ingress["spec"]["rules"][0];
+    assert_eq!(rule["host"], "terminal.match-quickstart.example");
+    let backend = &rule["http"]["paths"][0]["backend"]["service"];
+    assert_eq!(backend["name"], "quick-terminal");
+    assert_eq!(backend["port"]["number"], 80);
+    let deployment = objects
+        .iter()
+        .find(|object| object["kind"] == "Deployment")
+        .expect("rendered terminal Deployment");
+    assert_eq!(
+        deployment["spec"]["template"]["spec"]["containers"][0]["image"],
+        "matchengine-trading-terminal:0.0.41"
+    );
     let kustomization = include_str!("../deploy/quickstart/kustomization.yaml");
     assert!(kustomization.contains("- ingress.yaml"));
     let script = include_str!("../../scripts/quickstart-orbstack.sh");
@@ -622,6 +660,121 @@ fn quickstart_perp_supervisor_uses_slot_services() {
     assert_eq!(names, vec!["btcusdt-perp", "ethusdt-perp"]);
     assert_eq!(processes["processes"][0]["httpPort"], 21101);
     assert_eq!(processes["processes"][1]["httpPort"], 21102);
+}
+
+#[test]
+fn quickstart_delivery_registrations_and_mark_sources_are_projected() {
+    let catalog = catalog();
+    let expected = [
+        ("delivery-btc", "btcusd-261225", 1u32, 0u16, 2001u16, "BTC"),
+        ("delivery-btc", "btcusd-270326", 2, 1, 2011, "BTC"),
+        ("delivery-eth", "ethusd-261225", 1, 2, 2021, "ETH"),
+        ("delivery-eth", "ethusd-270326", 2, 3, 2031, "ETH"),
+    ];
+    for (service, symbol, contract, slot, stream_base, base) in expected {
+        let objects = render_delivery_ledger_service(&catalog, service, None).unwrap();
+        let registration = objects
+            .iter()
+            .find(|object| {
+                object["kind"] == "MarketDataRegistration" && object["spec"]["symbol"] == symbol
+            })
+            .unwrap_or_else(|| panic!("{service} missing registration for {symbol}"));
+        assert_eq!(
+            registration["metadata"]["name"],
+            format!("delivery-{symbol}")
+        );
+        assert_eq!(registration["spec"]["product"], "delivery");
+        assert_eq!(registration["spec"]["target_id"], symbol);
+        assert_eq!(registration["spec"]["contract_id"], contract);
+        assert_eq!(registration["spec"]["base_asset"], base);
+        assert_eq!(registration["spec"]["quote_asset"], "USD");
+        assert_eq!(
+            registration["spec"]["feed"]["subject_prefix"],
+            format!("md.quickstart.quickstart-marketdata.{slot}")
+        );
+        assert_eq!(registration["spec"]["feed"]["stream_base"], stream_base);
+        assert_eq!(registration["spec"]["feed"]["transport"], "nats");
+        assert_eq!(registration["spec"]["contract"]["phase"], "trading");
+    }
+
+    let objects = render_market_data_service(&catalog, "quickstart-marketdata", None).unwrap();
+    let config_map = objects
+        .iter()
+        .find(|object| {
+            object["kind"] == "ConfigMap"
+                && object["metadata"]["name"] == "quickstart-marketdata-config"
+        })
+        .expect("market-data config map");
+    let config: Value =
+        serde_json::from_str(config_map["data"]["marketdata.json"].as_str().unwrap()).unwrap();
+    for group in config["feedGroups"].as_array().unwrap() {
+        for symbol in group["symbols"].as_array().unwrap() {
+            assert_ne!(
+                symbol["name"], "btcusd-261225",
+                "delivery feed groups must come from MarketDataRegistration"
+            );
+        }
+    }
+    let mut marks: Vec<(String, u64, String)> = config["markSources"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|mark| {
+            (
+                mark["symbol"].as_str().unwrap().to_string(),
+                mark["instrument"].as_u64().unwrap(),
+                mark["url"].as_str().unwrap().to_string(),
+            )
+        })
+        .collect();
+    marks.sort();
+    for (symbol, instrument, url) in [
+        (
+            "btcusd-261225",
+            1,
+            "http://delivery-btc-mark.match-quickstart.svc.cluster.local:7505",
+        ),
+        (
+            "btcusd-270326",
+            2,
+            "http://delivery-btc-mark.match-quickstart.svc.cluster.local:7505",
+        ),
+        (
+            "ethusd-261225",
+            1,
+            "http://delivery-eth-mark.match-quickstart.svc.cluster.local:7505",
+        ),
+        (
+            "ethusd-270326",
+            2,
+            "http://delivery-eth-mark.match-quickstart.svc.cluster.local:7505",
+        ),
+    ] {
+        assert!(
+            marks.contains(&(symbol.to_string(), instrument, url.to_string())),
+            "missing delivery mark source {symbol} in {marks:?}"
+        );
+    }
+    let deployment = objects
+        .iter()
+        .find(|object| {
+            object["kind"] == "Deployment" && object["metadata"]["name"] == "quickstart-marketdata"
+        })
+        .expect("market-data deployment");
+    let args: Vec<&str> = deployment["spec"]["template"]["spec"]["containers"][0]["args"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|arg| arg.as_str().unwrap())
+        .collect();
+    assert!(
+        args.windows(2).any(|pair| {
+            pair[0] == "--mark-url"
+                && pair[1]
+                    == "btcusd-261225:1:http://delivery-btc-mark.match-quickstart.svc.cluster.local:7505"
+        }),
+        "delivery mark source missing from args: {args:?}"
+    );
 }
 
 #[test]
@@ -1171,7 +1324,7 @@ fn live_contract_projection_covers_terms_engine_feed_and_revisions() {
         .into_iter()
         .map(|update| (update.contract.name.clone(), update))
         .collect();
-    assert_eq!(24, contracts.len(), "{:?}", contracts.keys());
+    assert_eq!(28, contracts.len(), "{:?}", contracts.keys());
 
     let option = contracts
         .get("option-qqq-261225-600-c")
@@ -1291,6 +1444,102 @@ fn live_contract_projection_covers_terms_engine_feed_and_revisions() {
     assert_eq!(eth_perp.spec.feed.subject_prefix, "md.quickstart.perp-eth");
     assert_eq!(eth_perp.spec.feed.stream_base, 2001);
     assert_eq!(eth_perp.status.phase, LiveContractPhase::Trading);
+
+    for (name, service, contract, kind, alias, slot, expiry_ts, settlement_ts, base) in [
+        (
+            "delivery-btcusd-261225",
+            "delivery-btc",
+            1,
+            "currentQuarter",
+            "BTCUSD_QUARTER",
+            0,
+            1_798_185_600_000u64,
+            1_798_185_605_000u64,
+            "BTC",
+        ),
+        (
+            "delivery-btcusd-270326",
+            "delivery-btc",
+            2,
+            "nextQuarter",
+            "BTCUSD_NEXT_QUARTER",
+            1,
+            1_806_048_000_000u64,
+            1_806_048_005_000u64,
+            "BTC",
+        ),
+        (
+            "delivery-ethusd-261225",
+            "delivery-eth",
+            1,
+            "currentQuarter",
+            "ETHUSD_QUARTER",
+            2,
+            1_798_185_600_000u64,
+            1_798_185_605_000u64,
+            "ETH",
+        ),
+        (
+            "delivery-ethusd-270326",
+            "delivery-eth",
+            2,
+            "nextQuarter",
+            "ETHUSD_NEXT_QUARTER",
+            3,
+            1_806_048_000_000u64,
+            1_806_048_005_000u64,
+            "ETH",
+        ),
+    ] {
+        let delivery = contracts
+            .get(name)
+            .unwrap_or_else(|| panic!("missing {name}"))
+            .contract
+            .clone();
+        assert_eq!(delivery.spec.product, LiveProduct::Delivery);
+        assert_eq!(delivery.spec.terms.base, base);
+        assert_eq!(delivery.spec.terms.quote, "USD");
+        assert_eq!(delivery.spec.terms.settlement.as_deref(), Some(base));
+        assert_eq!(delivery.spec.terms.multiplier.as_deref(), Some("100"));
+        assert_eq!(delivery.spec.terms.contract_type.as_deref(), Some(kind));
+        assert_eq!(delivery.spec.terms.display_alias.as_deref(), Some(alias));
+        assert_eq!(delivery.spec.terms.expiry_ts, Some(expiry_ts));
+        assert_eq!(delivery.spec.terms.settlement_ts, Some(settlement_ts));
+        assert_eq!(
+            delivery.spec.terms.settlement_fee.as_deref(),
+            Some("0.0005")
+        );
+        assert_eq!(delivery.spec.terms.funding_interval_ms, None);
+        assert_eq!(
+            delivery.spec.terms.fee_asset_policy.as_deref(),
+            Some("base")
+        );
+        assert_eq!(delivery.spec.engine.packing, "supervisor");
+        assert_eq!(delivery.spec.engine.members.len(), 3);
+        assert_eq!(
+            delivery.spec.feed.registration,
+            format!("delivery-{}", name.trim_start_matches("delivery-"))
+        );
+        assert_eq!(
+            delivery.spec.feed.subject_prefix,
+            format!("md.quickstart.quickstart-marketdata.{slot}")
+        );
+        assert_eq!(delivery.spec.feed.stream_base, 2001 + slot * 10);
+        let ledger = delivery.spec.ledger.as_ref().expect("delivery ledger");
+        assert_eq!(ledger.kind, "delivery");
+        assert_eq!(ledger.service, service);
+        assert_eq!(ledger.contract, contract);
+        assert_eq!(ledger.target, u64::from(contract));
+        assert_eq!(
+            delivery.spec.grouping.group,
+            matchengine_k8s_control_plane::model::delivery_display_symbol(base, "USD", expiry_ts)
+        );
+        assert_eq!(delivery.status.phase, LiveContractPhase::Trading);
+        assert!(delivery.status.ready);
+        assert!(delivery.status.engine_ready);
+        assert!(delivery.status.feed_ready);
+        assert!(delivery.status.contract_applied);
+    }
 
     // An unchanged projection writes nothing.
     let existing: BTreeMap<String, _> = contracts

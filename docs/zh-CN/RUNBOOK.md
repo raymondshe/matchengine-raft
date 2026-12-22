@@ -2416,7 +2416,7 @@ kubectl -n match-control logs job/match-backup-bootstrap -f
 
 把 rclone 凭据的作用域限制在备份 bucket/prefix；Job 只需要该前缀下的 create、read、delete
 权限。编辑 `match-backup-config` 设置目标（`BACKUP_SHARD` = shard/ledger/perp-ledger/
-option-ledger 名称，`BACKUP_KIND` = `shard`、`ledger`、`perp-ledger` 或 `option-ledger`）、
+option-ledger/delivery-ledger 名称，`BACKUP_KIND` = `shard`、`ledger`、`perp-ledger`、`option-ledger` 或 `delivery-ledger`）、
 namespace、`RCLONE_REMOTE`（`s3:<bucket>/<prefix>`；脚本会追加 `/<BACKUP_SHARD>`）、保留窗口
 （默认 `720h`）和年龄上限。保持 `BACKUP_RETENTION` 长于两个年龄上限，避免清理删掉状态 Job
 即将检查的对象。Manifest 默认 `BACKUP_MODE: crd-only`，因为本地实验没有 CSI snapshot 驱动；
@@ -2441,7 +2441,7 @@ cargo run --manifest-path k8s_control_plane/Cargo.toml --bin k8s-control-plane -
 
 两个 Job 都会把已校验状态发布到 `match-control` 中的 `match-backup-status` ConfigMap
 （`data[<target>]`）。管理器通过
-`GET /api/v1/backup-status?kind=<shard|ledger|perp-ledger|option-ledger>&name=<target>` 提供该
+`GET /api/v1/backup-status?kind=<shard|ledger|perp-ledger|option-ledger|delivery-ledger>&name=<target>` 提供该
 状态（旧的 `?shard=<name>` 仍可用）。Shard 的 **backup** 页和 spot/perpetual/options 的
 **Backup** 列显示最新 bundle 年龄/校验和、已签名演练类型/年龄/签名者、年龄上限和确切的过期
 原因；**details** 打开共享弹窗，显示相同数据、指向 `/api/v1/backup/runbook`

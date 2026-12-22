@@ -24,6 +24,8 @@ pub mod backup;
 pub mod billboard;
 pub mod bundle;
 pub mod crd;
+pub mod delivery_chain;
+pub mod delivery_plan;
 pub mod dryrun;
 pub mod error;
 pub mod feed;

@@ -646,3 +646,7 @@ RPC and state lock are shared, but aggregate throughput rises from ~19k to
 fsync; they isolate API/state cost, not Kubernetes networking or durable-write
 latency. The read result is the relevant #41d check: the 1M-account state does
 not reintroduce a full-state clone on the point-read path.
+
+The later #41c zero-copy envelope, pooled-buffer and dedicated-runtime follow-up on the same
+benchmark is recorded in
+[`PERFORMANCE.md`](./PERFORMANCE.md#ledger-zero-copy-codec-buffer-pool-and-dedicated-runtime-41c-2026-12-22).

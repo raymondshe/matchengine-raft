@@ -32,8 +32,12 @@ use openraft::SnapshotPolicy;
 use openraft::type_config::TypeConfigExt;
 use serde_json::Value;
 
+use crate::common::ChildGuard;
 use crate::common::TempDir;
 use crate::common::TestAddr;
+use crate::common::start_node_process_no_fsync;
+use crate::common::stop_child_process;
+use crate::common::wait_for_health;
 
 type C = MatchEngineTypeConfig;
 
@@ -361,6 +365,14 @@ const ADDR_FOUR: [TestAddr; 4] = [
     TestAddr::new(21767),
     TestAddr::new(21768),
     TestAddr::new(21769),
+];
+/// Real-process E20 grid uses its own ports so it can run concurrently with
+/// the in-process E20 case under `--test-threads=4`.
+const ADDR_FOUR_PROCESS: [TestAddr; 4] = [
+    TestAddr::new(21964),
+    TestAddr::new(21965),
+    TestAddr::new(21966),
+    TestAddr::new(21967),
 ];
 
 /// E20 performs several elections; shorter timeouts keep it inside its ~20 s
@@ -960,6 +972,163 @@ fn whole_cluster_restart_with_unsynced_tails_converges_to_one_history() {
             if let Err(error) = node.shutdown().await {
                 eprintln!("node shutdown failed: {error}");
             }
+        }
+        match result {
+            Ok(Ok(())) => {}
+            Ok(Err(error)) => panic!("test failed: {error:?}"),
+            Err(panic) => std::panic::resume_unwind(panic),
+        }
+    });
+}
+
+/// RAFT-E20 real-process fidelity: four no-fsync binary processes commit 21
+/// orders, are SIGKILLed nearly simultaneously after one node's tail loses an
+/// entry, and restart on their original storage. A fresh election must pick a
+/// quorum history and bring every node to the same 21-order tape and book.
+///
+/// The in-process E20 test above covers progressive one-node-at-a-time tail
+/// divergence; this grid covers actual process death/restart and a simultaneous
+/// whole-cluster crash with unsynced WAL tails.
+#[test]
+fn whole_cluster_process_grid_kill_and_restart_with_unsynced_tail_converges() {
+    C::run(async {
+        let temp = TempDir::new("quorum-process");
+        let data_dir = temp.path().to_path_buf();
+        let prefix = "quorum-process";
+        let storage = StorageConfig::new(&data_dir).with_instance_prefix(prefix);
+        let mut children: Vec<Option<ChildGuard>> = Vec::new();
+        for (index, addr) in ADDR_FOUR_PROCESS.iter().enumerate() {
+            children.push(Some(ChildGuard(start_node_process_no_fsync(
+                index as u64 + 1,
+                addr.http(),
+                &data_dir,
+                prefix,
+                &[],
+            ))));
+        }
+        let clients: Vec<_> = ADDR_FOUR_PROCESS
+            .iter()
+            .enumerate()
+            .map(|(index, addr)| client(index as u64 + 1, *addr))
+            .collect();
+
+        let result = std::panic::AssertUnwindSafe(async {
+            for addr in ADDR_FOUR_PROCESS {
+                wait_for_health(&addr.http_url()).await;
+            }
+            init_all_voters(&ADDR_FOUR_PROCESS).await?;
+            let deadline = Instant::now() + crate::common::wait_secs(30);
+            let all = [1u64, 2, 3, 4];
+            let mut acked: Vec<u64> = Vec::new();
+            for sequence in 0..21u64 {
+                write_keyed(
+                    &clients,
+                    &all,
+                    &format!("process-tail-{sequence}"),
+                    100.0 - sequence as f64,
+                    sequence,
+                    deadline,
+                )
+                .await?;
+                acked.push(sequence);
+            }
+            wait_all_sequence(&clients, &all, "21", deadline).await?;
+            let baseline_tape = event_tape(&clients[0]).await;
+            let baseline_orders = orders_json(&clients[0]).await;
+
+            // SIGKILL all four processes in one tight loop; wait for every
+            // child to exit before touching the WAL files.
+            let crashed_at = Instant::now();
+            for slot in children.iter_mut() {
+                if let Some(child) = slot.as_mut() {
+                    let _ = child.0.kill();
+                }
+            }
+            for slot in children.iter_mut() {
+                if let Some(mut child) = slot.take() {
+                    let _ = child.0.wait();
+                }
+            }
+            println!(
+                "E20 process: killed four no-fsync processes in {:?}",
+                crashed_at.elapsed()
+            );
+
+            // One node lost its last unsynced entry; the other three still
+            // hold the committed prefix, so the quorum history is 21 orders.
+            let (removed, kept) = truncate_last_wal_entry(&storage.log_dir(4));
+            println!("E20 process: node 4 WAL tail {removed} -> {kept}");
+            let tails: Vec<u64> = (1..=4u64)
+                .map(|id| persisted_wal_index(&storage.log_dir(id)))
+                .collect();
+            let longest = *tails.iter().max().unwrap();
+            assert!(
+                tails.iter().any(|tail| *tail < longest),
+                "expected different unsynced tails after the crash, got {tails:?}"
+            );
+            println!("E20 process: persisted WAL indexes before restart: {tails:?}");
+
+            C::sleep(Duration::from_millis(200)).await;
+            let restarted_at = Instant::now();
+            for (index, addr) in ADDR_FOUR_PROCESS.iter().enumerate() {
+                children[index] = Some(ChildGuard(start_node_process_no_fsync(
+                    index as u64 + 1,
+                    addr.http(),
+                    &data_dir,
+                    prefix,
+                    &[],
+                )));
+            }
+            for addr in ADDR_FOUR_PROCESS {
+                wait_for_health(&addr.http_url()).await;
+            }
+            let deadline = Instant::now() + crate::common::wait_secs(30);
+            let leader = leader_among(&clients, &all, deadline).await?;
+            wait_all_sequence(&clients, &all, "21", deadline).await?;
+            println!(
+                "E20 process: recovered leader {leader} after {:?}",
+                restarted_at.elapsed()
+            );
+
+            let tape = event_tape(&clients[0]).await;
+            let sequences: Vec<u64> = tape.iter().map(|event| event.order_sequence).collect();
+            assert_eq!(
+                sequences, acked,
+                "event tape does not match the acknowledged sequence prefix"
+            );
+            assert_eq!(baseline_tape, tape, "history changed after the crash");
+            let expected = "21";
+            for client in &clients {
+                assert_eq!(
+                    expected,
+                    client.read(&"orderbook_sequence".to_string()).await?,
+                    "final sequence diverged"
+                );
+                assert_eq!(tape, event_tape(client).await, "event tapes diverged");
+            }
+            let orders = orders_json(&clients[0]).await;
+            assert_eq!(21, serde_json::from_str::<Vec<Order>>(&orders)?.len());
+            assert_eq!(
+                baseline_orders, orders,
+                "order book changed after the crash"
+            );
+            for client in clients.iter().skip(1) {
+                assert_eq!(
+                    orders,
+                    orders_json(client).await,
+                    "final order books diverged"
+                );
+            }
+            println!(
+                "E20 process: 21 acked orders converged identically on all four restarted processes"
+            );
+            Ok::<(), anyhow::Error>(())
+        })
+        .catch_unwind()
+        .await;
+
+        for slot in &mut children {
+            stop_child_process(slot);
         }
         match result {
             Ok(Ok(())) => {}

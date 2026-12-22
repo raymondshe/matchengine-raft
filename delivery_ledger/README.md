@@ -62,6 +62,11 @@ cargo run --manifest-path delivery_ledger/Cargo.toml --bin delivery-worker-super
   --config delivery-workers.json --supervisor-addr 127.0.0.1:9090
 ```
 
+The gRPC API uses zero-copy `Bytes` protobuf envelopes and a bounded pooled postcard buffer path
+through `matchengine-ledger-kit` (wire v1/snapshot v1 unchanged); `RAFT_CORE_WORKERS` optionally
+runs OpenRaft on a dedicated runtime (unset/`0` keeps the shared runtime). The #41c measurements
+are in [`docs/PERFORMANCE.md`](../docs/PERFORMANCE.md#ledger-zero-copy-codec-buffer-pool-and-dedicated-runtime-41c-2026-12-22).
+
 Bootstrap ConfigMap JSON uses camelCase fields (`contract`, `target`, `symbolId`, `base`, `quote`,
 `multiplier`, `expiryTs`, `lastTradeTs`, `settlementTs`, `minSettlementSamples`, `marginTiers`,
 `status`, `contractType`, `displayAlias`, `mockIndex`, …); see [`src/bootstrap.rs`](./src/bootstrap.rs).

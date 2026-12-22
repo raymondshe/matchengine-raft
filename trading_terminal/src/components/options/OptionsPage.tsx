@@ -26,6 +26,14 @@ import {
   readStorage,
   writeStorage,
 } from "../../lib/persistence";
+import {
+  canonicalStrike,
+  readOptionFavorites,
+  toggleFavoriteStrike,
+  writeOptionFavorites,
+  type OptionFavorites,
+} from "../../lib/optionsFavorites";
+import { optionSearchLabel, searchOptionRows } from "../../lib/optionsSearch";
 import { normalizeNotificationSymbol } from "../../lib/notifications";
 import {
   cancelOptionOrder,
@@ -271,6 +279,35 @@ export function OptionsPage({ targets, ready, catalogError = null, userId, debug
     return statuses;
   }, [expiries, activeChainRows, optionRowLifecycle]);
   const [expiry, setExpiry] = useState<number | "all" | null>(() => deepLink.expiry);
+  const [contractSearch, setContractSearch] = useState("");
+  const [favorites, setFavorites] = useState<OptionFavorites>(() => readOptionFavorites());
+  const [favoritesOnly, setFavoritesOnly] = useState(false);
+  useEffect(() => {
+    writeOptionFavorites(favorites);
+  }, [favorites]);
+  const favoriteStrikes = useMemo(
+    () =>
+      new Set(
+        favorites[(effectiveUnderlying ?? "").trim().toUpperCase()] ?? [],
+      ),
+    [favorites, effectiveUnderlying],
+  );
+  const toggleFavorite = useCallback(
+    (strike: string) => {
+      if (!effectiveUnderlying) return;
+      setFavorites((current) =>
+        toggleFavoriteStrike(current, effectiveUnderlying, strike),
+      );
+    },
+    [effectiveUnderlying],
+  );
+  const searchResults = useMemo(
+    () =>
+      searchOptionRows(activeChainRows, contractSearch, "all", 12).map(
+        (row) => ({ contract: row.contract, label: optionSearchLabel(row) }),
+      ),
+    [activeChainRows, contractSearch],
+  );
   const tradingExpiries = useMemo(
     () => expiries.filter((ts) => expiryStatuses.get(ts)?.trading),
     [expiries, expiryStatuses],
@@ -421,18 +458,24 @@ export function OptionsPage({ targets, ready, catalogError = null, userId, debug
   // Contracts update from the public mark stream (markMap) only; there is no
   // per-contract BFF `/options/v1/mark` fallback poll.
   const displayRows = useMemo(() => {
-    return activeChainRows.map((row) => {
-      const oi =
-        openInterest.get(row.symbol.toUpperCase()) ?? openInterest.get(row.symbol);
-      return oi
-        ? {
-            ...row,
-            openInterest: oi.openInterest,
-            openInterestUsd: oi.openInterestUsd ?? row.openInterestUsd ?? null,
-          }
-        : row;
-    });
-  }, [activeChainRows, openInterest]);
+    return activeChainRows
+      .filter(
+        (row) =>
+          !favoritesOnly ||
+          favoriteStrikes.has(canonicalStrike(row.strike) ?? ""),
+      )
+      .map((row) => {
+        const oi =
+          openInterest.get(row.symbol.toUpperCase()) ?? openInterest.get(row.symbol);
+        return oi
+          ? {
+              ...row,
+              openInterest: oi.openInterest,
+              openInterestUsd: oi.openInterestUsd ?? row.openInterestUsd ?? null,
+            }
+          : row;
+      });
+  }, [activeChainRows, openInterest, favoritesOnly, favoriteStrikes]);
 
   const privateStream = useOptionsPrivateStream(userId, ready && live);
   const account = useOptionsAccount(selectedTarget);
@@ -1252,7 +1295,22 @@ export function OptionsPage({ targets, ready, catalogError = null, userId, debug
     setWindowSize(0);
     setMinStrike("");
     setMaxStrike("");
+    setFavoritesOnly(false);
+    setContractSearch("");
   }, [selectedRow]);
+
+  const pickSearchContract = useCallback(
+    (contract: number) => {
+      const row = activeChainRows.find((entry) => entry.contract === contract);
+      if (!row) return;
+      setContractSearch("");
+      if (activeExpiry !== "all" && activeExpiry !== row.expiryTs) {
+        setExpiry(row.expiryTs);
+      }
+      select(row, selection?.side ?? "Buy");
+    },
+    [activeChainRows, activeExpiry, select, selection?.side],
+  );
 
   const selectPosition = useCallback(
     (row: OptionsPositionRow) => {
@@ -1403,6 +1461,13 @@ export function OptionsPage({ targets, ready, catalogError = null, userId, debug
         maxStrike={maxStrike}
         onMinStrike={setMinStrike}
         onMaxStrike={setMaxStrike}
+        contractSearch={contractSearch}
+        onContractSearch={setContractSearch}
+        searchResults={searchResults}
+        onPickContract={pickSearchContract}
+        favoritesOnly={favoritesOnly}
+        favoriteCount={favoriteStrikes.size}
+        onFavoritesOnly={setFavoritesOnly}
         markHealthy={markHealthy}
         markAgeMs={markAge}
         privateLive={privateStream.connected}
@@ -1525,6 +1590,8 @@ export function OptionsPage({ targets, ready, catalogError = null, userId, debug
                   greeksPerContract={greeksPerContract}
                   greeksMultiplier={Number(selectedContractSpec?.multiplier ?? 100)}
                   now={now}
+                  favorites={favoriteStrikes}
+                  onToggleFavorite={toggleFavorite}
                   onSelect={select}
                   onReveal={revealSelected}
                 />

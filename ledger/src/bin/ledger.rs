@@ -15,6 +15,7 @@ use matchengine_ledger::ingest::Ingestor;
 use matchengine_ledger::ingest::RaftLedgerSink;
 use matchengine_ledger::network::grpc::LedgerGrpcNetworkFactory;
 use matchengine_ledger::network::grpc::spawn_server;
+use matchengine_ledger_kit::runtime::build_raft;
 use openraft::BasicNode;
 
 #[derive(Parser, Debug)]
@@ -147,7 +148,7 @@ async fn main() -> anyhow::Result<()> {
         ..Default::default()
     };
     let config = Arc::new(config.validate().context("validate Raft config")?);
-    let raft = openraft::Raft::new(
+    let (raft, raft_runtime) = build_raft(
         opt.id,
         config,
         LedgerGrpcNetworkFactory::new(opt.id),
@@ -292,6 +293,9 @@ async fn main() -> anyhow::Result<()> {
     }
     api_server.shutdown().await;
     raft.shutdown().await.context("shutdown Raft")?;
+    if let Some(runtime) = raft_runtime {
+        runtime.shutdown().await;
+    }
     raft_server.shutdown().await;
     Ok(())
 }

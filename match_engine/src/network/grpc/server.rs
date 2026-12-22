@@ -47,6 +47,8 @@ use crate::network::grpc::pb::TransferLeaderResponse as PbTransferLeaderResponse
 use crate::network::grpc::pb::VoteCallRequest;
 use crate::network::grpc::pb::VoteCallResponse;
 use crate::network::grpc::pb::raft_service_server::RaftService;
+#[cfg(debug_assertions)]
+use crate::network::partition::PartitionControl;
 use crate::store::state_machine::STAGING_FILE_PREFIX;
 use crate::store::state_machine::SnapshotData;
 use crate::store::state_machine::StagedSnapshot;
@@ -56,6 +58,9 @@ pub struct RaftGrpcService {
     /// Directory for snapshot bodies received from the leader.
     snapshot_staging_dir: PathBuf,
     transport: Arc<TransportMetrics>,
+    /// Debug-only synthetic network partition shared with the client factory.
+    #[cfg(debug_assertions)]
+    partition: Arc<PartitionControl>,
 }
 
 impl RaftGrpcService {
@@ -68,6 +73,24 @@ impl RaftGrpcService {
             raft,
             snapshot_staging_dir: snapshot_staging_dir.into(),
             transport,
+            #[cfg(debug_assertions)]
+            partition: PartitionControl::new(),
+        }
+    }
+
+    /// Shares the debug-only partition flag with the node's client factory.
+    #[cfg(debug_assertions)]
+    pub fn with_partition(mut self, partition: Arc<PartitionControl>) -> Self {
+        self.partition = partition;
+        self
+    }
+
+    #[cfg(debug_assertions)]
+    fn reject_if_partitioned(&self) -> Result<(), Status> {
+        if self.partition.is_isolated() {
+            Err(Status::unavailable(PartitionControl::rejected_message()))
+        } else {
+            Ok(())
         }
     }
 }
@@ -302,6 +325,8 @@ impl RaftService for RaftGrpcService {
         &self,
         request: Request<AppendRequest>,
     ) -> Result<Response<AppendResponse>, Status> {
+        #[cfg(debug_assertions)]
+        self.reject_if_partitioned()?;
         if let Some(status) = maybe_injected_status(&self.raft, "append_entries") {
             return Err(status);
         }
@@ -324,6 +349,8 @@ impl RaftService for RaftGrpcService {
         &self,
         request: Request<VoteCallRequest>,
     ) -> Result<Response<VoteCallResponse>, Status> {
+        #[cfg(debug_assertions)]
+        self.reject_if_partitioned()?;
         let req: VoteRequest<MatchEngineTypeConfig> = decode(&request.into_inner().payload)
             .map_err(|e| Status::invalid_argument(format!("decode Vote: {e}")))?;
 
@@ -338,6 +365,8 @@ impl RaftService for RaftGrpcService {
         &self,
         request: Request<VoteCallRequest>,
     ) -> Result<Response<VoteCallResponse>, Status> {
+        #[cfg(debug_assertions)]
+        self.reject_if_partitioned()?;
         let req: VoteRequest<MatchEngineTypeConfig> = decode(&request.into_inner().payload)
             .map_err(|e| Status::invalid_argument(format!("decode PreVote: {e}")))?;
 
@@ -352,6 +381,8 @@ impl RaftService for RaftGrpcService {
         &self,
         request: Request<TransferLeaderCall>,
     ) -> Result<Response<PbTransferLeaderResponse>, Status> {
+        #[cfg(debug_assertions)]
+        self.reject_if_partitioned()?;
         let req: TransferLeaderRequest<MatchEngineTypeConfig> =
             decode(&request.into_inner().payload)
                 .map_err(|e| Status::invalid_argument(format!("decode TransferLeader: {e}")))?;
@@ -367,8 +398,12 @@ impl RaftService for RaftGrpcService {
         &self,
         request: Request<Streaming<SnapshotChunk>>,
     ) -> Result<Response<crate::network::grpc::pb::SnapshotResponse>, Status> {
+        #[cfg(debug_assertions)]
+        self.reject_if_partitioned()?;
         let started = Instant::now();
         let mut stream = request.into_inner();
+        #[cfg(debug_assertions)]
+        let partition = self.partition.clone();
 
         let _permit = SNAPSHOT_STREAM_PERMITS
             .acquire()
@@ -380,6 +415,10 @@ impl RaftService for RaftGrpcService {
         let mut complete = false;
 
         while let Some(chunk) = stream.message().await? {
+            #[cfg(debug_assertions)]
+            if partition.is_isolated() {
+                return Err(Status::unavailable(PartitionControl::rejected_message()));
+            }
             if !chunk.vote.is_empty() {
                 vote =
                     Some(decode(&chunk.vote).map_err(|e| {
@@ -459,6 +498,8 @@ impl RaftService for RaftGrpcService {
         &self,
         request: Request<Streaming<AppendRequest>>,
     ) -> Result<Response<Self::AppendStreamStream>, Status> {
+        #[cfg(debug_assertions)]
+        self.reject_if_partitioned()?;
         // Check the hook on every request of an *already open* stream: rejecting
         // only the handshake leaves an existing replication stream healthy, so
         // the leader would keep replicating through it and the status mapping
@@ -467,6 +508,8 @@ impl RaftService for RaftGrpcService {
 
         let raft = self.raft.clone();
         let hook_raft = self.raft.clone();
+        #[cfg(debug_assertions)]
+        let partition = self.partition.clone();
         let mut inbound = request.into_inner();
         // Run the request decoder and response pump inside the response stream
         // tonic already drives. Spawning a task plus an mpsc channel for every
@@ -480,6 +523,13 @@ impl RaftService for RaftGrpcService {
                     match inbound.message().await {
                         Ok(Some(msg)) => match decode::<AppendEntriesRequest<MatchEngineTypeConfig>>(&msg.payload) {
                             Ok(req) => {
+                                #[cfg(debug_assertions)]
+                                if partition.is_isolated() {
+                                    *error_slot.lock().unwrap() = Some(Status::unavailable(
+                                        PartitionControl::rejected_message(),
+                                    ));
+                                    break;
+                                }
                                 if let Some(status) = maybe_injected_status(&hook_raft, "append_stream") {
                                     *error_slot.lock().unwrap() = Some(status);
                                     break;

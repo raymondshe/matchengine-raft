@@ -617,7 +617,9 @@ and rejoin path is covered deterministically by the 3-voter partition test.
 
 
 `cargo bench --bench wire` prints postcard vs JSON encoded sizes and ns/op for the command and
-response. The local baseline is recorded in the implementation doc §8.4.
+response, plus the old `to_extend` encoder, pooled `Bytes` encoding and prost `vec`/`bytes`
+envelope decode A/B; the wire bytes are pinned by test. Results vs the pre-#41c baseline are in
+[`docs/PERFORMANCE.md`](../docs/PERFORMANCE.md#ledger-zero-copy-codec-buffer-pool-and-dedicated-runtime-41c-2026-12-22).
 `cargo bench --features bench-support --bench accounts` builds 1M users / 2M account rows / 1M
 holds, restarts a 55.2 MiB snapshot in ~0.4 s and soaks reads and reserve/release writes at
 sub-microsecond p99; the full table is in
@@ -625,6 +627,15 @@ sub-microsecond p99; the full table is in
 `cargo bench --features bench-support --bench grpc_accounts` runs the 1M-account gRPC read/write
 soak; the measured p50/p99 is in
 [`docs/ORDER_SYSTEM_BENCH.md`](../docs/ORDER_SYSTEM_BENCH.md#1m-account-ledger-grpc-soak-41d-2026-12-09).
+
+## ⚙️ Runtime
+
+All four ledger binaries share `matchengine-ledger-kit::runtime::build_raft`: set
+`RAFT_CORE_WORKERS` to a positive worker count to run OpenRaft's RaftCore and state-machine apply
+worker on a dedicated Tokio runtime; unset or `0` keeps the shared process runtime (the default).
+The gRPC API uses zero-copy `bytes::Bytes` protobuf fields and a bounded sharded `BufferPool` for
+versioned postcard request/response bodies; the version byte + postcard wire shape and all wire
+versions are unchanged.
 
 ## 🔌 Compatibility
 

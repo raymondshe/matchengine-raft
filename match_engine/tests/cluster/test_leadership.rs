@@ -41,6 +41,7 @@ use serde_json::json;
 
 use crate::common::TempDir;
 use crate::common::TestAddr;
+use crate::common::report_recovery_ms;
 
 type C = MatchEngineTypeConfig;
 
@@ -306,6 +307,7 @@ fn leader_transfer_under_sustained_write_load() {
             );
             let target = (1..=4u64).find(|id| *id != leader).unwrap();
             let base = ADDRS[(leader - 1) as usize].http_url();
+            let transitions_started = Instant::now();
             console_transfer(&http, &base, target).await?;
             wait_for_leader(
                 &observers,
@@ -342,6 +344,7 @@ fn leader_transfer_under_sustained_write_load() {
             println!("leadership-load: direct transfer {leader} -> {direct_target}");
             leader = direct_target;
             current_leader.store(leader, Ordering::Relaxed);
+            report_recovery_ms("E07", transitions_started.elapsed());
 
             // Keep writing after both transfers so the load spans the whole
             // transition, then stop before taking any durable-state snapshot.

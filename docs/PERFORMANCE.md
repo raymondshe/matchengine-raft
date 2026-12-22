@@ -243,6 +243,70 @@ that design is reached. The gRPC soak for the same 1M-account fixture is in
 [`ORDER_SYSTEM_BENCH.md`](./ORDER_SYSTEM_BENCH.md#1m-account-ledger-grpc-soak-41d-2026-12-09)
 (1M reads: p50 42.25 µs / p99 139.58 µs at one client; 100k deposits: p99 318–394 µs).
 
+## Ledger zero-copy codec, buffer pool and dedicated runtime (#41c, 2026-12-22)
+
+Measured on the Apple-silicon development host with Rust 1.100.1 and the release bench profile.
+The shared `matchengine-ledger-kit` postcard wire shape is unchanged: every payload still starts
+with the product version byte and the postcard body, and all wire/snapshot versions are unchanged.
+The API protobuf envelope now keeps `bytes` fields as `bytes::Bytes` (`prost` `.bytes(".")`), so
+tonic's decode buffer is sliced instead of copied into a `Vec`, while requests and responses use a
+sharded bounded `BufferPool` whose `Bytes` owner returns the allocation when the RPC completes.
+`raft_grpc` passes `Bytes` through the Raft/snapshot envelopes and slices snapshot chunks from the
+shared `Arc<[u8]>` instead of copying each chunk into a new `Vec`.
+
+`ledger/benches/wire.rs` (2M iterations per case, same binary; 33 B command / 29 B response,
+98 B / 96 B JSON):
+
+| Path | Before (#41c baseline) | After |
+|---|---:|---:|
+| postcard command encode | 16.4 ns | 13.5 ns |
+| postcard command decode | 29.2 ns | 28.7 ns |
+| postcard response encode | 19.0 ns | 17.2 ns |
+| postcard response decode | 33.0 ns | 28.6 ns |
+| prost `bytes = "vec"` envelope decode | — | 44.9 ns |
+| prost `bytes = "bytes"` envelope decode | — | 11.0 ns |
+| pooled `Bytes` command encode vs `Bytes::from(Vec)` | — | 44.9 vs 46.0 ns |
+
+The in-process controls keep host variance visible: the legacy `to_extend` encoder measured
+15.9–16.9 ns and the new direct-`Vec` postcard flavor 13.5–19.2 ns across two runs (the paired
+clean run is 13.5 vs 15.9 ns in the table); the dominant zero-copy win is the 4.1x faster envelope
+decode (44.9 -> 11.0 ns) plus removal of the client `Vec` clone/`to_vec` per retry, not the
+postcard codec itself. The pool is sharded eight ways and bounded to 64 idle buffers / 256 KiB
+each, so larger pages are released instead of retained and concurrent RPCs do not share one lock;
+pooled `Bytes` measured 2–3% faster than `Bytes::from(Vec)` in the paired benchmark.
+
+`ledger/benches/grpc_accounts.rs` (1,000,000 `GetAccount` reads, 100,000 `Submit(Deposit)` writes,
+1M-account fixture, one voter, no WAL fsync, one client):
+
+| Phase | Baseline | After (shared runtime) | After (`RAFT_CORE_WORKERS=2`) |
+|---|---:|---:|---:|
+| fixture setup | 631.76 ms | 561.99 ms | 498.44 ms |
+| startup (`open_raft_api`) | 637.22 ms | 519.39 ms | 395.78 ms |
+| `GetAccount` p50 / p99 | 54.08 / 279.71 µs | 43.88 / 149.33 µs | 37.75 / 111.54 µs |
+| `GetAccount` RPS | 13,507 | 17,604 | 23,520 |
+| `Submit(Deposit)` p50 / p99 | 114.25 / 391.67 µs | 89.88 / 367.75 µs | 94.13 / 306.75 µs |
+| `Submit(Deposit)` RPS | 7,129 | 8,694 | 9,144 |
+
+Snapshots stayed at 57,900,983 bytes and final state at seq 2,100,000 in all runs; runs are single
+samples on the same host, not confidence intervals. The changes on the shared runtime cut read
+p50/p99 by 19%/47% and write p50/p99 by 21%/6%; the dedicated 2-worker runtime cut read p99 a
+further 25% (RPS +34%) with a small sequential write p50 trade-off, so unset/`0` keeps the shared
+runtime default and `RAFT_CORE_WORKERS=2` is available for read-heavy cells or isolation. All four
+ledger binaries use `matchengine-ledger-kit::runtime::build_raft`.
+
+The same bench with `LEDGER_BENCH_GRPC_CLIENTS=8` (1M reads, 100k writes) gave:
+
+| Phase (8 clients) | Shared runtime | `RAFT_CORE_WORKERS=2` |
+|---|---:|---:|
+| `GetAccount` p50 / p99 | 227.33 / 438.21 µs | 252.92 / 493.42 µs |
+| `GetAccount` RPS | 34,040 | 30,529 |
+| `Submit(Deposit)` p50 / p99 | 87.46 / 306.42 µs | 104.71 / 491.13 µs |
+| `Submit(Deposit)` RPS | 9,688 | 7,354 |
+
+At eight clients the shared runtime wins (read RPS +11.5%, write RPS +32%, lower tails), matching
+the engine's dedicated-runtime A/B: keep shared as the default and use a dedicated runtime only for
+isolation or the single-client read-heavy trade-off above.
+
 ## Options-ledger 100k/1M-position acceptance (#57)
 
 Measured 2026-12-18 on the Apple M4 development host (10 cores, 25 GiB, Rust 1.93.1, release

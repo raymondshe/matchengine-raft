@@ -2,6 +2,182 @@
 
 Completed work record moved out of [`TODO.md`](../TODO.md). Newest first; `git log -- TODO.md` preserves the full inline record from earlier revisions.
 
+- **2026-12-22 — #60s terminal image rollout and Quickstart TradingTerminal CR migration.**
+  - Built `matchengine-trading-terminal:0.0.41` through
+    `scripts/publish-images.sh --only matchengine-trading-terminal` from the #60s tree
+    (`manifest list sha256:b67c63fd...`, 715 kB bundle `assets/index-CBAE9lZe.js` + 85.6 kB CSS)
+    and migrated the live `match-quickstart` terminal from the static Deployment/Service/Ingress
+    to the operator-managed `TradingTerminal` CR `quick-terminal`.
+  - **Quickstart manifests/tests:** replaced the static `quick-terminal` Deployment/Service in
+    `k8s_control_plane/deploy/quickstart/platform.yaml` and its static Ingress in `ingress.yaml`
+    with a `TradingTerminal` CR (`cell: quickstart`, `ingress: terminal.match-quickstart.example`,
+    quickstart market-data/order-BFF upstreams); the operator now renders the Deployment with
+    `maxUnavailable: 0`/surge, Service, PDB, HPA, Ingress and NetworkPolicies. Updated
+    `tests/quickstart.rs` to parse/render the CR and assert the terminal Ingress/Deployment;
+    quickstart tests pass (15/15).
+  - **Live rollout/verification:** created the CR through the manager public API
+    (`POST /api/v1/trading-terminals`, image pinned by digest
+    `matchengine-trading-terminal@sha256:b67c63fd...`); the operator reconciled
+    `phase=Ready`, `1/1` replicas ready, and the existing Service/Ingress were adopted while the
+    static Deployment was removed. Manager detail reports validation with no errors or warnings;
+    `http://127.0.0.1:8080/healthz`, order BFF `/health` and control-plane `/api/v1/health` are
+    healthy, and the manager catalog now reports 1 `TradingTerminal`. Headless-Chrome DOM checks
+    on live `/`, `/options` and `/wallet` showed chart indicator controls, option contract
+    search + favorite filter, and wallet hide-zero + transfer copy controls; all quickstart
+    pods remain Ready.
+  - **Preserved:** all rollout changes remain uncommitted; no push performed.
+
+- **2026-12-22 — #60s trading-terminal P3 enhancement slice (partial; #60s stays open).**
+  - **Charting:** added `lib/indicators.ts` pure SMA(7/25), EMA(12/26), Bollinger(20, 2σ) and VWAP
+    calculations; `Chart.tsx` now paints toggled overlays, remembers enabled indicators in
+    `localStorage`, shows a crosshair/last-bar OHLCV legend, plots both mark and index price lines
+    with their own autoscale range, supports 30m bars (alongside the existing intervals), adds an
+    in-place fullscreen mode and provides a recent-bars data-table region plus an aria chart
+    description. New `indicators.test.ts` and persistence coverage.
+  - **Options:** added pure `lib/optionsSearch.ts` (symbol/strike/side/date/contract-id search,
+    expiry scoping and exact resolution) and `lib/optionsFavorites.ts` (per-underlying canonical
+    favorite strikes persisted safely); the options header now has a direct contract search
+    input/datalist and favorite filter, and chain rows show star toggles plus a favorites-only
+    filter. New `optionsSearch.test.ts` and `optionsFavorites.test.ts` suites.
+  - **Wallet:** added `lib/walletView.ts` exact-zero balance helpers and `lib/clipboard.ts` copy
+    helper with fallback; the wallet keeps a persisted hide-zero-balances toggle across spot,
+    perp, delivery and options cards and adds copy buttons for transfer IDs. New
+    `walletView.test.ts` and persistence assertions.
+  - **Docs/checks:** updated `trading_terminal/README.md` and `TODO.md` (slice landed, parent
+    remains open). `npm run check`, `npm test` (all suites including new ones) and `npm run build`
+    pass; `scripts/check-docs.py`, `scripts/check-pins.py` and `git diff --check` pass.
+
+- **2026-12-22 — Delivery futures P2 follow-ups: quarterly planner, projections and backup kind (#66d/#66e/#66f).**
+  - **Quarterly listing/rollover planner (#66d):** added pure `delivery_plan.rs` (last-Friday
+    Mar/Jun/Sep/Dec UTC expiry calculation, deterministic monotonic contract/symbol ids from
+    `epochYear`, dated slugs such as `btcusd-261225`, packed-supervisor slot selection,
+    current/next contract specs and rollover detection) and `delivery_chain.rs` (materializes
+    `TradingSymbol`/`SymbolDeployment`/`SymbolRoute`, preserves static contracts, updates
+    `DeliveryLedgerService.spec.contracts` for `BTCUSD_QUARTER`/`BTCUSD_NEXT_QUARTER` alias
+    rollover and returns obsolete generated symbols for retirement). Wired
+    `materialize_delivery_chains` into the operator reconcile (respecting pause/`dryRun`),
+    allowed empty static contracts when `spec.listing.enabled`, and validated listing calendar,
+    epoch/id bounds and supervisor shard placement in `validate.rs`/API.
+  - **Billboard projections (#66e):** added `LiveProduct::Delivery`, delivery terms
+    (expiry/last-trade/settlement/cutoff/window, multiplier, fees, contract type/alias) and
+    `LiveContract` projection with ledger binding, engine/feed-ready gates and tombstone
+    retention; added one `MarketDataRegistration` per delivery contract and product classification
+    in `feed.rs`; the market-data renderer derives delivery mark sources and egress from
+    `DeliveryLedgerService` cells; quickstart pins `quick-delivery` NATS prefix/stream base and
+    drops explicit delivery feed groups/mark sources; `market_data_system` accepts product
+    `delivery` registrations.
+  - **Backup/restore kind (#66f):** added `BackupTargetKind::DeliveryLedger` with
+    `match-delivery-ledger` PVC selectors/labels, `delivery-ledger`/`delivery` query aliases,
+    CLI/API/status handling and `delivery_ledger_service_not_found` errors; added backup unit/API
+    tests and a `backup-verify`/restore-drill bundle test covering a delivery catalog with
+    `MRDLVSNAP` snapshot metadata. Updated delivery/control-plane/billboard/etcd/runbook docs and
+    `TODO.md` (closed `#66d`–`#66f`; active queue 6 P1 / 12 P2 / 17 P3 including the new `#67`
+    latency backlog).
+  - **Checks:** `cargo fmt`, `clippy --all-targets --locked -D warnings` and `cargo test --locked`
+    for `k8s_control_plane` (447 lib + 9 bin + 5 backup_bundle + 4 backup_cronjob + 15 quickstart)
+    and `market_data_system` (all suites); Rust 1.95.0 `cargo check --all-targets --locked` for
+    both; `scripts/check-docs.py`, `scripts/check-pins.py` and `git diff --check`.
+
+- **2026-12-22 — Deribit latency investigation review and #67 performance backlog.**
+  - Reviewed `docs/DERIBIT_LATENCY_INVESTIGATION.md` with a subagent and added parent `#67`
+    (latency measurement, tail budgets and hot-path performance) to `TODO.md`: `#67a` per-hop
+    budget/tail/load-band study, `#67b` tail-oriented load-band/microburst regression suite,
+    `#67c` order-entry critical-path audit/hop removal, `#67d` pre-margin/risk-bypass product
+    evaluation, and `#67e` optional low-latency deployment profile validation. Cross-referenced
+    `#10/#15/#25/#27/#30/#63n/#66c` and recorded measurement/security/availability caveats
+    (no P999 claim, no exchange-side headline comparison, no speed bump/TLS removal as default
+    performance commitments).
+
+- **2026-12-22 — Raft edge-case acceptance evidence and scenario fidelity (#26).**
+  - Added `scripts/raft-edge-acceptance.py`: runs all 20 matrix cases in
+    isolation (`--exact --test-threads=1`, E19 under `--features async-wal`),
+    repeats P1 cases E06–E12 ten times while collecting their
+    `E## recovery_ms` markers into p50/p99, and runs the full cluster suite
+    under `--test-threads=4`.
+  - Scenario fidelity: added the debug-only per-node `PartitionControl`
+    (`MatchEngineNode::partition_raft()/heal_raft()`) shared by the gRPC client
+    factory and server, including per-request checks on open append streams
+    and snapshot chunks. E02 now has a live-partition test in addition to the
+    stale-restart PreVote test: the majority elects a higher-term leader and
+    commits 10 more orders, the isolated leader rejects local writes and keeps
+    sequence 20, and healing produces no term bump with identical sequence-31
+    tapes/books. Converted E06's live case to four real no-fsync binaries
+    (verifying the unset `RAFT_WAL_FSYNC_MS` → `min_voters=4` wiring), added a
+    real four-process SIGKILL/restart grid test for E20 with one truncated
+    unsynced tail, and moved the shared `ChildGuard`/process/health helpers
+    into `tests/cluster/common.rs`.
+  - Recorded acceptance evidence in `docs/RAFT_EDGE_CASE_TEST_MATRIX.md` §9:
+    24/24 isolated test runs covering E01–E20 pass, full cluster suite passes
+    with `--test-threads=4` (56.1 s locally), E19 passes feature-gated under
+    one and four threads, and P1 70/70 repeats pass. Local recovery p50/p99
+    (ms): E06 5.071/7.055, E07 169.480/226.018, E08 2.627/3.087,
+    E09 238.336/290.040, E10 2447.568/2653.243, E11 29.305/40.792,
+    E12 269.162/284.337. Resolved the matrix open questions (binary four-voter
+    floor, symmetric E02 partition, fatal E11 fsync failure, E20 process grid).
+  - Updated `docs/TESTING.md`, `docs/RAFT_REVIEW.md` and `TODO.md` (closed
+    #26; active queue now 6 P1 / 13 P2 / 14 P3). Checks: match_engine fmt,
+    clippy and tests, Rust 1.95.0 all-targets check, `scripts/check-docs.py`,
+    `scripts/check-pins.py` and `git diff --check` pass.
+
+- **2026-12-22 — Perpetual V1 contract sign-off, capacity budget and versioned spec (#46a).**
+  - Added [`docs/perp/PERPETUAL_V1_CONTRACT.md`](./perp/PERPETUAL_V1_CONTRACT.md) as the
+    signed-off `perp-v1.0` product contract: decisions D1–D21 (including the remaining D3, D5, D7,
+    D9, D10, D12–D17 and D20), V1 API scope, versioning policy, wire v8/snapshot v9 release
+    contract and explicit deferrals (D19 portfolio margin, D15 compliance, hedge mode/inverse/
+    multi-collateral, remaining `#43e` user-range migration). Added
+    `matchengine_perp_ledger::V1_CONTRACT_SPEC_VERSION = "perp-v1.0"` in `perp_ledger/src/lib.rs`
+    and corrected current snapshot documentation to v9.
+  - Published [`docs/perp/PERPETUAL_CAPACITY_BUDGET.md`](./perp/PERPETUAL_CAPACITY_BUDGET.md):
+    1M open positions / 1M USDT funded users per cell, ≤3.5 GiB live heap planning envelope,
+    ≤256 MiB snapshot cap (49.6 MiB measured at 1M positions), ≤5 s restart, fill apply p99
+    <10 µs entry target (measured ~1.1–1.6 µs), 100k liquidation drill p99 ≤50 µs / drain ≤2 s,
+    10k-position funding chunks, per-cell read budget 256/4,096/100,000 units, zero mark bytes on
+    normal fills/placements with optional ~60 s checkpoint, WAL/snapshot/retention caps and the
+    80% split trigger. `100k fills/s/cell` is recorded as a multi-host validation target (`#10`),
+    not a V1 single-host commitment.
+  - Updated `docs/perp/PERPETUAL_DESIGN.md` decision/workstream statuses, `PERPETUAL_SCALE_AUDIT.md`
+    disposition, `docs/perp/README.md`, `perp_ledger/README.md`, root EN/CN README doc links and
+    `TODO.md` (closed `#46a`; active queue now 6 P1 / 14 P2 / 14 P3). Kept D19, D15 and the
+    deferred user-range routing/migration pieces out of the V1 sign-off.
+  - Checks: `cargo fmt`, `cargo clippy --all-targets --locked -- -D warnings` and
+    `cargo test --locked` for `perp_ledger`; `cargo check --all-targets --locked` for order system
+    and `perp_ledger` on Rust 1.95.0; `scripts/check-docs.py`, `scripts/check-pins.py` and
+    `git diff --check`.
+
+- **2026-12-22 — Ledger zero-copy envelopes, pooled wire buffers and optional dedicated Raft runtime (#41c).**
+  - **Shared wire (`shared/ledger-kit/`):** `WireCodec` now writes postcard directly into the
+    destination `Vec` through a local `Flavor` (format pinned identical to `postcard::to_stdvec`,
+    destination cleared on error while retaining capacity) and adds a sharded bounded `BufferPool`
+    (default 64 idle buffers × 256 KiB) whose `Bytes` owner recycles the allocation when an RPC
+    response/request is dropped. Wire and snapshot versions are unchanged.
+  - **gRPC APIs/clients (`ledger`, `perp_ledger`, `options_ledger`, `delivery_ledger`):** API
+    proto `bytes` fields now generate `bytes::Bytes` (prost `.bytes(".")`), so tonic/prost decodes
+    by slicing its frame buffer instead of copying into `Vec`; pooled encode replaces per-RPC
+    `Vec::with_capacity` payload buffers, batched commands/responses are `Vec<Bytes>`, and client
+    retries clone `Bytes` instead of `Vec::to_vec`/buffer clones. Raft gRPC envelopes also use
+    `Bytes` and snapshot chunks slice the shared `Arc<[u8]>` instead of allocating a `Vec` per
+    chunk.
+  - **Dedicated runtime:** `matchengine-ledger-kit::runtime::build_raft` gives all four ledger
+    binaries the engine's opt-in `RAFT_CORE_WORKERS` dedicated OpenRaft runtime; unset/`0` keeps
+    the shared runtime default.
+  - **Measurements (Apple-silicon host, Rust 1.100.1, release bench profile):** `ledger` `wire`
+    baseline → after: postcard command encode 16.4 → 13.5 ns/decode 29.2 → 28.7 ns; response encode
+    19.0 → 17.2 ns/decode 33.0 → 28.6 ns; prost `vec` vs `bytes` envelope decode 44.9 → 11.0 ns
+    (4.1x); pooled `Bytes` encode 44.9 ns vs `Bytes::from(Vec)` 46.0 ns. `grpc_accounts` 1M reads
+    / 100k writes: baseline → shared → `RAFT_CORE_WORKERS=2` `GetAccount` p50/p99
+    54.08/279.71 → 43.88/149.33 → 37.75/111.54 µs (RPS 13,507 → 17,604 → 23,520); `Submit`
+    p50/p99 114.25/391.67 → 89.88/367.75 → 94.13/306.75 µs (RPS 7,129 → 8,694 → 9,144). At 8
+    clients shared wins (read 34,040 vs 30,529 RPS; write 9,688 vs 7,354 RPS), so shared stays
+    default. Snapshot size 57,900,983 bytes and seq 2,100,000 unchanged. Recorded in
+    `docs/PERFORMANCE.md` and `docs/zh-CN/PERFORMANCE.md`.
+  - **Docs/checks:** updated `TODO.md` (closed #41c), `README.md`/`README_CN.md` runtime notes,
+    `ledger/README.md`, `perp_ledger/README.md`, `options_ledger/README.md`,
+    `delivery_ledger/README.md`, `docs/ORDER_SYSTEM_BENCH.md`, `docs/SHARED_COMPONENTS.md`;
+    `scripts/check-docs.py`,
+    `scripts/check-pins.py`, `git diff --check`, fmt/clippy/tests for shared, ledger, perp,
+    options, delivery and order_system, and Rust 1.95.0 `cargo check --all-targets --locked` for
+    shared, ledger, perp, options, delivery and order_system all pass.
+
 - **2026-12-22 — Raise Rust MSRV to 1.95.**
   - The locked dependency graph (`lock_api@0.5.0`, `parking_lot@0.13.0`,
     `parking_lot_core@0.10.0`) requires Rust 1.95, so the CI MSRV job and all crate

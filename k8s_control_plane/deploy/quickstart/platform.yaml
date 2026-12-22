@@ -2542,22 +2542,6 @@ spec:
       streamBase: 2001
       symbols:
         - solusdt
-    - name: delivery-btcusd-261225
-      streamBase: 2001
-      symbols:
-        - btcusd-261225
-    - name: delivery-btcusd-270326
-      streamBase: 2001
-      symbols:
-        - btcusd-270326
-    - name: delivery-ethusd-261225
-      streamBase: 2001
-      symbols:
-        - ethusd-261225
-    - name: delivery-ethusd-270326
-      streamBase: 2001
-      symbols:
-        - ethusd-270326
   discovery:
     k8s: true
     namespace: match-quickstart
@@ -2574,26 +2558,6 @@ spec:
       instrument: 3
       url: http://quick-perp-ledger-mark-3.match-quickstart.svc.cluster.local:7300
       natsSubject: md.quickstart.perp.mark.3
-      pollMs: 1000
-    - symbol: btcusd-261225
-      instrument: 1
-      url: http://delivery-btc-mark.match-quickstart.svc.cluster.local:7505
-      natsSubject: md.quickstart.delivery.btc.mark.1
-      pollMs: 1000
-    - symbol: btcusd-270326
-      instrument: 2
-      url: http://delivery-btc-mark.match-quickstart.svc.cluster.local:7505
-      natsSubject: md.quickstart.delivery.btc.mark.2
-      pollMs: 1000
-    - symbol: ethusd-261225
-      instrument: 1
-      url: http://delivery-eth-mark.match-quickstart.svc.cluster.local:7505
-      natsSubject: md.quickstart.delivery.eth.mark.1
-      pollMs: 1000
-    - symbol: ethusd-270326
-      instrument: 2
-      url: http://delivery-eth-mark.match-quickstart.svc.cluster.local:7505
-      natsSubject: md.quickstart.delivery.eth.mark.2
       pollMs: 1000
   # Options marks: the pricer publishes one MarkView per underlying; the
   # market-data service routes each entry to the discovered contract symbol,
@@ -3578,104 +3542,25 @@ spec:
 
 ---
 
-apiVersion: apps/v1
-kind: Deployment
+# Operator-managed trading terminal. The Deployment, Service, PodDisruptionBudget,
+# HPA, Ingress and NetworkPolicies are rendered from this TradingTerminal CR;
+# roll images through POST /api/v1/trading-terminals/quick-terminal/upgrade.
+apiVersion: matching.io/v1
+kind: TradingTerminal
 metadata:
   name: quick-terminal
   namespace: match-quickstart
   labels:
-    app.kubernetes.io/name: quick-terminal
     app.kubernetes.io/part-of: matchengine-quickstart
 spec:
+  cell: quickstart
+  image: matchengine-trading-terminal:0.0.41
   replicas: 1
-  selector:
-    matchLabels:
-      app.kubernetes.io/name: quick-terminal
-  template:
-    metadata:
-      labels:
-        app.kubernetes.io/name: quick-terminal
-        app.kubernetes.io/part-of: matchengine-quickstart
-    spec:
-      automountServiceAccountToken: false
-      # The options chain creates one Service per contract. Injecting every
-      # Service as a pod env var bloats the process environment and breaks
-      # envsubst-based entrypoints; none of these pods uses service links.
-      enableServiceLinks: false
-      securityContext:
-        runAsNonRoot: true
-        runAsUser: 10001
-        runAsGroup: 10001
-        fsGroup: 10001
-        seccompProfile:
-          type: RuntimeDefault
-      containers:
-        - name: terminal
-          image: matchengine-trading-terminal:0.0.41
-          imagePullPolicy: IfNotPresent
-          ports:
-            - name: http
-              containerPort: 8080
-          env:
-            - name: MD_UPSTREAM
-              value: http://quickstart-marketdata.match-quickstart.svc.cluster.local:24804
-            - name: MD_OPTIONS_UPSTREAM
-              value: http://quickstart-marketdata.match-quickstart.svc.cluster.local:24804
-            - name: DESK_UPSTREAM
-              value: http://quick-orders.match-quickstart.svc.cluster.local:24300
-            - name: DNS_UPSTREAM
-              value: ""
-          command: ["/bin/sh", "-c"]
-          args:
-            - |
-              set -eu
-              if [ -z "${DNS_UPSTREAM:-}" ]; then
-                DNS_UPSTREAM="$(awk '/^nameserver /{print $2; exit}' /etc/resolv.conf)"
-                export DNS_UPSTREAM
-              fi
-              exec /docker-entrypoint.sh nginx -g 'daemon off;'
-          resources:
-            requests:
-              cpu: 10m
-              memory: 32Mi
-            limits:
-              cpu: 200m
-              memory: 128Mi
-          livenessProbe:
-            httpGet:
-              path: /healthz
-              port: http
-            initialDelaySeconds: 3
-            periodSeconds: 10
-          readinessProbe:
-            httpGet:
-              path: /healthz
-              port: http
-            initialDelaySeconds: 2
-            periodSeconds: 5
-          securityContext:
-            allowPrivilegeEscalation: false
-            capabilities:
-              drop: ["ALL"]
-
-
----
-
-apiVersion: v1
-kind: Service
-metadata:
-  name: quick-terminal
-  namespace: match-quickstart
-  labels:
-    app.kubernetes.io/name: quick-terminal
-    app.kubernetes.io/part-of: matchengine-quickstart
-spec:
-  selector:
-    app.kubernetes.io/name: quick-terminal
-  ports:
-    - name: http
-      port: 80
-      targetPort: http
+  port: 8080
+  ingress: terminal.match-quickstart.example
+  mdUpstream: http://quickstart-marketdata.match-quickstart.svc.cluster.local:24804
+  deskUpstream: http://quick-orders.match-quickstart.svc.cluster.local:24300
+  dnsUpstream: ""
 
 
 ---

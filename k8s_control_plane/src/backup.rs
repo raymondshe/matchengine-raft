@@ -60,9 +60,10 @@ const APP_INSTANCE_LABEL: &str = "app.kubernetes.io/instance";
 const LEDGER_APP_NAME: &str = "match-ledger";
 const PERP_LEDGER_APP_NAME: &str = "match-perp-ledger";
 const OPTION_LEDGER_APP_NAME: &str = "match-options-ledger";
+const DELIVERY_LEDGER_APP_NAME: &str = "match-delivery-ledger";
 const DRILL_LABEL: &str = "matching.io/restore-drill";
 
-/// Which Raft service a backup targets. All three services share the same
+/// Which Raft service a backup targets. All ledger services share the same
 /// `log/` + `snapshot/` data layout, so the bundle format is identical; only
 /// the PVC selector and catalog validation differ.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -73,6 +74,7 @@ pub enum BackupTargetKind {
     Ledger,
     PerpLedger,
     OptionLedger,
+    DeliveryLedger,
 }
 
 impl BackupTargetKind {
@@ -82,6 +84,7 @@ impl BackupTargetKind {
             Self::Ledger => "ledger",
             Self::PerpLedger => "perp-ledger",
             Self::OptionLedger => "option-ledger",
+            Self::DeliveryLedger => "delivery-ledger",
         }
     }
 
@@ -94,14 +97,17 @@ impl BackupTargetKind {
             "option-ledger" | "option_ledger" | "options" | "options-ledger" => {
                 Some(Self::OptionLedger)
             }
+            "delivery-ledger" | "delivery_ledger" | "delivery" | "delivery-futures" => {
+                Some(Self::DeliveryLedger)
+            }
             _ => None,
         }
     }
 }
 
 /// PVC label selector for a target. Engine shards use `matching.io/shard`;
-/// ledger and perp-ledger StatefulSets use the standard app labels emitted by
-/// their renderers.
+/// ledger StatefulSets use the standard app labels emitted by their
+/// renderers.
 pub fn target_label_selector(target: BackupTargetKind, name: &str) -> String {
     match target {
         BackupTargetKind::Shard => format!("{SHARD_LABEL}={name}"),
@@ -113,6 +119,9 @@ pub fn target_label_selector(target: BackupTargetKind, name: &str) -> String {
         }
         BackupTargetKind::OptionLedger => {
             format!("{APP_NAME_LABEL}={OPTION_LEDGER_APP_NAME},{APP_INSTANCE_LABEL}={name}")
+        }
+        BackupTargetKind::DeliveryLedger => {
+            format!("{APP_NAME_LABEL}={DELIVERY_LEDGER_APP_NAME},{APP_INSTANCE_LABEL}={name}")
         }
     }
 }
@@ -135,6 +144,13 @@ fn target_labels(target: BackupTargetKind, name: &str) -> BTreeMap<String, Strin
             ),
             (APP_INSTANCE_LABEL.to_string(), name.to_string()),
         ]),
+        BackupTargetKind::DeliveryLedger => BTreeMap::from([
+            (
+                APP_NAME_LABEL.to_string(),
+                DELIVERY_LEDGER_APP_NAME.to_string(),
+            ),
+            (APP_INSTANCE_LABEL.to_string(), name.to_string()),
+        ]),
     }
 }
 
@@ -149,6 +165,7 @@ pub fn validate_backup_target(
         BackupTargetKind::Ledger => catalog.ledger_services.contains_key(name),
         BackupTargetKind::PerpLedger => catalog.perp_ledger_services.contains_key(name),
         BackupTargetKind::OptionLedger => catalog.option_ledger_services.contains_key(name),
+        BackupTargetKind::DeliveryLedger => catalog.delivery_ledger_services.contains_key(name),
     };
     known
         .then_some(())
@@ -814,8 +831,8 @@ pub struct BackupDrillView {
 #[serde(rename_all = "camelCase")]
 pub struct BackupStatusView {
     /// Canonical backup target kind (`shard`, `ledger`, `perp-ledger`,
-    /// `option-ledger`). `shard` is retained as the target name alias for
-    /// older clients.
+    /// `option-ledger`, `delivery-ledger`). `shard` is retained as the target
+    /// name alias for older clients.
     pub kind: String,
     pub name: String,
     pub shard: String,
@@ -2560,6 +2577,10 @@ mod tests {
             "app.kubernetes.io/name=match-options-ledger,app.kubernetes.io/instance=options-qqq"
         );
         assert_eq!(
+            target_label_selector(BackupTargetKind::DeliveryLedger, "delivery-btc"),
+            "app.kubernetes.io/name=match-delivery-ledger,app.kubernetes.io/instance=delivery-btc"
+        );
+        assert_eq!(
             target_labels(BackupTargetKind::Shard, "fx-eu-01"),
             BTreeMap::from([("matching.io/shard".to_string(), "fx-eu-01".to_string())])
         );
@@ -2580,6 +2601,12 @@ mod tests {
                 .get("app.kubernetes.io/name")
                 .map(String::as_str),
             Some("match-options-ledger")
+        );
+        assert_eq!(
+            target_labels(BackupTargetKind::DeliveryLedger, "delivery-btc")
+                .get("app.kubernetes.io/name")
+                .map(String::as_str),
+            Some("match-delivery-ledger")
         );
     }
 
@@ -2707,6 +2734,39 @@ mod tests {
         );
         assert!(
             validate_backup_target(&catalog, BackupTargetKind::Ledger, "perp-btcusdt").is_err()
+        );
+        let delivery: crate::model::DeliveryLedgerService =
+            serde_json::from_value(serde_json::json!({
+                "name": "delivery-btc",
+                "namespace": "match-eu-1",
+                "spec": {
+                    "cell": "eu-1",
+                    "image": "matchengine-delivery-ledger:v1",
+                    "spotLedger": "ledger-ha",
+                    "contracts": [{
+                        "symbol": "btcusd-261225",
+                        "expiryTs": 1798185600000u64
+                    }]
+                }
+            }))
+            .unwrap();
+        catalog
+            .delivery_ledger_services
+            .insert(delivery.name.clone(), delivery);
+        assert!(
+            validate_backup_target(&catalog, BackupTargetKind::DeliveryLedger, "delivery-btc")
+                .is_ok()
+        );
+        assert!(
+            validate_backup_target(&catalog, BackupTargetKind::Ledger, "delivery-btc").is_err()
+        );
+        assert_eq!(
+            BackupTargetKind::from_query("delivery-ledger"),
+            Some(BackupTargetKind::DeliveryLedger)
+        );
+        assert_eq!(
+            BackupTargetKind::from_query("delivery"),
+            Some(BackupTargetKind::DeliveryLedger)
         );
     }
 

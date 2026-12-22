@@ -61,10 +61,12 @@ use crate::types::TargetId;
 use crate::types::TransferId;
 use crate::types::UserId;
 use crate::types::UserStateView;
+use crate::wire::BufferPool;
 use crate::wire::WireError;
 use crate::wire::decode_response;
 use crate::wire::decode_value;
-use crate::wire::encode_command;
+use crate::wire::encode_command_pooled;
+use crate::wire::encode_value_pooled;
 use matchengine_raft::match_result::EventId;
 use matchengine_raft::order_book::Fixed;
 
@@ -126,6 +128,7 @@ pub struct PerpLedgerClient {
     next_member: Arc<AtomicUsize>,
     leader: Arc<RwLock<Option<LeaderClient>>>,
     last_seq: Arc<AtomicU64>,
+    buffers: BufferPool,
 }
 
 impl PerpLedgerClient {
@@ -154,6 +157,7 @@ impl PerpLedgerClient {
             next_member: Arc::new(AtomicUsize::new(0)),
             leader: Arc::new(RwLock::new(None)),
             last_seq: Arc::new(AtomicU64::new(0)),
+            buffers: BufferPool::default(),
         })
     }
 
@@ -329,12 +333,11 @@ impl PerpLedgerClient {
     }
 
     pub async fn submit(&self, command: &PerpCommand) -> Result<PerpResponse, ClientError> {
-        let mut buffer = Vec::with_capacity(64);
-        encode_command(command, &mut buffer)?;
+        let payload = encode_command_pooled(command, &self.buffers)?;
         let response = self
             .with_leader(|mut client| {
                 let request = SubmitRequest {
-                    command: buffer.clone(),
+                    command: payload.clone(),
                 };
                 async move { client.submit(request).await }
             })
@@ -383,9 +386,7 @@ impl PerpLedgerClient {
     ) -> Result<Vec<PerpResponse>, ClientError> {
         let mut payloads = Vec::with_capacity(commands.len());
         for command in commands {
-            let mut buffer = Vec::with_capacity(64);
-            encode_command(command, &mut buffer)?;
-            payloads.push(buffer);
+            payloads.push(encode_command_pooled(command, &self.buffers)?);
         }
         let response = self
             .with_leader(|mut client| {
@@ -495,12 +496,11 @@ impl PerpLedgerClient {
     }
 
     pub async fn order(&self, order_id: OrderId) -> Result<Option<OrderView>, ClientError> {
-        let mut bytes = Vec::with_capacity(16);
-        crate::wire::encode_value(&order_id, &mut bytes)?;
+        let order_id = encode_value_pooled(&order_id, &self.buffers)?;
         let response = self
             .with_leader(|mut client| {
                 let request = OrderRequest {
-                    order_id: bytes.clone(),
+                    order_id: order_id.clone(),
                     min_seq: self.last_seq(),
                     leader_only: false,
                 };

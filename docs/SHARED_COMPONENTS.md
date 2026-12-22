@@ -16,7 +16,7 @@ own `Cargo.toml`, lockfile, binary and release train.
 | Crate | Location | Contents | Consumers |
 | --- | --- | --- | --- |
 | `matchengine-service` | `shared/service/` | Kubernetes `Lease` client + per-symbol manager, `now_ms`, SIGINT/SIGTERM `shutdown_signal`/`shutdown_signal_io`, action-header/Origin guard, bounded retry backoff and rate-limited failure warning helpers (`Backoff`/`FailureLog`) | `ledger`, `market_data_system`, `perp_ledger`, `options_ledger`, `match_engine`, `order_system` |
-| `matchengine-ledger-kit` | `shared/ledger-kit/` | Versioned postcard wire framing, generic Raft gRPC transport + channel profiles + stream-append/snapshot staging, the three unchanged Raft proto packages, shared gRPC client endpoint profile (timeouts, HTTP/2/TCP keepalive), no-op network, submit coalescer/group commit, redirect helpers, generic bridge worker state machine, snapshot-timer bootstrap helper | `ledger`, `perp_ledger`, `options_ledger` (and transitively `order_system`) |
+| `matchengine-ledger-kit` | `shared/ledger-kit/` | Versioned postcard wire framing plus sharded bounded `BufferPool`/zero-copy `Bytes` encoding helpers, generic Raft gRPC transport + channel profiles + stream-append/snapshot staging, the four unchanged Raft proto packages, shared gRPC client endpoint profile (timeouts, HTTP/2/TCP keepalive), no-op network, optional dedicated Raft runtime (`RAFT_CORE_WORKERS`), submit coalescer/group commit, redirect helpers, generic bridge worker state machine, snapshot-timer bootstrap helper | `ledger`, `perp_ledger`, `options_ledger`, `delivery_ledger` (and transitively `order_system`) |
 
 Deliberate boundaries:
 
@@ -44,12 +44,13 @@ Resolved duplication in this slice:
 | gRPC client transport policy | Spot/perp/options/engine clients each built a bare tonic `Endpoint` with request/connect timeouts only | Shared `matchengine-ledger-kit::grpc_client::GrpcClientProfile` adds HTTP/2 keepalive (5 s interval / 3 s timeout while idle), TCP keepalive and `TCP_NODELAY` to every ledger/engine/BFF/worker channel; product clients still own typed errors and leader discovery |
 | Worker retry/log throttling | Per-worker ad-hoc backoff and warning loops (connection-refused floods during rolls) | Shared `matchengine-service::retry::{Backoff, FailureLog}`: bounded exponential reconnect delays plus first-warning/interval/suppressed/recovery reporting across spot/perp/options dispatchers, ingestors, routers, risk/mark/funding/liquidator workers, bridge worker, options pricer/expiry and the BFF options private feed |
 | Raft no-op network | 3 copies of `network/mod.rs` (86 lines) | Generic `matchengine-ledger-kit::network` |
-| Wire framing | 3 copies of the postcard framing helpers (~112-120 lines) | Generic `WireCodec<const VERSION: u8>` in `matchengine-ledger-kit::wire`; versions and product types stay local |
+| Wire framing | 3 copies of the postcard framing helpers (~112-120 lines) | Generic `WireCodec<const VERSION: u8>` in `matchengine-ledger-kit::wire`; versions and product types stay local. Direct-to-`Vec` postcard flavor, pooled `Bytes` payloads (`from_owner` recycles buffers) and prost `bytes = "bytes"` fields keep the wire shape unchanged while tonic/prost decodes zero-copy |
 | Submit coalescer/group commit | 3 copies of `submit.rs` (~487-488 lines) | Generic `matchengine-ledger-kit::submit` with product `SubmitCommand`/`SubmitResponse` hooks |
 | Bridge worker state machine | `perp_ledger/src/bridge.rs` + `options_ledger/src/bridge.rs` (520 lines each) | Generic `matchengine-ledger-kit::bridge`; product files bind their types/client and keep snapshot/JSON types unchanged |
 | Action header guard | Engine console, ledger console, order system (3 copies) | `matchengine-service::action_guard` (strict and optional-host variants preserve each caller's behavior) |
 | Process lifecycle | Multiple `now_ms`/SIGTERM handlers; ledger binaries only waited on Ctrl-C | `matchengine-service::lifecycle`; ledger, perp, options, market-data and engine binaries share SIGINT/SIGTERM drain |
 | Snapshot timer / redirect helpers | Duplicated timer helpers in perp/options binaries; `forward_status` / `api_addr_from_raft` in all three ledgers | `matchengine-ledger-kit::bootstrap` and `matchengine-ledger-kit::api` |
+| Dedicated Raft runtime | Engine-only `Raft::build`/dedicated Tokio runtime; ledger binaries always shared the process runtime | `matchengine-ledger-kit::runtime::build_raft` gives all four ledger binaries the same opt-in dedicated runtime via `RAFT_CORE_WORKERS` (unset/`0` keeps shared) |
 
 Product-specific modules intentionally left local: `dispatch.rs`, `client.rs`,
 `api.rs`, `status.rs`, snapshot serialization, `state.rs`, per-product read

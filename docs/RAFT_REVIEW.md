@@ -5,8 +5,10 @@
 > Version reviewed: `openraft 0.10.0-alpha.37` (now pinned to stable `0.10.2`; the
 > `AppendResult` conversion is documented in `AGENTS.md`). The P1 quick wins were implemented
 > 2026-11-06; S3/S4 and snapshot-transfer recommendations followed; the remaining optional items
-> live in `TODO.md` (`#26` evidence, `#30` optional engine work, `#42` read offload, `#41c`/`#43`
-> performance/scale). This file keeps the findings and why each choice was made.
+> live in `TODO.md` (`#30` optional engine work, `#42` read offload, `#41c`/`#43`
+> performance/scale); the Raft edge-case acceptance evidence closed under `#26` is recorded in
+> [`RAFT_EDGE_CASE_TEST_MATRIX.md`](./RAFT_EDGE_CASE_TEST_MATRIX.md). This file keeps the findings
+> and why each choice was made.
 
 ## Executive summary and implementation status
 
@@ -111,5 +113,5 @@ snapshot/late-join/cluster tests, market-data tests, Clippy/fmt; post-change med
 `/write` 262/s p50 3.96 ms p99 5.17 ms, concurrent 17,245/s, storage append 25,547 entries/s) are
 recorded in [`PERFORMANCE.md`](./PERFORMANCE.md); latter benchmark/production profiles are in that
 document and `AGENTS.md`. A dedicated before/after heartbeat-stream-count and snapshot-transfer-time
-measurement remains optional evidence (`#26`/`#42`), while P2/P3 storage/observability items are
+measurement remains optional evidence (`#42`), while P2/P3 storage/observability items are
 tracked in `TODO.md` (`#30`, `#41c`, `#42`, `#43`).

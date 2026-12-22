@@ -222,6 +222,14 @@ pub fn product_for_symbol(catalog: &Catalog, symbol: &str) -> LiveProduct {
         return LiveProduct::Option;
     }
     if catalog
+        .delivery_ledger_services
+        .values()
+        .flat_map(|service| service.spec.contracts.iter())
+        .any(|contract| contract.symbol == symbol)
+    {
+        return LiveProduct::Delivery;
+    }
+    if catalog
         .perp_ledger_services
         .values()
         .flat_map(|service| service.spec.markets.iter())
@@ -279,6 +287,10 @@ mod tests {
         assert_eq!(
             registration_name(LiveProduct::Perp, "btcusdt-perp"),
             "perp-btcusdt-perp"
+        );
+        assert_eq!(
+            registration_name(LiveProduct::Delivery, "btcusd-261225"),
+            "delivery-btcusd-261225"
         );
     }
 }

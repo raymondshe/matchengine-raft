@@ -1,12 +1,14 @@
 # Delivery futures architecture and V1 design
 
-> **Status (2026-12-21): V1 implemented end to end in the OrbStack lab.** The
+> **Status (2026-12-22): V1 implemented end to end in the OrbStack lab.** The
 > [`delivery_ledger/`](../../delivery_ledger/README.md) crate ships the inverse ledger **and** all
 > worker binaries (wire **v1** / snapshot **v1**, `MRDLVSNAP`); `order_system/` adds
 > `Product::Delivery` and `/delivery/v1`; `trading_terminal/` adds the Delivery page; and
 > `k8s_control_plane/` manages `DeliveryLedgerService` cells, worker supervisors and `OrderSystem`
-> delivery targets. Automatic quarterly listing/rollover, SMA-basis/multi-venue index refinement,
-> `/dapi/v1` compatibility and scale/failure-drill hardening remain planned (see
+> delivery targets. The opt-in quarterly listing/rollover planner, delivery
+> `LiveContract`/`MarketDataRegistration` projections and `backup --kind delivery-ledger` landed
+> 2026-12-22; SMA-basis/multi-venue index refinement, `/dapi/v1` compatibility and
+> scale/failure-drill hardening remain planned (see
 > [`README.md`](./README.md#current-implementation)). This document remains the owning
 > architecture record. Product mechanics and the Binance comparison are in
 > [`DELIVERY_FUTURES_SURVEY.md`](./DELIVERY_FUTURES_SURVEY.md); source-code reuse is in
@@ -35,9 +37,9 @@
   and `/v1/settlement`. V1 publishes `mark = index` with funding/basis fields zero; 30-second SMA
   basis and multi-venue USD index aggregation remain planned refinements.
 - **Lifecycle:** Listed → Trading → CloseOnly (T-10m) → ExpiryHalt/cancel → Settling (paged,
-  immutable price record) → Settled → Delisted; static current/next-quarter contracts are managed
-  through `DeliveryLedgerService` in V1, with the automatic quarterly listing/rollover planner
-  still planned.
+  immutable price record) → Settled → Delisted; current/next-quarter contracts are static by
+  default or materialized by the opt-in operator quarterly listing/rollover planner
+  (`spec.listing`).
 - **Order path:** BFF reserves base-coin hold via `PlaceDeliveryIntent`; `delivery-dispatcher` is
   the sole engine writer; `delivery-ingestor`/router applies ordered fills; engine order fee rates
   are zero and the ledger computes base-coin fees; V1 supports limit/market (GTC/IOC/FOK),
@@ -489,8 +491,15 @@ Borrow options daily-expiry planner concepts:
 - Deterministic IDs: never reuse a retired contract ID/slug; old data dirs are archived/retired
   after retention. Current/next `contract_type` and `display_alias` update on rollover; `BTCUSD_QUARTER`
   resolves to the current quarter in BFF/market data/API.
-- V1 can start with static `contracts` list (manual quarterly onboarding) and enable the planner in
-  Phase 3; the config/contract shape is the same so no ledger schema change is needed.
+- **Implemented 2026-12-22:** `DeliveryLedgerService.spec.listing` drives a pure quarterly planner
+  (`delivery_plan.rs` / `delivery_chain.rs`) materialized by the operator: last-Friday
+  Mar/Jun/Sep/Dec expiry dates, deterministic contract/symbol ids and dated slugs, packed
+  supervisor slot binding, `currentQuarter`/`nextQuarter` + `BTCUSD_QUARTER`/`BTCUSD_NEXT_QUARTER`
+  alias rollover, and retirement of obsolete generated symbols/deployments/routes. Static
+  `contracts` remain untouched when the planner is absent/disabled. The CR, `LiveContract`,
+  `MarketDataRegistration` and BFF targets pick up alias/type changes; the delivery ledger's
+  bootstrap runs once at process start and skips existing contract ids, so live ledger contract rows
+  retain their first-bootstrap `displayAlias`/`contractType` until a fresh cell/snapshot.
 
 ## 5. Services and workers
 
@@ -752,14 +761,13 @@ docs/API/ETCD/BILLBOARD/CRD counts updated; existing spot/perp/options suites un
    `/delivery/v1`; inverse BFF freeze/economics, contract-status/mark gates and quickstart lab
    bridge/orders. The mark currently equals the index (live Binance spot quote, or `mockIndex`
    in offline mode; live failures are unhealthy) and keeps the rolling settlement window.
-4. **Phase 3 — expiry/listing/control plane (landed except planner).** Added worker supervisor,
+4. **Phase 3 — expiry/listing/control plane (landed; quarterly planner landed 2026-12-22).** Added worker supervisor,
    `DeliveryLedgerService` CRD/model/render/status/catalog/GUI wiring, cell StatefulSets/services/
    policies and per-cell worker supervisors; added terminal Delivery workspace, delivery targets
-   and quickstart catalog entries. The automatic quarterly listing/rollover planner and
-   `/dapi/v1` compatibility remain deferred.
-5. **Phase 4 — hardening (planned/ongoing).** Scale/perf/soak, failure drills, delivery backup/
-   restore kind, quickstart expiry demo, optional `/dapi/v1` adapter, shared-extraction cleanup,
-   documentation and acceptance evidence.
+   and quickstart catalog entries. `/dapi/v1` compatibility remains deferred.
+5. **Phase 4 — hardening (planned/ongoing).** Scale/perf/soak, failure drills, quickstart expiry
+   demo, optional `/dapi/v1` adapter, shared-extraction cleanup, documentation and acceptance
+   evidence. Delivery `backup --kind delivery-ledger` landed 2026-12-22.
 
 ## 11. Open questions and risks
 
@@ -770,8 +778,11 @@ docs/API/ETCD/BILLBOARD/CRD counts updated; existing spot/perp/options suites un
   negative-balance policy; insurance fund calibration/seed.
 - **Margin details:** exact tier table/max leverage per coin; Binance-style open-loss/total-position
   margin hold vs perp order-level hold; maintenance amount rounding; base asset precision.
-- **Listing planner scope/timing:** automatic quarterly listing vs static/manual V1; alias/K-line
-  history behavior; delist/retention.
+- **Listing planner scope/timing:** the planner is opt-in via `spec.listing`; ledger contract
+  metadata is append-only (`ConfigureContract` ignores existing contract ids), so CR/order-system
+  alias rollover takes effect immediately while running-ledger contract rows keep their first
+  bootstrap `displayAlias`/`contractType` until a fresh cell or snapshot rebuild. Alias/K-line
+  history behavior and delist/retention remain to be validated in live rollover drills.
 - **API compatibility:** native `/delivery/v1` vs `/dapi/v1`; auth/rate limits; terminal scope.
 - **Liquidation worker coordination:** stop at `ExpiryHalt`; race with expiry cancel/settlement;
   risk-order TTL during close-only.

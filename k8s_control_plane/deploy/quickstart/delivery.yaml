@@ -112,6 +112,11 @@ spec:
   image: matchengine-raft:0.0.41
   replicas: 3
   httpWrites: false
+  # Delivery contracts are registered through MarketDataRegistration; the
+  # supervisor appends the slot to the publisher prefix.
+  marketDataNatsUrl: nats://nats.match-quickstart.svc.cluster.local:4222
+  marketDataNatsSubjectPrefix: md.quickstart.quickstart-marketdata
+  marketDataStreamBase: 2001
   defaultProcessResources:
     requests:
       cpu: 25m

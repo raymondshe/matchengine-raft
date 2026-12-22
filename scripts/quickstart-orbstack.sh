@@ -364,7 +364,7 @@ up() {
     quick-spot-ledger quick-perp-ledger delivery-btc delivery-eth quick-options-ledger; do
     wait_statefulset "$name"
   done
-  for name in quickstart-marketdata quick-orders quick-terminal quick-options-pricer \
+  for name in quickstart-marketdata quick-orders quick-options-pricer \
     delivery-btc-workers delivery-eth-workers; do
     wait_rollout deployment "$name"
   done
@@ -379,7 +379,8 @@ up() {
     "delivery-ledgerservice/delivery-eth" \
     "option-ledgerservice/quick-options-ledger" \
     "marketdataservice/quickstart-marketdata" \
-    "ordersystem/quick-orders"; do
+    "ordersystem/quick-orders" \
+    "tradingterminal/quick-terminal"; do
     wait_phase "${pair%%/*}" "${pair##*/}"
   done
 
@@ -427,7 +428,7 @@ status() {
   require_cluster
   kubectl -n "$NS" get pods -o wide 2>/dev/null || true
   echo
-  kubectl -n "$NS" get ledgerservice,perp-ledgerservice,option-ledgerservice,marketdataservice,ordersystem \
+  kubectl -n "$NS" get tradingterminal,ledgerservice,perp-ledgerservice,option-ledgerservice,marketdataservice,ordersystem \
     -o custom-columns=KIND:.kind,NAME:.metadata.name,PHASE:.status.phase,MESSAGE:.status.message 2>/dev/null || true
   echo
   echo "Terminal       http://127.0.0.1:$TERMINAL_PORT/"

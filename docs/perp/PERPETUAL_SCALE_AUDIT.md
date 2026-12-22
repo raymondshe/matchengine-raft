@@ -7,6 +7,14 @@
 > accepted and its implementation is deferred. This audit remains the perp-specific scale/risk
 > evidence (positions, margin, mark, funding and liquidation).
 
+> **V1 capacity budget published (2026-12-22, `#46a`):** the per-cell positions/accounts/memory/
+> snapshot/latency/retention/read/worker budgets and the 80% split trigger are published in
+> [`PERPETUAL_CAPACITY_BUDGET.md`](./PERPETUAL_CAPACITY_BUDGET.md); the signed-off product contract
+> is [`PERPETUAL_V1_CONTRACT.md`](./PERPETUAL_V1_CONTRACT.md) (`perp-v1.0`). The findings below
+> remain the audit evidence and history; V1 fixes the one-cell 1M-position envelope, defers the
+> remaining user-range migration/router journal pieces with `#43e`, keeps 100k fills/s as a
+> multi-host validation target (`#10`), and keeps D19 portfolio margin and compliance deferred.
+
 **Scenario:** 1,000–5,000 perp symbols, ~1,000,000 open positions, 1–100 user-range
 perp-ledger cells, 1 s mark checkpoints (the draft at audit time; since replaced by an off-ledger
 mark, decision-only mark commands and an optional 60 s checkpoint), 8 h funding, a 100k fills/s

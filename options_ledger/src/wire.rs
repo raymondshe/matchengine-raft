@@ -4,6 +4,8 @@
 //! not interchangeable with the other ledger versions; the services roll
 //! independently.
 
+pub use matchengine_ledger_kit::wire::BufferPool;
+pub use matchengine_ledger_kit::wire::Bytes;
 use matchengine_ledger_kit::wire::WireCodec;
 
 use crate::types::OptionCommand;
@@ -36,6 +38,29 @@ pub fn encode_value<T: serde::Serialize>(value: &T, out: &mut Vec<u8>) -> Result
 
 pub fn decode_value<T: serde::de::DeserializeOwned>(bytes: &[u8]) -> Result<T, WireError> {
     CODEC.decode_value(bytes)
+}
+
+/// Pooled zero-copy variants used by the gRPC API and clients. The returned
+/// `Bytes` recycles its allocation into `pool` when dropped.
+pub fn encode_command_pooled(
+    command: &OptionCommand,
+    pool: &BufferPool,
+) -> Result<Bytes, WireError> {
+    CODEC.encode_value_bytes(command, pool)
+}
+
+pub fn encode_response_pooled(
+    response: &OptionResponse,
+    pool: &BufferPool,
+) -> Result<Bytes, WireError> {
+    CODEC.encode_value_bytes(response, pool)
+}
+
+pub fn encode_value_pooled<T: serde::Serialize>(
+    value: &T,
+    pool: &BufferPool,
+) -> Result<Bytes, WireError> {
+    CODEC.encode_value_bytes(value, pool)
 }
 
 #[cfg(test)]

@@ -1658,6 +1658,7 @@ dependencies = [
  "anyhow",
  "async-stream",
  "async-trait",
+ "bytes",
  "futures",
  "matchengine-service",
  "openraft",

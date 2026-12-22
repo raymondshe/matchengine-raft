@@ -1,6 +1,6 @@
 # Delivery futures documentation
 
-> **Status (2026-12-21): V1 implemented end to end in the OrbStack lab.** The
+> **Status (2026-12-22): V1 implemented end to end in the OrbStack lab.** The
 > [`delivery_ledger/`](../../delivery_ledger/README.md) crate implements wire **v1** / snapshot
 > **v1** (`MRDLVSNAP`) with inverse math, contract lifecycle, base-coin margin/PnL, paged
 > settlement, snapshots and all off-ledger workers. `order_system/` adds `Product::Delivery`,
@@ -9,9 +9,10 @@
 > `DeliveryLedgerService` cells and per-cell worker supervisors. The quickstart lab runs BTC and
 > ETH current + next quarter contracts with live Binance spot-index marks (mockIndex only in
 > offline mode; live fetch failures publish unhealthy marks), a packed supervisor engine shard and
-> per-cell worker supervisors. Automatic quarterly listing
-> rollover, `/dapi/v1` compatibility, SMA-basis mark refinement and production hardening drills
-> remain planned.
+> per-cell worker supervisors. The operator also ships the opt-in quarterly listing/rollover
+> planner, delivery `LiveContract`/`MarketDataRegistration` projections with derived mark sources,
+> and `backup --kind delivery-ledger`; `/dapi/v1` compatibility, SMA-basis mark refinement and
+> production hardening drills remain planned.
 
 ## Architecture
 
@@ -32,14 +33,14 @@ interactive diagram</a>.</em></p>
 | Lifecycle | `Trading` → `CloseOnly` at cutoff → `ExpiryHalt` with working-order cancel/force-expire → paged `SettleDeliveryBatch` at the rolling index mean → `Settled` → `Delisted` after retention; no funding state, commands or worker |
 | BFF (`order_system/`) | `Product::Delivery` target fields, `PlaceDeliveryIntent` and base-coin holds (reduce-only orders hold only the base-coin fee reserve), contract-status and mark health/freshness/price-band gates, inverse ticket/state economics, shared order/cancel/amend/conditional/state routes, delivery wallet bridge transfers (`account: "delivery"`), and read-only `/delivery/v1/{contracts,mark/{symbol},positions,account,orders,settlements}` |
 | Terminal (`trading_terminal/`) | Delivery tab, date-qualified contract selector (`BTCUSD_QUARTER · 2026-12-25`), contract strip (phase, countdown, expiry/last-trade/settlement, multiplier, margin asset, mark/basis), inverse contract ticket, positions/orders, wallet Delivery account and spot↔delivery collateral transfer; responsive header keeps tabs/selector separate |
-| Control plane (`k8s_control_plane/`) | `DeliveryLedgerService` CRD (`delivery-ledgerservices.matching.io`) with validation, catalog/store/API wiring and `GET/POST/PUT/DELETE`, manifests, pause/resume, upgrade/rollback and console proxy routes; operator status and rendered ledger StatefulSet/Services/PDB/NetworkPolicy/bootstrap and worker ConfigMaps, per-cell worker-supervisor Deployment, console and mark Service; `OrderSystem` delivery targets carry the delivery ledger/mark endpoints and contract terms. The embedded **delivery** GUI view lists cells, voters, contracts (alias, dated symbol, expiry, status and mark), worker supervisor children, asset/escrow, phase/conditions and guarded upgrade/rollback/pause/resume/CR-editor/delete actions with manifests/console links; global search includes delivery cells. Dry-run kind and `backup --kind delivery-ledger` are follow-ups |
+| Control plane (`k8s_control_plane/`) | `DeliveryLedgerService` CRD (`delivery-ledgerservices.matching.io`) with validation, catalog/store/API wiring and `GET/POST/PUT/DELETE`, manifests, pause/resume, upgrade/rollback and console proxy routes; operator status and rendered ledger StatefulSet/Services/PDB/NetworkPolicy/bootstrap and worker ConfigMaps, per-cell worker-supervisor Deployment, console and mark Service; `OrderSystem` delivery targets carry the delivery ledger/mark endpoints and contract terms. Optional `spec.listing` materializes current + next quarter `TradingSymbol`/`SymbolDeployment`/`SymbolRoute` objects deterministically, updates `spec.contracts` for alias rollover and retires expired generated symbols. Delivery contracts project to `LiveContract` (`product: delivery`) and per-contract `MarketDataRegistration`; the market-data renderer derives delivery mark sources from `DeliveryLedgerService` cells. `backup --kind delivery-ledger` selects delivery PVCs (`match-delivery-ledger`), bundles the catalog and supports restore drills. The embedded **delivery** GUI view lists cells, voters, contracts (alias, dated symbol, expiry, status and mark), worker supervisor children, asset/escrow, phase/conditions and guarded upgrade/rollback/pause/resume/CR-editor/delete actions with manifests/console links; global search includes delivery cells. Dry-run kind remains a follow-up |
 | Quickstart lab | `match-quickstart` runs `delivery-btc` and `delivery-eth` cells with contracts `1`/`2`, symbols `101–104`, engine slots `21301–21304`, API ports `7500`/`7510` and mark ports `7505`/`7515`; terminal at `/?view=delivery`, BFF at `:18081` |
 
-Not yet implemented: automatic quarterly listing/rollover planner (current contracts are declared
-in `DeliveryLedgerService` specs), 30-second SMA basis mark refinement, multi-venue USD index
-aggregation, Binance COIN-M `/dapi/v1` compatibility, delivery backup/restore kind and the full
-scale/failure-drill acceptance matrix. Spot, perpetual and options release trains remain
-unaffected; the delivery release train is separate (no mixed-version rolling upgrades).
+Not yet implemented: 30-second SMA basis mark refinement, multi-venue USD index aggregation,
+Binance COIN-M `/dapi/v1` compatibility and the full scale/failure-drill acceptance matrix.
+The quarterly planner is opt-in (`spec.listing.enabled`); checked-in static `contracts` remain
+supported. Spot, perpetual and options release trains remain unaffected; the delivery release
+train is separate (no mixed-version rolling upgrades).
 
 ## Product in one paragraph
 
@@ -86,7 +87,7 @@ This is different from both existing derivative products:
 | D5 | Contract/engine | One single-symbol engine per contract in a packed supervisor shard (`quick-delivery` slots for current+next quarter); dedicated shard remains available |
 | D6 | Mark/settlement | `delivery-mark` index/mock + rolling 1,800-sample settlement mean; V1 mark equals index, multi-venue/SMA-basis refinement deferred |
 | D7 | Expiry lifecycle | `Listed → Trading → CloseOnly → ExpiryHalt → Settling → Settled → Delisted` with cancel grace, paged settlement and retention |
-| D8 | Listing/rollover | Static contracts in V1 (`currentQuarter`/`nextQuarter`, `BTCUSD_QUARTER`/`BTCUSD_NEXT_QUARTER` aliases); operator quarterly planner deferred |
+| D8 | Listing/rollover | Opt-in operator quarterly planner materializes current + next quarter with deterministic ids/slugs, promotes next to current, updates aliases and retires expired generated symbols; static `contracts` remain supported |
 | D9 | Workers | One `delivery-worker-supervisor` per cell hosting dispatcher, ingestor, bridge, mark, expiry and liquidator children; no funding worker |
 | D10 | BFF/API | `Product::Delivery`, native `/delivery/v1` reads, shared order/cancel/amend/conditional/wallet routes; `/dapi/v1` adapter deferred |
 | D11 | Risk/liquidation | Inverse liquidation sizing/auction/ADL/backstop; liquidator stops at `ExpiryHalt`; settlement handles residual |
@@ -98,17 +99,12 @@ This is different from both existing derivative products:
 
 ## Remaining work
 
-1. **Automatic quarterly listing/rollover planner** in the operator (deterministic contract IDs,
-   symbol/shard placement, alias switching, retirement).
-2. **Platform projections:** delivery `LiveContract` / `MarketDataRegistration` records (market
-   data feed groups and mark sources are currently configured explicitly) and delivery
-   backup/restore kinds.
-3. **Mark/index refinement:** multi-venue USD index and 30-second SMA basis mark (the current V1
+1. **Mark/index refinement:** multi-venue USD index and 30-second SMA basis mark (the current V1
    mark is `index` with a Binance spot USD proxy; deterministic offline mode uses per-contract
    `mockIndex`).
-4. **Hardening:** scale/soak, 1M-position settlement drill, failure/restart drills and acceptance
+2. **Hardening:** scale/soak, 1M-position settlement drill, failure/restart drills and acceptance
    evidence.
-5. **Optional Binance COIN-M compatibility:** `/dapi/v1` REST/WS adapter.
+3. **Optional Binance COIN-M compatibility:** `/dapi/v1` REST/WS adapter.
 
 ## Related documents
 

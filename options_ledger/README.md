@@ -504,5 +504,10 @@ From `options_ledger/`:
   (`OPTIONS_BENCH_POSITIONS=100000` for the smaller run); results and method are in the
   [acceptance table](../docs/options/OPTIONS_LEDGER_ACCEPTANCE.md).
 
+The gRPC API uses zero-copy `Bytes` protobuf envelopes and a bounded pooled postcard buffer path
+through `matchengine-ledger-kit` (wire v3/snapshot v5 unchanged); `RAFT_CORE_WORKERS` optionally
+runs OpenRaft on a dedicated runtime (unset/`0` keeps the shared runtime). The #41c measurements
+are in [`docs/PERFORMANCE.md`](../docs/PERFORMANCE.md#ledger-zero-copy-codec-buffer-pool-and-dedicated-runtime-41c-2026-12-22).
+
 `options-ledger --status-addr`, the console pages and the real binary SIGTERM path are covered by
 `tests/status.rs`.

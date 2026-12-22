@@ -2062,7 +2062,9 @@ mod tests {
             matchengine_options_ledger::wire::encode_response(&response, &mut buffer)
                 .map_err(|error| tonic::Status::internal(error.to_string()))?;
             Ok(tonic::Response::new(
-                matchengine_options_ledger::api::pb::SubmitResponse { response: buffer },
+                matchengine_options_ledger::api::pb::SubmitResponse {
+                    response: buffer.into(),
+                },
             ))
         }
 
@@ -2175,7 +2177,10 @@ mod tests {
                 b"null".to_vec()
             };
             Ok(tonic::Response::new(
-                matchengine_options_ledger::api::pb::ReadResponse { seq: 0, payload },
+                matchengine_options_ledger::api::pb::ReadResponse {
+                    seq: 0,
+                    payload: payload.into(),
+                },
             ))
         }
 

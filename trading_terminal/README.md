@@ -88,9 +88,13 @@ options bottom sheet), and a hotkey sheet (`?`, Alt+1–4, Alt+B/S), quick 25/50
 skip link, page headings, labelled inputs, aria-live/status banners and focus-visible styles are
 present. Operational telemetry (frame count, engine address, feed source, raw book notes) sits
 behind the Debug toggle/`?debug=1`, and user-facing errors/time formats go through shared
-formatters (local dates/times, consistent separators and humanized error copy). `#60s` Phase 3
-enhancements (indicators, drawings, alerts, multi-layout, saved workspaces, localization) remain
-open.
+formatters (local dates/times, consistent separators and humanized error copy). The 2026-12-22
+`#60s` slice adds chart MA/EMA/BOLL/VWAP overlays (enabled indicators persist in `localStorage`),
+a crosshair OHLCV legend, mark/index lines, fullscreen and 30m views, and a recent-bars data-table
+alternative; options add direct contract search and per-underlying favorite strikes with a
+favorites-only chain filter; the wallet adds a persisted hide-zero-balances toggle and copy buttons
+for transfer IDs. Chart drawings/alerts, multi-layout/named workspaces, localization and the
+remaining `#60s` backlog stay open.
 
 ![Spot trading terminal with order book, trade tape and live candles](../docs/spot/trading-terminal-spot.png)
 

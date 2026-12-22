@@ -80,6 +80,37 @@
 - WAL 追加不再逐条 clone entry；恢复时顺序扫描 segment；连续日志读取合并为一次 `pread`；快照编码/写盘在状态机锁之外执行，快照 body 通过增量 CRC writer 直接流式写盘。
 - gRPC 服务故障对 `run()` 是致命的：先停止 HTTP、回收后台任务并关闭 Raft，再返回错误；HTTP 请求只记录一次日志。
 
+## 账本零拷贝编解码、缓冲池与专用运行时（#41c，2026-12-22）
+
+2026-12-22 在 Apple Silicon 开发主机、Rust 1.100.1、release bench profile 上测量。共享
+`matchengine-ledger-kit` 的 postcard 线格式保持不变（版本字节 + postcard 主体，wire/snapshot
+版本不变）；gRPC API 的 protobuf `bytes` 字段改为 `bytes::Bytes`（`prost` `.bytes(".")`），
+tonic 解码时直接切片而不是复制进 `Vec`。请求/响应使用 8 分片、受上限约束的 `BufferPool`
+（默认 64 个空闲缓冲，每个最多 256 KiB），`Bytes` 的 owner 在 RPC 结束后把缓冲还回池。
+`raft_grpc` 同样用 `Bytes` 传递 Raft/快照信封，并从共享 `Arc<[u8]>` 切片快照块而不是逐块复制。
+
+- `ledger/benches/wire.rs`：postcard 命令编码 16.4 → 13.5 ns，解码 29.2 → 28.7 ns；响应编码
+  19.0 → 17.2 ns，解码 33.0 → 28.6 ns（33 B 命令 / 29 B 响应，均为 2M 次迭代）。同一程序内
+  prost `bytes = "vec"` 信封解码 44.9 ns，`bytes = "bytes"` 信封解码 11.0 ns（4.1x 提升）；
+  pooled `Bytes` 编码 44.9 ns，对比 `Bytes::from(Vec)` 46.0 ns（2–3% 提升）。主机噪声下的
+  `to_extend` 旧编码对照为 15.9–16.9 ns，直接写 `Vec` 的新 flavor 为 13.5–19.2 ns，主要收益
+  来自去掉信封解码复制和客户端每次重试的 `Vec` clone/`to_vec`。
+- `ledger/benches/grpc_accounts.rs`（100 万 `GetAccount`、10 万 `Submit(Deposit)`，100 万账户
+  fixture，单投票者，无 WAL fsync，1 客户端）：基线 / 改动后共享运行时 / `RAFT_CORE_WORKERS=2`
+  的 `GetAccount` p50 为 54.08 / 43.88 / 37.75 µs、p99 为 279.71 / 149.33 / 111.54 µs，RPS 为
+  13,507 / 17,604 / 23,520；`Submit(Deposit)` p50 为 114.25 / 89.88 / 94.13 µs、p99 为
+  391.67 / 367.75 / 306.75 µs，RPS 为 7,129 / 8,694 / 9,144。快照始终为 57,900,983 字节，
+  最终 seq 为 2,100,000；均为同机单次样本而非置信区间。
+
+改动后的共享运行时把读 p50/p99 降低 19%/47%，写 p50/p99 降低 21%/6%；专用 2 worker 运行时把读
+p99 再降 25%（RPS +34%），顺序写 p50 略有回退，因此默认仍为共享运行时（未设置或 0），读密集
+或需要隔离的单元可用 `RAFT_CORE_WORKERS=2`。8 客户端对照（100 万读、10 万写）中共享运行时
+更优：`GetAccount` p50/p99 为 227.33 / 438.21 µs、34,040 RPS（专用运行时 252.92 / 493.42 µs、
+30,529 RPS）；`Submit(Deposit)` p50/p99 为 87.46 / 306.42 µs、9,688 RPS（专用运行时
+104.71 / 491.13 µs、7,354 RPS），与引擎的专用运行时结论一致，保留共享为默认。四个账本二进制
+都通过 `matchengine-ledger-kit::runtime::build_raft` 支持该选项。完整表格见
+[英文 PERFORMANCE.md](../PERFORMANCE.md#ledger-zero-copy-codec-buffer-pool-and-dedicated-runtime-41c-2026-12-22)。
+
 ## 期权账本 10 万/100 万持仓验收（#57）
 
 2026-12-18 在 Apple M4 开发主机（10 核、25 GiB、Rust 1.93.1、release bench profile）上使用

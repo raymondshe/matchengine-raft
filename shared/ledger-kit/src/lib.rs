@@ -6,7 +6,9 @@
 //! its own wire version, schema, snapshots and release train; this crate owns
 //! only the mechanisms that are identical between them:
 //!
-//! - [`wire`]: the version-byte + postcard framing helper;
+//! - [`wire`]: the version-byte + postcard framing helper and pooled wire
+//!   buffer path;
+//! - [`runtime`]: optional dedicated Tokio runtime for OpenRaft core/apply;
 //! - [`network`]: the no-op single-node Raft network;
 //! - [`raft_grpc`]: the Raft gRPC transport, channel profiles, stream-append,
 //!   snapshot chunking/staging and tonic service, generic over each product's
@@ -27,5 +29,6 @@ pub mod bridge_cli;
 pub mod grpc_client;
 pub mod network;
 pub mod raft_grpc;
+pub mod runtime;
 pub mod submit;
 pub mod wire;

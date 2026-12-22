@@ -4,7 +4,7 @@
 //! perp order intents/outbox, funding/insurance state and mark checkpoints.
 //! The funding producer and the mark-price liquidation/insurance/ADL workflow
 //! live here too (#46f). It is a separate Raft group from the spot ledger
-//! (wire v8 / snapshot v8) and the spot ledger is untouched.
+//! (wire v8 / snapshot v9) and the spot ledger is untouched.
 //!
 //! Implemented: instruments, collateral accounts/holds, idempotent bridge
 //! credit/debit, perp intents + submit/cancel/amend outbox, ordered engine-event
@@ -38,6 +38,11 @@ pub mod types;
 pub mod wire;
 
 use openraft::BasicNode;
+
+/// Version of the normative V1 perpetual product/contract specification
+/// (`docs/perp/PERPETUAL_V1_CONTRACT.md`). Independent of the ledger wire
+/// (v8) and snapshot (v9) schema versions.
+pub const V1_CONTRACT_SPEC_VERSION: &str = "perp-v1.0";
 
 pub use crate::types::PerpCommand;
 pub use crate::types::PerpOutcome;

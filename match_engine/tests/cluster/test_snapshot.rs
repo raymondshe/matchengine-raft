@@ -26,6 +26,7 @@ use serde_json::Value;
 
 use crate::common::TempDir;
 use crate::common::TestAddr;
+use crate::common::report_recovery_ms;
 
 /// A learner that joins after the leader purged its log must be caught up with a
 /// streamed snapshot over gRPC.
@@ -410,6 +411,7 @@ fn snapshot_install_preserves_a_followers_event_cursor_contract() {
 
             // Restart on the original storage: the purged log forces a gRPC
             // snapshot install rather than log replication.
+            let recovery_started = Instant::now();
             nodes[1] = Some(
                 build_match_engine_node(
                     2,
@@ -469,6 +471,7 @@ fn snapshot_install_preserves_a_followers_event_cursor_contract() {
                 );
                 MatchEngineTypeConfig::sleep(Duration::from_millis(50)).await;
             }
+            report_recovery_ms("E09", recovery_started.elapsed());
 
             // The pre-install cursor resumes at the snapshot boundary and then
             // follows the post-snapshot log tail. Compare the whole retained
@@ -737,6 +740,7 @@ fn cancelled_snapshot_install_removes_staging_and_retry_succeeds() {
             // restarted learner can install the snapshot on the next attempt.
             child.0.kill().unwrap();
             child.0.wait().unwrap();
+            let recovery_started = Instant::now();
             drop(cancel);
 
             // Restart the learner without the delay and let replication retry.
@@ -784,8 +788,10 @@ fn cancelled_snapshot_install_removes_staging_and_retry_succeeds() {
             assert_eq!(leader_data.sequence, learner_data.sequence);
             assert_eq!(leader_data.orders, learner_data.orders);
             assert_eq!(leader_data.events.len(), learner_data.events.len());
+            assert_eq!(leader_data.events.len(), 256);
             assert_eq!(256, learner_data.orders.len());
             assert_eq!(256, learner_data.events.len());
+            report_recovery_ms("E12", recovery_started.elapsed());
 
             let body: Value = http
                 .get(format!("{}/metrics", CANCEL_LEARNER_ADDR.http_url()))

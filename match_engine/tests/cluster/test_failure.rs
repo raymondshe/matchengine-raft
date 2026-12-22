@@ -7,9 +7,6 @@
 
 use std::path::Path;
 use std::path::PathBuf;
-use std::process::Child;
-use std::process::Command;
-use std::process::Stdio;
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 use std::sync::atomic::AtomicU64;
@@ -33,8 +30,13 @@ use openraft::SnapshotPolicy;
 use openraft::type_config::TypeConfigExt;
 use reqwest::StatusCode;
 
+use crate::common::ChildGuard;
 use crate::common::TempDir;
 use crate::common::TestAddr;
+use crate::common::report_recovery_ms;
+use crate::common::start_node_process;
+use crate::common::start_node_process_no_fsync;
+use crate::common::wait_for_health;
 
 type C = MatchEngineTypeConfig;
 
@@ -208,6 +210,7 @@ fn fsync_failure_at_the_commit_marker_is_fatal_without_a_false_ack() {
 
         // Reopen on the same durable state. `/ready` must stay 503 until
         // `wait_for_recovery` confirms the state machine covers the WAL tail.
+        let recovery_started = Instant::now();
         let reopened =
             build_match_engine_node(1, addr.clone(), default_raft_config(), storage.clone())
                 .await
@@ -241,6 +244,7 @@ fn fsync_failure_at_the_commit_marker_is_fatal_without_a_false_ack() {
                 .await
                 .unwrap();
             assert_eq!(true, health["recovered"], "health: {health}");
+            report_recovery_ms("E11", recovery_started.elapsed());
 
             let reader = MatchEngineClient::<C>::new(1, addr.clone());
             let sequence = reader
@@ -671,76 +675,6 @@ async fn write_batches(client: MatchEngineClient<C>, acked: Arc<AtomicU64>, stop
     }
 }
 
-/// A child node process that is killed and reaped when the test ends or panics.
-struct ChildGuard(Child);
-
-impl Drop for ChildGuard {
-    fn drop(&mut self) {
-        let _ = self.0.kill();
-        let _ = self.0.wait();
-    }
-}
-
-fn start_node_process(
-    id: u64,
-    addr: impl std::fmt::Display,
-    data_dir: &Path,
-    prefix: &str,
-    envs: &[(&str, &str)],
-) -> Child {
-    let id = id.to_string();
-    let addr = addr.to_string();
-    Command::new(env!("CARGO_BIN_EXE_matchengine-raft"))
-        .args([
-            "--id",
-            &id,
-            "--http-addr",
-            &addr,
-            "--instance-prefix",
-            prefix,
-        ])
-        .arg("--data-dir")
-        .arg(data_dir)
-        // These tests assume every acknowledged write survives SIGKILL and use a
-        // single-voter cluster; keep the durable fsync mode so the no-fsync
-        // four-voter policy does not apply.
-        .env("RAFT_WAL_FSYNC_MS", "0")
-        .envs(envs.iter().copied())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn()
-        .expect("failed to start the matchengine-raft binary")
-}
-
-fn start_node_process_no_fsync(
-    id: u64,
-    addr: &str,
-    data_dir: &Path,
-    prefix: &str,
-    envs: &[(&str, &str)],
-) -> Child {
-    let id = id.to_string();
-    Command::new(env!("CARGO_BIN_EXE_matchengine-raft"))
-        .args([
-            "--id",
-            &id,
-            "--http-addr",
-            addr,
-            "--instance-prefix",
-            prefix,
-        ])
-        .arg("--data-dir")
-        .arg(data_dir)
-        // Unset selects the no-fsync mode, which also turns on the binary's
-        // four-voter floor. This test intentionally runs that production profile.
-        .env_remove("RAFT_WAL_FSYNC_MS")
-        .envs(envs.iter().copied())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn()
-        .expect("failed to start the matchengine-raft binary")
-}
-
 fn last_wal_file(log_dir: &Path) -> PathBuf {
     let mut files: Vec<PathBuf> = std::fs::read_dir(log_dir)
         .unwrap()
@@ -856,20 +790,6 @@ async fn wait_for_sequence(client: &MatchEngineClient<C>, expected: &str, deadli
             "node did not reach sequence {expected}"
         );
         C::sleep(Duration::from_millis(100)).await;
-    }
-}
-
-async fn wait_for_health(base: &str) {
-    let http = reqwest::Client::builder().no_proxy().build().unwrap();
-    let deadline = Instant::now() + crate::common::wait_secs(15);
-    loop {
-        if let Ok(response) = http.get(format!("{base}/health")).send().await
-            && response.status().is_success()
-        {
-            return;
-        }
-        assert!(Instant::now() < deadline, "node HTTP API did not start");
-        C::sleep(Duration::from_millis(50)).await;
     }
 }
 

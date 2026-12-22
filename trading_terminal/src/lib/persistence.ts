@@ -10,6 +10,11 @@ export interface StorageLike {
   setItem(key: string, value: string): void;
 }
 
+import {
+  parseChartIndicators,
+  type ChartIndicatorKey,
+} from "./indicators";
+
 export const TERMINAL_USER_KEY = "matchengine-terminal-user-id";
 export const TERMINAL_VIEW_KEY = "matchengine-terminal-view";
 export const TERMINAL_SYMBOL_KEY = "matchengine-terminal-symbol";
@@ -26,6 +31,7 @@ export const WALLET_DIRECTION_KEY = "matchengine-wallet-direction";
 export const WALLET_ROUTE_KEY = "matchengine-wallet-route";
 export const WALLET_FROM_KEY = "matchengine-wallet-from";
 export const WALLET_TO_KEY = "matchengine-wallet-to";
+export const WALLET_HIDE_ZERO_KEY = "matchengine-wallet-hide-zero";
 
 function defaultStorage(): StorageLike | null {
   try {
@@ -59,6 +65,25 @@ export function writeStorage(
   } catch {
     // Storage is a convenience: a blocked area keeps this page session only.
   }
+}
+
+export const TERMINAL_CHART_INDICATORS_KEY = "matchengine-terminal-chart-indicators";
+
+export function readStoredChartIndicators(
+  storage: StorageLike | null = defaultStorage(),
+): ChartIndicatorKey[] {
+  return parseChartIndicators(readStorage(TERMINAL_CHART_INDICATORS_KEY, storage));
+}
+
+export function writeStoredChartIndicators(
+  indicators: readonly ChartIndicatorKey[],
+  storage: StorageLike | null = defaultStorage(),
+): void {
+  writeStorage(
+    TERMINAL_CHART_INDICATORS_KEY,
+    parseChartIndicators(indicators.join(",")).join(","),
+    storage,
+  );
 }
 
 export function parseStoredUserId(raw: string | null, fallback = 1): number {

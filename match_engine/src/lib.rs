@@ -50,6 +50,8 @@ use crate::network::health;
 use crate::network::health::GrpcListenerHealth;
 use crate::network::health::GrpcListenerStopGuard;
 use crate::network::management;
+#[cfg(debug_assertions)]
+use crate::network::partition::PartitionControl;
 use crate::network::read_policy::ReadPolicyRuntime;
 
 pub use store::StorageConfig;
@@ -156,6 +158,9 @@ pub struct MatchEngineNode {
     /// state-machine worker run on this dedicated runtime, isolated from the
     /// HTTP, gRPC and feed tasks.
     raft_thread: Option<RaftThread>,
+    /// Debug-only Raft transport isolation shared by the client and server.
+    #[cfg(debug_assertions)]
+    partition: Arc<PartitionControl>,
 }
 
 /// Runs OpenRaft's tasks on a dedicated multi-threaded runtime.
@@ -247,6 +252,29 @@ impl MatchEngineNode {
     /// Address the HTTP API is bound to.
     pub fn http_addr(&self) -> &str {
         &self.http_addr
+    }
+
+    /// Debug-only: drops all Raft gRPC traffic to and from peer nodes while
+    /// keeping this node's HTTP API reachable.
+    ///
+    /// The flag is checked on every unary RPC, snapshot chunk and append-stream
+    /// request in both directions, so an already-open replication stream is
+    /// blocked too. [`Self::heal_raft`] restores normal transport.
+    #[cfg(debug_assertions)]
+    pub fn partition_raft(&self) {
+        self.partition.set_isolated(true);
+    }
+
+    /// Debug-only: heals the transport isolated by [`Self::partition_raft`].
+    #[cfg(debug_assertions)]
+    pub fn heal_raft(&self) {
+        self.partition.set_isolated(false);
+    }
+
+    /// Debug-only: whether this node's Raft transport is isolated.
+    #[cfg(debug_assertions)]
+    pub fn is_raft_partitioned(&self) -> bool {
+        self.partition.is_isolated()
     }
 
     /// Waits until the HTTP server stops, or fails fast if a required component dies.
@@ -714,6 +742,10 @@ pub async fn build_match_engine_node(
     // will be used in conjunction with the store created above.
     let transport_metrics = TransportMetrics::shared();
     let network = GrpcNetworkFactory::with_metrics(node_id, transport_metrics.clone());
+    #[cfg(debug_assertions)]
+    let partition = PartitionControl::new();
+    #[cfg(debug_assertions)]
+    let network = network.with_partition(partition.clone());
 
     // A positive RAFT_CORE_WORKERS isolates OpenRaft on its own runtime so
     // RaftCore and the state-machine worker do not share workers with HTTP,
@@ -822,6 +854,8 @@ pub async fn build_match_engine_node(
         storage.snapshot_dir(node_id),
         transport_metrics.clone(),
     );
+    #[cfg(debug_assertions)]
+    let grpc_service = grpc_service.with_partition(partition.clone());
     let event_service = EventStreamService::new(app_data.clone().into_inner());
     let (grpc_shutdown, grpc_shutdown_rx) = tokio::sync::oneshot::channel();
     let (grpc_failure_tx, grpc_failure_rx) = tokio::sync::oneshot::channel();
@@ -951,6 +985,8 @@ pub async fn build_match_engine_node(
         market_data_task,
         snapshot_task,
         raft_thread,
+        #[cfg(debug_assertions)]
+        partition,
     })
 }
 

@@ -77,10 +77,12 @@ use crate::types::UnderlyingId;
 use crate::types::UserId;
 use crate::types::UserOverviewView;
 use crate::types::UserStateView;
+use crate::wire::BufferPool;
 use crate::wire::WireError;
 use crate::wire::decode_response;
 use crate::wire::decode_value;
-use crate::wire::encode_command;
+use crate::wire::encode_command_pooled;
+use crate::wire::encode_value_pooled;
 use matchengine_raft::match_result::EventId;
 use matchengine_raft::order_book::Fixed;
 
@@ -142,6 +144,7 @@ pub struct OptionLedgerClient {
     next_member: Arc<AtomicUsize>,
     leader: Arc<RwLock<Option<LeaderClient>>>,
     last_seq: Arc<AtomicU64>,
+    buffers: BufferPool,
 }
 
 impl OptionLedgerClient {
@@ -170,6 +173,7 @@ impl OptionLedgerClient {
             next_member: Arc::new(AtomicUsize::new(0)),
             leader: Arc::new(RwLock::new(None)),
             last_seq: Arc::new(AtomicU64::new(0)),
+            buffers: BufferPool::default(),
         })
     }
 
@@ -384,12 +388,11 @@ impl OptionLedgerClient {
     }
 
     pub async fn submit(&self, command: &OptionCommand) -> Result<OptionResponse, ClientError> {
-        let mut buffer = Vec::with_capacity(64);
-        encode_command(command, &mut buffer)?;
+        let payload = encode_command_pooled(command, &self.buffers)?;
         let response = self
             .with_leader(|mut client| {
                 let request = SubmitRequest {
-                    command: buffer.clone(),
+                    command: payload.clone(),
                 };
                 async move { client.submit(request).await }
             })
@@ -438,9 +441,7 @@ impl OptionLedgerClient {
     ) -> Result<Vec<OptionResponse>, ClientError> {
         let mut payloads = Vec::with_capacity(commands.len());
         for command in commands {
-            let mut buffer = Vec::with_capacity(64);
-            encode_command(command, &mut buffer)?;
-            payloads.push(buffer);
+            payloads.push(encode_command_pooled(command, &self.buffers)?);
         }
         let response = self
             .with_leader(|mut client| {
@@ -624,12 +625,11 @@ impl OptionLedgerClient {
     }
 
     pub async fn order(&self, order_id: OrderId) -> Result<Option<OrderView>, ClientError> {
-        let mut bytes = Vec::with_capacity(16);
-        crate::wire::encode_value(&order_id, &mut bytes)?;
+        let order_id = encode_value_pooled(&order_id, &self.buffers)?;
         let response = self
             .with_leader(|mut client| {
                 let request = OrderRequest {
-                    order_id: bytes.clone(),
+                    order_id: order_id.clone(),
                     min_seq: self.last_seq(),
                     leader_only: false,
                 };
@@ -660,8 +660,7 @@ impl OptionLedgerClient {
         const FALLBACK_CONCURRENCY: usize = 16;
         let mut output = Vec::with_capacity(order_ids.len());
         for chunk in order_ids.chunks(BATCH) {
-            let mut payload = Vec::with_capacity(chunk.len() * 16);
-            crate::wire::encode_value(&chunk, &mut payload)?;
+            let payload = encode_value_pooled(&chunk, &self.buffers)?;
             let response = self
                 .with_leader(|mut client| {
                     let request = OrdersRequest {

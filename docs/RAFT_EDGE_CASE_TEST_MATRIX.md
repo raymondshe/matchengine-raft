@@ -3,11 +3,13 @@
 > Engine commands below run from `match_engine/` or with
 > `--manifest-path match_engine/Cargo.toml` from the repository root.
 
-Date: 2026-11-27 · Baseline: `master` after the late-join coverage work
+Date: 2026-11-27 · Acceptance evidence refreshed 2026-12-22 (#26)
 
-**Status 2026-11-27:** all 20 cases E01–E20 are implemented and pass in
-`cargo test --test cluster` (236 lib + 106 cluster; the async-WAL case also
-passes under `--features async-wal`). See §6a–§6c for where each one landed.
+**Status 2026-12-22:** all 20 cases E01–E20 are implemented and pass in
+`cargo test --test cluster` (the async-WAL case also passes under
+`--features async-wal`). See §6a–§6c for where each one landed and §9 for the
+2026-12-22 isolated, concurrent, ten-repeat P1 and feature-gated evidence plus
+the resolved scenario-fidelity decisions.
 
 ## 1. Purpose and scope
 
@@ -60,7 +62,7 @@ Baseline invariants for every case:
 | ID | Scenario | Risk | Pri | Target file | New hook | Est. |
 |---|---|---|---|---|---|---|
 | RAFT-E01 | Quorum loss: 3 voters → 1, writes rejected, peers return, no divergent commit | Split brain / lost commit | P0 | `test_quorum.rs` | — | ~10 s |
-| RAFT-E02 | Partition 1 vs 3: majority elects, minority steps down, heal, single history | PreVote / split brain | P0 | `test_partition.rs` | peer filter | ~15 s |
+| RAFT-E02 | Partition 1 vs 3: majority elects, minority steps down, heal, single history | PreVote / split brain | P0 | `test_partition.rs` | partition control | ~15 s |
 | RAFT-E03 | Automatic log-reversion recovery via `allow_next_revert` | Stuck follower with stale match index | P0 | `test_log_reversion.rs` | gRPC pause | ~15 s |
 | RAFT-E04 | Pure WAL index gap recovery | Silent truncation of a valid suffix | P0 | `test_storage.rs` | gap injector | <1 s |
 | RAFT-E05 | Interrupted membership change (kill leader mid-change) | Two valid configs / orphan learner | P0 | `test_membership.rs` | — | ~12 s |
@@ -310,13 +312,22 @@ into the release binary.
 
 | Hook | Location | Purpose |
 |---|---|---|
-| `GrpcNetworkFactory` peer filter | `src/network/grpc/client.rs` | Drop Raft traffic to/from selected peer ids for partition cases (E02). HTTP stays up so the watcher can still probe. |
+| Per-node Raft transport isolation (`PartitionControl`) | `src/network/partition.rs`, client factory/server | Reject Raft RPC traffic in both directions (including already-open append streams) while HTTP stays up so the test can still probe the isolated node (E02). |
 | `MatchEngineNode::pause_raft_grpc()/resume_raft_grpc()` | `src/lib.rs`, `src/network/grpc/server.rs` | Stop only the tonic listener/task, keeping HTTP and Raft alive; deterministic reversion setup (E03). |
 | `LogStore::inject_fsync_error()` | `src/store/log_store.rs` | Fail `sync_data` independently of `write_all` (E11). |
 | `remove_wal_frames(path, range)` | test helper beside `truncate_last_wal_records()` | Inject a middle index gap (E04). |
 | `DebugClock` offset for lease reads | `src/network/read_policy.rs` | Force stale-lease fallback without sleeping for wall-clock time (E08). |
 | `ClientConfig::low_retries` test preset | `tests/cluster/common.rs` | Exhausted discovery/retry cases (E17). |
 | Process grid helper | `tests/cluster/common.rs` | Start N real binaries with distinct `--id-offset`/ports for simultaneous crash cases (E20), reusing `start_node_process*` from `test_failure.rs`. |
+
+Implemented hooks: the E02 live partition is a debug-only per-node transport
+isolation flag (`PartitionControl`) shared by the gRPC client factory and
+server, exposed as `MatchEngineNode::partition_raft()/heal_raft()`; both
+directions and already-open append streams reject calls while HTTP stays
+reachable. The process helpers (`ChildGuard`, `start_node_process`,
+`start_node_process_no_fsync`, `wait_for_health`) now live in
+`tests/cluster/common.rs` and are shared by E06, E11 and both E20 tests.
+All of these compile out of release builds or are test-only helpers.
 
 Port allocation must stay disjoint from the ranges in `AGENTS.md`
 (21001–21003, 21101…, 21941, 21611–21613 for late join). Proposed:
@@ -330,7 +341,7 @@ support.
 | ID | Test | Notes |
 |---|---|---|
 | E01 | `tests/cluster/test_quorum.rs::quorum_loss_rejects_writes_and_recovers_without_divergence` | 3 voters → 1; asserts both single and batch writes are rejected, applied index and sequence are frozen, then restart one voter and require sequence 21 with identical book and event tape. |
-| E02 | `tests/cluster/test_partition.rs::restarted_former_leader_with_stale_log_cannot_disrupt_quorum` | Implemented as a full stop + restart of the former leader rather than an iptables partition; proves the PreVote-on-rejoin property (stable term, no divergent history, single leader). No new network hook was needed. |
+| E02 | `tests/cluster/test_partition.rs::restarted_former_leader_with_stale_log_cannot_disrupt_quorum` and `live_partitioned_leader_heals_without_a_term_bump_and_loses_uncommitted_write` | The first test stops and restarts the former leader on its stale durable state and proves PreVote-on-rejoin (stable term, no divergent history, single leader). The second (debug-only live partition) isolates the running leader's Raft transport in both directions while HTTP stays reachable, requires the majority to elect a higher-term leader and commit 10 more orders, requires the isolated leader to reject a local write and keep sequence 20, then heals and checks no term bump, no deposed healthy leader, and identical sequence 31 tapes/books on all four nodes. Ports 21714–21717 and 21956–21959. |
 | E03 | `tests/cluster/test_log_reversion.rs::automatic_reversion_watcher_repairs_a_truncated_follower_tail` | Full `spawn()` path. `MATCHENGINE_REVERSION_SAMPLE_MS` / `MATCHENGINE_REVERSION_REQUIRED_SAMPLES` (defaults 5 s / 2, bounds 10 ms–60 s and 1–10) let the test arm the watcher at 50 ms / 1 sample before a conflicting append. Asserts the log line is for `peer=2` only, then convergence and a further commit. |
 | E04 | `tests/cluster/test_storage.rs::a_middle_index_gap_truncates_to_the_valid_prefix` | New `remove_middle_wal_frames()` helper; strict recovery rejects the gap, best-effort keeps a contiguous prefix and appends with contiguous indexes. |
 | E05 | `tests/cluster/test_membership.rs::interrupted_membership_change_converges_to_a_valid_config` | Interrupted `/change-membership`; asserts one of the two valid final config sets, idempotent learner retry, further writes commit, follower change is not applied locally. |
@@ -346,13 +357,13 @@ The only production change is the two env-overridable watcher constants in
 
 | ID | Test | Notes |
 |---|---|---|
-| E06 | `tests/cluster/test_min_voters.rs::live_no_fsync_cluster_rejects_shrink_below_four_voters` | In-process `StorageConfig::with_min_voters(4)`: typed and raw `change-membership` to three voters are rejected with 400, membership stays at four, all nodes Ready, writes keep committing; then one configured voter is stopped and the remaining three still commit. Uses ports 21751–21754. |
-| E07 | `tests/cluster/test_leadership.rs::leader_transfer_under_sustained_write_load` | Transfers via the console action and directly through `Raft::trigger().transfer_leader()` under a continuous write-batch load; asserts unique sequences, one event per committed sequence, original responses on key retries, and identical final state on all nodes. Ports 21741–21744. |
-| E08 | `tests/cluster/test_read_policy.rs::stale_lease_falls_back_to_read_index` | Debug-only `MATCHENGINE_TEST_LEASE_SKEW_MS` models an expired caller-side lease; asserts the `local_lease` path takes a real `ReadIndex` fallback with the expected counters and still observes the latest commit. Ports 21946–21948. |
-| E09 | `tests/cluster/test_snapshot.rs::snapshot_install_preserves_a_followers_event_cursor_contract` | Follower takes an `/events` cursor, falls behind across snapshot/purge, installs the leader's snapshot, and the old cursor must either resume at the boundary or report an explicit eviction gap — never silently skip or duplicate. Ports 21104–21106. |
-| E10 | `tests/cluster/test_concurrent.rs::concurrent_writes_across_failover_have_no_loss_or_duplicates` | Four tasks x 200 keyed writes with the leader killed halfway; 800 contiguous distinct sequences, identical event tapes on all survivors, and a timed-out key retries to its original sequence. Ports 21745–21748. |
-| E11 | `tests/cluster/test_failure.rs::fsync_failure_at_the_commit_marker_is_fatal_without_a_false_ack` | Debug-only `LogStore::inject_fsync_error()` fails the next `sync_data` after the commit marker was appended; the write is not acked, the node fail-stops, and after reopen `/ready` stays 503 until recovery covers the durable tail. Port 21949. |
-| E12 | `tests/cluster/test_snapshot.rs::cancelled_snapshot_install_removes_staging_and_retry_succeeds` | Debug-only `MATCHENGINE_TEST_SNAPSHOT_CANCEL_AFTER_CHUNKS` (+ optional target) drops the snapshot stream mid-transfer; asserts no `current.snap` and no staging file, then a clean retry installs and validates the snapshot. Ports 21107–21108. |
+| E06 | `tests/cluster/test_min_voters.rs::live_no_fsync_cluster_rejects_shrink_below_four_voters` (+ `no_fsync_requires_four_voters`) | The live case spawns four real no-fsync binaries with `RAFT_WAL_FSYNC_MS` unset, proving the env-to-`min_voters=4` wiring: typed and raw `change-membership` to three voters are rejected with 400, membership stays at four, all nodes Ready, writes keep committing; then one configured voter process is killed and the remaining three still commit and apply the same 12-event tape. `no_fsync_requires_four_voters` covers the in-process library setting. Uses ports 21751–21754. |
+| E07 | `tests/cluster/test_leadership.rs::leader_transfer_under_sustained_write_load` | Transfers via the console action and directly through `Raft::trigger().transfer_leader()` under a continuous write-batch load; asserts unique sequences, one event per committed sequence, original responses on key retries, and identical final state on all nodes. Prints `E07 recovery_ms` for the two-transfer sequence. Ports 21741–21744. |
+| E08 | `tests/cluster/test_read_policy.rs::stale_lease_falls_back_to_read_index` | Debug-only `MATCHENGINE_TEST_LEASE_SKEW_MS` models an expired caller-side lease; asserts the `local_lease` path takes a real `ReadIndex` fallback with the expected counters and still observes the latest commit. Prints `E08 recovery_ms` for the fallback read pair. Ports 21946–21948. |
+| E09 | `tests/cluster/test_snapshot.rs::snapshot_install_preserves_a_followers_event_cursor_contract` | Follower takes an `/events` cursor, falls behind across snapshot/purge, installs the leader's snapshot, and the old cursor must either resume at the boundary or report an explicit eviction gap — never silently skip or duplicate. Prints `E09 recovery_ms` for the restart-to-installed window. Ports 21104–21106. |
+| E10 | `tests/cluster/test_concurrent.rs::concurrent_writes_across_failover_have_no_loss_or_duplicates` | Four tasks x 200 keyed writes with the leader killed halfway; 800 contiguous distinct sequences, identical event tapes on all survivors, and a timed-out key retries to its original sequence. Prints `E10 recovery_ms` for kill-to-live-sequence. Ports 21745–21748. |
+| E11 | `tests/cluster/test_failure.rs::fsync_failure_at_the_commit_marker_is_fatal_without_a_false_ack` | Debug-only `LogStore::inject_fsync_error()` fails the next `sync_data` after the commit marker was appended; the write is not acked, the node fail-stops, and after reopen `/ready` stays 503 until recovery covers the durable tail. Prints `E11 recovery_ms` for reopen-to-ready. Port 21949. |
+| E12 | `tests/cluster/test_snapshot.rs::cancelled_snapshot_install_removes_staging_and_retry_succeeds` | Debug-only `MATCHENGINE_TEST_SNAPSHOT_CANCEL_AFTER_CHUNKS` (+ optional target) drops the snapshot stream mid-transfer; asserts no `current.snap` and no staging file, then a clean retry installs and validates the snapshot. Prints `E12 recovery_ms` for hook-clear/restart-to-validated retry. Ports 21107–21108. |
 
 All new hooks are `#[cfg(debug_assertions)]` or test-env-only with inert
 defaults. The only non-gated source edit is an equivalent `sync_data()?`
@@ -369,7 +380,7 @@ rewrite in `append_blocking_inner`. Production behavior is unchanged.
 | E17 | `tests/cluster/test_client.rs::exhausted_leader_discovery_returns_a_typed_error` and `follower_linearizable_read_auto_forwards_to_the_leader` | Typed error instead of a hang with only dead members; auto-forward read observes the leader's commit while the follower stays a follower. Ports 21785–21788. |
 | E18 | `tests/cluster/test_membership.rs::two_concurrent_learners_catch_up_and_promote_one_at_a_time` | Two learners added before catch-up both install/promote sequentially; five voters, no joint config, identical state. Ports 21789–21793. |
 | E19 | `tests/cluster/test_async_wal.rs::async_wal_pending_tail_is_not_resurrected_and_truncate_flushes_pending` | Feature `async-wal`: delayed fsync drops the pending tail on reopen; `truncate_after`/`purge` fire `IOFlushed` before structural changes. |
-| E20 | `tests/cluster/test_quorum.rs::whole_cluster_restart_with_unsynced_tails_converges_to_one_history` | Four no-fsync nodes stopped at different write counts restart and converge to one committed history with no lost ack. Ports 21766–21769. |
+| E20 | `tests/cluster/test_quorum.rs::whole_cluster_restart_with_unsynced_tails_converges_to_one_history` and `whole_cluster_process_grid_kill_and_restart_with_unsynced_tail_converges` | The in-process case stops four no-fsync nodes one at a time at different write counts with truncated tails and converges to one committed history with no lost ack (ports 21766–21769). The real-process grid starts four no-fsync binaries, commits 21 keyed orders, SIGKILLs all four within ~3 ms, truncates one node's last WAL entry, restarts all four on their original storage, and requires the same 21-order tape/book with no lost ack (ports 21964–21967). |
 
 The gRPC status hook is debug-only and inert by default (unset code, optional
 target substring); the per-request injection on `AppendStream` matters because
@@ -392,16 +403,27 @@ Every case must:
   files), not only on log lines;
 - print the observed indices/invariants on failure so a flake is diagnosable.
 
-## 7. Open questions
+## 7. Resolved open questions (2026-12-22, #26)
 
-- Is the four-voter floor a *library* contract or only a binary contract? E06
-  assumes the binary; `StorageConfig::min_voters` defaults to 1 for callers.
-- Should E02's partition hook drop traffic symmetrically or one-way? One-way
-  is enough to force a deposed leader but asymmetric drops can mask PreVote.
-- For E11, is a failed `sync_data` fatal, or should the node retry? The current
-  fail-fast contract says fatal; the test will pin that decision.
-- E20 may be inherently non-deterministic; it should assert safety (one chosen
-  history, no lost ack) and treat which node wins as informational.
+- **Four-voter floor:** it is a binary policy wired from the no-fsync profile
+  (`RAFT_WAL_FSYNC_MS` unset → `min_voters = 4`), while the library
+  `StorageConfig::new` default stays 1 and callers opt in with
+  `with_min_voters(4)`. **Decision:** E06 now runs the real no-fsync binary;
+  the in-process library test remains as a unit-level complement.
+- **E02 partition hook:** **Decision:** the live-partition case needs a
+  symmetric per-node transport isolation flag, not a one-way peer-id filter.
+  Both the client factory and gRPC server reject calls while the flag is set,
+  and already-open append streams check it per request; HTTP admin/read paths
+  stay up so the test can observe the isolated node. The older stale-restart
+  test remains for the PreVote-on-rejoin durability scenario.
+- **E11 fsync failure:** **Decision:** a failed `sync_data` is fatal
+  (fail-stop, no retry, no false ack); the test pins that production contract.
+- **E20 non-determinism:** **Decision:** add a real four-process grid that
+  SIGKILLs all four processes nearly simultaneously with one lost unsynced
+  tail, then restarts them. Which node wins the election is informational; the
+  assertions are safety (one quorum-chosen history, same 21-order tape/book,
+  no lost ack). The in-process case stays for deterministic per-node tail
+  divergence.
 
 ## 8. Relationship to existing suites
 
@@ -409,3 +431,38 @@ This matrix complements, and does not replace, `docs/TESTING.md`:
 single-node storage corruption, snapshot framing, order-book property tests,
 replay matrix and fuzz targets remain unchanged. The new cases are all
 multi-node `tests/cluster` targets and run under plain `cargo test`.
+
+## 9. Acceptance evidence (2026-12-22, #26)
+
+Run with `python3 scripts/raft-edge-acceptance.py` on a local macOS dev host
+using the debug test profile. The script also accepts
+`--mode isolated|repeat|parallel|feature`, `--cases E02,E06` and
+`--repeat N`; it parses the standardized `E## recovery_ms=<float>` markers and
+exits non-zero if any test or marker is missing. CI runners are slower; the
+recovery numbers are informational, not pass/fail thresholds.
+
+| Gate | What ran | Result |
+|---|---|---|
+| Isolated | Every case run alone with `--exact --nocapture --test-threads=1`; E19 with `--features async-wal`; E02/E06/E17/E20 each run both of their tests | **All 24 test runs across E01–E20 PASS** (E01 34.5 s, E02 29.3 s + 23.5 s, E09 6.4 s, E10 10.4 s, E13 16.2 s, E15 20.5 s, E19 34.7 s including feature build, E20 20.0 s + 2.0 s; full per-test table printed by the script) |
+| Concurrent | Full `cargo test --manifest-path match_engine/Cargo.toml --test cluster -- --test-threads=4` | **PASS** (56.1 s) |
+| Feature-gated | E19 `test_async_wal::async_wal_pending_tail_is_not_resurrected_and_truncate_flushes_pending` with `--features async-wal` under `--test-threads=1` and `--test-threads=4` | **PASS** both (1.2 s / 0.8 s) |
+| P1 repeats | E06–E12 each repeated 10 times (`--exact --test-threads=1`), 70/70 runs PASS, each emitted its recovery marker | **PASS**; p50/p99 below |
+
+Recovery window definitions (informational, measured inside each test from the
+fault/injection point to the asserted recovered state):
+
+| Case | Window | n | p50 (ms) | p99 (ms) | min (ms) | max (ms) |
+|---|---|---:|---:|---:|---:|---:|
+| E06 | Kill one voter process → surviving three apply sequence 12 and answer `/ready` 200 | 10 | 5.071 | 7.055 | 4.472 | 7.104 |
+| E07 | Console transfer start → both transfers complete and all four report the second target leader | 10 | 169.480 | 226.018 | 109.520 | 226.129 |
+| E08 | Stale-lease fallback: linearizable read + events page + status fetch complete | 10 | 2.627 | 3.087 | 2.177 | 3.106 |
+| E09 | Follower restart → snapshot installed, applied caught up, retained event window converged | 10 | 238.336 | 290.040 | 235.184 | 294.709 |
+| E10 | Leader shutdown start → 800 keys committed and all three live nodes apply sequence 800 | 10 | 2447.568 | 2653.243 | 2335.857 | 2667.995 |
+| E11 | Reopen after fatal fsync error → `/ready` 200 and `/health` reports `recovered=true` | 10 | 29.305 | 40.792 | 25.555 | 41.754 |
+| E12 | Cancel hook cleared + learner restart → retry installs CRC-valid snapshot at sequence 256 | 10 | 269.162 | 284.337 | 244.390 | 284.416 |
+
+Percentiles use linear interpolation between order statistics; with n=10 the
+p99 is close to the observed maximum. Fidelity decisions resolved by this
+evidence are recorded in §7: live transport partition for E02, real no-fsync
+binaries for E06, real four-process SIGKILL/restart grid for E20, and the
+fail-stop fsync contract for E11.

@@ -113,7 +113,9 @@ async fn submit(
     let mut bytes = Vec::new();
     wire::encode_command(&command, &mut bytes).unwrap();
     let response = client
-        .submit(SubmitRequest { command: bytes })
+        .submit(SubmitRequest {
+            command: bytes.into(),
+        })
         .await
         .unwrap()
         .into_inner();

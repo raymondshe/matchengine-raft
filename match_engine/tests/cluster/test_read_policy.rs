@@ -26,6 +26,7 @@ use openraft::type_config::TypeConfigExt;
 
 use crate::common::TempDir;
 use crate::common::TestAddr;
+use crate::common::report_recovery_ms;
 
 type C = MatchEngineTypeConfig;
 
@@ -295,6 +296,7 @@ fn stale_lease_falls_back_to_read_index() {
             assert_eq!("local_lease", before.mode);
 
             // Both leader-consistent read paths must use the fallback.
+            let fallback_started = Instant::now();
             let sequence = clients[0]
                 .linearizable_read(&"orderbook_sequence".to_string())
                 .await
@@ -314,6 +316,7 @@ fn stale_lease_falls_back_to_read_index() {
 
             let after: ReadPolicyStatus =
                 http.get(&url).send().await.unwrap().json().await.unwrap();
+            report_recovery_ms("E08", fallback_started.elapsed());
             for (label, before, after) in [
                 (
                     "linearizable_read",

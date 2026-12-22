@@ -38,9 +38,10 @@ Matchengine Raft 是一套**云原生（cloud-native）交易所技术栈**：�
 交割合约包含独立的 [`delivery_ledger/`](./delivery_ledger/README.md) Raft 账本与 workers（wire
 **v1** / snapshot **v1**，`MRDLVSNAP`）、[`order_system/`](./order_system/README.md) 的
 `Product::Delivery` 与原生 `/delivery/v1` 读接口、[`trading_terminal/`](./trading_terminal/README.md)
-的 Delivery 工作区、控制平面的 `DeliveryLedgerService`，以及 quickstart 实验室中的 BTC/ETH
-当季 + 次季合约。自动季度挂牌/移仓、`/dapi/v1` 兼容和生产加固仍在规划中。V1 架构、决策 D1–D16
-和剩余工作见 [`docs/delivery/README.md`](./docs/delivery/README.md) 与
+的 Delivery 工作区、控制平面的 `DeliveryLedgerService`（可选自动季度挂牌/移仓规划器、交割
+`LiveContract`/`MarketDataRegistration` 投影与 `backup --kind delivery-ledger`），以及 quickstart
+实验室中的 BTC/ETH 当季 + 次季合约。`/dapi/v1` 兼容、SMA basis mark 细化和生产加固仍在规划中。V1
+架构、决策 D1–D16 和剩余工作见 [`docs/delivery/README.md`](./docs/delivery/README.md) 与
 [`docs/delivery/DELIVERY_FUTURES_DESIGN.md`](./docs/delivery/DELIVERY_FUTURES_DESIGN.md)。生产加固事项见
 [`TODO.md`](./TODO.md)。
 
@@ -150,8 +151,9 @@ Matchengine Raft 按 Kubernetes 原生平台构建，而不是把一组进程简
 V1 架构、决策 D1–D16、剩余工作和详细状态见 [`docs/delivery/README.md`](./docs/delivery/README.md)；
 设计记录见 [`DELIVERY_FUTURES_DESIGN.md`](./docs/delivery/DELIVERY_FUTURES_DESIGN.md)，产品机制见
 [`DELIVERY_FUTURES_SURVEY.md`](./docs/delivery/DELIVERY_FUTURES_SURVEY.md)，源码复用映射见
-[`DELIVERY_FUTURES_REUSE_MAP.md`](./docs/delivery/DELIVERY_FUTURES_REUSE_MAP.md)。自动季度挂牌/移仓、
-SMA basis/多场所指数细化、`/dapi/v1` 兼容与规模/故障演练加固仍在规划中。
+[`DELIVERY_FUTURES_REUSE_MAP.md`](./docs/delivery/DELIVERY_FUTURES_REUSE_MAP.md)。季度挂牌/移仓
+规划器通过 `spec.listing` 按需启用；SMA basis/多场所指数细化、`/dapi/v1` 兼容与规模/故障演练加固
+仍在规划中。
 
 <a name="期权服务"></a>
 ## 📈 期权——账本、定价、控制平面与交易终端
@@ -356,6 +358,8 @@ bridge 状态、outbox 和 lease 统计。完整 key 与命令见
 用 `./scripts/demo-perp-mvp.sh` 运行（`MVP_SMOKE=1 ./scripts/demo-perp-mvp.sh` 可执行完整自测后
 退出），或用 `./scripts/demo-local-mvp.sh --terminal` 体验现货 + 永续与终端。设计与运维文档：
 [永续文档](./docs/perp/README.md) ·
+[V1 合约规范](./docs/perp/PERPETUAL_V1_CONTRACT.md) ·
+[容量预算](./docs/perp/PERPETUAL_CAPACITY_BUDGET.md) ·
 [设计记录](./docs/perp/PERPETUAL_DESIGN.md) ·
 [MVP 流程](./docs/perp/PERPETUAL_MVP.md) ·
 [mark price](./docs/perp/MARK_PRICE.md) ·
@@ -565,11 +569,11 @@ Raft RPC、可信服务 `MatchEngineApi` 和 `EventService` 流使用 `port + 10
 JSON API 仍在 `--http-addr`。现货、永续、期权和交割账本各自暴露 gRPC API 和 wire/snapshot 版本。
 BFF 和 clearing worker 使用 gRPC；`MATCHENGINE_HTTP_WRITES=0` 可在客户端迁移后关闭 JSON 下单路由。
 
-**运行时说明。** `RAFT_CORE_WORKERS` 把 RaftCore 和状态机 worker 移到专用 runtime；leader 一致读
+**运行时说明。** `RAFT_CORE_WORKERS` 在引擎和四个账本二进制中都可把 RaftCore 和状态机 worker 移到专用 runtime；leader 一致读
 默认 `local_lease` 并在 lease 过期时回退 `ReadIndex`，`/read` 保持本地；行情 egress 使用有界
 `try_send`，慢订阅者不会阻塞 `apply`。现货路径在 `PlaceIntent` 持久化后返回 `202`；永续路径在
 `PlacePerpIntent` 预留保证金后返回；交割路径在 `PlaceDeliveryIntent` 预留币本位抵押品后返回。
-账本 API 合并并发 submit，outbox dispatcher（复制 claim/lease）是唯一引擎写入者。
+账本 API 合并并发 submit，用缓冲池化的零拷贝 `Bytes` 信封保持原有 postcard wire 版本，outbox dispatcher（复制 claim/lease）是唯一引擎写入者。
 
 <a name="快速开始"></a>
 ## 🚀 快速开始
@@ -772,7 +776,7 @@ HTTP API 和 gRPC 监听器（HTTP 端口 + 1000、Raft、`MatchEngineApi` 和 e
 - [现货文档](./docs/spot/README.md) — 手续费、账本设计、恢复矩阵和延迟。
 - [永续服务](./perp_ledger/README.md) — 账本、保证金/风险、mark、funding、liquidation/ADL、router、bridge、API 和命令。
 - [交割合约账本与 workers](./delivery_ledger/README.md) — 反向账本、wire v1 / snapshot v1、数学、生命周期、结算、dispatcher/ingestor/bridge/mark/expiry/liquidator/supervisor 二进制和 CLI。
-- [永续文档](./docs/perp/README.md) — 设计记录、MVP 流程、规模审计、行业笔记、mark price 和 liquidation/funding。
+- [永续文档](./docs/perp/README.md) — 版本化 V1 合约规范、容量预算、设计记录、MVP 流程、规模审计、行业笔记、mark price 和 liquidation/funding。
 - [期权服务](./options_ledger/README.md) — 账本、合约/风险、权利金与压力保证金、dispatcher/ingestor/bridge、到期结算、API 和命令。
 - [期权文档](./docs/options/README.md) — 调研、功能清单、设计原则、API/UI 文档和开放决策。
 - [期权账本验收](./docs/options/OPTIONS_LEDGER_ACCEPTANCE.md) — 100k/1M 仓位规模、快照、读/apply、BFF 冷缓存和 worker 滚动证据。

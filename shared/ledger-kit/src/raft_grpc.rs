@@ -21,6 +21,7 @@ use std::sync::atomic::Ordering;
 use std::time::Duration;
 
 use async_trait::async_trait;
+use bytes::Bytes;
 use futures::Stream;
 use futures::StreamExt;
 use openraft::BasicNode;
@@ -68,6 +69,19 @@ use tonic::transport::Endpoint;
 use tonic::transport::Server;
 
 use crate::network::NoopNetworkFactory;
+
+fn postcard_bytes<T: serde::Serialize>(value: &T) -> Result<Bytes, postcard::Error> {
+    postcard::to_allocvec(value).map(Bytes::from)
+}
+
+/// Zero-copy `Bytes` view over an `Arc<[u8]>` snapshot body.
+struct SharedBytes(Arc<[u8]>);
+
+impl AsRef<[u8]> for SharedBytes {
+    fn as_ref(&self) -> &[u8] {
+        &self.0
+    }
+}
 
 // There is no package-independent module path for `tonic::include_proto!`;
 // the three generated packages live in their own Rust modules. The proto
@@ -165,28 +179,28 @@ pub trait RaftGrpcProto: Send + Sync + Sized + 'static {
     type TransferLeaderResponse: Send + Sync + prost::Message + Default + 'static;
     type Client: RaftGrpcClient<Self>;
 
-    fn append_request(payload: Vec<u8>) -> Self::AppendRequest;
+    fn append_request(payload: Bytes) -> Self::AppendRequest;
     fn append_request_payload(request: &Self::AppendRequest) -> &[u8];
-    fn append_response(payload: Vec<u8>) -> Self::AppendResponse;
+    fn append_response(payload: Bytes) -> Self::AppendResponse;
     fn append_response_payload(response: &Self::AppendResponse) -> &[u8];
 
-    fn vote_request(payload: Vec<u8>) -> Self::VoteRequest;
-    fn vote_response(payload: Vec<u8>) -> Self::VoteResponse;
+    fn vote_request(payload: Bytes) -> Self::VoteRequest;
+    fn vote_response(payload: Bytes) -> Self::VoteResponse;
     fn vote_response_payload(response: &Self::VoteResponse) -> &[u8];
 
     fn snapshot_chunk(
-        vote: Vec<u8>,
-        meta: Vec<u8>,
-        data: Vec<u8>,
+        vote: Bytes,
+        meta: Bytes,
+        data: Bytes,
         offset: u64,
         done: bool,
     ) -> Self::SnapshotChunk;
-    fn snapshot_chunk_parts(chunk: Self::SnapshotChunk) -> (Vec<u8>, Vec<u8>, Vec<u8>, u64, bool);
-    fn snapshot_response(payload: Vec<u8>) -> Self::SnapshotResponse;
+    fn snapshot_chunk_parts(chunk: Self::SnapshotChunk) -> (Bytes, Bytes, Bytes, u64, bool);
+    fn snapshot_response(payload: Bytes) -> Self::SnapshotResponse;
     fn snapshot_response_payload(response: &Self::SnapshotResponse) -> &[u8];
 
-    fn transfer_leader_call(payload: Vec<u8>) -> Self::TransferLeaderCall;
-    fn transfer_leader_response(payload: Vec<u8>) -> Self::TransferLeaderResponse;
+    fn transfer_leader_call(payload: Bytes) -> Self::TransferLeaderCall;
+    fn transfer_leader_response(payload: Bytes) -> Self::TransferLeaderResponse;
     fn transfer_leader_response_payload(response: &Self::TransferLeaderResponse) -> &[u8];
 }
 
@@ -353,8 +367,8 @@ where
         rpc: AppendEntriesRequest<C>,
         option: RPCOption,
     ) -> Result<AppendResult<C>, RPCError<C>> {
-        let payload = postcard::to_allocvec(&rpc)
-            .map_err(|error| RPCError::Network(NetworkError::new(&error)))?;
+        let payload =
+            postcard_bytes(&rpc).map_err(|error| RPCError::Network(NetworkError::new(&error)))?;
         let mut client = self.client()?;
         let response = self
             .unary(
@@ -398,7 +412,7 @@ where
             tokio::spawn(async move {
                 let mut input = input;
                 while let Some(req) = input.next().await {
-                    match postcard::to_allocvec(&req) {
+                    match postcard_bytes(&req) {
                         Ok(payload) => {
                             inflight_feed.fetch_add(1, Ordering::SeqCst);
                             if tx.send(P::append_request(payload)).await.is_err() {
@@ -492,8 +506,8 @@ where
         rpc: VoteRequest<C>,
         option: RPCOption,
     ) -> Result<VoteResponse<C>, RPCError<C>> {
-        let payload = postcard::to_allocvec(&rpc)
-            .map_err(|error| RPCError::Network(NetworkError::new(&error)))?;
+        let payload =
+            postcard_bytes(&rpc).map_err(|error| RPCError::Network(NetworkError::new(&error)))?;
         let mut client = self.client()?;
         let response = self
             .unary(
@@ -513,8 +527,8 @@ where
         rpc: VoteRequest<C>,
         option: RPCOption,
     ) -> Result<VoteResponse<C>, RPCError<C>> {
-        let payload = postcard::to_allocvec(&rpc)
-            .map_err(|error| RPCError::Network(NetworkError::new(&error)))?;
+        let payload =
+            postcard_bytes(&rpc).map_err(|error| RPCError::Network(NetworkError::new(&error)))?;
         let mut client = self.client()?;
         let response = self
             .unary(
@@ -534,8 +548,8 @@ where
         req: TransferLeaderRequest<C>,
         option: RPCOption,
     ) -> Result<TransferLeaderResponse<C>, RPCError<C>> {
-        let payload = postcard::to_allocvec(&req)
-            .map_err(|error| RPCError::Network(NetworkError::new(&error)))?;
+        let payload =
+            postcard_bytes(&req).map_err(|error| RPCError::Network(NetworkError::new(&error)))?;
         let mut client = self.client()?;
         let response = self
             .unary(
@@ -557,11 +571,11 @@ where
         cancel: impl std::future::Future<Output = ReplicationClosed> + openraft::OptionalSend + 'static,
         option: RPCOption,
     ) -> Result<SnapshotResponse<C>, StreamingError<C>> {
-        let vote_bytes = postcard::to_allocvec(&vote)
+        let vote_bytes = postcard_bytes(&vote)
             .map_err(|error| StreamingError::Network(NetworkError::new(&error)))?;
-        let meta_bytes = postcard::to_allocvec(&snapshot.meta)
+        let meta_bytes = postcard_bytes(&snapshot.meta)
             .map_err(|error| StreamingError::Network(NetworkError::new(&error)))?;
-        let data = snapshot.snapshot;
+        let data = Bytes::from_owner(SharedBytes(snapshot.snapshot));
         let chunk_size = option
             .snapshot_chunk_size()
             .filter(|size| *size > 0)
@@ -578,7 +592,7 @@ where
                     .send(P::snapshot_chunk(
                         vote_bytes,
                         meta_bytes,
-                        Vec::new(),
+                        Bytes::new(),
                         0,
                         true,
                     ))
@@ -591,14 +605,14 @@ where
                     if first {
                         vote_bytes.clone()
                     } else {
-                        Vec::new()
+                        Bytes::new()
                     },
                     if first {
                         meta_bytes.clone()
                     } else {
-                        Vec::new()
+                        Bytes::new()
                     },
-                    data[offset..end].to_vec(),
+                    data.slice(offset..end),
                     offset as u64,
                     end == data.len(),
                 );
@@ -700,7 +714,7 @@ where
         }
     }
 
-    async fn append_entries_payload(&self, payload: Vec<u8>) -> Result<Vec<u8>, Status> {
+    async fn append_entries_payload(&self, payload: Bytes) -> Result<Bytes, Status> {
         let rpc: AppendEntriesRequest<C> = postcard::from_bytes(&payload)
             .map_err(|error| Status::invalid_argument(error.to_string()))?;
         let result = self
@@ -708,7 +722,7 @@ where
             .append_entries(rpc)
             .await
             .map(|result| result.map_err(StreamAppendError::from));
-        postcard::to_allocvec(&result).map_err(|error| Status::internal(error.to_string()))
+        postcard_bytes(&result).map_err(|error| Status::internal(error.to_string()))
     }
 
     async fn append_stream_payload<P: RaftGrpcProto>(
@@ -751,7 +765,7 @@ where
                 let out = match item {
                     Ok(result) => {
                         let wire: StreamAppendResult<C> = result.map_err(StreamAppendError::from);
-                        match postcard::to_allocvec(&wire) {
+                        match postcard_bytes(&wire) {
                             Ok(payload) => Ok(P::append_response(payload)),
                             Err(error) => Err(Status::internal(format!(
                                 "encode streamed ledger AppendEntries response: {error}"
@@ -772,33 +786,33 @@ where
         Ok(Box::pin(ReceiverStream::new(rx)))
     }
 
-    async fn vote_payload(&self, payload: Vec<u8>) -> Result<Vec<u8>, Status> {
+    async fn vote_payload(&self, payload: Bytes) -> Result<Bytes, Status> {
         let rpc: VoteRequest<C> = postcard::from_bytes(&payload)
             .map_err(|error| Status::invalid_argument(error.to_string()))?;
         let result = self.raft.vote(rpc).await;
-        postcard::to_allocvec(&result).map_err(|error| Status::internal(error.to_string()))
+        postcard_bytes(&result).map_err(|error| Status::internal(error.to_string()))
     }
 
-    async fn pre_vote_payload(&self, payload: Vec<u8>) -> Result<Vec<u8>, Status> {
+    async fn pre_vote_payload(&self, payload: Bytes) -> Result<Bytes, Status> {
         let rpc: VoteRequest<C> = postcard::from_bytes(&payload)
             .map_err(|error| Status::invalid_argument(error.to_string()))?;
         let result = self.raft.pre_vote(rpc).await;
-        postcard::to_allocvec(&result).map_err(|error| Status::internal(error.to_string()))
+        postcard_bytes(&result).map_err(|error| Status::internal(error.to_string()))
     }
 
-    async fn transfer_leader_payload(&self, payload: Vec<u8>) -> Result<Vec<u8>, Status> {
+    async fn transfer_leader_payload(&self, payload: Bytes) -> Result<Bytes, Status> {
         let rpc: TransferLeaderRequest<C> = postcard::from_bytes(&payload)
             .map_err(|error| Status::invalid_argument(error.to_string()))?;
         let result = self.raft.handle_transfer_leader(rpc).await;
-        postcard::to_allocvec(&result).map_err(|error| Status::internal(error.to_string()))
+        postcard_bytes(&result).map_err(|error| Status::internal(error.to_string()))
     }
 
     async fn install_snapshot_payload<P: RaftGrpcProto>(
         &self,
         mut stream: Streaming<P::SnapshotChunk>,
-    ) -> Result<Vec<u8>, Status> {
-        let mut vote_bytes: Option<Vec<u8>> = None;
-        let mut meta_bytes: Option<Vec<u8>> = None;
+    ) -> Result<Bytes, Status> {
+        let mut vote_bytes: Option<Bytes> = None;
+        let mut meta_bytes: Option<Bytes> = None;
         let mut body = Vec::new();
         let mut done = false;
         while let Some(chunk) = stream.next().await {
@@ -848,7 +862,7 @@ where
             .install_full_snapshot(vote, snapshot)
             .await
             .map_err(RaftError::Fatal);
-        postcard::to_allocvec(&result).map_err(|error| Status::internal(error.to_string()))
+        postcard_bytes(&result).map_err(|error| Status::internal(error.to_string()))
     }
 }
 
@@ -894,7 +908,7 @@ macro_rules! define_raft_grpc {
             type TransferLeaderResponse = $pb::TransferLeaderResponse;
             type Client = $client;
 
-            fn append_request(payload: Vec<u8>) -> Self::AppendRequest {
+            fn append_request(payload: Bytes) -> Self::AppendRequest {
                 $pb::AppendRequest { payload }
             }
 
@@ -902,7 +916,7 @@ macro_rules! define_raft_grpc {
                 &request.payload
             }
 
-            fn append_response(payload: Vec<u8>) -> Self::AppendResponse {
+            fn append_response(payload: Bytes) -> Self::AppendResponse {
                 $pb::AppendResponse { payload }
             }
 
@@ -910,11 +924,11 @@ macro_rules! define_raft_grpc {
                 &response.payload
             }
 
-            fn vote_request(payload: Vec<u8>) -> Self::VoteRequest {
+            fn vote_request(payload: Bytes) -> Self::VoteRequest {
                 $pb::VoteCallRequest { payload }
             }
 
-            fn vote_response(payload: Vec<u8>) -> Self::VoteResponse {
+            fn vote_response(payload: Bytes) -> Self::VoteResponse {
                 $pb::VoteCallResponse { payload }
             }
 
@@ -923,9 +937,9 @@ macro_rules! define_raft_grpc {
             }
 
             fn snapshot_chunk(
-                vote: Vec<u8>,
-                meta: Vec<u8>,
-                data: Vec<u8>,
+                vote: Bytes,
+                meta: Bytes,
+                data: Bytes,
                 offset: u64,
                 done: bool,
             ) -> Self::SnapshotChunk {
@@ -940,11 +954,11 @@ macro_rules! define_raft_grpc {
 
             fn snapshot_chunk_parts(
                 chunk: Self::SnapshotChunk,
-            ) -> (Vec<u8>, Vec<u8>, Vec<u8>, u64, bool) {
+            ) -> (Bytes, Bytes, Bytes, u64, bool) {
                 (chunk.vote, chunk.meta, chunk.data, chunk.offset, chunk.done)
             }
 
-            fn snapshot_response(payload: Vec<u8>) -> Self::SnapshotResponse {
+            fn snapshot_response(payload: Bytes) -> Self::SnapshotResponse {
                 $pb::SnapshotResponse { payload }
             }
 
@@ -952,11 +966,11 @@ macro_rules! define_raft_grpc {
                 &response.payload
             }
 
-            fn transfer_leader_call(payload: Vec<u8>) -> Self::TransferLeaderCall {
+            fn transfer_leader_call(payload: Bytes) -> Self::TransferLeaderCall {
                 $pb::TransferLeaderCall { payload }
             }
 
-            fn transfer_leader_response(payload: Vec<u8>) -> Self::TransferLeaderResponse {
+            fn transfer_leader_response(payload: Bytes) -> Self::TransferLeaderResponse {
                 $pb::TransferLeaderResponse { payload }
             }
 

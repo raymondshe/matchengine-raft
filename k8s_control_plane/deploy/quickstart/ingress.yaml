@@ -1,35 +1,12 @@
-# Host-based Ingresses for the quickstart terminal, control plane and order BFF.
+# Host-based Ingresses for the quickstart control plane and order BFF.
 #
+# The terminal Ingress is rendered by the operator from the quickstart
+# TradingTerminal CR; quickstart-manager and quick-orders keep static Ingresses.
 # The quickstart script publishes these through the shared ingress-nginx
 # controller and a small Docker front door on 127.0.0.1:8080 (terminal),
 # :8099 (control plane) and :18081 (order BFF). The front door rewrites Host
 # and Origin to the matching host below so the manager/order-system same-origin
 # mutation guards keep working while the browser uses loopback port origins.
-apiVersion: networking.k8s.io/v1
-kind: Ingress
-metadata:
-  name: quick-terminal
-  namespace: match-quickstart
-  labels:
-    app.kubernetes.io/name: quick-terminal
-    app.kubernetes.io/part-of: matchengine-quickstart
-  annotations:
-    nginx.ingress.kubernetes.io/proxy-body-size: "2m"
-    nginx.ingress.kubernetes.io/proxy-read-timeout: "3600"
-    nginx.ingress.kubernetes.io/proxy-send-timeout: "3600"
-spec:
-  ingressClassName: nginx
-  rules:
-    - host: terminal.match-quickstart.example
-      http:
-        paths:
-          - path: /
-            pathType: Prefix
-            backend:
-              service:
-                name: quick-terminal
-                port:
-                  number: 80
 ---
 apiVersion: networking.k8s.io/v1
 kind: Ingress

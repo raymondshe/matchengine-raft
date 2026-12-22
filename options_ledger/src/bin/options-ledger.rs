@@ -7,6 +7,7 @@ use std::time::Duration;
 use anyhow::Context;
 use clap::Parser;
 use matchengine_ledger_kit::bootstrap::spawn_snapshot_timer;
+use matchengine_ledger_kit::runtime::build_raft;
 use matchengine_options_ledger::OptionLogStore;
 use matchengine_options_ledger::OptionStateMachine;
 use matchengine_options_ledger::api;
@@ -133,7 +134,7 @@ async fn main() -> anyhow::Result<()> {
         ..Default::default()
     };
     let config = Arc::new(config.validate().context("validate Raft config")?);
-    let raft = openraft::Raft::new(
+    let (raft, raft_runtime) = build_raft(
         opt.id,
         config,
         LedgerGrpcNetworkFactory::new(opt.id),
@@ -257,6 +258,9 @@ async fn main() -> anyhow::Result<()> {
     let _ = tokio::time::timeout(Duration::from_millis(250), api_server.shutdown()).await;
     let raft_started = std::time::Instant::now();
     raft.shutdown().await.context("shutdown Raft")?;
+    if let Some(runtime) = raft_runtime {
+        runtime.shutdown().await;
+    }
     let raft_ms = raft_started.elapsed().as_millis();
     let _ = tokio::time::timeout(Duration::from_millis(250), raft_server.shutdown()).await;
     println!(

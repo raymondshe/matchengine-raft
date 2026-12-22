@@ -9,6 +9,7 @@ publish = false
 anyhow = "1.0.105"
 async-stream = "0.3.6"
 async-trait = "0.1.92"
+bytes = "1.12.2"
 futures = "0.3.34"
 matchengine-service = { path = "../service" }
 openraft = { version = "=0.10.2", features = ["serde", "type-alias"] }

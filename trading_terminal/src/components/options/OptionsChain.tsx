@@ -35,6 +35,7 @@ import {
   chainRowLifecycle,
   optionExpiryBadgeLabel,
 } from "../../lib/historicalOptions";
+import { canonicalStrike } from "../../lib/optionsFavorites";
 
 interface Props {
   rows: OptionChainRow[];
@@ -56,6 +57,9 @@ interface Props {
   greeksMultiplier?: number;
   /** Clock used to resolve lifecycle cutoffs/expiry status. */
   now: number;
+  /** Canonical favorite strike strings for the active underlying. */
+  favorites?: ReadonlySet<string>;
+  onToggleFavorite?: (strike: string) => void;
   onSelect: (row: OptionChainRow, side: OptionSide, price?: string) => void;
   onReveal: () => void;
 }
@@ -85,6 +89,8 @@ export function OptionsChain({
   greeksPerContract = false,
   greeksMultiplier = 100,
   now,
+  favorites = new Set<string>(),
+  onToggleFavorite,
   onSelect,
   onReveal,
 }: Props) {
@@ -348,6 +354,26 @@ export function OptionsChain({
                     )}
                     <td className="num mono pos-cell">{positionText(call ? positions.get(call.contract) : undefined, display)}</td>
                     <td className="strike-cell" onClick={() => row && onSelect(row, side, row.mark)}>
+                      {(() => {
+                        const canonical = canonicalStrike(entry.strike) ?? entry.strike;
+                        const favorite = favorites.has(canonical);
+                        return (
+                          <button
+                            type="button"
+                            className={`option-favorite ${favorite ? "active" : ""}`}
+                            aria-pressed={favorite}
+                            aria-label={`${favorite ? "Remove" : "Add"} ${entry.strike} ${favorite ? "from" : "to"} favorites`}
+                            title={favorite ? "Remove favorite strike" : "Favorite strike"}
+                            onClick={(event) => {
+                              event.stopPropagation();
+                              onToggleFavorite?.(entry.strike);
+                            }}
+                            onKeyDown={(event) => event.stopPropagation()}
+                          >
+                            {favorite ? "★" : "☆"}
+                          </button>
+                        );
+                      })()}
                       <span className="mono">{formatSymbolPrice(entry.strike, display)}</span>
                       {expiry === "all" ? (
                         <span className="strike-expiry">{expiryTabLabel(entry.expiryTs)}</span>

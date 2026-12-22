@@ -36,6 +36,7 @@ use openraft::type_config::TypeConfigExt;
 
 use crate::common::TempDir;
 use crate::common::TestAddr;
+use crate::common::report_recovery_ms;
 
 type C = MatchEngineTypeConfig;
 
@@ -263,6 +264,7 @@ fn concurrent_writes_across_failover_have_no_loss_or_duplicates() {
             println!(
                 "concurrent-failover: stopping leader {leader} after {committed_at_kill} writes"
             );
+            let recovery_started = Instant::now();
             nodes[(leader - 1) as usize]
                 .take()
                 .unwrap()
@@ -361,6 +363,7 @@ fn concurrent_writes_across_failover_have_no_loss_or_duplicates() {
             for observer in &live {
                 wait_for_sequence(observer, &expected, deadline).await?;
             }
+            report_recovery_ms("E10", recovery_started.elapsed());
             let orders = live[0].read(&"orderbook_orders".to_string()).await?;
             let tape = event_tape(&live[0]).await?;
             let tape_sequences: Vec<u64> = tape.iter().map(|event| event.order_sequence).collect();

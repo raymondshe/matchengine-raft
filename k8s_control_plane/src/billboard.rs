@@ -262,14 +262,128 @@ pub fn project_with_current(
         .flat_map(|service| service.spec.markets.iter())
         .map(|market| market.symbol.as_str())
         .collect();
-    // Delivery contracts do not have a LiveContract projection yet; do not
-    // misclassify their symbols as spot contracts.
+    let mut projected_delivery_symbols = std::collections::BTreeSet::new();
     let delivery_symbols: std::collections::BTreeSet<&str> = catalog
         .delivery_ledger_services
         .values()
         .flat_map(|service| service.spec.contracts.iter())
         .map(|contract| contract.symbol.as_str())
         .collect();
+    for service in catalog.delivery_ledger_services.values() {
+        for contract in &service.spec.contracts {
+            if !projected_delivery_symbols.insert(contract.symbol.as_str()) {
+                continue;
+            }
+            let Some(symbol) = catalog.symbols.get(&contract.symbol) else {
+                continue;
+            };
+            let deployment = active_deployment(catalog, &symbol.name);
+            let shard =
+                deployment.and_then(|deployment| catalog.shards.get(&deployment.spec.shard_ref));
+            let observation = deployment.and_then(|deployment| observations.get(&deployment.name));
+            let engine = engine_block(deployment, shard, symbol, &service.namespace);
+            let (feed, feed_ready) = spot_feed(catalog, symbol, shard, deployment, market_data);
+            let engine_ready =
+                observation.is_some_and(|observation| observation.ready && observation.configured);
+            let disabled = deployment.is_none()
+                || deployment.is_some_and(|deployment| {
+                    deployment.spec.desired_state == DeploymentState::Disabled
+                });
+            let phase = delivery_contract_phase(contract, disabled, engine_ready, feed_ready);
+            let reason = delivery_phase_message(contract, phase, disabled);
+            let terms = delivery_terms(symbol, contract);
+            let family = crate::model::delivery_display_symbol(
+                &symbol.spec.base.code,
+                &symbol.spec.quote.code,
+                contract.expiry_ts,
+            );
+            let contract_applied = !matches!(
+                phase,
+                LiveContractPhase::Announced
+                    | LiveContractPhase::Initializing
+                    | LiveContractPhase::FeedPending
+                    | LiveContractPhase::Delisted
+            );
+            let spec = LiveContractSpec {
+                schema: 1,
+                cell: cell_for_shard(catalog, shard, &service.namespace),
+                product: LiveProduct::Delivery,
+                contract_id: contract.symbol.clone(),
+                symbol: symbol.name.clone(),
+                symbol_id: symbol.spec.symbol_id,
+                family: family.clone(),
+                generation: symbol.spec.generation,
+                contract_hash: contract_hash(&terms),
+                terms,
+                engine,
+                feed,
+                ledger: Some(LiveContractLedger {
+                    kind: "delivery".to_string(),
+                    service: service.name.clone(),
+                    addr: ledger_addr(&service.name, &service.namespace, service.spec.api_port),
+                    target: contract.target,
+                    contract: contract.contract,
+                }),
+                grouping: LiveContractGrouping {
+                    group: family,
+                    underlying: symbol.spec.base.code.clone(),
+                    expiry_ts: Some(contract.expiry_ts),
+                },
+                source: LiveContractSource {
+                    owner: "match-operator".to_string(),
+                    observed_generation: symbol.spec.generation,
+                    projected_from: {
+                        let mut sources = vec![
+                            format!("TradingSymbol/{}", symbol.name),
+                            format!("DeliveryLedgerService/{}", service.name),
+                            format!(
+                                "MarketDataRegistration/{}",
+                                crate::feed::registration_name(LiveProduct::Delivery, &symbol.name)
+                            ),
+                        ];
+                        if let Some(deployment) = deployment {
+                            sources.push(format!("SymbolDeployment/{}", deployment.name));
+                        }
+                        if let Some(md) = market_data_for(catalog, &symbol.name) {
+                            sources.push(format!("MarketDataService/{}", md.name));
+                        }
+                        sources
+                    },
+                },
+                created_at_ms: 0,
+            };
+            let status = LiveContractStatus {
+                phase,
+                ready: engine_ready && feed_ready && !disabled,
+                close_only: phase == LiveContractPhase::CloseOnly,
+                message: reason,
+                engine_ready,
+                leader: observation.and_then(|observation| observation.leader_addr.clone()),
+                feed_ready,
+                history_ready: false,
+                feed_observed_at_ms: now_ms,
+                contract_applied,
+                tombstone: (phase == LiveContractPhase::Delisted).then(|| LiveContractTombstone {
+                    retired_at_ms: now_ms,
+                    retention_until_ms: now_ms.saturating_add(
+                        contract.delist_after_ms.max(DEFAULT_TOMBSTONE_RETENTION_MS),
+                    ),
+                    reason: if disabled {
+                        "deployment disabled".to_string()
+                    } else {
+                        "delisted".to_string()
+                    },
+                }),
+                ..LiveContractStatus::default()
+            };
+            push(LiveContract {
+                name: contract_name(LiveProduct::Delivery, &contract.symbol),
+                namespace: service_namespace(&service.namespace),
+                spec,
+                status,
+            });
+        }
+    }
     for symbol in catalog.symbols.values() {
         if is_option_symbol(catalog, &symbol.name)
             || perp_symbols.contains(symbol.name.as_str())
@@ -923,6 +1037,11 @@ fn option_terms(
         right: Some(series.right.clone()),
         exercise_style: Some(series.exercise_style.clone()),
         settlement_style: Some(series.settlement_style.clone()),
+        contract_type: None,
+        display_alias: None,
+        cutoff_before_expiry_ms: None,
+        settlement_window_ms: None,
+        settlement_fee: None,
         expiry_ts: Some(expiry.expiry_ts),
         last_trade_ts: Some(expiry.last_trade_ts),
         settlement_ts: Some(expiry.settlement_ts),
@@ -935,6 +1054,100 @@ fn option_terms(
         maintenance_margin: None,
         funding_interval_ms: None,
         fee_asset_policy: Some(symbol.spec.fee_asset_policy.as_str().to_string()),
+        stp: Some(symbol.spec.stp.as_str().to_string()),
+        volume_unit: Some("base".to_string()),
+    }
+}
+
+fn delivery_contract_phase(
+    contract: &crate::model::DeliveryContractSpec,
+    disabled: bool,
+    engine_ready: bool,
+    feed_ready: bool,
+) -> LiveContractPhase {
+    if disabled {
+        return LiveContractPhase::Delisted;
+    }
+    if !engine_ready {
+        return LiveContractPhase::Initializing;
+    }
+    if !feed_ready {
+        return LiveContractPhase::FeedPending;
+    }
+    match contract.status {
+        crate::model::DeliveryContractStatus::Listed => LiveContractPhase::Ready,
+        crate::model::DeliveryContractStatus::Trading => LiveContractPhase::Trading,
+        crate::model::DeliveryContractStatus::CloseOnly => LiveContractPhase::CloseOnly,
+        crate::model::DeliveryContractStatus::ExpiryHalt => LiveContractPhase::Expired,
+        crate::model::DeliveryContractStatus::Settling => LiveContractPhase::Settling,
+        crate::model::DeliveryContractStatus::Settled => LiveContractPhase::Settled,
+        crate::model::DeliveryContractStatus::Delisted => LiveContractPhase::Delisted,
+    }
+}
+
+fn delivery_phase_message(
+    contract: &crate::model::DeliveryContractSpec,
+    phase: LiveContractPhase,
+    disabled: bool,
+) -> String {
+    match phase {
+        LiveContractPhase::Delisted if disabled => "deployment disabled".to_string(),
+        LiveContractPhase::Initializing => "engine not ready".to_string(),
+        LiveContractPhase::FeedPending => "market data not ready".to_string(),
+        LiveContractPhase::Ready | LiveContractPhase::Trading => {
+            if contract.status == crate::model::DeliveryContractStatus::Listed {
+                "listed; waiting for trading".to_string()
+            } else {
+                "trading".to_string()
+            }
+        }
+        LiveContractPhase::CloseOnly => "close only".to_string(),
+        LiveContractPhase::Expired => "expiry halt; settlement pending".to_string(),
+        LiveContractPhase::Settling => "settling".to_string(),
+        LiveContractPhase::Settled => "settled".to_string(),
+        LiveContractPhase::Delisted => "delisted".to_string(),
+        other => other.as_str().to_string(),
+    }
+}
+
+fn delivery_terms(
+    symbol: &TradingSymbol,
+    contract: &crate::model::DeliveryContractSpec,
+) -> LiveContractTerms {
+    LiveContractTerms {
+        asset_class: symbol.spec.base.class.as_str().to_string(),
+        base: symbol.spec.base.code.clone(),
+        quote: symbol.spec.quote.code.clone(),
+        settlement: Some(symbol.spec.base.code.clone()),
+        tick: contract.price_tick.clone(),
+        lot: contract.qty_step.clone(),
+        price_decimals: Some(crate::validate::decimal_places(&contract.price_tick).unwrap_or(0)),
+        quantity_decimals: Some(crate::validate::decimal_places(&contract.qty_step).unwrap_or(0)),
+        min_order: contract.min_order.clone(),
+        max_order: contract.max_order.clone(),
+        max_position: Some(contract.max_position.clone()),
+        multiplier: Some(contract.multiplier.clone()),
+        strike: None,
+        right: None,
+        exercise_style: None,
+        settlement_style: Some("cash".to_string()),
+        contract_type: Some(contract.contract_type.as_str().to_string()),
+        display_alias: contract.display_alias.clone(),
+        expiry_ts: Some(contract.expiry_ts),
+        last_trade_ts: Some(contract.effective_last_trade_ts()),
+        settlement_ts: Some(contract.effective_settlement_ts()),
+        cutoff_before_expiry_ms: Some(contract.cutoff_before_expiry_ms),
+        settlement_window_ms: Some(contract.settlement_window_ms),
+        settlement_fee: Some(contract.effective_settlement_fee()),
+        fee: crate::model::LiveContractFee {
+            maker: contract.maker_fee.clone(),
+            taker: contract.taker_fee.clone(),
+        },
+        price_band_bps: Some(contract.price_band_bps),
+        max_leverage: Some(contract.max_leverage),
+        maintenance_margin: Some(contract.maintenance_margin.clone()),
+        funding_interval_ms: None,
+        fee_asset_policy: Some("base".to_string()),
         stp: Some(symbol.spec.stp.as_str().to_string()),
         volume_unit: Some("base".to_string()),
     }
@@ -958,6 +1171,11 @@ fn spot_terms(symbol: &TradingSymbol) -> LiveContractTerms {
         right: None,
         exercise_style: None,
         settlement_style: None,
+        contract_type: None,
+        display_alias: None,
+        cutoff_before_expiry_ms: None,
+        settlement_window_ms: None,
+        settlement_fee: None,
         expiry_ts: None,
         last_trade_ts: None,
         settlement_ts: None,
@@ -990,6 +1208,11 @@ fn perp_terms(symbol: &TradingSymbol, market: &crate::model::PerpMarket) -> Live
         right: None,
         exercise_style: None,
         settlement_style: None,
+        contract_type: None,
+        display_alias: None,
+        cutoff_before_expiry_ms: None,
+        settlement_window_ms: None,
+        settlement_fee: None,
         expiry_ts: None,
         last_trade_ts: None,
         settlement_ts: None,

@@ -31,6 +31,13 @@ interface Props {
   maxStrike: string;
   onMinStrike: (value: string) => void;
   onMaxStrike: (value: string) => void;
+  contractSearch: string;
+  onContractSearch: (value: string) => void;
+  searchResults: Array<{ contract: number; label: string }>;
+  onPickContract: (contract: number) => void;
+  favoritesOnly: boolean;
+  favoriteCount: number;
+  onFavoritesOnly: (value: boolean) => void;
   markHealthy: boolean;
   markAgeMs: number | null;
   privateLive: boolean;
@@ -59,6 +66,13 @@ export function OptionsHeader({
   maxStrike,
   onMinStrike,
   onMaxStrike,
+  contractSearch,
+  onContractSearch,
+  searchResults,
+  onPickContract,
+  favoritesOnly,
+  favoriteCount,
+  onFavoritesOnly,
   markHealthy,
   markAgeMs,
   privateLive,
@@ -212,6 +226,44 @@ export function OptionsHeader({
           })}
         </div>
         <div className="options-filters">
+          <label className="options-contract-search">
+            Find contract
+            <input
+              value={contractSearch}
+              list="options-contract-search-list"
+              aria-label="Find option contract"
+              placeholder="symbol / strike / id"
+              onChange={(event) => {
+                const value = event.target.value;
+                onContractSearch(value);
+                const match = searchResults.find((result) => result.label === value);
+                if (match) onPickContract(match.contract);
+              }}
+              onKeyDown={(event) => {
+                if (event.key === "Enter" && searchResults[0]) {
+                  event.preventDefault();
+                  onPickContract(searchResults[0].contract);
+                } else if (event.key === "Escape" && contractSearch) {
+                  event.preventDefault();
+                  onContractSearch("");
+                }
+              }}
+            />
+            <datalist id="options-contract-search-list">
+              {searchResults.map((result) => (
+                <option key={result.contract} value={result.label} />
+              ))}
+            </datalist>
+          </label>
+          <button
+            type="button"
+            className={`chip-button options-favorites-filter ${favoritesOnly ? "active" : ""}`}
+            aria-pressed={favoritesOnly}
+            title="Show only favorite strikes for this underlying"
+            onClick={() => onFavoritesOnly(!favoritesOnly)}
+          >
+            ★ Favorites{favoriteCount > 0 ? ` (${favoriteCount})` : ""}
+          </button>
           <label>
             Around ATM
             <select value={window} onChange={(event) => onWindow(Number(event.target.value))}>

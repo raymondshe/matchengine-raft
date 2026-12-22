@@ -730,6 +730,17 @@ cargo run --bin k8s-control-plane -- backup options-qqq --kind option-ledger \
   --crd-only --namespace match-eu-1 --out /tmp/options-backup --overwrite
 ```
 
+A delivery-ledger volume backup uses the same bundle/drill flow with
+`--kind delivery-ledger` (selector `app.kubernetes.io/name=match-delivery-ledger`;
+snapshot files carry `MRDLVSNAP`, verified through the regular restore-hash drill):
+
+```sh
+cd k8s_control_plane
+cargo run --bin k8s-control-plane -- backup delivery-btc --kind delivery-ledger \
+  --namespace match-eu-1 --out /tmp/delivery-backup --overwrite
+cargo run --bin k8s-control-plane -- restore --input /tmp/delivery-backup --drill
+```
+
 ### 9. Verify end to end
 
 ```sh
@@ -959,7 +970,7 @@ details are in [`k8s_control_plane/README.md`](../k8s_control_plane/README.md).
 | Start an engine | `POST /api/v1/symbols/{symbol}/start` or **start** | reuses the record/slot/PVC; do not re-run `/init` |
 | Drop a shard | `POST /api/v1/shards/{shard}/drop` or **drop shard** | catalog-only; requires every engine stopped; asks `retainStorage`; the operator prunes workloads/PVCs |
 | Audit | `GET /api/v1/audit` or the GUI **audit** view | durable append-only JSONL (`--audit-log`); filter by actor/action/target/request/operation/approval/time, page with `limit`/`offset`, export CSV/JSONL/JSON via `GET /api/v1/audit/export`; every mutation and console action is recorded |
-| Backup status | `GET /api/v1/backup-status?kind=...&name=...` or the GUI **Backup** column/details modal | shard/spot/perp/options targets; shows bundle/drill ages, checksum, stale reasons, runbook links and CLI snippets; quickstart has no scheduled backups and shows an explicit not-configured warning |
+| Backup status | `GET /api/v1/backup-status?kind=...&name=...` or the GUI **Backup** column/details modal | shard/spot/perp/options/delivery targets; shows bundle/drill ages, checksum, stale reasons, runbook links and CLI snippets; quickstart has no scheduled backups and shows an explicit not-configured warning |
 
 The GUI is served at `/` (and `/console`). In the OrbStack demo it is published through the
 ingress front door:
@@ -2555,8 +2566,8 @@ finished Jobs via `kubectl -n match-control delete job <name>` or
 
 Scope the rclone credential to the backup bucket/prefix; the Jobs only need create, read and
 delete permission under that prefix. Edit `match-backup-config` for the target
-(`BACKUP_SHARD` = shard/ledger/perp-ledger/option-ledger name, `BACKUP_KIND` = `shard`,
-`ledger`, `perp-ledger` or `option-ledger`), namespace, `RCLONE_REMOTE`
+(`BACKUP_SHARD` = shard/ledger/perp-ledger/option-ledger/delivery-ledger name, `BACKUP_KIND` =
+`shard`, `ledger`, `perp-ledger`, `option-ledger` or `delivery-ledger`), namespace, `RCLONE_REMOTE`
 (`s3:<bucket>/<prefix>`; the scripts append `/<BACKUP_SHARD>`), retention window (default `720h`)
 and age limits. Keep `BACKUP_RETENTION` longer than both age limits so pruning cannot
 remove the object the status job is about to check. The manifest defaults to `BACKUP_MODE: crd-only`
@@ -2582,7 +2593,7 @@ the old key are rejected until a new signed drill exists.
 
 Both Jobs publish the verified status to the `match-backup-status` ConfigMap in `match-control`
 (`data[<target>]`). The manager serves it through
-`GET /api/v1/backup-status?kind=<shard|ledger|perp-ledger|option-ledger>&name=<target>` (legacy
+`GET /api/v1/backup-status?kind=<shard|ledger|perp-ledger|option-ledger|delivery-ledger>&name=<target>` (legacy
 `?shard=<name>` still works). The shard **backup** tab and the spot/perpetual/options **Backup**
 columns show the latest bundle age/checksum, signed-drill kind/age/signer, age limits and exact
 stale reasons; **details** opens the shared modal with the same data, read-only links to

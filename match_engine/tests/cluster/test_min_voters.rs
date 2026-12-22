@@ -7,7 +7,6 @@ use std::time::Duration;
 use std::time::Instant;
 
 use futures::FutureExt;
-use matchengine_raft::MatchEngineNode;
 use matchengine_raft::MatchEngineTypeConfig;
 use matchengine_raft::StorageConfig;
 use matchengine_raft::build_match_engine_node;
@@ -21,15 +20,18 @@ use matchengine_raft::order_book::Order;
 use matchengine_raft::order_book::OrderSide;
 use matchengine_raft::store::MatchEngineRequest;
 use openraft::BasicNode;
-use openraft::Config;
 use openraft::ServerState;
-use openraft::SnapshotPolicy;
 use openraft::async_runtime::WatchReceiver;
 use openraft::type_config::TypeConfigExt;
 use reqwest::StatusCode;
 
+use crate::common::ChildGuard;
 use crate::common::TempDir;
 use crate::common::TestAddr;
+use crate::common::report_recovery_ms;
+use crate::common::start_node_process_no_fsync;
+use crate::common::stop_child_process;
+use crate::common::wait_for_health;
 
 type C = MatchEngineTypeConfig;
 
@@ -119,25 +121,6 @@ const ADDR2: TestAddr = TestAddr::new(21752);
 const ADDR3: TestAddr = TestAddr::new(21753);
 const ADDR4: TestAddr = TestAddr::new(21754);
 const ADDRS: [TestAddr; 4] = [ADDR1, ADDR2, ADDR3, ADDR4];
-
-fn live_config() -> Config {
-    let mut config = default_raft_config();
-    config.heartbeat_interval = 200;
-    config.election_timeout_min = 500;
-    config.election_timeout_max = 1000;
-    config.heartbeat_min_interval = None;
-    // Keep every entry in the WAL so the event tapes are comparable.
-    config.snapshot_policy = SnapshotPolicy::Never;
-    config
-}
-
-async fn start_live_node(
-    id: u64,
-    addr: TestAddr,
-    storage: &StorageConfig,
-) -> anyhow::Result<MatchEngineNode> {
-    Ok(build_match_engine_node(id, addr.to_string(), live_config(), storage.clone()).await?)
-}
 
 fn live_client(id: u64, addr: TestAddr) -> MatchEngineClient<C> {
     MatchEngineClient::<C>::new(id, addr.to_string())
@@ -259,21 +242,28 @@ async fn ready_is_ok(http: &reqwest::Client, addr: TestAddr) -> anyhow::Result<b
 /// gate: it refuses a membership rewrite below four voters, but it does not
 /// require every configured voter to be running. Once four voters are in the
 /// config, one stopped voter leaves a 3/4 quorum that keeps committing.
+///
+/// This runs the real binary with `RAFT_WAL_FSYNC_MS` unset (the no-fsync
+/// production profile) so it also verifies the env-to-`min_voters` wiring;
+/// `no_fsync_requires_four_voters` covers the in-process library setting.
 #[test]
 fn live_no_fsync_cluster_rejects_shrink_below_four_voters() {
     C::run(async {
         let temp = TempDir::new("min-voters-live");
-        let storage = StorageConfig::new(temp.path())
-            .with_instance_prefix("min-voters-live")
-            .with_snapshot_interval(Duration::ZERO)
-            .with_min_voters(4);
-        let mut nodes = Vec::new();
+        let data_dir = temp.path().to_path_buf();
+        let prefix = "min-voters-live";
+        let mut nodes: Vec<Option<ChildGuard>> = Vec::new();
         for (index, addr) in ADDRS.iter().enumerate() {
-            nodes.push(Some(
-                start_live_node(index as u64 + 1, *addr, &storage)
-                    .await
-                    .unwrap(),
-            ));
+            nodes.push(Some(ChildGuard(start_node_process_no_fsync(
+                index as u64 + 1,
+                addr.http(),
+                &data_dir,
+                prefix,
+                &[],
+            ))));
+        }
+        for addr in ADDRS {
+            wait_for_health(&addr.http_url()).await;
         }
         let clients: Vec<_> = ADDRS
             .iter()
@@ -370,12 +360,8 @@ fn live_no_fsync_cluster_rejects_shrink_below_four_voters() {
             // remaining three voters still form a writable quorum.
             let victim = (1..=4u64).find(|id| *id != leader).unwrap();
             println!("min-voters-live: stopping voter {victim}, leader is {leader}");
-            nodes[(victim - 1) as usize]
-                .take()
-                .unwrap()
-                .shutdown()
-                .await
-                .unwrap();
+            let recovery_started = Instant::now();
+            stop_child_process(&mut nodes[(victim - 1) as usize]);
             let voters: BTreeSet<u64> = leader_client
                 .metrics()
                 .await?
@@ -402,6 +388,7 @@ fn live_no_fsync_cluster_rejects_shrink_below_four_voters() {
                     "surviving node {addr} was not ready after the stop"
                 );
             }
+            report_recovery_ms("E06", recovery_started.elapsed());
 
             let live_clients: Vec<_> = clients
                 .iter()
@@ -423,11 +410,7 @@ fn live_no_fsync_cluster_rejects_shrink_below_four_voters() {
         .catch_unwind()
         .await;
 
-        for node in nodes.into_iter().flatten() {
-            if let Err(error) = node.shutdown().await {
-                eprintln!("node shutdown failed: {error}");
-            }
-        }
+        drop(nodes);
         match outcome {
             Ok(Ok(())) => {}
             Ok(Err(error)) => panic!("test failed: {error:?}"),

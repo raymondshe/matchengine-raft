@@ -175,10 +175,12 @@ for users without an active engine ADL order, then the pro-rata socialized loss.
 dispatcher remains the sole engine writer for the liquidation IOC, ADL orders and the backstop;
 the auction adds no new writer process.
 
-The auction is consensus-affecting: perp wire and snapshot are **v8**. Upgrade every perp voter
-together (or stop the group) from v7, together with the dispatcher/ingestor/bridge/mark/
-funding/liquidator workers and the BFF client; v7 snapshots still load, but a mixed v7/v8 apply
-would produce different orders for the same `StartLiquidationAuction` entry.
+The auction is consensus-affecting: perp wire is **v8** and the auction's snapshot semantics
+landed in snapshot **v8**; the current snapshot is **v9** (preserving the v8 body and adding the
+durable client-order-id mapping). Upgrade every perp voter together (or stop the group), together
+with the dispatcher/ingestor/bridge/mark/funding/liquidator workers and the BFF client; v6/v7/v8
+snapshots still load, but a mixed-version apply would produce different orders for the same
+`StartLiquidationAuction` entry.
 
 ## Evidence
 

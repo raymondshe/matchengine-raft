@@ -21,13 +21,13 @@
 | `market_data_system` | Stream parsing and payloads, WebSocket snapshots/conflation/combined streams/control errors, multiple symbols on one connection with live `UNSUBSCRIBE`/`SUBSCRIBE`, and an embedded-Aeron engine→service→WebSocket test (feature `aeron`) |
 | `tests/cluster/test_events.rs` | `/write` returns events, `/events` pages by cursor, `client_order_id` retries do not duplicate an order, `--max-events` eviction is visible in `/events/status`, long-poll wakes on a racing write or returns an empty page at the deadline, gRPC `StreamEvents` streams a fill and an idle heartbeat, and the bridge sidecar publishes events and checkpoints its cursor |
 | `tests/cluster/test_membership.rs` | Kill the elected leader: a surviving voter takes over with the committed book and accepts new writes. A learner added after the writes catches up through normal log replication, is promoted, and writes through its own node. An interrupted membership change converges to one of the two valid final voter sets, learner retries are idempotent, and a follower change is not applied locally |
-| `tests/cluster/test_min_voters.rs` | A live four-voter no-fsync cluster rejects shrinking to three voters while writes keep committing, and stays writable with three live pods because the floor is on configured voters |
+| `tests/cluster/test_min_voters.rs` | The real no-fsync binary (with `RAFT_WAL_FSYNC_MS` unset) enforces the four-voter floor: shrinking to three voters is rejected while writes keep committing, and three live pods stay writable because the floor is on configured voters; the in-process library case covers `with_min_voters(4)` |
 | `tests/cluster/test_leadership.rs` | Leadership transfers through the console action and `Raft::trigger()` under sustained write-batch load; unique sequences, one event per commit, original responses on key retries, identical final state |
 | `tests/cluster/test_read_policy.rs` | Debug clock skew makes `local_lease` take the real `ReadIndex` fallback, with counter assertions and a read of the latest commit |
 | `tests/cluster/test_concurrent.rs` | 800 keyed writes from four tasks across a leader kill: contiguous unique sequences, no duplicates, identical tapes and a timed-out key retrying to its original sequence |
 | `tests/cluster/test_failure.rs` | Injected fsync failure at the commit marker produces no false ack, fail-stops the node, and keeps `/ready` 503 until recovery covers the durable tail after restart |
 | `tests/cluster/test_snapshot.rs` | A follower's event cursor across a snapshot install either resumes at the boundary or reports an explicit eviction gap; a cancelled snapshot stream leaves no committed or staged snapshot and a retry installs a valid one |
-| `tests/cluster/test_quorum.rs` | Five voters lose two then lose quorum and recover exactly; four no-fsync nodes stopped at different tails converge to one history with no lost ack |
+| `tests/cluster/test_quorum.rs` | Five voters lose two then lose quorum and recover exactly; four no-fsync nodes stopped at different tails converge to one history with no lost ack; a four-process no-fsync grid SIGKILLed and restarted with an unsynced tail converges the same way |
 | `tests/cluster/test_determinism.rs` | Same order stream across failover and snapshot/truncation yields identical event tapes, book and last trade; Day close crossing a transfer expires the same orders once everywhere |
 | `tests/cluster/test_transport.rs` | Injected tonic `Unavailable`/`DeadlineExceeded`/`Unknown` on one follower's append stream map to Raft errors without panic; quorum survives and the target catches up after clearing |
 | `tests/cluster/test_client.rs` | Exhausted leader discovery returns a typed error instead of hanging; a follower's auto-forward linearizable read observes the leader's commit without changing state |
@@ -35,7 +35,7 @@
 | `tests/cluster/test_async_wal.rs` | Delayed fsync worker drops an unflushed pending tail on reopen; `truncate_after`/`purge` flush pending appends before structural changes (`--features async-wal`) |
 | `tests/cluster/test_late_join.rs` | A node with a stale snapshot/WAL is removed, misses 40 writes while the leader snapshots and purges, then rejoins as a learner and catches up from the live cluster; a second case keeps it in membership and proves a restarted voter with a lagging persisted WAL closes the gap and still commits as a quorum member |
 | `tests/cluster/test_quorum.rs` | Quorum loss with three voters reduced to one: writes and batches are rejected, applied index and sequence stay frozen, then a restarted voter restores quorum with no divergent book or event tape |
-| `tests/cluster/test_partition.rs` | A stopped and restarted former leader with a stale log cannot force a higher term or oust the healthy quorum; after rejoin all four voters converge on one committed history |
+| `tests/cluster/test_partition.rs` | A stopped and restarted former leader with a stale log cannot force a higher term or oust the healthy quorum; a running but transport-partitioned leader refuses writes, steps down to the majority on heal without a term bump, and converges on one committed history |
 | `tests/cluster/test_log_reversion.rs` | End-to-end `allow_next_revert` watcher: a follower's WAL tail is truncated while it is stopped, the leader detects the reverted tail and grants one reset, and OpenRaft repairs it without a false reset for healthy peers |
 | `tests/cluster/test_exactness.rs` | An 18-fractional-digit price and quantity round-trip through `/write`, `/read`, `/events`, the JSONL market-data feed, snapshot v11 and a restart without passing through `f64` |
 | `tests/cluster/test_symbols.rs` | The HTTP edge rejects wrong-symbol `Place`/`Cancel`/`Amend` and whole batches with `400` before Raft, including sequence/book checks; a batch that configures a new symbol and places in one entry still works. Also covers precision rejection, the symbol lock and snapshot restart, plus `provision_symbol`/`wait_for_pretrade_ready` and `/pretrade/status` |
@@ -107,11 +107,14 @@ cancel, maker/taker fee deduction, quote-asset fees and fee overflow. Run everyt
 
 ## Consensus edge-case roadmap
 
-The table above is the inventory of what exists. The design for the remaining
-multi-node Raft cases — quorum loss, partition/heal, automatic log-reversion
-recovery, interrupted membership changes, stale-lease fallback, snapshot
-cancellation and cross-node event determinism — is in
+The table above is the inventory of what exists. The design and acceptance
+evidence for the multi-node Raft cases — quorum loss, partition/heal, automatic
+log-reversion recovery, interrupted membership changes, stale-lease fallback,
+snapshot cancellation and cross-node event determinism — is in
 [`docs/RAFT_EDGE_CASE_TEST_MATRIX.md`](./RAFT_EDGE_CASE_TEST_MATRIX.md). It
 includes priority, fault-injection hooks, invariants and the proposed port
 ranges. The late-join cases it builds on are in
-`tests/cluster/test_late_join.rs`.
+`tests/cluster/test_late_join.rs`. Run the isolated, `--test-threads=4`,
+ten-repeat P1 recovery and async-WAL acceptance evidence with
+`python3 scripts/raft-edge-acceptance.py`; the latest recorded evidence and
+fidelity decisions are in §9 of that matrix.

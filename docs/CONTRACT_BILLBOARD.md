@@ -122,12 +122,14 @@ the common contract, ledger, risk, grouping and settlement state.
 - **Perpetual:** the same engine placement objects plus `PerpLedgerService` (markets, instrument
   bootstrap ConfigMap, dispatcher/ingestor/bridge/mark/funding/liquidator workers). The instrument
   list is rendered into `instruments.json`; feed groups are static.
-- **Delivery futures:** the same engine placement objects plus `DeliveryLedgerService` (static
-  current/next-quarter contracts, bootstrap ConfigMap, one worker supervisor hosting
-  dispatcher/ingestor/bridge/mark/expiry/liquidator children), static delivery `OrderSystem`
-  targets and `MarketDataService` feed groups/mark sources. There is no delivery
-  `LiveContract`/`MarketDataRegistration` projection yet; that remains the main billboard gap for
-  this product.
+- **Delivery futures:** the same engine placement objects plus `DeliveryLedgerService`
+  (current/next-quarter contracts, optional quarterly listing/rollover planner, bootstrap
+  ConfigMap, one worker supervisor hosting dispatcher/ingestor/bridge/mark/expiry/liquidator
+  children), delivery `OrderSystem` targets, per-contract `MarketDataRegistration` (including
+  product `delivery` discovery) and `LiveContract` (`product: delivery`) entries with ledger
+  binding, engine/feed gates and expiry/alias terms. Delivery mark sources are derived by the
+  market-data renderer from the delivery cells instead of being enumerated on
+  `MarketDataService`.
 - **Options:** the catalog CRDs plus `OptionLedgerService` (contract/risk bootstrap, workers),
   per-contract `MarketDataRegistration`, and the options ledger's replicated
   `ConfigureContract`/`SetRiskPolicy` state. `OptionExpiry`/`OptionSeries` status and
@@ -135,7 +137,9 @@ the common contract, ledger, risk, grouping and settlement state.
   → Delisted`.
 
 This is a useful foundation, but it is a **federated** billboard: every consumer joins the same
-facts differently, and only options have a per-contract discovery object.
+facts differently. Options and delivery contracts have per-contract discovery objects and
+`LiveContract` projections; spot and perpetual registrations are operator-rendered per active
+engine deployment.
 
 ---
 

@@ -21,10 +21,13 @@ import {
   readStorage,
   WALLET_DIRECTION_KEY,
   WALLET_FROM_KEY,
+  WALLET_HIDE_ZERO_KEY,
   WALLET_ROUTE_KEY,
   WALLET_TO_KEY,
   writeStorage,
 } from "../lib/persistence";
+import { copyText } from "../lib/clipboard";
+import { visibleBalances } from "../lib/walletView";
 import { formatLocalDateTime, formatLocalTime } from "../lib/time";
 import { csvCell, downloadCsv } from "../lib/deskHistory";
 import {
@@ -281,6 +284,8 @@ export function WalletPage({
   const [historyPage, setHistoryPage] = useState(1);
   const [fromDate, setFromDate] = useState(() => readStorage(WALLET_FROM_KEY) ?? "");
   const [toDate, setToDate] = useState(() => readStorage(WALLET_TO_KEY) ?? "");
+  const [hideZero, setHideZero] = useState(() => readStorage(WALLET_HIDE_ZERO_KEY) === "1");
+  const [copiedId, setCopiedId] = useState<string | null>(null);
   useEffect(() => {
     writeStorage(WALLET_DIRECTION_KEY, filter);
   }, [filter]);
@@ -293,6 +298,30 @@ export function WalletPage({
   useEffect(() => {
     writeStorage(WALLET_TO_KEY, toDate);
   }, [toDate]);
+  useEffect(() => {
+    writeStorage(WALLET_HIDE_ZERO_KEY, hideZero ? "1" : "0");
+  }, [hideZero]);
+
+  const copyId = async (id: string) => {
+    const copied = await copyText(id);
+    if (!copied) return;
+    setCopiedId(id);
+    window.setTimeout(
+      () => setCopiedId((current) => (current === id ? null : current)),
+      1500,
+    );
+  };
+
+  const spotBalancesView = visibleBalances(wallet.spotBalances, hideZero);
+  const perpBalancesView = visibleBalances(wallet.perpAssets?.balances ?? [], hideZero);
+  const deliveryBalancesView = visibleBalances(
+    wallet.deliveryAssets?.balances ?? [],
+    hideZero,
+  );
+  const optionsBalancesView = visibleBalances(
+    wallet.optionsAssets?.balances ?? [],
+    hideZero,
+  );
 
   // Wallet keeps the perp mark/funding live even when the active desk market
   // is a different symbol (TERM-204).
@@ -683,6 +712,14 @@ export function WalletPage({
               : wallet.loading
                 ? "loading…"
                 : "not updated"}
+          <label className="wallet-hide-zero">
+            <input
+              type="checkbox"
+              checked={hideZero}
+              onChange={(event) => setHideZero(event.target.checked)}
+            />
+            Hide zero balances
+          </label>
           <button
             type="button"
             className="wallet-refresh"
@@ -758,8 +795,8 @@ export function WalletPage({
               {wallet.spotBalances.length} asset{wallet.spotBalances.length === 1 ? "" : "s"}
             </span>
           </div>
-          {wallet.spotBalances.length ? (
-            wallet.spotBalances.map((balance) => (
+          {spotBalancesView.length ? (
+            spotBalancesView.map((balance) => (
               <div className="wallet-balance-row" key={balance.asset}>
                 <span className="wallet-asset">{balance.asset}</span>
                 <span className="mono" title={formatAmount(balance.free)}>
@@ -768,7 +805,11 @@ export function WalletPage({
               </div>
             ))
           ) : (
-            <div className="empty small">No spot balance view.</div>
+            <div className="empty small">
+              {hideZero && wallet.spotBalances.length > 0
+                ? "All spot balances are zero."
+                : "No spot balance view."}
+            </div>
           )}
           <div className="wallet-card-foot muted small">
             available · spot account
@@ -782,8 +823,8 @@ export function WalletPage({
               {wallet.perpAssets?.ledger ? "active" : "unavailable"}
             </span>
           </div>
-          {wallet.perpAssets?.balances.length ? (
-            wallet.perpAssets.balances.map((balance) => (
+          {perpBalancesView.length ? (
+            perpBalancesView.map((balance) => (
               <div className="wallet-balance-row" key={balance.asset}>
                 <span className="wallet-asset">{balance.asset}</span>
                 <span className="mono" title={formatAmount(balance.free)}>
@@ -792,7 +833,11 @@ export function WalletPage({
               </div>
             ))
           ) : (
-            <div className="empty small">No perp collateral for this user.</div>
+            <div className="empty small">
+              {hideZero && (wallet.perpAssets?.balances.length ?? 0) > 0
+                ? "All perp collateral balances are zero."
+                : "No perp collateral for this user."}
+            </div>
           )}
           <div className="wallet-card-foot muted small">
             {openPositions.length} open position{openPositions.length === 1 ? "" : "s"} ·
@@ -811,8 +856,8 @@ export function WalletPage({
               {wallet.deliveryAssets?.ledger ? "active" : "unavailable"}
             </span>
           </div>
-          {wallet.deliveryAssets?.balances.length ? (
-            wallet.deliveryAssets.balances.map((balance) => (
+          {deliveryBalancesView.length ? (
+            deliveryBalancesView.map((balance) => (
               <div className="wallet-balance-row" key={balance.asset}>
                 <span className="wallet-asset">{balance.asset}</span>
                 <span className="mono" title={formatAmount(balance.free)}>
@@ -821,7 +866,11 @@ export function WalletPage({
               </div>
             ))
           ) : (
-            <div className="empty small">No delivery collateral for this user.</div>
+            <div className="empty small">
+              {hideZero && (wallet.deliveryAssets?.balances.length ?? 0) > 0
+                ? "All delivery collateral balances are zero."
+                : "No delivery collateral for this user."}
+            </div>
           )}
           <div className="wallet-card-foot muted small">
             {wallet.deliveryTarget
@@ -841,8 +890,8 @@ export function WalletPage({
               {wallet.optionsAssets?.ledger ? "active" : "unavailable"}
             </span>
           </div>
-          {wallet.optionsAssets?.balances.length ? (
-            wallet.optionsAssets.balances.map((balance) => (
+          {optionsBalancesView.length ? (
+            optionsBalancesView.map((balance) => (
               <div className="wallet-balance-row" key={balance.asset}>
                 <span className="wallet-asset">{balance.asset}</span>
                 <span className="mono" title={formatAmount(balance.free)}>
@@ -851,7 +900,11 @@ export function WalletPage({
               </div>
             ))
           ) : (
-            <div className="empty small">No options collateral for this user.</div>
+            <div className="empty small">
+              {hideZero && (wallet.optionsAssets?.balances.length ?? 0) > 0
+                ? "All options collateral balances are zero."
+                : "No options collateral for this user."}
+            </div>
           )}
           <div className="wallet-card-foot muted small">
             {wallet.optionsTarget
@@ -1094,8 +1147,19 @@ export function WalletPage({
                   filteredTransfers.rows.map((entry) => (
                     <tr key={entry.transfer_id}>
                       <td className="mono muted">{timeOf(entry.created_ms)}</td>
-                      <td className="mono" title={entry.transfer_id}>
-                        {shortId(entry.transfer_id)}
+                      <td className="mono">
+                        <span className="wallet-id-copy">
+                          <button
+                            type="button"
+                            className="wallet-copy-button"
+                            aria-label={`Copy transfer ID ${entry.transfer_id}`}
+                            title={copiedId === entry.transfer_id ? "Copied" : "Copy transfer ID"}
+                            onClick={() => void copyId(entry.transfer_id)}
+                          >
+                            {copiedId === entry.transfer_id ? "✓" : "⧉"}
+                          </button>
+                          <span title={entry.transfer_id}>{shortId(entry.transfer_id)}</span>
+                        </span>
                       </td>
                       <td>
                         <span className={`wallet-direction-tag ${entry.direction}`}>

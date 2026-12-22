@@ -7,7 +7,7 @@ and terminal never open an etcd client.
 
 **Status:** current for the sixteen desired-state catalog CRDs, the operator-written
 `LiveContract` read model, the auxiliary `MarketDataRegistration` CRD and the built-in
-workloads (2026-12-21). The billboard design and B1 details are in
+workloads (2026-12-22). The billboard design and B1 details are in
 [`CONTRACT_BILLBOARD.md`](./CONTRACT_BILLBOARD.md).
 
 ---
@@ -18,8 +18,8 @@ The control plane has one source of truth for desired state:
 
 - the sixteen desired-state `matching.io/v1` catalog custom resources stored by the Kubernetes
   API server in etcd;
-- one operator-written `LiveContract` read-model CR per spot, perpetual and option contract
-  (delivery contracts do not have a `LiveContract` projection yet);
+- one operator-written `LiveContract` read-model CR per spot, perpetual, option and delivery
+  contract;
 - the auxiliary `MarketDataRegistration` CR used by dynamic market-data discovery;
 - Kubernetes built-in objects (`Deployment`, `StatefulSet`, `Service`, `ConfigMap`, `PDB`,
   `NetworkPolicy`, `Pod`, `PVC`, `Lease`, RBAC) that the manager, operator and kubelet use;
@@ -123,14 +123,15 @@ Product registration map:
 |---|---|---|---|---|
 | Spot | `TradingSymbol` | `SymbolShard` + `SymbolDeployment` + `SymbolRoute` | `LedgerService` + `OrderSystem.ledgerAddr` | one `MarketDataRegistration` per active deployment (#53b) |
 | Perpetual | `TradingSymbol` | the same placement + `PerpLedgerService.markets` | `PerpLedgerService` + spot escrow/bridge | one registration per active deployment (#53b) |
-| Delivery futures | `TradingSymbol` + `DeliveryLedgerService.contracts` | the same placement (packed supervisor shard) | `DeliveryLedgerService` + spot escrow/bridge | static `MarketDataService` feed group + mark source (delivery `MarketDataRegistration` planned) |
+| Delivery futures | `TradingSymbol` + `DeliveryLedgerService.contracts` (static or planner-generated) | the same placement (packed supervisor shard) | `DeliveryLedgerService` + spot escrow/bridge | one `MarketDataRegistration` per contract (`product: delivery`) + derived mark source |
 | Options | `OptionUnderlying` + `OptionExpiry` + `OptionSeries` + options-ledger contract | dedicated `TradingSymbol`/`SymbolShard` + `OptionLedgerService` | `OptionLedgerService` + options bridge | one `MarketDataRegistration` per contract |
 
 The normalized `LiveContract` view that joins these columns is
-[`CONTRACT_BILLBOARD.md`](./CONTRACT_BILLBOARD.md). `MarketDataRegistration` now covers options,
-spot and perpetual (billboard phase B2 / #53b); the registration, engine publisher and
-`LiveContract.feed` share one derivation in `k8s_control_plane/src/feed.rs`. Delivery futures use
-explicit `MarketDataService` feed groups/mark sources and do not yet project `LiveContract`.
+[`CONTRACT_BILLBOARD.md`](./CONTRACT_BILLBOARD.md). `MarketDataRegistration` covers options,
+delivery, spot and perpetual; the registration, engine publisher and `LiveContract.feed` share
+one derivation in `k8s_control_plane/src/feed.rs`. Delivery contracts also project `LiveContract`
+(`product: delivery`) and their mark sources are derived from the delivery cells by the
+market-data renderer.
 
 ### 3.1 Core control plane
 
@@ -210,13 +211,15 @@ and read by the market-data service through the API server. The document carries
 - `symbol`/`symbol_id`, base/quote assets;
 - `feed` (transport, subject prefix or Aeron channel, stream base, wire version, snapshot cadence);
 - `engine` (id, HTTP/gRPC address, release);
-- option `contract` metadata (underlying, expiry, strike, right, multiplier, settlement style);
+- `contract` metadata (expiry and, for options, strike/right/multiplier/settlement style; for
+  delivery, phase/contract type/alias/window);
 - `heartbeat_ms`/`started_at_ms`.
 
-One registration exists per contract. The options family supervisor creates it before enabling
-the target; the market-data service adds the feed/WS/history runtime and reports readiness. Spot
-and perpetual feeds are still static `MarketDataService` feed groups; extending per-contract
-registration to them is part of the billboard rollout, not current behavior.
+One registration exists per contract. The options family supervisor and delivery renderer create
+it before enabling the target; the market-data service adds the feed/WS/history runtime and
+reports readiness. Spot and perpetual registrations are also operator-rendered per active engine
+deployment; static `MarketDataService` feed groups remain supported for the quickstart compatibility
+path.
 
 ## 4. Control-plane built-ins
 

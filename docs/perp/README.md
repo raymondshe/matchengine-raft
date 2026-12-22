@@ -8,6 +8,10 @@ in [`docs/`](../).
 - [Perpetual design record](PERPETUAL_DESIGN.md) — product scope, separate perp ledger, margin,
   mark, funding, liquidation/ADL, bridge and the open decision log D1–D21 (current contract:
   [`../../perp_ledger/README.md`](../../perp_ledger/README.md)).
+- [Perpetual V1 contract specification](PERPETUAL_V1_CONTRACT.md) — versioned `perp-v1.0`
+  signed-off V1 decisions (D1–D21), API scope, releases and deferrals.
+- [Perpetual V1 capacity budget](PERPETUAL_CAPACITY_BUDGET.md) — published per-cell positions,
+  accounts, memory/snapshot, latency, retention and scale-out trigger budget.
 - [Perpetual V1 MVP](PERPETUAL_MVP.md) — one-command stack, wallet bridge, trade and position
   walkthrough.
 - [Perpetual scale audit](PERPETUAL_SCALE_AUDIT.md) — thousands of symbols, ~1M positions, cell

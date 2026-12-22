@@ -4,6 +4,8 @@ pub mod console;
 pub mod grpc;
 pub mod health;
 pub mod management;
+#[cfg(debug_assertions)]
+pub mod partition;
 pub mod read_policy;
 
 /// Ports for the Raft transport are derived from the public HTTP port so that

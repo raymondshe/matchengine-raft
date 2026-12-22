@@ -111,11 +111,11 @@ enum Command {
     Backup {
         /// Shard, ledger service or perp ledger service name.
         shard: String,
-        /// Target kind: `shard` (default), `ledger`, `perp-ledger` or
-        /// `option-ledger`.
+        /// Target kind: `shard` (default), `ledger`, `perp-ledger`,
+        /// `option-ledger` or `delivery-ledger`.
         #[arg(
             long,
-            value_parser = ["shard", "ledger", "perp-ledger", "option-ledger"],
+            value_parser = ["shard", "ledger", "perp-ledger", "option-ledger", "delivery-ledger"],
             default_value = "shard"
         )]
         kind: String,
@@ -461,6 +461,7 @@ async fn main() -> Result<()> {
                 "ledger" => backup::BackupTargetKind::Ledger,
                 "perp-ledger" => backup::BackupTargetKind::PerpLedger,
                 "option-ledger" => backup::BackupTargetKind::OptionLedger,
+                "delivery-ledger" => backup::BackupTargetKind::DeliveryLedger,
                 _ => backup::BackupTargetKind::Shard,
             };
             backup::validate_backup_target(&catalog, target_kind, &shard)?;
@@ -1153,6 +1154,14 @@ mod tests {
             "perp-btcusdt",
             "--kind",
             "perp-ledger",
+        ])
+        .unwrap();
+        Cli::try_parse_from([
+            "k8s-control-plane",
+            "backup",
+            "delivery-btc",
+            "--kind",
+            "delivery-ledger",
         ])
         .unwrap();
         assert!(

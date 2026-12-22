@@ -5,18 +5,22 @@ import { test } from "node:test";
 
 import {
   OPTIONS_WINDOW_KEY,
+  TERMINAL_CHART_INDICATORS_KEY,
   parseStoredChoice,
   parseStoredString,
   parseStoredUserId,
   parseStoredView,
   readStorage,
+  readStoredChartIndicators,
   readStoredSymbol,
   readStoredUserId,
   readStoredView,
   TERMINAL_SYMBOL_KEY,
   TERMINAL_USER_KEY,
   TERMINAL_VIEW_KEY,
+  WALLET_HIDE_ZERO_KEY,
   writeStorage,
+  writeStoredChartIndicators,
   writeStoredSymbol,
   writeStoredUserId,
   writeStoredView,
@@ -79,6 +83,15 @@ test("user id, symbol, view and filters round-trip through storage", () => {
   assert.equal(parseStoredChoice("quote", ["base", "quote"] as const, "base"), "quote");
   assert.equal(parseStoredChoice("bogus", ["base", "quote"] as const, "base"), "base");
   assert.equal(parseStoredString("  "), null);
+
+  writeStoredChartIndicators(["vwap", "ma", "bogus" as never], store);
+  assert.equal(store.data.get(TERMINAL_CHART_INDICATORS_KEY), "ma,vwap");
+  assert.deepEqual(readStoredChartIndicators(store), ["ma", "vwap"]);
+  writeStoredChartIndicators([], store);
+  assert.equal(store.data.get(TERMINAL_CHART_INDICATORS_KEY), "");
+  assert.deepEqual(readStoredChartIndicators(store), []);
+  writeStorage(WALLET_HIDE_ZERO_KEY, "1", store);
+  assert.equal(readStorage(WALLET_HIDE_ZERO_KEY, store), "1");
 });
 
 test("blocked storage never throws and reports empty defaults", () => {
@@ -88,6 +101,8 @@ test("blocked storage never throws and reports empty defaults", () => {
   assert.equal(readStoredUserId(blockedStorage), 1);
   assert.equal(readStoredSymbol(blockedStorage), null);
   assert.equal(readStoredView(blockedStorage), null);
+  assert.deepEqual(readStoredChartIndicators(blockedStorage), []);
+  writeStoredChartIndicators(["ma"], blockedStorage);
 });
 
 test("missing browser storage defaults only when no store is supplied", () => {

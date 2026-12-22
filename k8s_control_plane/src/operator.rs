@@ -674,6 +674,7 @@ struct ReconcileStats {
     delivery_ledger_rollouts: usize,
     option_ledger_rollouts: usize,
     option_chain_creates: usize,
+    delivery_chain_creates: usize,
     capacity_blocks: usize,
     retention_marks: usize,
     retention_deletes: usize,
@@ -1310,6 +1311,209 @@ async fn apply_generated_object(
     }
 }
 
+/// Whether a DeliveryLedgerService listing planner should materialize or
+/// retire quarterly contracts during this reconcile. Pausing the cell freezes
+/// its generated chains as well as its voters/workers.
+fn delivery_listing_enabled_for_operator(service: &crate::model::DeliveryLedgerService) -> bool {
+    !service.spec.paused
+        && service
+            .spec
+            .listing
+            .as_ref()
+            .is_some_and(|listing| listing.enabled && !listing.dry_run)
+}
+
+fn delivery_chain_labels(service: &str, family: &str) -> BTreeMap<String, String> {
+    BTreeMap::from([
+        (
+            "matching.io/delivery-chain".to_string(),
+            service.to_string(),
+        ),
+        (
+            "matching.io/delivery-quarter".to_string(),
+            family.to_string(),
+        ),
+    ])
+}
+
+/// Materialize every enabled quarterly delivery listing and retire obsolete
+/// generated contracts. Static `spec.contracts` remain untouched.
+async fn materialize_delivery_chains(
+    client: &Client,
+    catalog: &Catalog,
+) -> (bool, BTreeSet<String>, usize) {
+    let mut changed = false;
+    let mut failed = BTreeSet::new();
+    let mut creates = 0;
+    let now_ms = crate::store::now_epoch().saturating_mul(1_000);
+    for service in catalog.delivery_ledger_services.values() {
+        if !delivery_listing_enabled_for_operator(service) {
+            continue;
+        }
+        let materialized = match crate::delivery_chain::materialize(catalog, service, now_ms) {
+            Ok(materialized) => materialized,
+            Err(error) => {
+                warn!(service = %service.name, %error, "cannot materialize delivery quarterly listing");
+                failed.insert(service.name.clone());
+                continue;
+            }
+        };
+        if !materialized.changed {
+            continue;
+        }
+        let namespace = if service.namespace.trim().is_empty() {
+            DEFAULT_NAMESPACE
+        } else {
+            service.namespace.as_str()
+        };
+        let result: Result<usize> = async {
+            let mut service_creates = 0;
+            for symbol in &materialized.symbols {
+                let family = materialized
+                    .plan
+                    .current
+                    .as_ref()
+                    .filter(|planned| planned.contract.symbol == symbol.name)
+                    .map(|planned| planned.family.clone())
+                    .or_else(|| {
+                        materialized
+                            .plan
+                            .next
+                            .as_ref()
+                            .filter(|planned| planned.contract.symbol == symbol.name)
+                            .map(|planned| planned.family.clone())
+                    })
+                    .unwrap_or_else(|| symbol.name.clone());
+                if apply_generated_object(
+                    client,
+                    CrdKind::Symbol,
+                    crd::symbol_object(symbol, namespace),
+                    delivery_chain_labels(&service.name, &family),
+                )
+                .await?
+                {
+                    service_creates += 1;
+                }
+            }
+            for deployment in &materialized.deployments {
+                let family = materialized
+                    .plan
+                    .current
+                    .as_ref()
+                    .filter(|planned| planned.contract.symbol == deployment.spec.symbol_ref)
+                    .map(|planned| planned.family.clone())
+                    .or_else(|| {
+                        materialized
+                            .plan
+                            .next
+                            .as_ref()
+                            .filter(|planned| planned.contract.symbol == deployment.spec.symbol_ref)
+                            .map(|planned| planned.family.clone())
+                    })
+                    .unwrap_or_else(|| deployment.spec.symbol_ref.clone());
+                if apply_generated_object(
+                    client,
+                    CrdKind::Deployment,
+                    crd::deployment_object(deployment, namespace),
+                    delivery_chain_labels(&service.name, &family),
+                )
+                .await?
+                {
+                    service_creates += 1;
+                }
+            }
+            for route in &materialized.routes {
+                let family = materialized
+                    .plan
+                    .current
+                    .as_ref()
+                    .filter(|planned| planned.contract.symbol == route.spec.symbol_ref)
+                    .map(|planned| planned.family.clone())
+                    .or_else(|| {
+                        materialized
+                            .plan
+                            .next
+                            .as_ref()
+                            .filter(|planned| planned.contract.symbol == route.spec.symbol_ref)
+                            .map(|planned| planned.family.clone())
+                    })
+                    .unwrap_or_else(|| route.spec.symbol_ref.clone());
+                if apply_generated_object(
+                    client,
+                    CrdKind::Route,
+                    crd::route_object(route, namespace),
+                    delivery_chain_labels(&service.name, &family),
+                )
+                .await?
+                {
+                    service_creates += 1;
+                }
+            }
+            if materialized.contracts != service.spec.contracts {
+                let api = Api::<DynamicObject>::namespaced_with(
+                    client.clone(),
+                    namespace,
+                    &CrdKind::DeliveryLedgerService.api_resource(),
+                );
+                api.patch(
+                    &service.name,
+                    &PatchParams::default(),
+                    &Patch::Merge(json!({ "spec": { "contracts": materialized.contracts } })),
+                )
+                .await
+                .with_context(|| {
+                    format!(
+                        "update quarterly contracts on DeliveryLedgerService {}",
+                        service.name
+                    )
+                })?;
+            }
+            for retired in &materialized.retired_symbols {
+                for deployment in catalog
+                    .deployments
+                    .values()
+                    .filter(|deployment| deployment.spec.symbol_ref == *retired)
+                {
+                    service_creates += usize::from(
+                        delete_generated_object(
+                            client,
+                            namespace,
+                            CrdKind::Deployment,
+                            &deployment.name,
+                        )
+                        .await?,
+                    );
+                }
+                service_creates += usize::from(
+                    delete_generated_object(client, namespace, CrdKind::Route, retired).await?,
+                );
+                service_creates += usize::from(
+                    delete_generated_object(client, namespace, CrdKind::Symbol, retired).await?,
+                );
+            }
+            Ok(service_creates)
+        }
+        .await;
+        match result {
+            Ok(count) => {
+                creates += count;
+                changed = true;
+                info!(
+                    service = %service.name,
+                    retired = materialized.retired_symbols.len(),
+                    contracts = materialized.contracts.len(),
+                    "materialized delivery quarterly listing"
+                );
+            }
+            Err(error) => {
+                warn!(service = %service.name, %error, "cannot apply delivery quarterly listing");
+                failed.insert(service.name.clone());
+            }
+        }
+    }
+    (changed, failed, creates)
+}
+
 /// Materialize every enabled listing and apply its generated CRs.
 async fn materialize_option_chains(
     client: &Client,
@@ -1541,6 +1745,7 @@ async fn reconcile_once(
         ..ReconcileStats::default()
     };
     let mut failed_option_ledger_services = BTreeSet::new();
+    let mut failed_delivery_ledger_services = BTreeSet::new();
     if !options.dry_run {
         let (chain_changed, chain_failed, chain_creates) =
             materialize_option_chains(client, &view.catalog).await;
@@ -1548,7 +1753,11 @@ async fn reconcile_once(
         stats.option_chain_creates = chain_creates;
         failed_option_ledger_services.extend(chain_failed);
         failed_option_ledger_services.extend(retire_failed);
-        if chain_changed || retired {
+        let (delivery_changed, delivery_failed, delivery_creates) =
+            materialize_delivery_chains(client, &view.catalog).await;
+        stats.delivery_chain_creates = delivery_creates;
+        failed_delivery_ledger_services.extend(delivery_failed);
+        if chain_changed || retired || delivery_changed {
             // The renderer must see the generated CRs and the appended or
             // removed bindings in this same reconcile.
             view = load_view(client, options.namespace.as_deref()).await?;
@@ -1575,7 +1784,6 @@ async fn reconcile_once(
     let mut failed_order_systems = BTreeSet::new();
     let mut failed_ledger_services = BTreeSet::new();
     let mut failed_perp_ledger_services = BTreeSet::new();
-    let mut failed_delivery_ledger_services = BTreeSet::new();
     let mut failed_trading_terminals = BTreeSet::new();
 
     for shard in view.catalog.shards.values() {
@@ -10509,6 +10717,42 @@ mod tests {
         let mut disabled = service;
         disabled.spec.listing.as_mut().unwrap().enabled = false;
         assert!(!option_listing_enabled_for_operator(&disabled));
+    }
+
+    #[test]
+    fn delivery_listing_respects_pause_and_dry_run() {
+        use crate::model::DeliveryLedgerService;
+        let service: DeliveryLedgerService = serde_json::from_value(json!({
+            "name": "delivery-btc",
+            "namespace": "match-eu-1",
+            "spec": {
+                "cell": "eu-1",
+                "image": "matchengine-delivery-ledger:test",
+                "spotLedger": "ledger-ha",
+                "asset": "BTC",
+                "listing": {
+                    "enabled": true,
+                    "dryRun": false,
+                    "placement": {
+                        "shard": "quick-delivery",
+                        "firstContractId": 1,
+                        "firstSymbolId": 101,
+                        "epochYear": 2026
+                    }
+                }
+            }
+        }))
+        .unwrap();
+        assert!(delivery_listing_enabled_for_operator(&service));
+        let mut dry_run = service.clone();
+        dry_run.spec.listing.as_mut().unwrap().dry_run = true;
+        assert!(!delivery_listing_enabled_for_operator(&dry_run));
+        let mut paused = service.clone();
+        paused.spec.paused = true;
+        assert!(!delivery_listing_enabled_for_operator(&paused));
+        let mut disabled = service;
+        disabled.spec.listing.as_mut().unwrap().enabled = false;
+        assert!(!delivery_listing_enabled_for_operator(&disabled));
     }
 
     #[test]
