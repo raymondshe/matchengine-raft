@@ -2,6 +2,190 @@
 
 Completed work record moved out of [`TODO.md`](../TODO.md). Newest first; `git log -- TODO.md` preserves the full inline record from earlier revisions.
 
+- **2026-12-23 — graceful options expiry retirement, label-driven orphan sweep and quickstart cleanup (complete).**
+  - **Label-driven retirement:** the operator discovers generated option dates from
+    `matching.io/options-chain`/`matching.io/options-chain-date` labels on `OptionExpiry`,
+    `OptionSeries`, `TradingSymbol`, `SymbolDeployment`, `SymbolRoute` and `SymbolShard`, then
+    expands catalog references and bindings. A date whose bindings were already removed by a
+    manifest re-apply or manual shutdown is still swept. Eligibility requires retention elapsed
+    and every contract terminal in the ledger: `Delisted`, `Settled` after the configured
+    calendar delist point (worker missed the tombstone because its target/worker was gone), or an
+    archived terminal-ring contract after a calendar `Delisted`. A calendar `Delisted` with a
+    non-terminal ledger contract never retires.
+  - **Staged graceful drain:** retirement removes the date's service bindings, sets its routes
+    and deployments `Disabled`, records a drain start on the `OptionExpiry`, and waits a 60 s
+    kubelet/ConfigMap/reload grace while the operator reconciles every 2 s. It then verifies the
+    live worker ConfigMap has no retired expiry terms or risk `--contract` entries, the
+    dispatcher/ingestor and BFF dynamic target ConfigMaps omit the retired contracts/targets,
+    `MarketDataRegistration`s are gone, worker-supervisor children have reloaded (no stale
+    expiry child or retired risk contract; per-contract workers deleted), and shard supervisor
+    `/processes` no longer lists retired engine children (or containers-mode containers are
+    gone). Only then does it record the date in the additive `OptionListingSpec.retired_dates`
+    (`spec.listing.retiredDates`) field and delete generated deployment/route/series/symbol/
+    expiry CRs and the per-date shard (template shard paused, not deleted). PVCs follow the
+    existing retention window; ledger settlement/terminal history and LiveContract tombstones
+    are untouched. Typed `retiredDates` replaces metadata-only suppression because manager
+    catalog writes drop metadata annotations.
+  - **Worker/ingestor drain:** `options-ingestor` performs a bounded zero-wait drain of pending
+    engine pages for a removed target before dropping its lane; `options-worker-supervisor`
+    raises the SIGTERM drain budget for removed/changed children from 5 s to 30 s before SIGKILL.
+    The dispatcher already terminalizes cleanup-eligible outbox records for removed targets.
+  - **Tests/docs:** `orphaned_option_date_is_discovered_and_retired_without_bindings`,
+    `retirement_requires_ledger_delist_and_retention`,
+    `retired_dates_come_from_the_listing_spec`,
+    `retirement_drain_checks_cover_targets_workers_and_engine_processes`,
+    `retired_dates_are_suppressed_from_materialization` and existing quickstart/render suites
+    pass; docs updated (`OPTIONS_DAILY_EXPIRY.md` §9.5/§10.3/§13.6/D3, control-plane README,
+    KUBERNETES_CONTROL_PLANE, options README, options_ledger README).
+  - **Lab cleanup (2026-12-23):** new control-plane operator/manager and options-ledger images
+    deployed on OrbStack `match-quickstart`. The staged sweep retired `qqq-261221` and
+    `qqq-261222`; the pre-expiry administratively closed `qqq-261223` (already zero engines,
+    paused shard, no bindings) was removed after drain and all three dates recorded in
+    `spec.listing.retiredDates`. Deleted 9 retained PVCs for the three dates; ledger retained
+    all 356 contract history records; `OptionLedgerService` Ready 1/1 with 104 bindings/104
+    MDRs, active chains `261224`/static `261225`/`261228` Ready, worker supervisor 5/5 children
+    healthy and no new OOM events.
+
+- **2026-12-22 — #67c order-entry critical-path audit and hop removal (complete).**
+  - **Symbol-config cache:** `EngineBackend` now caches replicated `symbol_config`
+    for 1 s under a fetch-coalescing lock, never caches errors, and clears the
+    cache after a `ConfigureSymbol` write attempt. This removes a per-placement
+    engine `Read`; test `state::tests::symbol_config_cache_reads_once_until_ttl_or_configure`
+    covers `ConfigureSymbol` invalidation, TTL expiry and fail-closed read after
+    node shutdown.
+  - **Mark/config caches:** perp and delivery `MarkClient`s cache successful HTTP
+    mark reads for 50 ms under a per-client lock (errors/404s never cached); every
+    guard still rechecks health, timestamp freshness, positive mark, price band,
+    delivery provenance and deviation, and the ledger repeats its gate. Added perp
+    and delivery mark-cache tests and adjusted the deviation test for the TTL.
+    Perp `instrument()` (immutable after configure) is cached for 1 s; delivery
+    `contract()` caches a Trading contract for 250 ms and refreshes non-Trading
+    statuses immediately.
+  - **Options contract/target-status RPCs:** `contract_fresh()` and
+    `target_close_only()` coalesce concurrent arrivals by arrival time without
+    stale reuse after a completed read. Order entry uses a 250 ms contract cache
+    only while status accepts new risk/reduction and a 250 ms open-target gate
+    cache (closed gates always re-probed); quote/margin runs the fresh
+    coalesced path. The ledger `PlaceOptionIntent` gate remains authoritative;
+    close-only/reduce-only and batch option tests pass.
+  - **Shared NATS KV rate-limit CAS:** same-pod concurrent same-key charges are
+    coalesced by a per-key queue into one `KeyWindow` read + CAS create/update,
+    preserving per-request results, headers, violations and degradation fallback;
+    one `yield_now` lets runnable same-worker tasks join the batch. Test
+    `shared_store_coalesces_concurrent_charges_into_one_cas_batch` proves 32
+    concurrent charges use 2 KV ops and return usages 1..=32; existing multi-pod
+    aggregation/degradation tests pass. The CAS hop is explicitly kept for
+    cross-replica quota correctness.
+  - **Batch reservation / deferred items:** confirmed `LedgerEnforcement::place_intents`
+    already sends one `SubmitBatch` per shard from the batch endpoint and removed
+    the stale open bullet. Explicitly deferred single-order place+bind collapse
+    (needs engine sequence preallocation/protocol change) and kept fresh phase
+    probes and durable-fsync policy unchanged.
+  - **Evidence (local loopback reference M4, single-node inline BFF 5,000/s):
+    `bff_total` P50/P99 3.41/10.49 ms → 1.84/4.72 ms; BFF residual
+    (`bff_total` − `bff_engine_write`) P50 ~1.84 ms → ~0.39 ms; client service
+    P50/P99 3.67/11.29 ms → 2.13/5.16 ms. Ledger-only stack P50 remained
+    ~14.68 ms dominated by ~12.6-13.6 ms outbox/dispatcher poll wait.**
+  - **Docs/verification:** added audit, measurements, caveats and remaining
+    follow-ups to `docs/ORDER_SYSTEM_BENCH.md`; updated TODO active queue and
+    counts (now 0 P0, 6 P1, 8 P2, 17 P3). Order-system `cargo test --locked`:
+    201 passed, 2 ignored plus drain; fmt/clippy `-D warnings` pass. Changes
+    remain uncommitted with the prior #67a/#18c/#13b work.
+
+- **2026-12-22 — #67a per-hop latency budget and tail/load-band study (complete).**
+  - **Instrumentation:** added `shared/service/src/latency.rs` with lock-free fixed-bucket
+    histograms (496 buckets: exact 0 and 1..7 ns, eight sub-buckets per power of two) and hop
+    definitions for engine HTTP/gRPC edge/egress, Raft `client_write`/unary append, WAL
+    append/fsync, state-machine apply, market-data tap/process/publish, and BFF total/engine-write/
+    ledger-command/outbox-wait. Wired `LatencyMetrics` through node app state, `LogStore`,
+    `StateMachineStore`, market-data tap/processor, gRPC app/Raft servers, and BFF `DemoApp`,
+    `EngineGrpcClient`, `LedgerEnforcement`. Added engine `GET /latency/status` (full bucket
+    snapshot), `latency` in engine `/metrics`, BFF `/latency/status`, and
+    `order_latency_*` Prometheus series in BFF `/metrics`.
+  - **Benchmarks:** extended `match_engine/benches/e2e.rs` with P50/P90/P99/P99.9/max,
+    completion-second load buckets, worst-second selection, timed `--burst` microbursts,
+    `--market-data` wire-encode sink, `--grpc` edge, `--ordering` public-vs-private sink timing,
+    and `--bff` sustained loads with BFF/engine hop diffs; shared helpers in
+    `benches/latency_support/mod.rs`. Extended `cluster_e2e` with P90/P99.9 and per-voter
+    per-hop snapshot diffs; added P90/P99.9 columns to `read_e2e`. Added
+    `scripts/bench_order_system.py load` (1-second buckets + BFF/engine hop diffs, noting the
+    Python client is low-rate) and P90/P99.9 output to its existing rows.
+  - **Evidence (reference Apple M4 arm64, Rust 1.100.1, loopback, release, single local runs):**
+    - Engine HTTP 5,000 writes/s no-fsync: P50/P90/P99/P99.9/max client open-loop+burst
+      3.09/4.30/5.47/12.86/13.14 ms (service 1.43/2.44/3.57/5.22/7.56 ms); worst second =
+      microburst second (P99 12.88 ms, P99.9 13.09 ms), next second recovered to P99 5.48 ms;
+      `raft_client_write` P50 721 µs, WAL append P50 45 µs across 2,884 batched appends,
+      apply P50 0.90 µs, market-data publish P50 175 ns.
+    - Engine gRPC 5,000/s: P50/P90/P99/P99.9/max 3.97/5.30/6.60/7.54/7.76 ms; worst second 10
+      P99 7.40 ms; `grpc_total` P50 491 µs, edge/egress P50 575 ns/1.54 µs, apply 1.02 µs.
+    - Matched-load 200/s fsync A/B: every-append service P50/P99 7.74/12.52 ms, WAL append and
+      fsync P50 3.93 ms; no-fsync control service P50/P99 0.69/1.57 ms, WAL append P50 49 µs.
+    - BFF inline 5,000/s: client service P50/P99/P99.9 3.67/11.29/16.96 ms; `bff_total` P50
+      3.41 ms, `bff_engine_write` P50 1.57 ms, engine `grpc_total`/Raft wait P50 590 µs, apply
+      0.64 µs; worst second 5 P99 23.98 ms, burst second 6 P99 23.87 ms, second 7 recovered
+      to P99 6.09 ms.
+    - BFF ledger/outbox 500/s: `bff_total` P50 14.68 ms, `bff_outbox_wait` P50 12.58 ms,
+      `bff_ledger` P50 917 µs, engine write `grpc_total` P50 61 µs, apply 1.66 µs; worst second
+      0 P99 39.79 ms.
+    - Public-vs-private ordering (200 idle sequential orders): 200/200 public-first; median
+      earliest public frame minus private completion −36.58 µs, lifecycle −36.38 µs (same-process
+      `Instant`; not wire/passive tap).
+    - Replica/voter symmetry (4 in-process no-fsync voters): followers 2/3 matched at P50/P99
+      for WAL append (8.19/61.4 µs) and apply P50 (511 ns); leader apply P50 479 ns, P99 9.22 µs;
+      one shared 2.88 ms WAL bucket outlier on voters 2/3; unary `raft_append_rpc` zero because
+      steady-state replication uses `AppendStream`.
+  - **Caveats recorded in `docs/PERFORMANCE.md`:** local `Instant` timers only (no PTP/passive
+    tap/eBPF/bare metal/cross-host); bucket quantiles and interval maxima are upper bounds; no
+    CPU pinning on macOS; in-process engine benchmarks share node/generator CPU; single runs, not
+    confidence intervals; BFF stacks were single-node periodic-60s engine fsync + ledger
+    `--wal-sync false`; market-data sink is wire-encode+discard; public/private ordering tested
+    idle only. Full external-clock/passive-tap/multi-host evidence remains #10/#67b.
+  - **Docs/queue:** documented measurements, commands and caveats in `docs/PERFORMANCE.md`;
+    added engine `/latency/status` + latency metrics to `docs/API.md`; BFF `/latency/status` +
+    `order_latency_*` series to `docs/API_REFERENCE.md` and `order_system/README.md`; added
+    `test_latency::per_hop_latency_histograms_and_status`; removed #67a from TODO active queue
+    (now 0 P0, 6 P1, 9 P2, 17 P3). Changes remain uncommitted.
+
+- **2026-12-22 — #18c real NATS/Aeron ingestion fan-out parity (complete).**
+  - **Shared transport harness:** added `market_data_system/tests/transport_fanout.rs`.
+    It offers a deterministic four-stream load (trade, bookTicker, kline and 20-level reset depth
+    snapshots) through real `NatsSource`/`AeronSource` ingestion into eight WebSocket clients and
+    asserts exact per-stream frame parity, byte counts, `frames_encoded`/`published`, queue bounds
+    and zero decode/source-loss/gap/broadcast-lag/1013 counters. `NATS_URL` selects a real NATS
+    server; the default path uses an in-process Core protocol broker for CI. `CI` gains a
+    `marketdata-aeron` step running the combined NATS/Aeron parity test.
+  - **Fragmented Aeron snapshot fix:** the 20-level (~1.5 KiB) snapshots exposed that
+    `AeronSubscription::poll_fn` delivered raw MTU fragments to `wire::decode`, causing every
+    fragmented snapshot to fail decoding and gating the feed. `AeronSource` now attaches an
+    `AeronFragmentAssembler` handler per stream subscription (rebuilt on source restart) and
+    decodes only complete messages; `tests/aeron.rs` adds
+    `fragmented_aeron_snapshot_is_reassembled_before_decode`.
+  - **Evidence:** default 8 clients × 256 cycles passed with 10,240 fanout frames,
+    421,158 B/client, max frame 1,237 B; scaled 8 clients × 2,048 cycles against a real
+    `nats:2.11-alpine` server and embedded Aeron driver passed with 81,920 frames,
+    3,387,836 B/client, max frame 1,238 B, exact NATS/Aeron payload and shape equality, zero
+    error/gap/loss/lag counters. Debug-test timings and reproduction are in
+    `docs/PERFORMANCE.md`.
+  - **Verification:** market-data fmt, default and Aeron-feature clippy/tests, real-NATS parity
+    run, docs/pins checks. TODO active queue updated to 10 P2 items.
+
+- **2026-12-22 — #13b single-node multi-subscriber feed parity (complete).**
+  - **Embedded-driver coverage:** `market_data_system/tests/aeron.rs` starts two service instances
+    on one node against the same Aeron driver, subscribes both to the fast trade WebSocket,
+    publishes a 256-trade burst, and asserts byte-identical ordered frames, zero
+    decode/source-loss/gap/broadcast-lag counters and healthy per-instance metrics.
+  - **Linux external-driver/multicast lab:** `scripts/aeron-linux-lab.sh multicast` is updated to
+    mirror the production receiver split: the engine publisher keeps `interface=lo`, both service
+    subscribers omit `interface=` and bind the wildcard address, and two independent driver
+    processes are driven with a 300-order crossing burst. The harness captures both WebSocket trade
+    streams and asserts 300/300 byte-identical frames with zero decode/loss/gap/broadcast-lag
+    counters; the existing depth-snapshot, metrics-advance and peer-kill checks remain.
+  - **Verification:** `cargo test --manifest-path market_data_system/Cargo.toml --features
+    aeron,aeron-precompiled --test aeron --locked` (5/5), Aeron-feature clippy, fmt, full default
+    and Aeron-feature market-data test suites pass. TODO queue updated to 10 P2 items after #18c;
+    docs (`MARKET_DATA_PLAN`, `AERON_SOLUTION`, `AERON_K8S_MESSAGE_BUS`, `ORBSTACK_LAB`, `TESTING`,
+    market-data README) record the coverage.
+
 - **2026-12-22 — Full OrbStack rollout of `9a3405f` images and delivery-feed fix.**
   - **Build/rollout:** rebuilt all nine images from the committed tree through
     `scripts/publish-images.sh --build` (control-plane `1b1c9acf…`, raft `734ed017…`,
@@ -22,7 +206,7 @@ Completed work record moved out of [`TODO.md`](../TODO.md). Newest first; `git l
   - **Verification:** all active CRs report `Ready`, every active pod runs the new digest,
     `MarketDataService` and `OptionLedgerService` are `Ready` (delivery/options feeds healthy),
     the manager reports validation 0 errors, and the terminal/BFF/control-plane endpoints stay
-    healthy. `cargo test --test quickstart` (15/15) passes. Hotfix changes remain uncommitted.
+    healthy. `cargo test --test quickstart` (15/15) passes. Hotfixes committed as `f696988`.
 
 - **2026-12-22 — #60s terminal image rollout and Quickstart TradingTerminal CR migration.**
   - Built `matchengine-trading-terminal:0.0.41` through

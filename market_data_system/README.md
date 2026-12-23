@@ -413,8 +413,11 @@ AERON_DIR=/dev/shm/aeron-ipc cargo run --release \
 ```
 
 For multicast, start one supervised driver per process, give the engine and
-each service its own `--aeron-dir`/`--aeron-channel`, and use the same
-`aeron:udp?endpoint=239.1.2.3:24001|interface=lo` channel. The script starts
+each service its own `--aeron-dir`, and point them at the same group. Keep
+`|interface=<nic>` on the engine publisher, but omit `interface=` from every
+market-data subscriber channel (for example
+`aeron:udp?endpoint=239.1.2.3:24001`): subscribers bind the wildcard address so
+two co-located instances both receive every multicast frame. The script starts
 three drivers: one for the engine and one for each of two service instances.
 `--aeron-embedded-driver` starts **one** driver per symbol (each symbol owns its Aeron directory and can restart its driver independently);
 pass a repeatable `--aeron-stream-base` aligned with `--symbol` when the symbols
@@ -430,7 +433,12 @@ Expected result: both service `/ready` endpoints return `200`, both `/metrics`
 counters advance for the same order flow and include a per-symbol
 `symbols` object (`ready`, `last_ts_ms`, `streams`, `subscribers`), a WebSocket `@depth@100ms` client gets
 a `depthSnapshot` immediately on subscribe (via stream 2010) rather than waiting
-for the periodic snapshot, and killing one service does not affect the other.
+for the periodic snapshot, a 300-order burst produces exactly the same 300
+trade WebSocket frames on both receivers with zero decode/loss/gap/broadcast-lag
+counters, and killing one service does not affect the other. The embedded-driver
+`tests/aeron.rs` suite also starts two single-node subscribers, publishes a
+256-trade burst, and asserts byte-identical WebSocket frames plus healthy
+metrics.
 
 ### Replica verification and `/metrics` runbook
 
@@ -543,6 +551,26 @@ This validates the external-driver and multicast **code paths on a single
 Linux host/network namespace**. Cross-host multicast on a real fabric remains a
 deployment-network check, not a code-path check. The embedded-driver path is
 also covered by `cargo test --features aeron,aeron-precompiled --test aeron` on development hosts.
+
+### Real NATS/Aeron ingestion parity
+
+`tests/transport_fanout.rs` feeds the same deterministic four-stream load
+(trade, bookTicker, kline and 20-level reset depth snapshots) through real
+`NatsSource` and `AeronSource` ingestion into eight WebSocket clients and
+asserts identical per-stream frames, byte counts and zero decode/loss/gap/lag
+counters for both transports. Set `NATS_URL` to use a real NATS server; without
+it the test starts an in-process Core protocol broker. Scale the load with
+`TRANSPORT_FANOUT_CLIENTS` and `TRANSPORT_FANOUT_CYCLES`:
+
+```shell
+NATS_URL=nats://127.0.0.1:4222 TRANSPORT_FANOUT_CLIENTS=8 TRANSPORT_FANOUT_CYCLES=2048 \
+  cargo test --manifest-path market_data_system/Cargo.toml \
+    --features aeron,aeron-precompiled --test transport_fanout --locked -- --nocapture
+```
+
+Each Aeron stream subscription runs an `AeronFragmentAssembler` before wire
+decoding, so depth snapshots above the default MTU are reassembled rather than
+rejected as malformed frames.
 
 ### WebSocket fan-out benchmark
 
@@ -960,7 +988,10 @@ also asserts that `/klines` reuses and coalesces catalog probes, that a cold KEE
 probe is single-flight, and that a warm source cache cannot hide a newly written
 bar. The `aeron` feature adds an
 embedded driver test that publishes engine wire frames over IPC and asserts they
-reach the WebSocket client, plus a stream-2010 request round-trip; the engine has
+reach the WebSocket client, a fragmented-snapshot reassembly regression, two
+single-node subscribers receiving identical frames under load, and a stream-2010
+request round-trip; `tests/transport_fanout.rs` checks real NATS/Aeron
+ingestion share the same fan-out shape under load. The engine has
 matching `market_data::aeron` tests for publish/receive, the idle heartbeat and
 the stream-2010 subscription behind `--features market-data-aeron,aeron-precompiled`.
 `cargo bench --manifest-path market_data_system/Cargo.toml --bench ws_fanout`

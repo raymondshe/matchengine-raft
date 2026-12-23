@@ -2971,7 +2971,10 @@ spec:
       delistAfterMs: 60000
       listingLeadTradingDays: 1
       listingDelayMs: 3600000
-      liveExpiries: 3
+      # Keep at most two generated date shards (2 x 42 contracts x 3 replicas +
+      # the 20-contract static chain) on the 12 GB OrbStack lab. A third
+      # 42-child shard exhausts guest memory and triggers global OOM kills.
+      liveExpiries: 2
     calendar:
       weekdays: [Mon, Tue, Wed, Thu, Fri]
       holidays:

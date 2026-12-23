@@ -8,6 +8,7 @@
 
 use std::collections::BTreeMap;
 use std::collections::HashMap;
+use std::sync::Arc;
 use std::sync::Mutex;
 use std::sync::atomic::AtomicU64;
 use std::sync::atomic::Ordering;
@@ -38,6 +39,8 @@ use matchengine_raft::order_book::Order;
 use matchengine_raft::order_book::OrderSide;
 use matchengine_raft::order_book::SymbolConfig;
 use matchengine_raft::order_book::VolumeUnit;
+use matchengine_service::Hop;
+use matchengine_service::LatencyMetrics;
 
 use crate::freeze::OrderEconomics;
 use crate::freeze::Product;
@@ -93,6 +96,7 @@ pub struct LedgerEnforcement {
     next_id: AtomicU64,
     id_lock: Mutex<u128>,
     order_shards: Mutex<HashMap<u128, usize>>,
+    latency: Option<Arc<LatencyMetrics>>,
 }
 
 pub struct LedgerIntent {
@@ -149,7 +153,14 @@ impl LedgerEnforcement {
             next_id: AtomicU64::new(1),
             id_lock: Mutex::new(0),
             order_shards: Mutex::new(HashMap::new()),
+            latency: None,
         }
+    }
+
+    /// Records BFF ledger command and outbox-wait latency into shared histograms.
+    pub fn with_latency(mut self, latency: Arc<LatencyMetrics>) -> Self {
+        self.latency = Some(latency);
+        self
     }
 
     fn remember_order(&self, order_id: u128, index: usize) {
@@ -221,11 +232,12 @@ impl LedgerEnforcement {
         index: usize,
         command: LedgerCommand,
     ) -> Result<matchengine_ledger::types::LedgerResponse, ApiError> {
-        self.clients
-            .client_at(index)
-            .submit_shared(&command)
-            .await
-            .map_err(ledger_client_error)
+        let started = self.latency.as_ref().map(|_| Instant::now());
+        let result = self.clients.client_at(index).submit_shared(&command).await;
+        if let (Some(latency), Some(started)) = (&self.latency, started) {
+            latency.record(Hop::BffLedger, started.elapsed());
+        }
+        result.map_err(ledger_client_error)
     }
 
     /// Replicated close-only gate for this target. Used by the BFF to make
@@ -728,6 +740,20 @@ impl LedgerEnforcement {
     }
 
     async fn wait_for_outbox(
+        &self,
+        order_id: u128,
+        kind: OutboxKind,
+        timeout: Duration,
+    ) -> Result<OrderView, ApiError> {
+        let started = self.latency.as_ref().map(|_| Instant::now());
+        let result = self.wait_for_outbox_inner(order_id, kind, timeout).await;
+        if let (Some(latency), Some(started)) = (&self.latency, started) {
+            latency.record(Hop::BffOutboxWait, started.elapsed());
+        }
+        result
+    }
+
+    async fn wait_for_outbox_inner(
         &self,
         order_id: u128,
         kind: OutboxKind,

@@ -12,6 +12,7 @@ use actix_web::get;
 use actix_web::post;
 use actix_web::web;
 use actix_web::web::Data;
+use matchengine_service::Hop;
 use openraft::TryAsRef;
 use openraft::async_runtime::WatchReceiver;
 use openraft::errors::ClientWriteError;
@@ -392,6 +393,7 @@ pub async fn write(
     app: Data<MatchEngineApp>,
     req: Json<MatchEngineRequest>,
 ) -> actix_web::Result<HttpResponse> {
+    let started = std::time::Instant::now();
     ensure_min_voters(&app)?;
     let mut request = req.into_inner();
     ensure_http_writes_enabled(std::slice::from_ref(&request))?;
@@ -404,7 +406,13 @@ pub async fn write(
     };
     guard_request_symbol(&app, &request).map_err(actix_web::error::ErrorBadRequest)?;
     stamp_intake_time(&mut request);
-    let response = match app.raft.client_write(request).await.decompose() {
+    app.latency.record(Hop::HttpEdge, started.elapsed());
+    let raft_started = std::time::Instant::now();
+    let write_result = app.raft.client_write(request).await.decompose();
+    app.latency
+        .record(Hop::RaftClientWrite, raft_started.elapsed());
+    let egress_started = std::time::Instant::now();
+    let response = match write_result {
         Ok(Ok(response)) => {
             HttpResponse::Ok().json(Ok::<_, ClientWriteError<MatchEngineTypeConfig>>(response))
         }
@@ -416,11 +424,15 @@ pub async fn write(
         },
         Err(error) => {
             tracing::error!(%error, "client write failed");
+            app.latency.record(Hop::HttpTotal, started.elapsed());
             return Err(actix_web::error::ErrorInternalServerError(
                 error.to_string(),
             ));
         }
     };
+    app.latency
+        .record(Hop::HttpEgress, egress_started.elapsed());
+    app.latency.record(Hop::HttpTotal, started.elapsed());
     Ok(response)
 }
 
@@ -440,6 +452,7 @@ pub async fn write_batch(
     app: Data<MatchEngineApp>,
     req: Json<Vec<MatchEngineRequest>>,
 ) -> actix_web::Result<HttpResponse> {
+    let started = std::time::Instant::now();
     ensure_min_voters(&app)?;
     let requests = req.into_inner();
     ensure_http_writes_enabled(&requests)?;
@@ -453,7 +466,13 @@ pub async fn write_batch(
     };
     guard_request_symbol(&app, &request).map_err(actix_web::error::ErrorBadRequest)?;
     stamp_intake_time(&mut request);
-    let response = match app.raft.client_write(request).await.decompose() {
+    app.latency.record(Hop::HttpEdge, started.elapsed());
+    let raft_started = std::time::Instant::now();
+    let write_result = app.raft.client_write(request).await.decompose();
+    app.latency
+        .record(Hop::RaftClientWrite, raft_started.elapsed());
+    let egress_started = std::time::Instant::now();
+    let response = match write_result {
         Ok(Ok(response)) => {
             HttpResponse::Ok().json(Ok::<_, ClientWriteError<MatchEngineTypeConfig>>(response))
         }
@@ -465,11 +484,15 @@ pub async fn write_batch(
         },
         Err(error) => {
             tracing::error!(%error, "client batch write failed");
+            app.latency.record(Hop::HttpTotal, started.elapsed());
             return Err(actix_web::error::ErrorInternalServerError(
                 error.to_string(),
             ));
         }
     };
+    app.latency
+        .record(Hop::HttpEgress, egress_started.elapsed());
+    app.latency.record(Hop::HttpTotal, started.elapsed());
     Ok(response)
 }
 

@@ -4,12 +4,16 @@ Status: **Profile A and Profile N are implemented end-to-end in the OrbStack lab
 a three-pod cluster); the bridge remains design-level.** The `MarketDataService` CRD, manager API/GUI, deterministic renderer and
 operator Deployment/Service/PDB/NetworkPolicy/ConfigMap rollout exist and are live in the OrbStack
 cluster. The engine Aeron sink, market-data Aeron source and single-node pod multicast path are
-implemented and tested; the engine -> service feed is Ready with `interface={pod_ip}`. Cross-node
-multicast is not yet validated. Profile N (direct NATS) is implemented end-to-end: the engine
+implemented and tested; the engine -> service feed is Ready with `interface={pod_ip}`. Single-node
+multi-subscriber behavior is covered by the embedded-driver `tests/aeron.rs` suite (two service
+instances over one driver, 256-trade burst, byte-identical frames) and the Linux multicast harness
+was extended to assert the same 300-order parity shape for wildcard-bound subscribers
+(`scripts/aeron-linux-lab.sh`, 2026-12-22). Cross-node multicast is not yet validated. Profile N
+(direct NATS) is implemented end-to-end: the engine
 `NatsSink` publishes raw wire-v7 frames and the market-data `NatsSource` subscribes to the same
 subject tree. Core NATS plus reset snapshots is the live OrbStack fallback; JetStream retention and
 TLS/auth remain production follow-ups.
-Date: 2026-11-18.
+Date: 2026-12-22.
 
 This document designs the transport between the replicated match-engine clusters and the standalone
 market-data cluster on Kubernetes. It answers four questions:
@@ -563,7 +567,9 @@ spec:
 
 The renderer keeps `interface={pod_ip}` on the engine publication and strips it from the
 market-data subscriber args, so both the global terminal service and the shard fast services can
-subscribe to the same group on a single-node lab.
+subscribe to the same group on a single-node lab. The Linux lab and embedded-driver `tests/aeron.rs`
+verify that two single-node subscribers receive identical frames under load; multi-host multicast
+remains under `#10`.
 
 Supervisor children receive per-process `marketData` settings from `processes.json` and forward the
 engine-side `--market-data-aeron-*` flags. Each service has its own multicast group, feed groups,

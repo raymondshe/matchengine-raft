@@ -962,7 +962,10 @@ per-replica limiter (defaults: 8,192 total, 16 per user); a per-user cap returns
 `Retry-After: 1`, the global cap returns `503`, and a slow consumer whose bounded queue fills is
 closed with code `1013`. Idle asset polling backs off from 1 s to 5 s and wakes immediately on a
 match event; `/metrics` on the BFF exposes shared-poll/s, changed-frame-ratio, watcher/subscriber
-and rejection gauges.
+and rejection gauges, plus `order_latency_nanoseconds{hop,quantile}`,
+`order_latency_max_nanoseconds{hop}` and `order_latency_count_total{hop}` for the BFF/engine-write/
+ledger/outbox hops. `GET /latency/status` returns the full per-hop fixed-bucket snapshot for
+interval diffs.
 
 Match events use a separate same-origin socket:
 

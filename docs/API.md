@@ -65,12 +65,17 @@ remains enabled for tools, tests and the demo scripts.
 - When `RAFT_WAL_FSYNC_MS` is unset, the binary requires at least four voters: `/init` and
   `/change-membership` reject smaller sets, and `/write`/`/write_batch` return `503` until four
   voters exist.
-- `GET /metrics` - Raft metrics plus OpenRaft `data_metrics`, `server_metrics` and process-local
+- `GET /metrics` - Raft metrics plus OpenRaft `data_metrics`, `server_metrics`, process-local
   `transport_metrics` (heartbeat/replication `AppendStream` streams and requests, snapshot
-  send/receive count, bytes, average and max microseconds). With `--features profiling`,
-  `runtime_stats` carries the compact runtime histogram summary; without it the field is `null`.
-  The existing `RaftMetrics` fields stay flattened at the top level inside the usual `{"Ok": ...}`
-  envelope.
+  send/receive count, bytes, average and max microseconds) and `latency` (per-hop count/sum/mean/
+  max and P50/P90/P99/P99.9 upper bounds for HTTP/gRPC edge and egress, Raft wait, unary append,
+  WAL append/fsync, state-machine apply, market-data tap/process/publish). With
+  `--features profiling`, `runtime_stats` carries the compact runtime histogram summary; without
+  it the field is `null`. The existing `RaftMetrics` fields stay flattened at the top level inside
+  the usual `{"Ok": ...}` envelope.
+- `GET /latency/status` - Cumulative fixed-bucket latency histogram snapshot for every hop,
+  used for interval diffs by benchmarks and diagnostics. Quantiles/interval max are bucket upper
+  bounds; histograms are node-local `Instant` durations, not cross-host clock measurements.
 - `POST /get_linearizer` - Fetch a read linearizer from the leader (used by `/follower_read`)
 
 ### Operational APIs
@@ -86,6 +91,7 @@ remains enabled for tools, tests and the demo scripts.
   provisioning helper; `/ready` remains the operational gate.
 - `GET /read-policy/status` - Configured leader-read policy and per-endpoint lease/ReadIndex counters
 - `GET /admission/status` - Per-node write admission limit and current/peak/admitted/rejected counters
+- `GET /latency/status` - Per-hop fixed-bucket latency snapshot for interval diffs
 - `GET /console/` - Embedded operational console (HTML/CSS/JS); no build step or external assets
 - `GET /console/api/node` - Stable node snapshot: health, Raft role, storage frontier, events and feed
 - `GET /console/api/cluster` - Local node plus peer snapshots from the current membership

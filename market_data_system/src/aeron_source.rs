@@ -14,7 +14,11 @@ use std::time::Instant;
 use rusteron_client::Aeron;
 use rusteron_client::AeronContext;
 use rusteron_client::AeronExclusivePublication;
+use rusteron_client::AeronFragmentAssembler;
+use rusteron_client::AeronFragmentHandlerCallback;
+use rusteron_client::AeronHeader;
 use rusteron_client::AeronSubscription;
+use rusteron_client::Handler;
 use rusteron_client::Handlers;
 use rusteron_media_driver::testing::EmbeddedDriver;
 use tokio::sync::mpsc;
@@ -228,13 +232,62 @@ fn add_subscriptions(
     Ok(subscriptions)
 }
 
+/// Decodes one complete (possibly reassembled) Aeron message.
+struct FrameSink {
+    stream: u16,
+    symbol_id: u32,
+    tx: mpsc::Sender<Item>,
+}
+
+impl AeronFragmentHandlerCallback for FrameSink {
+    fn handle_aeron_fragment_handler(&mut self, buffer: &[u8], _header: AeronHeader) {
+        let item = decode_aeron_frame(self.stream, self.symbol_id, buffer)
+            .map_err(SourceError::into_io_error);
+        // The bounded channel is the backpressure point; a slow assembler
+        // slows this thread and Aeron flow control follows.
+        let _ = self.tx.blocking_send(item);
+    }
+}
+
+/// One fragment assembler per stream subscription. Messages larger than the
+/// Aeron MTU (for example 20-level depth snapshots) arrive as multiple
+/// fragments and must be reassembled before wire decoding.
+struct StreamDecoder {
+    assembler: Handler<AeronFragmentAssembler>,
+    _delegate: Handler<FrameSink>,
+}
+
+fn build_decoders(
+    stream_base: u16,
+    symbol_id: u32,
+    tx: mpsc::Sender<Item>,
+) -> io::Result<Vec<StreamDecoder>> {
+    let mut decoders = Vec::with_capacity(usize::from(STREAM_COUNT));
+    for offset in 0..STREAM_COUNT {
+        let stream = stream_base
+            .checked_add(offset)
+            .ok_or_else(|| io::Error::other("Aeron stream id overflow"))?;
+        let (assembler, delegate) = Handler::with_fragment_assembler(FrameSink {
+            stream,
+            symbol_id,
+            tx: tx.clone(),
+        })
+        .map_err(|error| io::Error::other(format!("create Aeron fragment assembler: {error}")))?;
+        decoders.push(StreamDecoder {
+            assembler,
+            _delegate: delegate,
+        });
+    }
+    Ok(decoders)
+}
+
 fn resubscribe_client(
     aeron: &mut Aeron,
     channel: &CString,
     stream_base: u16,
     dir: Option<&str>,
     subscriptions: &mut Vec<AeronSubscription>,
-) {
+) -> bool {
     for subscription in subscriptions.drain(..) {
         let _ = subscription.close();
     }
@@ -249,6 +302,7 @@ fn resubscribe_client(
                         channel = %channel.to_string_lossy(),
                         "Aeron client re-subscribed"
                     );
+                    return true;
                 }
                 Err(error) => {
                     tracing::warn!(
@@ -269,6 +323,7 @@ fn resubscribe_client(
             );
         }
     }
+    false
 }
 
 fn decode_aeron_frame(
@@ -302,6 +357,18 @@ fn poll_loop(
     let mut request_publication: Option<AeronExclusivePublication> = None;
     let mut pending_request: Option<SnapshotRequest> = None;
     let mut watchdog = IdleWatchdog::new(WATCHDOG_TIMEOUT);
+    let mut decoders = match build_decoders(stream_base, symbol_id, tx.clone()) {
+        Ok(decoders) => decoders,
+        Err(error) => {
+            let _ = tx.blocking_send(Err(SourceError::loss(
+                "aeron",
+                format!("create fragment assemblers: {error}"),
+            )
+            .with_symbol_id(symbol_id)
+            .into_io_error()));
+            return;
+        }
+    };
     loop {
         while let Ok(request) = request_rx.try_recv() {
             // Keep the newest request; a stale retry is not useful once a
@@ -360,18 +427,11 @@ fn poll_loop(
         }
 
         let mut received = 0usize;
-        for (offset, subscription) in subscriptions.iter().enumerate() {
+        for (offset, (subscription, decoder)) in
+            subscriptions.iter().zip(decoders.iter()).enumerate()
+        {
             let stream = stream_base.saturating_add(offset as u16);
-            let result = subscription.poll_fn(
-                |buffer, _header| {
-                    let item = decode_aeron_frame(stream, symbol_id, buffer)
-                        .map_err(SourceError::into_io_error);
-                    // The bounded channel is the backpressure point; a slow
-                    // assembler slows this thread and Aeron flow control follows.
-                    let _ = tx.blocking_send(item);
-                },
-                16,
-            );
+            let result = subscription.poll(Some(&decoder.assembler), 16);
             match result {
                 Ok(count) => received += usize::try_from(count).unwrap_or(0),
                 Err(error) => {
@@ -442,6 +502,13 @@ fn poll_loop(
                                 let _ = driver.as_ref();
                                 aeron = Some(new_aeron);
                                 subscriptions = new_subscriptions;
+                                match build_decoders(stream_base, symbol_id, tx.clone()) {
+                                    Ok(fresh) => decoders = fresh,
+                                    Err(error) => tracing::warn!(
+                                        %error,
+                                        "Aeron fragment assembler rebuild failed"
+                                    ),
+                                }
                                 tracing::info!(
                                     stream_base,
                                     channel = %channel.to_string_lossy(),
@@ -452,14 +519,22 @@ fn poll_loop(
                                 tracing::warn!(%error, "Aeron source restart failed");
                             }
                         }
-                    } else if let Some(client) = aeron.as_mut() {
-                        resubscribe_client(
+                    } else if let Some(client) = aeron.as_mut()
+                        && resubscribe_client(
                             client,
                             &channel,
                             stream_base,
                             client_dir.as_deref(),
                             &mut subscriptions,
-                        );
+                        )
+                    {
+                        match build_decoders(stream_base, symbol_id, tx.clone()) {
+                            Ok(fresh) => decoders = fresh,
+                            Err(error) => tracing::warn!(
+                                %error,
+                                "Aeron fragment assembler rebuild failed"
+                            ),
+                        }
                     }
                     watchdog.restart_attempted(Instant::now());
                 }

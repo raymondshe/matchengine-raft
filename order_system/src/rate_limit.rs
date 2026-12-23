@@ -14,17 +14,24 @@
 //!
 //! In multi-replica deployments the counters live in a shared NATS JetStream
 //! KV bucket so one user's combined traffic hits one limit and the response
-//! headers agree across pods. A shared-store failure falls back to the
+//! headers agree across pods. Concurrent charges for the same key on one pod
+//! are coalesced into one KV read + CAS update while keeping per-request
+//! results and global ordering. A shared-store failure falls back to the
 //! process-local safety cap (same limits, per replica), increments
 //! `order_rate_limit_degraded_total` and never fails open.
 
 use std::collections::HashMap;
+use std::collections::VecDeque;
 use std::sync::Arc;
 use std::sync::Mutex;
 use std::sync::OnceLock;
+use std::sync::Weak;
 use std::sync::atomic::AtomicU64;
 use std::sync::atomic::Ordering;
 use std::time::Duration;
+
+use tokio::sync::Mutex as AsyncMutex;
+use tokio::sync::oneshot;
 
 use actix_web::HttpResponse;
 use actix_web::http::StatusCode;
@@ -191,11 +198,26 @@ fn global_store() -> LocalStore {
         .clone()
 }
 
+/// One shared-store charge waiting for its key's batch leader.
+struct PendingCharge {
+    weight: u64,
+    orders: u64,
+    now_ms: u64,
+    reply: oneshot::Sender<Result<Result<RateUsage, RateLimitError>, KvError>>,
+}
+
+#[derive(Default)]
+struct ChargeQueue {
+    pending: Mutex<VecDeque<PendingCharge>>,
+    flush: AsyncMutex<()>,
+}
+
 /// Shared NATS-backed counter store with a process-local fallback safety cap.
 pub(crate) struct SharedRateStore {
     kv: SharedKv,
     fallback: LocalStore,
     degraded: AtomicU64,
+    charge_queues: Mutex<HashMap<String, Weak<ChargeQueue>>>,
 }
 
 impl SharedRateStore {
@@ -204,7 +226,24 @@ impl SharedRateStore {
             kv,
             fallback: Arc::new(Mutex::new(HashMap::new())),
             degraded: AtomicU64::new(0),
+            charge_queues: Mutex::new(HashMap::new()),
         }
+    }
+
+    fn charge_queue(&self, key: &str) -> Arc<ChargeQueue> {
+        let mut queues = self
+            .charge_queues
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some(queue) = queues.get(key).and_then(Weak::upgrade) {
+            return queue;
+        }
+        if queues.len() >= MAX_KEYS {
+            queues.retain(|_, queue| queue.strong_count() > 0);
+        }
+        let queue = Arc::new(ChargeQueue::default());
+        queues.insert(key.to_string(), Arc::downgrade(&queue));
+        queue
     }
 
     pub(crate) fn degraded_count(&self) -> u64 {
@@ -220,6 +259,15 @@ impl SharedRateStore {
             );
         }
     }
+}
+
+fn failed_shared_batch(
+    len: usize,
+    error: KvError,
+) -> Vec<Result<Result<RateUsage, RateLimitError>, KvError>> {
+    std::iter::repeat_with(|| Err(error.clone()))
+        .take(len)
+        .collect()
 }
 
 /// Process-wide shared store configured by `main` from `--nats-url`. Tests
@@ -459,42 +507,113 @@ impl RateLimiter {
         now_ms: u64,
     ) -> Result<Result<RateUsage, RateLimitError>, KvError> {
         let kv_key = shared_rate_key(key);
+        let queue = shared.charge_queue(&kv_key);
+        let (reply, mut result) = oneshot::channel();
+        {
+            let mut pending = queue
+                .pending
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            pending.push_back(PendingCharge {
+                weight,
+                orders,
+                now_ms,
+                reply,
+            });
+        }
+        // Give same-worker tasks that are already runnable one turn to enqueue
+        // before the leader reads the KV entry. This adds one scheduler yield,
+        // not a timer or batching delay, and keeps a lone request uncoalesced
+        // but immediate.
+        tokio::task::yield_now().await;
+        loop {
+            {
+                let _flush = queue.flush.lock().await;
+                let batch: Vec<PendingCharge> = {
+                    let mut pending = queue
+                        .pending
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner());
+                    pending.drain(..).collect()
+                };
+                if !batch.is_empty() {
+                    let items: Vec<(u64, u64, u64)> = batch
+                        .iter()
+                        .map(|charge| (charge.weight, charge.orders, charge.now_ms))
+                        .collect();
+                    let outcomes = self.flush_shared_batch(shared, &kv_key, &items).await;
+                    for (charge, outcome) in batch.into_iter().zip(outcomes) {
+                        let _ = charge.reply.send(outcome);
+                    }
+                }
+            }
+            match result.try_recv() {
+                Ok(outcome) => return outcome,
+                Err(oneshot::error::TryRecvError::Empty) => continue,
+                Err(oneshot::error::TryRecvError::Closed) => {
+                    return Err(KvError::Other(
+                        "shared rate-limit batch dropped".to_string(),
+                    ));
+                }
+            }
+        }
+    }
+
+    async fn flush_shared_batch(
+        &self,
+        shared: &SharedRateStore,
+        kv_key: &str,
+        items: &[(u64, u64, u64)],
+    ) -> Vec<Result<Result<RateUsage, RateLimitError>, KvError>> {
         let operation = async {
             for _ in 0..MAX_CAS_ATTEMPTS {
-                let entry = shared.kv.entry(&kv_key).await?;
+                let entry = match shared.kv.entry(kv_key).await {
+                    Ok(entry) => entry,
+                    Err(error) => return failed_shared_batch(items.len(), error),
+                };
                 let (mut window, revision) = match entry {
                     Some(entry) => {
                         let window = entry
                             .value
                             .as_deref()
                             .and_then(|value| serde_json::from_slice::<KeyWindow>(value).ok())
-                            .unwrap_or_else(|| KeyWindow::new(now_ms));
+                            .unwrap_or_else(|| KeyWindow::new(items[0].2));
                         (window, Some(entry.revision))
                     }
-                    None => (KeyWindow::new(now_ms), None),
+                    None => (KeyWindow::new(items[0].2), None),
                 };
-                window.refresh(now_ms);
-                let outcome = self.apply_window(&mut window, weight, orders);
-                let encoded = serde_json::to_vec(&window)
-                    .map(Bytes::from)
-                    .map_err(|error| KvError::Other(error.to_string()))?;
+                let mut outcomes = Vec::with_capacity(items.len());
+                for &(weight, orders, now_ms) in items {
+                    window.refresh(now_ms);
+                    outcomes.push(self.apply_window(&mut window, weight, orders));
+                }
+                let encoded = match serde_json::to_vec(&window) {
+                    Ok(encoded) => Bytes::from(encoded),
+                    Err(error) => {
+                        return failed_shared_batch(items.len(), KvError::Other(error.to_string()));
+                    }
+                };
                 let written = match revision {
-                    Some(revision) => shared.kv.update(&kv_key, encoded, revision).await,
-                    None => shared.kv.create(&kv_key, encoded).await,
+                    Some(revision) => shared.kv.update(kv_key, encoded, revision).await,
+                    None => shared.kv.create(kv_key, encoded).await,
                 };
                 match written {
-                    Ok(_) => return Ok(outcome),
+                    Ok(_) => return outcomes.into_iter().map(Ok).collect(),
                     Err(KvError::Conflict) => continue,
-                    Err(error) => return Err(error),
+                    Err(error) => return failed_shared_batch(items.len(), error),
                 }
             }
-            Err(KvError::Other(
-                "rate-limit CAS retries exhausted".to_string(),
-            ))
+            failed_shared_batch(
+                items.len(),
+                KvError::Other("rate-limit CAS retries exhausted".to_string()),
+            )
         };
         match tokio::time::timeout(SHARED_OP_TIMEOUT, operation).await {
-            Ok(result) => result,
-            Err(_) => Err(KvError::Other("shared rate-limit timeout".to_string())),
+            Ok(outcomes) => outcomes,
+            Err(_) => failed_shared_batch(
+                items.len(),
+                KvError::Other("shared rate-limit timeout".to_string()),
+            ),
         }
     }
 
@@ -711,6 +830,30 @@ mod tests {
             .snapshot_at("user:7", matchengine_service::now_ms())
             .await;
         assert_eq!(64, usage.weight_used);
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn shared_store_coalesces_concurrent_charges_into_one_cas_batch() {
+        let (kv, ops) = crate::shared_kv::MemoryKv::shared_counted(None);
+        let limiter = RateLimiter::shared_with_kv(kv, 1_000, 1_000, 1_000);
+        let mut tasks = Vec::new();
+        for _ in 0..32 {
+            let limiter = limiter.clone();
+            tasks.push(tokio::spawn(async move {
+                limiter.charge("user:7", 1, 0).await.unwrap().weight_used
+            }));
+        }
+        let mut usages = Vec::with_capacity(tasks.len());
+        for task in tasks {
+            usages.push(task.await.unwrap());
+        }
+        usages.sort_unstable();
+        assert_eq!((1..=32).collect::<Vec<_>>(), usages);
+        assert_eq!(
+            2,
+            ops.load(Ordering::Relaxed),
+            "32 concurrent same-key charges must use one entry+create KV round"
+        );
     }
 
     #[tokio::test]

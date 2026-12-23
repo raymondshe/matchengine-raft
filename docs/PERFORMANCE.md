@@ -9,7 +9,7 @@ Measured on **2026-10-30** (runtime flavor A/B and P0 offloads: **2026-10-31**; 
 - Apple M4 (`arm64`)
 - Rust `1.93.1`
 - Release/bench profile
-- Local loopback networking, single process for the end-to-end test
+- Local loopback networking, single process for the end-to-end test (the #67a BFF/ledger runs also use separate loopback processes; measured 2026-12-22 with Rust 1.100.1)
 
 These are engineering baselines, not a capacity guarantee. Run the commands below
 on the deployment hardware before using the numbers for sizing.
@@ -61,10 +61,10 @@ its scope.
 | Per-level bucket prototype (removed after the experiment) | Bench-only per-level buckets plus the current `OrderBook`: match sweeps, deep cancels, sparse/dense amends, depth, BBO queries and BBO advancement; plain limit orders only; clone/eviction outside the timed window | Stops, icebergs, GTD expiry, validation, events, depth journal, market-data feed, fees beyond `MatchResult` construction | Closed-loop, in-process; paired current/prototype books | `Instant` per round; best-of-5 repeats, warm p50/p99, interleaved cold p50/p99 after a 64 MiB eviction sweep | 5-10% run-to-run, BBO-query ratio 4.9-5.6x; sparse one-order-per-level cases are the prototype's worst case |
 | Sorted-vector prototype (removed after the experiment) | Bench-only sorted-vector price ladder plus the current `OrderBook`: match sweeps, deep cancels, same-price/price-move amends, depth, BBO queries and BBO advancement; plain limit orders only; clone/eviction outside the timed window | Stops, icebergs, GTD expiry, validation, events, depth journal, market-data feed, fees beyond `MatchResult` construction; no production adoption | Closed-loop, in-process; paired current/sorted books | `Instant` per round; best-of-5 repeats, warm p50/p99, interleaved cold p50/p99 after a 64 MiB eviction sweep | Four runs: match/cancel/amend-volume wins stable in direction but 2.24-2.46x on cancel/amend; price-move amend and BBO advance regress consistently; BBO-query win reflects the prototype's cached BBO |
 | `apply_path` | `StateMachineStore::apply` only: blank, rest, cancel, fill and 128-request batch workloads; a counting global allocator reports heap calls and requested bytes | HTTP, Raft, WAL, snapshots, market-data tap, event-log reads, response serialization | Closed-loop, direct apply; 50k entries or 1k batches per workload | Counting allocator; per-entry averages | Requested bytes include realloc churn and are not a live-memory high-water mark |
-| `e2e` `/write` | HTTP decode/validation, Raft proposal/commit, WAL append + `sync_data`, apply, response serialization | Cross-node replication, external client network beyond loopback | Sequential and concurrent bursts are closed-loop; `--duration --clients` is closed-loop; `--rate` is fixed-rate open-loop with an absolute schedule | `Instant` per request; p50/p95/p99/max; open-loop also reports dispatch lag and service latency | Medians/percentiles; runtime A/B uses four alternating runs, the 2026-11-06 rerun uses three; open-loop tails include generator scheduling |
+| `e2e` `/write` | HTTP decode/validation, Raft proposal/commit, WAL append + `sync_data`, apply, response serialization; `--market-data` adds tap/processor/wire-encode sink; `--bff` drives a separate BFF process; `/latency/status` reports fixed-bucket per-hop histograms | Cross-node replication for single-node runs, external client network beyond loopback, real network market-data sinks | Sequential and concurrent bursts are closed-loop; `--duration --clients` is closed-loop; `--rate` is fixed-rate open-loop with an absolute schedule; `--burst` adds a timed microburst; `--ordering` measures public sink vs private response completion | `Instant` per request; P50/P90/P99/P99.9/max overall, by completion-second bucket and worst second; open-loop also reports dispatch lag and service latency; per-hop bucket snapshot diffs (upper bounds) | Medians/percentiles; runtime A/B uses four alternating runs, the 2026-11-06 rerun uses three; #67a runs are single local samples and open-loop tails include generator scheduling |
 | `e2e` `/write_batch` | Same as `/write`, with 1–128 requests per Raft entry and one WAL fsync per entry | Same as `/write` | 200 sequential batches per size; 100 concurrent 32-order batches | `Instant` per batch | Medians of three runs per size; batch latency includes payload/apply growth |
-| `cluster_e2e` | Four in-process loopback voters with a separate client runtime; HTTP `/write`/`/write_batch`, Raft 3/4 quorum replication over gRPC, WAL append without fsync, apply and response; optional client-count, write-admission and OpenRaft config sweeps | Cross-host network latency, independent machines, disk contention between nodes | 50 warm-up writes; 500 sequential, 200 batches/size, 100×32 concurrent batches, and a 1/8/64/256/1024/4096-client sweep; fresh rounds | `Instant` per request/batch; p50/p95/p99 and medians | Two or three fresh rounds; high-concurrency tail is host-sensitive |
-| `read_e2e` | Four in-process loopback voters with a separate client runtime; local `/read`, `/linearizable_read`, follower `/follower_read` and `/events`; ReadIndex, core lease and local-lease policies; 1/64 readers; read-only and mixed with an offered 2,000 writes/s | Cross-host network and clock skew; independent machines | 100 warm-up reads per endpoint; 2,000 reads/reader per case (200 for follower reads), 100-event pages, depth-20 local reads; two runs per policy | `Instant` per request; p50/p95/p99 and throughput | Two runs; read-only rows are stable, mixed rows depend on writer pacing |
+| `cluster_e2e` | Four in-process loopback voters with a separate client runtime; HTTP `/write`/`/write_batch`, Raft 3/4 quorum replication over gRPC, WAL append without fsync, apply and response; per-voter `/latency/status` hop diffs (leader/follower apply, WAL, client write); optional client-count, write-admission and OpenRaft config sweeps | Cross-host network latency, independent machines, disk contention between nodes | 50 warm-up writes; 500 sequential, 200 batches/size, 100×32 concurrent batches, and a 1/8/64/256/1024/4096-client sweep; fresh rounds | `Instant` per request/batch; P50/P90/P95/P99/P99.9 and medians; per-voter per-hop bucket diff (upper bounds) | Two or three fresh rounds; high-concurrency tail is host-sensitive |
+| `read_e2e` | Four in-process loopback voters with a separate client runtime; local `/read`, `/linearizable_read`, follower `/follower_read` and `/events`; ReadIndex, core lease and local-lease policies; 1/64 readers; read-only and mixed with an offered 2,000 writes/s | Cross-host network and clock skew; independent machines | 100 warm-up reads per endpoint; 2,000 reads/reader per case (200 for follower reads), 100-event pages, depth-20 local reads; two runs per policy | `Instant` per request; P50/P90/P95/P99/P99.9 and throughput | Two runs; read-only rows are stable, mixed rows depend on writer pacing |
 | `feed_load` | Tokio tap, bounded queue, shadow book, wire encoding and processor drain with a null sink | JSONL/network sink I/O, Raft, HTTP | Offered-load generator at 50k/500k/2M fills/s | `Instant`; queue/drain counters | One run per target; no p99 table |
 | `storage` | WAL append/read/reopen with 20k real order entries and 512 KiB segments; optional `async-wal` prototype | State machine, Raft, HTTP | Closed-loop, 100-entry batches | `Instant` | Five runs per mode; no tail study; async variance is high |
 | `p0_bench duplicate` | State-machine duplicate-retry lookup over a 262k-event window | HTTP, Raft, WAL | 200 retries after one setup | `Instant`; mean/p50/p99/max | Single run; a single scheduling outlier moves the mean |
@@ -84,6 +84,357 @@ means a 64 MiB read-modify-write sweep runs between the clone and the timed oper
 cold rounds are interleaved in one time window: running all warm rounds first biased the warm pass
 (early samples carried clock ramp-up and the cold pass inherited a boosted clock), which showed up
 as cold p50 beating warm p50 on this host.
+
+## Per-hop latency budget and tail/load-band study (#67a, 2026-12-22)
+
+Measured on the reference Apple M4 (`arm64`) host with Rust `1.100.1`, release/bench profile,
+loopback networking and no process pinning (macOS has no `sched_setaffinity`; `--pin` remains
+Linux-only). Each row below is a single local engineering run, not a confidence interval or a
+cross-host/PTP/passive-tap measurement. The existing single-node no-fsync `e2e` runs place the
+node, load generator and (when enabled) a wire-encode/discard market-data sink in one process;
+the four-node `cluster_e2e` runs place all four voters in one process; the BFF runs use separate
+engine/BFF/ledger/dispatcher processes on loopback.
+
+### Instrumentation and endpoints
+
+`shared/service/src/latency.rs` provides lock-free, allocation-free fixed-bucket histograms
+shared by the engine and the order BFF. Bucket 0 is zero, buckets 1..=7 are exact nanoseconds
+1..=7, and each binary magnitude from 8 ns through `u64::MAX` has eight equal-width sub-buckets
+(496 buckets total). Quantiles and interval maxima derived from buckets are inclusive upper
+bounds (conservative; at 1 ms the bucket width is about 6%). Recorded hops:
+
+| Hop | Includes | Nesting / notes |
+|---|---|---|
+| `http_edge`, `http_egress`, `http_total` | Engine JSON `/write` or `/write_batch` handler: validation/admission/stamp; response construction/serialization; whole handler | Excludes Actix request JSON extractor and HTTP framing; client-observed totals include them |
+| `grpc_edge`, `grpc_egress`, `grpc_total` | Engine `MatchEngineApi::Write`: postcard decode/validation/admission/stamp; result postcard encode; whole handler | Excludes HTTP/2 framing and protobuf envelope |
+| `raft_client_write` | OpenRaft `client_write` wait: batching, replication/quorum, WAL wait, commit/apply wait | Contains WAL/apply/transport; per-request view includes queueing behind in-flight work |
+| `raft_append_rpc` | Unary Raft `AppendEntries` gRPC handler | Stable OpenRaft replication uses `AppendStream`, so this stayed at 0 in the cluster run below |
+| `wal_append`, `wal_fsync` | Durable WAL append batch (encode, write, optional immediate fsync); each `sync_data` call | `wal_append` contains `wal_fsync` when fsync is per-append |
+| `sm_apply` | One Raft entry's state-machine apply: lock wait, matching/response, event sink and market-data tap enqueue | Recorded on leader and follower applies; contains tap time |
+| `market_data_tap`, `market_data_process`, `market_data_publish` | Tap `try_send`; one processor ingest (shadow book, bars, emits); one sink publish/encode call | `market_data_process` contains sink publish calls; sink is wire-encode+discard in the engine runs |
+| `bff_total` | Order BFF `DemoApp::place`/`place_batch` through backend submission | Excludes HTTP extractor/serialization |
+| `bff_engine_write` | BFF client-side gRPC `Write` attempt | Includes BFF gRPC channel/tonic overhead plus engine `grpc_total`; absent in ledger-only mode (the dispatcher writes) |
+| `bff_ledger` | BFF spot-ledger submit RPC (`Submit`/`SubmitBatch`: reserve, bind, amend, cancel, reject) | One observation per ledger command RPC; a ledger placement records reserve and bind separately |
+| `bff_outbox_wait` | BFF ledger-only wait for the dispatcher/outbox to resolve a mutation | Includes ledger polls and sleeps; depends on dispatcher cadence (`--poll-ms`) |
+
+Engine `GET /metrics` adds a `latency` object with per-hop count, sum, mean, max and
+P50/P90/P99/P99.9 (bucket upper bounds). Engine `GET /latency/status` returns cumulative bucket
+counts for interval diffs. The order BFF `GET /metrics` exposes
+`order_latency_nanoseconds{hop,quantile}`, `order_latency_max_nanoseconds{hop}` and
+`order_latency_count_total{hop}` for the BFF hops; BFF `GET /latency/status` returns the full
+bucket snapshot. Benchmarks subtract consecutive snapshots instead of resetting a live node.
+
+### Reproduce
+
+```shell
+# Single-node no-fsync engine, HTTP and gRPC edges, market-data wire-encode sink,
+# 1-second buckets, 200-request microburst and worst-second summary:
+cargo bench --manifest-path match_engine/Cargo.toml --bench e2e --locked -- \
+  --duration 12 --clients 64 --rate 5000 --burst 200 --burst-at-ms 6000 --market-data
+cargo bench --manifest-path match_engine/Cargo.toml --bench e2e --locked -- \
+  --duration 12 --clients 64 --rate 5000 --burst 200 --burst-at-ms 6000 --market-data --grpc
+
+# Matched-load 200 writes/s: every-append fsync vs no fsync:
+RAFT_WAL_FSYNC_MS=0 cargo bench --manifest-path match_engine/Cargo.toml --bench e2e --locked -- \
+  --duration 10 --clients 8 --rate 200 --burst 20 --burst-at-ms 5000 --market-data
+cargo bench --manifest-path match_engine/Cargo.toml --bench e2e --locked -- \
+  --duration 10 --clients 8 --rate 200 --burst 20 --burst-at-ms 5000 --market-data
+
+# Public-vs-private publication ordering (injected recording sink):
+cargo bench --manifest-path match_engine/Cargo.toml --bench e2e --locked -- \
+  --ordering --ordering-count 200
+
+# Four in-process no-fsync voters, per-voter per-hop histogram diff:
+cargo bench --manifest-path match_engine/Cargo.toml --bench cluster_e2e --locked -- \
+  --rounds 1 --concurrency-only --clients 8,64
+
+# BFF loads against a separately started local stack (see stack recipes below):
+cargo bench --manifest-path match_engine/Cargo.toml --bench e2e --locked -- \
+  --bff http://127.0.0.1:24510 --bff-target spot --bff-user 1 \
+  --bff-engine http://127.0.0.1:24501 --duration 12 --clients 64 --rate 5000 \
+  --burst 200 --burst-at-ms 6000
+cargo bench --manifest-path match_engine/Cargo.toml --bench e2e --locked -- \
+  --bff http://127.0.0.1:24900 --bff-target btcusdt --bff-user 1 \
+  --bff-engine http://127.0.0.1:24901 --duration 8 --clients 32 --rate 500 \
+  --burst 50 --burst-at-ms 4000
+```
+
+BFF stack recipes: for the inline spot path, build/start the engine and BFF release binaries;
+run the engine with `RAFT_WAL_FSYNC_MS=60000` (periodic 60 s policy; it permits a single voter
+and does not append-fsync during the 12 s window), `POST /init` with `[]`, configure symbol 1
+with 2 price/2 quantity decimals and 0.01 tick/lot via `/write`, then start the BFF with
+`--addr 127.0.0.1:24510 --engine 127.0.0.1:24501 --engine-id 1` (legacy `spot` target, inline
+mode because no ledger is configured). For the ledger/outbox path, start the spot ledger
+(`ledger --id 1 --api-addr 127.0.0.1:27800 --raft-addr 127.0.0.1:27801 --data-dir <dir>
+--instance-prefix spot --wal-sync false --init`), seed user 1 with `BTC=10` and `USDT=1000000`,
+start the engine with symbol 1 (8 base/2 quote decimals, 0.01 price tick, 0.0001 lot), start
+`dispatcher --ledger-addr 127.0.0.1:27800 --engine "11=127.0.0.1:24901=1" --poll-ms 25`, write a
+targets file for target `btcusdt` with `product:"spot"`, `ledgerAddr:"127.0.0.1:27800"`,
+`ledgerTarget:11`, and start the BFF with `--addr 127.0.0.1:24900 --targets <file>
+--order-wait-ms 30000` (ledger-only mode). The optional `scripts/bench_order_system.py load`
+subcommand also drives the BFF and prints 1-second buckets plus hop diffs; it is Python/httpx
+single-threaded and becomes client-bound before these Rust-driven rates.
+
+### Engine HTTP edge, no fsync, 5,000 offered writes/s
+
+12 s, 64 pre-connected clients, 200-request microburst at +6 s, market-data enabled with a
+wire-encode+discard sink. All 60,168 requests completed (no rejects/failures); the open-loop
+client latency includes generator dispatch lag (measured separately), while service latency
+excludes it.
+
+| Measure | P50 | P90 | P99 | P99.9 | Max |
+|---|---:|---:|---:|---:|---:|
+| Client open-loop + burst (scheduled send → completion) | 3.09 ms | 4.30 ms | 5.47 ms | 12.86 ms | 13.14 ms |
+| Client service (actual send → completion) | 1.43 ms | 2.44 ms | 3.57 ms | 5.22 ms | 7.56 ms |
+| Generator dispatch lag (scheduled → actual send) | 1.64 ms | 2.16 ms | 2.54 ms | — | 4.57 ms |
+| Microburst service (200/200 accepted) | 8.55 ms | 9.11 ms | 9.83 ms | 10.04 ms | 10.04 ms |
+
+Engine hop histograms over the load window (`max<=` is the bucket upper bound; nested hops are
+not additive):
+
+| Hop | Count | P50 | P90 | P99 | P99.9 | Max<= | Mean |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| `http_edge` | 60,168 | 767 ns | 1.66 µs | 9.21 µs | 294.9 µs | 1.57 ms | 1.97 µs |
+| `http_egress` | 60,168 | 3.07 µs | 6.65 µs | 14.3 µs | 65.5 µs | 590 µs | 3.82 µs |
+| `http_total` | 60,168 | 720.9 µs | 1.31 ms | 1.97 ms | 4.72 ms | 5.24 ms | 807.8 µs |
+| `raft_client_write` | 60,168 | 720.9 µs | 1.31 ms | 1.97 ms | 4.72 ms | 5.24 ms | 801.5 µs |
+| `wal_append` | 2,884 | 45.1 µs | 114.7 µs | 196.6 µs | 426.0 µs | 3.15 ms | 53.4 µs |
+| `sm_apply` | 60,168 | 895 ns | 2.05 µs | 13.3 µs | 49.2 µs | 180.2 µs | 1.46 µs |
+| `market_data_tap` | 60,168 | 43 ns | 175 ns | 895 ns | 1.92 µs | 131.1 µs | 110 ns |
+| `market_data_process` | 60,168 | 511 ns | 1.28 µs | 4.61 µs | 36.9 µs | 393.2 µs | 792 ns |
+| `market_data_publish` | 120,938 | 175 ns | 351 ns | 1.15 µs | 13.3 µs | 393.2 µs | 213 ns |
+
+One-second completion buckets (latency is scheduled send → completion):
+
+| Second | Accepted | P50 | P90 | P99 | P99.9 | Max |
+|---:|---:|---:|---:|---:|---:|---:|
+| 0 | 4,928 | 3.27 ms | 4.38 ms | 5.09 ms | 5.47 ms | 5.52 ms |
+| 1 | 5,056 | 2.84 ms | 4.24 ms | 5.19 ms | 5.57 ms | 5.63 ms |
+| 2 | 4,992 | 3.25 ms | 4.50 ms | 5.34 ms | 5.54 ms | 5.56 ms |
+| 3 | 4,992 | 3.23 ms | 4.20 ms | 4.93 ms | 5.19 ms | 5.22 ms |
+| 4 | 4,992 | 3.05 ms | 4.26 ms | 4.90 ms | 5.38 ms | 5.44 ms |
+| 5 | 4,992 | 3.37 ms | 4.39 ms | 5.02 ms | 5.19 ms | 6.20 ms |
+| 6 (burst) | 5,192 | 2.98 ms | 4.89 ms | 12.88 ms | 13.09 ms | 13.14 ms |
+| 7 | 4,992 | 3.21 ms | 4.40 ms | 5.48 ms | 5.62 ms | 5.63 ms |
+| 8 | 4,992 | 3.11 ms | 4.03 ms | 6.66 ms | 7.88 ms | 8.54 ms |
+| 9 | 5,056 | 2.92 ms | 3.98 ms | 5.30 ms | 6.19 ms | 6.22 ms |
+| 10 | 4,992 | 2.85 ms | 4.11 ms | 4.82 ms | 4.99 ms | 5.02 ms |
+| 11 | 4,992 | 3.26 ms | 4.31 ms | 6.74 ms | 7.33 ms | 7.47 ms |
+
+The worst second by P99 was second 6 (the microburst second: 5,192 accepted, P99 12.88 ms,
+P99.9 13.09 ms, max 13.14 ms). The next second recovered to P99 5.48 ms; the later seconds 8
+and 11 (P99 6.66/6.74 ms) did not show sustained degradation. Attribution from the nested hops:
+HTTP validation/egress are microseconds; state-machine apply is sub-microsecond at P50 with
+P99.9 49 µs; the three market-data hops are sub-microsecond at P50 and P99 4.6 µs or less;
+the critical path is `raft_client_write` (consensus/queueing wait, containing 2,884 batched WAL
+appends for 60,168 entries, about 21 entries per append; WAL P50 45 µs without fsync).
+
+### Engine gRPC edge, no fsync, 5,000 offered writes/s
+
+Same 12 s/64-client/200-burst/market-data shape over the gRPC `MatchEngineApi::Write` path:
+
+| Measure | P50 | P90 | P99 | P99.9 | Max |
+|---|---:|---:|---:|---:|---:|
+| Client open-loop + burst | 3.97 ms | 5.30 ms | 6.60 ms | 7.54 ms | 7.76 ms |
+| Client service | 1.90 ms | 3.12 ms | 4.26 ms | 5.55 ms | 6.01 ms |
+| Generator dispatch lag | 2.00 ms | 2.72 ms | 2.91 ms | — | 3.19 ms |
+| Microburst service (200/200 accepted) | 5.31 ms | 5.72 ms | 5.95 ms | 5.97 ms | 5.97 ms |
+
+| Hop | Count | P50 | P90 | P99 | P99.9 | Max<= | Mean |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| `grpc_edge` | 60,168 | 575 ns | 1.41 µs | 3.58 µs | 18.4 µs | 459 µs | 765 ns |
+| `grpc_egress` | 60,168 | 1.54 µs | 3.33 µs | 6.66 µs | 24.6 µs | 164 µs | 1.84 µs |
+| `grpc_total` | 60,168 | 491.5 µs | 917.5 µs | 1.70 ms | 4.19 ms | 4.72 ms | 543.1 µs |
+| `raft_client_write` | 60,168 | 458.8 µs | 917.5 µs | 1.70 ms | 4.19 ms | 4.72 ms | 540.0 µs |
+| `wal_append` | 13,549 | 18.4 µs | 45.1 µs | 81.9 µs | 229.4 µs | 3.67 ms | 23.8 µs |
+| `sm_apply` | 60,168 | 1.02 µs | 2.82 µs | 11.3 µs | 28.7 µs | 262.1 µs | 1.60 µs |
+| `market_data_tap` | 60,168 | 87 ns | 319 ns | 895 ns | 2.82 µs | 41 µs | 146 ns |
+| `market_data_process` | 60,168 | 639 ns | 1.54 µs | 3.84 µs | 18.4 µs | 197 µs | 879 ns |
+| `market_data_publish` | 120,938 | 175 ns | 383 ns | 1.15 µs | 4.61 µs | 148 µs | 221 ns |
+
+| Second | Accepted | P50 | P90 | P99 | P99.9 | Max |
+|---:|---:|---:|---:|---:|---:|---:|
+| 0 | 4,928 | 3.85 ms | 5.06 ms | 7.19 ms | 7.58 ms | 7.60 ms |
+| 1 | 4,992 | 4.17 ms | 5.49 ms | 6.47 ms | 7.22 ms | 7.25 ms |
+| 2 | 5,056 | 4.20 ms | 5.38 ms | 6.53 ms | 6.78 ms | 6.81 ms |
+| 3 | 4,950 | 4.18 ms | 5.57 ms | 6.47 ms | 6.73 ms | 6.76 ms |
+| 4 | 5,034 | 3.92 ms | 5.57 ms | 6.56 ms | 7.11 ms | 7.18 ms |
+| 5 | 4,992 | 3.32 ms | 4.49 ms | 5.40 ms | 5.79 ms | 5.81 ms |
+| 6 (burst) | 5,192 | 4.08 ms | 5.27 ms | 7.04 ms | 7.54 ms | 7.56 ms |
+| 7 | 4,992 | 3.96 ms | 5.18 ms | 6.49 ms | 6.61 ms | 6.66 ms |
+| 8 | 4,992 | 4.19 ms | 5.64 ms | 6.79 ms | 7.18 ms | 7.19 ms |
+| 9 | 5,056 | 3.63 ms | 5.24 ms | 6.31 ms | 6.48 ms | 6.51 ms |
+| 10 | 4,992 | 3.73 ms | 4.97 ms | 7.40 ms | 7.72 ms | 7.76 ms |
+| 11 | 4,992 | 4.30 ms | 5.55 ms | 6.88 ms | 7.59 ms | 7.66 ms |
+
+Worst second by P99 was second 10 (P99 7.40 ms, P99.9 7.72 ms, max 7.76 ms); the microburst
+second stayed at P99 7.04 ms. The gRPC application edge and egress hops are cheaper at P50 than
+HTTP (`grpc_edge` 0.58 µs vs `http_edge` 0.77 µs; `grpc_egress` 1.54 µs vs 3.07 µs), and the
+server `grpc_total` P50 is 491 µs vs `http_total` 721 µs. The single-channel gRPC client shape
+showed higher client service/queueing P50 (1.90 ms vs 1.43 ms) and more, smaller WAL batches
+(13,549 appends vs 2,884), so choose the transport by measured client shape rather than edge
+parse cost alone.
+
+### Matched-load WAL fsync A/B (200 offered writes/s)
+
+Same workload for both rows: 10 s, 8 clients, 20-request microburst at +5 s, market-data enabled;
+both accepted 2,012 requests with zero rejects/failures.
+
+| Measure | `RAFT_WAL_FSYNC_MS=0` (every append) | unset (no fsync) |
+|---|---:|---:|
+| Client open-loop + burst P50/P90/P99/P99.9/max | 9.32 / 11.26 / 13.99 / 28.48 / 28.49 ms | 3.16 / 3.96 / 4.64 / 4.78 / 4.79 ms |
+| Client service P50/P90/P99/P99.9/max | 7.74 / 9.13 / 12.52 / 26.08 / 26.09 ms | 0.69 / 1.11 / 1.57 / 1.72 / 1.74 ms |
+| `raft_client_write` P50/P99/P99.9/max | 7.86 / 12.58 / 27.26 / 27.26 ms | 0.39 / 0.92 / 1.18 / 1.31 ms |
+| `wal_append` count; P50/P99/P99.9/max | 448; 3.93 / 6.29 / 9.44 / 9.44 ms | 456; 49.2 / 180.2 / 360.4 / 360.4 µs |
+| `wal_fsync` count; P50/P99/P99.9/max | 448; 3.93 / 6.29 / 9.44 / 9.44 ms | 0 |
+| `sm_apply` P50/P99 | 1.28 µs / 15.4 µs | 1.54 µs / 18.4 µs |
+| `market_data_publish` count; P50/P99 | 4,045; 223 ns / 2.30 µs | 4,045; 223 ns / 2.30 µs |
+
+At this offered load the `wal_fsync` hop alone is P50 3.93 ms, essentially all of `wal_append`
+(P50 3.93 ms) and the dominant part of the end-to-end tail; `raft_client_write` P50 7.86 ms
+includes queueing behind an in-flight append in addition to the batch's own durability wait.
+Apply and market-data publication stay sub-microsecond/microsecond. The fsync worst bucket was
+second 9 (P99 28.48 ms); the no-fsync worst bucket was the burst second 5 (P99 4.78 ms).
+
+### BFF spot path: inline engine write (5,000 offered requests/s)
+
+Separate BFF process (legacy `spot` target, inline mode, no ledger) forwarding each order over
+gRPC to a single engine process with `RAFT_WAL_FSYNC_MS=60000` (periodic 60 s policy; no
+append fsync in the 12 s window), 64 clients, 200-request microburst at +6 s. All 60,168 orders
+completed.
+
+| Measure | P50 | P90 | P99 | P99.9 | Max |
+|---|---:|---:|---:|---:|---:|
+| BFF client open-loop + burst | 5.14 ms | 6.81 ms | 13.93 ms | 25.16 ms | 29.80 ms |
+| BFF client service | 3.67 ms | 5.27 ms | 11.29 ms | 16.96 ms | 24.55 ms |
+| BFF microburst service (200/200 accepted) | 17.43 ms | 21.20 ms | 23.85 ms | 24.61 ms | 24.61 ms |
+| `bff_total` | 3.41 ms | 4.72 ms | 10.49 ms | 16.78 ms | 23.07 ms |
+| `bff_engine_write` | 1.57 ms | 2.36 ms | 5.24 ms | 10.49 ms | 13.63 ms |
+| engine `grpc_total` | 589.8 µs | 983.0 µs | 2.36 ms | 7.34 ms | 7.86 ms |
+| engine `raft_client_write` | 589.8 µs | 983.0 µs | 2.36 ms | 7.34 ms | 7.86 ms |
+| engine `wal_append` (10,226 appends) | 20.5 µs | 49.2 µs | 106.5 µs | 917.5 µs | 6.82 ms |
+| engine `sm_apply` | 639 ns | 1.41 µs | 9.22 µs | 20.5 µs | 213 µs |
+
+BFF 1-second buckets (client scheduled send → completion):
+
+| Second | Accepted | P50 | P90 | P99 | P99.9 | Max |
+|---:|---:|---:|---:|---:|---:|---:|
+| 0 | 4,928 | 5.00 ms | 6.12 ms | 13.71 ms | 18.13 ms | 18.19 ms |
+| 1 | 4,992 | 4.91 ms | 6.11 ms | 8.29 ms | 11.08 ms | 11.11 ms |
+| 2 | 4,992 | 5.01 ms | 5.88 ms | 8.31 ms | 9.03 ms | 9.11 ms |
+| 3 | 5,045 | 5.35 ms | 6.83 ms | 14.09 ms | 14.89 ms | 16.04 ms |
+| 4 | 5,003 | 6.29 ms | 9.47 ms | 12.63 ms | 13.89 ms | 20.85 ms |
+| 5 | 4,992 | 6.37 ms | 10.09 ms | 23.98 ms | 27.02 ms | 29.80 ms |
+| 6 (burst) | 5,192 | 5.39 ms | 6.97 ms | 23.87 ms | 27.10 ms | 27.15 ms |
+| 7 | 4,992 | 4.82 ms | 5.48 ms | 6.09 ms | 6.36 ms | 6.43 ms |
+| 8 | 4,992 | 5.00 ms | 5.77 ms | 6.53 ms | 9.02 ms | 9.05 ms |
+| 9 | 4,992 | 5.01 ms | 5.83 ms | 8.87 ms | 9.74 ms | 9.76 ms |
+| 10 | 4,992 | 4.91 ms | 5.55 ms | 8.05 ms | 8.63 ms | 8.69 ms |
+| 11 | 5,056 | 4.89 ms | 5.62 ms | 7.01 ms | 8.49 ms | 8.58 ms |
+
+Worst second by P99 was second 5 (P99 23.98 ms, P99.9 27.02 ms); the burst second 6 was close
+(P99 23.87 ms), and second 7 recovered to P99 6.09 ms. `bff_total` minus `bff_engine_write`
+(P50 ~1.8 ms) is BFF request validation/symbol-config lookup/response preparation, not a single
+hop; `bff_engine_write` includes BFF gRPC channel/tonic overhead on top of engine `grpc_total`
+(590 µs P50). Engine `wal_append` is batched (10,226 appends for 60,168 writes) and apply is
+~0.6 µs P50; the BFF and client queueing dominate this path.
+
+### BFF spot path: ledger reservation + outbox (500 offered requests/s)
+
+Separate processes: spot ledger (`--wal-sync false --init`, user 1 seeded), single engine
+(`RAFT_WAL_FSYNC_MS=60000`), dispatcher (`--poll-ms 25`), and BFF in ledger-only mode
+(`--order-wait-ms 30000`). 8 s, 32 clients, 50-request microburst at +4 s; all 4,018 orders
+completed (no rejects/failures).
+
+| Measure | P50 | P90 | P99 | P99.9 | Max |
+|---|---:|---:|---:|---:|---:|
+| BFF client open-loop + burst | 15.84 ms | 26.91 ms | 35.00 ms | 40.41 ms | 41.37 ms |
+| BFF client service | 14.10 ms | 25.12 ms | 32.82 ms | 38.72 ms | 39.31 ms |
+| BFF microburst service (50/50 accepted) | 15.12 ms | 25.99 ms | 26.42 ms | 26.42 ms | 26.42 ms |
+| `bff_total` | 14.68 ms | 25.17 ms | 33.55 ms | 41.94 ms | 41.94 ms |
+| `bff_outbox_wait` | 12.58 ms | 23.07 ms | 31.46 ms | 37.75 ms | 37.75 ms |
+| `bff_ledger` (reserve/bind command) | 917.5 µs | 1.31 ms | 1.84 ms | 2.62 ms | 2.88 ms |
+| engine `grpc_total` (dispatcher write) | 61.4 µs | 163.8 µs | 327.7 µs | 1.18 ms | 3.93 ms |
+| engine `wal_append` | 5.12 µs | 18.4 µs | 73.7 µs | 655 µs | 3.41 ms |
+| engine `sm_apply` | 1.66 µs | 5.12 µs | 12.3 µs | 18.4 µs | 36.9 µs |
+
+`bff_engine_write` has no observations here because the dispatcher, not the BFF, calls the
+engine in ledger-only mode; the engine hops appear from the dispatcher's writes. The outbox wait
+is dominated by dispatcher poll cadence (25 ms interval) and batch processing, not engine apply
+or WAL append. One-second buckets: second 0 (480 accepted) P50/P99/P99.9/max 15.94/39.79/40.45/
+40.45 ms; seconds 1–3 ~15.8–15.9 ms P50, P99 27.9–39.6 ms; burst second 4 (530 accepted) P50/P99/
+P99.9/max 15.88/39.51/39.72/39.74 ms; through second 7 P50 15.7–15.9 ms, P99 ~28–29 ms. Worst
+second by P99 was second 0 (P99 39.79 ms).
+
+### Public-vs-private publication ordering
+
+`e2e --ordering --ordering-count 200` sends 200 sequential non-crossing orders through the real
+apply → tap → processor path with an injected `MarketDataSink` that records `Instant` per
+published message; the private completion is measured when `MatchEngineClient::write` returns
+after the HTTP response. All 200 orders paired; 604 public messages were recorded.
+
+| Pairing | Pairs | Public first | Private first | Median (public − private) | P90 | P99 | Min | Max |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| Earliest public frame (any stream) | 200 | 200 (100%) | 0 | −36.58 µs | −32.75 µs | −31.42 µs | −95.79 µs | −31.04 µs |
+| Lifecycle frame | 200 | 200 (100%) | 0 | −36.38 µs | −32.58 µs | −31.21 µs | −94.92 µs | −30.88 µs |
+
+Private response latency was P50/P90/P99/P99.9/max 117.8/131.4/192.3/413.8/413.8 µs; engine
+hops were `raft_client_write` P50 49.2 µs/P99 90.1 µs, `sm_apply` P50 0.831 µs/P99 4.61 µs,
+`market_data_tap` P50 87 ns, `market_data_process` P50 479 ns/P99 1.79 µs and
+`market_data_publish` P50 43 ns/P99 319 ns. Ordering in this idle single-node loopback sample
+is public-first because apply enqueues the tap before sending the private responder and the
+processor drains promptly; it is same-process monotonic timing, not a wire/passive-tap result,
+and does not test mass-quote/fan-out or overloaded ordering (see #67b).
+
+### Replica/voter A/B symmetry
+
+`cluster_e2e --rounds 1 --concurrency-only --clients 8,64` (four in-process loopback voters,
+no fsync, shared process). Client sweep: 8 clients accepted 2,000 at 18,335 writes/s, P50/P90/
+P99/P99.9 408.4 µs / 535.5 µs / 706.3 µs / 3.43 ms; 64 clients accepted 1,984 at 55,164
+writes/s, P50/P90/P99/P99.9 1.09 ms / 1.48 ms / 1.83 ms / 1.96 ms.
+
+Per-voter hop diffs over the workload window:
+
+| Voter | `raft_client_write` P50/P99/P99.9 | `wal_append` n; P50/P99/P99.9/max<= | `sm_apply` P50/P99/P99.9/max<= |
+|---|---:|---:|---:|
+| 1 (leader) | 458.8 µs / 1.18 ms / 3.41 ms | 1,272; 6.66 µs / 45.1 µs / 245.8 µs / 2.88 ms | 479 ns / 9.22 µs / 30.7 µs / 65.5 µs |
+| 2 (follower) | — | 539; 8.19 µs / 61.4 µs / 2.88 ms / 2.88 ms | 511 ns / 7.17 µs / 18.4 µs / 36.9 µs |
+| 3 (follower) | — | 541; 8.19 µs / 61.4 µs / 2.88 ms / 2.88 ms | 511 ns / 6.66 µs / 24.6 µs / 81.9 µs |
+| 4 (follower) | — | 541; 9.22 µs / 61.4 µs / 90.1 µs / 90.1 µs | 511 ns / 6.14 µs / 15.4 µs / 49.2 µs |
+
+Voters 2 and 3 (equivalent followers) are symmetric at P50/P99 for `wal_append` and apply P50;
+voter 4's `wal_append` P99/99.9 is lower on this run (61.4/90.1 µs) while voters 2/3 share one
+2.88 ms bucket outlier; leader apply is slightly faster at P50 than followers (479 ns vs 511 ns)
+and has the client-written HTTP hops (`http_edge` P50 1.54 µs, P99 13.3 µs; `http_total` P50
+458.8 µs). No systematic voter asymmetry is visible in this single round; one outlier bucket
+and in-process scheduling mean this is a symmetry check, not a confidence interval. Unary
+`raft_append_rpc` remained at 0 because OpenRaft's steady-state replication uses `AppendStream`.
+
+### Scope and caveats
+
+- **Clock source and path:** all timings use `std::time::Instant` (monotonic); BFF/engine/ledger
+  are separate loopback processes and are not compared by subtracting cross-process clocks.
+  Ordering uses one process's monotonic clock for the sink callback and HTTP client completion.
+  There is no PTP/bounded clock sync, passive tap, eBPF or hardware timestamp, no multi-host or
+  cross-zone hop, and no Deribit/exchange-side parity claim. Full external-clock/passive-tap
+  evidence remains #10.
+- **Timer-resolution and bucket resolution:** client samples are exact `Instant` durations;
+  engine/BFF histogram quantiles and `max<=` are inclusive bucket upper bounds (the highest
+  populated bucket for an interval diff, because cumulative max is not diffable). `max` in client
+  tables and microburst tables is exact. Fixed buckets have ~6% width near 1 ms and coarser
+  resolution at larger values.
+- **Load model:** closed-loop and open-loop are separate (`e2e` prints service latency separately
+  from dispatch lag in open-loop runs); single-run open-loop client tails include macOS timer/
+  scheduler wakeup noise (dispatch lag P50 ~1.5–2 ms in these runs). No CPU pinning/isolation on
+  this host. The node, generator and (for engine runs) sink share one process, so process CPU is
+  node + generator. These are run-specific engineering baselines; use #67b for deterministic
+  load-band regression gates and a separate load-generator process.
+- **Coverage limits:** `e2e` defaults to single-node no-fsync unless `RAFT_WAL_FSYNC_MS` is set;
+  the BFF stacks used a single-node engine with periodic 60 s fsync and ledger `--wal-sync false`
+  to avoid requiring a four-voter group, so they are not durable or highly available. Market-data
+  publish uses an in-process wire-encode+discard sink (not NATS/Aeron network I/O). `raft_append_rpc`
+  is unary-only and was zero under stream replication. Public/private ordering and fsync A/B are
+  small local samples; do not extrapolate P99.9 or exchange-parity claims from them.
 
 ## Production configuration decisions (2026-11-08)
 
@@ -1494,7 +1845,8 @@ At the production 1 MiB per-connection cap, the 12.3 KB depth frame exhausts the
 after roughly 85 queued frames, before the 1,024-frame count cap; the 256 MiB process cap is the
 aggregate backstop. At 4,096 connections the average process allowance is 64 KiB per connection,
 so large/combined frames bind the byte budget first. These are same-host synthetic BBO/loopback
-measurements, not Aeron/NATS ingestion, real network latency or production TLS. The large-frame
+measurements, not real-network latency or production TLS; the following #18c section adds real
+NATS/Aeron ingestion under load. The large-frame
 aggregate and slow-consumer `1013` rows were completed by #18a on 2026-12-15 (below); the B9 RSS/FD
 progressive curve remains optional capacity profiling.
 
@@ -1571,6 +1923,47 @@ in-process synthetic results (same caveats as the #18b table); they close the #1
 B7/B8 follow-ups but are not a production or multi-host capacity claim. `ws_soak --mode remote`
 still drives the deployed ingress with the same phases and now supports the payload/read-deadline
 options.
+
+### Real NATS/Aeron ingestion fan-out parity (#18c, 2026-12-22)
+
+`market_data_system/tests/transport_fanout.rs` drives the same deterministic load through both
+real transports into the service and eight subscribed WebSocket clients. Each cycle offers three
+stream messages (`trade`, `bookTicker`, `kline_1s`) and then a 20-level reset depth snapshot
+(~1.5 KiB, fragmented across Aeron frames); the service is configured in exact mode (terminal
+conflation and frame budget disabled) so the expected fan-out shape is exact. The test waits for
+the three stream outputs to drain before offering snapshots, avoiding dependence on cross-stream
+polling order. Each of the eight clients must receive all 1,280 per-client frames for a 256-cycle
+run (256 each of `trade`, `bookTicker`, `kline`, `resync` and `depthSnapshot`), with identical
+payload bytes across clients and transports and zero decode/source-loss/gap/broadcast-lag/1013
+counters. `NATS_URL` selects a real NATS server; without it the test uses an in-process Core
+protocol broker so CI stays self-contained.
+
+Evidence run on the development host (debug test build, loopback, a real `nats:2.11-alpine`
+server at `nats://127.0.0.1:14223`, and an embedded Aeron media driver):
+
+| Run | Offered load | Fanout result | NATS / Aeron wall | Max frame |
+|---|---|---:|---:|---:|
+| Default parity | 8 clients × 256 cycles (1,024 wire frames) | 10,240 frames, 421,158 B/client, exact payload parity | 543 ms / 1,574 ms | 1,237 B |
+| Scaled parity | 8 clients × 2,048 cycles (8,192 wire frames) | 81,920 frames, 3,387,836 B/client, exact payload parity | 4,058 ms / 4,262 ms | 1,238 B |
+
+Both runs had zero client errors, sequence gaps, decode errors, source losses, broadcast lag,
+terminal conflation/throttling and `1013` closes. The scaled run delivered 27.1 MB of aggregate
+WebSocket payload across 81,920 frames. These are single-host debug-test measurements including
+connection setup and in-process clients; they are transport-admission evidence, not production
+latency or multi-host capacity numbers.
+
+The parity test exposed a real Aeron source bug: a 20-level snapshot exceeded Aeron's default MTU
+and `AeronSubscription::poll_fn` delivered raw fragments, so `wire::decode` failed on every
+fragmented snapshot. `AeronSource` now wraps each stream subscription in an
+`AeronFragmentAssembler` before decoding, and `tests/aeron.rs` adds
+`fragmented_aeron_snapshot_is_reassembled_before_decode` plus the single-node multi-subscriber
+load test. Reproduce with:
+
+```sh
+NATS_URL=nats://127.0.0.1:14223 TRANSPORT_FANOUT_CLIENTS=8 TRANSPORT_FANOUT_CYCLES=2048 \
+  cargo test --manifest-path market_data_system/Cargo.toml \
+    --features aeron,aeron-precompiled --test transport_fanout --locked -- --nocapture
+```
 
 ### Terminal private-push payloads (2026-12-14)
 

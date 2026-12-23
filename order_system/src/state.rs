@@ -52,6 +52,8 @@ use matchengine_raft::order_book::TimeInForce;
 use matchengine_raft::order_book::VolumeUnit;
 use matchengine_raft::store::MatchEngineRequest;
 use matchengine_raft::store::MatchEngineResponse;
+use matchengine_service::Hop;
+use matchengine_service::LatencyMetrics;
 
 use crate::delivery_flow::DeliveryEnforcement;
 use crate::delivery_flow::validate_order_shape as validate_delivery_order_shape;
@@ -135,6 +137,10 @@ const STATE_CACHE_TTL: Duration = Duration::from_millis(1_000);
 /// Shared full-book snapshot TTL. One engine read serves every user/depth
 /// view for this window; the BFF filters by owner locally.
 const FULL_BOOK_CACHE_TTL: Duration = Duration::from_millis(1_000);
+/// Replicated symbol configuration is immutable once trading starts. Cache the
+/// read briefly to remove a per-placement engine RPC; `ConfigureSymbol` clears
+/// the cache immediately and the engine remains authoritative for rejection.
+const SYMBOL_CONFIG_CACHE_TTL: Duration = Duration::from_millis(1_000);
 /// How long a ledger target-status probe (the close-only gate that overrides
 /// the catalog phase) may be reused before refreshing again.
 const LEDGER_PHASE_TTL: Duration = Duration::from_millis(500);
@@ -834,6 +840,8 @@ pub struct EngineBackend {
     min_applied: AtomicU64,
     /// Incremental retained fill-event cache for trade history endpoints.
     trade_fills: AsyncMutex<TradeFillCache>,
+    /// Cached replicated symbol configuration and fetch time.
+    symbol_cache: AsyncMutex<Option<(Instant, SymbolConfig)>>,
 }
 
 impl EngineBackend {
@@ -853,7 +861,13 @@ impl EngineBackend {
         order_wait: Duration,
     ) -> Self {
         let mut options_clients = HashMap::new();
-        Self::new_with_config_and_clients(target, default_mode, order_wait, &mut options_clients)
+        Self::new_with_config_and_clients(
+            target,
+            default_mode,
+            order_wait,
+            &mut options_clients,
+            LatencyMetrics::shared(),
+        )
     }
 
     fn new_with_config_and_clients(
@@ -864,6 +878,7 @@ impl EngineBackend {
             String,
             matchengine_options_ledger::client::OptionLedgerClient,
         >,
+        latency: Arc<LatencyMetrics>,
     ) -> Self {
         let engine = normalize_engine_addr(&target.engine);
         // When the renderer supplies the full Raft member set, enable
@@ -878,6 +893,7 @@ impl EngineBackend {
                 target.ledger_addr.map(|addr| {
                     LedgerEnforcement::new(&addr, ledger_target, target.engine_id)
                         .expect("ledger endpoint address is valid")
+                        .with_latency(latency.clone())
                 })
             } else {
                 Some(
@@ -886,7 +902,8 @@ impl EngineBackend {
                         ledger_target,
                         target.engine_id,
                     )
-                    .expect("ledger shard endpoints are valid"),
+                    .expect("ledger shard endpoints are valid")
+                    .with_latency(latency.clone()),
                 )
             }
         } else {
@@ -1041,7 +1058,8 @@ impl EngineBackend {
             .into_iter()
             .map(|member| (member.node_id, normalize_engine_addr(&member.addr)))
             .collect();
-        let client = EngineGrpcClient::new(target.engine_id, engine.clone(), members);
+        let client = EngineGrpcClient::new(target.engine_id, engine.clone(), members)
+            .with_latency(latency.clone());
         let label = if target.label.trim().is_empty() {
             target.id.clone()
         } else {
@@ -1099,6 +1117,7 @@ impl EngineBackend {
             full_book_cache: AsyncMutex::new(None),
             min_applied: AtomicU64::new(0),
             trade_fills: AsyncMutex::new(TradeFillCache::default()),
+            symbol_cache: AsyncMutex::new(None),
         }
     }
 
@@ -1490,7 +1509,22 @@ impl EngineBackend {
     /// Replicated symbol configuration used by the Binance `exchangeInfo`
     /// and the order filters.
     pub(crate) async fn symbol_config(&self) -> Result<SymbolConfig, ApiError> {
-        self.read_json("symbol_config").await
+        self.symbol_config_cached().await
+    }
+
+    /// Cached replicated symbol configuration. The lock is held across the
+    /// fetch so concurrent cold callers coalesce into one engine read; a
+    /// failed read is never cached. `ConfigureSymbol` clears the entry.
+    async fn symbol_config_cached(&self) -> Result<SymbolConfig, ApiError> {
+        let mut cache = self.symbol_cache.lock().await;
+        if let Some((fetched_at, config)) = cache.as_ref()
+            && fetched_at.elapsed() < SYMBOL_CONFIG_CACHE_TTL
+        {
+            return Ok(config.clone());
+        }
+        let config: SymbolConfig = self.read_json("symbol_config").await?;
+        *cache = Some((Instant::now(), config.clone()));
+        Ok(config)
     }
 
     pub(crate) fn options(&self) -> Option<&OptionsEnforcement> {
@@ -1960,6 +1994,8 @@ impl EngineBackend {
     /// shows a stale own order for longer than the engine's own
     /// read-after-write visibility.
     pub(crate) async fn invalidate_caches(&self) {
+        // Symbol config is separate and immutable once trading starts; its
+        // cache is cleared on ConfigureSymbol rather than every write.
         self.state_cache.lock().await.clear();
         *self.full_book_cache.lock().await = None;
         if let Some(perp) = &self.perp {
@@ -2235,7 +2271,7 @@ impl EngineBackend {
     /// estimate as a real balance. Non-enforced targets skip the engine read.
     async fn assets(&self, user_id: u64) -> Result<AssetsState, ApiError> {
         if let Some(perp) = &self.perp {
-            let symbol: SymbolConfig = self.read_json("symbol_config").await?;
+            let symbol: SymbolConfig = self.symbol_config_cached().await?;
             let asset = matchengine_ledger::types::asset_id(&symbol.quote_asset.code);
             let view = perp.account(user_id, asset).await?;
             return Ok(AssetsState {
@@ -2254,7 +2290,7 @@ impl EngineBackend {
             });
         }
         if let Some(delivery) = &self.delivery {
-            let symbol: SymbolConfig = self.read_json("symbol_config").await?;
+            let symbol: SymbolConfig = self.symbol_config_cached().await?;
             let asset = matchengine_delivery_ledger::types::asset_id(&symbol.base_asset.code);
             let view = delivery.account(user_id, asset).await?;
             return Ok(AssetsState {
@@ -2276,7 +2312,7 @@ impl EngineBackend {
         // The wallet reads it through the same `/demo/api/assets` surface so
         // spot, perp and options accounts share one balance shape.
         if let Some(options) = &self.options {
-            let symbol: SymbolConfig = self.read_json("symbol_config").await?;
+            let symbol: SymbolConfig = self.symbol_config_cached().await?;
             let view = options.user_state(user_id).await?;
             return Ok(AssetsState {
                 schema_version: SCHEMA_VERSION,
@@ -2305,7 +2341,7 @@ impl EngineBackend {
                 spot_balances: None,
             });
         };
-        let symbol: SymbolConfig = self.read_json("symbol_config").await?;
+        let symbol: SymbolConfig = self.symbol_config_cached().await?;
         let balances = ledger.assets(user_id, &symbol).await?;
         Ok(AssetsState {
             schema_version: SCHEMA_VERSION,
@@ -2412,7 +2448,7 @@ impl EngineBackend {
     }
 
     pub(crate) async fn stream_asset_codes(&self) -> Option<(String, String)> {
-        let symbol: SymbolConfig = self.read_json("symbol_config").await.ok()?;
+        let symbol: SymbolConfig = self.symbol_config_cached().await.ok()?;
         Some((symbol.base_asset.code, symbol.quote_asset.code))
     }
 
@@ -2423,7 +2459,7 @@ impl EngineBackend {
         user_id: u64,
         event_id: Option<EventId>,
     ) -> Option<Value> {
-        let symbol: SymbolConfig = self.read_json("symbol_config").await.ok()?;
+        let symbol: SymbolConfig = self.symbol_config_cached().await.ok()?;
         let (asset_code, view) = if let Some(perp) = self.perp.as_ref() {
             let asset = matchengine_ledger::types::asset_id(&symbol.quote_asset.code);
             let view = perp.user_state_now(user_id, asset).await.ok()?;
@@ -2500,7 +2536,7 @@ impl EngineBackend {
     /// targets return `None`; a perpetual target with no perp ledger configured
     /// also returns `None`.
     async fn perp_view(&self, user_id: u64) -> Result<Option<PerpStateView>, ApiError> {
-        let symbol: SymbolConfig = self.read_json("symbol_config").await?;
+        let symbol: SymbolConfig = self.symbol_config_cached().await?;
         let (instrument, view) = if let Some(perp) = &self.perp {
             let asset = matchengine_ledger::types::asset_id(&symbol.quote_asset.code);
             // /state is the authoritative desk snapshot: bypass the 1 s poll
@@ -2532,7 +2568,7 @@ impl EngineBackend {
     /// Quote asset code from the applied symbol configuration (for example
     /// `USDT` on a perp target and `USD` on an options target).
     async fn quote_code(&self) -> Result<String, ApiError> {
-        let symbol: SymbolConfig = self.read_json("symbol_config").await?;
+        let symbol: SymbolConfig = self.symbol_config_cached().await?;
         Ok(symbol.quote_asset.code)
     }
 
@@ -2654,7 +2690,7 @@ impl EngineBackend {
         events: Option<EventsStatus>,
         fresh_book: bool,
     ) -> Result<EngineState, ApiError> {
-        let symbol: SymbolConfig = self.read_json("symbol_config").await?;
+        let symbol: SymbolConfig = self.symbol_config_cached().await?;
         let events = match events {
             Some(events) => events,
             None => self.client.events_status().await?,
@@ -2758,7 +2794,7 @@ impl EngineBackend {
             .await?
             .parse()
             .map_err(|error| ApiError::decode(format!("orderbook_sequence: {error}")))?;
-        let symbol: SymbolConfig = self.read_json("symbol_config").await?;
+        let symbol: SymbolConfig = self.symbol_config_cached().await?;
         let (orders, stops) = self.full_book().await?;
         let mut bids_page: Vec<Order> = orders
             .iter()
@@ -2891,7 +2927,7 @@ impl EngineBackend {
         }
         let product = self.product;
         let leverage = ticket.leverage.unwrap_or(1);
-        let symbol: SymbolConfig = self.read_json("symbol_config").await?;
+        let symbol: SymbolConfig = self.symbol_config_cached().await?;
         validate_product(&symbol, product, leverage)?;
         let order = ticket.build_order(symbol.symbol_id)?;
         if order.volume_unit == VolumeUnit::Base {
@@ -2956,7 +2992,7 @@ impl EngineBackend {
             }
         }
         let product = self.product;
-        let symbol: SymbolConfig = self.read_json("symbol_config").await?;
+        let symbol: SymbolConfig = self.symbol_config_cached().await?;
         let ledger = self.ledger.as_ref().expect("ledger checked");
 
         let mut prepared = Vec::with_capacity(tickets.len());
@@ -3269,7 +3305,7 @@ impl EngineBackend {
         }
         let leverage = ticket.leverage.unwrap_or(1);
         let trigger_kind = parse_trigger_kind(&ticket.trigger_kind)?;
-        let symbol: SymbolConfig = self.read_json("symbol_config").await?;
+        let symbol: SymbolConfig = self.symbol_config_cached().await?;
         validate_product(&symbol, Product::Perpetual, leverage)?;
         let order_ticket = PlaceTicket {
             side: ticket.side,
@@ -3387,7 +3423,7 @@ impl EngineBackend {
                 "perp iceberg orders are not supported yet",
             ));
         }
-        let symbol: SymbolConfig = self.read_json("symbol_config").await?;
+        let symbol: SymbolConfig = self.symbol_config_cached().await?;
         validate_product(&symbol, Product::Perpetual, leverage)?;
         let order = ticket.build_order(symbol.symbol_id)?;
         validate_order_shape(&spec, &order)?;
@@ -3648,7 +3684,7 @@ impl EngineBackend {
             )));
         }
         let trigger_kind = parse_trigger_kind(&ticket.trigger_kind)?;
-        let symbol: SymbolConfig = self.read_json("symbol_config").await?;
+        let symbol: SymbolConfig = self.symbol_config_cached().await?;
         validate_product(&symbol, Product::Delivery, leverage)?;
         let order_ticket = PlaceTicket {
             side: ticket.side,
@@ -3819,7 +3855,7 @@ impl EngineBackend {
                 "delivery iceberg orders are not supported yet",
             ));
         }
-        let symbol: SymbolConfig = self.read_json("symbol_config").await?;
+        let symbol: SymbolConfig = self.symbol_config_cached().await?;
         validate_product(&symbol, Product::Delivery, leverage)?;
         let order = ticket.build_order(symbol.symbol_id)?;
         validate_delivery_order_shape(&spec, &order)?;
@@ -4230,7 +4266,7 @@ impl EngineBackend {
         );
         let product = self.product;
         let leverage = ticket.leverage.unwrap_or(1);
-        let symbol: SymbolConfig = self.read_json("symbol_config").await?;
+        let symbol: SymbolConfig = self.symbol_config_cached().await?;
         validate_product(&symbol, product, leverage)?;
         let order = ticket.build_order(symbol.symbol_id)?;
         let fallback_price = if Self::needs_market_reference(&order) {
@@ -4666,7 +4702,7 @@ impl EngineBackend {
         if product == Product::Perpetual {
             validate_leverage(leverage).map_err(ApiError::bad_request)?;
         }
-        let symbol: SymbolConfig = self.read_json("symbol_config").await?;
+        let symbol: SymbolConfig = self.symbol_config_cached().await?;
         let order = ticket.build_order(symbol.symbol_id)?;
         let fallback_price = if Self::needs_market_reference(&order) {
             self.market_reference_price(&order, &symbol).await?
@@ -5145,7 +5181,7 @@ impl EngineBackend {
             order.price = intent.price;
             let new_price = request.new_price.unwrap_or(intent.price);
             let new_open = request.new_volume.unwrap_or_else(|| intent.open_volume());
-            let symbol: SymbolConfig = self.read_json("symbol_config").await?;
+            let symbol: SymbolConfig = self.symbol_config_cached().await?;
             validate_spot_order_terms(&symbol, new_price, new_open)?;
             let current_open = intent.open_volume();
             let current_principal = match intent.side {
@@ -5343,10 +5379,14 @@ impl EngineBackend {
     }
 
     async fn write_raw(&self, request: MatchEngineRequest) -> Result<EngineWriteResult, ApiError> {
+        let clears_symbol_cache = matches!(&request, MatchEngineRequest::ConfigureSymbol { .. });
         let result = self.client.write(&request).await;
         if let Ok(response) = &result {
             self.min_applied
                 .fetch_max(response.log_index, Ordering::AcqRel);
+        }
+        if clears_symbol_cache {
+            *self.symbol_cache.lock().await = None;
         }
         // Any write attempt may have changed the ledger; never serve a stale
         // cached snapshot to the desk that just submitted it.
@@ -5422,6 +5462,8 @@ pub struct DemoApp {
     phase_refresh: Notify,
     /// Atomic target count/readiness shared with the dedicated health server.
     health: Arc<crate::health::HealthState>,
+    /// Process-local per-hop latency histograms.
+    latency: Arc<LatencyMetrics>,
 }
 
 /// Asset codes known to the spot wallet: every spot pair contributes both
@@ -5487,7 +5529,8 @@ impl DemoApp {
             !targets.is_empty(),
             "at least one engine target is required"
         );
-        let backends = Self::build_backends(targets, default_mode, order_wait);
+        let latency = LatencyMetrics::shared();
+        let backends = Self::build_backends(&latency, targets, default_mode, order_wait);
         let health = crate::health::HealthState::new(backends.len());
         Self {
             targets: std::sync::RwLock::new(backends),
@@ -5497,12 +5540,14 @@ impl DemoApp {
             rate_limiter: crate::rate_limit::RateLimiter::shared_default(),
             phase_refresh: Notify::new(),
             health,
+            latency,
         }
     }
 
     /// Builds one backend per target, sharing one lazy options-ledger client
     /// per ledger address across the whole option chain.
     fn build_backends(
+        latency: &Arc<LatencyMetrics>,
         targets: Vec<TargetSpec>,
         default_mode: OrderEntryMode,
         order_wait: Duration,
@@ -5516,6 +5561,7 @@ impl DemoApp {
                     default_mode,
                     order_wait,
                     &mut options_clients,
+                    latency.clone(),
                 ))
             })
             .collect()
@@ -5544,6 +5590,11 @@ impl DemoApp {
 
     pub(crate) fn rate_limiter(&self) -> &crate::rate_limit::RateLimiter {
         &self.rate_limiter
+    }
+
+    /// Shared per-hop latency histograms for `/metrics` and `/latency/status`.
+    pub fn latency(&self) -> &Arc<LatencyMetrics> {
+        &self.latency
     }
 
     /// Builds a new target set and swaps it atomically only after every
@@ -5578,7 +5629,7 @@ impl DemoApp {
                 ));
             }
         }
-        let next = Self::build_backends(targets, self.default_mode, self.order_wait);
+        let next = Self::build_backends(&self.latency, targets, self.default_mode, self.order_wait);
         *self
             .targets
             .write()
@@ -6705,7 +6756,7 @@ impl DemoApp {
         }
         let selected_balances = match tokio::time::timeout(
             Duration::from_secs(1),
-            backend.read_json::<SymbolConfig>("symbol_config"),
+            backend.symbol_config_cached(),
         )
         .await
         {
@@ -6743,13 +6794,20 @@ impl DemoApp {
     }
 
     pub async fn place(&self, ticket: PlaceTicket) -> Result<PlaceOutcome, ApiError> {
-        self.backend(&ticket.target)?.place(ticket).await
+        let started = std::time::Instant::now();
+        let result = match self.backend(&ticket.target) {
+            Ok(backend) => backend.place(ticket).await,
+            Err(error) => Err(error),
+        };
+        self.latency.record(Hop::BffTotal, started.elapsed());
+        result
     }
 
     pub async fn place_batch(
         &self,
         request: PlaceBatchTicket,
     ) -> Result<PlaceBatchOutcome, ApiError> {
+        let started = std::time::Instant::now();
         let target = request
             .orders
             .iter()
@@ -6765,7 +6823,12 @@ impl DemoApp {
                 "every order in a batch must name the same target",
             ));
         }
-        self.backend(target)?.place_batch(request.orders).await
+        let result = match self.backend(target) {
+            Ok(backend) => backend.place_batch(request.orders).await,
+            Err(error) => Err(error),
+        };
+        self.latency.record(Hop::BffTotal, started.elapsed());
+        result
     }
 
     pub async fn order_status(
@@ -9442,5 +9505,60 @@ mod tests {
             "EXPIRED",
             delivery_trading_status(None, "", 1_000, Some(500), None, 1_000)
         );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn symbol_config_cache_reads_once_until_ttl_or_configure() {
+        use matchengine_raft::StorageConfig;
+        use matchengine_raft::build_match_engine_node;
+        use matchengine_raft::default_raft_config;
+        use openraft::async_runtime::WatchReceiver;
+        use std::collections::BTreeMap;
+
+        let addr = "127.0.0.1:24992";
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!(
+            "matchengine-order-symbol-cache-{}-{nanos}",
+            std::process::id()
+        ));
+        let storage = StorageConfig::new(&dir).with_instance_prefix("order-symbol-cache");
+        let node = build_match_engine_node(1, addr.to_string(), default_raft_config(), storage)
+            .await
+            .unwrap();
+        node.raft
+            .initialize(BTreeMap::from([(1, openraft::BasicNode::new(addr))]))
+            .await
+            .unwrap();
+        for _ in 0..200 {
+            if node.raft.metrics().borrow_watched().current_leader == Some(1) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        let backend = EngineBackend::new_with_config(
+            target("spot", Product::Spot, 1, addr),
+            OrderEntryMode::Inline,
+            Duration::ZERO,
+        );
+        let first = backend.symbol_config().await.unwrap();
+        let updated = SymbolConfig::new(0, 2, 2).unwrap();
+        assert_ne!(first, updated);
+        backend
+            .write_raw(MatchEngineRequest::ConfigureSymbol {
+                config: updated.clone(),
+            })
+            .await
+            .unwrap();
+        assert_eq!(updated, backend.symbol_config().await.unwrap());
+        node.shutdown().await.unwrap();
+        // A valid cache entry serves the configured symbol after the engine
+        // is gone; expiry must force a read and fail closed.
+        assert_eq!(updated, backend.symbol_config().await.unwrap());
+        tokio::time::sleep(SYMBOL_CONFIG_CACHE_TTL + Duration::from_millis(20)).await;
+        assert!(backend.symbol_config().await.is_err());
+        let _ = std::fs::remove_dir_all(dir);
     }
 }

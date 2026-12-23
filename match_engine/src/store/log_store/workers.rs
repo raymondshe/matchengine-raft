@@ -40,7 +40,11 @@ pub(super) async fn fsync_loop<C: RaftTypeConfig>(
                         continue;
                     }
                 };
-                let result = tokio::task::spawn_blocking(move || file.sync_data()).await;
+                let latency = inner.latency.clone();
+                let result = tokio::task::spawn_blocking(move || {
+                    sync_data_measured(&file, latency.as_deref())
+                })
+                .await;
                 match result {
                     Ok(Ok(())) => {}
                     Ok(Err(error)) => {
@@ -107,8 +111,13 @@ pub(super) async fn async_wal_loop<C: RaftTypeConfig>(
             let disk = inner.disk.read().unwrap();
             disk.writer.try_clone()
         };
+        let latency = inner.latency.clone();
         let result = match file {
-            Ok(file) => match tokio::task::spawn_blocking(move || file.sync_data()).await {
+            Ok(file) => match tokio::task::spawn_blocking(move || {
+                sync_data_measured(&file, latency.as_deref())
+            })
+            .await
+            {
                 Ok(result) => result,
                 Err(error) => Err(io::Error::other(format!(
                     "async WAL fsync task failed: {error}"

@@ -1,4 +1,6 @@
-//! Process-local Prometheus gauges for the private push hubs.
+//! Process-local Prometheus metrics for the private push hubs and per-hop latency summaries.
+
+use std::fmt::Write as _;
 
 use actix_web::HttpResponse;
 use actix_web::get;
@@ -36,7 +38,7 @@ pub async fn metrics(
     let socket_shared_local = u8::from(limiter.backend_name() == "local");
     let socket_shared_degraded = sockets.shared_degraded;
     let targets = app.target_count();
-    let body = format!(
+    let mut body = format!(
         "# HELP order_private_asset_accounts Distinct (target, user) accounts with an asset socket.\n\
          # TYPE order_private_asset_accounts gauge\n\
          order_private_asset_accounts {}\n\
@@ -168,7 +170,45 @@ pub async fn metrics(
         shed.admitted,
         shed.rejected,
     );
+    let latency = app.latency().summary();
+    body.push_str(
+        "# HELP order_latency_nanoseconds Per-hop latency quantile estimate in nanoseconds.\n\
+         # TYPE order_latency_nanoseconds gauge\n\
+         # HELP order_latency_max_nanoseconds Per-hop maximum recorded latency in nanoseconds.\n\
+         # TYPE order_latency_max_nanoseconds gauge\n\
+         # HELP order_latency_count_total Per-hop latency observation count.\n\
+         # TYPE order_latency_count_total counter\n",
+    );
+    for (hop, summary) in &latency.hops {
+        for (quantile, value) in [
+            ("0.5", summary.p50_ns),
+            ("0.9", summary.p90_ns),
+            ("0.99", summary.p99_ns),
+            ("0.999", summary.p999_ns),
+        ] {
+            let _ = writeln!(
+                body,
+                "order_latency_nanoseconds{{hop=\"{hop}\",quantile=\"{quantile}\"}} {value}"
+            );
+        }
+        let _ = writeln!(
+            body,
+            "order_latency_max_nanoseconds{{hop=\"{hop}\"}} {}",
+            summary.max_ns
+        );
+        let _ = writeln!(
+            body,
+            "order_latency_count_total{{hop=\"{hop}\"}} {}",
+            summary.count
+        );
+    }
     HttpResponse::Ok()
         .content_type("text/plain; version=0.0.4")
         .body(body)
+}
+
+/// Full per-hop latency bucket snapshot for interval diffs.
+#[get("/latency/status")]
+pub async fn latency_status(app: web::Data<DemoApp>) -> HttpResponse {
+    HttpResponse::Ok().json(app.latency().snapshot())
 }

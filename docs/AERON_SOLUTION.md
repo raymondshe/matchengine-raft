@@ -91,10 +91,13 @@ market-data egress below is independent. `docs/TRANSPORTS.md` records the gRPC-o
 **Implemented status:** the deterministic tap, shadow book, wire encoder (wire v7, snapshot v11),
 leader gating, JSONL sink, feature-gated Aeron `AeronSink` (exclusive publication per stream,
 embedded or external driver, periodic reset snapshot, idle STATUS heartbeat, stream-2010 snapshot
-request subscription) and consumer `AeronSource` are implemented. `scripts/aeron-linux-lab.sh`
-validates Linux external-driver IPC and loopback multicast; cross-node Kubernetes multicast is not
-yet validated. Remaining items: leadership-scoped publication lifecycle (`#33`), real multi-host
-fabric (`#10`), concurrent image-registration determinism (`#13a`), optional Archive transport.
+request subscription) and consumer `AeronSource` are implemented. `tests/aeron.rs` verifies two
+single-node subscribers receive identical frames under a 256-trade burst, and
+`scripts/aeron-linux-lab.sh` validates Linux external-driver IPC and loopback multicast (with the
+multicast scenario extended to assert wildcard receiver parity under a 300-order burst); cross-node
+Kubernetes multicast is not yet validated. Remaining items: leadership-scoped publication lifecycle
+(`#33`), real multi-host fabric (`#10`), concurrent image-registration determinism (`#13a`),
+optional Archive transport.
 
 ### 11. Recommendation
 
@@ -198,11 +201,15 @@ plaintext Aeron network; every node may become leader, so every node needs a dri
 ### 22. Testing and benchmarks
 
 Implemented coverage includes deterministic sequencing, wire encode/decode golden tests, timestamp
-and bar aggregation tests, processor gap/snapshot policy tests, embedded-driver publication and
-stream-2010 snapshot request round-trips, Linux external-driver IPC/multicast lab
-(`scripts/aeron-linux-lab.sh`) and feed-load benchmarks (`feed_load`). Remaining evidence: real
-multi-host fabric and leadership-scoped publication lifecycle (`#33`, `#10`); benchmark methodology
-and results live in [`PERFORMANCE.md`](./PERFORMANCE.md) and `MARKET_DATA_PLAN.md`.
+and bar aggregation tests, processor gap/snapshot policy tests, embedded-driver publication,
+stream-2010 snapshot request round-trips and two single-node subscribers verified for identical
+frames under a 256-trade load, fragmented Aeron snapshot reassembly, the Linux external-driver
+IPC/multicast lab (`scripts/aeron-linux-lab.sh`, whose multicast scenario now asserts wildcard
+receiver channels and a 300-order two-subscriber parity burst), real NATS/Aeron transport fan-out
+parity under load (`tests/transport_fanout.rs`, #18c) and feed-load benchmarks (`feed_load`).
+Remaining evidence: real multi-host fabric and leadership-scoped publication lifecycle (`#33`,
+`#10`); benchmark methodology and results live in [`PERFORMANCE.md`](./PERFORMANCE.md) and
+`MARKET_DATA_PLAN.md`.
 
 ### 23. Staged plan and effort
 
@@ -251,7 +258,7 @@ Aeron transport constants/delivery assurances and OpenRaft alpha.37 APIs without
 running Aeron. The 2026-11-04 review added the gRPC pipelining/snapshot baseline. Since then the
 implementation landed (`match_engine/src/market_data/aeron.rs`, `market_data_system/src/aeron_source.rs`,
 Linux lab, K8s Profile A/N docs, tests and benchmarks above), and this document was condensed to a
-decisions/design record. Open items are tracked in `TODO.md` (`#10`, `#13a`, `#33`, `#18c`).
+decisions/design record. Open items are tracked in `TODO.md` (`#10`, `#13a`, `#33`).
 
 ## Appendix B — references
 

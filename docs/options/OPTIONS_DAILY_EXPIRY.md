@@ -180,7 +180,8 @@ steps), calls and puts = 18 contracts.
 | Tue 2026-12-15 16:02 | `delistAfterMs = 24h`; contract `Delisted`; engine child removed; ledger settlement/history retained |
 
 The planner accepts `liveExpiries` 1–32; the D4 drill reached 10, while the checked-in quickstart
-profile keeps 3. Each date adds `strikes × 2` children **per pod**, so the cap is bounded by the
+profile keeps 2 to stay within the 12 GB OrbStack lab (a third 42-child date shard exhausts guest
+memory). Each date adds `strikes × 2` children **per pod**, so the cap is bounded by the
 shard's `packing.maxProcessesPerPod` (the quickstart uses 64; the live QQQ reference runs 82
 children per pod with a cap of 100).
 
@@ -856,7 +857,9 @@ reload it on a content hash (implemented):
 - Dispatcher/ingestor: `--targets /etc/options/targets.json`; the file contains
   `{ target, contract, engine, engineId }` (generated `engineId` is `0`); reload starts/stops
   per-target lanes. In-flight pages finish against the old mapping; the ledger cursor is keyed by
-  `(target, engineId)`, so a new target gets a fresh cursor.
+  `(target, engineId)`, so a new target gets a fresh cursor. A removed ingestor target performs a
+  bounded zero-wait drain of already-pending engine pages before its lane is dropped; the
+  dispatcher terminalizes cleanup-eligible outbox records for removed targets.
 - The dynamic target file is deliberately not part of the Deployment pod-template `config-hash`;
   only the static config is hashed. The operator renders `<cell>-targets`,
   `<cell>-pricer` and `<system>-options-targets` from the same resolved contract set.
@@ -922,6 +925,41 @@ After `delistAfterMs` past settlement, the worker sets `Delisted`. The planner t
 6. Keeps the contract/settlement in the ledger for the bounded terminal window (§13); the
    execution state is removed at settlement/delist and the history is capped by a deterministic
    terminal ring. Removing a binding is a discovery/UI operation, not a state deletion.
+
+The operator's retirement sweep is label-driven, not binding-driven. It discovers generated dates
+from `matching.io/options-chain`/`matching.io/options-chain-date` labels on `OptionExpiry`,
+`OptionSeries`, `TradingSymbol`, `SymbolDeployment`, `SymbolRoute` and `SymbolShard`, and expands
+their catalog references. A date whose bindings were already removed by a manifest re-apply or a
+manual symbol shutdown is therefore still swept once its ledger contracts are `Delisted`, are
+terminally `Settled` past the configured calendar delist point (the expiry worker no longer had
+a target to write the tombstone), or were archived by the terminal ring after a calendar
+`Delisted`, and `keepExpiredDays` has elapsed.
+
+Retirement is staged and idempotent:
+
+1. **Pause and drain** — remove the date's bindings from `OptionLedgerService.spec.contracts`
+   (which drops dispatcher/ingestor targets, expiry/risk worker children, BFF targets and the
+   pricer projection on the next render), set its `SymbolRoute`s to `Disabled`, and set its
+   `SymbolDeployment`s to `Disabled`. The engine supervisor sends SIGTERM to the removed child
+   (or Kubernetes terminates an empty per-date StatefulSet through the supervisor's SIGTERM
+   drain). The worker supervisor stops removed/changed children with SIGTERM and a 30 s drain
+   window; the ingestor drains bounded pending pages for a removed target before dropping its
+   lane; the dispatcher terminalizes cleanup-eligible outbox records even after a target is
+   removed.
+2. **Verify** — after a 60 s kubelet/ConfigMap/reload grace (the operator reconciles every 2 s
+   while a retirement is pending), verify the live worker config no longer carries the retired
+   contracts, the dispatcher/ingestor and BFF target ConfigMaps no longer contain the retired
+   targets, the `MarketDataRegistration` objects for the contracts are gone, the worker
+   supervisor has no stale/retired child, and the shard supervisor's `/processes` reports no
+   retired engine child. A date whose drain cannot be confirmed remains paused and is retried; no
+   generated CR is deleted early.
+3. **Delete** — record the date in the service's additive
+   `spec.listing.retiredDates` list (the planner suppresses retired dates so a clock race or an
+   administratively closed pre-expiry chain cannot be rematerialized), delete the generated
+   deployment/route/series/symbol/expiry CRs and the per-date shard once its last deployment is
+   gone (the template shard is paused, not deleted).
+   The ledger settlement history is untouched, `LiveContract` entries are tombstoned through the
+   normal read-model prune, and the shard's PVCs then follow `--retention-seconds`.
 
 The ledger has no public "delete contract" command, by design. Terminal pruning is deterministic
 state cleanup inside existing commands, not an operator-visible state deletion. Archive per-user
@@ -1308,11 +1346,12 @@ Algorithms:
 
 ```text
 close-only -> halt/cancel -> settle -> delisted
-  -> remove contract from active BFF/worker/ingestor targets
-  -> wait for the ingestor to drain and the feed to retire
-  -> mark the CR Delisted/retention-elapsed (or delete the CR)
+  -> retention elapsed, Ledger reports every contract Delisted (or archived)
+  -> label-discovered date: remove bindings, disable routes/deployments
+  -> wait for ingestor/dispatcher/worker/feed drain and engine child stop
+  -> delete generated CRs and per-date shard (template shard paused)
   -> ledger terminal prune may run independently (cap/ring)
-  -> prune shard data directory
+  -> PVC retention window, then prune shard data directory
 ```
 
 The ledger prune is deterministic but not operator-confirmed; it can happen before or after the CR
@@ -1526,14 +1565,18 @@ D1b (landed 2026-12-11):
   (`/klines`) or an external closing endpoint can be a source. A missing/stale quorum still leaves
   the contract `Settling` and never invents a price.
 - Retirement: after the ledger reports every contract `Delisted` and
-  `settlementTs + settlementDelayMs + keepExpiredDays` has elapsed, the operator deletes the
-  generated deployment/route/series/expiry CRs and removes the bindings. The ledger settlement
-  history remains. The engine supervisor accepts `--data-retention-days` and prunes retired
-  `<prefix>-<raft-id>` data directories that have been idle for the window; active prefixes and
-  fresh orphans are never touched.
+  `settlementTs + settlementDelayMs + keepExpiredDays` has elapsed, the operator discovers the
+  generated date by labels even if its service bindings were already dropped, removes the
+  bindings, pauses routes/deployments, confirms targets/feeds/workers/engine children drained,
+  then deletes the generated deployment/route/series/symbol/expiry CRs and per-date shard. The
+  ledger settlement history remains. The ingestor drains bounded pending pages on target removal,
+  the worker supervisor gives removed/changed children a 30 s SIGTERM drain, the engine
+  supervisor accepts `--data-retention-days` and prunes retired `<prefix>-<raft-id>` data
+  directories that have been idle for the window; active prefixes and fresh orphans are never
+  touched.
 - Tests: fail-closed phase projection, settlement adapter shapes, source-outage/restart paths
-  (`options-expiry`/`options-risk` worker tests), exact waterfall (`options_e2e`) and the
-  supervisor data-retention test.
+  (`options-expiry`/`options-risk` worker tests), exact waterfall (`options_e2e`), the label-only
+  orphan discovery/retirement predicate, drain gate checks and the supervisor data-retention test.
 
 ### D4 — Live daily rotation (done — 2026-12-11)
 

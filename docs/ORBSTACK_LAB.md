@@ -155,6 +155,12 @@ On 2026-11-11 both modes passed:
 - Multicast: both services ready `200`, both metrics advanced on the same order flow, both depth
   clients received a populated snapshot, and killing one service left the other ready and
   receiving.
+- On 2026-12-22 the multicast scenario was tightened to the production receiver shape: the engine
+  publisher keeps `|interface=lo` while both subscribers omit `interface=` and bind the wildcard
+  address, and the harness now asserts a 300-order crossing burst yields 300/300 byte-identical
+  trade WebSocket frames on both service processes with zero decode/loss/gap/broadcast-lag
+  counters while keeping the peer-kill check. The embedded-driver `tests/aeron.rs` suite verifies
+  the two single-node subscribers over a 256-trade burst.
 
 The first stream-2010 request can arrive before the request publication has connected; the source
 now keeps it pending and retries instead of dropping it. This is a single-host loopback multicast

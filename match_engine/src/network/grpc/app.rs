@@ -7,7 +7,9 @@
 
 use std::sync::Arc;
 use std::time::Duration;
+use std::time::Instant;
 
+use matchengine_service::Hop;
 use openraft::TryAsRef;
 use openraft::async_runtime::WatchReceiver;
 use openraft::error::ClientWriteError;
@@ -145,6 +147,7 @@ impl MatchEngineApiService {
 #[tonic::async_trait]
 impl MatchEngineApi for MatchEngineApiService {
     async fn write(&self, request: Request<WriteCommand>) -> Result<Response<WriteResult>, Status> {
+        let started = Instant::now();
         let mut request: MatchEngineRequest = postcard::from_bytes(&request.get_ref().request)
             .map_err(|error| Status::invalid_argument(error.to_string()))?;
         voters_ready(&self.app).map_err(Status::unavailable)?;
@@ -157,15 +160,26 @@ impl MatchEngineApi for MatchEngineApiService {
         })?;
         guard_request_symbol(&self.app, &request).map_err(Status::invalid_argument)?;
         stamp_intake_time(&mut request);
+        self.app.latency.record(Hop::GrpcEdge, started.elapsed());
 
-        match self.app.raft.client_write(request).await {
+        let raft_started = Instant::now();
+        let write_result = self.app.raft.client_write(request).await;
+        self.app
+            .latency
+            .record(Hop::RaftClientWrite, raft_started.elapsed());
+        match write_result {
             Ok(response) => {
                 let result = EngineWriteResult {
                     log_index: response.log_id.index,
                     response: response.data,
                 };
+                let egress_started = Instant::now();
                 let payload = encode_engine_write_result(&result)
                     .map_err(|error| Status::internal(error.to_string()))?;
+                self.app
+                    .latency
+                    .record(Hop::GrpcEgress, egress_started.elapsed());
+                self.app.latency.record(Hop::GrpcTotal, started.elapsed());
                 Ok(Response::new(WriteResult {
                     log_index: result.log_index,
                     response: payload,

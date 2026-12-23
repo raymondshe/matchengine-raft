@@ -1,6 +1,7 @@
 //! Apply and snapshot handling for the replicated state machine.
 
 use super::*;
+use matchengine_service::Hop;
 
 impl<C> StateMachineStore<C>
 where
@@ -446,6 +447,7 @@ where
         Strm: Stream<Item = Result<EntryResponder<C>, io::Error>> + Unpin + OptionalSend,
     {
         while let Some((entry, responder)) = entries.try_next().await? {
+            let entry_started = std::time::Instant::now();
             tracing::debug!(log_id = %entry.log_id, "replicate to sm");
             // Follower applies and log replay have no responder: their response
             // is discarded, so do not build one under the state-machine lock.
@@ -514,6 +516,9 @@ where
             self.publish_pending(publishes).await;
             // Wake long-poll readers only when the retained window advanced.
             self.notify_events(last_event);
+            if let Some(latency) = &self.latency {
+                latency.record(Hop::SmApply, entry_started.elapsed());
+            }
 
             if let Some(responder) = responder {
                 responder.send(response);

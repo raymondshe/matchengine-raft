@@ -8,6 +8,7 @@
 use std::collections::HashMap;
 use std::sync::Mutex;
 use std::time::Duration;
+use std::time::Instant;
 
 use actix_web::http::StatusCode;
 use matchengine_ledger_kit::grpc_client::GrpcClientProfile;
@@ -24,6 +25,8 @@ use matchengine_raft::network::grpc::pb::WriteCommand;
 use matchengine_raft::network::grpc::pb::match_engine_api_client::MatchEngineApiClient;
 use matchengine_raft::network::raft_addr_from_http;
 use matchengine_raft::store::MatchEngineRequest;
+use matchengine_service::Hop;
+use matchengine_service::LatencyMetrics;
 use tokio::sync::Mutex as AsyncMutex;
 use tonic::Status;
 use tonic::transport::Channel;
@@ -39,6 +42,7 @@ pub struct EngineGrpcClient {
     members: Vec<(u64, String)>,
     current: Mutex<(u64, String)>,
     clients: AsyncMutex<HashMap<String, Client>>,
+    latency: Option<std::sync::Arc<LatencyMetrics>>,
 }
 
 impl EngineGrpcClient {
@@ -51,7 +55,14 @@ impl EngineGrpcClient {
             members,
             current: Mutex::new((leader_id, leader_addr)),
             clients: AsyncMutex::new(HashMap::new()),
+            latency: None,
         }
+    }
+
+    /// Records client-side engine write latency into the shared histograms.
+    pub fn with_latency(mut self, latency: std::sync::Arc<LatencyMetrics>) -> Self {
+        self.latency = Some(latency);
+        self
     }
 
     fn current(&self) -> (u64, String) {
@@ -211,14 +222,18 @@ impl EngineGrpcClient {
         for attempt in 0..attempts {
             let (_, addr) = self.current();
             let mut client = self.client(&addr).await?;
-            match tokio::time::timeout(
+            let started = self.latency.as_ref().map(|_| Instant::now());
+            let write = tokio::time::timeout(
                 RPC_TIMEOUT,
                 client.write(WriteCommand {
                     request: payload.clone(),
                 }),
             )
-            .await
-            {
+            .await;
+            if let (Some(latency), Some(started)) = (&self.latency, started) {
+                latency.record(Hop::BffEngineWrite, started.elapsed());
+            }
+            match write {
                 Ok(Ok(response)) => {
                     return decode_engine_write_result(&response.into_inner().response)
                         .map_err(|error| ApiError::decode(error.to_string()));

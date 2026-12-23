@@ -27,14 +27,17 @@ capacity and conflicts); D1a/b added materialization, `openTs`, `status.chain` a
 readiness/projections; D2 added zero-restart pickup; D3 added ledger-aware settlement and retirement;
 R1–R4 bound the ledger's terminal state, filter stale marks, archive before prune and guard the
 reduce-only fill race. D4 is verified on the OrbStack quickstart (40 contracts/11 expiries, zero pod
-restarts across a `liveExpiries` 2→10 rotation); the checked-in quickstart profile materializes three
-daily dates with 21 strikes centered on the live index (42 contracts each, 146 total with the
-static chain) in one supervisor shard per date. Date shards are named
+restarts across a `liveExpiries` 2→10 rotation); the checked-in quickstart profile materializes two
+daily dates with 21 strikes centered on the live index (42 contracts each, 104 total with the
+static chain) in one supervisor shard per date, kept at two dates so the 12 GB OrbStack lab does
+not spawn a third 42-child shard. Date shards are named
 `<target>-<YYMMDD>`; the static 12-25 chain is `quick-options-261225` and pins
 `spec.workloadName: quick-options`, so the catalog rename adopted its existing StatefulSet, Services
-and PVCs instead of recreating per-contract engine state. Retirement deletes a date's generated
-`TradingSymbol`/series/expiry/deployment CRs and its shard once the ledger reports `Delisted` and
-the retention window elapses (a retired template is paused). The OrbStack
+and PVCs instead of recreating per-contract engine state. Retirement is label-driven and staged: after the ledger reports `Delisted` and the retention
+window elapses, the operator discovers old dates even without live bindings, pauses routes and
+deployments, waits for engine children, worker children, dispatcher/ingestor lanes, BFF targets
+and feed registrations to drain, then deletes the date's generated
+`TradingSymbol`/series/expiry/deployment CRs and its shard (a retired template is paused). The OrbStack
 `match-quickstart` lab runs the daily chain on the current `0.0.41` quickstart images; the listing
 and zero-restart evidence is recorded in `OPTIONS_DAILY_EXPIRY.md`.
 The #49c WebSocket surface is implemented in
@@ -48,11 +51,11 @@ fallback.
 The
 **supervisor family shard is live**: the production QQQ cell runs the 82-contract chain in one
 3-pod packed supervisor shard, with one single-symbol engine child per contract per pod and
-`processes.json` add/remove for daily expiry rotation; the quickstart lab runs 146 contracts
-across four expiries. Risk and expiry are batched: one `options-risk` child (repeated
+`processes.json` add/remove for daily expiry rotation; the current quickstart lab profile runs
+104 contracts across three expiries (two generated daily dates plus the static chain). Risk and expiry are batched: one `options-risk` child (repeated
 `--contract`) and one `options-expiry` child (per-contract `expiry-0.json` terms) plus the
 dispatcher, ingestor and bridge run as children of one combined `options-worker-supervisor` pod
-per options cell. The production reference and the 146-contract lab therefore use **five** worker
+per options cell. The production reference and the current 104-contract lab therefore use **five** worker
 children, not 167 or 295, and a new strike/date replaces only the affected child. Each contract
 keeps the replicated spec cached for 30 s and a settled contract short-circuits, so the idle poll
 cadence (1 s by default) does not read the ledger on every tick. A multi-book engine
@@ -67,7 +70,7 @@ and the option feed registration (#53b) are landed, with the design in
 
 *Vite dev stress view (`?optionsStress=500`): 500 synthetic QQQ strikes, 31 mounted rows and the full 500-strike scroll body. A rendering/performance fixture, not live market data.*
 
-The live QQQ reference cell lists the full **82-contract** `qqq-261225` chain (strikes 400–800 in 10-point steps, calls and puts) in one 3-pod supervisor shard with one engine child per contract per pod. The 500-strike image above is the dev-only `?optionsStress=500` fixture; the quickstart lab runs 146 contracts across four expiries. The terminal shows the tradeable targets.
+The live QQQ reference cell lists the full **82-contract** `qqq-261225` chain (strikes 400–800 in 10-point steps, calls and puts) in one 3-pod supervisor shard with one engine child per contract per pod. The 500-strike image above is the dev-only `?optionsStress=500` fixture; the quickstart lab runs 104 contracts across three expiries. The terminal shows the tradeable targets.
 
 - [Options ledger acceptance](./OPTIONS_LEDGER_ACCEPTANCE.md) — #57 100k/1M-position scale,
   snapshot, read/apply, BFF cold-cache and worker-roll evidence.

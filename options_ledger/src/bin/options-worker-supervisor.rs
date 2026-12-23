@@ -552,7 +552,11 @@ async fn terminate(child: &mut Child) {
             .status()
             .await;
     }
-    if tokio::time::timeout(Duration::from_secs(5), child.wait())
+    // A batched expiry/risk tick or an ingestor page may still be finishing
+    // when a retired contract removes or changes a child. Give the worker the
+    // same drain budget as an engine child before escalating to SIGKILL; the
+    // supervisor pod's 60 s termination grace still bounds the shutdown.
+    if tokio::time::timeout(Duration::from_secs(30), child.wait())
         .await
         .is_err()
     {

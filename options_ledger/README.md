@@ -180,7 +180,10 @@ signed position + premium/margin accounting
   (`CancelOptionOrder` for cancels, `RejectOptionOrder` for unbound submits, `ExpireOptionOrder`
   for pending amends), releasing holds and retiring outboxes; active contracts still require a
   configured target. The expiry worker force-expires working orders after a 30 s cancel grace when
-  the target/engine is gone, finalizing holds and outboxes before settlement.
+  the target/engine is gone, finalizing holds and outboxes before settlement. On a target-file
+  reload, the ingestor makes a bounded zero-wait drain of already-pending engine pages before it
+  drops a removed target; the worker supervisor gives removed/changed expiry/risk/dispatcher/
+  ingestor/bridge children a 30 s SIGTERM drain before escalating to SIGKILL.
 - **Fills:** one engine fill event per taker is applied atomically for both sides. The ledger moves
   premium from the buyer's hold to the seller, books fees, updates signed positions and releases or
   keeps margin. Dedupe is by `(target, log_index, ordinal)` with a bounded seen-fill ring. Amend

@@ -106,8 +106,10 @@ impl CaseKey {
 struct Stats {
     throughput: f64,
     p50: Duration,
+    p90: Duration,
     p95: Duration,
     p99: Duration,
+    p999: Duration,
 }
 
 struct CaseResult {
@@ -169,8 +171,10 @@ fn summarize(mut latencies: Vec<Duration>, elapsed: Duration) -> Stats {
     Stats {
         throughput: total as f64 / elapsed.as_secs_f64(),
         p50: percentile(&latencies, 0.50),
+        p90: percentile(&latencies, 0.90),
         p95: percentile(&latencies, 0.95),
         p99: percentile(&latencies, 0.99),
+        p999: percentile(&latencies, 0.999),
     }
 }
 
@@ -532,14 +536,16 @@ fn run_policy(policy: ReadPolicyMode) -> anyhow::Result<PolicyResult> {
 fn print_policy(result: &PolicyResult) {
     println!("\n=== read policy: {} ===", result.mode);
     println!(
-        "{:<18} {:>7} {:>9} {:>11} {:>10} {:>10} {:>10} {:>9} {:>8} {:>8}",
+        "{:<18} {:>7} {:>9} {:>11} {:>10} {:>10} {:>10} {:>10} {:>10} {:>9} {:>8} {:>8}",
         "endpoint",
         "readers",
         "load",
         "reads/s",
         "p50",
+        "p90",
         "p95",
         "p99",
+        "p99.9",
         "lease hit",
         "fallback",
         "read idx"
@@ -554,14 +560,16 @@ fn print_policy(result: &PolicyResult) {
             )
         };
         println!(
-            "{:<18} {:>7} {:>9} {:>11.0} {:>10?} {:>10?} {:>10?} {:>10} {:>8} {:>8}",
+            "{:<18} {:>7} {:>9} {:>11.0} {:>10?} {:>10?} {:>10?} {:>10?} {:>10?} {:>10} {:>8} {:>8}",
             case.key.endpoint.as_str(),
             case.key.readers,
             case.key.load(),
             case.stats.throughput,
             case.stats.p50,
+            case.stats.p90,
             case.stats.p95,
             case.stats.p99,
+            case.stats.p999,
             hit,
             fallback,
             case.read_index_attempts,

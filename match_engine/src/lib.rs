@@ -144,6 +144,8 @@ pub struct MatchEngineNode {
     pub state_machine: StateMachineStore,
     /// The Raft log, exposing log state and debug helpers.
     pub log_store: LogStore,
+    /// Process-local per-hop latency histograms shared by the node's edges.
+    pub latency: Arc<matchengine_service::LatencyMetrics>,
 
     http_addr: String,
     http_handle: ServerHandle,
@@ -606,6 +608,23 @@ pub async fn build_match_engine_node(
     config: Config,
     storage: StorageConfig,
 ) -> std::io::Result<MatchEngineNode> {
+    build_match_engine_node_with_sink(node_id, http_addr, config, storage, None).await
+}
+
+/// Like [`build_match_engine_node`], but injects a caller-provided
+/// [`crate::market_data::MarketDataSink`] when market data is enabled.
+///
+/// This is the benchmark/test seam for observing public market-data publication
+/// timestamps alongside private write responses. The sink is node-local and
+/// never changes replicated state.
+pub async fn build_match_engine_node_with_sink(
+    node_id: MatchEngineNodeId,
+    http_addr: String,
+    config: Config,
+    storage: StorageConfig,
+    mut market_data_sink: Option<Box<dyn crate::market_data::MarketDataSink>>,
+) -> std::io::Result<MatchEngineNode> {
+    let latency = matchengine_service::LatencyMetrics::shared();
     warn_if_non_loopback_bind(&http_addr);
     // The Raft transport lives on a derived port so `BasicNode.addr` keeps one
     // meaning (the public API address). Bind it before Raft starts so a port
@@ -645,6 +664,7 @@ pub async fn build_match_engine_node(
     })
     .await
     .map_err(|error| std::io::Error::other(format!("WAL open task failed: {error}")))??;
+    let log_store = log_store.with_latency(latency.clone());
     log_store.start_fsync_worker()?;
     log_store.start_async_wal_worker()?;
     // Match results are computed by `apply`; the sink decides what happens with them. The default
@@ -654,7 +674,20 @@ pub async fn build_match_engine_node(
     // Start the market-data publisher before the state machine so the tap can
     // be installed at open; it is node-local and never affects replication.
     let mut market_data = match &storage.market_data {
-        Some(config) => Some(MarketDataHandle::start(config.clone(), node_id).await?),
+        Some(config) => Some(match market_data_sink.take() {
+            Some(sink) => {
+                MarketDataHandle::start_with_sink_and_latency(
+                    config.clone(),
+                    sink,
+                    Some(latency.clone()),
+                )
+                .await?
+            }
+            None => {
+                MarketDataHandle::start_with_latency(config.clone(), node_id, Some(latency.clone()))
+                    .await?
+            }
+        }),
         None => None,
     };
     // Load the latest snapshot, if any. openraft replays the retained log tail on top of it.
@@ -662,6 +695,7 @@ pub async fn build_match_engine_node(
     let snapshot_dir = storage.snapshot_dir(node_id);
     let max_events = storage.max_events;
     let snapshot_tap = market_data.as_ref().map(|handle| handle.tap());
+    let state_machine_latency = latency.clone();
     let state_machine_store = tokio::task::spawn_blocking(move || {
         let sink: Arc<dyn MatchResultSink> = match sink_path {
             Some(path) => Arc::new(FileLogSink::open(path)?.with_node_id(node_id)),
@@ -673,6 +707,7 @@ pub async fn build_match_engine_node(
             snapshot_tap,
             max_events,
         )
+        .map(|store| store.with_latency(state_machine_latency))
     })
     .await
     .map_err(|error| std::io::Error::other(format!("state-machine open task failed: {error}")))??;
@@ -845,6 +880,7 @@ pub async fn build_match_engine_node(
         admission,
         event_wait_admission,
         transport: transport_metrics.clone(),
+        latency: latency.clone(),
         console: console::ConsoleState::new(),
     });
     let app_service = MatchEngineApiService::new(app_data.clone().into_inner());
@@ -853,7 +889,8 @@ pub async fn build_match_engine_node(
         raft.clone(),
         storage.snapshot_dir(node_id),
         transport_metrics.clone(),
-    );
+    )
+    .with_latency(latency.clone());
     #[cfg(debug_assertions)]
     let grpc_service = grpc_service.with_partition(partition.clone());
     let event_service = EventStreamService::new(app_data.clone().into_inner());
@@ -950,6 +987,7 @@ pub async fn build_match_engine_node(
             .service(management::get_linearizer)
             .service(management::read_policy_status)
             .service(management::admission_status)
+            .service(management::latency_status)
             // application API
             .service(api::write)
             .service(api::write_batch)
@@ -975,6 +1013,7 @@ pub async fn build_match_engine_node(
         raft,
         state_machine: state_machine_store,
         log_store,
+        latency,
         http_addr,
         http_handle,
         http_task,

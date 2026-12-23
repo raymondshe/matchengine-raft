@@ -27,29 +27,68 @@
 //! the HTTP/Raft/WAL/apply/event path rather than deep matching sweeps. CPU is
 //! the whole process (in-process node plus load generator).
 //!
+//! Latency-study options (see `docs/PERFORMANCE.md` #67a):
+//!
+//! * `--burst <n> --burst-at-ms <ms>` adds one timed microburst of concurrent
+//!   requests; the summary prints the microburst service distribution, the
+//!   1-second completion buckets (P50/P90/P99/P99.9/max), the worst second and
+//!   per-hop engine histogram diffs from `GET /latency/status`.
+//! * `--market-data` enables the market-data feed with a wire-encode+discard
+//!   sink so tap/processor/publish hops are recorded.
+//! * `--grpc` sends sustained writes over the gRPC application API instead of
+//!   JSON HTTP.
+//! * `--ordering [--ordering-count <n>]` runs the public-market-data sink vs
+//!   private HTTP response ordering study with an injected recording sink.
+//! * `--bff <url> --bff-target <id> [--bff-user <id>] [--bff-engine <url>]`
+//!   drives a separately started BFF with the same load shape and prints BFF
+//!   and engine per-hop diffs.
+//!
 //! `MATCHENGINE_ASYNC_WAL=1` with `--features async-wal` and `RAFT_WAL_FSYNC_MS=0`
 //! selects the prototype async WAL for the same suite.
 
+#[path = "latency_support/mod.rs"]
+mod latency_support;
+
+use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::sync::Mutex;
 use std::time::Duration;
 use std::time::Instant;
 use std::time::SystemTime;
 use std::time::UNIX_EPOCH;
 
 use futures::future::join_all;
+use latency_support::LoadOutcome;
+use latency_support::LoadSample;
+use latency_support::print_bucket_table;
+use latency_support::print_snapshot_diff;
+use latency_support::print_worst_bucket;
+use latency_support::quantiles;
 use matchengine_raft::MatchEngineNode;
 use matchengine_raft::MatchEngineTypeConfig;
 use matchengine_raft::StorageConfig;
 use matchengine_raft::build_match_engine_node;
+use matchengine_raft::build_match_engine_node_with_sink;
 use matchengine_raft::client::MatchEngineClient;
 use matchengine_raft::default_raft_config;
+use matchengine_raft::market_data::MarketDataConfig;
+use matchengine_raft::market_data::MarketDataSink;
+use matchengine_raft::market_data::MarketMessage;
+use matchengine_raft::market_data::flags;
+use matchengine_raft::market_data::wire;
+use matchengine_raft::network::grpc::MAX_MESSAGE_SIZE;
+use matchengine_raft::network::grpc::pb::WriteCommand;
+use matchengine_raft::network::grpc::pb::match_engine_api_client::MatchEngineApiClient;
 use matchengine_raft::order_book::Order;
 use matchengine_raft::order_book::OrderSide;
 use matchengine_raft::order_book::TimeInForce;
 use matchengine_raft::store::MatchEngineRequest;
+use matchengine_service::LatencySnapshot;
 use openraft::type_config::TypeConfigExt;
 use tokio::sync::Barrier;
+use tonic::Code;
+use tonic::transport::Channel;
 
 type C = MatchEngineTypeConfig;
 
@@ -65,6 +104,171 @@ const BATCHES_PER_SIZE: usize = 200;
 const CONCURRENT_BATCHES: usize = 100;
 /// Orders per concurrent batch.
 const CONCURRENT_BATCH_SIZE: usize = 32;
+/// Hops printed in the per-hop histogram diff after sustained runs.
+const HOP_ORDER: [&str; 18] = [
+    "http_edge",
+    "http_egress",
+    "http_total",
+    "grpc_edge",
+    "grpc_egress",
+    "grpc_total",
+    "raft_client_write",
+    "raft_append_rpc",
+    "wal_append",
+    "wal_fsync",
+    "sm_apply",
+    "market_data_tap",
+    "market_data_process",
+    "market_data_publish",
+    "bff_total",
+    "bff_engine_write",
+    "bff_ledger",
+    "bff_outbox_wait",
+];
+
+/// Encodes each published market-data message and discards it: keeps the
+/// processor's encode cost in the measured publish hop without external I/O.
+struct WireDiscardSink;
+
+impl MarketDataSink for WireDiscardSink {
+    fn name(&self) -> &'static str {
+        "wire-discard-bench"
+    }
+
+    fn publish(&mut self, message: &MarketMessage) -> std::io::Result<()> {
+        let bytes = wire::encode(message);
+        std::hint::black_box(bytes);
+        Ok(())
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+struct PublicRecord {
+    published: Instant,
+    log_index: u64,
+    stream: u16,
+    flags: u16,
+}
+
+#[derive(Clone, Default)]
+struct RecordingSink {
+    records: Arc<Mutex<Vec<PublicRecord>>>,
+}
+
+impl MarketDataSink for RecordingSink {
+    fn name(&self) -> &'static str {
+        "recording-bench"
+    }
+
+    fn publish(&mut self, message: &MarketMessage) -> std::io::Result<()> {
+        self.records
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .push(PublicRecord {
+                published: Instant::now(),
+                log_index: message.log_index,
+                stream: message.stream,
+                flags: message.flags,
+            });
+        Ok(())
+    }
+}
+
+#[derive(Clone, Debug)]
+struct BffLoad {
+    base_url: String,
+    target: String,
+    user: u64,
+    engine_url: Option<String>,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum SendStatus {
+    Ok,
+    Rejected,
+    Failed,
+}
+
+#[derive(Clone)]
+enum LoadTransport {
+    Http {
+        http: reqwest::Client,
+        url: String,
+        body: Vec<u8>,
+        action: bool,
+    },
+    Grpc {
+        client: MatchEngineApiClient<Channel>,
+        payload: Vec<u8>,
+    },
+}
+
+impl LoadTransport {
+    async fn send(&mut self) -> SendStatus {
+        match self {
+            Self::Http {
+                http,
+                url,
+                body,
+                action,
+            } => {
+                let mut request = http
+                    .post(url.as_str())
+                    .header(reqwest::header::CONTENT_TYPE, "application/json");
+                if *action {
+                    request = request.header("X-Demo-Action", "submit");
+                }
+                let response = match request.body(body.clone()).send().await {
+                    Ok(response) => response,
+                    Err(_) => return SendStatus::Failed,
+                };
+                let status = response.status();
+                if response.bytes().await.is_err() {
+                    return SendStatus::Failed;
+                }
+                if status.is_success() {
+                    SendStatus::Ok
+                } else if status == reqwest::StatusCode::TOO_MANY_REQUESTS {
+                    SendStatus::Rejected
+                } else {
+                    SendStatus::Failed
+                }
+            }
+            Self::Grpc { client, payload } => {
+                match client
+                    .write(WriteCommand {
+                        request: payload.clone(),
+                    })
+                    .await
+                {
+                    Ok(_) => SendStatus::Ok,
+                    Err(status) if status.code() == Code::ResourceExhausted => SendStatus::Rejected,
+                    Err(_) => SendStatus::Failed,
+                }
+            }
+        }
+    }
+}
+
+fn signed_delta_ns(later_minus_earlier: Instant, reference: Instant) -> i128 {
+    if later_minus_earlier >= reference {
+        later_minus_earlier.duration_since(reference).as_nanos() as i128
+    } else {
+        -(reference.duration_since(later_minus_earlier).as_nanos() as i128)
+    }
+}
+
+fn format_signed_us(ns: i128) -> String {
+    format!("{:+.2}us", ns as f64 / 1e3)
+}
+
+fn signed_quantile(sorted: &[i128], p: f64) -> i128 {
+    if sorted.is_empty() {
+        return 0;
+    }
+    let index = ((sorted.len() - 1) as f64 * p).round() as usize;
+    sorted[index]
+}
 
 fn temp_dir(label: &str) -> PathBuf {
     let nanos = SystemTime::now()
@@ -191,6 +395,7 @@ fn read_policy_from_env() -> matchengine_raft::network::read_policy::ReadPolicyM
 async fn start_node(
     addr: &str,
     runtime: &str,
+    market_data: Option<Box<dyn MarketDataSink>>,
 ) -> anyhow::Result<(MatchEngineNode, MatchEngineClient<C>, PathBuf)> {
     let dir = temp_dir(runtime);
     let fsync = matchengine_raft::store::config::wal_fsync_from_env();
@@ -204,7 +409,7 @@ async fn start_node(
             anyhow::bail!("async WAL requires RAFT_WAL_FSYNC_MS=0");
         }
     }
-    let storage = StorageConfig::new(dir.clone())
+    let mut storage = StorageConfig::new(dir.clone())
         .with_instance_prefix(format!("e2e-{runtime}"))
         .with_snapshot_interval(Duration::ZERO)
         .with_wal_fsync(fsync)
@@ -213,7 +418,29 @@ async fn start_node(
         // measured by `cluster_e2e --max-inflight-writes`.
         .with_max_inflight_writes(0)
         .with_async_wal(async_wal);
-    let node = build_match_engine_node(1, addr.to_string(), default_raft_config(), storage).await?;
+    if market_data.is_some() {
+        storage = storage.with_market_data(MarketDataConfig {
+            log_path: None,
+            heartbeat_ms: 0,
+            snapshot_every_ms: 0,
+            ..MarketDataConfig::default()
+        });
+    }
+    let node = match market_data {
+        Some(sink) => {
+            build_match_engine_node_with_sink(
+                1,
+                addr.to_string(),
+                default_raft_config(),
+                storage,
+                Some(sink),
+            )
+            .await?
+        }
+        None => {
+            build_match_engine_node(1, addr.to_string(), default_raft_config(), storage).await?
+        }
+    };
     println!("read policy: {read_policy}");
     let client = MatchEngineClient::<C>::new(1, addr.to_string());
     client.init().await??;
@@ -360,76 +587,154 @@ async fn concurrent_throughput(addr: &str, runtime: &str) -> anyhow::Result<()> 
     Ok(())
 }
 
-/// Sends one sustained `/write` and drains the body, returning the status.
-///
-/// The caller times the call itself: closed-loop latency starts at send time,
-/// while open-loop latency starts at the scheduled send time.
-async fn sustained_send(
-    http: &reqwest::Client,
-    url: &str,
-    body: &[u8],
-) -> Result<reqwest::StatusCode, ()> {
-    let response = http
-        .post(url)
-        .header(reqwest::header::CONTENT_TYPE, "application/json")
-        .body(body.to_vec())
+async fn fetch_latency_snapshot_url(url: &str) -> anyhow::Result<LatencySnapshot> {
+    let response = reqwest::Client::builder()
+        .no_proxy()
+        .build()?
+        .get(url)
+        .timeout(Duration::from_secs(5))
         .send()
-        .await
-        .map_err(|_| ())?;
+        .await?;
     let status = response.status();
-    response.bytes().await.map_err(|_| ())?;
-    Ok(status)
+    if !status.is_success() {
+        anyhow::bail!("GET {url} returned {status}");
+    }
+    Ok(response.json::<LatencySnapshot>().await?)
 }
 
+async fn fetch_latency_snapshot(addr: &str) -> anyhow::Result<LatencySnapshot> {
+    fetch_latency_snapshot_url(&format!("http://{addr}/latency/status")).await
+}
+
+#[allow(clippy::too_many_arguments)]
 async fn sustained_load(
     addr: &str,
     runtime: &str,
     clients: usize,
     duration: Duration,
     rate: Option<u64>,
+    burst: usize,
+    burst_at: Duration,
+    grpc_mode: bool,
+    bff: Option<&BffLoad>,
 ) -> anyhow::Result<()> {
-    let body = serde_json::to_vec(&sustained_write_request())?;
+    let (url, body, health_url, action, label, grpc_mode) = if let Some(bff) = bff {
+        let base = bff.base_url.trim_end_matches('/');
+        let payload = serde_json::json!({
+            "side": "Buy",
+            "type": "Limit",
+            "price": "1.2",
+            "tif": "IOC",
+            "volume": "1",
+            "user_id": bff.user,
+            "target": bff.target,
+        });
+        (
+            format!("{base}/demo/api/orders"),
+            serde_json::to_vec(&payload)?,
+            format!("{base}/health"),
+            true,
+            "BFF orders",
+            false,
+        )
+    } else {
+        (
+            format!("http://{addr}/write"),
+            serde_json::to_vec(&sustained_write_request())?,
+            format!("http://{addr}/health"),
+            false,
+            "sustained writes",
+            grpc_mode,
+        )
+    };
     let http = reqwest::Client::builder()
         .no_proxy()
-        .pool_max_idle_per_host(clients)
+        .pool_max_idle_per_host(clients.max(burst))
         .timeout(Duration::from_secs(10))
         .build()?;
-    let url = format!("http://{addr}/write");
     match rate {
         Some(rate) => println!(
-            "sustained writes ({runtime}): {clients} clients for {duration:?}, open-loop {rate} writes/s"
+            "{label} ({runtime}): {clients} clients for {duration:?}, open-loop {rate} requests/s"
         ),
-        None => println!("sustained writes ({runtime}): {clients} clients for {duration:?}"),
+        None => println!("{label} ({runtime}): {clients} clients for {duration:?}"),
+    }
+    if burst > 0 {
+        println!(
+            "  microburst: {burst} concurrent writes scheduled at +{}ms",
+            burst_at.as_millis()
+        );
     }
 
     // Establish one keep-alive connection per client before the timed phase,
-    // so connection setup does not hide the real in-flight concurrency.
+    // so connection setup does not hide the real in-flight concurrency. The
+    // gRPC path shares one connected HTTP/2 channel across client tasks.
     let preconnect_started = Instant::now();
-    let health_url = format!("http://{addr}/health");
-    let preconnect = (0..clients).map(|_| {
-        let http = http.clone();
-        let health_url = health_url.clone();
-        async move {
-            let response = http.get(&health_url).send().await?;
-            let _ = response.bytes().await?;
-            Ok::<_, anyhow::Error>(())
+    let bff_snapshot_base =
+        bff.map(|bff| format!("{}/latency/status", bff.base_url.trim_end_matches('/')));
+    let engine_snapshot_url = bff
+        .and_then(|bff| bff.engine_url.as_ref())
+        .map(|url| format!("{}/latency/status", url.trim_end_matches('/')));
+    let grpc_transport = if grpc_mode {
+        let grpc_addr =
+            matchengine_raft::network::raft_addr_from_http(addr).map_err(anyhow::Error::msg)?;
+        let endpoint = tonic::transport::Endpoint::from_shared(format!("http://{grpc_addr}"))?
+            .connect_timeout(Duration::from_secs(5));
+        let channel = endpoint.connect().await?;
+        let payload = postcard::to_allocvec(&sustained_write_request())?;
+        let client = MatchEngineApiClient::new(channel)
+            .max_decoding_message_size(MAX_MESSAGE_SIZE)
+            .max_encoding_message_size(MAX_MESSAGE_SIZE);
+        println!(
+            "  pre-connected gRPC channel to {addr} in {:?}",
+            preconnect_started.elapsed()
+        );
+        Some(LoadTransport::Grpc { client, payload })
+    } else {
+        let preconnect = (0..clients).map(|_| {
+            let http = http.clone();
+            let health_url = health_url.clone();
+            async move {
+                let response = http.get(&health_url).send().await?;
+                let _ = response.bytes().await?;
+                Ok::<_, anyhow::Error>(())
+            }
+        });
+        for result in join_all(preconnect).await {
+            result?;
         }
-    });
-    for result in join_all(preconnect).await {
-        result?;
-    }
-    println!(
-        "  pre-connected {clients} keep-alive connections in {:?}",
-        preconnect_started.elapsed()
-    );
+        println!(
+            "  pre-connected {clients} keep-alive connections in {:?}",
+            preconnect_started.elapsed()
+        );
+        None
+    };
+    let latency_before = if bff.is_some() {
+        None
+    } else {
+        fetch_latency_snapshot(addr).await.ok()
+    };
+    let bff_before = match &bff_snapshot_base {
+        Some(url) => fetch_latency_snapshot_url(url).await.ok(),
+        None => None,
+    };
+    let engine_before_bff = match &engine_snapshot_url {
+        Some(url) => fetch_latency_snapshot_url(url).await.ok(),
+        None => None,
+    };
 
-    let deadline = Instant::now() + duration;
+    let wall_start = Instant::now();
+    let deadline = wall_start + duration;
     let barrier = Arc::new(Barrier::new(clients + 1));
     let mut handles = Vec::with_capacity(clients);
     for _ in 0..clients {
-        let http = http.clone();
-        let url = url.clone();
-        let body = body.clone();
+        let mut transport = grpc_transport
+            .clone()
+            .unwrap_or_else(|| LoadTransport::Http {
+                http: http.clone(),
+                url: url.clone(),
+                body: body.clone(),
+                action,
+            });
         let barrier = barrier.clone();
         // Open-loop clients keep an absolute schedule; the interval is the
         // share of the total offered rate assigned to this client.
@@ -438,7 +743,7 @@ async fn sustained_load(
         });
         handles.push(tokio::spawn(async move {
             barrier.wait().await;
-            let mut latencies = Vec::new();
+            let mut samples = Vec::new();
             let mut service_latencies = Vec::new();
             let mut dispatch_lags = Vec::new();
             let mut rejected = 0usize;
@@ -446,7 +751,7 @@ async fn sustained_load(
             let mut sent = 0usize;
             match interval {
                 Some(interval) => {
-                    let mut scheduled = Instant::now() + interval;
+                    let mut scheduled = wall_start + interval;
                     while scheduled < deadline {
                         let now = Instant::now();
                         if scheduled > now {
@@ -454,20 +759,36 @@ async fn sustained_load(
                         }
                         let started = Instant::now();
                         let dispatch_lag = started.saturating_duration_since(scheduled);
-                        let result = sustained_send(&http, &url, &body).await;
+                        let result = transport.send().await;
                         let completed = Instant::now();
+                        let bucket = completed.saturating_duration_since(wall_start).as_secs();
                         sent += 1;
                         match result {
-                            Ok(status) if status.is_success() => {
-                                latencies.push(completed.saturating_duration_since(scheduled));
+                            SendStatus::Ok => {
+                                samples.push(LoadSample {
+                                    bucket,
+                                    outcome: LoadOutcome::Accepted(
+                                        completed.saturating_duration_since(scheduled),
+                                    ),
+                                });
                                 service_latencies
                                     .push(completed.saturating_duration_since(started));
                                 dispatch_lags.push(dispatch_lag);
                             }
-                            Ok(status) if status == reqwest::StatusCode::TOO_MANY_REQUESTS => {
+                            SendStatus::Rejected => {
                                 rejected += 1;
+                                samples.push(LoadSample {
+                                    bucket,
+                                    outcome: LoadOutcome::Rejected,
+                                });
                             }
-                            Ok(_) | Err(()) => failed += 1,
+                            SendStatus::Failed => {
+                                failed += 1;
+                                samples.push(LoadSample {
+                                    bucket,
+                                    outcome: LoadOutcome::Failed,
+                                });
+                            }
                         }
                         scheduled += interval;
                     }
@@ -476,20 +797,36 @@ async fn sustained_load(
                     while Instant::now() < deadline {
                         let started = Instant::now();
                         sent += 1;
-                        match sustained_send(&http, &url, &body).await {
-                            Ok(status) if status.is_success() => {
-                                latencies.push(started.elapsed());
+                        let result = transport.send().await;
+                        let completed = Instant::now();
+                        let bucket = completed.saturating_duration_since(wall_start).as_secs();
+                        match result {
+                            SendStatus::Ok => {
+                                samples.push(LoadSample {
+                                    bucket,
+                                    outcome: LoadOutcome::Accepted(completed - started),
+                                });
                             }
-                            Ok(status) if status == reqwest::StatusCode::TOO_MANY_REQUESTS => {
+                            SendStatus::Rejected => {
                                 rejected += 1;
+                                samples.push(LoadSample {
+                                    bucket,
+                                    outcome: LoadOutcome::Rejected,
+                                });
                             }
-                            Ok(_) | Err(()) => failed += 1,
+                            SendStatus::Failed => {
+                                failed += 1;
+                                samples.push(LoadSample {
+                                    bucket,
+                                    outcome: LoadOutcome::Failed,
+                                });
+                            }
                         }
                     }
                 }
             }
             Ok::<_, anyhow::Error>((
-                latencies,
+                samples,
                 service_latencies,
                 dispatch_lags,
                 rejected,
@@ -499,12 +836,73 @@ async fn sustained_load(
         }));
     }
 
+    let burst_handle = (burst > 0).then(|| {
+        let transport = grpc_transport
+            .clone()
+            .unwrap_or_else(|| LoadTransport::Http {
+                http: http.clone(),
+                url: url.clone(),
+                body: body.clone(),
+                action,
+            });
+        tokio::spawn(async move {
+            let fire_at = wall_start + burst_at;
+            let now = Instant::now();
+            if fire_at > now {
+                tokio::time::sleep(fire_at - now).await;
+            }
+            let requests = (0..burst).map(|_| {
+                let mut transport = transport.clone();
+                async move {
+                    let started = Instant::now();
+                    let result = transport.send().await;
+                    let completed = Instant::now();
+                    (started, completed, result)
+                }
+            });
+            let results = join_all(requests).await;
+            let mut samples = Vec::with_capacity(results.len());
+            let mut service_latencies = Vec::with_capacity(results.len());
+            let mut rejected = 0usize;
+            let mut failed = 0usize;
+            for (started, completed, result) in results {
+                let bucket = completed.saturating_duration_since(wall_start).as_secs();
+                match result {
+                    SendStatus::Ok => {
+                        service_latencies.push(completed.saturating_duration_since(started));
+                        samples.push(LoadSample {
+                            bucket,
+                            outcome: LoadOutcome::Accepted(
+                                completed.saturating_duration_since(fire_at),
+                            ),
+                        });
+                    }
+                    SendStatus::Rejected => {
+                        rejected += 1;
+                        samples.push(LoadSample {
+                            bucket,
+                            outcome: LoadOutcome::Rejected,
+                        });
+                    }
+                    SendStatus::Failed => {
+                        failed += 1;
+                        samples.push(LoadSample {
+                            bucket,
+                            outcome: LoadOutcome::Failed,
+                        });
+                    }
+                }
+            }
+            Ok::<_, anyhow::Error>((samples, service_latencies, rejected, failed))
+        })
+    });
+
     let cpu_start = process_cpu_seconds();
-    let wall_start = Instant::now();
+    let wall_start_before_barrier = Instant::now();
     barrier.wait().await;
 
     let mut last_cpu = cpu_start;
-    let mut last_wall = wall_start;
+    let mut last_wall = wall_start_before_barrier;
     while Instant::now() < deadline {
         let remaining = deadline.saturating_duration_since(Instant::now());
         tokio::time::sleep(remaining.min(Duration::from_secs(1))).await;
@@ -527,7 +925,7 @@ async fn sustained_load(
         }
     }
 
-    let mut latencies = Vec::new();
+    let mut samples = Vec::new();
     let mut service_latencies = Vec::new();
     let mut dispatch_lags = Vec::new();
     let mut rejected = 0usize;
@@ -535,19 +933,40 @@ async fn sustained_load(
     let mut sent = 0usize;
     for result in join_all(handles).await {
         let (
-            mut client_latencies,
+            mut client_samples,
             mut client_service_latencies,
             mut client_dispatch_lags,
             client_rejected,
             client_failed,
             client_sent,
         ) = result??;
-        latencies.append(&mut client_latencies);
+        samples.append(&mut client_samples);
         service_latencies.append(&mut client_service_latencies);
         dispatch_lags.append(&mut client_dispatch_lags);
         rejected += client_rejected;
         failed += client_failed;
         sent += client_sent;
+    }
+    if let Some(handle) = burst_handle {
+        let (mut burst_samples, mut burst_service, burst_rejected, burst_failed) = handle.await??;
+        let burst_service_quantiles = quantiles(&mut burst_service);
+        println!(
+            "  microburst result: accepted={} rejected={} failed={}; service p50/p90/p99/p99.9/max {} / {} / {} / {} / {}",
+            burst_samples
+                .iter()
+                .filter(|sample| matches!(sample.outcome, LoadOutcome::Accepted(_)))
+                .count(),
+            burst_rejected,
+            burst_failed,
+            latency_support::format_duration(burst_service_quantiles.p50),
+            latency_support::format_duration(burst_service_quantiles.p90),
+            latency_support::format_duration(burst_service_quantiles.p99),
+            latency_support::format_duration(burst_service_quantiles.p999),
+            latency_support::format_duration(burst_service_quantiles.max),
+        );
+        samples.append(&mut burst_samples);
+        rejected += burst_rejected;
+        failed += burst_failed;
     }
     let elapsed = wall_start.elapsed();
     let cpu_used = match (cpu_start, process_cpu_seconds()) {
@@ -555,16 +974,28 @@ async fn sustained_load(
         _ => None,
     };
 
+    let mut latencies: Vec<Duration> = samples
+        .iter()
+        .filter_map(|sample| match sample.outcome {
+            LoadOutcome::Accepted(latency) => Some(latency),
+            LoadOutcome::Rejected | LoadOutcome::Failed => None,
+        })
+        .collect();
     let accepted = latencies.len();
     println!("  wall:       {:>10.2}s", elapsed.as_secs_f64());
     if let Some(rate) = rate {
         let offered = rate as f64 * elapsed.as_secs_f64();
         println!(
-            "  offered:    {rate} writes/s (~{offered:.0} requests); sent {sent} ({:.1}%)",
+            "  offered:    {rate} writes/s (~{offered:.0} requests); sent {sent} ({:.1}%){}",
             if offered > 0.0 {
                 sent as f64 / offered * 100.0
             } else {
                 0.0
+            },
+            if burst > 0 {
+                format!(" plus microburst {burst}")
+            } else {
+                String::new()
             }
         );
     }
@@ -576,41 +1007,86 @@ async fn sustained_load(
         accepted as f64 / elapsed.as_secs_f64().max(f64::EPSILON)
     );
     if accepted > 0 {
-        latencies.sort_unstable();
-        if rate.is_some() {
-            println!(
-                "  open-loop p50/p95/p99/max: {:?} / {:?} / {:?} / {:?} (completion - scheduled send)",
-                percentile(&latencies, 0.50),
-                percentile(&latencies, 0.95),
-                percentile(&latencies, 0.99),
-                latencies.last().copied().unwrap_or_default()
-            );
+        let overall = quantiles(&mut latencies);
+        let label = if rate.is_some() {
+            if burst > 0 {
+                "open-loop + microburst"
+            } else {
+                "open-loop"
+            }
+        } else if burst > 0 {
+            "closed-loop + microburst"
         } else {
-            println!(
-                "  p50/p95/p99: {:?} / {:?} / {:?}",
-                percentile(&latencies, 0.50),
-                percentile(&latencies, 0.95),
-                percentile(&latencies, 0.99)
-            );
-        }
+            "closed-loop"
+        };
+        println!(
+            "  {label} p50/p90/p99/p99.9/max: {} / {} / {} / {} / {}",
+            latency_support::format_duration(overall.p50),
+            latency_support::format_duration(overall.p90),
+            latency_support::format_duration(overall.p99),
+            latency_support::format_duration(overall.p999),
+            latency_support::format_duration(overall.max),
+        );
     }
     if rate.is_some() && !dispatch_lags.is_empty() {
-        dispatch_lags.sort_unstable();
+        let dispatch = quantiles(&mut dispatch_lags);
         println!(
-            "  dispatch lag p50/p95/p99/max: {:?} / {:?} / {:?} / {:?}",
-            percentile(&dispatch_lags, 0.50),
-            percentile(&dispatch_lags, 0.95),
-            percentile(&dispatch_lags, 0.99),
-            dispatch_lags.last().copied().unwrap_or_default()
+            "  dispatch lag p50/p90/p99/max: {} / {} / {} / {}",
+            latency_support::format_duration(dispatch.p50),
+            latency_support::format_duration(dispatch.p90),
+            latency_support::format_duration(dispatch.p99),
+            latency_support::format_duration(dispatch.max),
         );
-        service_latencies.sort_unstable();
+        let service = quantiles(&mut service_latencies);
         println!(
-            "  service p50/p95/p99/max: {:?} / {:?} / {:?} / {:?} (completion - actual send)",
-            percentile(&service_latencies, 0.50),
-            percentile(&service_latencies, 0.95),
-            percentile(&service_latencies, 0.99),
-            service_latencies.last().copied().unwrap_or_default()
+            "  service p50/p90/p99/p99.9/max: {} / {} / {} / {} / {} (completion - actual send)",
+            latency_support::format_duration(service.p50),
+            latency_support::format_duration(service.p90),
+            latency_support::format_duration(service.p99),
+            latency_support::format_duration(service.p999),
+            latency_support::format_duration(service.max),
         );
+    }
+    let table = latency_support::bucket_table(&samples);
+    print_bucket_table(&table);
+    print_worst_bucket(
+        "worst second by p99 (>=10 accepted)",
+        &table,
+        10.min(clients.max(1)),
+    );
+    if let Some(url) = &bff_snapshot_base {
+        if let (Some(before), Ok(after)) = (bff_before, fetch_latency_snapshot_url(url).await) {
+            println!(
+                "  BFF per-hop histograms (load window; quantile/max are bucket upper bounds):"
+            );
+            print_snapshot_diff(
+                "BFF",
+                &after,
+                &before,
+                &[
+                    "bff_total",
+                    "bff_engine_write",
+                    "bff_ledger",
+                    "bff_outbox_wait",
+                ],
+            );
+        }
+        if let Some(engine_url) = &engine_snapshot_url
+            && let (Some(before), Ok(after)) = (
+                engine_before_bff,
+                fetch_latency_snapshot_url(engine_url).await,
+            )
+        {
+            println!(
+                "  engine per-hop histograms (load window; quantile/max are bucket upper bounds):"
+            );
+            print_snapshot_diff("engine", &after, &before, &HOP_ORDER);
+        }
+    } else if let (Some(before), Ok(after)) = (latency_before, fetch_latency_snapshot(addr).await) {
+        println!(
+            "  engine per-hop histograms (load window; quantile/max are bucket upper bounds):"
+        );
+        print_snapshot_diff("engine", &after, &before, &HOP_ORDER);
     }
     if let Some(cpu) = cpu_used {
         let cores = cpu / elapsed.as_secs_f64().max(f64::EPSILON);
@@ -625,24 +1101,243 @@ async fn sustained_load(
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn run_sustained_suite(
     runtime: &str,
     addr: &str,
     clients: usize,
     duration: Duration,
     rate: Option<u64>,
+    burst: usize,
+    burst_at: Duration,
+    market_data: bool,
+    grpc_mode: bool,
 ) -> anyhow::Result<()> {
     println!("\n=== {runtime} runtime, sustained ===");
-    let (node, _client, dir) = start_node(addr, runtime).await?;
-    sustained_load(addr, runtime, clients, duration, rate).await?;
+    let sink: Option<Box<dyn MarketDataSink>> =
+        market_data.then(|| Box::new(WireDiscardSink) as Box<dyn MarketDataSink>);
+    let (node, _client, dir) = start_node(addr, runtime, sink).await?;
+    sustained_load(
+        addr, runtime, clients, duration, rate, burst, burst_at, grpc_mode, None,
+    )
+    .await?;
     node.shutdown().await?;
     let _ = std::fs::remove_dir_all(dir);
     Ok(())
 }
 
+fn print_signed_deltas(label: &str, deltas: &mut [i128], missing: usize) {
+    if deltas.is_empty() {
+        println!("  {label}: no pairs (missing {missing})");
+        return;
+    }
+    deltas.sort_unstable();
+    let public_first = deltas.iter().filter(|delta| **delta < 0).count();
+    let private_first = deltas.iter().filter(|delta| **delta > 0).count();
+    let equal = deltas.len() - public_first - private_first;
+    println!(
+        "  {label}: pairs={} missing={} public_first={} ({:.1}%) private_first={} equal={}",
+        deltas.len(),
+        missing,
+        public_first,
+        public_first as f64 / deltas.len() as f64 * 100.0,
+        private_first,
+        equal
+    );
+    println!(
+        "    public_minus_private p50/p90/p99/min/max: {} / {} / {} / {} / {} (negative = public first)",
+        format_signed_us(signed_quantile(deltas, 0.50)),
+        format_signed_us(signed_quantile(deltas, 0.90)),
+        format_signed_us(signed_quantile(deltas, 0.99)),
+        format_signed_us(deltas[0]),
+        format_signed_us(*deltas.last().unwrap()),
+    );
+}
+
+async fn run_ordering_suite(runtime: &str, addr: &str, count: usize) -> anyhow::Result<()> {
+    println!("\n=== {runtime} runtime, public-vs-private publication ordering ===");
+    let dir = temp_dir(&format!("ordering-{runtime}"));
+    let fsync = matchengine_raft::store::config::wal_fsync_from_env();
+    let read_policy = read_policy_from_env();
+    let storage = StorageConfig::new(dir.clone())
+        .with_instance_prefix(format!("ordering-{runtime}"))
+        .with_snapshot_interval(Duration::ZERO)
+        .with_wal_fsync(fsync)
+        .with_read_policy(read_policy)
+        .with_max_inflight_writes(0)
+        .with_market_data(MarketDataConfig {
+            log_path: None,
+            heartbeat_ms: 0,
+            snapshot_every_ms: 0,
+            ..MarketDataConfig::default()
+        });
+    let records = Arc::new(Mutex::new(Vec::new()));
+    let sink = Box::new(RecordingSink {
+        records: records.clone(),
+    });
+    let node = build_match_engine_node_with_sink(
+        1,
+        addr.to_string(),
+        default_raft_config(),
+        storage,
+        Some(sink),
+    )
+    .await?;
+    let client = MatchEngineClient::<C>::new(1, addr.to_string());
+    client.init().await??;
+    wait_for_leader(&client).await?;
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        let seen = records
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .iter()
+            .any(|record| record.flags & flags::SNAPSHOT != 0);
+        if seen {
+            break;
+        }
+        if Instant::now() >= deadline {
+            anyhow::bail!("market-data reset snapshot was not published");
+        }
+        C::sleep(Duration::from_millis(10)).await;
+    }
+    C::sleep(Duration::from_millis(20)).await;
+
+    let before = node.latency.snapshot();
+    let mut private = Vec::with_capacity(count);
+    for index in 0..count {
+        let request = write_request(index);
+        let started = Instant::now();
+        let response = client.write(&request).await??;
+        let private_done = Instant::now();
+        private.push((response.log_id.index, private_done, started.elapsed()));
+    }
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        let ready = {
+            let guard = records.lock().unwrap_or_else(|error| error.into_inner());
+            private
+                .iter()
+                .all(|(log_index, _, _)| guard.iter().any(|record| record.log_index == *log_index))
+        };
+        if ready {
+            break;
+        }
+        if Instant::now() >= deadline {
+            break;
+        }
+        C::sleep(Duration::from_millis(2)).await;
+    }
+    let after = node.latency.snapshot();
+    let published = records
+        .lock()
+        .unwrap_or_else(|error| error.into_inner())
+        .clone();
+    let mut earliest_any: BTreeMap<u64, Instant> = BTreeMap::new();
+    let mut earliest_lifecycle: BTreeMap<u64, Instant> = BTreeMap::new();
+    for record in &published {
+        earliest_any
+            .entry(record.log_index)
+            .and_modify(|earliest| {
+                if record.published < *earliest {
+                    *earliest = record.published;
+                }
+            })
+            .or_insert(record.published);
+        if record.stream == matchengine_raft::market_data::STREAM_LIFECYCLE {
+            earliest_lifecycle
+                .entry(record.log_index)
+                .and_modify(|earliest| {
+                    if record.published < *earliest {
+                        *earliest = record.published;
+                    }
+                })
+                .or_insert(record.published);
+        }
+    }
+    let mut any_deltas = Vec::with_capacity(count);
+    let mut lifecycle_deltas = Vec::with_capacity(count);
+    let mut missing_any = 0usize;
+    let mut missing_lifecycle = 0usize;
+    let mut private_latencies = Vec::with_capacity(count);
+    for (log_index, private_done, latency) in &private {
+        private_latencies.push(*latency);
+        match earliest_any.get(log_index) {
+            Some(public) => any_deltas.push(signed_delta_ns(*public, *private_done)),
+            None => missing_any += 1,
+        }
+        match earliest_lifecycle.get(log_index) {
+            Some(public) => lifecycle_deltas.push(signed_delta_ns(*public, *private_done)),
+            None => missing_lifecycle += 1,
+        }
+    }
+    let q = quantiles(&mut private_latencies);
+    println!(
+        "  orders: {count}; private response p50/p90/p99/p99.9/max: {} / {} / {} / {} / {}",
+        latency_support::format_duration(q.p50),
+        latency_support::format_duration(q.p90),
+        latency_support::format_duration(q.p99),
+        latency_support::format_duration(q.p999),
+        latency_support::format_duration(q.max),
+    );
+    print_signed_deltas("public(any stream) - private", &mut any_deltas, missing_any);
+    print_signed_deltas(
+        "public(lifecycle) - private",
+        &mut lifecycle_deltas,
+        missing_lifecycle,
+    );
+    println!("  engine per-hop histograms during ordering run:");
+    print_snapshot_diff(
+        "engine",
+        &after,
+        &before,
+        &[
+            "http_edge",
+            "http_egress",
+            "http_total",
+            "raft_client_write",
+            "sm_apply",
+            "market_data_tap",
+            "market_data_process",
+            "market_data_publish",
+        ],
+    );
+    println!(
+        "  public messages recorded: {} (same-process monotonic clock; HTTP client completion vs sink publish)",
+        published.len()
+    );
+    node.shutdown().await?;
+    let _ = std::fs::remove_dir_all(dir);
+    Ok(())
+}
+
+async fn run_bff_sustained_suite(
+    runtime: &str,
+    bff: &BffLoad,
+    clients: usize,
+    duration: Duration,
+    rate: Option<u64>,
+    burst: usize,
+    burst_at: Duration,
+) -> anyhow::Result<()> {
+    println!("\n=== {runtime} runtime, BFF sustained ===");
+    sustained_load(
+        &bff.base_url,
+        runtime,
+        clients,
+        duration,
+        rate,
+        burst,
+        burst_at,
+        false,
+        Some(bff),
+    )
+    .await
+}
+
 async fn run_suite(runtime: &str, addr: &str) -> anyhow::Result<()> {
     println!("\n=== {runtime} runtime ===");
-    let (node, client, dir) = start_node(addr, runtime).await?;
+    let (node, client, dir) = start_node(addr, runtime, None).await?;
     sequential_latency(&client, runtime).await?;
     batch_throughput(&client, runtime).await?;
     concurrent_throughput(addr, runtime).await?;
@@ -662,6 +1357,15 @@ fn main() -> anyhow::Result<()> {
     let mut clients = 64usize;
     let mut clients_set = false;
     let mut rate = None;
+    let mut burst = 0usize;
+    let mut burst_at_ms = 2_000u64;
+    let mut market_data = false;
+    let mut grpc_mode = false;
+    let mut ordering_count: Option<usize> = None;
+    let mut bff_url: Option<String> = None;
+    let mut bff_target = "spot".to_string();
+    let mut bff_user = 1u64;
+    let mut bff_engine: Option<String> = None;
     let mut args = std::env::args().skip(1);
     while let Some(arg) = args.next() {
         match arg.as_str() {
@@ -718,9 +1422,60 @@ fn main() -> anyhow::Result<()> {
                         .context("--rate must be a positive integer")?,
                 );
             }
+            "--burst" => {
+                burst = args
+                    .next()
+                    .context("--burst needs a request count")?
+                    .parse()
+                    .context("--burst must be a positive integer")?;
+            }
+            other if other.starts_with("--burst=") => {
+                burst = other["--burst=".len()..]
+                    .parse()
+                    .context("--burst must be a positive integer")?;
+            }
+            "--burst-at-ms" => {
+                burst_at_ms = args
+                    .next()
+                    .context("--burst-at-ms needs milliseconds")?
+                    .parse()
+                    .context("--burst-at-ms must be a non-negative integer")?;
+            }
+            other if other.starts_with("--burst-at-ms=") => {
+                burst_at_ms = other["--burst-at-ms=".len()..]
+                    .parse()
+                    .context("--burst-at-ms must be a non-negative integer")?;
+            }
+            "--market-data" => market_data = true,
+            "--grpc" => grpc_mode = true,
+            "--bff" => {
+                bff_url = Some(args.next().context("--bff needs a base URL")?);
+            }
+            "--bff-target" => {
+                bff_target = args.next().context("--bff-target needs an id")?;
+            }
+            "--bff-user" => {
+                bff_user = args
+                    .next()
+                    .context("--bff-user needs a user id")?
+                    .parse()
+                    .context("--bff-user must be an integer")?;
+            }
+            "--bff-engine" => {
+                bff_engine = Some(args.next().context("--bff-engine needs a base URL")?);
+            }
+            "--ordering" => ordering_count = Some(ordering_count.unwrap_or(200)),
+            "--ordering-count" => {
+                ordering_count = Some(
+                    args.next()
+                        .context("--ordering-count needs a count")?
+                        .parse()
+                        .context("--ordering-count must be a positive integer")?,
+                );
+            }
             other => {
                 anyhow::bail!(
-                    "unknown argument {other:?}; expected current|both|--pin <cpu>|--duration <seconds>|--clients <n>|--rate <requests/s>"
+                    "unknown argument {other:?}; expected current|both|--pin <cpu>|--duration <seconds>|--clients <n>|--rate <requests/s>|--burst <n>|--burst-at-ms <ms>|--market-data|--grpc|--bff <url> [--bff-target <id>] [--bff-user <id>] [--bff-engine <url>]|--ordering|--ordering-count <n>"
                 )
             }
         }
@@ -740,6 +1495,23 @@ fn main() -> anyhow::Result<()> {
     if rate.is_some() && duration.is_none() {
         anyhow::bail!("--rate needs --duration <seconds>");
     }
+    if burst > 0 && duration.is_none() {
+        anyhow::bail!("--burst needs --duration <seconds>");
+    }
+    if ordering_count.is_some() && (duration.is_some() || burst > 0 || rate.is_some()) {
+        anyhow::bail!("--ordering cannot be combined with --duration, --rate or --burst");
+    }
+    if bff_url.is_some() {
+        if duration.is_none() {
+            anyhow::bail!("--bff needs --duration <seconds>");
+        }
+        if grpc_mode || market_data || ordering_count.is_some() {
+            anyhow::bail!("--bff cannot be combined with --grpc, --market-data or --ordering");
+        }
+    }
+    if ordering_count == Some(0) {
+        anyhow::bail!("--ordering-count must be at least 1");
+    }
     if let Some(cpu) = pin {
         pin_to_cpu(cpu)?;
         println!("process pinned to CPU {cpu}");
@@ -756,6 +1528,63 @@ fn main() -> anyhow::Result<()> {
     let run_current = matches!(selection.as_str(), "current" | "both");
     let run_multi = selection != "current";
 
+    if let Some(count) = ordering_count {
+        if run_current {
+            let current = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()?;
+            current.block_on(run_ordering_suite(
+                "current_thread",
+                CURRENT_THREAD_ADDR,
+                count,
+            ))?;
+        }
+        if run_multi {
+            let multi = tokio::runtime::Builder::new_multi_thread()
+                .enable_all()
+                .build()?;
+            multi.block_on(run_ordering_suite("multi_thread", MULTI_THREAD_ADDR, count))?;
+        }
+        return Ok(());
+    }
+    let bff_load = bff_url.map(|base_url| BffLoad {
+        base_url,
+        target: bff_target,
+        user: bff_user,
+        engine_url: bff_engine,
+    });
+    if let Some(bff) = &bff_load {
+        let duration = duration.expect("validated above");
+        if run_current {
+            let current = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()?;
+            current.block_on(run_bff_sustained_suite(
+                "current_thread",
+                bff,
+                clients,
+                duration,
+                rate,
+                burst,
+                Duration::from_millis(burst_at_ms),
+            ))?;
+        }
+        if run_multi {
+            let multi = tokio::runtime::Builder::new_multi_thread()
+                .enable_all()
+                .build()?;
+            multi.block_on(run_bff_sustained_suite(
+                "multi_thread",
+                bff,
+                clients,
+                duration,
+                rate,
+                burst,
+                Duration::from_millis(burst_at_ms),
+            ))?;
+        }
+        return Ok(());
+    }
     if run_current {
         let current = tokio::runtime::Builder::new_current_thread()
             .enable_all()
@@ -767,6 +1596,10 @@ fn main() -> anyhow::Result<()> {
                 clients,
                 duration,
                 rate,
+                burst,
+                Duration::from_millis(burst_at_ms),
+                market_data,
+                grpc_mode,
             ))?,
             None => current.block_on(run_suite("current_thread", CURRENT_THREAD_ADDR))?,
         }
@@ -782,6 +1615,10 @@ fn main() -> anyhow::Result<()> {
                 clients,
                 duration,
                 rate,
+                burst,
+                Duration::from_millis(burst_at_ms),
+                market_data,
+                grpc_mode,
             ))?,
             None => multi.block_on(run_suite("multi_thread", MULTI_THREAD_ADDR))?,
         }

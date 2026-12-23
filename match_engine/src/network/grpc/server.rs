@@ -52,12 +52,15 @@ use crate::network::partition::PartitionControl;
 use crate::store::state_machine::STAGING_FILE_PREFIX;
 use crate::store::state_machine::SnapshotData;
 use crate::store::state_machine::StagedSnapshot;
+use matchengine_service::Hop;
+use matchengine_service::LatencyMetrics;
 
 pub struct RaftGrpcService {
     raft: MatchEngineRaft,
     /// Directory for snapshot bodies received from the leader.
     snapshot_staging_dir: PathBuf,
     transport: Arc<TransportMetrics>,
+    latency: Option<Arc<LatencyMetrics>>,
     /// Debug-only synthetic network partition shared with the client factory.
     #[cfg(debug_assertions)]
     partition: Arc<PartitionControl>,
@@ -73,9 +76,16 @@ impl RaftGrpcService {
             raft,
             snapshot_staging_dir: snapshot_staging_dir.into(),
             transport,
+            latency: None,
             #[cfg(debug_assertions)]
             partition: PartitionControl::new(),
         }
+    }
+
+    /// Attaches per-hop latency histograms to the Raft transport server.
+    pub fn with_latency(mut self, latency: Arc<LatencyMetrics>) -> Self {
+        self.latency = Some(latency);
+        self
     }
 
     /// Shares the debug-only partition flag with the node's client factory.
@@ -325,6 +335,7 @@ impl RaftService for RaftGrpcService {
         &self,
         request: Request<AppendRequest>,
     ) -> Result<Response<AppendResponse>, Status> {
+        let started = std::time::Instant::now();
         #[cfg(debug_assertions)]
         self.reject_if_partitioned()?;
         if let Some(status) = maybe_injected_status(&self.raft, "append_entries") {
@@ -341,6 +352,9 @@ impl RaftService for RaftGrpcService {
             .map(|result| result.map_err(StreamAppendError::from));
         let payload = encode(&result)
             .map_err(|e| Status::internal(format!("encode AppendEntries response: {e}")))?;
+        if let Some(latency) = &self.latency {
+            latency.record(Hop::RaftAppendRpc, started.elapsed());
+        }
 
         Ok(Response::new(AppendResponse { payload }))
     }

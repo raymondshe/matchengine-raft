@@ -333,9 +333,16 @@ fn parse_delivery_mark(value: Value, contract: u32) -> Result<DeliveryMarkView, 
 
 /// HTTP client for the off-ledger delivery mark publisher. It accepts the
 /// perp `MarkView` JSON as well as a compact delivery mark document.
+/// Cache window for a successful mark HTTP read. `guard_order` rechecks
+/// health, freshness, positive mark, provenance and deviation on every order
+/// with the current clock; HTTP errors and 404s are not cached, and the ledger
+/// repeats the authoritative contract/mark gate on reservation.
+const MARK_CACHE_TTL: Duration = Duration::from_millis(50);
+
 pub struct MarkClient {
     base: String,
     http: reqwest::Client,
+    cache: tokio::sync::Mutex<Option<(u32, Instant, Value)>>,
 }
 
 impl MarkClient {
@@ -349,10 +356,22 @@ impl MarkClient {
             .timeout(Duration::from_millis(1_500))
             .build()
             .map_err(|error| ApiError::decode(format!("delivery mark client: {error}")))?;
-        Ok(Self { base, http })
+        Ok(Self {
+            base,
+            http,
+            cache: tokio::sync::Mutex::new(None),
+        })
     }
 
     pub async fn raw_view(&self, contract: u32) -> Result<Option<Value>, ApiError> {
+        let mut cache = self.cache.lock().await;
+        if let Some((cached, fetched_at, raw)) = cache.as_ref()
+            && *cached == contract
+            && fetched_at.elapsed() < MARK_CACHE_TTL
+        {
+            return Ok(Some(raw.clone()));
+        }
+        *cache = None;
         let response = self
             .http
             .get(format!("{}/v1/mark/{contract}", self.base))
@@ -375,9 +394,11 @@ impl MarkClient {
                 format!("delivery mark service returned {}", response.status()),
             ));
         }
-        response.json::<Value>().await.map(Some).map_err(|error| {
+        let raw = response.json::<Value>().await.map_err(|error| {
             ApiError::decode(format!("decode delivery mark service response: {error}"))
-        })
+        })?;
+        *cache = Some((contract, Instant::now(), raw.clone()));
+        Ok(Some(raw))
     }
 
     pub async fn view(&self, contract: u32) -> Result<Option<DeliveryMarkView>, ApiError> {
@@ -390,6 +411,11 @@ impl MarkClient {
 
 const USER_STATE_CACHE_TTL: Duration = Duration::from_millis(1_000);
 const USER_STATE_CACHE_MAX_USERS: usize = 4_096;
+/// Entry-path contract cache window for a Trading contract. Contract terms are
+/// immutable once configured; non-Trading cached statuses refresh immediately
+/// so a reopened contract is not rejected from stale state, and the ledger
+/// repeats contract/status/hold gates authoritatively on reservation.
+const CONTRACT_CACHE_TTL: Duration = Duration::from_millis(250);
 
 pub struct DeliveryEnforcement {
     clients: RoutedClient<DeliveryLedgerClient>,
@@ -402,6 +428,8 @@ pub struct DeliveryEnforcement {
     user_state_cache: tokio::sync::Mutex<HashMap<u64, (Instant, DeliveryUserStateView)>>,
     user_state_locks: tokio::sync::Mutex<HashMap<u64, Arc<tokio::sync::Mutex<()>>>>,
     cached_status: std::sync::Mutex<Option<DeliveryContractStatus>>,
+    /// Cached replicated contract specification and fetch time.
+    contract_cache: tokio::sync::Mutex<Option<(Instant, ContractSpec)>>,
     /// Last accepted mark and observation timestamp for deviation gating.
     last_accepted_mark: std::sync::Mutex<Option<(Fixed, u64)>>,
 }
@@ -473,6 +501,7 @@ impl DeliveryEnforcement {
             user_state_cache: tokio::sync::Mutex::new(HashMap::new()),
             user_state_locks: tokio::sync::Mutex::new(HashMap::new()),
             cached_status: std::sync::Mutex::new(None),
+            contract_cache: tokio::sync::Mutex::new(None),
             last_accepted_mark: std::sync::Mutex::new(None),
         }
     }
@@ -773,6 +802,13 @@ impl DeliveryEnforcement {
     }
 
     pub async fn contract(&self) -> Result<Option<ContractSpec>, ApiError> {
+        let mut cache = self.contract_cache.lock().await;
+        if let Some((fetched_at, spec)) = cache.as_ref()
+            && fetched_at.elapsed() < CONTRACT_CACHE_TTL
+            && spec.status.accepts_new_risk()
+        {
+            return Ok(Some(spec.clone()));
+        }
         let contract = self
             .clients
             .primary()
@@ -781,6 +817,9 @@ impl DeliveryEnforcement {
             .map_err(delivery_client_error)?;
         if let Some(spec) = &contract {
             self.remember_contract_status(spec.status);
+            *cache = Some((Instant::now(), spec.clone()));
+        } else {
+            *cache = None;
         }
         Ok(contract)
     }
@@ -2001,15 +2040,25 @@ mod tests {
         status: &'static str,
         body: Arc<std::sync::Mutex<String>>,
     ) -> String {
+        spawn_mark_service_counted(status, body).0
+    }
+
+    fn spawn_mark_service_counted(
+        status: &'static str,
+        body: Arc<std::sync::Mutex<String>>,
+    ) -> (String, Arc<std::sync::atomic::AtomicUsize>) {
         use std::io::Read;
         use std::io::Write;
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = listener.local_addr().unwrap();
+        let hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let hits_task = hits.clone();
         std::thread::spawn(move || {
             for stream in listener.incoming() {
                 let Ok(mut stream) = stream else { break };
                 let mut request = [0u8; 2048];
                 let _ = stream.read(&mut request);
+                hits_task.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
                 let body = body
                     .lock()
                     .unwrap_or_else(|poisoned| poisoned.into_inner())
@@ -2021,7 +2070,7 @@ mod tests {
                 let _ = stream.write_all(response.as_bytes());
             }
         });
-        format!("http://{addr}")
+        (format!("http://{addr}"), hits)
     }
 
     fn enforcement(mark_addr: Option<&str>) -> DeliveryEnforcement {
@@ -2050,6 +2099,29 @@ mod tests {
             .guard_order(&spec(), &order(Fixed::from_units(104)), false)
             .await
             .unwrap();
+    }
+
+    #[tokio::test]
+    async fn healthy_mark_read_is_cached_until_ttl() {
+        let body = Arc::new(std::sync::Mutex::new(mark_body(true, "100", now(), "")));
+        let (addr, hits) = spawn_mark_service_counted("200 OK", Arc::clone(&body));
+        let delivery = enforcement(Some(&addr));
+        delivery
+            .guard_order(&spec(), &order(Fixed::from_units(100)), false)
+            .await
+            .unwrap();
+        assert_eq!(hits.load(std::sync::atomic::Ordering::SeqCst), 1);
+        delivery
+            .guard_order(&spec(), &order(Fixed::from_units(100)), false)
+            .await
+            .unwrap();
+        assert_eq!(hits.load(std::sync::atomic::Ordering::SeqCst), 1);
+        tokio::time::sleep(MARK_CACHE_TTL + Duration::from_millis(10)).await;
+        delivery
+            .guard_order(&spec(), &order(Fixed::from_units(100)), false)
+            .await
+            .unwrap();
+        assert_eq!(hits.load(std::sync::atomic::Ordering::SeqCst), 2);
     }
 
     #[tokio::test]
@@ -2150,6 +2222,7 @@ mod tests {
             .await
             .unwrap();
 
+        tokio::time::sleep(MARK_CACHE_TTL + Duration::from_millis(10)).await;
         *body.lock().unwrap() = mark_body_full(true, "200", now(), "", true, &["binance"]);
         let error = delivery
             .guard_order(&spec(), &order(Fixed::from_units(200)), false)
@@ -2160,6 +2233,7 @@ mod tests {
         assert!(error.message.contains("last accepted mark"), "{error}");
         assert!(error.message.contains("10000 bps"), "{error}");
 
+        tokio::time::sleep(MARK_CACHE_TTL + Duration::from_millis(10)).await;
         *body.lock().unwrap() = mark_body_full(true, "104", now(), "", true, &["binance"]);
         delivery
             .guard_order(&spec(), &order(Fixed::from_units(104)), false)

@@ -1066,11 +1066,15 @@ conditions. It renders `<cell>-targets`, `<cell>-pricer` and
 `<system>-options-targets` from the resolved set; the ledger bootstrap,
 dispatcher/ingestor targets, pricer and BFF hot-reload them, so a daily date
 needs no rollout. Ledger-aware phase projection never invents `Settled`; after
-`Delisted` plus the retention window the operator retires the generated
-`TradingSymbol`/series/expiry/deployment CRs, removes the binding, and deletes the
-date shard found by its `matching.io/options-chain-date` label (a retired
-template is paused); the supervisor prunes the idle engine data directory, and
-the date's PVCs follow the operator's `--retention-seconds` window. The
+`Delisted` plus the retention window the operator discovers the generated date from its
+`matching.io/options-chain[-date]` labels even if its service bindings were already dropped,
+removes the binding, disables the routes/deployments, verifies that the dispatcher/ingestor
+targets, BFF targets, feed registrations, worker supervisor children and engine children have
+drained, and then deletes the generated `TradingSymbol`/series/expiry/deployment CRs and date
+shard (a retired template is paused). The ingestor drains bounded pending pages before dropping
+a target; the worker supervisor gives removed/changed children a 30 s SIGTERM drain. The engine
+supervisor prunes the idle data directory, and the date's PVCs follow the operator's
+`--retention-seconds` window; ledger history is retained. The
 private/public WebSocket design (#49c,
 [`OPTIONS_WEBSOCKETS.md`](./options/OPTIONS_WEBSOCKETS.md)) adds a NATS
 JetStream KV listen-key bucket and WebSocket routes but no new workload; the

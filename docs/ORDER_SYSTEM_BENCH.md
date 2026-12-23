@@ -1,4 +1,4 @@
-# Order-system placement benchmark — 2026-12-03, updated 2026-12-09
+# Order-system placement benchmark — 2026-12-03, updated 2026-12-22
 
 This is the pre-tuning baseline for order entry through the ledger-enforced
 order-system BFF. It measures end-to-end placement latency and throughput for
@@ -552,19 +552,15 @@ the BFF's per-order `symbol_config` read and the ledger submit RPC.
 
 ## Still open
 
-- **Single-order place + bind collapse.** The engine assigns the order sequence
-  during apply, so one ledger command cannot both reserve and record it without
-  an engine-side preallocation or an optimistic sequence. The batch endpoint is
-  the current amortized path: one engine entry and one ledger bind per batch.
-- **Batch the reservation.** Batch entry still issues one `PlaceIntent` RPC per
-  order (64 concurrent calls per 64-order batch); the ledger API's submit
-  coalescer merges them into one Raft `Batch` entry, and the engine write and
-  bind are batched. A client-side `PlaceIntents` RPC would remove the remaining
-  per-call RPC overhead.
-- **Dispatcher batching follow-ups.** Implemented behind `--batch-max` (default
-  1 = per-record; `LedgerService.spec.workers.dispatcherBatchMax`): a claimed
-  page is one engine `Batch` and one `LedgerCommand::Batch`, measured above. A
-  `FinishOrders` batch variant and batch cancel remain
+- **Single-order place + bind collapse (explicitly deferred, #67c).** The engine
+  assigns the order sequence during apply, so one ledger command cannot both
+  reserve and record it without an engine-side sequence preallocation or an
+  optimistic sequence/protocol change. The batch endpoint is the current
+  amortized path: one engine entry and one ledger bind per batch. Do not add a
+  speculative BFF-side sequence guess.
+- **Dispatcher batching follow-ups.** `--batch-max` page batching is implemented
+  (one engine `Batch` and one `LedgerCommand::Batch` per claimed page, measured
+  above). A `FinishOrders` batch variant and batch cancel remain
   ([`QUEUE_OF_QUEUES.md`](./QUEUE_OF_QUEUES.md)).
 - **Terminal-order retention.** The v7 snapshot migration caps terminal orders at 100,000 and
   prunes their client/sequence/outbox bindings; #41e adds the bulk `prune-quarantined` console
@@ -576,9 +572,15 @@ the BFF's per-order `symbol_config` read and the ledger submit RPC.
   would complete the symmetric batch lifecycle.
 - **Fsync mode.** `--wal-sync=false` is available but remains an explicit
   durability decision; the lab keeps durable writes.
-- **BFF worker/CPU tuning.** The BFF is now the placement tier: the HPA doubling
-  the replica count nearly doubles aggregate throughput, and the per-request
-  `symbol_config` read is the next thing to cache or batch.
+- **Cross-pod rate-limit CAS.** Same-pod concurrent same-key charges are now
+  coalesced into one shared-KV read/CAS update (#67c), but cross-pod conflicts
+  still retry and the shared KV hop remains on Binance-compatible routes because
+  removing or locally caching it would weaken the shared per-user quota. Keep
+  the hop; coalescing preserves per-request headers and exhaustion order.
+- **BFF worker/CPU tuning.** Symbol configuration, perp instrument, delivery
+  contract, and option contract/target-status reads are cached/coalesced on the
+  order path (#67c); worker pinning remains optional if a tuned ledger makes the
+  BFF the limit.
 
 ## Caveats
 
@@ -650,3 +652,109 @@ not reintroduce a full-state clone on the point-read path.
 The later #41c zero-copy envelope, pooled-buffer and dedicated-runtime follow-up on the same
 benchmark is recorded in
 [`PERFORMANCE.md`](./PERFORMANCE.md#ledger-zero-copy-codec-buffer-pool-and-dedicated-runtime-41c-2026-12-22).
+
+
+## Order-entry critical-path audit and hop removal (#67c, 2026-12-22)
+
+This pass used the #67a per-hop histograms (`bff_total`, `bff_engine_write`,
+`bff_ledger`, `bff_outbox_wait`) plus source audit. It removed the per-placement
+replicated `symbol_config` engine `Read`, added bounded mark/config caches, and
+coalesced shared rate-limit CAS batches, while preserving ledger/engine
+authoritative rejection, holds, idempotency and fail-closed behavior.
+
+### Measured BFF effect (single-node local loopback, reference Apple M4)
+
+Same local recipe as the #67a BFF study (Rust 1.100.1, release, single-node
+engine `RAFT_WAL_FSYNC_MS=60000`, 64 clients, 5,000 offered requests/s, 12 s,
+200-request microburst at +6 s). These are separate single runs on a host with
+varying background load; treat P50 as the signal and tails as noisy.
+
+| Hop / client metric | Before #67c | After #67c |
+|---|---:|---:|
+| `bff_total` P50 / P99 | 3.41 ms / 10.49 ms | **1.84 ms / 4.72 ms** |
+| `bff_engine_write` P50 / P99 | 1.57 ms / 5.24 ms | 1.44 ms / 4.19 ms (unchanged path) |
+| BFF residual (`bff_total` − `bff_engine_write`, P50) | ~1.84 ms | **~0.39 ms** |
+| Client service P50 / P99 | 3.67 ms / 11.29 ms | **2.13 ms / 5.16 ms** |
+| Client open-loop + burst P50 / P99 | 5.14 ms / 13.93 ms | **4.19 ms / 8.35 ms** |
+
+The inline spot path's per-placement `symbol_config` RPC is now served from the
+1 s per-target cache (P50 residual fell by ~1.45 ms; engine `grpc_total` stayed
+~0.52-0.59 ms). In the ledger-only stack (32 clients, 500 offered/s, 8 s),
+`bff_total` P50 stayed ~14.68 ms and `bff_outbox_wait` P50 stayed ~12.6-13.6 ms:
+the dispatcher poll wait dominates and its run-to-run jitter exceeds the saved
+symbol read, so the inline stack is the clean measurement of that removal. A
+later ledger run had a ~700 ms host contention stall in seconds 2-3; do not use
+its tails as a regression signal.
+
+### Changes and preserved semantics
+
+- **Symbol configuration cache** (`order_system/src/state.rs`):
+  `EngineBackend::symbol_config_cached` holds `symbol_cache` during a fetch so a
+  cold burst coalesces into one engine `Read`, serves it for
+  `SYMBOL_CONFIG_CACHE_TTL = 1 s`, never caches errors, and `ConfigureSymbol`
+  clears it after the write attempt. The engine still validates symbol/terms on
+  apply; tests cover TTL expiry after node shutdown and invalidation on
+  `ConfigureSymbol` (`state::tests::symbol_config_cache_reads_once_until_ttl_or_configure`).
+  Fee/tick terms stale for at most 1 s are bounded by the engine/ledger
+  authoritative checks; config is immutable once trading starts.
+- **Perp and delivery mark caches** (`perp_flow.rs`, `delivery_flow.rs`):
+  successful mark HTTP reads are cached for `MARK_CACHE_TTL = 50 ms` under a
+  per-client lock (concurrent guards coalesce, sequential guards reuse the same
+  observation). HTTP errors and 404s are never cached. Every guard still
+  re-evaluates health, timestamp freshness against the caller's `now_ms`,
+  positive mark, price band, delivery live provenance and deviation against the
+  previously accepted mark. The ledger repeats its own gate on reservation. A
+  newly unhealthy mark can be observed up to 50 ms late (bounded); acceptable
+  for the mark publication cadence and documented here rather than claiming
+  zero-staleness. Tests: perp guard hit count (two guards = one request, after
+  TTL = second request) and delivery `healthy_mark_read_is_cached_until_ttl`
+  plus deviation test refreshed after TTL.
+- **Perp instrument / delivery contract cache** (found in the same audit):
+  perp `instrument()` is immutable after `ConfigureInstrument` and is cached
+  for 1 s; delivery `contract()` caches only a Trading contract for 250 ms and
+  refreshes immediately for non-Trading states, so reopen is not hidden. Both
+  remain authoritative in the ledger (hold/leverage/status/shape checks).
+- **Options contract and target-status RPCs** (`options_flow.rs`):
+  `contract_fresh()` and `target_close_only()` now coalesce concurrent callers
+  by arrival time without serving a completed read to a later sequential
+  caller (fresh reads stay fresh for the contract/phase endpoints and quote
+  margin path). Order entry uses a 250 ms `contract_for_entry` cache only while
+  the status accepts new risk (or reduction for reduce-only) and a 250 ms
+  `target_close_only_for_entry` cache only for an open gate; a cached
+  non-Trading contract or closed target is re-probed immediately. The ledger
+  `PlaceOptionIntent` gate remains authoritative and recomputes the hold/terms.
+  This removes two synchronous ledger RPCs per steady option placement
+  (contract + target status) while retaining burst coalescing when cold;
+  existing close-only quote/place/reject and reduce-only tests pass.
+- **Shared NATS KV rate-limit CAS hop** (`rate_limit.rs`):
+  same-pod concurrent charges for one identity are queued per key and a leader
+  applies the whole batch to one `KeyWindow` snapshot in arrival order, then
+  performs one KV entry read and one create/update (CAS); per-request results,
+  cumulative headers, violations/418 escalation and degradation fallback stay
+  per request. A single `yield_now` lets already-runnable same-worker tasks
+  enqueue before the leader reads (no timer/delay). Cross-pod CAS conflicts
+  still retry on the whole batch. Test
+  `shared_store_coalesces_concurrent_charges_into_one_cas_batch` proves 32
+  concurrent same-key charges use 2 KV ops (entry + create) and return usages
+  1..=32; existing multi-limiter and degraded-fallback tests pass. The hop is
+  explicitly **kept** (not removed or locally cached) because it enforces the
+  shared cross-replica quota.
+- **`PlaceIntents` batch reservation**: audit confirmed the BFF already sends
+  one ledger `SubmitBatch` per shard via `LedgerEnforcement::place_intents`
+  (grouping by user shard) from `POST /demo/api/orders/batch`; the ledger
+  `SubmitBatch` RPC is single-request and the ledger/order-system batch tests
+  cover the batch path. The stale "one PlaceIntent RPC per order" note was
+  removed from Still open rather than adding a redundant RPC.
+- **Explicitly rejected/deferred**: single-order place+bind collapse still
+  needs engine-side sequence preallocation or optimistic sequencing and was
+  deferred as a protocol/engine change; target-status phase probes remain fresh
+  for catalog truth (only entry-path open-gate caching is bounded); fsync
+  durability policy is unchanged.
+
+### Verification
+
+`cargo test --manifest-path order_system/Cargo.toml --locked` passes 201 tests
+plus drain (2 ignored); new tests cover symbol config TTL/invalidation, mark
+cache TTL, rate-limit batching; existing close-only quote/place, reduce-only,
+batch SubmitBatch and shared-store aggregation/degradation tests pass. Order
+system fmt/clippy (`-D warnings`) pass.

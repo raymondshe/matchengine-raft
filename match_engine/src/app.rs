@@ -10,6 +10,7 @@ use crate::network::console::ConsoleState;
 use crate::network::grpc::metrics::TransportMetrics;
 use crate::network::health::GrpcListenerHealth;
 use crate::network::read_policy::ReadPolicyRuntime;
+use matchengine_service::LatencyMetrics;
 
 /// Application state that holds all core components of a Raft node.
 ///
@@ -75,6 +76,9 @@ pub struct MatchEngineApp {
 
     /// Process-local gRPC transport counters (streams and snapshot transfers).
     pub transport: Arc<TransportMetrics>,
+
+    /// Process-local per-hop latency histograms.
+    pub latency: Arc<LatencyMetrics>,
 
     /// Operational-console state: action lock and recent action history.
     pub console: ConsoleState,

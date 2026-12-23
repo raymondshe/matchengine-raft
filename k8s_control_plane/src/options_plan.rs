@@ -1092,6 +1092,7 @@ mod tests {
                 ..Default::default()
             },
             retention: Default::default(),
+            retired_dates: Vec::new(),
         }
     }
 

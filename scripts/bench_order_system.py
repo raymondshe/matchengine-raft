@@ -21,6 +21,11 @@ Example:
         --base-url http://127.0.0.1:24300 --target eurusd --user 9001 \
         --count 200 --concurrency 16 --last-trade 1.0 \
         --orders-out /tmp/eurusd-bench-orders.json
+
+The `load` subcommand drives sustained open-loop (`--rate`) or closed-loop load
+with 1-second buckets, an optional timed microburst, and BFF/engine per-hop
+histogram diffs from `/latency/status`; the Rust `e2e --bff` bench is the
+higher-rate option because the Python/httpx driver is single-threaded.
 """
 
 from __future__ import annotations
@@ -206,8 +211,10 @@ def summarize(
         "min_ms": min(latencies) * 1000 if latencies else 0.0,
         "mean_ms": statistics.mean(latencies) * 1000 if latencies else 0.0,
         "p50_ms": percentile(latencies, 50) * 1000,
+        "p90_ms": percentile(latencies, 90) * 1000,
         "p95_ms": percentile(latencies, 95) * 1000,
         "p99_ms": percentile(latencies, 99) * 1000,
+        "p999_ms": percentile(latencies, 99.9) * 1000,
         "max_ms": max(latencies) * 1000 if latencies else 0.0,
         "statuses": dict(sorted(statuses.items())),
         "event_kinds": dict(sorted(kinds.items())),
@@ -219,8 +226,9 @@ def print_row(row: dict[str, Any]) -> None:
     print(
         f"{row['label']:18s} n={row['count']:5d} "
         f"rps={row['rps']:8.1f} "
-        f"p50={row['p50_ms']:7.2f}ms p95={row['p95_ms']:7.2f}ms "
-        f"p99={row['p99_ms']:7.2f}ms max={row['max_ms']:7.2f}ms "
+        f"p50={row['p50_ms']:7.2f}ms p90={row['p90_ms']:7.2f}ms "
+        f"p95={row['p95_ms']:7.2f}ms p99={row['p99_ms']:7.2f}ms "
+        f"p99.9={row['p999_ms']:7.2f}ms max={row['max_ms']:7.2f}ms "
         f"status={row['statuses']} kinds={row['event_kinds']} "
         f"errors={row['errors']}",
         flush=True,
@@ -852,6 +860,380 @@ async def run_seed(args: argparse.Namespace) -> None:
         await asyncio.sleep(args.settle_s)
 
 
+BUCKET_COUNT = 1 + 7 + (64 - 3) * 8
+
+
+def bucket_upper_ns(index: int) -> int:
+    if index < 8:
+        return index
+    raw = min(index - 8, BUCKET_COUNT - 9)
+    bit = 3 + raw // 8
+    sub = raw % 8
+    if bit >= 63:
+        return (1 << 64) - 1
+    return (1 << bit) + ((sub + 1) << (bit - 3)) - 1
+
+
+def format_ns(ns: int) -> str:
+    if ns < 10_000:
+        return f"{ns}ns"
+    if ns < 10_000_000:
+        return f"{ns / 1e3:.1f}us"
+    return f"{ns / 1e6:.2f}ms"
+
+
+def hop_diff(after: dict[str, Any], before: dict[str, Any]) -> tuple[int, int, int, int, int, int, int]:
+    count = max(0, int(after.get("count", 0)) - int(before.get("count", 0)))
+    sum_ns = max(0, int(after.get("sum_ns", 0)) - int(before.get("sum_ns", 0)))
+    after_buckets = after.get("buckets") or []
+    before_buckets = before.get("buckets") or []
+    buckets = [
+        max(0, int(a) - int(b)) for a, b in zip(after_buckets, before_buckets)
+    ]
+    if not buckets:
+        return count, sum_ns, 0, 0, 0, 0, 0
+
+    def quantile(p: float) -> int:
+        if count <= 0:
+            return 0
+        threshold = max(1, int(-(-count * p // 1)))
+        cumulative = 0
+        for index, value in enumerate(buckets):
+            cumulative += value
+            if cumulative >= threshold:
+                return bucket_upper_ns(index)
+        return (1 << 64) - 1
+
+    max_upper = 0
+    for index in range(len(buckets) - 1, -1, -1):
+        if buckets[index] > 0:
+            max_upper = bucket_upper_ns(index)
+            break
+    return (
+        count,
+        sum_ns,
+        quantile(0.50),
+        quantile(0.90),
+        quantile(0.99),
+        quantile(0.999),
+        max_upper,
+    )
+
+
+async def fetch_latency(client: httpx.AsyncClient, url: str) -> dict[str, Any] | None:
+    try:
+        response = await client.get(f"{url.rstrip('/')}/latency/status")
+        if response.status_code != 200:
+            return None
+        return response.json()
+    except Exception:  # noqa: BLE001 - optional diagnostics endpoint
+        return None
+
+
+def print_hop_diff(label: str, after: dict[str, Any] | None, before: dict[str, Any] | None) -> None:
+    if not after or not before:
+        print(f"  {label} hop diff: unresolved", flush=True)
+        return
+    print(
+        f"  {label} per-hop diff (load window; quantile/max are bucket upper bounds):",
+        flush=True,
+    )
+    hops_after = after.get("hops") or {}
+    hops_before = before.get("hops") or {}
+    for hop in hops_after:
+        if hop not in hops_before:
+            continue
+        count, sum_ns, p50, p90, p99, p999, max_upper = hop_diff(
+            hops_after[hop], hops_before[hop]
+        )
+        if count <= 0:
+            continue
+        mean = sum_ns // count if count else 0
+        print(
+            f"  {hop:<26} n={count:<8} p50={format_ns(p50):<9} p90={format_ns(p90):<9} "
+            f"p99={format_ns(p99):<9} p99.9={format_ns(p999):<9} "
+            f"max<={format_ns(max_upper):<9} mean={format_ns(mean)}",
+            flush=True,
+        )
+
+
+async def post_load(
+    client: httpx.AsyncClient,
+    url: str,
+    payload: dict[str, Any],
+) -> tuple[float, int, str | None]:
+    started = time.perf_counter()
+    try:
+        response = await client.post(
+            url,
+            json=payload,
+            headers={"X-Demo-Action": "submit"},
+        )
+        elapsed = time.perf_counter() - started
+        status = response.status_code
+        try:
+            body = response.json()
+            error = None
+            if isinstance(body, dict):
+                err = body.get("error")
+                if isinstance(err, dict):
+                    error = str(err.get("message") or err.get("kind") or err)
+                elif isinstance(err, str):
+                    error = err
+            return elapsed, status, error
+        except ValueError:
+            return elapsed, status, None
+    except Exception as error:  # noqa: BLE001 - benchmark records any failure
+        return time.perf_counter() - started, 0, f"{type(error).__name__}: {error}"
+
+
+def print_load_table(
+    label: str,
+    samples: list[tuple[int, float, int, str | None]],
+) -> list[dict[str, Any]]:
+    by_second: dict[int, dict[str, Any]] = {}
+    for bucket, latency, status, error in samples:
+        row = by_second.setdefault(
+            bucket, {"latencies": [], "rejected": 0, "failed": 0}
+        )
+        if status == 200 and not error:
+            row["latencies"].append(latency)
+        elif status == 429:
+            row["rejected"] += 1
+        else:
+            row["failed"] += 1
+    rows: list[dict[str, Any]] = []
+    print(
+        f"  {label} 1-second load buckets (completion second):",
+        flush=True,
+    )
+    print(
+        "  {:>6}  {:>8}  {:>8}  {:>6}  {:>10}  {:>10}  {:>10}  {:>10}  {:>10}".format(
+            "second", "accepted", "rejected", "failed", "p50", "p90", "p99", "p99.9", "max"
+        ),
+        flush=True,
+    )
+    for second in sorted(by_second):
+        row = by_second[second]
+        latencies = row["latencies"]
+        if latencies:
+            p50 = percentile(latencies, 50) * 1e9
+            p90 = percentile(latencies, 90) * 1e9
+            p99 = percentile(latencies, 99) * 1e9
+            p999 = percentile(latencies, 99.9) * 1e9
+            max_ns = max(latencies) * 1e9
+        else:
+            p50 = p90 = p99 = p999 = max_ns = 0.0
+        item = {
+            "second": second,
+            "accepted": len(latencies),
+            "rejected": row["rejected"],
+            "failed": row["failed"],
+            "p50": p50,
+            "p99": p99,
+        }
+        rows.append(item)
+        print(
+            f"  {second:>6}  {len(latencies):>8}  {row['rejected']:>8}  {row['failed']:>6}  "
+            f"{format_ns(p50):>10}  {format_ns(p90):>10}  {format_ns(p99):>10}  "
+            f"{format_ns(p999):>10}  {format_ns(max_ns):>10}",
+            flush=True,
+        )
+    candidates = [row for row in rows if row["accepted"] >= 10]
+    if not candidates:
+        candidates = [row for row in rows if row["accepted"] > 0]
+    if candidates:
+        worst = max(candidates, key=lambda row: row["p99"])
+        print(
+            f"  worst second by p99 (>=10 accepted): second {worst['second']} "
+            f"accepted={worst['accepted']} p50={format_ns(worst['p50'])} "
+            f"p99={format_ns(worst['p99'])}",
+            flush=True,
+        )
+    return rows
+
+
+async def run_load(args: argparse.Namespace) -> None:
+    base_url = args.base_url.rstrip("/")
+    url = f"{base_url}/demo/api/orders"
+    expiry_ms = int(time.time() * 1000) + 3600_000
+    spec = specs(args.last_trade, expiry_ms)[args.type]
+    payload = dict(spec.payload)
+    payload["user_id"] = args.user
+    payload["target"] = args.target
+    limits = httpx.Limits(
+        max_connections=max(args.clients + args.burst, 8) + 8,
+        max_keepalive_connections=max(args.clients + args.burst, 8),
+    )
+    timeout = httpx.Timeout(args.timeout_s, connect=5.0)
+    async with httpx.AsyncClient(limits=limits, timeout=timeout) as client:
+        health = await asyncio.gather(
+            *(client.get(f"{base_url}/health") for _ in range(max(args.clients, 1))),
+            return_exceptions=True,
+        )
+        errors = [item for item in health if isinstance(item, Exception)]
+        if errors:
+            raise SystemExit(f"BFF health preconnect failed: {errors[0]}")
+        bff_before = await fetch_latency(client, base_url)
+        engine_before = (
+            await fetch_latency(client, args.engine_url) if args.engine_url else None
+        )
+        wall_start = time.perf_counter()
+        deadline = wall_start + args.duration
+        samples: list[tuple[int, float, int, str | None]] = []
+        service_latencies: list[float] = []
+        dispatch_lags: list[float] = []
+        sent = 0
+
+        async def worker() -> None:
+            nonlocal sent
+            if args.rate:
+                interval = max(1e-9, args.clients / float(args.rate))
+                scheduled = wall_start + interval
+                while scheduled < deadline:
+                    now = time.perf_counter()
+                    if scheduled > now:
+                        await asyncio.sleep(scheduled - now)
+                    started = time.perf_counter()
+                    dispatch_lags.append(started - scheduled)
+                    latency, status, error = await post_load(client, url, payload)
+                    completed = time.perf_counter()
+                    sent += 1
+                    samples.append(
+                        (
+                            int(completed - wall_start),
+                            completed - scheduled,
+                            status,
+                            error,
+                        )
+                    )
+                    if status == 200 and not error:
+                        service_latencies.append(completed - started)
+                    scheduled += interval
+            else:
+                while time.perf_counter() < deadline:
+                    started = time.perf_counter()
+                    latency, status, error = await post_load(client, url, payload)
+                    completed = time.perf_counter()
+                    sent += 1
+                    samples.append(
+                        (int(completed - wall_start), completed - started, status, error)
+                    )
+                    if status == 200 and not error:
+                        service_latencies.append(completed - started)
+
+        async def burst_worker() -> list[tuple[int, float, int, str | None]]:
+            fire_at = wall_start + args.burst_at_ms / 1000.0
+            delay = fire_at - time.perf_counter()
+            if delay > 0:
+                await asyncio.sleep(delay)
+            results = await asyncio.gather(
+                *(post_load(client, url, payload) for _ in range(args.burst))
+            )
+            out = []
+            service: list[float] = []
+            for latency, status, error in results:
+                completed = time.perf_counter()
+                out.append(
+                    (
+                        int(completed - wall_start),
+                        completed - fire_at,
+                        status,
+                        error,
+                    )
+                )
+                if status == 200 and not error:
+                    service.append(latency)
+            if service:
+                print(
+                    "  microburst result: accepted="
+                    f"{len(service)}/{args.burst} service p50/p90/p99/p99.9/max "
+                    f"{percentile(service, 50) * 1e6:.1f}us / "
+                    f"{percentile(service, 90) * 1e6:.1f}us / "
+                    f"{percentile(service, 99) * 1e6:.1f}us / "
+                    f"{percentile(service, 99.9) * 1e6:.1f}us / "
+                    f"{max(service) * 1e6:.1f}us",
+                    flush=True,
+                )
+            return out
+
+        tasks = [asyncio.create_task(worker()) for _ in range(args.clients)]
+        burst_task = asyncio.create_task(burst_worker()) if args.burst else None
+        await asyncio.gather(*tasks)
+        if burst_task is not None:
+            samples.extend(await burst_task)
+        elapsed = time.perf_counter() - wall_start
+        bff_after = await fetch_latency(client, base_url)
+        engine_after = (
+            await fetch_latency(client, args.engine_url) if args.engine_url else None
+        )
+        accepted = [item[1] for item in samples if item[2] == 200 and item[3] is None]
+        rejected = sum(1 for item in samples if item[2] == 429)
+        failed = len(samples) - len(accepted) - rejected
+        print(
+            f"load ({'open-loop ' + str(args.rate) + '/s' if args.rate else 'closed-loop'}): "
+            f"{args.clients} clients for {args.duration:g}s",
+            flush=True,
+        )
+        if args.burst:
+            print(
+                f"  microburst: {args.burst} concurrent requests at +{args.burst_at_ms}ms",
+                flush=True,
+            )
+        print(
+            f"  wall={elapsed:.2f}s sent={sent} accepted={len(accepted)} "
+            f"rejected={rejected} failed={failed} "
+            f"throughput={len(accepted) / max(elapsed, 1e-9):.0f}/s",
+            flush=True,
+        )
+        if accepted:
+            print(
+                "  p50/p90/p99/p99.9/max: "
+                f"{percentile(accepted, 50) * 1e6:.1f}us / "
+                f"{percentile(accepted, 90) * 1e6:.1f}us / "
+                f"{percentile(accepted, 99) * 1e6:.1f}us / "
+                f"{percentile(accepted, 99.9) * 1e6:.1f}us / "
+                f"{max(accepted) * 1e6:.1f}us",
+                flush=True,
+            )
+        if service_latencies:
+            print(
+                "  service p50/p90/p99/p99.9/max: "
+                f"{percentile(service_latencies, 50) * 1e6:.1f}us / "
+                f"{percentile(service_latencies, 90) * 1e6:.1f}us / "
+                f"{percentile(service_latencies, 99) * 1e6:.1f}us / "
+                f"{percentile(service_latencies, 99.9) * 1e6:.1f}us / "
+                f"{max(service_latencies) * 1e6:.1f}us",
+                flush=True,
+            )
+        if args.rate and dispatch_lags:
+            print(
+                "  dispatch lag p50/p90/p99/max: "
+                f"{percentile(dispatch_lags, 50) * 1e6:.1f}us / "
+                f"{percentile(dispatch_lags, 90) * 1e6:.1f}us / "
+                f"{percentile(dispatch_lags, 99) * 1e6:.1f}us / "
+                f"{max(dispatch_lags) * 1e6:.1f}us",
+                flush=True,
+            )
+        print_load_table("BFF client", samples)
+        print_hop_diff("BFF", bff_after, bff_before)
+        if args.engine_url:
+            print_hop_diff("engine", engine_after, engine_before)
+        if args.out:
+            Path(args.out).write_text(
+                json.dumps(
+                    {
+                        "accepted": len(accepted),
+                        "rejected": rejected,
+                        "failed": failed,
+                        "elapsed_s": elapsed,
+                    },
+                    indent=2,
+                )
+                + "\n"
+            )
+
+
 def add_common(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("--base-url", default=DEFAULT_BASE_URL)
     parser.add_argument("--target", default=DEFAULT_TARGET)
@@ -916,6 +1298,20 @@ def main() -> None:
     cancel.add_argument("--concurrency", type=int, default=16)
     cancel.add_argument("--retry", action=argparse.BooleanOptionalAction, default=True)
 
+    load = sub.add_parser(
+        "load", help="sustained closed/open-loop load with 1-second buckets and hop diffs"
+    )
+    add_common(load)
+    load.add_argument("--type", default="ioc_buy")
+    load.add_argument("--last-trade", default=DEFAULT_LAST_TRADE)
+    load.add_argument("--duration", type=float, default=10.0)
+    load.add_argument("--clients", type=int, default=64)
+    load.add_argument("--rate", type=int, default=None)
+    load.add_argument("--burst", type=int, default=0)
+    load.add_argument("--burst-at-ms", type=int, default=2000)
+    load.add_argument("--engine-url", default=None)
+    load.add_argument("--out", default=None)
+
     seed = sub.add_parser("seed", help="establish a last trade on an empty book")
     add_common(seed)
     seed.add_argument("--last-trade", default=DEFAULT_LAST_TRADE)
@@ -924,6 +1320,8 @@ def main() -> None:
     args = parser.parse_args()
     if args.command == "suite":
         asyncio.run(run_suite(args))
+    elif args.command == "load":
+        asyncio.run(run_load(args))
     elif args.command == "throughput":
         asyncio.run(run_throughput(args))
     elif args.command == "batch":

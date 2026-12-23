@@ -634,7 +634,11 @@ drain. `GET /metrics` exposes shared-poll/event-hub/subscriber/rejection gauges 
 `order_private_socket_shared_cap_backend{backend="nats"|"local"}`,
 `order_private_socket_shared_cap_degraded_total`,
 `order_listen_key_backend{backend="nats"|"local"}`, `order_listen_key_errors_total`,
-`order_rate_limit_backend{backend="nats"|"local"}` and `order_rate_limit_degraded_total`. The terminal keeps `/api/v1/assets`
+`order_rate_limit_backend{backend="nats"|"local"}`, `order_rate_limit_degraded_total`,
+`order_latency_nanoseconds{hop,quantile}`, `order_latency_max_nanoseconds{hop}` and
+`order_latency_count_total{hop}` (BFF total/engine-write/ledger/outbox hops). `GET /latency/status`
+returns the full per-hop fixed-bucket snapshot for interval diffs; these are process-local
+`Instant` durations, not cross-host clock measurements. The terminal keeps `/api/v1/assets`
 plus `/api/v1/events` as fallbacks. The options add-margin panel and Transactions tab continue
 to use the same transfer record; the read is the `transfers` list in `GET /options/v1/state`.
 

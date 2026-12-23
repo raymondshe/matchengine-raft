@@ -5,7 +5,9 @@
   History (2026-11-26). The #18b core aggregate-cap/frame-byte evidence is recorded in
   `PERFORMANCE.md` (2026-12-09); the #18a local-soak source/read-deadline fix and the B7
   large-frame aggregate and B8 slow-consumer `1013` follow-ups landed 2026-12-15 (see
-  `PERFORMANCE.md#local-soak-and-18b-large-frameslow-consumer-follow-ups-18a-2026-12-15`). The B9
+  `PERFORMANCE.md#local-soak-and-18b-large-frameslow-consumer-follow-ups-18a-2026-12-15`). Real
+  NATS/Aeron ingestion fan-out parity (`#18c`) landed 2026-12-22 and is recorded in
+  `PERFORMANCE.md#real-natsaeron-ingestion-fan-out-parity-18c-2026-12-22`. The B9
   progressive RSS/FD curve remains optional capacity profiling. This design document is retained as
   the evidence and reproduction guide.
 - **Scope:** `market_data_system` WebSocket fan-out, the engine market-data tap, and the OrbStack

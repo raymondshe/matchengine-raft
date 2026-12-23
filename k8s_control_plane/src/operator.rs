@@ -17,7 +17,7 @@ use futures::future::join_all;
 use k8s_openapi::api::apps::v1::{Deployment, StatefulSet};
 use k8s_openapi::api::autoscaling::v2::HorizontalPodAutoscaler;
 use k8s_openapi::api::coordination::v1::{Lease, LeaseSpec};
-use k8s_openapi::api::core::v1::{ContainerStatus, Node, PersistentVolumeClaim, Pod};
+use k8s_openapi::api::core::v1::{ConfigMap, ContainerStatus, Node, PersistentVolumeClaim, Pod};
 use k8s_openapi::api::policy::v1::PodDisruptionBudget;
 use k8s_openapi::apimachinery::pkg::apis::meta::v1::{MicroTime, ObjectMeta};
 use k8s_openapi::apimachinery::pkg::util::intstr::IntOrString;
@@ -131,12 +131,11 @@ pub async fn run(client: Client, options: OperatorOptions, metrics: Arc<Metrics>
 
     let (tx, mut rx) = mpsc::channel(1);
     spawn_watchers(client.clone(), tx, options.namespace.clone());
-    let mut ticker = tokio::time::interval(options.resync.max(Duration::from_secs(1)));
-    ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    let mut resync = Box::pin(tokio::time::sleep(Duration::ZERO));
 
     loop {
         tokio::select! {
-            _ = ticker.tick() => {}
+            _ = resync.as_mut() => {}
             Some(()) = rx.recv() => {}
             _ = keeper.lost() => {
                 metrics.set_leader(false);
@@ -144,8 +143,15 @@ pub async fn run(client: Client, options: OperatorOptions, metrics: Arc<Metrics>
             }
         }
         let started = Instant::now();
+        let mut next_resync = options.resync.max(Duration::from_secs(1));
         match reconcile_once(&client, &options, &mut apply_cache, &http).await {
             Ok(stats) => {
+                if stats.option_retirements_pending > 0 {
+                    // A retirement drain has a short grace window and live
+                    // process/ConfigMap checks; retry promptly instead of
+                    // waiting the full catalog resync.
+                    next_resync = Duration::from_secs(2).min(next_resync);
+                }
                 metrics.observe_reconcile(
                     stats.applied,
                     stats.pruned,
@@ -180,6 +186,7 @@ pub async fn run(client: Client, options: OperatorOptions, metrics: Arc<Metrics>
                     action_failures = stats.action_failures,
                     live_contracts = stats.live_contracts,
                     resource_recoveries = stats.resource_recoveries,
+                    option_retirements_pending = stats.option_retirements_pending,
                     "reconcile complete"
                 );
             }
@@ -191,6 +198,9 @@ pub async fn run(client: Client, options: OperatorOptions, metrics: Arc<Metrics>
                 );
             }
         }
+        resync
+            .as_mut()
+            .reset(tokio::time::Instant::now() + next_resync);
     }
 }
 
@@ -674,6 +684,7 @@ struct ReconcileStats {
     delivery_ledger_rollouts: usize,
     option_ledger_rollouts: usize,
     option_chain_creates: usize,
+    option_retirements_pending: usize,
     delivery_chain_creates: usize,
     capacity_blocks: usize,
     retention_marks: usize,
@@ -942,14 +953,21 @@ fn option_underlying_id(code: &str) -> u32 {
     u32::from_le_bytes(hash.as_bytes()[..4].try_into().expect("4-byte hash")).max(1)
 }
 
+const OPTION_CHAIN_LABEL: &str = "matching.io/options-chain";
+const OPTION_CHAIN_DATE_LABEL: &str = "matching.io/options-chain-date";
+const OPTION_RETIRE_SINCE_ANNOTATION: &str = "matching.io/options-retire-since-ms";
+/// Time allowed after pausing an expired option date before its generated
+/// objects are deleted. The interval covers kubelet ConfigMap projection,
+/// worker target reload, and any in-flight dispatcher/ingestor/expiry/risk
+/// drain. The operator reconciles every few seconds while a retirement is
+/// pending, so the date leaves immediately once the drain is verified.
+const OPTION_RETIRE_DRAIN_GRACE_MS: u64 = 60_000;
+
 fn chain_labels(service: &str, expiry: &str) -> BTreeMap<String, String> {
     let date = expiry.rsplit_once('-').map_or(expiry, |(_, date)| date);
     BTreeMap::from([
-        ("matching.io/options-chain".to_string(), service.to_string()),
-        (
-            "matching.io/options-chain-date".to_string(),
-            date.to_string(),
-        ),
+        (OPTION_CHAIN_LABEL.to_string(), service.to_string()),
+        (OPTION_CHAIN_DATE_LABEL.to_string(), date.to_string()),
     ])
 }
 
@@ -971,10 +989,25 @@ async fn delete_generated_object(
     }
 }
 
+fn option_retire_retention_elapsed(
+    expiry: &crate::model::OptionExpirySpec,
+    keep_expired_days: u32,
+    now_ms: u64,
+) -> bool {
+    now_ms
+        >= expiry
+            .settlement_ts
+            .saturating_add(expiry.settlement_delay_ms)
+            .saturating_add(u64::from(keep_expired_days).saturating_mul(86_400_000))
+}
+
 /// True when a date is safe to retire: the ledger reports the contract
-/// `Delisted`, or the terminal ring already archived it (missing from a
-/// reachable ledger and the CR is `Delisted`), and the calendar retention
-/// window has elapsed. A calendar `Delisted` alone is never enough.
+/// `Delisted`, or it is terminally `Settled` after the configured calendar
+/// delist point (its expiry worker missed the tombstone because the binding or
+/// target disappeared), or the terminal ring already archived it (missing from
+/// a reachable ledger and the CR is `Delisted`), and the calendar retention
+/// window has elapsed. A calendar `Delisted` with a non-terminal ledger
+/// contract is never enough.
 fn should_retire_option(
     calendar: Phase,
     ledger_status: Option<&str>,
@@ -983,23 +1016,725 @@ fn should_retire_option(
     now_ms: u64,
 ) -> bool {
     let delisted = ledger_status.is_some_and(|status| status.eq_ignore_ascii_case("Delisted"));
+    let settled_after_delist = ledger_status
+        .is_some_and(|status| status.eq_ignore_ascii_case("Settled"))
+        && calendar == Phase::Delisted;
     let archived = ledger_status.is_none() && calendar == Phase::Delisted;
-    let retention_elapsed = now_ms
-        >= expiry
-            .settlement_ts
-            .saturating_add(expiry.settlement_delay_ms)
-            .saturating_add(u64::from(keep_expired_days).saturating_mul(86_400_000));
-    (delisted || archived) && retention_elapsed
+    let retention_elapsed = option_retire_retention_elapsed(expiry, keep_expired_days, now_ms);
+    (delisted || settled_after_delist || archived) && retention_elapsed
 }
 
-/// Retires settled option dates after the retention window (#56/D3).
-///
-/// A date is retired only when the replicated ledger reports every contract
-/// `Delisted` (or the terminal ring already archived them) **and**
-/// `settlementTs + settlementDelayMs + keepExpiredDays` has elapsed. The
-/// generated deployment/route/series/expiry CRs are deleted and the binding is
-/// removed; the ledger settlement history is never deleted. Market-data
-/// registrations disappear through the normal render/prune path.
+/// One generated option expiry date discovered from labels and catalog
+/// references. The discovery intentionally does not depend on the date still
+/// appearing in `OptionLedgerService.spec.contracts`: a manifest re-apply or a
+/// manual symbol shutdown removes those bindings before the generated CRs are
+/// retired, and those orphans used to leak forever.
+#[derive(Debug, Default, Clone)]
+struct OptionChainDate {
+    date: String,
+    expiries: BTreeSet<String>,
+    series: BTreeSet<String>,
+    symbols: BTreeSet<String>,
+    deployments: BTreeSet<String>,
+    routes: BTreeSet<String>,
+    shards: BTreeSet<String>,
+    contracts: BTreeSet<u32>,
+    targets: BTreeSet<u64>,
+    unresolved_series: BTreeSet<String>,
+    retire_since_ms: Option<u64>,
+}
+
+fn option_chain_labels(object: &DynamicObject) -> Option<(String, String)> {
+    let labels = object.metadata.labels.as_ref()?;
+    let chain = labels.get(OPTION_CHAIN_LABEL)?.trim();
+    let date = labels.get(OPTION_CHAIN_DATE_LABEL)?.trim();
+    if chain.is_empty() || date.is_empty() {
+        return None;
+    }
+    Some((chain.to_string(), date.to_string()))
+}
+
+fn option_service_retired_dates(service: &crate::model::OptionLedgerService) -> BTreeSet<String> {
+    service
+        .spec
+        .listing
+        .as_ref()
+        .map(|listing| listing.retired_dates.iter().cloned().collect())
+        .unwrap_or_default()
+}
+
+async fn mark_option_date_retired(
+    client: &Client,
+    namespace: &str,
+    service: &crate::model::OptionLedgerService,
+    retired_dates: &mut BTreeSet<String>,
+    date: &str,
+) -> Result<()> {
+    if retired_dates.contains(date) {
+        return Ok(());
+    }
+    let mut next = retired_dates.clone();
+    next.insert(date.to_string());
+    let dates: Vec<String> = next.iter().cloned().collect();
+    let api = Api::<DynamicObject>::namespaced_with(
+        client.clone(),
+        namespace,
+        &CrdKind::OptionLedgerService.api_resource(),
+    );
+    api.patch(
+        &service.name,
+        &PatchParams::default(),
+        &Patch::Merge(json!({
+            "spec": {
+                "listing": {
+                    "retiredDates": dates
+                }
+            }
+        })),
+    )
+    .await
+    .with_context(|| {
+        format!(
+            "record retired option date {date} on OptionLedgerService {namespace}/{}",
+            service.name
+        )
+    })?;
+    *retired_dates = next;
+    Ok(())
+}
+
+fn option_retire_since(object: &DynamicObject) -> Option<u64> {
+    object
+        .metadata
+        .annotations
+        .as_ref()?
+        .get(OPTION_RETIRE_SINCE_ANNOTATION)?
+        .parse::<u64>()
+        .ok()
+}
+
+/// Discover every generated options date for one service, including orphaned
+/// objects whose service binding is already gone. Labels on any generated
+/// kind seed a date; catalog references then fill in its series, symbols,
+/// deployments, routes, shards, contract ids and retired targets.
+fn discover_option_chain_dates(
+    catalog: &Catalog,
+    view: &CrdView,
+    service: &crate::model::OptionLedgerService,
+) -> Vec<OptionChainDate> {
+    let namespace = namespace_or_default(&service.namespace).to_string();
+    let mut dates: BTreeMap<String, OptionChainDate> = BTreeMap::new();
+    for (key, object) in &view.objects {
+        if key.namespace != namespace {
+            continue;
+        }
+        if !matches!(
+            key.kind,
+            CrdKind::OptionExpiry
+                | CrdKind::OptionSeries
+                | CrdKind::Symbol
+                | CrdKind::Deployment
+                | CrdKind::Route
+                | CrdKind::Shard
+        ) {
+            continue;
+        }
+        let Some((chain, date)) = option_chain_labels(object) else {
+            continue;
+        };
+        if chain != service.name {
+            continue;
+        }
+        let entry = dates
+            .entry(date.clone())
+            .or_insert_with(|| OptionChainDate {
+                date,
+                ..Default::default()
+            });
+        match key.kind {
+            CrdKind::OptionExpiry => {
+                entry.expiries.insert(key.name.clone());
+                if entry.retire_since_ms.is_none() {
+                    entry.retire_since_ms = option_retire_since(object);
+                }
+            }
+            CrdKind::OptionSeries => {
+                entry.series.insert(key.name.clone());
+            }
+            CrdKind::Symbol => {
+                entry.symbols.insert(key.name.clone());
+            }
+            CrdKind::Deployment => {
+                entry.deployments.insert(key.name.clone());
+            }
+            CrdKind::Route => {
+                entry.routes.insert(key.name.clone());
+            }
+            CrdKind::Shard => {
+                entry.shards.insert(key.name.clone());
+            }
+            _ => {}
+        }
+    }
+    for entry in dates.values_mut() {
+        // Series labels may carry the expiry even when the expiry CR itself
+        // lacks a label (for example after a partial manual edit).
+        for series_name in entry.series.clone() {
+            if let Some(series) = catalog.option_series.get(&series_name) {
+                entry.expiries.insert(series.spec.expiry.clone());
+            }
+        }
+        // Expand from a labelled expiry to service-owned generated series.
+        for series in catalog.option_series.values() {
+            if entry.expiries.contains(&series.spec.expiry)
+                && catalog
+                    .symbols
+                    .get(&series.spec.symbol)
+                    .is_some_and(|symbol| symbol.spec.owner == service.name)
+            {
+                entry.series.insert(series.name.clone());
+            }
+        }
+        for series_name in entry.series.clone() {
+            let Some(series) = catalog.option_series.get(&series_name) else {
+                continue;
+            };
+            entry.expiries.insert(series.spec.expiry.clone());
+            entry.symbols.insert(series.spec.symbol.clone());
+            match catalog.symbols.get(&series.spec.symbol) {
+                Some(symbol) => {
+                    entry.contracts.insert(symbol.spec.symbol_id);
+                    entry.targets.insert(u64::from(symbol.spec.symbol_id));
+                }
+                None => {
+                    entry.unresolved_series.insert(series_name);
+                }
+            }
+        }
+        for symbol_name in entry.symbols.clone() {
+            if let Some(symbol) = catalog.symbols.get(&symbol_name) {
+                entry.contracts.insert(symbol.spec.symbol_id);
+                entry.targets.insert(u64::from(symbol.spec.symbol_id));
+            }
+        }
+        for deployment in catalog.deployments.values() {
+            if entry.symbols.contains(&deployment.spec.symbol_ref) {
+                entry.deployments.insert(deployment.name.clone());
+                entry.shards.insert(deployment.spec.shard_ref.clone());
+            }
+        }
+        for route in catalog.routes.values() {
+            if entry.symbols.contains(&route.spec.symbol_ref) {
+                entry.routes.insert(route.name.clone());
+            }
+        }
+        for binding in &service.spec.contracts {
+            if entry.series.contains(&binding.series) || entry.contracts.contains(&binding.contract)
+            {
+                entry.series.insert(binding.series.clone());
+                entry.contracts.insert(binding.contract);
+                entry.targets.insert(binding.target);
+                if let Some(series) = catalog.option_series.get(&binding.series) {
+                    entry.expiries.insert(series.spec.expiry.clone());
+                }
+            }
+        }
+        if entry.retire_since_ms.is_none() {
+            for expiry_name in &entry.expiries {
+                if let Some(object) = view.object(CrdKind::OptionExpiry, &namespace, expiry_name) {
+                    entry.retire_since_ms = option_retire_since(object);
+                    if entry.retire_since_ms.is_some() {
+                        break;
+                    }
+                }
+            }
+        }
+    }
+    dates.into_values().collect()
+}
+
+fn option_chain_expiry<'a>(
+    catalog: &'a Catalog,
+    chain: &OptionChainDate,
+) -> Option<(String, &'a crate::model::OptionExpiry)> {
+    chain.expiries.iter().find_map(|name| {
+        catalog
+            .option_expiries
+            .get(name)
+            .map(|expiry| (name.clone(), expiry))
+    })
+}
+
+/// A whole date retires only when every known contract is terminal in the
+/// ledger (or archived after a calendar `Delisted`) and the retention window
+/// elapsed. Unresolved generated series are only safe after the calendar is
+/// also `Delisted`.
+fn option_chain_should_retire(
+    catalog: &Catalog,
+    service: &crate::model::OptionLedgerService,
+    chain: &OptionChainDate,
+    statuses: &BTreeMap<u32, String>,
+    now_ms: u64,
+) -> bool {
+    let Some(listing) = service.spec.listing.as_ref() else {
+        return false;
+    };
+    let Some((_, expiry)) = option_chain_expiry(catalog, chain) else {
+        return false;
+    };
+    if !option_retire_retention_elapsed(&expiry.spec, listing.retention.keep_expired_days, now_ms) {
+        return false;
+    }
+    let (calendar, _) = option_expiry_phase(&expiry.spec, now_ms);
+    if !chain.unresolved_series.is_empty() && calendar != Phase::Delisted {
+        return false;
+    }
+    if chain.contracts.is_empty() {
+        return calendar == Phase::Delisted;
+    }
+    chain.contracts.iter().all(|contract| {
+        should_retire_option(
+            calendar,
+            statuses.get(contract).map(String::as_str),
+            &expiry.spec,
+            listing.retention.keep_expired_days,
+            now_ms,
+        )
+    })
+}
+
+fn json_u64(value: &Value) -> Option<u64> {
+    value
+        .as_u64()
+        .or_else(|| value.as_str().and_then(|text| text.trim().parse().ok()))
+}
+
+fn json_targets_have_retired(
+    value: &Value,
+    contracts: &BTreeSet<u32>,
+    targets: &BTreeSet<u64>,
+) -> bool {
+    let Some(rows) = value.get("targets").and_then(Value::as_array) else {
+        return false;
+    };
+    rows.iter().any(|row| {
+        let contract = row
+            .get("contract")
+            .or_else(|| row.get("optionsContract"))
+            .and_then(json_u64)
+            .and_then(|id| u32::try_from(id).ok());
+        let target = row
+            .get("target")
+            .or_else(|| row.get("optionsTarget"))
+            .and_then(json_u64);
+        contract.is_some_and(|id| contracts.contains(&id))
+            || target.is_some_and(|id| targets.contains(&id))
+    })
+}
+
+fn worker_references_retired(worker: &Value, contracts: &BTreeSet<u32>) -> bool {
+    let Some(args) = worker.get("args").and_then(Value::as_array) else {
+        return false;
+    };
+    args.windows(2).any(|pair| {
+        pair[0].as_str() == Some("--contract")
+            && pair[1]
+                .as_str()
+                .and_then(|value| value.parse::<u32>().ok())
+                .is_some_and(|contract| contracts.contains(&contract))
+    })
+}
+
+fn worker_config_has_retired(data: &BTreeMap<String, String>, contracts: &BTreeSet<u32>) -> bool {
+    if contracts.is_empty() {
+        return false;
+    }
+    if let Some(raw) = data.get("workers.json")
+        && let Ok(value) = serde_json::from_str::<Value>(raw)
+        && let Some(workers) = value.get("workers").and_then(Value::as_array)
+        && workers
+            .iter()
+            .any(|worker| worker_references_retired(worker, contracts))
+    {
+        return true;
+    }
+    for (name, raw) in data {
+        if !name.starts_with("expiry-") || !name.ends_with(".json") {
+            continue;
+        }
+        let Ok(value) = serde_json::from_str::<Value>(raw) else {
+            continue;
+        };
+        if let Some(rows) = value.get("contracts").and_then(Value::as_array)
+            && rows.iter().any(|row| {
+                row.get("contract")
+                    .and_then(json_u64)
+                    .and_then(|id| u32::try_from(id).ok())
+                    .is_some_and(|id| contracts.contains(&id))
+            })
+        {
+            return true;
+        }
+    }
+    false
+}
+
+fn worker_processes_drained(value: &Value, contracts: &BTreeSet<u32>) -> bool {
+    if value
+        .get("configError")
+        .is_some_and(|error| !error.is_null())
+    {
+        return false;
+    }
+    let desired: Vec<&Value> = value
+        .get("desired")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .collect();
+    let desired_names: BTreeSet<&str> = desired
+        .iter()
+        .filter_map(|worker| worker.get("name").and_then(Value::as_str))
+        .collect();
+    if desired
+        .iter()
+        .any(|worker| worker_references_retired(worker, contracts))
+    {
+        return false;
+    }
+    let Some(running) = value.get("running").and_then(Value::as_array) else {
+        return false;
+    };
+    running.iter().all(|worker| {
+        let Some(name) = worker.get("name").and_then(Value::as_str) else {
+            return false;
+        };
+        desired_names.contains(name) && !worker_references_retired(worker, contracts)
+    })
+}
+
+fn engine_processes_drained(processes: &Value, retired_symbols: &BTreeSet<String>) -> bool {
+    let Some(running) = processes.get("running").and_then(Value::as_array) else {
+        return false;
+    };
+    !running.iter().any(|worker| {
+        worker
+            .get("name")
+            .and_then(Value::as_str)
+            .is_some_and(|name| retired_symbols.contains(name))
+    })
+}
+
+async fn fetch_config_map_data(
+    client: &Client,
+    namespace: &str,
+    name: &str,
+) -> Result<Option<BTreeMap<String, String>>, kube::Error> {
+    match Api::<ConfigMap>::namespaced(client.clone(), namespace)
+        .get(name)
+        .await
+    {
+        Ok(config) => Ok(Some(config.data.unwrap_or_default())),
+        Err(kube::Error::Api(error)) if error.code == 404 => Ok(None),
+        Err(error) => Err(error),
+    }
+}
+
+async fn patch_option_retire_since(
+    client: &Client,
+    namespace: &str,
+    expiry_name: &str,
+    now_ms: u64,
+) -> Result<bool> {
+    let api = Api::<DynamicObject>::namespaced_with(
+        client.clone(),
+        namespace,
+        &CrdKind::OptionExpiry.api_resource(),
+    );
+    match api
+        .patch(
+            expiry_name,
+            &PatchParams::default(),
+            &Patch::Merge(json!({
+                "metadata": {
+                    "annotations": {
+                        OPTION_RETIRE_SINCE_ANNOTATION: now_ms.to_string()
+                    }
+                }
+            })),
+        )
+        .await
+    {
+        Ok(_) => Ok(true),
+        Err(kube::Error::Api(error)) if error.code == 404 => Ok(false),
+        Err(error) => Err(error).with_context(|| {
+            format!("mark retirement drain start on OptionExpiry {namespace}/{expiry_name}")
+        }),
+    }
+}
+
+async fn worker_and_target_drain_complete(
+    client: &Client,
+    http: &reqwest::Client,
+    catalog: &Catalog,
+    service: &crate::model::OptionLedgerService,
+    namespace: &str,
+    chain: &OptionChainDate,
+) -> bool {
+    // Live worker ConfigMap first: it is rendered from active bindings and
+    // contains the expiry terms plus the risk --contract list.
+    match fetch_config_map_data(
+        client,
+        namespace,
+        &format!("{}-workers", dns_label(&service.name)),
+    )
+    .await
+    {
+        Ok(Some(data)) => {
+            if worker_config_has_retired(&data, &chain.contracts) {
+                return false;
+            }
+        }
+        Ok(None) => {}
+        Err(error) => {
+            debug!(service = %service.name, %error, "cannot read option worker config for drain");
+            return false;
+        }
+    }
+    // Dispatcher/ingestor target projection.
+    match fetch_config_map_data(
+        client,
+        namespace,
+        &format!("{}-targets", dns_label(&service.name)),
+    )
+    .await
+    {
+        Ok(Some(data)) => {
+            if let Some(raw) = data.get("targets.json")
+                && serde_json::from_str::<Value>(raw).is_ok_and(|value| {
+                    json_targets_have_retired(&value, &chain.contracts, &chain.targets)
+                })
+            {
+                return false;
+            }
+        }
+        Ok(None) => {}
+        Err(error) => {
+            debug!(service = %service.name, %error, "cannot read option targets config for drain");
+            return false;
+        }
+    }
+    // BFF dynamic options targets for every order system that discovers this
+    // ledger cell.
+    for system in catalog.order_systems.values() {
+        if !system
+            .spec
+            .options_discovery
+            .iter()
+            .any(|discovery| discovery.ledger_service.trim() == service.name)
+        {
+            continue;
+        }
+        let system_ns = if system.namespace.is_empty() {
+            namespace
+        } else {
+            system.namespace.as_str()
+        };
+        match fetch_config_map_data(
+            client,
+            system_ns,
+            &format!("{}-options-targets", dns_label(&system.name)),
+        )
+        .await
+        {
+            Ok(Some(data)) => {
+                if let Some(raw) = data.get("options-targets.json")
+                    && serde_json::from_str::<Value>(raw).is_ok_and(|value| {
+                        json_targets_have_retired(&value, &chain.contracts, &chain.targets)
+                    })
+                {
+                    return false;
+                }
+            }
+            Ok(None) => {}
+            Err(error) => {
+                debug!(system = %system.name, %error, "cannot read BFF options targets for drain");
+                return false;
+            }
+        }
+    }
+    // Market-data registrations for the retired contracts must be pruned
+    // before the generating CRs disappear.
+    let mdr_api = Api::<DynamicObject>::namespaced_with(
+        client.clone(),
+        namespace,
+        &WorkloadKind::MarketDataRegistration.api_resource(),
+    );
+    let selector = format!("matching.io/option-ledger-service={}", service.name);
+    match mdr_api.list(&ListParams::default().labels(&selector)).await {
+        Ok(list) => {
+            let still_registered = list.items.iter().any(|object| {
+                object
+                    .metadata
+                    .labels
+                    .as_ref()
+                    .and_then(|labels| labels.get("matching.io/option-contract"))
+                    .and_then(|contract| contract.parse::<u32>().ok())
+                    .is_some_and(|contract| chain.contracts.contains(&contract))
+            });
+            if still_registered {
+                return false;
+            }
+        }
+        Err(error) => {
+            debug!(service = %service.name, %error, "cannot verify option registrations drained");
+            return false;
+        }
+    }
+    // Worker processes in supervisor mode must have reloaded the rendered
+    // config (no stale expiry child or retired risk contract); per-contract
+    // worker pods must be gone.
+    let worker_selector = format!(
+        "app.kubernetes.io/instance={},matching.io/option-role in (expiry,risk,workers)",
+        service.name
+    );
+    let pods = match Api::<Pod>::namespaced(client.clone(), namespace)
+        .list(&ListParams::default().labels(&worker_selector))
+        .await
+    {
+        Ok(list) => list.items,
+        Err(error) => {
+            debug!(service = %service.name, %error, "cannot list option worker pods for drain");
+            return false;
+        }
+    };
+    for pod in pods {
+        if pod.metadata.deletion_timestamp.is_some() {
+            return false;
+        }
+        let labels = pod.metadata.labels.as_ref();
+        if labels
+            .and_then(|labels| labels.get("matching.io/option-contract"))
+            .and_then(|contract| contract.parse::<u32>().ok())
+            .is_some_and(|contract| chain.contracts.contains(&contract))
+        {
+            return false;
+        }
+        let Some(role) = labels
+            .and_then(|labels| labels.get("matching.io/option-role"))
+            .map(String::as_str)
+        else {
+            continue;
+        };
+        if role != "workers" {
+            continue;
+        }
+        let Some(ip) = pod
+            .status
+            .as_ref()
+            .and_then(|status| status.pod_ip.as_deref())
+        else {
+            return false;
+        };
+        let url = format!("http://{ip}:9090/processes");
+        let Ok(response) = http.get(&url).send().await else {
+            return false;
+        };
+        if !response.status().is_success() {
+            return false;
+        }
+        let Ok(value) = response.json::<Value>().await else {
+            return false;
+        };
+        if !worker_processes_drained(&value, &chain.contracts) {
+            return false;
+        }
+    }
+    true
+}
+
+async fn engine_drain_complete(
+    client: &Client,
+    http: &reqwest::Client,
+    catalog: &Catalog,
+    namespace: &str,
+    chain: &OptionChainDate,
+) -> bool {
+    if chain.deployments.iter().any(|name| {
+        catalog
+            .deployments
+            .get(name)
+            .is_some_and(|deployment| deployment.spec.desired_state != DeploymentState::Disabled)
+    }) || chain.routes.iter().any(|name| {
+        catalog
+            .routes
+            .get(name)
+            .is_some_and(|route| route.spec.state != RouteState::Disabled)
+    }) {
+        return false;
+    }
+    for shard_name in &chain.shards {
+        let Some(shard) = catalog.shards.get(shard_name) else {
+            continue;
+        };
+        let workload = shard.workload_name();
+        let selector = format!("matching.io/shard={workload}");
+        let pods = match Api::<Pod>::namespaced(client.clone(), namespace)
+            .list(&ListParams::default().labels(&selector))
+            .await
+        {
+            Ok(list) => list.items,
+            Err(error) => {
+                debug!(shard = %shard_name, %error, "cannot list shard pods for option drain");
+                return false;
+            }
+        };
+        let supervisor = shard.spec.packing.mode == crate::model::PackingMode::Supervisor;
+        for pod in pods {
+            if pod.metadata.deletion_timestamp.is_some() {
+                return false;
+            }
+            if supervisor {
+                let Some(ip) = pod
+                    .status
+                    .as_ref()
+                    .and_then(|status| status.pod_ip.as_deref())
+                else {
+                    return false;
+                };
+                let url = format!("http://{ip}:9090/processes");
+                let Ok(response) = http.get(&url).send().await else {
+                    return false;
+                };
+                if !response.status().is_success() {
+                    return false;
+                }
+                let Ok(value) = response.json::<Value>().await else {
+                    return false;
+                };
+                if !engine_processes_drained(&value, &chain.symbols) {
+                    return false;
+                }
+            } else {
+                let containers = pod
+                    .spec
+                    .as_ref()
+                    .map(|spec| spec.containers.as_slice())
+                    .unwrap_or(&[]);
+                if containers.iter().any(|container| {
+                    chain
+                        .symbols
+                        .iter()
+                        .any(|symbol| container.name == dns_label(symbol))
+                }) {
+                    return false;
+                }
+            }
+        }
+    }
+    true
+}
+
 /// Whether an OptionLedgerService's listing planner should materialize or
 /// retire chains during this reconcile. Pausing the options cell must freeze
 /// its generated chains as well as its voters/workers.
@@ -1012,14 +1747,32 @@ fn option_listing_enabled_for_operator(service: &crate::model::OptionLedgerServi
             .is_some_and(|listing| listing.enabled && !listing.dry_run)
 }
 
-async fn retire_option_chains(client: &Client, catalog: &Catalog) -> (bool, BTreeSet<String>) {
+#[derive(Debug, Default)]
+struct OptionRetireOutcome {
+    changed: bool,
+    pending: usize,
+    failed: BTreeSet<String>,
+}
+
+/// Retires expired options dates after the retention window (#56/D3).
+///
+/// Discovery is label-driven and works even after `OptionLedgerService.spec.contracts`
+/// lost the generated bindings. Each eligible date is paused in place first:
+/// its bindings are removed (dispatcher/ingestor targets, expiry/risk workers,
+/// BFF targets and market-data registrations), its routes go `Disabled`, and
+/// its engine deployments go `Disabled` so supervisors send SIGTERM and flush.
+/// Only after the grace interval and live verification that workers, targets,
+/// feeds and engine children have drained does the operator delete the
+/// generated CRs and date shard. Ledger settlement history is never touched;
+/// PVCs then follow the shard retention path.
+async fn retire_option_chains(client: &Client, view: &CrdView) -> OptionRetireOutcome {
+    let catalog = &view.catalog;
     let http = reqwest::Client::builder()
         .timeout(std::time::Duration::from_secs(2))
         .build()
         .unwrap_or_else(|_| reqwest::Client::new());
     let now = crate::store::now_epoch().saturating_mul(1_000);
-    let mut changed = false;
-    let mut failed = BTreeSet::new();
+    let mut outcome = OptionRetireOutcome::default();
     for service in catalog.option_ledger_services.values() {
         if !option_listing_enabled_for_operator(service) {
             continue;
@@ -1028,155 +1781,256 @@ async fn retire_option_chains(client: &Client, catalog: &Catalog) -> (bool, BTre
             continue;
         };
         let namespace = namespace_or_default(&service.namespace);
+        let chains = discover_option_chain_dates(catalog, view, service);
+        if chains.is_empty() {
+            continue;
+        }
         let Some(statuses) = fetch_option_ledger_statuses(&http, service, namespace).await else {
             continue;
         };
-        let mut retire = Vec::new();
-        for binding in &service.spec.contracts {
-            let Some(series) = catalog.option_series.get(&binding.series) else {
-                continue;
-            };
-            let Some(expiry) = catalog.option_expiry(&series.spec.expiry) else {
-                continue;
-            };
-            let (calendar, _) = option_expiry_phase(&expiry.spec, now);
-            if should_retire_option(
-                calendar,
-                statuses.get(&binding.contract).map(String::as_str),
-                &expiry.spec,
-                listing.retention.keep_expired_days,
-                now,
-            ) {
-                retire.push(binding.clone());
-            }
-        }
-        if retire.is_empty() {
+        let eligible: Vec<OptionChainDate> = chains
+            .into_iter()
+            .filter(|chain| option_chain_should_retire(catalog, service, chain, &statuses, now))
+            .collect();
+        if eligible.is_empty() {
             continue;
         }
-        // Dates in this batch. Shard CRs are labelled with the service and the
-        // date when they are generated, so a date shard can be found even when
-        // its deployments were pruned in an earlier reconcile.
-        let retired_dates: BTreeSet<String> = retire
-            .iter()
-            .filter_map(|binding| catalog.option_series.get(&binding.series))
-            .filter_map(|series| catalog.option_expiry(&series.spec.expiry))
-            .map(|expiry| {
-                expiry
-                    .name
-                    .rsplit_once('-')
-                    .map_or_else(|| expiry.name.clone(), |(_, date)| date.to_string())
-            })
-            .collect();
-        let result: Result<bool> = async {
-            let mut deleted = false;
-            let mut retired_shards: BTreeSet<String> = BTreeSet::new();
-            let shard_api = Api::<DynamicObject>::namespaced_with(
-                client.clone(),
-                namespace,
-                &CrdKind::Shard.api_resource(),
-            );
-            for date in &retired_dates {
-                let selector = format!(
-                    "matching.io/options-chain={},matching.io/options-chain-date={date}",
-                    service.name
-                );
-                match shard_api
-                    .list(&ListParams::default().labels(&selector))
-                    .await
-                {
-                    Ok(list) => {
-                        for shard in list.items {
-                            if let Some(name) = shard.metadata.name {
-                                retired_shards.insert(name);
+        let mut retired_dates = option_service_retired_dates(service);
+        let result: Result<(bool, usize)> = async {
+            let mut changed = false;
+            let mut pending = 0usize;
+            let mut dates_pending = Vec::new();
+            let mut date_stop_actions = Vec::new();
+            let mut retire_series = BTreeSet::new();
+            let mut retire_contracts = BTreeSet::new();
+            for chain in &eligible {
+                let bindings_present = service.spec.contracts.iter().any(|binding| {
+                    retire_series.contains(&binding.series)
+                        || chain.series.contains(&binding.series)
+                        || chain.contracts.contains(&binding.contract)
+                });
+                let routes_active = chain.routes.iter().any(|name| {
+                    catalog
+                        .routes
+                        .get(name)
+                        .is_some_and(|route| route.spec.state != RouteState::Disabled)
+                });
+                let deployments_active = chain.deployments.iter().any(|name| {
+                    catalog.deployments.get(name).is_some_and(|deployment| {
+                        deployment.spec.desired_state != DeploymentState::Disabled
+                    })
+                });
+                if bindings_present || routes_active || deployments_active {
+                    retire_series.extend(chain.series.iter().cloned());
+                    retire_contracts.extend(chain.contracts.iter().copied());
+                    date_stop_actions.push(chain);
+                } else {
+                    dates_pending.push(chain);
+                }
+            }
+            if !date_stop_actions.is_empty() {
+                if !retire_series.is_empty() {
+                    let remaining: Vec<crate::model::OptionContractBinding> = service
+                        .spec
+                        .contracts
+                        .iter()
+                        .filter(|binding| {
+                            !retire_series.contains(&binding.series)
+                                && !retire_contracts.contains(&binding.contract)
+                        })
+                        .cloned()
+                        .collect();
+                    if remaining.len() != service.spec.contracts.len() {
+                        let api = Api::<DynamicObject>::namespaced_with(
+                            client.clone(),
+                            namespace,
+                            &CrdKind::OptionLedgerService.api_resource(),
+                        );
+                        api.patch(
+                            &service.name,
+                            &PatchParams::default(),
+                            &Patch::Merge(json!({ "spec": { "contracts": remaining } })),
+                        )
+                        .await
+                        .with_context(|| {
+                            format!(
+                                "remove retiring bindings from OptionLedgerService {}",
+                                service.name
+                            )
+                        })?;
+                        changed = true;
+                    }
+                }
+                for chain in &date_stop_actions {
+                    for route_name in &chain.routes {
+                        let Some(route) = catalog.routes.get(route_name) else {
+                            continue;
+                        };
+                        if route.spec.state == RouteState::Disabled {
+                            continue;
+                        }
+                        let api = Api::<DynamicObject>::namespaced_with(
+                            client.clone(),
+                            namespace,
+                            &CrdKind::Route.api_resource(),
+                        );
+                        match api
+                            .patch(
+                                route_name,
+                                &PatchParams::default(),
+                                &Patch::Merge(json!({ "spec": { "state": "Disabled" } })),
+                            )
+                            .await
+                        {
+                            Ok(_) => changed = true,
+                            Err(kube::Error::Api(error)) if error.code == 404 => {}
+                            Err(error) => {
+                                return Err(error).with_context(|| {
+                                    format!("disable option route {namespace}/{route_name}")
+                                });
                             }
                         }
                     }
-                    Err(error) => {
-                        return Err(error).with_context(|| {
-                            format!("list generated option shards for date {date}")
-                        });
+                    for deployment_name in &chain.deployments {
+                        let Some(deployment) = catalog.deployments.get(deployment_name) else {
+                            continue;
+                        };
+                        if deployment.spec.desired_state == DeploymentState::Disabled {
+                            continue;
+                        }
+                        let api = Api::<DynamicObject>::namespaced_with(
+                            client.clone(),
+                            namespace,
+                            &CrdKind::Deployment.api_resource(),
+                        );
+                        match api
+                            .patch(
+                                deployment_name,
+                                &PatchParams::default(),
+                                &Patch::Merge(json!({
+                                    "spec": { "desiredState": "Disabled" }
+                                })),
+                            )
+                            .await
+                        {
+                            Ok(_) => changed = true,
+                            Err(kube::Error::Api(error)) if error.code == 404 => {}
+                            Err(error) => {
+                                return Err(error).with_context(|| {
+                                    format!(
+                                        "disable option deployment {namespace}/{deployment_name}"
+                                    )
+                                });
+                            }
+                        }
                     }
+                    if let Some((expiry_name, _)) = option_chain_expiry(catalog, chain)
+                        && patch_option_retire_since(client, namespace, &expiry_name, now).await?
+                    {
+                        changed = true;
+                    }
+                    info!(
+                        service = %service.name,
+                        date = %chain.date,
+                        contracts = chain.contracts.len(),
+                        series = chain.series.len(),
+                        deployments = chain.deployments.len(),
+                        routes = chain.routes.len(),
+                        "pausing option date for graceful retirement"
+                    );
+                    pending += 1;
                 }
             }
-            for binding in &retire {
-                let deployments: Vec<(String, String)> = catalog
-                    .deployments
-                    .values()
-                    .filter(|deployment| deployment.spec.symbol_ref == binding.series)
-                    .map(|deployment| (deployment.name.clone(), deployment.spec.shard_ref.clone()))
-                    .collect();
-                for (deployment, shard_ref) in deployments {
-                    retired_shards.insert(shard_ref);
-                    deleted |= delete_generated_object(
-                        client,
-                        namespace,
-                        CrdKind::Deployment,
-                        &deployment,
-                    )
-                    .await?;
-                }
-                deleted |=
-                    delete_generated_object(client, namespace, CrdKind::Route, &binding.series)
-                        .await?;
-                deleted |= delete_generated_object(
-                    client,
-                    namespace,
-                    CrdKind::OptionSeries,
-                    &binding.series,
-                )
-                .await?;
-                let Some(series) = catalog.option_series.get(&binding.series) else {
+            for chain in dates_pending {
+                let Some((expiry_name, _)) = option_chain_expiry(catalog, chain) else {
                     continue;
                 };
-                // The generated trading symbol is referenced only by the date's
-                // deployments; leaving it behind would keep the manager catalog
-                // and the options chain inventory listing a retired contract.
-                deleted |= delete_generated_object(
+                let Some(since) = chain.retire_since_ms else {
+                    if patch_option_retire_since(client, namespace, &expiry_name, now).await? {
+                        changed = true;
+                    }
+                    pending += 1;
+                    continue;
+                };
+                if now < since.saturating_add(OPTION_RETIRE_DRAIN_GRACE_MS) {
+                    pending += 1;
+                    continue;
+                }
+                if !worker_and_target_drain_complete(
+                    client, &http, catalog, service, namespace, chain,
+                )
+                .await
+                {
+                    pending += 1;
+                    continue;
+                }
+                if !engine_drain_complete(client, &http, catalog, namespace, chain).await {
+                    pending += 1;
+                    continue;
+                }
+                // Every live consumer is drained; suppress future
+                // rematerialization of this date, then delete generated
+                // objects and the date shard. Never touch ledger history.
+                mark_option_date_retired(
                     client,
                     namespace,
-                    CrdKind::Symbol,
-                    &series.spec.symbol,
+                    service,
+                    &mut retired_dates,
+                    &chain.date,
                 )
                 .await?;
-                let expiry_name = &series.spec.expiry;
-                let still_referenced = service.spec.contracts.iter().any(|other| {
-                    !retire
-                        .iter()
-                        .any(|retired| retired.contract == other.contract)
-                        && catalog
-                            .option_series
-                            .get(&other.series)
-                            .is_some_and(|other| other.spec.expiry == *expiry_name)
+                let mut deleted = false;
+                for name in &chain.deployments {
+                    deleted |=
+                        delete_generated_object(client, namespace, CrdKind::Deployment, name)
+                            .await?;
+                }
+                for name in &chain.routes {
+                    deleted |=
+                        delete_generated_object(client, namespace, CrdKind::Route, name).await?;
+                }
+                for name in &chain.series {
+                    deleted |=
+                        delete_generated_object(client, namespace, CrdKind::OptionSeries, name)
+                            .await?;
+                }
+                for name in &chain.symbols {
+                    let still_used = catalog.option_series.values().any(|series| {
+                        series.spec.symbol == *name && !chain.series.contains(&series.name)
+                    });
+                    if !still_used {
+                        deleted |=
+                            delete_generated_object(client, namespace, CrdKind::Symbol, name)
+                                .await?;
+                    }
+                }
+                let expiry_still_used = catalog.option_series.values().any(|series| {
+                    series.spec.expiry == expiry_name && !chain.series.contains(&series.name)
                 });
-                if !still_referenced {
+                if !expiry_still_used {
                     deleted |= delete_generated_object(
                         client,
                         namespace,
                         CrdKind::OptionExpiry,
-                        expiry_name,
+                        &expiry_name,
                     )
                     .await?;
                 }
-            }
-            if listing.placement.shard_per_expiry {
-                // A date's shard has no further use once its last deployment is
-                // retired. The template shard is kept (future clones read its
-                // spec) but paused so an empty static chain does not leave
-                // supervisor pods running.
                 let template = listing.placement.template_shard_name().to_string();
-                retired_shards.insert(template.clone());
-                for shard_name in retired_shards {
+                let mut shard_names = chain.shards.clone();
+                if listing.placement.shard_per_expiry {
+                    shard_names.insert(template.clone());
+                }
+                for shard_name in shard_names {
                     let in_use = catalog.deployments.values().any(|deployment| {
                         deployment.spec.shard_ref == shard_name
                             && deployment.spec.desired_state != DeploymentState::Disabled
-                            && !retire
-                                .iter()
-                                .any(|retired| retired.series == deployment.spec.symbol_ref)
+                            && !chain.deployments.contains(&deployment.name)
                     });
                     if in_use {
                         continue;
                     }
-                    if shard_name == template {
+                    if listing.placement.shard_per_expiry && shard_name == template {
                         let api = Api::<DynamicObject>::namespaced_with(
                             client.clone(),
                             namespace,
@@ -1198,60 +2052,57 @@ async fn retire_option_chains(client: &Client, catalog: &Catalog) -> (bool, BTre
                                 });
                             }
                         }
-                    } else {
+                    } else if listing.placement.shard_per_expiry {
                         deleted |=
                             delete_generated_object(client, namespace, CrdKind::Shard, &shard_name)
                                 .await?;
+                    } else {
+                        let api = Api::<DynamicObject>::namespaced_with(
+                            client.clone(),
+                            namespace,
+                            &CrdKind::Shard.api_resource(),
+                        );
+                        match api
+                            .patch(
+                                &shard_name,
+                                &PatchParams::default(),
+                                &Patch::Merge(json!({ "spec": { "paused": true } })),
+                            )
+                            .await
+                        {
+                            Ok(_) => deleted = true,
+                            Err(kube::Error::Api(error)) if error.code == 404 => {}
+                            Err(error) => {
+                                return Err(error).with_context(|| {
+                                    format!("pause empty option shard {shard_name}")
+                                });
+                            }
+                        }
                     }
                 }
+                changed |= deleted;
+                info!(
+                    service = %service.name,
+                    date = %chain.date,
+                    contracts = chain.contracts.len(),
+                    "retired option date after drain, retention and ledger delist"
+                );
             }
-            let remaining: Vec<crate::model::OptionContractBinding> = service
-                .spec
-                .contracts
-                .iter()
-                .filter(|binding| {
-                    !retire
-                        .iter()
-                        .any(|retired| retired.contract == binding.contract)
-                })
-                .cloned()
-                .collect();
-            let api = Api::<DynamicObject>::namespaced_with(
-                client.clone(),
-                namespace,
-                &CrdKind::OptionLedgerService.api_resource(),
-            );
-            api.patch(
-                &service.name,
-                &PatchParams::default(),
-                &Patch::Merge(json!({ "spec": { "contracts": remaining } })),
-            )
-            .await
-            .with_context(|| {
-                format!(
-                    "remove retired bindings from OptionLedgerService {}",
-                    service.name
-                )
-            })?;
-            Ok(deleted)
+            Ok((changed, pending))
         }
         .await;
         match result {
-            Ok(deleted) => {
-                changed |= deleted || !retire.is_empty();
-                info!(
-                    service = %service.name,
-                    contracts = retire.len(),
-                    "retired settled option date after its retention window"
-                );
+            Ok((changed, pending)) => {
+                outcome.changed |= changed;
+                outcome.pending += pending;
             }
             Err(error) => {
                 warn!(service = %service.name, %error, "cannot retire option date");
-                failed.insert(service.name.clone());
+                outcome.failed.insert(service.name.clone());
             }
         }
     }
-    (changed, failed)
+    outcome
 }
 
 /// Create one generated catalog object. An existing object with the same spec
@@ -1542,8 +2393,14 @@ async fn materialize_option_chains(
                 continue;
             }
         };
-        let materialized = match options_chain::materialize(catalog, service, now_ms, Some(&anchor))
-        {
+        let retired_dates = option_service_retired_dates(service);
+        let materialized = match options_chain::materialize_with_retired(
+            catalog,
+            service,
+            now_ms,
+            Some(&anchor),
+            &retired_dates,
+        ) {
             Ok(materialized) => materialized,
             Err(error) => {
                 warn!(service = %service.name, %error, "cannot materialize options chain");
@@ -1749,15 +2606,21 @@ async fn reconcile_once(
     if !options.dry_run {
         let (chain_changed, chain_failed, chain_creates) =
             materialize_option_chains(client, &view.catalog).await;
-        let (retired, retire_failed) = retire_option_chains(client, &view.catalog).await;
+        if chain_changed {
+            // Retirement must see bindings/objects materialized in the same
+            // reconcile, otherwise its binding patch could overwrite them.
+            view = load_view(client, options.namespace.as_deref()).await?;
+        }
+        let retire = retire_option_chains(client, &view).await;
         stats.option_chain_creates = chain_creates;
+        stats.option_retirements_pending = retire.pending;
         failed_option_ledger_services.extend(chain_failed);
-        failed_option_ledger_services.extend(retire_failed);
+        failed_option_ledger_services.extend(retire.failed.iter().cloned());
         let (delivery_changed, delivery_failed, delivery_creates) =
             materialize_delivery_chains(client, &view.catalog).await;
         stats.delivery_chain_creates = delivery_creates;
         failed_delivery_ledger_services.extend(delivery_failed);
-        if chain_changed || retired || delivery_changed {
+        if retire.changed || delivery_changed {
             // The renderer must see the generated CRs and the appended or
             // removed bindings in this same reconcile.
             view = load_view(client, options.namespace.as_deref()).await?;
@@ -11069,6 +11932,27 @@ mod tests {
             1,
             after_retention
         ));
+        assert!(should_retire_option(
+            Phase::Delisted,
+            Some("Settled"),
+            &expiry,
+            1,
+            after_retention
+        ));
+        assert!(!should_retire_option(
+            Phase::Settled,
+            Some("Settled"),
+            &expiry,
+            1,
+            after_retention
+        ));
+        assert!(!should_retire_option(
+            Phase::Delisted,
+            Some("Listed"),
+            &expiry,
+            1,
+            after_retention
+        ));
         assert!(!should_retire_option(
             Phase::Delisted,
             Some("Delisted"),
@@ -11078,6 +11962,296 @@ mod tests {
         ));
         // A reachable ledger that no longer has the contract is the terminal
         // ring archive path; only a calendar Delisted qualifies.
+    }
+
+    fn labeled_option_object(mut object: DynamicObject, chain: &str, date: &str) -> DynamicObject {
+        object
+            .metadata
+            .labels
+            .get_or_insert_with(BTreeMap::new)
+            .extend([
+                (OPTION_CHAIN_LABEL.to_string(), chain.to_string()),
+                (OPTION_CHAIN_DATE_LABEL.to_string(), date.to_string()),
+            ]);
+        object
+    }
+
+    fn option_chain_test_fixture() -> (Catalog, CrdView, crate::model::OptionLedgerService, String)
+    {
+        let mut catalog = Catalog::default();
+        let service: crate::model::OptionLedgerService = serde_json::from_value(json!({
+            "name": "quick-options-ledger",
+            "namespace": "match-quickstart",
+            "spec": {
+                "cell": "quickstart",
+                "image": "matchengine-options-ledger:test",
+                "spotLedger": "quick-spot-ledger",
+                "listing": {
+                    "enabled": true,
+                    "dryRun": false,
+                    "underlying": "qqq",
+                    "placement": {
+                        "shard": "quick-options",
+                        "templateShard": "quick-options-261225",
+                        "shardPerExpiry": true
+                    },
+                    "retention": {
+                        "keepExpiredDays": 0,
+                        "keepDataDays": 7
+                    }
+                }
+            }
+        }))
+        .unwrap();
+        let expiry: crate::model::OptionExpiry = serde_json::from_value(json!({
+            "name": "qqq-261221",
+            "namespace": "match-quickstart",
+            "spec": {
+                "expiryTs": 1_000_000u64,
+                "lastTradeTs": 1_000_000u64,
+                "settlementTs": 1_100_000u64,
+                "settlementDelayMs": 0u64,
+                "delistAfterMs": 1_000u64
+            }
+        }))
+        .unwrap();
+        let series: crate::model::OptionSeries = serde_json::from_value(json!({
+            "name": "qqq-261221-650-c",
+            "namespace": "match-quickstart",
+            "spec": {
+                "underlying": "qqq",
+                "expiry": "qqq-261221",
+                "symbol": "qqq-261221-650-c",
+                "strike": "650",
+                "right": "call",
+                "priceTick": "0.01",
+                "qtyStep": "1"
+            }
+        }))
+        .unwrap();
+        let symbol: crate::model::TradingSymbol = serde_json::from_value(json!({
+            "name": "qqq-261221-650-c",
+            "namespace": "match-quickstart",
+            "spec": {
+                "symbolId": 42u32,
+                "base": {"code": "QQQ", "class": "etf", "decimals": 2},
+                "quote": {"code": "USD", "class": "fiat", "decimals": 2},
+                "priceDecimals": 2,
+                "priceTick": "0.01",
+                "baseLot": "1",
+                "owner": "quick-options-ledger"
+            }
+        }))
+        .unwrap();
+        catalog
+            .option_ledger_services
+            .insert(service.name.clone(), service.clone());
+        catalog
+            .option_expiries
+            .insert(expiry.name.clone(), expiry.clone());
+        catalog
+            .option_series
+            .insert(series.name.clone(), series.clone());
+        catalog.symbols.insert(symbol.name.clone(), symbol.clone());
+        let mut objects = BTreeMap::new();
+        let mut push = |kind: CrdKind, object: DynamicObject| {
+            let key = ObjectKey::from_object(kind, &object, DEFAULT_NAMESPACE).unwrap();
+            objects.insert(key, object);
+        };
+        push(
+            CrdKind::OptionExpiry,
+            labeled_option_object(
+                crd::option_expiry_object(&expiry, "match-quickstart"),
+                "quick-options-ledger",
+                "261221",
+            ),
+        );
+        push(
+            CrdKind::OptionSeries,
+            labeled_option_object(
+                crd::option_series_object(&series, "match-quickstart"),
+                "quick-options-ledger",
+                "261221",
+            ),
+        );
+        push(
+            CrdKind::Symbol,
+            labeled_option_object(
+                crd::symbol_object(&symbol, "match-quickstart"),
+                "quick-options-ledger",
+                "261221",
+            ),
+        );
+        let view = CrdView {
+            catalog: catalog.clone(),
+            objects,
+            live_contracts: BTreeMap::new(),
+        };
+        (catalog, view, service, "261221".to_string())
+    }
+
+    #[test]
+    fn orphaned_option_date_is_discovered_and_retired_without_bindings() {
+        let (mut catalog, mut view, service, _) = option_chain_test_fixture();
+        assert!(service.spec.contracts.is_empty());
+        let chains = discover_option_chain_dates(&catalog, &view, &service);
+        assert_eq!(1, chains.len());
+        let chain = &chains[0];
+        assert_eq!("qqq-261221", chain.expiries.iter().next().unwrap());
+        assert_eq!("qqq-261221-650-c", chain.series.iter().next().unwrap());
+        assert_eq!("qqq-261221-650-c", chain.symbols.iter().next().unwrap());
+        assert!(chain.contracts.contains(&42));
+        assert!(chain.targets.contains(&42));
+        assert!(chain.deployments.is_empty());
+
+        let statuses = BTreeMap::from([(42u32, "Delisted".to_string())]);
+        let now_ms = 10_000_000;
+        assert!(option_chain_should_retire(
+            &catalog, &service, chain, &statuses, now_ms
+        ));
+        let traded = BTreeMap::from([(42u32, "Trading".to_string())]);
+        assert!(!option_chain_should_retire(
+            &catalog, &service, chain, &traded, now_ms
+        ));
+        let mut mixed_chain = chain.clone();
+        mixed_chain.contracts.insert(43);
+        let partial = BTreeMap::from([
+            (42u32, "Delisted".to_string()),
+            (43u32, "Trading".to_string()),
+        ]);
+        assert!(!option_chain_should_retire(
+            &catalog,
+            &service,
+            &mixed_chain,
+            &partial,
+            now_ms
+        ));
+        assert!(!option_chain_should_retire(
+            &catalog,
+            &service,
+            &mixed_chain,
+            &BTreeMap::from([(42u32, "Delisted".to_string())]),
+            1_100_000,
+        ));
+        // Not yet past the configured retention window.
+        let statuses_early = BTreeMap::from([(42u32, "Delisted".to_string())]);
+        assert!(!option_chain_should_retire(
+            &catalog,
+            &service,
+            chain,
+            &statuses_early,
+            1_099_999
+        ));
+
+        // The archived path keeps working for a partially deleted chain: a
+        // labelled expiry/series with its TradingSymbol gone is eligible once
+        // the calendar is Delisted and retention elapsed.
+        catalog.symbols.remove("qqq-261221-650-c");
+        view.catalog = catalog.clone();
+        view.objects.retain(|key, _| key.kind != CrdKind::Symbol);
+        let archived = discover_option_chain_dates(&catalog, &view, &service);
+        assert_eq!(1, archived.len());
+        assert!(archived[0].unresolved_series.contains("qqq-261221-650-c"));
+        assert!(
+            option_chain_should_retire(&catalog, &service, &archived[0], &BTreeMap::new(), now_ms),
+            "calendar Delisted + retention should retire an archived orphan"
+        );
+    }
+
+    #[test]
+    fn retired_dates_come_from_the_listing_spec() {
+        let (_catalog, _view, mut service, _) = option_chain_test_fixture();
+        assert!(option_service_retired_dates(&service).is_empty());
+        service.spec.listing.as_mut().unwrap().retired_dates =
+            vec!["261222".to_string(), "261223".to_string()];
+        assert_eq!(
+            BTreeSet::from(["261222".to_string(), "261223".to_string()]),
+            option_service_retired_dates(&service)
+        );
+    }
+
+    #[test]
+    fn retirement_drain_checks_cover_targets_workers_and_engine_processes() {
+        let contracts = BTreeSet::from([10u32]);
+        let targets = BTreeSet::from([10u64]);
+        assert!(json_targets_have_retired(
+            &json!({"targets":[{"contract":10,"target":10}]}),
+            &contracts,
+            &targets
+        ));
+        assert!(json_targets_have_retired(
+            &json!({"targets":[{"optionsContract":10,"optionsTarget":10}]}),
+            &contracts,
+            &targets
+        ));
+        assert!(!json_targets_have_retired(
+            &json!({"targets":[{"contract":11,"target":11}]}),
+            &contracts,
+            &targets
+        ));
+
+        let worker_config = BTreeMap::from([
+            (
+                "workers.json".to_string(),
+                json!({"workers":[{"name":"risk-0","args":["--contract","10"]}]}).to_string(),
+            ),
+            (
+                "expiry-0.json".to_string(),
+                json!({"contracts":[{"contract":10}]}).to_string(),
+            ),
+        ]);
+        assert!(worker_config_has_retired(&worker_config, &contracts));
+        let active_config = BTreeMap::from([(
+            "expiry-0.json".to_string(),
+            json!({"contracts":[{"contract":11}]}).to_string(),
+        )]);
+        assert!(!worker_config_has_retired(&active_config, &contracts));
+
+        let desired = json!([{
+            "name":"risk-0",
+            "args":["--contract","11"]
+        },{
+            "name":"expiry-0-new",
+            "args":["--contracts-file","/etc/options/expiry-0.json"]
+        }]);
+        let running_clean = json!({
+            "desired": desired,
+            "running": [
+                {"name":"risk-0","args":["--contract","11"]},
+                {"name":"expiry-0-new","args":[]}
+            ]
+        });
+        assert!(worker_processes_drained(&running_clean, &contracts));
+        let running_retired = json!({
+            "desired": desired,
+            "running": [
+                {"name":"risk-0","args":["--contract","10"]},
+                {"name":"expiry-0-new","args":[]}
+            ]
+        });
+        assert!(!worker_processes_drained(&running_retired, &contracts));
+        let running_stale = json!({
+            "desired": desired,
+            "running": [
+                {"name":"risk-0","args":["--contract","11"]},
+                {"name":"expiry-0-old","args":[]}
+            ]
+        });
+        assert!(!worker_processes_drained(&running_stale, &contracts));
+
+        let symbols = BTreeSet::from(["qqq-261221-650-c".to_string()]);
+        assert!(!engine_processes_drained(
+            &json!({"running":[{"name":"qqq-261221-650-c"}]}),
+            &symbols
+        ));
+        assert!(engine_processes_drained(
+            &json!({"running":[{"name":"qqq-261224-650-c"}]}),
+            &symbols
+        ));
+        assert!(!engine_processes_drained(
+            &json!({"running":null}),
+            &symbols
+        ));
     }
 
     #[test]

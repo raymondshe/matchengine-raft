@@ -4576,6 +4576,11 @@ pub struct OptionListingSpec {
     pub placement: OptionListingPlacement,
     #[serde(default)]
     pub retention: OptionListingRetention,
+    /// Generated date suffixes (`YYMMDD`) the operator retired. The planner
+    /// suppresses these dates so an early-closed chain or a clock race cannot
+    /// rematerialize them. Empty for cells that never retired a date.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub retired_dates: Vec<String>,
 }
 
 fn default_listing_cadence() -> String {

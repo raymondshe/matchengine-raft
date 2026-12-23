@@ -169,6 +169,8 @@ jobs:
         run: cargo test --manifest-path match_engine/Cargo.toml --features market-data-aeron,aeron-precompiled --lib market_data::aeron --locked
       - name: Market-data Aeron end-to-end test
         run: cargo test --manifest-path market_data_system/Cargo.toml --features aeron,aeron-precompiled --test aeron --locked
+      - name: Market-data NATS/Aeron fan-out parity test
+        run: cargo test --manifest-path market_data_system/Cargo.toml --features aeron,aeron-precompiled --test transport_fanout --locked
 
   msrv:
     runs-on: ubuntu-latest

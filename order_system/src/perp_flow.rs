@@ -137,9 +137,16 @@ pub(crate) fn amended_hold_amount(
     Some(new_hold.max(new_required).max(Fixed::from_units(1)))
 }
 
+/// Cache window for a successful mark HTTP read. The risk check still
+/// revalidates health, timestamp freshness, positive mark and price band on
+/// every order with the current clock; errors and 404s are never cached, and
+/// the ledger repeats its authoritative gate on reservation.
+const MARK_CACHE_TTL: Duration = Duration::from_millis(50);
+
 pub struct MarkClient {
     base: String,
     http: reqwest::Client,
+    cache: tokio::sync::Mutex<Option<(u32, Instant, MarkView)>>,
 }
 
 impl MarkClient {
@@ -153,13 +160,27 @@ impl MarkClient {
             .timeout(Duration::from_millis(1_500))
             .build()
             .map_err(|error| ApiError::decode(format!("mark client: {error}")))?;
-        Ok(Self { base, http })
+        Ok(Self {
+            base,
+            http,
+            cache: tokio::sync::Mutex::new(None),
+        })
     }
 
     /// Latest published mark for `instrument`, or `None` before the first
     /// observation. A transport failure is a hard error: a BFF must not guess
-    /// a mark when the index service is unreachable.
+    /// a mark when the index service is unreachable. Successful views are
+    /// cached for `MARK_CACHE_TTL` under the per-client lock so concurrent
+    /// guards coalesce and sequential guards reuse a sub-50 ms observation.
     pub async fn view(&self, instrument: u32) -> Result<Option<MarkView>, ApiError> {
+        let mut cache = self.cache.lock().await;
+        if let Some((cached, fetched_at, view)) = cache.as_ref()
+            && *cached == instrument
+            && fetched_at.elapsed() < MARK_CACHE_TTL
+        {
+            return Ok(Some(view.clone()));
+        }
+        *cache = None;
         let response = self
             .http
             .get(format!("{}/v1/mark/{instrument}", self.base))
@@ -186,12 +207,17 @@ impl MarkClient {
             .json::<MarkView>()
             .await
             .map_err(|error| ApiError::decode(format!("decode mark service response: {error}")))?;
+        *cache = Some((instrument, Instant::now(), view.clone()));
         Ok(Some(view))
     }
 }
 
 const USER_STATE_CACHE_TTL: Duration = Duration::from_millis(1_000);
 const USER_STATE_CACHE_MAX_USERS: usize = 4_096;
+/// A perp instrument spec is written once by `ConfigureInstrument` and the
+/// ledger rejects duplicates; cache it briefly so placements do not repeat the
+/// same ledger read. The ledger still validates the order/hold against its spec.
+const INSTRUMENT_CACHE_TTL: Duration = Duration::from_millis(1_000);
 
 pub struct PerpEnforcement {
     clients: RoutedClient<PerpLedgerClient>,
@@ -209,6 +235,8 @@ pub struct PerpEnforcement {
     /// One async lock per user coalesces `/state` and `/assets` polls that
     /// arrive together into one ledger RPC.
     user_state_locks: tokio::sync::Mutex<HashMap<u64, Arc<tokio::sync::Mutex<()>>>>,
+    /// Cached replicated instrument specification and fetch time.
+    instrument_cache: tokio::sync::Mutex<Option<(Instant, InstrumentSpec)>>,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -277,6 +305,7 @@ impl PerpEnforcement {
             order_shards: std::sync::Mutex::new(HashMap::new()),
             user_state_cache: tokio::sync::Mutex::new(HashMap::new()),
             user_state_locks: tokio::sync::Mutex::new(HashMap::new()),
+            instrument_cache: tokio::sync::Mutex::new(None),
         }
     }
 
@@ -944,11 +973,28 @@ impl PerpEnforcement {
     }
 
     pub async fn instrument(&self) -> Result<Option<InstrumentSpec>, ApiError> {
-        self.clients
+        let mut cache = self.instrument_cache.lock().await;
+        if let Some((fetched_at, spec)) = cache.as_ref()
+            && fetched_at.elapsed() < INSTRUMENT_CACHE_TTL
+        {
+            return Ok(Some(spec.clone()));
+        }
+        let spec = self
+            .clients
             .primary()
             .instrument(self.instrument)
             .await
-            .map_err(perp_client_error)
+            .map_err(perp_client_error)?;
+        match spec {
+            Some(spec) => {
+                *cache = Some((Instant::now(), spec.clone()));
+                Ok(Some(spec))
+            }
+            None => {
+                *cache = None;
+                Ok(None)
+            }
+        }
     }
 
     /// Latest off-ledger mark observation, when a mark service is configured.
@@ -1298,6 +1344,16 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(hits.load(AtomicOrdering::SeqCst), 1);
+        // A second guard inside the cache window reuses the healthy mark.
+        perp.guard_order(&spec(), &order(Fixed::from_units(104)), false)
+            .await
+            .unwrap();
+        assert_eq!(hits.load(AtomicOrdering::SeqCst), 1);
+        tokio::time::sleep(MARK_CACHE_TTL + Duration::from_millis(10)).await;
+        perp.guard_order(&spec(), &order(Fixed::from_units(104)), false)
+            .await
+            .unwrap();
+        assert_eq!(hits.load(AtomicOrdering::SeqCst), 2);
     }
 
     #[tokio::test]

@@ -840,6 +840,7 @@ async fn main() -> anyhow::Result<()> {
             .service(api::health)
             .service(api::ready)
             .service(metrics::metrics)
+            .service(metrics::latency_status)
             .service(api::backends)
             .service(api::state)
             .service(api::assets)

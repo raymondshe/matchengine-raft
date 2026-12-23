@@ -61,6 +61,8 @@ use serde::Deserialize;
 use serde::Serialize;
 
 use crate::store::config::sync_dir;
+use matchengine_service::Hop;
+use matchengine_service::LatencyMetrics;
 
 mod recovery;
 mod workers;
@@ -237,9 +239,14 @@ impl<C: RaftTypeConfig> Disk<C> {
 
     /// Starts a new segment. When fsync is enabled, the previous one is
     /// fsynced first so nothing is lost.
-    fn rotate(&mut self, dir: &Path, fsync: FsyncPolicy) -> io::Result<()> {
+    fn rotate(
+        &mut self,
+        dir: &Path,
+        fsync: FsyncPolicy,
+        latency: Option<&LatencyMetrics>,
+    ) -> io::Result<()> {
         if fsync.enabled() {
-            self.writer.sync_data()?;
+            sync_data_measured(&self.writer, latency)?;
         }
 
         let seq = self.writer_seq + 1;
@@ -252,7 +259,7 @@ impl<C: RaftTypeConfig> Disk<C> {
         let initialized = (|| -> io::Result<()> {
             file.write_all(&segment_header())?;
             if fsync.enabled() {
-                file.sync_data()?;
+                sync_data_measured(&file, latency)?;
                 sync_dir(dir)?;
             }
             Ok(())
@@ -271,7 +278,13 @@ impl<C: RaftTypeConfig> Disk<C> {
     }
 
     /// Reopens an existing segment for appending at `len`.
-    fn reopen(&mut self, seq: u32, len: u64, fsync: FsyncPolicy) -> io::Result<()> {
+    fn reopen(
+        &mut self,
+        seq: u32,
+        len: u64,
+        fsync: FsyncPolicy,
+        latency: Option<&LatencyMetrics>,
+    ) -> io::Result<()> {
         let path = self
             .segments
             .iter()
@@ -284,7 +297,7 @@ impl<C: RaftTypeConfig> Disk<C> {
         let file = OpenOptions::new().read(true).append(true).open(&path)?;
         file.set_len(len)?;
         if fsync.enabled() {
-            file.sync_data()?;
+            sync_data_measured(&file, latency)?;
         }
 
         self.writer = file;
@@ -321,7 +334,7 @@ impl<C: RaftTypeConfig> Disk<C> {
             self.readers.remove(later_seq);
         }
         self.segments.retain(|segment| segment.seq <= seq);
-        self.reopen(seq, len, fsync)?;
+        self.reopen(seq, len, fsync, None)?;
         sync_dir(dir)
     }
 }
@@ -333,6 +346,8 @@ struct Inner<C: RaftTypeConfig> {
     max_append_bytes: usize,
     /// How appended data is fsynced.
     fsync: FsyncPolicy,
+    /// Optional per-hop latency histograms for append/fsync attribution.
+    latency: Option<Arc<LatencyMetrics>>,
     /// Set after a write that is not yet known to be durable.
     dirty: AtomicBool,
     /// Whether the periodic fsync task has been started.
@@ -457,6 +472,22 @@ impl<C: RaftTypeConfig> Inner<C> {
     where
         C::Entry: Clone,
     {
+        let started = self.latency.as_ref().map(|_| std::time::Instant::now());
+        let result = self.append_blocking_inner_work(entries, defer_fsync);
+        if let (Some(latency), Some(started)) = (&self.latency, started) {
+            latency.record(Hop::WalAppend, started.elapsed());
+        }
+        result
+    }
+
+    fn append_blocking_inner_work(
+        &self,
+        entries: Vec<C::Entry>,
+        defer_fsync: bool,
+    ) -> io::Result<()>
+    where
+        C::Entry: Clone,
+    {
         if entries.is_empty() {
             return Ok(());
         }
@@ -482,7 +513,7 @@ impl<C: RaftTypeConfig> Inner<C> {
                 if disk.writer_len > SEGMENT_HEADER_LEN
                     && disk.writer_len + chunk.bytes.len() as u64 > self.segment_size
                 {
-                    disk.rotate(&self.dir, self.fsync)?;
+                    disk.rotate(&self.dir, self.fsync, self.latency.as_deref())?;
                 }
 
                 let seq = disk.writer_seq;
@@ -508,7 +539,7 @@ impl<C: RaftTypeConfig> Inner<C> {
             if self.fsync == FsyncPolicy::EveryAppend && !defer_fsync {
                 #[cfg(debug_assertions)]
                 self.take_injected_fsync_error()?;
-                disk.writer.sync_data()?;
+                sync_data_measured(&disk.writer, self.latency.as_deref())?;
             }
             Ok(())
         })();
@@ -558,7 +589,7 @@ impl<C: RaftTypeConfig> Inner<C> {
         if disk.writer_len > SEGMENT_HEADER_LEN
             && disk.writer_len + payload.len() as u64 > self.segment_size
         {
-            disk.rotate(&self.dir, self.fsync)?;
+            disk.rotate(&self.dir, self.fsync, self.latency.as_deref())?;
         }
         let base = disk.writer_len;
         if let Err(e) = disk.write_frame(&payload) {
@@ -622,7 +653,7 @@ impl<C: RaftTypeConfig> Inner<C> {
                 .and_then(|s| s.last_index)
                 .is_some_and(|last| last <= log_id.index);
             if active_covered {
-                disk.rotate(&self.dir, self.fsync)?;
+                disk.rotate(&self.dir, self.fsync, self.latency.as_deref())?;
             }
 
             // Never drop the active segment: it is where the next append goes.
@@ -698,7 +729,7 @@ impl<C: RaftTypeConfig> Inner<C> {
         }
         disk.segments.retain(|s| !stale.contains(&s.seq));
 
-        disk.reopen(cut.0, cut.1, self.fsync)?;
+        disk.reopen(cut.0, cut.1, self.fsync, self.latency.as_deref())?;
         drop(disk);
 
         // Update the index first, then derive the surviving bounds from it.
@@ -851,7 +882,25 @@ impl<C: RaftTypeConfig> std::fmt::Debug for LogStore<C> {
     }
 }
 
+/// Runs `File::sync_data`, optionally recording its duration as `wal_fsync`.
+fn sync_data_measured(file: &File, latency: Option<&LatencyMetrics>) -> io::Result<()> {
+    let started = latency.map(|_| std::time::Instant::now());
+    let result = file.sync_data();
+    if let (Some(latency), Some(started)) = (latency, started) {
+        latency.record(Hop::WalFsync, started.elapsed());
+    }
+    result
+}
+
 impl<C: RaftTypeConfig> LogStore<C> {
+    /// Attaches per-hop latency histograms to this store and every clone.
+    pub fn with_latency(mut self, latency: Arc<LatencyMetrics>) -> Self {
+        Arc::get_mut(&mut self.inner)
+            .expect("log store is unique before Raft starts")
+            .latency = Some(latency);
+        self
+    }
+
     /// Opens (or creates) the log in `dir`, recovering any segments already there.
     pub fn open(dir: impl Into<PathBuf>) -> io::Result<Self> {
         Self::open_with_segment_size(dir, DEFAULT_SEGMENT_SIZE)
@@ -1000,6 +1049,7 @@ impl<C: RaftTypeConfig> LogStore<C> {
             segment_size,
             max_append_bytes,
             fsync,
+            latency: None,
             // Recovered data may still be unsynced; the periodic task should
             // flush it on its first tick.
             dirty: AtomicBool::new(true),

@@ -50,6 +50,15 @@ use serde::Serialize;
 use crate::state::ApiError;
 
 const CONTRACT_CACHE_TTL: Duration = Duration::from_secs(1);
+/// Entry-path contract cache window. A cached record is used for placement
+/// only while it is non-trading-safe; non-trading cached statuses are refreshed
+/// immediately so a reopened contract is not rejected from stale state. The
+/// ledger repeats contract/status/terms gates authoritatively on reserve.
+const ENTRY_CONTRACT_CACHE_TTL: Duration = Duration::from_millis(250);
+/// Entry-path target close-only cache window for an open cached gate. A closed
+/// cached gate is always re-probed; the ledger's target gate remains
+/// authoritative if a target closes inside the open window.
+const ENTRY_TARGET_STATUS_CACHE_TTL: Duration = Duration::from_millis(250);
 /// Bound the catalog/backends contract snapshot so a slow or unreachable
 /// options ledger never stalls `/api/v1/backends` or exchangeInfo (#64b).
 pub(crate) const CATALOG_CONTRACT_READ_TIMEOUT: Duration = Duration::from_millis(100);
@@ -154,6 +163,13 @@ pub struct OptionsEnforcement {
     phase: String,
     next_id: AtomicU64,
     contract_cache: tokio::sync::Mutex<Option<(Instant, OptionContractSpec)>>,
+    /// Fresh contract reads coalesced by arrival time (no stale reuse after a
+    /// completed read).
+    contract_fresh_last: tokio::sync::Mutex<Option<(Instant, OptionContractSpec)>>,
+    /// Short-lived entry-path target close-only cache for an open gate.
+    target_status_cache: tokio::sync::Mutex<Option<(Instant, Option<bool>)>>,
+    /// Fresh target-status reads coalesced by arrival time.
+    target_status_last: tokio::sync::Mutex<Option<(Instant, Option<bool>)>>,
     /// Latest replicated contract status observed for `contract_id`. `info()`
     /// is synchronous, so it reads this cache to keep `/api/v1/backends` and
     /// the other catalog surfaces aligned with the ledger contract status
@@ -203,6 +219,9 @@ impl OptionsEnforcement {
             phase,
             next_id: AtomicU64::new(1),
             contract_cache: tokio::sync::Mutex::new(None),
+            contract_fresh_last: tokio::sync::Mutex::new(None),
+            target_status_cache: tokio::sync::Mutex::new(None),
+            target_status_last: tokio::sync::Mutex::new(None),
             cached_status: std::sync::Mutex::new(None),
         })
     }
@@ -212,8 +231,23 @@ impl OptionsEnforcement {
     }
 
     /// Replicated options target close-only gate for the BFF phase overlay
-    /// (#63h).
+    /// (#63h). Concurrent callers arriving while a read is in flight share its
+    /// result; a caller arriving after the read completed starts a new read so
+    /// nothing stale is returned across sequential status changes.
     pub async fn target_close_only(&self) -> Result<Option<bool>, tonic::Code> {
+        let arrived = Instant::now();
+        let mut last = self.target_status_last.lock().await;
+        if let Some((fetched_at, value)) = *last
+            && fetched_at > arrived
+        {
+            return Ok(value);
+        }
+        let value = self.fetch_target_close_only().await?;
+        *last = Some((Instant::now(), value));
+        Ok(value)
+    }
+
+    async fn fetch_target_close_only(&self) -> Result<Option<bool>, tonic::Code> {
         match self.client.target_status(self.target).await {
             Ok(Some(status)) => Ok(Some(status.close_only)),
             Ok(None) => Ok(None),
@@ -222,6 +256,21 @@ impl OptionsEnforcement {
             }
             Err(_) => Err(tonic::Code::Unavailable),
         }
+    }
+
+    /// Entry-path target gate: reuse an open cached answer for a short window
+    /// and always re-probe a closed gate so reopen is immediate.
+    async fn target_close_only_for_entry(&self) -> Result<Option<bool>, tonic::Code> {
+        let mut cache = self.target_status_cache.lock().await;
+        if let Some((fetched_at, value)) = *cache
+            && fetched_at.elapsed() < ENTRY_TARGET_STATUS_CACHE_TTL
+            && value != Some(true)
+        {
+            return Ok(value);
+        }
+        let value = self.fetch_target_close_only().await?;
+        *cache = Some((Instant::now(), value));
+        Ok(value)
     }
 
     pub fn contract_id(&self) -> u32 {
@@ -308,8 +357,17 @@ impl OptionsEnforcement {
 
     /// Fresh contract read that bypasses the 1 s metadata cache and refreshes
     /// it; used by the contract read so status/terms changes are visible
-    /// immediately (#63h).
+    /// immediately (#63h). Concurrent callers arriving while a read is in
+    /// flight share that result; a caller arriving after it completed starts a
+    /// new read, so sequential status changes are never served stale.
     pub async fn contract_fresh(&self) -> Result<OptionContractSpec, ApiError> {
+        let arrived = Instant::now();
+        let mut last = self.contract_fresh_last.lock().await;
+        if let Some((fetched_at, spec)) = last.as_ref()
+            && *fetched_at > arrived
+        {
+            return Ok(spec.clone());
+        }
         let spec = self
             .client
             .contract(self.contract_id)
@@ -333,8 +391,28 @@ impl OptionsEnforcement {
             ));
         }
         self.remember_status(spec.status);
-        *self.contract_cache.lock().await = Some((Instant::now(), spec.clone()));
+        let now = Instant::now();
+        *self.contract_cache.lock().await = Some((now, spec.clone()));
+        *last = Some((now, spec.clone()));
         Ok(spec)
+    }
+
+    /// Contract read for an order-entry attempt. Trading terms are cached for
+    /// a short window; non-trading cached states are refreshed immediately so a
+    /// reopened contract is usable without waiting for TTL expiry. The ledger
+    /// repeats the contract gates and computes the authoritative hold/terms.
+    async fn contract_for_entry(&self, reduce_only: bool) -> Result<OptionContractSpec, ApiError> {
+        {
+            let cache = self.contract_cache.lock().await;
+            if let Some((fetched_at, spec)) = cache.as_ref()
+                && fetched_at.elapsed() < ENTRY_CONTRACT_CACHE_TTL
+                && (spec.status.accepts_new_risk()
+                    || (reduce_only && spec.status.accepts_reduction()))
+            {
+                return Ok(spec.clone());
+            }
+        }
+        self.contract_fresh().await
     }
 
     /// Mirrors the ledger's entry gate before a quote or durable intent is
@@ -346,6 +424,7 @@ impl OptionsEnforcement {
         spec: &OptionContractSpec,
         reduce_only: bool,
         now_ms: u64,
+        cache_target: bool,
     ) -> Result<(), ApiError> {
         if !(spec.status.accepts_new_risk() || (reduce_only && spec.status.accepts_reduction())) {
             return Err(option_error(OptionErrorCode::ContractNotTrading));
@@ -365,7 +444,12 @@ impl OptionsEnforcement {
         // cannot disagree with the advertised CLOSE_ONLY status while the
         // background phase cache is refreshing (#64b).
         if !reduce_only {
-            match self.target_close_only().await {
+            let target = if cache_target {
+                self.target_close_only_for_entry().await
+            } else {
+                self.target_close_only().await
+            };
+            match target {
                 Ok(Some(true)) => {
                     return Err(option_error(OptionErrorCode::ContractNotTrading));
                 }
@@ -394,9 +478,9 @@ impl OptionsEnforcement {
         tif: TimeInForce,
         post_only: bool,
     ) -> Result<OptionsIntent, ApiError> {
-        let spec = self.contract_fresh().await?;
+        let spec = self.contract_for_entry(reduce_only).await?;
         let now = now_ms();
-        self.ensure_contract_tradable(&spec, reduce_only, now)
+        self.ensure_contract_tradable(&spec, reduce_only, now, true)
             .await?;
         if price <= Fixed::ZERO || volume <= Fixed::ZERO {
             return Err(ApiError::bad_request(
@@ -734,7 +818,7 @@ impl OptionsEnforcement {
     ) -> Result<OptionMarginQuote, ApiError> {
         let spec = self.contract_fresh().await?;
         let now = now_ms();
-        self.ensure_contract_tradable(&spec, reduce_only, now)
+        self.ensure_contract_tradable(&spec, reduce_only, now, false)
             .await?;
         let side = match side {
             OptionSide::Buy => "buy",

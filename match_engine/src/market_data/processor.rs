@@ -1,6 +1,7 @@
 //! Shadow book, OHLC bars and the deterministic market-data processor.
 
 use super::*;
+use matchengine_service::Hop;
 
 // ---------------------------------------------------------------------------
 // Shadow book
@@ -194,6 +195,8 @@ pub(super) struct MarketDataProcessor {
     last_activity: std::time::Instant,
     /// Symbol of the last snapshot/frame, used to label heartbeat messages.
     last_symbol: Option<u32>,
+    /// Optional per-hop latency histograms for process/publish attribution.
+    latency: Option<Arc<LatencyMetrics>>,
 }
 
 impl MarketDataProcessor {
@@ -211,6 +214,7 @@ impl MarketDataProcessor {
         pending: Arc<Mutex<Option<SnapshotFrame>>>,
         dropped: Arc<AtomicU64>,
         gap_pending: Arc<AtomicBool>,
+        latency: Option<Arc<LatencyMetrics>>,
     ) -> Self {
         Self {
             config,
@@ -234,6 +238,7 @@ impl MarketDataProcessor {
             pre_snapshot: Vec::new(),
             last_activity: std::time::Instant::now(),
             last_symbol: None,
+            latency,
         }
     }
 
@@ -419,6 +424,16 @@ impl MarketDataProcessor {
     // `is_multiple_of` would raise the crate's MSRV above 1.85.
     #[allow(clippy::manual_is_multiple_of)]
     pub(super) fn ingest(&mut self, frame: TapFrame) {
+        let started = self.latency.as_ref().map(|_| std::time::Instant::now());
+        self.ingest_inner(frame);
+        if let (Some(latency), Some(started)) = (&self.latency, started) {
+            latency.record(Hop::MarketDataProcess, started.elapsed());
+        }
+    }
+
+    // `is_multiple_of` would raise the crate's MSRV above 1.85.
+    #[allow(clippy::manual_is_multiple_of)]
+    fn ingest_inner(&mut self, frame: TapFrame) {
         self.last_activity = std::time::Instant::now();
         self.last_symbol = Some(frame.symbol_id);
         // A takeover snapshot was captured at an earlier log position; frames
@@ -865,8 +880,12 @@ impl MarketDataProcessor {
             symbol_id,
             body,
         };
+        let publish_started = self.latency.as_ref().map(|_| std::time::Instant::now());
         if let Err(error) = self.sink.publish(&message) {
             tracing::warn!(sink = self.sink.name(), %error, "market-data sink failed");
+        }
+        if let (Some(latency), Some(started)) = (&self.latency, publish_started) {
+            latency.record(Hop::MarketDataPublish, started.elapsed());
         }
         self.last_position = (log_index, ordinal);
     }

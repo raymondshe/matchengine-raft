@@ -6,8 +6,11 @@
 //! grow across rounds. The cluster runs on a server runtime and the clients run
 //! on a separate runtime.
 //!
-//! The concurrency sweep covers 1/8/64/256/1024/4096 clients. The one-factor
-//! OpenRaft sweeps are exposed as flags so each run stays reproducible:
+//! The concurrency sweep covers 1/8/64/256/1024/4096 clients. Each round also
+//! prints per-voter per-hop histogram diffs from `GET /latency/status`
+//! (`raft_client_write`, `wal_append`, `wal_fsync`, `sm_apply`, HTTP edge/total)
+//! so replica/voter A/B symmetry is visible alongside the client sweep. The
+//! one-factor OpenRaft sweeps are exposed as flags so each run stays reproducible:
 //!
 //! ```text
 //! cargo bench --bench cluster_e2e -- --rounds 3 --concurrency-only
@@ -49,6 +52,9 @@
 //! `RUSTFLAGS="--cfg tokio_unstable"`, and connect `tokio-console` to the
 //! default `127.0.0.1:6669` endpoint.
 
+#[path = "latency_support/mod.rs"]
+mod latency_support;
+
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
@@ -69,6 +75,7 @@ use matchengine_raft::network::grpc::metrics::TransportMetricsSnapshot;
 use matchengine_raft::order_book::Order;
 use matchengine_raft::order_book::OrderSide;
 use matchengine_raft::store::MatchEngineRequest;
+use matchengine_service::LatencySnapshot;
 use openraft::Config;
 use openraft::SnapshotPolicy;
 use openraft::type_config::TypeConfigExt;
@@ -120,8 +127,10 @@ impl Default for Args {
 struct Stats {
     throughput: f64,
     p50: Duration,
+    p90: Duration,
     p95: Duration,
     p99: Duration,
+    p999: Duration,
 }
 
 #[derive(Clone, Copy)]
@@ -140,8 +149,10 @@ struct ConcurrencyRow {
     rejected: usize,
     throughput: f64,
     p50: Duration,
+    p90: Duration,
     p95: Duration,
     p99: Duration,
+    p999: Duration,
 }
 
 struct RoundSummary {
@@ -329,15 +340,19 @@ async fn sequential_latency(client: &MatchEngineClient<C>) -> anyhow::Result<Sta
     println!("  throughput: {throughput:>10.0} writes/s");
     println!("  mean:       {mean:>10?}");
     println!("  p50:        {:>10?}", percentile(&latencies, 0.50));
+    println!("  p90:        {:>10?}", percentile(&latencies, 0.90));
     println!("  p95:        {:>10?}", percentile(&latencies, 0.95));
     println!("  p99:        {:>10?}", percentile(&latencies, 0.99));
+    println!("  p99.9:      {:>10?}", percentile(&latencies, 0.999));
     println!("  max:        {:>10?}", latencies.last().unwrap());
 
     Ok(Stats {
         throughput,
         p50: percentile(&latencies, 0.50),
+        p90: percentile(&latencies, 0.90),
         p95: percentile(&latencies, 0.95),
         p99: percentile(&latencies, 0.99),
+        p999: percentile(&latencies, 0.999),
     })
 }
 
@@ -536,8 +551,10 @@ async fn write_concurrency(
         rejected,
         throughput: accepted as f64 / elapsed.as_secs_f64(),
         p50: percentile(&latencies, 0.50),
+        p90: percentile(&latencies, 0.90),
         p95: percentile(&latencies, 0.95),
         p99: percentile(&latencies, 0.99),
+        p999: percentile(&latencies, 0.999),
     })
 }
 
@@ -572,22 +589,33 @@ async fn run_workloads(
 
     println!("concurrency sweep (one client task per in-flight request):");
     println!(
-        "  {:>7}  {:>8}  {:>8}  {:>8}  {:>10}  {:>10}  {:>10}  {:>10}",
-        "clients", "attempts", "accepted", "rejected", "writes/s", "p50", "p95", "p99"
+        "  {:>7}  {:>8}  {:>8}  {:>8}  {:>10}  {:>10}  {:>10}  {:>10}  {:>10}  {:>10}",
+        "clients",
+        "attempts",
+        "accepted",
+        "rejected",
+        "writes/s",
+        "p50",
+        "p90",
+        "p95",
+        "p99",
+        "p99.9"
     );
     let mut concurrency = Vec::with_capacity(args.clients.len());
     for &clients in &args.clients {
         let row = write_concurrency(&leader_addr, clients, args.preconnect).await?;
         println!(
-            "  {:>7}  {:>8}  {:>8}  {:>8}  {:>10.0}  {:>10?}  {:>10?}  {:>10?}",
+            "  {:>7}  {:>8}  {:>8}  {:>8}  {:>10.0}  {:>10?}  {:>10?}  {:>10?}  {:>10?}  {:>10?}",
             row.clients,
             row.total,
             row.accepted,
             row.rejected,
             row.throughput,
             row.p50,
+            row.p90,
             row.p95,
-            row.p99
+            row.p99,
+            row.p999
         );
         concurrency.push(row);
     }
@@ -616,6 +644,62 @@ async fn fetch_transport(addr: &str) -> anyhow::Result<TransportMetricsSnapshot>
     )?)
 }
 
+async fn fetch_latency_snapshot(addr: &str) -> anyhow::Result<LatencySnapshot> {
+    let response = reqwest::Client::builder()
+        .no_proxy()
+        .build()?
+        .get(format!("http://{addr}/latency/status"))
+        .timeout(Duration::from_secs(5))
+        .send()
+        .await?;
+    let status = response.status();
+    if !status.is_success() {
+        bail!("GET http://{addr}/latency/status returned {status}");
+    }
+    Ok(response.json::<LatencySnapshot>().await?)
+}
+
+async fn fetch_all_latency(addrs: &[(u64, String)]) -> Vec<anyhow::Result<LatencySnapshot>> {
+    let mut snapshots = Vec::with_capacity(addrs.len());
+    for (_, addr) in addrs {
+        snapshots.push(fetch_latency_snapshot(addr).await);
+    }
+    snapshots
+}
+
+fn print_voter_latency(
+    addrs: &[(u64, String)],
+    before: &[anyhow::Result<LatencySnapshot>],
+    after: &[anyhow::Result<LatencySnapshot>],
+) {
+    const HOPS: [&str; 7] = [
+        "raft_client_write",
+        "raft_append_rpc",
+        "wal_append",
+        "wal_fsync",
+        "sm_apply",
+        "http_edge",
+        "http_total",
+    ];
+    println!(
+        "per-voter per-hop histogram diff (workload window; quantile/max are bucket upper bounds):"
+    );
+    for (index, (id, _)) in addrs.iter().enumerate() {
+        let (Ok(before), Ok(after)) = (&before[index], &after[index]) else {
+            println!("  voter {id}: latency snapshot unavailable");
+            continue;
+        };
+        println!("  voter {id}:");
+        for hop in HOPS {
+            if let Some(diff) = latency_support::snapshot_diff(after, before, hop)
+                && diff.count > 0
+            {
+                latency_support::print_hop_row(hop, &diff);
+            }
+        }
+    }
+}
+
 fn run_round(round: usize, rounds: usize, args: &Args) -> anyhow::Result<RoundSummary> {
     let server_rt = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(4)
@@ -637,7 +721,10 @@ fn run_round(round: usize, rounds: usize, args: &Args) -> anyhow::Result<RoundSu
         .enable_all()
         .thread_name("cluster-bench-client")
         .build()?;
+    let latency_before = server_rt.block_on(fetch_all_latency(&cluster.addrs));
     let result = client_rt.block_on(run_workloads(&cluster, leader_index, args));
+    let latency_after = server_rt.block_on(fetch_all_latency(&cluster.addrs));
+    print_voter_latency(&cluster.addrs, &latency_before, &latency_after);
     let transport = server_rt
         .block_on(fetch_transport(&leader_addr))
         .unwrap_or_default();
@@ -712,8 +799,22 @@ fn print_summary(rounds: &[RoundSummary], args: &Args) {
                 .map(|s| s.p99)
                 .collect(),
         );
+        let p90 = median_duration(
+            rounds
+                .iter()
+                .filter_map(|r| r.sequential)
+                .map(|s| s.p90)
+                .collect(),
+        );
+        let p999 = median_duration(
+            rounds
+                .iter()
+                .filter_map(|r| r.sequential)
+                .map(|s| s.p999)
+                .collect(),
+        );
         println!(
-            "sequential /write: {throughput:>8.0} writes/s; p50 {p50:?}, p95 {p95:?}, p99 {p99:?}"
+            "sequential /write: {throughput:>8.0} writes/s; p50 {p50:?}, p90 {p90:?}, p95 {p95:?}, p99 {p99:?}, p99.9 {p999:?}"
         );
     }
     if rounds.iter().any(|round| round.batch128.is_some()) {
@@ -772,8 +873,8 @@ fn print_summary(rounds: &[RoundSummary], args: &Args) {
         std::env::var("RAFT_CORE_WORKERS").unwrap_or_else(|_| "unset/shared".to_string())
     );
     println!(
-        "  {:>7}  {:>8}  {:>8}  {:>10}  {:>10}  {:>10}",
-        "clients", "accepted", "rejected", "writes/s", "p50", "p99"
+        "  {:>7}  {:>8}  {:>8}  {:>10}  {:>10}  {:>10}  {:>10}",
+        "clients", "accepted", "rejected", "writes/s", "p50", "p99", "p99.9"
     );
     for &clients in &args.clients {
         let rows: Vec<ConcurrencyRow> = rounds
@@ -789,9 +890,10 @@ fn print_summary(rounds: &[RoundSummary], args: &Args) {
         let rejected = median_f64(rows.iter().map(|row| row.rejected as f64).collect());
         let p50 = median_duration(rows.iter().map(|row| row.p50).collect());
         let p99 = median_duration(rows.iter().map(|row| row.p99).collect());
+        let p999 = median_duration(rows.iter().map(|row| row.p999).collect());
         println!(
-            "  {:>7}  {:>8.0}  {:>8.0}  {:>10.0}  {:>10?}  {:>10?}",
-            clients, accepted, rejected, throughput, p50, p99
+            "  {:>7}  {:>8.0}  {:>8.0}  {:>10.0}  {:>10?}  {:>10?}  {:>10?}",
+            clients, accepted, rejected, throughput, p50, p99, p999
         );
     }
 }

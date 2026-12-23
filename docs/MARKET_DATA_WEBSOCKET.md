@@ -315,8 +315,9 @@ The market-data system is the new crate `market_data_system/` (sibling of `order
 and the record types), `rusteron-client`, `actix-web`/`actix-ws` and `tokio`.
 
 - **Subscriptions:** one Aeron `Subscription` per stream id (2001–2007) on each engine's channel,
-  with one source per configured symbol. Aeron reassembles fragmented publications; the subscriber
-  decodes only complete frames through the existing `wire::decode`.
+  with one source per configured symbol. Each stream subscription uses an
+  `AeronFragmentAssembler`, so publications larger than the Aeron MTU (for example multi-level
+  depth snapshots) are reassembled before the existing `wire::decode` sees a complete frame.
 - **`!Send` isolation:** rusteron handles are not `Send`. A **dedicated subscriber thread** (an OS
   thread, not a tokio task) owns the Aeron context and all subscriptions, polls with an idle
   strategy, decodes frames and hands complete `MarketMessage`s to the async side through a

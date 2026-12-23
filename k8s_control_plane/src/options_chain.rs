@@ -63,6 +63,29 @@ pub fn materialize(
     now_ms: u64,
     anchor: Option<&str>,
 ) -> Result<ChainMaterialization, String> {
+    materialize_with_retired(catalog, service, now_ms, anchor, &BTreeSet::new())
+}
+
+/// Date suffix (`YYMMDD`) of a generated `OptionExpiry` name.
+pub fn option_date_label(expiry_name: &str) -> &str {
+    expiry_name
+        .rsplit_once('-')
+        .map_or(expiry_name, |(_, date)| date)
+}
+
+/// Materialize a listing while suppressing dates the operator already retired.
+///
+/// A date can retire before its calendar expires (for example an explicitly
+/// closed lab chain) or after its expiry while the planner clock still sees the
+/// trading day. The persistent retired-date annotation prevents the planner
+/// from resurrecting its generated objects on the next reconcile.
+pub fn materialize_with_retired(
+    catalog: &Catalog,
+    service: &OptionLedgerService,
+    now_ms: u64,
+    anchor: Option<&str>,
+    retired_dates: &BTreeSet<String>,
+) -> Result<ChainMaterialization, String> {
     let listing = service
         .spec
         .listing
@@ -101,10 +124,30 @@ pub fn materialize(
     // Recover active generated bindings from the live OptionSeries/TradingSymbol
     // CRs, and use paused generated dates only to freeze their planning dates
     // without adding invalid bindings to the ledger service.
-    let recovered_bindings = recover_generated_bindings(catalog, service);
+    let mut recovered_bindings = recover_generated_bindings(catalog, service);
+    if !retired_dates.is_empty() {
+        recovered_bindings.retain(|binding| {
+            catalog
+                .option_series
+                .get(&binding.series)
+                .is_none_or(|series| {
+                    !retired_dates.contains(option_date_label(&series.spec.expiry))
+                })
+        });
+    }
     let bindings_recovered = recovered_bindings != service.spec.contracts;
     let mut plan_bindings = recovered_bindings.clone();
     for binding in paused_generated_bindings(catalog, service) {
+        if !retired_dates.is_empty()
+            && catalog
+                .option_series
+                .get(&binding.series)
+                .is_some_and(|series| {
+                    retired_dates.contains(option_date_label(&series.spec.expiry))
+                })
+        {
+            continue;
+        }
         if !plan_bindings.iter().any(|existing| {
             existing.series == binding.series
                 || existing.contract == binding.contract
@@ -125,7 +168,7 @@ pub fn materialize(
             existing_slots.clone(),
         )
     };
-    let plan = options_plan::plan_chain(
+    let mut plan = options_plan::plan_chain(
         listing,
         &PlanContext {
             now_ms,
@@ -138,6 +181,35 @@ pub fn materialize(
             existing_slots: &plan_slots,
         },
     );
+    if !retired_dates.is_empty() && !plan.expiries.is_empty() {
+        let planned_before = plan
+            .expiries
+            .iter()
+            .flat_map(|expiry| expiry.contracts.iter())
+            .filter(|contract| !contract.existing)
+            .count() as u32;
+        plan.expiries
+            .retain(|planned| !retired_dates.contains(option_date_label(&planned.expiry)));
+        if let Some(capacity) = plan.capacity.as_mut() {
+            let planned_after = plan
+                .expiries
+                .iter()
+                .flat_map(|expiry| expiry.contracts.iter())
+                .filter(|contract| !contract.existing)
+                .count() as u32;
+            let removed = planned_before.saturating_sub(planned_after);
+            capacity.planned_contracts = capacity.planned_contracts.saturating_sub(removed);
+            capacity.remaining = capacity.remaining.saturating_add(i64::from(removed));
+        }
+        if plan
+            .capacity
+            .as_ref()
+            .is_some_and(|capacity| capacity.remaining >= 0)
+        {
+            plan.conflicts
+                .retain(|conflict| conflict.code != "capacity_exceeded");
+        }
+    }
     if !plan.conflicts.is_empty() {
         return Err(format!(
             "planner conflicts: {}",
@@ -1208,6 +1280,21 @@ mod tests {
                 shard.name
             );
         }
+    }
+
+    #[test]
+    fn retired_dates_are_suppressed_from_materialization() {
+        let retired = BTreeSet::from(["261214".to_string()]);
+        let materialized =
+            materialize_with_retired(&test_catalog(), &service(), now(), Some("650"), &retired)
+                .unwrap();
+        assert!(!materialized.changed, "{materialized:?}");
+        assert!(materialized.expiries.is_empty());
+        assert!(materialized.series.is_empty());
+        assert!(materialized.symbols.is_empty());
+        assert!(materialized.deployments.is_empty());
+        assert!(materialized.routes.is_empty());
+        assert!(materialized.bindings.is_empty());
     }
 
     #[test]

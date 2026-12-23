@@ -13,6 +13,7 @@
 //!   failure warning helpers shared by worker loops.
 
 pub mod action_guard;
+pub mod latency;
 pub mod lease;
 pub mod lifecycle;
 pub mod retry;
@@ -20,6 +21,15 @@ pub mod retry;
 pub use action_guard::action_headers_ok;
 pub use action_guard::action_headers_ok_optional_host;
 pub use action_guard::origin_matches_host;
+pub use latency::BUCKET_COUNT;
+pub use latency::Hop;
+pub use latency::HopSnapshot;
+pub use latency::HopSummary;
+pub use latency::LatencyMetrics;
+pub use latency::LatencySnapshot;
+pub use latency::LatencySummary;
+pub use latency::bucket_index;
+pub use latency::bucket_upper_ns;
 pub use lease::LeaseClient;
 pub use lease::LeaseConfig;
 pub use lease::LeaseHandle;

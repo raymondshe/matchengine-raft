@@ -23,6 +23,7 @@ use std::time::UNIX_EPOCH;
 use futures::Stream;
 use futures::TryStreamExt;
 use futures::lock::Mutex;
+use matchengine_service::LatencyMetrics;
 use openraft::Entry;
 use openraft::EntryPayload;
 use openraft::OptionalSend;
@@ -877,6 +878,8 @@ pub struct StateMachineStore<C: RaftTypeConfig> {
     events_changed: watch::Sender<Option<EventId>>,
     /// Lock-free view of the configured symbol for the HTTP leader guard.
     symbol_id_mirror: Arc<AtomicU32>,
+    /// Optional per-hop latency histograms for apply attribution.
+    latency: Option<Arc<LatencyMetrics>>,
 }
 
 /// Metadata captured under the state-machine lock for one market-data frame.
@@ -990,6 +993,7 @@ impl<C: RaftTypeConfig> Clone for StateMachineStore<C> {
             market_data_control: self.market_data_control.clone(),
             events_changed: self.events_changed.clone(),
             symbol_id_mirror: self.symbol_id_mirror.clone(),
+            latency: self.latency.clone(),
         }
     }
 }
@@ -1088,6 +1092,7 @@ impl<C: RaftTypeConfig> StateMachineStore<C> {
             market_data_control: Arc::new(OnceLock::new()),
             events_changed,
             symbol_id_mirror,
+            latency: None,
         })
     }
 
@@ -1112,6 +1117,12 @@ impl<C: RaftTypeConfig> StateMachineStore<C> {
     /// Directory that holds this state machine's snapshot.
     pub fn dir(&self) -> &Path {
         &self.dir
+    }
+
+    /// Attaches per-hop latency histograms to this state machine and its clones.
+    pub fn with_latency(mut self, latency: Arc<LatencyMetrics>) -> Self {
+        self.latency = Some(latency);
+        self
     }
 
     pub fn inner(&self) -> &Arc<Mutex<StateMachineStoreInner<C>>> {

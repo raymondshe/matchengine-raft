@@ -295,12 +295,17 @@ the replicated `target`/`contract` ids remain the routing keys. It renders `<cel
 `<cell>-pricer` and `<system>-options-targets` from the same resolved contract
 set; the ledger bootstrap, dispatcher/ingestor target file, pricer and BFF all
 reload on a content hash, so a new date needs no rollout. After the ledger
-reports `Delisted` and the retention window elapses, the operator deletes the
-generated `TradingSymbol`/series/expiry/deployment CRs, removes the binding, and
-deletes the date shard found by its `matching.io/options-chain-date` label once
-its last deployment is gone (a retired template is paused instead). The
+reports `Delisted` and the retention window elapses, the operator finds the date
+from its `matching.io/options-chain[-date]` labels even when bindings are
+already gone, removes the binding, disables routes/deployments, waits for
+dispatcher/ingestor targets, BFF targets, feed registrations, worker children
+and engine children to drain, then records the date in `spec.listing.retiredDates` (suppressing future
+rematerialization) and deletes the generated
+`TradingSymbol`/series/expiry/deployment CRs and the date shard once its last
+deployment is gone (a retired template is paused instead). The
 supervisor's `--data-retention-days` prunes the retired engine data directory,
-and `--retention-seconds` bounds the retired date's PVC window. The private/public
+and `--retention-seconds` bounds the retired date's PVC window; ledger history
+is retained. The private/public
 WebSocket design (#49c) is in
 [`docs/options/OPTIONS_WEBSOCKETS.md`](../docs/options/OPTIONS_WEBSOCKETS.md):
 it adds a JetStream KV listen-key bucket, BFF/market-data configuration and
@@ -373,9 +378,9 @@ Preview the daily chain after the manager is up:
 curl -s 'http://127.0.0.1:8099/api/v1/option-ledger-services/quick-options-ledger/plan?anchor=630.35' | jq
 ```
 
-The checked-in lab listing enables three daily dates with 21 strikes centered on the live QQQ index
-(42 contracts each, 146 contracts/4 expiries including the static chain), one supervisor shard per
-date under `maxProcessesPerPod: 64`. The static chain is `quick-options-261225` and keeps the
+The checked-in lab listing enables two daily dates with 21 strikes centered on the live QQQ index
+(42 contracts each, 104 contracts/3 expiries including the static chain), one supervisor shard per
+date under `maxProcessesPerPod: 64` to stay within the 12 GB OrbStack lab. The static chain is `quick-options-261225` and keeps the
 workload name `quick-options`; dates materialized after the naming change get
 `quick-options-<YYMMDD>` names; existing `quick-options-261214/15/16` shards keep their names so
 their StatefulSets/PVCs are not recreated. The preview fits and the operator materializes each shard. `capacity_exceeded`/`slot_conflict` are reported only when a plan no longer

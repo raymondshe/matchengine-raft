@@ -356,6 +356,29 @@ impl OptionIngestor {
         self.cursor = cursor;
     }
 
+    /// Applies up to `max_pages` already-pending engine pages before a target
+    /// is retired. The idle poll is temporarily zero so an empty page returns
+    /// immediately; the first empty or failed page ends the bounded drain.
+    /// The cursor stays replicated, so a future re-add can resume safely.
+    pub async fn drain_bounded(&mut self, max_pages: usize) -> usize {
+        if max_pages == 0 {
+            return 0;
+        }
+        let saved_poll = self.poll;
+        self.poll = Duration::ZERO;
+        let mut drained = 0;
+        for _ in 0..max_pages {
+            let pages_before = self.stats.pages;
+            self.tick().await;
+            if self.stats.pages == pages_before {
+                break;
+            }
+            drained += 1;
+        }
+        self.poll = saved_poll;
+        drained
+    }
+
     pub async fn run_until(&mut self, shutdown: impl Future<Output = ()>) {
         tokio::pin!(shutdown);
         loop {
@@ -647,6 +670,21 @@ impl OptionIngestorSet {
             .iter()
             .map(|ingestor| ingestor.target())
             .collect()
+    }
+
+    /// Drains pending engine events for one target while it is still active
+    /// in this set. Used by target-file reloads before `remove`; bounded so an
+    /// unreachable engine cannot hold the reload indefinitely.
+    pub async fn drain_target(&mut self, target: TargetId, max_pages: usize) -> usize {
+        if let Some(ingestor) = self
+            .ingestors
+            .iter_mut()
+            .find(|ingestor| ingestor.target() == target)
+        {
+            ingestor.drain_bounded(max_pages).await
+        } else {
+            0
+        }
     }
 
     /// Removes a retired target. Its ledger cursor is already persisted, so a

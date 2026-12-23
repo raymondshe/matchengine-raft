@@ -23,13 +23,17 @@ use matchengine_raft::market_data::STREAM_BBO;
 use matchengine_raft::market_data::STREAM_DEPTH_DELTA;
 use matchengine_raft::market_data::STREAM_DEPTH_SNAPSHOT;
 use matchengine_raft::market_data::STREAM_STATUS;
+use matchengine_raft::market_data::STREAM_TRADE;
 use matchengine_raft::market_data::StatusRecord;
+use matchengine_raft::market_data::TradeRecord;
 use matchengine_raft::market_data::flags;
 use matchengine_raft::market_data::request;
 use matchengine_raft::market_data::request::SnapshotRequest;
 use matchengine_raft::market_data::wire;
 use matchengine_raft::order_book::DepthLevel;
+use matchengine_raft::order_book::FeeAsset;
 use matchengine_raft::order_book::Fixed;
+use matchengine_raft::order_book::MatchErrors;
 use matchengine_raft::order_book::OrderSide;
 use rusteron_client::Aeron;
 use rusteron_client::AeronContext;
@@ -89,6 +93,29 @@ fn snapshot() -> MarketMessage {
     )
 }
 
+fn large_snapshot(levels: usize) -> MarketMessage {
+    let bids = (0..levels)
+        .map(|index| DepthLevel {
+            price: fixed("1.085") - Fixed::from_units(index as i128 * 1_000_000_000_000),
+            volume: fixed("10"),
+            orders: 1,
+        })
+        .collect();
+    let asks = (0..levels)
+        .map(|index| DepthLevel {
+            price: fixed("1.086") + Fixed::from_units(index as i128 * 1_000_000_000_000),
+            volume: fixed("5"),
+            orders: 1,
+        })
+        .collect();
+    message(
+        STREAM_DEPTH_SNAPSHOT,
+        flags::SNAPSHOT | flags::RESET,
+        0,
+        MessageBody::DepthSnapshot(DepthSnapshotRecord { bids, asks }),
+    )
+}
+
 fn bbo() -> MarketMessage {
     message(
         STREAM_BBO,
@@ -140,6 +167,30 @@ fn heartbeat(seq: u64) -> MarketMessage {
     message.sub_seq = HEARTBEAT_SUB_SEQ;
     message.ts_ms = 1_500;
     message
+}
+
+fn trade(seq: u64) -> MarketMessage {
+    message(
+        STREAM_TRADE,
+        0,
+        seq,
+        MessageBody::Trade(vec![TradeRecord {
+            log_index: seq + 1,
+            ordinal: 0,
+            ts_ms: 1_000 + seq,
+            price: fixed("1.085"),
+            volume: fixed("4"),
+            quote_volume: fixed("4.34"),
+            taker_fee: fixed("0.00868"),
+            taker_fee_asset: Some(FeeAsset::Quote),
+            maker_fee: fixed("0.004"),
+            maker_fee_asset: Some(FeeAsset::Base),
+            error: MatchErrors::NONE,
+            taker_side: OrderSide::Buy,
+            taker_sequence: seq,
+            maker_sequence: 0,
+        }]),
+    )
 }
 
 fn publication(aeron: &Aeron, stream: u16) -> AeronPublication {
@@ -319,6 +370,52 @@ async fn aeron_channel_feeds_the_service() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn fragmented_aeron_snapshot_is_reassembled_before_decode() {
+    let _guard = AERON_TEST_LOCK.lock().await;
+    let driver = EmbeddedDriver::launch().expect("embedded driver");
+    let dir = driver.dir().to_string();
+    let config = Config::for_test("127.0.0.1:0");
+    let aeron_spec = AeronSpec {
+        channel: "aeron:ipc".to_string(),
+        stream_base: 2001,
+        dir: Some(dir.clone()),
+        embedded: false,
+    };
+    let source = aeron_source(&aeron_spec).await.expect("Aeron source");
+    let spec = config.symbols[0].clone();
+    let running = start(config, vec![(spec, source)]).await.expect("service");
+
+    let context = AeronContext::new().expect("context");
+    context.set_dir(&cformat!("{dir}")).expect("set dir");
+    let aeron = Aeron::new(&context).expect("client");
+    aeron.start().expect("start");
+    let snapshot_publication = publication(&aeron, STREAM_DEPTH_SNAPSHOT);
+    wait_connected(&snapshot_publication).await;
+
+    // 20 levels encode to ~1.5 KiB, exceeding Aeron's default MTU and
+    // arriving as multiple fragments.
+    let snapshot = large_snapshot(20);
+    assert!(wire::encode(&snapshot).len() > 1_400);
+    publish(&snapshot_publication, &snapshot).await;
+    wait_ready(&running.addr, 200).await;
+
+    let (mut ws, _) =
+        tokio_tungstenite::connect_async(format!("ws://{}/ws/eurusd@depth@100ms", running.addr))
+            .await
+            .expect("connect");
+    let frame = next_json(&mut ws).await;
+    assert_eq!("depthSnapshot", frame["e"]);
+    assert_eq!(20, frame["bids"].as_array().expect("bids").len());
+    assert_eq!(20, frame["asks"].as_array().expect("asks").len());
+    let (_, metrics) = http_get(&running.addr, "/metrics").await;
+    assert_eq!(0, metrics["decode_errors"]);
+    assert_eq!(0, metrics["source_losses"]);
+
+    running.shutdown().await;
+    drop(driver);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn malformed_aeron_frame_marks_stale_until_a_fresh_snapshot() {
     let _guard = AERON_TEST_LOCK.lock().await;
     let driver = EmbeddedDriver::launch().expect("embedded driver");
@@ -416,6 +513,148 @@ async fn malformed_aeron_frame_marks_stale_until_a_fresh_snapshot() {
     assert_eq!(1, metrics["decode_errors"]);
     assert_eq!(1, metrics["source_recoveries"]);
     running.shutdown().await;
+    drop(driver);
+}
+
+async fn next_text(ws: &mut Ws) -> String {
+    let frame = tokio::time::timeout(Duration::from_secs(5), ws.next())
+        .await
+        .expect("websocket frame timed out")
+        .expect("websocket closed")
+        .expect("websocket error");
+    match frame {
+        Message::Text(text) => text.to_string(),
+        other => panic!("expected text frame, got {other:?}"),
+    }
+}
+
+async fn collect_text_frames(ws: &mut Ws, count: usize) -> Vec<String> {
+    let mut frames = Vec::with_capacity(count);
+    for _ in 0..count {
+        frames.push(next_text(ws).await);
+    }
+    frames
+}
+
+async fn wait_ready_result(ws: &mut Ws, id: u64) {
+    loop {
+        let frame = next_json(ws).await;
+        if frame["id"] == id {
+            return;
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn two_single_node_subscribers_receive_identical_frames_under_load() {
+    let _guard = AERON_TEST_LOCK.lock().await;
+    let driver = EmbeddedDriver::launch().expect("embedded driver");
+    let dir = driver.dir().to_string();
+    let aeron_spec = AeronSpec {
+        channel: "aeron:ipc".to_string(),
+        stream_base: 2001,
+        dir: Some(dir.clone()),
+        embedded: false,
+    };
+    let source_a = aeron_source(&aeron_spec).await.expect("Aeron source A");
+    let source_b = aeron_source(&aeron_spec).await.expect("Aeron source B");
+    let mut config_a = Config::for_test("127.0.0.1:0");
+    let mut config_b = Config::for_test("127.0.0.1:0");
+    // Plenty of headroom for a burst without dropping either subscriber's
+    // WebSocket delivery.
+    config_a.broadcast_capacity = 512;
+    config_a.queue = 512;
+    config_b.broadcast_capacity = 512;
+    config_b.queue = 512;
+    let spec_a = config_a.symbols[0].clone();
+    let spec_b = config_b.symbols[0].clone();
+    let running_a = start(config_a, vec![(spec_a, source_a)])
+        .await
+        .expect("service A");
+    let running_b = start(config_b, vec![(spec_b, source_b)])
+        .await
+        .expect("service B");
+
+    let context = AeronContext::new().expect("context");
+    context.set_dir(&cformat!("{dir}")).expect("set dir");
+    let aeron = Aeron::new(&context).expect("client");
+    aeron.start().expect("start");
+    let snapshot_publication = publication(&aeron, STREAM_DEPTH_SNAPSHOT);
+    let trade_publication = publication(&aeron, STREAM_TRADE);
+    wait_connected(&snapshot_publication).await;
+    wait_connected(&trade_publication).await;
+
+    // Wait for both subscriber images to accept a snapshot before loading.
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    loop {
+        publish(&snapshot_publication, &snapshot()).await;
+        let a = http_get(&running_a.addr, "/ready").await.0;
+        let b = http_get(&running_b.addr, "/ready").await.0;
+        if a == 200 && b == 200 {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "subscribers did not both become ready: A={a}, B={b}"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+
+    let (mut ws_a, _) =
+        tokio_tungstenite::connect_async(format!("ws://{}/ws/eurusd@trade", running_a.addr))
+            .await
+            .expect("connect A");
+    let (mut ws_b, _) =
+        tokio_tungstenite::connect_async(format!("ws://{}/ws/eurusd@trade", running_b.addr))
+            .await
+            .expect("connect B");
+    ws_a.send(Message::text(r#"{"method":"LIST_SUBSCRIPTIONS","id":1}"#))
+        .await
+        .unwrap();
+    ws_b.send(Message::text(r#"{"method":"LIST_SUBSCRIPTIONS","id":1}"#))
+        .await
+        .unwrap();
+    wait_ready_result(&mut ws_a, 1).await;
+    wait_ready_result(&mut ws_b, 1).await;
+
+    const LOAD_FRAMES: u64 = 256;
+    for seq in 1..=LOAD_FRAMES {
+        publish(&trade_publication, &trade(seq)).await;
+    }
+
+    let (frames_a, frames_b) = tokio::join!(
+        collect_text_frames(&mut ws_a, LOAD_FRAMES as usize),
+        collect_text_frames(&mut ws_b, LOAD_FRAMES as usize),
+    );
+    assert_eq!(LOAD_FRAMES as usize, frames_a.len());
+    assert_eq!(
+        frames_a, frames_b,
+        "single-node subscribers received different frames under load"
+    );
+    let parsed: Vec<Value> = frames_a
+        .iter()
+        .map(|raw| serde_json::from_str(raw).expect("valid JSON trade frame"))
+        .collect();
+    assert!(parsed.iter().all(|frame| frame["e"] == "trade"));
+    assert!(
+        parsed
+            .windows(2)
+            .all(|pair| { pair[0]["t"].as_u64().unwrap() < pair[1]["t"].as_u64().unwrap() }),
+        "trade frame order differed"
+    );
+
+    for running in [&running_a, &running_b] {
+        let (status, metrics) = http_get(&running.addr, "/metrics").await;
+        assert_eq!(200, status);
+        assert!(metrics["messages"].as_u64().unwrap() >= LOAD_FRAMES);
+        assert_eq!(0, metrics["decode_errors"]);
+        assert_eq!(0, metrics["source_losses"]);
+        assert_eq!(0, metrics["gaps"]);
+        assert_eq!(0, metrics["broadcast_lag"]);
+    }
+
+    running_a.shutdown().await;
+    running_b.shutdown().await;
     drop(driver);
 }
 

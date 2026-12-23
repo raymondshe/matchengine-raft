@@ -51,6 +51,7 @@ fn harness(config: MarketDataConfig) -> Harness {
         pending,
         dropped.clone(),
         gap_pending.clone(),
+        None,
     );
     Harness {
         processor,

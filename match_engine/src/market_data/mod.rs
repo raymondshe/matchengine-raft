@@ -44,6 +44,9 @@ use tokio::task::JoinHandle;
 use serde::Deserialize;
 use serde::Serialize;
 
+use matchengine_service::Hop;
+use matchengine_service::LatencyMetrics;
+
 use crate::match_result::MatchEvent;
 use crate::match_result::MatchEventKind;
 use crate::order_book::DepthChange;
@@ -743,6 +746,8 @@ pub struct MarketDataTap {
     /// Publishing gate. While closed the tap drops frames at the source, so no
     /// stale frame can be queued ahead of the takeover snapshot.
     enabled: Arc<AtomicBool>,
+    /// Optional per-hop latency histograms for tap enqueue attribution.
+    latency: Option<Arc<LatencyMetrics>>,
 }
 
 impl fmt::Debug for MarketDataTap {
@@ -754,6 +759,14 @@ impl fmt::Debug for MarketDataTap {
 impl MarketDataTap {
     /// Creates a tap and the receiving side of its bounded queue.
     pub fn channel(capacity: usize) -> (Self, TapChannels) {
+        Self::channel_with_latency(capacity, None)
+    }
+
+    /// Like [`Self::channel`], attaching per-hop latency histograms.
+    pub fn channel_with_latency(
+        capacity: usize,
+        latency: Option<Arc<LatencyMetrics>>,
+    ) -> (Self, TapChannels) {
         let capacity = capacity.max(1);
         let (sender, receiver) = tokio::sync::mpsc::channel(capacity);
         let stats = Arc::new(MarketDataStats::default());
@@ -770,6 +783,7 @@ impl MarketDataTap {
                 dropped: dropped.clone(),
                 gap_pending: gap_pending.clone(),
                 enabled: enabled.clone(),
+                latency,
             },
             TapChannels {
                 receiver,
@@ -795,6 +809,7 @@ impl MarketDataTap {
         if !self.enabled.load(Ordering::Relaxed) {
             return;
         }
+        let started = self.latency.as_ref().map(|_| std::time::Instant::now());
         self.stats.frames.fetch_add(1, Ordering::Relaxed);
         match self.sender.try_send(Ingest::Frame(frame)) {
             Ok(()) => {
@@ -806,6 +821,9 @@ impl MarketDataTap {
                 self.gap_pending.store(true, Ordering::Relaxed);
                 self.stats.dropped_frames.fetch_add(1, Ordering::Relaxed);
             }
+        }
+        if let (Some(latency), Some(started)) = (&self.latency, started) {
+            latency.record(Hop::MarketDataTap, started.elapsed());
         }
     }
 
@@ -978,8 +996,17 @@ impl MarketDataHandle {
     /// The Aeron sink wins when `aeron_channel` is set; otherwise the JSONL
     /// debug sink or the null sink is used.
     pub async fn start(config: MarketDataConfig, node_id: u64) -> io::Result<Self> {
+        Self::start_with_latency(config, node_id, None).await
+    }
+
+    /// Like [`Self::start`], attaching per-hop latency histograms.
+    pub async fn start_with_latency(
+        config: MarketDataConfig,
+        node_id: u64,
+        latency: Option<Arc<LatencyMetrics>>,
+    ) -> io::Result<Self> {
         let sink = build_sink(&config, node_id).await?;
-        Self::start_with_sink(config, sink).await
+        Self::start_with_sink_and_latency(config, sink, latency).await
     }
 
     /// Starts the processor with a caller-provided sink.
@@ -988,11 +1015,21 @@ impl MarketDataHandle {
     /// whether messages go to JSONL, Aeron or a test sink.
     pub async fn start_with_sink(
         config: MarketDataConfig,
+        sink: Box<dyn MarketDataSink>,
+    ) -> io::Result<Self> {
+        Self::start_with_sink_and_latency(config, sink, None).await
+    }
+
+    /// Like [`Self::start_with_sink`], attaching per-hop latency histograms.
+    pub async fn start_with_sink_and_latency(
+        config: MarketDataConfig,
         mut sink: Box<dyn MarketDataSink>,
+        latency: Option<Arc<LatencyMetrics>>,
     ) -> io::Result<Self> {
         let snapshot_requests = sink.take_snapshot_requests();
         let leader_only = config.leader_only;
-        let (tap, channels) = MarketDataTap::channel(config.queue_capacity);
+        let (tap, channels) =
+            MarketDataTap::channel_with_latency(config.queue_capacity, latency.clone());
         channels.stats.set_sink(sink.name());
         // A leader-only node starts closed and waits for its first snapshot;
         // an all-replica feed starts open but still waits for the startup reset.
@@ -1016,6 +1053,7 @@ impl MarketDataHandle {
             pending.clone(),
             channels.dropped,
             channels.gap_pending,
+            latency,
         );
         let processor_wake = wake.clone();
         let join = tokio::spawn(async move {

@@ -23,6 +23,8 @@ use crate::app::MatchEngineApp;
 use crate::network::admission::AdmissionStatus;
 use crate::network::grpc::metrics::TransportMetricsSnapshot;
 use crate::network::read_policy::ReadPath;
+use matchengine_service::LatencySnapshot;
+use matchengine_service::LatencySummary;
 
 /// Serializable representation of linearizer data for follower reads.
 ///
@@ -40,11 +42,14 @@ pub struct LinearizerData {
 }
 
 /// Extended `/metrics` payload: Raft metrics plus OpenRaft's data/server
-/// counters and, in `profiling` builds, the runtime histogram summary.
+/// counters, process-local transport counters, per-hop latency summaries and,
+/// in `profiling` builds, the runtime histogram summary.
 ///
 /// The Raft fields stay flattened at the top level so existing consumers of
 /// `GET /metrics` keep deserializing `RaftMetrics` unchanged. `runtime_stats`
-/// is `null` unless the crate is built with `--features profiling`.
+/// is `null` unless the crate is built with `--features profiling`; `latency`
+/// carries cumulative hop summaries, while `GET /latency/status` returns the
+/// full fixed-bucket snapshot for interval diffs.
 #[derive(Debug, Serialize)]
 pub struct MetricsResponse {
     #[serde(flatten)]
@@ -52,7 +57,19 @@ pub struct MetricsResponse {
     pub data_metrics: RaftDataMetrics<MatchEngineTypeConfig>,
     pub server_metrics: RaftServerMetrics<MatchEngineTypeConfig>,
     pub transport_metrics: TransportMetricsSnapshot,
+    pub latency: LatencySummary,
     pub runtime_stats: Option<String>,
+}
+
+/// Reports the full per-hop latency bucket snapshot for interval diffs.
+///
+/// `GET /metrics` carries compact quantile summaries; this endpoint returns
+/// the cumulative fixed-bucket counts so a benchmark can subtract consecutive
+/// snapshots and recover per-window quantiles without resetting the process.
+#[get("/latency/status")]
+pub async fn latency_status(app: Data<MatchEngineApp>) -> actix_web::Result<impl Responder> {
+    let snapshot: LatencySnapshot = app.latency.snapshot();
+    Ok(Json(snapshot))
 }
 
 // --- Cluster management
@@ -190,6 +207,7 @@ pub async fn metrics(app: Data<MatchEngineApp>) -> actix_web::Result<impl Respon
         data_metrics,
         server_metrics,
         transport_metrics: app.transport.snapshot(),
+        latency: app.latency.summary(),
         runtime_stats,
     });
     Ok(Json(res))

@@ -169,6 +169,7 @@ pub(crate) use memory::MemoryKv;
 #[cfg(test)]
 mod memory {
     use std::collections::HashMap;
+    use std::sync::Arc;
     use std::sync::Mutex;
     use std::sync::atomic::AtomicU64;
     use std::sync::atomic::Ordering;
@@ -199,15 +200,27 @@ mod memory {
         inner: Mutex<MemoryInner>,
         max_age: Option<Duration>,
         next_revision: AtomicU64,
+        ops: Arc<AtomicU64>,
     }
 
     impl MemoryKv {
         pub(crate) fn shared(max_age: Option<Duration>) -> SharedKv {
-            SharedKv::Memory(std::sync::Arc::new(Self {
-                inner: Mutex::new(MemoryInner::default()),
-                max_age,
-                next_revision: AtomicU64::new(1),
-            }))
+            Self::shared_counted(max_age).0
+        }
+
+        /// Same as [`Self::shared`], returning a counter of KV entry/create/
+        /// update operations so tests can assert batching.
+        pub(crate) fn shared_counted(max_age: Option<Duration>) -> (SharedKv, Arc<AtomicU64>) {
+            let ops = Arc::new(AtomicU64::new(0));
+            (
+                SharedKv::Memory(Arc::new(Self {
+                    inner: Mutex::new(MemoryInner::default()),
+                    max_age,
+                    next_revision: AtomicU64::new(1),
+                    ops: ops.clone(),
+                })),
+                ops,
+            )
         }
 
         fn next_revision(&self) -> u64 {
@@ -230,6 +243,7 @@ mod memory {
         }
 
         pub(crate) fn entry(&self, key: &str) -> Result<Option<KvEntry>, KvError> {
+            self.ops.fetch_add(1, Ordering::Relaxed);
             let mut inner = self.inner.lock().unwrap_or_else(|p| p.into_inner());
             Self::purge_expired(&mut inner, key);
             Ok(inner.entries.get(key).map(|entry| KvEntry {
@@ -239,6 +253,7 @@ mod memory {
         }
 
         pub(crate) fn create(&self, key: &str, value: Bytes) -> Result<u64, KvError> {
+            self.ops.fetch_add(1, Ordering::Relaxed);
             let mut inner = self.inner.lock().unwrap_or_else(|p| p.into_inner());
             Self::purge_expired(&mut inner, key);
             if inner.entries.contains_key(key) {
@@ -262,6 +277,7 @@ mod memory {
             value: Bytes,
             revision: u64,
         ) -> Result<u64, KvError> {
+            self.ops.fetch_add(1, Ordering::Relaxed);
             let mut inner = self.inner.lock().unwrap_or_else(|p| p.into_inner());
             Self::purge_expired(&mut inner, key);
             let Some(entry) = inner.entries.get_mut(key) else {

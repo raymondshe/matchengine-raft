@@ -245,10 +245,13 @@ async fn main() -> anyhow::Result<()> {
                                     .collect();
                                 for target in set.targets() {
                                     if !desired.contains_key(&target) {
+                                        let drained = set.drain_target(target, 16).await;
                                         set.remove(target);
                                         pending.remove(&target);
                                         current.remove(&target);
-                                        println!("option ingestor: retired target {target}");
+                                        println!(
+                                            "option ingestor: retired target {target} (drained_pages={drained})"
+                                        );
                                     }
                                 }
                                 pending.retain(|target, _| desired.contains_key(target));
