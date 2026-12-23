@@ -8,9 +8,13 @@
 
 use std::ffi::CString;
 use std::io;
+use std::pin::Pin;
+use std::task::Context;
+use std::task::Poll;
 use std::time::Duration;
 use std::time::Instant;
 
+use futures_util::Stream;
 use rusteron_client::Aeron;
 use rusteron_client::AeronContext;
 use rusteron_client::AeronExclusivePublication;
@@ -46,6 +50,36 @@ pub struct AeronSource {
     pub requester: SnapshotRequester,
 }
 
+/// Receiver stream for decoded frames. Dropping it closes the bounded frame
+/// channel and waits for the blocking source worker to release its Aeron
+/// client (and embedded driver, when owned) before returning.
+struct AeronFrameStream {
+    inner: Option<ReceiverStream<Item>>,
+    done: Option<std::sync::mpsc::Receiver<()>>,
+}
+
+impl Stream for AeronFrameStream {
+    type Item = Item;
+
+    fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+        match self.inner.as_mut() {
+            Some(inner) => Pin::new(inner).poll_next(cx),
+            None => Poll::Ready(None),
+        }
+    }
+}
+
+impl Drop for AeronFrameStream {
+    fn drop(&mut self) {
+        // Drop the receiver first so the worker's next blocking_send/is_closed
+        // check sees the closed channel and exits its poll loop.
+        drop(self.inner.take());
+        if let Some(done) = self.done.take() {
+            let _ = done.recv_timeout(Duration::from_secs(6));
+        }
+    }
+}
+
 /// Connects to (or embeds) a media driver and subscribes to all feed streams.
 pub async fn aeron_source(aeron: &AeronSpec) -> io::Result<BoxedSource> {
     Ok(aeron_source_with_requester(aeron, 0).await?.frames)
@@ -64,6 +98,7 @@ pub async fn aeron_source_with_requester(
 
     let (tx, rx) = mpsc::channel::<Item>(8_192);
     let (ready_tx, ready_rx) = oneshot::channel();
+    let (done_tx, done_rx) = std::sync::mpsc::sync_channel::<()>(1);
     // rusteron handles are `!Send`, so the blocking source owns them inside a
     // `spawn_blocking` closure instead of a Tokio task.
     tokio::task::spawn_blocking(move || {
@@ -76,12 +111,16 @@ pub async fn aeron_source_with_requester(
             request_rx,
             ready_tx,
             symbol_id,
-        )
+        );
+        let _ = done_tx.send(());
     });
 
     match ready_rx.await {
         Ok(Ok(())) => Ok(AeronSource {
-            frames: Box::new(ReceiverStream::new(rx)),
+            frames: Box::new(AeronFrameStream {
+                inner: Some(ReceiverStream::new(rx)),
+                done: Some(done_rx),
+            }),
             requester,
         }),
         Ok(Err(error)) => Err(error),
@@ -191,6 +230,14 @@ fn setup(
 fn new_client(dir: Option<&str>) -> io::Result<Aeron> {
     let context =
         AeronContext::new().map_err(|error| io::Error::other(format!("Aeron context: {error}")))?;
+    // Aeron's C default error handler calls exit(EXIT_FAILURE). A driver
+    // shutdown/timeout is a recoverable transport fault here: surface it to the
+    // watchdog/resubscribe path instead of terminating the whole service.
+    context
+        .set_error_handler(Some(|error_code: i32, message: &str| {
+            tracing::error!(error_code, message, "Aeron client error");
+        }))
+        .map_err(|error| io::Error::other(format!("Aeron error handler: {error}")))?;
     if let Some(dir) = dir {
         let dir = CString::new(dir).map_err(|error| {
             io::Error::new(io::ErrorKind::InvalidInput, format!("Aeron dir: {error}"))

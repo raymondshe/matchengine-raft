@@ -525,13 +525,32 @@ underlying/selected contract streams, and the wallet/transfer components for USD
 
 ## 11. Accessibility
 
-- Use `role="grid"`/`row`/`gridcell` with `aria-selected`; the strike column has `aria-rowheader`.
-- Full keyboard path: tabs → filters → chain → ticket; arrows move rows; Enter selects; B/S switch
-  side; `Esc` closes the drawer/sheet.
-- Announce order state changes (`Pending`, `Filled`, `Rejected`) with `aria-live="polite"`.
-- Do not rely on red/green alone; include `+/-`, `LONG`/`SHORT`, `CALL`/`PUT`.
-- Minimum contrast 4.5:1 for text; focus rings visible on the dark theme.
-- The payoff chart has a text summary (`max profit`, `max loss`, `breakeven`) for screen readers.
+- **Options chain grid (#64m):** use `role="grid"`/`row`/implicit `gridcell` with `aria-selected`;
+  the strike column is the row header. Call/put bid and ask price cells are semantic buttons inside
+  a single roving tab stop. Arrow keys move between calls, puts and rows (skipping unavailable or
+  non-trading cells); Home/End reach row edges; Enter/Space selects the focused contract side and
+  price; B/S buy/sell the focused call or put; C/P select the call or put mark for that strike.
+  Rows and the table carry keyboard instructions via `aria-describedby`.
+- **Tablists:** workspace, options-bottom, orders/history, kline/contract intervals, expiry,
+  history and IV-surface tabs expose `role="tab"`, `aria-selected`, `aria-controls`, roving
+  `tabIndex` and labelled `role="tabpanel"` regions. Left/Right (or Home/End) change and focus the
+  selected tab; clicks still work as before.
+- **Charts and SVG summaries:** candlestick charts and payoff/IV SVGs are focusable (`tabIndex=0`)
+  with dynamic `role="img"` summaries. The main chart Data button opens an accessible OHLCV table
+  overlay with focus-in on open, Escape close and focus restoration to Data; the options chart has
+  a summary line and collapsible data table; payoff/IV labels carry the contract/strategy/range
+  summary.
+- **Focus and live announcements:** closed mobile spot/perp and options sheets are inert; opening
+  a sheet focuses its close control and closing restores focus to the Trade trigger. The
+  notification popover focuses its controls on open, closes on Escape/Close and restores focus to
+  the bell. Fill, partial-fill, cancel, reject and expiry notifications are mirrored into a polite
+  `aria-live` region regardless of the popover state.
+- **Visual cues and sizing:** do not rely on red/green alone; include explicit `ASK`/`BID`,
+  `Up`/`Down`/`Flat`, `+/-`, `LONG`/`SHORT`, `CALL`/`PUT` and Buy/Sell text. Visible text is at
+  least 11 px; mobile controls (including favorite strikes, order-book rows, popovers and modals)
+  are at least 44×44 px. Minimum contrast is 4.5:1 for text and focus rings stay visible on the
+  dark theme.
+- **Payoff chart:** keeps a text summary (`max profit`, `max loss`, `breakeven`) for screen readers.
 
 ---
 

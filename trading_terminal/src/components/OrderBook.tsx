@@ -165,29 +165,49 @@ export function OrderBook({
         ? "warn"
         : "neutral";
 
-  const levelRow = (row: Row, side: "bid" | "ask") => (
-    <tr
-      key={`${side}-${row.price}`}
-      className={`level ${side}`}
-      onClick={() => onPrice(row.price)}
-      title={`${side === "ask" ? "Sell" : "Buy"} ${baseAsset} at ${formatSymbolPrice(row.price, display)}`}
-    >
-      <td className="num">{formatSymbolPrice(row.price, display)}</td>
-      <td className="num">{formatSymbolQuantity(row.size, display)}</td>
-      <td
-        className="num cum"
-        style={
-          {
-            "--depth": `${maxCumulative > 0 ? Math.min(100, (Number(row.cumulative) / maxCumulative) * 100).toFixed(1) : "0"}%`,
-          } as React.CSSProperties
-        }
+  const levelRow = (row: Row, side: "bid" | "ask") => {
+    const sideLabel = side === "ask" ? "Ask" : "Bid";
+    const actionLabel = side === "ask" ? "Sell" : "Buy";
+    return (
+      <tr
+        key={`${side}-${row.price}`}
+        className={`level ${side}`}
+        onClick={() => onPrice(row.price)}
+        title={`${actionLabel} ${baseAsset} at ${formatSymbolPrice(row.price, display)}`}
+        aria-label={`${sideLabel} ${formatSymbolPrice(row.price, display)}, size ${formatSymbolQuantity(row.size, display)}, ${totalMode === "base" ? "total" : "notional"} ${totalMode === "base" ? formatSymbolQuantity(row.cumulative, display) : formatSymbolQuote(row.quoteCumulative, display)}. Click to fill the ${actionLabel.toLowerCase()} price.`}
       >
-        {totalMode === "base"
-          ? formatSymbolQuantity(row.cumulative, display)
-          : formatSymbolQuote(row.quoteCumulative, display)}
-      </td>
-    </tr>
-  );
+        <td className="num">
+          <button
+            type="button"
+            className="book-price-button"
+            onClick={(event) => {
+              event.stopPropagation();
+              onPrice(row.price);
+            }}
+            aria-label={`Fill ${actionLabel.toLowerCase()} price ${formatSymbolPrice(row.price, display)}`}
+          >
+            <span className="book-side-tag" aria-hidden="true">
+              {side === "ask" ? "ASK" : "BID"}
+            </span>
+            {formatSymbolPrice(row.price, display)}
+          </button>
+        </td>
+        <td className="num">{formatSymbolQuantity(row.size, display)}</td>
+        <td
+          className="num cum"
+          style={
+            {
+              "--depth": `${maxCumulative > 0 ? Math.min(100, (Number(row.cumulative) / maxCumulative) * 100).toFixed(1) : "0"}%`,
+            } as React.CSSProperties
+          }
+        >
+          {totalMode === "base"
+            ? formatSymbolQuantity(row.cumulative, display)
+            : formatSymbolQuote(row.quoteCumulative, display)}
+        </td>
+      </tr>
+    );
+  };
 
   const side = (rows: Row[], kind: "ask" | "bid") => (
     <div className={`book-side ${kind === "ask" ? "asks" : "bids"}`}>

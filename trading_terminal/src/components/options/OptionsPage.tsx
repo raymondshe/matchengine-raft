@@ -17,6 +17,7 @@ import { useLiveTab } from "../../hooks/useLiveTab";
 import { useMediaQuery } from "../../hooks/useMediaQuery";
 import { useUnderlyingSamples } from "../../hooks/useUnderlyingSamples";
 import { getAssets } from "../../lib/desk";
+import { moveTabFocus } from "../../lib/a11y";
 import { humanizeDeskError } from "../../lib/deskErrors";
 import {
   OPTIONS_GREEKS_PER_CONTRACT_KEY,
@@ -112,6 +113,12 @@ interface Props {
 }
 
 type Workspace = "chain" | "chart" | "strategy";
+
+const WORKSPACES: Array<{ id: Workspace; label: string }> = [
+  { id: "chain", label: "Chain" },
+  { id: "chart", label: "Chart & book" },
+  { id: "strategy", label: "Strategy & IV" },
+];
 
 function optionsOf(targets: DeskTarget[]): DeskTarget[] {
   return targets.filter((target) => target.product === "options");
@@ -391,8 +398,54 @@ export function OptionsPage({ targets, ready, catalogError = null, userId, debug
   );
   const [sheetOpen, setSheetOpen] = useState(false);
   const isMobile = useMediaQuery("(max-width: 767px)");
+  const sheetTriggerRef = useRef<HTMLButtonElement | null>(null);
+  const ticketRef = useRef<HTMLElement>(null);
+  const sheetWasOpen = useRef(false);
   const [marginSeed, setMarginSeed] = useState<{ nonce: number } | null>(null);
   const marginCounter = useRef(0);
+
+  // The mobile ticket is always mounted for its live data, but only the open
+  // sheet is focusable. Closing restores focus to the Trade trigger and
+  // Escape closes the sheet from anywhere inside it.
+  useEffect(() => {
+    const ticket = ticketRef.current;
+    if (!ticket) return;
+    if (!isMobile) {
+      ticket.removeAttribute("inert");
+      sheetWasOpen.current = false;
+      return;
+    }
+    if (sheetOpen) {
+      sheetWasOpen.current = true;
+      ticket.removeAttribute("inert");
+      const frame = requestAnimationFrame(() => {
+        const focusTarget =
+          ticket.querySelector<HTMLElement>(".options-sheet-close") ??
+          ticket.querySelector<HTMLElement>("button, input, select, textarea") ??
+          ticket;
+        focusTarget.focus({ preventScroll: true });
+      });
+      return () => cancelAnimationFrame(frame);
+    }
+    ticket.setAttribute("inert", "");
+    if (!sheetWasOpen.current) return;
+    sheetWasOpen.current = false;
+    const frame = requestAnimationFrame(() =>
+      sheetTriggerRef.current?.focus({ preventScroll: true }),
+    );
+    return () => cancelAnimationFrame(frame);
+  }, [isMobile, sheetOpen, ready, optionsTargets.length]);
+
+  const closeSheetOnEscape = useCallback((event: KeyboardEvent) => {
+    if (event.key !== "Escape") return;
+    event.preventDefault();
+    setSheetOpen(false);
+  }, []);
+  useEffect(() => {
+    if (!isMobile || !sheetOpen) return;
+    window.addEventListener("keydown", closeSheetOnEscape);
+    return () => window.removeEventListener("keydown", closeSheetOnEscape);
+  }, [isMobile, sheetOpen, closeSheetOnEscape]);
 
   const selectedScope =
     activeExpiry === "all"
@@ -1528,27 +1581,26 @@ export function OptionsPage({ targets, ready, catalogError = null, userId, debug
         <div className="options-left-column">
           <div className="options-workspace">
             <div className="options-workspace-tabs" role="tablist" aria-label="Options workspace">
-              <button
-                type="button"
-                className={workspace === "chain" ? "active" : ""}
-                onClick={() => setWorkspace("chain")}
-              >
-                Chain
-              </button>
-              <button
-                type="button"
-                className={workspace === "chart" ? "active" : ""}
-                onClick={() => setWorkspace("chart")}
-              >
-                Chart & book
-              </button>
-              <button
-                type="button"
-                className={workspace === "strategy" ? "active" : ""}
-                onClick={() => setWorkspace("strategy")}
-              >
-                Strategy & IV
-              </button>
+              {WORKSPACES.map((entry, index) => (
+                <button
+                  key={entry.id}
+                  id={`options-workspace-tab-${entry.id}`}
+                  type="button"
+                  role="tab"
+                  aria-selected={workspace === entry.id}
+                  aria-controls="options-workspace-panel"
+                  tabIndex={workspace === entry.id ? 0 : -1}
+                  className={workspace === entry.id ? "active" : ""}
+                  onClick={() => setWorkspace(entry.id)}
+                  onKeyDown={(event) =>
+                    moveTabFocus(event, index, WORKSPACES.length, (next) =>
+                      setWorkspace(WORKSPACES[next].id),
+                    )
+                  }
+                >
+                  {entry.label}
+                </button>
+              ))}
               <span className="muted small options-workspace-meta">
                 {workspace === "strategy"
                   ? "multi-leg payoff · live IV surface"
@@ -1573,7 +1625,12 @@ export function OptionsPage({ targets, ready, catalogError = null, userId, debug
                 Greeks: {greeksPerContract ? "×100 contract" : "per share"}
               </button>
             </div>
-            <div className="options-workspace-body">
+            <div
+              className="options-workspace-body"
+              id="options-workspace-panel"
+              role="tabpanel"
+              aria-labelledby={`options-workspace-tab-${workspace}`}
+            >
               {workspace === "chain" ? (
                 <OptionsChain
                   rows={displayRows}
@@ -1690,6 +1747,8 @@ export function OptionsPage({ targets, ready, catalogError = null, userId, debug
           greeksPerContract={greeksPerContract}
           waitingForMark={awaitingUnderlyingMark}
           sheetOpen={sheetOpen}
+          mobileSheet={isMobile}
+          ticketRef={ticketRef}
           now={now}
           onSheetClose={() => setSheetOpen(false)}
           underlyingPrice={underlyingPriceNum > 0 ? underlyingPriceNum : null}
@@ -1720,7 +1779,12 @@ export function OptionsPage({ targets, ready, catalogError = null, userId, debug
       </div>
       </div>
       {isMobile && sheetOpen ? (
-        <div className="options-sheet-backdrop" onClick={() => setSheetOpen(false)} />
+        <div
+          className="options-sheet-backdrop"
+          role="presentation"
+          aria-hidden="true"
+          onClick={() => setSheetOpen(false)}
+        />
       ) : null}
       {isMobile && !sheetOpen ? (
         <div className="options-mobile-bar">
@@ -1728,10 +1792,13 @@ export function OptionsPage({ targets, ready, catalogError = null, userId, debug
             {liveRow?.symbol ?? selectedContractSpec?.symbol ?? "Options"}
           </span>
           <button
+            ref={sheetTriggerRef}
             type="button"
             className="options-sheet-trigger"
             onClick={() => setSheetOpen(true)}
             aria-label="Open trade ticket"
+            aria-expanded={sheetOpen}
+            aria-controls="options-ticket-panel"
           >
             Trade
           </button>

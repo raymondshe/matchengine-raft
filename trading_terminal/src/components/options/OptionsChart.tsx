@@ -17,7 +17,8 @@ import {
   type Time,
   type UTCTimestamp,
 } from "lightweight-charts";
-import type { BarInterval } from "../../lib/bars";
+import type { BarInterval, Bar } from "../../lib/bars";
+import { directionWord, moveTabFocus } from "../../lib/a11y";
 import { chartPriceFormat, type ChartPriceFormat } from "../../lib/chartPrice";
 import {
   formatChartTick,
@@ -62,6 +63,7 @@ export function OptionsChart({
   const [interval, setInterval] = useState<BarInterval>("1s");
   const [chartVersion, setChartVersion] = useState(0);
   const [hasData, setHasData] = useState(false);
+  const [contractBars, setContractBars] = useState<Bar[]>([]);
   const aliveRef = useRef(false);
   const contractFormat = useMemo(() => chartPriceFormat(priceTick), [priceTick]);
   const priceFormatRef = useRef<ChartPriceFormat>(contractFormat);
@@ -128,6 +130,7 @@ export function OptionsChart({
       });
     }
     setHasData(false);
+    setContractBars([]);
     setChartVersion((value) => value + 1);
     return () => {
       aliveRef.current = false;
@@ -171,6 +174,7 @@ export function OptionsChart({
           close: bar.close,
         })),
       );
+      setContractBars(bars.slice(-20));
       setHasData(bars.length > 0);
       if (!bars.length) {
         painted = false;
@@ -216,35 +220,87 @@ export function OptionsChart({
 
   const sourceLabel =
     market.source === "ws" ? "WebSocket" : market.source === "rest" ? "REST" : "no feed";
+  const underlyingRecent = underlyingSamples.slice(-20);
+  const latestContract = contractBars[contractBars.length - 1] ?? null;
+  const latestUnderlying = underlyingRecent[underlyingRecent.length - 1] ?? null;
+  const previousUnderlying = underlyingRecent[underlyingRecent.length - 2] ?? null;
+  const contractDirection = latestContract
+    ? directionWord(latestContract.open, latestContract.close)
+    : null;
+  const underlyingDirection =
+    latestUnderlying && previousUnderlying
+      ? directionWord(previousUnderlying.value, latestUnderlying.value)
+      : null;
+  const contractFormatValue = (value: number) =>
+    Number.isFinite(value)
+      ? value.toFixed(Math.max(contractFormat.precision, 2))
+      : "—";
+  const contractHigh = contractBars.length
+    ? Math.max(...contractBars.map((bar) => bar.high))
+    : null;
+  const contractLow = contractBars.length
+    ? Math.min(...contractBars.map((bar) => bar.low))
+    : null;
+  const underlyingHigh = underlyingRecent.length
+    ? Math.max(...underlyingRecent.map((sample) => sample.value))
+    : null;
+  const underlyingLow = underlyingRecent.length
+    ? Math.min(...underlyingRecent.map((sample) => sample.value))
+    : null;
+  const chartSummary =
+    mode === "contract"
+      ? latestContract
+        ? `${symbol ?? "Contract"} ${interval} contract candlestick chart. Latest bar open ${contractFormatValue(latestContract.open)}, high ${contractFormatValue(latestContract.high)}, low ${contractFormatValue(latestContract.low)}, close ${contractFormatValue(latestContract.close)}, direction ${contractDirection}, range high ${contractFormatValue(contractHigh ?? 0)}, range low ${contractFormatValue(contractLow ?? 0)}. Use the chart data table for recent bars.`
+        : `${symbol ?? "Contract"} ${interval} contract candlestick chart waiting for contract trades. Use the chart data table for loaded bars.`
+      : latestUnderlying
+        ? `Underlying ${symbol ?? "contract"} ${indexAvailable ? "live index" : "index unavailable"} chart with ${underlyingRecent.length} recent samples. Latest ${underlyingLatestValue(latestUnderlying.value)}, direction ${underlyingDirection ?? "Flat"}, range high ${underlyingLatestValue(underlyingHigh ?? latestUnderlying.value)}, range low ${underlyingLatestValue(underlyingLow ?? latestUnderlying.value)}.`
+        : `Underlying ${symbol ?? "contract"} chart waiting for a fresh mark.`;
+  const chartPanelId = "options-chart-region";
 
   return (
     <div className="panel options-chart-panel">
       <div className="panel-head options-chart-head">
         <div className="options-view-tabs" role="tablist" aria-label="Chart mode">
-          <button
-            type="button"
-            className={mode === "contract" ? "active" : ""}
-            onClick={() => setMode("contract")}
-          >
-            Contract
-          </button>
-          <button
-            type="button"
-            className={mode === "underlying" ? "active" : ""}
-            onClick={() => setMode("underlying")}
-          >
-            Underlying
-          </button>
+          {(["contract", "underlying"] as const).map((value, index) => (
+            <button
+              key={value}
+              id={`options-chart-mode-${value}`}
+              type="button"
+              role="tab"
+              aria-selected={mode === value}
+              aria-controls={chartPanelId}
+              tabIndex={mode === value ? 0 : -1}
+              className={mode === value ? "active" : ""}
+              onClick={() => setMode(value)}
+              onKeyDown={(event) =>
+                moveTabFocus(event, index, 2, (next) =>
+                  setMode(next === 0 ? "contract" : "underlying"),
+                )
+              }
+            >
+              {value === "contract" ? "Contract" : "Underlying"}
+            </button>
+          ))}
         </div>
         <div className="options-chart-tools">
           {mode === "contract" ? (
             <div className="interval-toggle" role="tablist" aria-label="Contract interval">
-              {(["1s", "1m"] as const).map((value) => (
+              {(["1s", "1m"] as const).map((value, index) => (
                 <button
                   key={value}
+                  id={`options-chart-interval-${value}`}
                   type="button"
+                  role="tab"
+                  aria-selected={value === interval}
+                  aria-controls={chartPanelId}
+                  tabIndex={value === interval ? 0 : -1}
                   className={value === interval ? "active" : ""}
                   onClick={() => setInterval(value)}
+                  onKeyDown={(event) =>
+                    moveTabFocus(event, index, 2, (next) =>
+                      setInterval(next === 0 ? "1s" : "1m"),
+                    )
+                  }
                 >
                   {value}
                 </button>
@@ -265,8 +321,55 @@ export function OptionsChart({
             ? "Underlying index (live)"
             : "Underlying index unavailable"}
       </div>
-      <div className="chart-wrap options-chart-wrap">
-        <div ref={containerRef} className="chart-container" />
+      <div
+        className="options-chart-summary muted small"
+        id="options-chart-summary"
+      >
+        {mode === "contract" ? (
+          latestContract ? (
+            <>
+              Last {contractFormatValue(latestContract.close)} ·{" "}
+              <span data-direction={contractDirection?.toLowerCase()}>
+                {contractDirection}
+              </span>{" "}
+              · range {contractFormatValue(contractLow ?? latestContract.low)}–
+              {contractFormatValue(contractHigh ?? latestContract.high)}
+            </>
+          ) : (
+            "No contract bars yet."
+          )
+        ) : latestUnderlying ? (
+          <>
+            Last {underlyingLatestValue(latestUnderlying.value)} ·{" "}
+            <span data-direction={underlyingDirection?.toLowerCase()}>
+              {underlyingDirection ?? "Flat"}
+            </span>{" "}
+            · range {underlyingLatestValue(underlyingLow ?? latestUnderlying.value)}–
+            {underlyingLatestValue(underlyingHigh ?? latestUnderlying.value)}
+          </>
+        ) : (
+          "No underlying samples yet."
+        )}
+      </div>
+      <div
+        className="chart-wrap options-chart-wrap"
+        id={chartPanelId}
+        role="region"
+        aria-label="Options chart"
+      >
+        <div
+          ref={containerRef}
+          className="chart-container"
+          role="img"
+          tabIndex={0}
+          aria-label={chartSummary}
+          aria-describedby="options-chart-summary"
+          data-chart-direction={
+            mode === "contract"
+              ? contractDirection?.toLowerCase()
+              : underlyingDirection?.toLowerCase()
+          }
+        />
         {hasData ? null : (
           <div className="chart-empty">
             <span className="muted">
@@ -282,6 +385,64 @@ export function OptionsChart({
           </div>
         )}
       </div>
+      <details className="chart-data-details">
+        <summary>Chart data table</summary>
+        <div className="chart-data-scroll">
+          {mode === "contract" ? (
+            contractBars.length > 0 ? (
+              <table className="chart-data-table">
+                <thead>
+                  <tr>
+                    <th scope="col">Time</th>
+                    <th scope="col" className="num">Open</th>
+                    <th scope="col" className="num">High</th>
+                    <th scope="col" className="num">Low</th>
+                    <th scope="col" className="num">Close</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {[...contractBars].reverse().map((bar) => (
+                    <tr key={bar.time}>
+                      <td className="mono">{formatChartTime(toChartTime(bar.time, localChartShiftSeconds()) as Time)}</td>
+                      <td className="num mono">{contractFormatValue(bar.open)}</td>
+                      <td className="num mono">{contractFormatValue(bar.high)}</td>
+                      <td className="num mono">{contractFormatValue(bar.low)}</td>
+                      <td className="num mono">{contractFormatValue(bar.close)}</td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            ) : (
+              <div className="muted small chart-data-empty">No contract bars yet.</div>
+            )
+          ) : underlyingRecent.length > 0 ? (
+            <table className="chart-data-table">
+              <thead>
+                <tr>
+                  <th scope="col">Time</th>
+                  <th scope="col" className="num">Underlying</th>
+                </tr>
+              </thead>
+              <tbody>
+                {[...underlyingRecent].reverse().map((sample) => (
+                  <tr key={`${sample.time}:${sample.value}`}>
+                    <td className="mono">
+                      {formatChartTime(toChartTime(sample.time, localChartShiftSeconds()) as Time)}
+                    </td>
+                    <td className="num mono">{underlyingLatestValue(sample.value)}</td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          ) : (
+            <div className="muted small chart-data-empty">No underlying samples yet.</div>
+          )}
+        </div>
+      </details>
     </div>
   );
+}
+
+function underlyingLatestValue(value: number): string {
+  return Number.isFinite(value) ? value.toFixed(2) : "—";
 }

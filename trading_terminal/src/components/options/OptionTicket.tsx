@@ -104,6 +104,10 @@ interface Props {
   /** Initial ATM selection is waiting for the live underlying mark. */
   waitingForMark?: boolean;
   sheetOpen?: boolean;
+  /** True at the <=767px bottom-sheet breakpoint. */
+  mobileSheet?: boolean;
+  /** Ref shared with the page for inert/focus management. */
+  ticketRef?: React.RefObject<HTMLElement>;
   /** Clock used to resolve lifecycle cutoffs/expiry status. */
   now?: number;
   onSheetClose?: () => void;
@@ -139,6 +143,8 @@ export function OptionTicket({
   greeksPerContract = false,
   waitingForMark = false,
   sheetOpen,
+  mobileSheet = false,
+  ticketRef,
   now = Date.now(),
   onSheetClose,
   underlyingPrice,
@@ -819,7 +825,15 @@ export function OptionTicket({
 
   if (blockedNotice && !target) {
     return (
-      <aside className={`panel options-ticket ${sheetOpen ? "sheet-open" : ""}`}>
+      <aside
+        ref={ticketRef}
+        id="options-ticket-panel"
+        className={`panel options-ticket ${sheetOpen ? "sheet-open" : ""}`}
+        role={mobileSheet ? "dialog" : undefined}
+        aria-modal={mobileSheet && sheetOpen ? true : undefined}
+        aria-label="Options trade ticket"
+        tabIndex={-1}
+      >
         <div className="option-stale" role="alert" data-options-selection="unavailable">
           {blockedNotice}
         </div>
@@ -828,7 +842,15 @@ export function OptionTicket({
   }
   if (!target && !contract && !row) {
     return (
-      <aside className={`panel options-ticket ${sheetOpen ? "sheet-open" : ""}`}>
+      <aside
+        ref={ticketRef}
+        id="options-ticket-panel"
+        className={`panel options-ticket ${sheetOpen ? "sheet-open" : ""}`}
+        role={mobileSheet ? "dialog" : undefined}
+        aria-modal={mobileSheet && sheetOpen ? true : undefined}
+        aria-label="Options trade ticket"
+        tabIndex={-1}
+      >
         <div
           className="option-stale"
           role="status"
@@ -844,7 +866,13 @@ export function OptionTicket({
 
   return (
     <aside
+      ref={ticketRef}
+      id="options-ticket-panel"
       className={`panel options-ticket ${sheetOpen ? "sheet-open" : ""}`}
+      role={mobileSheet ? "dialog" : undefined}
+      aria-modal={mobileSheet && sheetOpen ? true : undefined}
+      aria-label="Options trade ticket"
+      tabIndex={-1}
       data-option-trading-status={tradingStatus ? tradingStatus.toUpperCase() : undefined}
       data-option-lifecycle={status}
     >

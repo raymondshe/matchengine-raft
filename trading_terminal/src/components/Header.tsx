@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { useMarketFeed } from "../hooks/useMarketFeed";
 import { useNotifications } from "../hooks/useNotifications";
 import {
@@ -45,6 +45,9 @@ export function Header({
     clear,
   } = useNotifications();
   const [notificationsOpen, setNotificationsOpen] = useState(false);
+  const notificationBellRef = useRef<HTMLButtonElement | null>(null);
+  const notificationPanelRef = useRef<HTMLElement | null>(null);
+  const notificationWasOpen = useRef(false);
   const notificationAccount = notificationAccountForView(view);
   const notificationScope: NotificationScope = {
     userId,
@@ -52,6 +55,36 @@ export function Header({
   };
   const notifications = notificationsFor(notificationScope);
   const unread = unreadFor(notificationScope);
+
+  // Opening the notification popover moves focus into its controls; closing
+  // (Escape, the Close button or the bell toggle) returns focus to the bell.
+  useEffect(() => {
+    if (notificationsOpen) {
+      notificationWasOpen.current = true;
+      const frame = requestAnimationFrame(() => {
+        const panel = notificationPanelRef.current;
+        const focusTarget =
+          panel?.querySelector<HTMLElement>("button") ?? panel;
+        focusTarget?.focus({ preventScroll: true });
+      });
+      return () => cancelAnimationFrame(frame);
+    }
+    if (notificationWasOpen.current) {
+      notificationWasOpen.current = false;
+      notificationBellRef.current?.focus({ preventScroll: true });
+    }
+  }, [notificationsOpen]);
+
+  useEffect(() => {
+    if (!notificationsOpen) return;
+    const onKey = (event: KeyboardEvent) => {
+      if (event.key !== "Escape") return;
+      event.preventDefault();
+      setNotificationsOpen(false);
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [notificationsOpen]);
 
   const info = symbols.find((entry) => entry.symbol === symbol);
   const targetById = new Map<string, DeskTarget>();
@@ -270,7 +303,9 @@ export function Header({
               {lastTrade ? formatSymbolPrice(lastTrade, display) : mid ? formatSymbolPrice(mid, display) : "—"}
             </span>
             <span className="price-caption muted">
-              {lastTrade ? `last trade · ${quoteOf(info)}` : "no trade yet"}
+              {lastTrade
+                ? `last ${lastSide === "BUY" ? "buy" : lastSide === "SELL" ? "sell" : "trade"} · ${quoteOf(info)}`
+                : "no trade yet"}
             </span>
             <span className="mobile-bbo mono" aria-label="Best bid and ask">
               <span className="buy">
@@ -366,6 +401,7 @@ export function Header({
           ?
         </button>
         <button
+          ref={notificationBellRef}
           type="button"
           className={`chip-button notification-bell ${unread > 0 ? "has-unread" : ""}`}
           onClick={() => {
@@ -373,6 +409,8 @@ export function Header({
             setNotificationsOpen((open) => !open);
           }}
           aria-expanded={notificationsOpen}
+          aria-haspopup="dialog"
+          aria-controls="notification-panel"
           aria-label={`Notifications for user ${userId} (${notificationAccountLabel(notificationAccount)})${unread > 0 ? `, ${unread} unread` : ""}`}
           title={`User ${userId} · ${notificationAccountLabel(notificationAccount)} notifications`}
         >
@@ -389,9 +427,12 @@ export function Header({
         </button>
         {notificationsOpen ? (
           <section
+            ref={notificationPanelRef}
+            id="notification-panel"
             className="notification-panel panel"
             role="dialog"
             aria-label={`${notificationAccountLabel(notificationAccount)} notifications for user ${userId}`}
+            tabIndex={-1}
             data-notification-user={userId}
             data-notification-account={notificationAccount}
           >
@@ -413,6 +454,14 @@ export function Header({
                   title={`Clear ${notificationAccountLabel(notificationAccount)} notifications for user ${userId}`}
                 >
                   Clear
+                </button>
+                <button
+                  type="button"
+                  className="ghost"
+                  onClick={() => setNotificationsOpen(false)}
+                  aria-label="Close notifications"
+                >
+                  Close
                 </button>
               </div>
             </div>

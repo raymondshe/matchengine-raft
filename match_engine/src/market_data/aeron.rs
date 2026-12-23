@@ -30,9 +30,22 @@ const PUBLISH_QUEUE: usize = 8_192;
 
 /// Publishes wire frames to Aeron streams through a blocking task.
 pub struct AeronSink {
-    tx: mpsc::SyncSender<(u16, Vec<u8>)>,
+    tx: Option<mpsc::SyncSender<(u16, Vec<u8>)>>,
     stream_base: u16,
     snapshot_requests: Option<tokio::sync::mpsc::UnboundedReceiver<SnapshotRequest>>,
+    done: Option<std::sync::mpsc::Receiver<()>>,
+}
+
+impl Drop for AeronSink {
+    fn drop(&mut self) {
+        // Close the publication queue before waiting so the blocking publisher
+        // leaves rx.recv_timeout and releases its Aeron client before a caller
+        // tears down an embedded driver.
+        drop(self.tx.take());
+        if let Some(done) = self.done.take() {
+            let _ = done.recv_timeout(Duration::from_secs(6));
+        }
+    }
 }
 
 impl AeronSink {
@@ -52,6 +65,7 @@ impl AeronSink {
         let (tx, rx) = mpsc::sync_channel(PUBLISH_QUEUE);
         let (request_tx, request_rx) = tokio::sync::mpsc::unbounded_channel();
         let (ready_tx, ready_rx) = tokio::sync::oneshot::channel();
+        let (done_tx, done_rx) = std::sync::mpsc::sync_channel::<()>(1);
         let request_stream = stream_base
             .checked_add(request::STREAM_OFFSET)
             .ok_or_else(|| io::Error::other("Aeron request stream id overflow"))?;
@@ -67,14 +81,16 @@ impl AeronSink {
                 rx,
                 request_tx,
                 ready_tx,
-            )
+            );
+            let _ = done_tx.send(());
         });
 
         match ready_rx.await {
             Ok(Ok(())) => Ok(Self {
-                tx,
+                tx: Some(tx),
                 stream_base,
                 snapshot_requests: Some(request_rx),
+                done: Some(done_rx),
             }),
             Ok(Err(error)) => Err(error),
             Err(_) => Err(io::Error::other(
@@ -107,7 +123,13 @@ impl MarketDataSink for AeronSink {
             .checked_add(offset)
             .ok_or_else(|| io::Error::other("Aeron stream id overflow"))?;
         let payload = wire::encode(message);
-        match self.tx.try_send((stream, payload)) {
+        let Some(tx) = self.tx.as_ref() else {
+            return Err(io::Error::new(
+                io::ErrorKind::BrokenPipe,
+                "Aeron publisher task stopped",
+            ));
+        };
+        match tx.try_send((stream, payload)) {
             Ok(()) => Ok(()),
             Err(mpsc::TrySendError::Full(_)) => Err(io::Error::new(
                 io::ErrorKind::WouldBlock,
@@ -156,6 +178,16 @@ fn publisher_thread(
             return;
         }
     };
+    // Never inherit Aeron's C default handler, which exits the process on a
+    // driver shutdown/timeout instead of surfacing the transport fault.
+    if let Err(error) = context.set_error_handler(Some(|error_code: i32, message: &str| {
+        tracing::error!(error_code, message, "Aeron client error");
+    })) {
+        let _ = ready.send(Err(io::Error::other(format!(
+            "Aeron error handler: {error}"
+        ))));
+        return;
+    }
     let effective_dir = driver
         .as_ref()
         .map(|driver| driver.dir().to_string())
@@ -306,6 +338,17 @@ mod tests {
     /// Embedded media drivers conflict when two tests start one at the same time.
     static AERON_TEST_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
+    fn test_context(dir: &str) -> AeronContext {
+        let context = AeronContext::new().expect("context");
+        context.set_dir(&cformat!("{dir}")).expect("dir");
+        context
+            .set_error_handler(Some(|code: i32, message: &str| {
+                eprintln!("Aeron test client error ({code}): {message}");
+            }))
+            .expect("error handler");
+        context
+    }
+
     #[tokio::test]
     async fn publishes_wire_frames_on_aeron() {
         let _guard = AERON_TEST_LOCK.lock().await;
@@ -318,8 +361,7 @@ mod tests {
         };
         let mut sink = AeronSink::start(&config).await.expect("sink");
 
-        let context = AeronContext::new().expect("context");
-        context.set_dir(&cformat!("{dir}")).expect("dir");
+        let context = test_context(&dir);
         let aeron = Aeron::new(&context).expect("client");
         aeron.start().expect("start");
         let subscription = aeron
@@ -391,8 +433,7 @@ mod tests {
         let mut sink = AeronSink::start(&config).await.expect("sink");
         let mut requests = sink.take_snapshot_requests().expect("request receiver");
 
-        let context = AeronContext::new().expect("context");
-        context.set_dir(&cformat!("{dir}")).expect("dir");
+        let context = test_context(&dir);
         let aeron = Aeron::new(&context).expect("client");
         aeron.start().expect("start");
         let request_stream = STREAM_TRADE + request::STREAM_OFFSET;

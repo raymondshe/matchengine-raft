@@ -141,6 +141,16 @@ fn snapshot(seq: u64, ts_ms: u64) -> MarketMessage {
     )
 }
 
+/// Startup snapshot used while polling `/ready`. It deliberately omits RESET:
+/// once the first seed is accepted, any duplicate seed published before the
+/// readiness poll observes it is ignored by the feed instead of broadcasting a
+/// late `resync` + `depthSnapshot` pair to clients that have just subscribed.
+fn seed_snapshot() -> MarketMessage {
+    let mut message = snapshot(0, 900);
+    message.flags = flags::SNAPSHOT;
+    message
+}
+
 fn bbo(seq: u64, ts_ms: u64) -> MarketMessage {
     message(
         STREAM_BBO,
@@ -766,7 +776,7 @@ async fn run_nats(clients: usize, cycles: usize) -> Observation {
     let publisher = async_nats::connect(&url)
         .await
         .expect("connect NATS publisher");
-    let seed = wire::encode(&snapshot(0, 900));
+    let seed = wire::encode(&seed_snapshot());
     let seed_subject = format!("{prefix}.{STREAM_DEPTH_SNAPSHOT}");
     let addr = running.addr.clone();
     let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
@@ -818,6 +828,18 @@ async fn run_nats(clients: usize, cycles: usize) -> Observation {
 }
 
 // --- Aeron transport ------------------------------------------------------
+
+#[cfg(feature = "aeron")]
+fn test_aeron_context(dir: &str) -> AeronContext {
+    let context = AeronContext::new().expect("Aeron context");
+    context.set_dir(&cformat!("{dir}")).expect("set Aeron dir");
+    context
+        .set_error_handler(Some(|code: i32, message: &str| {
+            eprintln!("Aeron test client error ({code}): {message}");
+        }))
+        .expect("Aeron error handler");
+    context
+}
 
 #[cfg(feature = "aeron")]
 fn aeron_publication(aeron: &Aeron, stream: u16) -> AeronPublication {
@@ -881,8 +903,7 @@ async fn run_aeron(clients: usize, cycles: usize) -> Observation {
     .await
     .expect("start Aeron service");
 
-    let context = AeronContext::new().expect("Aeron context");
-    context.set_dir(&cformat!("{dir}")).expect("set Aeron dir");
+    let context = test_aeron_context(&dir);
     let aeron = Aeron::new(&context).expect("Aeron client");
     aeron.start().expect("start Aeron client");
     let snapshot_publication = aeron_publication(&aeron, STREAM_DEPTH_SNAPSHOT);
@@ -899,7 +920,7 @@ async fn run_aeron(clients: usize, cycles: usize) -> Observation {
     }
 
     let addr = running.addr.clone();
-    let seed = wire::encode(&snapshot(0, 900));
+    let seed = wire::encode(&seed_snapshot());
     let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
     loop {
         offer_aeron(&snapshot_publication, &seed).await;
@@ -943,7 +964,6 @@ async fn run_aeron(clients: usize, cycles: usize) -> Observation {
     };
     let mut observation = finish_observation(running, clients, cycles, captures).await;
     observation.elapsed_ms = started.elapsed().as_millis();
-    drop(driver);
     observation
 }
 

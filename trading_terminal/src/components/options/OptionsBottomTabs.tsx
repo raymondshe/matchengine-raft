@@ -3,6 +3,7 @@
 // Orders with their replicated state until the dispatcher binds them.
 
 import { useMemo, useState } from "react";
+import { moveTabFocus } from "../../lib/a11y";
 import type {
   OptionChainRow,
   OptionOrderView,
@@ -80,6 +81,14 @@ interface Props {
 
 type Tab = "positions" | "open" | "history" | "exercise" | "transactions";
 
+const TABS: readonly Tab[] = [
+  "positions",
+  "open",
+  "history",
+  "exercise",
+  "transactions",
+];
+
 const TERMINAL_STATES = new Set([
   "Filled",
   "Cancelled",
@@ -148,6 +157,10 @@ export function OptionsBottomTabs({
     setTab(next);
     if (next === "history") void onHistory?.();
   };
+  const onTabKeyDown = (event: React.KeyboardEvent<HTMLButtonElement>, tab: Tab) =>
+    moveTabFocus(event, TABS.indexOf(tab), TABS.length, (next) =>
+      selectTab(TABS[next]),
+    );
   const visibleHistoryOrders = historyOrders ?? orders;
   const openOrders = useMemo(() => orders.filter(isOpen), [orders]);
   const activePositions = useMemo(
@@ -231,14 +244,14 @@ export function OptionsBottomTabs({
   return (
     <section className="panel options-bottom">
       <div className="panel-head options-bottom-head">
-        <div className="tabs" role="tablist">
-          <TabButton tab="positions" active={tab} onClick={selectTab}>
+        <div className="tabs" role="tablist" aria-label="Options positions and history">
+          <TabButton tab="positions" active={tab} onClick={selectTab} onKeyDown={onTabKeyDown}>
             Positions <span className="count">{activePositions.length}</span>
           </TabButton>
-          <TabButton tab="open" active={tab} onClick={selectTab}>
+          <TabButton tab="open" active={tab} onClick={selectTab} onKeyDown={onTabKeyDown}>
             Open orders <span className="count">{openOrders.length}</span>
           </TabButton>
-          <TabButton tab="history" active={tab} onClick={selectTab}>
+          <TabButton tab="history" active={tab} onClick={selectTab} onKeyDown={onTabKeyDown}>
             Order history{" "}
             <span
               className={`count ${historyStatus === "loading" ? "loading" : ""}`}
@@ -253,10 +266,10 @@ export function OptionsBottomTabs({
               {historyTabCount ?? visibleHistoryOrders.length}
             </span>
           </TabButton>
-          <TabButton tab="exercise" active={tab} onClick={selectTab}>
+          <TabButton tab="exercise" active={tab} onClick={selectTab} onKeyDown={onTabKeyDown}>
             Exercise history <span className="count">{settlements.length}</span>
           </TabButton>
-          <TabButton tab="transactions" active={tab} onClick={selectTab}>
+          <TabButton tab="transactions" active={tab} onClick={selectTab} onKeyDown={onTabKeyDown}>
             Transactions <span className="count">{transfers.length}</span>
           </TabButton>
         </div>
@@ -270,7 +283,12 @@ export function OptionsBottomTabs({
         </div>
       </div>
 
-      <div className="options-bottom-body">
+      <div
+        className="options-bottom-body"
+        id="options-bottom-panel"
+        role="tabpanel"
+        aria-labelledby={`options-tab-${tab}`}
+      >
         {tab === "positions" ? (
           <PositionsTable
             rows={activePositions}
@@ -346,18 +364,26 @@ function TabButton({
   tab,
   active,
   onClick,
+  onKeyDown,
   children,
 }: {
   tab: Tab;
   active: Tab;
   onClick: (tab: Tab) => void;
+  onKeyDown: (event: React.KeyboardEvent<HTMLButtonElement>, tab: Tab) => void;
   children: React.ReactNode;
 }) {
   return (
     <button
+      id={`options-tab-${tab}`}
       type="button"
+      role="tab"
+      aria-selected={active === tab}
+      aria-controls="options-bottom-panel"
+      tabIndex={active === tab ? 0 : -1}
       className={active === tab ? "active" : ""}
       onClick={() => onClick(tab)}
+      onKeyDown={(event) => onKeyDown(event, tab)}
     >
       {children}
     </button>
@@ -420,6 +446,14 @@ function PositionsTable({
               <tr
                 key={`${row.target.id}:${row.view.position.contract}`}
                 onClick={() => onSelect(row)}
+                onKeyDown={(event) => {
+                  if (event.target !== event.currentTarget) return;
+                  if (event.key === "Enter" || event.key === " ") {
+                    event.preventDefault();
+                    onSelect(row);
+                  }
+                }}
+                tabIndex={0}
                 className="clickable-row"
               >
                 <td className="mono option-contract-cell">

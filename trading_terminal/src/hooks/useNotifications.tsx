@@ -17,6 +17,7 @@ import {
   notificationFromOrderReport,
   notificationFromTransfer,
   notificationFromTransferResult,
+  notificationAnnouncement,
   notificationScopeKey,
   notificationsForScope,
   pushNotificationToStore,
@@ -100,6 +101,8 @@ export function NotificationProvider({ children }: { children: ReactNode }) {
   const [storeState, setStoreState] = useState<NotificationStore>({});
   const storeRef = useRef(storeState);
   const activeScopeRef = useRef<NotificationScope | null>(null);
+  const [liveAnnouncement, setLiveAnnouncement] = useState("");
+  const liveAnnouncementRef = useRef("");
   const [soundEnabled, setSoundEnabled] = useState<boolean>(() => {
     try {
       return window.localStorage.getItem(SOUND_KEY) === "1";
@@ -134,6 +137,17 @@ export function NotificationProvider({ children }: { children: ReactNode }) {
       );
       if (result.effect === "duplicate" || result.store === storeRef.current) return;
       storeNotificationState(result.store);
+      const announcement = notificationAnnouncement(draft);
+      if (announcement) {
+        // Toggle an invisible mark when identical text arrives twice so the
+        // live region mutates and screen readers repeat the announcement.
+        const next =
+          liveAnnouncementRef.current === announcement
+            ? `${announcement}\u200B`
+            : announcement;
+        liveAnnouncementRef.current = next;
+        setLiveAnnouncement(next);
+      }
       const active = activeScopeRef.current;
       if (
         (!active ||
@@ -245,6 +259,15 @@ export function NotificationProvider({ children }: { children: ReactNode }) {
   return (
     <NotificationContext.Provider value={value}>
       {children}
+      <div
+        className="sr-only"
+        role="status"
+        aria-live="polite"
+        aria-atomic="true"
+        data-terminal-live="notifications"
+      >
+        {liveAnnouncement}
+      </div>
     </NotificationContext.Provider>
   );
 }

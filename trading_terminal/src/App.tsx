@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { AssetsPanel } from "./components/AssetsPanel";
 import { Chart } from "./components/Chart";
 import { ContractStats } from "./components/ContractStats";
@@ -16,6 +16,7 @@ import { OptionsPage } from "./components/options/OptionsPage";
 import { useDesk } from "./hooks/useDesk";
 import { useMarketFeed } from "./hooks/useMarketFeed";
 import { useLiveTabControl } from "./hooks/useLiveTab";
+import { useMediaQuery } from "./hooks/useMediaQuery";
 import { useNotifications } from "./hooks/useNotifications";
 import { watchForNewBuild } from "./lib/build";
 import { humanizeDeskError } from "./lib/deskErrors";
@@ -100,6 +101,10 @@ export function App() {
   });
   const [helpOpen, setHelpOpen] = useState(false);
   const [tradeSheetOpen, setTradeSheetOpen] = useState(false);
+  const isMobile = useMediaQuery("(max-width: 767px)");
+  const tradeTriggerRef = useRef<HTMLButtonElement | null>(null);
+  const tradeSheetRef = useRef<HTMLElement | null>(null);
+  const tradeSheetWasOpen = useRef(false);
   // `useDesk` receives a fresh backends object from the state poll every
   // second. Key the target list by content so the options hooks (which reset
   // on a target-list identity change) do not tear down their intervals.
@@ -199,6 +204,34 @@ export function App() {
   useEffect(() => {
     setTradeSheetOpen(false);
   }, [view, feed.symbol, userId, live]);
+
+  // Keep the closed mobile ticket out of the tab order, focus into the sheet
+  // when it opens and return focus to the Trade trigger when it closes.
+  useEffect(() => {
+    const sheet = tradeSheetRef.current;
+    if (!isMobile) {
+      sheet?.removeAttribute("inert");
+      tradeSheetWasOpen.current = false;
+      return;
+    }
+    if (tradeSheetOpen) {
+      tradeSheetWasOpen.current = true;
+      sheet?.removeAttribute("inert");
+      const frame = requestAnimationFrame(() => {
+        const focusTarget =
+          sheet?.querySelector<HTMLElement>(".trade-sheet-close") ?? sheet;
+        focusTarget?.focus({ preventScroll: true });
+      });
+      return () => cancelAnimationFrame(frame);
+    }
+    sheet?.setAttribute("inert", "");
+    if (!tradeSheetWasOpen.current) return;
+    tradeSheetWasOpen.current = false;
+    const frame = requestAnimationFrame(() =>
+      tradeTriggerRef.current?.focus({ preventScroll: true }),
+    );
+    return () => cancelAnimationFrame(frame);
+  }, [isMobile, tradeSheetOpen, live, tradingView]);
 
   // Global hotkeys: `?` opens the shortcut sheet, Alt+1..5 switches views and
   // Alt+B/S selects the buy/sell side on the active ticket.
@@ -373,9 +406,13 @@ export function App() {
               <OrdersPanel desk={desk} userId={userId} debug={debug} />
             </section>
             <section
+              ref={tradeSheetRef}
               className={`col ticket-column ${tradeSheetOpen ? "sheet-open" : ""}`}
               id="trade-ticket-sheet"
               aria-label="Trade ticket"
+              role={isMobile ? "dialog" : undefined}
+              aria-modal={isMobile && tradeSheetOpen ? true : undefined}
+              tabIndex={-1}
             >
               <button
                 type="button"
@@ -420,6 +457,7 @@ export function App() {
                 : feed.symbol ?? ""}
             </span>
             <button
+              ref={tradeTriggerRef}
               type="button"
               className="trade-mobile-trigger"
               onClick={() => setTradeSheetOpen(true)}

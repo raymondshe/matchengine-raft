@@ -96,7 +96,8 @@ export function PayoffChart({
       <svg
         viewBox="0 0 276 116"
         role="img"
-        aria-label={`Expiry payoff: max profit ${maxProfit}, max loss ${maxLoss}, breakeven ${usd(summary.breakeven)}`}
+        tabIndex={0}
+        aria-label={`Expiry payoff for ${side} ${right}, strike ${usd(strike, 2)}, premium ${usd(premium, 2)}: max profit ${maxProfit}, max loss ${maxLoss}, breakeven ${usd(summary.breakeven)}`}
       >
         <line x1="8" y1={geometry.zero} x2="268" y2={geometry.zero} className="payoff-zero" />
         <line

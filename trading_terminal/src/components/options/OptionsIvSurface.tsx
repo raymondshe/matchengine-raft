@@ -6,6 +6,7 @@
 // or pricer request is made while the options page is open.
 
 import { useMemo, useState } from "react";
+import { moveTabFocus } from "../../lib/a11y";
 import type { OptionChainRow } from "../../lib/options";
 import {
   buildIvSurface,
@@ -68,12 +69,22 @@ function SurfaceHeader({
         </span>
       </div>
       <div className="options-view-tabs" role="tablist" aria-label="IV surface right">
-        {(["call", "put", "both"] as const).map((value) => (
+        {(["call", "put", "both"] as const).map((value, index) => (
           <button
             key={value}
+            id={`iv-surface-tab-${value}`}
             type="button"
+            role="tab"
+            aria-selected={right === value}
+            aria-controls="iv-surface-chart"
+            tabIndex={right === value ? 0 : -1}
             className={right === value ? "active" : ""}
             onClick={() => onRight(value)}
+            onKeyDown={(event) =>
+              moveTabFocus(event, index, 3, (next) =>
+                onRight((["call", "put", "both"] as const)[next]),
+              )
+            }
           >
             {rightLabel(value)}
           </button>
@@ -123,7 +134,9 @@ function IvSmile({
       <svg
         viewBox={`0 0 ${WIDTH} ${HEIGHT}`}
         role="img"
-        aria-label={`Implied volatility smile for ${model.series.length} series, ${model.strikes.length} strikes`}
+        tabIndex={0}
+        aria-label={`Implied volatility smile for ${model.series.length} series across ${model.strikes.length} strikes, IV ${percent(model.minIv, 2)} to ${percent(model.maxIv, 2)}`}
+        aria-describedby="iv-surface-summary"
       >
         {geometry.grid.map((line) => (
           <g key={line.y}>
@@ -275,7 +288,9 @@ function IvWireframe({
       <svg
         viewBox={`0 0 ${WIDTH} ${HEIGHT}`}
         role="img"
-        aria-label={`Implied volatility surface across ${model.expiries.length} expiries and ${model.strikes.length} strikes`}
+        tabIndex={0}
+        aria-label={`Implied volatility surface across ${model.expiries.length} expiries and ${model.strikes.length} strikes, IV ${percent(model.minIv, 2)} to ${percent(model.maxIv, 2)}`}
+        aria-describedby="iv-surface-summary"
       >
         {model.expiries.map((expiry) => (
           <g key={expiry}>
@@ -362,17 +377,23 @@ export function OptionsIvSurface({ rows, expiry, underlyingPrice }: Props) {
   return (
     <section className="panel options-iv-panel">
       <SurfaceHeader right={right} onRight={setRight} model={model} />
-      {model.series.length === 0 ? (
-        <div className="iv-surface-empty">
-          No positive mark IV for this expiry yet. The surface fills as the pricer
-          publishes marks.
-        </div>
-      ) : model.expiries.length === 1 ? (
-        <IvSmile model={model} underlying={underlyingPrice} />
-      ) : (
-        <IvWireframe model={model} underlying={underlyingPrice} />
-      )}
-      <div className="iv-surface-foot muted small">
+      <div
+        id="iv-surface-chart"
+        role="tabpanel"
+        aria-label={`${rightLabel(right)} IV surface`}
+      >
+        {model.series.length === 0 ? (
+          <div className="iv-surface-empty">
+            No positive mark IV for this expiry yet. The surface fills as the pricer
+            publishes marks.
+          </div>
+        ) : model.expiries.length === 1 ? (
+          <IvSmile model={model} underlying={underlyingPrice} />
+        ) : (
+          <IvWireframe model={model} underlying={underlyingPrice} />
+        )}
+      </div>
+      <div className="iv-surface-foot muted small" id="iv-surface-summary">
         <span>
           {model.series.reduce((sum, entry) => sum + entry.points.length, 0)} mark points
         </span>

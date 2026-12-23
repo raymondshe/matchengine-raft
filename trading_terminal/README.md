@@ -96,6 +96,23 @@ favorites-only chain filter; the wallet adds a persisted hide-zero-balances togg
 for transfer IDs. Chart drawings/alerts, multi-layout/named workspaces, localization and the
 remaining `#60s` backlog stay open.
 
+**Keyboard and accessibility semantics (#64m).** Both call/put bid and ask price cells in the
+options chain are semantic buttons in a roving `role="grid"` tab stop: arrow keys move between
+calls, puts and rows (skipping unavailable/non-trading cells), Home/End reach the row edges,
+Enter/Space selects that exact contract side and price, B/S buy or sell the focused call/put
+contract, and C/P select the call or put mark for that strike. Workspace, options-bottom, orders,
+chart interval, expiry, history and IV tablists expose `role="tab"`/`aria-selected`/`aria-controls`
+with one roving tab stop, arrow-key switching and labelled tabpanels. Charts and SVGs are focusable
+with detailed keyboard/screen-reader summaries; the main chart's Data overlay moves focus into the
+table and restores it on close, and the options chart adds a collapsible data table. The mobile
+spot/perp and options sheets are inert while closed, focus their close control on open, and restore
+focus to their Trade trigger on close; the notification popover moves focus inside, closes on
+Escape/Close and returns focus to the bell. Fill, partial-fill, cancel, reject and expiry outcomes
+are announced in a polite live region even when the popover is closed. Visible text is at least
+11 px and mobile interactive targets are at least 44×44 px (including favorite strikes, order-book
+levels, modals and sheet controls); order-book rows show explicit ASK/BID tags and chart legends
+show Up/Down/Flat alongside color so buy/sell state never relies on red/green alone.
+
 ![Spot trading terminal with order book, trade tape and live candles](../docs/spot/trading-terminal-spot.png)
 
 The screenshot is the live OrbStack lab at
@@ -227,10 +244,12 @@ keeps a compact last/Bid/Ask/Spread line; spot and perp tickets move into a
 bottom sheet opened from an in-flow **Trade** bar, with an untruncated
 horizontally scrollable order table and a 44 px close button; options switch to
 a five-column compact chain (Call Bid/Ask | centered Strike | Put Bid/Ask) with
-46 px rows and an in-flow Trade bar above a bottom sheet (never overlapping the
+48 px rows and an in-flow Trade bar above a bottom sheet (never overlapping the
 Exercise history/Transactions tabs); the options bottom tabs wrap into two
 rows instead of a 550 px horizontal rail. Viewport/no-overlap assertions cover
-1440×900 and 390×844 layouts.
+1440×900 and 390×844 layouts. #64m then raised every visible text style to at
+least 11 px and phone targets to 44×44 px, including the favorite strike star
+and order-book levels.
 
 **Session, multi-tab and build updates (#64j).** User id, last page view,
 selected spot/perp market, chart interval, order-book precision/Total mode,

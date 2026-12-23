@@ -3,6 +3,7 @@
 // remains in the ticket.
 
 import { useMemo } from "react";
+import { moveTabFocus } from "../../lib/a11y";
 import { formatLocalDateTime } from "../../lib/time";
 import { countdown, expiryLabel, expiryTabLabel, ivLabel, usd } from "../../lib/optionFormat";
 import type { OptionLifecycleStatus } from "../../lib/historicalOptions";
@@ -186,15 +187,23 @@ export function OptionsHeader({
       <div className="options-expiry-row">
         <div className="options-expiry-tabs" role="tablist" aria-label="Expiry">
           <button
+            id="options-expiry-tab-all"
             type="button"
             role="tab"
             aria-selected={expiry === "all"}
+            aria-controls="options-chain-panel"
+            tabIndex={expiry === "all" ? 0 : -1}
             className={expiry === "all" ? "active" : ""}
             onClick={() => onExpiry("all")}
+            onKeyDown={(event) =>
+              moveTabFocus(event, 0, expiries.length + 1, (next) =>
+                onExpiry(next === 0 ? "all" : expiries[next - 1]),
+              )
+            }
           >
             All
           </button>
-          {expiries.map((ts) => {
+          {expiries.map((ts, index) => {
             const meta = expiryStatuses?.get(ts);
             const nonTrading = meta !== undefined && !meta.trading;
             const title = nonTrading && meta?.label
@@ -203,9 +212,12 @@ export function OptionsHeader({
             return (
               <button
                 key={ts}
+                id={`options-expiry-tab-${ts}`}
                 type="button"
                 role="tab"
                 aria-selected={expiry === ts}
+                aria-controls="options-chain-panel"
+                tabIndex={expiry === ts ? 0 : -1}
                 aria-label={
                   nonTrading && meta?.label
                     ? `${expiryTabLabel(ts)} ${meta.label}`
@@ -215,6 +227,11 @@ export function OptionsHeader({
                 data-expiry-status={meta?.status}
                 data-expiry-trading={meta ? String(meta.trading) : undefined}
                 onClick={() => onExpiry(ts)}
+                onKeyDown={(event) =>
+                  moveTabFocus(event, index + 1, expiries.length + 1, (next) =>
+                    onExpiry(next === 0 ? "all" : expiries[next - 1]),
+                  )
+                }
                 title={title}
               >
                 {expiryTabLabel(ts)}

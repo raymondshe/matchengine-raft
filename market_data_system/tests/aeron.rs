@@ -53,6 +53,19 @@ type Ws =
 /// Embedded media drivers conflict when two tests start one at the same time.
 static AERON_TEST_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
+/// Test clients must not inherit Aeron's default C error handler, which calls
+/// `exit(EXIT_FAILURE)` if a media driver stops while teardown is racing.
+fn test_context(dir: &str) -> AeronContext {
+    let context = AeronContext::new().expect("context");
+    context.set_dir(&cformat!("{dir}")).expect("set dir");
+    context
+        .set_error_handler(Some(|code: i32, message: &str| {
+            eprintln!("Aeron test client error ({code}): {message}");
+        }))
+        .expect("error handler");
+    context
+}
+
 fn fixed(value: &str) -> Fixed {
     value.parse().unwrap()
 }
@@ -303,8 +316,7 @@ async fn aeron_channel_feeds_the_service() {
     let running = start(config, vec![(spec, source)]).await.expect("service");
 
     // Publisher client on the same driver.
-    let context = AeronContext::new().expect("context");
-    context.set_dir(&cformat!("{dir}")).expect("set dir");
+    let context = test_context(&dir);
     let aeron = Aeron::new(&context).expect("client");
     aeron.start().expect("start");
     let snapshot_publication = publication(&aeron, STREAM_DEPTH_SNAPSHOT);
@@ -366,7 +378,6 @@ async fn aeron_channel_feeds_the_service() {
     );
 
     running.shutdown().await;
-    drop(driver);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -385,8 +396,7 @@ async fn fragmented_aeron_snapshot_is_reassembled_before_decode() {
     let spec = config.symbols[0].clone();
     let running = start(config, vec![(spec, source)]).await.expect("service");
 
-    let context = AeronContext::new().expect("context");
-    context.set_dir(&cformat!("{dir}")).expect("set dir");
+    let context = test_context(&dir);
     let aeron = Aeron::new(&context).expect("client");
     aeron.start().expect("start");
     let snapshot_publication = publication(&aeron, STREAM_DEPTH_SNAPSHOT);
@@ -412,7 +422,6 @@ async fn fragmented_aeron_snapshot_is_reassembled_before_decode() {
     assert_eq!(0, metrics["source_losses"]);
 
     running.shutdown().await;
-    drop(driver);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -439,8 +448,7 @@ async fn malformed_aeron_frame_marks_stale_until_a_fresh_snapshot() {
     .await
     .expect("service");
 
-    let context = AeronContext::new().expect("context");
-    context.set_dir(&cformat!("{dir}")).expect("set dir");
+    let context = test_context(&dir);
     let aeron = Aeron::new(&context).expect("client");
     aeron.start().expect("start");
     let snapshot_publication = publication(&aeron, STREAM_DEPTH_SNAPSHOT);
@@ -513,7 +521,6 @@ async fn malformed_aeron_frame_marks_stale_until_a_fresh_snapshot() {
     assert_eq!(1, metrics["decode_errors"]);
     assert_eq!(1, metrics["source_recoveries"]);
     running.shutdown().await;
-    drop(driver);
 }
 
 async fn next_text(ws: &mut Ws) -> String {
@@ -575,8 +582,7 @@ async fn two_single_node_subscribers_receive_identical_frames_under_load() {
         .await
         .expect("service B");
 
-    let context = AeronContext::new().expect("context");
-    context.set_dir(&cformat!("{dir}")).expect("set dir");
+    let context = test_context(&dir);
     let aeron = Aeron::new(&context).expect("client");
     aeron.start().expect("start");
     let snapshot_publication = publication(&aeron, STREAM_DEPTH_SNAPSHOT);
@@ -655,7 +661,28 @@ async fn two_single_node_subscribers_receive_identical_frames_under_load() {
 
     running_a.shutdown().await;
     running_b.shutdown().await;
-    drop(driver);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn dropping_the_aeron_source_joins_the_worker_before_driver_teardown() {
+    let _guard = AERON_TEST_LOCK.lock().await;
+    let driver = EmbeddedDriver::launch().expect("embedded driver");
+    let dir = driver.dir().to_string();
+    let spec = AeronSpec {
+        channel: "aeron:ipc".to_string(),
+        stream_base: 2001,
+        dir: Some(dir),
+        embedded: false,
+    };
+    let source = aeron_source_with_requester(&spec, 7)
+        .await
+        .expect("Aeron source");
+    let requester = source.requester;
+    let frames = source.frames;
+    drop(frames);
+    // The stream drop joins the blocking worker, so its request queue is
+    // already closed and no client survives into the driver teardown below.
+    assert!(!requester.request(50));
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -675,8 +702,7 @@ async fn snapshot_requests_publish_on_stream_2010() {
     // Keep the frame receiver alive so the blocking source loop stays up.
     let _frames = source.frames;
 
-    let context = AeronContext::new().expect("context");
-    context.set_dir(&cformat!("{dir}")).expect("set dir");
+    let context = test_context(&dir);
     let aeron = Aeron::new(&context).expect("client");
     aeron.start().expect("start");
     let request_stream = 2001 + request::STREAM_OFFSET;

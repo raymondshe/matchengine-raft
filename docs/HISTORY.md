@@ -2,6 +2,79 @@
 
 Completed work record moved out of [`TODO.md`](../TODO.md). Newest first; `git log -- TODO.md` preserves the full inline record from earlier revisions.
 
+- **2026-12-23 — transport fan-out startup seed determinism (CI).**
+  - **Root cause:** `tests/transport_fanout.rs` republished a `RESET` depth snapshot
+    while polling `/ready`. An extra reset already in flight could be processed
+    after some clients finished `SUBSCRIBE`, so only those clients received an
+    extra `resync` + `depthSnapshot` pair before the load capture and diverged
+    in the parity assertion.
+  - **Fix:** startup seed snapshots are now `SNAPSHOT`-only for both NATS and
+    Aeron runs; the feed ignores duplicate non-reset snapshots once it has seen
+    one, while the per-cycle load snapshots still use `RESET`. No wire/output
+    format changes were needed; Binance-compatible frame shapes are unchanged.
+  - **Checks:** `transport_fanout` passes with and without
+    `aeron,aeron-precompiled` (including 20 repeated NATS runs), plus fmt,
+    clippy, docs/pins and `git diff --check`.
+
+- **2026-12-23 — Aeron client shutdown handling and teardown race fix.**
+  - **Root cause:** rusteron's Aeron C client installs a default error handler that
+    calls `exit(EXIT_FAILURE)` when the driver reports `MediaDriver has been
+    shutdown`. The market-data source and engine sink never replaced that handler,
+    and dropping an Aeron source/test driver could race a still-live client worker,
+    intermittently terminating the `market_data_system` Aeron integration binary
+    with exit status 1 (observed on GitHub CI).
+  - **Fix:** both the market-data source client and the engine Aeron sink now install
+    non-exiting handlers that log through `tracing` instead of exiting the process.
+    `AeronFrameStream` and `AeronSink` close their channels and wait (bounded) for
+    the blocking worker to release its Aeron client before dropping an embedded
+    driver. Integration tests install non-exiting client handlers, let driver locals
+    drop after clients, and add a regression test proving source teardown joins the
+    worker before driver shutdown.
+  - **Checks:** `market_data_system` fmt, clippy (with and without
+    `aeron,aeron-precompiled`), full `cargo test --locked` (including 45 WS tests),
+    `--test aeron` (6 passed) and `--test transport_fanout` (Aeron parity passed);
+    `match_engine` fmt, clippy (`market-data-aeron,aeron-precompiled`) and
+    `market_data::aeron` tests (2 passed); docs/pins and `git diff --check` pass.
+
+- **2026-12-23 — #64m terminal keyboard/accessibility semantics (complete, P3).**
+  - **Options chain grid:** call/put bid and ask price cells are now focusable `<button>`s inside
+    the chain's `role="grid"` with a single roving tab stop. Arrow keys move between calls, puts,
+    rows and edge cells while skipping unavailable/non-trading cells; Enter/Space selects that
+    exact contract side/price; B/S buy or sell the focused call/put contract; C/P select the call
+    or put mark for the row; the table exposes keyboard instructions via `aria-describedby`.
+  - **Tablists:** workspace, options-bottom, orders/history, expiry, kline/contract interval,
+    history and IV-surface tablists now expose `role="tab"`, `aria-selected`, `aria-controls`,
+    roving `tabIndex` and labelled `tabpanel` targets with arrow/Home/End activation and focus
+    transfer. Shared pure helpers live in `lib/a11y.ts` (`nextTabIndex`, `moveTabFocus`,
+    `chainNextCell`, `chainShortcutAction`, `directionWord`).
+  - **Charts and SVGs:** main and options charts are focusable `role="img"` regions with dynamic
+    keyboard summaries; the main chart Data overlay names `aria-controls`, focuses its table on
+    open and restores focus to Data on Escape/close; the options chart adds a summary line and
+    collapsible data table; payoff, strategy payoff and IV-surface SVGs are focusable with
+    contract/strategy/range summaries. Legends include Up/Down/Flat words and order-book rows
+    include ASK/BID tags plus a keyboard-fill price button.
+  - **Focus and announcements:** closed mobile spot/perp and options tickets are inert; opening
+    a sheet focuses its close control and closing restores focus to the Trade trigger (Escape
+    closes the options sheet). The notification popover focuses its controls, closes via Escape
+    or Close and restores focus to the bell; the hotkey sheet focuses its close control and
+    restores previous focus. `NotificationProvider` mirrors fill, partial-fill, cancel, reject and
+    expiry notifications into a polite `aria-live` region even when the popover is closed.
+  - **Sizing:** every visible text style is at least 11 px, mobile interactive targets are at
+    least 44×44 px (including favorite-strike stars, order-book levels, selects, modals and sheet
+    controls), and compact option-chain rows are 48 px. `options-bottom` clickable rows support
+    Enter/Space.
+  - **Tests/docs/live:** added `tests/a11y.test.ts` (five tests covering roving tabs,
+    tablist focus resolution, chain grid navigation, shortcuts, direction words and live
+    announcements); `npm run check`, `npm test` and `npm run build` pass. Updated `trading_terminal/README.md`,
+    `docs/options/OPTIONS_TRADING_UI.md` §11 and `TODO.md` (active queue now 0 P0 / 6 P1 / 8 P2 /
+    16 P3; #64m removed). Built `matchengine-trading-terminal:0.0.41-a11y3` and rolled
+    `quick-terminal` through the manager upgrade API to digest
+    `matchengine-trading-terminal@sha256:24a92a49...` (`Ready`, 1/1). Headless-Chrome CDP checks
+    against the live lab passed: chain arrow/put/call movement and selection, tablist semantics
+    and keyboard activation, notification and chart-data focus restore, mobile spot and options
+    sheet inert/focus restore, zero visible text below 11 px and zero mobile targets below
+    44×44 px, zero console errors. Changes remain in the working tree; no commit or push.
+
 - **2026-12-23 — graceful options expiry retirement, label-driven orphan sweep and quickstart cleanup (complete).**
   - **Label-driven retirement:** the operator discovers generated option dates from
     `matching.io/options-chain`/`matching.io/options-chain-date` labels on `OptionExpiry`,

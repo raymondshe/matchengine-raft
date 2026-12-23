@@ -31,6 +31,7 @@ import {
   type UTCTimestamp,
 } from "lightweight-charts";
 import { useMarketFeed } from "../hooks/useMarketFeed";
+import { directionWord, moveTabFocus } from "../lib/a11y";
 import type { Bar } from "../lib/bars";
 import { chartPriceFormat, type ChartPriceFormat } from "../lib/chartPrice";
 import { formatAmountCompact } from "../lib/format";
@@ -80,6 +81,7 @@ interface OverlaySeries {
 }
 
 const DATA_ROWS = 50;
+const CHART_INTERVALS = ["1s", "1m", "5m", "15m", "30m", "1h", "4h", "1d"] as const;
 
 function sameBar(left: Bar, right: Bar): boolean {
   return (
@@ -110,6 +112,7 @@ function BarDataOverlay({
   return (
     <div
       className="chart-data-overlay"
+      id="chart-data-overlay"
       role="region"
       aria-label="Recent chart bars"
       data-chart-data="open"
@@ -194,6 +197,7 @@ export function Chart({ priceTick = null, priceDecimals = null }: Props = {}) {
   );
   const [fullscreen, setFullscreen] = useState(false);
   const [dataOpen, setDataOpen] = useState(false);
+  const dataButtonRef = useRef<HTMLButtonElement | null>(null);
   const [lastBar, setLastBar] = useState<Bar | null>(null);
   const [hoverBar, setHoverBar] = useState<Bar | null>(null);
   const [dataBars, setDataBars] = useState<Bar[]>([]);
@@ -215,18 +219,36 @@ export function Chart({ priceTick = null, priceDecimals = null }: Props = {}) {
     writeStoredChartIndicators(indicators);
   }, [indicators]);
 
-  // Escape exits the in-place fullscreen chart without closing dialogs it does
-  // not own (the global hotkey sheet handles its own Escape).
+  const closeData = useCallback(() => {
+    setDataOpen(false);
+    requestAnimationFrame(() => dataButtonRef.current?.focus({ preventScroll: true }));
+  }, []);
+
+  // Focus the data overlay when it opens so keyboard/screen-reader users land
+  // inside the table and never lose their place when it closes.
+  useEffect(() => {
+    if (!dataOpen) return;
+    const frame = requestAnimationFrame(() => {
+      document
+        .querySelector<HTMLElement>("#chart-data-overlay button")
+        ?.focus({ preventScroll: true });
+    });
+    return () => cancelAnimationFrame(frame);
+  }, [dataOpen]);
+
+  // Escape exits the in-place fullscreen chart or data overlay without
+  // closing dialogs it does not own (the global hotkey sheet handles its own
+  // Escape).
   useEffect(() => {
     if (!fullscreen && !dataOpen) return;
     const onKey = (event: KeyboardEvent) => {
       if (event.key !== "Escape") return;
-      if (dataOpen) setDataOpen(false);
+      if (dataOpen) closeData();
       else setFullscreen(false);
     };
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
-  }, [fullscreen, dataOpen]);
+  }, [fullscreen, dataOpen, closeData]);
 
   // The data overlay subscribes to the same bars only while open, so a hidden
   // close table does not trigger React state updates at flush frequency.
@@ -560,6 +582,9 @@ export function Chart({ priceTick = null, priceDecimals = null }: Props = {}) {
       ? "buy"
       : "sell"
     : "";
+  const legendDirection = legendBar
+    ? directionWord(legendBar.open, legendBar.close)
+    : null;
   const precision = priceFormat.precision;
   const formatPrice = (value: number) =>
     Number.isFinite(value) ? value.toFixed(precision) : "—";
@@ -569,6 +594,22 @@ export function Chart({ priceTick = null, priceDecimals = null }: Props = {}) {
       : 0
     : 0;
   const trendText = Number.isFinite(trend) ? `${trend >= 0 ? "+" : ""}${trend.toFixed(2)}%` : "—";
+  const summaryBars = barsNowRef.current;
+  let summaryHigh = 0;
+  let summaryLow = 0;
+  for (const bar of summaryBars) {
+    if (summaryHigh === 0 || bar.high > summaryHigh) summaryHigh = bar.high;
+    if (summaryLow === 0 || bar.low < summaryLow) summaryLow = bar.low;
+  }
+  const activeOverlays = [
+    indicators.includes("ma") ? `MA ${MA_PERIODS.short}/${MA_PERIODS.long}` : null,
+    indicators.includes("ema") ? `EMA ${EMA_PERIODS.short}/${EMA_PERIODS.long}` : null,
+    indicators.includes("boll") ? `BOLL ${BOLL_PERIOD}·${BOLL_MULTIPLIER}σ` : null,
+    indicators.includes("vwap") ? "VWAP" : null,
+  ].filter((value): value is string => value !== null);
+  const chartSummary = legendBar
+    ? `${feedSymbol?.base_asset ?? "Market"}/${feedSymbol?.quote_asset ?? ""} ${interval} candlestick chart. Latest bar ${formatLocalDateTime(legendBar.time * 1_000)}: open ${formatPrice(legendBar.open)}, high ${formatPrice(legendBar.high)}, low ${formatPrice(legendBar.low)}, close ${formatPrice(legendBar.close)}, direction ${legendDirection}, change ${trendText}, volume ${formatLegendVolume(legendBar.volume)}. Range high ${formatPrice(summaryHigh)}, range low ${formatPrice(summaryLow)}.${activeOverlays.length ? ` Active overlays: ${activeOverlays.join(", ")}.` : ""} Use the Data button for the recent OHLCV table.`
+    : `${feedSymbol?.base_asset ?? "Market"}/${feedSymbol?.quote_asset ?? ""} ${interval} candlestick chart waiting for candles. Use the Data button for the recent OHLCV table.`;
 
   return (
     <div
@@ -608,11 +649,17 @@ export function Chart({ priceTick = null, priceDecimals = null }: Props = {}) {
           </div>
           <IntervalToggle />
           <button
+            ref={dataButtonRef}
             type="button"
             className={`chart-tool-button ${dataOpen ? "active" : ""}`}
             aria-pressed={dataOpen}
+            aria-controls="chart-data-overlay"
+            aria-expanded={dataOpen}
             title="Show recent chart bars as a table"
-            onClick={() => setDataOpen((open) => !open)}
+            onClick={() => {
+              if (dataOpen) closeData();
+              else setDataOpen(true);
+            }}
           >
             Data
           </button>
@@ -628,12 +675,14 @@ export function Chart({ priceTick = null, priceDecimals = null }: Props = {}) {
           </button>
         </div>
       </div>
-      <div className="chart-wrap">
+      <div className="chart-wrap" id="chart-region" role="region" aria-label="Candlestick chart">
         <div
           ref={containerRef}
           className="chart-container"
           role="img"
-          aria-label={`${feedSymbol?.base_asset ?? "Market"}/${feedSymbol?.quote_asset ?? ""} ${interval} candlestick chart with optional MA, EMA, BOLL and VWAP overlays and mark/index lines. Use the Data button for a recent OHLCV table.`}
+          tabIndex={0}
+          aria-label={chartSummary}
+          data-chart-direction={legendDirection?.toLowerCase()}
         />
         {legendBar ? (
           <div className="chart-legend" aria-hidden="true">
@@ -644,7 +693,9 @@ export function Chart({ priceTick = null, priceDecimals = null }: Props = {}) {
             <span>H <strong>{formatPrice(legendBar.high)}</strong></span>
             <span>L <strong>{formatPrice(legendBar.low)}</strong></span>
             <span>C <strong className={legendTone}>{formatPrice(legendBar.close)}</strong></span>
-            <span className={legendTone}>{trendText}</span>
+            <span className={legendTone}>
+              {legendDirection} {trendText}
+            </span>
             <span>V <strong>{formatLegendVolume(legendBar.volume)}</strong></span>
             {indicators.includes("ma") ? (
               <span className="chart-legend-indicator ma">
@@ -684,7 +735,7 @@ export function Chart({ priceTick = null, priceDecimals = null }: Props = {}) {
         <BarDataOverlay
           bars={dataBars}
           open={dataOpen}
-          onClose={() => setDataOpen(false)}
+          onClose={closeData}
         />
       </div>
     </div>
@@ -695,12 +746,22 @@ function IntervalToggle() {
   const { interval, setInterval_ } = useMarketFeed();
   return (
     <div className="interval-toggle" role="tablist" aria-label="Kline interval">
-      {(["1s", "1m", "5m", "15m", "30m", "1h", "4h", "1d"] as const).map((option) => (
+      {CHART_INTERVALS.map((option, index) => (
         <button
           key={option}
+          id={`chart-interval-tab-${option}`}
           type="button"
+          role="tab"
+          aria-selected={option === interval}
+          aria-controls="chart-region"
+          tabIndex={option === interval ? 0 : -1}
           className={option === interval ? "active" : ""}
           onClick={() => setInterval_(option)}
+          onKeyDown={(event) =>
+            moveTabFocus(event, index, CHART_INTERVALS.length, (next) =>
+              setInterval_(CHART_INTERVALS[next]),
+            )
+          }
         >
           {option === "1h" ? "1H" : option === "4h" ? "4H" : option === "1d" ? "1D" : option}
         </button>

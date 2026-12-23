@@ -93,7 +93,13 @@ export function StrategyPayoffChart({ legs, underlying, multiplier = 100 }: Prop
       <svg
         viewBox={`0 0 ${WIDTH} ${HEIGHT}`}
         role="img"
-        aria-label={`Expiry payoff for ${legs.length} option leg${legs.length === 1 ? "" : "s"}`}
+        tabIndex={0}
+        aria-label={`Expiry payoff for ${legs.length} option leg${legs.length === 1 ? "" : "s"}: ${legs
+          .map(
+            (leg) =>
+              `${leg.side} ${leg.quantity} ${leg.right} ${usd(leg.strike, 2)} at ${usd(leg.premium, 2)}`,
+          )
+          .join("; ")}. Underlying range ${usd(geometry.low, 0)} to ${usd(geometry.high, 0)}.`}
       >
         <line x1={PAD_X} y1={geometry.zero} x2={WIDTH - PAD_X} y2={geometry.zero} className="payoff-zero" />
         {geometry.strikes.map((strike) => (

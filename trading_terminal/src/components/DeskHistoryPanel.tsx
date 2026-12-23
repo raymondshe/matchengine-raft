@@ -7,6 +7,7 @@
 // rows stay mounted while a refresh is in flight.
 
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { moveTabFocus } from "../lib/a11y";
 import {
   downloadCsv,
   fetchDeskOrders,
@@ -258,24 +259,36 @@ export function DeskHistoryPanel({
   };
 
   return (
-    <div className="desk-history">
+    <div className="desk-history" id="desk-history-panel">
       <div className="history-toolbar">
         <div className="tabs small-tabs" role="tablist" aria-label="My history">
           <button
+            id="history-tab-trades"
             type="button"
             role="tab"
             aria-selected={tab === "trades"}
+            aria-controls="desk-history-panel"
+            tabIndex={tab === "trades" ? 0 : -1}
             className={tab === "trades" ? "active" : ""}
             onClick={() => setTab("trades")}
+            onKeyDown={(event) =>
+              moveTabFocus(event, 0, 2, (next) => setTab(next === 0 ? "trades" : "orders"))
+            }
           >
             My trades
           </button>
           <button
+            id="history-tab-orders"
             type="button"
             role="tab"
             aria-selected={tab === "orders"}
+            aria-controls="desk-history-panel"
+            tabIndex={tab === "orders" ? 0 : -1}
             className={tab === "orders" ? "active" : ""}
             onClick={() => setTab("orders")}
+            onKeyDown={(event) =>
+              moveTabFocus(event, 1, 2, (next) => setTab(next === 0 ? "trades" : "orders"))
+            }
           >
             My orders
           </button>

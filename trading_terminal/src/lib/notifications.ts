@@ -481,6 +481,24 @@ export function shouldBeepNotification(
   return true;
 }
 
+/**
+ * Screen-reader live-region copy for actionable order outcomes. Fills and
+ * cancels (plus terminal rejects/expiries) must be announced even when the
+ * notification popover is closed; other lifecycle updates stay in the list.
+ */
+export function notificationAnnouncement(draft: NotificationDraft): string | null {
+  if (
+    draft.kind !== "fill" &&
+    draft.kind !== "partial_fill" &&
+    draft.kind !== "canceled" &&
+    draft.kind !== "rejected" &&
+    draft.kind !== "expired"
+  ) {
+    return null;
+  }
+  return `${draft.title}: ${draft.message}`;
+}
+
 export function unreadCount(items: TerminalNotification[]): number {
   return items.reduce((count, item) => count + (item.read ? 0 : 1), 0);
 }

@@ -5,6 +5,7 @@
 // sequence, and crossing amendments are refused.
 
 import { useEffect, useMemo, useRef, useState } from "react";
+import { moveTabFocus } from "../lib/a11y";
 import { newClientId } from "../lib/desk";
 import { humanizeDeskError } from "../lib/deskErrors";
 import { isMultipleOfStep } from "../lib/decimal";
@@ -175,42 +176,65 @@ export function OrdersPanel({
     }
   }, [conditionals, ocoPairs, symbol, desk.cancelConditional]);
 
+  const tabs: Array<{ id: Tab; label: string; count?: number }> = [
+    {
+      id: "orders",
+      label: "Open orders",
+      count: (state?.orders.total ?? orders.length) + desk.pendingOrders.length,
+    },
+    { id: "stops", label: "Parked stops", count: stops.length },
+    ...(desk.isPerp
+      ? [
+          { id: "positions" as Tab, label: "Positions", count: positions.length },
+          {
+            id: "conditional" as Tab,
+            label: "Conditional",
+            count: conditionals.filter((entry) => entry.state !== "cancelled").length,
+          },
+        ]
+      : []),
+    { id: "history", label: "History" },
+  ];
+
   return (
     <div className="panel orders-panel" ref={panelRef}>
       <div className="panel-head">
-        <div className="tabs" role="tablist">
-          <button type="button" className={tab === "orders" ? "active" : ""} onClick={() => setTab("orders")}>
-            Open orders{" "}
-            <span className="count">
-              {(state?.orders.total ?? orders.length) + desk.pendingOrders.length}
-            </span>
-          </button>
-          <button type="button" className={tab === "stops" ? "active" : ""} onClick={() => setTab("stops")}>
-            Parked stops <span className="count">{stops.length}</span>
-          </button>
-          {desk.isPerp ? (
-            <button type="button" className={tab === "positions" ? "active" : ""} onClick={() => setTab("positions")}>
-              Positions <span className="count">{positions.length}</span>
-            </button>
-          ) : null}
-          {desk.isPerp ? (
+        <div className="tabs" role="tablist" aria-label="Orders and positions">
+          {tabs.map((entry, index) => (
             <button
+              key={entry.id}
+              id={`orders-tab-${entry.id}`}
               type="button"
-              className={tab === "conditional" ? "active" : ""}
-              onClick={() => setTab("conditional")}
+              role="tab"
+              aria-selected={tab === entry.id}
+              aria-controls="orders-tab-panel"
+              tabIndex={tab === entry.id ? 0 : -1}
+              className={tab === entry.id ? "active" : ""}
+              onClick={() => setTab(entry.id)}
+              onKeyDown={(event) =>
+                moveTabFocus(event, index, tabs.length, (next) =>
+                  setTab(tabs[next].id),
+                )
+              }
             >
-              Conditional{" "}
-              <span className="count">
-                {conditionals.filter((entry) => entry.state !== "cancelled").length}
-              </span>
+              {entry.label}
+              {entry.count !== undefined ? (
+                <>
+                  {" "}
+                  <span className="count">{entry.count}</span>
+                </>
+              ) : null}
             </button>
-          ) : null}
-          <button type="button" className={tab === "history" ? "active" : ""} onClick={() => setTab("history")}>
-            History
-          </button>
+          ))}
         </div>
       </div>
 
+      <div
+        className="orders-tab-panel"
+        id="orders-tab-panel"
+        role="tabpanel"
+        aria-labelledby={`orders-tab-${tab}`}
+      >
       {tab === "orders" ? (
         <OrdersTable
           entries={orders}
@@ -315,6 +339,7 @@ export function OrdersPanel({
           debug={debug}
         />
       ) : null}
+      </div>
 
       {amendEntry ? (
         <AmendForm
