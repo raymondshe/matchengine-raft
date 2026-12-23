@@ -36,6 +36,35 @@ function entry(sequence: number, price = "100", volume = "1"): DeskOrderEntry {
   };
 }
 
+function perpEconomics(
+  leverage = 1,
+  reduceOnly = false,
+): NonNullable<DeskOrderEntry["economics"]> {
+  return {
+    product: "perpetual",
+    freeze: {
+      amount: reduceOnly ? "0" : "100",
+      asset: "USDT",
+      role: "maker",
+      basis: "perpetual_margin_plus_fee",
+      fee_rate: "0",
+      reference_price: "100",
+    },
+    maker: null,
+    taker: null,
+    fee_funding: "deduct_from_margin",
+    perpetual: {
+      leverage,
+      position: "long",
+      notional: reduceOnly ? "0" : "100",
+      initial_margin: reduceOnly ? "0" : "100",
+      fee: { amount: "0", asset: "USDT" },
+      buffer: "0",
+    },
+    delivery: null,
+  };
+}
+
 function state(orders: DeskOrderEntry[]): DeskState {
   return {
     node: {
@@ -164,6 +193,29 @@ test("reprice amend replaces the old sequence and a new rest upserts", () => {
   assert.equal(rested.orders.items[0].order.volume, "3");
 });
 
+test("private patches preserve snapshot fee metadata for client-side estimates", () => {
+  const initial = state([entry(10, "100", "2")]);
+  initial.orders.items[0].order.maker_fee_rate = "0.001";
+  initial.orders.items[0].order.taker_fee_rate = "0.002";
+  initial.orders.items[0].order.volume_unit = "base";
+  const amended = patchDeskStateOrder(
+    initial,
+    report({
+      i: 11,
+      prev: 10,
+      p: "101",
+      q: "2.5",
+      remaining: "2.5",
+      x: "AMENDMENT",
+      X: "NEW",
+      l: "0",
+    }),
+  );
+  assert.equal(amended.orders.items[0].order.maker_fee_rate, "0.001");
+  assert.equal(amended.orders.items[0].order.taker_fee_rate, "0.002");
+  assert.equal(amended.orders.items[0].order.volume_unit, "base");
+});
+
 test("a fully filled IOC that never rested does not add an order row", () => {
   const initial = state([]);
   const filled = patchDeskStateOrder(
@@ -183,6 +235,162 @@ test("a rejected amend or cancel report keeps the resting order", () => {
   assert.equal(rejected, initial);
   assert.equal(rejected.orders.items.length, 1);
   assert.equal(rejected.orders.items[0].order.sequence, 10);
+});
+
+test("perp private amendments and new rows re-price freeze from sibling metadata", () => {
+  const initial = state([]);
+  initial.product = "perpetual";
+  initial.symbol.config = {
+    symbol_id: 2,
+    base_asset: { code: "BTC", class: "crypto", decimals: 8 },
+    quote_asset: { code: "USDT", class: "stablecoin", decimals: 6 },
+    price_decimals: 2,
+    price_tick: "0.01",
+    base_lot: "0.0001",
+    fee_asset_policy: "quote",
+  };
+  const first = entry(10, "100", "1");
+  first.order.maker_fee_rate = "0.001";
+  first.order.taker_fee_rate = "0.002";
+  first.order.volume_unit = "base";
+  first.economics = perpEconomics(2, false);
+  initial.orders = { items: [first], total: 1 };
+
+  const amended = patchDeskStateOrder(
+    initial,
+    report({
+      i: 11,
+      prev: 10,
+      p: "110",
+      q: "2",
+      remaining: "2",
+      x: "AMENDMENT",
+      X: "NEW",
+      l: "0",
+    }),
+  );
+  const amendedEntry = amended.orders.items[0];
+  assert.equal(amendedEntry.order.sequence, 11);
+  assert.equal(amendedEntry.economics?.product, "perpetual");
+  assert.equal(amendedEntry.economics?.freeze.asset, "USDT");
+  assert.equal(amendedEntry.economics?.freeze.amount, "110.22");
+  assert.equal(amendedEntry.economics?.freeze.role, "maker");
+  assert.equal(amendedEntry.economics?.perpetual?.leverage, 2);
+  assert.equal(amendedEntry.economics?.perpetual?.notional, "220");
+  assert.equal(amendedEntry.economics?.perpetual?.initial_margin, "110");
+
+  // A brand-new sequence inherits the sibling's leverage/fee metadata and
+  // uses the private frame's reduce-only flag instead of waiting for `/state`.
+  const reduceOnly = patchDeskStateOrder(
+    amended,
+    report({
+      i: 12,
+      p: "120",
+      q: "1",
+      remaining: "1",
+      x: "NEW",
+      X: "NEW",
+      l: "0",
+      R: true,
+    }),
+  );
+  const reduceEntry = reduceOnly.orders.items[0];
+  assert.equal(reduceEntry.order.sequence, 12);
+  assert.equal(reduceEntry.order.maker_fee_rate, "0.001");
+  assert.equal(reduceEntry.order.taker_fee_rate, "0.002");
+  assert.equal(reduceEntry.order.volume_unit, "base");
+  assert.equal(reduceEntry.economics?.freeze.amount, "0.12");
+  assert.equal(reduceEntry.economics?.perpetual?.initial_margin, "0");
+  assert.equal(reduceEntry.economics?.perpetual?.leverage, 2);
+});
+
+test("delivery private patches re-price inverse margin and fee from sibling metadata", () => {
+  const initial = state([]);
+  initial.product = "delivery";
+  initial.symbol.config = {
+    symbol_id: 101,
+    base_asset: { code: "BTC", class: "crypto", decimals: 8 },
+    quote_asset: { code: "USD", class: "fiat", decimals: 2 },
+    price_decimals: 1,
+    price_tick: "0.1",
+    base_lot: "1",
+    fee_asset_policy: "quote",
+  };
+  const first = entry(20, "50000", "1");
+  first.order.side = "Sell";
+  first.order.maker_fee_rate = "0";
+  first.order.taker_fee_rate = "0";
+  first.order.volume_unit = "base";
+  first.economics = {
+    product: "delivery",
+    freeze: {
+      amount: "0.000401",
+      asset: "BTC",
+      role: "maker",
+      basis: "delivery_margin_plus_fee",
+      fee_rate: "0.0005",
+      reference_price: "50000",
+    },
+    maker: null,
+    taker: null,
+    fee_funding: "deduct_from_base_margin",
+    perpetual: null,
+    delivery: {
+      leverage: 5,
+      position: "short",
+      multiplier: "100",
+      notional_base: "0.002",
+      initial_margin: "0.0004",
+      fee: { asset: "BTC", amount: "0.000001" },
+      buffer: "0",
+    },
+  };
+  initial.orders = { items: [first], total: 1 };
+
+  const amended = patchDeskStateOrder(
+    initial,
+    report({
+      i: 21,
+      prev: 20,
+      S: "SELL",
+      p: "40000",
+      q: "2",
+      remaining: "2",
+      x: "AMENDMENT",
+      X: "NEW",
+      l: "0",
+    }),
+  );
+  const amendedEntry = amended.orders.items[0];
+  assert.equal(amendedEntry.economics?.product, "delivery");
+  assert.equal(amendedEntry.economics?.freeze.asset, "BTC");
+  assert.equal(amendedEntry.economics?.freeze.basis, "delivery_margin_plus_fee");
+  assert.equal(amendedEntry.economics?.freeze.fee_rate, "0.0005");
+  assert.equal(amendedEntry.economics?.delivery?.multiplier, "100");
+  assert.equal(amendedEntry.economics?.delivery?.notional_base, "0.005");
+  assert.equal(amendedEntry.economics?.delivery?.initial_margin, "0.001");
+  assert.equal(amendedEntry.economics?.delivery?.fee.amount, "0.0000025");
+  assert.equal(amendedEntry.economics?.freeze.amount, "0.0010025");
+
+  const reduceOnly = patchDeskStateOrder(
+    amended,
+    report({
+      i: 22,
+      S: "BUY",
+      p: "40000",
+      q: "1",
+      remaining: "1",
+      x: "NEW",
+      X: "NEW",
+      l: "0",
+      R: true,
+    }),
+  );
+  const reduceEntry = reduceOnly.orders.items[0];
+  assert.equal(reduceEntry.economics?.delivery?.initial_margin, "0");
+  assert.equal(reduceEntry.economics?.delivery?.notional_base, "0.0025");
+  assert.equal(reduceEntry.economics?.delivery?.fee.amount, "0.00000125");
+  assert.equal(reduceEntry.economics?.freeze.amount, "0.00000125");
 });
 
 test("exact decimal subtraction preserves 18-scale quantities", () => {

@@ -2053,6 +2053,12 @@ impl OptionState {
             OptionCommand::SetContractStatus { contract, status } => {
                 self.set_contract_status(*contract, *status)
             }
+            OptionCommand::AdminCloseContract {
+                contract,
+                settlement_price,
+                now_ms,
+                reason,
+            } => self.admin_close_contract(*contract, *settlement_price, *now_ms, reason, seq),
             OptionCommand::FundInsurance {
                 transfer_id,
                 pool,
@@ -4832,6 +4838,180 @@ impl OptionState {
                     .get(order_id)
                     .is_some_and(|order| order.contract == contract)
             })
+        })
+    }
+
+    /// Administrative chain close. Unlike normal expiry this may run before
+    /// `expiry_ts`; it atomically expires every working order (releasing its
+    /// hold), settles every open position at the supplied price or the fresh
+    /// replicated underlying price, releases short margin and marks the
+    /// contract `Delisted`. It is idempotent once terminal.
+    fn admin_close_contract(
+        &mut self,
+        contract: ContractId,
+        requested_price: Fixed,
+        now_ms: u64,
+        reason: &str,
+        seq: u64,
+    ) -> Result<OptionOutcome, OptionErrorCode> {
+        if now_ms == 0 || reason.len() > MAX_REASON_TEXT {
+            return Err(OptionErrorCode::InvalidOrder);
+        }
+        let mut spec = self
+            .contracts
+            .get(&contract)
+            .ok_or(OptionErrorCode::UnknownContract)?
+            .clone();
+        let existing = self.settlements.get(&contract).cloned();
+        let open_positions = self
+            .contract_positions
+            .range((contract, 0)..=(contract, UserId::MAX))
+            .any(|(_, user)| {
+                self.positions
+                    .get(&(*user, contract))
+                    .is_some_and(OptionPosition::is_open)
+            });
+        if spec.status == ContractStatus::Delisted
+            && !self.has_open_orders(contract)
+            && !open_positions
+        {
+            let (price, ts) = existing
+                .as_ref()
+                .map_or((requested_price, now_ms), |settlement| {
+                    (settlement.settlement_price, settlement.settlement_ts)
+                });
+            if price <= Fixed::ZERO {
+                return Err(OptionErrorCode::InvalidSettlementPrice);
+            }
+            return Ok(OptionOutcome::AdminClosed {
+                contract,
+                orders_expired: 0,
+                positions_settled: 0,
+                settlement_price: price,
+                settlement_ts: ts,
+                status: ContractStatus::Delisted,
+                already_closed: true,
+            });
+        }
+        let settlement_price = if let Some(existing) = &existing {
+            existing.settlement_price
+        } else if requested_price > Fixed::ZERO {
+            requested_price
+        } else {
+            let checkpoint = self
+                .risk_checkpoints
+                .get(&spec.underlying_id)
+                .ok_or(OptionErrorCode::RiskCheckpointMissing)?;
+            if let Some(policy) = self.risk_policies.get(&spec.underlying_id)
+                && (now_ms.saturating_sub(checkpoint.ts_ms) > policy.max_risk_age_ms
+                    || checkpoint.ts_ms > now_ms.saturating_add(policy.max_risk_age_ms))
+            {
+                return Err(OptionErrorCode::StaleRisk);
+            }
+            if checkpoint.underlying_price <= Fixed::ZERO {
+                return Err(OptionErrorCode::InvalidRiskCheckpoint);
+            }
+            checkpoint.underlying_price
+        };
+        if settlement_price <= Fixed::ZERO {
+            return Err(OptionErrorCode::InvalidSettlementPrice);
+        }
+
+        // Cancel every non-terminal order first. `terminate_order` releases
+        // the premium/margin hold, clears pending cancels/amends, retires the
+        // outbox rows and records the terminal order.
+        let open_order_ids: Vec<OrderId> = self
+            .contract_open_orders
+            .get(&contract)
+            .map(|ids| ids.iter().map(|(_, order_id)| *order_id).collect())
+            .unwrap_or_default();
+        let mut orders_expired = 0u32;
+        for order_id in open_order_ids {
+            let Some(order) = self.orders.get(&order_id).copied() else {
+                continue;
+            };
+            if order.state.is_terminal() {
+                continue;
+            }
+            self.terminate_order(order_id, OrderState::Expired, seq);
+            self.push_user_event(
+                order.user,
+                contract,
+                Some(order_id),
+                OptionUserEventKind::OrderChanged,
+                None,
+            );
+            orders_expired += 1;
+        }
+
+        let (epoch, settlement_ts) = if let Some(existing) = existing {
+            (existing.epoch, existing.settlement_ts)
+        } else {
+            let settlement_ts = now_ms;
+            self.settlements.insert(
+                contract,
+                ExpirySettlement {
+                    contract,
+                    epoch: 1,
+                    settlement_price,
+                    settlement_ts,
+                    evidence: reason.to_string(),
+                    created_seq: seq,
+                },
+            );
+            spec.status = ContractStatus::Settling;
+            self.contracts.insert(contract, spec.clone());
+            (1, settlement_ts)
+        };
+
+        let users: Vec<UserId> = self
+            .contract_positions
+            .range((contract, 0)..=(contract, UserId::MAX))
+            .map(|(_, user)| *user)
+            .collect();
+        let mut positions_settled = 0u32;
+        for user in users {
+            let Some(position) = self.positions.get(&(user, contract)).copied() else {
+                continue;
+            };
+            if !position.is_open() {
+                continue;
+            }
+            if self.settlement_records.contains_key(&(contract, user)) {
+                // A live position paired with a frozen settlement row is an
+                // invariant violation; refuse rather than double settle it.
+                return Err(OptionErrorCode::InvalidOrder);
+            }
+            self.settle_position(&spec, &position, settlement_price, epoch, seq);
+            self.push_user_event(user, contract, None, OptionUserEventKind::RiskChanged, None);
+            positions_settled += 1;
+        }
+        self.settlement_cursor.remove(&contract);
+        let still_open = self.has_open_orders(contract)
+            || self
+                .contract_positions
+                .range((contract, 0)..=(contract, UserId::MAX))
+                .any(|(_, user)| {
+                    self.positions
+                        .get(&(*user, contract))
+                        .is_some_and(OptionPosition::is_open)
+                });
+        if still_open {
+            return Err(OptionErrorCode::InvalidOrder);
+        }
+        self.target_status.remove(&spec.target);
+        self.reduce_reserved.retain(|(_, id, _), _| *id != contract);
+        spec.status = ContractStatus::Delisted;
+        self.contracts.insert(contract, spec);
+        self.trim_contracts();
+        Ok(OptionOutcome::AdminClosed {
+            contract,
+            orders_expired,
+            positions_settled,
+            settlement_price,
+            settlement_ts,
+            status: ContractStatus::Delisted,
+            already_closed: false,
         })
     }
 
@@ -8284,6 +8464,236 @@ mod tests {
                 ..
             }
         ));
+    }
+
+    #[test]
+    fn admin_close_expires_orders_settles_positions_and_releases_frozen_funds() {
+        let usd = asset_id("USD");
+        let qqq = asset_id("QQQ");
+        let mut state = OptionState::default();
+        let mut spec = fee_spec(usd, qqq);
+        spec.taker_fee_rate = Fixed::ZERO;
+        state.contracts.insert(1, spec);
+        state.risk_policies.insert(qqq, fee_policy(qqq));
+        state.risk_checkpoints.insert(
+            qqq,
+            OptionRiskCheckpoint {
+                underlying_id: qqq,
+                underlying_price: Fixed::from_units(600),
+                epoch: 1,
+                ts_ms: 1_000,
+                marks: vec![OptionMark {
+                    contract: 1,
+                    mark: Fixed::from_units(50),
+                    iv: Fixed::ZERO,
+                    stress_im_per_contract: Fixed::from_units(5_000),
+                    stress_mm_per_contract: Fixed::from_units(3_000),
+                }],
+            },
+        );
+        for (user, transfer) in [(7u64, 1u128), (8, 2)] {
+            assert!(matches!(
+                state
+                    .apply(&OptionCommand::CreditCollateral {
+                        transfer_id: transfer,
+                        user,
+                        asset: usd,
+                        amount: Fixed::from_units(100_000),
+                    })
+                    .outcome,
+                OptionOutcome::Applied { .. }
+            ));
+        }
+        let now = Fixed::from_units(100);
+        let volume = Fixed::from_units(1);
+        for (order_id, user, side, hold_id) in [
+            (10u128, 7u64, OrderSide::Buy, 110u128),
+            (20, 8, OrderSide::Sell, 120),
+            (30, 7, OrderSide::Buy, 130),
+        ] {
+            assert!(matches!(
+                state
+                    .apply(&OptionCommand::PlaceOptionIntent {
+                        order_id,
+                        client_key: order_id,
+                        user,
+                        contract: 1,
+                        side,
+                        price: now,
+                        volume,
+                        margin_mode: MarginMode::Standard,
+                        requested_leverage: 5,
+                        expected_risk_epoch: 0,
+                        max_initial_margin: Fixed::ZERO,
+                        reduce_only: false,
+                        hold_id,
+                        now_ms: 1_000,
+                        engine_order: option_engine_order(side, 100, 1),
+                    })
+                    .outcome,
+                OptionOutcome::Intent { .. }
+            ));
+            assert!(
+                state
+                    .apply(&OptionCommand::BindOptionOrder {
+                        order_id,
+                        engine_id: 1,
+                        engine_sequence: match order_id {
+                            10 => 1,
+                            20 => 2,
+                            _ => 3,
+                        },
+                    })
+                    .is_ok()
+            );
+        }
+        // Fill the crossing orders to open one long (7) and one short (8),
+        // leaving order 30 open with its premium hold frozen.
+        let filled = state.apply(&OptionCommand::ApplyOptionEvents {
+            target: 1,
+            engine_id: 1,
+            events: std::sync::Arc::new(vec![option_fill(1, 1, Some(2), OrderSide::Buy, 100, 1)]),
+        });
+        assert!(matches!(
+            filled.outcome,
+            OptionOutcome::Ingested { applied: 1, .. }
+        ));
+        assert_eq!(
+            state.position(7, 1).map(|position| position.size),
+            Some(Fixed::from_units(1))
+        );
+        assert_eq!(
+            state.position(8, 1).map(|position| position.size),
+            Some(Fixed::from_units(-1))
+        );
+        assert!(state.held(7, usd) > Fixed::ZERO);
+        assert!(state.held(8, usd) > Fixed::ZERO);
+        assert_eq!(state.orders_for_user(7, true, 10).len(), 1);
+        assert!(!state.holds.is_empty());
+
+        let response = state.apply(&OptionCommand::AdminCloseContract {
+            contract: 1,
+            settlement_price: Fixed::from_units(600),
+            now_ms: 1_000,
+            reason: "weekly rotation".to_string(),
+        });
+        assert!(
+            matches!(
+                response.outcome,
+                OptionOutcome::AdminClosed {
+                    contract: 1,
+                    orders_expired: 1,
+                    positions_settled: 2,
+                    settlement_price,
+                    status: ContractStatus::Delisted,
+                    already_closed: false,
+                    ..
+                } if settlement_price == Fixed::from_units(600)
+            ),
+            "{:?}",
+            response.outcome
+        );
+        assert_eq!(
+            state.contract(1).map(|contract| contract.status),
+            Some(ContractStatus::Delisted)
+        );
+        assert!(state.position(7, 1).is_none());
+        assert!(state.position(8, 1).is_none());
+        assert!(state.holds.is_empty());
+        assert_eq!(state.held(7, usd), Fixed::ZERO);
+        assert_eq!(state.held(8, usd), Fixed::ZERO);
+        assert!(!state.has_open_orders(1));
+        assert!(state.orders_for_user(7, true, 10).is_empty());
+        assert_eq!(state.outbox_pending.len(), 0);
+        assert_eq!(
+            state.orders.get(&30).map(|order| order.state),
+            Some(OrderState::Expired)
+        );
+        let settlement = state.settlement(1).expect("admin settlement record");
+        assert_eq!(settlement.settlement_price, Fixed::from_units(600));
+        assert_eq!(settlement.settlement_ts, 1_000);
+        let long = state.settlement_record(1, 7).expect("long settlement");
+        assert!(long.long);
+        assert_eq!(long.value, Fixed::from_units(10_000));
+        let short = state.settlement_record(1, 8).expect("short settlement");
+        assert!(!short.long);
+        assert_eq!(short.value, Fixed::from_units(10_000));
+        state.validate().unwrap();
+
+        // Repeating the admin close is an idempotent no-op.
+        let replay = state.apply(&OptionCommand::AdminCloseContract {
+            contract: 1,
+            settlement_price: Fixed::from_units(600),
+            now_ms: 1_000,
+            reason: "weekly rotation".to_string(),
+        });
+        assert!(matches!(
+            replay.outcome,
+            OptionOutcome::AdminClosed {
+                orders_expired: 0,
+                positions_settled: 0,
+                already_closed: true,
+                ..
+            }
+        ));
+        state.validate().unwrap();
+    }
+
+    #[test]
+    fn admin_close_without_price_requires_fresh_checkpoint() {
+        let usd = asset_id("USD");
+        let qqq = asset_id("QQQ");
+        let mut state = OptionState::default();
+        state.contracts.insert(1, fee_spec(usd, qqq));
+        let missing = state.apply(&OptionCommand::AdminCloseContract {
+            contract: 1,
+            settlement_price: Fixed::ZERO,
+            now_ms: 1_000,
+            reason: "rotation".to_string(),
+        });
+        assert!(matches!(
+            missing.outcome,
+            OptionOutcome::Rejected {
+                code: OptionErrorCode::RiskCheckpointMissing
+            }
+        ));
+        state.risk_policies.insert(qqq, fee_policy(qqq));
+        state.risk_checkpoints.insert(
+            qqq,
+            OptionRiskCheckpoint {
+                underlying_id: qqq,
+                underlying_price: Fixed::from_units(600),
+                epoch: 1,
+                ts_ms: 1_000,
+                marks: Vec::new(),
+            },
+        );
+        let stale = state.apply(&OptionCommand::AdminCloseContract {
+            contract: 1,
+            settlement_price: Fixed::ZERO,
+            now_ms: 10_000,
+            reason: "rotation".to_string(),
+        });
+        assert!(matches!(
+            stale.outcome,
+            OptionOutcome::Rejected {
+                code: OptionErrorCode::StaleRisk
+            }
+        ));
+        let closed = state.apply(&OptionCommand::AdminCloseContract {
+            contract: 1,
+            settlement_price: Fixed::ZERO,
+            now_ms: 1_000,
+            reason: "rotation".to_string(),
+        });
+        assert!(matches!(
+            closed.outcome,
+            OptionOutcome::AdminClosed {
+                settlement_price,
+                ..
+            } if settlement_price == Fixed::from_units(600)
+        ));
+        state.validate().unwrap();
     }
 
     #[test]

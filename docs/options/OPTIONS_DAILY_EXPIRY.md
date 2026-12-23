@@ -179,11 +179,15 @@ steps), calls and puts = 18 contracts.
 | Mon 2026-12-14 16:02 | Paged `SettleExpiryBatch`: ITM longs paid, shorts release margin, insurance/shortfall waterfall |
 | Tue 2026-12-15 16:02 | `delistAfterMs = 24h`; contract `Delisted`; engine child removed; ledger settlement/history retained |
 
-The planner accepts `liveExpiries` 1–32; the D4 drill reached 10, while the checked-in quickstart
-profile keeps 2 to stay within the 12 GB OrbStack lab (a third 42-child date shard exhausts guest
-memory). Each date adds `strikes × 2` children **per pod**, so the cap is bounded by the
-shard's `packing.maxProcessesPerPod` (the quickstart uses 64; the live QQQ reference runs 82
-children per pod with a cap of 100).
+The planner accepts `liveExpiries` 1–32; the D4 drill reached 10. Daily date shards multiply
+`strikes × 2` children per pod, so generated chains are bounded by the shard's
+`packing.maxProcessesPerPod` (the live QQQ reference runs 82 children per pod with a cap of 100).
+The current checked-in quickstart profile keeps the planner disabled (`cadence: weekly`,
+`expiryWeekday: friday`) and runs only the static 20-contract weekly chain; the 12 GB OrbStack lab
+previously exhausted guest memory with multiple 42-child date shards. Weekly dates roll back to
+the prior trading day in the same week when the configured weekday is a holiday, and dates in
+`spec.listing.retiredDates` do not consume a live slot (the planner schedules the next weekly
+date instead).
 
 ### 4.2 Listing lead and weekends
 
@@ -216,7 +220,8 @@ spec:
   listing:
     enabled: true
     dryRun: false
-    cadence: daily                 # daily | weekly | monthly
+    cadence: daily                 # daily | weekly
+    expiryWeekday: friday          # weekly only: Mon..Fri, holidays roll back
     timezone: America/New_York
     underlying: qqq                # OptionUnderlying.name
     session:
@@ -933,19 +938,44 @@ their catalog references. A date whose bindings were already removed by a manife
 manual symbol shutdown is therefore still swept once its ledger contracts are `Delisted`, are
 terminally `Settled` past the configured calendar delist point (the expiry worker no longer had
 a target to write the tombstone), or were archived by the terminal ring after a calendar
-`Delisted`, and `keepExpiredDays` has elapsed.
+`Delisted`, and `keepExpiredDays` has elapsed. The manager's CRD store preserves existing
+metadata labels/annotations on spec updates so a lifecycle action never strips these labels.
+
+**Administrative chain close.** `POST /api/v1/option-ledger-services/{name}/chains/{date}/close`
+with `{"confirm":"<date>"}` (and optional `"settlementPrice":"<positive decimal>"`) closes a
+generated date explicitly through the manager (date accepts `YYMMDD`, `YYYY-MM-DD`, or the expiry
+name). The manager adds the date suffix to `spec.listing.retiredDates`, sets `adminClose` (and any
+explicit `adminClosePrice`) on the date's `OptionExpiry`, and disables its `SymbolRoute`s
+immediately so no new order reaches the engine, while keeping the date's binding and deployment
+until the ledger is closed. The expiry worker sees `adminClose`, submits the replicated
+`OptionCommand::AdminCloseContract` command and:
+- force-expires every working order, releasing its premium/margin hold and retiring outbox/leases;
+- settles every open position at the explicit `settlementPrice`/fallback, or at the fresh
+  replicated risk-checkpoint underlying price when no static price is configured, releasing short
+  margin and drawing the insurance pool/shortfall waterfall;
+- records one immutable settlement per contract/user and marks the contract `Delisted`.
+
+A missing/stale checkpoint blocks without inventing a price; an already-delisted/missing contract
+is an idempotent no-op. The operator waits for the ledger status summary to report every contract
+`Delisted` (or archived by the terminal ring) before it removes the date's bindings, disables its
+deployments, runs the drain/verify grace, and deletes generated CRs and the per-date shard. Dates
+in `retiredDates` are treated as administratively closed even when `listing.enabled=false`,
+`paused=true` or `dryRun=true`; an older/orphaned date with no generated `OptionExpiry` keeps the
+direct binding/route cleanup path. `retiredDates` prevents rematerialization and ledger
+settlement history is still retained. A manager spec update that strips labels is avoided by
+preserving CR metadata.
 
 Retirement is staged and idempotent:
 
-1. **Pause and drain** — remove the date's bindings from `OptionLedgerService.spec.contracts`
-   (which drops dispatcher/ingestor targets, expiry/risk worker children, BFF targets and the
-   pricer projection on the next render), set its `SymbolRoute`s to `Disabled`, and set its
-   `SymbolDeployment`s to `Disabled`. The engine supervisor sends SIGTERM to the removed child
-   (or Kubernetes terminates an empty per-date StatefulSet through the supervisor's SIGTERM
-   drain). The worker supervisor stops removed/changed children with SIGTERM and a 30 s drain
-   window; the ingestor drains bounded pending pages for a removed target before dropping its
-   lane; the dispatcher terminalizes cleanup-eligible outbox records even after a target is
-   removed.
+1. **Pause and drain** — after the worker reports the ledger contract `Delisted`, remove the
+   date's bindings from `OptionLedgerService.spec.contracts` (which drops dispatcher/ingestor
+   targets, expiry/risk worker children, BFF targets and the pricer projection on the next
+   render), set its `SymbolRoute`s and `SymbolDeployment`s to `Disabled`. The engine supervisor
+   sends SIGTERM to the removed child (or Kubernetes terminates an empty per-date StatefulSet
+   through the supervisor's SIGTERM drain). The worker supervisor stops removed/changed children
+   with SIGTERM and a 30 s drain window; the ingestor drains bounded pending pages for a removed
+   target before dropping its lane; the dispatcher terminalizes cleanup-eligible outbox records
+   even after a target is removed.
 2. **Verify** — after a 60 s kubelet/ConfigMap/reload grace (the operator reconciles every 2 s
    while a retirement is pending), verify the live worker config no longer carries the retired
    contracts, the dispatcher/ingestor and BFF target ConfigMaps no longer contain the retired
@@ -961,9 +991,11 @@ Retirement is staged and idempotent:
    The ledger settlement history is untouched, `LiveContract` entries are tombstoned through the
    normal read-model prune, and the shard's PVCs then follow `--retention-seconds`.
 
-The ledger has no public "delete contract" command, by design. Terminal pruning is deterministic
-state cleanup inside existing commands, not an operator-visible state deletion. Archive per-user
-settlement history before the cap if audit needs it beyond the retained window.
+The ledger has no operator-visible state-deletion command by design; terminal pruning remains
+deterministic state cleanup inside existing commands. `AdminCloseContract` releases execution
+state, holds and margins and leaves the terminal contract/settlement history bounded by the
+caps in §13. Archive per-user settlement history before the cap if audit needs it beyond the
+retained window.
 
 ### 10.4 Ledger-aware phase projection
 
@@ -1594,6 +1626,56 @@ The lab drill is `scripts/options-daily-rotation.sh`:
 ./scripts/options-daily-rotation.sh live   # raise liveExpiries and prove zero restarts
 ./scripts/options-daily-rotation.sh pods   # restart counts for the chain, BFF and control plane
 ```
+
+### D5 — Weekly chain rotation and administrative cleanup (done — 2026-12-23)
+
+- Planner `cadence: weekly` with `expiryWeekday` (default Friday), holiday rollback inside the
+  week, and retired-date slot refill; `GET .../plan` previews weekly dates with the same
+  conflict/capacity checks.
+- Manager close endpoint + operator admin-closed sweep: records the date in `retiredDates`, marks
+  the date's `OptionExpiry` `adminClose` (optional `settlementPrice`) so the expiry worker runs
+  atomic `AdminCloseContract` (expires open orders, releases holds/margin, settles positions,
+  delists), disables routes, waits for ledger `Delisted`, then drains/removes bindings, workers,
+  engine children, targets, generated CRs and the per-date shard while retaining ledger history.
+- Market-data retirement cleanup (2026-12-23): closing a date removes its feed runtimes/tasks
+  (`/ready.tasks` drops back to the live feed count), closes spool writers, clears history
+  writer/merge-lock/retry state, and keeps only 10-minute/1,024-entry identity tombstones plus the
+  lightweight history query catalogue. Before the fix the old live process showed 120 feed tasks
+  for 28 live symbols; after the `matchengine-marketdata:0.0.41-mdmem1` rollout and closing staged
+  `270129`/`270205`, it held 28 feed tasks with 4 temporary tombstones and zero pending
+  rows/dropped events.
+- **Ledger rotation contract:** administrative close now drives the replicated
+  `AdminCloseContract` path: working orders are expired and their holds released, open positions
+  settle against the explicit price/fallback or fresh risk checkpoint (releasing short margin and
+  using the insurance/shortfall waterfall), settlement records are written, and contracts become
+  `Delisted`. Historical execution state (orders/holds/positions) is therefore cleared before the
+  operator removes bindings/workers/engines. Contract specs and settlement history remain bounded
+  by the terminal caps above (live audit before this change: 368 contracts: 20 trading, 84 settled,
+  126 delisted, 138 listed from retired dates); a separate replicated archive/prune command for
+  terminal history remains a future ledger release. Live acceptance after rollout closed all 138
+  retired-date `Listed` contracts with `AdminCloseContract` at the fresh checkpoint price, leaving
+  20 `Trading`, 84 `Settled`, 264 `Delisted`, 0 `Listed`, and active-chain positions/holds intact.
+- Lab drill: `scripts/options-weekly-rotation-drill.sh` stages a temporary small weekly chain
+  through the manager API, proves zero restarts of pre-existing pods, disables the planner for the
+  cleanup check, closes the date through the manager endpoint, verifies
+  worker/target/engine/shard cleanup, and restores the baseline single-chain policy. Run `status`
+  first; `rotate` leaves `quick-options-261225` untouched.
+- **Lab evidence (2026-12-23, OrbStack `match-quickstart`, images `0.0.41-rotate3`,
+  `matchengine-marketdata:0.0.41-mdmem1`).** The drill
+  staged `qqq-270122` (650 call/put, contracts `685360640/685360641`, per-date shard
+  `quick-options-270122`) with zero UID/restart changes across 54 pre-existing pods, verified the
+  worker supervisor ConfigMap picked up the new expiry/risk contracts, then closed the date through
+  `POST .../chains/270122/close` (`removedBindings=2`, `disabledDeployments=2`, `disabledRoutes=2`).
+  The operator drained and deleted its OptionExpiry/Series/Symbol/Deployment/Route CRs, shard
+  StatefulSet/pods, worker config entries, dispatcher/ingestor and BFF targets and MDRs, then the
+  baseline `qqq-261225` 20-contract chain was restored with ledger history intact. Earlier drill
+  iterations exposed and fixed three real gaps: listing toggle changed `--data-retention-days` and
+  rolled the static shard, manager CRD updates stripped metadata labels, and closing a date while
+  `liveExpiries` was full immediately materialized the next weekly replacement (now explicitly
+  handled by the drill and documented). The 261224/261228 administrative orphans were also removed by
+  the new `retiredDates` sweep (the remaining 261224/261228 generated series and expiry records; ledger history retained) leaving
+  `quick-options-261225` as the only options expiry. Retired date PVCs follow the existing
+  `--retention-seconds` (7-day) retention path.
 
 `plan` calls the manager `/plan` endpoint with `nowMs` offsets and prints the date, contract count
 and the first deterministic contract ids for T, T+1 and T+2. `live` snapshots the restart counts,

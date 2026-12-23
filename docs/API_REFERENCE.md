@@ -540,7 +540,10 @@ The native `/delivery/v1` surface is read-only in V1; delivery order entry uses 
 `/api/v1/orders` contract with `volume_unit: "base"` (integer contracts), `leverage`, optional
 `reduce_only`, and delivery-specific `delivery` freeze economics. `deliveryLedgerAddr`,
 `deliveryContract`, `deliveryTarget`, `deliveryMarkAddr` and contract terms are configured per
-OrderSystem target. Risk-increasing orders reject unhealthy/stale marks, live-mode marks without a
+OrderSystem target or derived dynamically from `OrderSystem.spec.deliveryDiscovery` (the operator
+renders `delivery-targets.json` and the BFF reloads it without a restart). Administratively closed
+delivery contracts disappear from discovery/targets, registrations and REST reads after the ledger
+reports `Delisted`; their immutable settlement records and ledger history remain queryable. Risk-increasing orders reject unhealthy/stale marks, live-mode marks without a
 non-mock source, and recent marks that jump beyond `maxMarkDeviationBps`; `delivery-mark --live`
 publishes an unhealthy error view on fetch failure (retaining the last positive index if any),
 never `mockIndex`, and does not checkpoint it.

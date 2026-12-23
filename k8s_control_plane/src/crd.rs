@@ -1157,6 +1157,34 @@ pub fn diff_catalog(
     changes
 }
 
+fn preserve_object_metadata(mut object: DynamicObject, existing: &DynamicObject) -> DynamicObject {
+    let mut labels = existing.metadata.labels.clone().unwrap_or_default();
+    if let Some(extra) = &object.metadata.labels {
+        labels.extend(
+            extra
+                .iter()
+                .map(|(key, value)| (key.clone(), value.clone())),
+        );
+    }
+    object.metadata.labels = (!labels.is_empty()).then_some(labels);
+    let mut annotations = existing.metadata.annotations.clone().unwrap_or_default();
+    if let Some(extra) = &object.metadata.annotations {
+        annotations.extend(
+            extra
+                .iter()
+                .map(|(key, value)| (key.clone(), value.clone())),
+        );
+    }
+    object.metadata.annotations = (!annotations.is_empty()).then_some(annotations);
+    if object.metadata.owner_references.is_none() {
+        object.metadata.owner_references = existing.metadata.owner_references.clone();
+    }
+    if object.metadata.finalizers.is_none() {
+        object.metadata.finalizers = existing.metadata.finalizers.clone();
+    }
+    object
+}
+
 fn kube_error(action: &str, error: kube::Error) -> ApiError {
     if let kube::Error::Api(status) = &error {
         let detail = if status.message.trim().is_empty() {
@@ -1470,8 +1498,23 @@ impl CrdCatalogStore {
         ) else {
             return Ok(());
         };
-        object.metadata.resource_version = Some(self.resource_version(&key).await?);
         let api = self.api_for(key.kind, &key.namespace);
+        // The catalog model carries desired spec/status, not Kubernetes
+        // metadata. Preserve labels/annotations written by the operator or
+        // kubectl before replacing a live object; otherwise a manager update
+        // (for example option symbol shutdown) strips the chain labels the
+        // operator relies on for retirement discovery.
+        let existing = api.get(&key.name).await.map_err(|error| {
+            kube_error(
+                &format!("get {} {} before update", key.kind.kind(), key.name),
+                error,
+            )
+        })?;
+        object = preserve_object_metadata(object, &existing);
+        object.metadata.resource_version = existing
+            .metadata
+            .resource_version
+            .or(Some(self.resource_version(&key).await?));
         let updated = api
             .replace(&key.name, &PostParams::default(), &object)
             .await
@@ -2472,6 +2515,41 @@ mod tests {
         );
         let restored = live_contract_from_object(&object).expect("round trip");
         assert_eq!(restored, contract);
+    }
+
+    #[test]
+    fn crd_updates_preserve_existing_labels_and_annotations() {
+        let existing =
+            DynamicObject::new("qqq-261224-630-c-q1", &CrdKind::Deployment.api_resource());
+        let mut existing = existing;
+        existing.metadata.labels = Some(BTreeMap::from([
+            (
+                "matching.io/options-chain".to_string(),
+                "quick-options-ledger".to_string(),
+            ),
+            (
+                "matching.io/options-chain-date".to_string(),
+                "261224".to_string(),
+            ),
+        ]));
+        existing.metadata.annotations = Some(BTreeMap::from([(
+            "matching.io/options-retire-since-ms".to_string(),
+            "1234".to_string(),
+        )]));
+        let mut desired =
+            DynamicObject::new("qqq-261224-630-c-q1", &CrdKind::Deployment.api_resource());
+        desired.data = json!({ "spec": { "desiredState": "Disabled" } });
+        let merged = preserve_object_metadata(desired, &existing);
+        let labels = merged.metadata.labels.expect("labels preserved");
+        assert_eq!(
+            labels.get("matching.io/options-chain-date"),
+            Some(&"261224".to_string())
+        );
+        let annotations = merged.metadata.annotations.expect("annotations preserved");
+        assert_eq!(
+            annotations.get("matching.io/options-retire-since-ms"),
+            Some(&"1234".to_string())
+        );
     }
 
     #[test]

@@ -233,8 +233,12 @@ impl BootstrapContract {
 pub fn load(path: &Path) -> Result<Vec<BootstrapContract>> {
     let raw = std::fs::read(path)
         .with_context(|| format!("read bootstrap contracts {}", path.display()))?;
-    serde_json::from_slice::<Vec<BootstrapContract>>(&raw)
-        .with_context(|| format!("parse bootstrap contracts {}", path.display()))
+    decode(&raw).with_context(|| format!("parse bootstrap contracts {}", path.display()))
+}
+
+pub fn decode(raw: &[u8]) -> Result<Vec<BootstrapContract>> {
+    serde_json::from_slice::<Vec<BootstrapContract>>(raw)
+        .with_context(|| "decode bootstrap contracts JSON".to_string())
 }
 
 fn parse_fixed(field: &str, value: &str) -> Result<Fixed> {
@@ -243,7 +247,65 @@ fn parse_fixed(field: &str, value: &str) -> Result<Fixed> {
         .with_context(|| format!("invalid {field} {value:?} (expected a decimal)"))
 }
 
-/// Configure the declared contracts on the current leader.
+/// Continuously reconcile the rendered bootstrap contract file with the
+/// replicated ledger. The control plane updates the mounted ConfigMap in
+/// place for quarterly alias/type rollover and newly listed contracts; this
+/// watcher applies only new/changed contracts without restarting voters.
+pub async fn sync_file(
+    raft: DeliveryRaft,
+    node_id: u64,
+    path: std::path::PathBuf,
+    interval_ms: u64,
+) {
+    let interval = Duration::from_millis(interval_ms.max(200));
+    let mut applied_hash: Option<blake3::Hash> = None;
+    loop {
+        let bytes = match std::fs::read(&path) {
+            Ok(bytes) => bytes,
+            Err(error) => {
+                warn!(path = %path.display(), %error, "cannot read delivery bootstrap contracts; retrying");
+                tokio::time::sleep(interval).await;
+                continue;
+            }
+        };
+        let hash = blake3::hash(&bytes);
+        if applied_hash.as_ref() == Some(&hash) {
+            tokio::time::sleep(interval).await;
+            continue;
+        }
+        let specs = match decode(&bytes) {
+            Ok(contracts) => match contracts
+                .iter()
+                .map(BootstrapContract::spec)
+                .collect::<Result<Vec<_>>>()
+            {
+                Ok(specs) => specs,
+                Err(error) => {
+                    warn!(path = %path.display(), %error, "invalid delivery bootstrap contract spec; waiting for fix");
+                    tokio::time::sleep(interval).await;
+                    continue;
+                }
+            },
+            Err(error) => {
+                warn!(path = %path.display(), %error, "cannot parse delivery bootstrap contracts; waiting for fix");
+                tokio::time::sleep(interval).await;
+                continue;
+            }
+        };
+        info!(
+            contracts = specs.len(),
+            path = %path.display(),
+            "syncing delivery contracts from bootstrap file"
+        );
+        apply(raft.clone(), node_id, specs).await;
+        applied_hash = Some(hash);
+        tokio::time::sleep(interval).await;
+    }
+}
+
+/// Configure the declared contracts on the current leader. Existing contract
+/// rows are idempotent: matching immutable terms update mutable display
+/// metadata (preserving runtime status), while a term mismatch is skipped.
 pub async fn apply(raft: DeliveryRaft, node_id: u64, specs: Vec<ContractSpec>) {
     let mut pending: std::collections::BTreeSet<u32> =
         specs.iter().map(|spec| spec.contract_id).collect();

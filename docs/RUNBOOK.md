@@ -178,13 +178,42 @@ preview is a planner check rather than the deployed state:
 curl -s 'http://127.0.0.1:8099/api/v1/option-ledger-services/quick-options-ledger/plan?anchor=630.35' | jq
 ./scripts/options-daily-rotation.sh plan   # T/T+1/T+2 preview
 ./scripts/options-daily-rotation.sh live   # add a date and prove zero restarts
+./scripts/options-weekly-rotation-drill.sh status  # weekly chain + cleanup state
+./scripts/options-weekly-rotation-drill.sh rotate  # add temp weekly date, close, verify cleanup
+curl -s -X POST 'http://127.0.0.1:8099/api/v1/option-ledger-services/quick-options-ledger/chains/261231/close' \
+  -H 'Content-Type: application/json' -d '{"confirm":"261231","settlementPrice":"650"}'
 ```
 
 The endpoint accepts `?nowMs=`, `?anchor=` and `?underlying=` for previews and
 never writes. Materialization, readiness/projections, zero-restart pickup and
 settlement/retirement (D1–D3) are landed, and D4's live rotation drill is
 `scripts/options-daily-rotation.sh` (the D4 section of #56 has the 40-contract/11-expiry
-acceptance run).
+acceptance run). D5 adds weekly cadence (`expiryWeekday`), retired-date slot refill,
+administrative chain close cleanup and `scripts/options-weekly-rotation-drill.sh`; the
+manager close endpoint stages `OptionExpiry.spec.adminClose` so the expiry worker runs
+`AdminCloseContract` (cancel/expire orders, release holds, settle open positions and freezes,
+release margin, delist) before the operator drains/removes workers, engine children and generated
+CRs/shard while retaining ledger history.
+
+Delivery-futures rotation uses the same staged cleanup. Close one contract through the manager:
+
+```sh
+curl -s -X POST 'http://127.0.0.1:8099/api/v1/delivery-ledger-services/delivery-btc/contracts/9001/close' \
+  -H 'Content-Type: application/json' \
+  -d '{"confirm":"9001","settlementPrice":"47250.0","reason":"delivery rotation drill"}'
+```
+
+The manager records `adminClose`/`adminClosePrice` on the binding and appends the contract to
+`spec.retiredContracts`. `delivery-expiry` runs the atomic `AdminCloseContract` path (expire every
+working order, cancel pending conditionals, release holds and isolated margin, settle open
+positions, delist), and `delivery-mark`/`delivery-ledger` hot-reload the updated contract metadata
+without voter restarts. After the ledger reports `Delisted`, the operator removes the binding
+(keeping `retiredContracts` history), disables the generated deployment/route, waits for workers,
+BFF `delivery-targets.json`, `MarketDataRegistration`s and engine children to drain through the
+60 s grace window, then deletes the generated CRs; ledger settlement records and the tombstoned
+`LiveContract` remain as history. Newly rotated contracts use `workers.startAtOldest: true`
+(default, passing `--start-at-oldest` to `delivery-ingestor`) so early fills are ingested from the
+oldest retained engine event when no cursor exists.
 
 `--target` accepts a configured BFF target id (`qqq-630c`), the contract symbol
 (`QQQ-261225-630-C`), or a strike alias such as `qqq-500c`; the symbol and

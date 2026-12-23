@@ -14,8 +14,81 @@ import type {
   DeskPerpMark,
   DeskPerpPosition,
   DeskState,
+  Economics,
 } from "./types";
 import { subtractAmounts } from "./format";
+import {
+  derivativeMetaFromEconomics,
+  estimateDerivativeEconomics,
+  type DerivativeEconomicsMeta,
+} from "./deskFreeze";
+
+/** Order terms that determine the BFF's spot/perp freeze estimate. */
+function orderTermsUnchanged(
+  existing: DeskOrderEntry | undefined,
+  order: DeskOrderEntry["order"],
+): boolean {
+  return Boolean(
+    existing &&
+      existing.order.side === order.side &&
+      existing.order.price === order.price &&
+      existing.order.volume === order.volume &&
+      existing.order.live === order.live &&
+      existing.order.tif === order.tif,
+  );
+}
+
+type DerivativeProduct = "perpetual" | "delivery";
+
+function derivativeProduct(
+  current: DeskState,
+  existing?: DeskOrderEntry,
+): DerivativeProduct | null {
+  const explicit = current.product?.trim().toLowerCase();
+  if (explicit === "perpetual" || explicit === "delivery") return explicit;
+  if (explicit) return null;
+  const fromExisting = existing?.economics?.product;
+  return fromExisting === "perpetual" || fromExisting === "delivery"
+    ? fromExisting
+    : null;
+}
+
+function derivativeTemplate(
+  current: DeskState,
+  existing: DeskOrderEntry | undefined,
+  product: DerivativeProduct,
+): { meta: DerivativeEconomicsMeta; order: DeskOrderEntry["order"] } | null {
+  if (existing?.economics) {
+    const meta = derivativeMetaFromEconomics(existing.economics, existing.order);
+    if (meta && meta.product === product) return { meta, order: existing.order };
+  }
+  for (const entry of [...current.orders.items, ...current.stops.items]) {
+    const meta = derivativeMetaFromEconomics(entry.economics, entry.order);
+    if (meta && meta.product === product) return { meta, order: entry.order };
+  }
+  return null;
+}
+
+function patchedEconomics(
+  current: DeskState,
+  existing: DeskOrderEntry | undefined,
+  order: DeskOrderEntry["order"],
+  report: DeskOrderReport,
+): Economics | null {
+  if (orderTermsUnchanged(existing, order) && existing?.economics) {
+    return existing.economics;
+  }
+  const product = derivativeProduct(current, existing);
+  if (!product) return null;
+  const template = derivativeTemplate(current, existing, product);
+  if (!template) return null;
+  const reduceOnly =
+    typeof report.R === "boolean" ? report.R : template.meta.reduceOnly;
+  return estimateDerivativeEconomics(order, current.symbol?.config ?? null, template.meta, {
+    reduceOnly,
+    fallbackPrice: current.book?.last_trade_price ?? null,
+  });
+}
 
 export function patchDeskStateOrder(
   current: DeskState,
@@ -57,20 +130,38 @@ export function patchDeskStateOrder(
         // `/demo/api/state` snapshot.
         volume = report.remaining ?? report.q ?? base?.volume ?? "0";
       }
+      const product = derivativeProduct(current, existing);
+      const template =
+        product === null ? null : derivativeTemplate(current, existing, product);
+      const order: DeskOrderEntry["order"] = {
+        // Preserve fee rates and volume metadata carried by the `/state`
+        // snapshot so a patched row can still be priced client-side.
+        ...(base ?? {}),
+        sequence,
+        side: report.S === "BUY" ? "Buy" : "Sell",
+        price: report.p || base?.price || "0",
+        volume,
+        live: report.o === "MARKET" ? "Market" : "Limit",
+        tif: base?.tif ?? report.f,
+        post_only: base?.post_only ?? false,
+        display_volume: base?.display_volume ?? "0",
+        hidden_volume: base?.hidden_volume ?? "0",
+        stop_price: base?.stop_price ?? report.sp ?? "0",
+      };
+      if (product) {
+        // A brand-new derivative row carries no snapshot metadata, so inherit
+        // the fee/unit fields from a sibling or the previous row before the
+        // debounced fresh `/state` read settles.
+        order.maker_fee_rate ??= template?.order.maker_fee_rate ?? "0";
+        order.taker_fee_rate ??= template?.order.taker_fee_rate ?? "0";
+        order.volume_unit ??= template?.order.volume_unit ?? "base";
+      }
       const entry: DeskOrderEntry = {
-        order: {
-          sequence,
-          side: report.S === "BUY" ? "Buy" : "Sell",
-          price: report.p || base?.price || "0",
-          volume,
-          live: report.o === "MARKET" ? "Market" : "Limit",
-          tif: base?.tif ?? report.f,
-          post_only: base?.post_only ?? false,
-          display_volume: base?.display_volume ?? "0",
-          hidden_volume: base?.hidden_volume ?? "0",
-          stop_price: base?.stop_price ?? report.sp ?? "0",
-        },
-        economics: existing?.economics ?? null,
+        order,
+        // Private order frames carry no economics. Re-price derivatives (and
+        // keep an unchanged spot estimate) from the preserved order/ledger
+        // metadata; spot rows fall back to `estimateSpotFreeze` in the table.
+        economics: patchedEconomics(current, existing, order, report),
       };
       next = [entry, ...next];
     }

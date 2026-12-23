@@ -1178,6 +1178,11 @@ pub struct MarketDataHistory {
     /// Kubernetes Lease per symbol (`<prefix>-<symbol>`); readers take none.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub lease_prefix: Option<String>,
+    /// Override the writer spool PVC name. Lets a replacement writer adopt an
+    /// existing writer's spool (shared writer-specific files) instead of
+    /// starting from an empty directory; defaults to `<service>-history-spool`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub spool_claim_name: Option<String>,
 }
 
 impl Default for MarketDataHistory {
@@ -1194,6 +1199,7 @@ impl Default for MarketDataHistory {
             lease_api_cidr: None,
             lease_api_ports: None,
             lease_prefix: None,
+            spool_claim_name: None,
         }
     }
 }
@@ -1576,6 +1582,11 @@ pub struct OrderSystemSpec {
     /// `options-targets.json`; the static target list is left untouched.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub options_discovery: Vec<OrderSystemOptionsDiscovery>,
+    /// Optional dynamic delivery target discovery. Each entry resolves the
+    /// referenced `DeliveryLedgerService`'s active contracts into a separate
+    /// `delivery-targets.json`; the static target list is left untouched.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub delivery_discovery: Vec<OrderSystemDeliveryDiscovery>,
     /// When true, every target must carry `ledgerAddr` and `ledgerTarget`.
     /// Production cells set this so a newly added symbol cannot bypass spot
     /// enforcement by omitting the ledger pair.
@@ -1607,6 +1618,18 @@ pub struct OrderSystemOptionsDiscovery {
     /// Optional market-data base URL copied into every discovered target.
     #[serde(default)]
     pub market_data_addr: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OrderSystemDeliveryDiscovery {
+    /// `DeliveryLedgerService` name in the same cell.
+    #[serde(default)]
+    pub ledger_service: String,
+    /// Optional explicit mark service base URL; empty derives the rendered
+    /// `<service>-mark` Service URL.
+    #[serde(default)]
+    pub mark_addr: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -2766,6 +2789,12 @@ pub struct DeliveryLedgerServiceSpec {
     /// Delivery contracts served by this cell.
     #[serde(default)]
     pub contracts: Vec<DeliveryContractSpec>,
+    /// Retired/superseded contracts kept as history and suppressed from
+    /// quarter rematerialization. Contracts remain in `contracts` until the
+    /// ledger reports `Delisted`, then the operator drains resources and
+    /// removes the binding while this record remains.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub retired_contracts: Vec<DeliveryRetiredContract>,
     /// Optional quarterly listing/rollover planner policy. Static `contracts`
     /// remain supported when absent or disabled.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -3255,6 +3284,28 @@ pub struct DeliveryContractSpec {
     pub max_mark_deviation_bps: u32,
     #[serde(default)]
     pub mark: DeliveryMarkConfig,
+    /// Administrative close requested by the manager through the public
+    /// contract-close endpoint. The expiry worker submits the atomic
+    /// `AdminCloseContract` path instead of waiting for the expiry calendar.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub admin_close: bool,
+    /// Optional explicit settlement price for the administrative close.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub admin_close_price: String,
+}
+
+/// Historical record of one retired delivery contract. Retained in
+/// `DeliveryLedgerService.spec.retiredContracts` after cleanup so the planner
+/// never reuses its id/slug and audit/history stays visible.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DeliveryRetiredContract {
+    pub contract: u32,
+    #[serde(default)]
+    pub symbol: String,
+    /// When the retirement/close was requested or materialized (Unix ms).
+    #[serde(default)]
+    pub retired_at_ms: u64,
 }
 
 impl DeliveryContractSpec {
@@ -3320,6 +3371,12 @@ pub struct DeliveryLedgerWorkers {
     pub poll_ms: u64,
     #[serde(default = "default_delivery_page_limit")]
     pub page_limit: u32,
+    /// Start each target at the oldest retained engine event when no cursor
+    /// exists so a new or rotated contract cannot miss fills dispatched
+    /// before the ingestor's first tick. A restarted ingestor resumes from its
+    /// replicated cursor.
+    #[serde(default = "default_true")]
+    pub start_at_oldest: bool,
     #[serde(default = "default_delivery_expiry_interval_ms")]
     pub expiry_interval_ms: u64,
     #[serde(default = "default_option_expiry_max_positions")]
@@ -3351,6 +3408,7 @@ impl Default for DeliveryLedgerWorkers {
             liquidator: true,
             poll_ms: default_delivery_worker_poll_ms(),
             page_limit: default_delivery_page_limit(),
+            start_at_oldest: true,
             expiry_interval_ms: default_delivery_expiry_interval_ms(),
             expiry_max_positions: default_option_expiry_max_positions(),
             liquidator_interval_ms: default_delivery_liquidator_interval_ms(),
@@ -3978,6 +4036,21 @@ pub struct OptionExpirySpec {
     pub max_source_age_ms: u64,
     #[serde(default = "default_true")]
     pub auto_exercise: bool,
+    /// Administrative chain close requested by the manager. The expiry
+    /// worker uses the atomic `AdminCloseContract` path instead of the normal
+    /// expiry calendar: it expires orders, settles positions and delists the
+    /// ledger contract before the operator removes bindings/workers.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub admin_close: bool,
+    /// Optional explicit underlying settlement price for an administrative
+    /// close. Empty uses the contract expiry fallback or the ledger's fresh
+    /// replicated risk checkpoint.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub admin_close_price: String,
+}
+
+fn is_false(value: &bool) -> bool {
+    !*value
 }
 
 fn default_option_cutoff_ms() -> u64 {
@@ -4553,9 +4626,13 @@ pub struct OptionListingSpec {
     /// Plan and report only; no object is written.
     #[serde(default)]
     pub dry_run: bool,
-    /// `daily` is the only cadence implemented in V1.
+    /// `daily` or `weekly`. Weekly dates expire on `expiryWeekday`, rolling
+    /// back to the previous trading day when that weekday is a holiday.
     #[serde(default = "default_listing_cadence")]
     pub cadence: String,
+    /// Weekday for `cadence: weekly` (`Mon`..`Fri`). Defaults to Friday.
+    #[serde(default = "default_listing_expiry_weekday")]
+    pub expiry_weekday: String,
     /// Session timezone. `UTC` and `America/New_York` are supported.
     #[serde(default = "default_listing_timezone")]
     pub timezone: String,
@@ -4585,6 +4662,10 @@ pub struct OptionListingSpec {
 
 fn default_listing_cadence() -> String {
     "daily".to_string()
+}
+
+fn default_listing_expiry_weekday() -> String {
+    "friday".to_string()
 }
 
 fn default_listing_timezone() -> String {
@@ -5598,6 +5679,8 @@ mod tests {
             quorum_bps: 50.0,
             max_source_age_ms: 5_000,
             auto_exercise: true,
+            admin_close: false,
+            admin_close_price: String::new(),
         };
         assert_eq!(option_expiry_phase(&spec, 50_000).0, Phase::Listed);
         assert_eq!(option_expiry_phase(&spec, 150_000).0, Phase::Trading);
@@ -5619,6 +5702,8 @@ mod tests {
             quorum_bps: 50.0,
             max_source_age_ms: 5_000,
             auto_exercise: true,
+            admin_close: false,
+            admin_close_price: String::new(),
         };
         assert_eq!(Phase::Trading, option_expiry_phase(&spec, 800_000).0);
         assert_eq!(Phase::CloseOnly, option_expiry_phase(&spec, 860_000).0);

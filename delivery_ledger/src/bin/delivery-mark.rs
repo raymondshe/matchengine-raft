@@ -94,6 +94,9 @@ struct Opt {
     /// Maximum mark age for `/ready` freshness.
     #[arg(long, default_value_t = 5_000)]
     max_age_ms: u64,
+    /// Poll interval for reloading `--contracts-file` on content changes.
+    #[arg(long, default_value_t = 5_000)]
+    contracts_reload_ms: u64,
 }
 
 struct AppState {
@@ -240,12 +243,19 @@ async fn main() -> anyhow::Result<()> {
         "--settlement-samples must be positive"
     );
 
-    let configs = build_configs(&opt)?;
-    let contracts: Vec<ContractMarkConfig> = configs.clone();
+    let mut configs = build_configs(&opt)?;
     let store = Arc::new(RwLock::new(
-        MarkStore::new(configs, opt.settlement_window_ms, opt.settlement_samples)
-            .map_err(anyhow::Error::msg)?,
+        MarkStore::new(
+            configs.clone(),
+            opt.settlement_window_ms,
+            opt.settlement_samples,
+        )
+        .map_err(anyhow::Error::msg)?,
     ));
+    let mut observed_contracts_hash = opt
+        .contracts_file
+        .as_ref()
+        .and_then(|path| std::fs::read(path).ok().map(|bytes| blake3::hash(&bytes)));
     let client = DeliveryLedgerClient::connect_lazy_uri(&opt.ledger_addr)
         .with_context(|| format!("connect delivery ledger {}", opt.ledger_addr))?;
     let binance = if opt.live {
@@ -256,13 +266,14 @@ async fn main() -> anyhow::Result<()> {
         None
     };
     info!(
-        contracts = ?contracts.iter().map(|config| config.contract).collect::<Vec<_>>(),
+        contracts = ?configs.iter().map(|config| config.contract).collect::<Vec<_>>(),
         live = opt.live,
         binance_url = %opt.binance_url,
         ledger = %opt.ledger_addr,
         listen = %opt.listen,
         interval_ms = opt.interval_ms,
         checkpoint_ms = opt.checkpoint_ms,
+        contracts_reload_ms = opt.contracts_reload_ms,
         settlement_window_ms = opt.settlement_window_ms,
         settlement_samples = opt.settlement_samples,
         "delivery mark service starting"
@@ -352,6 +363,7 @@ async fn main() -> anyhow::Result<()> {
     });
 
     let mut epoch = 0u64;
+    let mut last_reload_check_ms = 0u64;
     let mut ticker = tokio::time::interval(Duration::from_millis(opt.interval_ms));
     ticker.set_missed_tick_behavior(MissedTickBehavior::Delay);
     let mut health_failures: HashMap<u32, FailureLog> = HashMap::new();
@@ -369,19 +381,71 @@ async fn main() -> anyhow::Result<()> {
         }
         let timestamp_ms = now_ms();
         epoch = epoch.saturating_add(1).max(timestamp_ms.max(1));
-        let observations = fetch_observations(binance.as_ref(), &contracts).await;
+        if let Some(path) = &opt.contracts_file {
+            let reload_every = opt.contracts_reload_ms.max(200);
+            if timestamp_ms.saturating_sub(last_reload_check_ms) >= reload_every {
+                last_reload_check_ms = timestamp_ms;
+                match std::fs::read(path) {
+                    Ok(bytes) => {
+                        let hash = blake3::hash(&bytes);
+                        if observed_contracts_hash.as_ref() != Some(&hash) {
+                            match parse_contracts_bytes(&opt, &bytes) {
+                                Ok(next) => {
+                                    let result =
+                                        store.write().expect("mark store lock").sync_configs(&next);
+                                    match result {
+                                        Ok((added, removed)) => {
+                                            info!(
+                                                contracts = ?next.iter().map(|config| config.contract).collect::<Vec<_>>(),
+                                                added = ?added,
+                                                removed = ?removed,
+                                                "delivery mark reloaded contracts file"
+                                            );
+                                            configs = next;
+                                            observed_contracts_hash = Some(hash);
+                                        }
+                                        Err(error) => {
+                                            warn!(
+                                                path = %path.display(),
+                                                %error,
+                                                "delivery mark contracts reload rejected"
+                                            );
+                                        }
+                                    }
+                                }
+                                Err(error) => {
+                                    warn!(
+                                        path = %path.display(),
+                                        %error,
+                                        "delivery mark contracts file parse failed"
+                                    );
+                                }
+                            }
+                        }
+                    }
+                    Err(error) => {
+                        warn!(
+                            path = %path.display(),
+                            %error,
+                            "delivery mark cannot read contracts file; keeping current contracts"
+                        );
+                    }
+                }
+            }
+        }
+        let observations = fetch_observations(binance.as_ref(), &configs).await;
         let views = {
             let mut guard = store.write().expect("mark store lock");
             apply_observations(
                 &mut guard,
-                &contracts,
+                &configs,
                 epoch,
                 timestamp_ms,
                 opt.live,
                 &observations,
             )
         };
-        for (config, view) in contracts.iter().zip(views.into_iter()) {
+        for (config, view) in configs.iter().zip(views.into_iter()) {
             match health_failures.get_mut(&config.contract) {
                 Some(log) if view.healthy => {
                     if let Some(recovered) = log.succeed() {
@@ -442,7 +506,48 @@ fn parse_fixed(field: &str, value: &str) -> anyhow::Result<Fixed> {
         .with_context(|| format!("invalid {field} {value:?}"))
 }
 
+fn parse_contracts_bytes(opt: &Opt, bytes: &[u8]) -> anyhow::Result<Vec<ContractMarkConfig>> {
+    let raw = std::str::from_utf8(bytes).context("contracts file is not UTF-8")?;
+    let global_mocks = if opt.mock_indices.is_empty() {
+        vec![parse_fixed("mock-index", "60000")?]
+    } else {
+        opt.mock_indices
+            .iter()
+            .map(|value| parse_fixed("mock-index", value))
+            .collect::<anyhow::Result<Vec<_>>>()?
+    };
+    let mut configs = parse_contract_configs(raw).map_err(anyhow::Error::msg)?;
+    let count = configs.len();
+    for (index, config) in configs.iter_mut().enumerate() {
+        if config.quote.trim().is_empty() {
+            config.quote = opt.quote.clone();
+        }
+        if config.mock_index.is_none() {
+            let mock = if global_mocks.len() == 1 {
+                global_mocks[0]
+            } else if global_mocks.len() == count {
+                global_mocks[index]
+            } else {
+                anyhow::bail!(
+                    "--mock-index must be supplied once or once per contract ({} values for {count} contracts)",
+                    global_mocks.len()
+                );
+            };
+            config.mock_index = Some(mock);
+        }
+    }
+    Ok(configs)
+}
+
 fn build_configs(opt: &Opt) -> anyhow::Result<Vec<ContractMarkConfig>> {
+    if let Some(path) = &opt.contracts_file {
+        if !opt.contracts.is_empty() || !opt.symbols.is_empty() {
+            anyhow::bail!("use either --contracts-file or --contract/--symbol, not both");
+        }
+        let bytes = std::fs::read(path)
+            .with_context(|| format!("read contracts file {}", path.display()))?;
+        return parse_contracts_bytes(opt, &bytes);
+    }
     let global_mocks = if opt.mock_indices.is_empty() {
         vec![parse_fixed("mock-index", "60000")?]
     } else {
@@ -463,24 +568,6 @@ fn build_configs(opt: &Opt) -> anyhow::Result<Vec<ContractMarkConfig>> {
             )
         }
     };
-    if let Some(path) = &opt.contracts_file {
-        if !opt.contracts.is_empty() || !opt.symbols.is_empty() {
-            anyhow::bail!("use either --contracts-file or --contract/--symbol, not both");
-        }
-        let raw = std::fs::read_to_string(path)
-            .with_context(|| format!("read contracts file {}", path.display()))?;
-        let mut configs = parse_contract_configs(&raw).map_err(anyhow::Error::msg)?;
-        let count = configs.len();
-        for (index, config) in configs.iter_mut().enumerate() {
-            if config.quote.trim().is_empty() {
-                config.quote = opt.quote.clone();
-            }
-            if config.mock_index.is_none() {
-                config.mock_index = Some(mock_for(index, count)?);
-            }
-        }
-        return Ok(configs);
-    }
 
     let contracts = if opt.contracts.is_empty() {
         vec![1u32]
@@ -736,6 +823,7 @@ mod tests {
             settlement_window_ms: DEFAULT_SETTLEMENT_WINDOW_MS,
             settlement_samples: DEFAULT_SETTLEMENT_SAMPLES,
             max_age_ms: 5_000,
+            contracts_reload_ms: 5_000,
         }
     }
 

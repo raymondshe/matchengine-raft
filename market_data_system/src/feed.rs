@@ -331,6 +331,18 @@ impl Registry {
         }
     }
 
+    /// Drops cached replay batches under `prefix` that no longer belong to the
+    /// current publisher set. Option expiries roll, so their replay caches
+    /// must not accumulate one entry per historical chain.
+    pub fn retain_latest_frames_prefix(
+        &mut self,
+        prefix: &str,
+        mut keep: impl FnMut(&str) -> bool,
+    ) {
+        self.latest_frames
+            .retain(|key, _| !key.starts_with(prefix) || keep(key));
+    }
+
     /// Most recently published complete batch for a stream key, if any.
     pub fn cached_latest_frames(&self, key: &str) -> Vec<Bytes> {
         self.latest_frames.get(key).cloned().unwrap_or_default()
@@ -513,6 +525,14 @@ impl Stats {
             .get(symbol)
             .copied()
             .unwrap_or(0)
+    }
+
+    /// Drops the per-symbol tap-loss attribution when a symbol is retired.
+    pub fn forget_history_drops(&self, symbol: &str) {
+        self.history_dropped_by_symbol
+            .lock()
+            .expect("history drop lock")
+            .remove(symbol);
     }
 
     pub fn metrics_json(&self, registry: &Registry) -> serde_json::Value {

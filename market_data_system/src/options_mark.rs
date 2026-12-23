@@ -250,10 +250,9 @@ fn publish_open_interest(
             .into(),
         );
     }
-    if grouped.is_empty() {
-        return;
-    }
+    let prefix = format!("{underlying}@optionOpenInterest@");
     let mut registry = registry.lock().expect("registry lock");
+    registry.retain_latest_frames_prefix(&prefix, |key| grouped.contains_key(key));
     for (key, payloads) in grouped {
         registry.publish_latest_frames(&key, payloads);
     }
@@ -634,6 +633,31 @@ mod tests {
             .cached_latest_frames("qqq@optionOpenInterest@261211");
         assert_eq!(1, cached.len());
         assert_eq!(payload, cached[0]);
+
+        // A later expiry replaces the cached open-interest group; the old
+        // chain's latest-value replay payload is released.
+        publish_open_interest(
+            "qqq",
+            &registry,
+            vec![OpenInterestRow {
+                symbol: "QQQ-261218-630-C".to_string(),
+                sum_open_interest: Fixed::from_units(9),
+                sum_open_interest_usd: Fixed::from_units(4_000),
+                timestamp: Some(serde_json::json!(2_000)),
+            }],
+        );
+        let registry = registry.lock().unwrap();
+        assert!(
+            registry
+                .cached_latest_frames("qqq@optionOpenInterest@261211")
+                .is_empty()
+        );
+        assert_eq!(
+            1,
+            registry
+                .cached_latest_frames("qqq@optionOpenInterest@261218")
+                .len()
+        );
     }
 
     #[test]

@@ -82,6 +82,28 @@ enum Command {
         #[arg(long, default_value = "trading")]
         status: String,
     },
+    /// Submit the atomic administrative close (expire working orders,
+    /// settle open positions at the price or fresh mark, release holds and
+    /// delist).
+    AdminCloseContract {
+        #[arg(long, default_value_t = 1)]
+        contract: u32,
+        #[arg(long)]
+        price: Option<String>,
+        #[arg(long, default_value = "delivery-cli admin close")]
+        reason: String,
+    },
+    /// Update mutable display metadata (`contractType`/`displayAlias`) on an
+    /// existing contract without restarting the ledger.
+    UpdateContractSpec {
+        #[arg(long, default_value_t = 1)]
+        contract: u32,
+        /// `currentQuarter` or `nextQuarter`.
+        #[arg(long)]
+        contract_type: String,
+        #[arg(long)]
+        display_alias: String,
+    },
     /// Print one contract as JSON.
     Contract {
         #[arg(long, default_value_t = 1)]
@@ -366,6 +388,44 @@ async fn main() -> Result<()> {
         Command::Contract { contract } => {
             let contract = client.contract(contract).await?;
             println!("{}", serde_json::to_string_pretty(&contract)?);
+        }
+        Command::AdminCloseContract {
+            contract,
+            price,
+            reason,
+        } => {
+            let price = match price {
+                Some(value) => parse_fixed(&value)?,
+                None => Fixed::ZERO,
+            };
+            let now = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |duration| duration.as_millis() as u64);
+            let response = client
+                .admin_close_contract(contract, price, now, &reason)
+                .await?;
+            println!("{}", serde_json::to_string_pretty(&response.outcome)?);
+        }
+        Command::UpdateContractSpec {
+            contract,
+            contract_type,
+            display_alias,
+        } => {
+            let contract_type = match contract_type.trim().to_ascii_lowercase().as_str() {
+                "currentquarter" | "current_quarter" | "current-quarter" => {
+                    matchengine_delivery_ledger::types::DeliveryContractType::CurrentQuarter
+                }
+                "nextquarter" | "next_quarter" | "next-quarter" => {
+                    matchengine_delivery_ledger::types::DeliveryContractType::NextQuarter
+                }
+                other => anyhow::bail!(
+                    "invalid --contract-type {other:?}; expected currentQuarter or nextQuarter"
+                ),
+            };
+            let response = client
+                .update_contract_spec(contract, contract_type, &display_alias)
+                .await?;
+            println!("{}", serde_json::to_string_pretty(&response.outcome)?);
         }
         Command::Account { user, asset } => {
             let asset = parse_asset(&asset);

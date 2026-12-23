@@ -168,6 +168,15 @@ pub fn materialize_with_retired(
             existing_slots.clone(),
         )
     };
+    let listing_for_plan;
+    let listing = if retired_dates.is_empty() {
+        listing
+    } else {
+        let mut with_retired = listing.clone();
+        with_retired.retired_dates = retired_dates.iter().cloned().collect();
+        listing_for_plan = with_retired;
+        &listing_for_plan
+    };
     let mut plan = options_plan::plan_chain(
         listing,
         &PlanContext {
@@ -330,6 +339,8 @@ pub fn materialize_with_retired(
                 quorum_bps: f64::from(listing.settlement.quorum_bps),
                 max_source_age_ms: listing.settlement.max_source_age_ms,
                 auto_exercise: true,
+                admin_close: false,
+                admin_close_price: String::new(),
             },
             status: Default::default(),
         };
@@ -1288,13 +1299,18 @@ mod tests {
         let materialized =
             materialize_with_retired(&test_catalog(), &service(), now(), Some("650"), &retired)
                 .unwrap();
-        assert!(!materialized.changed, "{materialized:?}");
-        assert!(materialized.expiries.is_empty());
-        assert!(materialized.series.is_empty());
-        assert!(materialized.symbols.is_empty());
-        assert!(materialized.deployments.is_empty());
-        assert!(materialized.routes.is_empty());
-        assert!(materialized.bindings.is_empty());
+        assert!(materialized.changed, "{materialized:?}");
+        // The retired Monday date does not consume the only live slot; the
+        // next trading date (Tuesday) is materialized instead.
+        assert_eq!(materialized.expiries.len(), 1);
+        assert_eq!(materialized.expiries[0].name, "qqq-261215");
+        assert_eq!(materialized.series.len(), 2);
+        assert!(
+            materialized
+                .series
+                .iter()
+                .all(|series| series.spec.expiry == "qqq-261215")
+        );
     }
 
     #[test]

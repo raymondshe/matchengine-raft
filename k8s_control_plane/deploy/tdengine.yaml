@@ -95,9 +95,10 @@ data:
     # 0  no query allowed, queries are disabled
     # queryBufferSize           -1
 
-    # Keep 1 GiB of host memory free instead of TDengine's default 20% of host
-    # physical memory. The default reserve rejects every query with "Query
-    # memory exhausted" whenever the other lab pods spike memory.
+    # Keep 1 GiB of host memory free. This is TDengine's minimum accepted
+    # reserve (the default is 20% of host physical memory); queries are
+    # rejected with "Query memory exhausted" whenever MemAvailable drops
+    # below it.
     minReservedMemorySize     1024
 
     # The compressed rpc message, option:
@@ -589,7 +590,9 @@ spec:
               memory: 16Mi
             limits:
               cpu: 100m
-              memory: 64Mi
+              # Node 22's proxy process peaks above 64 MiB under the
+              # market-data query fan-out; 64 MiB caused crash loops.
+              memory: 128Mi
       volumes:
         - name: data
           persistentVolumeClaim:

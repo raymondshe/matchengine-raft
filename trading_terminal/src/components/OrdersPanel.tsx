@@ -24,6 +24,13 @@ import type {
 import { useMarketFeed } from "../hooks/useMarketFeed";
 import { formatAmount } from "../lib/format";
 import {
+  estimateDerivativeEconomics,
+  estimateSpotFreeze,
+  findDerivativeMeta,
+  type DerivativeEconomicsMeta,
+} from "../lib/deskFreeze";
+import type { SymbolConfig } from "../lib/types";
+import {
   displayForConfig,
   formatSymbolPrice,
   formatSymbolQuantity,
@@ -71,6 +78,12 @@ export function OrdersPanel({
   const stops = state?.stops.items ?? [];
   const positions = (desk.positions ?? []).filter((entry) => Number(entry.position.size) !== 0);
   const conditionals = desk.conditionals;
+  const derivativeMeta = desk.isPerp
+    ? findDerivativeMeta(
+        [...orders, ...stops],
+        desk.isDelivery ? "delivery" : "perpetual",
+      )
+    : null;
   const [tpSl, setTpSl] = useState<DeskPerpPosition | null>(null);
   const [ocoPairs, setOcoPairs] = useState<Record<string, string>>(readOcoPairs);
   const display = useMemo(() => displayForConfig(state?.symbol.config ?? null), [state?.symbol.config]);
@@ -242,6 +255,10 @@ export function OrdersPanel({
           pendingCancels={desk.pendingCancelSequences}
           pendingAmends={desk.pendingAmendOrders}
           display={display}
+          symbolConfig={state?.symbol.config ?? null}
+          derivativeMeta={derivativeMeta}
+          isDerivative={desk.isPerp}
+          lastTradePrice={state?.book.last_trade_price ?? null}
           onCancel={desk.cancelOrder}
           onAmend={setAmendEntry}
           empty="No resting orders"
@@ -253,6 +270,10 @@ export function OrdersPanel({
           pendingCancels={desk.pendingCancelSequences}
           pendingAmends={desk.pendingAmendOrders}
           display={display}
+          symbolConfig={state?.symbol.config ?? null}
+          derivativeMeta={derivativeMeta}
+          isDerivative={desk.isPerp}
+          lastTradePrice={state?.book.last_trade_price ?? null}
           onCancel={desk.cancelOrder}
           onAmend={setAmendEntry}
           empty="No parked stops"
@@ -361,6 +382,10 @@ function OrdersTable({
   pendingCancels,
   pendingAmends,
   display,
+  symbolConfig,
+  derivativeMeta,
+  isDerivative,
+  lastTradePrice,
   onCancel,
   onAmend,
   empty,
@@ -371,6 +396,10 @@ function OrdersTable({
   pendingCancels?: Set<number>;
   pendingAmends?: Record<number, PendingAmendOverlay>;
   display: SymbolDisplay;
+  symbolConfig: SymbolConfig | null;
+  derivativeMeta: DerivativeEconomicsMeta | null;
+  isDerivative: boolean;
+  lastTradePrice: string | null;
   onCancel: (entry: DeskOrderEntry) => Promise<unknown>;
   onAmend: (entry: DeskOrderEntry) => void;
   empty: string;
@@ -411,9 +440,18 @@ function OrdersTable({
         ) : (
           entries.map((entry) => {
             const order = entry.order;
-            const freeze = entry.economics?.freeze;
-            const perpetual = entry.economics?.perpetual;
-            const delivery = entry.economics?.delivery;
+            const economics =
+              entry.economics ??
+              (isDerivative && derivativeMeta
+                ? estimateDerivativeEconomics(order, symbolConfig, derivativeMeta, {
+                    fallbackPrice: lastTradePrice,
+                  })
+                : null);
+            const freeze =
+              economics?.freeze ??
+              estimateSpotFreeze(order, isDerivative ? null : symbolConfig, lastTradePrice);
+            const perpetual = economics?.perpetual;
+            const delivery = economics?.delivery;
             const freezeTitle = freeze
               ? [
                   ...(perpetual

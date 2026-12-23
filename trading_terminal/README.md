@@ -612,11 +612,23 @@ terminal with `kubectl`; do not apply it while a `TradingTerminal` CR is active,
 ## 📝 Notes
 
 - The spot freeze/estimate panel is a demo estimate from the order-system BFF;
-  the engine holds no balances. For a perp target the state projection resolves
-  each resting order's leverage and reduce-only flag from the perp ledger order,
-  exposing freeze/IM/fee economics (with a breakdown tooltip in the Freeze
-  column); reduce-only shows only the estimated fee and the ledger remains the
-  authority for account holds (#64l).
+  the engine holds no balances. Private `executionReport`/`ORDER_TRADE_UPDATE`
+  patches clear stale row estimates and schedule a debounced fresh `/state`
+  reconcile (bounded max wait under sustained order flow); spot rows estimate
+  freeze locally from the patched terms so the Freeze column updates
+  immediately between authoritative snapshots. For a perp target the state
+  projection resolves each resting order's leverage and reduce-only flag from
+  the perp ledger order, exposing freeze/IM/fee economics (with a breakdown
+  tooltip in the Freeze column); reduce-only shows only the estimated fee and
+  the ledger remains the authority for account holds (#64l). Perp and inverse
+  delivery rows that change between snapshots are re-priced immediately with
+  the same 18-scale fixed math as the ledger, recovering per-order
+  leverage/multiplier/fee metadata from the previous row or a sibling resting
+  order (`OrdersPanel` also fills a snapshot row whose ledger bind lagged).
+  Options open orders live on the options page, which reads
+  `/options/v1/overview` and has no Freeze column; generic `/api/v1/state`
+  option orders still carry `economics: null` because collateral is reserved in
+  the options ledger.
 - Symbols/targets: the terminal loads the three Binance-style `exchangeInfo` documents (with the shared catalog and refreshed on tab visibility), merges delivery targets from the BFF `/api/v1/backends`, and pairs each with the order-desk target of the same id. A target whose engine is stopped shows the desk's transport error
   in the warning banner.
 - `client_order_id` is generated per submit, so double-clicks place two

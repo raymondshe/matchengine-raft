@@ -7,6 +7,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 
+import { estimateSpotFreeze } from "../src/lib/deskFreeze";
 import { normalizeOrderReport } from "../src/lib/deskPatch";
 import {
   applyStateSnapshot,
@@ -40,6 +41,21 @@ function orderEntry(sequence: number, price = "100", volume = "1"): DeskOrderEnt
       stop_price: "0",
     },
     economics: null,
+  };
+}
+
+function spotEconomics(amount: string, referencePrice: string): NonNullable<DeskOrderEntry["economics"]> {
+  return {
+    freeze: {
+      amount,
+      asset: "USDT",
+      role: "maker",
+      basis: "quote_notional",
+      fee_rate: "0",
+      reference_price: referencePrice,
+    },
+    maker: null,
+    taker: null,
   };
 }
 
@@ -399,6 +415,127 @@ test("perp nested execution reports use the same cursor guard and optimistic ove
   );
   assert.deepEqual(matched.pendingAmends, {});
   assert.equal(resting.orders.items.length, 1);
+});
+
+test("private NEW and AMENDMENT reports clear stale freeze economics until fresh state", () => {
+  const key = "gbpusd:1";
+  const initial = applied(
+    applyStateSnapshot({
+      key,
+      next: state(
+        [{ ...orderEntry(10, "100", "2"), economics: spotEconomics("200", "100") }],
+        { log_index: 5, ordinal: 0 },
+      ),
+      lastReportCursor: null,
+      lastStateCursor: null,
+      lastLedgerSeq: null,
+      pendingCancels: {},
+      pendingAmends: {},
+      optimisticConditionalKeys: new Set(),
+    }),
+  );
+
+  // An amend that replaces sequence 10 with sequence 11 at new terms must not
+  // carry the pre-amend freeze estimate onto the new row.
+  const amended = reduceOrderReport(
+    { state: initial.state, conditionals: [] },
+    report({
+      i: 11,
+      prev: 10,
+      p: "101",
+      q: "2.5",
+      remaining: "2.5",
+      x: "AMENDMENT",
+      X: "NEW",
+      eventId: "6:0",
+      logIndex: 6,
+    }),
+    null,
+    initial.stateCursor,
+  );
+  assert.equal(amended.applied, true);
+  assert.equal(amended.state.orders.items.length, 1);
+  assert.equal(amended.state.orders.items[0].order.sequence, 11);
+  assert.equal(amended.state.orders.items[0].order.price, "101");
+  assert.equal(amended.state.orders.items[0].order.volume, "2.5");
+  assert.equal(
+    amended.state.orders.items[0].economics,
+    null,
+    "amended order must clear its stale freeze estimate before the state reconcile",
+  );
+  const estimatedAmend = estimateSpotFreeze(
+    amended.state.orders.items[0].order,
+    initial.state.symbol.config,
+    amended.state.book.last_trade_price,
+  );
+  assert.equal(estimatedAmend?.amount, "252.5");
+  assert.equal(estimatedAmend?.asset, "USDT");
+  assert.equal(estimatedAmend?.reference_price, "101");
+
+  const freshAmend = applied(
+    applyStateSnapshot({
+      key,
+      next: state(
+        [{ ...orderEntry(11, "101", "2.5"), economics: spotEconomics("252.5", "101") }],
+        { log_index: 6, ordinal: 0 },
+      ),
+      lastReportCursor: amended.nextReportCursor,
+      lastStateCursor: initial.stateCursor,
+      lastLedgerSeq: null,
+      pendingCancels: {},
+      pendingAmends: {},
+      optimisticConditionalKeys: new Set(),
+    }),
+  );
+  assert.equal(freshAmend.state.orders.items[0].economics?.freeze.amount, "252.5");
+  assert.equal(freshAmend.state.orders.items[0].economics?.freeze.reference_price, "101");
+
+  // A NEW report inserts a row with no estimate; the fresh snapshot fills it.
+  const rested = reduceOrderReport(
+    { state: initial.state, conditionals: [] },
+    report({
+      i: 12,
+      p: "99",
+      q: "3",
+      remaining: "3",
+      x: "NEW",
+      X: "NEW",
+      eventId: "7:0",
+      logIndex: 7,
+    }),
+    null,
+    initial.stateCursor,
+  );
+  assert.equal(rested.applied, true);
+  const inserted = rested.state.orders.items.find((entry) => entry.order.sequence === 12);
+  assert.ok(inserted);
+  assert.equal(inserted.economics, null);
+  assert.equal(
+    estimateSpotFreeze(inserted.order, initial.state.symbol.config)?.amount,
+    "297",
+  );
+
+  const freshNew = applied(
+    applyStateSnapshot({
+      key,
+      next: state(
+        [
+          { ...orderEntry(12, "99", "3"), economics: spotEconomics("297", "99") },
+          { ...orderEntry(10, "100", "2"), economics: spotEconomics("200", "100") },
+        ],
+        { log_index: 7, ordinal: 0 },
+      ),
+      lastReportCursor: rested.nextReportCursor,
+      lastStateCursor: initial.stateCursor,
+      lastLedgerSeq: null,
+      pendingCancels: {},
+      pendingAmends: {},
+      optimisticConditionalKeys: new Set(),
+    }),
+  );
+  const reconciled = freshNew.state.orders.items.find((entry) => entry.order.sequence === 12);
+  assert.ok(reconciled);
+  assert.equal(reconciled.economics?.freeze.amount, "297");
 });
 
 test("OCO cancel keeps both legs pending-cancel and drops the pair only when both are terminal", () => {

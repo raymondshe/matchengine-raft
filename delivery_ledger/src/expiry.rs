@@ -30,6 +30,7 @@ use crate::types::ContractId;
 use crate::types::ContractSpec;
 use crate::types::DeliveryCommand;
 use crate::types::DeliveryContractStatus;
+use crate::types::DeliveryErrorCode;
 use crate::types::DeliveryOutcome;
 use crate::types::DeliverySettlement;
 
@@ -73,6 +74,10 @@ pub struct ExpiryStats {
     /// Stale working orders force-expired after the cancel grace elapsed.
     pub open_orders_expired: u64,
     pub pages_settled: u64,
+    /// Positions settled atomically by an administrative close.
+    pub positions_settled: u64,
+    /// Pending conditionals cancelled by an administrative close.
+    pub conditionals_cancelled: u64,
     pub settlement_price: Option<Fixed>,
     pub done: bool,
 }
@@ -85,6 +90,13 @@ pub struct ExpiryConfig {
     pub mark_addr: Option<String>,
     /// Optional static fallback settlement price (lab/DR).
     pub settlement_price: Option<Fixed>,
+    /// Explicit administrative close path: bypass the expiry calendar and
+    /// submit the atomic `AdminCloseContract` command.
+    pub admin_close: bool,
+    /// Optional explicit admin-close price; when absent the worker prefers a
+    /// fresh live mark view and falls back to the ledger's replicated mark
+    /// checkpoint.
+    pub admin_close_price: Option<Fixed>,
     pub settlement_window_ms: u64,
     pub settlement_samples: u32,
     pub max_positions: u32,
@@ -98,6 +110,8 @@ impl Default for ExpiryConfig {
             contract: 1,
             mark_addr: None,
             settlement_price: None,
+            admin_close: false,
+            admin_close_price: None,
             settlement_window_ms: DEFAULT_SETTLEMENT_WINDOW_MS,
             settlement_samples: DEFAULT_SETTLEMENT_SAMPLES,
             max_positions: 1_000,
@@ -138,6 +152,14 @@ impl ExpiryWorker {
         if config.contract == 0 {
             return Err(ExpiryError::Config("contract must be positive".into()));
         }
+        if config
+            .admin_close_price
+            .is_some_and(|price| price <= Fixed::ZERO)
+        {
+            return Err(ExpiryError::Config(
+                "admin close price must be positive".into(),
+            ));
+        }
         config.page_limit = config.page_limit.clamp(1, 4_096);
         config.max_positions = config.max_positions.clamp(1, 4_096);
         config.settlement_window_ms = config.settlement_window_ms.max(1);
@@ -170,6 +192,9 @@ impl ExpiryWorker {
     }
 
     pub async fn tick(&mut self, now_ms: u64) -> Result<ExpiryStats, ExpiryError> {
+        if self.config.admin_close {
+            return self.tick_admin_close(now_ms).await;
+        }
         let mut spec = self.contract_spec().await?;
         let mut stats = ExpiryStats {
             contract: self.config.contract,
@@ -177,6 +202,8 @@ impl ExpiryWorker {
             open_orders_cancelled: 0,
             open_orders_expired: 0,
             pages_settled: 0,
+            positions_settled: 0,
+            conditionals_cancelled: 0,
             settlement_price: self.settled_price,
             done: false,
         };
@@ -603,6 +630,95 @@ impl ExpiryWorker {
                 stats.phase = spec.status.as_str().to_string();
                 Ok(stats)
             }
+        }
+    }
+
+    /// Administrative contract close: expire working orders/conditionals,
+    /// settle all open positions, release holds/margin and delist in one
+    /// replicated command. Already-delisted or archived contracts are
+    /// terminal no-ops. A supplied `admin_close_price` wins; otherwise a fresh
+    /// live mark view is used, and if unavailable the ledger may consume its
+    /// fresh replicated mark checkpoint (zero price).
+    async fn tick_admin_close(&mut self, now_ms: u64) -> Result<ExpiryStats, ExpiryError> {
+        let mut stats = ExpiryStats {
+            contract: self.config.contract,
+            phase: "admin_close".to_string(),
+            open_orders_cancelled: 0,
+            open_orders_expired: 0,
+            pages_settled: 0,
+            positions_settled: 0,
+            conditionals_cancelled: 0,
+            settlement_price: None,
+            done: false,
+        };
+        let Some(spec) = self.client.contract(self.config.contract).await? else {
+            stats.phase = "delisted".into();
+            stats.done = true;
+            return Ok(stats);
+        };
+        if spec.status == DeliveryContractStatus::Delisted {
+            stats.phase = "delisted".into();
+            stats.done = true;
+            if let Some(settlement) = self.client.settlement(self.config.contract).await? {
+                stats.settlement_price = Some(settlement.settlement_price);
+            }
+            return Ok(stats);
+        }
+        let mut price = self.config.admin_close_price.unwrap_or(Fixed::ZERO);
+        if price <= Fixed::ZERO
+            && let Some(mark) = &self.mark
+        {
+            match mark.view(self.config.contract).await {
+                Ok(Some(view))
+                    if view.fresh_at(now_ms, spec.max_mark_age_ms) && view.mark > Fixed::ZERO =>
+                {
+                    price = view.mark;
+                }
+                Ok(_) => {}
+                Err(error) => {
+                    tracing::warn!(
+                        contract = self.config.contract,
+                        %error,
+                        "admin close mark view unavailable; using ledger checkpoint"
+                    );
+                }
+            }
+        }
+        let response = self
+            .client
+            .admin_close_contract(self.config.contract, price, now_ms, "admin contract close")
+            .await?;
+        match response.outcome {
+            DeliveryOutcome::AdminClosed {
+                orders_expired,
+                conditionals_cancelled,
+                positions_settled,
+                settlement_price,
+                status,
+                ..
+            } => {
+                stats.phase = status.as_str().to_string();
+                stats.done = status == DeliveryContractStatus::Delisted;
+                stats.open_orders_expired = u64::from(orders_expired);
+                stats.conditionals_cancelled = u64::from(conditionals_cancelled);
+                stats.positions_settled = u64::from(positions_settled);
+                stats.settlement_price = Some(settlement_price);
+                Ok(stats)
+            }
+            DeliveryOutcome::Rejected {
+                code: DeliveryErrorCode::UnknownContract,
+            } => {
+                stats.phase = "delisted".into();
+                stats.done = true;
+                Ok(stats)
+            }
+            DeliveryOutcome::Rejected { code } => Err(ExpiryError::Source(format!(
+                "admin close rejected: {}",
+                code.as_str()
+            ))),
+            other => Err(ExpiryError::Source(format!(
+                "unexpected admin close response: {other:?}"
+            ))),
         }
     }
 

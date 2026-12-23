@@ -209,6 +209,602 @@ pub struct ShutdownResult {
     pub notes: Vec<String>,
 }
 
+/// Result of administratively closing one generated options chain date.
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CloseOptionChainResult {
+    pub service: String,
+    pub date: String,
+    pub expiries: Vec<String>,
+    pub contracts: usize,
+    pub removed_bindings: usize,
+    pub disabled_deployments: usize,
+    pub disabled_routes: usize,
+    pub retired_dates: Vec<String>,
+    pub changed: bool,
+    pub notes: Vec<String>,
+}
+
+/// Normalize an options expiry name or date to the `YYMMDD` retired-date
+/// suffix stored in `OptionLedgerService.spec.listing.retiredDates`.
+pub fn normalize_option_chain_date(value: &str) -> Option<String> {
+    let value = value.trim();
+    if value.len() == 6 && value.bytes().all(|byte| byte.is_ascii_digit()) {
+        return Some(value.to_string());
+    }
+    if value.len() == 10
+        && value.as_bytes()[4] == b'-'
+        && value.as_bytes()[7] == b'-'
+        && value[..4].bytes().all(|byte| byte.is_ascii_digit())
+        && value[5..7].bytes().all(|byte| byte.is_ascii_digit())
+        && value[8..].bytes().all(|byte| byte.is_ascii_digit())
+    {
+        return Some(format!("{}{}{}", &value[2..4], &value[5..7], &value[8..]));
+    }
+    let (_, suffix) = value.rsplit_once('-')?;
+    if suffix.len() == 6 && suffix.bytes().all(|byte| byte.is_ascii_digit()) {
+        Some(suffix.to_string())
+    } else {
+        None
+    }
+}
+
+fn option_date_suffix(name: &str) -> Option<&str> {
+    let (_, suffix) = name.rsplit_once('-')?;
+    (suffix.len() == 6 && suffix.bytes().all(|byte| byte.is_ascii_digit())).then_some(suffix)
+}
+
+/// Administratively close one generated options chain date through the
+/// manager. Removes the date's ledger bindings, disables its deployments and
+/// routes, and adds the date to `spec.listing.retiredDates`; the operator then
+/// drains workers/engine children and deletes the generated CRs and shard.
+/// Ledger settlement history is never deleted.
+pub fn close_option_chain_date(
+    catalog: &mut Catalog,
+    service_name: &str,
+    raw_date: &str,
+    confirm: &str,
+    settlement_price: &str,
+) -> Result<CloseOptionChainResult, ApiError> {
+    let settlement_price = settlement_price.trim();
+    if !settlement_price.is_empty()
+        && (!crate::validate::is_positive_decimal(settlement_price)
+            || settlement_price
+                .chars()
+                .any(|character| !character.is_ascii_digit() && character != '.'))
+    {
+        return Err(ApiError::bad_request(
+            "invalid_settlement_price",
+            format!("settlementPrice {settlement_price:?} must be a positive decimal"),
+        ));
+    }
+    let Some(date) = normalize_option_chain_date(raw_date) else {
+        return Err(ApiError::bad_request(
+            "invalid_option_chain_date",
+            format!("{raw_date:?} is not an options expiry date or YYMMDD suffix"),
+        ));
+    };
+    let confirmed = confirm.trim();
+    if confirmed != raw_date.trim()
+        && confirmed != date
+        && confirmed != raw_date.trim().trim_start_matches('-')
+    {
+        return Err(ApiError::bad_request(
+            "confirmation_required",
+            format!(
+                "closing options chain date {date} requires confirm={raw_date:?} or confirm={date:?}"
+            ),
+        ));
+    }
+    let service = catalog
+        .option_ledger_services
+        .get(service_name)
+        .cloned()
+        .ok_or_else(|| {
+            ApiError::not_found(
+                "option_ledger_service_not_found",
+                format!("unknown option ledger service {service_name}"),
+            )
+        })?;
+    let listing = service.spec.listing.as_ref().ok_or_else(|| {
+        ApiError::conflict(
+            "listing_required",
+            format!("option ledger service {service_name} has no spec.listing policy"),
+        )
+    })?;
+    let underlying = listing.underlying.clone();
+    let retired_before = listing.retired_dates.clone();
+
+    let mut expiry_names: Vec<String> = catalog
+        .option_expiries
+        .keys()
+        .filter(|name| option_date_suffix(name) == Some(date.as_str()))
+        .cloned()
+        .collect();
+    expiry_names.sort();
+
+    let mut series_names: BTreeSet<String> = catalog
+        .option_series
+        .iter()
+        .filter(|(_, series)| {
+            option_date_suffix(&series.spec.expiry) == Some(date.as_str())
+                && (underlying.is_empty() || series.spec.underlying == underlying)
+        })
+        .map(|(name, _)| name.clone())
+        .collect();
+    let mut symbol_names: BTreeSet<String> = BTreeSet::new();
+    for series_name in series_names.clone() {
+        if let Some(series) = catalog.option_series.get(&series_name) {
+            symbol_names.insert(series.spec.symbol.clone());
+        }
+        if catalog.symbols.contains_key(&series_name) {
+            symbol_names.insert(series_name.clone());
+        }
+    }
+    for binding in &service.spec.contracts {
+        if binding.series.split('-').any(|part| part == date) {
+            series_names.insert(binding.series.clone());
+            if catalog.symbols.contains_key(&binding.series) {
+                symbol_names.insert(binding.series.clone());
+            }
+        }
+    }
+    let mut contract_ids: BTreeSet<u32> = BTreeSet::new();
+    for symbol_name in &symbol_names {
+        if let Some(symbol) = catalog.symbols.get(symbol_name) {
+            contract_ids.insert(symbol.spec.symbol_id);
+        }
+    }
+    for binding in &service.spec.contracts {
+        if series_names.contains(&binding.series) {
+            contract_ids.insert(binding.contract);
+        }
+    }
+    let deployment_names: BTreeSet<String> = catalog
+        .deployments
+        .iter()
+        .filter(|(name, deployment)| {
+            symbol_names.contains(&deployment.spec.symbol_ref)
+                || name.contains(&format!("-{date}-"))
+        })
+        .map(|(name, _)| name.clone())
+        .collect();
+    let route_names: BTreeSet<String> = catalog
+        .routes
+        .iter()
+        .filter(|(name, route)| {
+            symbol_names.contains(&route.spec.symbol_ref)
+                || symbol_names.contains(*name)
+                || route.name.contains(&format!("-{date}-"))
+        })
+        .map(|(name, _)| name.clone())
+        .collect();
+    let mut shard_names: BTreeSet<String> = deployment_names
+        .iter()
+        .filter_map(|name| catalog.deployments.get(name))
+        .map(|deployment| deployment.spec.shard_ref.clone())
+        .collect();
+    for name in catalog.shards.keys() {
+        if name.ends_with(&format!("-{date}")) || name.contains(&format!("-{date}-")) {
+            shard_names.insert(name.clone());
+        }
+    }
+
+    let binding_matches = |binding: &crate::model::OptionContractBinding| {
+        series_names.contains(&binding.series)
+            || contract_ids.contains(&binding.contract)
+            || binding.series.split('-').any(|part| part == date)
+    };
+    let has_bindings = service.spec.contracts.iter().any(binding_matches);
+    if expiry_names.is_empty()
+        && series_names.is_empty()
+        && symbol_names.is_empty()
+        && deployment_names.is_empty()
+        && route_names.is_empty()
+        && shard_names.is_empty()
+        && !has_bindings
+    {
+        if retired_before.iter().any(|value| value == &date) {
+            return Ok(CloseOptionChainResult {
+                service: service_name.to_string(),
+                date,
+                expiries: Vec::new(),
+                contracts: 0,
+                removed_bindings: 0,
+                disabled_deployments: 0,
+                disabled_routes: 0,
+                retired_dates: retired_before,
+                changed: false,
+                notes: vec![
+                    "date is already recorded in spec.listing.retiredDates; no generated resources remain"
+                        .to_string(),
+                ],
+            });
+        }
+        return Err(ApiError::not_found(
+            "option_chain_date_not_found",
+            format!("option ledger service {service_name} has no chain resources for date {date}"),
+        ));
+    }
+
+    let staged_admin_close = !expiry_names.is_empty();
+    if staged_admin_close
+        && retired_before.iter().any(|value| value == &date)
+        && expiry_names.iter().all(|name| {
+            catalog
+                .option_expiries
+                .get(name)
+                .is_some_and(|expiry| expiry.spec.admin_close)
+        })
+    {
+        return Ok(CloseOptionChainResult {
+            service: service_name.to_string(),
+            date,
+            expiries: expiry_names,
+            contracts: contract_ids.len(),
+            removed_bindings: 0,
+            disabled_deployments: 0,
+            disabled_routes: 0,
+            retired_dates: retired_before,
+            changed: false,
+            notes: vec![
+                "administrative close already requested; awaiting ledger close and operator cleanup"
+                    .to_string(),
+            ],
+        });
+    }
+
+    let mut candidate = catalog.clone();
+    let mut removed_bindings = 0usize;
+    let mut disabled_deployments = 0usize;
+    let mut disabled_routes = 0usize;
+    let mut changed = false;
+    let mut retired_dates = Vec::new();
+    if staged_admin_close {
+        for name in &expiry_names {
+            if let Some(expiry) = candidate.option_expiries.get_mut(name) {
+                if !expiry.spec.admin_close {
+                    expiry.spec.admin_close = true;
+                    changed = true;
+                }
+                if !settlement_price.is_empty() && expiry.spec.admin_close_price != settlement_price
+                {
+                    expiry.spec.admin_close_price = settlement_price.to_string();
+                    changed = true;
+                }
+            }
+        }
+    }
+    if let Some(target) = candidate.option_ledger_services.get_mut(service_name) {
+        if !staged_admin_close {
+            let before = target.spec.contracts.len();
+            target
+                .spec
+                .contracts
+                .retain(|binding| !binding_matches(binding));
+            removed_bindings = before.saturating_sub(target.spec.contracts.len());
+            if removed_bindings > 0 {
+                changed = true;
+            }
+        }
+        let listing = target.spec.listing.as_mut().ok_or_else(|| {
+            ApiError::conflict(
+                "listing_required",
+                format!("option ledger service {service_name} has no spec.listing policy"),
+            )
+        })?;
+        if !listing
+            .retired_dates
+            .iter()
+            .any(|date_value| date_value == &date)
+        {
+            listing.retired_dates.push(date.clone());
+            listing.retired_dates.sort();
+            changed = true;
+        }
+        retired_dates = listing.retired_dates.clone();
+        if changed {
+            target.status.phase = Phase::Pending;
+            target.status.message = if staged_admin_close {
+                format!(
+                    "option chain date {date} administrative close requested; expiry worker closing ledger positions/orders before operator cleanup"
+                )
+            } else {
+                format!(
+                    "option chain date {date} administratively closed; operator draining and deleting generated resources"
+                )
+            };
+            target.status.conditions.clear();
+        }
+    }
+    if !staged_admin_close {
+        for (name, deployment) in candidate.deployments.iter_mut() {
+            if deployment_names.contains(name) {
+                if deployment.spec.desired_state != DeploymentState::Disabled {
+                    deployment.spec.desired_state = DeploymentState::Disabled;
+                    disabled_deployments += 1;
+                    changed = true;
+                }
+                if deployment.status.phase != Phase::Disabled {
+                    deployment.status.phase = Phase::Disabled;
+                    changed = true;
+                }
+            }
+        }
+    }
+    for (name, route) in candidate.routes.iter_mut() {
+        if route_names.contains(name) {
+            if route.spec.state != RouteState::Disabled {
+                route.spec.state = RouteState::Disabled;
+                disabled_routes += 1;
+                changed = true;
+            }
+            if route.status.phase != Phase::Disabled {
+                route.status.phase = Phase::Disabled;
+                changed = true;
+            }
+        }
+    }
+    if !staged_admin_close {
+        for name in &symbol_names {
+            if let Some(symbol) = candidate.symbols.get_mut(name)
+                && symbol.status.phase != Phase::Disabled
+            {
+                symbol.status.phase = Phase::Disabled;
+                changed = true;
+            }
+        }
+    }
+    let report = validate_catalog(&candidate);
+    if !report.is_ok() {
+        return Err(ApiError::unprocessable(report));
+    }
+    crate::render::render_option_ledger_service(&candidate, service_name, None)?;
+    *catalog = candidate;
+    let notes = if staged_admin_close {
+        vec![
+            "admin close requested; the expiry worker expires working orders, settles open positions and releases holds/margin before the operator drains and removes workloads".to_string(),
+            "ledger settlement history is retained; listing.retiredDates suppresses rematerialization of this date".to_string(),
+        ]
+    } else {
+        vec![
+            "ledger settlement history is retained; the operator stages a drain before deleting generated CRs and the per-date shard".to_string(),
+            "listing.retiredDates suppresses rematerialization of this date".to_string(),
+        ]
+    };
+    catalog.audit(
+        "api",
+        "close-option-chain-date",
+        service_name,
+        format!(
+            "closed option chain date {date}: staged={staged_admin_close}; removed {removed_bindings} binding(s), disabled {disabled_deployments} deployment(s) and {disabled_routes} route(s); retiredDates={retired_dates:?}"
+        ),
+    );
+    Ok(CloseOptionChainResult {
+        service: service_name.to_string(),
+        date,
+        expiries: expiry_names,
+        contracts: contract_ids.len(),
+        removed_bindings,
+        disabled_deployments,
+        disabled_routes,
+        retired_dates,
+        changed,
+        notes,
+    })
+}
+
+/// Result of administratively closing one delivery contract.
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CloseDeliveryContractResult {
+    pub service: String,
+    pub contract: u32,
+    pub symbol: String,
+    pub admin_close: bool,
+    pub admin_close_price: String,
+    pub retired_contracts: Vec<u32>,
+    pub changed: bool,
+    pub notes: Vec<String>,
+}
+
+/// Administratively close one delivery contract through the manager. The
+/// contract stays bound (and its expiry worker keeps running) with
+/// `adminClose` staged so the ledger can expire working orders/conditionals,
+/// settle open positions and release frozen funds atomically. The contract is
+/// recorded in `spec.retiredContracts` so the planner never re-lists it and
+/// the operator drains/cleans resources after the ledger reports `Delisted`.
+/// Ledger settlement/history is retained.
+pub fn close_delivery_contract(
+    catalog: &mut Catalog,
+    service_name: &str,
+    contract_id: u32,
+    confirm: &str,
+    raw_price: &str,
+    reason: &str,
+) -> Result<CloseDeliveryContractResult, ApiError> {
+    if contract_id == 0 {
+        return Err(ApiError::bad_request(
+            "invalid_delivery_contract",
+            "delivery contract id must be positive",
+        ));
+    }
+    let settlement_price = raw_price.trim();
+    if !settlement_price.is_empty()
+        && (!crate::validate::is_positive_decimal(settlement_price)
+            || settlement_price
+                .chars()
+                .any(|character| !character.is_ascii_digit() && character != '.'))
+    {
+        return Err(ApiError::bad_request(
+            "invalid_settlement_price",
+            format!("settlementPrice {settlement_price:?} must be a positive decimal"),
+        ));
+    }
+    let service = catalog
+        .delivery_ledger_services
+        .get(service_name)
+        .cloned()
+        .ok_or_else(|| {
+            ApiError::not_found(
+                "delivery_ledger_service_not_found",
+                format!("unknown delivery ledger service {service_name}"),
+            )
+        })?;
+    let binding = service
+        .spec
+        .contracts
+        .iter()
+        .find(|contract| contract.contract == contract_id)
+        .cloned();
+    let Some(binding) = binding else {
+        if let Some(retired) = service
+            .spec
+            .retired_contracts
+            .iter()
+            .find(|entry| entry.contract == contract_id)
+        {
+            let confirmed = confirm.trim();
+            if confirmed != contract_id.to_string() && confirmed != retired.symbol {
+                return Err(ApiError::bad_request(
+                    "confirmation_required",
+                    format!(
+                        "closing delivery contract {contract_id} requires confirm={contract_id} or confirm={:?}",
+                        retired.symbol
+                    ),
+                ));
+            }
+            return Ok(CloseDeliveryContractResult {
+                service: service.name.clone(),
+                contract: contract_id,
+                symbol: retired.symbol.clone(),
+                admin_close: false,
+                admin_close_price: String::new(),
+                retired_contracts: service
+                    .spec
+                    .retired_contracts
+                    .iter()
+                    .map(|entry| entry.contract)
+                    .collect(),
+                changed: false,
+                notes: vec![
+                    "contract is already retired and removed from the active bindings; history retained"
+                        .to_string(),
+                ],
+            });
+        }
+        return Err(ApiError::not_found(
+            "delivery_contract_not_found",
+            format!("delivery ledger service {service_name} has no contract {contract_id}"),
+        ));
+    };
+    let confirmed = confirm.trim();
+    if confirmed != contract_id.to_string() && confirmed != binding.symbol {
+        return Err(ApiError::bad_request(
+            "confirmation_required",
+            format!(
+                "closing delivery contract {contract_id} requires confirm={contract_id} or confirm={:?}",
+                binding.symbol
+            ),
+        ));
+    }
+    let mut candidate = catalog.clone();
+    let mut changed = false;
+    let mut retired_ids = Vec::new();
+    let now_ms = crate::store::now_epoch().saturating_mul(1_000);
+    if let Some(service) = candidate.delivery_ledger_services.get_mut(service_name) {
+        if let Some(contract) = service
+            .spec
+            .contracts
+            .iter_mut()
+            .find(|contract| contract.contract == contract_id)
+        {
+            if !contract.admin_close {
+                contract.admin_close = true;
+                changed = true;
+            }
+            if !settlement_price.is_empty() && contract.admin_close_price != settlement_price {
+                contract.admin_close_price = settlement_price.to_string();
+                changed = true;
+            }
+        }
+        if service
+            .spec
+            .retired_contracts
+            .iter()
+            .all(|entry| entry.contract != contract_id)
+        {
+            service
+                .spec
+                .retired_contracts
+                .push(crate::model::DeliveryRetiredContract {
+                    contract: contract_id,
+                    symbol: binding.symbol.clone(),
+                    retired_at_ms: now_ms,
+                });
+            service
+                .spec
+                .retired_contracts
+                .sort_by_key(|entry| entry.contract);
+            changed = true;
+        }
+        retired_ids = service
+            .spec
+            .retired_contracts
+            .iter()
+            .map(|entry| entry.contract)
+            .collect();
+        if changed {
+            service.status.phase = Phase::Pending;
+            service.status.message = format!(
+                "delivery contract {contract_id} ({}) administrative close requested; expiry worker closing ledger orders/positions before operator cleanup",
+                binding.symbol
+            );
+            service.status.conditions.clear();
+        }
+    }
+    if changed {
+        let report = validate_catalog(&candidate);
+        if !report.is_ok() {
+            return Err(ApiError::unprocessable(report));
+        }
+        crate::render::render_delivery_ledger_service(&candidate, service_name, None)?;
+        *catalog = candidate;
+    }
+    let price_note = if !settlement_price.is_empty() {
+        format!(" settlementPrice={settlement_price}")
+    } else {
+        String::new()
+    };
+    let reason_note = if reason.trim().is_empty() {
+        String::new()
+    } else {
+        format!(" reason={:?}", reason.trim())
+    };
+    catalog.audit(
+        "api",
+        "close-delivery-contract",
+        service_name,
+        format!(
+            "close delivery contract {contract_id} ({}){price_note}{reason_note}; retiredContracts={retired_ids:?}",
+            binding.symbol
+        ),
+    );
+    Ok(CloseDeliveryContractResult {
+        service: service_name.to_string(),
+        contract: contract_id,
+        symbol: binding.symbol,
+        admin_close: true,
+        admin_close_price: settlement_price.to_string(),
+        retired_contracts: retired_ids,
+        changed,
+        notes: vec![
+            "admin close requested; the expiry worker expires working orders/conditionals, settles open positions and releases holds/margin before the operator drains and removes the contract".to_string(),
+            "ledger settlement history is retained; retiredContracts suppresses re-listing of this id/symbol".to_string(),
+        ],
+    })
+}
+
 /// Result of re-enabling a disabled symbol from its retained data.
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -3837,6 +4433,270 @@ mod tests {
         assert!(!catalog.symbols.contains_key("btcusdt"));
     }
 
+    fn option_close_fixture() -> Catalog {
+        let mut catalog = demo_catalog();
+        let spot: crate::model::LedgerService = serde_json::from_value(serde_json::json!({
+            "name": "ledger-ha",
+            "namespace": "match-eu-1",
+            "spec": {
+                "cell": "eu-1",
+                "image": "matchengine-ledger:v1",
+                "replicas": 3,
+                "storage": { "className": "local-path", "size": "1Gi" },
+                "apiPort": 7100,
+                "instancePrefix": "ledger",
+                "targets": [],
+                "workers": { "ingestor": false, "dispatcher": false }
+            }
+        }))
+        .unwrap();
+        catalog.ledger_services.insert(spot.name.clone(), spot);
+        let shard: crate::model::SymbolShard = serde_json::from_value(serde_json::json!({
+            "name": "qqq-options",
+            "namespace": "match-eu-1",
+            "spec": {
+                "cell": "eu-1",
+                "class": "Packed",
+                "image": "matchengine-raft:test",
+                "replicas": 3,
+                "network": { "httpBasePort": 21201 },
+                "defaultProcessResources": {
+                    "requests": { "cpu": "25m", "memory": "64Mi" },
+                    "limits": { "cpu": "500m", "memory": "512Mi" }
+                },
+                "packing": {
+                    "mode": "supervisor",
+                    "maxProcessesPerPod": 64,
+                    "resourcesSizedForAggregate": true
+                }
+            }
+        }))
+        .unwrap();
+        catalog.shards.insert(shard.name.clone(), shard);
+        let underlying: crate::model::OptionUnderlying =
+            serde_json::from_value(serde_json::json!({
+                "name": "qqq",
+                "namespace": "match-eu-1",
+                "spec": { "code": "QQQ", "quote": "USD", "settlement": "USD" }
+            }))
+            .unwrap();
+        catalog
+            .option_underlyings
+            .insert(underlying.name.clone(), underlying);
+        for date in ["261225", "261231"] {
+            let expiry: crate::model::OptionExpiry = serde_json::from_value(serde_json::json!({
+                "name": format!("qqq-{date}"),
+                "namespace": "match-eu-1",
+                "spec": {
+                    "expiryTs": 1_798_156_800_000u64,
+                    "lastTradeTs": 1_798_070_400_000u64,
+                    "settlementTs": 1_798_243_200_000u64,
+                    "settlementPrice": "650",
+                    "minSources": 1
+                }
+            }))
+            .unwrap();
+            catalog.option_expiries.insert(expiry.name.clone(), expiry);
+        }
+        let static_series: crate::model::OptionSeries = serde_json::from_value(serde_json::json!({
+            "name": "qqq-261225-600-c",
+            "namespace": "match-eu-1",
+            "spec": {
+                "underlying": "qqq", "expiry": "qqq-261225", "symbol": "qqq-600c",
+                "strike": "600", "right": "call", "priceTick": "0.01", "qtyStep": "1"
+            }
+        }))
+        .unwrap();
+        let generated_series: crate::model::OptionSeries =
+            serde_json::from_value(serde_json::json!({
+                "name": "qqq-261231-650-c",
+                "namespace": "match-eu-1",
+                "spec": {
+                    "underlying": "qqq", "expiry": "qqq-261231", "symbol": "qqq-261231-650-c",
+                    "strike": "650", "right": "call", "priceTick": "0.01", "qtyStep": "1"
+                }
+            }))
+            .unwrap();
+        catalog
+            .option_series
+            .insert(static_series.name.clone(), static_series);
+        catalog
+            .option_series
+            .insert(generated_series.name.clone(), generated_series);
+        for (symbol_name, symbol_id) in [("qqq-600c", 701u32), ("qqq-261231-650-c", 600_000_000)] {
+            let symbol: crate::model::TradingSymbol = serde_json::from_value(serde_json::json!({
+                "name": symbol_name,
+                "namespace": "match-eu-1",
+                "spec": {
+                    "symbolId": symbol_id,
+                    "base": { "code": "QQQ", "class": "etf", "decimals": 2 },
+                    "quote": { "code": "USD", "class": "fiat", "decimals": 2 },
+                    "priceDecimals": 2,
+                    "priceTick": "0.01",
+                    "baseLot": "1",
+                    "feeAssetPolicy": "quote",
+                    "owner": "options-test"
+                }
+            }))
+            .unwrap();
+            catalog.symbols.insert(symbol.name.clone(), symbol);
+        }
+        for (symbol, deployment, slot) in [
+            ("qqq-600c", "qqq-600c-q1", 0u16),
+            ("qqq-261231-650-c", "qqq-261231-650-c-q1", 1u16),
+        ] {
+            let deployment_object: crate::model::SymbolDeployment =
+                serde_json::from_value(serde_json::json!({
+                    "name": deployment,
+                    "namespace": "match-eu-1",
+                    "spec": {
+                        "symbolRef": symbol,
+                        "generation": 1,
+                        "shardRef": "qqq-options",
+                        "placement": { "slot": slot, "httpPort": 21201 + slot },
+                        "desiredState": "Active"
+                    }
+                }))
+                .unwrap();
+            catalog
+                .deployments
+                .insert(deployment_object.name.clone(), deployment_object);
+            let route: crate::model::SymbolRoute = serde_json::from_value(serde_json::json!({
+                "name": symbol,
+                "namespace": "match-eu-1",
+                "spec": {
+                    "symbolRef": symbol,
+                    "cellRef": "eu-1",
+                    "activeDeploymentRef": deployment,
+                    "state": "Active"
+                }
+            }))
+            .unwrap();
+            catalog.routes.insert(route.name.clone(), route);
+        }
+        let service: crate::model::OptionLedgerService = serde_json::from_value(serde_json::json!({
+            "name": "options-test",
+            "namespace": "match-eu-1",
+            "spec": {
+                "cell": "eu-1",
+                "image": "matchengine-options-ledger:test",
+                "replicas": 1,
+                "storage": { "className": "local-path", "size": "1Gi" },
+                "apiPort": 7400,
+                "instancePrefix": "options",
+                "spotLedger": "ledger-ha",
+                "asset": "USD",
+                "listing": {
+                    "enabled": false,
+                    "underlying": "qqq",
+                    "placement": {
+                        "shard": "qqq-options",
+                        "firstContractId": 600000000,
+                        "contractIdBlock": 4096
+                    }
+                },
+                "contracts": [
+                    { "contract": 1, "target": 701, "series": "qqq-261225-600-c", "engineId": 701 },
+                    { "contract": 600000000, "target": 600000000, "series": "qqq-261231-650-c", "engineId": 0 }
+                ]
+            }
+        }))
+        .unwrap();
+        catalog
+            .option_ledger_services
+            .insert(service.name.clone(), service);
+        catalog
+    }
+
+    #[test]
+    fn close_option_chain_date_stages_ledger_close_and_records_retirement() {
+        let mut catalog = option_close_fixture();
+        let result = close_option_chain_date(
+            &mut catalog,
+            "options-test",
+            "qqq-261231",
+            "261231",
+            "612.5",
+        )
+        .unwrap();
+        assert_eq!(result.date, "261231");
+        assert_eq!(result.expiries, vec!["qqq-261231".to_string()]);
+        assert_eq!(result.contracts, 1);
+        // The binding and engine deployment stay until the expiry worker has
+        // settled the ledger contract; the route is disabled immediately so
+        // no new order reaches the engine.
+        assert_eq!(result.removed_bindings, 0);
+        assert_eq!(result.disabled_deployments, 0);
+        assert_eq!(result.disabled_routes, 1);
+        assert_eq!(result.retired_dates, vec!["261231".to_string()]);
+        assert!(result.changed);
+        let service = &catalog.option_ledger_services["options-test"];
+        assert_eq!(service.spec.contracts.len(), 2);
+        assert_eq!(
+            service.spec.listing.as_ref().unwrap().retired_dates,
+            vec!["261231".to_string()]
+        );
+        assert_eq!(
+            catalog.deployments["qqq-261231-650-c-q1"]
+                .spec
+                .desired_state,
+            DeploymentState::Active
+        );
+        assert_eq!(
+            catalog.routes["qqq-261231-650-c"].spec.state,
+            RouteState::Disabled
+        );
+        let expiry = &catalog.option_expiries["qqq-261231"].spec;
+        assert!(expiry.admin_close);
+        assert_eq!(expiry.admin_close_price, "612.5");
+        // Generated CRs and ledger history stay until the worker/operator finish.
+        assert!(catalog.option_series.contains_key("qqq-261231-650-c"));
+        assert!(catalog.symbols.contains_key("qqq-261231-650-c"));
+
+        let replay =
+            close_option_chain_date(&mut catalog, "options-test", "261231", "261231", "").unwrap();
+        assert!(!replay.changed);
+        assert_eq!(replay.removed_bindings, 0);
+        assert_eq!(replay.disabled_deployments, 0);
+        assert_eq!(replay.disabled_routes, 0);
+        assert_eq!(replay.retired_dates, vec!["261231".to_string()]);
+
+        // After the operator deletes the generated CRs the same close request
+        // is still an idempotent no-op rather than a 404.
+        catalog.option_expiries.remove("qqq-261231");
+        catalog.option_series.remove("qqq-261231-650-c");
+        catalog.symbols.remove("qqq-261231-650-c");
+        catalog.deployments.remove("qqq-261231-650-c-q1");
+        catalog.routes.remove("qqq-261231-650-c");
+        catalog
+            .option_ledger_services
+            .get_mut("options-test")
+            .unwrap()
+            .spec
+            .contracts
+            .retain(|binding| binding.series != "qqq-261231-650-c");
+        let unknown = close_option_chain_date(&mut catalog, "options-test", "261299", "261299", "")
+            .unwrap_err();
+        assert_eq!(unknown.code, "option_chain_date_not_found");
+        let cleaned_replay =
+            close_option_chain_date(&mut catalog, "options-test", "261231", "261231", "").unwrap();
+        assert!(!cleaned_replay.changed);
+        assert_eq!(cleaned_replay.contracts, 0);
+        assert_eq!(cleaned_replay.retired_dates, vec!["261231".to_string()]);
+
+        let missing_confirm =
+            close_option_chain_date(&mut catalog, "options-test", "261231", "", "").unwrap_err();
+        assert_eq!(missing_confirm.code, "confirmation_required");
+        let invalid =
+            close_option_chain_date(&mut catalog, "options-test", "next-week", "next-week", "")
+                .unwrap_err();
+        assert_eq!(invalid.code, "invalid_option_chain_date");
+        let bad_price =
+            close_option_chain_date(&mut catalog, "options-test", "261231", "261231", "-1")
+                .unwrap_err();
+        assert_eq!(bad_price.code, "invalid_settlement_price");
+    }
+
     #[test]
     fn drop_keeps_a_symbol_that_still_has_a_shadow_elsewhere() {
         let mut catalog = demo_catalog();
@@ -3850,5 +4710,129 @@ mod tests {
         assert!(catalog.symbols.contains_key("eurusd"));
         assert!(catalog.deployments.contains_key("eurusd-shadow"));
         assert!(!catalog.routes.contains_key("eurusd"));
+    }
+
+    fn delivery_close_fixture() -> Catalog {
+        let mut catalog = demo_catalog();
+        let ledger: crate::model::LedgerService = serde_json::from_value(serde_json::json!({
+            "name": "ledger-ha",
+            "namespace": "match-eu-1",
+            "spec": {
+                "cell": "eu-1",
+                "image": "matchengine-ledger:test",
+                "replicas": 3
+            }
+        }))
+        .unwrap();
+        catalog.ledger_services.insert(ledger.name.clone(), ledger);
+        let service: crate::model::DeliveryLedgerService =
+            serde_json::from_value(serde_json::json!({
+                "name": "delivery-test",
+                "namespace": "match-eu-1",
+                "spec": {
+                    "cell": "eu-1",
+                    "image": "matchengine-delivery-ledger:test",
+                    "replicas": 1,
+                    "storage": { "className": "local-path", "size": "1Gi" },
+                    "apiPort": 7500,
+                    "instancePrefix": "delivery",
+                    "spotLedger": "ledger-ha",
+                    "asset": "BTC",
+                    "contracts": [{
+                        "symbol": "btcusdt",
+                        "target": 1,
+                        "contract": 1,
+                        "expiryTs": 1798185600000u64,
+                        "displayAlias": "BTCUSD_QUARTER",
+                        "mark": { "live": false, "mockIndex": "60000" }
+                    }]
+                }
+            }))
+            .unwrap();
+        catalog
+            .delivery_ledger_services
+            .insert(service.name.clone(), service);
+        catalog
+    }
+
+    #[test]
+    fn close_delivery_contract_stages_admin_close_and_idempotent_history() {
+        let mut catalog = delivery_close_fixture();
+        let missing_confirm =
+            close_delivery_contract(&mut catalog, "delivery-test", 1, "", "60500", "drill")
+                .unwrap_err();
+        assert_eq!(missing_confirm.code, "confirmation_required");
+        let bad_price =
+            close_delivery_contract(&mut catalog, "delivery-test", 1, "1", "-1", "drill")
+                .unwrap_err();
+        assert_eq!(bad_price.code, "invalid_settlement_price");
+        let unknown =
+            close_delivery_contract(&mut catalog, "delivery-test", 99, "99", "", "").unwrap_err();
+        assert_eq!(unknown.code, "delivery_contract_not_found");
+
+        let result = close_delivery_contract(
+            &mut catalog,
+            "delivery-test",
+            1,
+            "btcusdt",
+            "60500",
+            "drill close",
+        )
+        .unwrap();
+        assert!(result.changed);
+        assert!(result.admin_close);
+        assert_eq!(result.admin_close_price, "60500");
+        assert_eq!(result.symbol, "btcusdt");
+        assert_eq!(result.retired_contracts, vec![1]);
+        let service = &catalog.delivery_ledger_services["delivery-test"];
+        assert_eq!(service.spec.contracts.len(), 1);
+        assert!(service.spec.contracts[0].admin_close);
+        assert_eq!(service.spec.contracts[0].admin_close_price, "60500");
+        assert_eq!(service.spec.retired_contracts.len(), 1);
+        assert_eq!(service.spec.retired_contracts[0].contract, 1);
+        assert_eq!(service.spec.retired_contracts[0].symbol, "btcusdt");
+        assert!(
+            service
+                .status
+                .message
+                .contains("administrative close requested")
+        );
+
+        let replay =
+            close_delivery_contract(&mut catalog, "delivery-test", 1, "1", "60500", "replay")
+                .unwrap();
+        assert!(!replay.changed);
+        assert_eq!(replay.retired_contracts, vec![1]);
+        assert_eq!(
+            catalog
+                .delivery_ledger_services
+                .get("delivery-test")
+                .unwrap()
+                .spec
+                .retired_contracts
+                .len(),
+            1
+        );
+
+        // Once the operator removes the binding, history stays and close
+        // remains idempotent.
+        catalog
+            .delivery_ledger_services
+            .get_mut("delivery-test")
+            .unwrap()
+            .spec
+            .contracts
+            .clear();
+        let retired =
+            close_delivery_contract(&mut catalog, "delivery-test", 1, "1", "", "replay").unwrap();
+        assert!(!retired.changed);
+        assert_eq!(retired.symbol, "btcusdt");
+        assert_eq!(retired.retired_contracts, vec![1]);
+        assert!(
+            retired
+                .notes
+                .iter()
+                .any(|note| note.contains("already retired"))
+        );
     }
 }

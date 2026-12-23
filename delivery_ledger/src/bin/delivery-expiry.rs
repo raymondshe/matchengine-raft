@@ -52,6 +52,14 @@ struct Opt {
     /// Optional static fallback settlement price (lab/DR).
     #[arg(long)]
     settlement_price: Option<String>,
+    /// Contract ids to administratively close instead of following the expiry
+    /// calendar (repeatable/comma-separated).
+    #[arg(long = "admin-close", value_delimiter = ',')]
+    admin_close: Vec<u32>,
+    /// Explicit administrative-close prices as `contract=price`
+    /// (repeatable/comma-separated).
+    #[arg(long = "admin-close-price", value_delimiter = ',')]
+    admin_close_prices: Vec<String>,
     /// Rolling settlement window length for the static fallback.
     #[arg(long, default_value_t = DEFAULT_SETTLEMENT_WINDOW_MS)]
     settlement_window_ms: u64,
@@ -111,6 +119,39 @@ async fn main() -> anyhow::Result<()> {
     if let Some(price) = settlement_price {
         anyhow::ensure!(price > Fixed::ZERO, "--settlement-price must be positive");
     }
+    let admin_close: std::collections::BTreeSet<u32> = opt.admin_close.iter().copied().collect();
+    let mut admin_close_prices: std::collections::BTreeMap<u32, Fixed> =
+        std::collections::BTreeMap::new();
+    for entry in &opt.admin_close_prices {
+        let (contract, price) = entry.split_once('=').ok_or_else(|| {
+            anyhow::anyhow!("--admin-close-price expects contract=price, got {entry:?}")
+        })?;
+        let contract: u32 = contract
+            .trim()
+            .parse()
+            .with_context(|| format!("invalid --admin-close-price contract in {entry:?}"))?;
+        let price: Fixed = price
+            .trim()
+            .parse()
+            .with_context(|| format!("invalid --admin-close-price price in {entry:?}"))?;
+        anyhow::ensure!(price > Fixed::ZERO, "--admin-close-price must be positive");
+        anyhow::ensure!(
+            admin_close.contains(&contract),
+            "--admin-close-price contract {contract} is not listed in --admin-close"
+        );
+        if let Some(previous) = admin_close_prices.insert(contract, price) {
+            anyhow::ensure!(
+                previous == price,
+                "--admin-close-price repeats contract {contract} with a conflicting price"
+            );
+        }
+    }
+    for contract in &admin_close {
+        anyhow::ensure!(
+            opt.contract.contains(contract),
+            "--admin-close contract {contract} is not listed in --contract"
+        );
+    }
     let client = DeliveryLedgerClient::connect_lazy_uris(&opt.ledger_addr)
         .map_err(|error| anyhow::anyhow!("{error}"))?;
     let configs: Vec<ExpiryConfig> = opt
@@ -121,6 +162,8 @@ async fn main() -> anyhow::Result<()> {
             contract,
             mark_addr: opt.mark_addr.clone(),
             settlement_price,
+            admin_close: admin_close.contains(&contract),
+            admin_close_price: admin_close_prices.get(&contract).copied(),
             settlement_window_ms: opt.settlement_window_ms,
             settlement_samples: opt.settlement_samples,
             max_positions: opt.max_positions,
@@ -130,8 +173,9 @@ async fn main() -> anyhow::Result<()> {
         .collect();
     let mut workers = ExpiryWorkerSet::new(client, configs).map_err(anyhow::Error::msg)?;
     println!(
-        "delivery-expiry: contracts={:?} ledger={} mark={:?} fallback_price={:?} window_ms={} samples={}",
+        "delivery-expiry: contracts={:?} admin_close={:?} ledger={} mark={:?} fallback_price={:?} window_ms={} samples={}",
         workers.contracts(),
+        admin_close,
         opt.ledger_addr.join(","),
         opt.mark_addr,
         settlement_price,
@@ -157,6 +201,8 @@ async fn main() -> anyhow::Result<()> {
                             let progressed = stats.open_orders_cancelled > 0
                                 || stats.open_orders_expired > 0
                                 || stats.pages_settled > 0
+                                || stats.positions_settled > 0
+                                || stats.conditionals_cancelled > 0
                                 || changed;
                             if changed {
                                 last_phase.insert(contract, stats.phase.clone());

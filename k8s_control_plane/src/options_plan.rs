@@ -144,17 +144,14 @@ pub fn plan_chain(listing: &OptionListingSpec, context: &PlanContext<'_>) -> Cha
         plan.conflicts = conflicts;
         return plan;
     }
-    if !listing.cadence.eq_ignore_ascii_case("daily") {
-        conflicts.push(conflict(
-            "unsupported_cadence",
-            format!(
-                "cadence {:?} is not implemented; use daily",
-                listing.cadence
-            ),
-        ));
-        plan.conflicts = conflicts;
-        return plan;
-    }
+    let cadence = match parse_cadence(listing) {
+        Ok(cadence) => cadence,
+        Err(conflict) => {
+            conflicts.push(conflict);
+            plan.conflicts = conflicts;
+            return plan;
+        }
+    };
     let Some(zone) = Zone::parse(&listing.timezone) else {
         conflicts.push(conflict(
             "unsupported_timezone",
@@ -247,7 +244,16 @@ pub fn plan_chain(listing: &OptionListingSpec, context: &PlanContext<'_>) -> Cha
         return plan;
     }
 
-    let dates = live_dates(&calendar, zone, context.now_ms, close_seconds, session);
+    let retired: BTreeSet<&str> = listing.retired_dates.iter().map(String::as_str).collect();
+    let dates = live_dates(
+        &calendar,
+        zone,
+        context.now_ms,
+        close_seconds,
+        session,
+        cadence,
+        &retired,
+    );
     let anchor = context
         .anchor
         .filter(|anchor| !anchor.trim().is_empty())
@@ -510,6 +516,8 @@ pub fn plan_chain(listing: &OptionListingSpec, context: &PlanContext<'_>) -> Cha
         session,
         open_seconds,
         close_seconds,
+        cadence,
+        &retired,
     );
     let capacity = context.shard_capacity.map(|max_processes_per_pod| {
         let live = context.bindings.len() as u32;
@@ -537,33 +545,133 @@ pub fn plan_chain(listing: &OptionListingSpec, context: &PlanContext<'_>) -> Cha
     plan
 }
 
-/// Resolve the next `liveExpiries` trading dates that still have a future
-/// session. The first trading day is today while the close is in the future.
+/// Listing cadence selected by `spec.listing.cadence`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Cadence {
+    Daily,
+    /// One expiry per calendar week on `expiry_weekday` (Monday = 0);
+    /// non-trading target weekdays roll back to the prior trading day in the
+    /// same week.
+    Weekly {
+        expiry_weekday: u32,
+    },
+}
+
+fn parse_cadence(listing: &OptionListingSpec) -> Result<Cadence, PlanConflict> {
+    if listing.cadence.eq_ignore_ascii_case("daily") {
+        return Ok(Cadence::Daily);
+    }
+    if listing.cadence.eq_ignore_ascii_case("weekly") {
+        let Some(weekday) = weekday_index(&listing.expiry_weekday) else {
+            return Err(conflict(
+                "invalid_expiry_weekday",
+                format!(
+                    "listing.expiryWeekday {:?} is not a weekday name (use Mon..Fri)",
+                    listing.expiry_weekday
+                ),
+            ));
+        };
+        if weekday > 4 {
+            return Err(conflict(
+                "invalid_expiry_weekday",
+                format!(
+                    "listing.expiryWeekday {:?} must be a trading weekday Mon..Fri",
+                    listing.expiry_weekday
+                ),
+            ));
+        }
+        return Ok(Cadence::Weekly {
+            expiry_weekday: weekday,
+        });
+    }
+    Err(conflict(
+        "unsupported_cadence",
+        format!(
+            "cadence {:?} is not implemented; use daily or weekly",
+            listing.cadence
+        ),
+    ))
+}
+
+/// Date suffix (`YYMMDD`) used in generated expiry names and `retiredDates`.
+fn expiry_date_suffix(year: i32, month: u32, day: u32) -> String {
+    format!("{:02}{:02}{:02}", year.rem_euclid(100), month, day)
+}
+
+/// Expiry trading day for the calendar week containing `days`. Weekly
+/// holidays roll backward inside the same week (for example Friday -> Thursday);
+/// a week with no trading day on or before the target is skipped.
+fn weekly_expiry_day(calendar: &Calendar, days: i64, expiry_weekday: u32) -> Option<i64> {
+    let week_start = days - i64::from(civil_weekday(days));
+    let mut candidate = week_start + i64::from(expiry_weekday);
+    loop {
+        if calendar.is_trading(candidate) {
+            return Some(candidate);
+        }
+        if candidate <= week_start {
+            return None;
+        }
+        candidate -= 1;
+    }
+}
+
+/// Resolve the next `liveExpiries` scheduled dates that still have a future
+/// session. Retired dates do not consume a live slot, so closing one weekly
+/// chain immediately schedules its replacement. The first trading day is
+/// today while the close is in the future.
 fn live_dates(
     calendar: &Calendar,
     zone: Zone,
     now_ms: u64,
     close_seconds: u32,
     session: &crate::model::OptionListingSession,
+    cadence: Cadence,
+    retired_dates: &BTreeSet<&str>,
 ) -> Vec<(i32, u32, u32)> {
     let now_date = local_date(now_ms, zone);
     // Contract-id day zero is 1970-01-01; a preview clock before the epoch
     // must not produce a negative day index.
-    let mut cursor = days_from_civil(now_date.0, now_date.1, now_date.2).max(0);
-    let today_close = wall_ms(now_date.0, now_date.1, now_date.2, close_seconds, zone);
-    if !calendar.is_trading(cursor) || today_close <= now_ms {
-        cursor = calendar.next_trading(cursor);
-    }
+    let cursor = days_from_civil(now_date.0, now_date.1, now_date.2).max(0);
     let mut dates = Vec::new();
-    while dates.len() < session.live_expiries as usize && dates.len() < 370 {
-        if calendar.is_trading(cursor) {
-            let close =
-                wall_ms_for_days(cursor, calendar.close_seconds(cursor, close_seconds), zone);
-            if close > now_ms {
-                dates.push(civil_from_days(cursor));
+    let push = |dates: &mut Vec<(i32, u32, u32)>, day: i64| {
+        let (year, month, day_of_month) = civil_from_days(day);
+        if retired_dates.contains(expiry_date_suffix(year, month, day_of_month).as_str()) {
+            return;
+        }
+        let close = wall_ms_for_days(day, calendar.close_seconds(day, close_seconds), zone);
+        if close > now_ms {
+            dates.push((year, month, day_of_month));
+        }
+    };
+    match cadence {
+        Cadence::Daily => {
+            let mut day = cursor;
+            let today_close = wall_ms(now_date.0, now_date.1, now_date.2, close_seconds, zone);
+            if !calendar.is_trading(day) || today_close <= now_ms {
+                day = calendar.next_trading(day);
+            }
+            for _ in 0..3700 {
+                if dates.len() >= session.live_expiries as usize {
+                    break;
+                }
+                if calendar.is_trading(day) {
+                    push(&mut dates, day);
+                }
+                day = calendar.next_trading(day);
             }
         }
-        cursor = calendar.next_trading(cursor);
+        Cadence::Weekly { expiry_weekday } => {
+            let mut week_start = cursor - i64::from(civil_weekday(cursor));
+            for _ in 0..530 {
+                if dates.len() >= session.live_expiries as usize {
+                    break;
+                }
+                if let Some(day) = weekly_expiry_day(calendar, week_start, expiry_weekday) {
+                    push(&mut dates, day);
+                }
+                week_start += 7;
+            }
+        }
     }
     dates
 }
@@ -597,6 +705,9 @@ fn listing_time(
 /// projection without resolving the strike anchor (the planner reports it too
 /// when a full plan is produced).
 pub fn next_listing_at_for(listing: &OptionListingSpec, now_ms: u64) -> u64 {
+    let Ok(cadence) = parse_cadence(listing) else {
+        return now_ms.saturating_add(MS_PER_DAY as u64);
+    };
     let Some(zone) = Zone::parse(&listing.timezone) else {
         return now_ms.saturating_add(MS_PER_DAY as u64);
     };
@@ -609,6 +720,7 @@ pub fn next_listing_at_for(listing: &OptionListingSpec, now_ms: u64) -> u64 {
     ) else {
         return now_ms.saturating_add(MS_PER_DAY as u64);
     };
+    let retired: BTreeSet<&str> = listing.retired_dates.iter().map(String::as_str).collect();
     next_listing_at(
         &calendar,
         zone,
@@ -616,9 +728,12 @@ pub fn next_listing_at_for(listing: &OptionListingSpec, now_ms: u64) -> u64 {
         &listing.session,
         open_seconds,
         close_seconds,
+        cadence,
+        &retired,
     )
 }
 
+#[allow(clippy::too_many_arguments)]
 fn next_listing_at(
     calendar: &Calendar,
     zone: Zone,
@@ -626,29 +741,56 @@ fn next_listing_at(
     session: &crate::model::OptionListingSession,
     open_seconds: u32,
     close_seconds: u32,
+    cadence: Cadence,
+    retired_dates: &BTreeSet<&str>,
 ) -> u64 {
     let now_date = local_date(now_ms, zone);
-    let mut cursor = days_from_civil(now_date.0, now_date.1, now_date.2).max(0);
-    let scan = (session.live_expiries.min(MAX_LIVE_EXPIRIES) as usize + 14).min(370);
-    for _ in 0..scan {
-        if calendar.is_trading(cursor) {
-            let (year, month, day) = civil_from_days(cursor);
-            let open_ts = wall_ms(year, month, day, open_seconds, zone);
-            let listing = listing_time(
-                calendar,
-                zone,
-                year,
-                month,
-                day,
-                session,
-                open_ts,
-                close_seconds,
-            );
-            if listing > now_ms {
-                return listing;
+    let cursor = days_from_civil(now_date.0, now_date.1, now_date.2).max(0);
+    let consider = |day: i64| -> Option<u64> {
+        let (year, month, day) = civil_from_days(day);
+        if retired_dates.contains(expiry_date_suffix(year, month, day).as_str()) {
+            return None;
+        }
+        let open_ts = wall_ms(year, month, day, open_seconds, zone);
+        let listing = listing_time(
+            calendar,
+            zone,
+            year,
+            month,
+            day,
+            session,
+            open_ts,
+            close_seconds,
+        );
+        (listing > now_ms).then_some(listing)
+    };
+    match cadence {
+        Cadence::Daily => {
+            let mut day = cursor;
+            let scan = (session.live_expiries.min(MAX_LIVE_EXPIRIES) as usize + 14).min(370);
+            for _ in 0..scan {
+                if calendar.is_trading(day)
+                    && let Some(listing) = consider(day)
+                {
+                    return listing;
+                }
+                day = calendar.next_trading(day);
             }
         }
-        cursor = calendar.next_trading(cursor);
+        Cadence::Weekly { expiry_weekday } => {
+            let mut week_start = cursor - i64::from(civil_weekday(cursor));
+            let scan =
+                (session.live_expiries.min(MAX_LIVE_EXPIRIES) as usize + retired_dates.len() + 16)
+                    .min(530);
+            for _ in 0..scan {
+                if let Some(day) = weekly_expiry_day(calendar, week_start, expiry_weekday)
+                    && let Some(listing) = consider(day)
+                {
+                    return listing;
+                }
+                week_start += 7;
+            }
+        }
     }
     now_ms.saturating_add(MS_PER_DAY as u64)
 }
@@ -1066,6 +1208,7 @@ mod tests {
             enabled: true,
             dry_run: true,
             cadence: "daily".to_string(),
+            expiry_weekday: "friday".to_string(),
             timezone: "America/New_York".to_string(),
             underlying: "qqq".to_string(),
             session: OptionListingSession {
@@ -1201,6 +1344,35 @@ mod tests {
         assert_eq!(put.contract, 185_200_909);
         // Nine strikes, calls and puts.
         assert_eq!(first.contracts.len(), 18);
+    }
+
+    #[test]
+    fn weekly_cadence_rolls_holidays_back_and_refills_retired_slots() {
+        let mut spec = listing();
+        spec.cadence = "weekly".to_string();
+        spec.expiry_weekday = "friday".to_string();
+        spec.calendar.holidays = vec!["2026-12-25".to_string(), "2027-01-01".to_string()];
+        spec.session.live_expiries = 2;
+        // Thursday 2026-12-24 after the close: Friday is a holiday so the
+        // first scheduled weekly date is Dec 24 (already past close), then
+        // Dec 31 (Jan 1 holiday rolls back to Thursday).
+        let now = utc_ms(2026, 12, 24, 23, 0);
+        let plan = plan_at(now, &spec);
+        assert_eq!(plan.conflicts, Vec::new());
+        assert_eq!(plan.expiries.len(), 2);
+        assert_eq!(plan.expiries[0].date, "2026-12-31");
+        assert_eq!(plan.expiries[1].date, "2027-01-08");
+        assert!(plan.next_listing_at_ms > now);
+
+        // Retiring 261231 must not consume a live weekly slot: the planner
+        // schedules the next two weekly Fridays instead.
+        let mut retired = spec.clone();
+        retired.retired_dates = vec!["261231".to_string()];
+        let plan = plan_at(utc_ms(2026, 12, 24, 22, 0), &retired);
+        assert_eq!(plan.conflicts, Vec::new());
+        assert_eq!(plan.expiries.len(), 2);
+        assert_eq!(plan.expiries[0].expiry, "qqq-270108");
+        assert_eq!(plan.expiries[1].expiry, "qqq-270115");
     }
 
     #[test]
@@ -1442,8 +1614,13 @@ mod tests {
     #[test]
     fn invalid_schedule_inputs_are_rejected_with_clear_codes() {
         let mut spec = listing();
-        spec.cadence = "weekly".to_string();
+        spec.cadence = "monthly".to_string();
         assert_conflict(spec, "unsupported_cadence");
+
+        let mut spec = listing();
+        spec.cadence = "weekly".to_string();
+        spec.expiry_weekday = "funday".to_string();
+        assert_conflict(spec, "invalid_expiry_weekday");
 
         let mut spec = listing();
         spec.timezone = "Europe/London".to_string();

@@ -2,6 +2,249 @@
 
 Completed work record moved out of [`TODO.md`](../TODO.md). Newest first; `git log -- TODO.md` preserves the full inline record from earlier revisions.
 
+- **2026-12-23 — Terminal order-book side tags fully visible and aligned across views.**
+  - **Layout:** `.book-price-button` now uses `space-between` with the `BID`/`ASK` tag left-aligned and the price right-aligned, `.book-side-tag` no longer shrinks or wraps, and the price column was widened to 41% (size/total 29.5% each) with tighter 6px cell padding and 10px headers. The tag is no longer pushed outside the price cell and clipped by `.book-side` overflow in perp/delivery, and spot no longer leaves a large gap before `BID`/`ASK`.
+  - **Live:** built and rolled `matchengine-trading-terminal:0.0.41-booktag2`
+    (`matchengine-trading-terminal@sha256:844561495bced7f55ec9e446fbaa4104f6a95acdf06637e4d86bc48828d006a7`)
+    through manager `POST /api/v1/trading-terminals/quick-terminal/upgrade`; browser verification in spot, perpetual and delivery shows the full `ASK`/`BID` tags at the 6px cell start with right-aligned prices, and options remains intact. `npm run check`, `npm test` and `npm run build` pass; changes remain uncommitted.
+
+- **2026-12-23 — Options chart 1s history bars preserved (quiet-window zero volume).**
+  - **Root cause:** `useOptionsMarket.historyRows` validated `/eapi/v1/klines` rows as
+    `values[1..4] > 0`, where `values[4]` is volume. Market-data densifies quiet windows with the
+    previous close and zero volume, so every quiet 1s (and many 1m) options bar was dropped from
+    the chart; a contract with no recent trades rendered "No contract bars yet" despite 500 valid
+    bars from the API. The parser also skipped open-price validation.
+  - **Fix:** moved kline parsing to `parseOptionKlines` in `trading_terminal/src/lib/optionsMarket.ts`
+    and validate only OHLC (`values[0..3]`), allowing zero-volume flat candles; added regression
+    tests for zero-volume bars and invalid OHLC rows.
+  - **Live:** built and rolled `matchengine-trading-terminal:0.0.41-optionsbars1`
+    (`matchengine-trading-terminal@sha256:349638e94bb0e86dee4769e06a1999ab71f55a0ee9751009cc610cd58889b97a`)
+    through manager `POST /api/v1/trading-terminals/quick-terminal/upgrade`; browser reload of the
+    options chart at contract 15 (`QQQ-261225-670-C`, 1s) now shows `intraday history loaded`
+    with continuous 1-second candles/table rows instead of "No contract bars yet".
+    `npm run check`, `npm test` and `npm run build` pass; changes remain uncommitted.
+
+- **2026-12-23 — Delivery-futures chain rotation/administrative cleanup drill.**
+  - **Ledger/workers (`delivery_ledger/`):** appended `ConfigureContract`/
+    `UpdateContractSpec`/`AdminCloseContract` commands and `ContractUpdated`/`AdminClosed`
+    outcomes + `InvalidSettlementPrice`. `ConfigureContract` updates mutable
+    `contractType`/`displayAlias` while preserving runtime status; `AdminCloseContract`
+    atomically expires every non-terminal order (releases holds), cancels pending conditionals,
+    settles every open position at the explicit price or a fresh replicated mark (stale/missing
+    rejects), releases isolated margin, removes target gates and idempotently tombstones the
+    contract `Delisted`; late fills on terminal contracts remain ignored. Bootstrap
+    `sync_file` hot-reloads mounted `contracts.json`; `delivery-mark` reloads contract sets by
+    content hash (`MarkStore::sync_configs`); `delivery-expiry` consumes
+    `adminClose`/`adminClosePrice` (live mark fallback when price is omitted); `delivery-cli`
+    gained `admin-close`; state/mark tests cover admin close, idempotency, stale marks and late
+    fills.
+  - **Control plane (`k8s_control_plane/`):** `DeliveryLedgerService.spec.contracts` carries
+    additive `adminClose`/`adminClosePrice` staging plus `spec.retiredContracts` history;
+    generated contracts stay bound until the ledger reports `Delisted`. Manager
+    `POST /api/v1/delivery-ledger-services/{name}/contracts/{contract}/close` requires typed
+    `confirm` and accepts optional `settlementPrice`/`reason`; the operator waits for
+    `Delisted`, removes the binding (keeping history), disables generated deployments/routes,
+    waits through a 60 s grace while verifying workers/configs/targets/registrations/engine
+    children drained, then deletes generated CRs and symbols; `LiveContract` is tombstoned.
+    `OrderSystem.spec.deliveryDiscovery` renders dynamic `delivery-targets.json` (static targets
+    remain supported) and the BFF hot-reloads it. Engine NetworkPolicy now admits
+    `match-delivery-ledger` workers on the gRPC range and the control-plane namespace on
+    supervisor `/processes` port `9090`. Delivery ingestor work specs gain
+    `startAtOldest` (default true, rendered as `--start-at-oldest`) matching perp, so a new or
+    rotated contract never tail-starts past fills dispatched before its first ingestor tick.
+    Quickstart OrderSystem delivery targets migrated to `deliveryDiscovery`; render/provision/
+    RBAC/reconcile tests updated, `cargo fmt` applied across touched crates.
+  - **Live OrbStack drill:** built/loaded `matchengine-k8s-control-plane:0.0.41-deliveryrotate5`
+    (digest `sha256:3e6cae2b19f800ee389aaaac0cc1acdba9059c797efd1ac59500a61e73ccb537`) and
+    rolled `quickstart-manager`/`quickstart-operator`; the operator re-rendered the engine
+    NetworkPolicy with the delivery-worker gRPC and control-plane supervisor `9090` rules and
+    updated `delivery-btc` workers config with `--start-at-oldest` without rolling any baseline
+    pod. Staged a temporary `btcusd-270115-drill` (symbol/target/contract 9001) onto the existing
+    `quick-options-261225` slot 20 through manager `POST /api/v1/bundles` plus
+    `PUT /api/v1/delivery-ledger-services/delivery-btc`; no new pods were created (all three
+    quick-options pods started the child and workers/targets/MDR/`LiveContract` appeared).
+    Bridged 0.02 BTC to users 8/9 and placed crossing/resting orders; user 1's live maker
+    generated fills/positions/open orders. First drill blockers found and fixed: quick-options
+    NetworkPolicy did not admit delivery workers (dispatcher/ingestor `Unavailable` until added)
+    and the operator could not reach supervisor port 9090 to verify engine drain (cleanup stuck
+    `delivery_retirements_pending=1` until the rule was added). Also observed new-target ingestor
+    tail-start skipping early fills; fixed by `startAtOldest: true`. Called close with
+    `confirm=9001`, `settlementPrice=47250.0`, `reason=delivery rotation drill`: expiry worker
+    logged `admin_close={9001}`, `open_orders_expired=12`, `positions_settled=2`,
+    `settlement_price=Some(47250)`, `done=true`; ledger returned `Delisted` with 2 immutable
+    settlement records (price 47250, evidence `admin contract close`), zero pending outbox and
+    holds restored to the baseline. Operator removed the contract binding (`retiredContracts`
+    retains 9001), dropped BFF target/order target, worker/contracts ConfigMaps, MDR and engine
+    child, deleted generated `TradingSymbol`/`SymbolDeployment`/`SymbolRoute`, and kept the
+    tombstoned `LiveContract`; users 8/9 accounts unlocked (free 0.02/0.019999..., locked 0), no
+    9001 positions remained, baseline `btcusd-261225`/`btcusd-270326` delivery and 20
+    `qqq-261225` options targets stayed live, and no baseline engine/ledger/worker pod changed
+    UID or restart count. Changes remain uncommitted.
+  - **Checks:** `delivery_ledger` fmt/clippy(`--all-targets -D warnings`)/`--locked` tests
+    (63 lib + bins/doc); `order_system` fmt/clippy/`--locked` tests (201 + drain, 2 ignored NATS);
+    `k8s_control_plane` fmt/clippy/`--locked` full suite (460 lib + 9 bin + 24 integration + 15
+    quickstart); `scripts/check-docs.py`, `scripts/check-pins.py`, `git diff --check`.
+
+- **2026-12-23 — Perp/delivery terminal Freeze after private order patches (options audit).**
+  - **Root cause:** the same event-driven patch path as spot. Private order frames carry no
+    `economics`; `patchDeskStateOrder` dropped changed/new rows' estimates, and perp/delivery had
+    no client-side estimator while market-maker churn replaced orders every few hundred ms. The
+    BFF snapshot projection already returns economics for resting perp/delivery rows (in the live
+    audit, 9/10 perp and 9/9 delivery; one newest perp row can race its ledger bind and stay
+    `unestimated` for one snapshot). Options is not shown in that table: its Open Orders table has
+    no Freeze column and reads `/options/v1/overview`; generic `/api/v1/state` option orders still
+    report `economics: null` / `unestimated` because collateral lives in the options ledger.
+  - **Fix:** `trading_terminal/src/lib/deskFreeze.ts` mirrors the ledger's 18-scale fixed math for
+    linear perps (leverage, reduce-only, quote-precision margin+fee ceil) and inverse delivery
+    futures (multiplier, base 1e-8 margin/fee rounding); derivative metadata (leverage, multiplier,
+    fee rate, reduce-only inference) is recovered from the existing row or a sibling. `deskPatch`
+    re-prices amended/new perp/delivery rows immediately using the private frame's `R` flag and
+    preserved fee/unit fields; `OrdersPanel` also estimates a snapshot row whose economics lagged
+    its ledger bind.
+  - **Checks/live:** added `deskFreeze` and `deskPatch` regression tests (exact live fixtures);
+    `npm run check`, `npm test`, `npm run build` pass. Rolled
+    `matchengine-trading-terminal@sha256:123c0c90b9475fce036239be79042d0280c83babfb4aa38690b200fba2be3249`
+    through manager `POST /api/v1/trading-terminals/quick-terminal/upgrade` (`Ready` 1/1); headless
+    Chrome DOM checks show non-`—` Freeze cells for live perp, delivery and spot rows. Changes
+    remain uncommitted.
+
+- **2026-12-23 — Options ledger administrative close for chain rotation (open orders, positions and frozen funds).**
+  - **Ledger state machine:** appended `OptionCommand::AdminCloseContract` and
+    `OptionOutcome::AdminClosed` (postcard indices stable, snapshot v5 unchanged).
+    `OptionState::admin_close_contract` atomically expires every non-terminal order for the contract
+    (releasing premium/margin holds, clearing pending cancel/amend state, retiring outbox rows and
+    leases, releasing reduce-only reservations), records/reuses one immutable `ExpirySettlement`,
+    settles every open long/short position through the existing intrinsic/fee/insurance/shortfall
+    waterfall (releasing short margin and positions), removes target gates, sets `Delisted` and
+    trims the terminal ring. An explicit positive price wins; otherwise the fresh replicated risk
+    checkpoint `underlying_price` is required (stale/missing rejects without inventing a price).
+    Retries after terminal close are idempotent no-ops; existing settlements stay authoritative; late
+    fills on `Settled`/`Delisted` contracts remain ignored.
+  - **Expiry worker / control plane:** `options-expiry` reads `adminClose`/`adminClosePrice` from
+    `expiry-N.json` and drives `AdminCloseContract` without waiting for calendar expiry, engine
+    cancel grace or a settlement source (checkpoint fallback); worker fingerprinting replaces the
+    child when the admin directive changes. `options-cli` gained `admin-close`. `OptionExpiry.spec`
+    carries additive `adminClose`/`adminClosePrice`; manager `POST .../chains/{date}/close` accepts
+    optional `settlementPrice`, marks the date's `OptionExpiry`, adds `retiredDates`, disables the
+    route immediately and keeps the binding/deployment until the ledger is `Delisted`; the operator
+    waits for the ledger status summary to confirm every contract `Delisted` (or terminal-ring
+    archived) before removing bindings, disabling deployments, draining workers/engines and deleting
+    generated CRs/shard. Legacy orphan dates with no generated `OptionExpiry` keep the direct
+    cleanup path; duplicate close requests are idempotent no-ops. Docs/runbook/drill updated.
+  - **Live OrbStack evidence:** built/rolled `matchengine-k8s-control-plane:0.0.41-rotate4` and
+    `matchengine-options-ledger:0.0.41-ledger-close1` through the manager upgrade API. The active
+    `qqq-261225` chain stayed 20/20 trading with 20 BFF targets and live positions/holds on
+    contracts 1–20 intact (positions 2, holds 40, orders 100,040). Admin-closing all 138 stranded
+    `Listed` contracts from retired dates (`261223`/`261224`/`261228` 42 each + `261231`/`270108`/
+    `270115`/`270122`/`270129`/`270205` 2 each) through `options-cli admin-close` against the fresh
+    replicated checkpoint (`settlement_price` 669.31) moved the ledger to 20 `Trading`, 84
+    `Settled`, 264 `Delisted`, 0 `Listed`, 348 settlement records and zero pending outbox, with
+    active-chain positions/holds unchanged; ledger/report Ready 1/1.
+  - **Checks:** `options_ledger` fmt, clippy (`--all-targets -D warnings`), full `--locked` suite
+    (including new state/worker admin-close tests); `k8s_control_plane` fmt, clippy, full `--locked`
+    suite and Rust 1.95 `--all-targets --locked` check; `order_system` check; `check-docs.py`,
+    `check-pins.py`, `git diff --check`; changes remain uncommitted.
+
+- **2026-12-23 — Market-data retirement memory release and live rotation evidence.**
+  - **Resident cleanup:** dynamic discovery retirement now unregisters the disarmed feed `TaskGuard`
+    so `/ready.tasks` only lists live feeds, aborts the per-feed global-stop forwarder, drops the
+    unused discovery `by_id`/`by_registration` maps, and bounds retired identity tombstones to a
+    10-minute TTL and 1,024 entries. History `RemoveSymbol` clears `retry_blocked` and `fenced`,
+    releases the per-symbol merge lock, closes/flushes the spool file handle, and drops tap-loss
+    attribution alongside the existing writer/status cleanup. Options lifecycle phases retain only
+    live symbols and open-interest latest-value replay caches keep only current expiries. Durable
+    TDengine bars and the lightweight history query catalogue remain queryable.
+  - **Live OrbStack deploy:** built and rolled `matchengine-marketdata:0.0.41-mdmem1` through the
+    manager `POST /api/v1/market-data-services/quickstart-marketdata/upgrade` public API; CR
+    returned `Ready` with 28 symbols ready. After restart `/discovery/status` reported live=28,
+    retired=0 and `/ready.tasks` reported 34 tasks (28 feed tasks) instead of the old process's 126
+    tasks (120 feeds, including 92 retired contracts). Staging `qqq-270129` (2 contracts) and a
+    follow-on `qqq-270205` (2 contracts) temporarily raised market-data to 30 live feeds; after
+    manager close and operator cleanup it returned to 28 live feeds and 28 feed tasks with only 4
+    TTL-bounded tombstones, zero queued rows/dropped events, zero worker/BFF/CR/shard leftovers, and
+    baseline `qqq-261225` 20/20 restored. The `0.0.41-rotate3` manager/operator roll also returns
+    `200 changed=false` for an already-retired date (`270122`); the drill rerun's readiness wait hit
+    a delayed third shard pod under 87% node memory, and the script's failure-path restore bug was
+    fixed. Market-data fmt, clippy (`--all-targets -D warnings`) and full `--locked` tests (lib 152
+    + integration suites) pass; changes remain uncommitted.
+
+- **2026-12-23 — Weekly options rotation drill, administrative cleanup and metadata preservation.**
+  - **Manager/operator cleanup:** added
+    `POST /api/v1/option-ledger-services/{name}/chains/{date}/close` (typed `confirm`) which removes
+    the date's ledger bindings, disables its deployments/routes and records the date in
+    `spec.listing.retiredDates`; the operator now sweeps `retiredDates` dates through the same staged
+    60 s drain/verify/delete path even when `listing.enabled=false`, `paused=true` or `dryRun=true`
+    (workers, targets, feed registrations, engine children, generated CRs and per-date shard; ledger
+    history retained). The 261224/261228 orphans were fully cleaned through this path.
+  - **Drill-discovered fixes:** CRD updates now preserve existing metadata labels/annotations
+    (`update_object` merges prior metadata), preventing manager symbol updates from stripping chain
+    labels; shard `--data-retention-days` selection follows the listing policy even while disabled so
+    toggling the planner no longer rolls the existing engine StatefulSet; the planner supports
+    `cadence: weekly` with `expiryWeekday`, holiday rollback and retired-date slot refill, so a
+    retired weekly date does not consume a live slot.
+  - **Drill/docs/tests:** added `scripts/options-weekly-rotation-drill.sh` (`status|rotate|restore|verify`)
+    and updated options/control-plane/runbook docs and quickstart manifest (`cadence: weekly`,
+    `expiryWeekday: friday`). The live OrbStack drill staged `qqq-270122` (2 contracts, per-date shard)
+    with zero restarts of 54 pre-existing pods, closed it through the manager endpoint, verified
+    worker/ConfigMap/BFF/MDR/shard cleanup and restored the 20-contract `qqq-261225` baseline; earlier
+    iterations exposed and recovered `261231`, `270108` and `270115` without touching static chain
+    data. `k8s_control_plane` lib tests (456 passed), quickstart tests (15 passed), fmt, clippy
+    (`--all-targets -D warnings`), docs/pins and `git diff --check` pass; changes remain uncommitted.
+    Live manager/operator run `matchengine-k8s-control-plane:0.0.41-rotate2`.
+
+- **2026-12-23 — `gbpusd` spot close-only recovery.** Both spot ledgers
+  (`quick-spot-ledger`, `quick-spot-ledger-1`) had target 1 latched close-only by a router after an
+  OOM-killed dispatcher left engine sequence `1633091` unbound past the 5 s grace window during the
+  07:10–07:16 UTC memory-pressure storm. The sequence is now bound/filled, cursors match the engine
+  tail and outbox/quarantine counts are zero; target 1 was reopened on both ledgers through the
+  public console `target-status` API, and `/api/v1/backends` plus `/api/v3/exchangeInfo` report
+  `gbpusd`/`GBPUSD` `TRADING`; `LedgerService` returns `Ready`. Follow-ups remain for the unbounded
+  router/dispatcher maps, router grace vs dispatcher lease, front-door `X-Console-Action` forwarding
+  and lab memory pressure.
+
+- **2026-12-23 — Quickstart single weekly options chain, engine retention cap and TDengine bridge hardening.**
+  - **Chain consolidation:** the lab keeps only the 20-contract static weekly chain in
+    `quick-options-261225`; generated daily dates `261224` and `261228` are shut down.
+    All 84 generated contract symbols were paused through `POST /api/v1/symbols/{name}/shutdown`
+    (manager lifecycle API; supervisor mode keeps other children running), and the
+    `OptionLedgerService` now carries only the 20 static bindings with `listing.enabled=false`
+    and `retiredDates` `261221–261224`/`261228`; the operator drained/pruned the generated
+    deployment/route/series/symbol/registration objects and per-date StatefulSets, leaving
+    `quick-options-261224`/`261228` `Reserved` with no pods while ledger settlement history
+    remains. The BFF `/options/v1/chain` and option targets return 20 contracts.
+  - **Engine memory cap:** lowered `quick-options-261225` `quotas.perProcess.maxEvents` from
+    `32768` to `4096` through `PUT /api/v1/shards/quick-options-261225`; the operator rolled the
+    3 voters one at a time with leadership transfer. Fresh pods use ~620–690 MiB each instead of
+    ~1.15 GiB; treated `MemAvailable` recovered from ~0.3 to ~1.3 GiB.
+  - **TDengine availability:** raised the IPv4 bridge sidecar limit from `64Mi` to `128Mi` in
+    the quickstart and deploy TDengine manifests (Node proxy crashed under query fan-out), restored
+    TDengine's minimum accepted `minReservedMemorySize 1024`, and restarted the deployment so the
+    sidecar and taosd start together. `/md/ready` reports `store_available=true`, circuit closed,
+    and `GET /md/klines?symbol=gbpusd&interval={5m,15m}&limit=500` returns `200` with bar data.
+  - **Checks:** `k8s_control_plane --test quickstart` (15 passed), fmt, `scripts/check-docs.py`,
+    `scripts/check-pins.py` and `git diff --check` pass; terminal checks from the spot-freeze fix
+    remain green. Changes remain uncommitted; the listing planner stays disabled pending weekly
+    rotation through the options supervisor.
+
+- **2026-12-23 — spot terminal Freeze estimates after private order patches.**
+  - **Root cause:** private `executionReport` / `ORDER_TRADE_UPDATE` frames carry
+    no freeze economics, `patchDeskStateOrder` copied the prior `economics` object
+    onto amended/replaced rows and left newly seen rows with `economics: null`, and
+    `useDesk` only refreshed `/state` on session starts, writes and socket
+    reconnects. Rows amended by bots therefore kept stale/blank Freeze values
+    until reload despite the BFF returning correct economics.
+  - **Fix:** patched rows now drop stale economics unless the order terms are
+    unchanged. `useDesk` schedules a coalesced fresh `/state` reconcile after
+    private order patches (350 ms trailing debounce, 1.5 s max wait under
+    sustained traffic). `OrdersPanel` also computes the spot freeze estimate
+    immediately from the patched terms with `lib/deskFreeze.ts` (matching the BFF
+    `received`/`quote`/`base` policies) while authoritative economics are
+    pending; patched rows preserve snapshot fee metadata.
+  - **Tests/docs:** `tests/deskReconcile.test.ts` covers NEW/AMENDMENT patches
+    clearing stale estimates followed by fresh state reconciliation, and
+    `tests/deskFreeze.test.ts` covers spot freeze rounding, iceberg/taker roles
+    and fee policies. `npm run check`, `npm test` and `npm run build` pass.
+
 - **2026-12-23 — transport fan-out startup seed determinism (CI).**
   - **Root cause:** `tests/transport_fanout.rs` republished a `RESET` depth snapshot
     while polling `/ready`. An extra reset already in flight could be processed

@@ -119,6 +119,8 @@ pub struct AppState {
 struct FeedHandle {
     stop: watch::Sender<bool>,
     task: JoinHandle<()>,
+    /// Cancels the per-feed wake-up that mirrors `global_stop` into `stop`.
+    forward_stop: JoinHandle<()>,
 }
 
 /// Owns feeds created by runtime discovery.
@@ -154,6 +156,7 @@ impl DynamicSymbolAdmin {
         };
         for handle in handles {
             let _ = handle.stop.send(true);
+            handle.forward_stop.abort();
             let _ = tokio::time::timeout(Duration::from_secs(5), handle.task).await;
         }
         self.symbols.write().expect("symbol map lock").clear();
@@ -247,9 +250,15 @@ impl SymbolAdmin for DynamicSymbolAdmin {
                     .insert(symbol.clone(), spec.clone());
             } else if history_enabled && history_read_only {
                 // A read-only instance has no writer state; discovery reports
-                // `history_ready` false so the supervisor waits for a writer.
+                // `history_ready` false so the supervisor waits for a writer,
+                // but the symbol must stay resolvable by `/klines` and `/bars`.
+                history_symbols
+                    .write()
+                    .expect("history symbol lock")
+                    .insert(symbol.clone(), spec.clone());
             }
             let (stop_tx, stop_rx) = watch::channel(false);
+            let stop_tx_for_global = stop_tx.clone();
             let feed = Feed::new(
                 spec.clone(),
                 config.bar_intervals_ms.clone(),
@@ -289,19 +298,21 @@ impl SymbolAdmin for DynamicSymbolAdmin {
                     .insert(symbol_id);
             }
             let task = tokio::spawn(feed.run(source.frames, stop_rx));
+            // Propagate the process-wide stop into this per-symbol feed. The
+            // feed exits when either side fires; removal cancels this waiter
+            // so retired chains do not leave one task per historical symbol.
+            let forward_stop = tokio::spawn(async move {
+                let _ = global_stop.changed().await;
+                let _ = stop_tx_for_global.send(true);
+            });
             feeds.lock().expect("dynamic feed lock").insert(
                 symbol,
                 FeedHandle {
-                    stop: stop_tx.clone(),
+                    stop: stop_tx,
                     task,
+                    forward_stop,
                 },
             );
-            // Propagate the process-wide stop into this per-symbol feed. The
-            // feed exits when either side fires.
-            tokio::spawn(async move {
-                let _ = global_stop.changed().await;
-                let _ = stop_tx.send(true);
-            });
             Ok(())
         })
     }
@@ -316,6 +327,7 @@ impl SymbolAdmin for DynamicSymbolAdmin {
             let handle = feeds.lock().expect("dynamic feed lock").remove(&symbol);
             if let Some(handle) = handle {
                 let _ = handle.stop.send(true);
+                handle.forward_stop.abort();
                 let _ = tokio::time::timeout(Duration::from_secs(5), handle.task).await;
             }
             if let Some(control) = history_control {

@@ -155,6 +155,8 @@ async fn main() -> anyhow::Result<()> {
             quorum_bps: opt.quorum_bps,
             max_source_age_ms: opt.max_source_age_ms,
             page_limit: opt.page_limit,
+            admin_close: false,
+            admin_close_price: String::new(),
         };
         ExpiryWorkerSet::from_template(client, opt.contract.clone(), template, sources)
             .map_err(|error| anyhow::anyhow!("{error}"))?

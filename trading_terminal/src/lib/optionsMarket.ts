@@ -7,6 +7,7 @@
 // Both paths return the same normalized shapes.
 
 import { decimalParts } from "./decimal";
+import type { Bar } from "./bars";
 import type { OptionChainRow, OptionContract } from "./options";
 import type { DeskTarget, MdOptionContract, SymbolInfo } from "./types";
 
@@ -294,6 +295,36 @@ export async function getOptionTrades(symbol: string, limit = 50): Promise<Optio
       time: Number(row.time ?? 0),
     }))
     .filter((row) => row.id > 0 && row.time > 0 && Number(row.price) > 0);
+}
+
+/**
+ * Parse Binance-style `/eapi/v1/klines` rows into chart bars.
+ *
+ * `/klines` densifies quiet windows with the previous close and zero volume,
+ * so a zero-volume bar with positive OHLC is a valid flat candle. Only rows
+ * with a non-positive OHLC value (pre-listing zero fills from an older
+ * market-data service) are skipped.
+ */
+export function parseOptionKlines(rows: unknown[]): Bar[] {
+  const bars: Bar[] = [];
+  for (const row of rows) {
+    if (!Array.isArray(row) || row.length < 6) continue;
+    const openMs = Number(row[0]);
+    const values = [row[1], row[2], row[3], row[4], row[5]].map(Number);
+    if (!Number.isFinite(openMs) || openMs <= 0 || !values.every(Number.isFinite)) continue;
+    if (values.slice(0, 4).some((value) => value <= 0)) continue;
+    const last = row[row.length - 1];
+    bars.push({
+      time: Math.floor(openMs / 1_000),
+      open: values[0],
+      high: values[1],
+      low: values[2],
+      close: values[3],
+      volume: values[4],
+      closed: last === true || last === 1 || last === "1",
+    });
+  }
+  return bars;
 }
 
 /**

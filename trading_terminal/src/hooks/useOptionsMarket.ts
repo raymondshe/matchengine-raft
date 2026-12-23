@@ -20,6 +20,7 @@ import {
   getOptionKlines,
   getOptionTrades,
   optionFeedIdentity,
+  parseOptionKlines,
   resolveOptionFeedSymbol,
 } from "../lib/optionsMarket";
 import type { DeskTarget, TradeFrame } from "../lib/types";
@@ -79,31 +80,6 @@ function tapeEntry(row: {
     price: row.price,
     qty: row.qty,
   };
-}
-
-function historyRows(rows: unknown[]): Bar[] {
-  const bars: Bar[] = [];
-  for (const row of rows) {
-    if (!Array.isArray(row) || row.length < 6) continue;
-    const openMs = Number(row[0]);
-    const values = [row[1], row[2], row[3], row[4], row[5]].map(Number);
-    if (!Number.isFinite(openMs) || openMs <= 0 || !values.every(Number.isFinite)) continue;
-    // The market-data `/klines` endpoint fills quiet windows with zeros. An
-    // empty contract history must not paint a zero candle or flatten the
-    // scale; only windows with a positive OHLC belong on the chart.
-    if (values[1] <= 0 || values[2] <= 0 || values[3] <= 0 || values[4] <= 0) continue;
-    const last = row[row.length - 1];
-    bars.push({
-      time: Math.floor(openMs / 1_000),
-      open: values[0],
-      high: values[1],
-      low: values[2],
-      close: values[3],
-      volume: values[4],
-      closed: last === true || last === 1 || last === "1",
-    });
-  }
-  return bars;
 }
 
 export function useOptionsMarket(
@@ -539,8 +515,8 @@ export function useOptionsMarket(
           getOptionKlines(contractSymbol, "1m", 500).catch(() => []),
         ]);
         if (cancelled) return;
-        const seconds = historyRows(one);
-        const minutes = historyRows(minute);
+        const seconds = parseOptionKlines(one);
+        const minutes = parseOptionKlines(minute);
         if (seconds.length) barsRef.current.applyHistoryBars("1s", seconds);
         if (minutes.length) barsRef.current.applyHistoryBars("1m", minutes);
         const count = Math.max(seconds.length, minutes.length);

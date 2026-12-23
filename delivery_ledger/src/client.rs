@@ -1371,6 +1371,41 @@ impl DeliveryLedgerClient {
             .await
     }
 
+    /// Update mutable display metadata (`contractType`/`displayAlias`) on an
+    /// existing replicated contract without restarting the ledger.
+    pub async fn update_contract_spec(
+        &self,
+        contract: ContractId,
+        contract_type: crate::types::DeliveryContractType,
+        display_alias: &str,
+    ) -> Result<DeliveryResponse, ClientError> {
+        self.submit(&DeliveryCommand::UpdateContractSpec {
+            contract,
+            contract_type,
+            display_alias: display_alias.to_string(),
+        })
+        .await
+    }
+
+    /// Administratively close a contract: expire working orders/conditionals,
+    /// settle all open positions at `settlement_price` (zero uses the fresh
+    /// replicated mark checkpoint), release holds/margin and delist.
+    pub async fn admin_close_contract(
+        &self,
+        contract: ContractId,
+        settlement_price: Fixed,
+        now_ms: u64,
+        reason: &str,
+    ) -> Result<DeliveryResponse, ClientError> {
+        self.submit(&DeliveryCommand::AdminCloseContract {
+            contract,
+            settlement_price,
+            now_ms,
+            reason: reason.to_string(),
+        })
+        .await
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub async fn settle_delivery_batch(
         &self,

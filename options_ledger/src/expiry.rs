@@ -30,6 +30,7 @@ use crate::types::ContractId;
 use crate::types::ContractStatus;
 use crate::types::OptionCommand;
 use crate::types::OptionContractSpec;
+use crate::types::OptionErrorCode;
 use crate::types::OptionOutcome;
 
 #[derive(Debug)]
@@ -65,6 +66,7 @@ pub struct ExpiryStats {
     pub open_orders_cancelled: u64,
     /// Stale working orders force-expired after the cancel grace elapsed.
     pub open_orders_expired: u64,
+    pub positions_settled: u64,
     pub pages_settled: u64,
     pub settlement_price: Option<Fixed>,
     pub done: bool,
@@ -94,6 +96,13 @@ pub struct ExpiryConfig {
     pub quorum_bps: f64,
     pub max_source_age_ms: u64,
     pub page_limit: usize,
+    /// Administrative chain close requested by the control plane. The worker
+    /// submits the atomic `AdminCloseContract` command instead of the normal
+    /// expiry calendar path.
+    pub admin_close: bool,
+    /// Optional settlement price for the administrative close; empty lets the
+    /// ledger use its fresh replicated underlying checkpoint.
+    pub admin_close_price: String,
 }
 
 impl Default for ExpiryConfig {
@@ -109,6 +118,8 @@ impl Default for ExpiryConfig {
             quorum_bps: 50.0,
             max_source_age_ms: 5_000,
             page_limit: 128,
+            admin_close: false,
+            admin_close_price: String::new(),
         }
     }
 }
@@ -229,7 +240,7 @@ impl ExpiryWorker {
         if config.contract == 0 {
             return Err(ExpiryError::Config("contract must be positive".into()));
         }
-        if sources.is_empty() {
+        if sources.is_empty() && !config.admin_close {
             return Err(ExpiryError::Config(
                 "at least one settlement source is required".into(),
             ));
@@ -275,12 +286,16 @@ impl ExpiryWorker {
     /// Advance one phase. The caller supplies `now_ms` so tests and controlled
     /// replay use the same deterministic clock as the replicated commands.
     pub async fn tick(&mut self, now_ms: u64) -> Result<ExpiryStats, ExpiryError> {
+        if self.config.admin_close {
+            return self.tick_admin_close(now_ms).await;
+        }
         let spec = self.cached_spec(now_ms).await?;
         let mut stats = ExpiryStats {
             contract: self.config.contract,
             phase: spec.status.as_str().to_string(),
             open_orders_cancelled: 0,
             open_orders_expired: 0,
+            positions_settled: 0,
             pages_settled: 0,
             settlement_price: None,
             done: false,
@@ -521,6 +536,87 @@ impl ExpiryWorker {
         self.maybe_delist(now_ms, stats).await
     }
 
+    /// Administrative chain close: the ledger command is atomic and
+    /// idempotent, so one successful submit finishes the contract. Missing
+    /// contracts (already archived) and already-delisted contracts are
+    /// terminal no-ops.
+    async fn tick_admin_close(&mut self, now_ms: u64) -> Result<ExpiryStats, ExpiryError> {
+        let mut stats = ExpiryStats {
+            contract: self.config.contract,
+            phase: "admin_close".into(),
+            open_orders_cancelled: 0,
+            open_orders_expired: 0,
+            positions_settled: 0,
+            pages_settled: 0,
+            settlement_price: None,
+            done: false,
+        };
+        let spec = self.client.contract(self.config.contract).await?;
+        let Some(spec) = spec else {
+            stats.phase = "delisted".into();
+            stats.done = true;
+            return Ok(stats);
+        };
+        if spec.status == ContractStatus::Delisted {
+            stats.phase = "delisted".into();
+            stats.done = true;
+            if let Some(settlement) = self.client.settlement(self.config.contract).await? {
+                stats.settlement_price = Some(settlement.settlement_price);
+            }
+            return Ok(stats);
+        }
+        let price_text = self.config.admin_close_price.trim();
+        let price = if price_text.is_empty() {
+            Fixed::ZERO
+        } else {
+            price_text.parse::<Fixed>().map_err(|error| {
+                ExpiryError::Config(format!(
+                    "contract {} admin close price: {error}",
+                    self.config.contract
+                ))
+            })?
+        };
+        let response = self
+            .client
+            .submit(&OptionCommand::AdminCloseContract {
+                contract: self.config.contract,
+                settlement_price: price,
+                now_ms,
+                reason: "admin chain close".to_string(),
+            })
+            .await?;
+        match response.outcome {
+            OptionOutcome::AdminClosed {
+                orders_expired,
+                positions_settled,
+                settlement_price,
+                status,
+                ..
+            } => {
+                stats.phase = status.as_str().to_string();
+                stats.done = true;
+                stats.open_orders_expired = u64::from(orders_expired);
+                stats.positions_settled = u64::from(positions_settled);
+                stats.settlement_price = Some(settlement_price);
+                Ok(stats)
+            }
+            OptionOutcome::Rejected {
+                code: OptionErrorCode::UnknownContract,
+            } => {
+                stats.phase = "delisted".into();
+                stats.done = true;
+                Ok(stats)
+            }
+            OptionOutcome::Rejected { code } => Err(ExpiryError::Source(format!(
+                "admin close rejected: {}",
+                code.as_str()
+            ))),
+            other => Err(ExpiryError::Source(format!(
+                "unexpected admin close response: {other:?}"
+            ))),
+        }
+    }
+
     async fn settle_pages(
         &mut self,
         epoch: u64,
@@ -733,6 +829,10 @@ pub struct ExpiryContractConfig {
     pub settlement_price: String,
     #[serde(default)]
     pub settlement_sources: Vec<String>,
+    #[serde(default)]
+    pub admin_close: bool,
+    #[serde(default)]
+    pub admin_close_price: String,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -770,12 +870,17 @@ impl ExpiryContractConfig {
                 sources.push(SettlementSource::Http(url));
             }
         }
-        if sources.is_empty() {
+        if sources.is_empty() && !self.admin_close {
             return Err(ExpiryError::Config(format!(
                 "contract {} has no settlement source",
                 self.contract
             )));
         }
+        let admin_close_price = if self.admin_close_price.trim().is_empty() {
+            self.settlement_price.trim().to_string()
+        } else {
+            self.admin_close_price.trim().to_string()
+        };
         Ok((
             ExpiryConfig {
                 contract: self.contract,
@@ -788,6 +893,8 @@ impl ExpiryContractConfig {
                 quorum_bps: self.quorum_bps,
                 max_source_age_ms: self.max_source_age_ms,
                 page_limit,
+                admin_close: self.admin_close,
+                admin_close_price,
             },
             sources,
         ))
@@ -1095,7 +1202,16 @@ mod tests {
             "contracts": [{"contract": 9}]
         }))
         .unwrap();
-        assert!(ExpiryWorkerSet::from_file(client, missing_source, 64, 500).is_err());
+        assert!(ExpiryWorkerSet::from_file(client.clone(), missing_source, 64, 500).is_err());
+
+        // Administrative close may delegate pricing to the ledger checkpoint,
+        // so it is accepted without a static/HTTP settlement source.
+        let admin_close: ExpiryConfigFile = serde_json::from_value(serde_json::json!({
+            "contracts": [{"contract": 10, "adminClose": true}]
+        }))
+        .unwrap();
+        let set = ExpiryWorkerSet::from_file(client, admin_close, 64, 500).unwrap();
+        assert_eq!(set.contracts(), vec![10]);
     }
 
     #[test]

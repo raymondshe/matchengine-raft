@@ -5,6 +5,7 @@ import { test } from "node:test";
 
 import {
   optionFeedIdentity,
+  parseOptionKlines,
   resolveOptionFeedSymbol,
   type OptionFeedIdentity,
 } from "../src/lib/optionsMarket";
@@ -163,6 +164,34 @@ test("optionFeedIdentity uses the ledger contract id and target terms", () => {
     right: "call",
     underlying: "QQQ",
   });
+});
+
+test("option kline parser keeps zero-volume quiet-window bars", () => {
+  const rows = [
+    [1_798_030_000_000, "3.91", "3.91", "3.91", "3.91", "0", 1_798_030_000_999, "0", 0, "0", "0", "1"],
+    [1_798_030_001_000, "3.91", "3.95", "3.90", "3.94", "2", 1_798_030_001_999, "7.84", 2, "1", "3.92", "1"],
+    [1_798_030_002_000, "0", "0", "0", "0", "0", 1_798_030_002_999, "0", 0, "0", "0", "1"],
+  ];
+  const bars = parseOptionKlines(rows);
+  assert.equal(bars.length, 2);
+  assert.deepEqual(bars[0], {
+    time: 1_798_030_000,
+    open: 3.91,
+    high: 3.91,
+    low: 3.91,
+    close: 3.91,
+    volume: 0,
+    closed: true,
+  });
+  assert.equal(bars[1].close, 3.94);
+  assert.equal(bars[1].volume, 2);
+});
+
+test("option kline parser rejects malformed and non-positive OHLC rows", () => {
+  assert.deepEqual(
+    parseOptionKlines(["bad", [0, "1", "1", "1", "1", "0"], [1_000, "0", "1", "1", "1", "0"]]),
+    [],
+  );
 });
 
 test("option mark frames normalize both the singular and batch payloads", () => {

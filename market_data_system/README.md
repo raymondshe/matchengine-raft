@@ -249,9 +249,18 @@ tables, acquires/releases the per-symbol Lease, seeds the builder from
 `bar_state` and flushes/seals bars on retirement; a symbol with existing rows
 starts from its durable cursor and records a `bar_gaps` notice for the discovery
 window. `/klines` and `/bars` resolve discovered and retired symbols through the
-history catalogue. A history writer can opt into per-symbol Kubernetes Leases
+history catalogue. Retiring a symbol releases its feed task, task-health entry,
+discovery identity tombstone (bounded TTL), history writer maps, spool file
+handle and last-value replay caches; only durable TDengine bars and the
+lightweight history query catalogue remain. A history writer can opt into per-symbol Kubernetes Leases
 (`--history-lease-prefix`); `--history-lease-endpoint` (plus token/CA overrides)
-points the Lease client at a mock or out-of-cluster API for failover drills.
+points the Lease client at a mock or out-of-cluster API for failover drills. A
+read-only history replica also registers discovered symbols in its query
+catalogue, so `/klines`, `/bars` and `/history/status` resolve dynamic contracts
+while the writer owns all TDengine mutations. With `--history-lease-prefix`, a
+replica that does not own a symbol's Lease keeps its builder and spool warm but
+does not flush bars, append revisions/gaps or compact `bar_state` for that
+symbol, so running two market-data instances cannot duplicate historical writes.
 
 The supervisor gate is the `market-data-register` binary:
 

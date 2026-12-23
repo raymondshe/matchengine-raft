@@ -106,6 +106,23 @@ enum Command {
         #[arg(long)]
         status: String,
     },
+    /// Administratively close a contract for chain rotation: expire working
+    /// orders, release their holds, settle all open positions at the supplied
+    /// price (or a fresh replicated checkpoint), release short margin and
+    /// delist the contract.
+    AdminClose {
+        #[arg(long, default_value_t = 1)]
+        contract: u32,
+        /// Underlying settlement price; omit to use the fresh replicated risk
+        /// checkpoint underlying price.
+        #[arg(long)]
+        price: Option<String>,
+        /// Replicated freshness tick; 0 uses the current time.
+        #[arg(long, default_value_t = 0)]
+        now_ms: u64,
+        #[arg(long, default_value = "admin chain close")]
+        reason: String,
+    },
     /// Print one account as JSON.
     Account {
         #[arg(long)]
@@ -451,6 +468,33 @@ async fn main() -> Result<()> {
                 }
                 println!("contract {contract} -> {}", status.as_str());
             }
+        }
+        Command::AdminClose {
+            contract,
+            price,
+            now_ms,
+            reason,
+        } => {
+            let now_ms = if now_ms == 0 {
+                matchengine_options_ledger::bridge::now_ms()
+            } else {
+                now_ms
+            };
+            let price = price
+                .as_deref()
+                .map(parse_fixed)
+                .transpose()?
+                .unwrap_or(Fixed::ZERO);
+            let response = client
+                .admin_close_contract(contract, price, now_ms, &reason)
+                .await?;
+            if !response.is_ok() {
+                anyhow::bail!(
+                    "admin close rejected for contract {contract}: {:?}",
+                    response.outcome
+                );
+            }
+            println!("{}", serde_json::to_string_pretty(&response.outcome)?);
         }
         Command::Account { user, asset } => {
             let asset = parse_asset(&asset);

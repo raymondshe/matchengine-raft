@@ -302,7 +302,11 @@ fn quickstart_tdengine_reserves_bounded_host_memory() {
     let text = include_str!("../deploy/quickstart/tdengine.yaml");
     assert!(
         text.contains("minReservedMemorySize     1024"),
-        "TDengine must not keep its 20%-of-host reserve on a small OrbStack VM"
+        "TDengine must use its minimum accepted 1 GiB reserve on a small OrbStack VM"
+    );
+    assert!(
+        text.contains("memory: 128Mi"),
+        "the IPv4 bridge sidecar must not crash-loop under query fan-out"
     );
 }
 
@@ -369,9 +373,90 @@ fn quickstart_catalog_is_valid_and_renders() {
         .get("quickstart-marketdata")
         .expect("quickstart market data");
     let history = market_data.spec.history.as_ref().expect("history");
-    assert!(!history.read_only);
+    assert!(
+        history.read_only,
+        "the HPA-scaled client-facing market-data service must be a read-only history reader"
+    );
     assert_eq!(history.database, "market_bars");
     assert_eq!(history.replica, 1);
+    assert_eq!(market_data.spec.min_replicas(), 2);
+    assert_eq!(market_data.spec.max_replicas(), 2);
+    assert_eq!(market_data.spec.replicas, 2);
+
+    let writer = catalog
+        .market_data_services
+        .get("quickstart-marketdata-history")
+        .expect("quickstart market-data history writer");
+    let writer_history = writer.spec.history.as_ref().expect("writer history");
+    assert!(!writer_history.read_only);
+    assert_eq!(
+        writer_history.lease_prefix.as_deref(),
+        Some("historical-bars"),
+        "the writer must hold per-symbol Leases across cutover"
+    );
+    assert_eq!(writer.spec.replicas, 1);
+    assert_eq!(writer.spec.min_replicas(), 1);
+    assert_eq!(writer.spec.max_replicas(), 1);
+    assert_eq!(writer.spec.websocket.port, 24805);
+    assert_ne!(
+        market_data.spec.websocket.port, writer.spec.websocket.port,
+        "services in one namespace must not share a WebSocket port"
+    );
+    let reader_objects =
+        render_market_data_service(&catalog, "quickstart-marketdata", None).unwrap();
+    let reader_hpa = reader_objects
+        .iter()
+        .find(|object| object["kind"] == "HorizontalPodAutoscaler")
+        .expect("reader HPA");
+    assert_eq!(reader_hpa["spec"]["minReplicas"], 2);
+    assert_eq!(reader_hpa["spec"]["maxReplicas"], 2);
+    assert!(
+        !reader_objects
+            .iter()
+            .any(|object| object["kind"] == "PersistentVolumeClaim"),
+        "the read-only reader must not mount the writer's spool PVC"
+    );
+    let writer_objects =
+        render_market_data_service(&catalog, "quickstart-marketdata-history", None).unwrap();
+    let writer_hpa = writer_objects
+        .iter()
+        .find(|object| object["kind"] == "HorizontalPodAutoscaler")
+        .expect("writer HPA");
+    assert_eq!(writer_hpa["spec"]["minReplicas"], 1);
+    assert_eq!(writer_hpa["spec"]["maxReplicas"], 1);
+    let writer_deployment = writer_objects
+        .iter()
+        .find(|object| object["kind"] == "Deployment")
+        .expect("writer Deployment");
+    assert_eq!(writer_deployment["spec"]["replicas"], 1);
+    assert_eq!(writer_deployment["spec"]["strategy"]["type"], "Recreate");
+    assert!(
+        writer_objects
+            .iter()
+            .any(|object| object["kind"] == "PersistentVolumeClaim"),
+        "the writable writer owns the history spool PVC"
+    );
+    let writer_pvc = writer_objects
+        .iter()
+        .find(|object| object["kind"] == "PersistentVolumeClaim")
+        .expect("writer spool PVC");
+    assert_eq!(
+        writer_pvc["metadata"]["name"], "quickstart-marketdata-history-spool",
+        "the replacement writer adopts the existing spool claim"
+    );
+    let writer_pod = &writer_deployment["spec"]["template"]["spec"];
+    assert!(
+        writer_pod["volumes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|volume| {
+                volume["name"] == "history-spool"
+                    && volume["persistentVolumeClaim"]["claimName"]
+                        == "quickstart-marketdata-history-spool"
+            }),
+        "writer pod must mount the adopted spool claim"
+    );
 
     for name in [
         "quick-spot",
@@ -406,6 +491,10 @@ fn quickstart_catalog_is_valid_and_renders() {
         (
             "quickstart-marketdata",
             render_market_data_service(&catalog, "quickstart-marketdata", None),
+        ),
+        (
+            "quickstart-marketdata-history",
+            render_market_data_service(&catalog, "quickstart-marketdata-history", None),
         ),
         (
             "quick-spot-ledger",

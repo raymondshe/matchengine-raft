@@ -73,6 +73,10 @@ pub struct PlanContext<'a> {
     pub shard_capacity: Option<u32>,
     /// `SymbolShard.spec.network.httpBasePort` when the shard exists.
     pub http_base_port: Option<u16>,
+    /// Retired deterministic contract ids suppressed from planning.
+    pub retired_contracts: &'a BTreeSet<u32>,
+    /// Retired symbol slugs suppressed from planning.
+    pub retired_symbols: &'a BTreeSet<String>,
 }
 
 fn conflict(code: &str, message: impl Into<String>) -> DeliveryPlanConflict {
@@ -394,7 +398,10 @@ pub fn plan_quarters(listing: &DeliveryListingSpec, context: &PlanContext<'_>) -
         .map(|(slot, symbol)| (symbol.as_str(), *slot))
         .collect();
     let mut planned = Vec::new();
-    for (index, (expiry_ts, year, month, rollover_at)) in dates.into_iter().take(2).enumerate() {
+    for (expiry_ts, year, month, rollover_at) in dates {
+        if planned.len() >= 2 {
+            break;
+        }
         let quarter_index = (month - 1) / 3;
         if year < epoch_year {
             fail(
@@ -419,22 +426,30 @@ pub fn plan_quarters(listing: &DeliveryListingSpec, context: &PlanContext<'_>) -
         }
         let contract_id = contract_id64 as u32;
         let symbol_id = symbol_id64 as u32;
-        let contract_type = if index == 0 {
-            DeliveryContractType::CurrentQuarter
-        } else {
-            DeliveryContractType::NextQuarter
-        };
-        let display_alias = if index == 0 {
-            format!("{}USD_QUARTER", asset.to_ascii_uppercase())
-        } else {
-            format!("{}USD_NEXT_QUARTER", asset.to_ascii_uppercase())
-        };
         let slug = format!(
             "{}{}-{}",
             asset.to_ascii_lowercase(),
             "usd",
             yymmdd(expiry_ts)
         );
+        // Administratively retired ids/slugs are never re-listed; skip them
+        // before assigning current/next labels or consuming a shard slot.
+        if context.retired_contracts.contains(&contract_id)
+            || context.retired_symbols.contains(&slug)
+        {
+            continue;
+        }
+        let planned_index = planned.len();
+        let contract_type = if planned_index == 0 {
+            DeliveryContractType::CurrentQuarter
+        } else {
+            DeliveryContractType::NextQuarter
+        };
+        let display_alias = if planned_index == 0 {
+            format!("{}USD_QUARTER", asset.to_ascii_uppercase())
+        } else {
+            format!("{}USD_NEXT_QUARTER", asset.to_ascii_uppercase())
+        };
         let family = delivery_display_symbol(asset, "USD", expiry_ts);
         let existing = context.existing_symbols.contains(&slug);
         let slot = match existing_by_symbol.get(slug.as_str()) {
@@ -517,6 +532,8 @@ pub fn plan_quarters(listing: &DeliveryListingSpec, context: &PlanContext<'_>) -
                 live: contract.mark.live,
                 mock_index: contract.mark.mock_index.clone(),
             },
+            admin_close: false,
+            admin_close_price: String::new(),
         };
         planned.push((
             PlannedDeliveryContract {
@@ -559,6 +576,8 @@ pub fn planned_symbol_assets(listing: &DeliveryListingSpec, asset: &str) -> (Ass
 /// Validate listing fields that do not depend on a catalog.
 pub fn validate_listing(listing: &DeliveryListingSpec) -> Result<(), String> {
     let now_ms = crate::store::now_epoch().saturating_mul(1_000);
+    let retired_contracts = BTreeSet::new();
+    let retired_symbols = BTreeSet::new();
     let plan = plan_quarters(
         listing,
         &PlanContext {
@@ -569,6 +588,8 @@ pub fn validate_listing(listing: &DeliveryListingSpec) -> Result<(), String> {
             existing_symbols: &BTreeSet::new(),
             shard_capacity: None,
             http_base_port: None,
+            retired_contracts: &retired_contracts,
+            retired_symbols: &retired_symbols,
         },
     );
     if plan.conflicts.is_empty() {
@@ -611,6 +632,11 @@ mod tests {
         }
     }
 
+    static EMPTY_RETIRED_IDS: std::sync::LazyLock<BTreeSet<u32>> =
+        std::sync::LazyLock::new(BTreeSet::new);
+    static EMPTY_RETIRED_SYMBOLS: std::sync::LazyLock<BTreeSet<String>> =
+        std::sync::LazyLock::new(BTreeSet::new);
+
     fn context<'a>(
         now_ms: u64,
         existing_slots: &'a [(u16, String)],
@@ -624,6 +650,8 @@ mod tests {
             existing_symbols,
             shard_capacity: Some(4),
             http_base_port: Some(21301),
+            retired_contracts: &EMPTY_RETIRED_IDS,
+            retired_symbols: &EMPTY_RETIRED_SYMBOLS,
         }
     }
 

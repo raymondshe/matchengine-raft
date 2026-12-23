@@ -68,7 +68,7 @@ once settled, and the idle cadence (1 s by default) is a local timer check rathe
 | **`options-dispatcher`** | Sole engine writer. Claims pending submit/cancel/amend records under a replicated lease, groups by target and coalesces one engine `Batch` | this README |
 | **`options-ingestor`** | Ordered fill/lifecycle ingestion (`ApplyOptionEvents`); one loop per target in `--ingest` multi-target mode | this README |
 | **`options-bridge`** | Spot escrow ↔ option collateral worker: deposit, withdraw, reconcile, stuck-transfer reporting and the `bridge_not_backed` gate | this README |
-| **`options-cli`** | Contract/account/position/risk/settlement/liquidation admin, membership, stats, state digest and pending-outbox reads; `cancel-engine-order` cancels one resting engine order over gRPC for `httpWrites: false` recovery | this README |
+| **`options-cli`** | Contract/account/position/risk/settlement/liquidation admin, `admin-close` contract rotation, membership, stats, state digest and pending-outbox reads; `cancel-engine-order` cancels one resting engine order over gRPC for `httpWrites: false` recovery | this README |
 | **`options-pricer`** | Off-ledger marks/IV/Greeks, stress checkpoint (`SetRiskCheckpoint`), NATS mark view and HTTP chain/surface read model | this README |
 | **`options-expiry`** | Close-only cutoff, expiry halt, working-order cancellation, source-quorum settlement price, paged `SettleExpiryBatch`, optional delist | this README |
 | **`options-risk`** | Bounded health sweep, stale-mark gate, working-order cancellation and forced `LiquidateOptionPosition` with the insurance/shortfall waterfall | this README |
@@ -216,6 +216,20 @@ signed position + premium/margin accounting
   position is removed from state and reads as `null`; the contract status becomes `settled`.
   `settling` accepts no new orders (including reduce-only), so a late order cannot race the
   settlement pages; `delisted` also requires no live orders.
+- **Administrative chain close (`AdminCloseContract`):** a single replicated command for chain
+  rotation. It force-expires every non-terminal order for the contract (release every premium and
+  margin hold, clear cancel/amend pending state, retire the outbox records and leases, release
+  reduce-only reservations), records/reuses one `ExpirySettlement`, settles every open long/short
+  position through the same intrinsic/insurance/shortfall waterfall (releasing short margin),
+  removes all positions and target gates, and marks the contract `Delisted`. An explicit positive
+  price is used when supplied (the control plane can pass `settlementPrice`); otherwise the
+  contract fallback price or a fresh replicated checkpoint `underlying_price` is required, and a
+  stale/missing checkpoint rejects without inventing a price. Repeating the command after terminal
+  close is an idempotent no-op; late engine fills for `Settled`/`Delisted` contracts are ignored.
+  The expiry worker drives this path when `OptionExpiry.spec.adminClose` is set, without waiting
+  for the expiry calendar or engine cancel grace. User collateral that was frozen in holds or
+  position margin returns to available or settles through the clearing/insurance boundary in the
+  same apply, so every user's held bucket returns to zero and the double-entry invariant holds.
 - **Bridge:** a replicated transfer table with `pending`/spot-source/spot-destination/options-applied
   states, per-user history, liability/backing reads and a `bridge_not_backed` gate. Reconciliation
   compares the spot escrow balance with total option collateral liability.
@@ -480,8 +494,9 @@ From `options_ledger/`:
     backup/restore state-digest parity; plus reduce-only side/flip/amend gates, nonzero maker/taker/
     settlement fees with partial and multiple fills, risk-policy caps/open-interest/bridge gates,
     and OTM and no-position expiry.
-  - `workers.rs`: expiry close-only → halt/cancel → settlement across a worker restart, discovery
-    of an unconfigured expired contract and its working-order cleanup, dispatcher terminal cleanup
+  - `workers.rs`: expiry close-only → halt/cancel → settlement across a worker restart,
+    `adminClose` atomic order expiry/position settlement/hold release/delist, discovery of an
+    unconfigured expired contract and its working-order cleanup, dispatcher terminal cleanup
     after a target is removed while submit/cancel outboxes are pending, the risk worker's
     stale-mark skip, bounded health sweep and one-shot forced close, delisting, a stale/failed
     source leaving the contract unsettled without inventing a price, and adoption of another

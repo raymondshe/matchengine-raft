@@ -159,15 +159,20 @@ the spot/perpetual/options ledgers. It declares one collateral `asset` matching 
 sharding), odd `replicas` (`1..=9`), API/Raft/status ports, WAL/snapshot/read-budget settings,
 `contracts` (target/contract ids, optional `engineId`, `currentQuarter`/`nextQuarter` type,
 display alias, multiplier/tick/step/bounds, fees, margin tiers, expiry/settlement timestamps and
-window flags, status, mark age/deviation limits, `mark { live, mockIndex }`) and an optional
+window flags, status, mark age/deviation limits, `mark { live, mockIndex }`, and administrative
+`adminClose`/`adminClosePrice` staging fields), `retiredContracts` history and an optional
 `listing` policy. With `listing.enabled` true (and not `dryRun`), the operator materializes
 current + next quarter deterministically (last-Friday Mar/Jun/Sep/Dec expiry, monotonic contract
 and symbol ids from `epochYear`, dated slugs such as `btcusd-261225`, packed supervisor slots),
 rolls aliases on expiry (`BTCUSD_QUARTER` current / `BTCUSD_NEXT_QUARTER` next) and retires the
-obsolete generated symbol/deployment/route. Static `contracts` remain supported when the planner
-is absent/disabled. Existing ledger contract rows are append-only (bootstrap skips existing ids):
+obsolete generated symbol/deployment/route while retaining the contract binding until the ledger
+reports `Delisted`. Static `contracts` remain supported when the planner is absent/disabled.
+Existing ledger contract rows are append-only (bootstrap skips existing ids):
 CR/projection/BFF rollover is immediate, while the running ledger keeps its first-bootstrap
-`displayAlias`/`contractType` until a fresh cell or snapshot rebuild. The operator renders:
+`displayAlias`/`contractType` until a fresh cell or snapshot rebuild. The delivery ledger hot-syncs
+its mounted `contracts.json`, `delivery-mark` reloads contracts by content hash, `delivery-expiry`
+consumes `adminClose` directives, and dynamic `OrderSystem.spec.deliveryDiscovery` targets reload
+without a restart. The operator renders:
 
 - a delivery-ledger StatefulSet with one PVC per voter, `<name>-headless`/`<name>`/
   `<name>-console`/`<name>-mark` Services (mark listens on 7505), PDB and NetworkPolicy; the
@@ -177,7 +182,11 @@ CR/projection/BFF rollover is immediate, while the running ledger keeps its firs
 - one `<name>-workers` ConfigMap and worker-supervisor Deployment per cell, hosting six children
   (`delivery-dispatcher`, `delivery-ingestor`, `delivery-bridge`, `delivery-mark`,
   `delivery-expiry`, `delivery-liquidator`; no funding worker) with engine targets resolved from
-  packed supervisor slots or dedicated leader Services;
+  packed supervisor slots or dedicated leader Services; the delivery ingestor defaults
+  `startAtOldest: true` (`--start-at-oldest`) so a new or rotated contract replays retained engine
+  events instead of skipping fills before its first tick; the engine NetworkPolicy admits
+  `match-delivery-ledger` workers on the gRPC listener and control-plane supervisor `/processes`
+  on port `9090` for contracts placed on any shard;
 - DeliveryLedgerService status (`phase`, conditions, replicas/readyReplicas, contracts, message,
   previousImage) and one-at-a-time voter rollout. `spec.paused` scales voters and workers to zero.
 
@@ -191,14 +200,19 @@ target/contract/symbol, spot routes, cross-ledger port conflicts, decimal/fee/ma
 formats, expiry/settlement ordering and (when enabled) the listing calendar/placement shard
 (`maxProcessesPerPod >= 2`). The manager exposes `GET/POST /api/v1/delivery-ledger-services`,
 `GET/PUT/DELETE /api/v1/delivery-ledger-services/{name}` (typed confirmation on delete),
-`/manifests`, `/pause`, `/resume`, `/upgrade`, `/rollback`, `/console/*` and
-`GET /api/v1/images?deliveryLedgerService={name}`; the catalog API counts/snapshots delivery
-services. The **delivery** GUI view lists cells, voters, contracts (alias, dated symbol, expiry,
-status and mark), worker supervisor children, collateral asset/escrow, phase/conditions, and
-guarded upgrade/rollback/pause/resume/CR-editor/delete actions with manifests and console links.
-`backup --kind delivery-ledger` selects `match-delivery-ledger` PVCs with `MRDLVSNAP` snapshot
-files and supports verify/restore drills; a dry-run target kind remains a follow-up. Catalog
-bundles include delivery services.
+`/manifests`, `/pause`, `/resume`, `/upgrade`, `/rollback`, `/console/*`,
+`POST .../contracts/{contract}/close` (`confirm` plus optional `settlementPrice`/`reason`: stages
+`adminClose`/`adminClosePrice` and records `retiredContracts`; the expiry worker atomically
+expires orders/cancels conditionals/settles positions/releases holds/margin and delists, then the
+operator removes the binding after `Delisted`, drains worker/config/target/MDR/LiveContract and
+engine children through a 60 s grace window, and deletes generated CRs while retaining ledger and
+retired-contract history) and `GET /api/v1/images?deliveryLedgerService={name}`; the catalog API
+counts/snapshots delivery services. The **delivery** GUI view lists cells, voters, contracts
+(alias, dated symbol, expiry, status and mark), worker supervisor children, collateral
+asset/escrow, phase/conditions, and guarded upgrade/rollback/pause/resume/CR-editor/delete actions
+with manifests and console links. `backup --kind delivery-ledger` selects `match-delivery-ledger`
+PVCs with `MRDLVSNAP` snapshot files and supports verify/restore drills; a dry-run target kind
+remains a follow-up. Catalog bundles include delivery services.
 
 ## 📈 Options ledger service
 
@@ -294,7 +308,11 @@ generated dates never inherit the pin. Generated bindings use `engineId: 0`
 the replicated `target`/`contract` ids remain the routing keys. It renders `<cell>-targets`,
 `<cell>-pricer` and `<system>-options-targets` from the same resolved contract
 set; the ledger bootstrap, dispatcher/ingestor target file, pricer and BFF all
-reload on a content hash, so a new date needs no rollout. After the ledger
+reload on a content hash, so a new date needs no rollout. Planner cadence can be
+`daily` or `weekly` (`expiryWeekday`), with holiday rollback and retired-date
+slot refill. Dates in `spec.listing.retiredDates` are administratively closed
+and swept even when the planner is disabled or paused; the manager close
+endpoint records that marker after disabling the date. After the ledger
 reports `Delisted` and the retention window elapses, the operator finds the date
 from its `matching.io/options-chain[-date]` labels even when bindings are
 already gone, removes the binding, disables routes/deployments, waits for
@@ -525,7 +543,15 @@ Aeron publication backpressured.
 Profile A (direct Aeron multicast) is the default. Profile N (direct NATS) is also rendered end
 to end through `spec.transport.mode: nats`; the per-pod Aeron bridge remains design-level. HPA
 rendering is in place; canary policy and `ServiceMonitor` remain follow-ups, and the live HPA
-scale/soak evidence is #39b in `TODO.md`.
+scale/soak evidence is #39b in `TODO.md`. A read-only history service
+(`spec.history.readOnly: true`) is stateless: it serves `/klines`/`/bars` from TDengine and scales
+and rolls under its HPA. A writable history writer (`readOnly: false`) still owns TDengine bars
+and the `ReadWriteOnce` spool PVC, so the renderer pins it to one `Recreate` replica with an HPA
+capped at one (use `spec.history.leasePrefix` plus the `match-marketdata` Lease RBAC for failover).
+The quickstart therefore runs the HPA-scaled `quickstart-marketdata` read-only reader (2/2) beside
+the single `quickstart-marketdata-history` writer; clients use the reader. The writer adopts the
+original spool PVC with `history.spoolClaimName`, and per-symbol Leases gate every bar/gap/state
+mutation so a standby instance cannot duplicate historical writes.
 
 Market-data pods are stateless. `POST /api/v1/market-data-services/{name}/upgrade` writes a new
 image (and optional release) to the CR; the operator rolls the Deployment with `maxUnavailable: 0`
@@ -839,6 +865,8 @@ provides search, state filters and paged rows instead of a 150-row table.
 | `POST` | `/api/v1/ledger-services/{name}/scale`, `/upgrade`, `/rollback` | scale (spot membership remains manual), roll a new image, or restore the previous image recorded by the last upgrade (reversible swap) |
 | `POST` | `/api/v1/perp-ledger-services/{name}/upgrade`, `/rollback`; `/api/v1/trading-terminals/{name}/upgrade`, `/rollback` | roll a new image or swap back to the recorded previous image; option-ledger upgrade/rollback also manages its wire/snapshot release |
 | `POST` | `/api/v1/option-ledger-services/{name}/pause`, `/resume`, `/scale`, `/upgrade`, `/rollback` | pause scales options voters and workers to zero; resume restores them; scale/upgrade/rollback reject paused cells and mark the cell Pending |
+| `POST` | `/api/v1/option-ledger-services/{name}/chains/{date}/close` | administratively close a generated options date (`{"confirm":"<date>","settlementPrice":"<optional>"}`): records `spec.listing.retiredDates`, disables routes, marks the `OptionExpiry` `adminClose` so the expiry worker runs atomic `AdminCloseContract` (expires open orders, releases holds/margin, settles positions, delists), and the operator waits for ledger `Delisted` before removing bindings/deployments and deleting generated CRs/shard while retaining ledger history |
+| `POST` | `/api/v1/delivery-ledger-services/{name}/contracts/{contract}/close` | administratively close a delivery contract (`{"confirm":"<contract>","settlementPrice":"<optional>","reason":"<optional>"}`): stages `adminClose`/`adminClosePrice` and `spec.retiredContracts`, the expiry worker runs atomic `AdminCloseContract` (expires/cancels orders and conditionals, releases holds/margin, settles positions, delists), then the operator removes the binding after `Delisted`, drains workers/configs/targets/registrations/engine children for 60 s, deletes generated CRs and retains ledger history |
 | `DELETE` | `/api/v1/option-ledger-services/{name}?confirm={name}&acknowledgeBackup=true` | guarded delete: requires matching typed confirmation, paused cell, no referencing order-system options target, and fresh verified backup status or explicit backup/data-loss acknowledgement |
 | `GET` | `/api/v1/shards` | shard list with per-pod CPU/memory requests, `slots`, `freeSlots`, phase and paused state |
 | `POST` | `/api/v1/shards` | reserve an empty shard from a `SymbolShard` body; validation is scoped to newly introduced candidate issues so unrelated pre-existing errors do not block reservation |
@@ -1185,7 +1213,8 @@ For one shard:
 - a leader `Service` for dedicated shards (packed shards use `SymbolRoute.status.leaderAddr`);
 - a `PodDisruptionBudget` with `minAvailable: replicas - 1`;
 - a `NetworkPolicy` allowing Raft and console peer HTTP only between shard pods, HTTP from
-  gateway/observability/control-plane namespaces, plus DNS and HTTPS egress;
+  gateway/observability/control-plane namespaces, supervisor `/processes` (`9090`) from the
+  control-plane namespace, ledger worker gRPC on the Raft range, plus DNS and HTTPS egress;
 - a `StatefulSet` with `podManagementPolicy: Parallel`, `updateStrategy: OnDelete`, one engine
   container per deployment, per-container probes on `/health` and `/ready`, a shared `data` PVC
   and a `tmp` `emptyDir`.

@@ -6,6 +6,7 @@
 //! union and the list of retired generated symbols. It never talks to
 //! Kubernetes; the operator applies the result.
 
+use std::collections::BTreeMap;
 use std::collections::BTreeSet;
 
 use crate::delivery_plan;
@@ -13,6 +14,7 @@ use crate::delivery_plan::DeliveryPlan;
 use crate::delivery_plan::PlanContext;
 use crate::model::DeliveryContractSpec;
 use crate::model::DeliveryLedgerService;
+use crate::model::DeliveryRetiredContract;
 use crate::model::DeploymentSpec;
 use crate::model::DeploymentState;
 use crate::model::Placement;
@@ -27,13 +29,18 @@ use crate::store::Catalog;
 #[derive(Debug, Clone)]
 pub struct DeliveryChainMaterialization {
     pub plan: DeliveryPlan,
-    /// Full sorted contract union (static contracts preserved + generated).
+    /// Full sorted contract union (static contracts preserved + generated
+    /// contracts still pending ledger close; delisted contracts are dropped).
     pub contracts: Vec<DeliveryContractSpec>,
+    /// Full sorted retirement history to persist in the service spec.
+    pub retired_contracts: Vec<DeliveryRetiredContract>,
+    /// Contracts currently in a retiring state (kept or just dropped).
+    pub retiring_contracts: Vec<DeliveryContractSpec>,
     pub symbols: Vec<TradingSymbol>,
     pub deployments: Vec<SymbolDeployment>,
     pub routes: Vec<SymbolRoute>,
-    /// Generated symbols no longer current/next; the operator removes their
-    /// deployment/route objects and the symbol CR.
+    /// Generated symbols no longer current/next; the operator drains and
+    /// removes their deployment/route/symbol resources after ledger close.
     pub retired_symbols: Vec<String>,
     pub changed: bool,
 }
@@ -50,10 +57,35 @@ fn service_namespace(catalog: &Catalog, service: &DeliveryLedgerService) -> Stri
 }
 
 /// Build the desired quarterly delivery objects for one service listing.
+/// Without ledger observations a retiring contract is conservatively kept in
+/// the service binding so the expiry worker can still finish closing it.
 pub fn materialize(
     catalog: &Catalog,
     service: &DeliveryLedgerService,
     now_ms: u64,
+) -> Result<DeliveryChainMaterialization, String> {
+    materialize_with_status(catalog, service, now_ms, None)
+}
+
+fn contract_delisted(statuses: Option<&BTreeMap<u32, String>>, contract: u32) -> bool {
+    statuses.is_some_and(|statuses| {
+        statuses
+            .get(&contract)
+            .is_some_and(|status| status.eq_ignore_ascii_case("Delisted"))
+    })
+}
+
+/// Build the desired quarterly objects and reconcile retiring contracts.
+/// A contract that is no longer current/next (or appears in
+/// `spec.retiredContracts`) stays bound until the operator observes the
+/// ledger as `Delisted`; only then is it removed from the union and left for
+/// the drain/cleanup phase. Retired ids/slugs are recorded in history and
+/// suppressed from future planning.
+pub fn materialize_with_status(
+    catalog: &Catalog,
+    service: &DeliveryLedgerService,
+    now_ms: u64,
+    ledger_statuses: Option<&BTreeMap<u32, String>>,
 ) -> Result<DeliveryChainMaterialization, String> {
     let listing = service
         .spec
@@ -94,6 +126,17 @@ pub fn materialize(
             shard.spec.packing.max_processes_per_pod
         ));
     }
+
+    let mut retired_history: Vec<DeliveryRetiredContract> = service.spec.retired_contracts.clone();
+    retired_history.sort_by_key(|entry| entry.contract);
+    let mut retired_ids: BTreeSet<u32> =
+        retired_history.iter().map(|entry| entry.contract).collect();
+    let mut retired_slugs: BTreeSet<String> = retired_history
+        .iter()
+        .filter(|entry| !entry.symbol.trim().is_empty())
+        .map(|entry| entry.symbol.clone())
+        .collect();
+
     let existing_slots: Vec<(u16, String)> = catalog
         .deployments
         .values()
@@ -119,6 +162,8 @@ pub fn materialize(
             existing_symbols: &existing_symbols,
             shard_capacity: Some(u32::from(shard.spec.packing.max_processes_per_pod)),
             http_base_port: Some(shard.spec.network.http_base_port),
+            retired_contracts: &retired_ids,
+            retired_symbols: &retired_slugs,
         },
     );
     if !plan.conflicts.is_empty() {
@@ -151,36 +196,89 @@ pub fn materialize(
 
     // Keep manually declared contracts (symbol owned by something else).
     let mut static_contracts = Vec::new();
-    let mut generated_existing = Vec::new();
+    let mut generated_contracts = Vec::new();
+    let mut bound_generated_symbols = BTreeSet::new();
     for contract in &service.spec.contracts {
         match catalog.symbols.get(&contract.symbol) {
             Some(symbol) if symbol.spec.owner == service.name => {
-                generated_existing.push(contract.symbol.clone());
+                generated_contracts.push(contract.clone());
+                bound_generated_symbols.insert(contract.symbol.clone());
             }
             Some(_) => static_contracts.push(contract.clone()),
             None => {
                 // A missing symbol under an enabled listing is a stale
                 // generated binding; static contracts must reference a symbol.
-                generated_existing.push(contract.symbol.clone());
+                generated_contracts.push(contract.clone());
+                bound_generated_symbols.insert(contract.symbol.clone());
             }
         }
     }
+    let mut orphan_generated_symbols: BTreeSet<String> = BTreeSet::new();
     for (name, symbol) in &catalog.symbols {
-        if symbol.spec.owner == service.name {
-            generated_existing.push(name.clone());
+        if symbol.spec.owner == service.name && !bound_generated_symbols.contains(name) {
+            orphan_generated_symbols.insert(name.clone());
         }
     }
-    generated_existing.sort();
-    generated_existing.dedup();
-    let mut retired_symbols: Vec<String> = generated_existing
-        .into_iter()
-        .filter(|symbol| !planned_symbols.contains(symbol))
-        .collect();
-    retired_symbols.sort();
 
-    let mut contracts = static_contracts;
+    let mut retiring_contracts: Vec<DeliveryContractSpec> = Vec::new();
+    let mut retiring_generated_symbols = BTreeSet::new();
+    for contract in &generated_contracts {
+        if planned_symbols.contains(&contract.symbol) {
+            continue;
+        }
+        retiring_contracts.push(contract.clone());
+        retiring_generated_symbols.insert(contract.symbol.clone());
+        if retired_ids.insert(contract.contract) {
+            retired_slugs.insert(contract.symbol.clone());
+            retired_history.push(DeliveryRetiredContract {
+                contract: contract.contract,
+                symbol: contract.symbol.clone(),
+                retired_at_ms: now_ms,
+            });
+        } else if let Some(entry) = retired_history
+            .iter_mut()
+            .find(|entry| entry.contract == contract.contract)
+            && entry.symbol.trim().is_empty()
+        {
+            entry.symbol = contract.symbol.clone();
+        }
+    }
+    for contract in &static_contracts {
+        if retired_ids.contains(&contract.contract) {
+            retiring_contracts.push(contract.clone());
+            if retired_history
+                .iter()
+                .all(|entry| entry.contract != contract.contract)
+            {
+                retired_contracts_entry_fixup(&mut retired_history, contract, now_ms);
+            }
+        }
+    }
+    retired_history.sort_by_key(|entry| entry.contract);
+
+    let mut contracts = Vec::new();
+    for contract in &static_contracts {
+        if retired_ids.contains(&contract.contract)
+            && contract_delisted(ledger_statuses, contract.contract)
+        {
+            continue;
+        }
+        contracts.push(contract.clone());
+    }
+    for contract in &generated_contracts {
+        if planned_symbols.contains(&contract.symbol) {
+            continue;
+        }
+        if contract_delisted(ledger_statuses, contract.contract) {
+            continue;
+        }
+        contracts.push(contract.clone());
+    }
     contracts.extend(planned.iter().map(|contract| contract.contract.clone()));
     contracts.sort_by_key(|contract| contract.contract);
+
+    // Preserve the caller's spec.contracts ordering for static entries only
+    // where possible; contracts are sorted by contract id like the model.
     let mut ids = BTreeSet::new();
     let mut targets = BTreeSet::new();
     let mut symbols_seen = BTreeSet::new();
@@ -205,6 +303,25 @@ pub fn materialize(
             contract.contract, contract.symbol
         ));
     }
+    for contract in &planned {
+        if retired_ids.contains(&contract.contract.contract)
+            || retired_slugs.contains(&contract.contract.symbol)
+        {
+            return Err(format!(
+                "planner selected retired contract {} ({})",
+                contract.contract.contract, contract.contract.symbol
+            ));
+        }
+    }
+
+    let mut retired_symbols: BTreeSet<String> = retiring_generated_symbols;
+    retired_symbols.extend(orphan_generated_symbols);
+    retired_symbols.extend(
+        bound_generated_symbols
+            .into_iter()
+            .filter(|symbol| !planned_symbols.contains(symbol)),
+    );
+    let retired_symbols: Vec<String> = retired_symbols.into_iter().collect();
 
     let (base, quote) = delivery_plan::planned_symbol_assets(listing, &service.spec.asset);
     let mut symbols = Vec::new();
@@ -308,13 +425,15 @@ pub fn materialize(
         }
     }
     let changed = contracts != service.spec.contracts
+        || retired_history != service.spec.retired_contracts
         || !symbols.is_empty()
         || !deployments.is_empty()
-        || !routes.is_empty()
-        || !retired_symbols.is_empty();
+        || !routes.is_empty();
     Ok(DeliveryChainMaterialization {
         plan,
         contracts,
+        retired_contracts: retired_history,
+        retiring_contracts,
         symbols,
         deployments,
         routes,
@@ -323,10 +442,23 @@ pub fn materialize(
     })
 }
 
+fn retired_contracts_entry_fixup(
+    history: &mut Vec<DeliveryRetiredContract>,
+    contract: &DeliveryContractSpec,
+    now_ms: u64,
+) {
+    history.push(DeliveryRetiredContract {
+        contract: contract.contract,
+        symbol: contract.symbol.clone(),
+        retired_at_ms: now_ms,
+    });
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::model::Cell;
+    use crate::model::DeliveryContractType;
     use crate::model::LedgerService;
     use crate::model::SymbolShard;
     use crate::store::demo_catalog;
@@ -493,21 +625,108 @@ mod tests {
         )
         .unwrap();
         assert!(after.changed);
-        assert_eq!(after.contracts.len(), 2);
-        assert_eq!(after.contracts[0].symbol, "btcusd-270326");
-        assert_eq!(after.contracts[0].contract_type.as_str(), "currentQuarter");
+        // Without ledger observations the old current contract stays bound
+        // (pending close) while the new next quarter materializes.
+        assert_eq!(after.contracts.len(), 3);
+        assert_eq!(after.contracts[0].contract, 4);
+        assert_eq!(after.contracts[0].symbol, "btcusd-261225");
+        assert_eq!(after.contracts[1].symbol, "btcusd-270326");
+        assert_eq!(after.contracts[1].contract_type.as_str(), "currentQuarter");
         assert_eq!(
-            after.contracts[0].display_alias.as_deref(),
+            after.contracts[1].display_alias.as_deref(),
             Some("BTCUSD_QUARTER")
         );
-        assert_eq!(after.contracts[1].symbol, "btcusd-270625");
-        assert_eq!(after.contracts[1].contract, 6);
-        assert_eq!(after.contracts[1].contract_type.as_str(), "nextQuarter");
+        assert_eq!(after.contracts[2].symbol, "btcusd-270625");
+        assert_eq!(after.contracts[2].contract, 6);
+        assert_eq!(after.contracts[2].contract_type.as_str(), "nextQuarter");
         assert_eq!(after.retired_symbols, vec!["btcusd-261225"]);
+        assert_eq!(after.retiring_contracts.len(), 1);
+        assert_eq!(after.retiring_contracts[0].contract, 4);
+        assert_eq!(after.retired_contracts.len(), 1);
+        assert_eq!(after.retired_contracts[0].contract, 4);
+        assert_eq!(after.retired_contracts[0].symbol, "btcusd-261225");
         assert_eq!(after.symbols.len(), 1);
         assert_eq!(after.symbols[0].name, "btcusd-270625");
         assert_eq!(after.deployments[0].spec.placement.slot, 2);
         assert_eq!(after.deployments[0].spec.placement.http_port, 21303);
+
+        // Applying the rollover plus ledger `Delisted` observation drops the
+        // retired contract binding while keeping its history record.
+        let mut rolled = applied;
+        for symbol in &after.symbols {
+            rolled.symbols.insert(symbol.name.clone(), symbol.clone());
+        }
+        for deployment in &after.deployments {
+            rolled
+                .deployments
+                .insert(deployment.name.clone(), deployment.clone());
+        }
+        for route in &after.routes {
+            rolled.routes.insert(route.name.clone(), route.clone());
+        }
+        {
+            let service = rolled
+                .delivery_ledger_services
+                .get_mut("delivery-btc")
+                .unwrap();
+            service.spec.contracts = after.contracts.clone();
+            service.spec.retired_contracts = after.retired_contracts.clone();
+        }
+        let statuses = BTreeMap::from([(4u32, "Delisted".to_string())]);
+        let cleaned = materialize_with_status(
+            &rolled,
+            &rolled.delivery_ledger_services["delivery-btc"],
+            1_798_189_205_000,
+            Some(&statuses),
+        )
+        .unwrap();
+        assert_eq!(cleaned.contracts.len(), 2);
+        assert!(
+            cleaned
+                .contracts
+                .iter()
+                .all(|contract| contract.contract != 4)
+        );
+        assert_eq!(cleaned.retired_contracts.len(), 1);
+        assert_eq!(cleaned.retired_contracts[0].contract, 4);
+        assert!(cleaned.symbols.is_empty());
+        assert!(cleaned.deployments.is_empty());
+        assert!(cleaned.routes.is_empty());
+    }
+
+    #[test]
+    fn retired_history_suppresses_rematerialization_of_same_id_and_slug() {
+        let mut catalog = catalog_with_delivery();
+        let service = catalog
+            .delivery_ledger_services
+            .get_mut("delivery-btc")
+            .unwrap();
+        service.spec.retired_contracts = vec![DeliveryRetiredContract {
+            contract: 4,
+            symbol: "btcusd-261225".to_string(),
+            retired_at_ms: now_ms(),
+        }];
+        let service = &catalog.delivery_ledger_services["delivery-btc"];
+        let materialized = materialize(&catalog, service, now_ms()).unwrap();
+        // The retired current-quarter date is skipped; next becomes current
+        // and the following quarter is listed as next.
+        assert_eq!(materialized.contracts.len(), 2);
+        assert_eq!(materialized.contracts[0].contract, 5);
+        assert_eq!(materialized.contracts[0].symbol, "btcusd-270326");
+        assert_eq!(
+            materialized.contracts[0].contract_type,
+            DeliveryContractType::CurrentQuarter
+        );
+        assert_eq!(
+            materialized.contracts[0].display_alias.as_deref(),
+            Some("BTCUSD_QUARTER")
+        );
+        assert_eq!(materialized.contracts[1].contract, 6);
+        assert_eq!(materialized.contracts[1].symbol, "btcusd-270625");
+        assert_eq!(
+            materialized.contracts[1].contract_type,
+            DeliveryContractType::NextQuarter
+        );
     }
 
     #[test]

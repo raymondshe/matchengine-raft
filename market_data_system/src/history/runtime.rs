@@ -561,6 +561,12 @@ pub async fn start(
                                 .lock()
                                 .expect("maintenance symbol lock")
                                 .remove(&symbol);
+                            if let Err(error) = task_spool
+                                .send(SpoolCommand::CloseSymbol(symbol.clone()))
+                                .await
+                            {
+                                tracing::warn!(%error, %symbol, "trade spool close command dropped");
+                            }
                             let _ = reply.send(());
                         }
                         None => {}
@@ -583,6 +589,7 @@ pub async fn start(
                                     &task_store,
                                     &task_spool,
                                     &task_stats,
+                                    &task_owns,
                                 )
                                 .await;
                         }
@@ -593,6 +600,7 @@ pub async fn start(
                                     &task_store,
                                     &task_spool,
                                     &task_stats,
+                                    &task_owns,
                                 )
                                 .await;
                         }
@@ -652,6 +660,12 @@ pub async fn start(
                             if !task_store.available() {
                                 break;
                             }
+                            if !task_owns
+                                .get(&symbol)
+                                .is_some_and(|flag| flag.load(Ordering::Acquire))
+                            {
+                                continue;
+                            }
                             let reason = if interval.is_some() {
                                 state::GAP_REASON_LOCAL
                             } else {
@@ -693,11 +707,17 @@ pub async fn start(
                     for (symbol, interval_ms, row) in sealed_rows {
                         writer.queue_row(&symbol, interval_ms, row);
                     }
-                    if !task_store.available() {
-                        writer.cap_pending_for_rewind(&task_stats);
-                    }
+                    // A standby replica (Lease held by another writer) still
+                    // ingests and spools trades so failover is warm, but its
+                    // pending map must stay bounded while it does not flush.
+                    writer.cap_pending_for_rewind(&task_stats);
                     writer
-                        .recover_blocked_windows(&task_store, &task_spool, &task_stats)
+                        .recover_blocked_windows(
+                            &task_store,
+                            &task_spool,
+                            &task_stats,
+                            &task_owns,
+                        )
                         .await;
                     if task_store.available() {
                         let keys: Vec<_> = writer.pending.keys().cloned().collect();
@@ -734,7 +754,12 @@ pub async fn start(
                     }
                     writer.reconcile_open_gaps(&task_store).await;
                     writer
-                        .recover_rewind_windows(&task_store, &task_spool, &task_stats)
+                        .recover_rewind_windows(
+                            &task_store,
+                            &task_spool,
+                            &task_stats,
+                            &task_owns,
+                        )
                         .await;
                     if let Err(error) = task_spool.send(SpoolCommand::Sync).await {
                         tracing::warn!(%error, "trade spool sync dropped");
@@ -765,7 +790,7 @@ pub async fn start(
                         names
                     };
                     writer
-                        .prune_gap_storage(&task_store, &prune_symbols)
+                        .prune_gap_storage(&task_store, &prune_symbols, &task_owns)
                         .await;
                 }
             }
@@ -808,6 +833,7 @@ pub async fn start(
     let maintenance_store = store.clone();
     let maintenance_health = task_health.clone();
     let maintenance_symbols_task = maintenance_symbols.clone();
+    let maintenance_lease = lease_handle.clone();
     let maintenance = tokio::spawn(async move {
         let _guard = maintenance_health.guard("history-maintenance");
         let mut tick = tokio::time::interval(STATE_PRUNE_TICK);
@@ -860,6 +886,11 @@ pub async fn start(
             for symbol in &symbols[start..end] {
                 if !maintenance_store.available() {
                     break;
+                }
+                if let Some(lease) = &maintenance_lease
+                    && !lease.owns(symbol).await
+                {
+                    continue;
                 }
                 if let Err(error) = state::prune_state_keep_latest(&maintenance_store, symbol).await
                 {
@@ -1043,7 +1074,7 @@ async fn add_symbol_state(
     // not a new symbol arriving mid-run; marking that as an open gap would
     // hold finality (and readiness) until an external repair that a
     // discovery-only deployment does not have.
-    if !bootstrap && sealed_through_us > 0 {
+    if !bootstrap && sealed_through_us > 0 && lease.load(Ordering::Acquire) {
         let end = now_us();
         if sealed_through_us < end {
             if let Err(error) = state::append_gap(
@@ -1153,6 +1184,7 @@ async fn remove_symbol_state(
     writer.pending.retain(|key, _| key.0 != symbol);
     writer.failed_flushes.retain(|key| key.0 != symbol);
     writer.blocked_windows.retain(|key, _| key.0 != symbol);
+    writer.retry_blocked.retain(|key, _| key.0 != symbol);
     writer.recovery_windows.retain(|key, _| key.0 != symbol);
     writer.rewind_windows.retain(|key, _| key.0 != symbol);
     writer.last_written_state.remove(symbol);
@@ -1163,6 +1195,7 @@ async fn remove_symbol_state(
     writer.incomplete_at.remove(symbol);
     writer.loss_gap_at.remove(symbol);
     writer.observed_dropped_events.remove(symbol);
+    writer.fenced.remove(symbol);
     writer.persisted.watermarks.remove(symbol);
     writer.persisted.cursors.retain(|key, _| key.0 != symbol);
     writer
@@ -1173,6 +1206,8 @@ async fn remove_symbol_state(
     specs.remove(symbol);
     owns.remove(symbol);
     shared.remove(symbol);
+    stats.forget_history_drops(symbol);
+    merge_locks.release(symbol);
 }
 
 #[derive(Default)]
@@ -1469,6 +1504,7 @@ impl WriterState {
         store: &HistoryStore,
         spool: &mpsc::Sender<SpoolCommand>,
         stats: &Arc<Stats>,
+        owns: &HashMap<String, Arc<AtomicBool>>,
     ) {
         if !store.available() || self.rewind_windows.is_empty() {
             return;
@@ -1476,6 +1512,10 @@ impl WriterState {
         let mut batch: Vec<(PendingKey, u64, Cursor)> = self
             .rewind_windows
             .iter()
+            .filter(|(key, _)| {
+                owns.get(&key.0)
+                    .is_some_and(|flag| flag.load(Ordering::Acquire))
+            })
             .flat_map(|(key, windows)| {
                 windows
                     .iter()
@@ -1510,6 +1550,7 @@ impl WriterState {
         store: &HistoryStore,
         spool: &mpsc::Sender<SpoolCommand>,
         stats: &Arc<Stats>,
+        owns: &HashMap<String, Arc<AtomicBool>>,
     ) {
         if !store.available() || self.retry_blocked.is_empty() {
             return;
@@ -1517,6 +1558,10 @@ impl WriterState {
         let mut batch: Vec<(PendingKey, u64, Cursor)> = self
             .retry_blocked
             .iter()
+            .filter(|(key, _)| {
+                owns.get(&key.0)
+                    .is_some_and(|flag| flag.load(Ordering::Acquire))
+            })
             .flat_map(|(key, windows)| {
                 windows
                     .iter()
@@ -1539,7 +1584,12 @@ impl WriterState {
     /// Bounded maintenance: prune closed gap audit rows older than the
     /// configured retention. `bar_state` compaction runs in its own periodic
     /// maintenance task so a large delete cannot stall trade intake.
-    async fn prune_gap_storage(&mut self, store: &HistoryStore, symbols: &[String]) {
+    async fn prune_gap_storage(
+        &mut self,
+        store: &HistoryStore,
+        symbols: &[String],
+        owns: &HashMap<String, Arc<AtomicBool>>,
+    ) {
         if symbols.is_empty() || !store.available() {
             return;
         }
@@ -1558,6 +1608,12 @@ impl WriterState {
             for symbol in &symbols[start..end] {
                 if !store.available() {
                     break;
+                }
+                if !owns
+                    .get(symbol)
+                    .is_some_and(|flag| flag.load(Ordering::Acquire))
+                {
+                    continue;
                 }
                 if self
                     .open_gaps
@@ -1591,12 +1647,18 @@ impl WriterState {
         store: &HistoryStore,
         spool: &mpsc::Sender<SpoolCommand>,
         stats: &Arc<Stats>,
+        owns: &HashMap<String, Arc<AtomicBool>>,
     ) {
         let symbol = trade.symbol.clone();
         let position = (trade.log_index, trade.ordinal);
         if self.is_fenced(&symbol) {
             return;
         }
+        // A standby replica keeps its builder and spool warm, but must not
+        // mutate TDengine (revision lookups/gap rows) until it owns the Lease.
+        let owned = owns
+            .get(&symbol)
+            .is_some_and(|flag| flag.load(Ordering::Acquire));
         let Some(builder) = self.builders.get_mut(&symbol) else {
             return;
         };
@@ -1633,17 +1695,19 @@ impl WriterState {
         let rows = builder.on_trade(trade.clone());
 
         if late {
-            for interval_ms in INTERVALS {
-                self.revise_window(
-                    store,
-                    spool,
-                    &symbol,
-                    interval_ms,
-                    trade_window(interval_ms, ts_us),
-                    position,
-                    stats,
-                )
-                .await;
+            if owned {
+                for interval_ms in INTERVALS {
+                    self.revise_window(
+                        store,
+                        spool,
+                        &symbol,
+                        interval_ms,
+                        trade_window(interval_ms, ts_us),
+                        position,
+                        stats,
+                    )
+                    .await;
+                }
             }
             return;
         }
@@ -1661,16 +1725,18 @@ impl WriterState {
                 || startup_merge
                 || sealed_merge
             {
-                self.revise_window(
-                    store,
-                    spool,
-                    &symbol,
-                    interval_ms,
-                    row.ts_us,
-                    position,
-                    stats,
-                )
-                .await;
+                if owned {
+                    self.revise_window(
+                        store,
+                        spool,
+                        &symbol,
+                        interval_ms,
+                        row.ts_us,
+                        position,
+                        stats,
+                    )
+                    .await;
+                }
             } else if !self
                 .blocked_windows
                 .get(&key)
@@ -2064,6 +2130,9 @@ impl WriterState {
             // gap starts at the event watermark where continuity was lost, so
             // a restart cannot mistake the replay tail for complete input.
             if store_available
+                && owns
+                    .get(&symbol)
+                    .is_some_and(|flag| flag.load(Ordering::Acquire))
                 && let Some(loss_at) = self.incomplete_at.get(&symbol).copied()
                 && self
                     .loss_gap_at
@@ -2189,6 +2258,15 @@ impl WriterState {
                 last_ord: durable.1,
                 fence: self.fence,
             };
+            if !owns
+                .get(&symbol)
+                .is_some_and(|flag| flag.load(Ordering::Acquire))
+            {
+                progress.lagging = true;
+                progress.authoritative_finality = false;
+                status.update(&symbol, progress);
+                continue;
+            }
             if self.last_written_state.get(&symbol) != Some(&fingerprint) {
                 if let Err(error) = state::write_state(
                     store,

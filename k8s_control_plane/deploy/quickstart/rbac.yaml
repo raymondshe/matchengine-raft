@@ -275,3 +275,35 @@ subjects:
   - kind: ServiceAccount
     name: quickstart-operator
     namespace: match-quickstart
+---
+# The operator creates the shared `match-marketdata` ServiceAccount for
+# registration discovery. Writable history writers with `spec.history.leasePrefix`
+# acquire one coordination Lease per symbol; grant that account only Lease
+# coordination so a standby can take over safely.
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: match-marketdata-lease
+  namespace: match-quickstart
+  labels:
+    app.kubernetes.io/part-of: matchengine-quickstart
+rules:
+  - apiGroups: ["coordination.k8s.io"]
+    resources: ["leases"]
+    verbs: ["get", "create", "update", "patch"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: match-marketdata-lease
+  namespace: match-quickstart
+  labels:
+    app.kubernetes.io/part-of: matchengine-quickstart
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: match-marketdata-lease
+subjects:
+  - kind: ServiceAccount
+    name: match-marketdata
+    namespace: match-quickstart

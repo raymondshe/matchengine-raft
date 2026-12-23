@@ -109,6 +109,8 @@ export interface DeskSnapshot {
 
 const STATE_RETRY_INITIAL_MS = 2_000;
 const STATE_RETRY_MAX_MS = 30_000;
+const ORDER_REFRESH_DEBOUNCE_MS = 350;
+const ORDER_REFRESH_MAX_WAIT_MS = 1_500;
 const INTENT_POLL_MS = 250;
 const INTENT_POLL_ATTEMPTS = 120;
 const FRESH_RETRY_ATTEMPTS = 12;
@@ -170,6 +172,8 @@ export function useDesk(
   );
   const connectedKeyRef = useRef<string | null>(null);
   const retryTimer = useRef<number | undefined>(undefined);
+  const orderRefreshTimer = useRef<number | undefined>(undefined);
+  const orderRefreshBurstStart = useRef<number | null>(null);
   const seenConditionals = useRef(new Map<string, string>());
 
   const target = useMemo(() => {
@@ -242,6 +246,34 @@ export function useDesk(
       window.clearTimeout(retryTimer.current);
       retryTimer.current = undefined;
     }
+  }, []);
+
+  const clearOrderRefresh = useCallback(() => {
+    if (orderRefreshTimer.current !== undefined) {
+      window.clearTimeout(orderRefreshTimer.current);
+      orderRefreshTimer.current = undefined;
+    }
+    orderRefreshBurstStart.current = null;
+  }, []);
+
+  // Private execution reports carry no freeze/economics and patch rows
+  // locally. Reconcile a fresh `/state` read after reports: trailing debounce
+  // plus a bounded max wait so sustained market-maker traffic still refreshes.
+  const scheduleOrderRefresh = useCallback(() => {
+    const now = Date.now();
+    if (orderRefreshBurstStart.current === null) orderRefreshBurstStart.current = now;
+    const due = Math.min(
+      now + ORDER_REFRESH_DEBOUNCE_MS,
+      orderRefreshBurstStart.current + ORDER_REFRESH_MAX_WAIT_MS,
+    );
+    if (orderRefreshTimer.current !== undefined) {
+      window.clearTimeout(orderRefreshTimer.current);
+    }
+    orderRefreshTimer.current = window.setTimeout(() => {
+      orderRefreshTimer.current = undefined;
+      orderRefreshBurstStart.current = null;
+      void refreshStateRef.current({ fresh: true });
+    }, Math.max(0, due - now));
   }, []);
 
   const clearPendingCancel = useCallback((key: string, sequence: number) => {
@@ -318,6 +350,7 @@ export function useDesk(
         if (clearance.clearAmends) {
           for (const id of clearance.ids) clearPendingAmend(key, id);
         }
+        scheduleOrderRefresh();
         return;
       }
       const reduction = reduceOrderReport(
@@ -351,6 +384,7 @@ export function useDesk(
       ) {
         return;
       }
+      if (reduction.state !== current.state) scheduleOrderRefresh();
       viewRef.current = {
         key,
         state: reduction.state,
@@ -367,7 +401,15 @@ export function useDesk(
           : snapshot,
       );
     },
-    [notifyOrderReport, clearPendingCancel, clearPendingAmend, userId, notificationAccount, targetDisplaySymbol],
+    [
+      notifyOrderReport,
+      clearPendingCancel,
+      clearPendingAmend,
+      scheduleOrderRefresh,
+      userId,
+      notificationAccount,
+      targetDisplaySymbol,
+    ],
   );
 
   // Private-stream ACCOUNT_UPDATE is the live source for perp balance,
@@ -541,9 +583,10 @@ export function useDesk(
   useEffect(() => {
     stateFailures.current = 0;
     clearRetry();
+    clearOrderRefresh();
     setReconnecting(false);
     setWarning(null);
-  }, [activeKey, clearRetry]);
+  }, [activeKey, clearRetry, clearOrderRefresh]);
 
   // The target catalog comes from the shared Binance exchangeInfo discovery
   // in `MarketFeedProvider`; phases refresh on tab visibility or after a
@@ -575,7 +618,10 @@ export function useDesk(
     }
   }, [privateFeed.connected, activeKey, refreshState]);
 
-  useEffect(() => () => clearRetry(), [clearRetry]);
+  useEffect(() => () => {
+    clearRetry();
+    clearOrderRefresh();
+  }, [clearRetry, clearOrderRefresh]);
 
   // Notify on pending -> triggered conditional transitions from either a
   // pushed order frame or an authoritative state read (deduped by key/state).

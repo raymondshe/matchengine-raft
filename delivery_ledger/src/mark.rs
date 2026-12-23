@@ -539,6 +539,8 @@ impl ContractMarkState {
 #[derive(Debug, Clone, Default)]
 pub struct MarkStore {
     contracts: BTreeMap<u32, ContractMarkState>,
+    window_ms: u64,
+    min_samples: u32,
 }
 
 impl MarkStore {
@@ -550,6 +552,8 @@ impl MarkStore {
         if configs.is_empty() {
             return Err("at least one contract is required".to_string());
         }
+        let window_ms = window_ms.max(1);
+        let min_samples = min_samples.max(1);
         let mut contracts = BTreeMap::new();
         for config in configs {
             if config.contract == 0 {
@@ -571,7 +575,61 @@ impl MarkStore {
                 return Err(format!("duplicate contract {}", config.contract));
             }
         }
-        Ok(Self { contracts })
+        Ok(Self {
+            contracts,
+            window_ms,
+            min_samples,
+        })
+    }
+
+    /// Reconcile the configured contract set with a reloaded contracts file.
+    /// Existing contract state (rolling settlement window + last view) is kept
+    /// under the same id; newly added contracts start fresh and removed
+    /// contracts stop being served immediately.
+    pub fn sync_configs(
+        &mut self,
+        configs: &[ContractMarkConfig],
+    ) -> Result<(Vec<u32>, Vec<u32>), String> {
+        if configs.is_empty() {
+            return Err("at least one contract is required".to_string());
+        }
+        let mut desired = BTreeMap::new();
+        for config in configs {
+            if config.contract == 0 {
+                return Err("contract id must be positive".to_string());
+            }
+            if config.base.trim().is_empty() {
+                return Err(format!(
+                    "contract {} has an empty base asset",
+                    config.contract
+                ));
+            }
+            if desired.insert(config.contract, config.clone()).is_some() {
+                return Err(format!("duplicate contract {}", config.contract));
+            }
+        }
+        let removed: Vec<u32> = self
+            .contracts
+            .keys()
+            .filter(|contract| !desired.contains_key(contract))
+            .copied()
+            .collect();
+        for contract in &removed {
+            self.contracts.remove(contract);
+        }
+        let mut added = Vec::new();
+        for (contract, config) in desired {
+            if let Some(state) = self.contracts.get_mut(&contract) {
+                state.config = config;
+            } else {
+                self.contracts.insert(
+                    contract,
+                    ContractMarkState::new(config, self.window_ms, self.min_samples),
+                );
+                added.push(contract);
+            }
+        }
+        Ok((added, removed))
     }
 
     pub fn contracts(&self) -> Vec<u32> {
@@ -809,5 +867,70 @@ mod tests {
         assert_eq!(view.sample_count, 0);
         assert_eq!(view.price, Fixed::ZERO);
         assert!(view.window_end_ms > view.window_start_ms);
+    }
+
+    #[test]
+    fn sync_configs_reloads_contract_set_preserving_existing_state() {
+        let configs = vec![
+            ContractMarkConfig {
+                contract: 1,
+                base: "BTC".to_string(),
+                quote: "USD".to_string(),
+                mock_index: Some(fixed("60000")),
+            },
+            ContractMarkConfig {
+                contract: 2,
+                base: "ETH".to_string(),
+                quote: "USD".to_string(),
+                mock_index: Some(fixed("3000")),
+            },
+        ];
+        let mut store = MarkStore::new(configs, 60_000, 2).unwrap();
+        store
+            .state_mut(1)
+            .unwrap()
+            .window
+            .observe(1_000, fixed("60100"));
+        let view = MarkView::from_index(
+            1,
+            1,
+            fixed("60100"),
+            1_000,
+            true,
+            "",
+            vec!["mock".to_string()],
+        );
+        store.state_mut(1).unwrap().view = Some(view);
+
+        let next = vec![
+            ContractMarkConfig {
+                contract: 1,
+                base: "BTC".to_string(),
+                quote: "USD".to_string(),
+                mock_index: Some(fixed("60500")),
+            },
+            ContractMarkConfig {
+                contract: 3,
+                base: "SOL".to_string(),
+                quote: "USD".to_string(),
+                mock_index: Some(fixed("150")),
+            },
+        ];
+        let (added, removed) = store.sync_configs(&next).unwrap();
+        assert_eq!(added, vec![3]);
+        assert_eq!(removed, vec![2]);
+        assert_eq!(store.contracts(), vec![1, 3]);
+        assert_eq!(store.state(1).unwrap().window.len(), 1);
+        assert_eq!(store.state(1).unwrap().config.base, "BTC");
+        assert!(store.mark_view(1).is_some());
+        assert!(store.mark_view(2).is_none());
+        assert!(store.settlement_view(3, 2_000).is_some());
+        assert_eq!(store.state(3).unwrap().window.window_ms(), 60_000);
+        assert_eq!(store.state(3).unwrap().window.min_samples(), 2);
+        assert!(store.sync_configs(&[]).is_err());
+        let duplicate = vec![next[0].clone(), next[0].clone()];
+        let before = store.contracts();
+        assert!(store.sync_configs(&duplicate).is_err());
+        assert_eq!(store.contracts(), before);
     }
 }

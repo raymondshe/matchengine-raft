@@ -42,9 +42,11 @@ pub async fn run(
             _ = tick.tick() => {
                 let full = last_full.is_none_or(|at: std::time::Instant| at.elapsed() >= FULL_REFRESH);
                 let mut frames = Vec::new();
+                let mut current = std::collections::HashSet::new();
                 {
                     let map = symbols.read().expect("symbol map lock");
                     for (name, runtime) in map.iter() {
+                        current.insert(name.clone());
                         // Discovery re-announces mutable phase/revision in the
                         // same generation; the runtime copy is the add-time
                         // snapshot. Prefer the live document so a ledger
@@ -75,6 +77,10 @@ pub async fn run(
                         ));
                     }
                 }
+                // Retired chains disappear from the live map; drop their last
+                // published phase so steady-state state tracks live contracts
+                // rather than every symbol seen since startup.
+                last.retain(|name, _| current.contains(name));
                 if frames.is_empty() {
                     continue;
                 }

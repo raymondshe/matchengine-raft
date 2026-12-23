@@ -363,20 +363,23 @@ pub fn render_shard(
                 .listing
                 .as_ref()
                 .filter(|listing| {
-                    listing.enabled
-                        && (listing.placement.shard == shard.name
-                            || listing.placement.template_shard_name() == shard.name
-                            || catalog
-                                .shard_deployments(&shard.name)
-                                .iter()
-                                .any(|deployment| {
-                                    catalog
-                                        .option_series
-                                        .get(&deployment.spec.symbol_ref)
-                                        .is_some_and(|series| {
-                                            series.spec.underlying == listing.underlying
-                                        })
-                                }))
+                    // Ownership is determined by the listing policy, not by
+                    // `listing.enabled`: enabling or disabling the planner (or
+                    // dry-run) must not add/remove `--data-retention-days` and
+                    // roll the long-lived engine shard.
+                    listing.placement.shard == shard.name
+                        || listing.placement.template_shard_name() == shard.name
+                        || catalog
+                            .shard_deployments(&shard.name)
+                            .iter()
+                            .any(|deployment| {
+                                catalog
+                                    .option_series
+                                    .get(&deployment.spec.symbol_ref)
+                                    .is_some_and(|series| {
+                                        series.spec.underlying == listing.underlying
+                                    })
+                            })
                 })
                 .map(|listing| listing.retention.keep_data_days)
         })
@@ -865,6 +868,23 @@ fn network_policy(ctx: &Ctx<'_>) -> Value {
                         "app.kubernetes.io/name": "match-options-ledger"
                     } } }],
                     "ports": [{ "protocol": "TCP", "port": raft_first, "endPort": raft_last }],
+                },
+                {
+                    // Delivery contracts can be placed on any engine shard.
+                    // Their dispatcher/ingestor and expiry/liquidator/risk
+                    // workers use the same engine gRPC listener.
+                    "from": [{ "podSelector": { "matchLabels": {
+                        "app.kubernetes.io/name": "match-delivery-ledger"
+                    } } }],
+                    "ports": [{ "protocol": "TCP", "port": raft_first, "endPort": raft_last }],
+                },
+                {
+                    // The control-plane operator reads supervisor `/processes`
+                    // on packed shards while draining retired symbols.
+                    "from": [{ "namespaceSelector": { "matchLabels": {
+                        "matching.io/role": "control-plane"
+                    } } }],
+                    "ports": [{ "protocol": "TCP", "port": 9090 }],
                 },
             ],
             "egress": [
@@ -1641,13 +1661,25 @@ fn market_data_history_writer(ctx: &MarketDataCtx<'_>) -> bool {
         .is_some_and(|history| !history.read_only)
 }
 
+fn market_data_history_spool_name(ctx: &MarketDataCtx<'_>) -> String {
+    ctx.service
+        .spec
+        .history
+        .as_ref()
+        .and_then(|history| history.spool_claim_name.as_deref())
+        .map(str::trim)
+        .filter(|name| !name.is_empty())
+        .map(str::to_string)
+        .unwrap_or_else(|| format!("{}-history-spool", ctx.service.name))
+}
+
 fn market_data_history_spool_pvc(ctx: &MarketDataCtx<'_>) -> Value {
     let labels = market_data_labels(ctx);
     json!({
         "apiVersion": "v1",
         "kind": "PersistentVolumeClaim",
         "metadata": {
-            "name": format!("{}-history-spool", ctx.service.name),
+            "name": market_data_history_spool_name(ctx),
             "namespace": ctx.namespace,
             "labels": labels_value(&labels),
         },
@@ -1924,7 +1956,7 @@ fn market_data_deployment(ctx: &MarketDataCtx<'_>, config: &Value) -> Value {
         volumes.push(json!({
             "name": "history-spool",
             "persistentVolumeClaim": {
-                "claimName": format!("{}-history-spool", ctx.service.name),
+                "claimName": market_data_history_spool_name(ctx),
             },
         }));
     } else {
@@ -3430,6 +3462,310 @@ fn order_system_options_targets(
     Ok(targets)
 }
 
+/// Resolve `OrderSystem.spec.deliveryDiscovery` from the referenced cells'
+/// active `DeliveryLedgerService.spec.contracts`. The output uses the same
+/// `TargetSpec` shape as the static file; the BFF merges both by target id.
+/// A retiring contract stays visible while it is still bound (including its
+/// administrative-close drain); the operator removes the binding after the
+/// ledger reports `Delisted`, at which point the next reload drops the target.
+fn order_system_delivery_targets(
+    catalog: &Catalog,
+    system: &OrderSystem,
+    namespace: &str,
+    live_contracts: &BTreeMap<String, LiveContract>,
+) -> Result<Vec<OrderSystemTargetResolved>, ApiError> {
+    let mut targets = Vec::new();
+    for discovery in &system.spec.delivery_discovery {
+        let service_name = discovery.ledger_service.trim();
+        if service_name.is_empty() {
+            return Err(market_data_error(
+                "order_system_delivery_discovery",
+                &system.name,
+                "deliveryDiscovery.ledgerService is required",
+            ));
+        }
+        let service = catalog
+            .delivery_ledger_services
+            .get(service_name)
+            .ok_or_else(|| {
+                market_data_error(
+                    "order_system_delivery_discovery",
+                    &system.name,
+                    format!("unknown DeliveryLedgerService {service_name}"),
+                )
+            })?;
+        let ledger_namespace = if service.namespace.is_empty() {
+            namespace
+        } else {
+            service.namespace.as_str()
+        };
+        let ledger_addr = format!(
+            "{}.{}.svc.cluster.local:{}",
+            dns_label(&service.name),
+            ledger_namespace,
+            service.spec.api_port
+        );
+        let mark_addr = if discovery.mark_addr.trim().is_empty() {
+            format!(
+                "http://{}-mark.{}.svc.cluster.local:{}",
+                dns_label(&service.name),
+                ledger_namespace,
+                DELIVERY_MARK_PORT
+            )
+        } else {
+            discovery.mark_addr.trim().to_string()
+        };
+        for contract in &service.spec.contracts {
+            let symbol = catalog.symbols.get(&contract.symbol).ok_or_else(|| {
+                market_data_error(
+                    "order_system_delivery_discovery",
+                    &system.name,
+                    format!("unknown trading symbol {}", contract.symbol),
+                )
+            })?;
+            let deployment = catalog
+                .deployments
+                .values()
+                .filter(|deployment| {
+                    deployment.spec.symbol_ref == symbol.name
+                        && deployment.spec.desired_state != DeploymentState::Disabled
+                })
+                .min_by_key(|deployment| deployment.name.as_str())
+                .ok_or_else(|| {
+                    market_data_error(
+                        "order_system_delivery_discovery",
+                        &system.name,
+                        format!("symbol {} has no active engine deployment", contract.symbol),
+                    )
+                })?;
+            let shard = catalog
+                .shards
+                .get(&deployment.spec.shard_ref)
+                .ok_or_else(|| {
+                    market_data_error(
+                        "order_system_delivery_discovery",
+                        &system.name,
+                        format!(
+                            "deployment {} references unknown shard {}",
+                            deployment.name, deployment.spec.shard_ref
+                        ),
+                    )
+                })?;
+            let shard_namespace = if shard.namespace.is_empty() {
+                ledger_namespace
+            } else {
+                shard.namespace.as_str()
+            };
+            let supervisor = shard.spec.class == ShardClass::Packed
+                && shard.spec.packing.mode == PackingMode::Supervisor;
+            let engine = if supervisor {
+                slot_service_addr(
+                    shard.workload_name(),
+                    deployment.spec.placement.slot,
+                    shard_namespace,
+                    deployment.spec.placement.http_port,
+                )
+            } else {
+                format!(
+                    "{}-leader.{}.svc.cluster.local:{}",
+                    dns_label(shard.workload_name()),
+                    shard_namespace,
+                    deployment.spec.placement.http_port
+                )
+            };
+            let engine_members = (0..shard.spec.replicas)
+                .map(|ordinal| {
+                    (
+                        deployment.spec.raft_id_offset + u64::from(ordinal),
+                        format!(
+                            "{}-{}.{}-headless.{}.svc.cluster.local:{}",
+                            shard.workload_name(),
+                            ordinal,
+                            shard.workload_name(),
+                            shard_namespace,
+                            deployment.spec.placement.http_port
+                        ),
+                    )
+                })
+                .collect();
+            let live = live_contracts.values().find(|live| {
+                live.spec.product == LiveProduct::Delivery
+                    && live.spec.symbol == symbol.name
+                    && live.spec.ledger.as_ref().is_some_and(|ledger| {
+                        ledger.service == service.name && ledger.contract == contract.contract
+                    })
+            });
+            let phase =
+                live.map_or_else(String::new, |live| live.status.phase.as_str().to_string());
+            let chain_revision = live.map_or(0, |live| live.status.chain_revision);
+            let group = crate::model::delivery_display_symbol(
+                &symbol.spec.base.code,
+                &symbol.spec.quote.code,
+                contract.expiry_ts,
+            );
+            let label = format!(
+                "{}/{} {}",
+                symbol.spec.base.code,
+                symbol.spec.quote.code,
+                if contract.contract_type == crate::model::DeliveryContractType::CurrentQuarter {
+                    "Current Quarter"
+                } else {
+                    "Next Quarter"
+                }
+            );
+            targets.push(OrderSystemTargetResolved {
+                id: symbol.name.clone(),
+                label,
+                engine,
+                engine_id: contract.engine_id(),
+                phase,
+                chain_revision,
+                group,
+                product: OrderSystemProduct::Delivery,
+                engine_members,
+                ledger_addr: None,
+                ledger_target: None,
+                ledger_shards: Vec::new(),
+                perp_ledger_addr: None,
+                perp_ledger_shards: Vec::new(),
+                perp_instrument: None,
+                perp_target: None,
+                perp_mark_addr: None,
+                options_ledger_addr: None,
+                options_contract: None,
+                options_target: None,
+                options_pricer_addr: None,
+                market_data_addr: None,
+                market_data_symbol: None,
+                options_underlying: None,
+                delivery_ledger_addr: Some(ledger_addr.clone()),
+                delivery_ledger_shards: Vec::new(),
+                delivery_contract: Some(contract.contract),
+                delivery_target: Some(contract.target),
+                delivery_mark_addr: Some(mark_addr.clone()),
+                delivery_expiry_ts: Some(contract.expiry_ts),
+                delivery_last_trade_ts: Some(contract.effective_last_trade_ts()),
+                delivery_settlement_ts: Some(contract.effective_settlement_ts()),
+                delivery_contract_type: Some(contract.contract_type.as_str().to_string()),
+                delivery_display_alias: contract.display_alias.clone(),
+                delivery_multiplier: Some(contract.multiplier.clone()),
+                price_decimals: crate::validate::decimal_places(&contract.price_tick),
+                price_tick: Some(contract.price_tick.clone()),
+                quantity_decimals: crate::validate::decimal_places(&contract.qty_step),
+                quantity_step: Some(contract.qty_step.clone()),
+                quote_decimals: Some(symbol.spec.quote.decimals),
+                options_expiry_ts: None,
+                options_strike: None,
+                options_right: None,
+                options_multiplier: None,
+                options_last_trade_ts: None,
+                options_settlement_ts: None,
+                options_cutoff_time: None,
+            });
+        }
+    }
+    Ok(targets)
+}
+
+/// Compact resolution of `OrderSystem.spec.deliveryDiscovery` for the
+/// manager API/GUI. Counts active contracts the BFF will load from each
+/// referenced `DeliveryLedgerService`.
+pub fn order_system_delivery_discovery_summary(
+    catalog: &Catalog,
+    system: &OrderSystem,
+) -> Result<Vec<Value>, ApiError> {
+    if system.spec.delivery_discovery.is_empty() {
+        return Ok(Vec::new());
+    }
+    let cell = catalog.cells.get(&system.spec.cell).ok_or_else(|| {
+        market_data_error(
+            "order_system_cell",
+            &system.name,
+            format!("cell {} is not registered", system.spec.cell),
+        )
+    })?;
+    let namespace = if system.namespace.is_empty() {
+        cell.namespace.clone()
+    } else {
+        system.namespace.clone()
+    };
+    let targets = order_system_delivery_targets(catalog, system, &namespace, &BTreeMap::new())?;
+    let mut entries = Vec::with_capacity(system.spec.delivery_discovery.len());
+    for discovery in &system.spec.delivery_discovery {
+        let service_name = discovery.ledger_service.trim();
+        let service = catalog.delivery_ledger_services.get(service_name);
+        let ledger_namespace = service.map_or_else(
+            || namespace.clone(),
+            |service| {
+                if service.namespace.is_empty() {
+                    namespace.clone()
+                } else {
+                    service.namespace.clone()
+                }
+            },
+        );
+        let ledger_addr = service.map_or_else(String::new, |service| {
+            format!(
+                "{}.{}.svc.cluster.local:{}",
+                dns_label(&service.name),
+                ledger_namespace,
+                service.spec.api_port
+            )
+        });
+        let matching: Vec<&OrderSystemTargetResolved> = targets
+            .iter()
+            .filter(|target| target.delivery_ledger_addr.as_deref() == Some(ledger_addr.as_str()))
+            .collect();
+        let mark_addr = if discovery.mark_addr.trim().is_empty() {
+            service.map_or_else(String::new, |service| {
+                format!(
+                    "http://{}-mark.{}.svc.cluster.local:{}",
+                    dns_label(&service.name),
+                    ledger_namespace,
+                    DELIVERY_MARK_PORT
+                )
+            })
+        } else {
+            discovery.mark_addr.trim().to_string()
+        };
+        entries.push(json!({
+            "ledgerService": service_name,
+            "ledgerNamespace": ledger_namespace,
+            "ledgerAddr": ledger_addr,
+            "markAddr": mark_addr,
+            "contractCount": matching.len(),
+        }));
+    }
+    Ok(entries)
+}
+
+fn order_system_delivery_config_map(
+    ctx: &OrderSystemCtx<'_>,
+    delivery: &[OrderSystemTargetResolved],
+) -> Value {
+    let targets: Vec<Value> = delivery.iter().map(order_system_target_value).collect();
+    let catalog_revision = delivery
+        .iter()
+        .map(|target| target.chain_revision)
+        .max()
+        .unwrap_or(0);
+    let body = serde_json::to_string_pretty(&json!({
+        "catalogRevision": catalog_revision,
+        "targets": targets,
+    }))
+    .unwrap_or_default();
+    json!({
+        "apiVersion": "v1",
+        "kind": "ConfigMap",
+        "metadata": {
+            "name": format!("{}-delivery-targets", ctx.system.name),
+            "namespace": ctx.namespace,
+            "labels": labels_value(&order_system_labels(ctx, None)),
+        },
+        "data": { "delivery-targets.json": body },
+    })
+}
+
 /// Compact resolution of `OrderSystem.spec.optionsDiscovery` for the manager
 /// API/GUI. Counts the contracts the BFF will load from each referenced
 /// `OptionLedgerService` without needing the operator's LiveContract cache.
@@ -3634,6 +3970,7 @@ fn order_system_deployment(
     ctx: &OrderSystemCtx<'_>,
     config: &Value,
     options_targets: bool,
+    delivery_targets: bool,
 ) -> Value {
     let spec = &ctx.system.spec;
     let name = dns_label(&ctx.system.name);
@@ -3770,6 +4107,28 @@ fn order_system_deployment(
             volumes.push(json!({
                 "name": "options-targets",
                 "configMap": { "name": format!("{}-options-targets", ctx.system.name) },
+            }));
+        }
+    }
+    if delivery_targets
+        && let Some(args) =
+            deployment["spec"]["template"]["spec"]["containers"][0]["args"].as_array_mut()
+    {
+        args.push(json!("--delivery-targets"));
+        args.push(json!("/etc/order-system-delivery/delivery-targets.json"));
+        if let Some(mounts) =
+            deployment["spec"]["template"]["spec"]["containers"][0]["volumeMounts"].as_array_mut()
+        {
+            mounts.push(json!({
+                "name": "delivery-targets",
+                "mountPath": "/etc/order-system-delivery",
+                "readOnly": true,
+            }));
+        }
+        if let Some(volumes) = deployment["spec"]["template"]["spec"]["volumes"].as_array_mut() {
+            volumes.push(json!({
+                "name": "delivery-targets",
+                "configMap": { "name": format!("{}-delivery-targets", ctx.system.name) },
             }));
         }
     }
@@ -4486,23 +4845,43 @@ pub fn render_order_system_with_live(
     }
     let options_targets =
         order_system_options_targets(catalog, system, &namespace, live_contracts)?;
-    if targets.is_empty() && options_targets.is_empty() {
+    let delivery_targets =
+        order_system_delivery_targets(catalog, system, &namespace, live_contracts)?;
+    if targets.is_empty() && options_targets.is_empty() && delivery_targets.is_empty() {
         return Err(market_data_error(
             "order_system_targets",
             name,
-            "declare at least one engine/symbol target or optionsDiscovery entry",
+            "declare at least one engine/symbol target, optionsDiscovery or deliveryDiscovery entry",
         ));
     }
+    let mut discovered_ids = BTreeSet::new();
     for target in &options_targets {
         if targets
             .iter()
             .any(|static_target| static_target.id == target.id)
+            || !discovered_ids.insert(target.id.clone())
         {
             return Err(market_data_error(
                 "order_system_options_discovery",
                 name,
                 format!(
-                    "discovered options target {} duplicates a static target",
+                    "discovered options target {} duplicates another target",
+                    target.id
+                ),
+            ));
+        }
+    }
+    for target in &delivery_targets {
+        if targets
+            .iter()
+            .any(|static_target| static_target.id == target.id)
+            || !discovered_ids.insert(target.id.clone())
+        {
+            return Err(market_data_error(
+                "order_system_delivery_discovery",
+                name,
+                format!(
+                    "discovered delivery target {} duplicates another target",
                     target.id
                 ),
             ));
@@ -4538,10 +4917,19 @@ pub fn render_order_system_with_live(
     let config = order_system_config(&ctx);
     let mut objects = vec![order_system_config_map(&ctx, &config)];
     let has_options_targets = !options_targets.is_empty();
+    let has_delivery_targets = !delivery_targets.is_empty();
     if has_options_targets {
         objects.push(order_system_options_config_map(&ctx, &options_targets));
     }
-    objects.push(order_system_deployment(&ctx, &config, has_options_targets));
+    if has_delivery_targets {
+        objects.push(order_system_delivery_config_map(&ctx, &delivery_targets));
+    }
+    objects.push(order_system_deployment(
+        &ctx,
+        &config,
+        has_options_targets,
+        has_delivery_targets,
+    ));
     objects.push(order_system_service(&ctx));
     objects.push(order_system_pdb(&ctx));
     if !system.spec.paused {
@@ -7209,6 +7597,8 @@ fn delivery_ledger_bootstrap_config(ctx: &DeliveryLedgerCtx<'_>) -> Value {
                 "displayAlias": contract.display_alias.as_deref().unwrap_or_default(),
                 "maxMarkAgeMs": contract.max_mark_age_ms,
                 "maxMarkDeviationBps": contract.max_mark_deviation_bps,
+                "adminClose": contract.admin_close,
+                "adminClosePrice": contract.admin_close_price,
                 "marginTiers": tiers,
             });
             if let Some(mock_index) = contract
@@ -7471,6 +7861,9 @@ fn delivery_worker_specs(ctx: &DeliveryLedgerCtx<'_>) -> Vec<Value> {
             json!("--poll-ms"),
             json!(workers.poll_ms.to_string()),
         ]);
+        if workers.start_at_oldest {
+            args.push(json!("--start-at-oldest"));
+        }
         specs.push(json!({
             "name": "ingestor",
             "binary": "/usr/local/bin/delivery-ingestor",
@@ -7535,6 +7928,15 @@ fn delivery_worker_specs(ctx: &DeliveryLedgerCtx<'_>) -> Vec<Value> {
         for contract in &ctx.contracts {
             args.push(json!("--contract"));
             args.push(json!(contract.spec.contract.to_string()));
+            if contract.spec.admin_close {
+                args.push(json!("--admin-close"));
+                args.push(json!(contract.spec.contract.to_string()));
+                let price = contract.spec.admin_close_price.trim();
+                if !price.is_empty() {
+                    args.push(json!("--admin-close-price"));
+                    args.push(json!(format!("{}={price}", contract.spec.contract)));
+                }
+            }
         }
         let first = ctx.contracts.first().map(|contract| &contract.spec);
         args.extend([
@@ -8100,6 +8502,17 @@ pub fn render_delivery_ledger_service(
                 name,
                 format!(
                     "contract {} mark.mockIndex must be a positive decimal",
+                    contract.contract
+                ),
+            ));
+        }
+        let close_price = contract.admin_close_price.trim();
+        if !close_price.is_empty() && !delivery_positive_decimal(close_price) {
+            return Err(market_data_error(
+                "delivery_ledger_service_contract",
+                name,
+                format!(
+                    "contract {} adminClosePrice must be a positive decimal",
                     contract.contract
                 ),
             ));
@@ -9394,6 +9807,8 @@ fn option_expiry_config_json(ctx: &OptionLedgerCtx<'_>, contracts: &[u32]) -> St
                 "maxSourceAgeMs": contract.expiry.spec.max_source_age_ms,
                 "settlementPrice": contract.expiry.spec.settlement_price,
                 "settlementSources": contract.expiry.spec.settlement_sources,
+                "adminClose": contract.expiry.spec.admin_close,
+                "adminClosePrice": contract.expiry.spec.admin_close_price,
             })
         })
         .collect();
@@ -10162,6 +10577,7 @@ pub fn render_option_ledger_service_with_live(
             underlying_code = Some(underlying.spec.code.clone());
         }
         if service.spec.workers.expiry
+            && !expiry.spec.admin_close
             && expiry.spec.settlement_sources.is_empty()
             && expiry.spec.settlement_price.trim().is_empty()
         {
@@ -10177,6 +10593,7 @@ pub fn render_option_ledger_service_with_live(
         let available_settlement_sources = expiry.spec.settlement_sources.len()
             + usize::from(!expiry.spec.settlement_price.trim().is_empty());
         if service.spec.workers.expiry
+            && !expiry.spec.admin_close
             && (expiry.spec.min_sources == 0
                 || expiry.spec.min_sources > available_settlement_sources)
         {
@@ -11252,6 +11669,62 @@ mod tests {
     }
 
     #[test]
+    fn listing_toggle_keeps_the_shard_retention_arg_stable() {
+        let mut catalog = demo_catalog();
+        catalog
+            .shards
+            .get_mut("fx-eu-01")
+            .unwrap()
+            .spec
+            .packing
+            .mode = PackingMode::Supervisor;
+        let service: crate::model::OptionLedgerService = serde_json::from_value(json!({
+            "name": "options-test",
+            "namespace": "match-eu-1",
+            "spec": {
+                "cell": "eu-1",
+                "image": "matchengine-options-ledger:test",
+                "replicas": 1,
+                "spotLedger": "ledger-ha",
+                "listing": {
+                    "enabled": false,
+                    "dryRun": false,
+                    "underlying": "qqq",
+                    "placement": { "shard": "fx-eu-01" },
+                    "retention": { "keepDataDays": 7 }
+                }
+            }
+        }))
+        .unwrap();
+        catalog
+            .option_ledger_services
+            .insert(service.name.clone(), service.clone());
+
+        let before = render_shard(&catalog, "fx-eu-01", &RenderOptions::default()).unwrap();
+        let before_sts = object(&before, "StatefulSet").clone();
+        let args = before_sts["spec"]["template"]["spec"]["containers"][0]["args"]
+            .as_array()
+            .unwrap();
+        assert!(
+            args.windows(2)
+                .any(|pair| pair[0] == "--data-retention-days" && pair[1] == "7"),
+            "{args:?}"
+        );
+
+        let mut enabled = service;
+        enabled.spec.listing.as_mut().unwrap().enabled = true;
+        catalog
+            .option_ledger_services
+            .insert(enabled.name.clone(), enabled);
+        let after = render_shard(&catalog, "fx-eu-01", &RenderOptions::default()).unwrap();
+        let after_sts = object(&after, "StatefulSet");
+        assert_eq!(
+            before_sts["spec"]["template"], after_sts["spec"]["template"],
+            "toggling the listing planner must not roll the shard"
+        );
+    }
+
+    #[test]
     fn migration_shadow_renders_with_a_distinct_raft_id_range() {
         let mut catalog = demo_catalog();
         let mut shadow = catalog.deployments["eurusd-g1"].clone();
@@ -11596,6 +12069,28 @@ mod tests {
             Some("match-perp-ledger")
         );
         assert_eq!(policy["spec"]["ingress"][6]["ports"][0]["port"], 22001);
+        assert_eq!(
+            policy["spec"]["ingress"][7]["from"][0]["podSelector"]["matchLabels"]
+                ["app.kubernetes.io/name"]
+                .as_str(),
+            Some("match-options-ledger")
+        );
+        assert_eq!(policy["spec"]["ingress"][7]["ports"][0]["port"], 22001);
+        assert_eq!(
+            policy["spec"]["ingress"][8]["from"][0]["podSelector"]["matchLabels"]
+                ["app.kubernetes.io/name"]
+                .as_str(),
+            Some("match-delivery-ledger")
+        );
+        assert_eq!(policy["spec"]["ingress"][8]["ports"][0]["port"], 22001);
+        assert_eq!(policy["spec"]["ingress"][8]["ports"][0]["endPort"], 22020);
+        assert_eq!(
+            policy["spec"]["ingress"][9]["from"][0]["namespaceSelector"]["matchLabels"]
+                ["matching.io/role"]
+                .as_str(),
+            Some("control-plane")
+        );
+        assert_eq!(policy["spec"]["ingress"][9]["ports"][0]["port"], 9090);
     }
 
     #[test]
@@ -12029,6 +12524,7 @@ mod tests {
             lease_api_cidr: Some("10.0.0.0/8".to_string()),
             lease_api_ports: Some(vec![443, 6443]),
             lease_prefix: Some("historical-bars".to_string()),
+            spool_claim_name: None,
         });
         let objects =
             render_market_data_service(&catalog, "btc-marketdata", Some("match-eu-1")).unwrap();
@@ -12379,6 +12875,7 @@ mod tests {
                 nats_url: String::new(),
                 options_listen_key_bucket: String::new(),
                 options_discovery: Vec::new(),
+                delivery_discovery: Vec::new(),
                 cell: "eu-1".to_string(),
                 image: "matchengine-order-system:test".to_string(),
                 replicas: 1,
@@ -12442,6 +12939,88 @@ mod tests {
     }
 
     #[test]
+    fn order_system_renders_delivery_discovery_targets_and_drops_retired_binding() {
+        use crate::model::OrderSystem;
+        let mut catalog = delivery_catalog();
+        let system: OrderSystem = serde_json::from_value(serde_json::json!({
+            "name": "delivery-orders",
+            "namespace": "match-eu-1",
+            "spec": {
+                "cell": "eu-1",
+                "image": "matchengine-order-system:test",
+                "port": 24300,
+                "shards": [{ "name": "users", "userIdMin": 0, "userIdMax": 999 }],
+                "deliveryDiscovery": [{ "ledgerService": "delivery-btc" }]
+            }
+        }))
+        .unwrap();
+        catalog
+            .order_systems
+            .insert(system.name.clone(), system.clone());
+        let objects = render_order_system(&catalog, "delivery-orders", None).unwrap();
+        let targets = objects
+            .iter()
+            .find(|object| {
+                object["kind"] == "ConfigMap"
+                    && object["metadata"]["name"] == "delivery-orders-delivery-targets"
+            })
+            .and_then(|object| object["data"]["delivery-targets.json"].as_str())
+            .expect("delivery targets ConfigMap");
+        let targets: Value = serde_json::from_str(targets).unwrap();
+        let rows = targets["targets"].as_array().unwrap();
+        assert_eq!(rows.len(), 2);
+        assert!(rows.iter().any(|row| {
+            row["product"] == "delivery"
+                && row["deliveryContract"] == 1
+                && row["deliveryLedgerAddr"] == "delivery-btc.match-eu-1.svc.cluster.local:7500"
+                && row["deliveryMarkAddr"]
+                    == "http://delivery-btc-mark.match-eu-1.svc.cluster.local:7505"
+                && row["priceTick"] == "0.1"
+        }));
+        let deployment = objects
+            .iter()
+            .find(|object| {
+                object["kind"] == "Deployment" && object["metadata"]["name"] == "delivery-orders"
+            })
+            .unwrap();
+        let args = deployment["spec"]["template"]["spec"]["containers"][0]["args"]
+            .as_array()
+            .unwrap();
+        let args: Vec<&str> = args.iter().filter_map(Value::as_str).collect();
+        assert!(args.windows(2).any(|pair| {
+            pair[0] == "--delivery-targets"
+                && pair[1] == "/etc/order-system-delivery/delivery-targets.json"
+        }));
+        let summary = order_system_delivery_discovery_summary(&catalog, &system).unwrap();
+        assert_eq!(summary.len(), 1);
+        assert_eq!(summary[0]["ledgerService"], "delivery-btc");
+        assert_eq!(summary[0]["contractCount"], 2);
+
+        // Removing a contract binding removes its discovered target on the
+        // next render while leaving the other contract intact.
+        catalog
+            .delivery_ledger_services
+            .get_mut("delivery-btc")
+            .unwrap()
+            .spec
+            .contracts
+            .retain(|contract| contract.contract != 1);
+        let objects = render_order_system(&catalog, "delivery-orders", None).unwrap();
+        let targets = objects
+            .iter()
+            .find(|object| {
+                object["kind"] == "ConfigMap"
+                    && object["metadata"]["name"] == "delivery-orders-delivery-targets"
+            })
+            .and_then(|object| object["data"]["delivery-targets.json"].as_str())
+            .expect("delivery targets ConfigMap");
+        let targets: Value = serde_json::from_str(targets).unwrap();
+        let rows = targets["targets"].as_array().unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0]["deliveryContract"], 2);
+    }
+
+    #[test]
     fn order_system_renders_an_options_ledger_target() {
         let catalog = demo_catalog();
         let system: crate::model::OrderSystem = serde_json::from_value(json!({
@@ -12501,6 +13080,7 @@ mod tests {
                 nats_url: String::new(),
                 options_listen_key_bucket: String::new(),
                 options_discovery: Vec::new(),
+                delivery_discovery: Vec::new(),
                 cell: "eu-1".to_string(),
                 image: "matchengine-order-system:test".to_string(),
                 replicas: 1,
@@ -12602,6 +13182,7 @@ mod tests {
                 nats_url: String::new(),
                 options_listen_key_bucket: String::new(),
                 options_discovery: Vec::new(),
+                delivery_discovery: Vec::new(),
                 cell: "eu-1".to_string(),
                 image: "matchengine-order-system:test".to_string(),
                 replicas: 1,
@@ -12675,6 +13256,7 @@ mod tests {
                 nats_url: String::new(),
                 options_listen_key_bucket: String::new(),
                 options_discovery: Vec::new(),
+                delivery_discovery: Vec::new(),
                 cell: "eu-1".to_string(),
                 image: "matchengine-order-system:test".to_string(),
                 replicas: 1,
@@ -12751,6 +13333,7 @@ mod tests {
                 nats_url: "nats://nats.match-eu-1.svc.cluster.local:4222".to_string(),
                 options_listen_key_bucket: "orders-listenkeys".to_string(),
                 options_discovery: Vec::new(),
+                delivery_discovery: Vec::new(),
                 cell: "eu-1".to_string(),
                 image: "matchengine-order-system:arm64-v2".to_string(),
                 replicas: 1,
@@ -13069,6 +13652,7 @@ mod tests {
                 nats_url: String::new(),
                 options_listen_key_bucket: String::new(),
                 options_discovery: Vec::new(),
+                delivery_discovery: Vec::new(),
                 cell: "eu-1".to_string(),
                 image: "matchengine-order-system:arm64-v2".to_string(),
                 replicas: 1,
@@ -15454,6 +16038,10 @@ mod tests {
                 .any(|pair| pair[0] == "--cell" && pair[1] == "0")
         );
         let ingestor = args("ingestor");
+        assert!(
+            ingestor.contains(&"--start-at-oldest".to_string()),
+            "a new delivery target must replay retained events instead of tail-starting: {ingestor:?}"
+        );
         assert!(
             ingestor.contains(
                 &"1=me-btcusdt-leader.match-eu-1.svc.cluster.local:21001=1=1".to_string()

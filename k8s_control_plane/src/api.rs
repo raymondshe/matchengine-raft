@@ -43,10 +43,10 @@ use crate::reconcile::{
     Scenario, ShardObservation, summarize,
 };
 use crate::render::{
-    Profile, RenderOptions, as_list, order_system_options_discovery_summary,
-    render_delivery_ledger_service, render_ledger_service, render_market_data_service,
-    render_option_ledger_service, render_order_system, render_perp_ledger_service, render_shard,
-    render_trading_terminal,
+    Profile, RenderOptions, as_list, order_system_delivery_discovery_summary,
+    order_system_options_discovery_summary, render_delivery_ledger_service, render_ledger_service,
+    render_market_data_service, render_option_ledger_service, render_order_system,
+    render_perp_ledger_service, render_shard, render_trading_terminal,
 };
 use crate::request_id;
 use crate::store::{AuditEntry, Catalog, OperationRecord, Store, StoredIdempotency, now_epoch};
@@ -283,6 +283,10 @@ pub fn router_with_options(store: Arc<Store>, console: ConsoleOptions) -> Router
             get(delivery_ledger_service_manifests),
         )
         .route(
+            "/api/v1/delivery-ledger-services/{name}/contracts/{contract}/close",
+            post(close_delivery_contract),
+        )
+        .route(
             "/api/v1/delivery-ledger-services/{name}/pause",
             post(pause_delivery_ledger_service),
         )
@@ -331,6 +335,10 @@ pub fn router_with_options(store: Arc<Store>, console: ConsoleOptions) -> Router
         .route(
             "/api/v1/option-ledger-services/{name}/plan",
             get(option_ledger_service_plan),
+        )
+        .route(
+            "/api/v1/option-ledger-services/{name}/chains/{date}/close",
+            post(close_option_chain_date),
         )
         .route(
             "/api/v1/option-ledger-services/{name}/pause",
@@ -4647,6 +4655,15 @@ async fn order_systems(
                 item["resolvedOptionsError"] = json!(error.message);
             }
         }
+        match order_system_delivery_discovery_summary(&catalog, system) {
+            Ok(delivery) => {
+                item["resolvedDelivery"] = Value::Array(delivery);
+            }
+            Err(error) => {
+                item["resolvedDelivery"] = json!([]);
+                item["resolvedDeliveryError"] = json!(error.message);
+            }
+        }
         let target_symbols: Vec<&str> = system
             .spec
             .targets
@@ -4806,6 +4823,13 @@ async fn order_system_detail(
             "resolvedOptionsError": error.message,
         }),
     };
+    let resolved_delivery = match order_system_delivery_discovery_summary(&catalog, system) {
+        Ok(delivery) => json!({ "resolvedDelivery": delivery }),
+        Err(error) => json!({
+            "resolvedDelivery": [],
+            "resolvedDeliveryError": error.message,
+        }),
+    };
     let mut body = json!({
         "orderSystem": system,
         "resourceVersion": store.object_resource_version(CrdKind::OrderSystem, &system.namespace, &name),
@@ -4818,6 +4842,13 @@ async fn order_system_detail(
         && let Some(options) = resolved_options.as_object()
     {
         for (key, value) in options {
+            object.insert(key.clone(), value.clone());
+        }
+    }
+    if let Some(object) = body.as_object_mut()
+        && let Some(delivery) = resolved_delivery.as_object()
+    {
+        for (key, value) in delivery {
             object.insert(key.clone(), value.clone());
         }
     }
@@ -6058,6 +6089,33 @@ fn validate_delivery_ledger_service_spec(service: &DeliveryLedgerService) -> Res
         return Err(ApiError::bad_request(
             "contracts_required",
             "declare at least one delivery contract or enable spec.listing",
+        ));
+    }
+    if service
+        .spec
+        .retired_contracts
+        .iter()
+        .any(|retired| retired.contract == 0)
+    {
+        return Err(ApiError::bad_request(
+            "invalid_retired_contract",
+            "spec.retiredContracts contract ids must be positive",
+        ));
+    }
+    if let Some(contract) = service.spec.contracts.iter().find(|contract| {
+        let price = contract.admin_close_price.trim();
+        !price.is_empty()
+            && (!crate::validate::is_positive_decimal(price)
+                || price
+                    .chars()
+                    .any(|character| !character.is_ascii_digit() && character != '.'))
+    }) {
+        return Err(ApiError::bad_request(
+            "invalid_admin_close_price",
+            format!(
+                "contract {} adminClosePrice must be a positive decimal",
+                contract.contract
+            ),
         ));
     }
     if let Some(listing) = service.spec.listing.as_ref().filter(|_| listing_enabled)
@@ -7360,6 +7418,93 @@ async fn create_option_ledger_service(
         })
         .await?;
     Ok(Json(json!({ "optionLedgerService": service })))
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct CloseOptionChainRequest {
+    /// Typed confirmation: the path date/expiry or normalized `YYMMDD`.
+    #[serde(default)]
+    confirm: String,
+    /// Optional explicit underlying settlement price for the administrative
+    /// close; omitted uses the contract fallback or the ledger's fresh
+    /// replicated risk checkpoint.
+    #[serde(default)]
+    settlement_price: Option<String>,
+}
+
+/// Administratively close one options chain date. The manager removes the
+/// date's ledger bindings and disables its deployments/routes; the operator
+/// drains workers and engine children, then deletes the generated CRs and the
+/// per-date shard. Ledger history is retained.
+#[derive(Debug, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct CloseDeliveryContractRequest {
+    /// Typed confirmation: the contract id or its trading symbol.
+    #[serde(default)]
+    confirm: String,
+    /// Optional explicit settlement price for the administrative close;
+    /// omitted prefers a fresh mark view or the ledger's checkpoint.
+    #[serde(default)]
+    settlement_price: Option<String>,
+    #[serde(default)]
+    reason: Option<String>,
+}
+
+/// Administratively close one delivery contract. The manager stages
+/// `adminClose`/`adminClosePrice` and records the contract in
+/// `spec.retiredContracts`; the expiry worker atomically expires working
+/// orders/conditionals, settles open positions and releases holds/margin.
+/// The operator drains workers/targets/registrations/engine children after
+/// the ledger reports `Delisted`, then removes the generated resources while
+/// keeping ledger/history intact.
+async fn close_delivery_contract(
+    State(store): State<Arc<Store>>,
+    Path((name, contract)): Path<(String, String)>,
+    Json(request): Json<CloseDeliveryContractRequest>,
+) -> Result<Json<Value>, ApiError> {
+    let contract_id = contract.trim().parse::<u32>().map_err(|_| {
+        ApiError::bad_request(
+            "invalid_delivery_contract",
+            format!("delivery contract {contract:?} is not a positive integer"),
+        )
+    })?;
+    let mut closed = None;
+    store
+        .mutate(|catalog| {
+            closed = Some(provision::close_delivery_contract(
+                catalog,
+                &name,
+                contract_id,
+                &request.confirm,
+                request.settlement_price.as_deref().unwrap_or(""),
+                request.reason.as_deref().unwrap_or(""),
+            )?);
+            Ok(())
+        })
+        .await?;
+    Ok(Json(json!({ "close": closed })))
+}
+
+async fn close_option_chain_date(
+    State(store): State<Arc<Store>>,
+    Path((name, date)): Path<(String, String)>,
+    Json(request): Json<CloseOptionChainRequest>,
+) -> Result<Json<Value>, ApiError> {
+    let mut closed = None;
+    store
+        .mutate(|catalog| {
+            closed = Some(provision::close_option_chain_date(
+                catalog,
+                &name,
+                &date,
+                &request.confirm,
+                request.settlement_price.as_deref().unwrap_or(""),
+            )?);
+            Ok(())
+        })
+        .await?;
+    Ok(Json(json!({ "close": closed })))
 }
 
 async fn update_option_ledger_service(

@@ -258,20 +258,15 @@ async fn main() -> anyhow::Result<()> {
     }
 
     if let Some(path) = &opt.bootstrap_contracts {
-        let contracts = matchengine_delivery_ledger::bootstrap::load(path)?;
-        let specs = contracts
-            .iter()
-            .map(|contract| contract.spec())
-            .collect::<anyhow::Result<Vec<_>>>()?;
         info!(
-            contracts = specs.len(),
             path = %path.display(),
-            "waiting for leadership to bootstrap delivery contracts"
+            "starting delivery contract bootstrap sync"
         );
-        tokio::spawn(matchengine_delivery_ledger::bootstrap::apply(
+        tokio::spawn(matchengine_delivery_ledger::bootstrap::sync_file(
             raft.clone(),
             opt.id,
-            specs,
+            path.clone(),
+            2_000,
         ));
     }
 

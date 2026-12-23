@@ -109,6 +109,13 @@ impl MergeLocks {
             .or_insert_with(|| std::sync::Arc::new(tokio::sync::Mutex::new(())))
             .clone()
     }
+
+    /// Drops a retired symbol's serialization entry. A concurrent holder keeps
+    /// its `Arc` until the in-flight query finishes; subsequent readers create
+    /// a fresh lock only if the symbol is ever queried again.
+    pub fn release(&self, symbol: &str) {
+        self.inner.lock().expect("merge lock map").remove(symbol);
+    }
 }
 
 /// Interval labels are in milliseconds, matching the Binance wire contract.
@@ -292,6 +299,9 @@ mod tests {
         let other = locks.lock("eur-usd");
         assert!(std::sync::Arc::ptr_eq(&first, &same));
         assert!(!std::sync::Arc::ptr_eq(&first, &other));
+        locks.release("eur-usd");
+        let reacquired = locks.lock("eur-usd");
+        assert!(!std::sync::Arc::ptr_eq(&other, &reacquired));
     }
 
     #[tokio::test]

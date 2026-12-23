@@ -176,6 +176,17 @@ impl TradeSpool {
         Ok(())
     }
 
+    /// Flushes and drops one retired symbol's open spool writer so rotating
+    /// chains do not retain one file handle and buffer per historical symbol.
+    pub fn close_symbol(&mut self, symbol: &str) -> std::io::Result<()> {
+        let symbol = history_table_name(symbol);
+        if let Some((_, mut writer)) = self.writers.remove(&symbol) {
+            writer.flush()?;
+            writer.get_ref().sync_data()?;
+        }
+        Ok(())
+    }
+
     /// Flush and fsync all open spool files. Call on the writer's 1 s cadence.
     pub fn sync(&mut self) -> std::io::Result<()> {
         for (_, writer) in self.writers.values_mut() {
@@ -351,6 +362,7 @@ pub enum SpoolCommand {
     Append(HistoryTrade),
     Sync,
     Prune(u64),
+    CloseSymbol(String),
     ReplayRange {
         symbol: String,
         from_ms: u64,
@@ -408,6 +420,11 @@ pub fn actor(mut spool: TradeSpool) -> (mpsc::Sender<SpoolCommand>, JoinHandle<(
                 SpoolCommand::Prune(now_ms) => {
                     if let Err(error) = spool.prune(now_ms) {
                         tracing::warn!(%error, "trade spool prune failed");
+                    }
+                }
+                SpoolCommand::CloseSymbol(symbol) => {
+                    if let Err(error) = spool.close_symbol(&symbol) {
+                        tracing::warn!(%error, %symbol, "trade spool close failed");
                     }
                 }
                 SpoolCommand::ReplayRange {
@@ -531,6 +548,23 @@ mod tests {
         assert_eq!(spool.replay("eurusd", Some((1, 0))).unwrap().len(), 2);
         spool.prune(105 * DAY_MS).unwrap();
         assert_eq!(spool.replay("eurusd", None).unwrap().len(), 1);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn close_symbol_flushes_and_drops_the_open_writer() {
+        let dir = temp_dir("md-spool-close");
+        let mut spool = TradeSpool::open(&dir, 2, "writer-a").unwrap();
+        spool.append(&trade("eurusd", 100, 1, 0)).unwrap();
+        spool.append(&trade("eurusd", 100, 2, 0)).unwrap();
+        assert!(spool.writers.contains_key("eurusd"));
+        spool.close_symbol("eurusd").unwrap();
+        assert!(!spool.writers.contains_key("eurusd"));
+        let path = spool.path("eurusd", 100);
+        let rows = std::fs::read_to_string(path).unwrap();
+        assert_eq!(2, rows.lines().count());
+        // Replay still reads the durable spool after the writer handle closes.
+        assert_eq!(spool.replay("eurusd", None).unwrap().len(), 2);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

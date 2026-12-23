@@ -43,6 +43,7 @@ use crate::types::DecisionId;
 use crate::types::DecisionRecord;
 use crate::types::DeliveryCommand;
 use crate::types::DeliveryContractStatus;
+use crate::types::DeliveryContractType;
 use crate::types::DeliveryErrorCode;
 use crate::types::DeliveryEvent;
 use crate::types::DeliveryEventKind;
@@ -1657,6 +1658,17 @@ impl DeliveryState {
         match command {
             DeliveryCommand::Noop => Ok(DeliveryOutcome::Empty),
             DeliveryCommand::ConfigureContract { spec } => self.configure_contract(spec),
+            DeliveryCommand::UpdateContractSpec {
+                contract,
+                contract_type,
+                display_alias,
+            } => self.update_contract_spec(*contract, *contract_type, display_alias),
+            DeliveryCommand::AdminCloseContract {
+                contract,
+                settlement_price,
+                now_ms,
+                reason,
+            } => self.admin_close_contract(*contract, *settlement_price, *now_ms, reason, seq),
             DeliveryCommand::CreditCollateral {
                 transfer_id,
                 user,
@@ -1863,7 +1875,7 @@ impl DeliveryState {
                 self.set_mark_checkpoint(*epoch, marks, seq)
             }
             DeliveryCommand::SetContractStatus { contract, status } => {
-                self.set_contract_status(*contract, *status)
+                self.set_contract_status(*contract, *status, seq)
             }
             DeliveryCommand::SettleDeliveryBatch {
                 contract,
@@ -1947,8 +1959,25 @@ impl DeliveryState {
         spec: &ContractSpec,
     ) -> Result<DeliveryOutcome, DeliveryErrorCode> {
         spec.validate()?;
-        if self.contracts.contains_key(&spec.contract_id) {
-            return Err(DeliveryErrorCode::ContractExists);
+        if let Some(existing) = self.contracts.get(&spec.contract_id) {
+            // Contract rows are append-and-promote: immutable terms must
+            // match, while runtime status and display metadata may advance
+            // without restarting the ledger. This makes periodic bootstrap
+            // reloads idempotent across quarterly alias rollover.
+            let mut comparable = existing.clone();
+            comparable.status = spec.status;
+            comparable.contract_type = spec.contract_type;
+            comparable.display_alias = spec.display_alias.clone();
+            if comparable != *spec {
+                return Err(DeliveryErrorCode::ContractExists);
+            }
+            if let Some(stored) = self.contracts.get_mut(&spec.contract_id) {
+                stored.contract_type = spec.contract_type;
+                stored.display_alias = spec.display_alias.clone();
+            }
+            return Ok(DeliveryOutcome::Configured {
+                contract: spec.contract_id,
+            });
         }
         if self
             .contracts
@@ -1969,10 +1998,28 @@ impl DeliveryState {
         })
     }
 
+    fn update_contract_spec(
+        &mut self,
+        contract: ContractId,
+        contract_type: DeliveryContractType,
+        display_alias: &str,
+    ) -> Result<DeliveryOutcome, DeliveryErrorCode> {
+        let spec = self
+            .contracts
+            .get_mut(&contract)
+            .ok_or(DeliveryErrorCode::UnknownContract)?;
+        spec.contract_type = contract_type;
+        spec.display_alias = display_alias.to_string();
+        Ok(DeliveryOutcome::ContractUpdated { contract })
+    }
+
     fn has_open_orders(&self, contract: ContractId) -> bool {
         self.orders
             .values()
             .any(|order| order.contract == contract && !order.state.is_terminal())
+            || self.conditionals.values().any(|conditional| {
+                conditional.contract == contract && conditional.state == ConditionalState::Pending
+            })
     }
 
     fn has_open_positions(&self, contract: ContractId) -> bool {
@@ -1981,10 +2028,231 @@ impl DeliveryState {
             .any(|position| position.contract == contract && position.is_open())
     }
 
+    fn cancel_pending_conditionals(
+        &mut self,
+        contract: ContractId,
+        seq: u64,
+    ) -> Result<u32, DeliveryErrorCode> {
+        let mut ids: Vec<OrderId> = self
+            .conditionals
+            .iter()
+            .filter(|(_, conditional)| {
+                conditional.contract == contract && conditional.state == ConditionalState::Pending
+            })
+            .map(|(order_id, _)| *order_id)
+            .collect();
+        ids.sort_unstable();
+        let mut cancelled = 0u32;
+        for order_id in ids {
+            let mut conditional = self
+                .conditionals
+                .get(&order_id)
+                .cloned()
+                .ok_or(DeliveryErrorCode::UnknownConditional)?;
+            if conditional.state != ConditionalState::Pending {
+                continue;
+            }
+            if let Some(hold) = self.holds.get(&conditional.hold_id).copied() {
+                self.release_hold_amount(conditional.hold_id, hold.remaining)?;
+            }
+            self.remove_conditional_index(&conditional);
+            conditional.state = ConditionalState::Cancelled;
+            conditional.updated_seq = seq;
+            self.user_conditionals
+                .entry(conditional.user)
+                .or_default()
+                .insert((conditional.created_seq, order_id));
+            self.conditionals.insert(order_id, conditional);
+            self.record_terminal_conditional(order_id);
+            cancelled += 1;
+        }
+        Ok(cancelled)
+    }
+
+    /// Administrative close for chain rotation. Unlike the calendar expiry
+    /// path this may run before `expiry_ts`: it atomically expires every
+    /// working order and pending conditional (releasing holds), settles every
+    /// open position at the supplied price or a fresh replicated mark, releases
+    /// isolated margin and tombstones the contract `Delisted`. Idempotent once
+    /// terminal. Settlement/shortfall history is retained.
+    fn admin_close_contract(
+        &mut self,
+        contract: ContractId,
+        requested_price: Fixed,
+        now_ms: u64,
+        reason: &str,
+        seq: u64,
+    ) -> Result<DeliveryOutcome, DeliveryErrorCode> {
+        if now_ms == 0 || reason.len() > MAX_DECISION_TEXT {
+            return Err(DeliveryErrorCode::InvalidOrder);
+        }
+        let mut spec = self
+            .contracts
+            .get(&contract)
+            .cloned()
+            .ok_or(DeliveryErrorCode::UnknownContract)?;
+        let existing = self.settlements.get(&contract).cloned();
+        let open_positions = self.has_open_positions(contract);
+        if spec.status == DeliveryContractStatus::Delisted
+            && !self.has_open_orders(contract)
+            && !open_positions
+        {
+            let (price, ts) = match &existing {
+                Some(settlement) => (settlement.settlement_price, settlement.settlement_ts),
+                None => {
+                    let price = if requested_price > Fixed::ZERO {
+                        requested_price
+                    } else {
+                        self.fresh_mark_price(&spec, now_ms)?
+                    };
+                    (price, now_ms)
+                }
+            };
+            if price <= Fixed::ZERO {
+                return Err(DeliveryErrorCode::InvalidSettlementPrice);
+            }
+            return Ok(DeliveryOutcome::AdminClosed {
+                contract,
+                orders_expired: 0,
+                conditionals_cancelled: 0,
+                positions_settled: 0,
+                settlement_price: price,
+                settlement_ts: ts,
+                status: DeliveryContractStatus::Delisted,
+                already_closed: true,
+            });
+        }
+        let settlement_price = if let Some(existing) = &existing {
+            existing.settlement_price
+        } else if requested_price > Fixed::ZERO {
+            requested_price
+        } else {
+            self.fresh_mark_price(&spec, now_ms)?
+        };
+        if settlement_price <= Fixed::ZERO {
+            return Err(DeliveryErrorCode::InvalidSettlementPrice);
+        }
+
+        // Expire every working order first; terminate_order releases its
+        // hold, retires outbox rows, clears pending amends and updates the
+        // reduce-only reservation index.
+        let mut order_ids: Vec<OrderId> = self
+            .orders
+            .values()
+            .filter(|order| order.contract == contract && !order.state.is_terminal())
+            .map(|order| order.id)
+            .collect();
+        order_ids.sort_unstable();
+        let mut orders_expired = 0u32;
+        for order_id in order_ids {
+            let still_open = self
+                .orders
+                .get(&order_id)
+                .is_some_and(|order| !order.state.is_terminal());
+            if !still_open {
+                continue;
+            }
+            self.terminate_order(order_id, OrderState::Expired, seq)?;
+            orders_expired += 1;
+        }
+        let conditionals_cancelled = self.cancel_pending_conditionals(contract, seq)?;
+
+        let (epoch, settlement_ts) = if let Some(existing) = existing {
+            (existing.epoch, existing.settlement_ts)
+        } else {
+            let ts = now_ms;
+            self.settlements.insert(
+                contract,
+                DeliverySettlement {
+                    contract,
+                    epoch: 1,
+                    settlement_price,
+                    settlement_ts: ts,
+                    window_start_ms: ts.saturating_sub(spec.settlement_window_ms),
+                    window_end_ms: ts.max(1),
+                    sample_count: spec.min_settlement_samples.max(1),
+                    evidence: reason.to_string(),
+                    created_seq: seq,
+                },
+            );
+            spec.status = DeliveryContractStatus::Settling;
+            if let Some(current) = self.contracts.get_mut(&contract) {
+                current.status = DeliveryContractStatus::Settling;
+            }
+            (1, ts)
+        };
+
+        let mut users: Vec<UserId> = self
+            .positions
+            .iter()
+            .filter(|((_, position_contract), position)| {
+                *position_contract == contract && position.is_open()
+            })
+            .map(|((user, _), _)| *user)
+            .collect();
+        users.sort_unstable();
+        let mut positions_settled = 0u32;
+        for user in users {
+            let still_open = self
+                .positions
+                .get(&(user, contract))
+                .is_some_and(|position| position.is_open());
+            if !still_open {
+                continue;
+            }
+            if self.settlement_records.contains_key(&(contract, user)) {
+                return Err(DeliveryErrorCode::InvalidOrder);
+            }
+            self.settle_delivery_position(contract, user, settlement_price, epoch, seq)?;
+            positions_settled += 1;
+        }
+        self.settlement_cursor.remove(&contract);
+        if self.has_open_orders(contract) || self.has_open_positions(contract) {
+            return Err(DeliveryErrorCode::InvalidOrder);
+        }
+        let target = spec.target;
+        self.target_status.remove(&target);
+        self.reduce_reserved.retain(|(_, id, _), _| *id != contract);
+        spec.status = DeliveryContractStatus::Delisted;
+        self.contracts.insert(contract, spec);
+        Ok(DeliveryOutcome::AdminClosed {
+            contract,
+            orders_expired,
+            conditionals_cancelled,
+            positions_settled,
+            settlement_price,
+            settlement_ts,
+            status: DeliveryContractStatus::Delisted,
+            already_closed: false,
+        })
+    }
+
+    fn fresh_mark_price(
+        &self,
+        spec: &ContractSpec,
+        now_ms: u64,
+    ) -> Result<Fixed, DeliveryErrorCode> {
+        let mark = self
+            .mark_checkpoint
+            .get(&spec.contract_id)
+            .copied()
+            .ok_or(DeliveryErrorCode::StaleMark)?;
+        if mark.mark <= Fixed::ZERO || mark.index <= Fixed::ZERO {
+            return Err(DeliveryErrorCode::InvalidSettlementPrice);
+        }
+        if mark.timestamp_ms > now_ms.saturating_add(spec.max_mark_age_ms)
+            || now_ms.saturating_sub(mark.timestamp_ms) > spec.max_mark_age_ms
+        {
+            return Err(DeliveryErrorCode::StaleMark);
+        }
+        Ok(mark.mark)
+    }
+
     fn set_contract_status(
         &mut self,
         contract: ContractId,
         status: DeliveryContractStatus,
+        seq: u64,
     ) -> Result<DeliveryOutcome, DeliveryErrorCode> {
         let current = self
             .contracts
@@ -2025,6 +2293,13 @@ impl DeliveryState {
             && !self.settlements.contains_key(&contract)
         {
             return Err(DeliveryErrorCode::InvalidOrder);
+        }
+        if status == DeliveryContractStatus::ExpiryHalt
+            && current != DeliveryContractStatus::ExpiryHalt
+        {
+            // Pending mark-price conditionals hold collateral too; cancel
+            // them at expiry halt so settlement cannot strand frozen funds.
+            self.cancel_pending_conditionals(contract, seq)?;
         }
         if status == DeliveryContractStatus::Delisted {
             let target = self

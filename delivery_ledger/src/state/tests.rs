@@ -1033,3 +1033,343 @@ fn mark_checkpoint_rejects_deviation_from_previous_accepted_mark() {
     assert_eq!(state.mark_checkpoint.get(&1).unwrap().mark, f("104"));
     assert_eq!(state.mark_epoch, 2);
 }
+
+#[test]
+fn configure_contract_updates_metadata_and_preserves_runtime_status() {
+    let mut state = DeliveryState::default();
+    let base = spec(DeliveryContractStatus::Trading);
+    assert!(
+        state
+            .apply(&DeliveryCommand::ConfigureContract { spec: base.clone() })
+            .is_ok()
+    );
+    assert!(
+        state
+            .apply(&DeliveryCommand::SetContractStatus {
+                contract: 1,
+                status: DeliveryContractStatus::CloseOnly,
+            })
+            .is_ok()
+    );
+    // A promoted contract re-bootstrap updates alias/type without reverting
+    // the live lifecycle status.
+    let mut promoted = base.clone();
+    promoted.status = DeliveryContractStatus::Trading;
+    promoted.contract_type = DeliveryContractType::NextQuarter;
+    promoted.display_alias = "BTCUSD_NEXT_QUARTER".to_string();
+    let response = state.apply(&DeliveryCommand::ConfigureContract { spec: promoted });
+    assert!(matches!(
+        response.outcome,
+        DeliveryOutcome::Configured { contract: 1 }
+    ));
+    let stored = state.contracts.get(&1).unwrap();
+    assert_eq!(stored.status, DeliveryContractStatus::CloseOnly);
+    assert_eq!(stored.contract_type, DeliveryContractType::NextQuarter);
+    assert_eq!(stored.display_alias, "BTCUSD_NEXT_QUARTER");
+    assert!(state.validate().is_ok());
+
+    let updated = state.apply(&DeliveryCommand::UpdateContractSpec {
+        contract: 1,
+        contract_type: DeliveryContractType::CurrentQuarter,
+        display_alias: "BTCUSD_QUARTER".to_string(),
+    });
+    assert!(matches!(
+        updated.outcome,
+        DeliveryOutcome::ContractUpdated { contract: 1 }
+    ));
+    assert_eq!(
+        state.contracts.get(&1).unwrap().display_alias,
+        "BTCUSD_QUARTER"
+    );
+    assert_eq!(
+        state.contracts.get(&1).unwrap().status,
+        DeliveryContractStatus::CloseOnly
+    );
+
+    // Immutable term changes are still rejected.
+    let mut changed = base;
+    changed.price_tick = f("0.2");
+    let rejected = state.apply(&DeliveryCommand::ConfigureContract { spec: changed });
+    assert!(matches!(
+        rejected.outcome,
+        DeliveryOutcome::Rejected {
+            code: DeliveryErrorCode::ContractExists
+        }
+    ));
+    let unknown = state.apply(&DeliveryCommand::UpdateContractSpec {
+        contract: 99,
+        contract_type: DeliveryContractType::CurrentQuarter,
+        display_alias: "X".to_string(),
+    });
+    assert!(matches!(
+        unknown.outcome,
+        DeliveryOutcome::Rejected {
+            code: DeliveryErrorCode::UnknownContract
+        }
+    ));
+}
+
+#[test]
+fn admin_close_expires_orders_cancels_conditionals_settles_and_releases_holds() {
+    let mut state = funded_state("5");
+    let buy = place(&mut state, 10, 7, OrderSide::Buy, "10000", "100", 10, false);
+    assert!(buy.is_ok(), "{:?}", buy.outcome);
+    let sell = place(
+        &mut state,
+        20,
+        8,
+        OrderSide::Sell,
+        "10000",
+        "100",
+        10,
+        false,
+    );
+    assert!(sell.is_ok(), "{:?}", sell.outcome);
+    bind(&mut state, 10, 1);
+    bind(&mut state, 20, 2);
+    apply_fill(&mut state, 1, 1, 2, OrderSide::Buy, "10000", "100");
+
+    // One resting order plus one pending reduce-only conditional still hold
+    // collateral when the administrative close runs.
+    let resting = place(&mut state, 30, 7, OrderSide::Buy, "9000", "1", 10, false);
+    assert!(resting.is_ok(), "{:?}", resting.outcome);
+    bind(&mut state, 30, 3);
+    let conditional = state.apply(&DeliveryCommand::PlaceDeliveryConditional {
+        order_id: 40,
+        client_key: 40,
+        user: 8,
+        contract: 1,
+        side: OrderSide::Buy,
+        price: f("11000"),
+        volume: f("100"),
+        leverage: 10,
+        reduce_only: true,
+        trigger_kind: TriggerKind::TakeProfit,
+        trigger_price: f("9000"),
+        trigger_source: TriggerSource::Mark,
+        engine_order: engine_order(OrderSide::Buy, f("11000"), f("100")),
+    });
+    assert!(
+        matches!(conditional.outcome, DeliveryOutcome::Conditional { .. }),
+        "{:?}",
+        conditional.outcome
+    );
+    assert!(state.held(7, 1) > Fixed::ZERO);
+    assert!(state.held(8, 1) > Fixed::ZERO);
+    assert_eq!(state.positions.len(), 2);
+
+    let closed = state.apply(&DeliveryCommand::AdminCloseContract {
+        contract: 1,
+        settlement_price: f("10500"),
+        now_ms: 1_000_000,
+        reason: "manual chain rotation".to_string(),
+    });
+    match closed.outcome {
+        DeliveryOutcome::AdminClosed {
+            contract,
+            orders_expired,
+            conditionals_cancelled,
+            positions_settled,
+            settlement_price,
+            settlement_ts,
+            status,
+            already_closed,
+        } => {
+            assert_eq!(contract, 1);
+            assert_eq!(orders_expired, 1);
+            assert_eq!(conditionals_cancelled, 1);
+            assert_eq!(positions_settled, 2);
+            assert_eq!(settlement_price, f("10500"));
+            assert_eq!(settlement_ts, 1_000_000);
+            assert_eq!(status, DeliveryContractStatus::Delisted);
+            assert!(!already_closed);
+        }
+        other => panic!("expected admin closed, got {other:?}"),
+    }
+    assert_eq!(
+        state.contracts.get(&1).unwrap().status,
+        DeliveryContractStatus::Delisted
+    );
+    assert!(state.positions.is_empty());
+    assert!(state.holds.is_empty());
+    assert_eq!(state.held(7, 1), Fixed::ZERO);
+    assert_eq!(state.held(8, 1), Fixed::ZERO);
+    assert!(state.available(7, 1) >= Fixed::ZERO);
+    assert!(state.available(8, 1) >= Fixed::ZERO);
+    assert!(
+        state
+            .outbox
+            .values()
+            .all(|record| record.state != OutboxState::Pending)
+    );
+    assert_eq!(state.settlement_records.len(), 2);
+    let settlement = state.settlements.get(&1).unwrap();
+    assert_eq!(settlement.settlement_price, f("10500"));
+    assert_eq!(settlement.sample_count, 3);
+    assert_eq!(settlement.evidence, "manual chain rotation");
+    assert!(state.validate().is_ok());
+
+    // Repeating the close is idempotent and keeps the original immutable
+    // settlement record even when a different price is supplied.
+    let replay = state.apply(&DeliveryCommand::AdminCloseContract {
+        contract: 1,
+        settlement_price: f("99999"),
+        now_ms: 2_000_000,
+        reason: "retry".to_string(),
+    });
+    match replay.outcome {
+        DeliveryOutcome::AdminClosed {
+            orders_expired,
+            conditionals_cancelled,
+            positions_settled,
+            settlement_price,
+            settlement_ts,
+            status,
+            already_closed,
+            ..
+        } => {
+            assert_eq!(orders_expired, 0);
+            assert_eq!(conditionals_cancelled, 0);
+            assert_eq!(positions_settled, 0);
+            assert_eq!(settlement_price, f("10500"));
+            assert_eq!(settlement_ts, 1_000_000);
+            assert_eq!(status, DeliveryContractStatus::Delisted);
+            assert!(already_closed);
+        }
+        other => panic!("expected idempotent close, got {other:?}"),
+    }
+    assert!(state.validate().is_ok());
+}
+
+#[test]
+fn admin_close_without_price_requires_a_fresh_mark_checkpoint() {
+    let mut state = funded_state("5");
+    let buy = place(&mut state, 10, 7, OrderSide::Buy, "10000", "100", 10, false);
+    assert!(buy.is_ok(), "{:?}", buy.outcome);
+    let sell = place(
+        &mut state,
+        20,
+        8,
+        OrderSide::Sell,
+        "10000",
+        "100",
+        10,
+        false,
+    );
+    assert!(sell.is_ok(), "{:?}", sell.outcome);
+    bind(&mut state, 10, 1);
+    bind(&mut state, 20, 2);
+    apply_fill(&mut state, 1, 1, 2, OrderSide::Buy, "10000", "100");
+
+    let missing = state.apply(&DeliveryCommand::AdminCloseContract {
+        contract: 1,
+        settlement_price: Fixed::ZERO,
+        now_ms: 10_000,
+        reason: "no price".to_string(),
+    });
+    assert!(matches!(
+        missing.outcome,
+        DeliveryOutcome::Rejected {
+            code: DeliveryErrorCode::StaleMark
+        }
+    ));
+    let checkpoint = state.apply(&DeliveryCommand::SetMarkCheckpoint {
+        epoch: 1,
+        marks: vec![(
+            1,
+            MarkPoint {
+                index: f("10300"),
+                mark: f("10300"),
+                timestamp_ms: 9_000,
+            },
+        )],
+    });
+    assert!(checkpoint.is_ok(), "{:?}", checkpoint.outcome);
+    let stale = state.apply(&DeliveryCommand::AdminCloseContract {
+        contract: 1,
+        settlement_price: Fixed::ZERO,
+        now_ms: 20_000,
+        reason: "stale price".to_string(),
+    });
+    assert!(matches!(
+        stale.outcome,
+        DeliveryOutcome::Rejected {
+            code: DeliveryErrorCode::StaleMark
+        }
+    ));
+    let closed = state.apply(&DeliveryCommand::AdminCloseContract {
+        contract: 1,
+        settlement_price: Fixed::ZERO,
+        now_ms: 12_000,
+        reason: "fresh mark".to_string(),
+    });
+    match closed.outcome {
+        DeliveryOutcome::AdminClosed {
+            settlement_price,
+            positions_settled,
+            status,
+            ..
+        } => {
+            assert_eq!(settlement_price, f("10300"));
+            assert_eq!(positions_settled, 2);
+            assert_eq!(status, DeliveryContractStatus::Delisted);
+        }
+        other => panic!("expected mark-priced close, got {other:?}"),
+    }
+    assert!(state.validate().is_ok());
+}
+
+#[test]
+fn admin_closed_contract_ignores_late_fills_and_rejects_new_risk() {
+    let mut state = funded_state("5");
+    let buy = place(&mut state, 10, 7, OrderSide::Buy, "10000", "100", 10, false);
+    assert!(buy.is_ok(), "{:?}", buy.outcome);
+    let sell = place(
+        &mut state,
+        20,
+        8,
+        OrderSide::Sell,
+        "10000",
+        "100",
+        10,
+        false,
+    );
+    assert!(sell.is_ok(), "{:?}", sell.outcome);
+    bind(&mut state, 10, 1);
+    bind(&mut state, 20, 2);
+    apply_fill(&mut state, 1, 1, 2, OrderSide::Buy, "10000", "100");
+    let closed = state.apply(&DeliveryCommand::AdminCloseContract {
+        contract: 1,
+        settlement_price: f("10500"),
+        now_ms: 1_500_000,
+        reason: "rotation".to_string(),
+    });
+    assert!(
+        matches!(closed.outcome, DeliveryOutcome::AdminClosed { .. }),
+        "{:?}",
+        closed.outcome
+    );
+    let positions_before = state.positions.len();
+    let available_before = (state.available(7, 1), state.available(8, 1));
+    // A late fill replay referencing already-settled sequences must be
+    // ignored rather than reopening positions.
+    let late = state.apply(&DeliveryCommand::ApplyDeliveryEvents {
+        target: 1,
+        engine_id: 1,
+        events: Arc::new(vec![fill_event(2, 1, 2, OrderSide::Buy, "10500", "100")]),
+    });
+    assert!(late.is_ok(), "{:?}", late.outcome);
+    assert_eq!(state.positions.len(), positions_before);
+    assert_eq!(
+        (state.available(7, 1), state.available(8, 1)),
+        available_before
+    );
+    let rejected = place(&mut state, 30, 7, OrderSide::Buy, "10500", "1", 10, false);
+    assert!(matches!(
+        rejected.outcome,
+        DeliveryOutcome::Rejected {
+            code: DeliveryErrorCode::ContractNotTrading
+        }
+    ));
+    assert!(state.validate().is_ok());
+}

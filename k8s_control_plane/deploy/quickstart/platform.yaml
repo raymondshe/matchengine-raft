@@ -1626,7 +1626,9 @@ spec:
       everyMinutes: 30
   quotas:
     perProcess:
-      maxEvents: 32768
+      # Bound per-engine event/snapshot memory on the 12 GB OrbStack lab; the
+      # shared 3-pod supervisor otherwise grows to ~3.5 GiB across 20 engines.
+      maxEvents: 4096
       maxInflightWrites: 256
   storage:
     className: local-path
@@ -2516,10 +2518,13 @@ metadata:
 spec:
   cell: quickstart
   image: matchengine-marketdata:0.0.41
+  # The client-facing service is a stateless read-only history reader so its
+  # Deployment can roll and scale under the HPA. The single writable history
+  # writer below owns TDengine bars and the ReadWriteOnce spool PVC.
   history:
     url: http://tdengine.match-quickstart.svc.cluster.local:6041
     database: market_bars
-    readOnly: false
+    readOnly: true
     vgroups: 1
     replica: 1
     keepDays: 3650
@@ -2573,9 +2578,100 @@ spec:
     wireVersion: 7
     snapshotVersion: 11
     mixedVersionSafe: false
-  replicas: 1
+  replicas: 2
   websocket:
     port: 24804
+    fastOnly: false
+    maxConnections: 1024
+    maxStreamsPerConnection: 512
+    queue: 256
+    heartbeatTimeoutSecs: 30
+    terminalConflationMs: 100
+  autoscaling:
+    minReplicas: 2
+    maxReplicas: 2
+    targetCpuUtilization: 70
+  resources:
+    requests:
+      cpu: 50m
+      memory: 64Mi
+    limits:
+      cpu: 500m
+      memory: 512Mi
+  paused: false
+
+
+---
+
+# Single writable historical-bar writer. The renderer pins writable history to
+# one Recreate replica with an HPA capped at one and a ReadWriteOnce spool PVC;
+# the lease is the failover signal. Clients read bars from the stateless
+# `quickstart-marketdata` reader above.
+apiVersion: matching.io/v1
+kind: MarketDataService
+metadata:
+  name: quickstart-marketdata-history
+  namespace: match-quickstart
+spec:
+  cell: quickstart
+  image: matchengine-marketdata:0.0.41
+  history:
+    url: http://tdengine.match-quickstart.svc.cluster.local:6041
+    database: market_bars
+    leasePrefix: historical-bars
+    # Adopt the writer spool created by the original single-service
+    # quickstart so failover keeps prior windows and replay inputs. On a fresh
+    # install the operator creates this PVC from the writer spec.
+    spoolClaimName: quickstart-marketdata-history-spool
+    readOnly: false
+    vgroups: 1
+    replica: 1
+    keepDays: 3650
+    autoCreate: true
+    sealLagMs: 1500
+  feedGroups:
+    - name: spot
+      streamBase: 2001
+      symbols:
+        - gbpusd
+    - name: perp
+      streamBase: 2001
+      symbols:
+        - btcusdt-perp
+    - name: perp-eth
+      streamBase: 2001
+      symbols:
+        - ethusdt-perp
+    - name: solusdt
+      streamBase: 2001
+      symbols:
+        - solusdt
+  discovery:
+    k8s: true
+    namespace: match-quickstart
+  transport:
+    mode: nats
+    natsUrl: nats://nats.match-quickstart.svc.cluster.local:4222
+  # Mark polling stays on the writer so TDengine price_ticks history keeps
+  # recording; optionsMark stays on the client-facing reader only.
+  markSources:
+    - symbol: btcusdt-perp
+      instrument: 1
+      url: http://quick-perp-ledger-mark-1.match-quickstart.svc.cluster.local:7300
+      natsSubject: md.quickstart.perp.mark.1
+      pollMs: 1000
+    - symbol: ethusdt-perp
+      instrument: 3
+      url: http://quick-perp-ledger-mark-3.match-quickstart.svc.cluster.local:7300
+      natsSubject: md.quickstart.perp.mark.3
+      pollMs: 1000
+  release:
+    wireVersion: 7
+    snapshotVersion: 11
+    mixedVersionSafe: false
+  replicas: 1
+  websocket:
+    port: 24805
     fastOnly: false
     maxConnections: 1024
     maxStreamsPerConnection: 512
@@ -2946,18 +3042,32 @@ spec:
       toUser: "18446744073709551615"
   walSync: false
   riskPolicy: qqq-policy
-  # #56 daily chain: the operator materializes the next trading dates from
-  # clones of the quick-options supervisor template. The 20 static 2026-12-25
-  # contracts remain in quick-options-261225; each generated date gets its
-  # own quick-options-<YYMMDD> shard with a 21-strike ladder centered on
-  # the live QQQ index (one 650 strike before this enhancement). The lab opens
-  # at midnight ET; production uses 09:30 ET and the same live-index ladder.
+  # The lab keeps only the 20-contract static weekly 2026-12-25 chain in
+  # quick-options-261225. The weekly planner is disabled so extra date shards
+  # (quick-options-<YYMMDD>) are not rematerialized until an explicit rotation;
+  # the manager closes a date with POST /api/v1/option-ledger-services/{name}/
+  # chains/{date}/close and the operator drains workers/engines then deletes
+  # its generated CRs and shard. The retiredDates suppress both normal and
+  # admin-closed dates from future plans.
   listing:
-    enabled: true
+    enabled: false
     dryRun: false
-    cadence: daily
+    cadence: weekly
+    expiryWeekday: friday
     timezone: America/New_York
     underlying: qqq
+    retiredDates:
+      - "261221"
+      - "261222"
+      - "261223"
+      - "261224"
+      - "261228"
+      - "261231"
+      - "270108"
+      - "270115"
+      - "270122"
+      - "270129"
+      - "270205"
     session:
       # The lab experience chain opens at midnight ET so the generated dates
       # trade immediately; production uses the venue's 09:30 ET open.
@@ -2971,9 +3081,7 @@ spec:
       delistAfterMs: 60000
       listingLeadTradingDays: 1
       listingDelayMs: 3600000
-      # Keep at most two generated date shards (2 x 42 contracts x 3 replicas +
-      # the 20-contract static chain) on the 12 GB OrbStack lab. A third
-      # 42-child shard exhausts guest memory and triggers global OOM kills.
+      # Kept at the last active value for diagnostics; the planner is disabled.
       liveExpiries: 2
     calendar:
       weekdays: [Mon, Tue, Wed, Thu, Fri]
@@ -3481,58 +3589,12 @@ spec:
         - addr: quick-spot-ledger-1.match-quickstart.svc.cluster.local:7110
           fromUser: 1000
           toUser: "18446744073709551615"
-    - product: delivery
-      label: BTC/USD Current Quarter
-      symbol: btcusd-261225
-      deliveryLedgerAddr: delivery-btc.match-quickstart.svc.cluster.local:7500
-      deliveryMarkAddr: http://delivery-btc-mark.match-quickstart.svc.cluster.local:7505
-      deliveryContract: 1
-      deliveryTarget: 1
-      deliveryExpiryTs: 1798185600000
-      deliveryLastTradeTs: 1798185600000
-      deliverySettlementTs: 1798185605000
-      deliveryContractType: currentQuarter
-      deliveryDisplayAlias: BTCUSD_QUARTER
-      deliveryMultiplier: "100"
-    - product: delivery
-      label: BTC/USD Next Quarter
-      symbol: btcusd-270326
-      deliveryLedgerAddr: delivery-btc.match-quickstart.svc.cluster.local:7500
-      deliveryMarkAddr: http://delivery-btc-mark.match-quickstart.svc.cluster.local:7505
-      deliveryContract: 2
-      deliveryTarget: 2
-      deliveryExpiryTs: 1806048000000
-      deliveryLastTradeTs: 1806048000000
-      deliverySettlementTs: 1806048005000
-      deliveryContractType: nextQuarter
-      deliveryDisplayAlias: BTCUSD_NEXT_QUARTER
-      deliveryMultiplier: "100"
-    - product: delivery
-      label: ETH/USD Current Quarter
-      symbol: ethusd-261225
-      deliveryLedgerAddr: delivery-eth.match-quickstart.svc.cluster.local:7510
-      deliveryMarkAddr: http://delivery-eth-mark.match-quickstart.svc.cluster.local:7505
-      deliveryContract: 1
-      deliveryTarget: 1
-      deliveryExpiryTs: 1798185600000
-      deliveryLastTradeTs: 1798185600000
-      deliverySettlementTs: 1798185605000
-      deliveryContractType: currentQuarter
-      deliveryDisplayAlias: ETHUSD_QUARTER
-      deliveryMultiplier: "100"
-    - product: delivery
-      label: ETH/USD Next Quarter
-      symbol: ethusd-270326
-      deliveryLedgerAddr: delivery-eth.match-quickstart.svc.cluster.local:7510
-      deliveryMarkAddr: http://delivery-eth-mark.match-quickstart.svc.cluster.local:7505
-      deliveryContract: 2
-      deliveryTarget: 2
-      deliveryExpiryTs: 1806048000000
-      deliveryLastTradeTs: 1806048000000
-      deliverySettlementTs: 1806048005000
-      deliveryContractType: nextQuarter
-      deliveryDisplayAlias: ETHUSD_NEXT_QUARTER
-      deliveryMultiplier: "100"
+  # Quarterly delivery contracts materialize/retire through the operator;
+  # the BFF loads every active contract into a separate delivery-targets.json
+  # and reloads on content hash, so rotation never rolls the Deployment.
+  deliveryDiscovery:
+    - ledgerService: delivery-btc
+    - ledgerService: delivery-eth
   # Daily-chain dynamic targets. The operator resolves every active contract in
   # quick-options-ledger into a separate, unhashed options-targets.json; a new
   # date updates that file without rolling this Deployment (#56/D2).

@@ -9,7 +9,8 @@
 #   ./scripts/quickstart-orbstack.sh down         # delete the namespace, demo data and front door
 #
 # The stack is deliberately small: one voter per ledger, three small voters per
-# engine shard, one NATS-fed market-data service, one BFF and one terminal.
+# engine shard, one HPA-scaled market-data reader plus one history writer, one
+# BFF and one terminal.
 # A single-node TDengine stores historical bars; there is no Prometheus, Grafana or
 # Loki. The perp mark and QQQ index use live external sources (Binance/Bybit/Gate
 # and Yahoo/CNBC); live prices need outbound network access.
@@ -364,7 +365,7 @@ up() {
     quick-spot-ledger quick-perp-ledger delivery-btc delivery-eth quick-options-ledger; do
     wait_statefulset "$name"
   done
-  for name in quickstart-marketdata quick-orders quick-options-pricer \
+  for name in quickstart-marketdata quickstart-marketdata-history quick-orders quick-options-pricer \
     delivery-btc-workers delivery-eth-workers; do
     wait_rollout deployment "$name"
   done
@@ -379,6 +380,7 @@ up() {
     "delivery-ledgerservice/delivery-eth" \
     "option-ledgerservice/quick-options-ledger" \
     "marketdataservice/quickstart-marketdata" \
+    "marketdataservice/quickstart-marketdata-history" \
     "ordersystem/quick-orders" \
     "tradingterminal/quick-terminal"; do
     wait_phase "${pair%%/*}" "${pair##*/}"

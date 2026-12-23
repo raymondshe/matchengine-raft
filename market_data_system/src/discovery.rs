@@ -48,6 +48,13 @@ use crate::task::TaskHealth;
 pub const REGISTRATION_SCHEMA: u32 = 1;
 /// Hard cap on one registration document. Larger documents are quarantined.
 pub const MAX_REGISTRATION_BYTES: usize = 64 * 1024;
+/// How long a retired symbol keeps its identity-reservation tombstone. This
+/// only has to outlast stale in-flight documents and retries; retired option
+/// chains must not accumulate in memory for the lifetime of the process.
+const RETIRED_TOMBSTONE_TTL_MS: Duration = Duration::from_secs(10 * 60);
+/// Upper bound on retained retirement tombstones even under a registration
+/// storm, so discovery memory stays bounded by active symbols plus this cap.
+const MAX_RETIRED_RECORDS: usize = 1024;
 
 /// One registration document kind. Heartbeats carry the same document so a
 /// missed update refreshes the complete registration instead of only a lease.
@@ -646,8 +653,6 @@ struct RetiredRecord {
 #[derive(Default)]
 struct Inner {
     live: HashMap<String, LiveRegistration>,
-    by_id: HashMap<u32, String>,
-    by_registration: HashMap<String, String>,
     retired: HashMap<String, RetiredRecord>,
     quarantined: BTreeMap<String, QuarantineEntry>,
     /// Sticky feed-level semantic quarantine reasons (runtime stays live but
@@ -655,6 +660,30 @@ struct Inner {
     feed_quarantines: BTreeMap<String, String>,
     counters: DiscoveryCounters,
     connected: bool,
+}
+
+fn prune_retired(inner: &mut Inner) {
+    let now = now_ms();
+    let ttl_ms = RETIRED_TOMBSTONE_TTL_MS.as_millis() as u64;
+    inner
+        .retired
+        .retain(|_, record| now.saturating_sub(record.retired_ms) <= ttl_ms);
+    while inner.retired.len() > MAX_RETIRED_RECORDS {
+        let oldest = inner
+            .retired
+            .iter()
+            .min_by(|left, right| {
+                left.1
+                    .retired_ms
+                    .cmp(&right.1.retired_ms)
+                    .then_with(|| left.0.cmp(right.0))
+            })
+            .map(|(symbol, _)| symbol.clone());
+        let Some(oldest) = oldest else {
+            break;
+        };
+        inner.retired.remove(&oldest);
+    }
 }
 
 #[derive(Default, Clone, Debug, Serialize)]
@@ -875,7 +904,12 @@ impl DiscoveryState {
             }
         }
         let mut retired = serde_json::Map::new();
+        let now = now_ms();
+        let ttl_ms = RETIRED_TOMBSTONE_TTL_MS.as_millis() as u64;
         for (symbol, value) in &inner.retired {
+            if now.saturating_sub(value.retired_ms) > ttl_ms {
+                continue;
+            }
             retired.insert(symbol.clone(), json!(value));
         }
         let mut quarantined: Vec<&QuarantineRecord> = inner
@@ -1221,14 +1255,8 @@ impl DiscoveryState {
 
     fn insert(&self, doc: RegistrationDoc, persistent: bool) {
         let symbol = doc.symbol.clone();
-        let registration_id = doc.registration_id.clone();
-        let symbol_id = doc.symbol_id;
         let now = Instant::now();
         let mut inner = self.inner.write().expect("discovery lock");
-        inner.by_id.insert(symbol_id, symbol.clone());
-        inner
-            .by_registration
-            .insert(registration_id, symbol.clone());
         inner.feed_quarantines.remove(&symbol);
         inner.counters.registered_total += 1;
         // Re-registering the same identity after a stale/retire transition is
@@ -1317,8 +1345,9 @@ impl DiscoveryState {
         inner
             .quarantined
             .retain(|_, entry| entry.record.symbol != symbol);
-        // Keep the id and registration reserved so they cannot be reused for a
-        // different symbol; the design requires a new identity after retire.
+        // Keep the id and registration reserved briefly so a stale document
+        // cannot rebind it to a different symbol; the tombstone is bounded by
+        // TTL and count so rotating option chains cannot grow memory forever.
         inner.retired.insert(
             symbol.to_string(),
             RetiredRecord {
@@ -1328,8 +1357,23 @@ impl DiscoveryState {
                 reason: reason.to_string(),
             },
         );
+        prune_retired(&mut inner);
         inner.counters.retired_total += 1;
         Some(live.doc)
+    }
+
+    fn prune_retired(&self) {
+        if self
+            .inner
+            .read()
+            .expect("discovery lock")
+            .retired
+            .is_empty()
+        {
+            return;
+        }
+        let mut inner = self.inner.write().expect("discovery lock");
+        prune_retired(&mut inner);
     }
 
     pub(crate) fn set_connected(&self, connected: bool) {
@@ -1338,6 +1382,7 @@ impl DiscoveryState {
 
     /// Validates a document against the current registry.
     fn validate(&self, doc: &RegistrationDoc) -> Result<(), String> {
+        self.prune_retired();
         let inner = self.inner.read().expect("discovery lock");
         validate_registration(&self.config, doc, &inner.live, &inner.retired)
     }
@@ -2200,6 +2245,7 @@ async fn check_liveness(
     grace: Duration,
     status_tx: &mpsc::Sender<StatusMessage>,
 ) {
+    state.prune_retired();
     state.prune_expired_quarantines(ttl + grace);
     let (states, ready_symbols) = {
         let inner = state.inner.read().expect("discovery lock");
@@ -3447,5 +3493,64 @@ mod tests {
                 .expect("live")
                 .0
         );
+    }
+
+    #[test]
+    fn retired_tombstones_expire_and_stay_bounded() {
+        let state = DiscoveryState::new(config(), "test".to_string());
+        let now = now_ms();
+        let ttl_ms = RETIRED_TOMBSTONE_TTL_MS.as_millis() as u64;
+        {
+            let mut inner = state.inner.write().expect("discovery lock");
+            inner.retired.insert(
+                "expired".to_string(),
+                RetiredRecord {
+                    registration_id: "expired-id".to_string(),
+                    generation: 1,
+                    retired_ms: now.saturating_sub(ttl_ms + 1),
+                    reason: "test".to_string(),
+                },
+            );
+            inner.retired.insert(
+                "fresh".to_string(),
+                RetiredRecord {
+                    registration_id: "fresh-id".to_string(),
+                    generation: 1,
+                    retired_ms: now,
+                    reason: "test".to_string(),
+                },
+            );
+        }
+        let status = state.status_json();
+        assert!(status["retired"].get("expired").is_none());
+        assert!(status["retired"].get("fresh").is_some());
+        state.prune_retired();
+        assert!(
+            !state
+                .inner
+                .read()
+                .expect("discovery lock")
+                .retired
+                .contains_key("expired")
+        );
+
+        {
+            let mut inner = state.inner.write().expect("discovery lock");
+            inner.retired.clear();
+            for index in 0..(MAX_RETIRED_RECORDS + 8) {
+                inner.retired.insert(
+                    format!("retired-{index:04}"),
+                    RetiredRecord {
+                        registration_id: format!("registration-{index}"),
+                        generation: 1,
+                        retired_ms: now,
+                        reason: "test".to_string(),
+                    },
+                );
+            }
+            prune_retired(&mut inner);
+            assert_eq!(MAX_RETIRED_RECORDS, inner.retired.len());
+            assert!(inner.retired.contains_key("retired-1031"));
+        }
     }
 }

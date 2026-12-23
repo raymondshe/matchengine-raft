@@ -192,6 +192,15 @@ pub enum DeliveryContractType {
     NextQuarter,
 }
 
+impl DeliveryContractType {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::CurrentQuarter => "currentQuarter",
+            Self::NextQuarter => "nextQuarter",
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ContractSpec {
@@ -1375,6 +1384,26 @@ pub enum DeliveryCommand {
         client_order_id: String,
         engine_order: Order,
     },
+    /// Update mutable display metadata on an existing contract without
+    /// touching its runtime lifecycle status or immutable terms. Used by the
+    /// runtime bootstrap sync for quarterly alias rollover.
+    UpdateContractSpec {
+        contract: ContractId,
+        contract_type: DeliveryContractType,
+        display_alias: String,
+    },
+    /// Administrative close for chain rotation: atomically expire every
+    /// working order and pending conditional, release all holds, settle every
+    /// open position at the supplied price (or the fresh replicated mark when
+    /// zero), release isolated margin and tombstone the contract `Delisted`.
+    /// Idempotent once terminal. Appended last so existing postcard variant
+    /// indices stay stable.
+    AdminCloseContract {
+        contract: ContractId,
+        settlement_price: Fixed,
+        now_ms: u64,
+        reason: String,
+    },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -1410,6 +1439,7 @@ pub enum DeliveryErrorCode {
     NoLiquidationNeeded,
     UnknownInsurancePool,
     MarkDeviation,
+    InvalidSettlementPrice,
 }
 
 impl DeliveryErrorCode {
@@ -1446,6 +1476,7 @@ impl DeliveryErrorCode {
             Self::NoLiquidationNeeded => "no_liquidation_needed",
             Self::UnknownInsurancePool => "unknown_insurance_pool",
             Self::MarkDeviation => "mark_deviation",
+            Self::InvalidSettlementPrice => "invalid_settlement_price",
         }
     }
 }
@@ -1544,6 +1575,19 @@ pub enum DeliveryOutcome {
         pool: u32,
         balance: Fixed,
     },
+    ContractUpdated {
+        contract: ContractId,
+    },
+    AdminClosed {
+        contract: ContractId,
+        orders_expired: u32,
+        conditionals_cancelled: u32,
+        positions_settled: u32,
+        settlement_price: Fixed,
+        settlement_ts: u64,
+        status: DeliveryContractStatus,
+        already_closed: bool,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1578,6 +1622,8 @@ impl DeliveryResponse {
                 | DeliveryOutcome::Settlement { .. }
                 | DeliveryOutcome::Liquidation { .. }
                 | DeliveryOutcome::InsuranceFunded { .. }
+                | DeliveryOutcome::ContractUpdated { .. }
+                | DeliveryOutcome::AdminClosed { .. }
                 | DeliveryOutcome::OutboxClaimed
                 | DeliveryOutcome::Conditional { .. }
                 | DeliveryOutcome::Triggered { .. }
@@ -1975,6 +2021,18 @@ impl std::fmt::Display for DeliveryCommand {
             }
             Self::SetBridgeBacking { asset, .. } => {
                 write!(f, "set_bridge_backing(asset={asset})")
+            }
+            Self::UpdateContractSpec {
+                contract,
+                contract_type,
+                ..
+            } => write!(
+                f,
+                "update_contract_spec({contract},{})",
+                contract_type.as_str()
+            ),
+            Self::AdminCloseContract { contract, .. } => {
+                write!(f, "admin_close_contract({contract})")
             }
             Self::Batch { commands } => write!(f, "batch({})", commands.len()),
         }

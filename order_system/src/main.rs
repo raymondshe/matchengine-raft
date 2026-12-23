@@ -102,6 +102,13 @@ struct Opt {
     #[arg(long, env = "ORDER_OPTIONS_TARGETS")]
     options_targets: Option<PathBuf>,
 
+    /// Dynamic delivery target file rendered by the control plane. Merged
+    /// with `--targets` and `--options-targets` by target id and reloaded on
+    /// a content hash, so listing/retiring delivery contracts does not roll
+    /// the BFF.
+    #[arg(long, env = "ORDER_DELIVERY_TARGETS")]
+    delivery_targets: Option<PathBuf>,
+
     /// Dynamic target-file poll interval.
     #[arg(long, default_value_t = 5_000)]
     targets_reload_ms: u64,
@@ -262,6 +269,51 @@ struct Opt {
     /// the dispatcher's engine write is execution.
     #[arg(long, env = "ORDER_WAIT_MS", default_value_t = DEFAULT_ORDER_WAIT_MS)]
     order_wait_ms: u64,
+}
+
+fn read_targets_file(path: &std::path::Path, flag: &str) -> anyhow::Result<(u64, TargetsFile)> {
+    let bytes = fs::read(path)
+        .map_err(|error| anyhow::anyhow!("read {flag} {}: {error}", path.display()))?;
+    let hash = u64::from_le_bytes(
+        blake3::hash(&bytes).as_bytes()[..8]
+            .try_into()
+            .expect("8-byte hash"),
+    );
+    let file = serde_json::from_slice::<TargetsFile>(&bytes)
+        .map_err(|error| anyhow::anyhow!("parse {flag} {}: {error}", path.display()))?;
+    Ok((hash, file))
+}
+
+fn read_targets_candidate(
+    path: &std::path::Path,
+) -> std::io::Result<(u64, Result<TargetsFile, String>)> {
+    let bytes = fs::read(path)?;
+    let hash = u64::from_le_bytes(
+        blake3::hash(&bytes).as_bytes()[..8]
+            .try_into()
+            .expect("8-byte hash"),
+    );
+    Ok((
+        hash,
+        serde_json::from_slice::<TargetsFile>(&bytes).map_err(|error| error.to_string()),
+    ))
+}
+
+fn merge_dynamic_targets(
+    targets: &mut Vec<TargetSpec>,
+    dynamic: &[TargetSpec],
+    flag: &str,
+) -> anyhow::Result<()> {
+    for target in dynamic {
+        if targets.iter().any(|existing| existing.id == target.id) {
+            anyhow::bail!(
+                "duplicate target id {} across --targets and {flag}",
+                target.id
+            );
+        }
+        targets.push(target.clone());
+    }
+    Ok(())
 }
 
 #[tokio::main(flavor = "multi_thread")]
@@ -466,25 +518,20 @@ async fn main() -> anyhow::Result<()> {
         targets
     };
     let static_targets = targets.clone();
-    if let Some(path) = &opt.options_targets {
-        let raw = fs::read_to_string(path).map_err(|error| {
-            anyhow::anyhow!("read --options-targets {}: {error}", path.display())
-        })?;
-        let dynamic = serde_json::from_str::<TargetsFile>(&raw)
-            .map_err(|error| {
-                anyhow::anyhow!("parse --options-targets {}: {error}", path.display())
-            })?
-            .targets;
-        for target in dynamic {
-            if targets.iter().any(|existing| existing.id == target.id) {
-                anyhow::bail!(
-                    "duplicate target id {} across --targets and --options-targets",
-                    target.id
-                );
-            }
-            targets.push(target);
-        }
-    }
+    let options_file = if let Some(path) = &opt.options_targets {
+        let (hash, file) = read_targets_file(path, "--options-targets")?;
+        merge_dynamic_targets(&mut targets, &file.targets, "--options-targets")?;
+        Some((hash, file))
+    } else {
+        None
+    };
+    let delivery_file = if let Some(path) = &opt.delivery_targets {
+        let (hash, file) = read_targets_file(path, "--delivery-targets")?;
+        merge_dynamic_targets(&mut targets, &file.targets, "--delivery-targets")?;
+        Some((hash, file))
+    } else {
+        None
+    };
     if targets.is_empty() {
         anyhow::bail!("at least one --targets entry is required");
     }
@@ -651,72 +698,145 @@ async fn main() -> anyhow::Result<()> {
             server.local_addr()
         );
     }
-    let reloader_task = if let Some(path) = opt.options_targets.clone() {
+    let reloader_task = if opt.options_targets.is_some() || opt.delivery_targets.is_some() {
         let app = app.clone();
         let static_targets = static_targets.clone();
         let reload_ms = opt.targets_reload_ms.clamp(500, 60_000);
+        let options_path = opt.options_targets.clone();
+        let delivery_path = opt.delivery_targets.clone();
+        let mut options_hash = options_file.as_ref().map(|(hash, _)| *hash);
+        let mut options_rev = options_file
+            .as_ref()
+            .map(|(_, file)| file.catalog_revision)
+            .unwrap_or(0);
+        let mut options_current = options_file
+            .as_ref()
+            .map(|(_, file)| file.targets.clone())
+            .unwrap_or_default();
+        let mut delivery_hash = delivery_file.as_ref().map(|(hash, _)| *hash);
+        let mut delivery_rev = delivery_file
+            .as_ref()
+            .map(|(_, file)| file.catalog_revision)
+            .unwrap_or(0);
+        let mut delivery_current = delivery_file
+            .as_ref()
+            .map(|(_, file)| file.targets.clone())
+            .unwrap_or_default();
         Some(tokio::spawn(async move {
-            let mut observed: Option<u64> = None;
             let mut ticker = tokio::time::interval(Duration::from_millis(reload_ms));
             ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
             loop {
                 ticker.tick().await;
-                let bytes = match fs::read(&path) {
-                    Ok(bytes) => bytes,
-                    Err(error) => {
-                        eprintln!(
-                            "order system: cannot read targets {}: {error}",
-                            path.display()
-                        );
-                        continue;
+                let mut options_candidate: Option<(u64, Vec<TargetSpec>, u64)> = None;
+                if let Some(path) = &options_path {
+                    match read_targets_candidate(path) {
+                        Ok((hash, Ok(file))) if options_hash != Some(hash) => {
+                            options_candidate = Some((hash, file.targets, file.catalog_revision));
+                        }
+                        Ok((_hash, Ok(_))) => {}
+                        Ok((hash, Err(error))) => {
+                            options_hash = Some(hash);
+                            eprintln!(
+                                "order system: options target file {} rejected: {error}",
+                                path.display()
+                            );
+                        }
+                        Err(error) => {
+                            eprintln!(
+                                "order system: cannot read options targets {}: {error}",
+                                path.display()
+                            );
+                        }
                     }
-                };
-                let hash = u64::from_le_bytes(
-                    blake3::hash(&bytes).as_bytes()[..8]
-                        .try_into()
-                        .expect("8-byte hash"),
-                );
-                if observed == Some(hash) {
+                }
+                let mut delivery_candidate: Option<(u64, Vec<TargetSpec>, u64)> = None;
+                if let Some(path) = &delivery_path {
+                    match read_targets_candidate(path) {
+                        Ok((hash, Ok(file))) if delivery_hash != Some(hash) => {
+                            delivery_candidate = Some((hash, file.targets, file.catalog_revision));
+                        }
+                        Ok((_hash, Ok(_))) => {}
+                        Ok((hash, Err(error))) => {
+                            delivery_hash = Some(hash);
+                            eprintln!(
+                                "order system: delivery target file {} rejected: {error}",
+                                path.display()
+                            );
+                        }
+                        Err(error) => {
+                            eprintln!(
+                                "order system: cannot read delivery targets {}: {error}",
+                                path.display()
+                            );
+                        }
+                    }
+                }
+                if options_candidate.is_none() && delivery_candidate.is_none() {
                     continue;
                 }
-                match serde_json::from_slice::<TargetsFile>(&bytes) {
-                    Ok(file) => {
-                        let revision = file.catalog_revision;
-                        let mut merged = static_targets.clone();
-                        let mut duplicate = None;
-                        for target in file.targets {
-                            if merged.iter().any(|existing| existing.id == target.id) {
-                                duplicate = Some(target.id);
-                                break;
-                            }
-                            merged.push(target);
+                let next_options = options_candidate
+                    .as_ref()
+                    .map(|(_, targets, _)| targets.clone())
+                    .unwrap_or_else(|| options_current.clone());
+                let next_options_rev = options_candidate
+                    .as_ref()
+                    .map(|(_, _, rev)| *rev)
+                    .unwrap_or(options_rev);
+                let next_delivery = delivery_candidate
+                    .as_ref()
+                    .map(|(_, targets, _)| targets.clone())
+                    .unwrap_or_else(|| delivery_current.clone());
+                let next_delivery_rev = delivery_candidate
+                    .as_ref()
+                    .map(|(_, _, rev)| *rev)
+                    .unwrap_or(delivery_rev);
+                let mut merged = static_targets.clone();
+                let mut duplicate = None;
+                for target in next_options.iter().chain(next_delivery.iter()) {
+                    if merged.iter().any(|existing| existing.id == target.id) {
+                        duplicate = Some(target.id.clone());
+                        break;
+                    }
+                    merged.push(target.clone());
+                }
+                if let Some(id) = duplicate {
+                    eprintln!(
+                        "order system: dynamic target {id} duplicates another target; keeping the old targets"
+                    );
+                    if let Some((hash, _, _)) = options_candidate {
+                        options_hash = Some(hash);
+                    }
+                    if let Some((hash, _, _)) = delivery_candidate {
+                        delivery_hash = Some(hash);
+                    }
+                    continue;
+                }
+                let revision = next_options_rev.max(next_delivery_rev);
+                match app.reload_targets_at(merged, revision) {
+                    Ok(()) => {
+                        if let Some((hash, targets, rev)) = options_candidate {
+                            options_hash = Some(hash);
+                            options_current = targets;
+                            options_rev = rev;
                         }
-                        if let Some(id) = duplicate {
-                            eprintln!(
-                                "order system: dynamic target {id} duplicates the static set; keeping the old targets"
-                            );
-                            continue;
+                        if let Some((hash, targets, rev)) = delivery_candidate {
+                            delivery_hash = Some(hash);
+                            delivery_current = targets;
+                            delivery_rev = rev;
                         }
-                        match app.reload_targets_at(merged, file.catalog_revision) {
-                            Ok(()) => {
-                                observed = Some(hash);
-                                println!(
-                                    "order system: reloaded {} targets (catalog revision {revision})",
-                                    app.backends().targets.len()
-                                );
-                            }
-                            Err(error) => {
-                                observed = Some(hash);
-                                eprintln!("order system: target reload rejected: {error}");
-                            }
-                        }
+                        println!(
+                            "order system: reloaded {} targets (catalog revision {revision})",
+                            app.backends().targets.len()
+                        );
                     }
                     Err(error) => {
-                        observed = Some(hash);
-                        eprintln!(
-                            "order system: target file {} rejected: {error}",
-                            path.display()
-                        );
+                        if let Some((hash, _, _)) = options_candidate {
+                            options_hash = Some(hash);
+                        }
+                        if let Some((hash, _, _)) = delivery_candidate {
+                            delivery_hash = Some(hash);
+                        }
+                        eprintln!("order system: target reload rejected: {error}");
                     }
                 }
             }

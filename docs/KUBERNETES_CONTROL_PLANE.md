@@ -799,7 +799,13 @@ same-shard ingress/egress pair, the console shows every peer as unreachable even
 healthy; this was observed on the OrbStack L0 tier. The migration rules allow engine pods in the
 same cell to reach each other on any port, because a target shard uses a different HTTP/gRPC port
 range; they remain inside the cell's engine trust boundary. External HTTP is still limited to the
-gateway, observability and control-plane namespaces.
+gateway, observability and control-plane namespaces. The Raft/gRPC range also admits the order BFF
+and the ledger worker families (`match-ledger`, `match-perp-ledger`, `match-options-ledger` and
+`match-delivery-ledger`) so spot, perp, options and delivery dispatchers/ingestors can reach engine
+instances placed on any shard; delivery contracts are not limited to the static `quick-delivery`
+shard, so their gRPC access cannot rely on a quickstart-only supplemental policy. The
+control-plane namespace also reaches supervisor `/processes` on TCP `9090` on packed shards so the
+operator can verify drained engine children before deleting retired generated CRs.
 
 Do not add an ingress rule for the Raft port from the gateway or the public internet. The
 headless Service is for peers, the operator and monitoring. The gateway uses each symbol's leader
@@ -1055,7 +1061,10 @@ The operator writes the `OptionExpiry`/`OptionSeries` listing phase
 it in `OptionLedgerService.status.listings`. The manager exposes
 `GET/POST /api/v1/option-ledger-services`, detail/edit/delete/scale/upgrade/
 rollback/manifests, a read-only `GET /api/v1/option-ledger-services/{name}/plan`
-daily-chain preview (`nowMs`/`anchor`/`underlying` overrides) and
+daily/weekly-chain preview (`nowMs`/`anchor`/`underlying` overrides), an
+administrative `POST /api/v1/option-ledger-services/{name}/chains/{date}/close`
+(typed `confirm`; removes bindings, disables deployments/routes and records
+`spec.listing.retiredDates`) and
 `GET /api/v1/images?optionLedgerService={name}`; the **options** GUI view lists
 contracts, workers and phase. The plan endpoint reads the additive `spec.listing`
 block, resolves dates/strikes/ids and reports conflicts without writing. The
@@ -1099,16 +1108,22 @@ contract's `TradingSymbol` base), a spot `LedgerService` escrow (plus optional `
 and `contracts` (target/contract ids, optional `engineId`, `currentQuarter`/`nextQuarter`
 type, display alias, multiplier/tick/step/bounds, maker/taker/settlement/liquidation fees,
 margin tiers, insurance pool, expiry/last-trade/settlement/cutoff/window flags, status,
-`maxMarkAgeMs`/`maxMarkDeviationBps`, and `mark { live, mockIndex }`), plus an optional
-`listing` policy (quarter months, last-Friday UTC expiry time, rollover delay, placement shard
-and contract template). Static contracts remain supported; when `listing.enabled` is true and
-`dryRun` false, the operator plans current + next quarter with deterministic contract/symbol ids
-and dated slugs (`btcusd-261225`), materializes their `TradingSymbol`/`SymbolDeployment`/
-`SymbolRoute` CRs in the packed supervisor shard, patches `spec.contracts` for alias rollover
-(`BTCUSD_QUARTER` current / `BTCUSD_NEXT_QUARTER` next), and deletes retired generated symbols,
-deployments and routes. Existing delivery-ledger contract rows are append-only (`ConfigureContract`
-skips existing ids), so a live ledger keeps its first-bootstrap `displayAlias`/`contractType` while
-the CR, `LiveContract`, registrations and BFF targets update immediately. The operator renders:
+`maxMarkAgeMs`/`maxMarkDeviationBps`, `mark { live, mockIndex }`, and the administrative
+`adminClose`/`adminClosePrice` staging fields), plus `spec.retiredContracts` history and an
+optional `listing` policy (quarter months, last-Friday UTC expiry time, rollover delay,
+placement shard and contract template). Static contracts remain supported; when `listing.enabled`
+is true and `dryRun` false, the operator plans current + next quarter with deterministic
+contract/symbol ids and dated slugs (`btcusd-261225`), materializes their `TradingSymbol`/
+`SymbolDeployment`/`SymbolRoute` CRs in the packed supervisor shard, patches `spec.contracts` for
+alias rollover (`BTCUSD_QUARTER` current / `BTCUSD_NEXT_QUARTER` next), and deletes retired
+generated symbols, deployments and routes. Generated contracts stay bound until the ledger
+reports `Delisted`; admin closes follow the same staged retirement path with `retiredContracts`
+history. Existing delivery-ledger contract rows are append-only (`ConfigureContract` skips
+existing ids), so a live ledger keeps its first-bootstrap `displayAlias`/`contractType` while
+the CR, `LiveContract`, registrations and BFF targets update immediately. Delivery data also
+reloads without a pod roll: `delivery-ledger` hot-syncs the mounted `contracts.json`, `delivery-mark`
+reloads its contract list by content hash, and `delivery-expiry` picks up `adminClose` directives
+from its worker config. The operator renders:
 
 - a delivery-ledger StatefulSet (API/Raft/status ports, one PVC per voter, OnDelete rolling) with
   `<name>-headless`, `<name>`, pod-0-pinned `<name>-console` (plus an Ingress when `consoleHost`
@@ -1119,7 +1134,9 @@ the CR, `LiveContract`, registrations and BFF targets update immediately. The op
 - one worker-supervisor ConfigMap `<name>-workers` and Deployment `<name>-workers` per cell
   hosting the six children (`delivery-dispatcher`, `delivery-ingestor`, `delivery-bridge`,
   `delivery-mark`, `delivery-expiry`, `delivery-liquidator`; no funding worker), with engine
-  targets resolved from packed supervisor slots or dedicated leader Services;
+  targets resolved from packed supervisor slots or dedicated leader Services; the ingestor starts
+  each new target at the oldest retained engine event (`--start-at-oldest`, default true) so early
+  fills on a newly added/rotated contract are not skipped;
 - status (`phase`, conditions, replicas/readyReplicas, contracts, message, previousImage) and
   one-at-a-time voter rollout; `paused: true` scales voters and workers to zero.
 
@@ -1129,6 +1146,8 @@ and expiry/settlement ordering; with the planner enabled it allows an empty stat
 list and validates the listing calendar, deterministic id/epoch bounds and supervisor shard
 placement. The manager exposes `GET/POST /api/v1/delivery-ledger-services`,
 `GET/PUT/DELETE /api/v1/delivery-ledger-services/{name}` (typed confirmation on delete),
+`POST /api/v1/delivery-ledger-services/{name}/contracts/{contract}/close` (typed `confirm`, optional
+`settlementPrice`/`reason`; stages `adminClose`/`adminClosePrice` and records `retiredContracts`),
 `/manifests`, `/pause`, `/resume`, `/upgrade`, `/rollback`, `/console/*` and
 `GET /api/v1/images?deliveryLedgerService={name}`; the catalog API counts and snapshots delivery
 cells. The **delivery** GUI view lists cells, voters, contracts (alias, dated symbol, expiry,
@@ -2030,6 +2049,8 @@ GET    /api/v1/audit/export?format=csv|jsonl|json  same filters; CSV default
 POST   /api/v1/ledger-services/{name}/rollback
 POST   /api/v1/perp-ledger-services/{name}/rollback
 POST   /api/v1/option-ledger-services/{name}/pause|resume
+POST   /api/v1/option-ledger-services/{name}/chains/{date}/close  {"confirm":"<date>"}
+POST   /api/v1/delivery-ledger-services/{name}/contracts/{contract}/close  {"confirm":"<contract>","settlementPrice":"<optional>"}
 DELETE /api/v1/option-ledger-services/{name}?confirm={name}&acknowledgeBackup=true
 POST   /api/v1/trading-terminals/{name}/rollback
 GET    /api/v1/stream                      SSE: shard/symbol status, operations, alerts
@@ -2041,6 +2062,15 @@ List endpoints use server-side pagination and label filters. Mutation endpoints 
 `metadata.resourceVersion` for optimistic concurrency. The HTTP API still has no restore
 operation; restore is the `k8s-control-plane restore` CLI (§7.5), which verifies checksums and
 defaults to a read-only plan unless `--apply-crds` or `--restore-volumes` is passed.
+The options chain close endpoint is idempotent and requires matching confirmation; the operator
+treats `spec.listing.retiredDates` dates as administratively closed and drains/deletes generated
+resources (including worker configs/children, BFF/dispatcher targets, feed registrations, engine
+children and the per-date shard) without waiting for expiry or ledger delist; ledger history is
+retained. The delivery contract close endpoint is likewise idempotent: after the ledger reports
+`Delisted` the operator removes the binding (retaining `spec.retiredContracts`), drains workers,
+targets, registrations and engine children through a 60 s grace window, deletes the generated
+`TradingSymbol`/`SymbolDeployment`/`SymbolRoute` CRs and keeps ledger settlement/history and the
+tombstoned `LiveContract`. CRD spec updates preserve existing Kubernetes labels/annotations.
 
 The reference demo implements the local workflow subset: `POST /api/v1/shards`,
 `POST /api/v1/shards/{shard}/drop`, `POST /api/v1/symbols`,
@@ -2290,7 +2320,17 @@ credentials/NKey remain the production identity follow-up (#1a). `kubectl apply`
 old single-node Deployment, so delete `deployment/nats` once when upgrading an existing lab.
 HPA/canary policy and ServiceMonitor remain follow-ups; the
 transport choice, multicast constraints and scale-out profiles are designed in
-[`AERON_K8S_MESSAGE_BUS.md`](./AERON_K8S_MESSAGE_BUS.md).
+[`AERON_K8S_MESSAGE_BUS.md`](./AERON_K8S_MESSAGE_BUS.md). Market-data HPA sizing splits the
+roles: a read-only history reader (`spec.history.readOnly: true`) is stateless and renders the
+configured `spec.autoscaling.minReplicas`/`maxReplicas` (quickstart runs `2/2`); a writable
+history writer (`readOnly: false`) is pinned to one `Recreate` replica with an HPA capped at one
+and a `ReadWriteOnce` spool PVC. The quickstart therefore keeps the client-facing
+`quickstart-marketdata` reader at 2/2 and runs a separate single `quickstart-marketdata-history`
+writer with `leasePrefix: historical-bars`; both discover the same registrations and the reader
+serves `/klines` from TDengine for static and discovered symbols. The writer adopts the original
+spool PVC through `history.spoolClaimName: quickstart-marketdata-history-spool`, and a standby
+replica with the Lease held elsewhere neither flushes bars nor writes gap/state rows until it
+owns each symbol.
 
 At fleet scale:
 

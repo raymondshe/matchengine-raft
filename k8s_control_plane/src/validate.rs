@@ -672,6 +672,25 @@ fn validate_market_data_services(catalog: &Catalog, report: &mut Report) {
                     "leaseApiPorts must be a non-empty list of TCP ports",
                 );
             }
+            if let Some(claim) = &history.spool_claim_name {
+                let claim = claim.trim();
+                if history.read_only {
+                    report.error(
+                        "market_data_history_spool_claim",
+                        object,
+                        "history.spoolClaimName is only valid for a writable history writer",
+                    );
+                } else if claim.is_empty()
+                    || claim.len() > 63
+                    || crate::model::dns_label(claim) != claim
+                {
+                    report.error(
+                        "market_data_history_spool_claim",
+                        object,
+                        "history.spoolClaimName must be a lowercase DNS label of at most 63 characters",
+                    );
+                }
+            }
         }
         let service_channel = service.spec.transport.channel.as_deref().unwrap_or("");
         for group in &service.spec.effective_feed_groups() {
@@ -2025,6 +2044,17 @@ fn validate_delivery_ledger_services(catalog: &Catalog, report: &mut Report) {
                     ),
                 );
             }
+            let close_price = contract.admin_close_price.trim();
+            if !close_price.is_empty() && !positive_decimal(close_price) {
+                report.error(
+                    "delivery_ledger_service_contract",
+                    object,
+                    format!(
+                        "contract {} adminClosePrice must be a positive decimal",
+                        contract.contract
+                    ),
+                );
+            }
         }
     }
 }
@@ -3234,6 +3264,7 @@ mod tests {
                 nats_url: String::new(),
                 options_listen_key_bucket: String::new(),
                 options_discovery: Vec::new(),
+                delivery_discovery: Vec::new(),
                 cell: "eu-1".to_string(),
                 image: "matchengine-order-system:test".to_string(),
                 replicas: 1,
@@ -3306,6 +3337,7 @@ mod tests {
                 nats_url: String::new(),
                 options_listen_key_bucket: String::new(),
                 options_discovery: Vec::new(),
+                delivery_discovery: Vec::new(),
                 cell: "eu-1".to_string(),
                 image: "matchengine-order-system:arm64-v2".to_string(),
                 replicas: 1,
@@ -3446,6 +3478,7 @@ mod tests {
                 nats_url: String::new(),
                 options_listen_key_bucket: String::new(),
                 options_discovery: Vec::new(),
+                delivery_discovery: Vec::new(),
                 cell: "eu-1".to_string(),
                 image: "matchengine-order-system:arm64-v2".to_string(),
                 replicas: 1,

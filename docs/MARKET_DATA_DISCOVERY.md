@@ -478,6 +478,15 @@ Retired contracts stay in the read model for the documented retention period (at
 options expiry/settlement audit window). Live `@depth`/`@trade` subscriptions for a retired symbol
 are rejected with a clear `retired symbol` error; historical `@kline`/`/klines` remain available.
 
+Retirement releases the resident per-symbol runtime rather than keeping one task per historical
+chain: the disarmed feed task removes its `TaskHealth` entry, its global-stop forwarder task is
+aborted, the writer drops its pending/spool-writer/fence/retry-blocked/merge-lock/status entries
+and the tap-loss attribution, and the options lifecycle/mark caches prune last-value replay groups
+for expired dates. Discovery keeps only bounded identity tombstones (`10 min`, at most `1024`)
+so stale documents cannot rebind a retired registration; `/discovery/status` hides expired
+tombstones. Durable TDengine bars and the lightweight history query catalogue remain queryable;
+no feed, task, spool file or per-contract replay buffer is retained for a closed chain.
+
 ### 6.5 Concurrency and shutdown
 
 - One reconcile task owns add/remove/stale transitions; it awaits each runtime's start/stop before
@@ -499,8 +508,10 @@ control channel that owns add/remove.
   `HistorySymbolStatus`. The feed's `SharedState` is handed to the writer so subscribe-time replays
   see the same shadow state. A symbol that already has durable rows starts from its durable cursor
   and records an open `bar_gaps` notice for the discovery window; a brand-new contract starts empty.
-- `RemoveSymbol` flushes pending rows, checkpoints `bar_state`, then drops the live builder and
-  releases the per-symbol Lease. Durable bars stay queryable. This path is implemented.
+- `RemoveSymbol` flushes pending rows, checkpoints `bar_state`, then drops the live builder,
+  persisted cursors, fence/retry/blocked-window maps, merge lock, spool writer handle and history
+  status/tap-loss entries, and releases the per-symbol Lease. Durable bars and the symbol's
+  catalogue spec stay queryable. This path is implemented.
 - Writer election uses the existing per-symbol Lease (`<prefix>-<symbol>`). The global terminal
   service may be configured as a dynamic writer (`--history-dynamic-writer`) when no per-symbol
   fast service exists; otherwise the fast service keeps ownership. Exactly one writer wins.

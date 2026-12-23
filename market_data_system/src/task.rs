@@ -116,6 +116,13 @@ impl TaskHealth {
         self.shutting_down.store(true, Ordering::Release);
     }
 
+    /// Removes a controlled exit from the live task view. Failed tasks keep
+    /// their error entry for `/ready`; a per-symbol retirement or drain must
+    /// not leave a phantom running task behind as rotations accumulate.
+    pub fn unregister(&self, name: &str) {
+        self.tasks.lock().expect("task health lock").remove(name);
+    }
+
     /// True when every registered task is running.
     pub fn healthy(&self) -> bool {
         self.tasks
@@ -168,7 +175,9 @@ impl TaskGuard {
 
 impl Drop for TaskGuard {
     fn drop(&mut self) {
-        if self.armed && !self.health.shutting_down.load(Ordering::Acquire) {
+        if !self.armed {
+            self.health.unregister(&self.name);
+        } else if !self.health.shutting_down.load(Ordering::Acquire) {
             self.health.fail(&self.name, "task ended unexpectedly");
         }
     }
@@ -209,6 +218,7 @@ mod tests {
         guard.disarm();
         drop(guard);
         assert!(health.healthy());
+        assert!(!health.snapshot().contains_key("discovered-feed"));
     }
 
     #[test]

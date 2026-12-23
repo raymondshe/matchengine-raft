@@ -439,6 +439,11 @@ enum LeaseCommand {
         symbol: String,
         reply: oneshot::Sender<()>,
     },
+    /// Query whether this process currently owns one symbol's Lease.
+    Owns {
+        symbol: String,
+        reply: oneshot::Sender<bool>,
+    },
 }
 
 /// A cloneable control handle for symbols discovered after startup.
@@ -480,6 +485,24 @@ impl LeaseHandle {
         {
             let _ = result.await;
         }
+    }
+
+    /// Whether this process currently holds one symbol's Lease. Unknown
+    /// symbols and a stopped manager report `false`.
+    pub async fn owns(&self, symbol: &str) -> bool {
+        let (reply, result) = oneshot::channel();
+        if self
+            .commands
+            .send(LeaseCommand::Owns {
+                symbol: symbol.to_string(),
+                reply,
+            })
+            .await
+            .is_err()
+        {
+            return false;
+        }
+        result.await.unwrap_or(false)
     }
 }
 
@@ -566,6 +589,13 @@ impl LeaseManager {
                                     }
                                 }
                                 let _ = reply.send(());
+                            }
+                            Some(LeaseCommand::Owns { symbol, reply }) => {
+                                let owned = clients
+                                    .iter()
+                                    .find(|(name, _, _)| name == &symbol)
+                                    .is_some_and(|(_, _, flag)| flag.load(Ordering::Acquire));
+                                let _ = reply.send(owned);
                             }
                             None => break,
                         }
@@ -1049,12 +1079,15 @@ mod tests {
         let control = manager.handle();
         let flag = control.add_symbol("dynusd").await.unwrap();
         assert!(flag.load(Ordering::Acquire));
+        assert!(control.owns("dynusd").await);
+        assert!(!control.owns("unknown").await);
         assert_eq!(
             current(&store, "historical-bars-dynusd")["spec"]["holderIdentity"],
             "pod-a"
         );
 
         control.release_symbol("dynusd").await;
+        assert!(!control.owns("dynusd").await);
         assert!(current(&store, "historical-bars-dynusd")["spec"]["holderIdentity"].is_null());
         stop_tx.send(true).unwrap();
         manager.shutdown().await;

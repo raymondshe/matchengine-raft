@@ -1413,6 +1413,25 @@ impl OptionLedgerClient {
         .await
     }
 
+    /// Administrative chain close: cancel all working orders, settle open
+    /// positions at `settlement_price` (zero uses the fresh replicated
+    /// underlying checkpoint), release holds/margin and delist the contract.
+    pub async fn admin_close_contract(
+        &self,
+        contract: ContractId,
+        settlement_price: Fixed,
+        now_ms: u64,
+        reason: &str,
+    ) -> Result<OptionResponse, ClientError> {
+        self.submit(&OptionCommand::AdminCloseContract {
+            contract,
+            settlement_price,
+            now_ms,
+            reason: reason.to_string(),
+        })
+        .await
+    }
+
     pub async fn fund_insurance(
         &self,
         transfer_id: crate::types::TransferId,

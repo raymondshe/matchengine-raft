@@ -306,30 +306,26 @@ export interface DeliveryEstimate {
   buffer: string;
 }
 
-export type Economics =
-  | {
-      freeze: Freeze;
-      maker: SettlementLeg | null;
-      taker: SettlementLeg | null;
-      perpetual?: never;
-      delivery?: DeliveryEstimate | null;
-      fee_funding?: string;
-    }
-  | {
-      freeze: Freeze;
-      maker?: never;
-      taker?: never;
-      perpetual: {
-        leverage: number;
-        position: string;
-        notional: string;
-        initial_margin: string;
-        fee: Money;
-        buffer: string;
-      };
-      delivery?: DeliveryEstimate | null;
-      fee_funding?: string;
-    };
+export interface PerpetualEstimate {
+  leverage: number;
+  position: string;
+  notional: string;
+  initial_margin: string;
+  fee: Money;
+  buffer: string;
+}
+
+export interface Economics {
+  /** Product discriminator mirrored from `order_system/src/freeze.rs`. */
+  product?: "spot" | "perpetual" | "options" | "delivery" | string;
+  freeze: Freeze;
+  /** Present for spot estimates; derivatives use `perpetual`/`delivery`. */
+  maker?: SettlementLeg | null;
+  taker?: SettlementLeg | null;
+  perpetual?: PerpetualEstimate | null;
+  delivery?: DeliveryEstimate | null;
+  fee_funding?: string;
+}
 
 export interface Money {
   amount: string;
@@ -365,6 +361,10 @@ export interface DeskOrderEntry {
     display_volume: string;
     hidden_volume: string;
     stop_price: string;
+    /** Preserved from the `/state` snapshot for client-side spot estimates. */
+    volume_unit?: string;
+    maker_fee_rate?: string;
+    taker_fee_rate?: string;
   };
   economics: Economics | null;
 }
@@ -436,6 +436,8 @@ export interface DeskEventsState {
 
 export interface DeskState {
   backends?: DeskBackends;
+  /** Target product (`spot`, `perpetual`, `delivery`, `options`). */
+  product?: string;
   node: DeskNode;
   symbol: DeskSymbol;
   book: DeskBook;

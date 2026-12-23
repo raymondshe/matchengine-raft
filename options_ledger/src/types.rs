@@ -1343,6 +1343,18 @@ pub enum OptionCommand {
         order_id: OrderId,
         engine_sequence: u64,
     },
+    /// Administratively close one option contract for chain rotation:
+    /// force-expire every working order, release its hold, settle every open
+    /// position at the supplied price (or the fresh replicated underlying
+    /// price when zero), release short margin, and tombstone the contract as
+    /// `Delisted`. Idempotent once terminal. Appended last so existing
+    /// postcard variant indices stay stable.
+    AdminCloseContract {
+        contract: ContractId,
+        settlement_price: Fixed,
+        now_ms: u64,
+        reason: String,
+    },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -1567,6 +1579,15 @@ pub enum OptionOutcome {
     },
     Batch {
         applied: u32,
+    },
+    AdminClosed {
+        contract: ContractId,
+        orders_expired: u32,
+        positions_settled: u32,
+        settlement_price: Fixed,
+        settlement_ts: u64,
+        status: ContractStatus,
+        already_closed: bool,
     },
 }
 
@@ -1878,6 +1899,11 @@ impl std::fmt::Display for OptionCommand {
             Self::SetBridgeBacking { asset, .. } => {
                 write!(f, "set_bridge_backing(asset={asset})")
             }
+            Self::AdminCloseContract {
+                contract,
+                settlement_price,
+                ..
+            } => write!(f, "admin_close_contract({contract},{settlement_price})"),
             Self::Batch { commands } => write!(f, "batch({})", commands.len()),
         }
     }

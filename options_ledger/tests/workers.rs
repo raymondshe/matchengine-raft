@@ -397,6 +397,8 @@ fn worker(client: &OptionLedgerClient) -> ExpiryWorker {
             quorum_bps: 50.0,
             max_source_age_ms: 5_000,
             page_limit: 128,
+            admin_close: false,
+            admin_close_price: String::new(),
         },
         vec![SettlementSource::Static(Fixed::from_units(600))],
     )
@@ -443,6 +445,8 @@ async fn expiry_worker_force_expires_orders_stuck_after_the_cancel_grace() {
             quorum_bps: 50.0,
             max_source_age_ms: 5_000,
             page_limit: 128,
+            admin_close: false,
+            admin_close_price: String::new(),
         },
         vec![SettlementSource::Static(Fixed::from_units(600))],
     )
@@ -479,6 +483,79 @@ async fn expiry_worker_force_expires_orders_stuck_after_the_cancel_grace() {
     let settled = worker.tick(NOW + 40_000).await.unwrap();
     assert!(settled.done);
     assert_eq!(settled.phase, "settled");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn expiry_worker_admin_close_expires_orders_settles_positions_and_delists() {
+    let (_dir, _raft, state_machine, api) = open().await;
+    let mut admin =
+        matchengine_options_ledger::api::pb::ledger_api_client::LedgerApiClient::connect(format!(
+            "http://{}",
+            api.addr
+        ))
+        .await
+        .unwrap();
+    seed_filled_contract(&mut admin).await;
+    assert!(matches!(
+        submit(&mut admin, place(30, 7, OrderSide::Buy, 32)).await,
+        OptionOutcome::Intent { .. }
+    ));
+    assert!(
+        submit_ok(
+            &mut admin,
+            OptionCommand::BindOptionOrder {
+                order_id: 30,
+                engine_id: 1,
+                engine_sequence: 3,
+            }
+        )
+        .await
+    );
+    let client = OptionLedgerClient::connect_lazy_uri(&api.addr.to_string()).unwrap();
+    let mut worker = ExpiryWorker::new(
+        client,
+        ExpiryConfig {
+            contract: 1,
+            admin_close: true,
+            admin_close_price: "600".to_string(),
+            ..ExpiryConfig::default()
+        },
+        Vec::new(),
+    )
+    .unwrap();
+    let stats = worker.tick(NOW + 1_000).await.unwrap();
+    assert_eq!(stats.phase, "delisted");
+    assert!(stats.done);
+    assert_eq!(stats.open_orders_expired, 1);
+    assert_eq!(stats.positions_settled, 2);
+    assert_eq!(stats.settlement_price, Some(Fixed::from_units(600)));
+    let contract: OptionContractSpec = read(&mut admin, "contract:1").await;
+    assert_eq!(
+        contract.status,
+        matchengine_options_ledger::types::ContractStatus::Delisted
+    );
+    let order: matchengine_options_ledger::types::OrderView = read(&mut admin, "order:30").await;
+    assert_eq!(
+        order.order.state,
+        matchengine_options_ledger::types::OrderState::Expired
+    );
+    let long: Option<matchengine_options_ledger::types::OptionPositionView> =
+        read(&mut admin, "position:7:1").await;
+    assert!(long.is_none());
+    let short: Option<matchengine_options_ledger::types::OptionPositionView> =
+        read(&mut admin, "position:8:1").await;
+    assert!(short.is_none());
+    let settlement: matchengine_options_ledger::types::ExpirySettlement =
+        read(&mut admin, "settlement:1").await;
+    assert_eq!(settlement.settlement_price, Fixed::from_units(600));
+    let stats = state_machine.stats().await;
+    assert_eq!(stats.positions, 0);
+    assert_eq!(stats.holds, 0);
+    assert_eq!(stats.contracts_settled, 1);
+    // A repeated tick is an idempotent terminal no-op.
+    let replay = worker.tick(NOW + 2_000).await.unwrap();
+    assert_eq!(replay.phase, "delisted");
+    assert!(replay.done);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -522,6 +599,8 @@ async fn expiry_worker_promotes_listed_at_open() {
         quorum_bps: 50.0,
         max_source_age_ms: 5_000,
         page_limit: 128,
+        admin_close: false,
+        admin_close_price: String::new(),
     };
     let mut worker = ExpiryWorker::new(
         client.clone(),
@@ -573,6 +652,8 @@ async fn expiry_set_drives_each_configured_contract() {
         quorum_bps: 50.0,
         max_source_age_ms: 5_000,
         page_limit: 128,
+        admin_close: false,
+        admin_close_price: String::new(),
     };
     let mut set = ExpiryWorkerSet::from_template(
         client,
@@ -636,6 +717,8 @@ async fn expiry_set_discovers_expired_contract_missing_from_worker_config() {
         quorum_bps: 50.0,
         max_source_age_ms: 5_000,
         page_limit: 128,
+        admin_close: false,
+        admin_close_price: String::new(),
     };
     // The rendered config only mentions contract 2; contract 1 is absent like
     // an expired chain dropped from workers.json after a rotation.
@@ -1193,6 +1276,8 @@ async fn expiry_worker_quorum_settles_from_file_sources_with_evidence() {
             quorum_bps: 50.0,
             max_source_age_ms: 5_000,
             page_limit: 128,
+            admin_close: false,
+            admin_close_price: String::new(),
         },
         source_names
             .iter()
@@ -1284,6 +1369,8 @@ async fn expiry_worker_delists_and_adopts_the_replicated_price() {
         quorum_bps: 50.0,
         max_source_age_ms: 5_000,
         page_limit: 128,
+        admin_close: false,
+        admin_close_price: String::new(),
     };
     let mut first = ExpiryWorker::new(
         client.clone(),
@@ -1364,6 +1451,8 @@ async fn expiry_worker_does_not_invent_a_price_without_a_fresh_source() {
             quorum_bps: 50.0,
             max_source_age_ms: 5_000,
             page_limit: 128,
+            admin_close: false,
+            admin_close_price: String::new(),
         },
         vec![SettlementSource::File(source.clone())],
     )

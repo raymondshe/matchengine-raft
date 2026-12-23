@@ -4397,6 +4397,105 @@ async fn discovery_file_adds_a_symbol_with_dynamic_history_and_retires_it() {
 }
 
 #[tokio::test]
+async fn discovery_read_only_serves_klines_for_discovered_symbol() {
+    let base = 1_735_689_600_000u64;
+    let mut bar = BarRow::new((base + 1_000) * 1_000);
+    bar.apply_trade(&history_trade(1, base + 1_000, "2.0", "0.5"));
+    bar.seq = 1;
+    bar.sealed = true;
+    let mock = MockHistory::start(&[]).await;
+    {
+        let mut guard = mock.state.lock().unwrap();
+        guard
+            .bars
+            .insert((SEC_MS, "dynusd".to_string(), bar.ts_us), bar.clone());
+        guard.state = Some(BarState {
+            sealed_through_us: (base + 2_000) * 1_000,
+            first_ts_us: bar.ts_us,
+            last_log: 1,
+            ..BarState::default()
+        });
+    }
+    let dir = spool_dir();
+    let mut config = Config::for_discovery_test("127.0.0.1:0");
+    config.history.enabled = true;
+    config.history.read_only = true;
+    config.history.url = mock.url.clone();
+    config.history.database = "mock_bars".to_string();
+    config.history.auto_create = true;
+    config.history.batch_rows = 1;
+    config.history.seal_lag_ms = 0;
+    config.history.spool_dir = dir.clone();
+    config.history.rest_tail_enabled = false;
+
+    let registration_dir = std::env::temp_dir().join(format!(
+        "md-discovery-readonly-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos()
+    ));
+    std::fs::create_dir_all(&registration_dir).unwrap();
+    let registration_path = registration_dir.join("registrations.json");
+    let factory = Arc::new(DiscoveryFactory::default());
+    config.discovery = DiscoveryConfig {
+        enabled: true,
+        cell: "test-cell".to_string(),
+        file: Some(registration_path.clone()),
+        source_factory: Some(factory),
+        ttl_ms: 300,
+        grace_ms: 600,
+        file_poll_ms: 50,
+        max_symbols: 8,
+        ..DiscoveryConfig::default()
+    };
+    let running = start(config, Vec::new()).await.expect("service start");
+    std::fs::write(
+        &registration_path,
+        serde_json::to_vec(&vec![discovery_registration("dynusd", 7)]).unwrap(),
+    )
+    .unwrap();
+    wait_for_live_symbol(&running.addr, "dynusd").await;
+
+    let klines = format!(
+        "/klines?symbol=dynusd&interval=1s&startTime={}&endTime={}&limit=1",
+        base + 1_000,
+        base + 2_000
+    );
+    let response = get_response(&running.addr, &klines)
+        .await
+        .expect("read-only klines response");
+    assert_eq!(200, response.status, "{:?}", response.body);
+    let rows = response.body.as_array().expect("klines array");
+    assert_eq!(1, rows.len(), "{rows:?}");
+    assert_eq!(base + 1_000, rows[0][0].as_u64().unwrap());
+
+    let status = get_response(&running.addr, "/history/status")
+        .await
+        .expect("history status");
+    assert_eq!(200, status.status);
+    assert!(
+        status.body["symbols"].get("dynusd").is_some(),
+        "read-only history status lists the discovered symbol: {}",
+        status.body
+    );
+    let discovery = get_response(&running.addr, "/discovery/status")
+        .await
+        .expect("discovery status");
+    assert_eq!(
+        Some(false),
+        discovery.body["symbols"]["dynusd"]["history_ready"].as_bool(),
+        "a read-only replica still delegates writer readiness to the writer: {}",
+        discovery.body["symbols"]["dynusd"]
+    );
+
+    running.shutdown().await;
+    std::fs::remove_dir_all(registration_dir).ok();
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[tokio::test]
 async fn discovery_multi_replica_restart_hands_over_the_history_lease() {
     let mock = MockHistory::start(&[]).await;
     let lease = mock_lease_api().await;
@@ -4488,23 +4587,66 @@ async fn discovery_multi_replica_restart_hands_over_the_history_lease() {
         "the standby replica must not steal a live lease"
     );
 
-    service_a.shutdown().await;
-    wait_lease_holder(&lease.state, "history-dynusd", "writer-b").await;
-
+    // The standby replica consumes the same feed while A owns the Lease. It
+    // must keep its builder warm without writing bars or gap rows until it
+    // actually owns the symbol.
     let source_b = factory_b.sender("dynusd");
     let mut trade = history_trade(2, base + 120_000, "3.0", "0.25");
     trade.symbol = "dynusd".to_string();
     trade.symbol_id = 7;
-    let mut message = trade_message(trade);
+    let mut message = trade_message(trade.clone());
     message.symbol_id = 7;
     source_b.send(Ok(message)).await.unwrap();
     let mut watermark = watermark_message(base + 180_000);
     watermark.symbol_id = 7;
     source_b.send(Ok(watermark)).await.unwrap();
+    tokio::time::sleep(Duration::from_millis(250)).await;
+    let standby = mock.snapshot();
+    assert!(
+        !standby
+            .bars
+            .contains_key(&(SEC_MS, "dynusd".to_string(), (base + 120_000) * 1_000)),
+        "standby replica wrote a historical bar without owning the Lease"
+    );
+    assert!(
+        standby.gaps.is_empty(),
+        "standby replica wrote gap rows without owning the Lease: {:?}",
+        standby.gaps
+    );
+
+    // The owner writes the same trade; after A shuts down, B takes over and
+    // writes the next bar.
+    let mut owner_trade = trade;
+    owner_trade.log_index = 2;
+    let mut message = trade_message(owner_trade);
+    message.symbol_id = 7;
+    source_a.send(Ok(message)).await.unwrap();
+    let mut watermark = watermark_message(base + 180_000);
+    watermark.symbol_id = 7;
+    source_a.send(Ok(watermark)).await.unwrap();
     mock.wait_for(|state| {
         state
             .bars
             .contains_key(&(SEC_MS, "dynusd".to_string(), (base + 120_000) * 1_000))
+    })
+    .await;
+
+    service_a.shutdown().await;
+    wait_lease_holder(&lease.state, "history-dynusd", "writer-b").await;
+
+    let mut trade = history_trade(3, base + 240_000, "4.0", "0.5");
+    trade.symbol = "dynusd".to_string();
+    trade.symbol_id = 7;
+    let mut message = trade_message(trade);
+    message.symbol_id = 7;
+    source_b.send(Ok(message)).await.unwrap();
+    let mut watermark = watermark_message(base + 300_000);
+    watermark.symbol_id = 7;
+    source_b.send(Ok(watermark)).await.unwrap();
+    mock.wait_for(|state| {
+        state
+            .bars
+            .contains_key(&(SEC_MS, "dynusd".to_string(), (base + 240_000) * 1_000))
     })
     .await;
 
