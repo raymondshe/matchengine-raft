@@ -342,8 +342,19 @@ fn read_events(path: &Path) -> Vec<serde_json::Value> {
     let Ok(text) = std::fs::read_to_string(path) else {
         return Vec::new();
     };
-    text.lines()
+    // The sink writes asynchronously; a concurrent poll may catch the last
+    // line before its terminating newline is visible. Ignore only that
+    // in-progress tail and parse every complete line strictly.
+    let complete = text.ends_with('\n');
+    let mut lines: Vec<&str> = text
+        .lines()
         .filter(|line| !line.trim().is_empty())
+        .collect();
+    if !complete {
+        lines.pop();
+    }
+    lines
+        .into_iter()
         .map(|line| serde_json::from_str(line).expect("valid JSON line"))
         .collect()
 }
