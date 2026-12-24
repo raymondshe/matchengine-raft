@@ -1,0 +1,61 @@
+[package]
+name = "exchange-server"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+axum = { version = "0.8.9", features = ["ws", "multipart"] }
+tokio = { version = "1.53.3", features = ["full"] }
+sqlx = { version = "0.8.6", default-features = false, features = ["runtime-tokio", "sqlite"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = { version = "1", features = ["raw_value"] }
+futures-util = { version = "0.3", default-features = false, features = ["std", "sink"] }
+tokio-tungstenite = { version = "0.29", default-features = false, features = ["handshake"] }
+argon2 = "0.5.3"
+rand = "0.8"
+ring = "0.17.14"
+webpki = { package = "rustls-webpki", version = "0.103.17", features = ["ring", "std"] }
+rustls-pki-types = "1"
+x509-parser = "0.18.1"
+httpdate = "1"
+sha2 = "0.10"
+hex = "0.4"
+data-encoding = "2.11.1"
+uuid = { version = "1", features = ["v4"] }
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls", "system-proxy"] }
+tower-http = { version = "0.6", features = ["fs"] }
+num-bigint = "0.4"
+chrono = { version = "0.4.45", default-features = false, features = ["std"] }
+moka = { version = "0.12.16", features = ["future"] }
+zip = { version = "9.8.1", default-features = false, features = ["deflate-flate2-zlib-rs"] }
+image = { version = "0.24.9", default-features = false, features = ["jpeg", "png"] }
+quircs = "0.10.3"
+qrcode = { version = "0.14.1", default-features = false }
+base64 = "0.22.1"
+lettre = { version = "0.11.24", default-features = false, features = ["builder", "smtp-transport", "tokio1-rustls", "ring", "webpki-roots"] }
+bitcoin = { version = "0.32", default-features = false, features = ["std"] }
+bs58 = "0.5"
+rlp = "0.6"
+tiny-keccak = { version = "2", features = ["keccak"] }
+secp256k1 = { version = "0.29", features = ["recovery"] }
+prost = "0.14"
+tonic = { version = "0.14", default-features = false, features = ["channel", "codegen", "tls-ring", "tls-webpki-roots"] }
+tonic-prost = "0.14"
+aes = "0.8"
+ctr = "0.9"
+scrypt = "0.10"
+subtle = "2.6"
+rpassword = "7"
+zeroize = "1"
+age = { version = "0.11", default-features = false }
+rusqlite = { version = "0.32.1", features = ["backup"] }
+tempfile = "3"
+chrono-tz = "0.10.4"
+
+# SQLx 0.8 and rusqlite 0.32 both request the 0.30 SQLite bindings. Keep
+# their shared connection and backup APIs while linking the fixed SQLite engine.
+[patch.crates-io]
+libsqlite3-sys = { path = "sqlite-compat" }
+
+[target.'cfg(any(target_os = "linux", target_os = "android", target_vendor = "apple"))'.dependencies]
+rustix = { version = "1", features = ["fs"] }
