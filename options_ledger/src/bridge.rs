@@ -1,10 +1,10 @@
 //! Collateral-bridge worker.
 //!
 //! The worker moves USDT between the spot ledger and the option ledger.
-//! The spot side deliberately uses the existing `Deposit`/`Withdraw` commands:
+//! The spot side uses the `Deposit`/`BridgeWithdraw` commands:
 //!
-//! - spot -> escrow is `Withdraw(user)` followed by `Deposit(escrow_user)`;
-//! - escrow -> spot is `Withdraw(escrow_user)` followed by `Deposit(user)`.
+//! - spot -> escrow is `BridgeWithdraw(user)` followed by `Deposit(escrow_user)`;
+//! - escrow -> spot is `BridgeWithdraw(escrow_user)` followed by `Deposit(user)`.
 //!
 //! Both spot commands are idempotent by `(kind, external_ref)`, and the
 //! option credit/debit is idempotent by `transfer_id`. A durable transfer

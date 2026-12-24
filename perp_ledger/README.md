@@ -121,10 +121,9 @@ position + margin + entry/realized/unrealized PnL
   by `transfer_id`, and the durable `BridgeTransfer` table tracks each stage.
   `perp-bridge` moves a spot user's USDT to a reserved spot escrow user and
   then credits perp collateral (deposit), or debits perp collateral and pays
-  the spot user from escrow (withdraw). The spot leg uses the existing
-  `Withdraw`/`Deposit` commands, whose external refs are namespaced under the
-  high bit (`BRIDGE_REF_NAMESPACE`) so the spot ledger image/version is
-  untouched. Every leg is idempotent, so a worker crash/restart resumes
+  the spot user from escrow (withdraw). The spot leg uses
+  [`BridgeWithdraw` and `Deposit`](../ledger/README.md#-compatibility) with
+  high-bit external refs (`BRIDGE_REF_NAMESPACE`). A worker crash/restart resumes
   without double-moving funds. The worker records `spot_escrow` vs perp user
   liability every reconciliation; an under-backed asset rejects new
   non-reduce-only risk with `bridge_not_backed`, while cancels and reductions

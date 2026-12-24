@@ -164,6 +164,7 @@ impl UserRangeSet {
             | LedgerCommand::PlaceIntentWithClientOrderId { user, .. }
             | LedgerCommand::Deposit { user, .. }
             | LedgerCommand::Withdraw { user, .. }
+            | LedgerCommand::BridgeWithdraw { user, .. }
             | LedgerCommand::Reserve { user, .. } => self.check_user(*user),
             LedgerCommand::Transfer { from, to, .. } => {
                 self.check_user(*from)?;
@@ -854,6 +855,16 @@ mod tests {
             external_ref: 2,
         };
         assert!(ranges.check_command(&rejected).is_err());
+        assert!(
+            ranges
+                .check_command(&LedgerCommand::BridgeWithdraw {
+                    user: 1000,
+                    asset: 1,
+                    amount: Fixed::from_units(1),
+                    external_ref: 3,
+                })
+                .is_err()
+        );
         let transfer = LedgerCommand::Transfer {
             from: 1,
             to: 1000,

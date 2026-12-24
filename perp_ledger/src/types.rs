@@ -782,9 +782,8 @@ impl BridgeDirection {
     }
 }
 
-/// Durable progress of one bridge transfer. The spot leg is deliberately two
-/// commands (`Withdraw` then `Deposit`) so the existing spot ledger primitives
-/// keep their wire/snapshot version; the escrow account is a reserved user id.
+/// Durable progress of one bridge transfer. The spot leg uses
+/// `BridgeWithdraw` then `Deposit` with a reserved escrow user.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum BridgeState {

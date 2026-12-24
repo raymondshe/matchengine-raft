@@ -29,6 +29,7 @@ use matchengine_perp_ledger::types::OrderSide as PerpSide;
 use matchengine_perp_ledger::types::PerpCommand;
 use matchengine_perp_ledger::types::PerpErrorCode;
 use matchengine_perp_ledger::types::PerpOutcome;
+use matchengine_perp_ledger::types::bridge_external_ref;
 use matchengine_raft::order_book::Fixed;
 use matchengine_raft::order_book::Order;
 use matchengine_raft::order_book::OrderSide as EngineSide;
@@ -261,6 +262,49 @@ async fn deposits_withdrawals_and_reconciliation_are_exactly_once() {
     let mut worker = BridgeWorker::new(perp.clone(), worker_spot, escrow_user, ASSET)
         .with_poll(Duration::from_millis(5));
     let mut next_id = 1u128;
+
+    // Lose the acknowledgement after a full spot debit, before recording
+    // SpotSourceApplied. Exercise both the user and escrow as the source.
+    for (id, direction, source) in [
+        (10_001, BridgeDirection::Deposit, 7),
+        (10_002, BridgeDirection::Withdraw, escrow_user),
+    ] {
+        let amount = Fixed::from_units(1_000);
+        assert!(
+            perp.begin_bridge_transfer(id, 7, ASSET, amount, direction, 500)
+                .await
+                .unwrap()
+                .is_ok()
+        );
+        if direction == BridgeDirection::Withdraw {
+            worker.tick().await;
+            assert_eq!(
+                perp.bridge_transfer(id).await.unwrap().unwrap().state,
+                BridgeState::PerpApplied
+            );
+        }
+        assert!(
+            spot.submit(&LedgerCommand::BridgeWithdraw {
+                user: source,
+                asset: ASSET,
+                amount,
+                external_ref: bridge_external_ref(id),
+            })
+            .await
+            .unwrap()
+            .is_ok()
+        );
+        assert_eq!(spot_available(&mut spot, source).await, Fixed::ZERO);
+        drive(&mut worker, &perp, id, BridgeState::Complete).await;
+        let collateral = if direction == BridgeDirection::Deposit {
+            amount
+        } else {
+            Fixed::ZERO
+        };
+        assert_eq!(spot_available(&mut spot, escrow_user).await, collateral);
+        assert_eq!(perp.account(7, ASSET).await.unwrap().available, collateral);
+    }
+    assert_eq!(spot_available(&mut spot, 7).await, Fixed::from_units(1_000));
 
     // Deposit 100: spot user 900, escrow 100, perp 100.
     assert!(
