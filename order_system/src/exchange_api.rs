@@ -2415,9 +2415,9 @@ pub struct TradeHistoryParams {
     #[serde(default)]
     pub limit: Option<usize>,
     #[serde(default)]
-    pub cursor: Option<u64>,
+    pub cursor: Option<String>,
     #[serde(default)]
-    pub before: Option<u64>,
+    pub before: Option<String>,
     #[serde(default, alias = "user_id")]
     pub user_id: Option<u64>,
 }
@@ -2466,10 +2466,13 @@ fn history_response(rows: Vec<ExchangeOrder>, next_cursor: Option<u64>) -> HttpR
     response.json(rows)
 }
 
-fn history_values_response(rows: Vec<serde_json::Value>, next_cursor: Option<u64>) -> HttpResponse {
+fn history_values_response(
+    rows: Vec<serde_json::Value>,
+    next_cursor: Option<String>,
+) -> HttpResponse {
     let mut response = HttpResponse::Ok();
     if let Some(next) = next_cursor {
-        response.insert_header(("X-Next-Cursor", next.to_string()));
+        response.insert_header(("X-Next-Cursor", next));
         response.insert_header(("X-Has-More", "true"));
     } else {
         response.insert_header(("X-Has-More", "false"));
@@ -2902,17 +2905,29 @@ pub async fn perp_user_trades(
     finish_rate(usage, response)
 }
 
+/// A legacy numeric cursor excludes the whole trade. At a boundary inside
+/// a trade, carry the last order sequence too, matching the descending sort.
+fn trade_cursor(value: &str) -> Result<(u64, u64), ExchangeError> {
+    let (trade, order) = value.split_once(':').unwrap_or((value, "0"));
+    let parse = |part: &str| {
+        part.parse::<u64>()
+            .map_err(|_| ExchangeError::new(400, -1130, "Invalid trade cursor."))
+    };
+    Ok((parse(trade)?, parse(order)?))
+}
+
 pub(crate) async fn trades_history_inner(
     app: &DemoApp,
     params: TradeHistoryParams,
     perp: bool,
-) -> Result<(Vec<serde_json::Value>, Option<u64>), ExchangeError> {
+) -> Result<(Vec<serde_json::Value>, Option<String>), ExchangeError> {
     let backend = resolve_exchange_backend(app, &params.symbol, perp)?;
     let user = params.user_id.unwrap_or(0);
     let limit = history_limit(params.limit, 500)?;
     let now = now_ms();
     let rows = collect_trade_rows(&backend, perp, user, now, params.order_id).await?;
     let cursor = params.cursor.or(params.before);
+    let cursor = cursor.as_deref().map(trade_cursor).transpose()?;
     let mut filtered: Vec<TradeHistoryRow> = rows
         .into_iter()
         .filter(|row| {
@@ -2920,25 +2935,20 @@ pub(crate) async fn trades_history_inner(
                 .order_id
                 .is_none_or(|order_id| row.order_sequence == order_id)
                 && params.from_id.is_none_or(|from_id| row.trade_id >= from_id)
-                && cursor.is_none_or(|cursor| row.trade_id < cursor)
+                && cursor.is_none_or(|cursor| (row.trade_id, row.order_sequence) < cursor)
                 && params.start_time.is_none_or(|start| row.time >= start)
                 && params.end_time.is_none_or(|end| row.time <= end)
         })
         .collect();
-    filtered.sort_by(|left, right| {
-        right
-            .trade_id
-            .cmp(&left.trade_id)
-            .then_with(|| right.order_sequence.cmp(&left.order_sequence))
+    filtered.sort_by_key(|row| std::cmp::Reverse((row.trade_id, row.order_sequence)));
+    let next_cursor = filtered.get(limit).map(|next| {
+        let last = &filtered[limit - 1];
+        if next.trade_id == last.trade_id {
+            format!("{}:{}", last.trade_id, last.order_sequence)
+        } else {
+            last.trade_id.to_string()
+        }
     });
-    let has_more = filtered.len() > limit;
-    let next_cursor = if has_more {
-        filtered
-            .get(limit.saturating_sub(1))
-            .map(|row| row.trade_id)
-    } else {
-        None
-    };
     filtered.truncate(limit);
     let output = filtered
         .into_iter()
@@ -3225,6 +3235,15 @@ mod tests {
         order.stop_price = Fixed::ZERO;
         order.live = OrderType::Market;
         assert_eq!("MARKET", exchange_order_type_from_order(&order));
+    }
+
+    #[test]
+    fn trade_cursor_accepts_legacy_and_tied_positions() {
+        assert_eq!(trade_cursor("15").unwrap(), (15, 0));
+        assert_eq!(trade_cursor("15:12").unwrap(), (15, 12));
+        for bad in ["", "15:", ":1", "1:2:3", "a", "-1"] {
+            assert!(trade_cursor(bad).is_err());
+        }
     }
 
     #[test]
