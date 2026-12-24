@@ -965,6 +965,67 @@ async fn ledger_only_place_is_submitted_once_by_the_dispatcher() {
         .unwrap();
     assert!(filtered.is_empty());
 
+    // Repricing the remaining unit changes the live sequence, but the
+    // original maker execution must stay queryable by its original ID.
+    let mut maker = ticket("repriced-maker");
+    maker.price = Some(Fixed::from_units(90));
+    maker.volume = Fixed::from_units(2);
+    let prior = accepted(app.place(maker).await.unwrap()).sequence.unwrap();
+    let mut taker = ticket("reprice-counterparty");
+    taker.side = OrderSide::Sell;
+    taker.price = Some(Fixed::from_units(90));
+    accepted(app.place(taker).await.unwrap());
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+    while history_backend
+        .exchange_summary_by_sequence(prior)
+        .await
+        .unwrap()
+        .unwrap()
+        .filled_volume
+        == Fixed::ZERO
+    {
+        assert!(tokio::time::Instant::now() < deadline);
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    let maker_trades = || async {
+        let mut params = trade_params();
+        params.order_id = Some(prior);
+        crate::exchange_api::trades_history_inner(&app, params, false)
+            .await
+            .unwrap()
+            .0
+    };
+    let before = maker_trades().await;
+    assert_eq!(before.len(), 1);
+    assert_eq!(before[0]["clientOrderId"], "repriced-maker");
+    let changed = app
+        .amend(AmendTicket {
+            user_id: 7,
+            target: "btcusdt".to_string(),
+            side: OrderSide::Buy,
+            price: Fixed::from_units(90),
+            sequence: prior,
+            new_price: Some(Fixed::from_units(89)),
+            new_volume: None,
+            wait_ms: Some(2_000),
+        })
+        .await
+        .unwrap()
+        .sequence
+        .unwrap();
+    assert_ne!(prior, changed);
+    assert_eq!(maker_trades().await, before);
+    app.cancel(CancelTicket {
+        user_id: 7,
+        target: "btcusdt".to_string(),
+        side: OrderSide::Buy,
+        price: Fixed::from_units(89),
+        sequence: changed,
+        wait_ms: Some(2_000),
+    })
+    .await
+    .unwrap();
+
     // #63b: cancelReplace cancels the old order and places the replacement;
     // STOP_ON_FAILURE refuses to place when the cancel fails.
     let replace_source = crate::exchange_api::place_inner(
