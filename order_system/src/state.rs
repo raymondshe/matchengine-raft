@@ -1888,7 +1888,7 @@ impl EngineBackend {
             loop {
                 let page = self.client.events(after, 1_000, 0).await?;
                 for event in &page.events {
-                    if event.kind == MatchEventKind::Fill {
+                    if matches!(event.kind, MatchEventKind::Fill | MatchEventKind::Amended) {
                         collected.push(*event);
                     }
                 }
