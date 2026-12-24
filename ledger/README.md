@@ -467,6 +467,12 @@ lab's `ledger-ha` cell exhausted a 512 MiB limit under sustained order-entry loa
 from the replay and snapshot budget rather than the steady-state maps. See the runbook for the
 recovery procedure (reset the cell if the log cannot be replayed within the memory budget).
 
+Include cumulative unique fills in the snapshot budget. Pruning terminal orders
+keeps their fill deduplication records so replay cannot settle them twice.
+The snapshot builder clones the ledger once under the state lock, then moves
+that copy to a blocking task. Sorting the canonical records and encoding the
+snapshot require additional memory even when the live order count is flat.
+
 The node binary fsyncs the WAL on every append by default (`--wal-sync true`).
 `--wal-fsync-ms N` (rendered from `LedgerService.spec.walFsyncMs`) keeps the
 writes but fsyncs the active segment every N ms on a background task: placement

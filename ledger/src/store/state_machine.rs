@@ -331,9 +331,8 @@ impl LedgerStateMachine {
 
         let dir = self.dir.clone();
         let write_meta = meta.clone();
-        let write_state = state.clone();
         let data = tokio::task::spawn_blocking(move || {
-            let bytes = encode_snapshot(&write_meta, &write_state)?;
+            let bytes = encode_snapshot(&write_meta, &state)?;
             write_snapshot(&dir, &bytes)?;
             Ok::<_, io::Error>(Arc::<[u8]>::from(bytes))
         })
@@ -662,6 +661,36 @@ mod tests {
             last_log_id: None,
             last_membership: StoredMembership::default(),
         }
+    }
+
+    #[tokio::test]
+    async fn snapshot_preserves_fill_history_after_orders_are_gone() {
+        let dir = std::env::temp_dir().join(format!(
+            "spot-history-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let mut machine = LedgerStateMachine::open(&dir).unwrap();
+        let mut previous_size = 0;
+        for fills in [0, 1_000, 10_000] {
+            // Isolate deduplication history from the orders and holds it outlives.
+            let mut canonical = LedgerState::default().canonical();
+            canonical.seen_fills = (1..=fills).map(|i| ((1, i, 0), i)).collect();
+            let state = LedgerState::from_canonical(canonical);
+            let expected = state.state_hash().unwrap();
+            machine.inner.lock().await.state = state;
+
+            let snapshot = machine.build_snapshot().await.unwrap();
+            let bytes = snapshot.snapshot.len();
+            assert!(bytes > previous_size);
+            previous_size = bytes;
+            let restored = LedgerStateMachine::open(&dir).unwrap();
+            assert_eq!(restored.state().await.state_hash().unwrap(), expected);
+        }
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
