@@ -1,11 +1,10 @@
 //! Product-generic collateral-bridge worker.
 //!
 //! The bridge moves collateral between the spot ledger and a risk ledger
-//! (perpetual or options). The spot side deliberately uses the existing
-//! `Deposit`/`Withdraw` commands:
+//! (perpetual, options or delivery). The spot side uses two commands:
 //!
-//! - spot -> escrow is `Withdraw(user)` followed by `Deposit(escrow_user)`;
-//! - escrow -> spot is `Withdraw(escrow_user)` followed by `Deposit(user)`.
+//! - spot -> escrow is `BridgeWithdraw(user)` followed by `Deposit(escrow_user)`;
+//! - escrow -> spot is `BridgeWithdraw(escrow_user)` followed by `Deposit(user)`.
 //!
 //! Both spot commands are idempotent by `(kind, external_ref)`, and the risk
 //! ledger credit/debit is idempotent by `transfer_id`. A durable transfer
@@ -81,12 +80,15 @@ pub struct BridgeSpotAccount<A> {
     pub held: A,
 }
 
-/// Result of one idempotent spot `Deposit`/`Withdraw` command.
+/// Result of one idempotent spot `Deposit`/`BridgeWithdraw` command.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SpotMoveOutcome {
     Applied,
     /// The same `(kind, external_ref)` was already applied.
     Duplicate,
+    /// The reference exists without a matching debit result. Keep the
+    /// transfer pending for reconciliation instead of guessing the outcome.
+    UnresolvedDebit,
     Rejected {
         code: String,
     },
@@ -241,7 +243,7 @@ pub trait BridgeProductClient: Send + Sync + 'static {
 }
 
 /// The spot-ledger side of the bridge, implemented once by `matchengine-ledger`
-/// so both risk ledgers share the same `Deposit`/`Withdraw` mapping.
+/// so all risk ledgers share the same `Deposit`/`BridgeWithdraw` mapping.
 #[async_trait]
 pub trait SpotBridgeClient<A: BridgeAmount>: Send + Sync + 'static {
     type Error: std::error::Error + Send + Sync + 'static;
@@ -455,22 +457,8 @@ where
         }
         if P::is_deposit(direction) {
             if state == P::pending_state() {
-                // Fail fast when the spot user cannot fund the first leg; it
-                // avoids leaving a permanent pending record for a bad request.
-                let account = self
-                    .spot
-                    .spot_account(P::transfer_user(transfer), P::transfer_asset(transfer))
-                    .await
-                    .map_err(|error| StepError::Retry(error.to_string()))?;
-                let amount = P::transfer_amount(transfer);
-                if account.available < amount {
-                    return Err(StepError::Fatal(format!(
-                        "spot user {} has {} available but transfer needs {}",
-                        P::transfer_user(transfer),
-                        account.available,
-                        amount
-                    )));
-                }
+                // A lost acknowledgement leaves this phase pending even
+                // after a full debit. Let spot replay its recorded decision.
                 self.spot_move(P::transfer_user(transfer), transfer, false)
                     .await?;
                 self.advance(P::transfer_id(transfer), P::spot_source_applied_state())
@@ -494,18 +482,6 @@ where
             self.advance(P::transfer_id(transfer), P::product_applied_state())
                 .await
         } else if state == P::product_applied_state() {
-            let account = self
-                .spot
-                .spot_account(self.escrow_user, P::transfer_asset(transfer))
-                .await
-                .map_err(|error| StepError::Retry(error.to_string()))?;
-            let amount = P::transfer_amount(transfer);
-            if account.available < amount {
-                return Err(StepError::Fatal(format!(
-                    "spot escrow {} has {} available but withdrawal needs {}",
-                    self.escrow_user, account.available, amount
-                )));
-            }
             self.spot_move(self.escrow_user, transfer, false).await?;
             self.advance(P::transfer_id(transfer), P::spot_source_applied_state())
                 .await
@@ -553,6 +529,9 @@ where
             .map_err(|error| StepError::Retry(error.to_string()))?;
         match outcome {
             SpotMoveOutcome::Applied | SpotMoveOutcome::Duplicate => Ok(()),
+            SpotMoveOutcome::UnresolvedDebit => Err(StepError::Retry(format!(
+                "spot debit {external_ref} requires reconciliation"
+            ))),
             SpotMoveOutcome::Rejected { code } => Err(StepError::Fatal(format!(
                 "spot {} for user {user} rejected with {code}",
                 if deposit { "deposit" } else { "withdraw" }
@@ -1107,6 +1086,7 @@ mod tests {
     struct SpotLog {
         calls: Vec<String>,
         available: u64,
+        debit_result: Option<SpotMoveOutcome>,
     }
 
     struct FakeSpot {
@@ -1148,6 +1128,9 @@ mod tests {
                 amount.0,
                 external_ref
             ));
+            if !deposit && let Some(outcome) = self.log.lock().unwrap().debit_result.take() {
+                return Ok(outcome);
+            }
             Ok(SpotMoveOutcome::Applied)
         }
     }
@@ -1173,6 +1156,7 @@ mod tests {
         let spot_log = Arc::new(Mutex::new(SpotLog {
             calls: Vec::new(),
             available: 1_000,
+            debit_result: None,
         }));
         let worker = BridgeWorker::new(
             FakeProduct {
@@ -1284,9 +1268,11 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn insufficient_spot_balance_fails_before_spot_moves() {
+    async fn confirmed_insufficient_funds_fails_without_credit() {
         let (mut worker, product_log, spot_log) = worker();
-        spot_log.lock().unwrap().available = 10;
+        spot_log.lock().unwrap().debit_result = Some(SpotMoveOutcome::Rejected {
+            code: "insufficient_funds".to_string(),
+        });
         product_log
             .lock()
             .unwrap()
@@ -1294,8 +1280,24 @@ mod tests {
             .push(transfer(6, Dir::Deposit, St::Pending));
         worker.tick().await;
         assert_eq!(worker.stats().failed, 1);
-        assert!(spot_log.lock().unwrap().calls.is_empty());
+        assert_eq!(spot_log.lock().unwrap().calls.len(), 1);
         assert_eq!(product_log.lock().unwrap().pending[0].state, St::Failed);
+    }
+
+    #[tokio::test]
+    async fn unresolved_debit_stays_pending_for_reconciliation() {
+        let (mut worker, product_log, spot_log) = worker();
+        spot_log.lock().unwrap().debit_result = Some(SpotMoveOutcome::UnresolvedDebit);
+        product_log
+            .lock()
+            .unwrap()
+            .pending
+            .push(transfer(7, Dir::Deposit, St::Pending));
+        worker.tick().await;
+        let log = product_log.lock().unwrap();
+        assert_eq!(log.pending[0].state, St::Pending);
+        assert!(log.calls.is_empty());
+        assert_eq!(worker.stats().failures, 1);
     }
 
     #[test]

@@ -3251,12 +3251,61 @@ impl LedgerState {
         }
     }
 
+    /// Keep the usual withdrawal reference plus a payload-bound decision in
+    /// the replicated external-reference set. Legacy Withdraw entries only
+    /// recorded the attempt, including when the debit was rejected.
+    fn bridge_withdraw(
+        &mut self,
+        user: UserId,
+        asset: AssetId,
+        amount: Fixed,
+        external_ref: ExternalRef,
+    ) -> Result<(UserId, AssetId), LedgerErrorCode> {
+        const APPLIED: u8 = 2;
+        const INSUFFICIENT: u8 = 3;
+        let mut hasher = blake3::Hasher::new();
+        hasher.update(&external_ref.to_le_bytes());
+        hasher.update(&user.to_le_bytes());
+        hasher.update(&asset.to_le_bytes());
+        hasher.update(&amount.raw().to_le_bytes());
+        let key = u128::from_le_bytes(hasher.finalize().as_bytes()[..16].try_into().unwrap());
+
+        if self.seen_external.contains(&(APPLIED, key)) {
+            return Ok((user, asset));
+        }
+        if self.seen_external.contains(&(INSUFFICIENT, key)) {
+            return Err(LedgerErrorCode::InsufficientFunds);
+        }
+        // The ordinary Withdraw path guards against a second debit for the
+        // same reference, including a conflicting payload or legacy attempt.
+        let result = self.apply_simple(&LedgerCommand::Withdraw {
+            user,
+            asset,
+            amount,
+            external_ref,
+        });
+        match result {
+            Ok(_) => self.seen_external.insert((APPLIED, key)),
+            Err(LedgerErrorCode::InsufficientFunds) => {
+                self.seen_external.insert((INSUFFICIENT, key))
+            }
+            _ => return result,
+        };
+        result
+    }
+
     fn apply_simple(
         &mut self,
         command: &LedgerCommand,
     ) -> Result<(UserId, AssetId), LedgerErrorCode> {
         match command {
             LedgerCommand::Noop => Ok((0, 0)),
+            LedgerCommand::BridgeWithdraw {
+                user,
+                asset,
+                amount,
+                external_ref,
+            } => self.bridge_withdraw(*user, *asset, *amount, *external_ref),
             LedgerCommand::Deposit {
                 user,
                 asset,
@@ -3903,6 +3952,44 @@ mod tests {
             external_ref: ext,
         });
         assert!(response.is_ok(), "{response}");
+    }
+
+    #[test]
+    fn bridge_debit_replays_success_and_rejection_after_restore() {
+        let mut state = LedgerState::default();
+        deposit(&mut state, 7, QUOTE, 100, 1);
+        let debit = |external_ref, units| LedgerCommand::BridgeWithdraw {
+            user: 7,
+            asset: QUOTE,
+            amount: Fixed::from_units(units),
+            external_ref,
+        };
+        let insufficient = LedgerOutcome::Rejected {
+            code: LedgerErrorCode::InsufficientFunds,
+        };
+        let ambiguous = LedgerOutcome::Rejected {
+            code: LedgerErrorCode::DuplicateExternalRef,
+        };
+        assert!(state.apply(&debit(10, 100)).is_ok());
+        assert_eq!(state.apply(&debit(11, 100)).outcome, insufficient);
+        let legacy = LedgerCommand::Withdraw {
+            user: 7,
+            asset: QUOTE,
+            amount: Fixed::from_units(100),
+            external_ref: 12,
+        };
+        assert_eq!(state.apply(&legacy).outcome, insufficient);
+
+        let mut state = LedgerState::from_canonical(state.canonical());
+        assert!(state.apply(&debit(10, 100)).is_ok());
+        assert_eq!(state.available(7, QUOTE), Fixed::ZERO);
+        deposit(&mut state, 7, QUOTE, 300, 2);
+        assert!(state.apply(&debit(10, 100)).is_ok());
+        assert_eq!(state.apply(&debit(10, 99)).outcome, ambiguous);
+        assert_eq!(state.apply(&debit(11, 100)).outcome, insufficient);
+        assert_eq!(state.apply(&debit(12, 100)).outcome, ambiguous);
+        assert_eq!(state.available(7, QUOTE), Fixed::from_units(300));
+        state.validate().unwrap();
     }
 
     #[test]

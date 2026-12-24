@@ -588,7 +588,7 @@ pub struct PerpState {
     router_seq: u64,
     target_status: FxHashMap<TargetId, TargetStatus>,
     /// Durable collateral-bridge transfer table (snapshot v6). The spot leg
-    /// uses the existing spot Deposit/Withdraw primitives; the escrow account
+    /// uses the spot Deposit/BridgeWithdraw primitives; the escrow account
     /// is a reserved spot user id, so the spot ledger schema is unchanged.
     bridge_transfers: FxHashMap<TransferId, BridgeTransfer>,
     /// Pending transfers ordered by `(created_ms, transfer_id)` for the worker.

@@ -639,10 +639,20 @@ versions are unchanged.
 
 ## 🔌 Compatibility
 
-The wire envelope is 6 and snapshots are v8. Snapshot v8 adds the durable
-`order_id -> clientOrderId` mapping; v7/v6/v5/v4 snapshots still load with an
-empty mapping. A v8 snapshot is not readable by older voters: upgrade every
-voter before a v8 leader writes a snapshot.
+The spot wire envelope is v7 and snapshots are v9. The new `BridgeWithdraw`
+command is appended after `ApplySpotPostings`. Existing command indices and
+the snapshot layout are unchanged. Drain pending transfers on the old workers
+and stop them. Upgrade **all spot voters** before starting the new bridge
+workers. Older voters cannot replay the new command.
+
+Both user and escrow debits now record the original decision in
+`seen_external`. Alongside the ordinary withdrawal reference (tag 1), tag 2
+records success and tag 3 records insufficient funds. The decision key binds
+the reference, user, asset and amount. Retries replay the decision even if
+the balance has changed. A legacy withdrawal reference or conflicting request
+without a matching decision remains pending for operator reconciliation.
+Check the original debit and escrow postings before resolving it. An old
+reference alone cannot establish that funds moved.
 
 The `Batch` command/response is the API submit coalescer: the `Submit` handler enqueues a command
 and a writer task drains up to 128 already-queued commands into one entry, then up to

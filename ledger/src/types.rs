@@ -553,6 +553,14 @@ pub enum LedgerCommand {
         cursor: EventId,
         postings: Vec<SpotPosting>,
     },
+    /// Replay the original bridge debit decision even if the balance has changed.
+    /// Appended to preserve the postcard indices of existing commands.
+    BridgeWithdraw {
+        user: UserId,
+        asset: AssetId,
+        amount: Fixed,
+        external_ref: ExternalRef,
+    },
 }
 
 /// Replicated close-only gate for one engine target.
@@ -780,6 +788,9 @@ impl std::fmt::Display for LedgerCommand {
             }
             Self::Withdraw { user, asset, .. } => {
                 write!(f, "withdraw(user={user},asset={asset})")
+            }
+            Self::BridgeWithdraw { user, asset, .. } => {
+                write!(f, "bridge_withdraw(user={user},asset={asset})")
             }
             Self::Reserve {
                 hold_id,

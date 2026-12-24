@@ -74,7 +74,7 @@ once settled, and the idle cadence (1 s by default) is a local timer check rathe
 | **`options-risk`** | Bounded health sweep, stale-mark gate, working-order cancellation and forced `LiquidateOptionPosition` with the insurance/shortfall waterfall | this README |
 | **`options-worker-supervisor`** | Runs the stateless options workers: one batched expiry and one batched risk child (or one per `contractsPerWorker` shard) plus the dispatcher/ingestor/bridge singletons from one rendered `workers.json` in a single pod per cell; `options-expiry` reads `expiry-N.json`; start/stop in `rolloutBatch` batches per tick, bounded restart backoff and `/health`/`/ready`/`/processes` | this README |
 | **Matching engine** | Executes the option order as a normal limit/market engine order; one unchanged engine/Raft group per contract | [`match_engine/`](../match_engine/README.md) |
-| **Spot ledger** | Source of collateral; `Deposit`/`Withdraw` move USDT through the bridge escrow user | [`ledger/`](../ledger/README.md) |
+| **Spot ledger** | Source of collateral; `Deposit`/`BridgeWithdraw` move USDT through the bridge escrow user | [`ledger/`](../ledger/README.md) |
 | **Order entry BFF** | Reserves premium/IM with `PlaceOptionIntent`, returns a durable intent, then the dispatcher submits it | [`order_system/`](../order_system/README.md) |
 
 ## 🔄 Lifecycle at a glance

@@ -1,7 +1,7 @@
 //! Spot-ledger adapter for the shared collateral-bridge worker.
 //!
 //! The bridge worker itself lives in `matchengine-ledger-kit`; this module
-//! supplies the spot ledger's `Deposit`/`Withdraw` mapping so the perpetual
+//! supplies the spot ledger's `Deposit`/`BridgeWithdraw` mapping so the perpetual
 //! and options bridge workers share one implementation.
 
 use anyhow::Context;
@@ -68,7 +68,7 @@ async fn submit_spot_move(
             external_ref,
         }
     } else {
-        LedgerCommand::Withdraw {
+        LedgerCommand::BridgeWithdraw {
             user,
             asset,
             amount,
@@ -80,7 +80,10 @@ async fn submit_spot_move(
         LedgerOutcome::Applied { .. } => SpotMoveOutcome::Applied,
         LedgerOutcome::Rejected {
             code: LedgerErrorCode::DuplicateExternalRef,
-        } => SpotMoveOutcome::Duplicate,
+        } if deposit => SpotMoveOutcome::Duplicate,
+        LedgerOutcome::Rejected {
+            code: LedgerErrorCode::DuplicateExternalRef,
+        } => SpotMoveOutcome::UnresolvedDebit,
         LedgerOutcome::Rejected { code } => SpotMoveOutcome::Rejected {
             code: code.as_str().to_string(),
         },
