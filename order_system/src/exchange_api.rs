@@ -2627,7 +2627,7 @@ async fn collect_trade_rows(
     let symbol_config: SymbolConfig = backend.symbol_config().await?;
     let symbol = symbol_name(&backend.id);
     let quote_asset = symbol_config.quote_asset.code.clone();
-    let user_orders = backend
+    let mut user_orders = backend
         .history_order_refs(user)
         .await
         .map_err(ExchangeError::from)?;
@@ -2635,6 +2635,9 @@ async fn collect_trade_rows(
         .trade_fill_events()
         .await
         .map_err(ExchangeError::from)?;
+    if let Some(orders) = &mut user_orders {
+        crate::state::HistoryOrderRef::include_prior_sequences(orders, &fill_events);
+    }
     let mut cache: HashMap<u64, Option<crate::state::HistoryOrderRef>> = HashMap::new();
     let mut rows: Vec<TradeHistoryRow> = Vec::new();
     for fill in fill_events.iter() {

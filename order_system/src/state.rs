@@ -746,7 +746,23 @@ pub(crate) struct HistoryOrderRef {
     pub time: u64,
 }
 
-/// Per-target retained fill cache for trade history. The engine retains a
+impl HistoryOrderRef {
+    /// Walk back from the current ledger bindings. An earlier retained fill
+    /// necessarily has its later amend events in the same contiguous window.
+    pub(crate) fn include_prior_sequences(orders: &mut HashMap<u64, Self>, events: &[MatchEvent]) {
+        for event in events.iter().rev() {
+            if event.kind == MatchEventKind::Amended
+                && let Some(previous) = event.previous_sequence
+                && previous != event.order_sequence
+                && let Some(order) = orders.get(&event.order_sequence).cloned()
+            {
+                orders.entry(previous).or_insert(order);
+            }
+        }
+    }
+}
+
+/// Per-target cache of fills and amendment links for trade history. The engine retains a
 /// bounded event window; scanning only its newest ~5k event tail dropped older
 /// fills from `myTrades`/`userTrades` while orders were still listed. This
 /// caches the fill events across the retained window and advances them with
@@ -1888,7 +1904,7 @@ impl EngineBackend {
             loop {
                 let page = self.client.events(after, 1_000, 0).await?;
                 for event in &page.events {
-                    if event.kind == MatchEventKind::Fill {
+                    if matches!(event.kind, MatchEventKind::Fill | MatchEventKind::Amended) {
                         collected.push(*event);
                     }
                 }
@@ -8264,6 +8280,31 @@ mod tests {
         let mut event = kind_event(MatchEventKind::Amended, current);
         event.previous_sequence = Some(previous);
         event
+    }
+
+    #[test]
+    fn history_follows_multiple_reprices_without_claiming_other_orders() {
+        let mut refs = HashMap::from([(
+            15,
+            HistoryOrderRef {
+                user: 7,
+                intent_id: 42,
+                client_order_id: Some("maker".into()),
+                time: 123,
+            },
+        )]);
+        let events = [
+            amended_event(10, 12),
+            amended_event(11, 13),
+            amended_event(12, 12),
+            amended_event(12, 15),
+        ];
+        HistoryOrderRef::include_prior_sequences(&mut refs, &events);
+        assert_eq!(refs.len(), 3);
+        for sequence in [10, 12, 15] {
+            assert_eq!(refs[&sequence].intent_id, 42);
+            assert_eq!(refs[&sequence].client_order_id.as_deref(), Some("maker"));
+        }
     }
 
     fn kind_event(kind: MatchEventKind, sequence: u64) -> MatchEvent {
