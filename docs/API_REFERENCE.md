@@ -388,6 +388,11 @@ bridge needs no separate `/api/v1/assets` poll:
 The BFF also exposes a small adapter for clients that already use Binance conventions. It never calls
 Binance and uses no Binance credentials; the demo is unsigned and `userId` selects the account.
 
+For spot `myTrades` and perpetual `userTrades`, pass `X-Next-Cursor` back unchanged
+as `cursor` or `before`. A numeric cursor excludes that entire trade. When a page
+ends between two rows of the same trade, the server returns `tradeId:orderId`
+so the next page can include the second row. The `fromId` filter stays numeric.
+
 | Method | Path | Notes |
 |---|---|---|
 | `POST` | `/api/v3/order` | `symbol`, `side`, `type`, `quantity`/`quoteOrderQty`, `price`, `stopPrice`, `timeInForce`, `goodTillDate`, `icebergQty`, `newClientOrderId`, `newOrderRespType` (`ACK`/`RESULT`/`FULL`), `waitMs` (0..=2000), `userId` |

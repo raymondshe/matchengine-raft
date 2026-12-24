@@ -945,6 +945,33 @@ async fn ledger_only_place_is_submitted_once_by_the_dispatcher() {
     assert_eq!(buy_order_time, sell_trade["time"].as_u64().unwrap());
     assert!(sell_trade["isMaker"].as_bool().unwrap());
     assert!(!sell_trade["isBuyer"].as_bool().unwrap());
+    assert_eq!(buy_trade["id"], sell_trade["id"]);
+    for limit in [1, 2] {
+        let mut walked = Vec::new();
+        let mut cursor = None;
+        loop {
+            let mut params = trade_params();
+            params.limit = Some(limit);
+            params.cursor = cursor;
+            let (page, next) = crate::exchange_api::trades_history_inner(&app, params, false)
+                .await
+                .unwrap();
+            assert!(page.len() <= limit);
+            walked.extend(page);
+            if next.is_none() {
+                break;
+            }
+            assert!(walked.len() < trades.len());
+            cursor = next;
+        }
+        assert_eq!(walked, trades);
+    }
+    let mut legacy = trade_params();
+    legacy.before = Some(buy_trade["id"].to_string());
+    let (older, _) = crate::exchange_api::trades_history_inner(&app, legacy, false)
+        .await
+        .unwrap();
+    assert!(older.iter().all(|row| row["id"] != buy_trade["id"]));
     let mut by_order = trade_params();
     by_order.order_id = Some(buy_full.order_id());
     let (filtered, _) = crate::exchange_api::trades_history_inner(&app, by_order, false)
