@@ -169,6 +169,10 @@ engine is log order `(log_index, ordinal)`, not wall-clock order. `/events` curs
 
 ### 2.3 IDs and idempotency
 
+Spot and perpetual trade history use the taker intent's intake timestamp for
+both participants. The fill event has no wall-clock timestamp. If the taker
+timestamp is unavailable, `time` is zero and does not change between reads.
+
 | ID | Scope | Notes |
 |---|---|---|
 | `orderId` / `sequence` | one engine book | The engine sequence; keep it for cancel/amend and event correlation. |

@@ -768,6 +768,70 @@ async fn ledger_only_place_is_submitted_once_by_the_dispatcher() {
     }
     assert!(engine_orders(&engine_client).await.is_empty());
 
+    // Use distinct owners and placements so the maker cannot accidentally
+    // report its own (earlier) submission time as the trade time.
+    assert!(
+        ledger
+            .submit(&LedgerCommand::Deposit {
+                user: 8,
+                asset: base,
+                amount: Fixed::from_units(1),
+                external_ref: 8888,
+            })
+            .await
+            .unwrap()
+            .is_ok()
+    );
+    let maker = accepted(app.place(ticket("clock-maker")).await.unwrap())
+        .sequence
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(20)).await;
+    let mut sell_ticket = ticket("clock-taker");
+    sell_ticket.user_id = 8;
+    sell_ticket.side = OrderSide::Sell;
+    let taker = accepted(app.place(sell_ticket).await.unwrap())
+        .sequence
+        .unwrap();
+    let backend = app.backend_by_symbol("BTCUSDT").unwrap();
+    let time = backend
+        .exchange_summary_by_sequence(taker)
+        .await
+        .unwrap()
+        .unwrap()
+        .engine_order
+        .timestamp;
+    assert!(
+        time > backend
+            .exchange_summary_by_sequence(maker)
+            .await
+            .unwrap()
+            .unwrap()
+            .engine_order
+            .timestamp
+    );
+    let mut ids = Vec::new();
+    for (owner, sequence) in [(7, maker), (8, taker)] {
+        let params = crate::exchange_api::TradeHistoryParams {
+            symbol: "BTCUSDT".into(),
+            user_id: Some(owner),
+            start_time: Some(time),
+            end_time: Some(time),
+            order_id: None,
+            from_id: None,
+            limit: None,
+            cursor: None,
+            before: None,
+        };
+        let (rows, _) = crate::exchange_api::trades_history_inner(&app, params, false)
+            .await
+            .unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0]["time"], time);
+        assert_eq!(rows[0]["orderId"], sequence);
+        ids.push(rows[0]["tradeId"].clone());
+    }
+    assert_eq!(ids[0], ids[1]);
+
     // #63b: FULL fills returns the exact engine fill and a terminal status.
     let sell = crate::exchange_api::place_inner(
         &app,
