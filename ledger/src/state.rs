@@ -1858,7 +1858,13 @@ impl LedgerState {
         let Some(order) = self.orders.get_mut(&order_id) else {
             return Err(LedgerErrorCode::OrderNotFound);
         };
-        order.hold_amount = pending.previous_hold;
+        // Fills can consume the original reservation before the rejection.
+        // The live hold already reflects those debits and the delta release.
+        order.hold_amount = self
+            .holds
+            .get(&order.hold_id)
+            .ok_or(LedgerErrorCode::HoldNotFound)?
+            .remaining;
         order.pending_amend = None;
         order.updated_seq = seq;
         let updated = *order;
@@ -4916,6 +4922,49 @@ mod tests {
         assert_eq!(state.held(7, QUOTE), Fixed::from_units(1_000));
         assert_eq!(state.held(8, BASE), Fixed::from_units(10));
         state.validate().unwrap();
+    }
+
+    #[test]
+    fn partial_fill_survives_a_rejected_or_superseded_amend() {
+        for volume in [5, 20] {
+            for command in [
+                LedgerCommand::RejectAmend { order_id: 100 },
+                LedgerCommand::CancelIntent { order_id: 100 },
+            ] {
+                let mut state = LedgerState::default();
+                deposit(&mut state, 7, QUOTE, 10_000, 1);
+                deposit(&mut state, 8, BASE, 10, 2);
+                place_buy(&mut state, 100, 900, 7, 100, 10, 1_000);
+                place_sell(&mut state, 200, 901, 8, 100, 10);
+                bind(&mut state, 100, 7, 10);
+                bind(&mut state, 200, 7, 20);
+                assert!(
+                    state
+                        .apply(&LedgerCommand::AmendIntent {
+                            order_id: 100,
+                            new_price: Fixed::from_units(100),
+                            new_volume: Fixed::from_units(volume),
+                            new_hold_amount: Fixed::from_units(100 * volume),
+                        })
+                        .is_ok()
+                );
+                assert!(
+                    apply_events(&mut state, vec![engine_fill(1, 0, 10, 20, 100, 1, 0, 0)]).is_ok()
+                );
+                assert!(state.apply(&command).is_ok());
+                state.validate().unwrap();
+
+                let bytes = postcard::to_allocvec(&state.canonical()).unwrap();
+                let restored = LedgerState::from_canonical(postcard::from_bytes(&bytes).unwrap());
+                restored.validate().unwrap();
+                let order = restored.order(100).unwrap();
+                assert_eq!(order.open_volume(), Fixed::from_units(9));
+                assert_eq!(order.hold_amount, Fixed::from_units(900));
+                assert_eq!(restored.held(7, QUOTE), order.hold_amount);
+                assert_eq!(restored.available(7, QUOTE), Fixed::from_units(9_000));
+                assert!(order.pending_amend.is_none());
+            }
+        }
     }
 
     #[test]
