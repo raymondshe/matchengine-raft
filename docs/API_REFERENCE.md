@@ -409,6 +409,11 @@ Binance and uses no Binance credentials; the demo is unsigned and `userId` selec
 | `GET` | `/api/v3/allOrders` | User order history across all lifecycle states (`symbol`, `userId`, `orderId?` exact, `fromId?` created-seq floor, `startTime?`, `endTime?`, `limit` 1..=1000 default 500, `cursor`/`before` exclusive created-seq); newest-first `ExchangeOrder` rows with durable `clientOrderId`/`intentId`, real placement `time`/`transactTime`; `X-Next-Cursor`/`X-Has-More` headers when paged |
 | `GET` | `/api/v3/myTrades` | User fill history from the retained engine event window (`symbol`, `userId`, `orderId?` exact, `fromId?` inclusive trade-id floor, `startTime?`, `endTime?`, `limit` 1..=1000 default 500, `cursor`/`before` exclusive trade-id cursor); newest-first rows with real `tradeId`/`id`, `orderId`, `intentId`, `clientOrderId`, `price`, `qty`, `quoteQty`, `commission`, `commissionAsset`, `time`, `isBuyer`, `isMaker`, `isBestMatch`; `X-Next-Cursor`/`X-Has-More` headers |
 
+Spot order queries report `cummulativeQuoteQty` as the sum of execution notionals,
+including fills before repricing. A value of `-1` means the retained events cannot
+account for the full executed quantity or the notional is unavailable. An unfilled
+order reports zero.
+
 Supported order types: `LIMIT`, `MARKET`, `STOP_LOSS`, `STOP_LOSS_LIMIT`, `LIMIT_MAKER`;
 `TAKE_PROFIT*` is rejected. `orderId` is the engine sequence; `newClientOrderId` is the shared
 idempotency key, subject to the [spot retry window](#23-ids-and-idempotency).

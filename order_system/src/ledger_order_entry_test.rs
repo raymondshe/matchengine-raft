@@ -801,7 +801,7 @@ async fn ledger_only_place_is_submitted_once_by_the_dispatcher() {
             time_in_force: Some("GTC".to_string()),
             quantity: Some("1".to_string()),
             quote_order_qty: None,
-            price: Some("100".to_string()),
+            price: Some("101".to_string()),
             stop_price: None,
             reduce_only: None,
             iceberg_qty: None,
@@ -876,6 +876,31 @@ async fn ledger_only_place_is_submitted_once_by_the_dispatcher() {
     });
     assert!(found_sell, "sell order absent: {all_json:?}");
     assert!(found_buy, "buy order absent: {all_json:?}");
+    let buy_history = all_json
+        .iter()
+        .find(|order| order["clientOrderId"] == "full-buy")
+        .unwrap();
+    assert_eq!(buy_history["price"], "101");
+    assert_eq!(buy_history["cummulativeQuoteQty"], "100");
+    assert_eq!(
+        buy_history["cummulativeQuoteQty"],
+        buy_json["cummulativeQuoteQty"]
+    );
+    let queried = crate::exchange_api::query_order_inner(
+        &app,
+        QueryOrderParams {
+            symbol: "BTCUSDT".into(),
+            order_id: Some(buy_full.order_id()),
+            orig_client_order_id: None,
+            user_id: Some(7),
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        serde_json::to_value(queried).unwrap()["cummulativeQuoteQty"],
+        "100"
+    );
     let mut exact_params = history_params();
     exact_params.order_id = Some(buy_full.order_id());
     exact_params.limit = Some(1);
