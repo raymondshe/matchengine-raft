@@ -1,0 +1,25 @@
+{
+  "pages": [
+    { "path": "pages/main/main", "style": { "navigationBarTitleText": "首页" } },
+    { "path": "pages/platform/index", "style": { "navigationBarTitleText": "交易账户" } },
+    { "path": "pages/support/index", "style": { "navigationBarTitleText": "客服中心" } },
+    { "path": "pages/market/detail", "style": { "navigationBarTitleText": "行情详情" } },
+    { "path": "pages/funds/index", "style": { "navigationBarTitleText": "资金管理" } },
+    { "path": "pages/convert/index", "style": { "navigationBarTitleText": "闪兑" } },
+    { "path": "pages/earn/index", "style": { "navigationBarTitleText": "赚币" } },
+    { "path": "pages/orders/index", "style": { "navigationBarTitleText": "订单中心" } },
+    { "path": "pages/academy/index", "style": { "navigationBarTitleText": "交易学院" } },
+    { "path": "pages/account/index", "style": { "navigationBarTitleText": "账户中心" } },
+    { "path": "pages/p2p/index", "style": { "navigationBarTitleText": "C2C 交易" } },
+    { "path": "pages/margin/index", "style": { "navigationBarTitleText": "逐仓杠杆" } },
+    { "path": "pages/square/index", "style": { "navigationBarTitleText": "广场" } },
+    { "path": "pages/services/index", "style": { "navigationBarTitleText": "全部服务" } }
+  ],
+  "globalStyle": {
+    "navigationStyle": "custom",
+    "navigationBarTextStyle": "black",
+    "navigationBarBackgroundColor": "#ffffff",
+    "backgroundColor": "#ffffff",
+    "app-plus": { "background": "#ffffff", "titleNView": false, "animationType": "none" }
+  }
+}
