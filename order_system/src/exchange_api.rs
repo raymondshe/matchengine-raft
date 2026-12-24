@@ -2467,7 +2467,7 @@ pub(crate) async fn all_orders_inner(
         let time = summary.engine_order.timestamp;
         let in_range = start_time.is_none_or(|start| time >= start)
             && end_time.is_none_or(|end| time <= end)
-            && from_id.is_none_or(|floor| summary.engine_sequence.is_some_and(|seq| seq >= floor));
+            && from_id.is_none_or(|floor| summary.created_seq >= floor);
         let rows = if in_range {
             vec![exchange_order_from_summary(
                 &backend.id,
@@ -2497,8 +2497,7 @@ pub(crate) async fn all_orders_inner(
             let time = summary.engine_order.timestamp;
             let in_range = start_time.is_none_or(|start| time >= start)
                 && end_time.is_none_or(|end| time <= end)
-                && from_id
-                    .is_none_or(|floor| summary.engine_sequence.is_some_and(|seq| seq >= floor));
+                && from_id.is_none_or(|floor| summary.created_seq >= floor);
             if !in_range {
                 continue;
             }
