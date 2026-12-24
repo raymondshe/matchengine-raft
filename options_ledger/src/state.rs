@@ -2108,7 +2108,47 @@ impl OptionState {
                 reason,
                 now_ms,
             } => self.set_bridge_backing(*asset, *spot_escrow, *liability, reason, *now_ms, seq),
+            OptionCommand::RescheduleContract {
+                contract,
+                expiry_ts,
+                last_trade_ts,
+                settlement_ts,
+            } => self.reschedule_contract(*contract, *expiry_ts, *last_trade_ts, *settlement_ts),
         }
+    }
+
+    fn reschedule_contract(
+        &mut self,
+        contract: ContractId,
+        expiry_ts: u64,
+        last_trade_ts: u64,
+        settlement_ts: u64,
+    ) -> Result<OptionOutcome, OptionErrorCode> {
+        let current = self
+            .contracts
+            .get(&contract)
+            .cloned()
+            .ok_or(OptionErrorCode::UnknownContract)?;
+        if self.settlements.contains_key(&contract)
+            || matches!(
+                current.status,
+                ContractStatus::Settling | ContractStatus::Settled | ContractStatus::Delisted
+            )
+        {
+            return Err(OptionErrorCode::ContractClosed);
+        }
+        let mut updated = current;
+        updated.expiry_ts = expiry_ts;
+        updated.last_trade_ts = last_trade_ts;
+        updated.settlement_ts = settlement_ts;
+        updated.validate()?;
+        self.contracts.insert(contract, updated);
+        Ok(OptionOutcome::ContractRescheduled {
+            contract,
+            expiry_ts,
+            last_trade_ts,
+            settlement_ts,
+        })
     }
 
     fn configure_contract(
@@ -8224,6 +8264,87 @@ mod tests {
         );
         assert_eq!(state.settlement_cursor.len(), 1);
         assert!(state.settlement_cursor.contains_key(&1));
+    }
+
+    #[test]
+    fn reschedule_contract_updates_non_terminal_session_and_keeps_state() {
+        let usd = asset_id("USD");
+        let qqq = asset_id("QQQ");
+        let mut state = OptionState::default();
+        let mut spec = fee_spec(usd, qqq);
+        spec.expiry_ts = 2_000;
+        spec.last_trade_ts = 2_000;
+        spec.settlement_ts = 2_001;
+        spec.status = ContractStatus::ExpiryHalt;
+        state.contracts.insert(1, spec);
+        state.positions.insert((7, 1), position(7, 1, 100));
+        state.user_positions.insert((7, 1));
+        state.contract_positions.insert((1, 7));
+        state.rebuild_derived();
+
+        let response = state.apply(&OptionCommand::RescheduleContract {
+            contract: 1,
+            expiry_ts: 4_000,
+            last_trade_ts: 4_000,
+            settlement_ts: 4_001,
+        });
+        assert!(matches!(
+            response.outcome,
+            OptionOutcome::ContractRescheduled {
+                contract: 1,
+                expiry_ts: 4_000,
+                last_trade_ts: 4_000,
+                settlement_ts: 4_001,
+            }
+        ));
+        let updated = state.contract(1).unwrap();
+        assert_eq!(updated.expiry_ts, 4_000);
+        assert_eq!(updated.last_trade_ts, 4_000);
+        assert_eq!(updated.settlement_ts, 4_001);
+        assert_eq!(updated.status, ContractStatus::ExpiryHalt);
+        assert_eq!(state.position(7, 1).unwrap().size, Fixed::from_units(1));
+
+        // Invalid ordering is rejected without changing the stored schedule.
+        let rejected = state.apply(&OptionCommand::RescheduleContract {
+            contract: 1,
+            expiry_ts: 3_000,
+            last_trade_ts: 4_000,
+            settlement_ts: 4_001,
+        });
+        assert!(matches!(
+            rejected.outcome,
+            OptionOutcome::Rejected {
+                code: OptionErrorCode::InvalidContract
+            }
+        ));
+        assert_eq!(state.contract(1).unwrap().expiry_ts, 4_000);
+
+        // A settled/terminal contract cannot be rescheduled.
+        state.contracts.get_mut(&1).unwrap().status = ContractStatus::Settled;
+        state.settlements.insert(
+            1,
+            ExpirySettlement {
+                contract: 1,
+                epoch: 1,
+                settlement_price: Fixed::from_units(100),
+                settlement_ts: 4_001,
+                evidence: "test".to_string(),
+                created_seq: 1,
+            },
+        );
+        let closed = state.apply(&OptionCommand::RescheduleContract {
+            contract: 1,
+            expiry_ts: 6_000,
+            last_trade_ts: 6_000,
+            settlement_ts: 6_001,
+        });
+        assert!(matches!(
+            closed.outcome,
+            OptionOutcome::Rejected {
+                code: OptionErrorCode::ContractClosed
+            }
+        ));
+        assert_eq!(state.contract(1).unwrap().expiry_ts, 4_000);
     }
 
     #[test]

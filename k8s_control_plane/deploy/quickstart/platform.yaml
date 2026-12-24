@@ -383,9 +383,9 @@ metadata:
   name: qqq-261225
   namespace: match-quickstart
 spec:
-  expiryTs: 1798156800000
-  lastTradeTs: 1798070400000
-  settlementTs: 1798243200000
+  expiryTs: 1798232400000
+  lastTradeTs: 1798232400000
+  settlementTs: 1798232460000
   cutoffMs: 300000
   settlementDelayMs: 0
   delistAfterMs: 0

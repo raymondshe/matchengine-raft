@@ -1355,6 +1355,15 @@ pub enum OptionCommand {
         now_ms: u64,
         reason: String,
     },
+    /// Correct a non-terminal contract's session schedule in place. Existing
+    /// orders, positions, collateral and settlement history are preserved.
+    /// Appended last so existing postcard variant indices stay stable.
+    RescheduleContract {
+        contract: ContractId,
+        expiry_ts: u64,
+        last_trade_ts: u64,
+        settlement_ts: u64,
+    },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -1588,6 +1597,13 @@ pub enum OptionOutcome {
         settlement_ts: u64,
         status: ContractStatus,
         already_closed: bool,
+    },
+    /// The replicated contract session schedule was corrected in place.
+    ContractRescheduled {
+        contract: ContractId,
+        expiry_ts: u64,
+        last_trade_ts: u64,
+        settlement_ts: u64,
     },
 }
 
@@ -1904,6 +1920,15 @@ impl std::fmt::Display for OptionCommand {
                 settlement_price,
                 ..
             } => write!(f, "admin_close_contract({contract},{settlement_price})"),
+            Self::RescheduleContract {
+                contract,
+                expiry_ts,
+                last_trade_ts,
+                settlement_ts,
+            } => write!(
+                f,
+                "reschedule_contract({contract},{last_trade_ts},{expiry_ts},{settlement_ts})"
+            ),
             Self::Batch { commands } => write!(f, "batch({})", commands.len()),
         }
     }

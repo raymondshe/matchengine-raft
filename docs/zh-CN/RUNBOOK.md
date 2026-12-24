@@ -483,15 +483,15 @@ curl -s -u root:taosdata -X POST http://tdengine.match-eu-1.example/rest/sql \
   -d 'SELECT SERVER_VERSION()'
 ```
 
-TDengine manifest 是单 dnode 实验配置：一个 8 Gi 的 `local-path` PVC、`taosadapter` 监听 6042，
-以及一个 Node sidecar 持有 IPv4 `0.0.0.0:6041`（Service/NetworkPolicy 端口）。它不是
+TDengine manifest 是单 dnode 实验配置：一个 8 Gi 的 `local-path` PVC，
+`taosadapter` 直接在 6041 提供 REST（文档中的 Service/NetworkPolicy 端口）。它不是
 [HISTORICAL_BARS.md](../HISTORICAL_BARS.md) 中的三节点 `REPLICA 3` 生产拓扑。
 `k8s_control_plane/deploy/tdengine-ha.yaml` 才是该生产 profile：三副本 StatefulSet、稳定
 FQDN、每个 dnode 独立的 `data`/`logs` PVC、PodDisruptionBudget、仅限行情数据的 NetworkPolicy
 和资源 requests。该 manifest 为每个 dnode 导出 `TAOS_FQDN` 和 `TAOS_FIRST_EP`，在 headless
-Service 上设置 `publishNotReadyAddresses` 以便第一个节点在其他节点加入前可解析，运行与实验
-profile 相同的 IPv4 adapter bridge，并使用一次性 `tdengine-ha-bootstrap` Job 创建两个 follower
-mnode。镜像 entrypoint 需要 root 写 `/etc/hosts` 和 `/etc/timezone`；容器会丢弃 Linux
+Service 上设置 `publishNotReadyAddresses` 以便第一个节点在其他节点加入前可解析，
+并使用一次性 `tdengine-ha-bootstrap` Job 创建两个 follower mnode。镜像 entrypoint 需要 root
+写 `/etc/hosts` 和 `/etc/timezone`；容器会丢弃 Linux
 capabilities。将 `tdengine-credentials.yaml.example` 复制为真实 Secret，与生产 overlay 一起
 apply，并用 `--tdengine-replica 3` 配置 `MarketDataService.spec.history`，使 K 线数据库本身以
 `REPLICA 3` 创建。

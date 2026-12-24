@@ -534,10 +534,6 @@ spec:
             # is the only port clients need; native 6030 stays cluster-internal.
             - name: TAOS_FQDN
               value: localhost
-            # Move the adapter off 6041 so the IPv4 bridge can own that port;
-            # the Service and NetworkPolicy stay on 6041 for every client.
-            - name: TAOS_ADAPTER_PORT
-              value: "6042"
             # Suppress taosAdapter's per-request WEB INFO/GIN debug logs in the
             # lab. Keep warnings and errors so real failures remain visible.
             - name: TAOS_ADAPTER_LOG_LEVEL
@@ -574,32 +570,6 @@ spec:
               mountPath: /etc/taos/taos.cfg
               subPath: taos.cfg
               readOnly: true
-        # taosadapter 3.3.6 binds an IPv6-only :::6041 listener, which this
-        # lab's IPv4 ClusterIP cannot reach. The adapter is moved to 6042 and
-        # this sidecar owns IPv4 0.0.0.0:6041, forwarding to 127.0.0.1:6042.
-        # The Service and the market-data NetworkPolicy stay on 6041.
-        - name: ipv4-bridge
-          image: node:22-alpine
-          imagePullPolicy: IfNotPresent
-          command: ["node", "-e"]
-          args:
-            - |
-              const net = require('net');
-              net.createServer((client) => {
-                const upstream = net.connect({ host: '127.0.0.1', port: 6042 });
-                client.on('error', () => upstream.destroy());
-                upstream.on('error', () => client.destroy());
-                client.pipe(upstream).pipe(client);
-              }).listen({ host: '0.0.0.0', port: 6041 }, () => console.log('ipv4 bridge 6041 -> 127.0.0.1:6042'));
-          resources:
-            requests:
-              cpu: 10m
-              memory: 16Mi
-            limits:
-              cpu: 100m
-              # Node 22's proxy process peaks above 64 MiB under the
-              # market-data query fan-out; 64 MiB caused crash loops.
-              memory: 128Mi
       volumes:
         - name: data
           persistentVolumeClaim:

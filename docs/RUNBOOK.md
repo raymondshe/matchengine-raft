@@ -544,15 +544,17 @@ curl -s -u root:taosdata -X POST http://tdengine.match-eu-1.example/rest/sql \
   -d 'SELECT SERVER_VERSION()'
 ```
 
-The TDengine manifest is the single-dnode lab profile: an 8 Gi `local-path` PVC, `taosadapter` on
-6042 and a Node sidecar owning IPv4 `0.0.0.0:6041` (the Service/NetworkPolicy port). It is not the
-three-dnode `REPLICA 3` production topology in [HISTORICAL_BARS.md](./HISTORICAL_BARS.md).
-`k8s_control_plane/deploy/tdengine-ha.yaml` is that production profile: a three-replica StatefulSet
-with stable FQDNs, per-dnode `data`/`logs` PVCs, a PodDisruptionBudget, a
-market-data-only NetworkPolicy and resource requests. The manifest exports `TAOS_FQDN` and
-`TAOS_FIRST_EP` per dnode, sets `publishNotReadyAddresses` on the headless service so the first
-node is resolvable while the others join, runs the same IPv4 adapter bridge as the lab profile,
-and uses a one-shot `tdengine-ha-bootstrap` Job to create the two follower mnodes. The image
+The TDengine manifest is the single-dnode lab profile: an 8 Gi `local-path` PVC
+with `taosadapter` serving REST directly on 6041 (the documented Service and
+NetworkPolicy port). It is not the three-dnode `REPLICA 3` production topology
+in [HISTORICAL_BARS.md](./HISTORICAL_BARS.md).
+`k8s_control_plane/deploy/tdengine-ha.yaml` is that production profile: a
+three-replica StatefulSet with stable FQDNs, per-dnode `data`/`logs` PVCs, a
+PodDisruptionBudget, a market-data-only NetworkPolicy and resource requests.
+The manifest exports `TAOS_FQDN` and `TAOS_FIRST_EP` per dnode, sets
+`publishNotReadyAddresses` on the headless service so the first node is
+resolvable while the others join, and uses a one-shot `tdengine-ha-bootstrap`
+Job to create the two follower mnodes. The image
 entrypoint needs root to write `/etc/hosts` and `/etc/timezone`; the container drops Linux
 capabilities. Copy `tdengine-credentials.yaml.example` to a real Secret, apply it with the
 production overlay, and configure `MarketDataService.spec.history` with `--tdengine-replica 3` so

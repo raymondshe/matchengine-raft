@@ -23,8 +23,8 @@ finality, exact `/klines`/`/bars` values, spool replay and the `503` outage path
 `410`/pre-listing behavior after shortening `KEEP` from 3650 to 30 days (the schema helper also
 scales `DURATION` so TDengine's `KEEP >= 3 * DURATION` rule does not reject a short retention),
 duplicate-timestamp replacement versus the monotonic audit allocator, `REPLICA 3`/`VGROUPS 3`
-placement across three dnodes (a K8s HA profile also forms three mnodes and serves REST through its
-IPv4 bridge), and UTC `INTERVAL(24h)`/`INTERVAL(72h)` windows on a non-UTC server. Named live tests
+placement across three dnodes (a K8s HA profile also forms three mnodes and serves REST through
+taosAdapter on port 6041), and UTC `INTERVAL(24h)`/`INTERVAL(72h)` windows on a non-UTC server. Named live tests
 are in `market_data_system/tests/history.rs`; see [`HISTORY.md`](./HISTORY.md) and
 [`docs/RUNBOOK.md`](./RUNBOOK.md) for the commands.
 
@@ -217,7 +217,7 @@ failure mode the one-store rule exists to prevent.
 
 | Environment | Topology |
 |---|---|
-| Local / OrbStack demo | One single-dnode TDengine container (`k8s_control_plane/deploy/tdengine.yaml`), data on an 8 Gi `local-path` PVC (plus an IPv4 bridge for `taosAdapter`), one `--role=writer` pod, one or more `--role=reader` pods |
+| Local / OrbStack demo | One single-dnode TDengine container (`k8s_control_plane/deploy/tdengine.yaml`), data on an 8 Gi `local-path` PVC (`taosadapter` directly on 6041), one `--role=writer` pod, one or more `--role=reader` pods |
 | Kubernetes (phase 1) | TDengine 3 dnodes + 3 mnodes with `REPLICA 3`; writer `Deployment` (1 replica, Lease, small spool PVC); reader `Deployment` (N, no volume); one `Service` fronts writer and readers |
 | Kubernetes (phase 3) | Readers scale with an HPA; TDengine scales by adding dnodes/vgroups; no object store on the read path |
 | Air-gapped / CI | A throwaway TDengine container; `--role=writer --import-dir` seeds the store; readers run against the same DSN |

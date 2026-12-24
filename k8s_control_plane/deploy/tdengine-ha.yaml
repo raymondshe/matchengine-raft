@@ -1,7 +1,7 @@
 # Production TDengine profile for the historical-bar store.
 #
 # The checked-in tdengine.yaml is the disposable single-dnode lab profile
-# (8 Gi local-path PVC, taosAdapter on 6042 plus an IPv4 bridge sidecar, REPLICA 1).
+# (8 Gi local-path PVC, taosAdapter directly on 6041, REPLICA 1).
 # This overlay replaces it with three dnodes/mnodes, per-dnode PVCs and a
 # database created with REPLICA 3 by market_data_system --tdengine-replica 3.
 #
@@ -134,10 +134,6 @@ spec:
               value: "4096"
             - name: TAOS_DEBUG_FLAG
               value: "131"
-            # taosAdapter binds IPv6 on this image; the sidecar owns the IPv4
-            # Service port. Keeper/explorer are not part of this database.
-            - name: TAOS_ADAPTER_PORT
-              value: "6042"
             - name: TAOS_DISABLE_KEEPER
               value: "1"
             - name: TAOS_DISABLE_EXPLORER
@@ -169,36 +165,6 @@ spec:
               mountPath: /var/lib/taos
             - name: logs
               mountPath: /var/log/taos
-        # taosAdapter 3.3.6 binds an IPv6-only :::6041 listener, which this
-        # lab's IPv4 ClusterIP cannot reach. The adapter is moved to 6042 and
-        # this sidecar owns IPv4 0.0.0.0:6041, forwarding to 127.0.0.1:6042.
-        - name: ipv4-bridge
-          image: node:22-alpine
-          imagePullPolicy: IfNotPresent
-          command: ["node", "-e"]
-          args:
-            - |
-              const net = require('net');
-              net.createServer((client) => {
-                const upstream = net.connect({ host: '127.0.0.1', port: 6042 });
-                client.on('error', () => upstream.destroy());
-                upstream.on('error', () => client.destroy());
-                client.pipe(upstream).pipe(client);
-              }).listen({ host: '0.0.0.0', port: 6041 }, () => console.log('ipv4 bridge 6041 -> 127.0.0.1:6042'));
-          securityContext:
-            allowPrivilegeEscalation: false
-            capabilities:
-              drop: ["ALL"]
-            runAsNonRoot: true
-            runAsUser: 1000
-            runAsGroup: 1000
-          resources:
-            requests:
-              cpu: 10m
-              memory: 16Mi
-            limits:
-              cpu: 100m
-              memory: 64Mi
   volumeClaimTemplates:
     - metadata:
         name: data

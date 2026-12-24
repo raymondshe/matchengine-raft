@@ -19,6 +19,37 @@ use openraft::storage::RaftLogStorage;
 use openraft::storage::RaftStateMachine;
 use tokio::sync::oneshot;
 
+/// Caps glibc's per-thread malloc arena count for ledger processes.
+///
+/// Ledger voters spawn a Tokio worker per host CPU (10 on the OrbStack VM) and
+/// glibc otherwise creates up to `8 * CPUs` independent arenas. Snapshot and
+/// state rewrites touch each arena, and glibc retains the freed 64 MiB arena
+/// heaps for the process lifetime; across the spot/perp/delivery/options
+/// voters that pinned ~2.5 GiB of anonymous RSS on a 12 GiB node and pushed it
+/// into global OOM. Call this before building the Tokio runtime. Set
+/// `MALLOC_ARENA_MAX` to override the two-arena default (glibc-only; no-op on
+/// other targets such as macOS test builds).
+pub fn limit_glibc_arenas() {
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    {
+        const M_ARENA_MAX: i32 = -8;
+        unsafe extern "C" {
+            fn mallopt(param: i32, value: i32) -> i32;
+        }
+        let value = std::env::var("MALLOC_ARENA_MAX")
+            .ok()
+            .and_then(|raw| raw.parse::<i32>().ok())
+            .filter(|value| *value > 0)
+            .unwrap_or(2);
+        // SAFETY: mallopt(M_ARENA_MAX, n) has scalar arguments and only tunes
+        // glibc's allocator; calling it at process startup before worker
+        // threads allocate is safe.
+        unsafe {
+            mallopt(M_ARENA_MAX, value);
+        }
+    }
+}
+
 /// Number of workers for OpenRaft's dedicated runtime from `RAFT_CORE_WORKERS`.
 ///
 /// Unset or `0` returns `None`, keeping Raft on the process runtime. A

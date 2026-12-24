@@ -1432,6 +1432,23 @@ impl OptionLedgerClient {
         .await
     }
 
+    /// Correct a non-terminal contract's session schedule in place.
+    pub async fn reschedule_contract(
+        &self,
+        contract: ContractId,
+        expiry_ts: u64,
+        last_trade_ts: u64,
+        settlement_ts: u64,
+    ) -> Result<OptionResponse, ClientError> {
+        self.submit(&OptionCommand::RescheduleContract {
+            contract,
+            expiry_ts,
+            last_trade_ts,
+            settlement_ts,
+        })
+        .await
+    }
+
     pub async fn fund_insurance(
         &self,
         transfer_id: crate::types::TransferId,

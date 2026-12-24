@@ -106,6 +106,17 @@ enum Command {
         #[arg(long)]
         status: String,
     },
+    /// Correct a non-terminal contract's expiry session schedule in place.
+    RescheduleContract {
+        #[arg(long, default_value_t = 1)]
+        contract: u32,
+        #[arg(long)]
+        expiry_ts: u64,
+        #[arg(long)]
+        last_trade_ts: u64,
+        #[arg(long)]
+        settlement_ts: u64,
+    },
     /// Administratively close a contract for chain rotation: expire working
     /// orders, release their holds, settle all open positions at the supplied
     /// price (or a fresh replicated checkpoint), release short margin and
@@ -468,6 +479,23 @@ async fn main() -> Result<()> {
                 }
                 println!("contract {contract} -> {}", status.as_str());
             }
+        }
+        Command::RescheduleContract {
+            contract,
+            expiry_ts,
+            last_trade_ts,
+            settlement_ts,
+        } => {
+            let response = client
+                .reschedule_contract(contract, expiry_ts, last_trade_ts, settlement_ts)
+                .await?;
+            if !response.is_ok() {
+                anyhow::bail!(
+                    "reschedule rejected for contract {contract}: {:?}",
+                    response.outcome
+                );
+            }
+            println!("{}", serde_json::to_string_pretty(&response.outcome)?);
         }
         Command::AdminClose {
             contract,

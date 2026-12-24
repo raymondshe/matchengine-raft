@@ -2,6 +2,104 @@
 
 Completed work record moved out of [`TODO.md`](../TODO.md). Newest first; `git log -- TODO.md` preserves the full inline record from earlier revisions.
 
+- **2026-12-24 — Options chain disappeared at UTC midnight; ExpiryHalt positions parked awaiting a 24h-late settlement timestamp.**
+  - **Root cause:** the checked-in static `OptionExpiry qqq-261225` in
+    `deploy/quickstart/platform.yaml` used midnight-UTC placeholders instead of the configured
+    `16:00 America/New_York` session: `lastTradeTs: 1798070400000` (2026-12-24 00:00 UTC),
+    `expiryTs: 1798156800000` (2026-12-25 00:00 UTC) and `settlementTs: 1798243200000`
+    (2026-12-26 00:00 UTC). At the 23:55 UTC cutoff / midnight last-trade time the options-expiry
+    worker set all 20 contracts to `ExpiryHalt` and cancelled/released their working orders; open
+    positions in users 2/3 stayed open awaiting `settlementTs` two days later. The terminal filters
+    `expiry_halt`/`settling`/`settled` contracts out of the live chain, so no QQQ chain rendered,
+    and the replicated contract specs could not be fixed by reloading `contracts.json` (immutable
+    terms are not overwritten).
+  - **Fix:** corrected the static `OptionExpiry` to the configured session times:
+    `expiryTs = lastTradeTs = 1798232400000` (2026-12-25 16:00 EST / 21:00 UTC) and
+    `settlementTs = 1798232460000` (21:01 UTC, 60s settlement delay), keeping
+    `cutoffMs: 300000` and the USD cash settlement fallback. Appended
+    `OptionCommand::RescheduleContract` / `OptionOutcome::ContractRescheduled`,
+    `OptionLedgerClient::reschedule_contract` and `options-cli reschedule-contract`; the state
+    machine validates timestamp ordering, rejects settled/settling/delisted contracts, and keeps
+    existing orders, positions, collateral/holds and settlement history untouched. Added a state
+    regression test and quickstart catalog assertions for the static expiry schedule.
+  - **Live repair:** patched live `OptionExpiry/qqq-261225`, built and rolled
+    `matchengine-options-ledger@sha256:a1f9d7917577ff5b5c493a3d4cd09b82cd4f031a676708bc5e456435f34cc9ec`
+    through manager `POST /api/v1/option-ledger-services/quick-options-ledger/upgrade` (operator
+    rolled the voter and worker supervisor), then rescheduled contracts 1-20 and set them back to
+    `Trading` through `options-cli`. Ledger metrics now report 20 Trading / 0 ExpiryHalt / 348
+    previously settled contracts; the reschedule preserved the open positions, collateral/holds and
+    settlement history (the remaining positions then closed through normal live orders, leaving
+    0 stuck positions). Manager
+    `ChainReady=True` with 20/20 ready contracts and `OptionExpiry` status `Trading`; BFF
+    `/options/v1/chain` returns all 20 rows with `status:"trading"`, `tradingStatus:"TRADING"`,
+    `expiryTs:1798232400000`, `settlementTs:1798232460000`; `/options/v1/mark` is healthy. At the
+    corrected 2026-12-25 21:00 UTC expiry, the expiry worker will halt and settle any open
+    positions in USD cash via `SettleExpiryBatch` at 21:01 UTC instead of waiting until
+    2026-12-26; `/md/klines` remains 200 and `/api/v1/ready` is `ready=true errors=0`.
+  - **Checks:** `options_ledger` fmt/clippy/tests (`--locked`, including new reschedule state test),
+    `k8s_control_plane` fmt/quickstart 15/15, `order_system` `cargo check --all-targets --locked`,
+    Rust 1.95.0 check for `options_ledger`, `scripts/check-docs.py`, `scripts/check-pins.py`,
+    `git diff --check`. Changes remain uncommitted.
+
+- **2026-12-24 — OrbStack global OOM cascade and `/md/klines` 503 root cause.**
+  - **Root cause:** the 12 GiB OrbStack VM ran with pod swap disabled (`memory.swap.max=0`)
+    and global OOM killed low-request Burstable pods every few minutes. Two allocator-retention
+    problems plus a TDengine sidecar consumed the headroom:
+    (1) ledger voters never set `MALLOC_ARENA_MAX`, so glibc created up to `8 * CPUs` per-thread
+    arenas and retained freed 64 MiB arena heaps after snapshot/state rewrites. In the live node
+    `quick-options-ledger-0` held 1.08 GiB RSS of which 918 MiB was anonymous arena mappings
+    (13 x ~64 MiB); `quick-perp-ledger-0` was 767 MiB, `delivery-btc-0` 806 MiB, `delivery-eth-0`
+    489 MiB and `quick-spot-ledger-0` 513 MiB (~3.6 GiB total);
+    (2) packed engine supervisors capped children at `MALLOC_ARENA_MAX=2`, but each active
+    contract still kept a second 64 MiB arena heap, so the three 20-contract `quick-options` pods
+    sat at ~1.1 GiB each; and
+    (3) the TDengine `ipv4-bridge` Node sidecar was OOM-killed 88 times (`CrashLoopBackOff`) on a
+    128 MiB limit, leaving Service port 6041 without a listener and moving the adapter to 6042;
+    market-data `/klines` then returned `503 {"error":"store unavailable"}` after 5 s TDengine
+    timeouts/breaker opens, and internal keeper/explorer requests to `localhost:6041` failed on
+    IPv6 `::1`.
+  - **Ledger fix:** added `matchengine_ledger_kit::runtime::limit_glibc_arenas()` calling glibc
+    `mallopt(M_ARENA_MAX, 2)` (overridable by `MALLOC_ARENA_MAX`) before building the Tokio
+    runtime in the spot, perp, options and delivery voter binaries. Built and rolled every voter
+    through the manager upgrade APIs:
+    `matchengine-ledger@sha256:6004853541987b921f425679828b9e441e33cf1ca60626b71a9a246cadc7a14b`
+    (`quick-spot-ledger`, `quick-spot-ledger-1`),
+    `matchengine-perp-ledger@sha256:d9545e6728964ec873975451e90ae20b06cdc16e267980f5f7316886f0d5e1fb`
+    (`quick-perp-ledger`, `quick-perp-ledger-1`),
+    `matchengine-delivery-ledger@sha256:162c3bbfd88a5a9ca42f351ffc23151c4b2fa11142e4beb6b40b3667b61386fe`
+    (`delivery-btc`, `delivery-eth`) and
+    `matchengine-options-ledger@sha256:2a0d94c724a59a26deef68f90fa5fce480579e4f928994f3370edcd1767bc7d8`
+    (`quick-options-ledger`), each with operator one-at-a-time rollout. Post-roll `kubectl top`
+    memory: options-ledger 1,052 MiB → 281 MiB, perp-ledger 746 MiB → 443 MiB, delivery-btc
+    784 MiB → 324 MiB, delivery-eth 473 MiB → 160 MiB, spot-ledger 498 MiB → 177 MiB.
+  - **Engine fix:** changed `match_supervisor` children default from `MALLOC_ARENA_MAX=2` to `1`
+    (still overridable) so packed contracts share the main arena instead of retaining an extra
+    64 MiB arena. Built and rolled
+    `matchengine-raft@sha256:bdf1cdaad8140726c57adc60024989631f29218f6c7c90af183923d1456a53e6`
+    through manager `POST /api/v1/shards/{name}/upgrade` for `quick-spot`, `quick-perp`,
+    `quick-delivery` and `quick-options-261225`; all four report `Ready` with rollout
+    `complete=true`, 3/3 updated/ready. Options pods dropped from ~1.1 GiB to ~550-590 MiB.
+  - **TDengine fix:** removed the unnecessary `ipv4-bridge` sidecar and `TAOS_ADAPTER_PORT=6042`
+    override from `deploy/tdengine.yaml`, `deploy/quickstart/tdengine.yaml` and
+    `deploy/tdengine-ha.yaml` (and docs/tests); taosAdapter's dual-stack listener serves REST
+    directly on 6041 for IPv4 ClusterIP and localhost IPv6. Applied the quickstart manifest;
+    `tdengine-744587687b-p4znd` is `1/1 Running` with no restart/OOM.
+  - **Live verification:** node `MemFree` ~3.13 GiB / `MemAvailable` ~3.37 GiB (`kubectl top node`
+    7.8 GiB / 64%, zram swap only ~115 MiB used by system, all new pods `swap=0`), no new OOM
+    events and no restarts after rollout completion; manager `/api/v1/ready` is `ready=true errors=0`; all
+    shards/ledgers/workers Ready; baseline ledger state retained (`quick-spot-ledger-0` applied
+    52.07M, perp 7.997M, options 9.192M, delivery 2.631M/0.942M, 28 routes/targets present);
+    `/md/klines` returns 200 in ~20-120 ms for `btcusd-261225`, `btcusd-270326`, `ethusd-261225`
+    and `gbpusd` at `1m`/`1h` with `limit=500`.
+  - **Checks:** `shared`, `ledger`, `perp_ledger`, `options_ledger`, `delivery_ledger` and
+    `k8s_control_plane` fmt/`clippy --all-targets -- -D warnings`; `shared` workspace tests,
+    `ledger`/`perp_ledger`/`options_ledger`/`delivery_ledger` full `--locked` test suites,
+    `match_engine` `match_supervisor` unit tests 8/8 and `k8s_control_plane` quickstart
+    integration tests 15/15; Rust 1.95.0 `cargo check --all-targets --locked` for `shared`,
+    `delivery_ledger`, `ledger`, `perp_ledger`, `options_ledger`; quickstart/deploy/lab kustomize
+    renders; `scripts/check-docs.py`, `scripts/check-pins.py`, `git diff --check`. Changes remain
+    uncommitted.
+
 - **2026-12-23 — Terminal order-book side tags fully visible and aligned across views.**
   - **Layout:** `.book-price-button` now uses `space-between` with the `BID`/`ASK` tag left-aligned and the price right-aligned, `.book-side-tag` no longer shrinks or wraps, and the price column was widened to 41% (size/total 29.5% each) with tighter 6px cell padding and 10px headers. The tag is no longer pushed outside the price cell and clipped by `.book-side` overflow in perp/delivery, and spot no longer leaves a large gap before `BID`/`ASK`.
   - **Live:** built and rolled `matchengine-trading-terminal:0.0.41-booktag2`

@@ -68,7 +68,7 @@ once settled, and the idle cadence (1 s by default) is a local timer check rathe
 | **`options-dispatcher`** | Sole engine writer. Claims pending submit/cancel/amend records under a replicated lease, groups by target and coalesces one engine `Batch` | this README |
 | **`options-ingestor`** | Ordered fill/lifecycle ingestion (`ApplyOptionEvents`); one loop per target in `--ingest` multi-target mode | this README |
 | **`options-bridge`** | Spot escrow ↔ option collateral worker: deposit, withdraw, reconcile, stuck-transfer reporting and the `bridge_not_backed` gate | this README |
-| **`options-cli`** | Contract/account/position/risk/settlement/liquidation admin, `admin-close` contract rotation, membership, stats, state digest and pending-outbox reads; `cancel-engine-order` cancels one resting engine order over gRPC for `httpWrites: false` recovery | this README |
+| **`options-cli`** | Contract/account/position/risk/settlement/liquidation admin, `admin-close` contract rotation, `reschedule-contract` session schedule repair, membership, stats, state digest and pending-outbox reads; `cancel-engine-order` cancels one resting engine order over gRPC for `httpWrites: false` recovery | this README |
 | **`options-pricer`** | Off-ledger marks/IV/Greeks, stress checkpoint (`SetRiskCheckpoint`), NATS mark view and HTTP chain/surface read model | this README |
 | **`options-expiry`** | Close-only cutoff, expiry halt, working-order cancellation, source-quorum settlement price, paged `SettleExpiryBatch`, optional delist | this README |
 | **`options-risk`** | Bounded health sweep, stale-mark gate, working-order cancellation and forced `LiquidateOptionPosition` with the insurance/shortfall waterfall | this README |

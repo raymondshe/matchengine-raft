@@ -893,10 +893,12 @@ async fn spawn_child(opt: &Opt, spec: &ProcessSpec) -> io::Result<SpawnedChild> 
         command.env("RUST_LOG", log);
     }
     // Engine processes have a small worker pool; glibc otherwise grows a
-    // separate arena per thread (notably during snapshot serialization), which
-    // multiplies RSS across the dozens of contracts packed into one pod.
+    // separate 64 MiB arena heap per thread (notably during snapshot
+    // serialization) and retains it for the process lifetime. With dozens of
+    // packed contracts that multiplies RSS, so children share the main arena
+    // unless an operator explicitly sets MALLOC_ARENA_MAX.
     if std::env::var_os("MALLOC_ARENA_MAX").is_none() {
-        command.env("MALLOC_ARENA_MAX", "2");
+        command.env("MALLOC_ARENA_MAX", "1");
     }
 
     let log_writer = if let Some(dir) = &opt.log_dir {

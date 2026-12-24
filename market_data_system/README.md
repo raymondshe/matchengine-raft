@@ -876,15 +876,14 @@ TDengine `DURATION` down so the `KEEP >= 3 * DURATION` rule still holds.
 
 The OrbStack lab runs a single dnode from
 `k8s_control_plane/deploy/tdengine.yaml` (localhost FQDN, 8 Gi `local-path` PVC).
-`taosadapter` 3.3.6 binds an IPv6-only `:::6041` listener that this IPv4
-ClusterIP cannot reach, so the manifest moves the adapter to 6042 and adds a
-tiny Node sidecar that owns IPv4 `0.0.0.0:6041` and forwards to
-`127.0.0.1:6042`; the Service and the market-data NetworkPolicy stay on 6041.
-`k8s_control_plane/deploy/tdengine-ha.yaml` is the three-dnode profile: it sets
-`TAOS_FQDN`/`TAOS_FIRST_EP` for each dnode, publishes unready headless endpoints
-so the cluster can form, runs the same IPv4 adapter bridge, and uses a bootstrap
-Job to create the three mnodes. The image entrypoint must run as root because it
-prepares `/etc/hosts` and `/etc/timezone`; capabilities are dropped. The global
+`taosadapter` serves REST/WebSocket on 6041 directly (the image's dual-stack
+listener accepts both IPv4 ClusterIP traffic and localhost IPv6 clients); no
+bridge sidecar is needed. `k8s_control_plane/deploy/tdengine-ha.yaml` is the
+three-dnode profile: it sets `TAOS_FQDN`/`TAOS_FIRST_EP` for each dnode,
+publishes unready headless endpoints so the cluster can form, and uses a
+bootstrap Job to create the three mnodes. The image entrypoint must run as root
+because it prepares `/etc/hosts` and `/etc/timezone`; capabilities are dropped.
+The global
 market-data service is built from `docker/k8s-history.Dockerfile`
 (`matchengine-marketdata:history-arm64-v31`) and receives `--history` plus the
 DSN from `MarketDataService.spec.history`; the options-cell discovery service uses

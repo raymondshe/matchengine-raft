@@ -305,8 +305,8 @@ fn quickstart_tdengine_reserves_bounded_host_memory() {
         "TDengine must use its minimum accepted 1 GiB reserve on a small OrbStack VM"
     );
     assert!(
-        text.contains("memory: 128Mi"),
-        "the IPv4 bridge sidecar must not crash-loop under query fan-out"
+        !text.contains("ipv4-bridge") && !text.contains("TAOS_ADAPTER_PORT"),
+        "taosAdapter serves dual-stack on 6041 directly; no bridge sidecar is needed"
     );
 }
 
@@ -367,6 +367,15 @@ fn quickstart_catalog_is_valid_and_renders() {
             .len(),
         20
     );
+    let expiry = catalog
+        .option_expiry("qqq-261225")
+        .expect("quickstart static option expiry");
+    assert_eq!(
+        expiry.spec.expiry_ts, 1_798_232_400_000,
+        "static QQQ expiry must close at 16:00 America/New_York (21:00 UTC in winter)"
+    );
+    assert_eq!(expiry.spec.last_trade_ts, expiry.spec.expiry_ts);
+    assert_eq!(expiry.spec.settlement_ts, expiry.spec.expiry_ts + 60_000);
 
     let market_data = catalog
         .market_data_services
@@ -1822,7 +1831,7 @@ fn live_contract_projection_covers_terms_engine_feed_and_revisions() {
         .expect("contract 1 target");
     assert_eq!(contract["phase"], "trading");
     assert_eq!(contract["chainRevision"], 7);
-    assert_eq!(contract["optionsExpiryTs"], 1_798_156_800_000u64);
+    assert_eq!(contract["optionsExpiryTs"], 1_798_232_400_000u64);
     assert_eq!(contract["optionsStrike"], "600");
     assert_eq!(contract["optionsRight"], "call");
 
