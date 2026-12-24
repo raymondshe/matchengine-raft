@@ -1557,6 +1557,70 @@ pub(crate) async fn cancel_replace_inner(
     .await
 }
 
+/// Recover quote totals for a whole page with one retained-event scan.
+/// A limit price is not an execution price. An incomplete total is unknown.
+async fn apply_spot_quotes(backend: &crate::state::EngineBackend, orders: &mut [ExchangeOrder]) {
+    if backend.product != crate::freeze::Product::Spot
+        || !orders.iter().any(|order| order.executed_qty > Fixed::ZERO)
+    {
+        return;
+    }
+    let events = backend.trade_fill_events().await;
+    let events = events.as_deref().map(Vec::as_slice).unwrap_or_default();
+    project_spot_quotes(orders, events);
+}
+
+fn project_spot_quotes(orders: &mut [ExchangeOrder], events: &[MatchEvent]) {
+    let mut by_sequence: HashMap<u64, usize> = orders
+        .iter()
+        .enumerate()
+        .filter(|(_, order)| order.executed_qty > Fixed::ZERO)
+        .map(|(index, order)| (order.order_id, index))
+        .collect();
+    let mut totals = vec![Some((0i128, 0i128)); orders.len()];
+    for event in events.iter().rev() {
+        match event.kind {
+            MatchEventKind::Amended => {
+                if let Some(previous) = event.previous_sequence
+                    && let Some(&index) = by_sequence.get(&event.order_sequence)
+                {
+                    by_sequence.entry(previous).or_insert(index);
+                }
+            }
+            MatchEventKind::Fill => {
+                for sequence in [Some(event.order_sequence), event.counterparty_sequence]
+                    .into_iter()
+                    .flatten()
+                {
+                    let Some(&index) = by_sequence.get(&sequence) else {
+                        continue;
+                    };
+                    totals[index] = totals[index].and_then(|(qty, quote)| {
+                        if event.error.contains(
+                            matchengine_raft::order_book::MatchErrorCode::NotionalOverflow,
+                        ) {
+                            return None;
+                        }
+                        Some((
+                            qty.checked_add(event.volume.raw())?,
+                            quote.checked_add(event.quote_volume.raw())?,
+                        ))
+                    });
+                }
+            }
+            _ => {}
+        }
+    }
+    for (order, total) in orders.iter_mut().zip(totals) {
+        if order.executed_qty > Fixed::ZERO {
+            order.cummulative_quote_qty = match total {
+                Some((qty, quote)) if qty == order.executed_qty.raw() => Fixed::from_raw(quote),
+                _ => Fixed::from_units(-1),
+            };
+        }
+    }
+}
+
 fn exchange_order_from_summary(
     target: &str,
     summary: &crate::state::ExchangeOrderSummary,
@@ -1697,6 +1761,7 @@ async fn cancel_inner_with(
     }
     order.transact_time = now_ms();
     order.update_time = now_ms();
+    apply_spot_quotes(&backend, std::slice::from_mut(&mut order)).await;
     Ok(order)
 }
 
@@ -1747,6 +1812,7 @@ async fn query_order_inner_with(
     if order.orig_client_order_id.is_none() {
         order.orig_client_order_id = summary.client_order_id.clone();
     }
+    apply_spot_quotes(&backend, std::slice::from_mut(&mut order)).await;
     Ok(order)
 }
 
@@ -1914,6 +1980,7 @@ pub(crate) async fn open_orders_inner(
     };
     let mut orders = Vec::new();
     for backend in backends {
+        let start = orders.len();
         let state = app.state(&backend.id, 200, Some(user), false).await?;
         for entry in state.orders.items.iter().chain(state.stops.items.iter()) {
             let query = backend.ledger_view_by_sequence(entry.order.sequence).await;
@@ -1927,6 +1994,7 @@ pub(crate) async fn open_orders_inner(
                 orders.push(exchange_order_from_engine(&backend.id, &entry.order));
             }
         }
+        apply_spot_quotes(&backend, &mut orders[start..]).await;
     }
     Ok(orders)
 }
@@ -2478,6 +2546,8 @@ pub(crate) async fn all_orders_inner(
         } else {
             Vec::new()
         };
+        let mut rows = rows;
+        apply_spot_quotes(&backend, &mut rows).await;
         return Ok((rows, None));
     }
 
@@ -2530,10 +2600,9 @@ pub(crate) async fn all_orders_inner(
         None
     };
     matched.truncate(limit);
-    Ok((
-        matched.into_iter().map(|(order, _)| order).collect(),
-        next_cursor,
-    ))
+    let mut rows: Vec<_> = matched.into_iter().map(|(order, _)| order).collect();
+    apply_spot_quotes(&backend, &mut rows).await;
+    Ok((rows, next_cursor))
 }
 
 async fn resolve_history_order(
@@ -3083,6 +3152,36 @@ mod tests {
 
     use crate::state::OrderEntryMode;
     use crate::state::TargetSpec;
+
+    #[test]
+    fn executed_quote_includes_both_sides_and_fills_before_repricing() {
+        let order = Order::new(
+            OrderSide::Buy,
+            Fixed::from_units(105),
+            Fixed::from_units(3),
+            12,
+        );
+        let mut row = exchange_order_from_engine("btcusdt", &order);
+        row.executed_qty = Fixed::from_units(2);
+        let mut first = MatchEvent::for_cancel(1, &order);
+        first.kind = MatchEventKind::Fill;
+        first.order_sequence = 10;
+        first.price = Fixed::from_units(100);
+        first.volume = Fixed::from_units(1);
+        first.quote_volume = first.price;
+        let mut amend = MatchEvent::for_cancel(2, &order);
+        amend.kind = MatchEventKind::Amended;
+        amend.previous_sequence = Some(10);
+        let mut last = first;
+        last.order_sequence = 13;
+        last.counterparty_sequence = Some(12);
+        last.price = Fixed::from_units(105);
+        last.quote_volume = last.price;
+        project_spot_quotes(std::slice::from_mut(&mut row), &[first, amend, last]);
+        assert_eq!(row.cummulative_quote_qty, Fixed::from_units(205));
+        project_spot_quotes(std::slice::from_mut(&mut row), &[amend, last]);
+        assert_eq!(row.cummulative_quote_qty, Fixed::from_units(-1));
+    }
 
     #[test]
     fn fixed_decimal_places_derives_lot_and_tick_precision() {
