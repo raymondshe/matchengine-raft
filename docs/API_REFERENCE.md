@@ -173,12 +173,23 @@ engine is log order `(log_index, ordinal)`, not wall-clock order. `/events` curs
 |---|---|---|
 | `orderId` / `sequence` | one engine book | The engine sequence; keep it for cancel/amend and event correlation. |
 | `intent_id` | one ledger/cell | The durable intent id returned by a ledger-only placement. |
-| `client_order_id` / `newClientOrderId` | one ledger cell | Idempotency key. Retry the **same** key after a timeout; never use a new key after a durable reservation. |
+| `client_order_id` / `newClientOrderId` | one ledger cell | Reuse the same key and order terms for a retry. Spot retries are subject to the retention window below. |
 | `transfer_id` | one bridge ledger | Durable collateral-transfer id. |
 | `client_transfer_id` | per user/client | Idempotency key for a wallet transfer. |
 
 The BFF returns `202 Accepted` with a `status_url` when the ledger owns the write asynchronously.
 Poll that URL until the state is terminal or `open`; do not resubmit with a new client key.
+
+**Spot retry window.** The ledger keeps open orders and a bounded history of terminal
+orders. It targets 100,000 terminal orders per cell, with 1,000 orders of pruning slack.
+All users in that cell share the window, so there is no fixed retry duration. Once the
+[ledger prunes a terminal order](../ledger/README.md), it also removes the client key.
+Replaying the same request can then create a new intent and reserve funds again.
+
+After a long disconnect, a missing status does not prove that placement failed. If the
+original outcome is unknown and retention is uncertain, stop automatic retries and
+reconcile the saved intent ID and client key against order, fill and balance records
+before deciding whether to place another order.
 
 ### 2.4 HTTP status and errors
 
@@ -322,7 +333,8 @@ curl -s -X POST http://127.0.0.1:24300/api/v1/orders \
   -H 'Content-Type: application/json' -H 'X-Demo-Action: submit' \
   -d '{"target":"gbpusd","user_id":7,"side":"Buy","type":"Limit","tif":"GTC","price":"1.25","volume":"100","client_order_id":"spot-1","wait_ms":0}'
 
-# follow the durable intent
+# Save the intent ID and follow the returned status URL. If an old status is
+# missing, reconcile the order before replaying spot-1 (see §2.3).
 curl -s 'http://127.0.0.1:24300/api/v1/orders/<intent_id>?target=gbpusd'
 
 # cancel the resting order by engine sequence
@@ -399,7 +411,8 @@ Binance and uses no Binance credentials; the demo is unsigned and `userId` selec
 
 Supported order types: `LIMIT`, `MARKET`, `STOP_LOSS`, `STOP_LOSS_LIMIT`, `LIMIT_MAKER`;
 `TAKE_PROFIT*` is rejected. `orderId` is the engine sequence; `newClientOrderId` is the shared
-idempotency key. `newOrderRespType=ACK|RESULT|FULL` with `waitMs` capped at 2 s returns `202`
+idempotency key, subject to the [spot retry window](#23-ids-and-idempotency).
+`newOrderRespType=ACK|RESULT|FULL` with `waitMs` capped at 2 s returns `202`
 and explicit `PENDING_NEW`/`PENDING_CANCEL`/`PENDING_AMEND` only when unresolved after the wait;
 lifecycle statuses are `PENDING_NEW`, `NEW`, `PARTIALLY_FILLED`, `FILLED`, `PENDING_CANCEL`,
 `PENDING_AMEND`, `CANCELED`, `REJECTED`, `EXPIRED`; a timeout is never `REJECTED`. FULL includes
