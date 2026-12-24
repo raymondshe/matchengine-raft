@@ -95,6 +95,11 @@ data:
     # 0  no query allowed, queries are disabled
     # queryBufferSize           -1
 
+    # Load these local settings from this file on every start instead of the
+    # dnode's persisted mnode copy. With the default (0) the setting below is
+    # ignored and TDengine uses its 20% default reserve.
+    forceReadConfig           1
+
     # Keep 1 GiB of host memory free. This is TDengine's minimum accepted
     # reserve (the default is 20% of host physical memory); queries are
     # rejected with "Query memory exhausted" whenever MemAvailable drops
@@ -204,8 +209,7 @@ data:
     # generate core file when service crash
     # enableCoreFile            1
 
-    # force the use of parameters from the configuration file
-    # forceReadConfig           0
+    # Parameters above intentionally override the persisted mnode local config.
     monitor 0
     monitorFQDN localhost
 

@@ -547,7 +547,15 @@ curl -s -u root:taosdata -X POST http://tdengine.match-eu-1.example/rest/sql \
 The TDengine manifest is the single-dnode lab profile: an 8 Gi `local-path` PVC
 with `taosadapter` serving REST directly on 6041 (the documented Service and
 NetworkPolicy port). It is not the three-dnode `REPLICA 3` production topology
-in [HISTORICAL_BARS.md](./HISTORICAL_BARS.md).
+in [HISTORICAL_BARS.md](./HISTORICAL_BARS.md). On TDengine 3.3.x the lab
+`taos.cfg` ConfigMaps set `forceReadConfig 1` so local limits such as
+`minReservedMemorySize 1024` override the dnode's persisted mnode copy on every
+start. With the default `forceReadConfig 0`, TDengine ignores the file value and
+reserves 20% of host memory (~2.4 GiB on the 12 GiB OrbStack VM); when OrbStack
+resumes and `MemAvailable` falls below that, every query fails with
+`Query memory exhausted` (`0x8000073A`, SQL error `1850`) and `/md/klines`
+returns `503 {"error":"store unavailable"}`. `forceReadConfig` was removed in
+TDengine 3.4, where the limit must be set with `ALTER DNODE ...` instead.
 `k8s_control_plane/deploy/tdengine-ha.yaml` is that production profile: a
 three-replica StatefulSet with stable FQDNs, per-dnode `data`/`logs` PVCs, a
 PodDisruptionBudget, a market-data-only NetworkPolicy and resource requests.

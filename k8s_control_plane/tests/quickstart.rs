@@ -301,6 +301,10 @@ fn nats_manifests_run_a_three_pod_jetstream_cluster() {
 fn quickstart_tdengine_reserves_bounded_host_memory() {
     let text = include_str!("../deploy/quickstart/tdengine.yaml");
     assert!(
+        text.contains("forceReadConfig           1"),
+        "TDengine must load local limits from taos.cfg instead of the persisted mnode copy"
+    );
+    assert!(
         text.contains("minReservedMemorySize     1024"),
         "TDengine must use its minimum accepted 1 GiB reserve on a small OrbStack VM"
     );

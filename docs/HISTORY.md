@@ -2,6 +2,29 @@
 
 Completed work record moved out of [`TODO.md`](../TODO.md). Newest first; `git log -- TODO.md` preserves the full inline record from earlier revisions.
 
+- **2026-12-24 — `/md/klines` 503 after OrbStack resume: TDengine query memory limit was never applied.**
+  - **Root cause:** the lab manifests set `minReservedMemorySize 1024` in the TDengine
+    `taos.cfg` ConfigMap but left `forceReadConfig` at its default `0`, which tells TDengine
+    3.3.x to use the dnode's persisted mnode local configuration instead of the file.
+    `taosd -C` and `show dnode 1 variables` therefore reported `minReservedMemorySize 0`, so
+    TDengine auto-reserved 20% of the 12 GiB OrbStack VM (~2.45 GiB). After the OrbStack resume
+    brought workloads back, host `MemAvailable` settled around 2.2–2.4 GiB, below that reserve;
+    every taosd query was rejected locally with `Query memory exhausted` (`0x8000073A`, SQL
+    error `1850`), which market-data reported and `/md/klines` returned
+    `503 {"error":"store unavailable"}`. `ALTER DNODE ... 'minReservedMemorySize' '1024'` also
+    failed with `1853` while available memory was below TDengine's 5 GiB/4 GiB alter guard.
+  - **Fix:** added `forceReadConfig 1` to `k8s_control_plane/deploy/tdengine.yaml` and
+    `k8s_control_plane/deploy/quickstart/tdengine.yaml` so the checked-in local settings
+    (including `minReservedMemorySize 1024`) override the persisted mnode copy on every start.
+    Applied the quickstart manifest and restarted the `tdengine` Deployment. `taosd -C` and
+    `show dnode 1 variables` now report `forceReadConfig=1` and `minReservedMemorySize=1024`;
+    `/md/klines` returns 200 for `btcusd-261225` (`limit=500`), `ethusd-261225`,
+    `btcusd-270326` and `gbpusd`, `/md/ready` reports `history.ready=true`/`store.available=true`
+    with 0 dropped events/rows, the TDengine PVC and bar state survived the restart, manager
+    readiness reports `ready=true errors=0` and the options chain remains 20/20 `trading`.
+    Updated the quickstart manifest test to assert the config-file override; changes remain
+    uncommitted.
+
 - **2026-12-24 — Options chain disappeared at UTC midnight; ExpiryHalt positions parked awaiting a 24h-late settlement timestamp.**
   - **Root cause:** the checked-in static `OptionExpiry qqq-261225` in
     `deploy/quickstart/platform.yaml` used midnight-UTC placeholders instead of the configured
