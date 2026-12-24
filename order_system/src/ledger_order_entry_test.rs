@@ -973,6 +973,38 @@ async fn ledger_only_place_is_submitted_once_by_the_dispatcher() {
         .unwrap();
     assert_eq!(1, exact.len());
     assert_eq!("full-buy", exact[0].client_order_id());
+    // The floor is inclusive and shares the ledger sequence domain with
+    // the exclusive cursor. The matching engine has its own counter.
+    let summary = history_backend
+        .exchange_summary_by_client_id(7, "full-buy")
+        .await
+        .unwrap()
+        .unwrap();
+    assert_ne!(Some(summary.created_seq), summary.engine_sequence);
+    for order_id in [None, Some(buy_full.order_id())] {
+        for (floor, expected) in [
+            (summary.created_seq, true),
+            (summary.created_seq + 1, false),
+        ] {
+            let mut params = history_params();
+            params.order_id = order_id;
+            params.from_id = Some(floor);
+            let (rows, _) = crate::exchange_api::all_orders_inner(&app, params, false)
+                .await
+                .unwrap();
+            assert_eq!(
+                rows.iter().any(|row| row.client_order_id() == "full-buy"),
+                expected
+            );
+        }
+    }
+    let mut window = history_params();
+    window.from_id = Some(summary.created_seq);
+    window.cursor = Some(summary.created_seq);
+    let (empty, _) = crate::exchange_api::all_orders_inner(&app, window, false)
+        .await
+        .unwrap();
+    assert!(empty.is_empty());
     let mut page_params = history_params();
     page_params.limit = Some(1);
     let (page, next_cursor) = crate::exchange_api::all_orders_inner(&app, page_params, false)
