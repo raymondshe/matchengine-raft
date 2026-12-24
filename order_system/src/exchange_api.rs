@@ -2617,11 +2617,58 @@ struct TradeHistoryRow {
     realized_pnl: Fixed,
 }
 
+/// MatchEvent has no wall clock. Use the taker's intake time for both
+/// participants, including a maker whose own order predates the fill.
+async fn counterparty_times(
+    backend: &crate::state::EngineBackend,
+    orders: &HashMap<u64, crate::state::HistoryOrderRef>,
+    events: &[MatchEvent],
+) -> Result<HashMap<u64, u64>, ExchangeError> {
+    use futures::{StreamExt, TryStreamExt};
+
+    // A taker may have rested and been repriced since its initial fill.
+    // Resolve only distinct missing takers for this user's maker fills.
+    let mut current = HashMap::new();
+    let mut needed = HashMap::new();
+    for event in events.iter().rev() {
+        let sequence = event.order_sequence;
+        if event.kind == MatchEventKind::Amended {
+            if let Some(previous) = event.previous_sequence {
+                current.insert(
+                    previous,
+                    current.get(&sequence).copied().unwrap_or(sequence),
+                );
+            }
+        } else if event.kind == MatchEventKind::Fill
+            && !orders.contains_key(&sequence)
+            && event
+                .counterparty_sequence
+                .is_some_and(|maker| orders.contains_key(&maker))
+        {
+            needed.insert(
+                sequence,
+                current.get(&sequence).copied().unwrap_or(sequence),
+            );
+        }
+    }
+    futures::stream::iter(needed)
+        .map(|(sequence, latest)| async move {
+            let summary = backend.exchange_summary_by_sequence(latest).await?;
+            Ok::<_, ApiError>((
+                sequence,
+                summary.map_or(0, |row| row.engine_order.timestamp),
+            ))
+        })
+        .buffer_unordered(8)
+        .try_collect()
+        .await
+        .map_err(ExchangeError::from)
+}
+
 async fn collect_trade_rows(
     backend: &crate::state::EngineBackend,
     perp: bool,
     user: u64,
-    now: u64,
     order_filter: Option<u64>,
 ) -> Result<Vec<TradeHistoryRow>, ExchangeError> {
     let symbol_config: SymbolConfig = backend.symbol_config().await?;
@@ -2637,6 +2684,10 @@ async fn collect_trade_rows(
         .map_err(ExchangeError::from)?;
     let mut cache: HashMap<u64, Option<crate::state::HistoryOrderRef>> = HashMap::new();
     let mut rows: Vec<TradeHistoryRow> = Vec::new();
+    let times = match &user_orders {
+        Some(orders) => counterparty_times(backend, orders, &fill_events).await?,
+        None => HashMap::new(),
+    };
     for fill in fill_events.iter() {
         if fill.kind != matchengine_raft::match_result::MatchEventKind::Fill {
             continue;
@@ -2669,36 +2720,12 @@ async fn collect_trade_rows(
             }
             None => None,
         };
-        // Order-intent timestamps are the trade clock (MatchEvent carries no
-        // wall time). Legacy/seeded orders can have 0; resolve the other side
-        // only in that rare case so the row keeps a stable timestamp instead
-        // of the read-time fallback.
-        let mut taker_time = taker.as_ref().map(|order| order.time).unwrap_or(0);
-        let mut maker_time = maker.as_ref().map(|order| order.time).unwrap_or(0);
-        if (taker.is_some() || maker.is_some())
-            && taker_time == 0
-            && maker_time == 0
-            && let Some(orders) = &user_orders
-        {
-            if !orders.contains_key(&fill.order_sequence)
-                && let Some(order) =
-                    resolve_history_order(backend, perp, fill.order_sequence, &mut cache).await
-            {
-                taker_time = order.time;
-            }
-            if let Some(sequence) = maker_seq
-                && !orders.contains_key(&sequence)
-                && maker_time == 0
-                && let Some(order) =
-                    resolve_history_order(backend, perp, sequence, &mut cache).await
-            {
-                maker_time = order.time;
-            }
-        }
-        let time = [taker_time, maker_time]
-            .into_iter()
-            .find(|time| *time > 0)
-            .unwrap_or(now);
+        // Never substitute the read clock for a missing historical timestamp.
+        let time = taker
+            .as_ref()
+            .map(|order| order.time)
+            .or_else(|| times.get(&fill.order_sequence).copied())
+            .unwrap_or(0);
         let trade_id = crate::options_api::trade_id(fill);
         if let Some(order) = &taker
             && order.user == user
@@ -2838,8 +2865,7 @@ pub(crate) async fn trades_history_inner(
     let backend = resolve_exchange_backend(app, &params.symbol, perp)?;
     let user = params.user_id.unwrap_or(0);
     let limit = history_limit(params.limit, 500)?;
-    let now = now_ms();
-    let rows = collect_trade_rows(&backend, perp, user, now, params.order_id).await?;
+    let rows = collect_trade_rows(&backend, perp, user, params.order_id).await?;
     let cursor = params.cursor.or(params.before);
     let mut filtered: Vec<TradeHistoryRow> = rows
         .into_iter()
@@ -2959,11 +2985,10 @@ pub(crate) async fn income_inner(
     };
     let user = params.user_id.unwrap_or(0);
     let limit = history_limit(params.limit, 100)?;
-    let now = now_ms();
     let mut rows: Vec<(serde_json::Value, String)> = Vec::new();
     let mut seen_transfers = std::collections::HashSet::new();
     for backend in backends {
-        let filled = collect_trade_rows(&backend, true, user, now, None).await?;
+        let filled = collect_trade_rows(&backend, true, user, None).await?;
         for row in filled {
             if row.realized_pnl != Fixed::ZERO {
                 let value = serde_json::json!({
