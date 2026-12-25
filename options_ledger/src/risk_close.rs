@@ -23,6 +23,7 @@ use crate::types::DecisionId;
 use crate::types::OptionCommand;
 use crate::types::OptionContractSpec;
 use crate::types::OptionLiquidation;
+use crate::types::OptionMark;
 use crate::types::OptionOutcome;
 use crate::types::OrderView;
 use crate::types::UserId;
@@ -197,15 +198,19 @@ impl RiskWorker {
             // position-page reads on every idle tick.
             return Ok(RiskStats::default());
         }
-        let mark = self
-            .client
-            .contract_risk(self.config.contract)
-            .await?
-            .and_then(|risk| risk.mark)
-            .ok_or_else(|| RiskError::Config("no replicated mark is available".into()))?;
-        if mark.mark <= Fixed::ZERO {
-            return Err(RiskError::Config("replicated mark is not positive".into()));
-        }
+        let Some(mark) = usable_risk_mark(
+            self.client
+                .contract_risk(self.config.contract)
+                .await?
+                .and_then(|risk| risk.mark),
+        )?
+        else {
+            // A zero mark is ordinary for a worthless deep-OTM contract near
+            // expiry. The ledger rejects zero-mark liquidations, and a short
+            // option with zero mark has no liability to close here, so skip
+            // the contract instead of reporting a worker failure every tick.
+            return Ok(RiskStats::default());
+        };
         let mut stats = RiskStats::default();
         // Contract-scoped page: only this contract's positions are read. The
         // old global `positions_page` made every risk child scan every
@@ -515,6 +520,16 @@ fn report_risk_failures(
     suppressed_total
 }
 
+/// A missing replicated mark is a retryable worker error; a present zero mark
+/// is a valid worthless-contract observation that has no liquidation action.
+fn usable_risk_mark(mark: Option<OptionMark>) -> Result<Option<OptionMark>, RiskError> {
+    match mark {
+        None => Err(RiskError::Config("no replicated mark is available".into())),
+        Some(mark) if mark.mark > Fixed::ZERO => Ok(Some(mark)),
+        Some(_) => Ok(None),
+    }
+}
+
 fn matched_execution(mark: Fixed, bps: u32, spec: &OptionContractSpec) -> Fixed {
     let bump = mark * Fixed::from_units(i128::from(bps)) / Fixed::from_units(10_000);
     let price = mark + bump;
@@ -722,6 +737,30 @@ mod tests {
         assert_eq!(
             0,
             report_risk_failures(&mut error_log, missing, 2_100 + ERROR_LOG_INTERVAL_MS)
+        );
+    }
+
+    #[test]
+    fn zero_risk_marks_are_skipped_while_missing_marks_retry() {
+        let mark = |value: Fixed| OptionMark {
+            contract: 1,
+            mark: value,
+            iv: Fixed::ZERO,
+            stress_im_per_contract: Fixed::ZERO,
+            stress_mm_per_contract: Fixed::ZERO,
+        };
+        assert!(matches!(
+            usable_risk_mark(None),
+            Err(RiskError::Config(message)) if message == "no replicated mark is available"
+        ));
+        assert_eq!(usable_risk_mark(Some(mark(Fixed::ZERO))).unwrap(), None);
+        assert_eq!(
+            usable_risk_mark(Some(mark(-Fixed::from_units(1)))).unwrap(),
+            None
+        );
+        assert_eq!(
+            usable_risk_mark(Some(mark(Fixed::from_units(1)))).unwrap(),
+            Some(mark(Fixed::from_units(1)))
         );
     }
 

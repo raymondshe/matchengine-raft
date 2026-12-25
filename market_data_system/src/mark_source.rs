@@ -105,6 +105,13 @@ pub async fn run(
                     Some(payload) => match decode(&payload) {
                         Ok(view) => {
                             last_nats = Some(Instant::now());
+                            let Some(view) = project_mark(view, last.as_ref()) else {
+                                tracing::debug!(
+                                    symbol = %spec.symbol,
+                                    "unhealthy mark has no positive mark/index yet"
+                                );
+                                continue;
+                            };
                             last = Some(view.clone());
                             publish(&runtime, &registry, &spec.symbol, view, history.as_ref());
                         }
@@ -124,6 +131,13 @@ pub async fn run(
                 if !spec.url.is_empty() {
                     match fetch(&client, &url).await {
                         Ok(view) => {
+                            let Some(view) = project_mark(view, last.as_ref()) else {
+                                tracing::debug!(
+                                    symbol = %spec.symbol,
+                                    "unhealthy mark has no positive mark/index yet"
+                                );
+                                continue;
+                            };
                             last = Some(view.clone());
                             publish(&runtime, &registry, &spec.symbol, view, history.as_ref());
                         }
@@ -294,6 +308,28 @@ async fn fetch(client: &reqwest::Client, url: &str) -> Result<MarkPriceView, Str
     parse_response(body)
 }
 
+/// Keeps the public mark/index positive while publishing an unhealthy source
+/// view (deep source outage publishes zero mark/index): retain the previous
+/// positive observation and expose `healthy=false` until a fresh mark arrives.
+/// A first unhealthy observation with no positive fallback is not published.
+fn project_mark(
+    mut view: MarkPriceView,
+    previous: Option<&MarkPriceView>,
+) -> Option<MarkPriceView> {
+    if !view.healthy
+        && let Some(previous) =
+            previous.filter(|prev| prev.mark > Fixed::ZERO && prev.index > Fixed::ZERO)
+    {
+        if view.mark <= Fixed::ZERO {
+            view.mark = previous.mark;
+        }
+        if view.index <= Fixed::ZERO {
+            view.index = previous.index;
+        }
+    }
+    (view.mark > Fixed::ZERO && view.index > Fixed::ZERO).then_some(view)
+}
+
 fn parse_response(body: MarkResponse) -> Result<MarkPriceView, String> {
     let mark = body
         .mark
@@ -303,7 +339,10 @@ fn parse_response(body: MarkResponse) -> Result<MarkPriceView, String> {
         .index
         .parse::<Fixed>()
         .map_err(|_| "invalid index".to_string())?;
-    if mark <= Fixed::ZERO || index <= Fixed::ZERO {
+    if mark < Fixed::ZERO
+        || index < Fixed::ZERO
+        || (body.healthy && (mark <= Fixed::ZERO || index <= Fixed::ZERO))
+    {
         return Err("mark/index must be positive".to_string());
     }
     let funding_rate = body
@@ -408,12 +447,51 @@ mod tests {
     }
 
     #[test]
-    fn rejects_a_zero_mark() {
+    fn rejects_a_healthy_zero_mark() {
         let body: MarkResponse = serde_json::from_value(serde_json::json!({
             "epoch": 1, "mark": "0", "index": "60000", "timestampMs": 1,
-            "healthy": false, "reason": "bad"
+            "healthy": true, "reason": ""
         }))
         .unwrap();
         assert!(parse_response(body).is_err());
+    }
+
+    #[test]
+    fn unhealthy_zero_mark_keeps_the_last_positive_public_mark() {
+        let previous = parse_response(
+            serde_json::from_value::<MarkResponse>(serde_json::json!({
+                "epoch": 1, "mark": "60000", "index": "60001", "timestampMs": 1,
+                "healthy": true, "reason": ""
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        let unhealthy = parse_response(
+            serde_json::from_value::<MarkResponse>(serde_json::json!({
+                "epoch": 2, "mark": "0", "index": "0", "timestampMs": 2,
+                "healthy": false, "reason": "source quorum"
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        let projected = project_mark(unhealthy, Some(&previous)).unwrap();
+        assert_eq!(projected.mark, previous.mark);
+        assert_eq!(projected.index, previous.index);
+        assert!(!projected.healthy);
+        assert_eq!(projected.reason, "source quorum");
+        assert!(project_mark(projected, None).is_some());
+    }
+
+    #[test]
+    fn an_unhealthy_first_mark_with_no_fallback_is_not_published() {
+        let unhealthy = parse_response(
+            serde_json::from_value::<MarkResponse>(serde_json::json!({
+                "epoch": 1, "mark": "0", "index": "0", "timestampMs": 1,
+                "healthy": false, "reason": "source quorum"
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        assert!(project_mark(unhealthy, None).is_none());
     }
 }

@@ -1094,6 +1094,28 @@ async fn build_snapshot(
     pending_move: &mut Option<f64>,
     now: u64,
 ) -> Result<Snapshot, String> {
+    // Expired/settled contracts remain in the catalog and contracts file until
+    // retention removes them; they have no live marks to evaluate. Keep the
+    // underlying index/feed fresh, but publish a healthy empty chain once no
+    // contract is live instead of reporting invalid_contract on every tick.
+    let live_contracts: Vec<&RiskContract> = contracts
+        .iter()
+        .filter(|contract| contract.expiry_ts > now)
+        .collect();
+    if live_contracts.is_empty() {
+        let underlying =
+            match fetch_underlying(opt, client, previous_price, pending_move, now).await {
+                Ok(underlying) => underlying,
+                Err(error) => match *previous_price {
+                    Some(price) if price.is_finite() && price > 0.0 => UnderlyingResult {
+                        price: Fixed::from(price),
+                        ts_ms: now,
+                    },
+                    _ => return Err(error),
+                },
+            };
+        return Ok(empty_snapshot(params, &underlying, now));
+    }
     let underlying = fetch_underlying(opt, client, previous_price, pending_move, now).await?;
     let quotes = fetch_quotes(opt, client, now).await?;
     let quote_by_contract: BTreeMap<u32, OptionQuote> = quotes
@@ -1103,7 +1125,7 @@ async fn build_snapshot(
         .collect();
     let mut evaluated = Vec::new();
     let mut errors = Vec::new();
-    for contract in contracts {
+    for contract in live_contracts {
         let Some(quote) = quote_by_contract.get(&contract.contract).copied() else {
             continue;
         };
@@ -1165,6 +1187,32 @@ async fn build_snapshot(
             marks,
         },
     })
+}
+
+fn empty_snapshot(params: &RiskParams, underlying: &UnderlyingResult, now: u64) -> Snapshot {
+    Snapshot {
+        underlying: params.underlying_id,
+        underlying_price: underlying.price,
+        epoch: 0,
+        ts_ms: now,
+        last_attempt_ms: now,
+        healthy: true,
+        source_error: None,
+        evaluated: Vec::new(),
+        rows: Vec::new(),
+        mark_view: MarkView {
+            schema: 1,
+            underlying: params.underlying_id,
+            underlying_price: underlying.price,
+            underlying_ts_ms: underlying.ts_ms,
+            epoch: 0,
+            ts_ms: now,
+            healthy: true,
+            degraded: false,
+            source_error: None,
+            marks: Vec::new(),
+        },
+    }
 }
 
 #[derive(Debug)]
@@ -1863,6 +1911,80 @@ mod tests {
         let checkpoint = snapshot.checkpoint(&params(), 3).unwrap();
         assert_eq!(3, checkpoint.epoch);
         assert_eq!(1, checkpoint.marks.len());
+    }
+
+    #[tokio::test]
+    async fn expired_contracts_produce_a_healthy_empty_snapshot() {
+        let now = now_ms();
+        let expired = json!({
+            "contract": 1,
+            "symbol": "QQQ-261225-100-C",
+            "underlying": 1,
+            "strike": "100",
+            "expiryTs": now.saturating_sub(1),
+            "right": "call",
+            "multiplier": "100"
+        });
+        let contracts = temp_file("contracts.json", &json!([expired]));
+        let quotes = temp_file("quotes.json", &quote_json(now));
+        let opt = test_opt(contracts, quotes, "100");
+        let mut previous = None;
+        let mut pending = None;
+        let snapshot = build_snapshot(
+            &opt,
+            &params(),
+            &load_contracts(&opt.contracts_file, 1).unwrap(),
+            &BTreeMap::new(),
+            None,
+            &mut previous,
+            &mut pending,
+            now,
+        )
+        .await
+        .expect("all-expired contracts are an idle healthy chain");
+        assert!(snapshot.healthy);
+        assert!(!snapshot.mark_view.degraded);
+        assert!(snapshot.source_error.is_none());
+        assert!(snapshot.evaluated.is_empty());
+        assert!(snapshot.rows.is_empty());
+        assert!(snapshot.mark_view.marks.is_empty());
+        assert_eq!(snapshot.underlying_price, Fixed::from_units(100));
+        assert_eq!(snapshot.mark_view.underlying_price, Fixed::from_units(100));
+    }
+
+    #[tokio::test]
+    async fn expired_contracts_are_skipped_beside_live_contracts() {
+        let now = now_ms();
+        let expired = json!({
+            "contract": 2,
+            "symbol": "QQQ-261225-100-P",
+            "underlying": 1,
+            "strike": "100",
+            "expiryTs": now.saturating_sub(1),
+            "right": "put",
+            "multiplier": "100"
+        });
+        let contracts = temp_file("contracts.json", &json!([contract_json(now), expired]));
+        let quotes = temp_file("quotes.json", &quote_json(now));
+        let opt = test_opt(contracts, quotes, "100");
+        let mut previous = None;
+        let mut pending = None;
+        let snapshot = build_snapshot(
+            &opt,
+            &params(),
+            &load_contracts(&opt.contracts_file, 1).unwrap(),
+            &BTreeMap::new(),
+            None,
+            &mut previous,
+            &mut pending,
+            now,
+        )
+        .await
+        .expect("live contract still evaluates");
+        assert_eq!(1, snapshot.evaluated.len());
+        assert_eq!(1, snapshot.evaluated[0].contract.contract);
+        assert!(snapshot.source_error.is_none());
+        assert!(snapshot.healthy);
     }
 
     #[tokio::test]
