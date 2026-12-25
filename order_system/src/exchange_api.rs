@@ -1557,6 +1557,70 @@ pub(crate) async fn cancel_replace_inner(
     .await
 }
 
+/// Recover quote totals for a whole page with one retained-event scan.
+/// A limit price is not an execution price. An incomplete total is unknown.
+async fn apply_spot_quotes(backend: &crate::state::EngineBackend, orders: &mut [ExchangeOrder]) {
+    if backend.product != crate::freeze::Product::Spot
+        || !orders.iter().any(|order| order.executed_qty > Fixed::ZERO)
+    {
+        return;
+    }
+    let events = backend.trade_fill_events().await;
+    let events = events.as_deref().map(Vec::as_slice).unwrap_or_default();
+    project_spot_quotes(orders, events);
+}
+
+fn project_spot_quotes(orders: &mut [ExchangeOrder], events: &[MatchEvent]) {
+    let mut by_sequence: HashMap<u64, usize> = orders
+        .iter()
+        .enumerate()
+        .filter(|(_, order)| order.executed_qty > Fixed::ZERO)
+        .map(|(index, order)| (order.order_id, index))
+        .collect();
+    let mut totals = vec![Some((0i128, 0i128)); orders.len()];
+    for event in events.iter().rev() {
+        match event.kind {
+            MatchEventKind::Amended => {
+                if let Some(previous) = event.previous_sequence
+                    && let Some(&index) = by_sequence.get(&event.order_sequence)
+                {
+                    by_sequence.entry(previous).or_insert(index);
+                }
+            }
+            MatchEventKind::Fill => {
+                for sequence in [Some(event.order_sequence), event.counterparty_sequence]
+                    .into_iter()
+                    .flatten()
+                {
+                    let Some(&index) = by_sequence.get(&sequence) else {
+                        continue;
+                    };
+                    totals[index] = totals[index].and_then(|(qty, quote)| {
+                        if event.error.contains(
+                            matchengine_raft::order_book::MatchErrorCode::NotionalOverflow,
+                        ) {
+                            return None;
+                        }
+                        Some((
+                            qty.checked_add(event.volume.raw())?,
+                            quote.checked_add(event.quote_volume.raw())?,
+                        ))
+                    });
+                }
+            }
+            _ => {}
+        }
+    }
+    for (order, total) in orders.iter_mut().zip(totals) {
+        if order.executed_qty > Fixed::ZERO {
+            order.cummulative_quote_qty = match total {
+                Some((qty, quote)) if qty == order.executed_qty.raw() => Fixed::from_raw(quote),
+                _ => Fixed::from_units(-1),
+            };
+        }
+    }
+}
+
 fn exchange_order_from_summary(
     target: &str,
     summary: &crate::state::ExchangeOrderSummary,
@@ -1697,6 +1761,7 @@ async fn cancel_inner_with(
     }
     order.transact_time = now_ms();
     order.update_time = now_ms();
+    apply_spot_quotes(&backend, std::slice::from_mut(&mut order)).await;
     Ok(order)
 }
 
@@ -1747,6 +1812,7 @@ async fn query_order_inner_with(
     if order.orig_client_order_id.is_none() {
         order.orig_client_order_id = summary.client_order_id.clone();
     }
+    apply_spot_quotes(&backend, std::slice::from_mut(&mut order)).await;
     Ok(order)
 }
 
@@ -1914,6 +1980,7 @@ pub(crate) async fn open_orders_inner(
     };
     let mut orders = Vec::new();
     for backend in backends {
+        let start = orders.len();
         let state = app.state(&backend.id, 200, Some(user), false).await?;
         for entry in state.orders.items.iter().chain(state.stops.items.iter()) {
             let query = backend.ledger_view_by_sequence(entry.order.sequence).await;
@@ -1927,6 +1994,7 @@ pub(crate) async fn open_orders_inner(
                 orders.push(exchange_order_from_engine(&backend.id, &entry.order));
             }
         }
+        apply_spot_quotes(&backend, &mut orders[start..]).await;
     }
     Ok(orders)
 }
@@ -2347,9 +2415,9 @@ pub struct TradeHistoryParams {
     #[serde(default)]
     pub limit: Option<usize>,
     #[serde(default)]
-    pub cursor: Option<u64>,
+    pub cursor: Option<String>,
     #[serde(default)]
-    pub before: Option<u64>,
+    pub before: Option<String>,
     #[serde(default, alias = "user_id")]
     pub user_id: Option<u64>,
 }
@@ -2398,10 +2466,13 @@ fn history_response(rows: Vec<ExchangeOrder>, next_cursor: Option<u64>) -> HttpR
     response.json(rows)
 }
 
-fn history_values_response(rows: Vec<serde_json::Value>, next_cursor: Option<u64>) -> HttpResponse {
+fn history_values_response(
+    rows: Vec<serde_json::Value>,
+    next_cursor: Option<String>,
+) -> HttpResponse {
     let mut response = HttpResponse::Ok();
     if let Some(next) = next_cursor {
-        response.insert_header(("X-Next-Cursor", next.to_string()));
+        response.insert_header(("X-Next-Cursor", next));
         response.insert_header(("X-Has-More", "true"));
     } else {
         response.insert_header(("X-Has-More", "false"));
@@ -2467,7 +2538,7 @@ pub(crate) async fn all_orders_inner(
         let time = summary.engine_order.timestamp;
         let in_range = start_time.is_none_or(|start| time >= start)
             && end_time.is_none_or(|end| time <= end)
-            && from_id.is_none_or(|floor| summary.engine_sequence.is_some_and(|seq| seq >= floor));
+            && from_id.is_none_or(|floor| summary.created_seq >= floor);
         let rows = if in_range {
             vec![exchange_order_from_summary(
                 &backend.id,
@@ -2478,6 +2549,8 @@ pub(crate) async fn all_orders_inner(
         } else {
             Vec::new()
         };
+        let mut rows = rows;
+        apply_spot_quotes(&backend, &mut rows).await;
         return Ok((rows, None));
     }
 
@@ -2497,8 +2570,7 @@ pub(crate) async fn all_orders_inner(
             let time = summary.engine_order.timestamp;
             let in_range = start_time.is_none_or(|start| time >= start)
                 && end_time.is_none_or(|end| time <= end)
-                && from_id
-                    .is_none_or(|floor| summary.engine_sequence.is_some_and(|seq| seq >= floor));
+                && from_id.is_none_or(|floor| summary.created_seq >= floor);
             if !in_range {
                 continue;
             }
@@ -2530,10 +2602,9 @@ pub(crate) async fn all_orders_inner(
         None
     };
     matched.truncate(limit);
-    Ok((
-        matched.into_iter().map(|(order, _)| order).collect(),
-        next_cursor,
-    ))
+    let mut rows: Vec<_> = matched.into_iter().map(|(order, _)| order).collect();
+    apply_spot_quotes(&backend, &mut rows).await;
+    Ok((rows, next_cursor))
 }
 
 async fn resolve_history_order(
@@ -2617,17 +2688,64 @@ struct TradeHistoryRow {
     realized_pnl: Fixed,
 }
 
+/// MatchEvent has no wall clock. Use the taker's intake time for both
+/// participants, including a maker whose own order predates the fill.
+async fn counterparty_times(
+    backend: &crate::state::EngineBackend,
+    orders: &HashMap<u64, crate::state::HistoryOrderRef>,
+    events: &[MatchEvent],
+) -> Result<HashMap<u64, u64>, ExchangeError> {
+    use futures::{StreamExt, TryStreamExt};
+
+    // A taker may have rested and been repriced since its initial fill.
+    // Resolve only distinct missing takers for this user's maker fills.
+    let mut current = HashMap::new();
+    let mut needed = HashMap::new();
+    for event in events.iter().rev() {
+        let sequence = event.order_sequence;
+        if event.kind == MatchEventKind::Amended {
+            if let Some(previous) = event.previous_sequence {
+                current.insert(
+                    previous,
+                    current.get(&sequence).copied().unwrap_or(sequence),
+                );
+            }
+        } else if event.kind == MatchEventKind::Fill
+            && !orders.contains_key(&sequence)
+            && event
+                .counterparty_sequence
+                .is_some_and(|maker| orders.contains_key(&maker))
+        {
+            needed.insert(
+                sequence,
+                current.get(&sequence).copied().unwrap_or(sequence),
+            );
+        }
+    }
+    futures::stream::iter(needed)
+        .map(|(sequence, latest)| async move {
+            let summary = backend.exchange_summary_by_sequence(latest).await?;
+            Ok::<_, ApiError>((
+                sequence,
+                summary.map_or(0, |row| row.engine_order.timestamp),
+            ))
+        })
+        .buffer_unordered(8)
+        .try_collect()
+        .await
+        .map_err(ExchangeError::from)
+}
+
 async fn collect_trade_rows(
     backend: &crate::state::EngineBackend,
     perp: bool,
     user: u64,
-    now: u64,
     order_filter: Option<u64>,
 ) -> Result<Vec<TradeHistoryRow>, ExchangeError> {
     let symbol_config: SymbolConfig = backend.symbol_config().await?;
     let symbol = symbol_name(&backend.id);
     let quote_asset = symbol_config.quote_asset.code.clone();
-    let user_orders = backend
+    let mut user_orders = backend
         .history_order_refs(user)
         .await
         .map_err(ExchangeError::from)?;
@@ -2635,8 +2753,15 @@ async fn collect_trade_rows(
         .trade_fill_events()
         .await
         .map_err(ExchangeError::from)?;
+    if let Some(orders) = &mut user_orders {
+        crate::state::HistoryOrderRef::include_prior_sequences(orders, &fill_events);
+    }
     let mut cache: HashMap<u64, Option<crate::state::HistoryOrderRef>> = HashMap::new();
     let mut rows: Vec<TradeHistoryRow> = Vec::new();
+    let times = match &user_orders {
+        Some(orders) => counterparty_times(backend, orders, &fill_events).await?,
+        None => HashMap::new(),
+    };
     for fill in fill_events.iter() {
         if fill.kind != matchengine_raft::match_result::MatchEventKind::Fill {
             continue;
@@ -2669,36 +2794,12 @@ async fn collect_trade_rows(
             }
             None => None,
         };
-        // Order-intent timestamps are the trade clock (MatchEvent carries no
-        // wall time). Legacy/seeded orders can have 0; resolve the other side
-        // only in that rare case so the row keeps a stable timestamp instead
-        // of the read-time fallback.
-        let mut taker_time = taker.as_ref().map(|order| order.time).unwrap_or(0);
-        let mut maker_time = maker.as_ref().map(|order| order.time).unwrap_or(0);
-        if (taker.is_some() || maker.is_some())
-            && taker_time == 0
-            && maker_time == 0
-            && let Some(orders) = &user_orders
-        {
-            if !orders.contains_key(&fill.order_sequence)
-                && let Some(order) =
-                    resolve_history_order(backend, perp, fill.order_sequence, &mut cache).await
-            {
-                taker_time = order.time;
-            }
-            if let Some(sequence) = maker_seq
-                && !orders.contains_key(&sequence)
-                && maker_time == 0
-                && let Some(order) =
-                    resolve_history_order(backend, perp, sequence, &mut cache).await
-            {
-                maker_time = order.time;
-            }
-        }
-        let time = [taker_time, maker_time]
-            .into_iter()
-            .find(|time| *time > 0)
-            .unwrap_or(now);
+        // Never substitute the read clock for a missing historical timestamp.
+        let time = taker
+            .as_ref()
+            .map(|order| order.time)
+            .or_else(|| times.get(&fill.order_sequence).copied())
+            .unwrap_or(0);
         let trade_id = crate::options_api::trade_id(fill);
         if let Some(order) = &taker
             && order.user == user
@@ -2830,17 +2931,28 @@ pub async fn perp_user_trades(
     finish_rate(usage, response)
 }
 
+/// A legacy numeric cursor excludes the whole trade. At a boundary inside
+/// a trade, carry the last order sequence too, matching the descending sort.
+fn trade_cursor(value: &str) -> Result<(u64, u64), ExchangeError> {
+    let (trade, order) = value.split_once(':').unwrap_or((value, "0"));
+    let parse = |part: &str| {
+        part.parse::<u64>()
+            .map_err(|_| ExchangeError::new(400, -1130, "Invalid trade cursor."))
+    };
+    Ok((parse(trade)?, parse(order)?))
+}
+
 pub(crate) async fn trades_history_inner(
     app: &DemoApp,
     params: TradeHistoryParams,
     perp: bool,
-) -> Result<(Vec<serde_json::Value>, Option<u64>), ExchangeError> {
+) -> Result<(Vec<serde_json::Value>, Option<String>), ExchangeError> {
     let backend = resolve_exchange_backend(app, &params.symbol, perp)?;
     let user = params.user_id.unwrap_or(0);
     let limit = history_limit(params.limit, 500)?;
-    let now = now_ms();
-    let rows = collect_trade_rows(&backend, perp, user, now, params.order_id).await?;
+    let rows = collect_trade_rows(&backend, perp, user, params.order_id).await?;
     let cursor = params.cursor.or(params.before);
+    let cursor = cursor.as_deref().map(trade_cursor).transpose()?;
     let mut filtered: Vec<TradeHistoryRow> = rows
         .into_iter()
         .filter(|row| {
@@ -2848,25 +2960,20 @@ pub(crate) async fn trades_history_inner(
                 .order_id
                 .is_none_or(|order_id| row.order_sequence == order_id)
                 && params.from_id.is_none_or(|from_id| row.trade_id >= from_id)
-                && cursor.is_none_or(|cursor| row.trade_id < cursor)
+                && cursor.is_none_or(|cursor| (row.trade_id, row.order_sequence) < cursor)
                 && params.start_time.is_none_or(|start| row.time >= start)
                 && params.end_time.is_none_or(|end| row.time <= end)
         })
         .collect();
-    filtered.sort_by(|left, right| {
-        right
-            .trade_id
-            .cmp(&left.trade_id)
-            .then_with(|| right.order_sequence.cmp(&left.order_sequence))
+    filtered.sort_by_key(|row| std::cmp::Reverse((row.trade_id, row.order_sequence)));
+    let next_cursor = filtered.get(limit).map(|next| {
+        let last = &filtered[limit - 1];
+        if next.trade_id == last.trade_id {
+            format!("{}:{}", last.trade_id, last.order_sequence)
+        } else {
+            last.trade_id.to_string()
+        }
     });
-    let has_more = filtered.len() > limit;
-    let next_cursor = if has_more {
-        filtered
-            .get(limit.saturating_sub(1))
-            .map(|row| row.trade_id)
-    } else {
-        None
-    };
     filtered.truncate(limit);
     let output = filtered
         .into_iter()
@@ -2959,11 +3066,10 @@ pub(crate) async fn income_inner(
     };
     let user = params.user_id.unwrap_or(0);
     let limit = history_limit(params.limit, 100)?;
-    let now = now_ms();
     let mut rows: Vec<(serde_json::Value, String)> = Vec::new();
     let mut seen_transfers = std::collections::HashSet::new();
     for backend in backends {
-        let filled = collect_trade_rows(&backend, true, user, now, None).await?;
+        let filled = collect_trade_rows(&backend, true, user, None).await?;
         for row in filled {
             if row.realized_pnl != Fixed::ZERO {
                 let value = serde_json::json!({
@@ -3085,6 +3191,36 @@ mod tests {
     use crate::state::TargetSpec;
 
     #[test]
+    fn executed_quote_includes_both_sides_and_fills_before_repricing() {
+        let order = Order::new(
+            OrderSide::Buy,
+            Fixed::from_units(105),
+            Fixed::from_units(3),
+            12,
+        );
+        let mut row = exchange_order_from_engine("btcusdt", &order);
+        row.executed_qty = Fixed::from_units(2);
+        let mut first = MatchEvent::for_cancel(1, &order);
+        first.kind = MatchEventKind::Fill;
+        first.order_sequence = 10;
+        first.price = Fixed::from_units(100);
+        first.volume = Fixed::from_units(1);
+        first.quote_volume = first.price;
+        let mut amend = MatchEvent::for_cancel(2, &order);
+        amend.kind = MatchEventKind::Amended;
+        amend.previous_sequence = Some(10);
+        let mut last = first;
+        last.order_sequence = 13;
+        last.counterparty_sequence = Some(12);
+        last.price = Fixed::from_units(105);
+        last.quote_volume = last.price;
+        project_spot_quotes(std::slice::from_mut(&mut row), &[first, amend, last]);
+        assert_eq!(row.cummulative_quote_qty, Fixed::from_units(205));
+        project_spot_quotes(std::slice::from_mut(&mut row), &[amend, last]);
+        assert_eq!(row.cummulative_quote_qty, Fixed::from_units(-1));
+    }
+
+    #[test]
     fn fixed_decimal_places_derives_lot_and_tick_precision() {
         assert_eq!(
             fixed_decimal_places(Fixed::from_units(1) / Fixed::from_units(100)),
@@ -3123,6 +3259,15 @@ mod tests {
         order.stop_price = Fixed::ZERO;
         order.live = OrderType::Market;
         assert_eq!("MARKET", exchange_order_type_from_order(&order));
+    }
+
+    #[test]
+    fn trade_cursor_accepts_legacy_and_tied_positions() {
+        assert_eq!(trade_cursor("15").unwrap(), (15, 0));
+        assert_eq!(trade_cursor("15:12").unwrap(), (15, 12));
+        for bad in ["", "15:", ":1", "1:2:3", "a", "-1"] {
+            assert!(trade_cursor(bad).is_err());
+        }
     }
 
     #[test]

@@ -1263,9 +1263,6 @@ fn parse_bar_tuple(tuple: &str) -> BarRow {
 }
 
 fn bar_values(row: &BarRow) -> serde_json::Value {
-    let optional = |value: Option<u64>| {
-        value.map_or_else(|| serde_json::Value::Null, |value| serde_json::json!(value))
-    };
     serde_json::json!([
         row.ts_us,
         decimal::to_wire(row.open),
@@ -1277,10 +1274,10 @@ fn bar_values(row: &BarRow) -> serde_json::Value {
         decimal::to_wire(row.taker_base),
         decimal::to_wire(row.taker_quote),
         row.trades,
-        optional(row.last_ts_us),
-        optional(row.first_log),
+        row.last_ts_us,
+        row.first_log,
         row.first_ord,
-        optional(row.last_log),
+        row.last_log,
         row.last_ord,
         row.rev,
         row.source,
@@ -4925,9 +4922,21 @@ async fn tdengine_outage_surfaces_health_ready_and_recovers_without_bar_loss() {
     assert_eq!(ready.status, 503);
     assert_eq!(ready.body["ready"], false);
     assert_eq!(ready.body["history"]["ready"], false);
-    let metrics = get_json(&addr, "/metrics").await.unwrap();
+    // The breaker can enter a half-open probe between /health and /metrics.
+    // Observe an open interval on each endpoint while the outage is active.
+    let metrics = tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            if let Some(metrics) = get_json(&addr, "/metrics").await
+                && metrics["history"]["circuit_open"] == true
+            {
+                break metrics;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("metrics never reported the open history circuit");
     assert_eq!(metrics["history"]["degraded"], true);
-    assert_eq!(metrics["history"]["circuit_open"], true);
     assert_eq!(metrics["history_dropped_events"], 0);
 
     // Every trade consumed during the outage is durable in the local spool

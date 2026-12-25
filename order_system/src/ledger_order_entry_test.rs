@@ -768,6 +768,70 @@ async fn ledger_only_place_is_submitted_once_by_the_dispatcher() {
     }
     assert!(engine_orders(&engine_client).await.is_empty());
 
+    // Use distinct owners and placements so the maker cannot accidentally
+    // report its own (earlier) submission time as the trade time.
+    assert!(
+        ledger
+            .submit(&LedgerCommand::Deposit {
+                user: 8,
+                asset: base,
+                amount: Fixed::from_units(1),
+                external_ref: 8888,
+            })
+            .await
+            .unwrap()
+            .is_ok()
+    );
+    let maker = accepted(app.place(ticket("clock-maker")).await.unwrap())
+        .sequence
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(20)).await;
+    let mut sell_ticket = ticket("clock-taker");
+    sell_ticket.user_id = 8;
+    sell_ticket.side = OrderSide::Sell;
+    let taker = accepted(app.place(sell_ticket).await.unwrap())
+        .sequence
+        .unwrap();
+    let backend = app.backend_by_symbol("BTCUSDT").unwrap();
+    let time = backend
+        .exchange_summary_by_sequence(taker)
+        .await
+        .unwrap()
+        .unwrap()
+        .engine_order
+        .timestamp;
+    assert!(
+        time > backend
+            .exchange_summary_by_sequence(maker)
+            .await
+            .unwrap()
+            .unwrap()
+            .engine_order
+            .timestamp
+    );
+    let mut ids = Vec::new();
+    for (owner, sequence) in [(7, maker), (8, taker)] {
+        let params = crate::exchange_api::TradeHistoryParams {
+            symbol: "BTCUSDT".into(),
+            user_id: Some(owner),
+            start_time: Some(time),
+            end_time: Some(time),
+            order_id: None,
+            from_id: None,
+            limit: None,
+            cursor: None,
+            before: None,
+        };
+        let (rows, _) = crate::exchange_api::trades_history_inner(&app, params, false)
+            .await
+            .unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0]["time"], time);
+        assert_eq!(rows[0]["orderId"], sequence);
+        ids.push(rows[0]["tradeId"].clone());
+    }
+    assert_eq!(ids[0], ids[1]);
+
     // #63b: FULL fills returns the exact engine fill and a terminal status.
     let sell = crate::exchange_api::place_inner(
         &app,
@@ -801,7 +865,7 @@ async fn ledger_only_place_is_submitted_once_by_the_dispatcher() {
             time_in_force: Some("GTC".to_string()),
             quantity: Some("1".to_string()),
             quote_order_qty: None,
-            price: Some("100".to_string()),
+            price: Some("101".to_string()),
             stop_price: None,
             reduce_only: None,
             iceberg_qty: None,
@@ -876,6 +940,31 @@ async fn ledger_only_place_is_submitted_once_by_the_dispatcher() {
     });
     assert!(found_sell, "sell order absent: {all_json:?}");
     assert!(found_buy, "buy order absent: {all_json:?}");
+    let buy_history = all_json
+        .iter()
+        .find(|order| order["clientOrderId"] == "full-buy")
+        .unwrap();
+    assert_eq!(buy_history["price"], "101");
+    assert_eq!(buy_history["cummulativeQuoteQty"], "100");
+    assert_eq!(
+        buy_history["cummulativeQuoteQty"],
+        buy_json["cummulativeQuoteQty"]
+    );
+    let queried = crate::exchange_api::query_order_inner(
+        &app,
+        QueryOrderParams {
+            symbol: "BTCUSDT".into(),
+            order_id: Some(buy_full.order_id()),
+            orig_client_order_id: None,
+            user_id: Some(7),
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        serde_json::to_value(queried).unwrap()["cummulativeQuoteQty"],
+        "100"
+    );
     let mut exact_params = history_params();
     exact_params.order_id = Some(buy_full.order_id());
     exact_params.limit = Some(1);
@@ -884,6 +973,38 @@ async fn ledger_only_place_is_submitted_once_by_the_dispatcher() {
         .unwrap();
     assert_eq!(1, exact.len());
     assert_eq!("full-buy", exact[0].client_order_id());
+    // The floor is inclusive and shares the ledger sequence domain with
+    // the exclusive cursor. The matching engine has its own counter.
+    let summary = history_backend
+        .exchange_summary_by_client_id(7, "full-buy")
+        .await
+        .unwrap()
+        .unwrap();
+    assert_ne!(Some(summary.created_seq), summary.engine_sequence);
+    for order_id in [None, Some(buy_full.order_id())] {
+        for (floor, expected) in [
+            (summary.created_seq, true),
+            (summary.created_seq + 1, false),
+        ] {
+            let mut params = history_params();
+            params.order_id = order_id;
+            params.from_id = Some(floor);
+            let (rows, _) = crate::exchange_api::all_orders_inner(&app, params, false)
+                .await
+                .unwrap();
+            assert_eq!(
+                rows.iter().any(|row| row.client_order_id() == "full-buy"),
+                expected
+            );
+        }
+    }
+    let mut window = history_params();
+    window.from_id = Some(summary.created_seq);
+    window.cursor = Some(summary.created_seq);
+    let (empty, _) = crate::exchange_api::all_orders_inner(&app, window, false)
+        .await
+        .unwrap();
+    assert!(empty.is_empty());
     let mut page_params = history_params();
     page_params.limit = Some(1);
     let (page, next_cursor) = crate::exchange_api::all_orders_inner(&app, page_params, false)
@@ -945,6 +1066,33 @@ async fn ledger_only_place_is_submitted_once_by_the_dispatcher() {
     assert_eq!(buy_order_time, sell_trade["time"].as_u64().unwrap());
     assert!(sell_trade["isMaker"].as_bool().unwrap());
     assert!(!sell_trade["isBuyer"].as_bool().unwrap());
+    assert_eq!(buy_trade["id"], sell_trade["id"]);
+    for limit in [1, 2] {
+        let mut walked = Vec::new();
+        let mut cursor = None;
+        loop {
+            let mut params = trade_params();
+            params.limit = Some(limit);
+            params.cursor = cursor;
+            let (page, next) = crate::exchange_api::trades_history_inner(&app, params, false)
+                .await
+                .unwrap();
+            assert!(page.len() <= limit);
+            walked.extend(page);
+            if next.is_none() {
+                break;
+            }
+            assert!(walked.len() < trades.len());
+            cursor = next;
+        }
+        assert_eq!(walked, trades);
+    }
+    let mut legacy = trade_params();
+    legacy.before = Some(buy_trade["id"].to_string());
+    let (older, _) = crate::exchange_api::trades_history_inner(&app, legacy, false)
+        .await
+        .unwrap();
+    assert!(older.iter().all(|row| row["id"] != buy_trade["id"]));
     let mut by_order = trade_params();
     by_order.order_id = Some(buy_full.order_id());
     let (filtered, _) = crate::exchange_api::trades_history_inner(&app, by_order, false)
@@ -964,6 +1112,67 @@ async fn ledger_only_place_is_submitted_once_by_the_dispatcher() {
         .await
         .unwrap();
     assert!(filtered.is_empty());
+
+    // Repricing the remaining unit changes the live sequence, but the
+    // original maker execution must stay queryable by its original ID.
+    let mut maker = ticket("repriced-maker");
+    maker.price = Some(Fixed::from_units(90));
+    maker.volume = Fixed::from_units(2);
+    let prior = accepted(app.place(maker).await.unwrap()).sequence.unwrap();
+    let mut taker = ticket("reprice-counterparty");
+    taker.side = OrderSide::Sell;
+    taker.price = Some(Fixed::from_units(90));
+    accepted(app.place(taker).await.unwrap());
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+    while history_backend
+        .exchange_summary_by_sequence(prior)
+        .await
+        .unwrap()
+        .unwrap()
+        .filled_volume
+        == Fixed::ZERO
+    {
+        assert!(tokio::time::Instant::now() < deadline);
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    let maker_trades = || async {
+        let mut params = trade_params();
+        params.order_id = Some(prior);
+        crate::exchange_api::trades_history_inner(&app, params, false)
+            .await
+            .unwrap()
+            .0
+    };
+    let before = maker_trades().await;
+    assert_eq!(before.len(), 1);
+    assert_eq!(before[0]["clientOrderId"], "repriced-maker");
+    let changed = app
+        .amend(AmendTicket {
+            user_id: 7,
+            target: "btcusdt".to_string(),
+            side: OrderSide::Buy,
+            price: Fixed::from_units(90),
+            sequence: prior,
+            new_price: Some(Fixed::from_units(89)),
+            new_volume: None,
+            wait_ms: Some(2_000),
+        })
+        .await
+        .unwrap()
+        .sequence
+        .unwrap();
+    assert_ne!(prior, changed);
+    assert_eq!(maker_trades().await, before);
+    app.cancel(CancelTicket {
+        user_id: 7,
+        target: "btcusdt".to_string(),
+        side: OrderSide::Buy,
+        price: Fixed::from_units(89),
+        sequence: changed,
+        wait_ms: Some(2_000),
+    })
+    .await
+    .unwrap();
 
     // #63b: cancelReplace cancels the old order and places the replacement;
     // STOP_ON_FAILURE refuses to place when the cancel fails.

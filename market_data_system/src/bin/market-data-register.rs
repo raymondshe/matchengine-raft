@@ -611,6 +611,7 @@ mod tests {
     use std::sync::Mutex;
     use std::sync::atomic::AtomicUsize;
     use std::sync::atomic::Ordering;
+    use tokio::io::AsyncBufReadExt;
     use tokio::io::AsyncReadExt;
     use tokio::io::AsyncWriteExt;
 
@@ -623,9 +624,27 @@ mod tests {
                 let Ok((mut socket, _)) = listener.accept().await else {
                     return;
                 };
-                let mut buffer = vec![0u8; 16_384];
-                let read = socket.read(&mut buffer).await.unwrap_or(0);
-                let request = String::from_utf8_lossy(&buffer[..read]).into_owned();
+                // Headers and JSON may arrive in separate TCP reads.
+                let mut reader = tokio::io::BufReader::new(&mut socket);
+                let mut request = String::new();
+                let mut length = 0;
+                loop {
+                    let start = request.len();
+                    let read = reader.read_line(&mut request).await.unwrap();
+                    let line = &request[start..];
+                    if read == 0 || line == "\r\n" {
+                        break;
+                    }
+                    if let Some((name, value)) = line.split_once(':')
+                        && name.eq_ignore_ascii_case("content-length")
+                    {
+                        length = value.trim().parse::<usize>().unwrap();
+                    }
+                }
+                assert!(request.len() + length <= 16_384);
+                let mut payload = vec![0; length];
+                reader.read_exact(&mut payload).await.unwrap();
+                request.push_str(std::str::from_utf8(&payload).unwrap());
                 let (status, body) = handler(&request);
                 let response = format!(
                     "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",

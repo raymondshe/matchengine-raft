@@ -131,7 +131,7 @@ pub async fn run(client: Client, options: OperatorOptions, metrics: Arc<Metrics>
 
     let (tx, mut rx) = mpsc::channel(1);
     spawn_watchers(client.clone(), tx, options.namespace.clone());
-    let mut resync = Box::pin(tokio::time::sleep(Duration::ZERO));
+    let mut resync = std::pin::pin!(tokio::time::sleep(Duration::ZERO));
 
     loop {
         tokio::select! {

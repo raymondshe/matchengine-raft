@@ -1242,6 +1242,7 @@ impl LedgerState {
                 || existing.placement_volume != volume
                 || existing.hold_asset != hold_asset
                 || existing.placement_hold_amount != hold_amount
+                || !same_execution_terms(&existing.engine_order, &engine_order)
             {
                 return Err(LedgerErrorCode::DuplicateClientKey);
             }
@@ -1858,7 +1859,13 @@ impl LedgerState {
         let Some(order) = self.orders.get_mut(&order_id) else {
             return Err(LedgerErrorCode::OrderNotFound);
         };
-        order.hold_amount = pending.previous_hold;
+        // Fills can consume the original reservation before the rejection.
+        // The live hold already reflects those debits and the delta release.
+        order.hold_amount = self
+            .holds
+            .get(&order.hold_id)
+            .ok_or(LedgerErrorCode::HoldNotFound)?
+            .remaining;
         order.pending_amend = None;
         order.updated_seq = seq;
         let updated = *order;
@@ -3915,6 +3922,30 @@ fn settlement_hash(fills: &[FillInstruction]) -> u64 {
     hash.max(1)
 }
 
+/// Compare the original instructions, independent of the current amended
+/// terms, intake timestamp, engine identity and book-managed state.
+fn same_execution_terms(a: &Order, b: &Order) -> bool {
+    a.live == b.live
+        && a.side == b.side
+        && a.symbol_id == b.symbol_id
+        && a.price == b.price
+        && a.volume == b.volume
+        && a.volume_unit == b.volume_unit
+        && a.requested_volume == b.requested_volume
+        && a.requested_volume_unit == b.requested_volume_unit
+        && a.maker_fee_rate == b.maker_fee_rate
+        && a.taker_fee_rate == b.taker_fee_rate
+        && a.owner_id == b.owner_id
+        && a.tif == b.tif
+        && a.post_only == b.post_only
+        && a.market_to_limit == b.market_to_limit
+        && a.trail_offset == b.trail_offset
+        && a.peg == b.peg
+        && a.peg_offset == b.peg_offset
+        && a.stop_price == b.stop_price
+        && a.display_volume == b.display_volume
+}
+
 fn positive(amount: Fixed) -> Result<(), LedgerErrorCode> {
     if amount.raw() <= 0 {
         Err(LedgerErrorCode::InvalidAmount)
@@ -4378,6 +4409,79 @@ mod tests {
             }
         );
         assert_eq!(state.held(7, QUOTE), Fixed::from_units(1_000));
+        state.validate().unwrap();
+    }
+
+    #[test]
+    fn retry_checks_original_execution_terms_even_after_amendment() {
+        use matchengine_raft::order_book::TimeInForce;
+
+        let mut state = LedgerState::default();
+        deposit(&mut state, 7, QUOTE, 10_000, 1);
+        let place = |engine_order| LedgerCommand::PlaceIntentWithClientOrderId {
+            order_id: 100,
+            client_key: 900,
+            client_order_id: "key".into(),
+            user: 7,
+            target: 1,
+            side: OrderSide::Buy,
+            base_asset: BASE,
+            quote_asset: QUOTE,
+            price: Fixed::from_units(100),
+            volume: Fixed::from_units(10),
+            hold_id: 1100,
+            hold_asset: QUOTE,
+            hold_amount: Fixed::from_units(1000),
+            engine_order,
+        };
+        let original = engine_order(OrderSide::Buy, 100, 10);
+        assert!(state.apply(&place(original)).is_ok());
+        bind(&mut state, 100, 7, 10);
+        assert!(
+            state
+                .apply(&LedgerCommand::AmendIntent {
+                    order_id: 100,
+                    new_price: Fixed::from_units(90),
+                    new_volume: Fixed::from_units(10),
+                    new_hold_amount: Fixed::from_units(900),
+                })
+                .is_ok()
+        );
+        assert!(
+            state
+                .apply(&LedgerCommand::ConfirmAmend { order_id: 100 })
+                .is_ok()
+        );
+        let mut retry = original;
+        retry.timestamp = 1234;
+        assert!(state.apply(&place(retry)).is_ok());
+        for changed in [
+            Order {
+                tif: TimeInForce::Ioc,
+                ..retry
+            },
+            Order {
+                post_only: true,
+                ..retry
+            },
+            Order {
+                stop_price: Fixed::from_units(80),
+                ..retry
+            },
+            Order {
+                display_volume: Fixed::from_units(2),
+                ..retry
+            },
+        ] {
+            assert_eq!(
+                state.apply(&place(changed)).outcome,
+                LedgerOutcome::Rejected {
+                    code: LedgerErrorCode::DuplicateClientKey
+                }
+            );
+        }
+        assert_eq!(state.orders().len(), 1);
+        assert_eq!(state.held(7, QUOTE), Fixed::from_units(900));
         state.validate().unwrap();
     }
 
@@ -4916,6 +5020,49 @@ mod tests {
         assert_eq!(state.held(7, QUOTE), Fixed::from_units(1_000));
         assert_eq!(state.held(8, BASE), Fixed::from_units(10));
         state.validate().unwrap();
+    }
+
+    #[test]
+    fn partial_fill_survives_a_rejected_or_superseded_amend() {
+        for volume in [5, 20] {
+            for command in [
+                LedgerCommand::RejectAmend { order_id: 100 },
+                LedgerCommand::CancelIntent { order_id: 100 },
+            ] {
+                let mut state = LedgerState::default();
+                deposit(&mut state, 7, QUOTE, 10_000, 1);
+                deposit(&mut state, 8, BASE, 10, 2);
+                place_buy(&mut state, 100, 900, 7, 100, 10, 1_000);
+                place_sell(&mut state, 200, 901, 8, 100, 10);
+                bind(&mut state, 100, 7, 10);
+                bind(&mut state, 200, 7, 20);
+                assert!(
+                    state
+                        .apply(&LedgerCommand::AmendIntent {
+                            order_id: 100,
+                            new_price: Fixed::from_units(100),
+                            new_volume: Fixed::from_units(volume),
+                            new_hold_amount: Fixed::from_units(100 * volume),
+                        })
+                        .is_ok()
+                );
+                assert!(
+                    apply_events(&mut state, vec![engine_fill(1, 0, 10, 20, 100, 1, 0, 0)]).is_ok()
+                );
+                assert!(state.apply(&command).is_ok());
+                state.validate().unwrap();
+
+                let bytes = postcard::to_allocvec(&state.canonical()).unwrap();
+                let restored = LedgerState::from_canonical(postcard::from_bytes(&bytes).unwrap());
+                restored.validate().unwrap();
+                let order = restored.order(100).unwrap();
+                assert_eq!(order.open_volume(), Fixed::from_units(9));
+                assert_eq!(order.hold_amount, Fixed::from_units(900));
+                assert_eq!(restored.held(7, QUOTE), order.hold_amount);
+                assert_eq!(restored.available(7, QUOTE), Fixed::from_units(9_000));
+                assert!(order.pending_amend.is_none());
+            }
+        }
     }
 
     #[test]
