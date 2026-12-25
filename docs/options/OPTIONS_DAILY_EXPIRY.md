@@ -182,12 +182,17 @@ steps), calls and puts = 18 contracts.
 The planner accepts `liveExpiries` 1–32; the D4 drill reached 10. Daily date shards multiply
 `strikes × 2` children per pod, so generated chains are bounded by the shard's
 `packing.maxProcessesPerPod` (the live QQQ reference runs 82 children per pod with a cap of 100).
-The current checked-in quickstart profile keeps the planner disabled (`cadence: weekly`,
-`expiryWeekday: friday`) and runs only the static 20-contract weekly chain; the 12 GB OrbStack lab
-previously exhausted guest memory with multiple 42-child date shards. Weekly dates roll back to
-the prior trading day in the same week when the configured weekday is a holiday, and dates in
-`spec.listing.retiredDates` do not consume a live slot (the planner schedules the next weekly
-date instead).
+The checked-in quickstart profile keeps the historical 20-contract static weekly chain in
+`quick-options-261225` (ledger settlement history retained) and enables weekly rotation with
+`liveExpiries: 1`, `listingLeadTradingDays: 34`, an empty `session.openTime` and a 7-strike
+(14-contract) ladder. The lead lists the next unretired weekly expiry (`qqq-270212`) from the
+2026-12-24 close and the empty open gate keeps it `Trading` as soon as the operator materializes
+it. With `placement.shardPerExpiry: true` the operator serializes per-date shards: it waits for the
+expired generated date to drain and retire before materializing its successor, so two generated
+3-pod shards never overlap on the 12 GB OrbStack lab (multiple 42-child date shards previously
+exhausted guest memory). Weekly dates roll back to the prior trading day in the same week when the
+configured weekday is a holiday, and dates in `spec.listing.retiredDates` do not consume a live
+slot (the planner schedules the next weekly date instead).
 
 ### 4.2 Listing lead and weekends
 
@@ -283,6 +288,7 @@ spec:
       shard: qqq-options              # generated-shard target/prefix
       templateShard: qqq-options-261225  # optional: clone this shard
       shardPerExpiry: true            # clone to qqq-options-<YYMMDD> per date
+      shardMemoryRequest: "384Mi"     # optional clone request override
       firstContractId: 100000000      # per-underlying u32 range
       contractIdBlock: 4096
     retention:
@@ -313,16 +319,23 @@ Notes:
   duplicate it. With `shardPerExpiry: true` the operator clones the template to
   `<target>-<YYMMDD>` for each date; otherwise every date shares the template. A
   missing template is reported as `shard_missing`; a full shard as `capacity_exceeded` and an
-  occupied supervisor slot as `slot_conflict`.
+  occupied supervisor slot as `slot_conflict`. `placement.shardMemoryRequest` optionally sets the
+  memory request on cloned per-expiry shards (limits stay inherited) so a smaller generated ladder
+  can be admitted by the operator's aggregate-capacity preflight beside the static shard;
+  `shardPerExpiry` also waits for each expired generated date to retire before materializing its
+  successor, avoiding two generated per-date shards at once.
 - A generated date is centered on the live index **when it is first created**, then frozen. A
   later index move does not re-center a bound date because contract ids are assigned by strike
   index; re-centering would shift ids across strikes and collide with the ledger. Add a new date
   or a new contract block to change the ladder.
 - Planner bounds (fail closed, not truncation): `liveExpiries` 1–32,
-  `listingLeadTradingDays` 0–30, `eachSide` ≤ 2048, `minStrikes` ≤ `maxStrikes`, and `underlying`
+  `listingLeadTradingDays` 0–60, `eachSide` ≤ 2048, `minStrikes` ≤ `maxStrikes`, and `underlying`
   must be a 1–32 character DNS label. The default `minStrikes` is 20, so an under-sized ladder is
-  rejected as `strike_ladder_too_small` instead of creating a thin chain. Anchors must be positive; holiday/early-close dates must be real calendar dates. These
-  caps keep a malformed CR or a preview request from turning the manager into a long loop.
+  rejected as `strike_ladder_too_small` instead of creating a thin chain; the quickstart sets
+  `minStrikes: 7` for its 14-contract lab ladder. Anchors must be positive; holiday/early-close
+  dates must be real calendar dates. These caps keep a malformed CR or a preview request from
+  turning the manager into a long loop. An empty `session.openTime` omits the pre-open gate
+  (`open_ts: 0`); any non-empty value must be `HH:MM`.
 - `retention.keepExpiredDays` bounds `spec.contracts` and the generated target files. The ledger
   keeps a separate, bounded terminal window (§13): removing a binding from `spec.contracts` does
   not delete replicated state, and the ledger never retains settled contracts forever.
@@ -681,10 +694,13 @@ This is deliberately all-or-nothing: a chain with a missing strike is worse than
 
 ### 8.2 Pre-open gate
 
-If `session.openTime` is configured, generated contracts start in `Listed` (new risk blocked) and
-the expiry worker promotes them to `Trading` at open. The planner may create the date after the
-previous close while the engine and feed warm up. If pre-market trading is desired, set
-`openTime` earlier; if the venue should trade immediately after listing, omit the gate.
+If `session.openTime` is configured (`HH:MM`), generated contracts start in `Listed` (new risk
+blocked) and the expiry worker promotes them to `Trading` at open. The planner may create the date
+after the previous close while the engine and feed warm up. If pre-market trading is desired, set
+`openTime` earlier; if the venue should trade immediately after listing, leave `openTime` empty
+(`""`, the planner writes `open_ts: 0`) as the quickstart does. With `openTime: ""` the optional
+pre-open gate is omitted, so a newly listed/materialized chain bootstraps and projects `Trading`
+immediately.
 
 The existing `OptionContractSpec` has no open timestamp. V1 uses `openTs` on the generated
 `OptionExpiry.spec` (additive, default `0` = immediate) and on `BootstrapContract` (default `0`),
@@ -1632,6 +1648,12 @@ The lab drill is `scripts/options-daily-rotation.sh`:
 - Planner `cadence: weekly` with `expiryWeekday` (default Friday), holiday rollback inside the
   week, and retired-date slot refill; `GET .../plan` previews weekly dates with the same
   conflict/capacity checks.
+- Automatic successor rotation and Trading gate: `session.openTime: ""` omits the pre-open gate
+  (`open_ts: 0`) so a listed chain is `Trading` immediately, `listingLeadTradingDays` accepts up to
+  60 so a gap of retired historical dates can still schedule the next valid weekly date, and the
+  per-date shard planner waits for the expired generated date to retire before materializing the
+  next date. `ChainReady`/`ListingPartial` ignore terminal `Settled`/`Delisted` expiries so the
+  historical chain does not keep the active chain unready.
 - Manager close endpoint + operator admin-closed sweep: records the date in `retiredDates`, marks
   the date's `OptionExpiry` `adminClose` (optional `settlementPrice`) so the expiry worker runs
   atomic `AdminCloseContract` (expires open orders, releases holds/margin, settles positions,

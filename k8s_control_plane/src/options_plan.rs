@@ -26,7 +26,7 @@ const HOUR_MS: i64 = 3_600_000;
 /// planner into a multi-billion-iteration loop.
 const MAX_LADDER_SIDE: u32 = 2048;
 const MAX_LIVE_EXPIRIES: u32 = 32;
-const MAX_LEAD_TRADING_DAYS: u32 = 30;
+const MAX_LEAD_TRADING_DAYS: u32 = 60;
 const MAX_UNDERLYING_LEN: usize = 32;
 
 /// One planned contract. `contract`, `target` and `symbol_id` are the same
@@ -196,18 +196,20 @@ pub fn plan_chain(listing: &OptionListingSpec, context: &PlanContext<'_>) -> Cha
         ));
     }
     let session = &listing.session;
-    let (Ok(open_seconds), Ok(close_seconds)) = (
-        parse_hhmm(&session.open_time),
+    let (Ok(open_gate), Ok(close_seconds)) = (
+        parse_open_hhmm(&session.open_time),
         parse_hhmm(&session.expiry_time),
     ) else {
         conflicts.push(conflict(
             "invalid_session_time",
-            "session openTime/expiryTime must be HH:MM",
+            "session openTime must be empty (no pre-open gate) or HH:MM; expiryTime must be HH:MM",
         ));
         plan.conflicts = conflicts;
         return plan;
     };
-    if close_seconds <= open_seconds {
+    if let Some(open_seconds) = open_gate
+        && close_seconds <= open_seconds
+    {
         conflicts.push(conflict(
             "invalid_session_window",
             "session expiryTime must be after openTime",
@@ -245,6 +247,7 @@ pub fn plan_chain(listing: &OptionListingSpec, context: &PlanContext<'_>) -> Cha
     }
 
     let retired: BTreeSet<&str> = listing.retired_dates.iter().map(String::as_str).collect();
+    let open_seconds = open_gate.unwrap_or(0);
     let dates = live_dates(
         &calendar,
         zone,
@@ -299,7 +302,15 @@ pub fn plan_chain(listing: &OptionListingSpec, context: &PlanContext<'_>) -> Cha
         let expiry_ts = wall_ms(year, month, day, close_seconds, zone);
         let last_trade_ts = expiry_ts;
         let settlement_ts = expiry_ts.saturating_add(session.settlement_delay_ms);
-        let open_ts = wall_ms(year, month, day, open_seconds, zone);
+        // An empty `session.openTime` omits the pre-open gate: contracts are
+        // trading as soon as the operator lists/materializes the date. A
+        // configured wall time gates until that time on the expiry date.
+        let session_open_ts = wall_ms(year, month, day, open_seconds, zone);
+        let open_ts = if open_gate.is_some() {
+            session_open_ts
+        } else {
+            0
+        };
         let listing_at = listing_time(
             &calendar,
             zone,
@@ -307,7 +318,7 @@ pub fn plan_chain(listing: &OptionListingSpec, context: &PlanContext<'_>) -> Cha
             month,
             day,
             session,
-            open_ts,
+            session_open_ts,
             close_seconds,
         );
         let expiry = format!(
@@ -714,12 +725,13 @@ pub fn next_listing_at_for(listing: &OptionListingSpec, now_ms: u64) -> u64 {
     let Ok(calendar) = Calendar::parse(&listing.calendar) else {
         return now_ms.saturating_add(MS_PER_DAY as u64);
     };
-    let (Ok(open_seconds), Ok(close_seconds)) = (
-        parse_hhmm(&listing.session.open_time),
+    let (Ok(open_gate), Ok(close_seconds)) = (
+        parse_open_hhmm(&listing.session.open_time),
         parse_hhmm(&listing.session.expiry_time),
     ) else {
         return now_ms.saturating_add(MS_PER_DAY as u64);
     };
+    let open_seconds = open_gate.unwrap_or(0);
     let retired: BTreeSet<&str> = listing.retired_dates.iter().map(String::as_str).collect();
     next_listing_at(
         &calendar,
@@ -918,6 +930,16 @@ fn valid_underlying(value: &str) -> bool {
         && lower
             .chars()
             .all(|ch| ch.is_ascii_lowercase() || ch.is_ascii_digit() || ch == '-')
+}
+
+/// `Some(HH:MM)` when the session has a pre-open gate. An empty `openTime`
+/// omits the gate and makes newly listed contracts trade immediately.
+fn parse_open_hhmm(value: &str) -> Result<Option<u32>, ()> {
+    let value = value.trim();
+    if value.is_empty() {
+        return Ok(None);
+    }
+    parse_hhmm(value).map(Some)
 }
 
 fn parse_hhmm(value: &str) -> Result<u32, ()> {
@@ -1643,7 +1665,7 @@ mod tests {
         assert_conflict(spec, "invalid_live_expiries");
 
         let mut spec = listing();
-        spec.session.listing_lead_trading_days = 31;
+        spec.session.listing_lead_trading_days = 61;
         assert_conflict(spec, "invalid_listing_lead");
 
         let mut spec = listing();
@@ -1935,5 +1957,59 @@ mod tests {
         assert_eq!(plan.expiries[0].date, "2026-12-14");
         assert_eq!(plan.expiries[0].open_ts, utc_ms(2026, 12, 14, 9, 30));
         assert_eq!(plan.expiries[0].expiry_ts, utc_ms(2026, 12, 14, 16, 0));
+    }
+
+    #[test]
+    fn empty_open_time_omits_the_preopen_gate() {
+        let mut spec = listing();
+        spec.session.open_time = String::new();
+        spec.session.live_expiries = 1;
+        let plan = plan_at(utc_ms(2026, 12, 11, 22, 0), &spec);
+        assert_eq!(plan.conflicts, Vec::new());
+        assert_eq!(plan.expiries[0].open_ts, 0);
+        assert_eq!(plan.expiries[0].listing_at_ms, utc_ms(2026, 12, 11, 22, 0));
+        assert!(plan.expiries[0].due);
+    }
+
+    #[test]
+    fn long_listing_lead_lists_the_next_unretired_weekly_date() {
+        let mut spec = listing();
+        spec.cadence = "weekly".to_string();
+        spec.expiry_weekday = "friday".to_string();
+        spec.session.open_time = String::new();
+        spec.session.live_expiries = 1;
+        spec.session.listing_lead_trading_days = 34;
+        spec.calendar.holidays = vec!["2026-12-25".to_string(), "2027-01-01".to_string()];
+        spec.retired_dates = [
+            "261221", "261222", "261223", "261224", "261228", "261231", "270108", "270115",
+            "270122", "270129", "270205",
+        ]
+        .into_iter()
+        .map(str::to_string)
+        .collect();
+        let now = utc_ms(2026, 12, 25, 21, 20);
+        let plan = plan_with_anchor(now, &spec, "680");
+        assert_eq!(plan.conflicts, Vec::new());
+        assert_eq!(plan.expiries.len(), 1);
+        let expiry = &plan.expiries[0];
+        assert_eq!(expiry.date, "2027-02-12");
+        assert_eq!(expiry.expiry, "qqq-270212");
+        assert_eq!(expiry.open_ts, 0);
+        // The listing time is the 2026-12-24 close + 1 h, already past now.
+        assert!(
+            expiry.listing_at_ms < now,
+            "listing_at={}",
+            expiry.listing_at_ms
+        );
+        assert!(expiry.due);
+        assert_eq!(expiry.contracts.len(), 18);
+        assert_eq!(
+            expiry
+                .contracts
+                .iter()
+                .filter(|contract| contract.right == "call")
+                .count(),
+            9
+        );
     }
 }

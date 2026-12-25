@@ -548,6 +548,66 @@ fn quickstart_catalog_is_valid_and_renders() {
 }
 
 #[test]
+fn quickstart_weekly_rotation_lists_the_next_unretired_date_trading() {
+    let catalog = catalog();
+    let service = catalog
+        .option_ledger_services
+        .get("quick-options-ledger")
+        .expect("quickstart options ledger");
+    let listing = service.spec.listing.as_ref().expect("listing policy");
+    assert!(listing.enabled, "the quickstart planner must rotate dates");
+    assert_eq!(listing.session.live_expiries, 1);
+    assert_eq!(listing.session.listing_lead_trading_days, 34);
+    assert_eq!(
+        listing.session.open_time, "",
+        "an empty openTime omits the pre-open gate"
+    );
+    assert_eq!(listing.strike.each_side, 3);
+    assert_eq!(listing.strike.min_strikes, 7);
+    assert_eq!(listing.placement.shard_memory_request, "384Mi");
+    assert_eq!(
+        listing.retired_dates.last().map(String::as_str),
+        Some("270205")
+    );
+
+    // Friday 2026-12-25 16:30 ET, just after the static chain expired.
+    let now = 1_798_234_200_000u64;
+    let materialized = matchengine_k8s_control_plane::options_chain::materialize(
+        &catalog,
+        service,
+        now,
+        Some("680"),
+    )
+    .expect("materialize the next weekly chain");
+    assert_eq!(materialized.expiries.len(), 1);
+    let expiry = &materialized.expiries[0];
+    assert_eq!(expiry.name, "qqq-270212");
+    assert_eq!(expiry.spec.open_ts, 0);
+    assert!(expiry.spec.last_trade_ts > now);
+    let (phase, _) = matchengine_k8s_control_plane::model::option_expiry_phase(&expiry.spec, now);
+    assert_eq!(phase, Phase::Trading);
+    assert_eq!(materialized.series.len(), 14);
+    assert_eq!(materialized.symbols.len(), 14);
+    assert_eq!(materialized.deployments.len(), 14);
+    assert_eq!(materialized.routes.len(), 14);
+    assert_eq!(materialized.shards.len(), 1);
+    assert_eq!(materialized.shards[0].name, "quick-options-270212");
+    assert_eq!(
+        materialized.shards[0]
+            .spec
+            .default_process_resources
+            .requests
+            .memory,
+        "384Mi"
+    );
+    assert_eq!(
+        materialized.bindings.len(),
+        34,
+        "20 historical static bindings stay plus 14 new contracts"
+    );
+}
+
+#[test]
 fn quickstart_spot_and_perp_registrations_match_the_engine_feed() {
     let catalog = catalog();
     for (shard, name, product, symbol, prefix, stream_base) in [

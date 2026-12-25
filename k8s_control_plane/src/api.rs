@@ -7349,6 +7349,14 @@ fn validate_option_ledger_service_spec(service: &OptionLedgerService) -> Result<
                 "spec.listing.placement.shard is required when the planner is enabled",
             ));
         }
+        if !listing.placement.shard_memory_request.trim().is_empty()
+            && crate::validate::parse_memory_bytes(&listing.placement.shard_memory_request).is_err()
+        {
+            return Err(ApiError::bad_request(
+                "invalid_shard_memory_request",
+                "spec.listing.placement.shardMemoryRequest must be a Kubernetes memory quantity",
+            ));
+        }
     }
     if service.spec.workers.page_limit == 0 || service.spec.workers.page_limit > 128 {
         return Err(ApiError::bad_request(

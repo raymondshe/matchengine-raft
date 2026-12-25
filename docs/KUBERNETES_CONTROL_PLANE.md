@@ -1071,7 +1071,11 @@ block, resolves dates/strikes/ids and reports conflicts without writing. The
 operator materializes the generated expiry/series/symbol/deployment/route CRs,
 appends the ledger binding and publishes `status.chain` (revision, next listing,
 per-expiry ready/phase) with `ListingPartial`/`ChainReady`/`SettlementPending`
-conditions. It renders `<cell>-targets`, `<cell>-pricer` and
+conditions. Terminal `Settled`/`Delisted` expiries remain in the chain history but
+do not gate `ChainReady`/`ListingPartial`; with `shardPerExpiry` the operator waits
+for an expired generated date to drain/retire before materializing its successor,
+and an empty `session.openTime` omits the pre-open gate so a new chain is `Trading`
+immediately. It renders `<cell>-targets`, `<cell>-pricer` and
 `<system>-options-targets` from the resolved set; the ledger bootstrap,
 dispatcher/ingestor targets, pricer and BFF hot-reload them, so a daily date
 needs no rollout. Ledger-aware phase projection never invents `Settled`; after

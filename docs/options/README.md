@@ -57,10 +57,11 @@ fallback.
 The
 **supervisor family shard is live**: the production QQQ cell runs the 82-contract chain in one
 3-pod packed supervisor shard, with one single-symbol engine child per contract per pod and
-`processes.json` add/remove for daily expiry rotation; the current quickstart lab profile runs
-only the 20-contract static weekly chain (generated dates `261224` and `261228` were shut down
-through the manager lifecycle API, recorded as retired and cleaned up by the operator; the weekly
-planner is disabled until an explicit rotation). Risk and expiry are batched: one `options-risk` child (repeated
+`processes.json` add/remove for daily expiry rotation; the quickstart lab keeps the historical
+20-contract static weekly chain in `quick-options-261225` and rotates one generated
+14-contract weekly date at a time in its own `quick-options-<YYMMDD>` shard (retiredDates skip the
+historical dates, the next unretired weekly expiry is `qqq-270212`, and the operator waits for each
+expired generated shard to retire before materializing its successor). Risk and expiry are batched: one `options-risk` child (repeated
 `--contract`) and one `options-expiry` child (per-contract `expiry-0.json` terms) plus the
 dispatcher, ingestor and bridge run as children of one combined `options-worker-supervisor` pod
 per options cell. The production reference and the quickstart single-chain lab therefore use **five** worker
@@ -78,7 +79,7 @@ and the option feed registration (#53b) are landed, with the design in
 
 *Vite dev stress view (`?optionsStress=500`): 500 synthetic QQQ strikes, 31 mounted rows and the full 500-strike scroll body. A rendering/performance fixture, not live market data.*
 
-The live QQQ reference cell lists the full **82-contract** `qqq-261225` chain (strikes 400–800 in 10-point steps, calls and puts) in one 3-pod supervisor shard with one engine child per contract per pod. The 500-strike image above is the dev-only `?optionsStress=500` fixture; the quickstart lab runs the single 20-contract static weekly chain. The terminal shows the tradeable targets.
+The live QQQ reference cell lists the full **82-contract** `qqq-261225` chain (strikes 400–800 in 10-point steps, calls and puts) in one 3-pod supervisor shard with one engine child per contract per pod. The 500-strike image above is the dev-only `?optionsStress=500` fixture; the quickstart lab keeps the historical 20-contract weekly chain and rotates one generated 14-contract weekly successor at a time. The terminal shows the tradeable targets.
 
 - [Options ledger acceptance](./OPTIONS_LEDGER_ACCEPTANCE.md) — #57 100k/1M-position scale,
   snapshot, read/apply, BFF cold-cache and worker-roll evidence.

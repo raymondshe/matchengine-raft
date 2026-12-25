@@ -3333,6 +3333,35 @@ async fn retire_delivery_contracts(client: &Client, view: &CrdView) -> DeliveryR
     outcome
 }
 
+/// One generated per-date shard must fully retire before the planner
+/// materializes its successor. Historical static bindings (owned by the
+/// manifest) and already-retired generated dates do not block rotation.
+fn generated_expired_chain_pending(
+    catalog: &Catalog,
+    service: &crate::model::OptionLedgerService,
+    now_ms: u64,
+) -> bool {
+    let Some(listing) = service.spec.listing.as_ref() else {
+        return false;
+    };
+    catalog.option_series.values().any(|series| {
+        series.spec.underlying == listing.underlying
+            && catalog
+                .symbols
+                .get(&series.spec.symbol)
+                .is_some_and(|symbol| symbol.spec.owner == service.name)
+            && catalog
+                .option_expiry(&series.spec.expiry)
+                .is_some_and(|expiry| expiry.spec.last_trade_ts <= now_ms)
+    })
+}
+
+fn option_chain_listing_partial(chain: &OptionChainStatus) -> bool {
+    chain.expiries.iter().any(|expiry| {
+        !matches!(expiry.phase, Phase::Settled | Phase::Delisted) && expiry.ready < expiry.contracts
+    })
+}
+
 /// Materialize every enabled listing and apply its generated CRs.
 async fn materialize_option_chains(
     client: &Client,
@@ -3347,6 +3376,16 @@ async fn materialize_option_chains(
     let mut planning_catalog = catalog.clone();
     for service in catalog.option_ledger_services.values() {
         if !option_listing_enabled_for_operator(service) {
+            continue;
+        }
+        if service.spec.listing.as_ref().is_some_and(|listing| {
+            listing.placement.shard_per_expiry
+                && generated_expired_chain_pending(catalog, service, now_ms)
+        }) {
+            debug!(
+                service = %service.name,
+                "deferring next option date until the expired per-date shard retires"
+            );
             continue;
         }
         let anchor = match resolve_chain_anchor(catalog, service).await {
@@ -9412,10 +9451,9 @@ fn option_ledger_service_status(
         },
     ];
     if let Some(chain) = &chain {
-        let partial = chain
-            .expiries
-            .iter()
-            .any(|expiry| expiry.ready < expiry.contracts);
+        // Settled/delisted dates stay in `status.chain` for history and never
+        // gate the active successor chain's readiness.
+        let partial = option_chain_listing_partial(chain);
         conditions.push(if partial {
             Condition::false_("ChainReady", "ContractsNotReady")
         } else {
@@ -12704,9 +12742,9 @@ mod tests {
             "name": "qqq-261214",
             "namespace": "match-eu-1",
             "spec": {
-                "expiryTs": 1_000_000u64,
-                "lastTradeTs": 900_000u64,
-                "settlementTs": 1_100_000u64,
+                "expiryTs": 2_000_000_000_000u64,
+                "lastTradeTs": 1_999_999_950_000u64,
+                "settlementTs": 2_000_000_020_000u64,
                 "cutoffMs": 50_000u64,
                 "settlementDelayMs": 20_000u64,
                 "delistAfterMs": 100_000u64,
@@ -12865,6 +12903,116 @@ mod tests {
         assert_eq!(chain.ready_contracts, 0);
         assert_eq!(chain.revision, 2);
         assert_eq!(chain.expiries[0].revision, 2);
+    }
+
+    #[test]
+    fn terminal_expiries_do_not_block_the_active_chain_ready_condition() {
+        let chain = OptionChainStatus {
+            expiries: vec![
+                OptionChainExpiry {
+                    expiry: "qqq-261225".to_string(),
+                    contracts: 20,
+                    ready: 0,
+                    phase: Phase::Settled,
+                    ..Default::default()
+                },
+                OptionChainExpiry {
+                    expiry: "qqq-270212".to_string(),
+                    contracts: 18,
+                    ready: 18,
+                    phase: Phase::Trading,
+                    ..Default::default()
+                },
+            ],
+            ..Default::default()
+        };
+        assert!(!option_chain_listing_partial(&chain));
+        let mut active_partial = chain.clone();
+        active_partial.expiries[1].ready = 17;
+        assert!(option_chain_listing_partial(&active_partial));
+        let mut settled = chain;
+        settled.expiries.truncate(1);
+        assert!(!option_chain_listing_partial(&settled));
+    }
+
+    #[test]
+    fn per_expiry_rotation_waits_for_the_expired_generated_date_to_retire() {
+        use crate::model::{OptionExpiry, OptionLedgerService, OptionSeries};
+        let service: OptionLedgerService = serde_json::from_value(json!({
+            "name": "quick-options-ledger",
+            "namespace": "match-eu-1",
+            "spec": {
+                "cell": "eu-1",
+                "image": "matchengine-options-ledger:test",
+                "spotLedger": "ledger-ha",
+                "listing": {
+                    "enabled": true,
+                    "underlying": "qqq",
+                    "placement": {
+                        "shard": "quick-options",
+                        "shardPerExpiry": true,
+                        "firstContractId": 600000000
+                    }
+                }
+            }
+        }))
+        .unwrap();
+        let expiry: OptionExpiry = serde_json::from_value(json!({
+            "name": "qqq-270212",
+            "namespace": "match-eu-1",
+            "spec": {
+                "expiryTs": 1_000u64,
+                "lastTradeTs": 1_000u64,
+                "settlementTs": 2_000u64
+            }
+        }))
+        .unwrap();
+        let series: OptionSeries = serde_json::from_value(json!({
+            "name": "qqq-270212-680-c",
+            "namespace": "match-eu-1",
+            "spec": {
+                "underlying": "qqq",
+                "expiry": "qqq-270212",
+                "symbol": "qqq-270212-680-c",
+                "strike": "680",
+                "right": "call",
+                "priceTick": "0.01",
+                "qtyStep": "1"
+            }
+        }))
+        .unwrap();
+        let symbol: TradingSymbol = serde_json::from_value(json!({
+            "name": "qqq-270212-680-c",
+            "namespace": "match-eu-1",
+            "spec": {
+                "symbolId": 31u32,
+                "base": { "code": "QQQ", "class": "etf", "decimals": 2 },
+                "quote": { "code": "USD", "class": "fiat", "decimals": 2 },
+                "priceDecimals": 2,
+                "priceTick": "0.01",
+                "baseLot": "1",
+                "owner": "quick-options-ledger"
+            }
+        }))
+        .unwrap();
+        let mut catalog = Catalog::default();
+        catalog.option_expiries.insert(expiry.name.clone(), expiry);
+        catalog.option_series.insert(series.name.clone(), series);
+        catalog.symbols.insert(symbol.name.clone(), symbol);
+
+        // Expired generated date still present: wait for retirement.
+        assert!(generated_expired_chain_pending(&catalog, &service, 2_000));
+        // Before last trade the date is still the live chain.
+        assert!(!generated_expired_chain_pending(&catalog, &service, 500));
+        // A manifest-owned static chain (owner != service) never blocks the
+        // next generated date.
+        catalog
+            .symbols
+            .get_mut("qqq-270212-680-c")
+            .unwrap()
+            .spec
+            .owner = "quickstart".to_string();
+        assert!(!generated_expired_chain_pending(&catalog, &service, 2_000));
     }
 
     #[test]

@@ -788,6 +788,18 @@ fn per_expiry_shard(
     // A pinned workload name belongs to the template's own StatefulSet; every
     // generated date must render its own workload names.
     shard.spec.workload_name.clear();
+    // A smaller per-date ladder can use a lower request than the template's
+    // full-size budget so capacity preflight still admits the clone beside
+    // the static shard; the limit and sizing policy stay inherited.
+    if let Some(memory) = service
+        .spec
+        .listing
+        .as_ref()
+        .map(|listing| listing.placement.shard_memory_request.trim())
+        .filter(|memory| !memory.is_empty())
+    {
+        shard.spec.default_process_resources.requests.memory = memory.to_string();
+    }
     let suffix = expiry
         .rsplit_once('-')
         .map(|(_, suffix)| suffix)
@@ -1166,6 +1178,25 @@ mod tests {
         assert_eq!(materialized.expiries.len(), 2);
         assert_eq!(materialized.series.len(), 12);
         assert_eq!(materialized.deployments.len(), 12);
+
+        let mut lowered = service.clone();
+        lowered
+            .spec
+            .listing
+            .as_mut()
+            .unwrap()
+            .placement
+            .shard_memory_request = "384Mi".to_string();
+        let cloned = materialize(&test_catalog(), &lowered, now(), Some("650")).unwrap();
+        assert_eq!(cloned.shards.len(), 2);
+        assert!(
+            cloned
+                .shards
+                .iter()
+                .all(|shard| shard.spec.default_process_resources.requests.memory == "384Mi")
+        );
+        let template = test_catalog().shards.get("quick-options").unwrap().clone();
+        assert_eq!(template.spec.default_process_resources.requests.memory, "");
 
         let shard_names: BTreeSet<String> = materialized
             .deployments

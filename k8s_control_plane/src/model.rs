@@ -5011,6 +5011,11 @@ pub struct OptionListingPlacement {
     /// generated from the template named by [`Self::template_shard_name`].
     #[serde(default)]
     pub shard_per_expiry: bool,
+    /// Memory request applied to cloned per-expiry shards (for example
+    /// `"384Mi"` on the 12 GB OrbStack lab). Empty keeps the template shard's
+    /// `defaultProcessResources.requests.memory`; limits are always inherited.
+    #[serde(default)]
+    pub shard_memory_request: String,
     /// Per-underlying base id. Zero disables planning with a conflict.
     #[serde(default)]
     pub first_contract_id: u32,
@@ -5036,6 +5041,7 @@ impl Default for OptionListingPlacement {
             shard: String::new(),
             template_shard: String::new(),
             shard_per_expiry: false,
+            shard_memory_request: String::new(),
             first_contract_id: 0,
             contract_id_block: default_contract_id_block(),
         }

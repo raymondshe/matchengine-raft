@@ -3042,15 +3042,17 @@ spec:
       toUser: "18446744073709551615"
   walSync: false
   riskPolicy: qqq-policy
-  # The lab keeps only the 20-contract static weekly 2026-12-25 chain in
-  # quick-options-261225. The weekly planner is disabled so extra date shards
-  # (quick-options-<YYMMDD>) are not rematerialized until an explicit rotation;
-  # the manager closes a date with POST /api/v1/option-ledger-services/{name}/
-  # chains/{date}/close and the operator drains workers/engines then deletes
-  # its generated CRs and shard. The retiredDates suppress both normal and
-  # admin-closed dates from future plans.
+  # The lab keeps the historical 20-contract static 2026-12-25 chain in
+  # quick-options-261225 (ledger settlement history retained) and rotates one
+  # generated weekly date at a time in its own quick-options-<YYMMDD> shard.
+  # retiredDates suppress the historical/administratively closed dates while
+  # historical bindings remain; the next unretired weekly expiry is 270212.
+  # The operator serializes per-date shards: a successor is materialized only
+  # after the expired generated date has drained and been retired. The manager
+  # can still close any date with POST /api/v1/option-ledger-services/{name}/
+  # chains/{date}/close.
   listing:
-    enabled: false
+    enabled: true
     dryRun: false
     cadence: weekly
     expiryWeekday: friday
@@ -3069,9 +3071,10 @@ spec:
       - "270129"
       - "270205"
     session:
-      # The lab experience chain opens at midnight ET so the generated dates
-      # trade immediately; production uses the venue's 09:30 ET open.
-      openTime: "00:00"
+      # An empty openTime omits the pre-open gate so a generated chain is
+      # Trading as soon as the operator materializes it; production can set
+      # the venue's "09:30" gate.
+      openTime: ""
       expiryTime: "16:00"
       cutoffMs: 300000
       settlementDelayMs: 60000
@@ -3079,10 +3082,15 @@ spec:
       # minute after settlement so the generated date and its pods are retired
       # promptly. Production keeps 24h (see docs/options/OPTIONS_DAILY_EXPIRY.md).
       delistAfterMs: 60000
-      listingLeadTradingDays: 1
+      # 34 trading days lists the next unretired weekly expiry (2027-02-12)
+      # from the last completed session (2026-12-24 close + 1 h), already past
+      # so it is due and Trading immediately. Subsequent weekly rotations are
+      # past-due under the same lead.
+      listingLeadTradingDays: 34
       listingDelayMs: 3600000
-      # Kept at the last active value for diagnostics; the planner is disabled.
-      liveExpiries: 2
+      # One active generated date at a time; the operator waits for its
+      # per-date shard to drain before materializing the successor.
+      liveExpiries: 1
     calendar:
       weekdays: [Mon, Tue, Wed, Thu, Fri]
       holidays:
@@ -3090,13 +3098,14 @@ spec:
         - "2027-01-01"
     strike:
       # Center the ladder on the live QQQ index reported by the pricer, not a
-      # stale fixed anchor. eachSide 10 with 5-point spacing gives 21 strikes
-      # (the planner's default minimum is 20).
+      # stale fixed anchor. eachSide 3 with 10-point spacing gives 7 strikes
+      # (14 contracts), sized for the 12 GB OrbStack lab (a 42-child date
+      # shard exhausted guest memory).
       anchor: live_index
-      spacing: "5"
-      eachSide: 10
-      minStrikes: 20
-      maxStrikes: 41
+      spacing: "10"
+      eachSide: 3
+      minStrikes: 7
+      maxStrikes: 21
     contract:
       multiplier: "100"
       priceTick: "0.01"
@@ -3123,11 +3132,15 @@ spec:
       # `shard` is the generated-shard prefix: one date gets
       # quick-options-<YYMMDD>. The static 2026-12-25 chain lives in
       # quick-options-261225, which doubles as the clone template. Each
-      # generated date has its own 3 pods and 42-child budget, so one
-      # supervisor owns one expiry chain.
+      # generated date gets its own 3 pods and 14-contract ladder in place of
+      # the retired 42-child budget, so one supervisor owns one expiry chain.
       shard: quick-options
       templateShard: quick-options-261225
       shardPerExpiry: true
+      # The template requests 512Mi/pod for its full budget; the 14-contract
+      # per-date clone requests 384Mi so three pods fit the lab's free request
+      # capacity beside the static shard while keeping the 2Gi limit.
+      shardMemoryRequest: "384Mi"
       # The 500M/585M block was the earlier one-strike experience chain; use a
       # clean block so the enhanced ladder never collides with ledger history.
       firstContractId: 600000000

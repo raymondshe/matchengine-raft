@@ -2,6 +2,50 @@
 
 Completed work record moved out of [`TODO.md`](../TODO.md). Newest first; `git log -- TODO.md` preserves the full inline record from earlier revisions.
 
+- **2026-12-25 — Options rotation after `qqq-261225` expiry, zero-mark log quieting, and live Trading successor.**
+  - **Log review fixes (three options/market-data warnings):** `options-risk` now treats a
+    non-positive replicated mark as a no-op (`usable_risk_mark`) instead of logging
+    `replicated mark is not positive` on every tick; `options-pricer` filters expired contracts
+    before evaluation and publishes a healthy empty chain when every configured contract has
+    expired (keeping the underlying index/feed fresh) instead of logging `invalid_contract`;
+    `market_data_system` mark sources accept unhealthy zero mark/index responses and project the
+    last positive public mark/index with `healthy=false` instead of rejecting the payload. Added
+    unit regressions for all three and rolled options-ledger `0.0.41`
+    (`sha256:884acaf990110cee5eb1b96e237ba8f7e307284811864b2f3ab8be77db935159`), the static
+    options-pricer image, and market-data `0.0.41`
+    (`sha256:3f1ec2ab588328aa258b5f1c2018245d92c252be995c2c662b0b45fcf794aa57`) through the
+    manager upgrade APIs; live chain/MDR status returned Ready and no risk/pricer warnings recurred.
+  - **Chain rotation:** `OptionListingSession.openTime` may now be empty to omit the pre-open
+    gate (`open_ts: 0`), `listingLeadTradingDays` accepts up to 60, per-expiry shard rotation waits
+    for the expired generated date to drain/retire before materializing its successor,
+    `status.chain` ignores terminal `Settled`/`Delisted` expiries when computing
+    `ChainReady`/`ListingPartial`, and optional `placement.shardMemoryRequest` lowers the cloned
+    per-date shard's memory request (limits inherited) so aggregate capacity preflight admits it
+    beside the historical static shard. The quickstart now enables weekly listing with
+    `liveExpiries: 1`, `listingLeadTradingDays: 34`, `openTime: ""`, a 7-strike (14-contract)
+    live-index ladder and `shardMemoryRequest: "384Mi"`; `retiredDates` still suppress the
+    historical dates through `270205` and the static 20-contract `qqq-261225` chain/CRs remain
+    untouched with ledger settlement history.
+  - **Live OrbStack deploy (`match-quickstart`):** built `matchengine-k8s-control-plane:0.0.41`
+    (`sha256:a4168492d38fcfbc74540d0c116852f1ba73b30437d8626a6a38875eecf2ffd8`), tagged
+    `0.0.41-rotate6` and rolled `quickstart-operator`/`quickstart-manager` (the first materialized
+    shard hit aggregate capacity preflight; updating the generated shard request to `384Mi` via
+    `PUT /api/v1/shards/quick-options-270212` admitted its StatefulSet). Manager status is `Ready`
+    with 34 contracts: `qqq-261225` remains 20 `Settled` and the new `qqq-270212` is 14/14 ready
+    `Trading` (`openTs: 0`, expiry 2027-02-12 16:00 ET); all six conditions (Available,
+    DiscoveryRegistered, DiscoveryReady, ChainReady, ListingPartial false, SettlementPending false)
+    are green. BFF `/options/v1/chain` through the terminal front door returns 14
+    `TRADING` rows with bid/ask/mark/IV/Greeks and the pricer `/ready` reports `healthy: true`
+    with 14 marks. Options-ledger summary: 382 contracts (14 Trading, 368 historical
+    settled/delisted), 368 settlements, 0 positions/outbox pending, 368-contract history preserved;
+    market-data reports 42 symbols ready; node `MemAvailable` settled around 2.9 GiB with a new
+    shard pod using ~46–50 MiB and no OOM events.
+  - **Checks:** `k8s_control_plane` fmt, clippy (`--all-targets --locked -D warnings`), full
+    `--locked` tests (464 lib + 9 bin + 5 backup_bundle + 5 backup_cronjob + 16 quickstart) and
+    Rust 1.95 `--all-targets --locked` check; `options_ledger` and `market_data_system` fmt,
+    clippy (`--all-targets --locked -D warnings`), full `--locked` tests and Rust 1.95 checks;
+    `scripts/check-docs.py`, `scripts/check-pins.py`, `git diff --check`. Changes committed.
+
 - **2026-12-25 — OrbStack 8-hour log review: retained heap OOMs, delivery pack quota, perp-mark epoch race, legacy backup RBAC.**
   - **Log findings:** `quick-delivery-{0,1,2}` hit their 512 MiB cgroup limit repeatedly (27
     `CONSTRAINT_MEMCG` kills; `memory.events` `oom_kill` 8/11/8) because four packed processes kept
