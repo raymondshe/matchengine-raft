@@ -13,6 +13,7 @@
 //!   failure warning helpers shared by worker loops.
 
 pub mod action_guard;
+pub mod heap;
 pub mod latency;
 pub mod lease;
 pub mod lifecycle;
@@ -21,6 +22,7 @@ pub mod retry;
 pub use action_guard::action_headers_ok;
 pub use action_guard::action_headers_ok_optional_host;
 pub use action_guard::origin_matches_host;
+pub use heap::spawn_glibc_heap_trimmer;
 pub use latency::BUCKET_COUNT;
 pub use latency::Hop;
 pub use latency::HopSnapshot;

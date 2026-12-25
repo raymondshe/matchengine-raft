@@ -2227,6 +2227,19 @@ legitimately needs more memory.
 `ledger-cli`/the console cannot repair a cell that OOMs during startup; the process must first fit
 its snapshot plus WAL tail in memory.
 
+### Retained glibc heap in long-running lab processes
+
+Packed engine children and ledger voters clone and serialize their full state on each snapshot.
+After the temporary clones are freed, glibc can keep those pages mapped in its arenas for the
+process lifetime; repeated snapshots step RSS up until a 512 MiB packed pod hits its cgroup limit
+(killing individual engine children) or the node reaches global OOM. Engine processes and the four
+ledger voter binaries now start a 30-second `malloc_trim(0)` task
+(`matchengine_service::spawn_glibc_heap_trimmer`), which returns free heap pages to the kernel
+without affecting replicated state. The packed `quick-delivery` shard also caps
+`spec.quotas.perProcess.maxEvents` at `4096` so four delivery children fit under their 512 MiB
+pod limit. Watch `cat /sys/fs/cgroup/memory.events` in a packed pod (`oom_kill` should stay 0)
+and `kubectl top nodes` / `MemAvailable` when rolling lab images.
+
 ### Ledger HA cells (3 or 5 voters)
 
 The `LedgerService` CRD defaults to three voters on ports 7100/7101/7102 and is the only ledger

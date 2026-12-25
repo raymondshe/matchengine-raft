@@ -258,7 +258,15 @@ rules:
       - marketdataservices
       - ordersystems
       - ledgerservices
+      - perp-ledgerservices
+      - delivery-ledgerservices
+      - optionunderlyings
+      - optionexpiries
+      - optionseries
+      - optionsriskpolicies
+      - option-ledgerservices
       - tradingterminals
+      - livecontracts
     verbs: ["get", "list", "watch", "create", "update", "patch"]
   - apiGroups: [""]
     resources: ["persistentvolumeclaims"]

@@ -2,6 +2,59 @@
 
 Completed work record moved out of [`TODO.md`](../TODO.md). Newest first; `git log -- TODO.md` preserves the full inline record from earlier revisions.
 
+- **2026-12-25 — OrbStack 8-hour log review: retained heap OOMs, delivery pack quota, perp-mark epoch race, legacy backup RBAC.**
+  - **Log findings:** `quick-delivery-{0,1,2}` hit their 512 MiB cgroup limit repeatedly (27
+    `CONSTRAINT_MEMCG` kills; `memory.events` `oom_kill` 8/11/8) because four packed processes kept
+    `maxEvents 32768`; child `SIGKILL` restarts produced Raft heartbeat and market-data
+    `reset_snapshot` warnings. A kernel global OOM at uptime 68248s (~00:32:54 UTC) killed
+    `perp-ingestor` in `quick-perp-router`, and node `MemAvailable` stayed around 0.4–0.5 GiB with
+    `quick-options-{0,1,2}` at ~1.06 GiB each and ledger voters at 385–663 MiB. Periodic
+    `perp_mark: mark checkpoint rejected ... StaleMark` warnings came from per-instrument mark
+    workers racing the ledger-global `mark_epoch`. Legacy `match-control` backup CronJobs still
+    referenced the deleted `matchengine-k8s-control-plane:operator-v104` image, and its
+    `match-backup` ClusterRole lacked the newer control-plane CRDs.
+  - **Memory fix:** added `matchengine_service::spawn_glibc_heap_trimmer` (`shared/service/src/heap.rs`),
+    a 30-second `malloc_trim(0)` thread for Linux/glibc processes, started by the engine binary and
+    all four ledger voter binaries before entering Tokio. Built and rolled
+    `matchengine-raft@sha256:6f28eb473bca0726ebd7e5b8094b9533926a27707c635552a000d9aff7289ae9`
+    (`quick-options-261225`, then `quick-spot`, `quick-perp`, `quick-delivery`) and
+    `matchengine-ledger@sha256:3295366a27d40ca4562ba76b028191024a670a5a0f0ff8b4079df49ad8726d77`
+    (both spot ledgers), `matchengine-perp-ledger@sha256:04050d7e7df7db7954eedc92c39b712bd08d1b19457d5390cdbf79ca3cba910e`
+    (both perp ledgers), `matchengine-options-ledger@sha256:df5183405eefe0df9a3a4b0fc77aaaf1daea5c3d4d3843dec1127b34b59da832`
+    and `matchengine-delivery-ledger@sha256:3de335edfe7581a3d03c555108023414fa9c581116befcc7fe26f94938e69ac0`
+    through the manager upgrade APIs with operator one-at-a-time rollouts. Post-roll `kubectl top`:
+    options pods ~546–560 MiB (from ~1.06 GiB), options-ledger 279 MiB (from 635), perp-ledger
+    423 MiB (from 663), spot-ledger 174 MiB (from 385), delivery-btc 430 MiB, quick-delivery
+    253–259 MiB (from 431–445), spot/perp engine pods 96–145 MiB; node `MemAvailable` recovered
+    to ~3.95 GiB. Lowered checked-in `quick-delivery` `spec.quotas.perProcess.maxEvents` from
+    32768 to 4096 (applied live through manager `PUT /api/v1/shards/quick-delivery`; quickstart test
+    asserts the cap); delivery pods need both the quota cap and the trimmer to stay well below the
+    512 MiB cgroup limit with `oom_kill 0`.
+  - **Perp mark fix:** `perp-mark` now stamps a fresh observation epoch before trigger/checkpoint
+    submission, advances its local checkpoint epoch, and retries expected `StaleMark` rejections on
+    the next mark tick without a warning unless the rejection persists (5 consecutive attempts).
+    Rolled the final perp-ledger image above; no `StaleMark` warnings after restart.
+  - **Backup fix:** updated the `match-backup` ClusterRole in `k8s_control_plane/deploy/rbac.yaml` to
+    cover every `CrdKind::ALL` plural (all 17 CRDs, previously only 9) and added a manifest
+    regression test in `tests/backup_cronjob.rs`. Applied the RBAC, patched both live
+    `match-control` CronJobs from the missing `operator-v104` image to the local
+    `matchengine-k8s-control-plane:0.0.41` image, updated the backup scripts ConfigMap to the
+    checked-in version, and additively set `natsUrl`/`optionsListenKeyBucket` on the dormant
+    `match-eu-1/orders` OrderSystem so the legacy catalog validates under the current validator.
+    Manual backup + verify + restore-drill + hourly status Jobs now pass and publish a fresh signed
+    `fx-eu-01` bundle under `match-control/match-backup-status`; temporary verify Jobs were removed.
+  - **Checks and live state:** `cargo fmt --check` for all touched crates; `cargo clippy
+    --all-targets --locked -- -D warnings` for `shared`, `match_engine`, `ledger`, `perp_ledger`,
+    `options_ledger`, `delivery_ledger` and `k8s_control_plane`; Rust 1.95.0 `cargo check
+    --all-targets --locked` for `shared`, `match_engine`, `k8s_control_plane` and
+    `delivery_ledger`; `shared` workspace tests (44 passed), `perp_ledger` tests (157 unit +
+    integration suites), `k8s_control_plane` backup/quickstart tests (20 passed),
+    `scripts/check-docs.py`, `scripts/check-pins.py`, `git diff --check`. Live manager
+    `/api/v1/ready` is `ready=true errors=0`, `/md/ready` reports history/store ready with 0 dropped
+    events/rows, `/md/klines?symbol=btcusd-261225&interval=1h&limit=500` returns 200, options chain
+    is 20/20 `trading`, and delivery-btc/delivery-eth each report 2 contracts Ready. Changes remain
+    uncommitted.
+
 - **2026-12-24 — `/md/klines` 503 after OrbStack resume: TDengine query memory limit was never applied.**
   - **Root cause:** the lab manifests set `minReservedMemorySize 1024` in the TDengine
     `taos.cfg` ConfigMap but left `forceReadConfig` at its default `0`, which tells TDengine

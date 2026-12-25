@@ -192,6 +192,7 @@ pub struct Opt {
 async fn main() -> std::io::Result<()> {
     // Setup the logger
     env_logger::init_from_env(Env::default().default_filter_or("info"));
+    matchengine_service::spawn_glibc_heap_trimmer(Duration::from_secs(30));
 
     // Parse the parameters passed by arguments.
     let options = Opt::parse();

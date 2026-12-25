@@ -140,7 +140,7 @@ spec:
       everyMinutes: 30
   quotas:
     perProcess:
-      maxEvents: 32768
+      maxEvents: 4096
       maxInflightWrites: 256
   storage:
     className: local-path

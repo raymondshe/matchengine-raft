@@ -481,6 +481,14 @@ fn quickstart_catalog_is_valid_and_renders() {
             .unwrap_or_else(|error| panic!("render {name}: {error:?}"));
         assert!(objects.iter().any(|object| object["kind"] == "StatefulSet"));
     }
+    let delivery = catalog
+        .shards
+        .get("quick-delivery")
+        .expect("delivery shard");
+    assert_eq!(
+        delivery.spec.quotas.per_process.max_events, 4096,
+        "delivery shard must bound per-pod heap growth below its 512Mi limit"
+    );
 
     // The static chain keeps the workload names created before the shard was
     // renamed; recreating `quick-options-*` would reset every engine's log.

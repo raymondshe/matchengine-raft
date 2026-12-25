@@ -1,10 +1,12 @@
 //! Manifest checks for the scheduled backup CronJobs. No cluster is required.
 
+use std::collections::BTreeSet;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use matchengine_k8s_control_plane::crd::CrdKind;
 use serde::Deserialize;
 use serde_yaml::Value;
 
@@ -35,6 +37,35 @@ fn temp_dir(name: &str) -> PathBuf {
         .map(|duration| duration.as_nanos())
         .unwrap_or(0);
     std::env::temp_dir().join(format!("matchengine-{name}-{}-{nanos}", std::process::id()))
+}
+
+#[test]
+fn backup_clusterrole_covers_every_control_plane_crd() {
+    let docs = documents("rbac.yaml");
+    let role = named(&docs, "ClusterRole", "match-backup");
+    let mut resources = BTreeSet::new();
+    for rule in role["rules"].as_sequence().unwrap() {
+        let matching = rule["apiGroups"]
+            .as_sequence()
+            .unwrap()
+            .iter()
+            .any(|group| group.as_str() == Some("matching.io"));
+        if !matching {
+            continue;
+        }
+        for resource in rule["resources"].as_sequence().unwrap() {
+            if let Some(name) = resource.as_str() {
+                resources.insert(name.to_string());
+            }
+        }
+    }
+    for kind in CrdKind::ALL {
+        assert!(
+            resources.contains(kind.plural()),
+            "match-backup ClusterRole must grant access to {}",
+            kind.plural()
+        );
+    }
 }
 
 #[test]

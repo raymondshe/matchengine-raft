@@ -108,6 +108,7 @@ struct Opt {
 
 fn main() -> anyhow::Result<()> {
     matchengine_ledger_kit::runtime::limit_glibc_arenas();
+    matchengine_service::spawn_glibc_heap_trimmer(std::time::Duration::from_secs(30));
     tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()?

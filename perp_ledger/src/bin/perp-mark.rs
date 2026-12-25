@@ -46,6 +46,8 @@ use matchengine_perp_ledger::mark::okx_quote;
 use matchengine_perp_ledger::mark::parse_quotes;
 use matchengine_perp_ledger::mark::trigger_once;
 use matchengine_perp_ledger::types::InstrumentRiskView;
+use matchengine_perp_ledger::types::PerpErrorCode;
+use matchengine_perp_ledger::types::PerpOutcome;
 use matchengine_raft::order_book::Fixed;
 use matchengine_service::Backoff;
 use matchengine_service::FailureLog;
@@ -307,7 +309,9 @@ async fn main() -> anyhow::Result<()> {
         let max_age_ms = config.max_age_ms;
         Some(tokio::spawn(async move {
             let mut last_checkpoint_ms = 0u64;
+            let mut last_checkpoint_epoch = 0u64;
             let mut next_checkpoint_attempt_ms = 0u64;
+            let mut stale_checkpoint_rejections = 0u32;
             let mut checkpoint_backoff =
                 Backoff::new(Duration::from_secs(1), Duration::from_secs(10));
             let mut trigger_failures = FailureLog::new(Duration::from_secs(30));
@@ -321,8 +325,18 @@ async fn main() -> anyhow::Result<()> {
                     continue;
                 };
                 let now = now_ms();
+                // Every market in a ledger has its own mark worker but the
+                // ledger's mark epoch is global. Using the view's observation
+                // epoch after a slow trigger pass can race the other worker's
+                // checkpoint and be rejected as StaleMark. Advance the epoch
+                // when this task consumes the view so trigger and checkpoint
+                // commands use the same globally fresh observation time.
+                let live_epoch = view.epoch.max(now);
+                let mut fresh_view = view.clone();
+                fresh_view.epoch = live_epoch;
+                let mut triggered_now = 0usize;
                 if trigger && view.healthy && view.fresh_at(now, max_age_ms) {
-                    match trigger_once(&client, instrument, &view, trigger_limit).await {
+                    match trigger_once(&client, instrument, &fresh_view, trigger_limit).await {
                         Ok(0) => {
                             if let Some(recovered) = trigger_failures.succeed() {
                                 info!(
@@ -334,6 +348,7 @@ async fn main() -> anyhow::Result<()> {
                             }
                         }
                         Ok(triggered) => {
+                            triggered_now = triggered;
                             if let Some(recovered) = trigger_failures.succeed() {
                                 info!(
                                     attempts = recovered.attempts,
@@ -342,7 +357,11 @@ async fn main() -> anyhow::Result<()> {
                                     "mark trigger pass recovered"
                                 );
                             }
-                            info!(triggered, epoch = view.epoch, "mark conditionals triggered")
+                            info!(
+                                triggered,
+                                epoch = fresh_view.epoch,
+                                "mark conditionals triggered"
+                            )
                         }
                         Err(error) => {
                             if let Some(notice) = trigger_failures.fail() {
@@ -362,13 +381,28 @@ async fn main() -> anyhow::Result<()> {
                     && now >= next_checkpoint_attempt_ms
                     && now.saturating_sub(last_checkpoint_ms) >= checkpoint_ms
                 {
+                    let mut checkpoint_epoch = view
+                        .epoch
+                        .max(fresh_view.epoch)
+                        .max(now_ms())
+                        .max(last_checkpoint_epoch.saturating_add(1));
+                    if triggered_now > 0 {
+                        // A trigger batch advanced the ledger's global epoch to
+                        // this view's epoch; the checkpoint must advance it again.
+                        checkpoint_epoch = checkpoint_epoch.max(fresh_view.epoch.saturating_add(1));
+                    }
+                    last_checkpoint_epoch = checkpoint_epoch;
                     match client
-                        .set_mark_checkpoint(view.epoch, vec![(instrument, view.checkpoint())])
+                        .set_mark_checkpoint(
+                            checkpoint_epoch,
+                            vec![(instrument, view.checkpoint())],
+                        )
                         .await
                     {
                         Ok(response) if response.is_ok() => {
                             last_checkpoint_ms = now;
                             next_checkpoint_attempt_ms = 0;
+                            stale_checkpoint_rejections = 0;
                             checkpoint_backoff.reset();
                             if let Some(recovered) = checkpoint_failures.succeed() {
                                 info!(
@@ -378,9 +412,29 @@ async fn main() -> anyhow::Result<()> {
                                     "mark checkpoint recovered"
                                 );
                             }
-                            info!(epoch = view.epoch, "mark checkpoint written");
+                            info!(epoch = checkpoint_epoch, "mark checkpoint written");
                         }
                         Ok(response) => {
+                            if matches!(
+                                response.outcome,
+                                PerpOutcome::Rejected {
+                                    code: PerpErrorCode::StaleMark
+                                }
+                            ) {
+                                // Another instrument's worker shares this
+                                // ledger-global epoch and occasionally commits
+                                // a few milliseconds ahead of us. Retry on the
+                                // next mark tick with a fresh epoch instead of
+                                // treating the transient race as an incident.
+                                stale_checkpoint_rejections =
+                                    stale_checkpoint_rejections.saturating_add(1);
+                                next_checkpoint_attempt_ms = 0;
+                                if stale_checkpoint_rejections < 5 {
+                                    continue;
+                                }
+                            } else {
+                                stale_checkpoint_rejections = 0;
+                            }
                             next_checkpoint_attempt_ms =
                                 now + checkpoint_backoff.next_delay().as_millis() as u64;
                             if let Some(notice) = checkpoint_failures.fail() {
