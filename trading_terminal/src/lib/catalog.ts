@@ -126,6 +126,141 @@ export function targetForFeedSymbol(
   );
 }
 
+/**
+ * A delivery target is an active trading default only while its lifecycle is
+ * TRADING and none of its cutoff/last-trade/expiry milestones has passed.
+ * Expired/settled targets stay selectable but must not win default selection.
+ */
+export function isActiveDeliveryTarget(
+  target: Pick<
+    DeskTarget,
+    | "phase"
+    | "tradingStatus"
+    | "cutoffTime"
+    | "lastTradeTs"
+    | "settlementTs"
+    | "delivery_expiry_ts"
+    | "delivery_last_trade_ts"
+    | "delivery_settlement_ts"
+  >,
+  nowMs: number = Date.now(),
+): boolean {
+  const status = target.tradingStatus?.trim().toUpperCase() ?? "";
+  const phase = target.phase?.trim().toLowerCase() ?? "";
+  const lifecycle = status || (phase === "trading" ? "TRADING" : "");
+  if (lifecycle !== "TRADING") return false;
+  if (phase && phase !== "trading") return false;
+  const deadlines = [
+    target.cutoffTime,
+    target.delivery_last_trade_ts,
+    target.lastTradeTs,
+    target.delivery_expiry_ts,
+    target.delivery_settlement_ts,
+    target.settlementTs,
+  ].filter(
+    (value): value is number =>
+      typeof value === "number" && Number.isFinite(value) && value > 0,
+  );
+  return deadlines.every((deadline) => deadline > nowMs);
+}
+
+/** First active delivery target in catalog order, else the first delivery target. */
+export function preferredDeliveryTarget(
+  targets: readonly DeskTarget[],
+  nowMs: number = Date.now(),
+): DeskTarget | undefined {
+  let fallback: DeskTarget | undefined;
+  for (const target of targets) {
+    if (target.product !== "delivery") continue;
+    fallback ??= target;
+    if (isActiveDeliveryTarget(target, nowMs)) return target;
+  }
+  return fallback;
+}
+
+/** Delivery feed entries with active contracts listed before expired/settled ones. */
+export function orderDeliverySymbols<T extends { symbol: string }>(
+  symbols: readonly T[],
+  targetOf: (symbol: string) => DeskTarget | undefined,
+  nowMs: number = Date.now(),
+): T[] {
+  const active: T[] = [];
+  const inactive: T[] = [];
+  for (const entry of symbols) {
+    const target = targetOf(entry.symbol);
+    if (target?.product !== "delivery") continue;
+    (isActiveDeliveryTarget(target, nowMs) ? active : inactive).push(entry);
+  }
+  return [...active, ...inactive];
+}
+
+/** Preferred delivery feed entry for view switches and navigation defaults. */
+export function preferredDeliverySymbol<T extends { symbol: string }>(
+  symbols: readonly T[],
+  targetOf: (symbol: string) => DeskTarget | undefined,
+  nowMs: number = Date.now(),
+): T | undefined {
+  return orderDeliverySymbols(symbols, targetOf, nowMs)[0];
+}
+
+/**
+ * Seed the active market on catalog load. `?view=delivery` and a previously
+ * stored expired delivery contract resolve to the first active delivery
+ * contract, falling back to catalog order only when none is active.
+ */
+export function seedMarketSymbol(
+  backends: DeskBackends,
+  info: MdInfo,
+  stored: string | null,
+  search: string,
+  nowMs: number = Date.now(),
+): string | null {
+  const view = new URLSearchParams(search).get("view");
+  const preferred =
+    view === "perp" || view === "perpetuals"
+      ? "perpetual"
+      : view === "delivery" || view === "deliveries"
+        ? "delivery"
+        : view === "spot" || view === "trade"
+          ? "spot"
+          : null;
+  const targets = backends.targets;
+  const symbolOfTarget = (target: DeskTarget) =>
+    target.market_data_symbol?.trim() || target.id;
+  const known = (symbol: string | null | undefined): symbol is string =>
+    Boolean(symbol && info.symbols.some((entry) => entry.symbol === symbol));
+  if (stored) {
+    const storedTarget = targets.find((entry) => symbolOfTarget(entry) === stored);
+    const storedDeliveryActive =
+      storedTarget?.product !== "delivery" ||
+      (storedTarget !== undefined && isActiveDeliveryTarget(storedTarget, nowMs));
+    if (
+      storedTarget &&
+      storedTarget.product !== "options" &&
+      (!preferred || storedTarget.product === preferred) &&
+      storedDeliveryActive &&
+      known(stored)
+    ) {
+      return stored;
+    }
+  }
+  const target =
+    (preferred === "delivery"
+      ? preferredDeliveryTarget(targets, nowMs)
+      : preferred
+        ? targets.find((entry) => entry.product === preferred)
+        : undefined) ??
+    targets.find((entry) => entry.product !== "options") ??
+    targets[0];
+  const candidate = target ? symbolOfTarget(target) : null;
+  if (known(candidate)) return candidate;
+  return (
+    info.symbols.find((entry) => !entry.symbol.startsWith("!"))?.symbol ??
+    info.symbols[0]?.symbol ??
+    null
+  );
+}
+
 function numberOrNull(value: number | string | null | undefined): number | null {
   if (value === null || value === undefined || value === "") return null;
   const parsed = Number(value);

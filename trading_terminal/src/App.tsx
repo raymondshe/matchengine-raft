@@ -30,7 +30,7 @@ import {
   writeStoredView,
 } from "./lib/persistence";
 import { applyViewToSearch, resolveInitialView } from "./lib/session";
-import { targetForFeedSymbol } from "./lib/catalog";
+import { preferredDeliverySymbol, targetForFeedSymbol } from "./lib/catalog";
 import { displayForConfig, displayForInfo, displayForTarget, mergeDisplay } from "./lib/symbolFormat";
 
 // Binance spot-trade-page arrangement:
@@ -173,9 +173,7 @@ export function App() {
       );
       if (next) feed.setSymbol(next.symbol);
     } else if (view === "delivery" && !validDelivery) {
-      const next = feed.symbols.find(
-        (entry) => targetOf(entry.symbol)?.product === "delivery",
-      );
+      const next = preferredDeliverySymbol(feed.symbols, targetOf);
       if (next) feed.setSymbol(next.symbol);
     }
   }, [view, feed.symbol, feed.symbols, feed.setSymbol, targets]);

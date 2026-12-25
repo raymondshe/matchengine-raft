@@ -22,7 +22,7 @@ import {
   type Bbo,
   type BookView,
 } from "../lib/book";
-import { loadCatalog, type CatalogLoad } from "../lib/catalog";
+import { loadCatalog, seedMarketSymbol, type CatalogLoad } from "../lib/catalog";
 import { MarketFeed, TERMINAL_STREAMS, streamName, type FeedStatus } from "../lib/feed";
 import {
   readStorage,
@@ -121,49 +121,6 @@ const FLUSH_MS = 100;
 // subscriptions.
 const EMPTY_SYMBOLS: MdInfo["symbols"] = [];
 const EMPTY_STREAMS: string[] = [];
-
-function seedSymbol(backends: DeskBackends, info: MdInfo, stored: string | null): string | null {
-  const view = new URLSearchParams(window.location.search).get("view");
-  const preferred =
-    view === "perp" || view === "perpetuals"
-      ? "perpetual"
-      : view === "delivery" || view === "deliveries"
-        ? "delivery"
-        : view === "spot" || view === "trade"
-          ? "spot"
-          : null;
-  const targets = backends.targets;
-  const symbolOfTarget = (target: (typeof targets)[number]) =>
-    target.market_data_symbol?.trim() || target.id;
-  const known = (symbol: string | null | undefined): symbol is string =>
-    Boolean(symbol && info.symbols.some((entry) => entry.symbol === symbol));
-  // Restore the persisted market when it belongs to the current product;
-  // otherwise fall back to the first target of the active product.
-  if (stored) {
-    const storedTarget = targets.find((entry) => symbolOfTarget(entry) === stored);
-    if (
-      storedTarget &&
-      storedTarget.product !== "options" &&
-      (!preferred || storedTarget.product === preferred) &&
-      known(stored)
-    ) {
-      return stored;
-    }
-  }
-  const target =
-    (preferred ? targets.find((entry) => entry.product === preferred) : undefined) ??
-    targets.find((entry) => entry.product !== "options") ??
-    targets[0];
-  const candidate = target ? symbolOfTarget(target) : null;
-  if (known(candidate)) {
-    return candidate;
-  }
-  return (
-    info.symbols.find((entry) => !entry.symbol.startsWith("!"))?.symbol ??
-    info.symbols[0]?.symbol ??
-    null
-  );
-}
 
 function initialInterval(): KlineInterval {
   const raw = readStorage(TERMINAL_INTERVAL_KEY);
@@ -303,7 +260,12 @@ export function MarketFeedProvider({ children }: { children: ReactNode }) {
       ) {
         return current;
       }
-      return seedSymbol(loaded.backends, loaded.info, readStoredSymbol());
+      return seedMarketSymbol(
+        loaded.backends,
+        loaded.info,
+        readStoredSymbol(),
+        window.location.search,
+      );
     });
   }, []);
 

@@ -9,7 +9,7 @@ import {
 import { formatContractDate, formatLocalDateTime } from "../lib/time";
 import { midDecimalStrings, subtractDecimalStrings } from "../lib/decimal";
 import { listedOptionTarget } from "../lib/optionLifecycle";
-import { feedSymbolForTarget } from "../lib/catalog";
+import { feedSymbolForTarget, orderDeliverySymbols } from "../lib/catalog";
 import { displayForInfo, displayForTarget, formatSymbolPrice, mergeDisplay } from "../lib/symbolFormat";
 import type { DeskTarget } from "../lib/types";
 
@@ -113,8 +113,8 @@ export function Header({
   const perpSymbols = symbols.filter(
     (entry) => targetById.get(entry.symbol)?.product === "perpetual",
   );
-  const deliverySymbols = symbols.filter(
-    (entry) => targetById.get(entry.symbol)?.product === "delivery",
+  const deliverySymbols = orderDeliverySymbols(symbols, (entry) =>
+    targetById.get(entry),
   );
   const optionsTargets = targets.filter((target) => target.product === "options");
   const listedOptions = optionsTargets.filter((target) =>
