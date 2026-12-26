@@ -284,7 +284,11 @@ position + margin + entry/realized/unrealized PnL
   `Batch`. While idle it waits on the ledger's applied-sequence watch
   (`AwaitPending`, `--await-pending-ms`, default 1000, 0 = off) and only writes
   `ClaimOutbox` when a preview page is non-empty; an older ledger without the
-  RPC falls back to the fixed poll. An accepted amend leaves confirmation to
+  RPC falls back to the fixed poll. After claiming, it reads every order view
+  in one `GetOrders` RPC and caches immutable instrument→target mappings,
+  resolving only unseen instruments concurrently; a warm batch therefore
+  issues one batched read before the engine batch instead of one
+  `GetOrder`/instrument pair per record. An accepted amend leaves confirmation to
   the ingestor so a fill that precedes the `Amended` event still applies the
   old terms. The lease is renewed by its owner and reclaimable after expiry, so
   dispatcher replicas cannot both own a record before a leader change/restart.
@@ -601,8 +605,11 @@ See [`docs/perp/PERPETUAL_MVP.md`](../docs/perp/PERPETUAL_MVP.md).
 The API is the gRPC `LedgerApi` (protobuf envelope, postcard payloads).
 `GetUserState` returns one coherent per-user postcard view (account, positions,
 conditionals, bridge transfers, mark and risk) for the BFF's 1 Hz poll; it holds
-the state lock once and replaces five serial RPCs. The optional `Read` key
-surface is JSON for operator/UI reads:
+the state lock once and replaces five serial RPCs. `GetOrders` batches up to
+4096 order ids under one state lock for the dispatcher and BFF batch waits
+(additive RPC over existing postcard view types; wire v8/snapshot v9 unchanged,
+with bounded-concurrency single-read fallback on older voters). The optional
+`Read` key surface is JSON for operator/UI reads:
 
 ```text
 stats

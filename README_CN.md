@@ -682,8 +682,9 @@ cargo run --release --bin matchengine-raft -- --id 1 --http-addr 127.0.0.1:21001
 四个进程内 loopback voter 且关闭 WAL fsync。方法、分位数、持久化模式和注意事项见
 [`docs/PERFORMANCE.md`](./docs/PERFORMANCE.md)。
 
-**下单 API 延迟——本地 HFT 优化轮（2026-12-26）。** 在 OrbStack 实验环境
-（`match-quickstart`，暂停 `trade_sim`，最新 `0.0.41-*` 镜像）观测到的最佳中位数：
+**下单 API 延迟——本地 HFT 优化轮及 batch 后续优化（2026-12-26）。** 在 OrbStack 实验环境
+（`match-quickstart`，暂停 `trade_sim`，最新 `0.0.41-*` 镜像；batch 后续优化 `0.0.41-batchperf1/2`）
+观测到的最佳中位数：
 
 | 实时下单 API 路径 | 最佳结果 |
 |---|---:|
@@ -693,8 +694,12 @@ cargo run --release --bin matchengine-raft -- --id 1 --http-addr 127.0.0.1:21001
 | 单笔有效 bind——现货 / 永续 / 交割 | p50 **7.6 ms** / **5.7 ms** / **9.2 ms** |
 | 单笔 amend / cancel——现货、永续与交割 | p50 **~7–10 ms** |
 | 期权单笔 place / amend / cancel | p50 **6.6 ms** / **1.5 ms** / **1.5 ms** |
-| 10 笔 batch 全部 bound——现货 / 永续 / 交割 / 期权 | p50 **22 ms** / **21 ms** / **12.5 ms** / **12.9 ms** |
+| 10 笔 batch 全部 bound（服务端 `wait_ms`）——现货 / 永续 / 交割 / 期权 | p50 **10.8 ms** / **10.2 ms** / **9.5 ms** / **10.8 ms** |
 | BFF `bff_outbox_wait` | p50 **6.8 ms** |
+
+batch 行按每笔 `wait_ms` 等待全部 intent bound（现货/永续/交割 1000 ms，期权 500 ms）。异步
+`bench_mm_latency.py` 的现货/永续 `place_bound_all`（p50 19.6 / 18.4 ms）包含客户端每笔新建
+`httpx` 客户端及 5 ms 轮询循环的开销；在同一主机对已 bound 订单执行该轮询本身约需 p50 18.7 ms。
 
 完整表格、BFF 内部 hop 分解、方法和长尾说明见
 [`docs/PERFORMANCE.md`](./docs/PERFORMANCE.md#live-order-api-latency-2026-12-26-hft-pass)。

@@ -2,6 +2,32 @@
 
 Completed work record moved out of [`TODO.md`](../TODO.md). Newest first; `git log -- TODO.md` preserves the full inline record from earlier revisions.
 
+- **2026-12-26 — Batch order-API latency follow-up.**
+  - **Batch waits:** BFF batch placement now coalesces pending intents into one `GetOrders` read
+    per shard/attempt and polls at 250 µs→1 ms through the first ~11 ms bind window, then
+    2/5/10 ms; spot batch tickets honor per-ticket `wait_ms`.
+  - **Dispatchers:** added additive `GetOrders` gRPC RPCs to perp/delivery ledgers (wire/snapshot
+    versions unchanged; clients fall back to bounded-concurrency single reads on
+    `Unimplemented`). Perp/delivery dispatchers read a claimed page in one `GetOrders` RPC and
+    cache immutable instrument/contract→target mappings; the options dispatcher caches
+    contract→target mappings instead of re-reading each contract spec every tick.
+  - **Live OrbStack deploy (`match-quickstart`):** order BFF
+    `matchengine-order-system:0.0.41-batchperf2`; perp ledger/workers
+    `matchengine-perp-ledger:0.0.41-batchperf2` (both shards); delivery ledger/workers
+    `matchengine-delivery-ledger:0.0.41-batchperf2`; options ledger/workers
+    `matchengine-options-ledger:0.0.41-batchperf2` (all operator API upgrades Ready; spot ledger
+    unchanged at `0.0.41-spotfast2`). The batch measurements ran on the preceding
+    `0.0.41-batchperf1` ledgers; the final reroll keeps a cached page view for repeated order ids
+    (e.g. submit + cancel in one claimed page) and does not change the measured paths.
+  - **Measured (30×10 batches, `trade_sim`/simulators paused):** 10-order server-wait batch bound
+    p50 spot/perp/delivery/options **10.8/10.2/9.5/10.8 ms** (perp server-wait baseline 17.2 ms;
+    previous delivery/options rows 12.5/12.9 ms). Single controls stayed ~8.8–10.5 ms place and
+    ~1.8–10.5 ms amend/cancel. The async benchmark spot/perp rows were 19.6/18.4 ms p50; polling ten
+    already-bound orders with the harness's fresh `httpx` clients costs 18.7 ms p50.
+  - **Checks:** order_system, perp_ledger, delivery_ledger and options_ledger fmt/clippy/tests,
+    Rust 1.95 `--all-targets --locked` checks, `scripts/check-docs.py`, `scripts/check-pins.py`
+    and `git diff --check`.
+
 - **2026-12-26 — HFT order-API latency pass.**
   - **Transport and BFF waits:** TCP_NODELAY on engine/ledger tonic servers and clients; BFF
     ledger waits use adaptive 250 µs→10 ms polling and no fixed post-amend settle sleep; cached

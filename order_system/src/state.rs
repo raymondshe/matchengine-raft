@@ -3110,15 +3110,19 @@ impl EngineBackend {
             let leverage = ticket.leverage.unwrap_or(1);
             validate_product(&symbol, product, leverage)?;
             let order = ticket.build_order(symbol.symbol_id)?;
-            prepared.push((ticket, order));
+            let wait_ms = ticket
+                .wait_ms
+                .unwrap_or(self.order_wait.as_millis() as u64)
+                .min(MAX_ORDER_WAIT_MS);
+            prepared.push((ticket, order, wait_ms));
         }
 
         // Build every reservation command first, then commit the whole batch
         // in one ledger `SubmitBatch` RPC. The ledger applies the commands in
         // order in one Raft entry, so a batch does not serialize in the BFF or
         // pay one fsync per intent.
-        let reserved: Vec<Result<(Order, LedgerCommand), ApiError>> =
-            futures::future::join_all(prepared.into_iter().map(|(ticket, order)| {
+        let reserved: Vec<Result<(Order, LedgerCommand, u64), ApiError>> =
+            futures::future::join_all(prepared.into_iter().map(|(ticket, order, wait_ms)| {
                 let symbol = &symbol;
                 async move {
                     let fallback = if Self::needs_market_reference(&order) {
@@ -3143,7 +3147,7 @@ impl EngineBackend {
                         &economics,
                         product,
                     )?;
-                    Ok::<_, ApiError>((order, command))
+                    Ok::<_, ApiError>((order, command, wait_ms))
                 }
             }))
             .await;
@@ -3167,8 +3171,8 @@ impl EngineBackend {
 
         let mut orders = Vec::with_capacity(prepared.len());
         let mut commands = Vec::with_capacity(prepared.len());
-        for (order, command) in prepared {
-            orders.push(order);
+        for (order, command, wait_ms) in prepared {
+            orders.push((order, wait_ms));
             commands.push(command);
         }
         let responses = ledger.place_intents(&commands).await?;
@@ -3176,10 +3180,10 @@ impl EngineBackend {
 
         let mut ready = Vec::with_capacity(responses.len());
         let mut first_error = None;
-        for (index, (order, response)) in orders.into_iter().zip(responses).enumerate() {
+        for (index, ((order, wait_ms), response)) in orders.into_iter().zip(responses).enumerate() {
             match response {
                 Ok(intent) if intent.state == OrderState::PendingSubmit => {
-                    ready.push((order, intent));
+                    ready.push((order, wait_ms, intent));
                 }
                 Ok(intent) => {
                     if first_error.is_none() {
@@ -3204,17 +3208,17 @@ impl EngineBackend {
             }
         }
         if let Some((index, mut error)) = first_error {
-            let rejected: Vec<u128> = ready.iter().map(|(_, intent)| intent.order_id).collect();
+            let rejected: Vec<u128> = ready.iter().map(|(_, _, intent)| intent.order_id).collect();
             let _ = ledger.reject_intents(&rejected).await;
             error.message = format!("batch item {index}: {}", error.message);
             return Err(error);
         }
 
         if self.order_entry == OrderEntryMode::Ledger {
-            if self.order_wait.is_zero() {
+            if ready.iter().all(|(_, wait_ms, _)| *wait_ms == 0) {
                 let results = ready
                     .into_iter()
-                    .map(|(_, intent)| BatchOrderResult {
+                    .map(|(_, _, intent)| BatchOrderResult {
                         intent_id: intent.order_id.to_string(),
                         result: self.ledger_pending_result(intent.order_id, None, "pending_submit"),
                     })
@@ -3234,13 +3238,14 @@ impl EngineBackend {
             // them, but keep the batch response shape: an item that is still
             // pending reports its intent id and state, and the client polls
             // `/demo/api/orders/{id}`.
-            let waits = ready
+            let waits: Vec<(u128, Duration)> = ready
                 .iter()
-                .map(|(_, intent)| ledger.wait_for_submit(intent.order_id, self.order_wait));
-            let views = futures::future::join_all(waits).await;
+                .map(|(_, wait_ms, intent)| (intent.order_id, Duration::from_millis(*wait_ms)))
+                .collect();
+            let views = ledger.wait_for_submits(&waits).await;
             let mut results = Vec::with_capacity(ready.len());
             let mut pending = Vec::new();
-            for ((_, intent), view) in ready.into_iter().zip(views) {
+            for ((_, _, intent), view) in ready.into_iter().zip(views) {
                 let item = match view {
                     Ok(view) => {
                         if (view.submit == OutboxState::Pending
@@ -3275,7 +3280,7 @@ impl EngineBackend {
 
         let requests: Vec<MatchEngineRequest> = ready
             .iter()
-            .map(|(order, intent)| MatchEngineRequest::Place {
+            .map(|(order, _, intent)| MatchEngineRequest::Place {
                 order: *order,
                 client_order_id: Some(format!("intent:{}", intent.order_id)),
             })
@@ -3284,7 +3289,7 @@ impl EngineBackend {
             .write_raw(MatchEngineRequest::Batch { requests })
             .await?;
         if let Some(error) = &result.response.error {
-            for (_, intent) in &ready {
+            for (_, _, intent) in &ready {
                 let _ = ledger.reject(intent.order_id).await;
             }
             return Err(ApiError::bad_request(format!(
@@ -3304,7 +3309,7 @@ impl EngineBackend {
         let mut binds = Vec::new();
         let mut results = Vec::with_capacity(ready.len());
         let mut finish_error = None;
-        for ((order, intent), sub) in ready.into_iter().zip(sub_responses.drain(..)) {
+        for ((order, _, intent), sub) in ready.into_iter().zip(sub_responses.drain(..)) {
             let sequence = sub.sequence;
             let rejected = sequence.is_some_and(|sequence| {
                 sub.events.iter().any(|event| {
@@ -3582,11 +3587,11 @@ impl EngineBackend {
 
         let mut bind_error = None;
         if self.order_entry == OrderEntryMode::Ledger {
-            let waits = pending_indices.iter().map(|(index, intent)| {
-                let wait = Duration::from_millis(prepared[*index].1);
-                async move { perp.wait_for_submit(intent.order_id, wait).await }
-            });
-            let settled = futures::future::join_all(waits).await;
+            let waits: Vec<(u128, Duration)> = pending_indices
+                .iter()
+                .map(|(index, intent)| (intent.order_id, Duration::from_millis(prepared[*index].1)))
+                .collect();
+            let settled = perp.wait_for_submits(&waits).await;
             let mut pending_count = 0usize;
             for ((index, intent), outcome) in pending_indices.into_iter().zip(settled) {
                 let request = &prepared[index].0;
@@ -3964,11 +3969,11 @@ impl EngineBackend {
 
         let mut bind_error = None;
         if self.order_entry == OrderEntryMode::Ledger {
-            let waits = pending_indices.iter().map(|(index, intent)| {
-                let wait = Duration::from_millis(prepared[*index].1);
-                async move { delivery.wait_for_submit(intent.order_id, wait).await }
-            });
-            let settled = futures::future::join_all(waits).await;
+            let waits: Vec<(u128, Duration)> = pending_indices
+                .iter()
+                .map(|(index, intent)| (intent.order_id, Duration::from_millis(prepared[*index].1)))
+                .collect();
+            let settled = delivery.wait_for_submits(&waits).await;
             let mut pending_count = 0usize;
             for ((index, intent), outcome) in pending_indices.into_iter().zip(settled) {
                 let request = &prepared[index].0;
@@ -4408,7 +4413,7 @@ impl EngineBackend {
                         "the perp dispatcher has not bound the intent yet",
                     ));
                 }
-                tokio::time::sleep(crate::poll::retry_delay(attempt)).await;
+                tokio::time::sleep(crate::poll::wait_delay(attempt)).await;
                 attempt += 1;
             }
         }
@@ -4836,7 +4841,7 @@ impl EngineBackend {
                         ticket.client_order_id.clone(),
                     ));
                 }
-                tokio::time::sleep(crate::poll::retry_delay(attempt)).await;
+                tokio::time::sleep(crate::poll::wait_delay(attempt)).await;
                 attempt += 1;
             }
         }

@@ -910,7 +910,7 @@
         <div class="section-head reveal">
           <div class="eyebrow">Performance</div>
           <h2>Microseconds matter. <span class="grad">We measure everything.</span></h2>
-          <p class="lead">Best observed medians from the live OrbStack lab HFT pass (Apple M4, <code>trade_sim</code> paused, 2026-12-26) and release-mode engine/ledger benchmarks. Real numbers from the repository — not capacity guarantees.</p>
+          <p class="lead">Best observed medians from the live OrbStack lab HFT pass and batch follow-up (Apple M4, <code>trade_sim</code> paused, 2026-12-26) and release-mode engine/ledger benchmarks. Real numbers from the repository — not capacity guarantees.</p>
         </div>
 
         <div class="stat-grid reveal">
@@ -934,9 +934,9 @@
           </div>
           <div class="stat-card">
             <div class="stat-kicker">Batches</div>
-            <div class="stat-value">22<span>ms p50</span></div>
-            <div class="stat-label">10-order batch, all bound — spot</div>
-            <div class="stat-note">Perp 21 ms · Delivery 12.5 ms · Options 12.9 ms</div>
+            <div class="stat-value">10.8<span>ms p50</span></div>
+            <div class="stat-label">10-order batch, all intents bound (server wait)</div>
+            <div class="stat-note">Spot 10.8 ms · Perp 10.2 ms · Delivery 9.5 ms · Options 10.8 ms</div>
           </div>
           <div class="stat-card">
             <div class="stat-kicker">Concurrent polling</div>
@@ -961,30 +961,30 @@
             <div class="ladder">
               <div class="ladder-row">
                 <div class="lr-top"><span class="lr-name">Perp state read</span><span class="lr-val">1.1 ms</span></div>
-                <div class="bar-track"><div class="bar-fill" style="--w: 5%"></div></div>
+                <div class="bar-track"><div class="bar-fill" style="--w: 10%"></div></div>
               </div>
               <div class="ladder-row">
                 <div class="lr-top"><span class="lr-name">Options amend / cancel</span><span class="lr-val">1.5 ms</span></div>
-                <div class="bar-track"><div class="bar-fill" style="--w: 7%"></div></div>
+                <div class="bar-track"><div class="bar-fill" style="--w: 14%"></div></div>
               </div>
               <div class="ladder-row">
                 <div class="lr-top"><span class="lr-name">Spot fresh state</span><span class="lr-val">1.7 ms</span></div>
-                <div class="bar-track"><div class="bar-fill" style="--w: 8%"></div></div>
+                <div class="bar-track"><div class="bar-fill" style="--w: 16%"></div></div>
               </div>
               <div class="ladder-row">
                 <div class="lr-top"><span class="lr-name">Options single place</span><span class="lr-val">6.6 ms</span></div>
-                <div class="bar-track"><div class="bar-fill" style="--w: 30%"></div></div>
+                <div class="bar-track"><div class="bar-fill" style="--w: 61%"></div></div>
               </div>
               <div class="ladder-row">
                 <div class="lr-top"><span class="lr-name">Delivery effective bind</span><span class="lr-val">9.2 ms</span></div>
-                <div class="bar-track"><div class="bar-fill" style="--w: 42%"></div></div>
+                <div class="bar-track"><div class="bar-fill" style="--w: 85%"></div></div>
               </div>
               <div class="ladder-row">
-                <div class="lr-top"><span class="lr-name">10-order batch, all bound — spot</span><span class="lr-val">22.0 ms</span></div>
+                <div class="lr-top"><span class="lr-name">10-order batch, all intents bound — spot</span><span class="lr-val">10.8 ms</span></div>
                 <div class="bar-track"><div class="bar-fill" style="--w: 100%"></div></div>
               </div>
             </div>
-            <p class="ladder-note">Bars are scaled to 22 ms. Spot, perp and delivery effective binds: <strong>7.6 / 5.7 / 9.2 ms p50</strong>; BFF <code>bff_outbox_wait</code>: <strong>6.8 ms p50</strong>. OrbStack lab, best observed medians.</p>
+            <p class="ladder-note">Bars are scaled to 11 ms. Spot, perp and delivery single effective binds: <strong>7.6 / 5.7 / 9.2 ms p50</strong>; BFF <code>bff_outbox_wait</code>: <strong>6.8 ms p50</strong>. Server-wait 10-order batch bounds: <strong>10.8 / 10.2 / 9.5 / 10.8 ms p50</strong> (spot / perp / delivery / options). The async spot/perp client-poll benchmark adds its own fresh-<code>httpx</code> polling overhead (~18.7 ms on already-bound orders). OrbStack lab, best observed medians.</p>
           </div>
 
           <div class="panel">
@@ -1110,7 +1110,7 @@
               <div class="fi-icon" aria-hidden="true"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M4 7h16v10H4z"/><path d="M8 11h8M8 14h5"/></svg></div>
               <div>
                 <h4>Idempotent retries, bounded tails</h4>
-                <p>Replicated leases, deterministic client keys and adaptive retry/backoff let workers crash and resume safely. The HFT pass adds TCP_NODELAY, adaptive BFF waits, coalesced state reads, concurrent router cells and options parallel-target dispatch.</p>
+                <p>Replicated leases, deterministic client keys and adaptive retry/backoff let workers crash and resume safely. The HFT pass adds TCP_NODELAY, adaptive BFF waits, coalesced state reads, concurrent router cells and options parallel-target dispatch; the batch follow-up adds coalesced <code>GetOrders</code> waits, 1 ms bind-window polling and cached dispatcher targets.</p>
               </div>
             </div>
             <div class="feature-item">

@@ -777,8 +777,9 @@ rows exclude HTTP, Raft and WAL; replicated rows use four in-process loopback vo
 disabled. Methodology, percentiles, durability modes and caveats are in
 [`docs/PERFORMANCE.md`](./docs/PERFORMANCE.md).
 
-**Order API latency — live venue HFT pass (2026-12-26).** Best observed medians on OrbStack
-(`match-quickstart`, `trade_sim` paused, latest `0.0.41-*` images):
+**Order API latency — live venue HFT pass and batch follow-up (2026-12-26).** Best observed
+medians on OrbStack (`match-quickstart`, `trade_sim` paused, latest `0.0.41-*` images; batch
+follow-up `0.0.41-batchperf1/2`):
 
 | Live order-API path | Best result |
 |---|---:|
@@ -788,8 +789,13 @@ disabled. Methodology, percentiles, durability modes and caveats are in
 | Single effective bind — spot / perp / delivery | **7.6 ms** / **5.7 ms** / **9.2 ms** p50 |
 | Single amend / cancel — spot & perp & delivery | **~7–10 ms** p50 |
 | Options single place / amend / cancel | **6.6 ms** / **1.5 ms** / **1.5 ms** p50 |
-| 10-order batch all bound — spot / perp / delivery / options | **22 ms** / **21 ms** / **12.5 ms** / **12.9 ms** p50 |
+| 10-order batch bound (server `wait_ms`) — spot / perp / delivery / options | **10.8 ms** / **10.2 ms** / **9.5 ms** / **10.8 ms** p50 |
 | BFF `bff_outbox_wait` | **6.8 ms** p50 |
+
+Batch rows measure one 10-order batch until every intent is bound, with per-ticket `wait_ms`
+(spot/perp/delivery 1000 ms, options 500 ms). The async `bench_mm_latency.py` spot/perp
+`place_bound_all` numbers (19.6 / 18.4 ms p50) include the client harness's fresh `httpx` client
+per order and 5 ms poll loop; polling already-bound orders costs 18.7 ms p50 on the same host.
 
 Full tables, server-hop breakdown, method and tail caveats are in
 [`docs/PERFORMANCE.md`](./docs/PERFORMANCE.md#live-order-api-latency-2026-12-26-hft-pass).

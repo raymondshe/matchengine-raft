@@ -354,6 +354,8 @@ pub struct OptionDispatcher {
     claim_backoff: Backoff,
     prepare_failures: FailureLog,
     ledger_failures: FailureLog,
+    /// Immutable contract -> engine target mappings resolved on first use.
+    contract_targets: HashMap<u32, TargetId>,
     stats: DispatchStats,
 }
 
@@ -383,6 +385,7 @@ impl OptionDispatcher {
             ),
             prepare_failures: FailureLog::new(WORKER_LOG_INTERVAL),
             ledger_failures: FailureLog::new(WORKER_LOG_INTERVAL),
+            contract_targets: HashMap::new(),
             stats: DispatchStats::default(),
         })
     }
@@ -559,7 +562,7 @@ impl OptionDispatcher {
                 "option dispatcher order read recovered"
             );
         }
-        let mut order_views: HashMap<OrderId, Option<OrderView>> =
+        let order_views: HashMap<OrderId, Option<OrderView>> =
             order_ids.into_iter().zip(views).collect();
         let contract_ids: Vec<u32> = order_views
             .values()
@@ -567,8 +570,8 @@ impl OptionDispatcher {
             .map(|view| view.order.contract)
             .collect::<HashSet<_>>()
             .into_iter()
+            .filter(|contract| !self.contract_targets.contains_key(contract))
             .collect();
-        let mut specs: HashMap<u32, OptionContractSpec> = HashMap::new();
         for chunk in contract_ids.chunks(PREPARE_CONTRACT_CONCURRENCY) {
             let ledger = &self.ledger;
             let reads = chunk
@@ -578,7 +581,7 @@ impl OptionDispatcher {
             for (contract, result) in futures::future::join_all(reads).await {
                 match result {
                     Ok(Some(spec)) => {
-                        specs.insert(contract, spec);
+                        self.contract_targets.insert(contract, spec.target);
                     }
                     Ok(None) => {}
                     Err(error) => {
@@ -599,32 +602,46 @@ impl OptionDispatcher {
         let mut groups: HashMap<TargetId, Vec<Prepared>> = HashMap::new();
         let mut missing_target_commands = HashMap::new();
         for record in records {
-            let view = order_views.remove(&record.order_id).flatten();
-            match self.prepare(record, view, &mut specs).await {
+            let view = order_views.get(&record.order_id).cloned().flatten();
+            match self.prepare(record, view) {
                 Ok(Some(prepared)) => {
                     if self.targets.contains_key(&prepared.target) {
                         groups.entry(prepared.target).or_default().push(prepared);
-                    } else if specs
-                        .get(&prepared.intent.contract)
-                        .is_some_and(|spec| contract_cleanup_eligible(spec, now_ms))
-                    {
-                        // The target/engine is gone and the contract is
-                        // expired or retired: settle the intent in the ledger
-                        // instead of filtering it out and stranding the hold
-                        // and outbox record forever.
-                        let command = missing_target_command(&prepared);
-                        let order_id = prepared.intent.id;
-                        match missing_target_commands.get_mut(&order_id) {
-                            Some((existing, priority)) => {
-                                let new_priority = cleanup_priority(&command);
-                                if new_priority > *priority {
-                                    *existing = command;
-                                    *priority = new_priority;
+                    } else {
+                        // The target/engine is gone; only expired or retired
+                        // contracts may be settled by the dispatcher. Fetch the
+                        // live spec on this rare cleanup path.
+                        let eligible = match self.ledger.contract(prepared.intent.contract).await {
+                            Ok(Some(spec)) => contract_cleanup_eligible(&spec, now_ms),
+                            Ok(None) => false,
+                            Err(error) => {
+                                if let Some(notice) = self.prepare_failures.fail() {
+                                    warn!(
+                                        %error,
+                                        attempts = notice.attempts,
+                                        elapsed_ms = notice.elapsed_ms,
+                                        suppressed = notice.suppressed,
+                                        "option dispatcher could not read a contract"
+                                    );
                                 }
+                                false
                             }
-                            None => {
-                                let priority = cleanup_priority(&command);
-                                missing_target_commands.insert(order_id, (command, priority));
+                        };
+                        if eligible {
+                            let command = missing_target_command(&prepared);
+                            let order_id = prepared.intent.id;
+                            match missing_target_commands.get_mut(&order_id) {
+                                Some((existing, priority)) => {
+                                    let new_priority = cleanup_priority(&command);
+                                    if new_priority > *priority {
+                                        *existing = command;
+                                        *priority = new_priority;
+                                    }
+                                }
+                                None => {
+                                    let priority = cleanup_priority(&command);
+                                    missing_target_commands.insert(order_id, (command, priority));
+                                }
                             }
                         }
                     }
@@ -764,11 +781,10 @@ impl OptionDispatcher {
             .await
     }
 
-    async fn prepare(
+    fn prepare(
         &self,
         record: OutboxRecord,
         view: Option<OrderView>,
-        specs: &mut HashMap<u32, OptionContractSpec>,
     ) -> Result<Option<Prepared>, DispatchError> {
         let Some(view) = view else {
             return Ok(None);
@@ -804,19 +820,13 @@ impl OptionDispatcher {
                 }
             }
         }
-        let spec = match specs.get(&intent.contract) {
-            Some(spec) => spec.clone(),
-            None => {
-                let Some(spec) = self.ledger.contract(intent.contract).await? else {
-                    return Err(DispatchError::Config(format!(
-                        "contract {} is not configured",
-                        intent.contract
-                    )));
-                };
-                specs.insert(intent.contract, spec.clone());
-                spec
-            }
-        };
+        let target = self
+            .contract_targets
+            .get(&intent.contract)
+            .copied()
+            .ok_or_else(|| {
+                DispatchError::Config(format!("contract {} is not configured", intent.contract))
+            })?;
         let request = batch_request(&intent, record.kind).ok_or_else(|| {
             DispatchError::Config(format!(
                 "record {} {:?} has no engine request",
@@ -826,7 +836,7 @@ impl OptionDispatcher {
         Ok(Some(Prepared {
             record,
             intent,
-            target: spec.target,
+            target,
             request,
         }))
     }
@@ -1297,11 +1307,10 @@ mod tests {
             attempts: 1,
             seq: 3,
         };
-        let dispatcher = test_dispatcher();
-        let mut specs = HashMap::from([(1, test_spec())]);
+        let mut dispatcher = test_dispatcher();
+        dispatcher.contract_targets.insert(1, test_spec().target);
         let prepared = dispatcher
-            .prepare(record, Some(view), &mut specs)
-            .await
+            .prepare(record, Some(view))
             .unwrap()
             .expect("an acknowledged pending amend must not block the queued cancel");
         match prepared.request {
@@ -1337,11 +1346,10 @@ mod tests {
             attempts: 1,
             seq: 2,
         };
-        let dispatcher = test_dispatcher();
-        let mut specs = HashMap::from([(1, test_spec())]);
+        let mut dispatcher = test_dispatcher();
+        dispatcher.contract_targets.insert(1, test_spec().target);
         let prepared = dispatcher
-            .prepare(record, Some(view), &mut specs)
-            .await
+            .prepare(record, Some(view))
             .unwrap()
             .expect("an in-flight amend must finish before the queued cancel");
         match prepared.request {

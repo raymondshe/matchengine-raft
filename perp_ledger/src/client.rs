@@ -26,6 +26,7 @@ use crate::api::pb::AwaitPendingRequest;
 use crate::api::pb::ChangeMembershipRequest;
 use crate::api::pb::CursorRequest;
 use crate::api::pb::OrderRequest;
+use crate::api::pb::OrdersRequest;
 use crate::api::pb::OutboxRequest;
 use crate::api::pb::ReadRequest;
 use crate::api::pb::SequenceRequest;
@@ -509,6 +510,64 @@ impl PerpLedgerClient {
             .await?
             .into_inner();
         decode_value(&response.payload).map_err(ClientError::Wire)
+    }
+
+    /// Batched order read for dispatcher pages and BFF batch waits. Falls back
+    /// to bounded-concurrency single-order reads against an older voter that
+    /// does not implement `GetOrders`.
+    pub async fn orders(
+        &self,
+        order_ids: &[OrderId],
+    ) -> Result<Vec<Option<OrderView>>, ClientError> {
+        self.orders_after(order_ids, self.last_seq()).await
+    }
+
+    /// Batched order read with an explicit applied-sequence barrier.
+    pub async fn orders_after(
+        &self,
+        order_ids: &[OrderId],
+        min_seq: u64,
+    ) -> Result<Vec<Option<OrderView>>, ClientError> {
+        const BATCH: usize = 512;
+        const FALLBACK_CONCURRENCY: usize = 16;
+        let mut output = Vec::with_capacity(order_ids.len());
+        for chunk in order_ids.chunks(BATCH) {
+            let payload = encode_value_pooled(&chunk, &self.buffers)?;
+            let response = self
+                .with_leader(|mut client| {
+                    let request = OrdersRequest {
+                        order_ids: payload.clone(),
+                        min_seq,
+                        leader_only: false,
+                    };
+                    async move { client.get_orders(request).await }
+                })
+                .await;
+            match response {
+                Ok(response) => {
+                    let views: Vec<Option<OrderView>> =
+                        decode_value(&response.into_inner().payload).map_err(ClientError::Wire)?;
+                    if views.len() != chunk.len() {
+                        return Err(ClientError::Decode(format!(
+                            "GetOrders returned {} views for {} ids",
+                            views.len(),
+                            chunk.len()
+                        )));
+                    }
+                    output.extend(views);
+                }
+                Err(ClientError::Status(status)) if status.code() == Code::Unimplemented => {
+                    for ids in chunk.chunks(FALLBACK_CONCURRENCY) {
+                        let reads = ids.iter().copied().map(|order_id| self.order(order_id));
+                        for view in futures::future::join_all(reads).await {
+                            output.push(view?);
+                        }
+                    }
+                }
+                Err(error) => return Err(error),
+            }
+        }
+        Ok(output)
     }
 
     pub async fn order_by_sequence(

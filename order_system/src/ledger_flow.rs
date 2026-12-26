@@ -94,6 +94,8 @@ pub struct LedgerEnforcement {
     latency: Option<Arc<LatencyMetrics>>,
 }
 
+type SpotSubmitWaitGroups = BTreeMap<usize, Vec<(usize, u128, Instant, Option<OrderView>)>>;
+
 pub struct LedgerIntent {
     pub order_id: u128,
     /// State returned by the idempotent `PlaceIntent`. A retry with the same
@@ -732,6 +734,104 @@ impl LedgerEnforcement {
             .await
     }
 
+    /// Bounded wait for several spot submits using one batched `GetOrders`
+    /// read per shard attempt. Returns one result per requested order.
+    pub async fn wait_for_submits(
+        &self,
+        waits: &[(u128, Duration)],
+    ) -> Vec<Result<OrderView, ApiError>> {
+        let mut results: Vec<Option<Result<OrderView, ApiError>>> =
+            (0..waits.len()).map(|_| None).collect();
+        let mut groups: SpotSubmitWaitGroups = BTreeMap::new();
+        let started = Instant::now();
+        for (position, (order_id, timeout)) in waits.iter().enumerate() {
+            let shard = match self.cached_order_shard(*order_id) {
+                Some(index) => index,
+                None => match self.order_shard_or_primary(*order_id).await {
+                    Ok(index) => index,
+                    Err(error) => {
+                        results[position] = Some(Err(error));
+                        continue;
+                    }
+                },
+            };
+            groups
+                .entry(shard)
+                .or_default()
+                .push((position, *order_id, started + *timeout, None));
+        }
+        for (index, mut items) in groups {
+            let mut attempt = 0usize;
+            loop {
+                let ids: Vec<u128> = items.iter().map(|(_, id, _, _)| *id).collect();
+                let views = match self.clients.client_at(index).orders(&ids).await {
+                    Ok(views) if views.len() == ids.len() => views,
+                    Ok(views) => {
+                        let error = ApiError::decode(format!(
+                            "ledger GetOrders returned {} views for {} ids",
+                            views.len(),
+                            ids.len()
+                        ));
+                        for (position, _, _, last) in items.drain(..) {
+                            results[position] = Some(match last {
+                                Some(view) => Ok(view),
+                                None => Err(error.clone()),
+                            });
+                        }
+                        break;
+                    }
+                    Err(error) => {
+                        let error = ledger_client_error(error);
+                        for (position, _, _, last) in items.drain(..) {
+                            results[position] = Some(match last {
+                                Some(view) => Ok(view),
+                                None => Err(error.clone()),
+                            });
+                        }
+                        break;
+                    }
+                };
+                let now = Instant::now();
+                let mut remaining = Vec::with_capacity(items.len());
+                for ((position, order_id, deadline, mut last), view) in items.into_iter().zip(views)
+                {
+                    if view.is_some() {
+                        last = view;
+                    }
+                    let settled = last
+                        .as_ref()
+                        .is_some_and(|view| !outbox_pending(view, OutboxKind::Submit));
+                    if settled || now >= deadline {
+                        match last {
+                            Some(view) => results[position] = Some(Ok(view)),
+                            None => {
+                                results[position] = Some(Err(ApiError::new(
+                                    StatusCode::NOT_FOUND,
+                                    "intent_not_found",
+                                    format!("ledger intent {order_id} disappeared"),
+                                )));
+                            }
+                        }
+                    } else {
+                        remaining.push((position, order_id, deadline, last));
+                    }
+                }
+                if remaining.is_empty() {
+                    break;
+                }
+                items = remaining;
+                tokio::time::sleep(crate::poll::wait_delay(attempt)).await;
+                attempt += 1;
+            }
+        }
+        results
+            .into_iter()
+            .map(|result| {
+                result.unwrap_or_else(|| Err(ApiError::decode("missing submit wait result")))
+            })
+            .collect()
+    }
+
     async fn wait_for_outbox(
         &self,
         order_id: u128,
@@ -767,7 +867,7 @@ impl LedgerEnforcement {
             if settled || Instant::now() >= deadline {
                 return Ok(view);
             }
-            tokio::time::sleep(crate::poll::retry_delay(attempt)).await;
+            tokio::time::sleep(crate::poll::wait_delay(attempt)).await;
             attempt += 1;
         }
     }

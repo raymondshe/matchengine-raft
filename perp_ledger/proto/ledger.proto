@@ -19,6 +19,9 @@ service LedgerApi {
   // conditionals, bridge transfers and the instrument risk snapshot.
   rpc GetUserState(UserStateRequest) returns (UserStateResponse);
   rpc GetOrder(OrderRequest) returns (OrderResponse);
+  // Batched order lookup for dispatchers and BFF batch waits. Returns one
+  // optional view per requested order id, in request order.
+  rpc GetOrders(OrdersRequest) returns (OrdersResponse);
   rpc GetOrderBySequence(SequenceRequest) returns (OrderResponse);
   rpc GetCursor(CursorRequest) returns (CursorResponse);
   // Perp read surface for instruments, positions, marks and stats. The key
@@ -104,6 +107,20 @@ message OrderRequest {
 
 message OrderResponse {
   // Versioned postcard `Option<OrderView>`; absent when the order is unknown.
+  bytes payload = 1;
+}
+
+message OrdersRequest {
+  // Versioned postcard `Vec<u128>` order ids.
+  bytes order_ids = 1;
+  // Optional read-your-writes barrier.
+  uint64 min_seq = 2;
+  // Bypass a follower for control-plane status reads.
+  bool leader_only = 3;
+}
+
+message OrdersResponse {
+  // Versioned postcard `Vec<Option<OrderView>>`, same order as the request.
   bytes payload = 1;
 }
 

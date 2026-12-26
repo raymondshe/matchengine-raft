@@ -72,6 +72,8 @@ use pb::InitRequest;
 use pb::Member;
 use pb::OrderRequest;
 use pb::OrderResponse;
+use pb::OrdersRequest;
+use pb::OrdersResponse;
 use pb::OutboxClaimRequest;
 use pb::OutboxRequest;
 use pb::OutboxResponse;
@@ -487,6 +489,27 @@ impl LedgerApi for LedgerApiService {
         let buffer = encode_value_pooled(&view, &self.buffers)
             .map_err(|error| Status::internal(error.to_string()))?;
         Ok(Response::new(OrderResponse { payload: buffer }))
+    }
+
+    async fn get_orders(
+        &self,
+        request: Request<OrdersRequest>,
+    ) -> Result<Response<OrdersResponse>, Status> {
+        let request = request.get_ref();
+        let _permit = self.admit_read(1)?;
+        if request.leader_only {
+            self.ensure_leader()?;
+        }
+        self.ensure_read_seq(request.min_seq).await?;
+        let order_ids: Vec<OrderId> = decode_value(&request.order_ids)
+            .map_err(|error| Status::invalid_argument(error.to_string()))?;
+        if order_ids.len() > 4096 {
+            return Err(Status::invalid_argument("too many order ids"));
+        }
+        let views = self.state_machine.order_views(&order_ids).await;
+        let buffer = encode_value_pooled(&views, &self.buffers)
+            .map_err(|error| Status::internal(error.to_string()))?;
+        Ok(Response::new(OrdersResponse { payload: buffer }))
     }
 
     async fn get_order_by_sequence(

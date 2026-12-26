@@ -97,8 +97,9 @@ the two cannot share a book.
 
 ## ⚡ Measured latency
 
-Best observed medians from the live OrbStack (`match-quickstart`) HFT pass on 2026-12-26 with
-`trade_sim` paused and the latest `0.0.41-*` images:
+Best observed medians from the live OrbStack (`match-quickstart`) HFT pass and batch follow-up
+on 2026-12-26 with `trade_sim` paused and the latest `0.0.41-*` images (batch follow-up
+`0.0.41-batchperf1/2`):
 
 | Path | Best p50 latency |
 |---|---:|
@@ -108,7 +109,8 @@ Best observed medians from the live OrbStack (`match-quickstart`) HFT pass on 20
 | Single effective bind: spot / perp / delivery | **7.6 ms** / **5.7 ms** / **9.2 ms** |
 | Single amend / cancel: spot, perp & delivery | **~7–10 ms** |
 | Options place / amend / cancel | **6.6 ms** / **1.5 ms** / **1.5 ms** |
-| 10-order batch all bound: spot / perp / delivery / options | **22 ms** / **21 ms** / **12.5 ms** / **12.9 ms** |
+| 10-order batch bound (server `wait_ms`): spot / perp / delivery / options | **10.8 ms** / **10.2 ms** / **9.5 ms** / **10.8 ms** |
+| 10-order async client-poll bound: spot / perp | **19.6 ms** / **18.4 ms** (harness floor ~19 ms) |
 
 Full method, server-hop breakdown and caveats are in
 [`docs/PERFORMANCE.md`](../docs/PERFORMANCE.md#live-order-api-latency-2026-12-26-hft-pass).
@@ -454,15 +456,18 @@ confirms or rejects in the ledger. Placement ends at the durable reservation: th
 state. `--order-wait-ms N` opts into waiting up to N ms for the bound result; a request body may
 override it with `wait_ms`. Retry with the same
 `client_order_id`; never use a new key after a durable reserve. When a caller opts into waiting,
-the BFF polls the intent adaptively (250 µs→10 ms) rather than on a fixed 10 ms cadence. The ledger
-event ingestor must be running because it applies ordered fills and terminal cancel events, and
-the ledger `dispatcher` drains a committed intent if the BFF dies.
+the BFF polls the intent adaptively (250 µs→1 ms through the bind window, then 2/5/10 ms) rather
+than on a fixed 10 ms cadence. The ledger event ingestor must be running because it applies
+ordered fills and terminal cancel events, and the ledger `dispatcher` drains a committed intent
+if the BFF dies.
 
 `POST /api/v1/orders/batch` supports spot, perpetual and delivery targets: it validates the
 same-target tickets (max 64, unique `client_order_id`), reserves every intent in one ledger
 `SubmitBatch` RPC and Raft entry per user shard, and in the inline rollback path writes one engine
 `Batch` and binds every resting sequence with one ledger batch. Ledger mode returns a per-item
-`pending_submit` result (with a positive `--order-wait-ms` it waits for the dispatcher).
+`pending_submit` result; a positive per-ticket `wait_ms` (or `--order-wait-ms`) waits for all
+intents using one coalesced `GetOrders` read per shard attempt rather than one poll loop per
+order. Waits poll at 250 µs→1 ms through the first ~11 ms bind window, then 2/5/10 ms.
 `POST /api/v1/orders/cancel/batch` records up to 128 cancels in one ledger batch in ledger mode for
 spot, perp and delivery; the dispatcher performs the engine cancels and the ingestor applies the
 terminal events. Inline perp/delivery cancel batches fall back to sequential engine cancels.
@@ -655,7 +660,8 @@ socket accepts a listen key or legacy `user_id`, sends a connect `SNAPSHOT` (wit
 keeps exact-once `after_log_index`/`after_ordinal` event backfill; normalized
 `executionReport`/`ORDER_TRADE_UPDATE`/`ACCOUNT_UPDATE` frames carry `clientOrderId`, `intentId`,
 `eventId` (plus `logIndex`/`ordinal`). The private normalizer waits briefly for the ledger's
-bind/confirm entry to become visible (adaptive 250 µs→10 ms delays, up to ~29 ms; amended events
+bind/confirm entry to become visible (adaptive 250 µs→1 ms through the bind window, then
+2/5/10 ms, up to ~28 ms; amended events
 probe both the new and previous sequence) before falling back to a fresh engine-book owner read;
 that book-only fallback leaves `clientOrderId`/`intentId` empty rather than fabricating `"0"`.
 The options stream adds `afterSeq`/`cursor` reconnect

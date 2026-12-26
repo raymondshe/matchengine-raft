@@ -1176,22 +1176,10 @@ pub async fn place_batch_handler(
             pending.len()
         )));
     }
-    let mut waiters = Vec::new();
-    let mut successful = Vec::new();
+    let mut entries = Vec::new();
     for (item, outcome) in pending.into_iter().zip(outcomes) {
         match outcome {
-            Ok(intent) => {
-                let backend = item.backend.clone();
-                let wait_ms = item.wait_ms;
-                waiters.push(async move {
-                    let view = match backend.options_required() {
-                        Ok(options) => wait_for_bound(options, intent.order_id, wait_ms).await,
-                        Err(error) => Err(error),
-                    };
-                    (intent, view)
-                });
-                successful.push(item);
-            }
+            Ok(intent) => entries.push((item, intent)),
             Err(error) => {
                 results[item.row_index] = Some(options_batch_failure(
                     item.row_index,
@@ -1202,9 +1190,44 @@ pub async fn place_batch_handler(
             }
         }
     }
-    let settled = futures::future::join_all(waiters).await;
+    let mut groups: OptionsBatchWaitGroups = std::collections::BTreeMap::new();
+    let mut route_errors = HashMap::new();
+    for (position, (item, intent)) in entries.iter().enumerate() {
+        match item.backend.options_required() {
+            Ok(options) => {
+                let group = groups
+                    .entry(options.ledger_addr().to_string())
+                    .or_insert_with(|| (options.client().clone(), Vec::new()));
+                group
+                    .1
+                    .push((position, Some(intent.order_id), item.wait_ms));
+            }
+            Err(error) => {
+                route_errors.insert(position, error);
+            }
+        }
+    }
+    let mut settled: Vec<Option<Result<Option<OrderView>, ApiError>>> =
+        (0..entries.len()).map(|_| None).collect();
+    for (_, (client, waits)) in groups {
+        let requests: Vec<(u128, u64)> = waits
+            .iter()
+            .filter_map(|(_, order_id, wait_ms)| order_id.map(|order_id| (order_id, *wait_ms)))
+            .collect();
+        let outcomes = wait_for_bound_many(&client, &requests).await;
+        for ((position, _, _), outcome) in waits.into_iter().zip(outcomes) {
+            settled[position] = Some(outcome);
+        }
+    }
     let mut pending_count = 0usize;
-    for (item, (intent, waited)) in successful.into_iter().zip(settled) {
+    for (position, (item, intent)) in entries.into_iter().enumerate() {
+        let waited = match settled[position].take() {
+            Some(outcome) => outcome,
+            None => match route_errors.remove(&position) {
+                Some(error) => Err(error),
+                None => Err(ApiError::decode("missing options batch wait result")),
+            },
+        };
         match waited {
             Ok(view) => {
                 let resolved = view.as_ref().is_some_and(|view| {
@@ -1258,6 +1281,9 @@ pub async fn place_batch_handler(
         bind_error,
     })
 }
+
+type OptionsBatchWaitGroups =
+    std::collections::BTreeMap<String, (OptionLedgerClient, Vec<(usize, Option<u128>, u64)>)>;
 
 struct LocatedOptionOrder {
     client: OptionLedgerClient,
@@ -1523,7 +1549,7 @@ pub(crate) async fn wait_for_cancel_settled(
         if Instant::now() >= deadline {
             return Ok(last);
         }
-        tokio::time::sleep(crate::poll::retry_delay(attempt)).await;
+        tokio::time::sleep(crate::poll::wait_delay(attempt)).await;
         attempt += 1;
     }
 }
@@ -1552,7 +1578,7 @@ pub(crate) async fn wait_for_amend_settled(
         if Instant::now() >= deadline {
             return Ok(last);
         }
-        tokio::time::sleep(crate::poll::retry_delay(attempt)).await;
+        tokio::time::sleep(crate::poll::wait_delay(attempt)).await;
         attempt += 1;
     }
 }
@@ -2429,9 +2455,88 @@ pub(crate) async fn wait_for_bound(
         if Instant::now() >= deadline {
             return Ok(last);
         }
-        tokio::time::sleep(crate::poll::retry_delay(attempt)).await;
+        tokio::time::sleep(crate::poll::wait_delay(attempt)).await;
         attempt += 1;
     }
+}
+
+/// Batched form of [`wait_for_bound`]: polls all pending intents on one
+/// options ledger with one `GetOrders` RPC per attempt.
+pub(crate) async fn wait_for_bound_many(
+    client: &OptionLedgerClient,
+    waits: &[(u128, u64)],
+) -> Vec<Result<Option<OrderView>, ApiError>> {
+    let mut results: Vec<Option<Result<Option<OrderView>, ApiError>>> =
+        (0..waits.len()).map(|_| None).collect();
+    let started = Instant::now();
+    let mut items: Vec<(usize, u128, Instant, Option<OrderView>)> = waits
+        .iter()
+        .enumerate()
+        .map(|(position, (order_id, wait_ms))| {
+            (
+                position,
+                *order_id,
+                started + Duration::from_millis((*wait_ms).min(MAX_WAIT_MS)),
+                None,
+            )
+        })
+        .collect();
+    let mut attempt = 0usize;
+    loop {
+        let ids: Vec<u128> = items.iter().map(|(_, order_id, _, _)| *order_id).collect();
+        let views = match client.orders(&ids).await {
+            Ok(views) if views.len() == ids.len() => views,
+            Ok(views) => {
+                let error = ApiError::decode(format!(
+                    "options ledger GetOrders returned {} views for {} ids",
+                    views.len(),
+                    ids.len()
+                ));
+                for (position, _, _, last) in items.drain(..) {
+                    results[position] = Some(match last {
+                        Some(view) => Ok(Some(view)),
+                        None => Err(error.clone()),
+                    });
+                }
+                break;
+            }
+            Err(error) => {
+                let error = ledger_error(error);
+                for (position, _, _, last) in items.drain(..) {
+                    results[position] = Some(match last {
+                        Some(view) => Ok(Some(view)),
+                        None => Err(error.clone()),
+                    });
+                }
+                break;
+            }
+        };
+        let now = Instant::now();
+        let mut remaining = Vec::with_capacity(items.len());
+        for ((position, order_id, deadline, mut last), view) in items.into_iter().zip(views) {
+            if view.is_some() {
+                last = view;
+            }
+            let done = last.as_ref().is_some_and(|view| {
+                view.order.engine_sequence.is_some() || view.order.state.is_terminal()
+            });
+            if done || now >= deadline {
+                results[position] = Some(Ok(last));
+            } else {
+                remaining.push((position, order_id, deadline, last));
+            }
+        }
+        if remaining.is_empty() {
+            break;
+        }
+        items = remaining;
+        tokio::time::sleep(crate::poll::wait_delay(attempt)).await;
+        attempt += 1;
+    }
+    results
+        .into_iter()
+        .map(|result| result.unwrap_or_else(|| Err(ApiError::decode("missing batch wait result"))))
+        .collect()
 }
 
 /// One aggregated engine depth snapshot for the options contract.

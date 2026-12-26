@@ -215,6 +215,15 @@ impl PerpStateMachine {
         self.inner.lock().await.state.order_view(order_id)
     }
 
+    /// Batched order views in request order under one state lock.
+    pub async fn order_views(&self, order_ids: &[OrderId]) -> Vec<Option<OrderView>> {
+        let inner = self.inner.lock().await;
+        order_ids
+            .iter()
+            .map(|order_id| inner.state.order_view(*order_id))
+            .collect()
+    }
+
     pub async fn order_by_sequence(&self, target: TargetId, sequence: u64) -> Option<OrderView> {
         self.inner
             .lock()

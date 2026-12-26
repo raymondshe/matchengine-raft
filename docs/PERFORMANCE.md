@@ -6,7 +6,7 @@
 
 **Current live order-API results:** measured **2026-12-26** on the reference Apple M4
 (`arm64`) OrbStack lab; see [Live order-API latency](#live-order-api-latency-2026-12-26-hft-pass)
-below.
+below. Batch placement rows include the later same-day `0.0.41-batchperf1/2` follow-up.
 
 The remaining sections are dated historical engineering benchmarks for the engine, ledger,
 storage, market-data and client paths. Each section states its own date, toolchain and setup
@@ -21,13 +21,15 @@ with `trade_sim` paused:
 
 - Reference host: Apple M4 (`arm64`), local OrbStack Kubernetes lab, HTTP/1.1 keep-alive clients.
 - Samples: **80** per read endpoint, **20** single-order cycles per product, **10 iterations ×
-  10 orders** per batch product (`scripts/bench_mm_latency.py` in the liquidity-rs workspace).
-  Read/concurrent tables use the latest warm pass; write, batch and BFF-hop tables use the latest
-  full benchmark run on the same deployment.
-- Deployment at measurement time: order BFF `0.0.41-latency2`, spot ledger
+  10 orders** per batch product (`scripts/bench_mm_latency.py` in the liquidity-rs workspace);
+  the follow-up batch table uses **30 iterations × 10 orders**.
+- Deployment at measurement time: read/single tables order BFF `0.0.41-latency2`, spot ledger
   `0.0.41-spotfast2`, perp ledger `0.0.41-fast1`, delivery ledger `0.0.41-fast1`, options
-  ledger `0.0.41-fast2`, engine shards `0.0.41-nodelay1`. Raw benchmark output stayed outside
-  `reports/`.
+  ledger `0.0.41-fast2`, engine shards `0.0.41-nodelay1`. Batch follow-up rows use order BFF
+  `0.0.41-batchperf2`, perp/delivery/options ledgers `0.0.41-batchperf1` (spot ledger unchanged,
+  engine shards `0.0.41-nodelay1`), all services Ready; the final lab reroll to
+  `0.0.41-batchperf2` ledgers keeps repeated page order views without changing the measured
+  wait/dispatch paths. Raw benchmark output stayed outside `reports/`.
 - Tail caveat: the BFF HPA ran at 1–3 replicas and macOS/OrbStack scheduling adds occasional
   millisecond-to-hundred-millisecond outliers. Compare p50/p90 and rerun warm; a single-replica
   run can inflate p95/p99 without changing the median path.
@@ -88,24 +90,33 @@ Delivery/options include their per-product `wait_ms` waits.
 | options | cancel HTTP | 1.63 | 4.06 |
 | options | cancel settle | 10.81 | 13.86 |
 
-### Batch placement (10 orders per batch, 10 iterations; ms, p50 / p95)
+### Batch placement (10 orders per batch, 30 iterations; ms, p50 / p95)
 
 | Product | Metric | p50 | p95 |
 |---|---|---:|---:|
-| spot | batch place HTTP | 2.09 | 2.68 |
-| spot | all 10 bound | 22.02 | 26.74 |
-| spot | batch cancel + terminal | 3.99 | 4.88 |
-| perp | batch place HTTP | 2.47 | 3.36 |
-| perp | all 10 bound | 21.05 | 25.91 |
-| perp | batch cancel + terminal | 2.43 | 2.84 |
-| delivery | batch place (`wait_ms=1000`) | 12.54 | 16.57 |
-| delivery | batch cancel + terminal | 2.36 | 5.31 |
-| options | batch place (5 contracts, `wait_ms=500`) | 12.91 | 18.03 |
-| options | cancel all 10 + terminal | 37.13 | 45.19 |
+| spot | batch place HTTP | 1.88 | 2.83 |
+| spot | async all 10 bound (client poll) | 19.55 | 25.42 |
+| spot | server wait all 10 bound (`wait_ms=1000`) | 10.76 | 15.40 |
+| spot | batch cancel + terminal | 3.72 | 4.92 |
+| perp | batch place HTTP | 1.84 | 3.99 |
+| perp | async all 10 bound (client poll) | 18.37 | 26.45 |
+| perp | server wait all 10 bound (`wait_ms=1000`) | 10.15 | 11.68 |
+| perp | batch cancel + terminal | 2.17 | 3.71 |
+| delivery | batch place bound (`wait_ms=1000`) | 9.49 | 12.73 |
+| delivery | batch cancel + terminal | 2.52 | 3.11 |
+| options | batch place bound (5 contracts, `wait_ms=500`) | 10.78 | 15.96 |
+| options | cancel all 10 + terminal | 33.01 | 43.92 |
 
-`cancel_all` includes the client's ten sequential `DELETE` calls plus terminal polling; it is not
-a single server-side batch-cancel route. The 2026-12-26 options dispatcher fix removes the
-periodic ~500 ms batch-place tail seen in the baseline run.
+The server-wait rows cover one complete 10-order placement through the HTTP response with
+per-ticket `wait_ms`; spot/perp server-wait rows come from 30 dedicated `wait_ms=1000` iterations,
+while delivery/options are measured by the same script. The async spot/perp `place_bound_all`
+rows instead return `202` immediately and then run `poll_many_intents`, which creates a fresh
+`httpx.Client` per intent and sleeps 5 ms between polls. On the same host, polling ten
+already-bound orders through that harness costs **18.7 ms p50**, so the async rows are dominated
+by client-harness overhead rather than venue handoff; before the follow-up they were 22.02 /
+21.05 ms. `cancel_all` includes the client's ten sequential `DELETE` calls plus terminal polling;
+it is not a single server-side batch-cancel route. The 2026-12-26 options dispatcher fix removes
+the periodic ~500 ms batch-place tail seen in the baseline run.
 
 ### BFF server-side hops (interval, ms; fixed-bucket bounds)
 
@@ -118,15 +129,17 @@ periodic ~500 ms batch-place tail seen in the baseline run.
 Main gains vs the 2026-12-26 baseline report: `state_perp` p50 135.9 → ~1.5 ms,
 spot fresh state 87.9 → ~2.3 ms, book/backends/option-assets ~43–46 → ~1–2 ms, perp concurrent
 state 48.5 rps / 325 ms → ~1,729 rps / 6 ms, single amend from 127–189 ms → 9–10 ms (options
-44 → 1.7 ms), 10-order batch bounds from 142/517/510/130 ms to 22/21/13/13 ms, and
-`bff_outbox_wait` p50 from 41.9 → 6.8 ms.
+44 → 1.7 ms), 10-order batch bounds from 142/517/510/130 ms to 10.8/10.2/9.5/10.8 ms server-wait
+p50, and `bff_outbox_wait` p50 from 41.9 → 6.8 ms. Perp's pre-follow-up server-wait batch bound
+was 17.2 ms p50; delivery/options were 12.5/12.9 ms in the previous pass.
 
 ### What changed in this pass
 
 - **Transport:** `TCP_NODELAY` on leased engine/ledger tonic servers and clients.
-- **BFF waits:** adaptive 250 µs→10 ms ledger polling; removed the fixed 25 ms spot-amend settle
-  sleep; coalesced cached `/state` cursor checks and uncached perp/delivery state reads by
-  `(user, asset)` with read-your-writes barriers.
+- **BFF waits:** adaptive 250 µs→10 ms ledger polling (batch follow-up: 250 µs→1 ms through the
+  bind window, then 2/5/10 ms); removed the fixed 25 ms spot-amend settle sleep; coalesced cached
+  `/state` cursor checks and uncached perp/delivery state reads by `(user, asset)` with
+  read-your-writes barriers.
 - **Spot path:** dispatcher retry throttle keyed by outbox generation (repeat amends dispatch
   immediately); router applies independent ledger cells concurrently, skips redundant trailing
   cursor writes, keeps a persistent `StreamEvents` connection in the quickstart lab, and retries
@@ -137,6 +150,14 @@ state 48.5 rps / 325 ms → ~1,729 rps / 6 ms, single amend from 127–189 ms �
   batch, and reloads targets only between ticks.
 - **Replay/batches:** router posting replays are idempotent; spot/perp/delivery/options batches
   use the existing ledger `SubmitBatch` and engine `Batch` paths.
+- **Batch follow-up (2026-12-26):** BFF batch waits coalesce all pending intents on a shard into
+  one batched `GetOrders` read per attempt and poll at 250 µs→1 ms through the first ~11 ms bind
+  window before 2/5/10 ms backoff; spot batch tickets now honor per-ticket `wait_ms`. Perp and
+  delivery ledgers expose an additive `GetOrders` RPC (postcard wire/snapshot versions unchanged;
+  clients fall back to bounded-concurrency single reads on `Unimplemented`), and their dispatchers
+  read a claimed page in one RPC and cache immutable instrument/contract→target mappings. The
+  options dispatcher caches contract→target mappings instead of re-reading all contract specs on
+  every tick. No engine protocol or snapshot changes.
 
 ### Reproduce
 
@@ -154,8 +175,12 @@ kill -CONT $(pgrep -f 'target/debug/trade_sim')
 
 ### Order-API limits
 
-- The bound path is still multi-hop (ledger reserve → dispatcher engine write → router event
-  ingest → BFF wait); expect ~8–11 ms p50 for effective binds on this local lab, not sub-ms.
+- The bound path is still multi-hop (ledger reserve → dispatcher claim/engine write → router
+  event ingest → BFF wait); expect ~9.5–10.8 ms p50 for a 10-order server-wait batch and
+  ~8.8–10.5 ms p50 for a single waited place on this local lab, not sub-ms.
+- Spot/perp `place_bound_all` in `bench_mm_latency.py` uses a fresh HTTP client per order and a
+  5 ms poll loop; do not read that row as venue bind latency. Use per-ticket `wait_ms` or
+  persistent connections/private WebSocket updates for the venue handoff.
 - HPA replica count and host scheduling dominate tails; use at least two BFF replicas for
   latency-sensitive traffic and validate on deployment hardware.
 - Reads above are warm; cold connections, rare host stalls, and snapshot/restart catch-up can
@@ -266,7 +291,7 @@ bounds (conservative; at 1 ms the bucket width is about 6%). Recorded hops:
 | `bff_total` | Order BFF `DemoApp::place`/`place_batch` through backend submission | Excludes HTTP extractor/serialization |
 | `bff_engine_write` | BFF client-side gRPC `Write` attempt | Includes BFF gRPC channel/tonic overhead plus engine `grpc_total`; absent in ledger-only mode (the dispatcher writes) |
 | `bff_ledger` | BFF spot-ledger submit RPC (`Submit`/`SubmitBatch`: reserve, bind, amend, cancel, reject) | One observation per ledger command RPC; a ledger placement records reserve and bind separately |
-| `bff_outbox_wait` | BFF ledger-only wait for the dispatcher/outbox to resolve a mutation | Includes adaptive ledger polls (250 µs→10 ms) and dispatcher wake-ups; independent of the former fixed 10 ms/20 ms wait cadence |
+| `bff_outbox_wait` | BFF ledger-only wait for the dispatcher/outbox to resolve a mutation | Includes adaptive ledger polls (250 µs→1 ms through the bind window, then 2/5/10 ms) and dispatcher wake-ups; independent of the former fixed 10 ms/20 ms wait cadence |
 
 Engine `GET /metrics` adds a `latency` object with per-hop count, sum, mean, max and
 P50/P90/P99/P99.9 (bucket upper bounds). Engine `GET /latency/status` returns cumulative bucket

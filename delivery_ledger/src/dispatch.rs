@@ -10,6 +10,7 @@
 //! spec.
 
 use std::collections::HashMap;
+use std::collections::HashSet;
 use std::fmt;
 use std::time::Duration;
 use std::time::SystemTime;
@@ -37,9 +38,11 @@ use tracing::warn;
 
 use crate::client::ClientError;
 use crate::client::DeliveryLedgerClient;
+use crate::types::ContractId;
 use crate::types::DeliveryCommand;
 use crate::types::OrderIntent;
 use crate::types::OrderState;
+use crate::types::OrderView;
 use crate::types::OutboxKind;
 use crate::types::OutboxRecord;
 use crate::types::TargetId;
@@ -244,6 +247,8 @@ pub struct DeliveryDispatcher {
     claim_backoff: Backoff,
     prepare_failures: FailureLog,
     ledger_failures: FailureLog,
+    /// Immutable contract -> engine target mappings resolved on first use.
+    contract_targets: HashMap<ContractId, TargetId>,
     stats: DispatchStats,
 }
 
@@ -274,6 +279,7 @@ impl DeliveryDispatcher {
             ),
             prepare_failures: FailureLog::new(WORKER_LOG_INTERVAL),
             ledger_failures: FailureLog::new(WORKER_LOG_INTERVAL),
+            contract_targets: HashMap::new(),
             stats: DispatchStats::default(),
         })
     }
@@ -380,12 +386,86 @@ impl DeliveryDispatcher {
         }
         self.stats.scanned += records.len() as u64;
 
+        // Read the whole claimed page in one RPC instead of one GetOrder per
+        // record, then resolve any unseen contract mappings concurrently.
+        let mut order_ids = Vec::new();
+        let mut seen_orders = HashSet::new();
+        for record in &records {
+            if seen_orders.insert(record.order_id) {
+                order_ids.push(record.order_id);
+            }
+        }
+        let views = match self.ledger.orders(&order_ids).await {
+            Ok(views) if views.len() == order_ids.len() => views,
+            Ok(views) => {
+                self.stats.failures += 1;
+                warn!(
+                    expected = order_ids.len(),
+                    got = views.len(),
+                    "delivery dispatcher batched order read returned an unexpected count"
+                );
+                sleep(self.idle).await;
+                return;
+            }
+            Err(error) => {
+                self.stats.failures += 1;
+                if let Some(notice) = self.prepare_failures.fail() {
+                    warn!(
+                        %error,
+                        attempts = notice.attempts,
+                        elapsed_ms = notice.elapsed_ms,
+                        suppressed = notice.suppressed,
+                        "delivery dispatcher could not read claimed orders; retrying with backoff"
+                    );
+                }
+                sleep(self.claim_backoff.next_delay()).await;
+                return;
+            }
+        };
+        let views_by_order: HashMap<_, Option<OrderView>> =
+            order_ids.into_iter().zip(views).collect();
+        let missing_contracts: HashSet<ContractId> = views_by_order
+            .values()
+            .flatten()
+            .map(|view| view.order.contract)
+            .filter(|contract| !self.contract_targets.contains_key(contract))
+            .collect();
+        if !missing_contracts.is_empty() {
+            let ledger = &self.ledger;
+            let reads = missing_contracts.into_iter().map(move |contract| {
+                let ledger = ledger;
+                async move { (contract, ledger.contract(contract).await) }
+            });
+            for (contract, result) in futures::future::join_all(reads).await {
+                match result {
+                    Ok(Some(spec)) => {
+                        self.contract_targets.insert(contract, spec.target);
+                    }
+                    Ok(None) => {}
+                    Err(error) => {
+                        self.stats.failures += 1;
+                        if let Some(notice) = self.prepare_failures.fail() {
+                            warn!(
+                                %error,
+                                contract,
+                                attempts = notice.attempts,
+                                elapsed_ms = notice.elapsed_ms,
+                                suppressed = notice.suppressed,
+                                "delivery dispatcher could not read a contract"
+                            );
+                        }
+                    }
+                }
+            }
+        }
+
         // Prepare each record once, then group by engine target. One engine
         // batch can only address one target, so the page is coalesced per
         // target and each chunk is capped at the engine's 128-request limit.
         let mut groups: HashMap<TargetId, Vec<Prepared>> = HashMap::new();
         for record in records {
-            match self.prepare(record).await {
+            let view = views_by_order.get(&record.order_id).cloned().flatten();
+            match self.prepare(record, view) {
                 Ok(Some(prepared)) => {
                     if let Some(recovered) = self.prepare_failures.succeed() {
                         info!(
@@ -478,8 +558,12 @@ impl DeliveryDispatcher {
             .await
     }
 
-    async fn prepare(&self, record: OutboxRecord) -> Result<Option<Prepared>, DispatchError> {
-        let Some(view) = self.ledger.order(record.order_id).await? else {
+    fn prepare(
+        &self,
+        record: OutboxRecord,
+        view: Option<OrderView>,
+    ) -> Result<Option<Prepared>, DispatchError> {
+        let Some(view) = view else {
             return Ok(None);
         };
         let intent = view.order;
@@ -503,12 +587,13 @@ impl DeliveryDispatcher {
                 }
             }
         }
-        let Some(spec) = self.ledger.contract(intent.contract).await? else {
-            return Err(DispatchError::Config(format!(
-                "contract {} is not configured",
-                intent.contract
-            )));
-        };
+        let target = self
+            .contract_targets
+            .get(&intent.contract)
+            .copied()
+            .ok_or_else(|| {
+                DispatchError::Config(format!("contract {} is not configured", intent.contract))
+            })?;
         let request = batch_request(&intent, record.kind).ok_or_else(|| {
             DispatchError::Config(format!(
                 "record {} {:?} has no engine request",
@@ -518,7 +603,7 @@ impl DeliveryDispatcher {
         Ok(Some(Prepared {
             record,
             intent,
-            target: spec.target,
+            target,
             request,
         }))
     }

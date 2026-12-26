@@ -33,6 +33,34 @@ pub(crate) fn retry_delay(attempt: usize) -> Duration {
     RETRY_DELAYS[attempt.min(RETRY_DELAYS.len() - 1)]
 }
 
+/// Order-outcome polling delays: keep the 1–2 ms cadence through the first
+/// ~20 ms where a dispatcher bind normally lands, then back off to the same
+/// 5/10 ms long-wait cadence. The plain [`retry_delay`] jumps from 5 ms to
+/// 10 ms after ~9 ms, so a bind finishing just after that round is observed
+/// up to 10 ms late.
+const WAIT_DELAYS: [Duration; 15] = [
+    Duration::from_micros(250),
+    Duration::from_micros(500),
+    Duration::from_millis(1),
+    Duration::from_millis(1),
+    Duration::from_millis(1),
+    Duration::from_millis(1),
+    Duration::from_millis(1),
+    Duration::from_millis(1),
+    Duration::from_millis(1),
+    Duration::from_millis(1),
+    Duration::from_millis(1),
+    Duration::from_millis(1),
+    Duration::from_millis(2),
+    Duration::from_millis(5),
+    Duration::from_millis(10),
+];
+
+/// Returns the delay before order-outcome retry `attempt` (zero-based).
+pub(crate) fn wait_delay(attempt: usize) -> Duration {
+    WAIT_DELAYS[attempt.min(WAIT_DELAYS.len() - 1)]
+}
+
 static NEXT_USER_STATE_FLIGHT: AtomicU64 = AtomicU64::new(1);
 
 /// One in-flight authoritative user-state read shared by concurrent pollers.
@@ -244,6 +272,19 @@ mod tests {
         assert_eq!(retry_delay(2), Duration::from_millis(1));
         assert_eq!(retry_delay(5), Duration::from_millis(10));
         assert_eq!(retry_delay(usize::MAX), Duration::from_millis(10));
+    }
+
+    #[test]
+    fn wait_delay_keeps_bind_window_gaps_at_one_ms_then_caps_at_ten_ms() {
+        assert_eq!(wait_delay(0), Duration::from_micros(250));
+        assert_eq!(wait_delay(1), Duration::from_micros(500));
+        for attempt in 2..=11 {
+            assert_eq!(wait_delay(attempt), Duration::from_millis(1));
+        }
+        assert_eq!(wait_delay(12), Duration::from_millis(2));
+        assert_eq!(wait_delay(13), Duration::from_millis(5));
+        assert_eq!(wait_delay(14), Duration::from_millis(10));
+        assert_eq!(wait_delay(usize::MAX), Duration::from_millis(10));
     }
 
     #[tokio::test]

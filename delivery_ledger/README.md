@@ -32,7 +32,7 @@ and options:
 |---|---|
 | `delivery-ledger` | Raft voter, gRPC `LedgerApi` and HTTP status/metrics/console listener. Loads `contracts.json` from `--bootstrap-contracts`, joins `--members`, applies `--user-range`, and exposes snapshot, WAL fsync and read-budget flags. |
 | `delivery-cli` | Admin/read CLI for contracts, accounts, positions, risk, orders, outbox, insurance, bridge transfers, settlement batches and status. |
-| `delivery-dispatcher` | Sole engine writer for delivery intents. Claims bounded outbox pages under a replicated lease, coalesces per target into engine batches, forces zero engine fee rates and commits bind/reject/cancel results. |
+| `delivery-dispatcher` | Sole engine writer for delivery intents. Claims bounded outbox pages under a replicated lease, reads the claimed orders with one batched `GetOrders` RPC, caches immutable contract→target mappings, coalesces per target into engine batches, forces zero engine fee rates and commits bind/reject/cancel results. |
 | `delivery-ingestor` | Streams ordered engine events and applies fills/cancels to the ledger. Supports one target or a multi-target `--ingest target=engine_addr=engine_id=contract` set with per-target cursors. |
 | `delivery-bridge` | Collateral bridge between the spot escrow user and delivery base-coin account; `run`, `deposit`, `withdraw`, `status`, `list` and `reconcile`. Spot/delivery legs are idempotent and resumable, and the ledger-side backing gate blocks unbacked risk. |
 | `delivery-mark` | Off-ledger index/mark publisher and rolling settlement-window service. V1 publishes `mark = index` with funding/basis fields pinned to zero; `--live` reads Binance spot quotes (for example `BTCUSDT` as the USD proxy) and on fetch failure publishes an unhealthy mark carrying the error (never the configured `mockIndex`) without checkpointing it. Offline mode without `--live` publishes deterministic `mockIndex` marks. Maintains a 1,800-sample/30-minute one-second arithmetic mean and serves `/v1/marks`, `/v1/mark/{contract}` and `/v1/settlement/{contract}`. |
@@ -63,7 +63,9 @@ cargo run --manifest-path delivery_ledger/Cargo.toml --bin delivery-worker-super
 ```
 
 The gRPC API uses zero-copy `Bytes` protobuf envelopes and a bounded pooled postcard buffer path
-through `matchengine-ledger-kit` (wire v1/snapshot v1 unchanged); `RAFT_CORE_WORKERS` optionally
+through `matchengine-ledger-kit` (wire v1/snapshot v1 unchanged; additive `GetOrders` batches up
+to 4096 order ids in one state lock over existing postcard view types, with
+bounded-concurrency single-read fallback on older voters); `RAFT_CORE_WORKERS` optionally
 runs OpenRaft on a dedicated runtime (unset/`0` keeps the shared runtime). The #41c measurements
 are in [`docs/PERFORMANCE.md`](../docs/PERFORMANCE.md#ledger-zero-copy-codec-buffer-pool-and-dedicated-runtime-41c-2026-12-22).
 
