@@ -38,6 +38,7 @@ use matchengine_raft::order_book::OrderSide;
 use matchengine_raft::order_book::OrderType;
 use matchengine_raft::order_book::SymbolConfig;
 use matchengine_raft::order_book::VolumeUnit;
+use matchengine_raft::store::MatchEngineRequest;
 use openraft::async_runtime::WatchReceiver;
 
 use crate::exchange_api::CancelParams;
@@ -338,6 +339,15 @@ async fn ledger_only_place_is_submitted_once_by_the_dispatcher() {
         "the dispatcher must write exactly one order"
     );
     assert_eq!(sequence, orders[0].sequence);
+    let stream_ctx = app
+        .backend_by_symbol("BTCUSDT")
+        .unwrap()
+        .stream_order(sequence)
+        .await
+        .expect("private stream resolves the ledger-bound spot order");
+    assert_eq!(stream_ctx.user, 7);
+    assert_eq!(stream_ctx.intent_id, Some(intent_id));
+    assert_eq!(stream_ctx.client_order_id.as_deref(), Some("flow-1"));
 
     // The same client key returns the existing intent and performs no second
     // engine write.
@@ -1633,6 +1643,44 @@ async fn ledger_only_place_is_submitted_once_by_the_dispatcher() {
             .balances
             .iter()
             .any(|balance| balance.asset == "USDT")
+    );
+
+    // Private-stream bind race: an engine order whose ledger binding is not
+    // visible yet must still resolve to its owner through a fresh book read
+    // after the bounded wait, with no fabricated `clientOrderId: "0"`.
+    let mut orphan = Order::new(
+        OrderSide::Buy,
+        Fixed::from_units(50),
+        Fixed::from_units(1),
+        0,
+    );
+    orphan.symbol_id = 1;
+    orphan.owner_id = Some(7);
+    let orphan_sequence = engine_client
+        .write(&MatchEngineRequest::Place {
+            order: orphan,
+            client_order_id: None,
+        })
+        .await
+        .unwrap()
+        .unwrap()
+        .data
+        .sequence
+        .expect("orphan engine order sequence");
+    let orphan_backend = app.backend_by_symbol("BTCUSDT").unwrap();
+    let started = tokio::time::Instant::now();
+    let orphan_ctx = orphan_backend
+        .stream_order(orphan_sequence)
+        .await
+        .expect("unbound engine order resolves through the fresh full-book fallback");
+    assert_eq!(orphan_ctx.user, 7);
+    assert_eq!(orphan_ctx.client_order_id, None);
+    assert_eq!(orphan_ctx.client_key, 0);
+    assert_eq!(orphan_ctx.intent_id, None);
+    assert!(
+        started.elapsed() >= Duration::from_millis(20),
+        "the resolver must wait out the bind window before falling back: {:?}",
+        started.elapsed()
     );
 
     let _ = ingest_shutdown_tx.send(());

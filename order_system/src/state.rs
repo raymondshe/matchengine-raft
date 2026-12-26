@@ -137,6 +137,10 @@ const STATE_CACHE_TTL: Duration = Duration::from_millis(1_000);
 /// Shared full-book snapshot TTL. One engine read serves every user/depth
 /// view for this window; the BFF filters by owner locally.
 const FULL_BOOK_CACHE_TTL: Duration = Duration::from_millis(1_000);
+/// Bounded private-stream wait for the dispatcher's bind/confirm ledger entry
+/// to become visible after the engine event itself. With the adaptive delays
+/// below this covers ~29 ms before falling back to a fresh engine-book read.
+const STREAM_ORDER_BIND_ATTEMPTS: usize = 8;
 /// Replicated symbol configuration is immutable once trading starts. Cache the
 /// read briefly to remove a per-placement engine RPC; `ConfigureSymbol` clears
 /// the cache immediately and the engine remains authoritative for rejection.
@@ -424,6 +428,7 @@ pub struct TargetsFile {
 
 /// One bounded (per-user or legacy all-user) state snapshot for an engine
 /// target. Refreshed at most once per second per user/depth view.
+#[derive(Clone)]
 struct CachedState {
     fetched_at: Instant,
     /// Engine event cursor the snapshot was built from. Out-of-process
@@ -848,6 +853,9 @@ pub struct EngineBackend {
     /// Per-user (or legacy all-user) snapshot per depth, shared by every client
     /// of this engine. Each entry is already bounded to the display page.
     state_cache: AsyncMutex<HashMap<(usize, Option<u64>), CachedState>>,
+    /// Coalesces concurrent engine `events_status` cursor checks so a burst of
+    /// state pollers does not serialize behind one status RPC each.
+    status_flight: crate::poll::SingleFlight<EventsStatus>,
     /// One shared full-book snapshot per target. Refreshed at most once per
     /// [`FULL_BOOK_CACHE_TTL`], regardless of client count.
     full_book_cache: AsyncMutex<Option<FullBookCache>>,
@@ -1130,6 +1138,7 @@ impl EngineBackend {
             market_data_symbol,
             leverages: Mutex::new(HashMap::new()),
             state_cache: AsyncMutex::new(HashMap::new()),
+            status_flight: crate::poll::SingleFlight::new(),
             full_book_cache: AsyncMutex::new(None),
             min_applied: AtomicU64::new(0),
             trade_fills: AsyncMutex::new(TradeFillCache::default()),
@@ -1870,7 +1879,7 @@ impl EngineBackend {
     /// Fill events across the engine's retained event window, cached per
     /// target and advanced incrementally from the last scanned cursor.
     pub(crate) async fn trade_fill_events(&self) -> Result<Arc<Vec<MatchEvent>>, ApiError> {
-        let status = self.client.events_status().await?;
+        let status = self.shared_events_status().await?;
         let mut cache = self.trade_fills.lock().await;
         if !cache.initialized {
             cache.initialized = true;
@@ -2092,7 +2101,7 @@ impl EngineBackend {
                 break;
             }
             if attempt > 0 {
-                tokio::time::sleep(Duration::from_millis(15)).await;
+                tokio::time::sleep(crate::poll::retry_delay(attempt as usize - 1)).await;
             }
             let fetched: Vec<(u64, Option<matchengine_perp_ledger::types::OrderView>)> =
                 futures::stream::iter(pending)
@@ -2170,7 +2179,7 @@ impl EngineBackend {
                 break;
             }
             if attempt > 0 {
-                tokio::time::sleep(Duration::from_millis(15)).await;
+                tokio::time::sleep(crate::poll::retry_delay(attempt as usize - 1)).await;
             }
             let fetched: Vec<(u64, Option<matchengine_perp_ledger::types::OrderView>)> =
                 futures::stream::iter(pending)
@@ -2226,6 +2235,14 @@ impl EngineBackend {
         }
     }
 
+    /// Coalesces concurrent cursor checks while keeping each finished call
+    /// uncached: a caller arriving after completion issues a fresh status RPC.
+    async fn shared_events_status(&self) -> Result<EventsStatus, ApiError> {
+        let flight = &self.status_flight;
+        let client = &self.client;
+        flight.run(|| client.events_status()).await
+    }
+
     /// Returns a cached bounded snapshot for one user (or the legacy all-user
     /// view), gated by the engine event cursor. A cached snapshot is reused
     /// only while the cursor and TTL still match; an out-of-process dispatcher
@@ -2241,24 +2258,51 @@ impl EngineBackend {
     ) -> Result<(EngineState, bool), ApiError> {
         let depth = depth.clamp(1, 200);
         let key = (depth, user_id);
-        // Held across the fetch so concurrent pollers for the same view queue
-        // behind one refresh.
-        let mut cache = self.state_cache.lock().await;
         let mut prefetched = None;
+        if !fresh {
+            // Validate a cached snapshot without holding the cache lock across
+            // the status RPC: concurrent readers share one coalesced status
+            // check and no longer queue behind a single global mutex.
+            let cached = {
+                let cache = self.state_cache.lock().await;
+                cache
+                    .get(&key)
+                    .filter(|cached| cached.fetched_at.elapsed() < STATE_CACHE_TTL)
+                    .cloned()
+            };
+            if let Some(cached) = cached {
+                match self.shared_events_status().await {
+                    Ok(status) if status.last_event_id == cached.version => {
+                        return Ok((cached.state, false));
+                    }
+                    Ok(status) => prefetched = Some(status),
+                    Err(_) => {
+                        // Keep serving the last good snapshot while the engine
+                        // status RPC is unavailable; the TTL still expires.
+                        return Ok((cached.state, false));
+                    }
+                }
+            }
+        }
+        // Held across the fetch so concurrent pollers for the same view queue
+        // behind one refresh; a peer may have refreshed while we waited.
+        let mut cache = self.state_cache.lock().await;
         if !fresh
-            && let Some(cached) = cache.get(&key)
+            && let Some(cached) = cache.get(&key).cloned()
             && cached.fetched_at.elapsed() < STATE_CACHE_TTL
         {
-            match self.client.events_status().await {
-                Ok(status) if status.last_event_id == cached.version => {
-                    return Ok((cached.state.clone(), false));
+            let status = match prefetched.take() {
+                Some(status) => Some(status),
+                None => match self.shared_events_status().await {
+                    Ok(status) => Some(status),
+                    Err(_) => return Ok((cached.state, false)),
+                },
+            };
+            if let Some(status) = status {
+                if status.last_event_id == cached.version {
+                    return Ok((cached.state, false));
                 }
-                Ok(status) => prefetched = Some(status),
-                Err(_) => {
-                    // Keep serving the last good snapshot while the engine
-                    // status RPC is unavailable; the TTL still expires.
-                    return Ok((cached.state.clone(), false));
-                }
+                prefetched = Some(status);
             }
         }
         let state = self.fetch_state(depth, user_id, prefetched, fresh).await?;
@@ -2371,88 +2415,94 @@ impl EngineBackend {
         })
     }
 
-    /// Resolve one engine sequence to the owning user and current order terms
-    /// for the desk private stream. Ledger-backed targets use the replicated
-    /// intent; the legacy inline path falls back to the cached engine book.
-    pub(crate) async fn stream_order(&self, sequence: u64) -> Option<StreamOrder> {
+    /// One ledger lookup for a private-stream order context. No waits or book
+    /// fallback: callers decide whether to retry and which sequence identities
+    /// to try.
+    async fn stream_order_ledger_once(&self, sequence: u64) -> Option<StreamOrder> {
         if let Some(perp) = &self.perp {
-            // The engine event page can become visible a beat before the
-            // dispatcher's `BindPerpOrder` commits to the ledger. Retry the
-            // sequence lookup briefly so a fast taker fill still resolves to
-            // its owner instead of being dropped from the private stream.
-            for attempt in 0..4 {
-                if let Ok(Some(view)) = perp.order_for_sequence(sequence).await {
-                    let intent_id = Some(view.order.id);
-                    let order = view.order;
-                    return Some(StreamOrder {
-                        user: order.user,
-                        client_key: order.client_key,
-                        intent_id,
-                        client_order_id: view.client_order_id.clone(),
-                        engine_order: order.engine_order,
-                        price: order.price,
-                        volume: order.volume,
-                        filled_volume: order.filled_volume,
-                        remaining: order.open_volume(),
-                        reduce_only: order.reduce_only,
-                    });
-                }
-                if attempt < 3 {
-                    tokio::time::sleep(Duration::from_millis(10)).await;
-                }
-            }
-        }
-        if let Some(delivery) = &self.delivery {
-            for attempt in 0..4 {
-                if let Ok(Some(view)) = delivery.order_for_sequence(sequence).await {
-                    let intent_id = Some(view.order.id);
-                    let order = view.order;
-                    return Some(StreamOrder {
-                        user: order.user,
-                        client_key: order.client_key,
-                        intent_id,
-                        client_order_id: view.client_order_id.clone(),
-                        engine_order: order.engine_order,
-                        price: order.price,
-                        volume: order.volume,
-                        filled_volume: order.filled_volume,
-                        remaining: order.open_volume(),
-                        reduce_only: order.reduce_only,
-                    });
-                }
-                if attempt < 3 {
-                    tokio::time::sleep(Duration::from_millis(10)).await;
-                }
-            }
-        }
-        if let Some(ledger) = &self.ledger
-            && let Ok(Some(view)) = ledger.view_by_sequence(sequence).await
-        {
+            let view = perp.order_for_sequence(sequence).await.ok().flatten()?;
             let intent_id = Some(view.order.id);
             let order = view.order;
             return Some(StreamOrder {
                 user: order.user,
                 client_key: order.client_key,
                 intent_id,
-                client_order_id: view.client_order_id,
+                client_order_id: view.client_order_id.clone(),
                 engine_order: order.engine_order,
                 price: order.price,
                 volume: order.volume,
                 filled_volume: order.filled_volume,
                 remaining: order.open_volume(),
-                reduce_only: false,
+                reduce_only: order.reduce_only,
             });
         }
-        let (orders, stops) = self.full_book().await.ok()?;
-        let order = orders
-            .iter()
-            .chain(stops.iter())
-            .find(|order| order.sequence == sequence)?;
+        if let Some(delivery) = &self.delivery {
+            let view = delivery.order_for_sequence(sequence).await.ok().flatten()?;
+            let intent_id = Some(view.order.id);
+            let order = view.order;
+            return Some(StreamOrder {
+                user: order.user,
+                client_key: order.client_key,
+                intent_id,
+                client_order_id: view.client_order_id.clone(),
+                engine_order: order.engine_order,
+                price: order.price,
+                volume: order.volume,
+                filled_volume: order.filled_volume,
+                remaining: order.open_volume(),
+                reduce_only: order.reduce_only,
+            });
+        }
+        let ledger = self.ledger.as_ref()?;
+        let view = ledger.view_by_sequence(sequence).await.ok().flatten()?;
+        let intent_id = Some(view.order.id);
+        let order = view.order;
+        Some(StreamOrder {
+            user: order.user,
+            client_key: order.client_key,
+            intent_id,
+            client_order_id: view.client_order_id,
+            engine_order: order.engine_order,
+            price: order.price,
+            volume: order.volume,
+            filled_volume: order.filled_volume,
+            remaining: order.open_volume(),
+            reduce_only: false,
+        })
+    }
+
+    /// Resolve a private-stream event from the engine book when its ledger
+    /// bind/confirm is not visible. A ledger-backed target bypasses the 1 s
+    /// shared book cache here: the bind race happens just after an engine
+    /// write, and the cached snapshot can predate the order. The fallback has
+    /// no ledger client id, so `client_key = 0` tells the frame normalizer not
+    /// to fabricate `"0"` as `clientOrderId`.
+    async fn stream_order_book_fallback(
+        &self,
+        sequence: u64,
+        previous: Option<u64>,
+    ) -> Option<StreamOrder> {
+        let ledger_backed = self.ledger.is_some() || self.perp.is_some() || self.delivery.is_some();
+        let (orders, stops) = if ledger_backed {
+            self.full_book_at(true, None).await.ok()?
+        } else {
+            self.full_book().await.ok()?
+        };
+        let find = |wanted: u64| {
+            orders
+                .iter()
+                .chain(stops.iter())
+                .find(|order| order.sequence == wanted)
+        };
+        let order = find(sequence).or_else(|| previous.and_then(find))?;
         let user = order.owner_id?;
         Some(StreamOrder {
             user,
-            client_key: u128::from(order.id),
-            intent_id: Some(u128::from(order.id)),
+            // A fresh engine-book read has no ledger identity. Zero keeps the
+            // frame normalizer from inventing a client id; callers still get
+            // the owner, price and remaining volume.
+            client_key: 0,
+            intent_id: None,
             client_order_id: None,
             engine_order: *order,
             price: order.price,
@@ -2461,6 +2511,49 @@ impl EngineBackend {
             remaining: order.open_volume(),
             reduce_only: false,
         })
+    }
+
+    /// Resolve one engine sequence against the live ledger with a bounded
+    /// bind/confirm wait. An amended event may carry its new sequence before
+    /// the ledger moves the mapping, or after it removed the previous one; try
+    /// both identities on each attempt so neither ordering waits out the whole
+    /// budget. Then fall back to a fresh engine-book owner read.
+    async fn stream_order_wait(&self, sequence: u64, previous: Option<u64>) -> Option<StreamOrder> {
+        let ledger_backed = self.ledger.is_some() || self.perp.is_some() || self.delivery.is_some();
+        if ledger_backed {
+            for attempt in 0..STREAM_ORDER_BIND_ATTEMPTS {
+                if let Some(order) = self.stream_order_ledger_once(sequence).await {
+                    return Some(order);
+                }
+                if let Some(previous) = previous
+                    && previous != sequence
+                    && let Some(order) = self.stream_order_ledger_once(previous).await
+                {
+                    return Some(order);
+                }
+                if attempt + 1 < STREAM_ORDER_BIND_ATTEMPTS {
+                    tokio::time::sleep(crate::poll::retry_delay(attempt)).await;
+                }
+            }
+        }
+        self.stream_order_book_fallback(sequence, previous).await
+    }
+
+    /// Resolve one engine sequence to the owning user and current order terms
+    /// for the desk private stream. Ledger-backed targets use the replicated
+    /// intent; the legacy inline path falls back to the cached engine book.
+    pub(crate) async fn stream_order(&self, sequence: u64) -> Option<StreamOrder> {
+        self.stream_order_wait(sequence, None).await
+    }
+
+    /// Resolve an amended event across both its post-amend and previous
+    /// sequence identities while their ledger binding settles.
+    pub(crate) async fn stream_order_amended(
+        &self,
+        sequence: u64,
+        previous: Option<u64>,
+    ) -> Option<StreamOrder> {
+        self.stream_order_wait(sequence, previous).await
     }
 
     pub(crate) async fn stream_asset_codes(&self) -> Option<(String, String)> {
@@ -2552,6 +2645,9 @@ impl EngineBackend {
     /// targets return `None`; a perpetual target with no perp ledger configured
     /// also returns `None`.
     async fn perp_view(&self, user_id: u64) -> Result<Option<PerpStateView>, ApiError> {
+        if self.perp.is_none() && self.delivery.is_none() {
+            return Ok(None);
+        }
         let symbol: SymbolConfig = self.symbol_config_cached().await?;
         let (instrument, view) = if let Some(perp) = &self.perp {
             let asset = matchengine_ledger::types::asset_id(&symbol.quote_asset.code);
@@ -2709,7 +2805,7 @@ impl EngineBackend {
         let symbol: SymbolConfig = self.symbol_config_cached().await?;
         let events = match events {
             Some(events) => events,
-            None => self.client.events_status().await?,
+            None => self.shared_events_status().await?,
         };
         let order_page = self
             .state_page(StateBook::Orders, user_id, fresh_book, events.last_event_id)
@@ -2961,29 +3057,16 @@ impl EngineBackend {
         Ok(PlaceOutcome::Accepted(result))
     }
 
-    /// Batch placement for ledger-enforced targets. Reserves all intents in one
-    /// ledger `SubmitBatch` entry, submits one engine `Batch` entry, then binds
-    /// every resting sequence with one ledger `BindOrders` entry.
+    /// Batch placement for every ledger-enforced product. Spot reserves all
+    /// intents in one ledger `SubmitBatch` entry, submits one engine `Batch`
+    /// entry inline and binds every resting sequence with one ledger
+    /// `BindOrders` entry. Perp and delivery use the same one-RPC reservation
+    /// and one engine `Batch`/batched bind path on their own ledgers.
     pub async fn place_batch(
         &self,
         tickets: Vec<PlaceTicket>,
     ) -> Result<PlaceBatchOutcome, ApiError> {
         self.reject_options_mutation()?;
-        if self.perp.is_some() {
-            return Err(ApiError::bad_request(
-                "perp batch placement is not supported yet; submit single orders",
-            ));
-        }
-        if self.delivery.is_some() {
-            return Err(ApiError::bad_request(
-                "delivery batch placement is not supported yet; submit single orders",
-            ));
-        }
-        if self.ledger.is_none() {
-            return Err(ApiError::bad_request(
-                "batch placement requires ledger enforcement",
-            ));
-        }
         if tickets.is_empty() {
             return Err(ApiError::bad_request(
                 "batch must contain at least one order",
@@ -3006,6 +3089,17 @@ impl EngineBackend {
             {
                 return Err(ApiError::bad_request("duplicate client_order_id in batch"));
             }
+        }
+        if self.perp.is_some() {
+            return self.place_perp_batch(tickets).await;
+        }
+        if self.delivery.is_some() {
+            return self.place_delivery_batch(tickets).await;
+        }
+        if self.ledger.is_none() {
+            return Err(ApiError::bad_request(
+                "batch placement requires ledger enforcement",
+            ));
         }
         let product = self.product;
         let symbol: SymbolConfig = self.symbol_config_cached().await?;
@@ -3286,6 +3380,788 @@ impl EngineBackend {
         })
     }
 
+    fn batch_pending_result(
+        &self,
+        intent_id: u128,
+        state: &str,
+        error: Option<String>,
+        client_order_id: Option<String>,
+    ) -> OrderResult {
+        OrderResult {
+            schema_version: SCHEMA_VERSION,
+            target: self.public_id(),
+            product: self.product,
+            sequence: None,
+            log_index: 0,
+            events: Vec::new(),
+            events_truncated: false,
+            error,
+            intent_id: Some(intent_id.to_string()),
+            state: Some(state.to_string()),
+            status: lifecycle_status(state, false, false),
+            client_order_id,
+            price: None,
+            orig_qty: None,
+            executed_qty: None,
+        }
+    }
+
+    /// Batch perp placement: one `SubmitBatch` reserves every intent, then the
+    /// ledger mode waits per intent for the dispatcher while the inline mode
+    /// writes one engine `Batch` and binds every resting sequence in one
+    /// ledger batch.
+    async fn place_perp_batch(
+        &self,
+        tickets: Vec<PlaceTicket>,
+    ) -> Result<PlaceBatchOutcome, ApiError> {
+        let perp = self.perp.as_ref().expect("perp checked");
+        let Some(spec) = perp.instrument().await? else {
+            return Err(ApiError::new(
+                StatusCode::BAD_REQUEST,
+                "perp_instrument_missing",
+                format!(
+                    "perp instrument {} is not configured on the ledger",
+                    perp.instrument_id()
+                ),
+            ));
+        };
+        if spec.target != perp.target() {
+            return Err(ApiError::new(
+                StatusCode::BAD_REQUEST,
+                "perp_target_mismatch",
+                format!(
+                    "perp instrument {} targets {} but the BFF is configured for {}",
+                    perp.instrument_id(),
+                    spec.target,
+                    perp.target()
+                ),
+            ));
+        }
+        let symbol: SymbolConfig = self.symbol_config_cached().await?;
+        let mut prepared: Vec<(crate::perp_flow::PerpPlaceRequest, u64)> =
+            Vec::with_capacity(tickets.len());
+        for (index, ticket) in tickets.into_iter().enumerate() {
+            let wait_ms = ticket
+                .wait_ms
+                .unwrap_or(self.order_wait.as_millis() as u64)
+                .min(MAX_ORDER_WAIT_MS);
+            let prepared_item = async {
+                if ticket.volume_unit != VolumeUnit::Base {
+                    return Err(ApiError::bad_request(
+                        "perp orders use base volume; set volume_unit=base",
+                    ));
+                }
+                if ticket.stop_price.is_some_and(|price| price > Fixed::ZERO) {
+                    return Err(ApiError::bad_request(
+                        "perp stop orders are not supported yet; use a reduce-only close",
+                    ));
+                }
+                if ticket
+                    .display_volume
+                    .is_some_and(|volume| volume > Fixed::ZERO)
+                {
+                    return Err(ApiError::bad_request(
+                        "perp iceberg orders are not supported yet",
+                    ));
+                }
+                let leverage = ticket.leverage.unwrap_or(1);
+                validate_product(&symbol, Product::Perpetual, leverage)?;
+                let order = ticket.build_order(symbol.symbol_id)?;
+                validate_order_shape(&spec, &order)?;
+                perp.guard_order(&spec, &order, ticket.reduce_only).await?;
+                let fallback_price = if Self::needs_market_reference(&order) {
+                    self.market_reference_price(&order, &symbol).await?
+                } else {
+                    None
+                };
+                let economics = estimate_ticket_economics(
+                    &order,
+                    &symbol,
+                    fallback_price,
+                    Product::Perpetual,
+                    leverage,
+                )
+                .ok_or_else(|| {
+                    ApiError::bad_request(
+                        "perp placement needs a reference price and sufficient ticket data",
+                    )
+                })?;
+                Ok::<_, ApiError>((
+                    crate::perp_flow::PerpPlaceRequest {
+                        user: ticket.user_id,
+                        client_order_id: ticket.client_order_id,
+                        order,
+                        economics,
+                        leverage,
+                        reduce_only: ticket.reduce_only,
+                    },
+                    wait_ms,
+                ))
+            }
+            .await
+            .map_err(|error| batch_item_error(index, error))?;
+            prepared.push(prepared_item);
+        }
+        let requests: Vec<crate::perp_flow::PerpPlaceRequest> = prepared
+            .iter()
+            .map(|(request, _)| request.clone())
+            .collect();
+        let responses = perp.place_intents_batch(&requests).await?;
+        if responses.len() != prepared.len() {
+            return Err(ApiError::decode(format!(
+                "perp batch returned {} results for {} tickets",
+                responses.len(),
+                prepared.len()
+            )));
+        }
+        let mut intents: Vec<Option<crate::perp_flow::PerpIntent>> =
+            Vec::with_capacity(responses.len());
+        let mut first_error = None;
+        for (index, response) in responses.into_iter().enumerate() {
+            match response {
+                Ok(intent) => intents.push(Some(intent)),
+                Err(error) => {
+                    if first_error.is_none() {
+                        first_error = Some((index, error));
+                    }
+                    intents.push(None);
+                }
+            }
+        }
+        if let Some((index, error)) = first_error {
+            let reserved: Vec<u128> = intents
+                .iter()
+                .flatten()
+                .filter(|intent| {
+                    intent.state == matchengine_perp_ledger::types::OrderState::PendingSubmit
+                })
+                .map(|intent| intent.order_id)
+                .collect();
+            if !reserved.is_empty() {
+                let _ = perp.reject_intents(&reserved).await;
+            }
+            self.invalidate_caches().await;
+            return Err(batch_item_error(index, error));
+        }
+        self.invalidate_caches().await;
+
+        let mut results: Vec<Option<BatchOrderResult>> =
+            (0..prepared.len()).map(|_| None).collect();
+        let mut pending_indices = Vec::new();
+        for (index, intent) in intents.into_iter().enumerate() {
+            let Some(intent) = intent else {
+                continue;
+            };
+            let request = &prepared[index].0;
+            if intent.state != matchengine_perp_ledger::types::OrderState::PendingSubmit {
+                let result = match perp.order(intent.order_id).await? {
+                    Some(view)
+                        if view.order.engine_sequence.is_some()
+                            || view.order.state.is_terminal() =>
+                    {
+                        if !view.order.state.is_terminal() {
+                            self.remember_leverage(view.order.engine_sequence, request.leverage);
+                        }
+                        self.perp_result(&intent, &view)
+                    }
+                    _ => self.batch_pending_result(
+                        intent.order_id,
+                        intent.state.as_str(),
+                        None,
+                        request.client_order_id.clone(),
+                    ),
+                };
+                results[index] = Some(BatchOrderResult {
+                    intent_id: intent.order_id.to_string(),
+                    result,
+                });
+                continue;
+            }
+            pending_indices.push((index, intent));
+        }
+
+        let mut bind_error = None;
+        if self.order_entry == OrderEntryMode::Ledger {
+            let waits = pending_indices.iter().map(|(index, intent)| {
+                let wait = Duration::from_millis(prepared[*index].1);
+                async move { perp.wait_for_submit(intent.order_id, wait).await }
+            });
+            let settled = futures::future::join_all(waits).await;
+            let mut pending_count = 0usize;
+            for ((index, intent), outcome) in pending_indices.into_iter().zip(settled) {
+                let request = &prepared[index].0;
+                let result = match outcome {
+                    Ok(Some(view))
+                        if view.order.engine_sequence.is_some()
+                            || view.order.state.is_terminal() =>
+                    {
+                        if !view.order.state.is_terminal() {
+                            self.remember_leverage(view.order.engine_sequence, request.leverage);
+                        }
+                        self.perp_result(&intent, &view)
+                    }
+                    Ok(_) => {
+                        pending_count += 1;
+                        self.batch_pending_result(
+                            intent.order_id,
+                            "pending_submit",
+                            None,
+                            request.client_order_id.clone(),
+                        )
+                    }
+                    Err(error) => {
+                        pending_count += 1;
+                        self.batch_pending_result(
+                            intent.order_id,
+                            "unknown",
+                            Some(error.message),
+                            request.client_order_id.clone(),
+                        )
+                    }
+                };
+                results[index] = Some(BatchOrderResult {
+                    intent_id: intent.order_id.to_string(),
+                    result,
+                });
+            }
+            if pending_count > 0 {
+                bind_error = Some(format!(
+                    "{pending_count} intent(s) are still pending; poll /api/v1/orders/{{intent_id}}"
+                ));
+            }
+        } else if !pending_indices.is_empty() {
+            let mut inline_items = Vec::with_capacity(pending_indices.len());
+            let mut engine_requests = Vec::with_capacity(pending_indices.len());
+            for (index, intent) in pending_indices {
+                let request = &requests[index];
+                engine_requests.push(MatchEngineRequest::Place {
+                    order: request.order,
+                    client_order_id: Some(format!("perp-intent:{}", intent.order_id)),
+                });
+                inline_items.push((index, intent));
+            }
+            let engine_result = self
+                .write_raw(MatchEngineRequest::Batch {
+                    requests: engine_requests,
+                })
+                .await?;
+            if let Some(error) = &engine_result.response.error {
+                let ids: Vec<u128> = inline_items
+                    .iter()
+                    .map(|(_, intent)| intent.order_id)
+                    .collect();
+                let _ = perp.reject_intents(&ids).await;
+                self.invalidate_caches().await;
+                return Err(ApiError::bad_request(format!(
+                    "engine rejected the batch: {error}"
+                )));
+            }
+            let log_index = engine_result.log_index;
+            let mut sub_responses = engine_result.response.batch;
+            if sub_responses.len() != inline_items.len() {
+                return Err(ApiError::unavailable(
+                    "engine batch response did not match the request count",
+                ));
+            }
+            let mut binds = Vec::new();
+            let mut reject_ids = Vec::new();
+            let mut cancel_ids = Vec::new();
+            let mut finish_error = None;
+            for ((index, intent), sub_response) in
+                inline_items.into_iter().zip(sub_responses.drain(..))
+            {
+                let request = &prepared[index].0;
+                let sequence = sub_response.sequence;
+                let rejected_event = sequence.is_some_and(|sequence| {
+                    sub_response.events.iter().any(|event| {
+                        event.kind == MatchEventKind::Rejected && event.order_sequence == sequence
+                    })
+                });
+                let terminal = sequence
+                    .and_then(|sequence| terminal_without_fill(&sub_response.events, sequence));
+                let status = engine_response_status(
+                    WriteKind::Place {
+                        volume: request.order.volume,
+                    },
+                    &sub_response,
+                );
+                let mut item = order_result(
+                    EngineWriteResult {
+                        log_index,
+                        response: sub_response,
+                    },
+                    &self.id,
+                    Product::Perpetual,
+                    status,
+                );
+                item.intent_id = Some(intent.order_id.to_string());
+                item.client_order_id = request.client_order_id.clone();
+                if item.error.is_some() || rejected_event || sequence.is_none() {
+                    item.state = Some(
+                        if rejected_event {
+                            "rejected"
+                        } else {
+                            "pending_submit"
+                        }
+                        .to_string(),
+                    );
+                    if rejected_event {
+                        item.status = "REJECTED".to_string();
+                        item.error = Some("engine rejected the order".to_string());
+                    }
+                    reject_ids.push(intent.order_id);
+                } else if let (Some(_sequence), Some(kind)) = (sequence, terminal) {
+                    let state = match kind {
+                        MatchEventKind::Cancelled => OrderState::Cancelled.as_str(),
+                        MatchEventKind::Expired => OrderState::Expired.as_str(),
+                        _ => "terminal",
+                    };
+                    item.state = Some(state.to_string());
+                    cancel_ids.push(intent.order_id);
+                } else if let Some(sequence) = sequence {
+                    binds.push((intent.order_id, sequence));
+                    item.state = Some(OrderState::Open.as_str().to_string());
+                    self.remember_leverage(Some(sequence), request.leverage);
+                }
+                results[index] = Some(BatchOrderResult {
+                    intent_id: intent.order_id.to_string(),
+                    result: item,
+                });
+            }
+            if !reject_ids.is_empty()
+                && let Err(error) = perp.reject_intents(&reject_ids).await
+            {
+                finish_error = Some(error.message);
+            }
+            if !cancel_ids.is_empty()
+                && let Err(error) = perp.cancel_orders(&cancel_ids).await
+            {
+                finish_error = Some(error.message);
+            }
+            if !binds.is_empty() {
+                match perp.bind_orders(&binds).await {
+                    Ok(items) => {
+                        for ((order_id, _), outcome) in binds.iter().zip(items) {
+                            if let Err(error) = outcome {
+                                if let Some(index) = results.iter().position(|item| {
+                                    item.as_ref()
+                                        .is_some_and(|item| item.intent_id == order_id.to_string())
+                                }) && let Some(item) = results[index].as_mut()
+                                {
+                                    item.result.error = Some(error.message);
+                                    item.result.state = Some("bind_pending".to_string());
+                                }
+                                if finish_error.is_none() {
+                                    finish_error = Some("perp batch bind failed".to_string());
+                                }
+                            }
+                        }
+                    }
+                    Err(error) => finish_error = Some(error.message),
+                }
+            }
+            bind_error = finish_error;
+        }
+        let results = results
+            .into_iter()
+            .map(|item| {
+                item.unwrap_or_else(|| BatchOrderResult {
+                    intent_id: String::new(),
+                    result: self.batch_pending_result(0, "unknown", None, None),
+                })
+            })
+            .collect();
+        Ok(PlaceBatchOutcome {
+            schema_version: SCHEMA_VERSION,
+            target: self.public_id(),
+            product: Product::Perpetual,
+            results,
+            bind_error,
+        })
+    }
+
+    /// Batch inverse-delivery placement (same ledger batch and inline engine
+    /// `Batch` contract as perp placement).
+    async fn place_delivery_batch(
+        &self,
+        tickets: Vec<PlaceTicket>,
+    ) -> Result<PlaceBatchOutcome, ApiError> {
+        let delivery = self.delivery.as_ref().expect("delivery checked");
+        let Some(spec) = delivery.contract().await? else {
+            return Err(ApiError::new(
+                StatusCode::BAD_REQUEST,
+                "delivery_contract_missing",
+                format!(
+                    "delivery contract {} is not configured on the ledger",
+                    delivery.contract_id()
+                ),
+            ));
+        };
+        if spec.target != delivery.target() {
+            return Err(ApiError::new(
+                StatusCode::BAD_REQUEST,
+                "delivery_target_mismatch",
+                format!(
+                    "delivery contract {} targets {} but the BFF is configured for {}",
+                    delivery.contract_id(),
+                    spec.target,
+                    delivery.target()
+                ),
+            ));
+        }
+        let symbol: SymbolConfig = self.symbol_config_cached().await?;
+        let mut prepared: Vec<(crate::delivery_flow::DeliveryPlaceRequest, u64)> =
+            Vec::with_capacity(tickets.len());
+        for (index, ticket) in tickets.into_iter().enumerate() {
+            let wait_ms = ticket
+                .wait_ms
+                .unwrap_or(self.order_wait.as_millis() as u64)
+                .min(MAX_ORDER_WAIT_MS);
+            let prepared_item = async {
+                if ticket.volume_unit != VolumeUnit::Base {
+                    return Err(ApiError::bad_request(
+                        "delivery orders use contract volume; set volume_unit=base",
+                    ));
+                }
+                if ticket.stop_price.is_some_and(|price| price > Fixed::ZERO) {
+                    return Err(ApiError::bad_request(
+                        "delivery stop orders are not supported yet; use a reduce-only close",
+                    ));
+                }
+                if ticket
+                    .display_volume
+                    .is_some_and(|volume| volume > Fixed::ZERO)
+                {
+                    return Err(ApiError::bad_request(
+                        "delivery iceberg orders are not supported yet",
+                    ));
+                }
+                let leverage = ticket.leverage.unwrap_or(1);
+                if leverage == 0 || leverage > spec.max_leverage {
+                    return Err(ApiError::bad_request(format!(
+                        "delivery leverage must be between 1 and {}",
+                        spec.max_leverage
+                    )));
+                }
+                validate_product(&symbol, Product::Delivery, leverage)?;
+                let order = ticket.build_order(symbol.symbol_id)?;
+                validate_delivery_order_shape(&spec, &order)?;
+                delivery
+                    .guard_order(&spec, &order, ticket.reduce_only)
+                    .await?;
+                let fallback_price = if Self::needs_market_reference(&order) {
+                    self.market_reference_price(&order, &symbol).await?
+                } else {
+                    None
+                };
+                let economics = estimate_delivery_contract_ticket_economics(
+                    &order,
+                    &symbol,
+                    fallback_price,
+                    spec.contract_multiplier,
+                    leverage,
+                    ticket.reduce_only,
+                    spec.maker_fee_rate.max(spec.taker_fee_rate),
+                )
+                .ok_or_else(|| {
+                    ApiError::bad_request(
+                        "delivery placement needs a reference price and sufficient ticket data",
+                    )
+                })?;
+                Ok::<_, ApiError>((
+                    crate::delivery_flow::DeliveryPlaceRequest {
+                        user: ticket.user_id,
+                        client_order_id: ticket.client_order_id,
+                        order,
+                        economics,
+                        leverage,
+                        reduce_only: ticket.reduce_only,
+                    },
+                    wait_ms,
+                ))
+            }
+            .await
+            .map_err(|error| batch_item_error(index, error))?;
+            prepared.push(prepared_item);
+        }
+        let requests: Vec<crate::delivery_flow::DeliveryPlaceRequest> = prepared
+            .iter()
+            .map(|(request, _)| request.clone())
+            .collect();
+        let responses = delivery.place_intents_batch(&requests).await?;
+        if responses.len() != prepared.len() {
+            return Err(ApiError::decode(format!(
+                "delivery batch returned {} results for {} tickets",
+                responses.len(),
+                prepared.len()
+            )));
+        }
+        let mut intents: Vec<Option<crate::delivery_flow::DeliveryIntent>> =
+            Vec::with_capacity(responses.len());
+        let mut first_error = None;
+        for (index, response) in responses.into_iter().enumerate() {
+            match response {
+                Ok(intent) => intents.push(Some(intent)),
+                Err(error) => {
+                    if first_error.is_none() {
+                        first_error = Some((index, error));
+                    }
+                    intents.push(None);
+                }
+            }
+        }
+        if let Some((index, error)) = first_error {
+            let reserved: Vec<u128> = intents
+                .iter()
+                .flatten()
+                .filter(|intent| {
+                    intent.state == matchengine_delivery_ledger::types::OrderState::PendingSubmit
+                })
+                .map(|intent| intent.order_id)
+                .collect();
+            if !reserved.is_empty() {
+                let _ = delivery.reject_intents(&reserved).await;
+            }
+            self.invalidate_caches().await;
+            return Err(batch_item_error(index, error));
+        }
+        self.invalidate_caches().await;
+
+        let mut results: Vec<Option<BatchOrderResult>> =
+            (0..prepared.len()).map(|_| None).collect();
+        let mut pending_indices = Vec::new();
+        for (index, intent) in intents.into_iter().enumerate() {
+            let Some(intent) = intent else {
+                continue;
+            };
+            let request = &prepared[index].0;
+            if intent.state != matchengine_delivery_ledger::types::OrderState::PendingSubmit {
+                let result = match delivery.order(intent.order_id).await? {
+                    Some(view)
+                        if view.order.engine_sequence.is_some()
+                            || view.order.state.is_terminal() =>
+                    {
+                        if !view.order.state.is_terminal() {
+                            self.remember_leverage(view.order.engine_sequence, request.leverage);
+                        }
+                        self.delivery_result_from_view(&view)
+                    }
+                    _ => self.batch_pending_result(
+                        intent.order_id,
+                        intent.state.as_str(),
+                        None,
+                        request.client_order_id.clone(),
+                    ),
+                };
+                results[index] = Some(BatchOrderResult {
+                    intent_id: intent.order_id.to_string(),
+                    result,
+                });
+                continue;
+            }
+            pending_indices.push((index, intent));
+        }
+
+        let mut bind_error = None;
+        if self.order_entry == OrderEntryMode::Ledger {
+            let waits = pending_indices.iter().map(|(index, intent)| {
+                let wait = Duration::from_millis(prepared[*index].1);
+                async move { delivery.wait_for_submit(intent.order_id, wait).await }
+            });
+            let settled = futures::future::join_all(waits).await;
+            let mut pending_count = 0usize;
+            for ((index, intent), outcome) in pending_indices.into_iter().zip(settled) {
+                let request = &prepared[index].0;
+                let result = match outcome {
+                    Ok(Some(view))
+                        if view.order.engine_sequence.is_some()
+                            || view.order.state.is_terminal() =>
+                    {
+                        if !view.order.state.is_terminal() {
+                            self.remember_leverage(view.order.engine_sequence, request.leverage);
+                        }
+                        self.delivery_result_from_view(&view)
+                    }
+                    Ok(_) => {
+                        pending_count += 1;
+                        self.batch_pending_result(
+                            intent.order_id,
+                            "pending_submit",
+                            None,
+                            request.client_order_id.clone(),
+                        )
+                    }
+                    Err(error) => {
+                        pending_count += 1;
+                        self.batch_pending_result(
+                            intent.order_id,
+                            "unknown",
+                            Some(error.message),
+                            request.client_order_id.clone(),
+                        )
+                    }
+                };
+                results[index] = Some(BatchOrderResult {
+                    intent_id: intent.order_id.to_string(),
+                    result,
+                });
+            }
+            if pending_count > 0 {
+                bind_error = Some(format!(
+                    "{pending_count} intent(s) are still pending; poll /api/v1/orders/{{intent_id}}"
+                ));
+            }
+        } else if !pending_indices.is_empty() {
+            let mut inline_items = Vec::with_capacity(pending_indices.len());
+            let mut engine_requests = Vec::with_capacity(pending_indices.len());
+            for (index, intent) in pending_indices {
+                let request = &requests[index];
+                engine_requests.push(MatchEngineRequest::Place {
+                    order: request.order,
+                    client_order_id: Some(format!("delivery-intent:{}", intent.order_id)),
+                });
+                inline_items.push((index, intent));
+            }
+            let engine_result = self
+                .write_raw(MatchEngineRequest::Batch {
+                    requests: engine_requests,
+                })
+                .await?;
+            if let Some(error) = &engine_result.response.error {
+                let ids: Vec<u128> = inline_items
+                    .iter()
+                    .map(|(_, intent)| intent.order_id)
+                    .collect();
+                let _ = delivery.reject_intents(&ids).await;
+                self.invalidate_caches().await;
+                return Err(ApiError::bad_request(format!(
+                    "engine rejected the batch: {error}"
+                )));
+            }
+            let log_index = engine_result.log_index;
+            let mut sub_responses = engine_result.response.batch;
+            if sub_responses.len() != inline_items.len() {
+                return Err(ApiError::unavailable(
+                    "engine batch response did not match the request count",
+                ));
+            }
+            let mut binds = Vec::new();
+            let mut reject_ids = Vec::new();
+            let mut cancel_ids = Vec::new();
+            let mut finish_error = None;
+            for ((index, intent), sub_response) in
+                inline_items.into_iter().zip(sub_responses.drain(..))
+            {
+                let request = &prepared[index].0;
+                let sequence = sub_response.sequence;
+                let rejected_event = sequence.is_some_and(|sequence| {
+                    sub_response.events.iter().any(|event| {
+                        event.kind == MatchEventKind::Rejected && event.order_sequence == sequence
+                    })
+                });
+                let terminal = sequence
+                    .and_then(|sequence| terminal_without_fill(&sub_response.events, sequence));
+                let status = engine_response_status(
+                    WriteKind::Place {
+                        volume: request.order.volume,
+                    },
+                    &sub_response,
+                );
+                let mut item = order_result(
+                    EngineWriteResult {
+                        log_index,
+                        response: sub_response,
+                    },
+                    &self.id,
+                    Product::Delivery,
+                    status,
+                );
+                item.intent_id = Some(intent.order_id.to_string());
+                item.client_order_id = request.client_order_id.clone();
+                if item.error.is_some() || rejected_event || sequence.is_none() {
+                    item.state = Some(
+                        if rejected_event {
+                            "rejected"
+                        } else {
+                            "pending_submit"
+                        }
+                        .to_string(),
+                    );
+                    if rejected_event {
+                        item.status = "REJECTED".to_string();
+                        item.error = Some("engine rejected the order".to_string());
+                    }
+                    reject_ids.push(intent.order_id);
+                } else if let (Some(_sequence), Some(kind)) = (sequence, terminal) {
+                    let state = match kind {
+                        MatchEventKind::Cancelled => OrderState::Cancelled.as_str(),
+                        MatchEventKind::Expired => OrderState::Expired.as_str(),
+                        _ => "terminal",
+                    };
+                    item.state = Some(state.to_string());
+                    cancel_ids.push(intent.order_id);
+                } else if let Some(sequence) = sequence {
+                    binds.push((intent.order_id, sequence));
+                    item.state = Some(OrderState::Open.as_str().to_string());
+                    self.remember_leverage(Some(sequence), request.leverage);
+                }
+                results[index] = Some(BatchOrderResult {
+                    intent_id: intent.order_id.to_string(),
+                    result: item,
+                });
+            }
+            if !reject_ids.is_empty()
+                && let Err(error) = delivery.reject_intents(&reject_ids).await
+            {
+                finish_error = Some(error.message);
+            }
+            if !cancel_ids.is_empty()
+                && let Err(error) = delivery.cancel_orders(&cancel_ids).await
+            {
+                finish_error = Some(error.message);
+            }
+            if !binds.is_empty() {
+                match delivery.bind_orders(&binds).await {
+                    Ok(items) => {
+                        for ((order_id, _), outcome) in binds.iter().zip(items) {
+                            if let Err(error) = outcome {
+                                if let Some(index) = results.iter().position(|item| {
+                                    item.as_ref()
+                                        .is_some_and(|item| item.intent_id == order_id.to_string())
+                                }) && let Some(item) = results[index].as_mut()
+                                {
+                                    item.result.error = Some(error.message);
+                                    item.result.state = Some("bind_pending".to_string());
+                                }
+                                if finish_error.is_none() {
+                                    finish_error = Some("delivery batch bind failed".to_string());
+                                }
+                            }
+                        }
+                    }
+                    Err(error) => finish_error = Some(error.message),
+                }
+            }
+            bind_error = finish_error;
+        }
+        let results = results
+            .into_iter()
+            .map(|item| {
+                item.unwrap_or_else(|| BatchOrderResult {
+                    intent_id: String::new(),
+                    result: self.batch_pending_result(0, "unknown", None, None),
+                })
+            })
+            .collect();
+        Ok(PlaceBatchOutcome {
+            schema_version: SCHEMA_VERSION,
+            target: self.public_id(),
+            product: Product::Delivery,
+            results,
+            bind_error,
+        })
+    }
+
     /// Create a durable mark-price TP/SL conditional. This is a ledger-only
     /// write: the BFF reserves the hold and returns immediately; `perp-mark
     /// --trigger` submits the engine order when the trigger crosses.
@@ -3515,6 +4391,7 @@ impl EngineBackend {
                 ));
             }
             let deadline = Instant::now() + order_wait;
+            let mut attempt = 0usize;
             loop {
                 if let Some(view) = perp.order(intent.order_id).await?
                     && (view.order.state.is_terminal() || view.order.engine_sequence.is_some())
@@ -3531,7 +4408,8 @@ impl EngineBackend {
                         "the perp dispatcher has not bound the intent yet",
                     ));
                 }
-                tokio::time::sleep(Duration::from_millis(10)).await;
+                tokio::time::sleep(crate::poll::retry_delay(attempt)).await;
+                attempt += 1;
             }
         }
 
@@ -3938,6 +4816,7 @@ impl EngineBackend {
                 ));
             }
             let deadline = Instant::now() + order_wait;
+            let mut attempt = 0usize;
             loop {
                 if let Some(view) = delivery.order(intent.order_id).await?
                     && (view.order.state.is_terminal() || view.order.engine_sequence.is_some())
@@ -3957,7 +4836,8 @@ impl EngineBackend {
                         ticket.client_order_id.clone(),
                     ));
                 }
-                tokio::time::sleep(Duration::from_millis(10)).await;
+                tokio::time::sleep(crate::poll::retry_delay(attempt)).await;
+                attempt += 1;
             }
         }
 
@@ -5141,6 +6021,15 @@ impl EngineBackend {
             }
         }
 
+        if self.order_entry == OrderEntryMode::Ledger {
+            if self.perp.is_some() {
+                return self.cancel_perp_batch(orders).await;
+            }
+            if self.delivery.is_some() {
+                return self.cancel_delivery_batch(orders).await;
+            }
+        }
+
         let Some(ledger) = self.ledger.as_ref() else {
             let mut results = Vec::with_capacity(orders.len());
             for order in orders {
@@ -5170,6 +6059,117 @@ impl EngineBackend {
                 result: self.ledger_pending_result(
                     intent.id,
                     intent.engine_sequence,
+                    "pending_cancel",
+                ),
+            });
+        }
+        Ok(results)
+    }
+
+    /// Cancel several perp orders through one ledger `SubmitBatch` outcome
+    /// per user shard; the dispatcher performs the engine cancels and the
+    /// ingestor applies the terminal events.
+    async fn cancel_perp_batch(
+        &self,
+        orders: Vec<CancelTicket>,
+    ) -> Result<Vec<BatchOrderResult>, ApiError> {
+        let perp = self.perp.as_ref().expect("perp checked");
+        let mut intents = Vec::with_capacity(orders.len());
+        for order in orders {
+            let view = perp
+                .order_by_sequence(order.sequence)
+                .await?
+                .ok_or_else(|| {
+                    ApiError::new(
+                        StatusCode::NOT_FOUND,
+                        "order_not_found",
+                        format!("no perp order for sequence {}", order.sequence),
+                    )
+                })?;
+            if view.order.user != order.user_id {
+                return Err(ApiError::conflict(
+                    "not_order_owner",
+                    format!(
+                        "order {} belongs to user {}",
+                        order.sequence, view.order.user
+                    ),
+                ));
+            }
+            if view.order.state.is_terminal() {
+                return Err(ApiError::conflict(
+                    "order_terminal",
+                    format!("order {} is already terminal", order.sequence),
+                ));
+            }
+            intents.push(view);
+        }
+        let ids: Vec<u128> = intents.iter().map(|view| view.order.id).collect();
+        let outcomes = perp.cancel_intents(&ids).await;
+        self.invalidate_caches().await;
+        let outcomes = outcomes?;
+        let mut results = Vec::with_capacity(intents.len());
+        for (index, (view, outcome)) in intents.into_iter().zip(outcomes).enumerate() {
+            outcome.map_err(|error| batch_item_error(index, error))?;
+            results.push(BatchOrderResult {
+                intent_id: view.order.id.to_string(),
+                result: self.ledger_pending_result(
+                    view.order.id,
+                    view.order.engine_sequence,
+                    "pending_cancel",
+                ),
+            });
+        }
+        Ok(results)
+    }
+
+    /// Cancel several delivery orders through one ledger `SubmitBatch` per
+    /// user shard.
+    async fn cancel_delivery_batch(
+        &self,
+        orders: Vec<CancelTicket>,
+    ) -> Result<Vec<BatchOrderResult>, ApiError> {
+        let delivery = self.delivery.as_ref().expect("delivery checked");
+        let mut intents = Vec::with_capacity(orders.len());
+        for order in orders {
+            let view = delivery
+                .order_by_sequence(order.sequence)
+                .await?
+                .ok_or_else(|| {
+                    ApiError::new(
+                        StatusCode::NOT_FOUND,
+                        "order_not_found",
+                        format!("no delivery order for sequence {}", order.sequence),
+                    )
+                })?;
+            if view.order.user != order.user_id {
+                return Err(ApiError::conflict(
+                    "not_order_owner",
+                    format!(
+                        "order {} belongs to user {}",
+                        order.sequence, view.order.user
+                    ),
+                ));
+            }
+            if view.order.state.is_terminal() {
+                return Err(ApiError::conflict(
+                    "order_terminal",
+                    format!("order {} is already terminal", order.sequence),
+                ));
+            }
+            intents.push(view);
+        }
+        let ids: Vec<u128> = intents.iter().map(|view| view.order.id).collect();
+        let outcomes = delivery.cancel_intents(&ids).await;
+        self.invalidate_caches().await;
+        let outcomes = outcomes?;
+        let mut results = Vec::with_capacity(intents.len());
+        for (index, (view, outcome)) in intents.into_iter().zip(outcomes).enumerate() {
+            outcome.map_err(|error| batch_item_error(index, error))?;
+            results.push(BatchOrderResult {
+                intent_id: view.order.id.to_string(),
+                result: self.ledger_pending_result(
+                    view.order.id,
+                    view.order.engine_sequence,
                     "pending_cancel",
                 ),
             });
@@ -6904,6 +7904,13 @@ impl DemoApp {
     }
 }
 
+/// Prefix one failed item with its zero-based batch position, matching the
+/// spot batch placement error contract.
+fn batch_item_error(index: usize, mut error: ApiError) -> ApiError {
+    error.message = format!("batch item {index}: {}", error.message);
+    error
+}
+
 /// Cancel dedupe key must include the order identity the caller believes it is
 /// cancelling. A stale price/side (for example after an amend) must not poison
 /// every later retry through `cancel:<sequence>`: the engine would replay the
@@ -7322,7 +8329,7 @@ fn order_result(
 }
 
 /// A stable error envelope for the demo API.
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct ApiError {
     pub status: StatusCode,
     pub kind: &'static str,

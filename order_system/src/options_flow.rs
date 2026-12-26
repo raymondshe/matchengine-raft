@@ -30,6 +30,7 @@ use matchengine_options_ledger::types::OptionErrorCode;
 use matchengine_options_ledger::types::OptionMarginQuote;
 use matchengine_options_ledger::types::OptionOutcome;
 use matchengine_options_ledger::types::OptionPositionView;
+use matchengine_options_ledger::types::OptionResponse;
 use matchengine_options_ledger::types::OptionRight;
 use matchengine_options_ledger::types::OptionRiskCheckpoint;
 use matchengine_options_ledger::types::OrderSide as OptionSide;
@@ -175,6 +176,73 @@ pub struct OptionsEnforcement {
     /// the other catalog surfaces aligned with the ledger contract status
     /// (#64b).
     cached_status: std::sync::Mutex<Option<ContractStatus>>,
+}
+
+/// One options placement command prepared for a shared ledger
+/// `SubmitBatch`. `ledger_addr` groups contracts that live on the same
+/// replicated ledger even when the batch crosses several contract targets.
+pub struct OptionsBatchPlaceCommand {
+    pub ledger_addr: String,
+    pub client: OptionLedgerClient,
+    pub command: OptionCommand,
+}
+
+/// Reserve every prepared placement in one ledger `SubmitBatch` per ledger,
+/// preserving request order in the per-item outcomes. A transport or decode
+/// failure marks the affected ledger group's items as errors while other
+/// ledgers in the same caller batch keep their results.
+pub async fn submit_place_batch(
+    commands: Vec<OptionsBatchPlaceCommand>,
+) -> Vec<Result<OptionsIntent, ApiError>> {
+    let expected = commands.len();
+    let mut slots: Vec<Option<Result<OptionsIntent, ApiError>>> =
+        (0..expected).map(|_| None).collect();
+    let mut groups: std::collections::BTreeMap<
+        String,
+        (OptionLedgerClient, Vec<(usize, OptionCommand)>),
+    > = std::collections::BTreeMap::new();
+    for (index, item) in commands.into_iter().enumerate() {
+        let entry = groups
+            .entry(item.ledger_addr)
+            .or_insert_with(|| (item.client.clone(), Vec::new()));
+        entry.1.push((index, item.command));
+    }
+    for (_, (client, group)) in groups {
+        let (positions, commands): (Vec<usize>, Vec<OptionCommand>) = group.into_iter().unzip();
+        let count = commands.len();
+        match client.submit_batch(&commands).await {
+            Ok(responses) if responses.len() == count => {
+                for (position, response) in positions.into_iter().zip(responses) {
+                    slots[position] = Some(OptionsEnforcement::intent_from_response(response));
+                }
+            }
+            Ok(responses) => {
+                let message = format!(
+                    "options ledger batch returned {} responses for {} commands",
+                    responses.len(),
+                    count
+                );
+                for position in positions {
+                    slots[position] = Some(Err(ApiError::decode(message.clone())));
+                }
+            }
+            Err(error) => {
+                let error = ledger_error(error);
+                let message = error.message;
+                for position in positions {
+                    slots[position] = Some(Err(ApiError::new(
+                        error.status,
+                        error.kind,
+                        message.clone(),
+                    )));
+                }
+            }
+        }
+    }
+    slots
+        .into_iter()
+        .map(|slot| slot.unwrap_or_else(|| Err(ApiError::decode("missing batch response"))))
+        .collect()
 }
 
 impl OptionsEnforcement {
@@ -460,10 +528,11 @@ impl OptionsEnforcement {
         Ok(())
     }
 
-    /// Reserve premium/margin and create the durable intent. Idempotent by
-    /// `(user, target, clientOrderId)`.
+    /// Validate the contract/terms and build one durable options placement
+    /// command without submitting it. Callers can collect commands for
+    /// several contracts on the same ledger and send one `submit_batch`.
     #[allow(clippy::too_many_arguments)]
-    pub async fn place_intent(
+    pub async fn build_place_intent_command(
         &self,
         user: u64,
         client_order_id: Option<&str>,
@@ -477,7 +546,7 @@ impl OptionsEnforcement {
         max_initial_margin: Fixed,
         tif: TimeInForce,
         post_only: bool,
-    ) -> Result<OptionsIntent, ApiError> {
+    ) -> Result<(u128, OptionCommand), ApiError> {
         let spec = self.contract_for_entry(reduce_only).await?;
         let now = now_ms();
         self.ensure_contract_tradable(&spec, reduce_only, now, true)
@@ -543,7 +612,10 @@ impl OptionsEnforcement {
                 engine_order,
             }
         };
-        let response = self.client.submit(&command).await.map_err(ledger_error)?;
+        Ok((order_id, command))
+    }
+
+    pub fn intent_from_response(response: OptionResponse) -> Result<OptionsIntent, ApiError> {
         match response.outcome {
             OptionOutcome::Intent {
                 order_id,
@@ -562,6 +634,44 @@ impl OptionsEnforcement {
                 "unexpected PlaceOptionIntent response: {other:?}"
             ))),
         }
+    }
+
+    /// Reserve premium/margin and create the durable intent. Idempotent by
+    /// `(user, target, clientOrderId)`.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn place_intent(
+        &self,
+        user: u64,
+        client_order_id: Option<&str>,
+        side: OptionSide,
+        price: Fixed,
+        volume: Fixed,
+        margin_mode: MarginMode,
+        requested_leverage: u32,
+        reduce_only: bool,
+        expected_risk_epoch: u64,
+        max_initial_margin: Fixed,
+        tif: TimeInForce,
+        post_only: bool,
+    ) -> Result<OptionsIntent, ApiError> {
+        let (_, command) = self
+            .build_place_intent_command(
+                user,
+                client_order_id,
+                side,
+                price,
+                volume,
+                margin_mode,
+                requested_leverage,
+                reduce_only,
+                expected_risk_epoch,
+                max_initial_margin,
+                tif,
+                post_only,
+            )
+            .await?;
+        let response = self.client.submit(&command).await.map_err(ledger_error)?;
+        Self::intent_from_response(response)
     }
 
     /// Create one durable collateral-bridge transfer. The standalone bridge
@@ -865,6 +975,7 @@ impl OptionsEnforcement {
                 .map_err(ledger_error)?;
             let row_count = rows.len();
             let last_seq = rows.last().map(|view| view.order.created_seq);
+            let mut cancellations = Vec::new();
             for view in rows {
                 let order = view.order;
                 if order.user != user
@@ -888,15 +999,46 @@ impl OptionsEnforcement {
                     });
                     continue;
                 }
-                match self.client.cancel_intent(order.id).await {
-                    Ok(response) => match response.outcome {
+                cancellations.push((
+                    order.id,
+                    view.client_order_id,
+                    order.engine_sequence,
+                    order.state,
+                    order.cancel_pending,
+                ));
+            }
+            if !cancellations.is_empty() {
+                let commands: Vec<OptionCommand> = cancellations
+                    .iter()
+                    .map(|(order_id, ..)| OptionCommand::CancelOptionIntent {
+                        order_id: *order_id,
+                    })
+                    .collect();
+                let responses = self
+                    .client
+                    .submit_batch(&commands)
+                    .await
+                    .map_err(ledger_error)?;
+                if responses.len() != cancellations.len() {
+                    return Err(ApiError::decode(format!(
+                        "options ledger batch returned {} responses for {} cancel commands",
+                        responses.len(),
+                        cancellations.len()
+                    )));
+                }
+                for (
+                    (order_id, client_order_id, engine_sequence, state, cancel_pending),
+                    response,
+                ) in cancellations.into_iter().zip(responses)
+                {
+                    match response.outcome {
                         OptionOutcome::Rejected { code } => {
                             report.errors.push(OptionsCancelOutcome {
-                                order_id: order.id,
-                                client_order_id: view.client_order_id.clone(),
-                                engine_sequence: order.engine_sequence,
-                                state: order.state,
-                                cancel_pending: order.cancel_pending,
+                                order_id,
+                                client_order_id,
+                                engine_sequence,
+                                state,
+                                cancel_pending,
                                 code: option_error_numeric(code),
                                 msg: option_error_message(code),
                             });
@@ -907,9 +1049,9 @@ impl OptionsEnforcement {
                             // report the order as accepted in `cancelled`.
                             let terminal = state.is_terminal();
                             report.cancelled.push(OptionsCancelOutcome {
-                                order_id: order.id,
-                                client_order_id: view.client_order_id.clone(),
-                                engine_sequence: order.engine_sequence,
+                                order_id,
+                                client_order_id,
+                                engine_sequence,
                                 state,
                                 cancel_pending: !terminal,
                                 code: 0,
@@ -918,17 +1060,16 @@ impl OptionsEnforcement {
                         }
                         _ => {
                             report.cancelled.push(OptionsCancelOutcome {
-                                order_id: order.id,
-                                client_order_id: view.client_order_id.clone(),
-                                engine_sequence: order.engine_sequence,
-                                state: order.state,
-                                cancel_pending: !order.state.is_terminal(),
+                                order_id,
+                                client_order_id,
+                                engine_sequence,
+                                state,
+                                cancel_pending: !state.is_terminal(),
                                 code: 0,
                                 msg: "cancel accepted".to_string(),
                             });
                         }
-                    },
-                    Err(error) => return Err(ledger_error(error)),
+                    }
                 }
             }
             if row_count < PAGE {

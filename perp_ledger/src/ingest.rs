@@ -53,7 +53,8 @@ use crate::types::TargetId;
 
 const RPC_TIMEOUT: Duration = Duration::from_secs(5);
 const ENGINE_CLIENT_ATTEMPTS: usize = 3;
-const UNBOUND_RETRY: Duration = Duration::from_millis(10);
+const UNBOUND_RETRY: Duration = Duration::from_micros(250);
+const UNBOUND_RETRY_MAX: Duration = Duration::from_millis(250);
 const UNBOUND_GRACE: Duration = Duration::from_secs(5);
 const WORKER_LOG_INTERVAL: Duration = Duration::from_secs(30);
 const WORKER_RECONNECT_BACKOFF_MAX: Duration = Duration::from_secs(2);
@@ -422,6 +423,7 @@ impl PerpIngestor {
             events,
         };
         let mut grace = UNBOUND_GRACE;
+        let mut retry = UNBOUND_RETRY;
         loop {
             match self.ledger.submit(&command).await {
                 Ok(response) => match response.outcome {
@@ -447,8 +449,10 @@ impl PerpIngestor {
                         code: PerpErrorCode::UnknownSequence,
                     } if !grace.is_zero() => {
                         self.stats.unbound_retries += 1;
-                        sleep(UNBOUND_RETRY).await;
-                        grace = grace.saturating_sub(UNBOUND_RETRY);
+                        let wait = retry.min(grace);
+                        sleep(wait).await;
+                        grace = grace.saturating_sub(wait);
+                        retry = (retry * 2).min(UNBOUND_RETRY_MAX);
                     }
                     PerpOutcome::Rejected { code } => {
                         self.close_only(&format!(
@@ -1003,10 +1007,7 @@ impl PerpRouter {
     /// use a short window.
     pub fn with_unbound_grace(mut self, grace: Duration) -> Self {
         self.unbound_grace = grace.clamp(Duration::from_millis(1), Duration::from_secs(300));
-        self.unbound_retry = self
-            .unbound_retry
-            .min(self.unbound_grace)
-            .max(Duration::from_millis(1));
+        self.unbound_retry = self.unbound_retry.min(self.unbound_grace);
         self
     }
 
@@ -1200,6 +1201,7 @@ impl PerpRouter {
         };
         let events = std::sync::Arc::new(page.events.iter().map(to_perp_event).collect::<Vec<_>>());
         let mut grace = self.unbound_grace;
+        let mut unbound_retry = self.unbound_retry;
         loop {
             let ops = if self.cells.len() == 1 {
                 let mut ops = BTreeMap::new();
@@ -1215,8 +1217,10 @@ impl PerpRouter {
                 Ok(ops) => ops,
                 Err(_) if !grace.is_zero() => {
                     self.stats.unbound_retries += 1;
-                    sleep(self.unbound_retry).await;
-                    grace = grace.saturating_sub(self.unbound_retry);
+                    let delay = unbound_retry.min(grace);
+                    sleep(delay).await;
+                    grace = grace.saturating_sub(delay);
+                    unbound_retry = (unbound_retry * 2).min(UNBOUND_RETRY_MAX);
                     if let Err(error) = self.refresh_bindings().await {
                         self.stats.failures += 1;
                         if let Some(notice) = self.ledger_failures.fail() {
@@ -1243,9 +1247,9 @@ impl PerpRouter {
 
             let mut work = Vec::with_capacity(self.cells.len());
             for (index, cell) in self.cells.iter().enumerate() {
-                if self.cell_cursors[index].is_some_and(|cursor| cursor > page_cursor) {
-                    // This cell applied the page before a crash and is now
-                    // ahead of the router's replay cursor.
+                if self.cell_cursors[index].is_some_and(|cursor| cursor >= page_cursor) {
+                    // This cell already applied the page (or is ahead of the
+                    // router's replay cursor after a partial failure/restart).
                     continue;
                 }
                 let (commands, posted) = router_commands(
@@ -1323,8 +1327,10 @@ impl PerpRouter {
             if let Some((cell, code)) = rejection {
                 if code == PerpErrorCode::UnknownSequence && !grace.is_zero() {
                     self.stats.unbound_retries += 1;
-                    sleep(self.unbound_retry).await;
-                    grace = grace.saturating_sub(self.unbound_retry);
+                    let delay = unbound_retry.min(grace);
+                    sleep(delay).await;
+                    grace = grace.saturating_sub(delay);
+                    unbound_retry = (unbound_retry * 2).min(UNBOUND_RETRY_MAX);
                     if let Err(error) = self.refresh_bindings().await {
                         self.stats.failures += 1;
                         if let Some(notice) = self.ledger_failures.fail() {

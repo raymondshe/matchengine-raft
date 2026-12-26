@@ -3047,13 +3047,19 @@ impl PerpState {
         postings: &[PerpPosting],
         seq: u64,
     ) -> Result<PerpOutcome, PerpErrorCode> {
-        if let Some(existing) = self.engine_cursors.get(&(target, engine_id))
-            && cursor < *existing
+        // A router retry replays every cell command of the page, including an
+        // earlier non-empty posting batch whose cursor is behind the cell's
+        // page-boundary cursor. Reject only a stale cursor that carries
+        // postings past the stored cursor; pure replays skip below and leave
+        // the persisted cursor monotonic.
+        let existing_cursor = self.engine_cursors.get(&(target, engine_id)).copied();
+        if let Some(existing) = existing_cursor
+            && cursor < existing
+            && postings.iter().any(|posting| posting.event_id > existing)
         {
             return Err(PerpErrorCode::InvalidOrder);
         }
         let mut skipped = 0u32;
-        let existing_cursor = self.engine_cursors.get(&(target, engine_id)).copied();
         for posting in postings {
             let key = (target, posting.event_id.log_index, posting.event_id.ordinal);
             if self.seen_fills.contains(&key)

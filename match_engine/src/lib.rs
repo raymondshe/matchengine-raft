@@ -920,7 +920,7 @@ pub async fn build_match_engine_node_with_sink(
                     .max_encoding_message_size(MAX_MESSAGE_SIZE),
             )
             .serve_with_incoming_shutdown(
-                tokio_stream::wrappers::TcpListenerStream::new(grpc_listener),
+                tonic::transport::server::TcpIncoming::from(grpc_listener).with_nodelay(Some(true)),
                 async {
                     let _ = grpc_shutdown_rx.await;
                 },

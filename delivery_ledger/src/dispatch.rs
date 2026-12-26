@@ -371,7 +371,11 @@ impl DeliveryDispatcher {
             );
         }
         if records.is_empty() {
-            sleep(self.idle).await;
+            // AwaitPending already waited the idle interval; do not add a
+            // second blind sleep when the watch path is active.
+            if self.await_pending.is_zero() {
+                sleep(self.idle).await;
+            }
             return;
         }
         self.stats.scanned += records.len() as u64;

@@ -861,10 +861,14 @@ fn order_update_frame(
         .reason
         .map(|reason| format!("{reason:?}"))
         .unwrap_or_default();
-    let client_order_id = order
-        .client_order_id
-        .clone()
-        .unwrap_or_else(|| order.client_key.to_string());
+    let client_order_id = match order.client_order_id.as_deref() {
+        Some(id) if !id.is_empty() => id.to_string(),
+        // A real ledger client key remains the fallback correlation id for
+        // conditional/triggered orders. Zero marks an engine-book-only
+        // resolution with no ledger identity; never emit "0" as a client id.
+        _ if order.client_key != 0 => order.client_key.to_string(),
+        _ => String::new(),
+    };
     let intent_id = order.intent_id.map(|id| id.to_string()).unwrap_or_default();
     let event_id = format!("{}:{}", event.event_id.log_index, event.event_id.ordinal);
     let desc = json!({
@@ -1064,13 +1068,15 @@ async fn normalize_events(
             }
         } else {
             // An amended event can carry the new sequence before the ledger's
-            // binding update is visible; fall back to the previous sequence.
-            let mut resolved = order_context(&backend, event.order_sequence, &mut contexts).await;
-            if resolved.is_none()
-                && let Some(previous) = event.previous_sequence
-            {
-                resolved = order_context(&backend, previous, &mut contexts).await;
-            }
+            // binding update is visible, or after the previous mapping was
+            // removed. Try both identities during the bounded bind wait.
+            let resolved = if event.kind == MatchEventKind::Amended {
+                backend
+                    .stream_order_amended(event.order_sequence, event.previous_sequence)
+                    .await
+            } else {
+                order_context(&backend, event.order_sequence, &mut contexts).await
+            };
             if let Some(order) = resolved {
                 let user = order.user;
                 if subscribed_users.contains(&user) {
@@ -1612,6 +1618,81 @@ mod tests {
         assert_eq!(amend_frame["o"]["p"], "101");
         assert_eq!(amend_frame["o"]["q"], "2");
         assert_eq!(amend_frame["o"]["remaining"], "2");
+    }
+
+    #[test]
+    fn unresolved_engine_book_order_never_fabricates_zero_client_id() {
+        let mut engine_order = Order::new(
+            OrderSide::Buy,
+            Fixed::from_units(100),
+            Fixed::from_units(1),
+            1,
+        );
+        engine_order.sequence = 5;
+        let unresolved = StreamOrder {
+            user: 7,
+            client_key: 0,
+            intent_id: None,
+            client_order_id: None,
+            engine_order,
+            price: Fixed::from_units(100),
+            volume: Fixed::from_units(1),
+            filled_volume: Fixed::ZERO,
+            remaining: Fixed::from_units(1),
+            reduce_only: false,
+        };
+        let frame = order_update_frame(
+            Product::Spot,
+            "BTCUSDT",
+            &event(4, 5),
+            &unresolved,
+            5,
+            OrderSide::Buy,
+            false,
+            "BTC",
+            "USDT",
+            123,
+        );
+        assert_eq!(frame["c"], "");
+        assert_eq!(frame["clientOrderId"], "");
+        assert_eq!(frame["intentId"], "");
+
+        // A real ledger client key remains the correlation fallback when no
+        // string client id exists (conditions/triggered orders rely on it).
+        let mut keyed_engine_order = Order::new(
+            OrderSide::Buy,
+            Fixed::from_units(100),
+            Fixed::from_units(1),
+            1,
+        );
+        keyed_engine_order.sequence = 5;
+        let keyed = StreamOrder {
+            user: 7,
+            client_key: 99,
+            intent_id: Some(12345),
+            client_order_id: None,
+            engine_order: keyed_engine_order,
+            price: Fixed::from_units(100),
+            volume: Fixed::from_units(1),
+            filled_volume: Fixed::ZERO,
+            remaining: Fixed::from_units(1),
+            reduce_only: false,
+        };
+        let keyed_frame = order_update_frame(
+            Product::Spot,
+            "BTCUSDT",
+            &event(4, 5),
+            &keyed,
+            5,
+            OrderSide::Buy,
+            false,
+            "BTC",
+            "USDT",
+            123,
+        );
+        assert_eq!(keyed_frame["c"], "99");
+        assert_eq!(keyed_frame["clientOrderId"], "99");
+        assert_eq!(keyed_frame["intentId"], "12345");
     }
 
     #[test]

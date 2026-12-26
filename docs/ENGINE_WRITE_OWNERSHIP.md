@@ -68,8 +68,10 @@ BFF                         Ledger                         Dispatcher           
 - `PlaceIntent` is idempotent by `(user, target, client_order_id)`. A retry returns the original
   intent; it never creates a second hold or a second engine order.
 - The BFF returns `202` immediately after `PlaceIntent` commits (`--order-wait-ms 0`, the
-  default). A positive `--order-wait-ms` (poll interval 10 ms) opts into waiting up to that
-  deadline for `Open`, `PartiallyFilled`, `Filled`, `Cancelled`, `Expired` or `Rejected`.
+  default). A positive `--order-wait-ms` opts into waiting up to that deadline for `Open`,
+  `PartiallyFilled`, `Filled`, `Cancelled`, `Expired` or `Rejected`, polling `GetOrder`
+  adaptively (250 µs, 500 µs, 1 ms, 2 ms, 5 ms, then 10 ms) so a fast bind is observed without a
+  fixed poll quantum or hot-spinning.
 - A still-`PendingSubmit` intent returns `Location: /demo/api/orders/{intent_id}` for polling.
 - The BFF never turns a timeout into a new intent or a direct engine write.
 
@@ -96,9 +98,15 @@ for holds, intents and settlement.
   default. A positive `--order-wait-ms` waits on `GetOrder` for the bind. Cancel/amend return
   `state=pending_cancel` / `pending_amend` on the same rule; a positive wait makes them block for
   the outbox result.
-- `place_batch` reserves all intents concurrently and returns a per-item `pending_submit` result;
-  with a positive wait it returns each item's bound or rejected result. It does not submit a BFF
-  engine batch.
+- `place_batch` covers spot, perpetual and delivery targets. It validates every ticket, reserves
+  all intents in one ledger `SubmitBatch` per user shard, and in the inline fallback writes one
+  engine `Batch` and binds every resting sequence with one ledger batch; ledger-mode results are
+  per-item `pending_submit` (or bind results after a positive wait). `cancel_batch` records all
+  cancels in one ledger `SubmitBatch` in ledger mode for spot/perp/delivery; inline perp/delivery
+  fall back to sequential engine cancels. Options `/options/v1/orders/batch` and
+  `/eapi/v1/batchOrders` group valid commands per options ledger into one `SubmitBatch` (cross
+  contracts allowed) with item-local errors, and scoped options mass-cancel batches each page.
+  Batch amend is not provided; use batch cancel + batch place to replace ladders.
 - The dispatcher defaults to `--grace-ms 0` and `--poll-ms 25`. `run_once` checks the local pending
   page before appending a replicated `ClaimOutbox`, so an idle dispatcher does not write a Raft
   entry on every poll.
@@ -132,7 +140,11 @@ for holds, intents and settlement.
 ## Landed implementation (#37f)
 
 1. `LedgerEnforcement` waits on `GetOrder` (`wait_for_submit`, `wait_for_cancel`,
-   `wait_for_amend`); a `WaitOrder` long-poll can replace the 10 ms poll if latency warrants it.
+   `wait_for_amend`) with adaptive 250 µs→10 ms backoff; perp, delivery and options waits use the
+   same schedule. The ingestor confirms and binds an amended order in one `Amended` apply, so the
+   spot amend path returns that settled view without the former fixed 25 ms settle sleep. A
+   `WaitOrder` long-poll RPC remains an optional wire-additive follow-up if ledger poll QPS under
+   wait-heavy load ever warrants it.
 2. BFF mutation paths:
    - `place_ledger` calls only `PlaceIntent` and waits; the inline engine `Place` is behind
      `--order-entry inline`.

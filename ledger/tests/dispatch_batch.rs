@@ -331,6 +331,80 @@ async fn claimed_page_is_coalesced_into_one_engine_and_ledger_batch() {
         engine_after
     );
 
+    // A second amend on the same order is a new outbox generation. The
+    // dispatcher's per-record retry throttle must not hold it for a second
+    // because an earlier amend for `(order, Amend)` was just attempted.
+    assert!(
+        ledger
+            .submit(&LedgerCommand::AmendIntent {
+                order_id: 10,
+                new_price: Fixed::from_units(95),
+                new_volume: Fixed::from_units(1),
+                new_hold_amount: Fixed::from_units(95),
+            })
+            .await
+            .unwrap()
+            .is_ok()
+    );
+    assert_eq!(dispatcher.run_once().await.unwrap(), 1);
+    let raw = engine_client
+        .read(&"orderbook_orders".to_string())
+        .await
+        .unwrap();
+    let amended: Vec<Order> = serde_json::from_str(&raw).unwrap();
+    let amended_sequence = amended
+        .iter()
+        .find(|order| order.price == Fixed::from_units(95))
+        .expect("engine order moved to the amended price")
+        .sequence;
+    assert!(
+        ledger
+            .submit(&LedgerCommand::ConfirmAmend { order_id: 10 })
+            .await
+            .unwrap()
+            .is_ok()
+    );
+    assert!(
+        ledger
+            .submit(&LedgerCommand::BindOrder {
+                order_id: 10,
+                engine_id: 1,
+                engine_sequence: amended_sequence,
+            })
+            .await
+            .unwrap()
+            .is_ok()
+    );
+    assert!(
+        ledger
+            .submit(&LedgerCommand::AmendIntent {
+                order_id: 10,
+                new_price: Fixed::from_units(96),
+                new_volume: Fixed::from_units(1),
+                new_hold_amount: Fixed::from_units(96),
+            })
+            .await
+            .unwrap()
+            .is_ok()
+    );
+    assert_eq!(
+        dispatcher.run_once().await.unwrap(),
+        1,
+        "a new amend generation must dispatch immediately after the previous one"
+    );
+    assert_eq!(dispatcher.stats().amended, 2);
+    let raw = engine_client
+        .read(&"orderbook_orders".to_string())
+        .await
+        .unwrap();
+    let repriced: Vec<Order> = serde_json::from_str(&raw).unwrap();
+    assert!(
+        repriced
+            .iter()
+            .any(|order| order.price == Fixed::from_units(96)),
+        "the second amend reaches the engine without a 1 s throttle"
+    );
+
     engine.shutdown().await.unwrap();
     api.shutdown().await;
     raft.shutdown().await.unwrap();

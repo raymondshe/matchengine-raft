@@ -59,7 +59,6 @@ use tokio::sync::mpsc;
 use tokio::sync::oneshot;
 use tokio::task::JoinHandle;
 use tokio_stream::wrappers::ReceiverStream;
-use tokio_stream::wrappers::TcpListenerStream;
 use tonic::Request;
 use tonic::Response;
 use tonic::Status;
@@ -67,6 +66,7 @@ use tonic::Streaming;
 use tonic::transport::Channel;
 use tonic::transport::Endpoint;
 use tonic::transport::Server;
+use tonic::transport::server::TcpIncoming;
 
 use crate::network::NoopNetworkFactory;
 
@@ -1135,9 +1135,12 @@ macro_rules! define_raft_grpc {
                                 .max_decoding_message_size(MAX_MESSAGE_SIZE)
                                 .max_encoding_message_size(MAX_MESSAGE_SIZE),
                         )
-                        .serve_with_incoming_shutdown(TcpListenerStream::new(listener), async {
-                            let _ = shutdown_rx.await;
-                        })
+                        .serve_with_incoming_shutdown(
+                            TcpIncoming::from(listener).with_nodelay(Some(true)),
+                            async {
+                                let _ = shutdown_rx.await;
+                            },
+                        )
                         .await
                         .map_err(|error| io::Error::other(error.to_string()))
                 });

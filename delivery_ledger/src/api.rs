@@ -21,12 +21,12 @@ use tokio::net::TcpListener;
 use tokio::sync::oneshot;
 use tokio::task::JoinHandle;
 use tokio::time::Instant;
-use tokio_stream::wrappers::TcpListenerStream;
 use tonic::Request;
 use tonic::Response;
 use tonic::Status;
 use tonic::metadata::MetadataValue;
 use tonic::transport::Server;
+use tonic::transport::server::TcpIncoming;
 
 use matchengine_ledger_kit::api::api_addr_from_raft;
 pub(crate) use matchengine_ledger_kit::api::forward_status;
@@ -1296,9 +1296,12 @@ pub async fn spawn_at_with_read_budget_and_user_ranges(
     let join = tokio::spawn(async move {
         Server::builder()
             .add_service(LedgerApiServer::new(service))
-            .serve_with_incoming_shutdown(TcpListenerStream::new(listener), async {
-                let _ = shutdown_rx.await;
-            })
+            .serve_with_incoming_shutdown(
+                TcpIncoming::from(listener).with_nodelay(Some(true)),
+                async {
+                    let _ = shutdown_rx.await;
+                },
+            )
             .await
             .map_err(|error| io::Error::other(error.to_string()))
     });

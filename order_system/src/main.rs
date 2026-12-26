@@ -18,6 +18,7 @@ mod options_api;
 mod options_flow;
 mod options_private;
 mod perp_flow;
+mod poll;
 mod private_assets;
 mod private_events;
 mod private_limits;
@@ -1035,6 +1036,7 @@ async fn main() -> anyhow::Result<()> {
             .service(options_api::mark_handler)
             .service(options_api::orders_handler)
             .service(options_api::place_handler)
+            .service(options_api::place_batch_handler)
             .service(options_api::order_handler)
             .service(options_api::cancel_handler)
             .service(options_api::amend_handler)

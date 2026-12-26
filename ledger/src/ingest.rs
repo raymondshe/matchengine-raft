@@ -149,6 +149,8 @@ pub struct GrpcEventSource {
 const STREAM_MAX_AGE: Duration = Duration::from_secs(10);
 const ROUTER_LOG_INTERVAL: Duration = Duration::from_secs(30);
 const ROUTER_RECONNECT_BACKOFF_MAX: Duration = Duration::from_secs(2);
+const UNBOUND_RETRY_INITIAL: Duration = Duration::from_micros(250);
+const UNBOUND_RETRY_MAX: Duration = Duration::from_millis(250);
 
 /// Initial `EventsStatus` lookups can race an election or a rolling Service.
 const TAIL_STATUS_TIMEOUT: Duration = Duration::from_secs(10);
@@ -711,13 +713,13 @@ pub struct SpotRouter<E: EngineEventSource> {
     page_limit: usize,
     poll: Duration,
     cursor: Option<EventId>,
+    cell_cursors: Vec<Option<EventId>>,
     bindings: std::collections::HashMap<u64, u32>,
     engine_failures: FailureLog,
     ledger_failures: FailureLog,
     retry_backoff: Backoff,
     stats: SpotRouterStats,
     unbound_grace: Duration,
-    unbound_retry: Duration,
 }
 
 impl<E: EngineEventSource> SpotRouter<E> {
@@ -743,6 +745,7 @@ impl<E: EngineEventSource> SpotRouter<E> {
                 )));
             }
         }
+        let cell_count = cells.len();
         Ok(Self {
             engine,
             cells,
@@ -751,6 +754,7 @@ impl<E: EngineEventSource> SpotRouter<E> {
             page_limit: page_limit.clamp(1, 1000),
             poll,
             cursor: None,
+            cell_cursors: vec![None; cell_count],
             bindings: std::collections::HashMap::new(),
             engine_failures: FailureLog::new(ROUTER_LOG_INTERVAL),
             ledger_failures: FailureLog::new(ROUTER_LOG_INTERVAL),
@@ -760,7 +764,6 @@ impl<E: EngineEventSource> SpotRouter<E> {
             ),
             stats: SpotRouterStats::default(),
             unbound_grace: Duration::from_secs(5),
-            unbound_retry: Duration::from_millis(25),
         })
     }
 
@@ -790,7 +793,8 @@ impl<E: EngineEventSource> SpotRouter<E> {
                     .map_err(IngestError::from_client)?,
             );
         }
-        self.cursor = cursors.iter().flatten().min().copied();
+        self.cell_cursors = cursors;
+        self.cursor = self.cell_cursors.iter().flatten().min().copied();
         if self.cursor.is_none() {
             self.cursor = start_at_tail;
         }
@@ -931,57 +935,6 @@ impl<E: EngineEventSource> SpotRouter<E> {
         Ok((ops, cross_cell))
     }
 
-    async fn apply_cell_page(
-        &mut self,
-        index: usize,
-        ops: Vec<SpotRouterOp>,
-        page_cursor: EventId,
-    ) -> Result<u64, IngestError> {
-        let mut posted = 0u64;
-        for op in ops {
-            let command = match op {
-                SpotRouterOp::Events(events) => LedgerCommand::ApplyEngineEvents {
-                    target: self.target,
-                    engine_id: self.engine_id,
-                    events,
-                },
-                SpotRouterOp::Postings(postings) => {
-                    posted += postings.len() as u64;
-                    let cursor = postings
-                        .last()
-                        .map_or(page_cursor, |posting| posting.event_id);
-                    LedgerCommand::ApplySpotPostings {
-                        target: self.target,
-                        engine_id: self.engine_id,
-                        cursor,
-                        postings,
-                    }
-                }
-            };
-            let response = self.cells[index]
-                .ledger
-                .submit(&command)
-                .await
-                .map_err(IngestError::from_client)?;
-            check_spot_response(response)?;
-        }
-        // Advance the shard cursor to the page boundary after every local op
-        // in the page has applied. This keeps an uninvolved shard aligned
-        // without a mandatory empty cursor write for every page.
-        let response = self.cells[index]
-            .ledger
-            .submit(&LedgerCommand::ApplySpotPostings {
-                target: self.target,
-                engine_id: self.engine_id,
-                cursor: page_cursor,
-                postings: Vec::new(),
-            })
-            .await
-            .map_err(IngestError::from_client)?;
-        check_spot_response(response)?;
-        Ok(posted)
-    }
-
     pub async fn tick(&mut self) {
         if self.stats.halted {
             sleep(self.poll).await;
@@ -1057,13 +1010,16 @@ impl<E: EngineEventSource> SpotRouter<E> {
             }
         }
         let mut grace = self.unbound_grace;
+        let mut unbound_retry = UNBOUND_RETRY_INITIAL;
         loop {
             let routed = match self.route_page(&events).await {
                 Ok(routed) => routed,
                 Err(sequence) if !grace.is_zero() => {
                     self.stats.unbound_retries = self.stats.unbound_retries.saturating_add(1);
-                    sleep(self.unbound_retry).await;
-                    grace = grace.saturating_sub(self.unbound_retry);
+                    let delay = unbound_retry.min(grace);
+                    sleep(delay).await;
+                    grace = grace.saturating_sub(delay);
+                    unbound_retry = (unbound_retry * 2).min(UNBOUND_RETRY_MAX);
                     if grace.is_zero() {
                         self.close_only(&format!(
                             "router could not resolve engine sequence {sequence} within the grace window"
@@ -1082,25 +1038,66 @@ impl<E: EngineEventSource> SpotRouter<E> {
                 }
             };
             let (ops, cross_cell) = routed;
-            let mut page_ok = true;
-            for index in 0..self.cells.len() {
-                let cell = self.cells[index].cell;
-                let cell_ops = ops.get(&cell).cloned().unwrap_or_default();
-                match self.apply_cell_page(index, cell_ops, page_cursor).await {
+            // Cells are independent Raft groups. Apply this page across them
+            // concurrently so a slow or uninvolved shard does not serialize
+            // the whole router; each shard still applies its own ops in order.
+            let work: Vec<(usize, u32, Vec<SpotRouterOp>)> = self
+                .cells
+                .iter()
+                .enumerate()
+                .filter_map(|(index, cell)| {
+                    if self.cell_cursors[index].is_some_and(|cursor| cursor >= page_cursor) {
+                        // This shard already applied the page (or is ahead of
+                        // the router cursor after a partial multi-shard
+                        // failure or restart), so do not replay its commands.
+                        return None;
+                    }
+                    let cell_ops = ops.get(&cell.cell).cloned().unwrap_or_default();
+                    Some((index, cell.cell, cell_ops))
+                })
+                .collect();
+            let target = self.target;
+            let engine_id = self.engine_id;
+            let results =
+                futures::future::join_all(work.into_iter().map(|(index, cell, cell_ops)| {
+                    let ledger = &self.cells[index].ledger;
+                    async move {
+                        let result =
+                            apply_spot_cell_ops(ledger, target, engine_id, cell_ops, page_cursor)
+                                .await;
+                        (index, cell, result)
+                    }
+                }))
+                .await;
+            let mut errors = Vec::new();
+            for (index, cell, result) in results {
+                match result {
                     Ok(posted) => {
                         self.stats.postings = self.stats.postings.saturating_add(posted);
+                        self.cell_cursors[index] = Some(page_cursor);
                     }
-                    Err(IngestError::Rejected(LedgerErrorCode::UnknownSequence))
-                        if !grace.is_zero() =>
-                    {
+                    Err(error) => errors.push((index, cell, error)),
+                }
+            }
+            if let Some((_, cell, error)) = errors.into_iter().next() {
+                match error {
+                    IngestError::Rejected(LedgerErrorCode::UnknownSequence) if !grace.is_zero() => {
                         self.bindings.clear();
                         self.stats.unbound_retries = self.stats.unbound_retries.saturating_add(1);
-                        sleep(self.unbound_retry).await;
-                        grace = grace.saturating_sub(self.unbound_retry);
-                        page_ok = false;
-                        break;
+                        let delay = unbound_retry.min(grace);
+                        sleep(delay).await;
+                        grace = grace.saturating_sub(delay);
+                        unbound_retry = (unbound_retry * 2).min(UNBOUND_RETRY_MAX);
+                        if grace.is_zero() {
+                            self.close_only(&format!(
+                                "router shard rejected page {page_cursor:?} with unknown sequence"
+                            ))
+                            .await;
+                            return;
+                        }
+                        continue;
                     }
-                    Err(error) => {
+                    error => {
                         self.stats.failures = self.stats.failures.saturating_add(1);
                         if let Some(notice) = self.ledger_failures.fail() {
                             warn!(
@@ -1117,16 +1114,6 @@ impl<E: EngineEventSource> SpotRouter<E> {
                         return;
                     }
                 }
-            }
-            if !page_ok {
-                if grace.is_zero() {
-                    self.close_only(&format!(
-                        "router shard rejected page {page_cursor:?} with unknown sequence"
-                    ))
-                    .await;
-                    return;
-                }
-                continue;
             }
             self.stats.cross_cell = self.stats.cross_cell.saturating_add(cross_cell);
             self.stats.applied = self.stats.applied.saturating_add(events.len() as u64);
@@ -1163,6 +1150,70 @@ impl<E: EngineEventSource> SpotRouter<E> {
                 .await;
         }
     }
+}
+
+/// Applies one shard's ordered page commands and advances its replicated
+/// cursor to `page_cursor`. Ops stay sequential within the shard so a rejected
+/// page never advances past the failed command; the final cursor write is
+/// omitted when the last op already reached the page boundary.
+async fn apply_spot_cell_ops(
+    ledger: &LedgerClient,
+    target: u64,
+    engine_id: u64,
+    ops: Vec<SpotRouterOp>,
+    page_cursor: EventId,
+) -> Result<u64, IngestError> {
+    let mut posted = 0u64;
+    let mut last_cursor: Option<EventId> = None;
+    for op in ops {
+        let (command, cursor) = match op {
+            SpotRouterOp::Events(events) => {
+                let cursor = events.last().map_or(page_cursor, |event| event.event_id);
+                (
+                    LedgerCommand::ApplyEngineEvents {
+                        target,
+                        engine_id,
+                        events,
+                    },
+                    cursor,
+                )
+            }
+            SpotRouterOp::Postings(postings) => {
+                posted += postings.len() as u64;
+                let cursor = postings
+                    .last()
+                    .map_or(page_cursor, |posting| posting.event_id);
+                (
+                    LedgerCommand::ApplySpotPostings {
+                        target,
+                        engine_id,
+                        cursor,
+                        postings,
+                    },
+                    cursor,
+                )
+            }
+        };
+        let response = ledger
+            .submit_shared(&command)
+            .await
+            .map_err(IngestError::from_client)?;
+        check_spot_response(response)?;
+        last_cursor = Some(last_cursor.map_or(cursor, |previous| previous.max(cursor)));
+    }
+    if last_cursor.is_none_or(|cursor| cursor < page_cursor) {
+        let response = ledger
+            .submit_shared(&LedgerCommand::ApplySpotPostings {
+                target,
+                engine_id,
+                cursor: page_cursor,
+                postings: Vec::new(),
+            })
+            .await
+            .map_err(IngestError::from_client)?;
+        check_spot_response(response)?;
+    }
+    Ok(posted)
 }
 
 fn check_spot_response(response: LedgerResponse) -> Result<(), IngestError> {

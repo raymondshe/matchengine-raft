@@ -49,7 +49,8 @@ use crate::types::TargetId;
 
 const RPC_TIMEOUT: Duration = Duration::from_secs(5);
 const ENGINE_CLIENT_ATTEMPTS: usize = 3;
-const UNBOUND_RETRY: Duration = Duration::from_millis(10);
+const UNBOUND_RETRY: Duration = Duration::from_micros(250);
+const UNBOUND_RETRY_MAX: Duration = Duration::from_millis(250);
 const UNBOUND_GRACE: Duration = Duration::from_secs(5);
 const WORKER_LOG_INTERVAL: Duration = Duration::from_secs(30);
 const WORKER_RECONNECT_BACKOFF_MAX: Duration = Duration::from_secs(2);
@@ -445,6 +446,7 @@ impl DeliveryIngestor {
             events,
         };
         let mut grace = self.unbound_grace;
+        let mut retry = UNBOUND_RETRY;
         loop {
             match self.ledger.submit(&command).await {
                 Ok(response) => match response.outcome {
@@ -470,8 +472,10 @@ impl DeliveryIngestor {
                         code: DeliveryErrorCode::UnknownSequence,
                     } if !grace.is_zero() => {
                         self.stats.unbound_retries += 1;
-                        sleep(UNBOUND_RETRY).await;
-                        grace = grace.saturating_sub(UNBOUND_RETRY);
+                        let wait = retry.min(grace);
+                        sleep(wait).await;
+                        grace = grace.saturating_sub(wait);
+                        retry = (retry * 2).min(UNBOUND_RETRY_MAX);
                     }
                     DeliveryOutcome::Rejected { code } => {
                         self.close_only(&format!(

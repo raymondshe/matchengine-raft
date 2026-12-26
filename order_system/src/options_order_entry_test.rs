@@ -2771,6 +2771,7 @@ async fn options_mass_cancel_is_scoped_and_paginates_past_128() {
             .service(crate::options_api::contracts_handler)
             .service(crate::options_api::positions_handler)
             .service(crate::options_api::account_handler)
+            .service(crate::options_api::place_batch_handler)
             .service(crate::eapi::all_open_orders)
             .service(crate::eapi::all_open_orders_by_underlying)
             .service(crate::eapi::open_orders)
@@ -3342,4 +3343,198 @@ async fn options_mass_cancel_is_scoped_and_paginates_past_128() {
     assert!(initial_margin > Fixed::ZERO);
     assert!(account["account"]["available"].is_string());
     assert!(account["seq"].as_u64().is_some());
+
+    // Native options batch placement crosses contract targets on one ledger:
+    // each valid ticket reserves one intent through the shared SubmitBatch
+    // path and preserves request order in the response rows.
+    let symbol_500 = crate::options_flow::option_symbol_parts(
+        "QQQ",
+        e1,
+        Fixed::from_units(500),
+        OptionRight::Call,
+    );
+    let symbol_510 = crate::options_flow::option_symbol_parts(
+        "QQQ",
+        e1,
+        Fixed::from_units(510),
+        OptionRight::Call,
+    );
+    let native_batch = serde_json::json!({
+        "orders": [
+            {
+                "symbol": symbol_500,
+                "user_id": 7,
+                "side": "buy",
+                "price": "1",
+                "volume": "1",
+                "client_order_id": "native-batch-1"
+            },
+            {
+                "symbol": symbol_510,
+                "user_id": 7,
+                "side": "buy",
+                "price": "1",
+                "volume": "1",
+                "client_order_id": "native-batch-2"
+            }
+        ]
+    });
+    let response = actix_web::test::call_service(
+        &app,
+        actix_web::test::TestRequest::post()
+            .uri("/options/v1/orders/batch")
+            .set_json(native_batch)
+            .to_request(),
+    )
+    .await;
+    assert_eq!(actix_web::http::StatusCode::OK, response.status());
+    let batch_body: serde_json::Value = actix_web::test::read_body_json(response).await;
+    assert_eq!(batch_body["schema_version"], 3);
+    assert_eq!(batch_body["product"], "options");
+    assert_eq!(batch_body["target"], "");
+    assert!(batch_body["bind_error"].is_string());
+    let batch_rows = batch_body["results"].as_array().unwrap();
+    assert_eq!(batch_rows.len(), 2);
+    for (index, row) in batch_rows.iter().enumerate() {
+        assert!(row["error"].is_null(), "{row}");
+        assert_eq!(row["state"], "pending_submit");
+        assert_eq!(row["status"], "PENDING_NEW");
+        assert_eq!(row["product"], "options");
+        assert_eq!(
+            row["client_order_id"],
+            format!("native-batch-{}", index + 1)
+        );
+        assert_eq!(
+            row["target"],
+            if index == 0 {
+                symbol_500.clone()
+            } else {
+                symbol_510.clone()
+            }
+        );
+        let order_id: u128 = row["intent_id"].as_str().unwrap().parse().unwrap();
+        let view = option.order(order_id).await.unwrap().unwrap();
+        assert_eq!(view.order.user, 7);
+        assert_eq!(view.order.contract, u32::try_from(index + 1).unwrap());
+        assert_eq!(
+            view.client_order_id.as_deref(),
+            Some(format!("native-batch-{}", index + 1).as_str())
+        );
+    }
+
+    // Duplicate client ids fail the whole native batch before any reserve;
+    // malformed row input stays item-local while valid peers proceed.
+    let duplicate = serde_json::json!({
+        "orders": [
+            {
+                "symbol": symbol_500,
+                "user_id": 7,
+                "side": "buy",
+                "price": "1",
+                "volume": "1",
+                "client_order_id": "native-dup"
+            },
+            {
+                "symbol": symbol_500,
+                "user_id": 7,
+                "side": "buy",
+                "price": "1",
+                "volume": "1",
+                "client_order_id": "native-dup"
+            }
+        ]
+    });
+    let response = actix_web::test::call_service(
+        &app,
+        actix_web::test::TestRequest::post()
+            .uri("/options/v1/orders/batch")
+            .set_json(duplicate)
+            .to_request(),
+    )
+    .await;
+    assert_eq!(actix_web::http::StatusCode::BAD_REQUEST, response.status());
+    let mixed = serde_json::json!({
+        "orders": [
+            {
+                "symbol": "QQQ-000000-500-C",
+                "user_id": 7,
+                "side": "buy",
+                "price": "1",
+                "volume": "1",
+                "client_order_id": "native-bad-symbol"
+            },
+            {
+                "symbol": symbol_510,
+                "user_id": 7,
+                "side": "buy",
+                "price": "1",
+                "volume": "1",
+                "client_order_id": "native-good-after-bad"
+            }
+        ]
+    });
+    let response = actix_web::test::call_service(
+        &app,
+        actix_web::test::TestRequest::post()
+            .uri("/options/v1/orders/batch")
+            .set_json(mixed)
+            .to_request(),
+    )
+    .await;
+    assert_eq!(actix_web::http::StatusCode::OK, response.status());
+    let mixed_body: serde_json::Value = actix_web::test::read_body_json(response).await;
+    assert_eq!(mixed_body["target"], symbol_510);
+    assert!(
+        mixed_body["results"][0]["error"]
+            .as_str()
+            .unwrap()
+            .contains("batch item 0")
+    );
+    assert!(mixed_body["results"][1]["error"].is_null());
+
+    // EAPI batchOrders shares the same grouped SubmitBatch path across
+    // contracts and keeps one result row per requested order.
+    let eapi_batch = serde_json::json!([
+        {
+            "symbol": symbol_500,
+            "side": "BUY",
+            "type": "LIMIT",
+            "timeInForce": "GTC",
+            "quantity": "1",
+            "price": "1",
+            "newClientOrderId": "eapi-cross-1"
+        },
+        {
+            "symbol": symbol_510,
+            "side": "BUY",
+            "type": "LIMIT",
+            "timeInForce": "GTC",
+            "quantity": "1",
+            "price": "1",
+            "newClientOrderId": "eapi-cross-2"
+        }
+    ]);
+    let orders =
+        serde_urlencoded::to_string([("orders", eapi_batch.to_string().as_str())]).unwrap();
+    let query = signed("bff-secret", &orders);
+    let response = actix_web::test::call_service(
+        &app,
+        actix_web::test::TestRequest::post()
+            .uri(&format!("/eapi/v1/batchOrders?{query}"))
+            .insert_header(("X-MBX-APIKEY", "bff-secret"))
+            .to_request(),
+    )
+    .await;
+    assert_eq!(actix_web::http::StatusCode::OK, response.status());
+    let cross_rows: serde_json::Value = actix_web::test::read_body_json(response).await;
+    let cross_rows = cross_rows.as_array().unwrap();
+    assert_eq!(cross_rows.len(), 2);
+    assert!(
+        cross_rows
+            .iter()
+            .all(|row| row["orderId"].is_u64() && row.get("code").is_none()),
+        "{cross_rows:?}"
+    );
+    assert_eq!(cross_rows[0]["symbol"], symbol_500);
+    assert_eq!(cross_rows[1]["symbol"], symbol_510);
 }

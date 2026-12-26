@@ -4,17 +4,169 @@
 > `--manifest-path match_engine/Cargo.toml` from the repository root. Standalone-project benchmarks
 > use their own manifests.
 
-Measured on **2026-10-30** (runtime flavor A/B and P0 offloads: **2026-10-31**; measurement scope and RSS: **2026-11-01**; book p50/p99 and the pinned-core approximation: **2026-11-04**; end-to-end/storage rerun with the OpenRaft quick wins: **2026-11-06**; realistic-mix replay: **2026-11-06**; dedicated Raft runtime: **2026-11-06**; WAL fsync Tokio rerun: **2026-11-07**; four-node no-fsync cluster: **2026-11-07**; write concurrency/batching sweep: **2026-11-08**; async WAL prototype: **2026-11-08**; production configuration decisions: **2026-11-08**; write admission control: **2026-11-09**; pre-connected write concurrency: **2026-11-09**; sustained single-node CPU profile: **2026-11-09**; benchmark regression gate: **2026-11-09**; read-path benchmark: **2026-11-08**; OpenRaft minimal-benchmark comparison: **2026-11-08**; WebSocket fan-out: **2026-11-10**; open-loop e2e, current-HEAD book re-pin and sorted-vector A/B: **2026-11-10**; apply-path inline buffers, affinity A/B and per-level rerun: **2026-11-10**; local lease-read experiment and dependency upgrade: **2026-11-10**; follower-read linearizer hop: **2026-11-11**; Linux container pinned pass: **2026-11-11**) on the reference development machine:
+**Current live order-API results:** measured **2026-12-26** on the reference Apple M4
+(`arm64`) OrbStack lab; see [Live order-API latency](#live-order-api-latency-2026-12-26-hft-pass)
+below.
 
-- Apple M4 (`arm64`)
-- Rust `1.93.1`
-- Release/bench profile
-- Local loopback networking, single process for the end-to-end test (the #67a BFF/ledger runs also use separate loopback processes; measured 2026-12-22 with Rust 1.100.1)
+The remaining sections are dated historical engineering benchmarks for the engine, ledger,
+storage, market-data and client paths. Each section states its own date, toolchain and setup
+(older runs used Rust 1.93.1/1.100.1; the current Docker/release toolchain is Rust 1.100.1).
+They are retained for regression context, not as current API numbers. All results are engineering
+baselines, not capacity guarantees; rerun on the deployment hardware before using them for sizing.
 
-These are engineering baselines, not a capacity guarantee. Run the commands below
-on the deployment hardware before using the numbers for sizing.
+## Live order-API latency (2026-12-26, HFT pass)
 
-## Reproduce
+Measured against the live local venue at `http://127.0.0.1:8080` (`match-quickstart` on OrbStack)
+with `trade_sim` paused:
+
+- Reference host: Apple M4 (`arm64`), local OrbStack Kubernetes lab, HTTP/1.1 keep-alive clients.
+- Samples: **80** per read endpoint, **20** single-order cycles per product, **10 iterations ×
+  10 orders** per batch product (`scripts/bench_mm_latency.py` in the liquidity-rs workspace).
+  Read/concurrent tables use the latest warm pass; write, batch and BFF-hop tables use the latest
+  full benchmark run on the same deployment.
+- Deployment at measurement time: order BFF `0.0.41-latency2`, spot ledger
+  `0.0.41-spotfast2`, perp ledger `0.0.41-fast1`, delivery ledger `0.0.41-fast1`, options
+  ledger `0.0.41-fast2`, engine shards `0.0.41-nodelay1`. Raw benchmark output stayed outside
+  `reports/`.
+- Tail caveat: the BFF HPA ran at 1–3 replicas and macOS/OrbStack scheduling adds occasional
+  millisecond-to-hundred-millisecond outliers. Compare p50/p90 and rerun warm; a single-replica
+  run can inflate p95/p99 without changing the median path.
+
+### Reads (p50, ms)
+
+Sequential warm requests, 80 samples/endpoint. p50 is stable across runs; normal p95 is
+~1–6 ms, while rare host-scheduling stalls can lift a single-run p95/p99.
+
+| Endpoint | p50 | Endpoint | p50 |
+|---|---:|---|---:|
+| `/api/v1/state` spot (cached) | 1.87 | `/api/v1/state` spot `fresh=1` | 2.26 |
+| `/api/v1/state` perp (cached) | 1.51 | `/api/v1/state` perp `fresh=1` | 2.43 |
+| `/api/v1/state` delivery | 1.34 | `/api/v1/state` options | 1.20 |
+| `/api/v1/book` spot | 1.24 | `/api/v1/backends` | 1.72 |
+| `/api/v1/events` spot | 1.48 | `/api/v1/events` perp | 1.69 |
+| `/api/v1/assets` spot | 1.30 | `/api/v1/assets` perp | 1.18 |
+| `/api/v1/assets` delivery | 1.31 | `/api/v1/assets` options | 0.98 |
+| `/demo/api/perp/positions` | 0.74 | `/demo/api/state` option | 3.09 |
+| `/options/v1/chain` | 2.12 | `/options/v1/mark` | 0.68 |
+| `/options/v1/orders` (open) | 2.50 | `/options/v1/overview` | 3.59 |
+
+These replace the earlier ~42–46 ms stalls on fresh/perp/option reads.
+
+### Concurrent reads (16 workers)
+
+| Workload | Requests | Throughput | p50 | p90 |
+|---|---:|---:|---:|---:|
+| spot state (`state_spot_16`) | 256 | 1,899 rps | 5.42 ms | 11.35 ms |
+| perp state (`state_perp_16`) | 256 | 1,729 rps | 5.95 ms | 12.66 ms |
+| spot events (`events_spot_16`) | 128 | 339–430 rps | 10.7–24.5 ms | 86–91 ms |
+
+Events throughput returns ~160 KB pages and remains host/HPA sensitive; perp state no longer
+collapses under 16 pollers (baseline: 48.5 rps, 325 ms p50).
+
+### Single-order cycles (ms, p50 / p95)
+
+`place_http` is the immediate HTTP response; spot/perp place HTTP returns `202 pending_submit`.
+Effective bind time includes client polling until `submit=done` and an engine sequence is present.
+Delivery/options include their per-product `wait_ms` waits.
+
+| Product | Operation | p50 | p95 |
+|---|---|---:|---:|
+| spot | place HTTP | 1.81 | 3.39 |
+| spot | place bound | 10.78 | 14.77 |
+| spot | amend | 9.38 | 20.59 |
+| spot | cancel | 9.71 | 15.18 |
+| perp | place HTTP | 1.99 | 3.33 |
+| perp | place bound | 10.75 | 18.47 |
+| perp | amend | 9.75 | 17.24 |
+| perp | cancel | 9.25 | 14.27 |
+| delivery | place | 9.64 | 13.83 |
+| delivery | amend | 10.98 | 14.66 |
+| delivery | cancel | 9.16 | 18.57 |
+| options | place HTTP | 6.60 | 10.61 |
+| options | place bound | 6.62 | 10.63 |
+| options | amend | 1.72 | 2.14 |
+| options | cancel HTTP | 1.63 | 4.06 |
+| options | cancel settle | 10.81 | 13.86 |
+
+### Batch placement (10 orders per batch, 10 iterations; ms, p50 / p95)
+
+| Product | Metric | p50 | p95 |
+|---|---|---:|---:|
+| spot | batch place HTTP | 2.09 | 2.68 |
+| spot | all 10 bound | 22.02 | 26.74 |
+| spot | batch cancel + terminal | 3.99 | 4.88 |
+| perp | batch place HTTP | 2.47 | 3.36 |
+| perp | all 10 bound | 21.05 | 25.91 |
+| perp | batch cancel + terminal | 2.43 | 2.84 |
+| delivery | batch place (`wait_ms=1000`) | 12.54 | 16.57 |
+| delivery | batch cancel + terminal | 2.36 | 5.31 |
+| options | batch place (5 contracts, `wait_ms=500`) | 12.91 | 18.03 |
+| options | cancel all 10 + terminal | 37.13 | 45.19 |
+
+`cancel_all` includes the client's ten sequential `DELETE` calls plus terminal polling; it is not
+a single server-side batch-cancel route. The 2026-12-26 options dispatcher fix removes the
+periodic ~500 ms batch-place tail seen in the baseline run.
+
+### BFF server-side hops (interval, ms; fixed-bucket bounds)
+
+| Hop | Count | p50 | p90 | p99 |
+|---|---:|---:|---:|---:|
+| `bff_ledger` | 60 | 0.43 | 0.85 | 1.57 |
+| `bff_outbox_wait` | 40 | 6.82 | 10.49 | 18.87 |
+| `bff_total` | 90 | 0.98 | 11.53 | 15.73 |
+
+Main gains vs the 2026-12-26 baseline report: `state_perp` p50 135.9 → ~1.5 ms,
+spot fresh state 87.9 → ~2.3 ms, book/backends/option-assets ~43–46 → ~1–2 ms, perp concurrent
+state 48.5 rps / 325 ms → ~1,729 rps / 6 ms, single amend from 127–189 ms → 9–10 ms (options
+44 → 1.7 ms), 10-order batch bounds from 142/517/510/130 ms to 22/21/13/13 ms, and
+`bff_outbox_wait` p50 from 41.9 → 6.8 ms.
+
+### What changed in this pass
+
+- **Transport:** `TCP_NODELAY` on leased engine/ledger tonic servers and clients.
+- **BFF waits:** adaptive 250 µs→10 ms ledger polling; removed the fixed 25 ms spot-amend settle
+  sleep; coalesced cached `/state` cursor checks and uncached perp/delivery state reads by
+  `(user, asset)` with read-your-writes barriers.
+- **Spot path:** dispatcher retry throttle keyed by outbox generation (repeat amends dispatch
+  immediately); router applies independent ledger cells concurrently, skips redundant trailing
+  cursor writes, keeps a persistent `StreamEvents` connection in the quickstart lab, and retries
+  unbound pages from 250 µs instead of 25 ms.
+- **All ledgers:** adaptive 250 µs→250 ms `UnknownSequence` bind-race backoff; perp/delivery/
+  options dispatchers no longer sleep a second `idle` interval after `AwaitPending`; options
+  dispatcher writes independent contract targets concurrently, commits binds in one ledger
+  batch, and reloads targets only between ticks.
+- **Replay/batches:** router posting replays are idempotent; spot/perp/delivery/options batches
+  use the existing ledger `SubmitBatch` and engine `Batch` paths.
+
+### Reproduce
+
+From the liquidity-rs workspace (adjust the `trade_sim` PID/command as needed):
+
+```shell
+kill -STOP $(pgrep -f 'target/debug/trade_sim')
+python3 scripts/bench_mm_latency.py \
+  --base-url http://127.0.0.1:8080 \
+  --read-samples 80 --write-samples 20 \
+  --batch-samples 10 --batch-size 10 \
+  --out /tmp/mm-api-latency-raw.json
+kill -CONT $(pgrep -f 'target/debug/trade_sim')
+```
+
+### Order-API limits
+
+- The bound path is still multi-hop (ledger reserve → dispatcher engine write → router event
+  ingest → BFF wait); expect ~8–11 ms p50 for effective binds on this local lab, not sub-ms.
+- HPA replica count and host scheduling dominate tails; use at least two BFF replicas for
+  latency-sensitive traffic and validate on deployment hardware.
+- Reads above are warm; cold connections, rare host stalls, and snapshot/restart catch-up can
+  produce millisecond-to-hundred-millisecond one-off tails.
+
+
+> **Historical benchmark log:** the remaining sections are dated engineering snapshots for the
+> engine, ledger, storage, market-data and client paths. Use the live order-API tables above for
+> current venue API numbers; each historical section states its own date, setup and toolchain.
+
+## Engine benchmark commands
 
 ```shell
 cargo bench --bench matchengine   # order-book microbenchmarks
@@ -54,12 +206,11 @@ its scope.
 
 | Benchmark | Includes | Excludes | Load model | Timer / sampling | Variance |
 |---|---|---|---|---|---|
+| Live order-API (`scripts/bench_mm_latency.py`, liquidity-rs workspace) | HTTP API through ingress: state/book/assets/events/options reads, 16-worker state/event polls, sequential place/amend/cancel bind cycles and 10-order batches | Engine-internal Raft/WAL details (see BFF hop rows); WAN latency; cold starts | Closed-loop reads and writes; 16-worker concurrency bursts; `trade_sim` paused | `perf_counter_ns` per HTTP request, poll-only bind time, p50/p95/p99 plus BFF hop interval diffs | Single local venue run; HPA replicas/host scheduling vary tails; compare p50/p90 and rerun warm |
 | `matchengine` | Order-book operations: sweep, rest, partial fill, IOC cancel, iceberg refill, amend, cancel; optional depth journal | HTTP, Raft, WAL, snapshots, market-data encoding/sink | Closed-loop, in-process | `Instant`, best-of-5 per round | Best-of-5 only; not a tail study |
 | `book_replay` | `OrderBook` only: 100-level and single-level sweeps, deep cancels, BBO advancement and static BBO queries; clone/eviction outside the timed window | HTTP, Raft, WAL/snapshots, market-data feed, event construction, fees | Closed-loop, in-process; one pristine book per round | `Instant` per round; best-of-5 repeats, warm p50/p99, interleaved cold p50/p99 after a 64 MiB eviction sweep | 5-14% run-to-run; cold adds ~8-22%; 1k/20k cases differ in tree depth, not just order count |
 | `book_replay --matrix` | Four calibrated standing-book shapes (static 20.9k orders/60 levels to flash-crash 240/210) with a 50k-op steady-state mix: 45% add, 43% cancel, 10% amend, 2% taker | HTTP, Raft, WAL/snapshots, market-data feed, event construction, fees, occupancy sampling in the timed pass | Closed-loop, in-process; 10 whole-replay trials per shape; initial book and fixture cloned outside the timer | `Instant` per whole replay; median, population stddev and CV; occupancy sampled every 64 ops in a separate untimed pass | Static CV 2-7% across runs; the other shapes are below 3%; not the external 2M-message flow |
 | `replay_mix` | Deterministic 100,000-operation `OrderBook` stream: limit adds, icebergs, parked stops, cancels, amendments and market takers, with maker/taker fees on every order; whole-replay and per-operation timings | HTTP, Raft, WAL/snapshots, market-data feed, event construction, symbol/tick validation | Closed-loop, in-process; fixture generated at startup, book rebuilt per round | `Instant` per operation for the per-kind table; 20 whole-replay warm rounds plus 20 interleaved cold rounds after a 64 MiB eviction sweep | Four runs; whole-replay warm p50 within 5%, per-operation p50 within ~30%; p99 and max are host-noise sensitive |
-| Per-level bucket prototype (removed after the experiment) | Bench-only per-level buckets plus the current `OrderBook`: match sweeps, deep cancels, sparse/dense amends, depth, BBO queries and BBO advancement; plain limit orders only; clone/eviction outside the timed window | Stops, icebergs, GTD expiry, validation, events, depth journal, market-data feed, fees beyond `MatchResult` construction | Closed-loop, in-process; paired current/prototype books | `Instant` per round; best-of-5 repeats, warm p50/p99, interleaved cold p50/p99 after a 64 MiB eviction sweep | 5-10% run-to-run, BBO-query ratio 4.9-5.6x; sparse one-order-per-level cases are the prototype's worst case |
-| Sorted-vector prototype (removed after the experiment) | Bench-only sorted-vector price ladder plus the current `OrderBook`: match sweeps, deep cancels, same-price/price-move amends, depth, BBO queries and BBO advancement; plain limit orders only; clone/eviction outside the timed window | Stops, icebergs, GTD expiry, validation, events, depth journal, market-data feed, fees beyond `MatchResult` construction; no production adoption | Closed-loop, in-process; paired current/sorted books | `Instant` per round; best-of-5 repeats, warm p50/p99, interleaved cold p50/p99 after a 64 MiB eviction sweep | Four runs: match/cancel/amend-volume wins stable in direction but 2.24-2.46x on cancel/amend; price-move amend and BBO advance regress consistently; BBO-query win reflects the prototype's cached BBO |
 | `apply_path` | `StateMachineStore::apply` only: blank, rest, cancel, fill and 128-request batch workloads; a counting global allocator reports heap calls and requested bytes | HTTP, Raft, WAL, snapshots, market-data tap, event-log reads, response serialization | Closed-loop, direct apply; 50k entries or 1k batches per workload | Counting allocator; per-entry averages | Requested bytes include realloc churn and are not a live-memory high-water mark |
 | `e2e` `/write` | HTTP decode/validation, Raft proposal/commit, WAL append + `sync_data`, apply, response serialization; `--market-data` adds tap/processor/wire-encode sink; `--bff` drives a separate BFF process; `/latency/status` reports fixed-bucket per-hop histograms | Cross-node replication for single-node runs, external client network beyond loopback, real network market-data sinks | Sequential and concurrent bursts are closed-loop; `--duration --clients` is closed-loop; `--rate` is fixed-rate open-loop with an absolute schedule; `--burst` adds a timed microburst; `--ordering` measures public sink vs private response completion | `Instant` per request; P50/P90/P99/P99.9/max overall, by completion-second bucket and worst second; open-loop also reports dispatch lag and service latency; per-hop bucket snapshot diffs (upper bounds) | Medians/percentiles; runtime A/B uses four alternating runs, the 2026-11-06 rerun uses three; #67a runs are single local samples and open-loop tails include generator scheduling |
 | `e2e` `/write_batch` | Same as `/write`, with 1–128 requests per Raft entry and one WAL fsync per entry | Same as `/write` | 200 sequential batches per size; 100 concurrent 32-order batches | `Instant` per batch | Medians of three runs per size; batch latency includes payload/apply growth |
@@ -115,7 +266,7 @@ bounds (conservative; at 1 ms the bucket width is about 6%). Recorded hops:
 | `bff_total` | Order BFF `DemoApp::place`/`place_batch` through backend submission | Excludes HTTP extractor/serialization |
 | `bff_engine_write` | BFF client-side gRPC `Write` attempt | Includes BFF gRPC channel/tonic overhead plus engine `grpc_total`; absent in ledger-only mode (the dispatcher writes) |
 | `bff_ledger` | BFF spot-ledger submit RPC (`Submit`/`SubmitBatch`: reserve, bind, amend, cancel, reject) | One observation per ledger command RPC; a ledger placement records reserve and bind separately |
-| `bff_outbox_wait` | BFF ledger-only wait for the dispatcher/outbox to resolve a mutation | Includes ledger polls and sleeps; depends on dispatcher cadence (`--poll-ms`) |
+| `bff_outbox_wait` | BFF ledger-only wait for the dispatcher/outbox to resolve a mutation | Includes adaptive ledger polls (250 µs→10 ms) and dispatcher wake-ups; independent of the former fixed 10 ms/20 ms wait cadence |
 
 Engine `GET /metrics` adds a `latency` object with per-hop count, sum, mean, max and
 P50/P90/P99/P99.9 (bucket upper bounds). Engine `GET /latency/status` returns cumulative bucket
@@ -359,9 +510,11 @@ completed (no rejects/failures).
 | engine `sm_apply` | 1.66 µs | 5.12 µs | 12.3 µs | 18.4 µs | 36.9 µs |
 
 `bff_engine_write` has no observations here because the dispatcher, not the BFF, calls the
-engine in ledger-only mode; the engine hops appear from the dispatcher's writes. The outbox wait
-is dominated by dispatcher poll cadence (25 ms interval) and batch processing, not engine apply
-or WAL append. One-second buckets: second 0 (480 accepted) P50/P99/P99.9/max 15.94/39.79/40.45/
+engine in ledger-only mode; the engine hops appear from the dispatcher's writes. In this
+historical fixture the outbox wait was dominated by the then 25 ms dispatcher poll cadence and
+batch processing, not engine apply or WAL append. The current path uses `AwaitPending`
+dispatcher wake-ups and adaptive BFF `GetOrder` polling; see the live order-API results at the
+top of this document (`bff_outbox_wait` p50 6.8 ms). One-second buckets: second 0 (480 accepted) P50/P99/P99.9/max 15.94/39.79/40.45/
 40.45 ms; seconds 1–3 ~15.8–15.9 ms P50, P99 27.9–39.6 ms; burst second 4 (530 accepted) P50/P99/
 P99.9/max 15.88/39.51/39.72/39.74 ms; through second 7 P50 15.7–15.9 ms, P99 ~28–29 ms. Worst
 second by P99 was second 0 (P99 39.79 ms).
@@ -501,7 +654,6 @@ round trip plus follower fsyncs to reduce these numbers.
 | Async WAL | storage 6.6x, but e2e 18.3k vs 17.3k writes/s (noise) | keep off; not a request-path win |
 | Fsync every 10 ms | 7,374 writes/s and 2.2-3.0 ms p99 | reject: dominated by both alternatives |
 | Fsync every 100 ms | 9,495 writes/s vs 9,648 disabled; still lossy and no four-voter guard | not selected; use only with four voters and an accepted 100 ms loss window |
-| Per-level bucket book | 2.00x sweep/3.27x cancel, but 0.88x sparse amend and 0.94x depth; BBO advance 1.04x | keep the current book; prototype only, no sparse fast path |
 | Arena allocator (`bumpalo`) | 79-88% worse single-operation latency in the external review | keep inline buffers; do not adopt |
 | Full-book `/read orderbook_orders` under load | p99 134 ms, 1.49 GiB peak RSS | legacy/diagnostic only; use the 200-row paged/side reads for console polling |
 | Bounded console read (`p0_bench read-page`, 100k orders) | 308,766 bytes/poll, p50 11.95 ms / p99 16.38 ms for six reads | fixed 200-row pages; per-user pages cached by the BFF |
@@ -538,9 +690,7 @@ per-order estimates and should not be compared directly across processes.
 | `p0_bench snapshot` | 171 MiB | 100k-order book plus snapshot capture/encode/write buffers |
 
 The `p0_bench read` peak is a warning about large `/read` responses, not a per-order book cost.
-The removed per-level bucket prototype ran the current book and the prototype in one process, so its
-RSS was not a per-design A/B; measure each design in a dedicated process before using memory as an
-adoption criterion. For per-order sizing, use the workload's own measured RSS delta or a dedicated
+Measure alternative layouts in dedicated processes before using memory as an adoption criterion. For per-order sizing, use the workload's own measured RSS delta or a dedicated
 allocation profile; do not infer it from these whole-process peaks.
 
 The bounded read path (#43b) caps a page at `MAX_ORDER_READ_PAGE = 200` and exposes
@@ -836,88 +986,6 @@ The per-operation max is host-noise sensitive (a single 0.8-2.3 ms outlier moved
 operation kinds across runs); p99 is the useful tail. Market takers have the widest p99/p50 ratio
 (~4.8x) because each taker may sweep several price levels and elect stop children, while parked
 stops and amendments are single tree insertions and stay sub-microsecond at p99.
-
-## Per-level bucket prototype (2026-11-04, rerun 2026-11-10)
-
-The bench-only prototype was removed after the experiment; the measurements and adoption decision
-are retained here. It compared a per-level bucket layout with `OrderBook` on the same workloads. The
-prototype keeps one `Vec<Option<Order>>` per price level, a `head` cursor for the consumed prefix, a
-sequence-keyed location index for cancel/amend and cached best bid/ask prices.
-The index uses an identity hasher for the monotonic `u64` sequence keys; the standard SipHash
-variant was also tried and made the sparse cases below slower.
-
-This is a **prototype, not production code**. It covers plain limit orders only and skips stops,
-icebergs, GTD expiry, validation, events, the depth journal and the market-data tap, so the numbers
-isolate the book data structure. Before timing, the benchmark runs a deterministic mixed workload
-that compares BBO, depth, fills, cancels and amendments against `OrderBook`; it prints
-`prototype verification: OK`.
-
-| Case | Current warm p50 | Prototype warm p50 | Speedup (p50) | Speedup (best-of-5) |
-|---|---:|---:|---:|---:|
-| Match 1k asks / 100 levels | 108.6 µs | 54.3 µs | 2.00x | 2.01x |
-| Match 20k asks / 1 level | 3.332 ms | 1.849 ms | 1.80x | 1.91x |
-| Cancel 5k at depth / 50 levels | 324.8 µs | 99.5 µs | 3.27x | 3.17x |
-| Amend volume 5k (same price) | 264.8 µs | 116.2 µs | 2.28x | 2.33x |
-| Amend price 1k sparse (1 order/level) | 97.0 µs | 110.4 µs | 0.88x | 0.88x |
-| Amend price 5k dense (50 orders/level) | 785.8 µs | 286.4 µs | 2.74x | 2.70x |
-| Depth 10 levels, 100k queries | 6.631 ms | 7.075 ms | 0.94x | 0.94x |
-| BBO query 1k levels, 1M calls | 2.971 ms | 0.488 ms | 6.09x | 5.62x |
-| BBO advance 1k levels x 2 sides | 129.6 µs | 125.0 µs | 1.04x | 1.04x |
-
-This is the 2026-11-10 rerun at current `HEAD`; the 2026-11-04 table had smaller wins (1.84x match,
-3.31x cancel, 1.75x/2.59x amend, 4.90x BBO query) and a BBO-advance loss, so the direction is
-stable but the host spread is material. The prototype wins where a level is populated: a sweep
-consumes a contiguous vector and advances `head` instead of removing every order from the tree,
-deep cancels amortize the level lookup, a same-price reduction is an in-place update, and a dense
-re-queue leaves the old level alive. The losses are the sparse case: with one order per level, the
-sequence lookup, level indirection and level creation/removal cost more than a single `BTreeMap`
-remove/insert, and depth has to walk and sum level vectors.
-
-The cold pass does not change the ranking: cancel is 382.6 µs cold for the current book vs
-103.1 µs for the prototype, sparse amend is 120.8 µs vs 201.0 µs, and BBO query is 3.000 ms vs
-0.486 ms. BBO advancement is a small warm/cold win on this run (151.0 µs vs 132.0 µs cold), so the
-cached best index pays off at both temperatures.
-
-Full adoption is still **not** justified: the prototype is plain-limit only and excludes stops,
-icebergs, GTD, pegged orders, the depth journal and event construction, while the sparse amend
-path remains 12% slower and depth 6% slower. The next experiment would have to be a sparse-level
-fast path (or a hybrid that keeps tree keys for one-order levels) plus a 3-node/real-sink run;
-neither exists, so the production `BTreeMap` stays. The sorted-vector A/B above reinforces that
-every price-ladder layout trades wins for structural losses; do not switch on the external
-leaderboard alone.
-
-## Sorted-vector price ladder A/B (2026-11-10)
-
-A second **book-only prototype** experiment (also removed after measurement; results retained here)
-kept price levels in a sorted `Vec<(price, Level)>`, used binary search for lookup and `Vec::insert` /
-`Vec::remove` for level creation/removal, and cached the BBO. The per-level order vector, sequence
-index and verification workload match the per-level bucket prototype, so this isolates the price
-ladder. It covers plain limit orders only and is not production code.
-
-| Case | Current warm p50 | Sorted-vector warm p50 | Speedup (p50) |
-|---|---:|---:|---:|
-| Match 1k asks / 100 levels | 105-109 µs | 52-56 µs | 1.93-2.07x |
-| Match 20k asks / 1 level | 3.11-3.33 ms | 1.77-1.85 ms | 1.73-1.84x |
-| Cancel 5k at depth / 50 levels | 316-339 µs | 137-151 µs | 2.24-2.36x |
-| Amend volume 5k (same price) | 218-265 µs | 105-116 µs | 2.07-2.46x |
-| Amend price 1k sparse (1 order/level) | 90.4-97.0 µs | 642-645 µs | **0.14-0.15x** |
-| Depth 10 levels, 100k queries | 6.55-6.75 ms | 5.42-5.60 ms | 1.20-1.23x |
-| BBO query 1k levels, 1M calls | 2.43-2.97 ms | 0.234-0.247 ms | 10.1-12.0x |
-| BBO advance 1k levels x 2 sides | 129.4-129.8 µs | 373-375 µs | **0.34-0.35x** |
-
-The wins are real for this workload: grouping orders by level cuts the number of tree entries, a
-sweep/cancel walks a contiguous level vector, and a same-price amendment updates in place. The
-losses are structural: a price move removes and re-inserts a level in the sorted `Vec` (O(n)
-shifts), and BBO advancement removes the first/last level on every cancellation, so a wide ladder
-pays O(n) per advance. The BBO-query win is not a pure price-ladder result; the prototype caches
-best bid/ask while the current `OrderBook::spread` reads the tree edge. Across four runs the
-cancel ratio moved 2.24-2.36x and same-price amend 2.07-2.46x, so treat the ratios as directional.
-
-Conclusion: **do not adopt a pure sorted vector.** It is a useful small-book/level-grouping
-signal, not a universal replacement. A tree/heap hybrid that keeps sorted levels with O(log n)
-level removal is the only follow-up worth measuring, and only if a sparse-level fast path is
-needed; the external survey's treap/heap leaderboard numbers are not sufficient evidence on
-their own. The cold pass preserves the ranking.
 
 ## Apply-path allocation benchmark (2026-11-10)
 
@@ -1664,8 +1732,7 @@ snapshot, lock-scope and sink/read offloads below.
 
 ### Pinned-core pass (2026-11-04)
 
-The external optimization notes (below) reduce scheduler noise by pinning the benchmark to one
-core. The e2e bench now accepts `--pin <cpu>`: on Linux it calls `sched_setaffinity` before the
+The pinned-core pass reduces scheduler noise by pinning the benchmark to one core. The e2e bench now accepts `--pin <cpu>`: on Linux it calls `sched_setaffinity` before the
 runtimes start, so threads created afterwards inherit the mask (equivalent to
 `taskset -c <cpu> cargo bench --bench e2e`). On macOS and the BSDs it fails loudly, because those
 hosts expose no process core-pinning API.
@@ -2232,391 +2299,7 @@ stayed within the existing run-to-run spread (1.26M-3.30M entries/s over two loc
 2.15M baseline). The cap is a latency/memory bound for unusually large merged appends, not a
 change to the common path.
 
-## Thread and task audit: optimization opportunities
-
-This audit looks at where work runs, not just how much work there is. The goal is
-to keep the Raft core and the state-machine apply task responsive; matching
-itself is already cheap.
-
-### Runtime topology
-
-- `src/main.rs` uses `#[tokio::main(flavor = "multi_thread")]`, so the node's
-  background tasks run on a **multi-threaded Tokio runtime**.
-- `build_match_engine_node` uses `Raft::new` on the main runtime by default.
-  When `RAFT_CORE_WORKERS` is positive it calls `Raft::build`, then starts
-  OpenRaft with `Raft::run` on a **dedicated multi-threaded runtime**
-  (`RaftThread`, thread name `raft-worker`, that many workers). RaftCore and the
-  state-machine worker live there. The tonic gRPC server, the snapshot timer,
-  the market-data watcher and processor, and the HTTP server future stay on the
-  main runtime.
-- Actix HTTP handlers run on the HTTP worker threads (one current-thread runtime
-  per worker), not on the main runtime. They reach the state machine through the
-  async mutex and Raft through its command channel.
-- WAL append/read/recovery, startup WAL/snapshot open and snapshot file writes
-  use `spawn_blocking`, so their disk I/O does not stall the main runtime.
-  Raft's WAL work uses the dedicated runtime's blocking pool; HTTP/feed work
-  uses the main runtime's pool.
-- The integration tests and benchmarks already call `build_match_engine_node`
-  from a multi-threaded Tokio runtime (openraft's test runtime uses 8 worker
-  threads), and `actix-server` detects an existing Tokio runtime and starts its
-  HTTP workers from it. The production binary now matches that topology.
-
-### Tokio tasks vs OS threads
-
-- A `tokio::spawn` task is a **green thread** scheduled by the runtime. It is not
-  a dedicated OS thread, and creating more tasks does not create more CPU
-  parallelism by itself.
-- On a current-thread runtime, all tasks are cooperatively scheduled on one
-  worker. Spawning a task only helps if it yields; a CPU loop or a blocking file
-  write still blocks every other task on that runtime. The previous
-  `#[actix_web::main]` setup had this shape.
-- On a multi-threaded Tokio runtime, spawned tasks are distributed across worker
-  threads and can run in parallel. This is the right way to offload independent
-  services. Set `RAFT_CORE_WORKERS` >0 to give OpenRaft its own runtime so
-  RaftCore and the state-machine worker are not scheduled behind HTTP, gRPC or
-  feed tasks; the rest of the node stays on the main runtime. Unset or `0`
-  keeps Raft on the shared runtime.
-- Use `spawn_blocking` only for work that cannot yield: blocking file I/O,
-  synchronous `std::fs`, and CPU-heavy encode/decode. It is Tokio's blocking
-  pool, not a manually managed OS thread; the runtime bounds and reuses those
-  threads.
-- Prefer async I/O (`tokio::fs`, `tokio::io::BufWriter`) inside a spawned task
-  for sinks, so the task yields instead of holding a worker.
-
-### Work on the state-machine path
-
-| Work | Current location | Cost | Can be offloaded? |
-|---|---|---|---|
-| Price-time matching | `apply_one`, on the dedicated Raft runtime, under the lock | CPU, short | No; keep it on apply |
-| Event construction and event-window append | `apply_one`, on the dedicated Raft runtime, under the lock | CPU, bounded | No; part of apply |
-| Match-result sink (`--match-event-log`) | `publish_pending`, after the lock; blocking sinks run on `spawn_blocking` | JSON + file write + flush | Offloaded; a dedicated writer task is still optional |
-| Market-data frame construction | `take_market_frame`, under the lock | event clone + journal drain | Sent after the lock; gate checked first |
-| Duplicate `client_order_id` response | `submission_events`, under the lock | binary search + range copy | Implemented |
-| Snapshot capture (`to_content`) | snapshot task, under the lock | full book/event copy | Hard (COW) |
-| Snapshot encode | `build_snapshot` / `persist_snapshot`, `spawn_blocking` | CPU, tens of MB | Implemented |
-| Snapshot decode | `install_snapshot`, `spawn_blocking` | CPU, tens of MB | Implemented |
-| Snapshot bytes copy | `build_snapshot` / `get_current_snapshot`, under the lock | full-body memcpy | Yes (`Arc<[u8]>`) |
-| Read JSON (`/read orderbook_orders`) | `read_state_owned`, lock; `into_json` after | clone + JSON of the whole book | Implemented |
-| Market-data processing (`--market-data-log`) | `MarketDataProcessor` task, runtime | shadow book + wire encode + JSONL flush | JSONL uses a Tokio writer task (`tokio::fs`); Aeron uses a `spawn_blocking` publisher task because its handles are `!Send` |
-| gRPC decode/encode and snapshot assembly | tonic tasks, runtime | message-size dependent | Yes, on the multi-thread runtime |
-| WAL append/read | `LogStore`, `spawn_blocking` | disk I/O | Already offloaded |
-
-### Tokio blocking audit (2026-11-07)
-
-Migrated off async workers:
-
-- `FileLogSink` opts into `MatchResultSink::is_blocking()`, so `publish_match_events` runs it on
-  `spawn_blocking` instead of a Tokio worker.
-- `JsonlSink` serializes each message and `try_send`s it to a Tokio writer task using
-  `tokio::fs::File` + `tokio::io::BufWriter`; the processor no longer blocks on file I/O.
-- `events_bridge` uses `tokio::fs` for the JSONL writer and cursor checkpoint, including
-  `sync_data().await`.
-- The debug snapshot-install marker uses `tokio::fs::write`.
-
-Kept intentionally:
-
-- `RaftThread` (dedicated Raft runtime) owns affinity-sensitive work; the `wal-fsync` Tokio task
-  routes its blocking `sync_data` through `spawn_blocking`; the Aeron publisher runs in a
-  `spawn_blocking` task because rusteron's handles are `!Send` and its API is blocking.
-- `LogStore` uses `std::sync::RwLock` for the disk, index and runtime state, but only inside
-  `spawn_blocking` closures and the fsync task's blocking sync. Tokio locks cannot be held in that
-  blocking code.
-- The remaining `std::sync::Mutex` guards are short and never cross an `.await`: client leader
-  target, console action history, gRPC stream decode error, market-data pending snapshot and
-  `MemorySink`. `FileLogSink`'s writer mutex is held during its blocking writes, but those run on
-  the blocking pool, not on a Tokio worker. Async mutexes would add overhead without removing a
-  stall.
-- `std::sync::Arc` stays for shared ownership; Tokio has no `Arc` equivalent. The one-time
-  follower-to-leader HTTP client uses `tokio::sync::OnceCell`, and the remaining
-  `std::sync::OnceLock` values are synchronous one-time configuration.
-- The state machine uses `futures::lock::Mutex`, which is already async; the WAL append order
-  uses `tokio::sync::Mutex`.
-
-### Dedicated Raft runtime (2026-11-06)
-
-OpenRaft's state-machine worker is a `tokio::spawn` task. On the shared node runtime, `apply`
-migrated across worker threads during one e2e run (observed ThreadIds 4, 9, 10 and 11), so it
-competed with HTTP, gRPC and feed tasks for a worker. When `RAFT_CORE_WORKERS` is positive,
-`build_match_engine_node` builds Raft with `Raft::build` and calls `Raft::run` on a dedicated
-multi-threaded runtime (`RaftThread`, thread name `raft-worker`) with that many workers. RaftCore
-and the state-machine worker stay on this runtime; the gRPC server, HTTP server, snapshot timer
-and feed remain on the main runtime. Unset or `0` keeps the shared-runtime behavior.
-
-Single-node e2e A/B (two alternating pairs, `cargo bench --bench e2e`; each cell is one pair):
-
-| Workload | Shared node runtime | Dedicated Raft runtime (2 workers) |
-|---|---:|---:|
-| Sequential `/write` | 269 / 247 writes/s | 251 / 262 writes/s |
-| Sequential p50 | 3.937 / 3.967 ms | 3.979 / 3.928 ms |
-| Sequential p99 | 4.251 / 7.202 ms | 7.979 / 5.140 ms |
-| Concurrent 1,000 `/write` | 17,817 / 19,218 writes/s | 17,001 / 14,834 writes/s |
-| Concurrent 100×32 batch | 148,757 / 154,644 orders/s | 145,499 / 131,136 orders/s |
-
-A clean dedicated-runtime run measured 266 writes/s, p50 3.945 ms / p99 4.617 ms, 18,028
-concurrent writes/s and 138,183 concurrent-batch orders/s. The host was noisy (the shared
-runtime's p99 also ranged 4.25-7.20 ms), so the throughput ranges overlap; the dedicated runtime
-shows **no consistent throughput win** in this fsync-bound single-node test. Its benefit is
-isolation: RaftCore and apply no longer share workers with HTTP, gRPC and the feed. An earlier
-prototype run saw 19.3-20.2k concurrent writes/s, but the final implementation did not reproduce
-that consistently.
-
-The dedicated runtime does **not** pin apply to one thread: with 2 workers, apply still moved
-between `raft-worker` threads. A single-worker variant keeps apply on one thread but has never
-shown a consistent win. The 2026-11-10 rerun used two fresh four-node rounds per config:
-
-| Run | 256 pre-connected clients | 1,024 burst clients (no preconnect) |
-|---|---:|---:|
-| Shared node runtime | 75,416 writes/s, p50 3.20 ms, p99 5.19 ms | 40,449 writes/s, p50 16.86 ms, p99 18.68 ms |
-| `RAFT_CORE_WORKERS=1` | 76,990 writes/s, p50 3.13 ms, p99 5.18 ms | 41,221 writes/s, p50 16.34 ms, p99 19.16 ms |
-
-The 256-client row is a two-round median and the 1,024 row is a three-round median. Both are within
-run noise (2% throughput; p99 within ~3%), and the earlier sustained sweeps found the same
-direction. Strict single-thread affinity therefore does not justify the extra runtime or an apply
-actor: keep `RAFT_CORE_WORKERS` unset (shared) by default, and use a dedicated runtime only for
-isolation or when a deployment measures a benefit. A batched apply actor remains an option only
-with a new measurement showing a tail win.
-
-### Prioritized opportunities
-
-The 2026-11-08 sweeps and prototype identified concurrency/admission control and async-WAL
-productionization as the next levers; admission control is now implemented (2026-11-09), and
-async-WAL productionization remains. See
-[Write concurrency and batching sweep](#write-concurrency-and-batching-sweep-2026-11-08),
-[Read-path benchmark](#read-path-benchmark-readindex-vs-lease-2026-11-08),
-[Async WAL prototype](#async-wal-prototype-2026-11-08) and
-[OpenRaft minimal benchmark comparison](#openraft-minimal-benchmark-comparison-2026-11-08).
-
-1. **Run the node on a multi-threaded Tokio runtime, with OpenRaft isolated (P0, implemented).**
-   `src/main.rs` now uses `#[tokio::main(flavor = "multi_thread")]` instead of
-   `#[actix_web::main]`. `actix-server` detects the Tokio runtime and starts its
-   HTTP workers from it; the integration tests already exercised this path.
-   The main runtime runs gRPC, the snapshot timer, the feed and HTTP. When
-   `RAFT_CORE_WORKERS` is positive, OpenRaft's RaftCore and state-machine worker
-   run on a dedicated runtime with that many workers (2 is the tested worker count);
-   unset or `0` keeps the shared runtime. The 2026-11-06 A/B shows sequential
-   latency unchanged and concurrent writes within the host's noise
-   (17.0/14.8k/s dedicated vs 17.8/19.2k/s shared in the final pairs; an earlier
-   prototype saw 19.3-20.2k/s). The benefit is isolation, not a measured
-   throughput win. Items 2-9 are implemented; items 10-11 remain open.
-
-2. **Move snapshot encode/decode to the blocking pool (P0, implemented).**
-   `build_snapshot`, `persist_snapshot` and `install_snapshot` now encode/decode
-   inside the same `spawn_blocking` closure that writes the file. The
-   state-machine lock is still released before encoding, and a bad snapshot is
-   decoded before the durable copy is touched. `spawn_blocking` is Tokio's
-   blocking pool, not a new OS thread per call.
-
-3. **Serialize reads outside the state-machine lock (P0, implemented).**
-   `read_state_owned` clones orders/stops (and builds small scalar views) under
-   the lock; `ReadState::into_json` serializes after the guard is dropped in
-   `/read`, `/linearizable_read` and `/follower_read`. Large order-list JSON no
-   longer holds the state machine while it runs.
-
-4. **Publish match results after releasing the lock (P0, implemented).**
-   `apply_one` collects `PendingPublish` (events plus an optional market frame);
-   `apply` releases the lock and calls `publish_pending`, which invokes the sink
-   and `try_send`s the tap frame. `FileLogSink` is marked `is_blocking()`, so
-   `publish_match_events` runs it on `spawn_blocking`; the apply task still
-   awaits completion, so a slow sink delays the next entry but no longer blocks
-   a Tokio worker. A dedicated writer task remains optional.
-
-5. **Lock per entry, not per Apply command (P0, implemented).**
-   `apply` now acquires `inner` inside the loop, updates `last_applied_log` with
-   that entry, releases it before publishing, and waits for the next entry
-   without holding the lock. Reads and snapshot capture can interleave between
-   entries, and the log reader is never called under the lock.
-
-6. **Index duplicate retry events (P0, implemented).**
-   `submission_events` uses `VecDeque::partition_point` on the ordered
-   `(log_index, ordinal)` ids and copies only the submission's ordinal range.
-   An evicted range still returns the original sequence with
-   `events_truncated: true`; covered by a unit test.
-
-7. **Check the market-data gate before building a frame (P1, implemented).**
-   `take_market_frame` drains the depth journal, then checks
-   `MarketDataTap::is_enabled()` before cloning the entry's events. Followers and
-   deposed leaders no longer pay for a frame that the tap would drop. Longer
-   term, share the entry's events as `Arc<[MatchEvent]>` between the response,
-   event window and tap.
-
-8. **Make the market-data task yield (P1, implemented 2026-11-07).**
-   `JsonlSink` now serializes each message and `try_send`s it to a Tokio writer
-   task that uses `tokio::fs::File` + `tokio::io::BufWriter` and flushes
-   asynchronously. The processor task no longer performs blocking file I/O;
-   Aeron runs in a `spawn_blocking` task because its handles are `!Send` and
-   the API is blocking.
-
-9. **Keep gRPC on the shared Tokio runtime (P1, satisfied by item 1).**
-   The tonic server is already a set of green threads on the multi-thread
-   runtime; no separate runtime was added. Snapshot decode/validation moved to
-   `spawn_blocking` in item 2, so large append and snapshot messages compete for
-   workers rather than blocking RaftCore.
-
-10. **Share snapshot bytes (P2, medium effort).**
-    `build_snapshot` clones the encoded body into `current_snapshot` and returns
-    the original; `get_current_snapshot` clones the whole body under the lock.
-    Store `Arc<[u8]>` (or `bytes::Bytes`) in `StoredSnapshot` and return a cheap
-    cursor clone. This removes full-body copies proportional to snapshot size.
-
-11. **Avoid the snapshot deep copy (P2, high effort).**
-    `to_content` clones every order, stop, event and submission record under the
-    lock. A COW/immutable view or an incremental/dirty-page snapshot would cut
-    the lock hold time proportional to book and event-window size. Until then,
-    keep the capture short and do encode/write off-runtime.
-
-### What not to do
-
-- Do not spawn a dedicated OS thread per service. Use `tokio::spawn` on the
-  multi-threaded runtime and reserve `spawn_blocking` for blocking or CPU-heavy
-  calls.
-- Do not move matching to another task. It is short, deterministic and needs the
-  state-machine lock; a channel hop would add latency and complicate ordering.
-- Do not replace the market-data `try_send` with an unbounded queue. Dropping
-  frames and emitting `GAP` is the designed overload contract; unbounded memory
-  is worse.
-- Do not add a second fsync or a synchronous sink to the apply path. The WAL's
-  one-append/one-fsync batch is the reason the batch-write path scales.
-- Do not swap in an arena allocator (`bumpalo` or similar) expecting a win. The external
-  optimization notes measured it 79-88% worse for single-operation latency and removed it again; see
-  the external review section above.
-- Do not compare this engine's replicated, fsync-bound write throughput against a single-node book
-  microbenchmark from another project. Compare book-to-book or e2e-to-e2e.
-
-### Validation plan
-
-- The P0 changes (items 2-6) are covered by the existing unit/integration suite
-  plus `duplicate_response_reports_evicted_events`. The dedicated A/B above uses
-  `cargo bench --bench p0_bench -- duplicate|read|read-page|snapshot`.
-- The binary now uses the multi-threaded runtime; compare
-  `cargo bench --bench e2e` p50/p99 and `cargo bench --bench feed_load` with the
-  previous single-thread baseline when a direct before/after is needed. Actix
-  shutdown and `ServerHandle::stop` are covered by the integration tests.
-- Add a snapshot benchmark: 100k resting orders and a full 262k-event window;
-  measure `persist_snapshot`, `install_snapshot` and write p99 while a snapshot
-  builds.
-- Add a `/read orderbook_orders` benchmark with 100k orders and measure the
-  apply-task stall (or lock wait) before and after serializing outside the lock.
-- Re-run `cargo bench --bench e2e`, `cargo bench --bench feed_load` and
-  `cargo bench --bench storage`; compare p50/p99, not just throughput.
-- During snapshot install, watch Raft metrics for heartbeat/leader changes; a
-  healthy result is no election and no write-timeout spike.
-
-## External optimization notes: what transfers here (2026-11-04)
-
-Re-read AsthaMishra/matching-engine's `matching-core/optimization_notes.md` (last updated
-26-05-2026) against this engine. It documents nine book-layout and runtime optimizations with
-before/after numbers, measured on a single-node, cent-tick, `$0.01-$999.99` book of 100,000 price
-slots. This engine is Raft-replicated, one symbol per process, 18-decimal `Fixed`, and its
-end-to-end write path is fsync-dominated (~4 ms), while book-only work runs at ~10M fills/s
-(`book_replay` above). Most of their wins target a bottleneck this engine does not currently have.
-The value in the document is selective: one layout idea is already prototyped here, several are
-already covered by design, two are traps, and the measurement discipline transfers wholesale.
-
-| Their optimization | Their measurement | Our status | Verdict |
-|---|---|---|---|
-| Flat array + bitmap instead of `BTreeMap` | 7.8x-318x at depth 100-1000 | Prototyped as per-level buckets (bench removed; results above): 2.00x sweep, 3.27x deep cancel, 2.28x/2.74x amend, 6.09x BBO query, 1.04x BBO advance; 0.88x sparse amend and 0.94x depth | Do not adopt wholesale: the sparse case still loses, the prototype is plain-limit only, and no 3-node/real-sink run exists |
-| Cached best-bid/ask index | `bbo` 354 ns -> 0.88 ns | BBO already reads the tree edges: ~3.0 ms per 1M queries; the prototype's cached BBO is 6.1x against that and 1.04x on advance | Skip the production change; the prototype keeps the cache only |
-| `Vec` order index keyed by per-book sequential ids | 1.7-1.8x after removing SipHash | No secondary index exists here: a resting order is identified by `(side, price, sequence)`, which is also its tree key, and the sequence is dense and per book by construction | Already better; no action |
-| Store the index-in-level so cancel needs no intra-level scan | Their stated next win | No intra-level `Vec` to scan; cancel is one tree remove | Already better; a prerequisite only if the bucket layout lands |
-| `active` flag + `head_idx` instead of `retain()`/`pop_front()` | Qualitative | A partially filled maker is updated in place, so only fully consumed makers are removed; the prototype's `head` cursor is the analogue (1.99x sweep) | Part of the layout item; nothing to do today |
-| Bitmap `top_n_levels` (`trailing_zeros`/`leading_zeros`) | 53 µs -> 794 ns | The depth walk already visits active levels only and is capped at 200; prototype depth was 0.94x | Skip - empty slots are never visited |
-| Arena allocator (`bumpalo`) | **Regression**: single-operation latency 79-88% worse; removed again in their Optimization 9 | Inline buffers are the adopted approach (`apply_path`: 3.17/3.00/4.00 allocs/entry for rest/cancel/fill after the response inline change) | Do not adopt; it would also complicate `to_content` and snapshot serialization |
-| Pre-allocated collections (`with_capacity`, `next_power_of_two`) | Small, qualitative | Event window, per-entry event buffer, publish list and one response event are preallocated/inline; the fill `Vec`, legacy `value` `String` and retained event window still allocate | Done for response events; a fill `FillBuffer` was reverted after it slowed the book-only replay |
-| Response slot pool replacing `oneshot::channel()` | Removes one allocation per request | One `/write` costs ~4 ms and is fsync-bound; their pool (256 slots) also caps in-flight requests, which conflicts with the ~19k concurrent writes already sustained here | Skip; not the bottleneck |
-| N-thread sharding, one owner per symbol | Their 132M/s is multi-threaded (~33M/s per thread); remaining single-thread gap ~3x | One symbol per process is deliberate and apply must be serial for determinism; parallelism already exists across processes and across HTTP workers plus the blocking pool | Skip; keep the multi-thread caveat in mind when comparing numbers |
-| SIMD slot scan, `mmap` | They judged SIMD marginal over the bitmap and mmap inapplicable | Agreed | Skip |
-
-### Measurement discipline adopted (2026-11-04)
-
-The measurement rules transferred regardless of layout and are now implemented:
-
-- **Warm and cold are separate, and setup/drop are outside the timed window.** Their `iter_custom`
-  lesson - dropping a 100,000-slot book inside the timer produced ~960 µs uniformly at every depth -
-  is enforced by `match_engine/benches/bench_support`: clone before `Instant::now()`, drop after the duration is
-  recorded, and a 64 MiB eviction sweep between clone and op for the cold rows. The tables label
-  warm and cold separately.
-- **Percentiles, not just best-of-5.** `book_replay` reports warm p50/p99 over every per-round sample
-  and keeps best-of-5 for continuity (the removed per-level prototype followed the same rule). The
-  1k-ask sweep's p99 is 2.0x its p50 while best-of-5 sits on the p50, which is exactly the tail a
-  regression gate needs to see.
-- **A realistic-mix replay is now implemented.** They treat ITCH replay as the only
-  production-like signal because it carries a real add/cancel/modify mix. `cargo bench --bench
-  replay_mix` replays a deterministic 100,000-operation add/cancel/amend/stop/iceberg/taker
-  fixture with fees and reports warm/cold whole-replay percentiles plus per-operation p50/p99;
-  see the realistic-mix section above. `match_engine/tests/replay` remains correctness-only.
-- **Scheduler noise is now measurable.** `cargo bench --bench e2e -- --pin <cpu>` pins the process on
-  Linux; on this macOS host the current-thread run was the closest approximation and showed no
-  change (see "Pinned-core pass"). The 2026-11-11 OrbStack container run added the Linux pinning
-  measurement; a bare-metal pinned-host run is still pending.
-- **Compare like with like.** Their throughput is single-threaded book management with no
-  durability; the concurrent ~156k orders/s measured here includes Raft commit, WAL `sync_data`,
-  apply, events and JSON. Never quote the two side by side.
-
-### Not applicable here
-
-- Fixed tick and bounded price range (`MAX_PRICE / TICK_SIZE` slots): incompatible with 18-decimal
-  `Fixed` and configurable `price_tick`/`base_lot`.
-- Per-process symbol sharding: contradictory to one symbol per process/cluster.
-- Removing durability for latency: `sync_data`, snapshots and replication are the product.
-
-## Interpretation
-
-- Matching and feed derivation are not the current bottleneck.
-- The upstream OpenRaft minimal benchmark (in-memory, no network, empty state machine) runs at
-  33k put/s with one client and 3.5M/s with 4,096, while our 4-node no-fsync cluster runs at
-  5.0k sequential, 114.5k writes/s at 512 pre-connected in-flight and 99.3k at 1,024. Raft is not
-  the current bottleneck;
-  HTTP/JSON, WAL, apply and client concurrency dominate. Lease reads, write batching and the
-  admission gate are implemented; the remaining levers are verifying lease fallback behavior on
-  multi-host clocks and tuning the admission limit for the deployment's p99 target, not Raft or
-  book-level work.
-- Lease reads (the default) remove the fresh quorum round on leader reads and produced
-  2.17x/1.71x throughput and 2.18x/3.46x p50 gains for `/linearizable_read` at 1/64 readers in the
-  4-node loopback benchmark; `/events` gained 1.46x/1.18x. The default `local_lease` mode adds
-  OpenRaft's caller-side cache and measured another 11-36% linearizable-read throughput with
-  ~40% lower 64-reader p50/p99. Set `--read-policy read_index` when bounded clock drift is not
-  guaranteed; the fallback path is unit-tested but should be monitored on multi-host clocks.
-- With pre-connected clients the write path sustains 116.9k writes/s at 512 in flight (p99
-  5.76 ms) and 99.3k at 1,024 (p99 8.74 ms); at 2,048 the unbounded path reaches 107.4k but p99
-  rises to 17.46 ms. The earlier "knee at 256" was a TCP-setup artifact. The default 1,024 gate
-  admits the measured plateau; 512 is the tighter-tail choice, and 0 disables rejection.
-  `/write_batch` remains the throughput path; the default OpenRaft payload/purge/linger and
-  runtime/LTO settings were not improved by the one-factor sweeps.
-- The async WAL prototype raised every-append storage throughput from a 26.0k entries/s median to
-  172k (range 65.2k-192.2k) while preserving the `IOFlushed` durability gate and crash recovery.
-  A single-node e2e A/B found no consistent request-path gain: sequential writes still wait for
-  durability, and concurrent writes were within noise. It remains off by default pending a Linux
-  multi-node A/B and pipelining work.
-- Sequential write latency is fsync-dominated; batching concurrent submissions
-  improves throughput substantially.
-- The feed has ample headroom at 500k fills/s with a null sink. A real sink
-  (JSONL or Aeron) must be measured separately because it adds encoding and I/O.
-- The realistic-mix replay sustains ~1.0M book operations/s warm (791 ns per-operation p50).
-  Single-order operations stay at or below 2.9 µs p99; market takers are the widest tail (6.8 µs
-  p99) because they sweep levels and elect stops. This is book-only load, not an end-to-end
-  capacity number.
-- Setting `RAFT_CORE_WORKERS` to a positive count isolates OpenRaft on its own runtime. With 2
-  workers, sequential p50/p99 were unchanged and concurrent single writes stayed within the
-  host's noise (17.0/14.8k/s dedicated vs 17.8/19.2k/s shared in the final pairs), so the win is
-  isolation rather than throughput. Apply can still migrate between the two `raft-worker`
-  threads; the single-worker variant gives strict affinity but the 2026-11-10 A/B was within
-  noise (75.4-77.0k/s at 256 pre-connected clients; 40.4-41.2k/s at 1,024 burst clients), so it is
-  not adopted as a throughput choice.
-- The per-level bucket prototype wins match, deep-cancel, dense-amend and
-  BBO-query workloads, is roughly parity on BBO advance, and loses sparse
-  one-order-per-level re-queue and depth. Full adoption still needs a sparse-level fast path (or a
-  hybrid) and a 3-node/real-sink run; see the prototype section above.
-- The external optimization-notes review (2026-11-04) transfers measurement discipline, not
-  layout: the per-level bucket prototype already covers the one applicable layout idea, the
-  secondary-order-index and cached-BBO wins are already covered by the `(side, price, sequence)`
-  tree key, and the arena/response-pool ideas are measured regressions or non-bottlenecks here.
-- The runtime flavor A/B is within noise for the write path: WAL fsync and the
-  serialized apply path dominate. P0 items 2-6 are implemented: snapshot
-  encode/decode and read serialization are off the lock, apply locks per entry
-  and publishes after release, and duplicate retries binary-search the event
-  window. Snapshot byte sharing and optional sink offload remain open.
-
-## Implementation notes (2026-11-06)
+## Engine hardening notes (2026-11-06)
 
 ### Implemented choices
 
@@ -2637,7 +2320,7 @@ The measurement rules transferred regardless of layout and are now implemented:
 - WAL appends avoid per-entry clones, split writes at `--max-wal-append-bytes` under one disk lock and one fsync, recovery scans segments sequentially, contiguous log reads share one `pread`, snapshot encoding/writing runs outside the state-machine lock, and snapshot bodies stream to disk through an incremental CRC writer.
 - A gRPC server failure is fatal to `run()`: HTTP is stopped, background tasks are joined and Raft is shut down before the error is returned. HTTP requests are logged once per request.
 
-### Current limits and known gaps
+### Engine limits and known gaps (2026-11-06)
 
 - TLS/mTLS and API authentication are intentionally gateway responsibilities; this process is an internal service.
 - Snapshot installation no longer buffers the received body in memory: chunks are staged to a
@@ -2646,9 +2329,11 @@ The measurement rules transferred regardless of layout and are now implemented:
   state still needs one contiguous body plus the in-memory state machine.
 - One process/cluster trades one symbol; run one deployment per symbol to scale.
 
-### Data format `Order` prices/quantities, `last_trade_price`, match events, depth/BBO/spread, the
-JSONL feed and wire v7 use exact 18-scale fixed-point integers. Snapshot **v11** and wire **v7** are
-breaking changes from earlier builds, so recreate data directories when upgrading. See
+## Data format and wire versions
+
+`Order` prices/quantities, `last_trade_price`, match events, depth/BBO/spread, the JSONL feed and
+wire v7 use exact 18-scale fixed-point integers. Snapshot **v11** and wire **v7** are breaking
+changes from earlier builds, so recreate data directories when upgrading. See
 [`docs/DECIMAL.md`](./DECIMAL.md).
 
 Known gaps and the roadmap are tracked in [`TODO.md`](../TODO.md).

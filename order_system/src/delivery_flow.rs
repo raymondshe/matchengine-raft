@@ -427,6 +427,9 @@ pub struct DeliveryEnforcement {
     order_shards: std::sync::Mutex<HashMap<u128, usize>>,
     user_state_cache: tokio::sync::Mutex<HashMap<u64, (Instant, DeliveryUserStateView)>>,
     user_state_locks: tokio::sync::Mutex<HashMap<u64, Arc<tokio::sync::Mutex<()>>>>,
+    /// Single-flight map for authoritative `/state` reads. Concurrent polls
+    /// for one user share one ledger RPC instead of fanning out.
+    user_state_flights: crate::poll::UserStateFlights<DeliveryUserStateView>,
     cached_status: std::sync::Mutex<Option<DeliveryContractStatus>>,
     /// Cached replicated contract specification and fetch time.
     contract_cache: tokio::sync::Mutex<Option<(Instant, ContractSpec)>>,
@@ -438,6 +441,17 @@ pub struct DeliveryEnforcement {
 pub struct DeliveryIntent {
     pub order_id: u128,
     pub state: DeliveryOrderState,
+}
+
+/// One validated delivery placement waiting for its ledger reservation.
+#[derive(Debug, Clone)]
+pub struct DeliveryPlaceRequest {
+    pub user: u64,
+    pub client_order_id: Option<String>,
+    pub order: Order,
+    pub economics: OrderEconomics,
+    pub leverage: u32,
+    pub reduce_only: bool,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -500,6 +514,7 @@ impl DeliveryEnforcement {
             order_shards: std::sync::Mutex::new(HashMap::new()),
             user_state_cache: tokio::sync::Mutex::new(HashMap::new()),
             user_state_locks: tokio::sync::Mutex::new(HashMap::new()),
+            user_state_flights: crate::poll::new_user_state_flights(),
             cached_status: std::sync::Mutex::new(None),
             contract_cache: tokio::sync::Mutex::new(None),
             last_accepted_mark: std::sync::Mutex::new(None),
@@ -894,10 +909,10 @@ impl DeliveryEnforcement {
         }))
     }
 
-    /// Reserve base-coin isolated margin and create the durable delivery
-    /// intent. Idempotent by `(user, target, client_order_id)`.
+    /// Build the `PlaceDeliveryIntent` command without submitting it so a
+    /// batch reserves every intent in one ledger `SubmitBatch` entry.
     #[allow(clippy::too_many_arguments)]
-    pub async fn place_intent(
+    fn build_place_command(
         &self,
         user: u64,
         client_order_id: Option<&str>,
@@ -905,7 +920,7 @@ impl DeliveryEnforcement {
         economics: &OrderEconomics,
         leverage: u32,
         reduce_only: bool,
-    ) -> Result<DeliveryIntent, ApiError> {
+    ) -> Result<(u128, DeliveryCommand), ApiError> {
         let hold_amount = economics.freeze.amount;
         if !reduce_only && hold_amount <= Fixed::ZERO {
             return Err(ApiError::bad_request(
@@ -957,13 +972,14 @@ impl DeliveryEnforcement {
                 engine_order: *order,
             }
         };
-        let index = self.clients.index_for_user(user)?;
-        let response = self
-            .clients
-            .client_at(index)
-            .place_intent(command)
-            .await
-            .map_err(delivery_client_error)?;
+        Ok((order_id, command))
+    }
+
+    fn intent_from_response(
+        &self,
+        response: DeliveryResponse,
+        index: usize,
+    ) -> Result<DeliveryIntent, ApiError> {
         match response.outcome {
             DeliveryOutcome::Intent {
                 order_id, state, ..
@@ -976,6 +992,84 @@ impl DeliveryEnforcement {
                 "unexpected delivery PlaceDeliveryIntent response: {other:?}"
             ))),
         }
+    }
+
+    /// Reserve every delivery intent in one ledger `SubmitBatch` per user
+    /// shard, preserving request order in the per-item outcomes.
+    pub async fn place_intents_batch(
+        &self,
+        requests: &[DeliveryPlaceRequest],
+    ) -> Result<Vec<Result<DeliveryIntent, ApiError>>, ApiError> {
+        let mut groups: std::collections::BTreeMap<usize, Vec<(usize, DeliveryCommand)>> =
+            std::collections::BTreeMap::new();
+        for (position, request) in requests.iter().enumerate() {
+            let index = self.clients.index_for_user(request.user)?;
+            let (_, command) = self.build_place_command(
+                request.user,
+                request.client_order_id.as_deref(),
+                &request.order,
+                &request.economics,
+                request.leverage,
+                request.reduce_only,
+            )?;
+            groups.entry(index).or_default().push((position, command));
+        }
+        let mut results: Vec<Option<Result<DeliveryIntent, ApiError>>> =
+            (0..requests.len()).map(|_| None).collect();
+        for (index, group) in groups {
+            let commands: Vec<DeliveryCommand> =
+                group.iter().map(|(_, command)| command.clone()).collect();
+            let responses = self
+                .clients
+                .client_at(index)
+                .submit_batch(&commands)
+                .await
+                .map_err(delivery_client_error)?;
+            if responses.len() != group.len() {
+                return Err(ApiError::decode(format!(
+                    "delivery ledger batch returned {} responses for {} commands",
+                    responses.len(),
+                    group.len()
+                )));
+            }
+            for ((position, _), response) in group.into_iter().zip(responses) {
+                results[position] = Some(self.intent_from_response(response, index));
+            }
+        }
+        Ok(results
+            .into_iter()
+            .map(|result| result.unwrap_or_else(|| Err(ApiError::decode("missing response"))))
+            .collect())
+    }
+
+    /// Reserve base-coin isolated margin and create the durable delivery
+    /// intent. Idempotent by `(user, target, client_order_id)`.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn place_intent(
+        &self,
+        user: u64,
+        client_order_id: Option<&str>,
+        order: &Order,
+        economics: &OrderEconomics,
+        leverage: u32,
+        reduce_only: bool,
+    ) -> Result<DeliveryIntent, ApiError> {
+        let (_, command) = self.build_place_command(
+            user,
+            client_order_id,
+            order,
+            economics,
+            leverage,
+            reduce_only,
+        )?;
+        let index = self.clients.index_for_user(user)?;
+        let response = self
+            .clients
+            .client_at(index)
+            .place_intent(command)
+            .await
+            .map_err(delivery_client_error)?;
+        self.intent_from_response(response, index)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1236,6 +1330,7 @@ impl DeliveryEnforcement {
         timeout: Duration,
     ) -> Result<perp_types::OrderView, ApiError> {
         let deadline = Instant::now() + timeout;
+        let mut attempt = 0usize;
         loop {
             let view = self.order(order_id).await?.ok_or_else(|| {
                 ApiError::new(
@@ -1250,7 +1345,8 @@ impl DeliveryEnforcement {
             if settled || Instant::now() >= deadline {
                 return Ok(view);
             }
-            tokio::time::sleep(Duration::from_millis(10)).await;
+            tokio::time::sleep(crate::poll::retry_delay(attempt)).await;
+            attempt += 1;
         }
     }
 
@@ -1260,6 +1356,7 @@ impl DeliveryEnforcement {
         timeout: Duration,
     ) -> Result<perp_types::OrderView, ApiError> {
         let deadline = Instant::now() + timeout;
+        let mut attempt = 0usize;
         loop {
             let view = self.order(order_id).await?.ok_or_else(|| {
                 ApiError::new(
@@ -1274,7 +1371,8 @@ impl DeliveryEnforcement {
             if settled || Instant::now() >= deadline {
                 return Ok(view);
             }
-            tokio::time::sleep(Duration::from_millis(10)).await;
+            tokio::time::sleep(crate::poll::retry_delay(attempt)).await;
+            attempt += 1;
         }
     }
 
@@ -1365,12 +1463,20 @@ impl DeliveryEnforcement {
         user: u64,
         asset: u32,
     ) -> Result<perp_types::UserStateView, ApiError> {
-        let view = self
-            .clients
-            .for_user(user)?
-            .user_state(user, asset, self.contract_id, 256, 256)
-            .await
-            .map_err(delivery_client_error)?;
+        let client = self.clients.for_user(user)?.clone();
+        let contract_id = self.contract_id;
+        let view = crate::poll::coalesce_user_state(
+            &self.user_state_flights,
+            (user, asset),
+            client.last_seq(),
+            move || async move {
+                client
+                    .user_state(user, asset, contract_id, 256, 256)
+                    .await
+                    .map_err(delivery_client_error)
+            },
+        )
+        .await?;
         Ok(to_perp_user_state(&view))
     }
 
@@ -1561,6 +1667,145 @@ impl DeliveryEnforcement {
                     .map_err(|error| ApiError::decode(format!("delivery bridge transfer: {error}")))
             })
             .collect()
+    }
+
+    async fn submit_order_command_batch(
+        &self,
+        items: Vec<(usize, usize, DeliveryCommand)>,
+        expected: usize,
+    ) -> Result<Vec<Result<(), ApiError>>, ApiError> {
+        let mut groups: std::collections::BTreeMap<usize, Vec<(usize, DeliveryCommand)>> =
+            std::collections::BTreeMap::new();
+        for (position, index, command) in items {
+            groups.entry(index).or_default().push((position, command));
+        }
+        let mut results: Vec<Option<Result<(), ApiError>>> = (0..expected).map(|_| None).collect();
+        for (index, group) in groups {
+            let commands: Vec<DeliveryCommand> =
+                group.iter().map(|(_, command)| command.clone()).collect();
+            let responses = self
+                .clients
+                .client_at(index)
+                .submit_batch(&commands)
+                .await
+                .map_err(delivery_client_error)?;
+            if responses.len() != group.len() {
+                return Err(ApiError::decode(format!(
+                    "delivery ledger batch returned {} responses for {} commands",
+                    responses.len(),
+                    group.len()
+                )));
+            }
+            for ((position, _), response) in group.into_iter().zip(responses) {
+                let item = match response.outcome {
+                    DeliveryOutcome::Rejected { code } => Err(delivery_error(code)),
+                    _ => Ok(()),
+                };
+                results[position] = Some(item);
+            }
+        }
+        Ok(results
+            .into_iter()
+            .map(|result| result.unwrap_or_else(|| Err(ApiError::decode("missing response"))))
+            .collect())
+    }
+
+    pub async fn reject_intents(
+        &self,
+        order_ids: &[u128],
+    ) -> Result<Vec<Result<(), ApiError>>, ApiError> {
+        let mut items = Vec::with_capacity(order_ids.len());
+        for (position, order_id) in order_ids.iter().enumerate() {
+            let index = self.order_shard_or_primary(*order_id).await?;
+            items.push((
+                position,
+                index,
+                DeliveryCommand::RejectDeliveryOrder {
+                    order_id: *order_id,
+                },
+            ));
+        }
+        self.submit_order_command_batch(items, order_ids.len())
+            .await
+    }
+
+    pub async fn bind_orders(
+        &self,
+        binds: &[(u128, u64)],
+    ) -> Result<Vec<Result<(), ApiError>>, ApiError> {
+        let mut items = Vec::with_capacity(binds.len());
+        for (position, &(order_id, engine_sequence)) in binds.iter().enumerate() {
+            let index = self.order_shard_or_primary(order_id).await?;
+            items.push((
+                position,
+                index,
+                DeliveryCommand::BindDeliveryOrder {
+                    order_id,
+                    engine_id: self.engine_id,
+                    engine_sequence,
+                    cell: 0,
+                },
+            ));
+        }
+        self.submit_order_command_batch(items, binds.len()).await
+    }
+
+    pub async fn cancel_intents(
+        &self,
+        order_ids: &[u128],
+    ) -> Result<Vec<Result<(), ApiError>>, ApiError> {
+        let mut items = Vec::with_capacity(order_ids.len());
+        for (position, order_id) in order_ids.iter().enumerate() {
+            let index = self.order_shard_or_primary(*order_id).await?;
+            items.push((
+                position,
+                index,
+                DeliveryCommand::CancelDeliveryIntent {
+                    order_id: *order_id,
+                },
+            ));
+        }
+        self.submit_order_command_batch(items, order_ids.len())
+            .await
+    }
+
+    pub async fn cancel_orders(
+        &self,
+        order_ids: &[u128],
+    ) -> Result<Vec<Result<(), ApiError>>, ApiError> {
+        let mut items = Vec::with_capacity(order_ids.len());
+        for (position, order_id) in order_ids.iter().enumerate() {
+            let index = self.order_shard_or_primary(*order_id).await?;
+            items.push((
+                position,
+                index,
+                DeliveryCommand::CancelDeliveryOrder {
+                    order_id: *order_id,
+                },
+            ));
+        }
+        self.submit_order_command_batch(items, order_ids.len())
+            .await
+    }
+
+    pub async fn wait_for_submit(
+        &self,
+        order_id: u128,
+        timeout: Duration,
+    ) -> Result<Option<perp_types::OrderView>, ApiError> {
+        let deadline = Instant::now() + timeout;
+        let mut attempt = 0usize;
+        loop {
+            let view = self.order(order_id).await?;
+            if view.as_ref().is_some_and(|view| {
+                view.order.state.is_terminal() || view.order.engine_sequence.is_some()
+            }) || Instant::now() >= deadline
+            {
+                return Ok(view);
+            }
+            tokio::time::sleep(crate::poll::retry_delay(attempt)).await;
+            attempt += 1;
+        }
     }
 
     async fn expect_ok(
@@ -2466,6 +2711,54 @@ mod tests {
             .unwrap();
         assert_eq!(retry.order_id, intent.order_id);
 
+        // Batch placement reserves both intents in one ledger SubmitBatch and
+        // batch cancel records both cancels in one ledger entry.
+        let batch = enforcement
+            .place_intents_batch(&[
+                DeliveryPlaceRequest {
+                    user: 7,
+                    client_order_id: Some("deliv-batch-1".to_string()),
+                    order,
+                    economics: economics.clone(),
+                    leverage: 10,
+                    reduce_only: false,
+                },
+                DeliveryPlaceRequest {
+                    user: 7,
+                    client_order_id: Some("deliv-batch-2".to_string()),
+                    order,
+                    economics: economics.clone(),
+                    leverage: 10,
+                    reduce_only: false,
+                },
+            ])
+            .await
+            .unwrap();
+        assert_eq!(2, batch.len());
+        let mut batch_ids = Vec::new();
+        for (index, outcome) in batch.into_iter().enumerate() {
+            let batch_intent = outcome.unwrap();
+            assert_eq!(batch_intent.state, DeliveryOrderState::PendingSubmit);
+            let view = enforcement
+                .order(batch_intent.order_id)
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(view.order.volume, Fixed::from_units(1));
+            assert_eq!(
+                view.client_order_id.as_deref(),
+                Some(format!("deliv-batch-{}", index + 1).as_str())
+            );
+            batch_ids.push(batch_intent.order_id);
+        }
+        for outcome in enforcement.cancel_intents(&batch_ids).await.unwrap() {
+            outcome.unwrap();
+        }
+        for order_id in &batch_ids {
+            let view = enforcement.order(*order_id).await.unwrap().unwrap();
+            assert!(view.order.cancel_pending);
+        }
+
         let conditional = enforcement
             .place_conditional(
                 7,
@@ -2513,6 +2806,290 @@ mod tests {
         assert_eq!(transfer.state, perp_types::BridgeState::Pending);
 
         api.shutdown().await;
+        let _ = raft.shutdown().await;
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn delivery_batch_places_and_cancels_on_ledger_and_engine() {
+        use std::collections::BTreeMap;
+
+        use matchengine_delivery_ledger::DeliveryLogStore;
+        use matchengine_delivery_ledger::DeliveryStateMachine;
+        use matchengine_raft::MatchEngineTypeConfig;
+        use matchengine_raft::StorageConfig;
+        use matchengine_raft::build_match_engine_node;
+        use matchengine_raft::client::MatchEngineClient;
+        use matchengine_raft::default_raft_config;
+        use matchengine_raft::order_book::FeeAssetPolicy;
+        use matchengine_raft::order_book::SymbolConfig;
+        use matchengine_raft::order_book::VolumeUnit;
+        use openraft::async_runtime::WatchReceiver;
+
+        use crate::freeze::Product;
+        use crate::state::BatchCancelTicket;
+        use crate::state::CancelTicket;
+        use crate::state::DemoApp;
+        use crate::state::OrderEntryMode;
+        use crate::state::PlaceBatchTicket;
+        use crate::state::PlaceTicket;
+        use crate::state::TargetSpec;
+
+        const ENGINE_ADDR: &str = "127.0.0.1:24991";
+        const ENGINE_ID: u64 = 1;
+        let dir = std::env::temp_dir().join(format!(
+            "matchengine-bff-delivery-batch-{}-{}",
+            std::process::id(),
+            now(),
+        ));
+        let engine_dir = dir.join("engine");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::create_dir_all(&engine_dir).unwrap();
+        let log = DeliveryLogStore::open_with_segment_size_and_sync(dir.join("log"), 1 << 20, true)
+            .unwrap();
+        let state = DeliveryStateMachine::open(dir.join("snapshot")).unwrap();
+        let config = openraft::Config {
+            cluster_name: "bff-delivery-batch".to_string(),
+            election_timeout_min: 100,
+            election_timeout_max: 200,
+            heartbeat_interval: 50,
+            ..Default::default()
+        };
+        let raft = openraft::Raft::new(
+            1,
+            Arc::new(config.validate().unwrap()),
+            matchengine_delivery_ledger::network::NoopNetworkFactory,
+            log,
+            state.clone(),
+        )
+        .await
+        .unwrap();
+        raft.initialize(BTreeMap::from([(
+            1,
+            openraft::BasicNode::new("delivery-1"),
+        )]))
+        .await
+        .unwrap();
+        for _ in 0..200 {
+            if raft.metrics().borrow_watched().current_leader == Some(1) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        let api = matchengine_delivery_ledger::api::spawn(raft.clone(), state.clone())
+            .await
+            .unwrap();
+        let client = DeliveryLedgerClient::connect_lazy_uri(&api.addr.to_string()).unwrap();
+
+        let symbol = SymbolConfig::new(1, 2, 4)
+            .unwrap()
+            .with_fee_asset_policy(FeeAssetPolicy::Quote);
+        let base = matchengine_ledger::types::asset_id(&symbol.base_asset.code);
+        let quote = matchengine_ledger::types::asset_id(&symbol.quote_asset.code);
+        let mut contract = spec();
+        contract.base_asset = base;
+        contract.quote_asset = quote;
+        contract.target = 1;
+        assert!(
+            client
+                .submit(&DeliveryCommand::ConfigureContract {
+                    spec: contract.clone(),
+                })
+                .await
+                .unwrap()
+                .is_ok()
+        );
+        assert!(
+            client
+                .submit(&DeliveryCommand::CreditCollateral {
+                    transfer_id: 1,
+                    user: 7,
+                    asset: base,
+                    amount: Fixed::from_units(1),
+                })
+                .await
+                .unwrap()
+                .is_ok()
+        );
+
+        let engine = build_match_engine_node(
+            ENGINE_ID,
+            ENGINE_ADDR.to_string(),
+            default_raft_config(),
+            StorageConfig::new(&engine_dir).with_instance_prefix("bff-delivery-batch"),
+        )
+        .await
+        .unwrap();
+        let engine_client =
+            MatchEngineClient::<MatchEngineTypeConfig>::new(ENGINE_ID, ENGINE_ADDR.to_string());
+        engine_client.init().await.unwrap().unwrap();
+        for _ in 0..200 {
+            if let Ok(metrics) = engine_client.metrics().await
+                && metrics.current_leader == Some(ENGINE_ID)
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        engine_client
+            .provision_symbol(symbol.clone())
+            .await
+            .unwrap()
+            .unwrap();
+        tokio::time::sleep(Duration::from_millis(100)).await;
+
+        let target_spec = TargetSpec {
+            id: "btcusd-270326".to_string(),
+            label: "BTCUSD".to_string(),
+            engine: ENGINE_ADDR.to_string(),
+            engine_id: ENGINE_ID,
+            product: Product::Delivery,
+            phase: String::new(),
+            chain_revision: 0,
+            group: String::new(),
+            engine_members: Vec::new(),
+            ledger_addr: None,
+            ledger_target: None,
+            ledger_shards: Vec::new(),
+            order_entry: Some(OrderEntryMode::Inline),
+            perp_ledger_addr: None,
+            perp_ledger_shards: Vec::new(),
+            perp_instrument: None,
+            perp_target: None,
+            perp_mark_addr: None,
+            delivery_ledger_addr: Some(api.addr.to_string()),
+            delivery_ledger_shards: Vec::new(),
+            delivery_contract: Some(1),
+            delivery_target: Some(1),
+            delivery_mark_addr: None,
+            delivery_expiry_ts: Some(contract.expiry_ts),
+            delivery_last_trade_ts: Some(contract.last_trade_ts),
+            delivery_settlement_ts: Some(contract.settlement_ts),
+            delivery_contract_type: None,
+            delivery_display_alias: None,
+            delivery_multiplier: None,
+            options_ledger_addr: None,
+            options_contract: None,
+            options_target: None,
+            options_pricer_addr: None,
+            market_data_addr: None,
+            market_data_symbol: None,
+            options_underlying: None,
+            options_expiry_ts: None,
+            options_strike: None,
+            options_right: None,
+            options_multiplier: None,
+            options_last_trade_ts: None,
+            options_settlement_ts: None,
+            options_cutoff_time: None,
+            price_decimals: None,
+            price_tick: None,
+            quantity_decimals: None,
+            quantity_step: None,
+            quote_decimals: None,
+        };
+        let app =
+            DemoApp::new_with_config(vec![target_spec], OrderEntryMode::Inline, Duration::ZERO);
+        let ticket = |client_order_id: &str| PlaceTicket {
+            side: OrderSide::Buy,
+            user_id: 7,
+            target: "btcusd-270326".to_string(),
+            leverage: Some(10),
+            order_type: OrderType::Limit,
+            tif: "GTC".to_string(),
+            price: Some(Fixed::from_units(50_000)),
+            volume: Fixed::from_units(1),
+            volume_unit: VolumeUnit::Base,
+            post_only: false,
+            reduce_only: false,
+            stop_price: None,
+            display_volume: None,
+            expiry_ms: None,
+            maker_fee_rate: Fixed::ZERO,
+            taker_fee_rate: Fixed::ZERO,
+            client_order_id: Some(client_order_id.to_string()),
+            wait_ms: None,
+        };
+        let batch = app
+            .place_batch(PlaceBatchTicket {
+                orders: vec![ticket("deliv-batch-1"), ticket("deliv-batch-2")],
+            })
+            .await
+            .unwrap();
+        assert_eq!(2, batch.results.len());
+        let mut ids = Vec::new();
+        let mut sequences = Vec::new();
+        for (index, item) in batch.results.iter().enumerate() {
+            assert!(item.result.error.is_none(), "{:?}", item.result.error);
+            assert_eq!(item.result.product, Product::Delivery);
+            assert_eq!(item.result.state.as_deref(), Some("open"));
+            let sequence = item.result.sequence.expect("inline batch binds sequence");
+            let intent_id: u128 = item.intent_id.parse().unwrap();
+            let view = client.order(intent_id).await.unwrap().unwrap();
+            assert_eq!(view.order.engine_sequence, Some(sequence));
+            assert_eq!(
+                view.client_order_id.as_deref(),
+                Some(format!("deliv-batch-{}", index + 1).as_str())
+            );
+            ids.push(intent_id);
+            sequences.push(sequence);
+        }
+        let orders: Vec<Order> = serde_json::from_str(
+            &engine_client
+                .read(&"orderbook_orders".to_string())
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(2, orders.len(), "{orders:?}");
+        assert!(
+            sequences
+                .iter()
+                .all(|sequence| orders.iter().any(|order| order.sequence == *sequence))
+        );
+        let held = client.account(7, base).await.unwrap().held;
+        assert!(held > Fixed::ZERO);
+
+        let cancels = app
+            .cancel_batch(BatchCancelTicket {
+                orders: sequences
+                    .iter()
+                    .map(|sequence| CancelTicket {
+                        user_id: 7,
+                        target: "btcusd-270326".to_string(),
+                        side: OrderSide::Buy,
+                        price: Fixed::from_units(50_000),
+                        sequence: *sequence,
+                        wait_ms: Some(500),
+                    })
+                    .collect(),
+            })
+            .await
+            .unwrap();
+        assert_eq!(2, cancels.results.len());
+        for item in &cancels.results {
+            assert!(item.result.error.is_none(), "{:?}", item.result.error);
+        }
+        let orders: Vec<Order> = serde_json::from_str(
+            &engine_client
+                .read(&"orderbook_orders".to_string())
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        assert!(orders.is_empty(), "{orders:?}");
+        for intent_id in &ids {
+            let view = client.order(*intent_id).await.unwrap().unwrap();
+            assert!(
+                view.order.state.is_terminal(),
+                "delivery cancel left {:?}",
+                view.order.state
+            );
+        }
+        assert_eq!(client.account(7, base).await.unwrap().held, Fixed::ZERO);
+
+        api.shutdown().await;
+        let _ = engine.shutdown().await;
         let _ = raft.shutdown().await;
         let _ = std::fs::remove_dir_all(&dir);
     }

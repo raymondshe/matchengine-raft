@@ -256,8 +256,9 @@ rejected/margin, `-2011`/`-2013` unknown order and `-2018` insufficient balance.
 | `/api/v1/state` | one bounded per-user snapshot (up to 200 orders/stops) per depth; cached for 1 s |
 | `/api/v1/book` | 200 rows per response |
 | `/api/v1/events` | page limit 1–1000 |
-| `/api/v1/orders/batch` | up to 64 intents |
-| `/api/v1/orders/cancel/batch` | up to 128 cancels |
+| `/api/v1/orders/batch` | up to 64 intents (spot/perp/delivery; see route notes) |
+| `/api/v1/orders/cancel/batch` | up to 128 cancels (spot/perp/delivery) |
+| `/options/v1/orders/batch` | up to 64 option intents, optionally across contracts |
 | `/options/v1/chain` | bounded chain page (limit/offset/expiry/right) |
 | `/options/v1/orders` | 1–512 rows per page (`before`/`cursor` pagination; `X-Options-Next-Before`/`X-Options-Has-More`) |
 | `/options/v1/overview` | one ledger-wide snapshot (200 orders, 64 transfers) |
@@ -280,10 +281,10 @@ Base path: `http://<bff>/api/v1` (legacy alias: `/demo/api`). Mutations require 
 | `GET` | `/book?target=…&depth=…` | Full book view (bids/asks/stops, capped) |
 | `GET` | `/events?target=…&after_log_index=…&after_ordinal=…&limit=…` | Replicated match-event cursor page |
 | `POST` | `/orders` | Place one spot/perp order |
-| `POST` | `/orders/batch` | Place up to 64 same-target orders |
+| `POST` | `/orders/batch` | Place up to 64 same-target spot/perp/delivery orders; one ledger `SubmitBatch` per user shard and, in inline mode, one engine `Batch` plus one ledger bind batch |
 | `GET` | `/orders/{intent_id}?target=…` | Durable ledger intent status |
 | `POST` | `/orders/cancel` | Cancel by `side` + `price` + engine `sequence` |
-| `POST` | `/orders/cancel/batch` | Up to 128 cancels |
+| `POST` | `/orders/cancel/batch` | Up to 128 cancels; ledger mode groups spot/perp/delivery cancel intents into one `SubmitBatch` per user shard |
 | `POST` | `/orders/amend` | Amend a resting order/stop |
 | `POST` | `/freeze` | Estimate freeze/settlement for a hypothetical order |
 | `POST` | `/symbol?target=…` | Configure the one symbol before trading (operator/demo) |
@@ -607,6 +608,7 @@ and `status_url` carry the symbol.
 | `GET` | `/options/v1/settlement?symbol=…&user_id=…` | Contract settlement record |
 | `GET` | `/options/v1/orders?user_id=…&open=…&symbol=…&underlying=…&group=…&side=…&expiry_ts=…&limit=…&before=…` | Scoped order history/open orders; intersects filters, cursor-pages up to 512 rows (headers `X-Options-Next-Before`/`X-Options-Has-More`), rejects `limit` outside 1..=512. An `underlying=` query includes retained contracts on that underlying even after their live target retires. |
 | `POST` | `/options/v1/orders` | Durable premium/IM intent; `202` + status URL |
+| `POST` | `/options/v1/orders/batch` | Up to 64 durable intents across contracts; groups valid commands per options ledger into one `SubmitBatch`, returns the shared `PlaceBatchOutcome` (`schema_version:3`, `product:"options"`), per-item errors stay item-local and `target` is empty when the batch mixes contracts |
 | `GET` | `/options/v1/orders/{id}?symbol=…` | Intent/engine-order projection |
 | `DELETE` | `/options/v1/orders/{id}?symbol=…` | Replicated cancel intent; `202` |
 | `POST` | `/options/v1/orders/{id}/amend?symbol=…` | Replicated amend + hold delta; `202` |
@@ -668,6 +670,16 @@ cancels/orders continue only while the ledger accepts reduction. Response `202`:
   "message": "durable intent accepted; options-dispatcher will write the engine"
 }
 ```
+
+`POST /options/v1/orders/batch` takes `{"orders":[<place ticket>, …]}` (1–64 tickets; each ticket
+may name its own `symbol`/`target`). Duplicate `client_order_id`s on one contract are rejected
+before any reservation; a malformed or rejected row reports `error` in place while valid rows
+still reserve. Valid commands are grouped by options ledger and submitted in one `SubmitBatch` per
+ledger; responses preserve request order and include `intent_id`, `target`, `product:"options"`,
+`state`, `status`, `sequence`, `client_order_id`, `price`, `orig_qty`, `executed_qty` and `error`.
+When contracts are mixed the top-level `target` is empty; `bind_error` counts intents still
+pending for the dispatcher. Batch amend is not provided; use scoped/batch cancel plus batch place
+to replace orders.
 
 The terminal applies the private stream's connect `SNAPSHOT`, then only the changed sections in
 each `OVERVIEW_PATCH`, as its account/position/order source and uses the public `optionMarkPrice`
@@ -1094,8 +1106,9 @@ events are product push sockets, not Binance's `executionReport`/`ORDER_TRADE_UP
 |---|---|
 | BFF JSON body | 1 MiB |
 | Client order key | 128 bytes, `[A-Za-z0-9._:-]` |
-| `/api/v1/orders/batch` | 64 intents |
-| `/api/v1/orders/cancel/batch` | 128 cancels |
+| `/api/v1/orders/batch` | 64 intents; spot/perp/delivery ledger products, same target per batch |
+| `/api/v1/orders/cancel/batch` | 128 cancels; spot/perp/delivery, ledger-mode batches per shard |
+| `/options/v1/orders/batch` | 64 intents; optionally across option contracts, grouped per options ledger |
 | Options chain | bounded page; `limit`/`offset`/`expiry_ts`/`right` |
 | Options orders | 1–512 rows |
 | Unified REST rate limits | Per-identity counters shared across `/api/v3/*`, `/fapi/v1/*`, `/eapi/v1/*` and public market-data REST: 2,400 request weight/minute; 300 orders/10 seconds and 1,200 orders/minute. Every response carries `X-MBX-USED-WEIGHT-1M`, `X-MBX-ORDER-COUNT-10S` and `X-MBX-ORDER-COUNT-1M` (identity is the mapped API-key user or demo `userId`; unsigned public traffic uses a hashed key/public bucket). The first over-limit request returns `429` with the shared envelope (`-1003` weight, `-1015` order count), `Retry-After: 1` and `retryAfterMs: 1000`; repeated over-limit requests in the same window escalate to `418` with the same envelope/headers. Order counts are charged on order-mutating requests (single order POST/DELETE/cancelReplace, batch/all-open cancel requests). `GET /api/v3/rateLimit/order` and `/fapi/v1/rateLimit/order` return the current 10-second and 1-minute `ORDERS` counts/limits for that identity (`rateLimitType`, `interval`, `intervalNum`, `limit`, `count`). |
@@ -1153,7 +1166,7 @@ WebSocket, fill-history, depth-consistency, error/cutoff and listen-key checks i
 
 | Binance surface | Current | Gap / impact |
 |---|---|---|
-| `POST/DELETE/PUT/GET /fapi/v1/order`, `/order/test`, `/batchOrders`, `/countdownCancelAll` | ◐ | `POST/DELETE/GET /fapi/v1/order` implement the perp order subset with ACK/RESULT/FULL and bounded waits; `/order/test`, `/batchOrders` and `/countdownCancelAll` are not exposed |
+| `POST/DELETE/PUT/GET /fapi/v1/order`, `/order/test`, `/batchOrders`, `/countdownCancelAll` | ◐ | `POST/DELETE/GET /fapi/v1/order` implement the perp order subset with ACK/RESULT/FULL and bounded waits; `/order/test`, `/batchOrders` and `/countdownCancelAll` are not exposed on `/fapi/v1`, while native `/api/v1/orders/batch` and `/api/v1/orders/cancel/batch` support perp placement/cancel |
 | `DELETE /fapi/v1/allOpenOrders` | ✅ | Symbol-required scoped mass cancel for the perp target with per-order outcomes |
 | `GET /fapi/v1/openOrders`, `/allOrders`, `/myTrades`, `/income`, `/commissionRate`, `/forceOrders` | ◐ | `/allOrders`, `/userTrades` and `/income` are served from the ledger/retained engine window with pagination, real fees and replayed realized PnL; `/fapi/v1/openOrders`/`myTrades` aliases, `commissionRate` and `forceOrders` remain missing (custom `/api/v1/perp/positions` and conditionals exist) |
 | `GET /fapi/v2/account`, `/balance`, `/fapi/v2/positionRisk` | ◐ | `/fapi/v1/positionRisk` exposes the isolated position, liquidation price, mark/uPnL and additive `adlRank`/`health`; `/api/v3`-style account/balance remain on `/api/v1/perp/positions`/`state` and `/fapi/v2` aliases are not present |

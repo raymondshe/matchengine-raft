@@ -235,6 +235,10 @@ pub struct PerpEnforcement {
     /// One async lock per user coalesces `/state` and `/assets` polls that
     /// arrive together into one ledger RPC.
     user_state_locks: tokio::sync::Mutex<HashMap<u64, Arc<tokio::sync::Mutex<()>>>>,
+    /// Single-flight map for authoritative `/state` reads. Concurrent polls
+    /// for one user share one ledger RPC instead of fanning out.
+    user_state_flights:
+        crate::poll::UserStateFlights<matchengine_perp_ledger::types::UserStateView>,
     /// Cached replicated instrument specification and fetch time.
     instrument_cache: tokio::sync::Mutex<Option<(Instant, InstrumentSpec)>>,
 }
@@ -243,6 +247,19 @@ pub struct PerpEnforcement {
 pub struct PerpIntent {
     pub order_id: u128,
     pub state: OrderState,
+}
+
+/// One validated perp placement waiting for its ledger reservation. The BFF
+/// builds the complete set first so a malformed ticket fails the whole batch
+/// before any hold is reserved.
+#[derive(Debug, Clone)]
+pub struct PerpPlaceRequest {
+    pub user: u64,
+    pub client_order_id: Option<String>,
+    pub order: Order,
+    pub economics: OrderEconomics,
+    pub leverage: u32,
+    pub reduce_only: bool,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -305,6 +322,7 @@ impl PerpEnforcement {
             order_shards: std::sync::Mutex::new(HashMap::new()),
             user_state_cache: tokio::sync::Mutex::new(HashMap::new()),
             user_state_locks: tokio::sync::Mutex::new(HashMap::new()),
+            user_state_flights: crate::poll::new_user_state_flights(),
             instrument_cache: tokio::sync::Mutex::new(None),
         }
     }
@@ -513,9 +531,9 @@ impl PerpEnforcement {
         Ok(first)
     }
 
-    /// Reserve isolated margin and create the durable perp intent. Idempotent
-    /// by `(user, target, client_order_id)`.
-    pub async fn place_intent(
+    /// Build the `PlacePerpIntent` command without submitting it so a batch
+    /// can reserve every intent in one ledger `SubmitBatch` entry.
+    fn build_place_command(
         &self,
         user: u64,
         client_order_id: Option<&str>,
@@ -523,7 +541,7 @@ impl PerpEnforcement {
         economics: &OrderEconomics,
         leverage: u32,
         reduce_only: bool,
-    ) -> Result<PerpIntent, ApiError> {
+    ) -> Result<(u128, PerpCommand), ApiError> {
         // A reduce-only order posts no initial margin. Hold only its estimated
         // quote fee so a fill cannot overdraw the free balance.
         let hold_amount = if reduce_only {
@@ -584,13 +602,14 @@ impl PerpEnforcement {
                 engine_order: *order,
             }
         };
-        let index = self.clients.index_for_user(user)?;
-        let response = self
-            .clients
-            .client_at(index)
-            .submit(&command)
-            .await
-            .map_err(perp_client_error)?;
+        Ok((order_id, command))
+    }
+
+    fn intent_from_response(
+        &self,
+        response: PerpResponse,
+        index: usize,
+    ) -> Result<PerpIntent, ApiError> {
         match response.outcome {
             PerpOutcome::Intent {
                 order_id, state, ..
@@ -603,6 +622,89 @@ impl PerpEnforcement {
                 "unexpected perp PlacePerpIntent response: {other:?}"
             ))),
         }
+    }
+
+    /// Reserve every perp intent in one ledger `SubmitBatch` per user shard.
+    /// Responses stay in request order; per-command rejections are returned in
+    /// place so the caller can release the successful reservations atomically.
+    pub async fn place_intents_batch(
+        &self,
+        requests: &[PerpPlaceRequest],
+    ) -> Result<Vec<Result<PerpIntent, ApiError>>, ApiError> {
+        let mut groups: std::collections::BTreeMap<usize, Vec<(usize, u64, PerpCommand)>> =
+            std::collections::BTreeMap::new();
+        for (position, request) in requests.iter().enumerate() {
+            let index = self.clients.index_for_user(request.user)?;
+            let (_, command) = self.build_place_command(
+                request.user,
+                request.client_order_id.as_deref(),
+                &request.order,
+                &request.economics,
+                request.leverage,
+                request.reduce_only,
+            )?;
+            groups
+                .entry(index)
+                .or_default()
+                .push((position, request.user, command));
+        }
+        let mut results: Vec<Option<Result<PerpIntent, ApiError>>> =
+            (0..requests.len()).map(|_| None).collect();
+        for (index, group) in groups {
+            let commands: Vec<PerpCommand> = group
+                .iter()
+                .map(|(_, _, command)| command.clone())
+                .collect();
+            let responses = self
+                .clients
+                .client_at(index)
+                .submit_batch(&commands)
+                .await
+                .map_err(perp_client_error)?;
+            if responses.len() != group.len() {
+                return Err(ApiError::decode(format!(
+                    "perp ledger batch returned {} responses for {} commands",
+                    responses.len(),
+                    group.len()
+                )));
+            }
+            for ((position, _, _), response) in group.into_iter().zip(responses) {
+                results[position] = Some(self.intent_from_response(response, index));
+            }
+        }
+        Ok(results
+            .into_iter()
+            .map(|result| result.unwrap_or_else(|| Err(ApiError::decode("missing response"))))
+            .collect())
+    }
+
+    /// Reserve isolated margin and create the durable perp intent. Idempotent
+    /// by `(user, target, client_order_id)`.
+    pub async fn place_intent(
+        &self,
+        user: u64,
+        client_order_id: Option<&str>,
+        order: &Order,
+        economics: &OrderEconomics,
+        leverage: u32,
+        reduce_only: bool,
+    ) -> Result<PerpIntent, ApiError> {
+        let (_, command) = self.build_place_command(
+            user,
+            client_order_id,
+            order,
+            economics,
+            leverage,
+            reduce_only,
+        )?;
+        let index = self.clients.index_for_user(user)?;
+        let response = self
+            .clients
+            .client_at(index)
+            .submit(&command)
+            .await
+            .map_err(perp_client_error)?;
+        self.intent_from_response(response, index)
     }
 
     /// Reserve the conditional's hold and create a durable mark-price TP/SL
@@ -837,6 +939,7 @@ impl PerpEnforcement {
         timeout: Duration,
     ) -> Result<OrderView, ApiError> {
         let deadline = Instant::now() + timeout;
+        let mut attempt = 0usize;
         loop {
             let view = self.order(order_id).await?.ok_or_else(|| {
                 ApiError::new(
@@ -850,7 +953,8 @@ impl PerpEnforcement {
             if settled || Instant::now() >= deadline {
                 return Ok(view);
             }
-            tokio::time::sleep(Duration::from_millis(10)).await;
+            tokio::time::sleep(crate::poll::retry_delay(attempt)).await;
+            attempt += 1;
         }
     }
 
@@ -861,6 +965,7 @@ impl PerpEnforcement {
         timeout: Duration,
     ) -> Result<OrderView, ApiError> {
         let deadline = Instant::now() + timeout;
+        let mut attempt = 0usize;
         loop {
             let view = self.order(order_id).await?.ok_or_else(|| {
                 ApiError::new(
@@ -875,7 +980,8 @@ impl PerpEnforcement {
             if settled || Instant::now() >= deadline {
                 return Ok(view);
             }
-            tokio::time::sleep(Duration::from_millis(10)).await;
+            tokio::time::sleep(crate::poll::retry_delay(attempt)).await;
+            attempt += 1;
         }
     }
 
@@ -957,11 +1063,20 @@ impl PerpEnforcement {
         user: u64,
         asset: u32,
     ) -> Result<matchengine_perp_ledger::types::UserStateView, ApiError> {
-        self.clients
-            .for_user(user)?
-            .user_state(user, asset, self.instrument, 256, 256)
-            .await
-            .map_err(perp_client_error)
+        let client = self.clients.for_user(user)?.clone();
+        let instrument = self.instrument;
+        crate::poll::coalesce_user_state(
+            &self.user_state_flights,
+            (user, asset),
+            client.last_seq(),
+            move || async move {
+                client
+                    .user_state(user, asset, instrument, 256, 256)
+                    .await
+                    .map_err(perp_client_error)
+            },
+        )
+        .await
     }
 
     pub async fn clear_user_state_cache(&self) {
@@ -1137,6 +1252,156 @@ impl PerpEnforcement {
         let mut rows = self.user_state(user, asset).await?.transfers;
         rows.truncate(limit.clamp(1, 256));
         Ok(rows)
+    }
+
+    /// Submit a batch of per-command ledger writes grouped by user shard.
+    /// Returns per-item outcomes in input order; transport errors fail the
+    /// call, while a replicated `Rejected` outcome stays item-local.
+    async fn submit_order_command_batch(
+        &self,
+        items: Vec<(usize, usize, PerpCommand)>,
+        expected: usize,
+    ) -> Result<Vec<Result<(), ApiError>>, ApiError> {
+        let mut groups: std::collections::BTreeMap<usize, Vec<(usize, PerpCommand)>> =
+            std::collections::BTreeMap::new();
+        for (position, index, command) in items {
+            groups.entry(index).or_default().push((position, command));
+        }
+        let mut results: Vec<Option<Result<(), ApiError>>> = (0..expected).map(|_| None).collect();
+        for (index, group) in groups {
+            let commands: Vec<PerpCommand> =
+                group.iter().map(|(_, command)| command.clone()).collect();
+            let responses = self
+                .clients
+                .client_at(index)
+                .submit_batch(&commands)
+                .await
+                .map_err(perp_client_error)?;
+            if responses.len() != group.len() {
+                return Err(ApiError::decode(format!(
+                    "perp ledger batch returned {} responses for {} commands",
+                    responses.len(),
+                    group.len()
+                )));
+            }
+            for ((position, _), response) in group.into_iter().zip(responses) {
+                let item = match response.outcome {
+                    PerpOutcome::Rejected { code } => Err(perp_error(code)),
+                    _ => Ok(()),
+                };
+                results[position] = Some(item);
+            }
+        }
+        Ok(results
+            .into_iter()
+            .map(|result| result.unwrap_or_else(|| Err(ApiError::decode("missing response"))))
+            .collect())
+    }
+
+    /// Release a set of reserved perp intents in one ledger `SubmitBatch`
+    /// entry per user shard (batch failure rollback).
+    pub async fn reject_intents(
+        &self,
+        order_ids: &[u128],
+    ) -> Result<Vec<Result<(), ApiError>>, ApiError> {
+        let mut items = Vec::with_capacity(order_ids.len());
+        for (position, order_id) in order_ids.iter().enumerate() {
+            let index = self.order_shard_or_primary(*order_id).await?;
+            items.push((
+                position,
+                index,
+                PerpCommand::RejectPerpOrder {
+                    order_id: *order_id,
+                },
+            ));
+        }
+        self.submit_order_command_batch(items, order_ids.len())
+            .await
+    }
+
+    /// Bind every resting engine sequence in one ledger Raft entry per shard.
+    pub async fn bind_orders(
+        &self,
+        binds: &[(u128, u64)],
+    ) -> Result<Vec<Result<(), ApiError>>, ApiError> {
+        let mut items = Vec::with_capacity(binds.len());
+        for (position, &(order_id, engine_sequence)) in binds.iter().enumerate() {
+            let index = self.order_shard_or_primary(order_id).await?;
+            items.push((
+                position,
+                index,
+                PerpCommand::BindPerpOrder {
+                    order_id,
+                    engine_id: self.engine_id,
+                    engine_sequence,
+                    cell: 0,
+                },
+            ));
+        }
+        self.submit_order_command_batch(items, binds.len()).await
+    }
+
+    /// Request cancels for several intents in one ledger `SubmitBatch`.
+    pub async fn cancel_intents(
+        &self,
+        order_ids: &[u128],
+    ) -> Result<Vec<Result<(), ApiError>>, ApiError> {
+        let mut items = Vec::with_capacity(order_ids.len());
+        for (position, order_id) in order_ids.iter().enumerate() {
+            let index = self.order_shard_or_primary(*order_id).await?;
+            items.push((
+                position,
+                index,
+                PerpCommand::CancelPerpIntent {
+                    order_id: *order_id,
+                },
+            ));
+        }
+        self.submit_order_command_batch(items, order_ids.len())
+            .await
+    }
+
+    /// Close dispatch outbox records after terminal engine events in one
+    /// ledger `SubmitBatch`.
+    pub async fn cancel_orders(
+        &self,
+        order_ids: &[u128],
+    ) -> Result<Vec<Result<(), ApiError>>, ApiError> {
+        let mut items = Vec::with_capacity(order_ids.len());
+        for (position, order_id) in order_ids.iter().enumerate() {
+            let index = self.order_shard_or_primary(*order_id).await?;
+            items.push((
+                position,
+                index,
+                PerpCommand::CancelPerpOrder {
+                    order_id: *order_id,
+                },
+            ));
+        }
+        self.submit_order_command_batch(items, order_ids.len())
+            .await
+    }
+
+    /// Bounded wait for a dispatcher to bind one perp intent. Returns the
+    /// latest view at the deadline (which may still be `PendingSubmit`).
+    pub async fn wait_for_submit(
+        &self,
+        order_id: u128,
+        timeout: Duration,
+    ) -> Result<Option<OrderView>, ApiError> {
+        let deadline = Instant::now() + timeout;
+        let mut attempt = 0usize;
+        loop {
+            let view = self.order(order_id).await?;
+            if view.as_ref().is_some_and(|view| {
+                view.order.state.is_terminal() || view.order.engine_sequence.is_some()
+            }) || Instant::now() >= deadline
+            {
+                return Ok(view);
+            }
+            tokio::time::sleep(crate::poll::retry_delay(attempt)).await;
+            attempt += 1;
+        }
     }
 
     async fn expect_ok(

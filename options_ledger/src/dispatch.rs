@@ -15,6 +15,7 @@ use std::time::SystemTime;
 use std::time::UNIX_EPOCH;
 
 use futures::Future;
+use futures::StreamExt;
 use matchengine_ledger_kit::grpc_client::GrpcClientProfile;
 use matchengine_raft::match_result::MatchEventKind;
 use matchengine_raft::network::grpc::MAX_MESSAGE_SIZE;
@@ -211,6 +212,8 @@ fn leader_addr(status: &tonic::Status) -> Option<String> {
 const MAX_ENGINE_BATCH: usize = 128;
 /// Bounded fan-out when resolving contract specs for a claimed page.
 const PREPARE_CONTRACT_CONCURRENCY: usize = 16;
+/// Bounded fan-out for independent option engine targets in one claimed page.
+const OPTION_DISPATCH_CONCURRENCY: usize = 16;
 const DEFAULT_LEASE_MS: u64 = 30_000;
 
 fn unix_ms() -> u64 {
@@ -229,11 +232,112 @@ pub fn default_worker_id() -> u64 {
     u64::from_le_bytes(hash.as_bytes()[..8].try_into().expect("8-byte hash")).max(1)
 }
 
+#[derive(Clone)]
 struct Prepared {
     record: OutboxRecord,
     intent: OrderIntent,
     target: TargetId,
     request: MatchEngineRequest,
+}
+
+/// Writes one target's coalesced engine batch and returns aligned responses.
+/// Runs without borrowing the dispatcher so independent targets can write
+/// concurrently. A failed write returns zero responses plus a failure count,
+/// leaving the replicated outbox lease to drive a retry.
+async fn dispatch_engine_group(
+    target: TargetId,
+    client: &mut TargetClient,
+    prepared: &[Prepared],
+) -> (Vec<(usize, MatchEngineResponse)>, u64) {
+    if prepared.is_empty() {
+        return (Vec::new(), 0);
+    }
+    let requests: Vec<MatchEngineRequest> =
+        prepared.iter().map(|item| item.request.clone()).collect();
+    let response = if requests.len() == 1 {
+        client.write(&requests[0]).await
+    } else {
+        client.write(&MatchEngineRequest::Batch { requests }).await
+    };
+    let result = match response {
+        Ok(result) => {
+            if let Some(recovered) = client.write_failures.succeed() {
+                info!(
+                    target,
+                    attempts = recovered.attempts,
+                    elapsed_ms = recovered.elapsed_ms,
+                    suppressed = recovered.suppressed,
+                    "option engine dispatch recovered"
+                );
+            }
+            result
+        }
+        Err(error) => {
+            // The lease expires and another tick retries; deterministic engine
+            // keys make a duplicate write safe.
+            if let Some(notice) = client.write_failures.fail() {
+                warn!(
+                    target,
+                    ?error,
+                    attempts = notice.attempts,
+                    elapsed_ms = notice.elapsed_ms,
+                    suppressed = notice.suppressed,
+                    "batched option engine dispatch failed; retrying with backoff"
+                );
+            }
+            return (Vec::new(), 1);
+        }
+    };
+    let responses = if prepared.len() == 1 {
+        vec![result.response]
+    } else {
+        result.response.batch
+    };
+    if responses.len() != prepared.len() {
+        // A batch-level rejection or malformed page. Retry each record
+        // individually so one bad row cannot hold the whole group.
+        warn!(
+            target,
+            expected = prepared.len(),
+            got = responses.len(),
+            "option engine batch returned an unexpected response count"
+        );
+        let mut out = Vec::new();
+        let mut failures = 0u64;
+        for (index, item) in prepared.iter().enumerate() {
+            let response = match client.write(&item.request).await {
+                Ok(result) => {
+                    if let Some(recovered) = client.write_failures.succeed() {
+                        info!(
+                            target,
+                            attempts = recovered.attempts,
+                            elapsed_ms = recovered.elapsed_ms,
+                            suppressed = recovered.suppressed,
+                            "option engine dispatch recovered"
+                        );
+                    }
+                    result.response
+                }
+                Err(error) => {
+                    failures = failures.saturating_add(1);
+                    if let Some(notice) = client.write_failures.fail() {
+                        warn!(
+                            target,
+                            ?error,
+                            attempts = notice.attempts,
+                            elapsed_ms = notice.elapsed_ms,
+                            suppressed = notice.suppressed,
+                            "per-record option engine dispatch failed"
+                        );
+                    }
+                    continue;
+                }
+            };
+            out.push((index, response));
+        }
+        return (out, failures);
+    }
+    (responses.into_iter().enumerate().collect(), 0)
 }
 
 pub struct OptionDispatcher {
@@ -400,7 +504,11 @@ impl OptionDispatcher {
             );
         }
         if records.is_empty() {
-            sleep(self.idle).await;
+            // AwaitPending already waited the idle interval; sleeping again
+            // would leave a blind window that delays a newly committed intent.
+            if self.await_pending.is_zero() {
+                sleep(self.idle).await;
+            }
             return;
         }
         self.stats.scanned += records.len() as u64;
@@ -549,11 +657,62 @@ impl OptionDispatcher {
             }
             self.submit_commands(commands).await;
         }
+        if groups.is_empty() {
+            return;
+        }
+        // One engine target per group; distinct targets are independent engine
+        // clusters and must not serialize behind each other. Move each client
+        // out of the map so groups can write concurrently with bounded
+        // fan-out, then commit every group's ledger commands in one batch.
+        let mut work = Vec::with_capacity(groups.len());
         for (target, prepared) in groups {
+            let Some(client) = self.targets.remove(&target) else {
+                self.stats.failures = self.stats.failures.saturating_add(1);
+                warn!(target, "no engine configured for a prepared option record");
+                continue;
+            };
+            let mut chunks = Vec::new();
             for chunk in prepared.chunks(MAX_ENGINE_BATCH) {
-                self.dispatch_group(target, chunk).await;
+                if chunk.len() > 1 {
+                    self.stats.batches = self.stats.batches.saturating_add(1);
+                }
+                chunks.push(chunk.to_vec());
+            }
+            work.push((target, client, chunks));
+        }
+        let results = futures::stream::iter(work.into_iter().map(
+            |(target, mut client, chunks)| async move {
+                let mut groups = Vec::with_capacity(chunks.len());
+                for prepared in chunks {
+                    let outcome = dispatch_engine_group(target, &mut client, &prepared).await;
+                    groups.push((prepared, outcome));
+                }
+                (target, client, groups)
+            },
+        ))
+        .buffer_unordered(OPTION_DISPATCH_CONCURRENCY)
+        .collect::<Vec<_>>()
+        .await;
+
+        let mut commands = Vec::new();
+        for (target, client, groups) in results {
+            let engine_id = client.engine_id();
+            self.targets.insert(target, client);
+            for (prepared, (responses, failures)) in groups {
+                self.stats.failures = self.stats.failures.saturating_add(failures);
+                for (index, response) in responses {
+                    let Some(item) = prepared.get(index) else {
+                        continue;
+                    };
+                    let applied = apply_response(item, &response, engine_id, &mut commands);
+                    self.stats.submitted += applied.submitted;
+                    self.stats.rejected += applied.rejected;
+                    self.stats.cancelled += applied.cancelled;
+                    self.stats.amended += applied.amended;
+                }
             }
         }
+        self.submit_commands(commands).await;
     }
 
     /// Waits for a claimable page before committing the replicated lease.
@@ -670,120 +829,6 @@ impl OptionDispatcher {
             target: spec.target,
             request,
         }))
-    }
-
-    async fn dispatch_group(&mut self, target: TargetId, prepared: &[Prepared]) {
-        if prepared.is_empty() {
-            return;
-        }
-        let Some(client) = self.targets.get_mut(&target) else {
-            self.stats.failures += 1;
-            warn!(target, "no engine configured for a prepared option record");
-            return;
-        };
-        let engine_id = client.engine_id();
-        let requests: Vec<MatchEngineRequest> =
-            prepared.iter().map(|item| item.request.clone()).collect();
-        let response = if requests.len() == 1 {
-            client.write(&requests[0]).await
-        } else {
-            self.stats.batches += 1;
-            client.write(&MatchEngineRequest::Batch { requests }).await
-        };
-        let result = match response {
-            Ok(result) => {
-                if let Some(recovered) = client.write_failures.succeed() {
-                    info!(
-                        target,
-                        attempts = recovered.attempts,
-                        elapsed_ms = recovered.elapsed_ms,
-                        suppressed = recovered.suppressed,
-                        "option engine dispatch recovered"
-                    );
-                }
-                result
-            }
-            Err(error) => {
-                // The lease expires and another tick retries; deterministic
-                // engine keys make a duplicate write safe.
-                self.stats.failures += 1;
-                if let Some(notice) = client.write_failures.fail() {
-                    warn!(
-                        target,
-                        ?error,
-                        attempts = notice.attempts,
-                        elapsed_ms = notice.elapsed_ms,
-                        suppressed = notice.suppressed,
-                        "batched option engine dispatch failed; retrying with backoff"
-                    );
-                }
-                return;
-            }
-        };
-
-        let responses = if prepared.len() == 1 {
-            vec![result.response]
-        } else {
-            result.response.batch
-        };
-        if responses.len() != prepared.len() {
-            // A batch-level rejection or malformed page. Retry each record
-            // individually so one bad row cannot hold the whole group.
-            warn!(
-                target,
-                expected = prepared.len(),
-                got = responses.len(),
-                "option engine batch returned an unexpected response count"
-            );
-            let mut commands = Vec::new();
-            for item in prepared {
-                let response = match client.write(&item.request).await {
-                    Ok(result) => {
-                        if let Some(recovered) = client.write_failures.succeed() {
-                            info!(
-                                target,
-                                attempts = recovered.attempts,
-                                elapsed_ms = recovered.elapsed_ms,
-                                suppressed = recovered.suppressed,
-                                "option engine dispatch recovered"
-                            );
-                        }
-                        result.response
-                    }
-                    Err(error) => {
-                        self.stats.failures += 1;
-                        if let Some(notice) = client.write_failures.fail() {
-                            warn!(
-                                target,
-                                ?error,
-                                attempts = notice.attempts,
-                                elapsed_ms = notice.elapsed_ms,
-                                suppressed = notice.suppressed,
-                                "per-record option engine dispatch failed"
-                            );
-                        }
-                        continue;
-                    }
-                };
-                let applied = apply_response(item, &response, engine_id, &mut commands);
-                self.stats.submitted += applied.submitted;
-                self.stats.rejected += applied.rejected;
-                self.stats.cancelled += applied.cancelled;
-                self.stats.amended += applied.amended;
-            }
-            self.submit_commands(commands).await;
-            return;
-        }
-
-        let mut commands = Vec::new();
-        for (item, response) in prepared.iter().zip(responses) {
-            let applied = apply_response(item, &response, engine_id, &mut commands);
-            self.stats.submitted += applied.submitted;
-            self.stats.rejected += applied.rejected;
-            self.stats.cancelled += applied.cancelled;
-            self.stats.amended += applied.amended;
-        }
-        self.submit_commands(commands).await;
     }
 
     async fn submit_commands(&mut self, commands: Vec<crate::types::OptionCommand>) {

@@ -48,11 +48,6 @@ use crate::routing::RoutedClient;
 use crate::routing::ShardEndpoint;
 use crate::state::ApiError;
 
-/// BFF poll cadence while waiting for the dispatcher to commit an outcome.
-const OUTBOX_POLL: Duration = Duration::from_millis(10);
-/// Let the dispatcher's follow-up `BindOrder` land after `ConfirmAmend`.
-const AMEND_BIND_SETTLE: Duration = Duration::from_millis(25);
-
 /// Reject a base-volume spot order that cannot pass the engine's precision
 /// rules before it reserves funds or creates a durable intent.
 ///
@@ -727,9 +722,7 @@ impl LedgerEnforcement {
 
     /// Waits for the dispatcher to acknowledge or reject a pending amend. An
     /// accepted reprice stays pending until the ingestor's ordered `Amended`
-    /// event confirms the terms and binds the new engine sequence; callers
-    /// re-read after [`AMEND_BIND_SETTLE`] so the returned sequence is the
-    /// amended identity.
+    /// event confirms the terms and binds the new engine sequence.
     pub async fn wait_for_amend(
         &self,
         order_id: u128,
@@ -760,6 +753,7 @@ impl LedgerEnforcement {
         timeout: Duration,
     ) -> Result<OrderView, ApiError> {
         let deadline = Instant::now() + timeout;
+        let mut attempt = 0usize;
         loop {
             let view = self.order(order_id).await?.ok_or_else(|| {
                 ApiError::new(
@@ -773,16 +767,16 @@ impl LedgerEnforcement {
             if settled || Instant::now() >= deadline {
                 return Ok(view);
             }
-            tokio::time::sleep(OUTBOX_POLL).await;
+            tokio::time::sleep(crate::poll::retry_delay(attempt)).await;
+            attempt += 1;
         }
     }
 
-    /// Reads the intent once more after an accepted amend so the dispatcher's
-    /// follow-up bind is visible. This is best-effort: a same-price reduction
-    /// keeps the sequence and returns immediately; a reprice may take one
-    /// extra Raft entry.
+    /// Re-reads the intent after an accepted amend. The ingestor confirms the
+    /// terms and binds the new engine sequence in one replicated apply, so the
+    /// settled view from [`Self::wait_for_amend`] is already final; this read
+    /// keeps the returned sequence authoritative without a fixed settle sleep.
     pub async fn settle_amend(&self, order_id: u128) -> Result<OrderView, ApiError> {
-        tokio::time::sleep(AMEND_BIND_SETTLE).await;
         self.order(order_id).await?.ok_or_else(|| {
             ApiError::new(
                 StatusCode::NOT_FOUND,

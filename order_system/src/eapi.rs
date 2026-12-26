@@ -28,7 +28,9 @@ use sha2::Sha256;
 
 use matchengine_options_ledger::client::OptionLedgerClient;
 use matchengine_options_ledger::types::ContractStatus;
+use matchengine_options_ledger::types::OptionCommand;
 use matchengine_options_ledger::types::OptionContractSpec;
+use matchengine_options_ledger::types::OptionOutcome;
 use matchengine_options_ledger::types::OptionRight;
 use matchengine_options_ledger::types::OptionRiskView;
 use matchengine_options_ledger::types::OrderView;
@@ -2549,6 +2551,11 @@ pub async fn user_trades(
     ok(response.json(rows), used)
 }
 
+struct PendingBatchPlace {
+    row_index: usize,
+    backend: std::sync::Arc<EngineBackend>,
+}
+
 #[post("/eapi/v1/batchOrders")]
 pub async fn batch_orders(
     app: Data<DemoApp>,
@@ -2589,27 +2596,29 @@ pub async fn batch_orders(
             used,
         );
     }
-    let mut rows = Vec::new();
-    for item in parsed {
+    let mut rows: Vec<Option<serde_json::Value>> = (0..parsed.len()).map(|_| None).collect();
+    let mut pending: Vec<PendingBatchPlace> = Vec::new();
+    let mut commands: Vec<crate::options_flow::OptionsBatchPlaceCommand> = Vec::new();
+    for (row_index, item) in parsed.into_iter().enumerate() {
         let Some(symbol) = item
             .get("symbol")
             .and_then(|value| value.as_str())
             .map(ToOwned::to_owned)
         else {
-            rows.push(serde_json::json!({"code": -1102, "msg": "symbol is required"}));
+            rows[row_index] = Some(serde_json::json!({"code": -1102, "msg": "symbol is required"}));
             continue;
         };
         let backend = match app.options_backend_by_symbol(&symbol).await {
             Ok(backend) => backend,
             Err(error) => {
-                rows.push(serde_json::json!({"code": -1121, "msg": error.message}));
+                rows[row_index] = Some(serde_json::json!({"code": -1121, "msg": error.message}));
                 continue;
             }
         };
         let options = match backend.options_required() {
             Ok(options) => options,
             Err(error) => {
-                rows.push(serde_json::json!({"code": -1121, "msg": error.message}));
+                rows[row_index] = Some(serde_json::json!({"code": -1121, "msg": error.message}));
                 continue;
             }
         };
@@ -2621,7 +2630,7 @@ pub async fn batch_orders(
         {
             Ok(side) => side,
             Err(error) => {
-                rows.push(serde_json::json!({"code": error.code, "msg": error.msg}));
+                rows[row_index] = Some(serde_json::json!({"code": error.code, "msg": error.msg}));
                 continue;
             }
         };
@@ -2636,7 +2645,7 @@ pub async fn batch_orders(
             }) {
             Ok(price) => price,
             Err(error) => {
-                rows.push(serde_json::json!({"code": error.code, "msg": error.msg}));
+                rows[row_index] = Some(serde_json::json!({"code": error.code, "msg": error.msg}));
                 continue;
             }
         };
@@ -2651,7 +2660,7 @@ pub async fn batch_orders(
             }) {
             Ok(volume) => volume,
             Err(error) => {
-                rows.push(serde_json::json!({"code": error.code, "msg": error.msg}));
+                rows[row_index] = Some(serde_json::json!({"code": error.code, "msg": error.msg}));
                 continue;
             }
         };
@@ -2665,7 +2674,7 @@ pub async fn batch_orders(
         ) {
             Ok(tif) => tif,
             Err(error) => {
-                rows.push(serde_json::json!({"code": -1115, "msg": error.message}));
+                rows[row_index] = Some(serde_json::json!({"code": -1115, "msg": error.message}));
                 continue;
             }
         };
@@ -2687,8 +2696,8 @@ pub async fn batch_orders(
             .get("newClientOrderId")
             .or_else(|| item.get("clientOrderId"))
             .and_then(|value| value.as_str());
-        match options
-            .place_intent(
+        let (_, command) = match options
+            .build_place_intent_command(
                 auth.user,
                 client_order_id,
                 side,
@@ -2704,29 +2713,67 @@ pub async fn batch_orders(
             )
             .await
         {
-            Ok(intent) => match options.order(intent.order_id).await {
-                Ok(Some(view)) => match options.contract().await {
-                    Ok(spec) => rows.push(order_projection(&view, &spec, backend.as_ref())),
-                    Err(error) => {
-                        let error = EapiError::from_api(error);
-                        rows.push(serde_json::json!({
-                            "code": error.code,
-                            "msg": error.msg,
-                        }));
-                    }
+            Ok(prepared) => prepared,
+            Err(error) => {
+                let error = EapiError::from_api(error);
+                rows[row_index] = Some(serde_json::json!({"code": error.code, "msg": error.msg}));
+                continue;
+            }
+        };
+        let ledger_addr = options.ledger_addr().to_string();
+        let client = options.client().clone();
+        pending.push(PendingBatchPlace {
+            row_index,
+            backend: backend.clone(),
+        });
+        commands.push(crate::options_flow::OptionsBatchPlaceCommand {
+            ledger_addr,
+            client,
+            command,
+        });
+    }
+
+    // One ledger Raft entry reserves every valid intent on a ledger, even
+    // when the batch crosses several option contracts. Per-item build errors
+    // already have their response row; valid items share this SubmitBatch.
+    let outcomes = crate::options_flow::submit_place_batch(commands).await;
+    for (item, outcome) in pending.into_iter().zip(outcomes) {
+        let row = match outcome {
+            Ok(intent) => match item.backend.options_required() {
+                Ok(options) => match options.order(intent.order_id).await {
+                    Ok(Some(view)) => match options.contract().await {
+                        Ok(spec) => order_projection(&view, &spec, item.backend.as_ref()),
+                        Err(error) => {
+                            let error = EapiError::from_api(error);
+                            serde_json::json!({"code": error.code, "msg": error.msg})
+                        }
+                    },
+                    _ => serde_json::json!({
+                        "orderId": u64::try_from(intent.order_id).unwrap_or(u64::MAX),
+                        "intentId": intent.order_id.to_string(),
+                        "status": "NEW",
+                    }),
                 },
-                _ => rows.push(serde_json::json!({
-                    "orderId": u64::try_from(intent.order_id).unwrap_or(u64::MAX),
-                    "intentId": intent.order_id.to_string(),
-                    "status": "NEW",
-                })),
+                Err(error) => {
+                    let error = EapiError::from_api(error);
+                    serde_json::json!({"code": error.code, "msg": error.msg})
+                }
             },
             Err(error) => {
                 let error = EapiError::from_api(error);
-                rows.push(serde_json::json!({"code": error.code, "msg": error.msg}));
+                serde_json::json!({"code": error.code, "msg": error.msg})
             }
-        }
+        };
+        rows[item.row_index] = Some(row);
     }
+    let rows: Vec<serde_json::Value> = rows
+        .into_iter()
+        .map(|row| {
+            row.unwrap_or_else(
+                || serde_json::json!({"code": -1100, "msg": "missing batch response"}),
+            )
+        })
+        .collect();
     ok(HttpResponse::Ok().json(rows), used)
 }
 
@@ -2784,23 +2831,77 @@ pub async fn batch_cancel(
             used,
         );
     }
-    let mut rows = Vec::new();
-    for order_id in ids {
-        let view = match options.order(order_id).await {
-            Ok(Some(view)) if view.order.user == auth.user => view,
-            _ => {
-                rows.push(serde_json::json!({"code": -2013, "msg": "Order does not exist."}));
-                continue;
+    let mut rows: Vec<Option<serde_json::Value>> = (0..ids.len()).map(|_| None).collect();
+    let mut pending: Vec<(usize, u128, OrderView)> = Vec::new();
+    for (row_index, order_id) in ids.into_iter().enumerate() {
+        match options.order(order_id).await {
+            Ok(Some(view)) if view.order.user == auth.user => {
+                pending.push((row_index, order_id, view));
             }
-        };
-        match options.cancel_intent(order_id).await {
-            Ok(_) => rows.push(order_projection(&view, &spec, backend.as_ref())),
-            Err(error) => {
-                let error = EapiError::from_api(error);
-                rows.push(serde_json::json!({"code": error.code, "msg": error.msg}));
+            _ => {
+                rows[row_index] =
+                    Some(serde_json::json!({"code": -2013, "msg": "Order does not exist."}));
             }
         }
     }
+    if !pending.is_empty() {
+        let commands: Vec<OptionCommand> = pending
+            .iter()
+            .map(|(_, order_id, _)| OptionCommand::CancelOptionIntent {
+                order_id: *order_id,
+            })
+            .collect();
+        match options.client().submit_batch(&commands).await {
+            Ok(responses) if responses.len() == commands.len() => {
+                for ((row_index, order_id, view), response) in pending.into_iter().zip(responses) {
+                    match response.outcome {
+                        OptionOutcome::Rejected { code } => {
+                            let error =
+                                EapiError::from_api(crate::options_flow::option_error(code));
+                            rows[row_index] =
+                                Some(serde_json::json!({"code": error.code, "msg": error.msg}));
+                        }
+                        _ => {
+                            let projected = match options.order(order_id).await {
+                                Ok(Some(updated)) => updated,
+                                _ => view,
+                            };
+                            rows[row_index] =
+                                Some(order_projection(&projected, &spec, backend.as_ref()));
+                        }
+                    }
+                }
+            }
+            Ok(_) => {
+                let error = EapiError::bad(
+                    -1100,
+                    format!(
+                        "options ledger batch returned an unexpected response count for {} orders",
+                        pending.len()
+                    ),
+                );
+                for (row_index, _, _) in pending {
+                    rows[row_index] =
+                        Some(serde_json::json!({"code": error.code, "msg": error.msg}));
+                }
+            }
+            Err(error) => {
+                let error = EapiError::from_api(crate::options_flow::ledger_error(error));
+                for (row_index, _, _) in pending {
+                    rows[row_index] =
+                        Some(serde_json::json!({"code": error.code, "msg": error.msg}));
+                }
+            }
+        }
+    }
+    let rows: Vec<serde_json::Value> = rows
+        .into_iter()
+        .map(|row| {
+            row.unwrap_or_else(
+                || serde_json::json!({"code": -1100, "msg": "missing batch response"}),
+            )
+        })
+        .collect();
     ok(HttpResponse::Ok().json(rows), used)
 }
 

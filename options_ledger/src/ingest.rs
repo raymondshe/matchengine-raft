@@ -47,7 +47,7 @@ use crate::types::OptionOutcome;
 use crate::types::TargetId;
 
 const RPC_TIMEOUT: Duration = Duration::from_secs(5);
-const UNBOUND_RETRY: Duration = Duration::from_millis(10);
+const UNBOUND_RETRY: Duration = Duration::from_micros(250);
 const UNBOUND_RETRY_MAX: Duration = Duration::from_millis(250);
 /// Default retry window for an engine page that references an order sequence
 /// the dispatcher has not bound yet. A worker restart can leave the ingestor

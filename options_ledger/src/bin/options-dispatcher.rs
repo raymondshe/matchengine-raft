@@ -5,6 +5,7 @@ use std::time::Duration;
 
 use anyhow::Context;
 use clap::Parser;
+use futures::FutureExt;
 use matchengine_options_ledger::client::OptionLedgerClient;
 use matchengine_options_ledger::dispatch::EngineTarget;
 use matchengine_options_ledger::dispatch::OptionDispatcher;
@@ -74,6 +75,72 @@ fn parse_engine(value: &str) -> Result<(u64, EngineTarget), String> {
     ))
 }
 
+/// Applies a reloaded target file between ticks. Target reloads must never run
+/// in the same `select!` as an active tick: cancelling that future mid-write
+/// would drop the engine clients removed from the dispatcher map.
+fn reload_targets(
+    dispatcher: &mut OptionDispatcher,
+    path: &std::path::Path,
+    observed_hash: &mut Option<u64>,
+    observed_revision: &mut u64,
+) {
+    let bytes = match std::fs::read(path) {
+        Ok(bytes) => bytes,
+        Err(error) => {
+            eprintln!(
+                "option dispatcher: cannot read targets {}: {error}",
+                path.display()
+            );
+            return;
+        }
+    };
+    let hash = u64::from_le_bytes(
+        blake3::hash(&bytes).as_bytes()[..8]
+            .try_into()
+            .expect("8-byte hash"),
+    );
+    if *observed_hash == Some(hash) {
+        return;
+    }
+    match OptionTargetsFile::load(path) {
+        Ok(file) => {
+            let revision = file.catalog_revision;
+            if revision_is_stale(*observed_revision, revision) {
+                *observed_hash = Some(hash);
+                eprintln!(
+                    "option dispatcher: ignoring stale catalog revision {revision} (applied {})",
+                    *observed_revision
+                );
+                return;
+            }
+            let groups = file.groups.len();
+            let desired: std::collections::BTreeMap<_, _> = file.engines().into_iter().collect();
+            if dispatcher.target_configs() == desired {
+                // A phase/readiness annotation changed but the engine mapping
+                // did not: no lane to re-key, and the ledger cursor stays
+                // valid (#53c).
+                *observed_hash = Some(hash);
+                *observed_revision = revision;
+                return;
+            }
+            match dispatcher.set_targets(desired.into_iter().collect()) {
+                Ok(()) => {
+                    *observed_hash = Some(hash);
+                    *observed_revision = revision;
+                    println!(
+                        "option dispatcher: reloaded {} targets in {groups} groups (catalog revision {revision})",
+                        dispatcher.targets().count()
+                    );
+                }
+                Err(error) => {
+                    eprintln!("option dispatcher: target reload rejected: {error}")
+                }
+            }
+        }
+        Err(error) => eprintln!("option dispatcher: target file rejected: {error}"),
+    }
+}
+
 #[tokio::main(flavor = "multi_thread")]
 async fn main() -> anyhow::Result<()> {
     let filter = tracing_subscriber::EnvFilter::try_from_default_env()
@@ -139,68 +206,20 @@ async fn main() -> anyhow::Result<()> {
     let mut observed_hash: Option<u64> = None;
     let mut observed_revision = 0u64;
     loop {
+        if opt.targets.is_some()
+            && reload.tick().now_or_never().is_some()
+            && let Some(path) = &opt.targets
+        {
+            reload_targets(
+                &mut dispatcher,
+                path,
+                &mut observed_hash,
+                &mut observed_revision,
+            );
+        }
         tokio::select! {
             _ = &mut shutdown => break,
             _ = dispatcher.tick() => {}
-            _ = reload.tick(), if opt.targets.is_some() => {
-                let Some(path) = &opt.targets else { continue };
-                let bytes = match std::fs::read(path) {
-                    Ok(bytes) => bytes,
-                    Err(error) => {
-                        eprintln!("option dispatcher: cannot read targets {}: {error}", path.display());
-                        continue;
-                    }
-                };
-                let hash = u64::from_le_bytes(
-                    blake3::hash(&bytes).as_bytes()[..8]
-                        .try_into()
-                        .expect("8-byte hash"),
-                );
-                if observed_hash == Some(hash) {
-                    continue;
-                }
-                match OptionTargetsFile::load(path) {
-                    Ok(file) => {
-                        let revision = file.catalog_revision;
-                        if revision_is_stale(observed_revision, revision) {
-                            observed_hash = Some(hash);
-                            eprintln!(
-                                "option dispatcher: ignoring stale catalog revision {revision} (applied {observed_revision})"
-                            );
-                            continue;
-                        }
-                        let groups = file.groups.len();
-                        let desired: std::collections::BTreeMap<_, _> = file
-                            .engines()
-                            .into_iter()
-                            .collect();
-                        if dispatcher.target_configs() == desired {
-                            // A phase/readiness annotation changed but the
-                            // engine mapping did not: no lane to re-key, and
-                            // the ledger cursor stays valid (#53c).
-                            observed_hash = Some(hash);
-                            observed_revision = revision;
-                            continue;
-                        }
-                        match dispatcher.set_targets(desired.into_iter().collect()) {
-                        Ok(()) => {
-                            observed_hash = Some(hash);
-                            observed_revision = revision;
-                            println!(
-                                "option dispatcher: reloaded {} targets in {groups} groups (catalog revision {revision})",
-                                dispatcher.targets().count()
-                            );
-                        }
-                        Err(error) => eprintln!(
-                            "option dispatcher: target reload rejected: {error}"
-                        ),
-                        }
-                    }
-                    Err(error) => eprintln!(
-                        "option dispatcher: target file rejected: {error}"
-                    ),
-                }
-            }
         }
     }
     let stats = dispatcher.stats();

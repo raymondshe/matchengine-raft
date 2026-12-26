@@ -666,12 +666,16 @@ instead of unbounded and an unresolved wait returns `202` with the explicit pend
 
 `POST /eapi/v1/batchOrders` accepts at most **100** orders. Binance processes them concurrently and
 does not guarantee response order; our BFF preserves request order and returns one result per
-order, which is a strict superset for clients that only read the array. Mass cancel (`allOpenOrders`,
+order, which is a strict superset for clients that only read the array. The BFF builds every valid
+command first and groups them by options ledger, so a batch crossing several contracts on one
+ledger reserves every valid intent in one `SubmitBatch` Raft entry while malformed rows get
+per-item errors. `DELETE /eapi/v1/batchOrders` and the scoped mass-cancel routes (`allOpenOrders`,
 `allOpenOrdersByUnderlying`, native `DELETE /options/v1/orders`, `POST /options/v1/orders/cancel-all`)
-is strictly scoped and returns `{cancelled,pending,errors}` arrays of per-order
-`{code,msg,orderId,intentId,clientOrderId,status,engineSequence}` outcomes; it cursor-pages all
-matching open orders, so more than 128 open orders are fully processed without touching another
-symbol or underlying.
+also batch their cancel intents through `SubmitBatch` and return `{cancelled,pending,errors}`
+arrays of `{code,msg,orderId,intentId,clientOrderId,status,engineSequence}` outcomes; mass cancel
+cursor-pages all matching open orders, so more than 128 open orders are fully processed without
+touching another symbol or underlying. Batch amend is not provided; use batch cancel + batch
+placement to replace a ladder (single-order amend remains available).
 
 Query parameters for the read endpoints:
 
@@ -946,6 +950,7 @@ These are not Binance endpoints. They expose the options product without pretend
 | `GET /options/v1/margin/quote?symbol=…&user_id=…&side=…&price=…&volume=…&leverage=…&margin_mode=…` | premium/IM/MM, effective leverage, max contracts, required hold and risk epoch |
 | `GET /options/v1/orders?user_id=…&open=…&symbol=…&underlying=…&group=…&side=…&expiry_ts=…&limit=…&before=…` | scoped order history or open orders; filters intersect, `limit` 1–512, cursor (`before`/`cursor`) with `X-Options-Next-Before`/`X-Options-Has-More`; `underlying=` includes retained contracts after their live target retires |
 | `POST /options/v1/orders` | durable `PlaceOptionIntent`; `202` with the intent status URL |
+| `POST /options/v1/orders/batch` | batch durable `PlaceOptionIntent` (1–64 tickets, optionally across contracts); valid commands are grouped per options ledger into one `SubmitBatch`, malformed/rejected rows stay item-local, response is the shared per-item batch envelope (`schema_version:3`, `product:"options"`) |
 | `GET /options/v1/orders/{id}?symbol=…` | order/intent state, outbox state and engine sequence |
 | `DELETE /options/v1/orders/{id}?symbol=…` | replicated `CancelOptionIntent`; `202` |
 | `POST /options/v1/orders/{id}/amend?symbol=…` | replicated `AmendOptionIntent`; `202` |

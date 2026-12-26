@@ -2491,7 +2491,15 @@ impl LedgerState {
     ) -> Result<LedgerOutcome, LedgerErrorCode> {
         let cursor_key = (target, engine_id);
         let previous_cursor = self.engine_cursors.get(&cursor_key).copied();
-        if previous_cursor.is_some_and(|previous| cursor < previous) {
+        // A router retry replays every shard command of the page, including
+        // earlier non-empty posting batches whose cursor is behind the shard's
+        // page-boundary cursor. Only a batch that would advance postings past
+        // the stored cursor while claiming an older page boundary is out of
+        // order; pure replays are skipped below and keep the cursor monotonic.
+        if let Some(previous) = previous_cursor
+            && cursor < previous
+            && postings.iter().any(|posting| posting.event_id > previous)
+        {
             return Err(LedgerErrorCode::EventOutOfOrder);
         }
         let mut seen_in_page = FxHashSet::default();
@@ -5408,6 +5416,40 @@ mod tests {
             ),
             "{replay:?}"
         );
+
+        // A router retry replays every command of the page. An earlier
+        // non-empty posting batch carries its own cursor behind the shard's
+        // page-boundary cursor; it is a skipped replay, not out-of-order, and
+        // must not move the persisted cursor backwards.
+        let page_cursor = EventId {
+            log_index: 6,
+            ordinal: 0,
+        };
+        let advance = buyer_shard.apply(&LedgerCommand::ApplySpotPostings {
+            target: 1,
+            engine_id: 7,
+            cursor: page_cursor,
+            postings: Vec::new(),
+        });
+        assert_eq!(
+            advance.outcome,
+            LedgerOutcome::PostingsIngested {
+                applied: 0,
+                skipped: 0,
+                cursor: page_cursor,
+            }
+        );
+        let stale = apply_postings(&mut buyer_shard, vec![taker]);
+        assert_eq!(
+            stale.outcome,
+            LedgerOutcome::PostingsIngested {
+                applied: 0,
+                skipped: 1,
+                cursor: page_cursor,
+            }
+        );
+        assert_eq!(buyer_shard.engine_cursor(1, 7), Some(page_cursor));
+        buyer_shard.validate().unwrap();
 
         // Two postings that each fit the open volume, but together overfill,
         // reject atomically and leave the cursor and order unchanged.

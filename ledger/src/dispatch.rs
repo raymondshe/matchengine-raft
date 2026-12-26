@@ -497,12 +497,20 @@ pub struct Dispatcher {
     retention_marks: HashMap<u64, Instant>,
     seen: HashMap<(u128, OutboxKind), Instant>,
     deferred: Vec<(Instant, OutboxRecord)>,
-    last_attempt: HashMap<(u128, OutboxKind), Instant>,
+    /// Per outbox generation `(order, kind, outbox seq)`. A new mutation of the
+    /// same kind (for example a second spot amend within 1 s) is a new generation
+    /// and must not be throttled by the previous record's attempt.
+    last_attempt: HashMap<(u128, OutboxKind, u64), Instant>,
     poll_failures: FailureLog,
     poll_backoff: Backoff,
     await_failures: FailureLog,
     retention_failures: FailureLog,
     stats: DispatchStats,
+}
+
+/// Identity of one outbox generation for the per-record retry throttle.
+fn attempt_key(record: &OutboxRecord) -> (u128, OutboxKind, u64) {
+    (record.order_id, record.kind, record.seq)
 }
 
 impl Dispatcher {
@@ -896,7 +904,7 @@ impl Dispatcher {
         let mut groups: HashMap<u64, Vec<(OutboxRecord, OrderIntent)>> = HashMap::new();
         let mut fallback = Vec::new();
         for record in records {
-            let key = (record.order_id, record.kind);
+            let key = attempt_key(&record);
             if let Some(last) = self.last_attempt.get(&key)
                 && last.elapsed() < Duration::from_secs(1)
             {
@@ -956,8 +964,7 @@ impl Dispatcher {
                 }
                 let now = Instant::now();
                 for (record, _) in &prepared {
-                    self.last_attempt
-                        .insert((record.order_id, record.kind), now);
+                    self.last_attempt.insert(attempt_key(record), now);
                 }
                 chunks.push_back((requests, prepared));
             }
@@ -1058,7 +1065,7 @@ impl Dispatcher {
         prepared: Vec<(OutboxRecord, OrderIntent)>,
     ) -> usize {
         for (record, _) in &prepared {
-            self.last_attempt.remove(&(record.order_id, record.kind));
+            self.last_attempt.remove(&attempt_key(record));
         }
         let mut dispatched = 0usize;
         for (record, _) in prepared {
@@ -1183,7 +1190,7 @@ impl Dispatcher {
     }
 
     async fn dispatch_one(&mut self, record: OutboxRecord) -> bool {
-        let key = (record.order_id, record.kind);
+        let key = attempt_key(&record);
         if let Some(last) = self.last_attempt.get(&key)
             && last.elapsed() < Duration::from_secs(1)
         {

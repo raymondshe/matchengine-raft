@@ -662,6 +662,45 @@ fn cross_cell_postings_apply_one_side_and_skip_duplicates() {
         Fixed::from_units(1)
     );
     assert!(state.posting_applied(1, 9, 1));
+
+    // A router retry carries an earlier posting batch after the cell already
+    // reached the page boundary. It is skipped as a replay and the cursor
+    // stays at the page boundary rather than regressing to the page event id.
+    let page_cursor = EventId {
+        log_index: 10,
+        ordinal: 0,
+    };
+    let advance = state.apply(&PerpCommand::ApplyPerpPostings {
+        target: 1,
+        engine_id: 1,
+        cursor: page_cursor,
+        postings: Vec::new(),
+    });
+    assert!(matches!(
+        advance.outcome,
+        PerpOutcome::PostingsIngested {
+            applied: 0,
+            skipped: 0,
+            cursor,
+        } if cursor == page_cursor
+    ));
+    let stale = state.apply(&PerpCommand::ApplyPerpPostings {
+        target: 1,
+        engine_id: 1,
+        cursor: event_id,
+        postings: vec![posting],
+    });
+    assert!(
+        matches!(
+            stale.outcome,
+            PerpOutcome::PostingsIngested {
+                applied: 0,
+                skipped: 1,
+                cursor,
+            } if cursor == page_cursor
+        ),
+        "{stale:?}"
+    );
     state.validate().unwrap();
 }
 

@@ -772,10 +772,27 @@ membership changes, failure drills and recovery.
 <a name="performance"></a>
 ## 📊 Performance
 
-Headline numbers from the reference machine (Apple M4, Rust 1.93.1, release bench profile). Book-only
+Headline numbers from the reference Apple M4 (release profile). Book-only
 rows exclude HTTP, Raft and WAL; replicated rows use four in-process loopback voters with WAL fsync
 disabled. Methodology, percentiles, durability modes and caveats are in
 [`docs/PERFORMANCE.md`](./docs/PERFORMANCE.md).
+
+**Order API latency — live venue HFT pass (2026-12-26).** Best observed medians on OrbStack
+(`match-quickstart`, `trade_sim` paused, latest `0.0.41-*` images):
+
+| Live order-API path | Best result |
+|---|---:|
+| Perp state / spot `fresh=1` state | **1.1 ms** / **1.7 ms** p50 |
+| Book / backends / option mark | **0.90 ms** / **1.41 ms** / **0.67 ms** p50 |
+| 16-worker state polling — spot / perp | **1,957 rps / 5.3 ms** · **1,729 rps / 5.95 ms** |
+| Single effective bind — spot / perp / delivery | **7.6 ms** / **5.7 ms** / **9.2 ms** p50 |
+| Single amend / cancel — spot & perp & delivery | **~7–10 ms** p50 |
+| Options single place / amend / cancel | **6.6 ms** / **1.5 ms** / **1.5 ms** p50 |
+| 10-order batch all bound — spot / perp / delivery / options | **22 ms** / **21 ms** / **12.5 ms** / **12.9 ms** p50 |
+| BFF `bff_outbox_wait` | **6.8 ms** p50 |
+
+Full tables, server-hop breakdown, method and tail caveats are in
+[`docs/PERFORMANCE.md`](./docs/PERFORMANCE.md#live-order-api-latency-2026-12-26-hft-pass).
 
 **Small footprint.** The complete 12-process spot + perpetual Rust path—two engines, two ledgers,
 BFF, market-data service and workers—measured about **153 MiB RSS** in release with market data and

@@ -2,6 +2,80 @@
 
 Completed work record moved out of [`TODO.md`](../TODO.md). Newest first; `git log -- TODO.md` preserves the full inline record from earlier revisions.
 
+- **2026-12-26 — HFT order-API latency pass.**
+  - **Transport and BFF waits:** TCP_NODELAY on engine/ledger tonic servers and clients; BFF
+    ledger waits use adaptive 250 µs→10 ms polling and no fixed post-amend settle sleep; cached
+    `/state` cursor validation is coalesced outside the cache lock; uncached perp/delivery state
+    reads coalesce by `(user, asset)` with read-your-writes barriers. Cached spot/perp/options
+    state, book, events and assets reads stayed sub-2 ms median and no longer stall at ~42–46 ms.
+  - **Spot mutations:** dispatcher retry throttle keyed by outbox generation so repeated amends
+    on one order no longer wait ~1 s; spot router applies independent ledger cells concurrently,
+    skips redundant page-boundary cursor writes, and uses persistent event streams in the
+    quickstart lab. Unbound-sequence retries in the spot router are adaptive instead of a fixed
+    25 ms sleep, cutting immediate place→amend latency from ~35 ms to ~10 ms.
+  - **Perp/delivery/options:** `UnknownSequence` bind-race retries start at 250 µs and double to
+    250 ms within grace; perp/delivery/options dispatchers no longer add a second `idle` sleep
+    after an `AwaitPending` timeout; the options dispatcher writes independent contract engine
+    targets concurrently, commits their binds in one ledger batch, and handles target-file reloads
+    between ticks so reload cannot cancel an in-flight dispatch.
+  - **Private WebSocket order events:** spot private-stream resolution retries
+    `view_by_sequence` across the dispatcher bind/confirm window (~29 ms bounded adaptive wait),
+    probes both identities for amended events, and falls back to a fresh full-book owner read;
+    unresolved book-only frames leave `clientOrderId`/`intentId` empty instead of fabricating
+    `"0"`. Order BFF rolled to `matchengine-order-system:0.0.41-wsrace1`;
+    `bench_private_ws_latency.py --products spot,perp,delivery,options --iterations 30`
+    reported spot place/amend/cancel missing 0/30 and client-id preservation 30/30
+    (perp/delivery/options controls 0 missing).
+  - **Live OrbStack deploy (`match-quickstart`):** order BFF rolled from
+    `matchengine-order-system:0.0.41-latency2` to `0.0.41-wsrace1`; spot ledger/workers/routers
+    `matchengine-ledger:0.0.41-spotfast2`; perp ledger/workers/router
+    `matchengine-perp-ledger:0.0.41-fast1`; delivery ledger/workers
+    `matchengine-delivery-ledger:0.0.41-fast1`; options ledger/workers
+    `matchengine-options-ledger:0.0.41-fast2` (all operator upgrades or static router image rolls;
+    all services Ready; probe user 2 left with zero open orders).
+  - **Measured (`scripts/bench_mm_latency.py`, `trade_sim` paused, 80 reads / 20 single writes /
+    10×10 batches):** single spot/perp/delivery place/amend/cancel medians ~8–15 ms (from
+    10–189 ms; baseline tails up to 233 ms); options amend/cancel ~1.6–2.3 ms, place ~9 ms;
+    spot batch all-bound p50 ~17–23 ms (from 142 ms), perp ~19–27 ms (from 517 ms), delivery
+    ~11–17 ms (from 510 ms), options 5-contract batch p50 ~12–27 ms (from 130 ms) with the prior
+    ~500 ms blind-window tail removed; concurrent perp state ~6–16 ms p50 / 545–1,392 rps (from
+    325 ms / 48.5 rps). BFF `bff_outbox_wait` median ~5–6 ms (from 41.9 ms), p90 ~10–21 ms (from
+    46.1 ms). Results vary with HPA replica count and host load; raw probe outputs stayed outside
+    `reports/`.
+  - **Checks:** `order_system`, `ledger`, `perp_ledger`, `delivery_ledger` and `options_ledger`
+    fmt/clippy (`-D warnings`) plus targeted lib/integration tests (`poll`, `dispatch_batch`,
+    ingest/router, options lib 97 tests), Rust 1.95 `--all-targets --locked` checks,
+    `scripts/check-docs.py`, `scripts/check-pins.py` and `git diff --check`.
+
+- **2026-12-26 — Batch order API for perpetual, delivery and options.**
+  - **Perp/delivery:** `EngineBackend::place_batch` now supports perpetual and delivery targets:
+    validates every ticket (same target, max 64, unique `client_order_id`), reserves all intents in
+    one ledger `SubmitBatch` per user shard, rejects partial reservations on item failure, and in
+    ledger mode waits for dispatcher binds while inline mode submits one engine `Batch` and binds
+    every resting sequence with one ledger batch. `cancel_batch` records perp/delivery ledger-mode
+    cancels in one `SubmitBatch` per shard (inline perp/delivery keep sequential cancels).
+  - **Options:** added native `POST /options/v1/orders/batch` (1–64 tickets, cross-contract;
+    grouped per ledger `SubmitBatch`, per-item errors, shared batch outcome envelope) and unified
+    `/eapi/v1/batchOrders` POST/DELETE plus native scoped mass-cancel on batched ledger
+    `SubmitBatch` commands instead of per-item loops. Batch amend is not exposed; cancel batch +
+    place batch is the documented replacement path.
+  - **Tests/docs:** perp ledger+inline batch place/cancel and rollback, delivery ledger flow and
+    inline engine `Batch` integration, options cross-contract native/EAPI batch and mass-cancel
+    regression tests; updated `order_system/README.md`, `docs/API_REFERENCE.md`,
+    `docs/options/OPTIONS_BINANCE_API.md`, `docs/ENGINE_WRITE_OWNERSHIP.md`.
+  - **Live OrbStack deploy (`match-quickstart`):** built
+    `matchengine-order-system:0.0.41-batch1`
+    (`sha256:7b1dfe0dc2ae34c01b80cd10737b691810702852d2de3500003c7a6a855d63a7`) with
+    `docker/orbstack.Dockerfile --target order_system`, rolled `quick-orders` through the manager
+    `POST /api/v1/order-systems/quick-orders/upgrade` API (deployment `2/2` Ready, status `Ready`).
+    Live smoke: `/options/v1/orders/batch` returns `400` for an empty ticket list and the per-item
+    `batch item 0` rejection envelope for an unknown contract; `/api/v1/orders/batch` on perpetual
+    and delivery reaches the new product validation (`batch item 0: perp/delivery ...`) instead of
+    the old unsupported error, without creating orders.
+  - **Checks:** `order_system` `cargo fmt --check`, `cargo clippy --all-targets --locked -D
+    warnings`, full `--locked` tests (205 lib + drain), Rust 1.95 `--all-targets --locked` check,
+    `scripts/check-docs.py`, `scripts/check-pins.py`, `git diff --check`.
+
 - **2026-12-25 — Options rotation after `qqq-261225` expiry, zero-mark log quieting, and live Trading successor.**
   - **Log review fixes (three options/market-data warnings):** `options-risk` now treats a
     non-positive replicated mark as a no-op (`usable_risk_mark`) instead of logging

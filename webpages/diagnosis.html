@@ -1,0 +1,444 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Architecture Diagnosis — Matchengine Raft</title>
+  <meta name="description" content="Source-backed Archify Architecture Diagnosis for Matchengine Raft: complexity hotspots, coupling signals and dependency Atlas across core Rust crates, ledgers, BFF, market data, terminal and control plane.">
+  <meta name="theme-color" content="#05080f">
+  <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'%3E%3Crect width='64' height='64' rx='16' fill='%2307101d'/%3E%3Cpath d='M36 8 16 36h13l-2 20 21-29H35z' fill='%2322d3ee'/%3E%3C/svg%3E">
+  <style>
+    :root {
+      --bg: #05080f; --panel: rgba(13,22,38,.68); --line: rgba(148,163,184,.16); --line-strong: rgba(148,163,184,.3);
+      --text: #eef4fb; --muted: #97a8c1; --faint: #65758d;
+      --cyan: #22d3ee; --teal: #2dd4bf; --green: #34d399; --amber: #fbbf24; --violet: #a78bfa; --rose: #fb7185;
+      --grad: linear-gradient(120deg,#22d3ee 0%,#2dd4bf 42%,#86efac 100%);
+      --mono: ui-monospace,"SFMono-Regular","JetBrains Mono","Cascadia Code",Menlo,Consolas,monospace;
+      --sans: -apple-system,BlinkMacSystemFont,"Segoe UI",Inter,Roboto,Helvetica,Arial,sans-serif;
+    }
+    * { box-sizing: border-box; }
+    html { scroll-behavior: smooth; }
+    body { margin: 0; background: var(--bg); color: var(--text); font-family: var(--sans); line-height: 1.65; -webkit-font-smoothing: antialiased; overflow-x: hidden; }
+    a { color: inherit; text-decoration: none; }
+    code { font-family: var(--mono); font-size: .86em; background: rgba(148,163,184,.1); border: 1px solid rgba(148,163,184,.13); padding: .08em .4em; border-radius: 6px; color: #cde9f5; }
+    h1, h2, h3, h4 { margin: 0; line-height: 1.12; letter-spacing: -.03em; }
+    p { margin: 0; }
+    ul { margin: 0; padding: 0; list-style: none; }
+    .container { width: min(1160px, calc(100% - 48px)); margin: 0 auto; }
+    .ambient {
+      position: fixed; inset: 0; z-index: -2; pointer-events: none;
+      background:
+        radial-gradient(1000px 620px at 82% -8%, rgba(34,211,238,.13), transparent 62%),
+        radial-gradient(820px 560px at 2% 12%, rgba(52,211,153,.09), transparent 62%),
+        radial-gradient(760px 520px at 55% 76%, rgba(167,139,250,.055), transparent 66%),
+        var(--bg);
+    }
+    .ambient::after {
+      content: ""; position: absolute; inset: 0;
+      background-image: linear-gradient(rgba(148,163,184,.05) 1px, transparent 1px), linear-gradient(90deg, rgba(148,163,184,.05) 1px, transparent 1px);
+      background-size: 64px 64px;
+      mask-image: linear-gradient(to bottom, rgba(0,0,0,.7), transparent 72%);
+      -webkit-mask-image: linear-gradient(to bottom, rgba(0,0,0,.7), transparent 72%);
+    }
+    header.site {
+      position: sticky; top: 0; z-index: 20; background: rgba(5,8,15,.75);
+      backdrop-filter: blur(18px) saturate(140%); -webkit-backdrop-filter: blur(18px) saturate(140%);
+      border-bottom: 1px solid var(--line);
+    }
+    .nav { display: flex; align-items: center; gap: 24px; height: 66px; }
+    .brand { display: inline-flex; align-items: center; gap: 10px; font-weight: 750; letter-spacing: -.02em; white-space: nowrap; }
+    .brand-mark { width: 30px; height: 30px; border-radius: 9px; display: grid; place-items: center; background: linear-gradient(135deg, rgba(34,211,238,.22), rgba(52,211,153,.14)); border: 1px solid rgba(34,211,238,.38); color: var(--cyan); }
+    .brand-mark svg { width: 16px; height: 16px; }
+    .brand-logo { height: 32px; width: auto; display: block; flex: none; }
+    .nav-links { display: flex; gap: 4px; margin-left: 16px; }
+    .nav-links a { padding: 7px 11px; border-radius: 9px; color: var(--muted); font-size: .88rem; }
+    .nav-links a:hover, .nav-links a.active { color: var(--text); background: rgba(148,163,184,.09); }
+    .nav-actions { margin-left: auto; display: flex; gap: 9px; }
+    .btn { display: inline-flex; align-items: center; justify-content: center; gap: 8px; padding: 10px 16px; border-radius: 11px; font-weight: 650; font-size: .88rem; border: 1px solid transparent; transition: transform .2s ease, border-color .2s ease, background .2s ease; }
+    .btn svg { width: 14px; height: 14px; }
+    .btn:hover { transform: translateY(-1px); }
+    .btn-primary { color: #031016; background: var(--grad); box-shadow: 0 8px 24px rgba(34,211,238,.22); }
+    .btn-ghost { background: rgba(255,255,255,.035); border-color: var(--line-strong); color: var(--text); }
+    .btn-ghost:hover { border-color: rgba(34,211,238,.45); background: rgba(34,211,238,.07); }
+    .btn-small { padding: 7px 12px; font-size: .8rem; border-radius: 9px; }
+
+    .hero { padding: 78px 0 42px; }
+    .eyebrow { display: inline-flex; align-items: center; gap: 9px; font-family: var(--mono); font-size: .7rem; letter-spacing: .16em; text-transform: uppercase; color: var(--cyan); margin-bottom: 16px; }
+    .eyebrow::before { content: ""; width: 22px; height: 1px; background: var(--cyan); opacity: .7; }
+    h1 { font-size: clamp(2.6rem, 5vw, 4.2rem); font-weight: 760; letter-spacing: -.045em; line-height: 1.02; margin-bottom: 20px; max-width: 880px; }
+    h1 .grad { background: var(--grad); -webkit-background-clip: text; background-clip: text; color: transparent; }
+    .lead { color: #b3c2d7; font-size: 1.05rem; max-width: 760px; line-height: 1.72; }
+    .lead strong { color: var(--text); font-weight: 620; }
+    .hero-actions { display: flex; flex-wrap: wrap; gap: 10px; margin-top: 26px; }
+
+    .stats { display: grid; grid-template-columns: repeat(6, 1fr); border-top: 1px solid var(--line); border-bottom: 1px solid var(--line); margin-top: 50px; background: linear-gradient(90deg, rgba(255,255,255,.02), transparent); }
+    .stat { padding: 20px 18px; border-left: 1px solid var(--line); }
+    .stat:first-child { border-left: 0; padding-left: 2px; }
+    .stat .v { font-family: var(--mono); font-size: clamp(1.35rem, 2.1vw, 1.8rem); letter-spacing: -.04em; color: #f4f9ff; line-height: 1.1; }
+    .stat .v em { font-style: normal; font-size: .56em; color: var(--cyan); }
+    .stat .k { color: var(--muted); font-size: .78rem; margin-top: 5px; }
+
+    .section { padding: 72px 0; }
+    .section-head { max-width: 770px; margin-bottom: 30px; }
+    h2 { font-size: clamp(1.85rem, 3.2vw, 2.6rem); letter-spacing: -.04em; margin-bottom: 12px; }
+    h2 .grad { background: var(--grad); -webkit-background-clip: text; background-clip: text; color: transparent; }
+    .section-head p { color: var(--muted); font-size: .98rem; line-height: 1.7; }
+    .section-head p strong { color: #dbe7f5; font-weight: 600; }
+
+    .callout { border: 1px solid var(--line); border-radius: 18px; padding: 24px 26px; background: linear-gradient(135deg, rgba(34,211,238,.055), rgba(255,255,255,.015)); display: grid; grid-template-columns: 1.1fr .9fr; gap: 30px; align-items: start; }
+    .callout h3 { font-size: 1.05rem; margin-bottom: 8px; }
+    .callout p { color: var(--muted); font-size: .86rem; line-height: 1.65; }
+    .callout p + p { margin-top: 8px; }
+    .steps { display: grid; gap: 9px; }
+    .step { display: flex; gap: 11px; align-items: flex-start; padding: 10px 12px; border: 1px solid var(--line); border-radius: 11px; background: rgba(255,255,255,.02); }
+    .step b { flex: none; width: 22px; height: 22px; border-radius: 7px; display: grid; place-items: center; font-family: var(--mono); font-size: .68rem; color: var(--cyan); background: rgba(34,211,238,.09); border: 1px solid rgba(34,211,238,.2); }
+    .step span { color: var(--muted); font-size: .81rem; line-height: 1.5; }
+    .step span strong { color: #d9e6f5; font-weight: 600; }
+
+    .slice-grid { display: grid; grid-template-columns: repeat(2, 1fr); gap: 16px; }
+    .slice-card { border: 1px solid var(--line); border-radius: 18px; padding: 22px 22px 18px; background: linear-gradient(170deg, rgba(255,255,255,.035), rgba(255,255,255,.01)); display: flex; flex-direction: column; gap: 12px; position: relative; overflow: hidden; transition: border-color .22s ease, transform .22s ease; }
+    .slice-card::before { content: ""; position: absolute; inset: 0 0 auto 0; height: 2px; background: linear-gradient(90deg, var(--accent, var(--cyan)), transparent 75%); }
+    .slice-card:hover { border-color: rgba(34,211,238,.32); transform: translateY(-2px); }
+    .slice-card.wide { grid-column: 1 / -1; }
+    .slice-top { display: flex; align-items: flex-start; justify-content: space-between; gap: 16px; }
+    .slice-kicker { font-family: var(--mono); font-size: .64rem; letter-spacing: .13em; text-transform: uppercase; color: var(--accent, var(--cyan)); margin-bottom: 6px; }
+    .slice-card h3 { font-size: 1.2rem; letter-spacing: -.025em; margin-bottom: 5px; }
+    .slice-scope { font-family: var(--mono); font-size: .68rem; color: var(--faint); line-height: 1.6; }
+    .slice-badges { display: flex; flex-wrap: wrap; gap: 6px; justify-content: flex-end; flex: none; }
+    .badge { display: inline-flex; align-items: center; gap: 5px; padding: 4px 8px; border-radius: 7px; font-family: var(--mono); font-size: .65rem; border: 1px solid var(--line); background: rgba(255,255,255,.025); color: #b6c5d9; white-space: nowrap; }
+    .badge.good { border-color: rgba(52,211,153,.25); background: rgba(52,211,153,.07); color: #b3f4d6; }
+    .badge.warn { border-color: rgba(251,191,36,.24); background: rgba(251,191,36,.07); color: #fde7ad; }
+    .badge.info { border-color: rgba(34,211,238,.22); background: rgba(34,211,238,.06); color: #b6effa; }
+    .counts { display: flex; align-items: baseline; gap: 18px; padding: 10px 0 2px; border-top: 1px dashed rgba(148,163,184,.15); border-bottom: 1px dashed rgba(148,163,184,.15); margin: 2px 0 2px; }
+    .count { display: flex; align-items: baseline; gap: 6px; }
+    .count b { font-family: var(--mono); font-size: 1.15rem; letter-spacing: -.03em; color: #f4f9ff; font-weight: 600; }
+    .count span { color: var(--faint); font-size: .72rem; }
+    .leads { display: grid; gap: 7px; }
+    .lead-item { display: flex; gap: 9px; align-items: flex-start; font-size: .79rem; line-height: 1.5; color: var(--muted); }
+    .lead-item .dot { flex: none; width: 6px; height: 6px; border-radius: 50%; margin-top: 6px; background: var(--amber); }
+    .lead-item.info .dot { background: var(--cyan); }
+    .lead-item code { font-size: .95em; }
+    .lead-item strong { color: #d4e0ef; font-weight: 550; }
+    .slice-foot { margin-top: auto; padding-top: 14px; display: flex; align-items: center; justify-content: space-between; gap: 12px; flex-wrap: wrap; }
+    .slice-meta { font-family: var(--mono); font-size: .68rem; color: var(--faint); }
+    .slice-link { display: inline-flex; align-items: center; gap: 6px; padding: 8px 12px; border-radius: 9px; background: rgba(34,211,238,.09); border: 1px solid rgba(34,211,238,.3); color: #bdf5ff; font-size: .81rem; font-weight: 600; transition: background .2s ease, transform .2s ease; }
+    .slice-link:hover { background: rgba(34,211,238,.17); transform: translateY(-1px); }
+    .slice-link svg { width: 13px; height: 13px; }
+
+    .notes-grid { display: grid; grid-template-columns: repeat(3, 1fr); gap: 14px; }
+    .note-card { border: 1px solid var(--line); border-radius: 15px; padding: 19px 19px 17px; background: rgba(255,255,255,.022); }
+    .note-card h4 { font-size: .92rem; margin-bottom: 7px; }
+    .note-card p { color: var(--muted); font-size: .82rem; line-height: 1.62; }
+    .note-card code { font-size: .93em; }
+    .note-card .note-icon { width: 32px; height: 32px; border-radius: 9px; display: grid; place-items: center; background: rgba(34,211,238,.08); border: 1px solid rgba(34,211,238,.18); color: var(--cyan); margin-bottom: 12px; }
+    .note-card .note-icon svg { width: 16px; height: 16px; }
+
+    .cta { margin-top: 56px; border: 1px solid rgba(34,211,238,.26); border-radius: 22px; padding: 38px 30px; text-align: center; background: radial-gradient(600px 260px at 50% 0%, rgba(34,211,238,.15), transparent 70%), linear-gradient(180deg, rgba(13,24,41,.9), rgba(7,12,23,.92)); }
+    .cta h2 { margin-bottom: 10px; }
+    .cta p { color: #aebdd2; max-width: 610px; margin: 0 auto; font-size: .94rem; }
+    .cta .hero-actions { justify-content: center; margin-top: 22px; }
+    footer { border-top: 1px solid var(--line); margin-top: 64px; padding: 26px 0 34px; color: var(--faint); font-size: .76rem; }
+    .footer-row { display: flex; justify-content: space-between; gap: 20px; flex-wrap: wrap; }
+    footer a { color: var(--muted); text-decoration: underline; text-underline-offset: 3px; }
+
+    @media (max-width: 980px) {
+      .stats { grid-template-columns: repeat(3, 1fr); }
+      .stat:nth-child(4) { border-left: 0; padding-left: 2px; }
+      .stat { border-top: 1px solid var(--line); }
+      .stat:nth-child(-n+3) { border-top: 0; }
+      .slice-grid { grid-template-columns: 1fr; }
+      .slice-card.wide { grid-column: auto; }
+      .callout { grid-template-columns: 1fr; }
+      .notes-grid { grid-template-columns: 1fr; }
+      .nav-links { display: none; }
+    }
+    @media (max-width: 620px) {
+      .container { width: calc(100% - 30px); }
+      .nav-actions .btn-ghost.hide-mobile { display: none; }
+      .stats { grid-template-columns: repeat(2, 1fr); }
+      .stat:nth-child(3) { border-left: 0; padding-left: 2px; }
+      .stat:nth-child(n+3) { border-top: 1px solid var(--line); }
+      .slice-top { flex-direction: column; }
+      .slice-badges { justify-content: flex-start; }
+      .section { padding: 52px 0; }
+    }
+  </style>
+</head>
+<body>
+  <div class="ambient" aria-hidden="true"></div>
+
+  <header class="site">
+    <div class="container nav">
+      <a class="brand" href="index.html" aria-label="Matchengine Raft home">
+        <img class="brand-logo" src="assets/logo.webp" width="60" height="32" alt="">
+        Matchengine Raft
+      </a>
+      <nav class="nav-links" aria-label="Pages">
+        <a href="index.html">Home</a>
+        <a href="architecture.html">Overall architecture</a>
+        <a href="diagnosis.html" class="active" aria-current="page">Architecture Diagnosis</a>
+      </nav>
+      <div class="nav-actions">
+        <a class="btn btn-ghost btn-small hide-mobile" href="https://github.com/raymondshe/matchengine-raft" target="_blank" rel="noopener">GitHub</a>
+        <a class="btn btn-primary btn-small" href="index.html#architecture">Back to overview</a>
+      </div>
+    </div>
+  </header>
+
+  <main>
+    <section class="hero">
+      <div class="container">
+        <div class="eyebrow">Archify · Architecture Diagnosis</div>
+        <h1>See the code <span class="grad">behind the architecture.</span></h1>
+        <p class="lead">Five source-backed Archify workbenches prepared from the repository working tree: <strong>complexity hotspots, coupling signals, long files and an interactive dependency Atlas</strong> for every Rust crate and the React/TS terminal. Each finding embeds its captured source excerpt and a copyable AI task; the dependency star map and 3D Atlas turn the whole tree into a shape you can explore.</p>
+        <div class="hero-actions">
+          <a class="btn btn-primary" href="#slices">Explore the five workbenches <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M5 12h14M13 6l6 6-6 6"/></svg></a>
+          <a class="btn btn-ghost" href="architecture.html">Open the designed architecture</a>
+          <a class="btn btn-ghost" href="index.html">Back to home</a>
+        </div>
+        <div class="stats" aria-label="Diagnosis totals">
+          <div class="stat"><div class="v">5</div><div class="k">scoped workbenches</div></div>
+          <div class="stat"><div class="v">352</div><div class="k">source files analyzed</div></div>
+          <div class="stat"><div class="v">496</div><div class="k">total findings</div></div>
+          <div class="stat"><div class="v">252</div><div class="k">warnings · 244 info</div></div>
+          <div class="stat"><div class="v" style="color:#8ff3c7">0</div><div class="k">error-level findings</div></div>
+          <div class="stat"><div class="v" style="color:#8ff3c7">0</div><div class="k">parse failures</div></div>
+        </div>
+      </div>
+    </section>
+
+    <section class="section" style="padding-top:12px">
+      <div class="container">
+        <div class="callout">
+          <div>
+            <h3>What is Architecture Diagnosis?</h3>
+            <p>Archify's <strong>Architecture Diagnosis</strong> extracts source-backed facts from the tree without building or running the project. It runs static coupling rules (cycles, hubs, concentration, internal leaks) and cyclomatic-complexity analysis, then packages the findings beside the source evidence in an offline workbench.</p>
+            <p>These are <strong>maintenance signals, not defect verdicts</strong>. Findings here are complexity, long-file and coupling observations with source locations — useful for orientation, scoped refactoring and handing a precise task to a coding agent.</p>
+          </div>
+          <div class="steps">
+            <div class="step"><b>1</b><span><strong>Open a workbench.</strong> Pick a scope below. Each opens a standalone Archify report with the finding list and filters on the left.</span></div>
+            <div class="step"><b>2</b><span><strong>Inspect the evidence.</strong> Select a finding to jump to its captured source excerpt, metrics and suggested fix; copy an AI task with one click.</span></div>
+            <div class="step"><b>3</b><span><strong>Switch to Atlas.</strong> Explore modules, dependency curves, fan-in/fan-out and complexity spikes across the analyzed slice.</span></div>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <section class="section" id="slices" style="padding-top:16px">
+      <div class="container">
+        <div class="section-head">
+          <div class="eyebrow">Workbenches</div>
+          <h2>Five slices. <span class="grad">Every crate covered.</span></h2>
+          <p>Each report is a self-contained snapshot generated with the Rust adapter (<code>rust-syn@2.0.119</code>) or TypeScript adapter (<code>typescript@5.9.3</code>). Tests, benches and examples are excluded from analysis. Click a workbench to open it in a new tab.</p>
+        </div>
+
+        <div class="slice-grid">
+          <article class="slice-card" style="--accent: var(--cyan)">
+            <div class="slice-top">
+              <div>
+                <div class="slice-kicker">01 · Core matching &amp; clearing</div>
+                <h3>Match engine, shared Rust kit, spot &amp; perp ledgers</h3>
+                <div class="slice-scope">match_engine · ledger · perp_ledger · shared/service · shared/ledger-kit</div>
+              </div>
+              <div class="slice-badges">
+                <span class="badge good">0 errors</span>
+                <span class="badge warn">45 warnings</span>
+                <span class="badge info">52 info</span>
+              </div>
+            </div>
+            <div class="counts">
+              <div class="count"><b>114</b><span>files analyzed</span></div>
+              <div class="count"><b>97</b><span>findings</span></div>
+              <div class="count"><b>0</b><span>parse errors</span></div>
+            </div>
+            <div class="leads">
+              <div class="lead-item"><span class="dot"></span><span><strong>Complexity 66 (327 lines)</strong> — <code>LedgerState::apply_spot_posting</code> in <code>ledger/src/state.rs</code></span></div>
+              <div class="lead-item"><span class="dot"></span><span><strong>Concentration 86%</strong> — 18 of 21 other modules depend on the <code>matchengine_raft</code> library</span></div>
+              <div class="lead-item"><span class="dot"></span><span><strong>Complexity 51, nesting 6 (376 lines)</strong> — <code>perp-mark</code> <code>main</code> in <code>perp_ledger/src/bin/perp-mark.rs</code></span></div>
+            </div>
+            <div class="slice-foot">
+              <span class="slice-meta">rust-syn@2.0.119 · Atlas + Classic view</span>
+              <a class="slice-link" href="diagnosis/core.html" target="_blank" rel="noopener">Open Architecture Diagnosis <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M7 17 17 7M8 7h9v9"/></svg></a>
+            </div>
+          </article>
+
+          <article class="slice-card" style="--accent: var(--violet)">
+            <div class="slice-top">
+              <div>
+                <div class="slice-kicker">02 · Derivatives ledgers</div>
+                <h3>Delivery futures &amp; options state machines</h3>
+                <div class="slice-scope">delivery_ledger · options_ledger</div>
+              </div>
+              <div class="slice-badges">
+                <span class="badge good">0 errors</span>
+                <span class="badge warn">44 warnings</span>
+                <span class="badge info">36 info</span>
+              </div>
+            </div>
+            <div class="counts">
+              <div class="count"><b>60</b><span>files analyzed</span></div>
+              <div class="count"><b>80</b><span>findings</span></div>
+              <div class="count"><b>0</b><span>parse errors</span></div>
+            </div>
+            <div class="leads">
+              <div class="lead-item"><span class="dot"></span><span><strong>Complexity 63 (544 lines)</strong> — <code>LedgerApiService::read</code> in <code>options_ledger/src/api.rs</code></span></div>
+              <div class="lead-item"><span class="dot"></span><span><strong>9,690-line file</strong> — <code>options_ledger/src/state.rs</code> (threshold 1,500)</span></div>
+              <div class="lead-item"><span class="dot"></span><span><strong>Complexity 62 (240 lines)</strong> — <code>OptionState::quote_for_excluding</code> in <code>options_ledger/src/state.rs</code></span></div>
+            </div>
+            <div class="slice-foot">
+              <span class="slice-meta">rust-syn@2.0.119 · Atlas + Classic view</span>
+              <a class="slice-link" href="diagnosis/derivatives.html" target="_blank" rel="noopener">Open Architecture Diagnosis <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M7 17 17 7M8 7h9v9"/></svg></a>
+            </div>
+          </article>
+
+          <article class="slice-card" style="--accent: var(--amber)">
+            <div class="slice-top">
+              <div>
+                <div class="slice-kicker">03 · Order entry &amp; market data</div>
+                <h3>Shared order BFF &amp; market-data plane</h3>
+                <div class="slice-scope">order_system · market_data_system</div>
+              </div>
+              <div class="slice-badges">
+                <span class="badge good">0 errors</span>
+                <span class="badge warn">52 warnings</span>
+                <span class="badge info">65 info</span>
+              </div>
+            </div>
+            <div class="counts">
+              <div class="count"><b>58</b><span>files analyzed</span></div>
+              <div class="count"><b>117</b><span>findings</span></div>
+              <div class="count"><b>0</b><span>parse errors</span></div>
+            </div>
+            <div class="leads">
+              <div class="lead-item"><span class="dot"></span><span><strong>Complexity 92 (817 lines)</strong> — <code>main</code> in <code>order_system/src/main.rs</code></span></div>
+              <div class="lead-item"><span class="dot"></span><span><strong>2,209-line file</strong> — <code>market_data_system/src/feed.rs</code> (threshold 1,500)</span></div>
+              <div class="lead-item"><span class="dot"></span><span><strong>Complexity 77, nesting 6 (495 lines)</strong> — <code>main</code> in <code>market_data_system/src/main.rs</code></span></div>
+            </div>
+            <div class="slice-foot">
+              <span class="slice-meta">rust-syn@2.0.119 · Atlas + Classic view</span>
+              <a class="slice-link" href="diagnosis/bff-market-data.html" target="_blank" rel="noopener">Open Architecture Diagnosis <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M7 17 17 7M8 7h9v9"/></svg></a>
+            </div>
+          </article>
+
+          <article class="slice-card" style="--accent: var(--green)">
+            <div class="slice-top">
+              <div>
+                <div class="slice-kicker">04 · Trading terminal</div>
+                <h3>React / TypeScript SPA</h3>
+                <div class="slice-scope">trading_terminal/src · TypeScript + TSX</div>
+              </div>
+              <div class="slice-badges">
+                <span class="badge good">0 errors</span>
+                <span class="badge warn">46 warnings</span>
+                <span class="badge info">43 info</span>
+              </div>
+            </div>
+            <div class="counts">
+              <div class="count"><b>92</b><span>files analyzed</span></div>
+              <div class="count"><b>89</b><span>findings</span></div>
+              <div class="count"><b>0</b><span>parse errors</span></div>
+            </div>
+            <div class="leads">
+              <div class="lead-item"><span class="dot"></span><span><strong>Module cycle</strong> — <code>src/components → src/hooks → src/components</code> package-level grouping</span></div>
+              <div class="lead-item"><span class="dot"></span><span><strong>Complexity 346 (1,641 lines)</strong> — <code>OptionsPage</code> in <code>src/components/options/OptionsPage.tsx</code></span></div>
+              <div class="lead-item"><span class="dot"></span><span><strong>1,614-line file</strong> — <code>src/components/options/OptionTicket.tsx</code> (threshold 1,500)</span></div>
+            </div>
+            <div class="slice-foot">
+              <span class="slice-meta">typescript@5.9.3 · Atlas + Classic view</span>
+              <a class="slice-link" href="diagnosis/terminal.html" target="_blank" rel="noopener">Open Architecture Diagnosis <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M7 17 17 7M8 7h9v9"/></svg></a>
+            </div>
+          </article>
+
+          <article class="slice-card wide" style="--accent: var(--rose)">
+            <div class="slice-top">
+              <div>
+                <div class="slice-kicker">05 · Kubernetes control plane</div>
+                <h3>Manager, CRDs, renderer, operator &amp; reconciliation</h3>
+                <div class="slice-scope">k8s_control_plane · CRD model, API, renderer, operator, validation, backup, observability</div>
+              </div>
+              <div class="slice-badges">
+                <span class="badge good">0 errors</span>
+                <span class="badge warn">65 warnings</span>
+                <span class="badge info">48 info</span>
+              </div>
+            </div>
+            <div class="counts">
+              <div class="count"><b>28</b><span>files analyzed</span></div>
+              <div class="count"><b>113</b><span>findings</span></div>
+              <div class="count"><b>0</b><span>parse errors</span></div>
+            </div>
+            <div class="leads" style="grid-template-columns: repeat(auto-fit, minmax(260px, 1fr)); display: grid">
+              <div class="lead-item"><span class="dot"></span><span><strong>Complexity 109 (549 lines)</strong> — <code>validate_market_data_services</code> in <code>k8s_control_plane/src/validate.rs</code></span></div>
+              <div class="lead-item"><span class="dot"></span><span><strong>5,944-line model file</strong> — <code>k8s_control_plane/src/model.rs</code> (threshold 1,500)</span></div>
+              <div class="lead-item"><span class="dot"></span><span><strong>Complexity 107 (690 lines)</strong> — <code>validate_delivery_ledger_services</code> in <code>validate.rs</code></span></div>
+            </div>
+            <div class="slice-foot">
+              <span class="slice-meta">rust-syn@2.0.119 · Atlas + Classic view</span>
+              <a class="slice-link" href="diagnosis/control-plane.html" target="_blank" rel="noopener">Open Architecture Diagnosis <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M7 17 17 7M8 7h9v9"/></svg></a>
+            </div>
+          </article>
+        </div>
+      </div>
+    </section>
+
+    <section class="section" style="padding-top:16px">
+      <div class="container">
+        <div class="section-head">
+          <div class="eyebrow">Method &amp; limits</div>
+          <h2>Static, source-backed, <span class="grad">honest about scope.</span></h2>
+        </div>
+        <div class="notes-grid">
+          <div class="note-card">
+            <div class="note-icon" aria-hidden="true"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M4 7h16M4 12h16M4 17h10"/></svg></div>
+            <h4>What ran</h4>
+            <p>Rules: <code>coupling/import-cycle</code>, <code>coupling/cycle</code>, <code>coupling/hub</code>, <code>coupling/concentration</code>, <code>coupling/internal-leak</code> and <code>complexity/function</code>. Domain-boundary rules did not run without an explicit boundary config; duplicate detection is opt-in.</p>
+          </div>
+          <div class="note-card">
+            <div class="note-icon" aria-hidden="true"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3 4 6v6c0 5 3.4 8.3 8 9 4.6-.7 8-4 8-9V6z"/><path d="m9 12 2 2 4-4"/></svg></div>
+            <h4>Isolation &amp; exclusions</h4>
+            <p>No project build, script or test ran during extraction. Test, bench, example and <code>fuzz</code> files are excluded from source analysis; captured source excerpts stay embedded in each standalone report. Zero parse failures in every slice.</p>
+          </div>
+          <div class="note-card">
+            <div class="note-icon" aria-hidden="true"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M12 8v5M12 16.5v.2"/><circle cx="12" cy="12" r="9"/></svg></div>
+            <h4>Five scoped slices</h4>
+            <p>The repository is eight independent Cargo packages plus a nested shared workspace and has no root Cargo workspace. Analysis is intentionally split into five workbenches (core, derivatives, BFF + market data, terminal, control plane) so each Rust extraction fits the helper's 120 s per-run budget. Coverage figures are per slice.</p>
+          </div>
+          <div class="note-card">
+            <div class="note-icon" aria-hidden="true"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M4 18V6M4 18h16"/><path d="m7 14 3-4 3 3 4-6"/></svg></div>
+            <h4>How to read findings</h4>
+            <p>Complexity and long-file findings name maintainability signals, not bugs. A coupling concentration such as the engine library's 86% in-degree is a structural fact about the stack, not proof the module should be split. Use the source excerpt, then verify and test before changing anything.</p>
+          </div>
+          <div class="note-card">
+            <div class="note-icon" aria-hidden="true"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3 4 6v6c0 5 3.4 8.3 8 9 4.6-.7 8-4 8-9V6z"/><path d="M9 12h6"/></svg></div>
+            <h4>Snapshot, not a live index</h4>
+            <p>Reports are a static capture of the working tree at preparation time. Source text in a report is the captured evidence; for new edits, rerun Archify's <code>prepare</code> / <code>start</code> command. See <code>docs/TESTING.md</code> and <code>docs/PERFORMANCE.md</code> for the project's own generated evidence.</p>
+          </div>
+          <div class="note-card">
+            <div class="note-icon" aria-hidden="true"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M5 12h14M13 6l6 6-6 6"/></svg></div>
+            <h4>Designed vs observed</h4>
+            <p>The <a href="architecture.html" style="color:var(--cyan);text-decoration:underline;text-underline-offset:3px">overall architecture</a> is the authored 23-component map with focus views and source links. Architecture Diagnosis is the observed static view of the codebase. Read them side by side: design intent on one hand, hotspots and coupling evidence on the other.</p>
+          </div>
+        </div>
+
+        <div class="cta">
+          <h2>Start with the <span class="grad">hotspots</span>, then follow the Atlas.</h2>
+          <p>Each report opens offline with captured source excerpts, finding filters, AI task copy and the interactive Atlas. No server is required to read a prepared workbench.</p>
+          <div class="hero-actions">
+            <a class="btn btn-primary" href="diagnosis/core.html" target="_blank" rel="noopener">Open core matching &amp; ledgers</a>
+            <a class="btn btn-ghost" href="diagnosis/control-plane.html" target="_blank" rel="noopener">Open control plane</a>
+            <a class="btn btn-ghost" href="architecture.html">Overall architecture</a>
+            <a class="btn btn-ghost" href="index.html">Home</a>
+          </div>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <footer>
+    <div class="container footer-row">
+      <span>Matchengine Raft · Architecture Diagnosis generated with <a href="https://github.com/tt-a1i/archify" target="_blank" rel="noopener">Archify</a></span>
+      <span><a href="index.html">Home</a> · <a href="architecture.html">Overall architecture</a> · <a href="https://github.com/raymondshe/matchengine-raft" target="_blank" rel="noopener">GitHub</a> · MIT License</span>
+    </div>
+  </footer>
+</body>
+</html>

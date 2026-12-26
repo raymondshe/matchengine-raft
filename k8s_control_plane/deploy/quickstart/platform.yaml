@@ -3327,6 +3327,7 @@ spec:
             - --unknown-sequence-grace-ms
             - "5000"
             - --start-at-tail
+            - --persistent-event-stream=true
           resources:
             requests:
               cpu: 10m
@@ -3404,6 +3405,7 @@ spec:
             - --unknown-sequence-grace-ms
             - "5000"
             - --start-at-tail
+            - --persistent-event-stream=true
           resources:
             requests:
               cpu: 10m

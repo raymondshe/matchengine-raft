@@ -678,9 +678,26 @@ cargo run --release --bin matchengine-raft -- --id 1 --http-addr 127.0.0.1:21001
 <a name="性能"></a>
 ## 📊 性能
 
-参考机器（Apple M4，Rust 1.93.1，release bench profile）的头条数据。仅订单簿的行不含 HTTP、Raft 和
-WAL；复制行使用四个进程内 loopback voter 且关闭 WAL fsync。方法、分位数、持久化模式和注意事项见
+参考机器（Apple M4，release profile）的头条数据。仅订单簿的行不含 HTTP、Raft 和 WAL；复制行使用
+四个进程内 loopback voter 且关闭 WAL fsync。方法、分位数、持久化模式和注意事项见
 [`docs/PERFORMANCE.md`](./docs/PERFORMANCE.md)。
+
+**下单 API 延迟——本地 HFT 优化轮（2026-12-26）。** 在 OrbStack 实验环境
+（`match-quickstart`，暂停 `trade_sim`，最新 `0.0.41-*` 镜像）观测到的最佳中位数：
+
+| 实时下单 API 路径 | 最佳结果 |
+|---|---:|
+| 永续 state / 现货 `fresh=1` state | p50 **1.1 ms** / **1.7 ms** |
+| 盘口 / backends / 期权 mark | p50 **0.90 ms** / **1.41 ms** / **0.67 ms** |
+| 16 worker 并发 state 轮询——现货 / 永续 | **1,957 rps / 5.3 ms** · **1,729 rps / 5.95 ms** |
+| 单笔有效 bind——现货 / 永续 / 交割 | p50 **7.6 ms** / **5.7 ms** / **9.2 ms** |
+| 单笔 amend / cancel——现货、永续与交割 | p50 **~7–10 ms** |
+| 期权单笔 place / amend / cancel | p50 **6.6 ms** / **1.5 ms** / **1.5 ms** |
+| 10 笔 batch 全部 bound——现货 / 永续 / 交割 / 期权 | p50 **22 ms** / **21 ms** / **12.5 ms** / **12.9 ms** |
+| BFF `bff_outbox_wait` | p50 **6.8 ms** |
+
+完整表格、BFF 内部 hop 分解、方法和长尾说明见
+[`docs/PERFORMANCE.md`](./docs/PERFORMANCE.md#live-order-api-latency-2026-12-26-hft-pass)。
 
 **小体积。** 完整 12 进程的现货 + 永续 Rust 路径——两个引擎、两个账本、BFF、行情服务和 worker——
 在 release 且无终端时约 **153 MiB RSS**（debug demo、两个模拟器交易时约 **257 MiB**）。`top` 采样

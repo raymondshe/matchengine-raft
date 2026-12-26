@@ -45,11 +45,11 @@ use matchengine_ledger::wire::encode_value;
 use matchengine_raft::order_book::Fixed;
 use tokio::net::TcpListener;
 use tokio::sync::oneshot;
-use tokio_stream::wrappers::TcpListenerStream;
 use tonic::Request;
 use tonic::Response;
 use tonic::Status;
 use tonic::metadata::MetadataValue;
+use tonic::transport::server::TcpIncoming;
 
 struct Follower {
     leader: String,
@@ -452,9 +452,12 @@ where
     let task = tokio::spawn(async move {
         tonic::transport::Server::builder()
             .add_service(LedgerApiServer::new(service))
-            .serve_with_incoming_shutdown(TcpListenerStream::new(listener), async {
-                let _ = shutdown_rx.await;
-            })
+            .serve_with_incoming_shutdown(
+                TcpIncoming::from(listener).with_nodelay(Some(true)),
+                async {
+                    let _ = shutdown_rx.await;
+                },
+            )
             .await
             .unwrap();
     });
@@ -468,7 +471,7 @@ where
     tokio::spawn(async move {
         tonic::transport::Server::builder()
             .add_service(LedgerApiServer::new(service))
-            .serve_with_incoming(TcpListenerStream::new(listener))
+            .serve_with_incoming(TcpIncoming::from(listener).with_nodelay(Some(true)))
             .await
             .unwrap();
     })

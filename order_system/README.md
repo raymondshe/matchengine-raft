@@ -20,6 +20,15 @@ The demo has two pieces:
   as `min_applied_index`, so a follower read waits for the write or the client falls back to the
   leader. Ledger reads use `LedgerReadMode::PreferFollower` and the client's `seq` watermark, so
   balances and intents can be served by a voter without going through the leader on every poll.
+  Authoritative perp/delivery `/state` reads bypass the 1 s poll cache and coalesce concurrent
+  uncached `GetUserState` calls per `(user, asset)`; a shared result is reused only when its launch
+  `min_seq` satisfies the caller's watermark. Cached target `/state` snapshots validate their engine
+  event cursor outside the state-cache mutex, coalescing concurrent cursor checks into one
+  `EventsStatus` RPC; the cache lock is held only for snapshot lookup and refresh.
+  Ledger-only waits (place/cancel/amend/options and
+  batch binds) poll `GetOrder` adaptively at 250 µs, 500 µs, 1 ms, 2 ms, 5 ms, then 10 ms, and
+  spot amend returns once the ingestor's `Amended` apply clears `pending_amend` with no fixed
+  post-confirm settle sleep.
   The desk keeps one shared full-book snapshot per target (1 s TTL, coalesced across callers) and
   filters it by `owner_id` locally, so adding clients does not multiply engine order-book reads.
   Freeze/settlement and linear-perpetual margin estimates live in
@@ -85,6 +94,24 @@ EUR/USD uses `fee_asset_policy = received` while the linear Perpetual BTC/USDT u
 the two cannot share a book.
 
 ![Demo order desk](../docs/demo-order-desk.png)
+
+## ⚡ Measured latency
+
+Best observed medians from the live OrbStack (`match-quickstart`) HFT pass on 2026-12-26 with
+`trade_sim` paused and the latest `0.0.41-*` images:
+
+| Path | Best p50 latency |
+|---|---:|
+| Perp `/api/v1/state` / spot `fresh=1` | **1.1 ms** / **1.7 ms** |
+| Book / backends / option mark | **0.90 ms** / **1.41 ms** / **0.67 ms** |
+| 16-worker state polling — spot / perp | **1,957 rps / 5.3 ms** · **1,729 rps / 5.95 ms** |
+| Single effective bind: spot / perp / delivery | **7.6 ms** / **5.7 ms** / **9.2 ms** |
+| Single amend / cancel: spot, perp & delivery | **~7–10 ms** |
+| Options place / amend / cancel | **6.6 ms** / **1.5 ms** / **1.5 ms** |
+| 10-order batch all bound: spot / perp / delivery / options | **22 ms** / **21 ms** / **12.5 ms** / **12.9 ms** |
+
+Full method, server-hop breakdown and caveats are in
+[`docs/PERFORMANCE.md`](../docs/PERFORMANCE.md#live-order-api-latency-2026-12-26-hft-pass).
 
 ## 🚀 Run
 
@@ -426,16 +453,26 @@ confirms or rejects in the ledger. Placement ends at the durable reservation: th
 `GET /api/v1/orders/{intent_id}?target=<target>` until the ledger reports a terminal or open
 state. `--order-wait-ms N` opts into waiting up to N ms for the bound result; a request body may
 override it with `wait_ms`. Retry with the same
-`client_order_id`; never use a new key after a durable reserve. The ledger event ingestor must be
-running because it applies ordered fills and terminal cancel events, and the ledger `dispatcher`
-drains a committed intent if the BFF dies.
+`client_order_id`; never use a new key after a durable reserve. When a caller opts into waiting,
+the BFF polls the intent adaptively (250 µs→10 ms) rather than on a fixed 10 ms cadence. The ledger
+event ingestor must be running because it applies ordered fills and terminal cancel events, and
+the ledger `dispatcher` drains a committed intent if the BFF dies.
 
-`POST /api/v1/orders/batch` reserves up to 64 same-target intents in one ledger `SubmitBatch`
-RPC and one Raft entry, then returns a per-item `pending_submit` result; with a positive
-`--order-wait-ms` it waits for the dispatcher. `POST /api/v1/orders/cancel/batch` records up to
-128 same-target cancels in one ledger batch; the dispatcher performs the engine cancels and the
-ingestor applies the terminal events. Batch execution follows `--batch-max` (default 1 = one engine
-write per intent; 128 = one engine `Batch` and one ledger `Batch` per claimed page).
+`POST /api/v1/orders/batch` supports spot, perpetual and delivery targets: it validates the
+same-target tickets (max 64, unique `client_order_id`), reserves every intent in one ledger
+`SubmitBatch` RPC and Raft entry per user shard, and in the inline rollback path writes one engine
+`Batch` and binds every resting sequence with one ledger batch. Ledger mode returns a per-item
+`pending_submit` result (with a positive `--order-wait-ms` it waits for the dispatcher).
+`POST /api/v1/orders/cancel/batch` records up to 128 cancels in one ledger batch in ledger mode for
+spot, perp and delivery; the dispatcher performs the engine cancels and the ingestor applies the
+terminal events. Inline perp/delivery cancel batches fall back to sequential engine cancels.
+Options expose `POST /options/v1/orders/batch` (up to 64 tickets, optionally across contracts;
+valid items are grouped per ledger into one `SubmitBatch`, malformed rows stay item-local) and the
+`/eapi/v1/batchOrders` POST/DELETE routes batch across contracts through the same ledger batch
+path; native scoped mass-cancel batches each page of cancels. Batch amend is not offered; use
+batch cancel + batch place to replace ladders, while single-order amend remains available.
+Batch execution follows `--batch-max` (default 1 = one engine write per intent; 128 = one engine
+`Batch` and one ledger `Batch` per claimed page).
 
 **Migration fallback:** `--order-entry inline` (or `"orderEntry":"inline"` on one target) restores the
 older `PlaceIntent -> engine write -> bind` path. The default `auto` uses the ledger whenever
@@ -617,7 +654,11 @@ revocation hooks, so a key validates on any product's socket and `DELETE`/expiry
 socket accepts a listen key or legacy `user_id`, sends a connect `SNAPSHOT` (with assets), and
 keeps exact-once `after_log_index`/`after_ordinal` event backfill; normalized
 `executionReport`/`ORDER_TRADE_UPDATE`/`ACCOUNT_UPDATE` frames carry `clientOrderId`, `intentId`,
-`eventId` (plus `logIndex`/`ordinal`). The options stream adds `afterSeq`/`cursor` reconnect
+`eventId` (plus `logIndex`/`ordinal`). The private normalizer waits briefly for the ledger's
+bind/confirm entry to become visible (adaptive 250 µs→10 ms delays, up to ~29 ms; amended events
+probe both the new and previous sequence) before falling back to a fresh engine-book owner read;
+that book-only fallback leaves `clientOrderId`/`intentId` empty rather than fabricating `"0"`.
+The options stream adds `afterSeq`/`cursor` reconnect
 replay over a bounded per-user ring (`seq`/`fid` dedupe; `RESYNC` + `SNAPSHOT` when the cursor is
 out of range). Every desk and options private socket shares one limiter: the global ceiling
 (default 8,192) is per replica as a safety valve, while the per-user ceiling (default 16) is

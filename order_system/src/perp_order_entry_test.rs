@@ -47,10 +47,12 @@ use crate::exchange_api::QueryOrderParams;
 use crate::freeze::FreezeBasis;
 use crate::freeze::Product;
 use crate::state::AmendTicket;
+use crate::state::BatchCancelTicket;
 use crate::state::CancelTicket;
 use crate::state::ConditionalTicket;
 use crate::state::DemoApp;
 use crate::state::OrderEntryMode;
+use crate::state::PlaceBatchTicket;
 use crate::state::PlaceOutcome;
 use crate::state::PlaceTicket;
 use crate::state::TargetSpec;
@@ -335,6 +337,8 @@ async fn bff_serves_a_perp_target_and_binds_the_perp_intent() {
         ledger_shards: Vec::new(),
         perp_ledger_shards: Vec::new(),
     }];
+    let mut inline_targets = targets.clone();
+    inline_targets[0].order_entry = Some(OrderEntryMode::Inline);
     let replica_targets = targets.clone();
     let app = DemoApp::new_with_config(targets, OrderEntryMode::Auto, Duration::ZERO);
     let replica = DemoApp::new_with_config(replica_targets, OrderEntryMode::Auto, Duration::ZERO);
@@ -670,6 +674,97 @@ async fn bff_serves_a_perp_target_and_binds_the_perp_intent() {
     let view = perp.order(intent_id).await.unwrap().unwrap();
     assert!(view.order.state.is_terminal());
     assert_eq!(perp.account(7, quote).await.unwrap().held, Fixed::ZERO);
+
+    // Batch perp placement reserves every intent in one ledger SubmitBatch;
+    // the dispatcher binds both and batch cancel records both cancels in one
+    // ledger entry.
+    let batch = app
+        .place_batch(PlaceBatchTicket {
+            orders: vec![ticket("perp-batch-1"), ticket("perp-batch-2")],
+        })
+        .await
+        .unwrap();
+    assert_eq!(2, batch.results.len());
+    assert_eq!(Product::Perpetual, batch.product);
+    let mut batch_ids = Vec::new();
+    for (index, item) in batch.results.iter().enumerate() {
+        assert!(item.result.error.is_none(), "{:?}", item.result.error);
+        assert_eq!(item.result.state.as_deref(), Some("pending_submit"));
+        assert_eq!(
+            item.result.client_order_id.as_deref(),
+            Some(format!("perp-batch-{}", index + 1).as_str())
+        );
+        batch_ids.push(item.intent_id.parse::<u128>().unwrap());
+    }
+    let mut batch_sequences = Vec::new();
+    for intent_id in &batch_ids {
+        let sequence = wait_for_open(&app, *intent_id).await;
+        let view = perp.order(*intent_id).await.unwrap().unwrap();
+        assert_eq!(view.order.state, PerpOrderState::Open);
+        assert_eq!(view.order.engine_sequence, Some(sequence));
+        assert_eq!(view.order.leverage, 10);
+        batch_sequences.push(sequence);
+    }
+    assert_eq!(2, engine_orders(&engine_client).await.len());
+    let cancels = app
+        .cancel_batch(BatchCancelTicket {
+            orders: batch_sequences
+                .iter()
+                .map(|sequence| CancelTicket {
+                    user_id: 7,
+                    target: "btcusdt".to_string(),
+                    side: OrderSide::Buy,
+                    price: Fixed::from_units(100),
+                    sequence: *sequence,
+                    wait_ms: None,
+                })
+                .collect(),
+        })
+        .await
+        .unwrap();
+    assert_eq!(2, cancels.results.len());
+    for item in &cancels.results {
+        assert!(item.result.error.is_none(), "{:?}", item.result.error);
+        assert_eq!(item.result.state.as_deref(), Some("pending_cancel"));
+        assert_eq!(item.result.status, "PENDING_CANCEL");
+    }
+    for intent_id in &batch_ids {
+        wait_for_terminal(&app, *intent_id).await;
+    }
+    assert!(engine_orders(&engine_client).await.is_empty());
+    assert_eq!(perp.account(7, quote).await.unwrap().held, Fixed::ZERO);
+
+    // Duplicate client ids are rejected before reserving, and a per-command
+    // ledger rejection releases the intents already reserved in the batch.
+    let duplicate = match app
+        .place_batch(PlaceBatchTicket {
+            orders: vec![ticket("perp-batch-dup"), ticket("perp-batch-dup")],
+        })
+        .await
+    {
+        Ok(_) => panic!("duplicate perp client ids must fail the batch"),
+        Err(error) => error,
+    };
+    assert_eq!(400, duplicate.status.as_u16());
+    assert!(duplicate.message.contains("duplicate client_order_id"));
+    let mut oversized = ticket("perp-batch-oversized");
+    oversized.volume = Fixed::from_units(10_000);
+    let rejected = match app
+        .place_batch(PlaceBatchTicket {
+            orders: vec![ticket("perp-batch-good"), oversized],
+        })
+        .await
+    {
+        Ok(_) => panic!("oversized perp batch item must be rejected"),
+        Err(error) => error,
+    };
+    assert!(
+        rejected.message.contains("batch item 1"),
+        "{}",
+        rejected.message
+    );
+    assert_eq!(perp.account(7, quote).await.unwrap().held, Fixed::ZERO);
+    assert!(engine_orders(&engine_client).await.is_empty());
 
     // A mark-price conditional is ledger-only: the BFF reserves its hold,
     // exposes it in the user's conditional list, and writes no engine order
@@ -1325,6 +1420,95 @@ async fn bff_serves_a_perp_target_and_binds_the_perp_intent() {
     assert!(timeout_place.pending());
     assert_eq!("PENDING_NEW", timeout_place.status());
     assert!(serde_json::to_value(&timeout_place).unwrap()["fills"].is_array());
+
+    // Inline perp batch placement writes one engine Batch and binds every
+    // resting sequence through one ledger batch; inline cancel batch then
+    // drives each engine cancel inline.
+    let preexisting_sequences: std::collections::HashSet<u64> = engine_orders(&engine_client)
+        .await
+        .iter()
+        .map(|order| order.sequence)
+        .collect();
+    let inline_app =
+        DemoApp::new_with_config(inline_targets, OrderEntryMode::Inline, Duration::ZERO);
+    let inline_batch = inline_app
+        .place_batch(PlaceBatchTicket {
+            orders: vec![
+                PlaceTicket {
+                    price: Some(Fixed::from_units(95)),
+                    client_order_id: Some("perp-inline-batch-1".to_string()),
+                    ..ticket("")
+                },
+                PlaceTicket {
+                    price: Some(Fixed::from_units(96)),
+                    client_order_id: Some("perp-inline-batch-2".to_string()),
+                    ..ticket("")
+                },
+            ],
+        })
+        .await
+        .unwrap();
+    assert_eq!(2, inline_batch.results.len());
+    let mut inline_ids = Vec::new();
+    let mut inline_sequences = Vec::new();
+    for item in &inline_batch.results {
+        assert!(item.result.error.is_none(), "{:?}", item.result.error);
+        assert_eq!(item.result.state.as_deref(), Some("open"));
+        let sequence = item.result.sequence.expect("inline batch binds sequence");
+        let intent_id: u128 = item.intent_id.parse().unwrap();
+        let view = perp.order(intent_id).await.unwrap().unwrap();
+        assert_eq!(view.order.state, PerpOrderState::Open);
+        assert_eq!(view.order.engine_sequence, Some(sequence));
+        inline_ids.push(intent_id);
+        inline_sequences.push(sequence);
+    }
+    let orders = engine_orders(&engine_client).await;
+    assert_eq!(preexisting_sequences.len() + 2, orders.len(), "{orders:?}");
+    assert!(
+        inline_sequences
+            .iter()
+            .all(|sequence| orders.iter().any(|order| order.sequence == *sequence))
+    );
+    let inline_cancels = inline_app
+        .cancel_batch(BatchCancelTicket {
+            orders: inline_sequences
+                .iter()
+                .enumerate()
+                .map(|(index, sequence)| CancelTicket {
+                    user_id: 7,
+                    target: "btcusdt".to_string(),
+                    side: OrderSide::Buy,
+                    price: Fixed::from_units(95 + index as i128),
+                    sequence: *sequence,
+                    wait_ms: Some(500),
+                })
+                .collect(),
+        })
+        .await
+        .unwrap();
+    assert_eq!(2, inline_cancels.results.len());
+    for item in &inline_cancels.results {
+        assert!(item.result.error.is_none(), "{:?}", item.result.error);
+    }
+    for intent_id in &inline_ids {
+        let view = perp.order(*intent_id).await.unwrap().unwrap();
+        assert!(
+            view.order.state.is_terminal(),
+            "inline cancel left {:?}",
+            view.order.state
+        );
+    }
+    let remaining = engine_orders(&engine_client).await;
+    assert_eq!(
+        preexisting_sequences.len(),
+        remaining.len(),
+        "{remaining:?}"
+    );
+    assert!(
+        remaining
+            .iter()
+            .all(|order| preexisting_sequences.contains(&order.sequence))
+    );
 
     // #63k HTTP contract: registered routes parse Binance query parameters,
     // return cursor headers and the shared error envelope.
