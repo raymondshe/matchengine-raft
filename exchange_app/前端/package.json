@@ -1,0 +1,63 @@
+{
+  "name": "exchange-pro-client",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "engines": {
+    "node": ">=22"
+  },
+  "scripts": {
+    "postinstall": "node scripts/prepare-chart-renderer.mjs",
+    "pretest": "node scripts/prepare-chart-renderer.mjs",
+    "dev:h5": "node scripts/uni.mjs -p h5 --host 0.0.0.0 --port 5188",
+    "dev:android": "node scripts/run-android.mjs",
+    "build:h5": "node scripts/uni.mjs build -p h5",
+    "postbuild:h5": "node scripts/uni.mjs --refresh-local-preview",
+    "build:h5:lan": "node scripts/uni.mjs build -p h5 --mode lan",
+    "setup:test-login": "python3 scripts/prepare-test-login.py",
+    "build:app": "node scripts/uni.mjs build -p app",
+    "test": "node --test tests/*.test.js",
+    "set-ip": "node scripts/set-debug-ip.mjs"
+  },
+  "dependencies": {
+    "@dcloudio/uni-app": "3.0.0-5000720260410001",
+    "@dcloudio/uni-app-plus": "3.0.0-5000720260410001",
+    "@dcloudio/uni-h5": "3.0.0-5000720260410001",
+    "bech32": "2.0.0",
+    "decimal.js": "10.6.0",
+    "js-sha256": "0.11.1",
+    "klinecharts": "9.8.12",
+    "moment-timezone": "0.6.6",
+    "vue": "3.5.46",
+    "vue-i18n": "11.4.24"
+  },
+  "devDependencies": {
+    "@dcloudio/uni-uts-v1": "3.0.0-5000720260410001",
+    "@dcloudio/vite-plugin-uni": "3.0.0-5000720260410001",
+    "vite": "6.4.6"
+  },
+  "overrides": {
+    "@dcloudio/vite-plugin-uni": {
+      "vite": "$vite",
+      "express": "4.22.3"
+    },
+    "@vitejs/plugin-legacy": {
+      "vite": "$vite"
+    },
+    "@vitejs/plugin-vue-jsx": {
+      "vite": "$vite"
+    },
+    "@dcloudio/uni-cli-shared": {
+      "esbuild": "0.25.12"
+    },
+    "@babel/core": "7.29.16",
+    "postcss": "8.5.34",
+    "postcss-selector-parser@^6": "6.1.6",
+    "postcss-selector-parser@^7": "7.2.1",
+    "source-map-js": "1.2.4",
+    "@vue/server-renderer": "3.5.46",
+    "@intlify/core-base": "11.4.24",
+    "@intlify/message-resolver": "9.1.11",
+    "adm-zip": "0.6.1"
+  }
+}

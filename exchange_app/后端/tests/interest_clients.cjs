@@ -1,0 +1,216 @@
+const assert = require('node:assert/strict')
+module.exports = async ({
+  q,
+  p,
+  origin,
+  client,
+  wait,
+  fit,
+  click,
+  field,
+  commandReply,
+  capture,
+  deskLogin,
+  reply,
+  signedRoutes,
+  errors,
+  at
+}) => {
+  at('borrower interest')
+  await click(p, '.interest-open')
+  await wait(p, '.interest-page', '预计未来')
+  await click(p, '.assets uni-button', 'ETH')
+  await wait(p, '.interest-page', '该币种暂无')
+  await click(p, '.assets uni-button', 'USDT')
+  await wait(p, '.interest-page', '借入')
+  await fit(p)
+  await capture(p, '逐仓利息-账单')
+  if(q.daily){
+    at('daily calendar')
+    await click(p,'.open-interest-days')
+    await wait(p,'.d-summary','本期产生')
+    await wait(p,'.d-chart-head','每日产生利息')
+    await fit(p)
+    await capture(p,'逐仓日账单-概览')
+    await click(p,'.d-zone')
+    await wait(p,'.d-zone','UTC')
+    await wait(p,'.d-chart-head','每日产生利息')
+    await click(p,'.span-30')
+    await wait(p,'.d-chart-head','每日产生利息')
+    await click(p,'.d-filter')
+    await p.waitForFunction(()=>document.querySelectorAll('.d-open').length===30)
+    await fit(p)
+    await capture(p,'逐仓日账单-UTC')
+    await click(p,'.d-filter')
+    await p.$$eval('.d-open',nodes=>nodes[1].click())
+    await wait(p,'.day-proof','24:00:00')
+    await wait(p,'.day-proof','150')
+    await fit(p)
+    await capture(p,'逐仓日账单-跨日')
+    await click(p,'.day-report .sheet-head .icon-btn')
+    await click(p,'.d-summary .text-btn','借还流水')
+    await wait(p,'.interest-page','借入')
+  }
+  await click(p, '.explain')
+  await wait(p, '.tips', '不计复利')
+  await fit(p)
+  await click(p,'.open-interest','借入')
+  await click(p,'.interest-flow')
+  await wait(p,'.journal-entry','流水')
+  await click(p,'.journal-entry')
+  await wait(p,'.journal-detail','逐仓借款')
+  await click(p,'.loan-journal')
+  await wait(p,'.interest-page','查看全部')
+  await click(p,'.show-all')
+  if(q.daily){
+    at('launch repayment from calendar')
+    await click(p,'.open-interest-days')
+    await click(p,'.day-pay')
+  }else await click(p, '.pay-interest')
+  at('isolated repayment')
+  await wait(p, '.repay-page', '保留 150')
+  await click(p, '.source-margin')
+  await click(p, '.source-funding')
+  await fit(p)
+  await capture(p, '逐仓利息-仅还利息')
+  const [preview] = await Promise.all([reply(p, '/margin/repayments/preview'), click(p, '.repay-preview')])
+  const { terms } = await preview.json()
+  assert.equal(terms.spec.items[0].amount, 'interest')
+  assert.equal(terms.rows[0].limit, terms.rows[0].interestCap)
+  await wait(p, '.repay-review', '仅付息上限')
+  await fit(p)
+  await capture(p, '逐仓利息-确认')
+  q.dropNextRepay = true
+  const [res] = await Promise.all([commandReply(p, 'wallet_repay'), click(p, '.repay-confirm')])
+  assert.equal(res.status(), 503)
+  await wait(p, '.repay-pending', '核对原申请')
+  await p.reload()
+  await wait(p, '.repay-pending', '核对原申请')
+  at('recover interest')
+  const [ok] = await Promise.all([reply(p, '/margin/repayments/resolve'), click(p, '.repay-resolve')])
+  const { item } = await ok.json()
+  assert.equal(item.id, terms.id)
+  const r = item.items[0]
+  assert.equal(r.principal, '0')
+  assert.equal(r.principalAfter, '150')
+  assert.equal(r.paid, r.interest)
+  await wait(p, '.repay-receipt', r.repayment)
+  await fit(p)
+  await capture(p, '逐仓利息-回执')
+  at('interest receipt')
+  await click(p, '.interest-proof')
+  await wait(p, '.open-interest', r.interest)
+  await click(p, '.open-interest')
+  await wait(p, '.interest-detail', r.repayment)
+  await fit(p)
+  await capture(p, '逐仓利息-明细')
+  await click(p, '.interest-flow')
+  await wait(p, '.journal-entry', '#' + r.movement)
+  assert.equal((await p.$$('.journal-entry')).length, 1)
+  await fit(p)
+  await capture(p, '逐仓利息-流水')
+  await p.goto(origin + '/#/pages/platform/index?screen=marginInterest&symbol=ETH&asset=USDT')
+  await wait(p, '.open-interest', r.interest)
+  if(q.daily){
+    at('post settlement daily breakdown')
+    await click(p,'.open-interest-days')
+    await wait(p,'.d-summary',r.paid)
+    await click(p,'.d-open',r.paid)
+    await wait(p,'.day-event',r.paid)
+    await wait(p,'.day-event','多账户还款')
+    await fit(p)
+    await capture(p,'逐仓日账单-付息')
+    await click(p,'.day-receipt')
+    await wait(p,'.open-interest',r.interest)
+  }
+  await click(p, '.open-interest', '多账户还款')
+  await wait(p, '.interest-detail', r.repayment)
+  at('ticket')
+  if(q.daily){
+    await p.goto(origin+'/#/pages/platform/index?screen=interestDays&symbol=ETH&asset=USDT')
+    await wait(p,'.d-summary',r.paid)
+    await click(p,'.d-open',r.paid)
+    await wait(p,'.day-event',r.paid)
+    await click(p,'.day-help')
+  } else await click(p, '.interest-help')
+  await wait(p, '.support-receipt', '逐仓利息凭证')
+  await field(p, '.support-note textarea,textarea.support-note', '帮我核对刚才付的逐仓利息')
+  await fit(p)
+  await capture(p, '逐仓利息-咨询')
+  const [ticket] = await Promise.all([commandReply(p, 'ticket'), click(p, '.submit-support-case')])
+  assert.equal(ticket.status(), 200)
+  await wait(p, 'body', '帮我核对刚才付')
+  at('agent login')
+  const a = await client(1400)
+  await deskLogin(a, origin, q.support, q.mailbox)
+  at('agent receipt', a)
+  await click(a, '.thread', '逐仓利息咨询')
+  await click(a, 'button', '接入会话')
+  await click(a, '.support-case-card summary', '逐仓利息凭证')
+  await wait(a, '.support-case-card', r.interest)
+  await wait(a, '.support-case-card', item.id)
+  assert.equal(
+    await a.$eval('.support-case-card', (el) => /可用余额|累计计息|账户顺序/.test(el.innerText)),
+    false
+  )
+  await field(a, '.composer textarea', '已核对，本次仅付息 ' + r.paid + ' USDT，本金未扣。')
+  await click(a, '.composer button', '发送')
+  await wait(a, '.messages', '已核对')
+  await capture(a, '逐仓利息-客服')
+  if(q.daily)await capture(a,'逐仓日账单-客服')
+  await p.bringToFront()
+  await wait(p, 'body', '本金未扣')
+  at('admin login')
+  const d = await client(1410)
+  await deskLogin(d, origin, q.admin, q.mailbox)
+  at('admin history', d)
+  await click(d, '[data-section=trading]')
+  await click(d, 'button', '逐仓负债')
+  await d.waitForSelector('.inspect-interest')
+  await d.evaluate(() =>
+    [...document.querySelectorAll('.inspect-interest')]
+      .find((b) => b.closest('tr').innerText.includes('ETH'))
+      .click()
+  )
+  await wait(d, '.interest-sheet', r.repayment)
+  await wait(d, '.interest-sheet', r.interest)
+  assert.ok(await d.$eval('.interest-sheet', el => [...el.querySelectorAll('tbody tr')].every(tr=>tr.offsetHeight<90)))
+  await capture(d, '逐仓利息-管理')
+  if(q.daily){
+    at('daily admin evidence',d)
+    await click(d,'.inspect-days')
+    await wait(d,'.calendar-summary',r.paid)
+    await click(d,'.calendar-summary button','核对当日')
+    await wait(d,'.calendar-proof',r.paid)
+    await wait(d,'.calendar-proof','多账户还款')
+    for (const width of [1366,1440]) {
+      await d.setViewport({width,height:975})
+      await d.evaluate(()=>new Promise(r=>requestAnimationFrame(()=>requestAnimationFrame(r))))
+      assert.ok(await d.$eval('.interest-days', el=>el.clientWidth>=el.scrollWidth-2&&el.querySelector('.panel-head').getBoundingClientRect().top>=el.getBoundingClientRect().top))
+    }
+    await capture(d,'逐仓日账单-管理')
+    await click(d,'.calendar-proof button','原始凭证')
+    await wait(d,'.interest-sheet:last-of-type','指定借还凭证')
+    await wait(d,'.interest-sheet:last-of-type',r.repayment)
+    await click(d,'.interest-sheet:last-of-type button','关闭')
+    await click(d,'.interest-days button','关闭')
+    assert.ok(signedRoutes.has('/margin/interest/days'))
+  }
+  await click(d, '.interest-sheet button', '关闭')
+  await click(d, 'button', '借还流水')
+  await click(d, '.inspect-interest')
+  await wait(d, '.interest-sheet', '指定借还凭证')
+  await click(d, '.interest-sheet button', '查看全部')
+  await wait(d, '.interest-sheet', '共 2 笔')
+  for (const route of [
+    '/margin/interest',
+    '/margin/repayments/preview',
+    '/margin/repayments/resolve',
+    '/command'
+  ])
+    assert.ok(signedRoutes.has(route), route)
+  assert.deepEqual(errors, [])
+  console.log(
+    'Signed interest-only settlement after lost response, journal, ticket, staff reply and admin history passed.'
+  )
+}
