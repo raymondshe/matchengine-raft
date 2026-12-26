@@ -2,6 +2,30 @@
 
 Completed work record moved out of [`TODO.md`](../TODO.md). Newest first; `git log -- TODO.md` preserves the full inline record from earlier revisions.
 
+- **2026-12-26 — OrbStack log resilience fixes.**
+  - **Triggers observed in the last 5 h:** during the ledger rollout, four `perp-mark`
+    pods were killed by liveness (`exit 137`) before their HTTP server bound; perp bridge,
+    delivery/options bridge and delivery ingestor children exited (`exit 1`) when the spot or
+    product ledger was briefly unavailable; the manager restarted after 1 s liveness timeouts
+    on `/api/v1/health` (whose Kubernetes API checks exceeded 1 s under host load).
+  - **Mark liveness/readiness:** `perp-mark` now binds its HTTP server before waiting for the
+    ledger instrument and reports `/ready` 503 until fresh mark data exists; `/health` is a
+    pure process-liveness endpoint returning 200, matching `delivery-mark`.
+  - **Worker startup:** bridge spot-ledger adapters use lazy gRPC channels so bridge workers
+    log and retry instead of exiting during ledger rolls; `delivery-ingestor` retries contract
+    verification and cursor start with bounded backoff until the ledger and engine are ready.
+  - **Manager probes:** quickstart and base manager manifests use 5 s readiness/liveness
+    timeouts and liveness `failureThreshold: 5` to tolerate control-plane API latency spikes.
+  - **Live rollout:** rebuilt perp/delivery/options ledger images as `0.0.41-logfix1` and
+    upgraded all five services through the operator API; patched the manager probe deployment
+    directly. All 60 pods are Ready; the four new `perp-mark` pods stayed at zero restarts,
+    new bridge/ingestor children reported zero exits, and the retry warnings recovered after
+    the ledgers returned.
+  - **Checks:** ledger, perp_ledger, delivery_ledger and options_ledger format/clippy/tests,
+    k8s_control_plane format/clippy plus quickstart tests, Rust 1.95 checks, four kustomize
+    renders, `scripts/check-docs.py`, `scripts/check-pins.py`, `git diff --check`, and the
+    live rollout log scan.
+
 - **2026-12-26 — Batch order-API latency follow-up.**
   - **Batch waits:** BFF batch placement now coalesces pending intents into one `GetOrders` read
     per shard/attempt and polls at 250 µs→1 ms through the first ~11 ms bind window, then

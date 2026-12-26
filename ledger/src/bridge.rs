@@ -23,9 +23,10 @@ impl SpotBridgeClient<Fixed> for LedgerClient {
     type Error = ClientError;
 
     async fn connect_spot(addr: &str) -> anyhow::Result<Self> {
-        LedgerClient::connect_uri(addr)
-            .await
-            .with_context(|| format!("connect spot ledger {addr}"))
+        // Build the channel lazily: a ledger rollout can temporarily make the
+        // spot ledger unreachable at process startup. The bridge loop retries
+        // reads/writes with backoff once the service is back.
+        LedgerClient::connect_lazy_uri(addr).with_context(|| format!("connect spot ledger {addr}"))
     }
 
     async fn spot_account(
@@ -154,8 +155,7 @@ impl RoutedLedgerClient {
     pub async fn connect_routes(routes: &[(u64, Option<u64>, String)]) -> anyhow::Result<Self> {
         let mut connected = Vec::with_capacity(routes.len());
         for (from, to, addr) in routes {
-            let client = LedgerClient::connect_uri(addr)
-                .await
+            let client = LedgerClient::connect_lazy_uri(addr)
                 .with_context(|| format!("connect spot ledger {addr} for range {from}:{to:?}"))?;
             connected.push((*from, *to, client));
         }

@@ -20,6 +20,8 @@ use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::RwLock;
+use std::sync::atomic::AtomicU64;
+use std::sync::atomic::Ordering;
 use std::time::Duration;
 use std::time::SystemTime;
 use std::time::UNIX_EPOCH;
@@ -171,7 +173,9 @@ struct Opt {
 
 struct AppState {
     views: RwLock<BTreeMap<u32, MarkView>>,
-    max_age_ms: u64,
+    /// Set once the ledger instrument spec has been resolved. Zero means the
+    /// service is still starting, so `/ready` stays 503.
+    max_age_ms: AtomicU64,
 }
 
 #[tokio::main(flavor = "multi_thread")]
@@ -197,8 +201,39 @@ async fn main() -> anyhow::Result<()> {
 
     let client = PerpLedgerClient::connect_lazy_uri(&opt.ledger_addr)
         .with_context(|| format!("connect perp ledger {}", opt.ledger_addr))?;
-    let spec = wait_for_instrument(&client, opt.instrument).await?;
+
+    // Bind the HTTP API before waiting for the ledger. During a ledger
+    // rollout the instrument lookup can take a minute; liveness must stay up
+    // while readiness reports 503 until the first fresh mark is published.
+    let state = Arc::new(AppState {
+        views: RwLock::new(BTreeMap::new()),
+        max_age_ms: AtomicU64::new(0),
+    });
+    let app = axum::Router::new()
+        .route("/health", get(health))
+        .route("/ready", get(ready))
+        .route("/v1/marks", get(marks))
+        .route("/v1/mark/{instrument}", get(mark))
+        .with_state(state.clone());
+    let listener = TcpListener::bind(opt.listen)
+        .await
+        .with_context(|| format!("bind mark API {}", opt.listen))?;
+    let server = tokio::spawn(async move {
+        if let Err(error) = axum::serve(listener, app).await {
+            warn!(%error, "mark API stopped");
+        }
+    });
+
+    let spec = tokio::select! {
+        result = wait_for_instrument(&client, opt.instrument) => result?,
+        _ = matchengine_perp_ledger::shutdown_signal() => {
+            info!("perp mark service shutting down before ledger ready");
+            server.abort();
+            return Ok(());
+        }
+    };
     let config = MarkConfig::from_instrument(&spec, opt.min_sources);
+    state.max_age_ms.store(config.max_age_ms, Ordering::Release);
     info!(
         instrument = opt.instrument,
         target = spec.target,
@@ -224,24 +259,6 @@ async fn main() -> anyhow::Result<()> {
             .map(|path| path.display().to_string()),
         "perp mark source mode"
     );
-    let state = Arc::new(AppState {
-        views: RwLock::new(BTreeMap::new()),
-        max_age_ms: config.max_age_ms,
-    });
-    let app = axum::Router::new()
-        .route("/health", get(health))
-        .route("/ready", get(ready))
-        .route("/v1/marks", get(marks))
-        .route("/v1/mark/{instrument}", get(mark))
-        .with_state(state.clone());
-    let listener = TcpListener::bind(opt.listen)
-        .await
-        .with_context(|| format!("bind mark API {}", opt.listen))?;
-    let server = tokio::spawn(async move {
-        if let Err(error) = axum::serve(listener, app).await {
-            warn!(%error, "mark API stopped");
-        }
-    });
 
     let mut engine = MarkEngine::new();
     let mut ticker = tokio::time::interval(Duration::from_millis(opt.interval_ms));
@@ -1037,26 +1054,20 @@ async fn publish_view(
     client.publish(subject.to_string(), payload.into()).await
 }
 
-async fn health(State(state): State<Arc<AppState>>) -> impl IntoResponse {
-    let has_view = !state.views.read().expect("mark state lock").is_empty();
-    if has_view {
-        (StatusCode::OK, Json(json!({"status": "ok"})))
-    } else {
-        (
-            StatusCode::SERVICE_UNAVAILABLE,
-            Json(json!({"status": "starting"})),
-        )
-    }
+async fn health() -> impl IntoResponse {
+    (StatusCode::OK, Json(json!({"status": "ok"})))
 }
 
 async fn ready(State(state): State<Arc<AppState>>) -> impl IntoResponse {
     let now = now_ms();
-    let healthy = state
-        .views
-        .read()
-        .expect("mark state lock")
-        .values()
-        .any(|view| view.fresh_at(now, state.max_age_ms));
+    let max_age_ms = state.max_age_ms.load(Ordering::Acquire);
+    let healthy = max_age_ms > 0
+        && state
+            .views
+            .read()
+            .expect("mark state lock")
+            .values()
+            .any(|view| view.fresh_at(now, max_age_ms));
     if healthy {
         (StatusCode::OK, Json(json!({"ready": true})))
     } else {
@@ -1120,5 +1131,18 @@ mod tests {
         assert!(mark_subject("md..perp", 1).is_err());
         assert!(mark_subject("md.*.perp", 1).is_err());
         assert!(mark_subject("md.>.perp", 1).is_err());
+    }
+
+    #[tokio::test]
+    async fn health_stays_up_while_waiting_for_the_ledger() {
+        let state = Arc::new(AppState {
+            views: RwLock::new(BTreeMap::new()),
+            max_age_ms: AtomicU64::new(0),
+        });
+        assert_eq!(health().await.into_response().status(), StatusCode::OK);
+        assert_eq!(
+            ready(State(state)).await.into_response().status(),
+            StatusCode::SERVICE_UNAVAILABLE
+        );
     }
 }

@@ -13,6 +13,10 @@ use matchengine_delivery_ledger::ingest::DeliveryIngestor;
 use matchengine_delivery_ledger::ingest::DeliveryIngestorSet;
 use matchengine_delivery_ledger::ingest::EngineEvents;
 use matchengine_delivery_ledger::types::TargetId;
+use matchengine_service::Backoff;
+use matchengine_service::FailureLog;
+use tracing::info;
+use tracing::warn;
 
 #[derive(Parser, Debug)]
 #[command(about = "Apply ordered engine events to the delivery ledger")]
@@ -78,6 +82,64 @@ fn parse_ingest(value: &str) -> Result<(TargetId, String, u64, u32), String> {
     Ok((target, http_addr, engine_id, contract))
 }
 
+/// Waits for the replicated contract and the engine status/cursor read before
+/// starting the ingestor. A ledger rollout can make both temporarily
+/// unavailable; the supervisor no longer needs to restart the child process
+/// while it waits.
+#[allow(clippy::too_many_arguments)]
+async fn start_ingestor_when_ready(
+    ledger: &DeliveryLedgerClient,
+    engine_addr: &str,
+    target: TargetId,
+    engine_id: u64,
+    contract: u32,
+    page_limit: usize,
+    poll: Duration,
+    at_tail_if_empty: bool,
+) -> anyhow::Result<DeliveryIngestor> {
+    let engine = EngineEvents::connect(engine_addr).context("build engine event client")?;
+    let mut ingestor =
+        DeliveryIngestor::new(ledger.clone(), engine, target, engine_id, page_limit, poll);
+    let mut backoff = Backoff::new(Duration::from_millis(250), Duration::from_secs(5));
+    let mut failures = FailureLog::new(Duration::from_secs(30));
+    loop {
+        let attempt = async {
+            matchengine_delivery_ledger::ingest::verify_contract(ledger, contract, target).await?;
+            ingestor.start(at_tail_if_empty).await
+        }
+        .await;
+        match attempt {
+            Ok(()) => {
+                if let Some(recovered) = failures.succeed() {
+                    info!(
+                        target,
+                        contract,
+                        attempts = recovered.attempts,
+                        elapsed_ms = recovered.elapsed_ms,
+                        suppressed = recovered.suppressed,
+                        "delivery ingestor startup recovered"
+                    );
+                }
+                return Ok(ingestor);
+            }
+            Err(error) => {
+                if let Some(notice) = failures.fail() {
+                    warn!(
+                        %error,
+                        target,
+                        contract,
+                        attempts = notice.attempts,
+                        elapsed_ms = notice.elapsed_ms,
+                        suppressed = notice.suppressed,
+                        "delivery ingestor waiting for ledger/engine readiness"
+                    );
+                }
+                tokio::time::sleep(backoff.next_delay()).await;
+            }
+        }
+    }
+}
+
 #[tokio::main(flavor = "multi_thread")]
 async fn main() -> anyhow::Result<()> {
     let filter = tracing_subscriber::EnvFilter::try_from_default_env()
@@ -97,30 +159,33 @@ async fn main() -> anyhow::Result<()> {
         if opt.engine.is_some() {
             anyhow::bail!("use either --engine or repeated --ingest, not both");
         }
-        let mut seen = HashMap::new();
-        let mut ingestors = Vec::with_capacity(opt.ingest.len());
-        for (target, engine_addr, engine_id, contract) in &opt.ingest {
-            if seen.insert(*target, *contract).is_some() {
-                anyhow::bail!("duplicate target {target} in --ingest");
+        let poll = Duration::from_millis(opt.poll_ms);
+        let startup = async {
+            let mut seen = HashMap::new();
+            let mut ingestors = Vec::with_capacity(opt.ingest.len());
+            for (target, engine_addr, engine_id, contract) in &opt.ingest {
+                if seen.insert(*target, *contract).is_some() {
+                    anyhow::bail!("duplicate target {target} in --ingest");
+                }
+                let ingestor = start_ingestor_when_ready(
+                    &ledger,
+                    engine_addr,
+                    *target,
+                    *engine_id,
+                    *contract,
+                    opt.page_limit,
+                    poll,
+                    !opt.start_at_oldest,
+                )
+                .await?;
+                ingestors.push(ingestor);
             }
-            matchengine_delivery_ledger::ingest::verify_contract(&ledger, *contract, *target)
-                .await
-                .with_context(|| format!("verify delivery contract {contract} target {target}"))?;
-            let engine = EngineEvents::connect(engine_addr).context("build engine event client")?;
-            let mut ingestor = DeliveryIngestor::new(
-                ledger.clone(),
-                engine,
-                *target,
-                *engine_id,
-                opt.page_limit,
-                Duration::from_millis(opt.poll_ms),
-            );
-            ingestor
-                .start(!opt.start_at_oldest)
-                .await
-                .with_context(|| format!("start delivery ingestor target {target}"))?;
-            ingestors.push(ingestor);
-        }
+            Ok::<_, anyhow::Error>(ingestors)
+        };
+        let ingestors = tokio::select! {
+            result = startup => result?,
+            _ = matchengine_delivery_ledger::shutdown_signal() => return Ok(()),
+        };
         let mut set = DeliveryIngestorSet::new(ingestors).with_max_inflight(opt.max_inflight);
         println!(
             "delivery ingestor set: ledger={} targets={} cursors={:?}",
@@ -153,22 +218,20 @@ async fn main() -> anyhow::Result<()> {
     let engine_id = opt.engine_id.unwrap_or(1);
     let target = opt.target.unwrap_or(1);
     let contract = opt.contract.unwrap_or(1);
-    let engine = EngineEvents::connect(engine_addr).context("build engine event client")?;
-    matchengine_delivery_ledger::ingest::verify_contract(&ledger, contract, target)
-        .await
-        .context("verify delivery contract")?;
-    let mut ingestor = DeliveryIngestor::new(
-        ledger,
-        engine,
+    let startup = start_ingestor_when_ready(
+        &ledger,
+        engine_addr,
         target,
         engine_id,
+        contract,
         opt.page_limit,
         Duration::from_millis(opt.poll_ms),
+        !opt.start_at_oldest,
     );
-    ingestor
-        .start(!opt.start_at_oldest)
-        .await
-        .context("start delivery ingestor")?;
+    let mut ingestor = tokio::select! {
+        result = startup => result?,
+        _ = matchengine_delivery_ledger::shutdown_signal() => return Ok(()),
+    };
     println!(
         "delivery ingestor: ledger={} engine={} target={} engine_id={} contract={} cursor={:?}",
         opt.ledger_addr,

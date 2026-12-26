@@ -600,16 +600,8 @@ fn build_configs(opt: &Opt) -> anyhow::Result<Vec<ContractMarkConfig>> {
     Ok(configs)
 }
 
-async fn health(State(state): State<Arc<AppState>>) -> impl IntoResponse {
-    let has_view = state.store.read().expect("mark store lock").has_any_view();
-    if has_view {
-        (StatusCode::OK, Json(json!({"status": "ok"})))
-    } else {
-        (
-            StatusCode::SERVICE_UNAVAILABLE,
-            Json(json!({"status": "starting"})),
-        )
-    }
+async fn health() -> impl IntoResponse {
+    (StatusCode::OK, Json(json!({"status": "ok"})))
 }
 
 async fn ready(State(state): State<Arc<AppState>>) -> impl IntoResponse {
