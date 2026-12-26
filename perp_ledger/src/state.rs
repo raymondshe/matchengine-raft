@@ -969,7 +969,181 @@ impl<'a> PageProjection<'a> {
     }
 }
 
+/// Undo state for one placement command inside a placement-only batch. The
+/// batch is applied normally so every validation and response is identical to
+/// a standalone command; if any item rejects, these captured rows are restored
+/// before the Raft apply returns so a partial reservation never becomes a
+/// dispatchable outbox record.
+struct PlacementUndo {
+    order_id: OrderId,
+    hold_id: HoldId,
+    accounts: Vec<(AccountKey, Option<Buckets>)>,
+    hold: Option<Hold>,
+    order: Option<OrderIntent>,
+    order_created: (u64, OrderId),
+    order_created_present: bool,
+    client_keys_key: (UserId, ClientKey),
+    client_key: Option<OrderId>,
+    client_order_ids: Vec<(OrderId, Option<String>)>,
+    reduce_key: (UserId, InstrumentId, OrderSide),
+    reduce_reserved: Option<Fixed>,
+    outbox_key: (OrderId, OutboxKind),
+    outbox: Option<OutboxRecord>,
+    outbox_lease: Option<OutboxLease>,
+    outbox_seq: u64,
+}
+
 impl PerpState {
+    fn is_placement_command(command: &PerpCommand) -> bool {
+        matches!(
+            command,
+            PerpCommand::PlacePerpIntent { .. }
+                | PerpCommand::PlacePerpIntentWithClientOrderId { .. }
+        )
+    }
+
+    fn placement_undo(&self, command: &PerpCommand) -> Option<PlacementUndo> {
+        let (order_id, client_key, user, instrument, side, hold_id) = match command {
+            PerpCommand::PlacePerpIntent {
+                order_id,
+                client_key,
+                user,
+                instrument,
+                side,
+                hold_id,
+                ..
+            }
+            | PerpCommand::PlacePerpIntentWithClientOrderId {
+                order_id,
+                client_key,
+                user,
+                instrument,
+                side,
+                hold_id,
+                ..
+            } => (*order_id, *client_key, *user, *instrument, *side, *hold_id),
+            _ => return None,
+        };
+        let mut accounts = Vec::new();
+        if let Some(asset) = self
+            .instruments
+            .get(&instrument)
+            .map(|spec| spec.quote_asset)
+        {
+            for bucket in [Bucket::Available, Bucket::Held] {
+                let key = AccountKey::user(user, asset, bucket);
+                accounts.push((key, self.accounts.get(&key).copied()));
+            }
+        }
+        let client_keys_key = (user, client_key);
+        let existing_id = self.client_keys.get(&client_keys_key).copied();
+        let mut client_order_ids = vec![(order_id, self.client_order_ids.get(&order_id).cloned())];
+        if let Some(existing_id) = existing_id
+            && existing_id != order_id
+        {
+            client_order_ids.push((
+                existing_id,
+                self.client_order_ids.get(&existing_id).cloned(),
+            ));
+        }
+        let outbox_key = (order_id, OutboxKind::Submit);
+        let reduce_key = (user, instrument, side);
+        Some(PlacementUndo {
+            order_id,
+            hold_id,
+            accounts,
+            hold: self.holds.get(&hold_id).copied(),
+            order: self.orders.get(&order_id).copied(),
+            order_created: (self.seq, order_id),
+            order_created_present: self.order_created.contains(&(self.seq, order_id)),
+            client_keys_key,
+            client_key: existing_id,
+            client_order_ids,
+            reduce_key,
+            reduce_reserved: self.reduce_reserved.get(&reduce_key).copied(),
+            outbox_key,
+            outbox: self.outbox.get(&outbox_key).copied(),
+            outbox_lease: self.outbox_leases.get(&outbox_key).copied(),
+            outbox_seq: self.outbox_seq,
+        })
+    }
+
+    fn rollback_placement(&mut self, undo: PlacementUndo) {
+        // Restore outbox state while the order still exists so the pending
+        // index can resolve its target, then remove/restore the order rows.
+        let (order_id, kind) = undo.outbox_key;
+        if let Some(current) = self.outbox.remove(&undo.outbox_key) {
+            self.index_outbox_record(order_id, kind, current.seq, OutboxState::Done);
+        }
+        self.outbox_leases.remove(&undo.outbox_key);
+        if let Some(previous) = undo.outbox {
+            self.outbox.insert(undo.outbox_key, previous);
+            self.index_outbox_record(order_id, kind, previous.seq, previous.state);
+        }
+        if let Some(lease) = undo.outbox_lease {
+            self.outbox_leases.insert(undo.outbox_key, lease);
+        }
+        self.outbox_seq = undo.outbox_seq;
+
+        match undo.order {
+            Some(order) => {
+                self.orders.insert(undo.order_id, order);
+            }
+            None => {
+                self.orders.remove(&undo.order_id);
+            }
+        }
+        if undo.order_created_present {
+            self.order_created.insert(undo.order_created);
+        } else {
+            self.order_created.remove(&undo.order_created);
+        }
+        match undo.client_key {
+            Some(previous) => {
+                self.client_keys.insert(undo.client_keys_key, previous);
+            }
+            None => {
+                self.client_keys.remove(&undo.client_keys_key);
+            }
+        }
+        for (order_id, previous) in undo.client_order_ids {
+            match previous {
+                Some(value) => {
+                    self.client_order_ids.insert(order_id, value);
+                }
+                None => {
+                    self.client_order_ids.remove(&order_id);
+                }
+            }
+        }
+        match undo.reduce_reserved {
+            Some(value) => {
+                self.reduce_reserved.insert(undo.reduce_key, value);
+            }
+            None => {
+                self.reduce_reserved.remove(&undo.reduce_key);
+            }
+        }
+        match undo.hold {
+            Some(hold) => {
+                self.holds.insert(undo.hold_id, hold);
+            }
+            None => {
+                self.holds.remove(&undo.hold_id);
+            }
+        }
+        for (key, previous) in undo.accounts {
+            match previous {
+                Some(buckets) => {
+                    self.accounts.insert(key, buckets);
+                }
+                None => {
+                    self.accounts.remove(&key);
+                }
+            }
+        }
+    }
+
     pub fn seq(&self) -> u64 {
         self.seq
     }
@@ -1790,6 +1964,35 @@ impl PerpState {
 
     pub fn apply(&mut self, command: &PerpCommand) -> PerpResponse {
         if let PerpCommand::Batch { commands } = command {
+            if !commands.is_empty() && commands.iter().all(Self::is_placement_command) {
+                let mut undos = Vec::with_capacity(commands.len());
+                let mut batch = Vec::with_capacity(commands.len());
+                let mut rejected = false;
+                for command in commands {
+                    let undo = self
+                        .placement_undo(command)
+                        .expect("placement batch commands checked above");
+                    let response = self.apply(command);
+                    if matches!(response.outcome, PerpOutcome::Rejected { .. }) {
+                        rejected = true;
+                    }
+                    undos.push(undo);
+                    batch.push(response);
+                }
+                if rejected {
+                    for undo in undos.into_iter().rev() {
+                        self.rollback_placement(undo);
+                    }
+                }
+                return PerpResponse {
+                    seq: self.seq,
+                    outcome: PerpOutcome::Batch {
+                        applied: batch.len() as u32,
+                    },
+                    records: Vec::new(),
+                    batch,
+                };
+            }
             let batch: Vec<PerpResponse> =
                 commands.iter().map(|command| self.apply(command)).collect();
             return PerpResponse {

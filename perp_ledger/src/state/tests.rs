@@ -83,6 +83,40 @@ fn place(
     }
 }
 
+fn with_client_id(command: PerpCommand, client_order_id: &str) -> PerpCommand {
+    match command {
+        PerpCommand::PlacePerpIntent {
+            order_id,
+            client_key,
+            user,
+            instrument,
+            side,
+            price,
+            volume,
+            leverage,
+            reduce_only,
+            hold_id,
+            hold_amount,
+            engine_order,
+        } => PerpCommand::PlacePerpIntentWithClientOrderId {
+            order_id,
+            client_key,
+            user,
+            instrument,
+            side,
+            price,
+            volume,
+            leverage,
+            reduce_only,
+            hold_id,
+            hold_amount,
+            client_order_id: client_order_id.to_string(),
+            engine_order,
+        },
+        other => other,
+    }
+}
+
 fn bind(order_id: OrderId, engine_sequence: u64) -> PerpCommand {
     PerpCommand::BindPerpOrder {
         order_id,
@@ -1551,6 +1585,96 @@ fn batch_applies_each_command_with_its_own_response() {
     assert!(response.batch.iter().all(PerpResponse::is_ok));
     assert_eq!(state.available(7, 2), Fixed::from_units(100));
     assert_eq!(state.available(8, 2), Fixed::from_units(200));
+    state.validate().unwrap();
+}
+
+#[test]
+fn placement_batch_rolls_back_all_reservations_on_any_rejection() {
+    let mut state = two_user_state();
+    let valid = with_client_id(
+        place(10, 7, OrderSide::Buy, 100, 1, 10, false, 10, 10),
+        "batch-good-1",
+    );
+    // 1001 exceeds spec.max_order, so the second command is rejected after
+    // the first has already validated and reserved its hold.
+    let oversized = with_client_id(
+        place(11, 7, OrderSide::Buy, 100, 1_001, 10, false, 11, 10_010),
+        "batch-oversized",
+    );
+    let response = state.apply(&PerpCommand::Batch {
+        commands: vec![valid.clone(), oversized.clone()],
+    });
+    assert_eq!(response.batch.len(), 2);
+    assert!(matches!(
+        response.batch[0].outcome,
+        PerpOutcome::Intent {
+            order_id: 10,
+            state: OrderState::PendingSubmit,
+            ..
+        }
+    ));
+    assert!(matches!(
+        response.batch[1].outcome,
+        PerpOutcome::Rejected {
+            code: PerpErrorCode::InvalidOrder
+        }
+    ));
+    // The batch entry is atomic for placements: no order, hold, client key or
+    // dispatchable outbox record from the valid item may survive.
+    assert!(state.order(10).is_none());
+    assert_eq!(state.available(7, 2), Fixed::from_units(1_000));
+    assert_eq!(state.held(7, 2), Fixed::ZERO);
+    assert!(state.holds.is_empty());
+    assert!(!state.client_keys.contains_key(&(7, 10)));
+    assert!(!state.client_order_ids.contains_key(&10));
+    assert!(!state.outbox.contains_key(&(10, OutboxKind::Submit)));
+    assert!(state.outbox_leases.is_empty());
+    assert!(state.pending_outbox(10).is_empty());
+    state.validate().unwrap();
+
+    // A leading rejection must not let a later valid item reserve either.
+    let later_valid = with_client_id(
+        place(12, 7, OrderSide::Buy, 100, 1, 10, false, 12, 10),
+        "batch-good-2",
+    );
+    let response = state.apply(&PerpCommand::Batch {
+        commands: vec![oversized, later_valid],
+    });
+    assert!(matches!(
+        response.batch[0].outcome,
+        PerpOutcome::Rejected {
+            code: PerpErrorCode::InvalidOrder
+        }
+    ));
+    assert!(matches!(
+        response.batch[1].outcome,
+        PerpOutcome::Intent { order_id: 12, .. }
+    ));
+    assert!(state.order(12).is_none());
+    assert_eq!(state.available(7, 2), Fixed::from_units(1_000));
+    assert_eq!(state.held(7, 2), Fixed::ZERO);
+    assert!(state.pending_outbox(10).is_empty());
+    assert!(!state.client_keys.contains_key(&(7, 12)));
+    assert!(!state.client_order_ids.contains_key(&12));
+    state.validate().unwrap();
+
+    // The client key and order id remain reusable after the rolled-back try.
+    let retried = state.apply(&valid);
+    assert!(matches!(
+        retried.outcome,
+        PerpOutcome::Intent {
+            order_id: 10,
+            state: OrderState::PendingSubmit,
+            ..
+        }
+    ));
+    assert_eq!(state.available(7, 2), Fixed::from_units(990));
+    assert_eq!(state.held(7, 2), Fixed::from_units(10));
+    assert_eq!(state.pending_outbox(10).len(), 1);
+    assert_eq!(
+        state.client_order_ids.get(&10).map(String::as_str),
+        Some("batch-good-1")
+    );
     state.validate().unwrap();
 }
 

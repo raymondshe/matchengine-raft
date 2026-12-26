@@ -425,6 +425,8 @@ struct BatchJournal {
     accounts: FxHashMap<AccountKey, Option<Fixed>>,
     holds: FxHashMap<HoldId, Option<Hold>>,
     orders: FxHashMap<OrderId, Option<OrderIntent>>,
+    client_orders: FxHashMap<(UserId, TargetId, ClientKey), Option<OrderId>>,
+    client_order_ids: FxHashMap<OrderId, Option<String>>,
     outbox: FxHashMap<(OrderId, OutboxKind), Option<OutboxRecord>>,
     outbox_leases: FxHashMap<(OrderId, OutboxKind), Option<OutboxLease>>,
     sequence_orders: FxHashMap<(TargetId, u64), Option<OrderId>>,
@@ -461,6 +463,26 @@ impl BatchJournal {
                 }
                 None => {
                     state.orders.remove(&key);
+                }
+            }
+        }
+        for (key, value) in self.client_orders {
+            match value {
+                Some(value) => {
+                    state.client_orders.insert(key, value);
+                }
+                None => {
+                    state.client_orders.remove(&key);
+                }
+            }
+        }
+        for (key, value) in self.client_order_ids {
+            match value {
+                Some(value) => {
+                    state.client_order_ids.insert(key, value);
+                }
+                None => {
+                    state.client_order_ids.remove(&key);
                 }
             }
         }
@@ -587,6 +609,20 @@ impl LedgerState {
         let previous = self.orders.get(&key).copied();
         if let Some(journal) = self.journal.as_mut() {
             journal.orders.entry(key).or_insert(previous);
+        }
+    }
+
+    fn journal_client_order(&mut self, key: (UserId, TargetId, ClientKey)) {
+        let previous = self.client_orders.get(&key).copied();
+        if let Some(journal) = self.journal.as_mut() {
+            journal.client_orders.entry(key).or_insert(previous);
+        }
+    }
+
+    fn journal_client_order_id(&mut self, key: OrderId) {
+        let previous = self.client_order_ids.get(&key).cloned();
+        if let Some(journal) = self.journal.as_mut() {
+            journal.client_order_ids.entry(key).or_insert(previous);
         }
     }
 
@@ -994,8 +1030,29 @@ impl LedgerState {
         // sub-command exactly as if it had been its own entry, so each keeps
         // its own sequence and response. The wrapper consumes no sequence.
         if let LedgerCommand::Batch { commands } = command {
+            let placement_batch = !commands.is_empty()
+                && commands.iter().all(|command| {
+                    matches!(
+                        command,
+                        LedgerCommand::PlaceIntent { .. }
+                            | LedgerCommand::PlaceIntentWithClientOrderId { .. }
+                    )
+                });
+            if placement_batch {
+                self.begin_batch_undo();
+            }
             let batch: Vec<LedgerResponse> =
                 commands.iter().map(|command| self.apply(command)).collect();
+            if placement_batch {
+                if batch
+                    .iter()
+                    .any(|response| matches!(response.outcome, LedgerOutcome::Rejected { .. }))
+                {
+                    self.rollback_batch_undo();
+                } else {
+                    self.commit_batch_undo();
+                }
+            }
             return LedgerResponse {
                 seq: self.seq,
                 outcome: LedgerOutcome::Batch {
@@ -1252,6 +1309,7 @@ impl LedgerState {
                         return Err(LedgerErrorCode::DuplicateClientKey);
                     }
                     None => {
+                        self.journal_client_order_id(existing_id);
                         self.client_order_ids.insert(existing_id, raw.to_string());
                     }
                     Some(_) => {}
@@ -1307,6 +1365,7 @@ impl LedgerState {
             Bucket::Held,
             hold_amount,
         )?;
+        self.journal_hold(hold_id);
         self.holds.insert(
             hold_id,
             Hold {
@@ -1344,12 +1403,16 @@ impl LedgerState {
             created_seq: seq,
             updated_seq: seq,
         };
+        self.journal_order(order_id);
         self.orders.insert(order_id, order);
+        self.journal_client_order((user, target, client_key));
         self.client_orders
             .insert((user, target, client_key), order_id);
         if let Some(raw) = client_order_id.filter(|raw| !raw.is_empty()) {
+            self.journal_client_order_id(order_id);
             self.client_order_ids.insert(order_id, raw.to_string());
         }
+        self.journal_outbox((order_id, OutboxKind::Submit));
         self.outbox_leases.remove(&(order_id, OutboxKind::Submit));
         self.outbox.insert(
             (order_id, OutboxKind::Submit),
@@ -4078,6 +4141,111 @@ mod tests {
         );
         assert_eq!(state.seq, 3);
         assert_eq!(state.available(7, QUOTE), Fixed::from_units(150));
+    }
+
+    #[test]
+    fn placement_batch_rolls_back_all_reservations_on_any_rejection() {
+        let mut state = LedgerState::default();
+        deposit(&mut state, 7, QUOTE, 10_000, 1);
+        let placement = |order_id: OrderId, hold: i128, client_order_id: &str| {
+            LedgerCommand::PlaceIntentWithClientOrderId {
+                order_id,
+                client_key: order_id,
+                user: 7,
+                target: 1,
+                side: OrderSide::Buy,
+                base_asset: BASE,
+                quote_asset: QUOTE,
+                price: Fixed::from_units(100),
+                volume: Fixed::from_units(10),
+                hold_id: order_id + 1_000,
+                hold_asset: QUOTE,
+                hold_amount: Fixed::from_units(hold),
+                client_order_id: client_order_id.to_string(),
+                engine_order: engine_order(OrderSide::Buy, 100, 10),
+            }
+        };
+        let valid = placement(10, 1_000, "spot-batch-good");
+        // A hold below the buy's 1,000 notional is rejected after the first
+        // valid reservation in the same batch entry.
+        let invalid = placement(11, 999, "spot-batch-bad");
+        let response = state.apply(&LedgerCommand::Batch {
+            commands: vec![valid.clone(), invalid],
+        });
+        assert_eq!(response.batch.len(), 2);
+        assert!(matches!(
+            response.batch[0].outcome,
+            LedgerOutcome::Intent {
+                order_id: 10,
+                state: OrderState::PendingSubmit,
+                ..
+            }
+        ));
+        assert_eq!(
+            response.batch[1].outcome,
+            LedgerOutcome::Rejected {
+                code: LedgerErrorCode::InvalidAmount
+            }
+        );
+        assert!(state.order(10).is_none());
+        assert!(state.client_order(7, 1, 10).is_none());
+        assert!(state.client_order_id(10).is_none());
+        assert!(state.pending_outbox(10).is_empty());
+        assert!(state.holds().is_empty());
+        assert!(state.orders().is_empty());
+        assert!(state.outbox().is_empty());
+        assert_eq!(state.available(7, QUOTE), Fixed::from_units(10_000));
+        assert_eq!(state.held(7, QUOTE), Fixed::ZERO);
+        state.validate().unwrap();
+
+        let failed_first = state.apply(&LedgerCommand::Batch {
+            commands: vec![
+                LedgerCommand::PlaceIntentWithClientOrderId {
+                    order_id: 12,
+                    client_key: 12,
+                    user: 7,
+                    target: 1,
+                    side: OrderSide::Buy,
+                    base_asset: BASE,
+                    quote_asset: QUOTE,
+                    price: Fixed::from_units(100),
+                    volume: Fixed::from_units(10),
+                    hold_id: 1_012,
+                    hold_asset: QUOTE,
+                    hold_amount: Fixed::from_units(999),
+                    client_order_id: "spot-batch-bad-first".to_string(),
+                    engine_order: engine_order(OrderSide::Buy, 100, 10),
+                },
+                placement(13, 1_000, "spot-batch-good-second"),
+            ],
+        });
+        assert_eq!(
+            failed_first.batch[0].outcome,
+            LedgerOutcome::Rejected {
+                code: LedgerErrorCode::InvalidAmount
+            }
+        );
+        assert!(state.order(13).is_none());
+        assert!(state.client_order(7, 1, 13).is_none());
+        assert!(state.client_order_id(13).is_none());
+        assert!(state.pending_outbox(13).is_empty());
+        assert_eq!(state.available(7, QUOTE), Fixed::from_units(10_000));
+        state.validate().unwrap();
+
+        let retried = state.apply(&valid);
+        assert!(matches!(
+            retried.outcome,
+            LedgerOutcome::Intent {
+                order_id: 10,
+                state: OrderState::PendingSubmit,
+                ..
+            }
+        ));
+        assert_eq!(state.available(7, QUOTE), Fixed::from_units(9_000));
+        assert_eq!(state.held(7, QUOTE), Fixed::from_units(1_000));
+        assert_eq!(state.pending_outbox(10).len(), 1);
+        assert_eq!(state.client_order_id(10), Some("spot-batch-good"));
+        state.validate().unwrap();
     }
 
     #[allow(clippy::too_many_arguments)]

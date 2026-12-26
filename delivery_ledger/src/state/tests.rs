@@ -1373,3 +1373,77 @@ fn admin_closed_contract_ignores_late_fills_and_rejects_new_risk() {
     ));
     assert!(state.validate().is_ok());
 }
+
+#[test]
+fn placement_batch_rolls_back_all_reservations_on_any_rejection() {
+    let mut state = funded_state("1000000");
+    let spec_value = state.contracts.get(&1).cloned().unwrap();
+    let hold = required_hold(&spec_value, f("100"), f("1"), 10);
+    let place_with_id = |order_id: OrderId, volume: Fixed, client_order_id: &str| {
+        DeliveryCommand::PlaceDeliveryIntentWithClientOrderId {
+            order_id,
+            client_key: order_id,
+            user: 7,
+            contract: 1,
+            side: OrderSide::Buy,
+            price: f("100"),
+            volume,
+            leverage: 10,
+            reduce_only: false,
+            hold_id: order_id,
+            hold_amount: hold,
+            client_order_id: client_order_id.to_string(),
+            engine_order: engine_order(OrderSide::Buy, f("100"), volume),
+        }
+    };
+    let valid = place_with_id(10, f("1"), "delivery-batch-good");
+    // 1,000,001 exceeds spec.max_order; the first valid reservation must not
+    // remain dispatchable after the batch commits.
+    let oversized = place_with_id(11, f("1000001"), "delivery-batch-oversized");
+    let response = state.apply(&DeliveryCommand::Batch {
+        commands: vec![valid.clone(), oversized],
+    });
+    assert_eq!(response.batch.len(), 2);
+    assert!(matches!(
+        response.batch[0].outcome,
+        DeliveryOutcome::Intent {
+            order_id: 10,
+            state: OrderState::PendingSubmit,
+            ..
+        }
+    ));
+    assert!(matches!(
+        response.batch[1].outcome,
+        DeliveryOutcome::Rejected {
+            code: DeliveryErrorCode::InvalidOrder
+        }
+    ));
+    assert!(state.order(10).is_none());
+    assert_eq!(state.available(7, 1), f("1000000"));
+    assert_eq!(state.held(7, 1), Fixed::ZERO);
+    assert!(state.holds.is_empty());
+    assert!(!state.client_keys.contains_key(&(7, 10)));
+    assert!(!state.client_order_ids.contains_key(&10));
+    assert!(!state.outbox.contains_key(&(10, OutboxKind::Submit)));
+    assert!(state.outbox_leases.is_empty());
+    assert!(state.pending_outbox(10).is_empty());
+    state.validate().unwrap();
+
+    let retried = state.apply(&valid);
+    assert!(matches!(
+        retried.outcome,
+        DeliveryOutcome::Intent {
+            order_id: 10,
+            state: OrderState::PendingSubmit,
+            ..
+        }
+    ));
+    assert_eq!(state.available(7, 1), f("1000000") - hold);
+    assert_eq!(state.held(7, 1), hold);
+    assert_eq!(state.pending_outbox(10).len(), 1);
+    assert_eq!(
+        state.client_order_ids.get(&10).map(String::as_str),
+        Some("delivery-batch-good")
+    );
+    state.validate().unwrap();
+}

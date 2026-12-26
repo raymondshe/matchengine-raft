@@ -756,7 +756,173 @@ impl<'a> PageProjection<'a> {
     }
 }
 
+/// Undo state for one placement command inside a placement-only batch. The
+/// batch applies each command normally, then restores every captured row if
+/// any item rejects so no reservation or submit outbox record can escape.
+struct DeliveryPlacementUndo {
+    order_id: OrderId,
+    hold_id: HoldId,
+    accounts: Vec<(AccountKey, Option<Buckets>)>,
+    hold: Option<Hold>,
+    order: Option<OrderIntent>,
+    order_created: (u64, OrderId),
+    order_created_present: bool,
+    client_keys_key: (UserId, ClientKey),
+    client_key: Option<OrderId>,
+    client_order_ids: Vec<(OrderId, Option<String>)>,
+    reduce_key: (UserId, ContractId, OrderSide),
+    reduce_reserved: Option<Fixed>,
+    outbox_key: (OrderId, OutboxKind),
+    outbox: Option<OutboxRecord>,
+    outbox_lease: Option<OutboxLease>,
+    outbox_seq: u64,
+}
+
 impl DeliveryState {
+    fn is_placement_command(command: &DeliveryCommand) -> bool {
+        matches!(
+            command,
+            DeliveryCommand::PlaceDeliveryIntent { .. }
+                | DeliveryCommand::PlaceDeliveryIntentWithClientOrderId { .. }
+        )
+    }
+
+    fn placement_undo(&self, command: &DeliveryCommand) -> Option<DeliveryPlacementUndo> {
+        let (order_id, client_key, user, contract, side, hold_id) = match command {
+            DeliveryCommand::PlaceDeliveryIntent {
+                order_id,
+                client_key,
+                user,
+                contract,
+                side,
+                hold_id,
+                ..
+            }
+            | DeliveryCommand::PlaceDeliveryIntentWithClientOrderId {
+                order_id,
+                client_key,
+                user,
+                contract,
+                side,
+                hold_id,
+                ..
+            } => (*order_id, *client_key, *user, *contract, *side, *hold_id),
+            _ => return None,
+        };
+        let mut accounts = Vec::new();
+        if let Some(asset) = self.contracts.get(&contract).map(|spec| spec.base_asset) {
+            for bucket in [Bucket::Available, Bucket::Held] {
+                let key = AccountKey::user(user, asset, bucket);
+                accounts.push((key, self.accounts.get(&key).copied()));
+            }
+        }
+        let client_keys_key = (user, client_key);
+        let existing_id = self.client_keys.get(&client_keys_key).copied();
+        let mut client_order_ids = vec![(order_id, self.client_order_ids.get(&order_id).cloned())];
+        if let Some(existing_id) = existing_id
+            && existing_id != order_id
+        {
+            client_order_ids.push((
+                existing_id,
+                self.client_order_ids.get(&existing_id).cloned(),
+            ));
+        }
+        let outbox_key = (order_id, OutboxKind::Submit);
+        let reduce_key = (user, contract, side);
+        Some(DeliveryPlacementUndo {
+            order_id,
+            hold_id,
+            accounts,
+            hold: self.holds.get(&hold_id).copied(),
+            order: self.orders.get(&order_id).copied(),
+            order_created: (self.seq, order_id),
+            order_created_present: self.order_created.contains(&(self.seq, order_id)),
+            client_keys_key,
+            client_key: existing_id,
+            client_order_ids,
+            reduce_key,
+            reduce_reserved: self.reduce_reserved.get(&reduce_key).copied(),
+            outbox_key,
+            outbox: self.outbox.get(&outbox_key).copied(),
+            outbox_lease: self.outbox_leases.get(&outbox_key).copied(),
+            outbox_seq: self.outbox_seq,
+        })
+    }
+
+    fn rollback_placement(&mut self, undo: DeliveryPlacementUndo) {
+        let (order_id, kind) = undo.outbox_key;
+        if let Some(current) = self.outbox.remove(&undo.outbox_key) {
+            self.index_outbox_record(order_id, kind, current.seq, OutboxState::Done);
+        }
+        self.outbox_leases.remove(&undo.outbox_key);
+        if let Some(previous) = undo.outbox {
+            self.outbox.insert(undo.outbox_key, previous);
+            self.index_outbox_record(order_id, kind, previous.seq, previous.state);
+        }
+        if let Some(lease) = undo.outbox_lease {
+            self.outbox_leases.insert(undo.outbox_key, lease);
+        }
+        self.outbox_seq = undo.outbox_seq;
+
+        match undo.order {
+            Some(order) => {
+                self.orders.insert(undo.order_id, order);
+            }
+            None => {
+                self.orders.remove(&undo.order_id);
+            }
+        }
+        if undo.order_created_present {
+            self.order_created.insert(undo.order_created);
+        } else {
+            self.order_created.remove(&undo.order_created);
+        }
+        match undo.client_key {
+            Some(previous) => {
+                self.client_keys.insert(undo.client_keys_key, previous);
+            }
+            None => {
+                self.client_keys.remove(&undo.client_keys_key);
+            }
+        }
+        for (order_id, previous) in undo.client_order_ids {
+            match previous {
+                Some(value) => {
+                    self.client_order_ids.insert(order_id, value);
+                }
+                None => {
+                    self.client_order_ids.remove(&order_id);
+                }
+            }
+        }
+        match undo.reduce_reserved {
+            Some(value) => {
+                self.reduce_reserved.insert(undo.reduce_key, value);
+            }
+            None => {
+                self.reduce_reserved.remove(&undo.reduce_key);
+            }
+        }
+        match undo.hold {
+            Some(hold) => {
+                self.holds.insert(undo.hold_id, hold);
+            }
+            None => {
+                self.holds.remove(&undo.hold_id);
+            }
+        }
+        for (key, previous) in undo.accounts {
+            match previous {
+                Some(buckets) => {
+                    self.accounts.insert(key, buckets);
+                }
+                None => {
+                    self.accounts.remove(&key);
+                }
+            }
+        }
+    }
+
     pub fn seq(&self) -> u64 {
         self.seq
     }
@@ -1602,6 +1768,35 @@ impl DeliveryState {
 
     pub fn apply(&mut self, command: &DeliveryCommand) -> DeliveryResponse {
         if let DeliveryCommand::Batch { commands } = command {
+            if !commands.is_empty() && commands.iter().all(Self::is_placement_command) {
+                let mut undos = Vec::with_capacity(commands.len());
+                let mut batch = Vec::with_capacity(commands.len());
+                let mut rejected = false;
+                for command in commands {
+                    let undo = self
+                        .placement_undo(command)
+                        .expect("placement batch commands checked above");
+                    let response = self.apply(command);
+                    if matches!(response.outcome, DeliveryOutcome::Rejected { .. }) {
+                        rejected = true;
+                    }
+                    undos.push(undo);
+                    batch.push(response);
+                }
+                if rejected {
+                    for undo in undos.into_iter().rev() {
+                        self.rollback_placement(undo);
+                    }
+                }
+                return DeliveryResponse {
+                    seq: self.seq,
+                    outcome: DeliveryOutcome::Batch {
+                        applied: batch.len() as u32,
+                    },
+                    records: Vec::new(),
+                    batch,
+                };
+            }
             let batch: Vec<DeliveryResponse> =
                 commands.iter().map(|command| self.apply(command)).collect();
             return DeliveryResponse {
