@@ -6,7 +6,9 @@
 
 **Current live order-API results:** measured **2026-12-26** on the reference Apple M4
 (`arm64`) OrbStack lab; see [Live order-API latency](#live-order-api-latency-2026-12-26-hft-pass)
-below. Batch placement rows include the later same-day `0.0.41-batchperf1/2` follow-up.
+below. Batch placement rows include the later same-day `0.0.41-batchperf1/2` follow-up. These are
+millisecond-class baseline measurements, not yet HFT-ready; the gap audit and tuning tasks are
+tracked in [`TODO.md`](./TODO.md) as #67f–#67m.
 
 The remaining sections are dated historical engineering benchmarks for the engine, ledger,
 storage, market-data and client paths. Each section states its own date, toolchain and setup
@@ -16,6 +18,9 @@ baselines, not capacity guarantees; rerun on the deployment hardware before usin
 
 ## Live order-API latency (2026-12-26, HFT pass)
 
+These are the current millisecond-class baseline, **not HFT-ready**; see `TODO.md` #67f–#67m
+for the gap audit and tuning tasks.
+
 Measured against the live local venue at `http://127.0.0.1:8080` (`match-quickstart` on OrbStack)
 with `trade_sim` paused:
 
@@ -23,13 +28,18 @@ with `trade_sim` paused:
 - Samples: **80** per read endpoint, **20** single-order cycles per product, **10 iterations ×
   10 orders** per batch product (`scripts/bench_mm_latency.py` in the liquidity-rs workspace);
   the follow-up batch table uses **30 iterations × 10 orders**.
-- Deployment at measurement time: read/single tables order BFF `0.0.41-latency2`, spot ledger
-  `0.0.41-spotfast2`, perp ledger `0.0.41-fast1`, delivery ledger `0.0.41-fast1`, options
-  ledger `0.0.41-fast2`, engine shards `0.0.41-nodelay1`. Batch follow-up rows use order BFF
-  `0.0.41-batchperf2`, perp/delivery/options ledgers `0.0.41-batchperf1` (spot ledger unchanged,
-  engine shards `0.0.41-nodelay1`), all services Ready; the final lab reroll to
-  `0.0.41-batchperf2` ledgers keeps repeated page order views without changing the measured
-  wait/dispatch paths. Raw benchmark output stayed outside `reports/`.
+- Deployment at measurement time: read/concurrent/single/BFF-hop tables were measured on order
+  BFF `0.0.41-latency2`, spot ledger `0.0.41-spotfast2`, perp ledger `0.0.41-fast1`, delivery
+  ledger `0.0.41-fast1`, options ledger `0.0.41-fast2`, engine shards `0.0.41-nodelay1`. Batch
+  follow-up rows use order BFF `0.0.41-batchperf2`, perp/delivery/options ledgers
+  `0.0.41-batchperf1` (spot ledger unchanged, engine shards `0.0.41-nodelay1`), all services
+  Ready; the final lab reroll to `0.0.41-batchperf2` ledgers keeps repeated page order views
+  without changing the measured wait/dispatch paths. The current lab runs order BFF
+  `0.0.41-batchperf2`, perp/delivery/options ledgers and workers `0.0.41-logfix1`, spot ledger
+  `0.0.41-spotfast2`, engine shards `0.0.41-nodelay1` (`logfix1` changes startup/health/retry
+  only). Single-order and BFF-hop rows predate the `batchperf2` wait-schedule changes (`wait_delay`
+  and spot per-ticket `wait_ms`) and are stale; re-baseline is #67j. Raw benchmark output stayed
+  outside `reports/`.
 - Tail caveat: the BFF HPA ran at 1–3 replicas and macOS/OrbStack scheduling adds occasional
   millisecond-to-hundred-millisecond outliers. Compare p50/p90 and rerun warm; a single-replica
   run can inflate p95/p99 without changing the median path.
@@ -66,6 +76,9 @@ Events throughput returns ~160 KB pages and remains host/HPA sensitive; perp sta
 collapses under 16 pollers (baseline: 48.5 rps, 325 ms p50).
 
 ### Single-order cycles (ms, p50 / p95)
+
+> **Stale rows:** measured on the pre-batch-follow-up `0.0.41-latency2` deployment; the later
+> `wait_delay` and spot per-ticket `wait_ms` changes were not re-measured here (#67j).
 
 `place_http` is the immediate HTTP response; spot/perp place HTTP returns `202 pending_submit`.
 Effective bind time includes client polling until `submit=done` and an engine sequence is present.
@@ -119,6 +132,9 @@ it is not a single server-side batch-cancel route. The 2026-12-26 options dispat
 the periodic ~500 ms batch-place tail seen in the baseline run.
 
 ### BFF server-side hops (interval, ms; fixed-bucket bounds)
+
+> **Historical wait cadence:** the `bff_outbox_wait` row predates the batch-follow-up wait
+> schedule and coalesced batch waits; re-measure before using it as a current gate (#67j).
 
 | Hop | Count | p50 | p90 | p99 |
 |---|---:|---:|---:|---:|
@@ -515,7 +531,7 @@ hop; `bff_engine_write` includes BFF gRPC channel/tonic overhead on top of engin
 (590 µs P50). Engine `wal_append` is batched (10,226 appends for 60,168 writes) and apply is
 ~0.6 µs P50; the BFF and client queueing dominate this path.
 
-### BFF spot path: ledger reservation + outbox (500 offered requests/s)
+### BFF spot path: ledger reservation + outbox (500 offered requests/s; historical poll-cadence run)
 
 Separate processes: spot ledger (`--wal-sync false --init`, user 1 seeded), single engine
 (`RAFT_WAL_FSYNC_MS=60000`), dispatcher (`--poll-ms 25`), and BFF in ledger-only mode
@@ -949,11 +965,12 @@ The manual Linux benchmark workflow (`.github/workflows/bench-linux.yml`) runs t
 sustained e2e passes and then the occupancy matrix, so a pinned-host envelope is captured without a
 separate command. The regular `--check` mode still runs only the five case-level gates above.
 
-### Current-HEAD book-only re-pin (2026-11-10)
+### Book-only re-pin (2026-11-10 snapshot; not current HEAD)
 
-The production code under test is `ee07ba0`; the later lock-file and benchmark/documentation
-commits add no `OrderBook` changes. Three clean `book_replay --matrix` runs with no other
-local nodes running gave:
+This historical pin used production code `ee07ba0` (2026-11-10). Later engine commits added
+indexed stop/peg paths and split the engine modules (for example `1c27487`, `3c9ca90`), so this
+is **not current HEAD**; re-pin before using it as a regression baseline (#67j). Three clean
+`book_replay --matrix` runs with no other local nodes running gave:
 
 | Scenario | Median | M ops/s (median) | Range M ops/s | CV |
 |---|---:|---:|---:|---:|

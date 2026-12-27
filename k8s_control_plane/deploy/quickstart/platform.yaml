@@ -3677,6 +3677,7 @@ data:
     import math
     import os
     import queue
+    import re
     import signal
     import subprocess
     import sys
@@ -3694,6 +3695,9 @@ data:
         "https://quote.cnbc.com/quote-html-webservice/restQuote/symbolType/"
         "symbol?symbols=QQQ&requestMethod=itv&noform=1&partnerId=2&fund=1"
         "&exthrs=1&output=json&events=1"
+    )
+    NASDAQ_INFO_URL = (
+        "https://api.nasdaq.com/api/quote/QQQ/info?assetclass=etf"
     )
     HEADERS = {
         "User-Agent": (
@@ -3792,13 +3796,27 @@ data:
         return ext_price
 
 
+    def nasdaq_price(payload: dict) -> Decimal | None:
+        data = payload.get("data") or {}
+        primary = data.get("primaryData") or {}
+        for candidate in (primary.get("lastSalePrice"), data.get("lastTrade")):
+            match = re.search(r"\$?([0-9][0-9,]*(?:\.[0-9]+)?)", str(candidate or ""))
+            if match:
+                price = decimal_price(match.group(1))
+                if price is not None:
+                    return price
+        return None
+
+
     def fetch_underlying(timeout: float) -> Decimal:
-        # Query both public sources concurrently; prefer Yahoo's extended-hours
-        # print and fall back to CNBC's live extended-hours quote without
-        # serializing their timeouts.
+        # Query three public sources concurrently; prefer Yahoo's
+        # extended-hours print, then CNBC's live quote, then Nasdaq's last
+        # sale. Any one source alone is enough to avoid a transient degraded
+        # cache across the index feed and options pricer.
         sources = (
             ("yahoo", YAHOO_URL, yahoo_price),
             ("cnbc", CNBC_URL, cnbc_price),
+            ("nasdaq", NASDAQ_INFO_URL, nasdaq_price),
         )
         results = {}
         errors = {}
@@ -3819,11 +3837,9 @@ data:
             with lock:
                 if price is not None:
                     results[name] = price
-                    # Yahoo is the preferred extended-hours source; return as
-                    # soon as it answers instead of waiting for the fallback's
-                    # timeout window.
-                    if name == "yahoo":
-                        done.set()
+                    # Return as soon as any source answers instead of waiting
+                    # for a slow or blocked fallback's timeout window.
+                    done.set()
                 else:
                     errors[name] = error_text
                 remaining -= 1
@@ -3834,10 +3850,9 @@ data:
             threading.Thread(target=run, args=(name, url, parser), daemon=True).start()
         done.wait(timeout + 0.6)
         with lock:
-            if "yahoo" in results:
-                return results["yahoo"]
-            if "cnbc" in results:
-                return results["cnbc"]
+            for name in ("yahoo", "cnbc", "nasdaq"):
+                if name in results:
+                    return results[name]
             detail = "; ".join(f"{name}: {error}" for name, error in errors.items())
         raise RuntimeError(detail or "all sources timed out")
 

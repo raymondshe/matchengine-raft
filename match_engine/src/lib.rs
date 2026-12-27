@@ -904,6 +904,9 @@ pub async fn build_match_engine_node_with_sink(
             .initial_connection_window_size(Some(HTTP2_CONNECTION_WINDOW))
             .http2_keepalive_interval(Some(HTTP2_KEEPALIVE_INTERVAL))
             .http2_keepalive_timeout(Some(HTTP2_KEEPALIVE_TIMEOUT))
+            // Do not turn a burst of cancelled reads during a slow apply or
+            // snapshot into a connection-wide GOAWAY (h2 default: 20).
+            .http2_max_pending_accept_reset_streams(Some(256))
             .add_service(
                 RaftServiceServer::new(grpc_service)
                     .max_decoding_message_size(MAX_MESSAGE_SIZE)

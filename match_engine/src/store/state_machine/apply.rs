@@ -732,6 +732,36 @@ impl<W: std::io::Write> std::io::Write for CrcWriter<W> {
     }
 }
 
+/// Streams one snapshot body through the CRC writer and returns the
+/// underlying writer plus its CRC32.
+///
+/// Postcard's IO serializer emits many single-byte writes for the `&[u8]`
+/// snapshot body. Buffering outside the CRC writer coalesces those into
+/// chunk-sized writes (and CRC updates); writing each byte directly to the
+/// file made a 17 MiB engine snapshot take tens of seconds in syscalls.
+pub(super) fn write_snapshot_payload<W, C>(
+    writer: W,
+    meta: &SnapshotMetaOf<C>,
+    data: &[u8],
+) -> io::Result<(W, u32)>
+where
+    W: std::io::Write,
+    C: RaftTypeConfig,
+{
+    use std::io::BufWriter;
+    use std::io::Write;
+
+    let payload = SnapshotPayloadRef::<C> { meta, data };
+    let mut crc_writer = CrcWriter::new(writer);
+    {
+        let mut buffered = BufWriter::with_capacity(64 * 1024, &mut crc_writer);
+        postcard::to_io(&payload, &mut buffered)
+            .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+        buffered.flush()?;
+    }
+    crc_writer.finish()
+}
+
 /// Writes a snapshot atomically: temp file, fsync, rename, fsync directory.
 ///
 /// The postcard body is streamed through [`CrcWriter`] instead of being built
@@ -745,7 +775,6 @@ pub(super) fn write_snapshot_file<C: RaftTypeConfig>(
     use std::io::SeekFrom;
     use std::io::Write;
 
-    let payload = SnapshotPayloadRef::<C> { meta, data };
     let tmp = dir.join(format!("{SNAPSHOT_FILE}.tmp"));
     let path = dir.join(SNAPSHOT_FILE);
 
@@ -754,10 +783,7 @@ pub(super) fn write_snapshot_file<C: RaftTypeConfig>(
     file.write_all(&SNAPSHOT_VERSION.to_le_bytes())?;
     file.write_all(&0u32.to_le_bytes())?;
 
-    let mut writer = CrcWriter::new(file);
-    postcard::to_io(&payload, &mut writer)
-        .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
-    let (mut file, crc) = writer.finish()?;
+    let (mut file, crc) = write_snapshot_payload::<std::fs::File, C>(file, meta, data)?;
 
     file.seek(SeekFrom::Start((SNAPSHOT_MAGIC.len() + 4) as u64))?;
     file.write_all(&crc.to_le_bytes())?;

@@ -2,6 +2,77 @@
 
 Completed work record moved out of [`TODO.md`](../TODO.md). Newest first; `git log -- TODO.md` preserves the full inline record from earlier revisions.
 
+- **2026-12-27 — OrbStack 8-hour log review: engine snapshot syscall storm, h2 GOAWAYs and readiness/index-feed hardening.**
+  - **Window and findings:** reviewed the last 8 h of logs across all 60 `match-quickstart` pods
+    plus control-plane/ingress/TDengine (2026-12-26 15:56–23:56 UTC). No `match-quickstart`
+    restarts or OOM kills occurred and the node reported no MemoryPressure. The dominant finding
+    was periodic engine snapshots taking **11–66 s** (`quick-delivery-0` median 23.8 s / max
+    66.3 s, `quick-spot-2` max 48.9 s, `quick-perp` ~11–12 s) while `quick-delivery-0` cgroup
+    `cpu.stat` showed 1.46 s `system` CPU vs 0.63 s `user` CPU: postcard serialized the 16–17 MiB
+    `&[u8]` snapshot body through an unbuffered `CrcWriter<File>`, turning every byte into a
+    `write(2)` syscall (millions of writes per snapshot). Seven `h2::proto::streams::recv` WARNs
+    (`remotely-reset pending-accept streams reached limit (20)`) from `quick-options-ledger-0`
+    coincided with its periodic 52 MiB / 100k-order snapshots (last `encode_ms=1196`,
+    `cow_clone_us=919222` under a 500m CPU limit): more than 20 canceled RPCs became a
+    connection-level `ENHANCE_YOUR_CALM` GOAWAY. Readiness events reported HTTP 503 on packed
+    engine pods (`quick-delivery-0/2`, `quick-perp-1`, `quick-options-270212-1`, `quick-spot-1`)
+    because supervisor `/ready` probed up to four children sequentially with a 500 ms timeout.
+    `quick-options-index` logged three transient failures (16:27, 20:05, 22:04) when Yahoo
+    returned HTTP 429 while CNBC TLS handshake timed out, leaving the pricer degraded for ~6 s
+    until the next poll.
+  - **Engine snapshot fix:** `write_snapshot_payload` now wraps the CRC writer in a 64 KiB
+    `BufWriter` before streaming the postcard payload, coalescing byte writes into chunk writes
+    and CRC updates; the file format, snapshot version, fsync/rename path and memory profile are
+    unchanged. Added a regression test proving a 2 MiB payload produces ≤64 writes rather than
+    one per byte; live post-roll snapshots dropped to **27–318 ms** (e.g. `quick-perp-1`
+    138 ms/27 ms from 11–17 s, `quick-delivery-0` 183–318 ms from 23.8 s median, `quick-spot-1`
+    202 ms from 14.5 s).
+  - **Ledger gRPC hardening:** all four ledger API servers and the engine gRPC server set
+    `http2_max_pending_accept_reset_streams(Some(256))` (h2 default 20), retaining a bounded cap
+    while preventing a burst of canceled BFF/console calls during a snapshot or leader change
+    from dropping unaffected RPCs on the same HTTP/2 connection.
+  - **Supervisor readiness:** packed-child `/ready` probes now run concurrently with a 2 s
+    per-child timeout (still inside the 3 s kubelet probe timeout), instead of sequential 500 ms
+    probes; child 503s still fail readiness, while one slow child no longer makes a pod flap.
+  - **Index feed fallback:** quickstart `feed.py` now queries Nasdaq's `/api/quote/QQQ/info`
+    concurrently beside Yahoo and CNBC (preference Yahoo → CNBC → Nasdaq) and returns as soon as
+    any source answers; the checked-in ConfigMap and live `quick-options-pricer` pod were
+    updated, and `/health` reports `healthy:true` at the live 679.75 QQQ price.
+  - **Observed but not code faults:** 13 `perp_ledger::dispatch` `AmendWouldCross` WARNs were
+    application-level rejects from live `liquidity-rs` amendments (the bot logged matching
+    `OrderModifyRejected` events); two `perp_mark` Gate source-unreachable warnings at 21:52:43
+    were a single transient external timeout that recovered on the next tick without quorum loss;
+    one `order system: shared rate-limit store degraded` line at 21:49:58 fell back safely to the
+    per-replica cap during a host stall; three TDengine `VND ERROR ... type:sync-timer` internal
+    log lines did not affect `/adapter_report` (200) or `/md/klines`. Heartbeat-timeout bursts
+    (21:49, 21:51, 23:55) coincided with host CPU/IO saturation while the old snapshots ran;
+    stale `ingress-nginx` 12–22 day old dead pods and the HPA quick-orders scale-up at 23:54:58
+    were outside this window's application faults.
+  - **Live rollout:** built and tagged `matchengine-raft`, `matchengine-ledger`,
+    `matchengine-perp-ledger`, `matchengine-options-ledger` and `matchengine-delivery-ledger` as
+    `0.0.41-snapfix1` (digests `e88035ee13dc…`, `9423d29bec6f…`, `f332e76e1b38…`,
+    `56e90dd8afb8…`, `288e61c34c1a…`), then rolled `quick-options-ledger`, the remaining six
+    spot/perp/delivery ledger services (voters + workers), all five engine shards
+    (`quick-spot`, `quick-perp`, `quick-delivery`, `quick-options-261225`,
+    `quick-options-270212`) through the manager public upgrade APIs with operator
+    one-pod-at-a-time rollouts. All five shards report `Ready` rollout 100%; manager
+    `/api/v1/ready` is `ready=true errors=0`; every `matchengine-raft` pod is on
+    `0.0.41-snapfix1` and every operator-managed ledger pod is on its `0.0.41-snapfix1` image
+    (static spot/perp routers and the prebuilt pricer binary kept their existing tags; the
+    pricer pod was restarted to load the updated index ConfigMap). New engine snapshots measured
+    27–318 ms across spot/perp/delivery/options; the first post-restart options-ledger snapshot
+    (52,344,728 B, 100,107 orders) completed in 395 ms (`encode_ms=292`, `write_ms=94`,
+    `apply_cow_clones=0`) with no `h2::proto` WARNs, down from 6.2 s / 1.2 s encode and
+    919 ms COW clone; the restarted `quick-options-pricer` reports `healthy:true`.
+    Two spot dispatchers exited once (`connect ledger API`) during the spot-ledger voter roll
+    and were restarted Ready by Kubernetes; their running pods are stable on `0.0.41-snapfix1`
+    (all remaining pods are Ready; only old NATS/static-router restart counters and the
+    pre-existing spot dispatcher connect-at-startup behavior remain).
+  - **Checks:** `match_engine` fmt/clippy (`--all-targets --locked -- -D warnings`) and 251 lib
+    tests; `ledger` 87, `perp_ledger` 158, `delivery_ledger` 64, `options_ledger` 97 lib tests;
+    all four ledger crates fmt/clippy; `k8s_control_plane` quickstart 16/16 tests;
+    `scripts/check-docs.py`, `scripts/check-pins.py` and `git diff --check`.
+
 - **2026-12-26 — OrbStack log resilience fixes.**
   - **Triggers observed in the last 5 h:** during the ledger rollout, four `perp-mark`
     pods were killed by liveness (`exit 137`) before their HTTP server bound; perp bridge,

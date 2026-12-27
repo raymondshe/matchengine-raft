@@ -2861,3 +2861,47 @@ async fn cancel_and_amend_request_keys_make_retries_idempotent() {
     assert!(kinds.contains(&MatchEventKind::Cancelled));
     assert!(kinds.contains(&MatchEventKind::Amended));
 }
+
+#[test]
+fn snapshot_payload_coalesces_small_postcard_writes() {
+    use crate::store::state_machine::apply::write_snapshot_payload;
+
+    struct CountingWriter {
+        inner: Vec<u8>,
+        writes: usize,
+    }
+
+    impl std::io::Write for CountingWriter {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.writes += 1;
+            self.inner.extend_from_slice(buf);
+            Ok(buf.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    let meta = SnapshotMetaOf::<MatchEngineTypeConfig> {
+        last_log_id: None,
+        last_membership: Default::default(),
+    };
+    let data = vec![0xABu8; 2 * 1024 * 1024];
+    let (writer, crc) = write_snapshot_payload::<CountingWriter, MatchEngineTypeConfig>(
+        CountingWriter {
+            inner: Vec::new(),
+            writes: 0,
+        },
+        &meta,
+        &data,
+    )
+    .unwrap();
+    assert!(
+        writer.writes <= 64,
+        "postcard payload must be buffered, not written byte-by-byte: {} writes",
+        writer.writes
+    );
+    assert_eq!(crc, crc32fast::hash(&writer.inner));
+    assert!(writer.inner.len() > data.len());
+}

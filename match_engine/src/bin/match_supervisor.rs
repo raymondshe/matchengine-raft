@@ -1101,7 +1101,9 @@ async fn serve(addr: String, status: Arc<Mutex<StatusSnapshot>>, pod_fqdn: Strin
         }
     };
     let client = match reqwest::Client::builder()
-        .timeout(Duration::from_millis(500))
+        // A child /ready can be delayed behind a brief host CPU stall; keep
+        // the probe under the 3 s Kubernetes probe timeout without false 503s.
+        .timeout(Duration::from_millis(2_000))
         .build()
     {
         Ok(client) => client,
@@ -1177,21 +1179,32 @@ async fn readiness(
     pod_fqdn: &str,
 ) -> (u16, Value) {
     let snapshot = status.lock().await.clone();
-    let mut failures = Vec::new();
-    for spec in &snapshot.desired {
-        if !snapshot.running.iter().any(|row| row.name == spec.name) {
-            failures.push(format!("{} is not running", spec.name));
-            continue;
-        }
-        let url = format!("http://{pod_fqdn}:{}/ready", spec.http_port);
-        match client.get(&url).send().await {
-            Ok(response) if response.status().is_success() => {}
-            Ok(response) => {
-                failures.push(format!("{} returned HTTP {}", spec.name, response.status()))
+    // Probe packed children concurrently: sequential 500 ms timeouts turned one
+    // slow child into a pod-wide 503 after ~1.5-2 s; concurrent probes finish in
+    // the slowest child's latency.
+    let checks = snapshot.desired.iter().map(|spec| {
+        let name = spec.name.clone();
+        let running = snapshot.running.iter().any(|row| row.name == spec.name);
+        let client = client.clone();
+        let pod_fqdn = pod_fqdn.to_string();
+        let http_port = spec.http_port;
+        async move {
+            if !running {
+                return Some(format!("{name} is not running"));
             }
-            Err(error) => failures.push(format!("{}: {error}", spec.name)),
+            let url = format!("http://{pod_fqdn}:{http_port}/ready");
+            match client.get(&url).send().await {
+                Ok(response) if response.status().is_success() => None,
+                Ok(response) => Some(format!("{name} returned HTTP {}", response.status())),
+                Err(error) => Some(format!("{name}: {error}")),
+            }
         }
-    }
+    });
+    let failures: Vec<String> = futures::future::join_all(checks)
+        .await
+        .into_iter()
+        .flatten()
+        .collect();
     if failures.is_empty() {
         (
             200,

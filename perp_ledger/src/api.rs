@@ -1305,6 +1305,13 @@ pub async fn spawn_at_with_read_budget_and_user_ranges(
 
     let join = tokio::spawn(async move {
         Server::builder()
+            // Busy BFF/console clients cancel requests while a periodic snapshot
+            // briefly holds the state lock. The h2 default of 20 pending
+            // remotely-reset streams turns that burst into a connection-level
+            // ENHANCE_YOUR_CALM GOAWAY that kills every unaffected in-flight
+            // RPC on the same connection. Keep a bounded cap, with headroom for
+            // legitimate cancellations.
+            .http2_max_pending_accept_reset_streams(Some(256))
             .add_service(LedgerApiServer::new(service))
             .serve_with_incoming_shutdown(
                 TcpIncoming::from(listener).with_nodelay(Some(true)),

@@ -1261,8 +1261,10 @@ fn quickstart_option_pricer_uses_the_external_index_feed() {
         .nth(1)
         .expect("quick-options-index ConfigMap");
     assert!(
-        feed.contains("query1.finance.yahoo.com") && feed.contains("quote.cnbc.com"),
-        "the index feed should use Yahoo with a CNBC fallback"
+        feed.contains("query1.finance.yahoo.com")
+            && feed.contains("quote.cnbc.com")
+            && feed.contains("api.nasdaq.com"),
+        "the index feed should use Yahoo with CNBC and Nasdaq fallbacks"
     );
     assert!(
         feed.contains("includePrePost=true"),
