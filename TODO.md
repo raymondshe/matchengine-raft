@@ -10,7 +10,9 @@ branch state.
 The engine runs OpenRaft 0.10.2 with a segmented WAL, snapshot v11 and wire v7, exact 18-scale
 `Fixed` values, the v11 order-type set with STP and asset-aware fees, a replicated event log,
 local-lease reads, bounded admission and Aeron/NATS market-data egress. One process or cluster
-trades one symbol; multi-symbol isolation is deployment-level.
+trades one symbol; multi-symbol isolation is deployment-level. The quickstart engine shards keep
+every-append fsync (`RAFT_WAL_FSYNC_MS=0`) and opt into async WAL (`raft.asyncWal: true`,
+`MATCHENGINE_ASYNC_WAL=1`) with `raft.coreWorkers: 2` (`RAFT_CORE_WORKERS=2`).
 
 The spot, perpetual, options and delivery-futures ledgers are separate OpenRaft services:
 `ledger/` (wire 7, snapshot 9), `perp_ledger/` (wire 8, snapshot 9), `options_ledger/`
@@ -38,10 +40,12 @@ projections and `backup --kind delivery-ledger`; remaining delivery follow-ups a
 The cloud-native Kubernetes control plane (`k8s_control_plane/`) manages the `matching.io/v1`
 CRDs through the API server with a Lease-elected operator, one-pod-at-a-time rolls,
 release/capacity gates, scheduled signed backups and a manager GUI/API. The quickstart lab
-(`match-quickstart`) runs the 20-contract static QQQ chain plus two listing-planner live
-expiries (104 contracts when materialized), two spot and two perp user-range ledger shards, the
-delivery cells `delivery-btc`/`delivery-eth` with per-cell worker supervisors, the options
-ledger, the shared order BFF, market-data service and terminal. The React terminal
+(`match-quickstart`) runs the active 14-contract `QQQ-270212` chain on `quick-options-270212`
+(its expired `quick-options-261225` template shard was snapshotted into
+`OptionLedgerService.status.templateShard` and deleted by the retirement sweep), two spot and two
+perp user-range ledger shards, the delivery cells `delivery-btc`/`delivery-eth` with per-cell
+worker supervisors, the options ledger, the shared order BFF, market-data service and terminal.
+The React terminal
 (`trading_terminal/`) is the shared chain-first spot/perp/delivery/options desk; open
 live-terminal review follow-ups are #64n–#64o below.
 
@@ -170,7 +174,9 @@ branch state.
 The engine runs OpenRaft 0.10.2 with a segmented WAL, snapshot v11 and wire v7, exact 18-scale
 `Fixed` values, the v11 order-type set with STP and asset-aware fees, a replicated event log,
 local-lease reads, bounded admission and Aeron/NATS market-data egress. One process or cluster
-trades one symbol; multi-symbol isolation is deployment-level.
+trades one symbol; multi-symbol isolation is deployment-level. The quickstart engine shards keep
+every-append fsync (`RAFT_WAL_FSYNC_MS=0`) and opt into async WAL (`raft.asyncWal: true`,
+`MATCHENGINE_ASYNC_WAL=1`) with `raft.coreWorkers: 2` (`RAFT_CORE_WORKERS=2`).
 
 The spot, perpetual, options and delivery-futures ledgers are separate OpenRaft services:
 `ledger/` (wire 7, snapshot 9), `perp_ledger/` (wire 8, snapshot 9), `options_ledger/`
@@ -198,10 +204,12 @@ projections and `backup --kind delivery-ledger`; remaining delivery follow-ups a
 The cloud-native Kubernetes control plane (`k8s_control_plane/`) manages the `matching.io/v1`
 CRDs through the API server with a Lease-elected operator, one-pod-at-a-time rolls,
 release/capacity gates, scheduled signed backups and a manager GUI/API. The quickstart lab
-(`match-quickstart`) runs the 20-contract static QQQ chain plus two listing-planner live
-expiries (104 contracts when materialized), two spot and two perp user-range ledger shards, the
-delivery cells `delivery-btc`/`delivery-eth` with per-cell worker supervisors, the options
-ledger, the shared order BFF, market-data service and terminal. The React terminal
+(`match-quickstart`) runs the active 14-contract `QQQ-270212` chain on `quick-options-270212`
+(its expired `quick-options-261225` template shard was snapshotted into
+`OptionLedgerService.status.templateShard` and deleted by the retirement sweep), two spot and two
+perp user-range ledger shards, the delivery cells `delivery-btc`/`delivery-eth` with per-cell
+worker supervisors, the options ledger, the shared order BFF, market-data service and terminal.
+The React terminal
 (`trading_terminal/`) is the shared chain-first spot/perp/delivery/options desk; open
 live-terminal review follow-ups are #64n–#64o below.
 
@@ -334,10 +342,10 @@ item behind it. Do not start a P2/P3 item while an unblocked P1 item is availabl
 | 12 | #62h | #62 | P2 | Evidence | Resilience fault-injection and recovery soak suite | open | yes | Scripted OrbStack drills for TDengine unavailable/memory pressure, stale or lost external quote feed, BFF health/probe load, ledger voter roll and ingestor restart; add the 2026-12-17 options chain 503/pricer-outage/stale-underlying drill asserting bounded terminal request fanout, REST/last-good fallback and recovery; assert no silent data loss, bounded logs and clean alerts. Builds on completed #18a/#18b/#64c; coordinates with #62g. |
 | 13 | #15 | — | P2 | Ops/Perf | Observability integration | open | yes | Remaining: Grafana panels/alerts and manager status for queue bytes, encode CPU, close/decode/source-loss/history counters; wire the `#67a` per-hop latency histograms and load-band data into Grafana panels/alerts; restore the scaled-zero `match-observability` stack first. |
 | 14 | #24 | — | P2 | Performance | CRD scale and soak | open | yes | Thousands of symbols/CRs, status churn, API-server/etcd size, informer memory and workqueue latency. |
-| 15 | #67f | #67 | P2 | Performance/Order | Event-driven bind waits and order-completion hop removal | partial | yes | Baseline single binds 10.78/10.75/9.64 ms p50 (spot/perp/delivery); amend/cancel 9.2–11.0 ms p50; 10-order batches 10.8/10.2/9.5/10.8 ms p50; `bff_outbox_wait` 6.82/18.87 p50/p99. **2026-12-27:** additive ledger `WaitOrders` applied-sequence watches replace BFF polling (single + batch across all four ledgers, `Unimplemented` fallback); spot dispatcher consumes `AwaitPending` preview directly; spot ledger-only ownership uses shard-first ledger lookups; spot amend re-read and options cancel re-read removed; per-target options ingestor loops fix waited amend. Live `0.0.41-wait2` (trade_sim paused, 20 singles / 12×10 batches): p50/p99 place_wait·amend·cancel 6.50/8.19·6.32/7.68·6.26/7.28 spot, 6.49/8.21·6.60/12.26·6.38/12.62 perp, 5.96/9.84·6.69/10.66·6.00/10.59 delivery, 5.66/14.25·5.61/11.89·5.60/13.15 options; batch p50/p99 8.33/11.81 spot, 6.54/9.01 perp, 6.42/8.06 delivery, 6.45/8.41 options; controlled `bff_outbox_wait` p50/p99 5.24/7.86. Target p50 ≤2/p99 ≤5 **not met**: engine `raft_client_write` p50 4.72/p90 27.26 ms under `RAFT_WAL_FSYNC_MS=0` (`wal_fsync` p50 1.57 ms) plus ledger claim/bind writes dominate; needs the #67i write-tail path or a durability-profile decision. |
-| 16 | #67g | #67 | P2 | Performance/Order | Options order-path latency and server-side batch cancel | partial | yes | Baseline options place HTTP 6.60/10.61 p50/p95, place bound 6.62/10.63, cancel settle 10.81/13.86, batch bound 10.78/15.96, cancel-all 33.01/43.92 (ten sequential DELETEs + polling). **2026-12-27:** added `POST /options/v1/orders/cancel/batch` (1–128 explicit ids across contracts; one `GetOrders` read + one `SubmitBatch` per options ledger + `WaitOrders` terminal wait per ledger; per-item `BatchOrderResult`, item-local errors, idempotent/close-only-safe; fallback polling on `Unimplemented`) and updated the liquidity-rs benchmark to call it; removed the fresh `wait_ms=0` bound probe and the synchronous entry target-status read (ledger reserve owns contract/target gates). Live `0.0.41-opt67g4` (trade_sim paused): steady 80-sample HTTP accept p50 1.419/p99 3.775 ms (target ≤2/≤5 met; cold >350 ms idle still 3.4/5.5 from ledger contract read + host wake); waited place/amend/cancel p50 5.83/6.25/6.33, batch place wait 9.28, new batch cancel p50 9.29/p99 14.57 vs old sequential delete+poll 32.72/65.18; batch cancel target ≤5/≤10 **not met**: options engine leader `raft_client_write` p50 3.67/p90 12.58 ms under every-append fsync (`wal_fsync` p50 1.44) plus ledger claim/bind batch serial steps; waits place target also blocked by this write floor (#67i/durability decision). |
-| 17 | #67h | #67 | P2 | Performance/Reads | Read/event concurrency and paging-tail latency | partial | yes | Baseline sequential reads 0.68–3.59 ms p50, 16-worker state p50 5.42–5.95 ms/p90 11.35–12.66 ms, spot events p50 10.7–24.5 ms/p90 86–91 ms at ~160 KB pages. **2026-12-27 (`0.0.41-67h7`):** serialized compact/full `/api/v1/state` (5 ms) and `wait_ms=0` `/api/v1/events` (10 ms) JSON poll-coalescing caches behind per-query async slots, cleared on local writes, `fresh=1` bypass; `/api/v1/backends` serialized catalog cached (5 ms coalescing + options/delivery applied-sequence, phase and catalog-revision token); `/options/v1/overview` and `/options/v1/orders` serialized bodies cached against options ledger sequence/catalog revision; typed options row/overview serializers; state depth/sequence/spread/last/status/market-data reads parallel (`tokio::join!`), one full-book read, concurrent state/perp/info/backends; events default page limit 100 (max 1,000) with existing `after_log_index`/`after_ordinal` paging. Direct one-pod sequential (80 warm samples): spot 0.60–0.76 / perp 0.61–0.62, book 0.80–1.04, events 0.70–1.30, assets 0.68–1.27, backends 0.97–0.99, demo state option 0.84–0.95, options overview 1.46–1.54, orders 1.44–2.56, chain 1.24–1.29 ms p50; p99 mostly ≤4–6 ms but host stalls produce outliers. Raw 16-worker `http.client` direct pod: state spot 2.26/3.77 p50/p90, perp 2.15/3.55, events spot 2.89/5.37, perp 2.85/4.60 (health floor 2.43/5.38 under host load). Canonical httpx/ingress 16-worker run on the same deployment was host/ingress-dominated: state 7.44/43.15, events 28.47/94.70 p50/p90; ingress sequential state 1.90, events 1.05, backends 4.90. Targets mostly met on direct server paths for core reads/events; **not met** through the observed ingress/httpx path or for options ledger-token reads (per-request `stats` gRPC probe, p50 1.24–2.56 ms), and p99 includes host-scheduling stalls; remaining ingress upstream keepalive/tail and sequence-probe work. |
-| 18 | #67i | #67 | P2 | Performance/Write-tail | Engine/BFF write tail and admission under HFT load | partial | yes | Four-node no-fsync sequential p50 186.8 µs/p99 368.9 µs, but preconnected 512–1,024 in-flight p99 5.76–8.74 ms; open-loop 5k service p99 3.57 ms HTTP/4.26 ms gRPC; BFF inline 5k service p99 11.29 ms. **2026-12-27:** added process-wide multi-thread BFF gRPC transport runtime (`order_system/src/grpc_runtime.rs`, `ORDER_SYSTEM_GRPC_WORKERS` 2–4) so tonic channels do not pin to one Actix worker runtime, sync client cache, no first-attempt payload clone, targeted write-side cache invalidation and bounded transient state/event JSON caches; added engine weighted write admission (`--max-inflight-write-orders`, default 8192 order units, batches cost request count, `in_flight_orders`/`peak_orders`/`order_limit` status, HTTP+gRPC weight, tests). Current host-loaded profile: single-node 5k HTTP service p50 1.20/p90 2.73/p99 8.47 ms (raft_client_write p50 721 µs/p99 7.34 ms; edge/egress/apply sub-µs); BFF A/B 4 alternating runs: service p50 2.46→2.41 ms, p90 4.73→4.08 ms, BFF outside-engine p50 gap 0.46→0.39 ms, engine grpc_total unchanged 0.72 ms p50; 128-order batch sequential historical 563/622 µs p50/p99. Targets 5k service p99 ≤1 ms and sustained peak-admitted p99 ≤5 ms **not met**: OpenRaft client_write/host scheduling floor remains; needs separate-host load generator or engine/OpenRaft write-tail work. Deployed `0.0.41-67i1`: `quick-orders` via manager order-system upgrade API and all five engine shards (`quick-spot`, `quick-perp`, `quick-delivery`, `quick-options-261225`, `quick-options-270212`) via manager shard upgrade API (same release wire v7/snapshot v11, each shard updated/ready replicas 3, manager ready clean). |
+| 15 | #67f | #67 | P2 | Performance/Order | Event-driven bind waits and order-completion hop removal | partial | yes | Baseline single binds 10.78/10.75/9.64 ms p50 (spot/perp/delivery); amend/cancel 9.2–11.0 ms p50; 10-order batches 10.8/10.2/9.5/10.8 ms p50; `bff_outbox_wait` 6.82/18.87 p50/p99. **2026-12-27 wait2:** added ledger `WaitOrders` applied-sequence watches (single + batch across all four ledgers, `Unimplemented` fallback), preview consumption in the spot dispatcher, shard-first spot ledger ownership, removed amend/cancel re-reads, per-target options ingestor loops; live p50 5.96–6.50 ms single, 6.42–8.33 ms batch. **2026-12-27 finish (`0.0.41-67finish1/3`):** deployed every-append async WAL + `RAFT_CORE_WORKERS=2` on all engine shards, inline WAL page-cache append/`save_committed`, OpenRaft `broadcast_submitted_on_append`, BFF options sequence/chain/backends caches; canonical place bound 9.45/9.02/4.63/5.04 ms (spot/perp include 5 ms REST poll; delivery/options ticket wait), dedicated place_wait 5.29/4.94/4.46/5.31 p50; amend/cancel p50 5.49/4.99/4.93/1.52 and 5.59/4.93/4.51/1.35; batch p50 8.12/7.21/6.92/6.50; `bff_outbox_wait` 4.19/10.49 p50/p99; engine leader `raft_client_write` p50 2.88 ms/p99 6.3–11.5, `wal_fsync` p50 1.18–1.44/p99 3.7–6.8. Target p50 ≤2/p99 ≤5 **not met** on canonical every-append fsync; partial. |
+| 16 | #67g | #67 | P2 | Performance/Order | Options order-path latency and server-side batch cancel | partial | yes | Baseline options place HTTP 6.60/10.61 p50/p95, place bound 6.62/10.63, cancel settle 10.81/13.86, batch bound 10.78/15.96, cancel-all 33.01/43.92 (ten sequential DELETEs + polling). **2026-12-27 opt67g4:** native `POST /options/v1/orders/cancel/batch` (1–128 explicit ids across contracts; one `GetOrders` + one `SubmitBatch` per options ledger + `WaitOrders` terminal wait per ledger; per-item `BatchOrderResult`, idempotent/close-only-safe, fallback polling on `Unimplemented`), removed zero-wait bound probe and synchronous entry target-status read; waited place/amend/cancel 5.83/6.25/6.33, batch place 9.28, batch cancel 9.29/14.57 vs old 32.72/65.18. **2026-12-27 finish:** options ledger 5 ms single-flight sequence probe, 100 ms chain coalescing+ETag, shared backends cache and 10 ms JSON TTLs; deployed finish1/3. Dedicated 20 warm accept 1.18/1.34 p50/p99; 80 warm accept 1.45/5.19; cold 4.36/14.92; waited place/amend/cancel 4.94/5.20/5.02 p50 (p99 5.91/6.24/6.10); batch place wait 7.19/16.00; batch cancel 6.95/9.14 p50/p99 vs sequential 30.39/44.96 (canonical 8.69/13.78 with outlier); options engine leader `raft_client_write` p50 2.88/p99 9.44, `wal_fsync` p50 1.31/p99 6.29. Accept p50 met; 20-sample p99 met (80-sample p99 5.19 >5); waited p50 ≤2 and batch cancel p50 ≤5 **not met**; partial. |
+| 17 | #67h | #67 | P2 | Performance/Reads | Read/event concurrency and paging-tail latency | partial | yes | Baseline sequential reads 0.68–3.59 ms p50, 16-worker state p50 5.42–5.95/p90 11.35–12.66, spot events p50 10.7–24.5/p90 86–91 at ~160 KB pages. **2026-12-27 67h7:** serialized state/event/backends/options caches, 100-event default pages, parallel state reads, typed options serializers. **2026-12-27 finish (`0.0.41-67finish3`):** front-door nginx upstream HTTP/1.1 keep-alive (no `Connection: close`), 10 ms JSON poll-coalescing TTLs, shared cached backends state between `/api/v1/backends` and full `/api/v1/state`, coalesced 5 ms options sequence probes and 100 ms chain/ETag cache. Canonical httpx sequential p50 state 0.50/perp 0.51/delivery 0.50/options 0.49/book 0.71/events 0.55/backends 0.54/chain 0.51/overview 1.06/mark 0.47 ms; p99 ≤3.5 except backends 10.17 host stall. Raw `http.client` ingress sequential p50 0.23–0.82 ms (fresh spot 1.15; p99 ≤4.67 except fresh 17.6 outlier); 16-worker state spot 11,114 rps at 1.17/2.10/3.42 and perp 10,424 rps at 1.31/2.21/3.17 p50/p90/p99; events spot 7,841 rps at 1.70/2.84/4.30, perp 1.77/3.05, options 1.92/2.84 (raw health floor 1.04/1.84). Canonical httpx 16-worker: state spot 4.43/7.37, perp 5.46/9.23, events 4.80/8.21 p50/p90, but its concurrent `/health` floor is 4.69/8.05 ms (client-bound). Targets met on raw ingress/server path; strict canonical httpx state gate and rare host p99 outliers/overview 1.06 p50 remain; partial. |
+| 18 | #67i | #67 | P2 | Performance/Write-tail | Engine/BFF write tail and admission under HFT load | partial | yes | Four-node no-fsync sequential p50 186.8 µs/p99 368.9 µs, but preconnected 512–1,024 in-flight p99 5.76–8.74 ms; open-loop 5k service p99 3.57 ms HTTP/4.26 ms gRPC; BFF inline 5k service p99 11.29 ms. **2026-12-27 67i1:** process-wide multi-thread BFF gRPC runtime, sync client cache, payload move, targeted write-side cache invalidation/bounded JSON caches, engine weighted write admission (`--max-inflight-write-orders` 8192 order units, `in_flight_orders`/`peak_orders`/`order_limit`, HTTP+gRPC weight). **2026-12-27 finish:** async-WAL inline page-cache append/`save_committed`, OpenRaft `broadcast_submitted_on_append`, control-plane `raft.asyncWal`/`coreWorkers` deployed on all engine shards (`RAFT_WAL_FSYNC_MS=0`, `MATCHENGINE_ASYNC_WAL=1`, `RAFT_CORE_WORKERS=2`). Local `e2e` 5k offered/s `RAFT_CORE_WORKERS=2` service p50 1.22/p90 2.75/p99 4.43 ms (from 8.47; `raft_client_write` p50 0.59/p99 2.36), microburst p50 10.73/p99 13.21; 4-node no-fsync preconnected 256/512/1024 p99 3.80/13.87/6.97 ms; 4-node every-append async WAL seq p50 12.08/p99 18.28 ms (79 writes/s, leader `wal_fsync` p50 3.93/p99 12.58); live 3-voter leaders `raft_client_write` p50 2.88/p99 6.3–11.5, `wal_fsync` p50 1.18–1.44/p99 3.7–6.8. Targets 5k p99 ≤1, sustained p99 ≤5 at 512/1024 and durable ≤2 **not met**; partial. |
 | 19 | #29 | — | P3 | Security | Lab-only hardening | open | yes | Root/iptables removal and ingress-nginx Secret scope; keep out of production overlays. |
 | 20 | #64n | #64 | P3 | Trading-UI/History | Spot/perp trade-history chronological ordering (TMR-09) | open | yes | `/api/v3/myTrades` returns order matches in descending trade-id order across mixed timestamps and the terminal renders as received; sort by time descending or return a time cursor on the BFF, with tests covering mixed timestamps. Source: TMR-09. |
 | 21 | #64o | #64 | P3 | Ops/Demo | Quickstart demo simulator user-ID isolation and clean-demo-user documentation (P1-3) | open | yes | External `liquidity-rs` simulators use user 1/2/3 and `recover_stale_orders` cancels open orders for `SIM_USER_ID`, so default demo user 1 sees bot orders cancelled/amended and flooded notifications; move simulators to dedicated IDs (e.g. 9001–9003), scope stale-order recovery to bot client ids, reserve 1–4 for traders and document a clean demo user. External repo change plus quickstart seed/docs note. Source: experience P1-3. |
@@ -354,7 +362,7 @@ item behind it. Do not start a P2/P3 item while an unblocked P1 item is availabl
 | 32 | #67b | — | P3 | Performance/Evidence | Tail-oriented load-band and microburst regression suite | open | yes | Deterministic load-band/microburst/matched-load replays, a separate load-generator process, and a pinned/manual report for P99.9/max/worst-second recovery; keep shared CI gates on deterministic algorithmic/allocation bounds and document A/B symmetry for BFF replicas/voters. Source: `docs/DERIBIT_LATENCY_INVESTIGATION.md` §4.2–§4.4, §9.3 step 7.
 | 33 | #67d | — | P3 | Product/Performance | Pre-margin/risk-bypass product evaluation (MMP-like) | open | partial | Measure per-request margin/stress/risk cost; evaluate bounded pre-collateralization/pre-held holds and market-maker eligibility with explicit freeze/cancel/breach semantics; keep ledger-authoritative risk and replay determinism; measure spreads/depth/fill/implementation shortfall as well as latency; no generic speed bump or default risk weakening. Coordinates `#63n` MMP, `#25` pre-trade rules and `#46g` D19. Source: `docs/DERIBIT_LATENCY_INVESTIGATION.md` §4.5, §9.3 steps 3/8.
 | 34 | #67e | — | P3 | Deployment/Performance | Low-latency deployment profile validation | open | partial | Optional opt-in Linux/Kubernetes profile for dedicated engine/ledger cells (dedicated node pool/Guaranteed QoS, static CPU manager/pinning and IRQ isolation guidance, placement/topology trade-offs) with measured pinned benchmark evidence; do not change defaults, promise cloud microsecond parity or remove TLS/DR guarantees; bare-metal/PTP workflow remains `#10`. Source: `docs/DERIBIT_LATENCY_INVESTIGATION.md` §9.3 step 4, §5.4.
-| 35 | #67k | #67 | P3 | Performance/Durability | Durable write path and WAL fsync tail | open | partial | Profile B single-node every-append is 262 writes/s with p50/p99 3.9/5.0 ms and fsync ~97% of sequential latency; 10 ms periodic p99 2.2–3.0 ms; four-voter every-append unmeasured; async WAL 6.6x storage throughput but no e2e gain. Measure four-voter durable modes on Linux/NVMe; target durable p99 ≤2 ms without weakening the four-voter contract. |
+| 35 | #67k | #67 | P3 | Performance/Durability | Durable write path and WAL fsync tail | open | partial | Profile B single-node every-append is 262 writes/s with p50/p99 3.9/5.0 ms and fsync ~97% of sequential latency; 10 ms periodic p99 2.2–3.0 ms; 2026-12-27 local four-node every-append async WAL (`RAFT_CORE_WORKERS=2`) sequential 79 writes/s p50/p99 12.08/18.28 ms (leader `wal_fsync` p50 3.93/p99 12.58, follower p50 9.44/p99 18.87–20.97); live three-voter async-WAL leaders `wal_fsync` p50 1.31–1.44/p99 3.67–6.82 ms. Measure four-voter durable modes on Linux/NVMe; target durable p99 ≤2 ms without weakening the four-voter contract. |
 | 36 | #67l | #67 | P3 | Performance/Scale | Options-ledger 1M-position apply/risk tail | open | partial | Overlapping apply COW copy 2.59 ms at 100k → 88–152 ms at 1M; 128-contract risk sweep 25.7 → 313.9 ms; snapshot encode 206.9 ms / restore 829.2 ms. Move COW/risk/snapshot work off the apply hot path; target apply p99 ≤100 µs and no >1 ms apply stall at 1M positions. |
 | 37 | #67m | #67 | P3 | Performance/Market-data | Market-data end-to-end latency and fan-out efficiency | open | partial | Current evidence is throughput/bytes/RSS only (158–186k frames/s at 16–64 clients; 4,096×4 mixed 702,258 frames/5 s at ~6.5 cores and 764–969 MiB; public/private ordering median −36 µs) with no publish→Aeron/NATS→WebSocket p50/p99. Add wire-timestamp histograms under load/microburst; target lab p50 ≤500 µs/p99 ≤2 ms and bounded-queue recovery; reduce fan-out copies/CPU. |
 The active table is **0 P0 (lab-ranked), 6 P1, 12 P2 and 19 P3** items. #62g is partial and its
@@ -549,12 +557,23 @@ discipline and hot-path audits, not exchange-side headline ratios or arrangement
   the spot amend re-read and options cancel re-read are removed, and the options `--targets`
   ingestor runs per-target long-poll loops (fixing waited amend). Live p50/p99 improved to
   5.96–6.50/7.28–8.19 ms single and 6.42–8.33/8.06–11.81 ms batch; controlled `bff_outbox_wait`
-  p50/p99 5.24/7.86 ms. **Remaining:** single/batch p50 ≤2 ms/p99 ≤5 ms and `bff_outbox_wait`
-  p99 ≤5 ms are not met because the engine leader's `raft_client_write` p50 is 4.72 ms/p90
-  27.26 ms under every-append fsync (`RAFT_WAL_FSYNC_MS=0`, `wal_fsync` p50 1.57 ms) and the
-  ledger claim/bind writes add serial Raft steps around it; continue with the #67i write-tail
-  path or an approved durability-profile change. Keep timeouts, read-your-writes barriers,
-  `Unimplemented` fallback, ordering/rejection semantics and 202 accept latency unchanged.
+  p50/p99 5.24/7.86 ms. **2026-12-27 finish follow-up** (deployed `0.0.41-67finish1` engines /
+  `0.0.41-67finish3` BFF; evidence in `docs/HISTORY.md` and `docs/PERFORMANCE.md`): every-append
+  async WAL on all engine shards (`raft.asyncWal: true`, `RAFT_CORE_WORKERS=2`,
+  `broadcast_submitted_on_append`), inline page-cache WAL append/`save_committed`, and coalesced
+  BFF options/backends/state caches reduced canonical waited place bounds to
+  9.45/9.02/4.63/5.04 ms spot/perp/delivery/options (spot/perp include the 5 ms REST poll);
+  dedicated 20-cycle place/amend/cancel p50/p99: spot 5.29/12.49, 5.61/9.30, 5.54/8.52; perp
+  4.94/6.99, 5.82/7.50, 5.65/12.90; delivery 4.46/6.33, 4.43/7.15, 4.51/11.25; options
+  5.31/8.09, 5.96/8.86, 5.81/8.07 ms; batches p50/p99 8.12/10.22 spot, 7.21/9.81 perp,
+  6.92/16.32 delivery, 6.50/14.08 options; `bff_outbox_wait` 4.19/7.34/10.49 p50/p90/p99;
+  engine leaders now report `raft_client_write` p50 2.88 ms/p99 6.3–11.5 ms and `wal_fsync`
+  p50 1.18–1.44/p99 3.7–6.8 ms. **Remaining:** single/batch p50 ≤2 ms/p99 ≤5 ms and
+  `bff_outbox_wait` p99 ≤5 ms are still not met on the canonical every-append fsync profile
+  because of the engine fsync/quorum floor plus serial ledger claim/bind writes; closing the
+  gate needs a durability-profile decision or Linux/NVMe write-tail work. Keep timeouts,
+  read-your-writes barriers, `Unimplemented` fallback, ordering/rejection semantics and 202
+  accept latency unchanged.
 - **#67g (P2; partial) — Options order-path parity and server-side batch cancel.** **2026-12-27
   landed:** native `POST /options/v1/orders/cancel/batch` (1–128 unique explicit order ids with
   optional per-item/top-level `symbol`/`target`, `wait_ms` ≤2 s; one `GetOrders` read and one
@@ -570,32 +589,59 @@ discipline and hot-path audits, not exchange-side headline ratios or arrangement
   1.419/p99 3.775 ms (meets ≤2/≤5; cold >350 ms idle 3.4/5.5 ms due contract read + host wake);
   waited place/amend/cancel p50 5.83/6.25/6.33 ms, batch place wait p50 9.28 ms; new batch
   cancel p50 9.29/p99 14.57 ms vs old sequential 32.72/65.18 ms (3.5× p50, 4.5× p99).
-  **Remaining:** waited place p50 ≤2/p99 ≤5 and batch cancel p50 ≤5/p99 ≤10 are not met because
-  the options engine leader reports `raft_client_write` p50 3.67/p90 12.58 ms under
-  `RAFT_WAL_FSYNC_MS=0` (`wal_fsync` p50 1.44/p90 5.24 ms), with ledger claim/terminal-batch
-  writes serial around it; continue with #67i write-tail work or an approved durability-profile
-  change. Keep idempotency, close-only and margin/hold gates unchanged.
-- **#67h (P2; open) — Read and event-paging concurrency tail.** Reduce sequential read p50
-  (0.68–3.59 ms; options overview/state 3.59/3.09 ms), 16-worker state p50 5.42–5.95 ms/p90
-  11.35–12.66 ms and events p50 10.7–24.5 ms/p90 86–91 ms (339–430 rps, ~160 KB pages). Profile
-  BFF/ingress assembly and JSON; coalesce identical/poll reads, use bounded pages/compaction,
-  ETag/304 and cursor/incremental event frames, and verify follower reads against leader pins.
-  Target sequential p50 ≤1 ms/p99 ≤5 ms, concurrent state p50 ≤2 ms/p90 ≤5 ms, events p50 ≤5 ms
-  / p90 ≤20 ms.
-- **#67i (P2; open) — Engine/BFF write tail and admission at HFT load.** The four-node no-fsync
-  sequential path is within sub-ms (186.8 µs p50/368.9 µs p99), but preconnected 512–1,024
-  in-flight p99 is 5.76–8.74 ms and 2,048-client bursts reach 13–17 ms; open-loop 5,000 writes/s
-  service p99 is 3.57 ms HTTP/4.26 ms gRPC and BFF inline 5,000/s p99 is 11.29 ms/p99.9 16.96 ms.
-  Use a separate pinned load generator (#67b/#67e), measure per-hop budgets and profile admission,
-  OpenRaft batching, HTTP/JSON parsing, gRPC framing and BFF overhead. Target 5k offered/s service
-  p99 ≤1 ms, sustained peak admitted write p99 ≤5 ms, 128-order batch p99 ≤2 ms, and no unbounded
-  queueing; keep 429 admission bounds and DR guarantees.
+  **2026-12-27 finish follow-up** (deployed `0.0.41-67finish1/3`): options ledger 5 ms
+  single-flight sequence probe, 100 ms chain coalescing + ETag, shared backends resolved cache
+  and 10 ms JSON poll TTLs; with async-WAL engines deduplicated 20-sample warm accept 1.182/1.341
+  ms p50/p99, 80-sample warm accept 1.446/5.193 p50/p99, cold >350 ms 4.355/14.916; waited
+  place/amend/cancel p50/p99 4.938/5.907, 5.204/6.242, 5.018/6.103; batch place wait 7.185/16.003;
+  native batch cancel 6.952/9.142 ms p50/p99 (canonical run 8.69/13.78 with host outlier) vs old
+  sequential 30.387/44.962; options engine leader `raft_client_write` p50 2.88/p99 9.44 ms,
+  `wal_fsync` p50 1.31/p99 6.29 ms. **Remaining:** accept p50 is met and 20-sample p99 is met,
+  but 80-sample p99 is 5.19 ms (>5), waited place/amend/cancel p50 ≤2 ms and batch-cancel p50
+  ≤5 ms are not met because the every-append fsync/quorum floor and ledger claim/terminal-batch
+  writes remain serial; closing needs a durability-profile decision or #67i write-tail work.
+  Keep idempotency, close-only and margin/hold gates unchanged.
+- **#67h (P2; partial) — Read and event-paging concurrency tail.** Reduced sequential read p50
+  from 0.68–3.59 ms and 16-worker state/event tails from 5.42–5.95/11.35–12.66 and
+  10.7–24.5/86–91 ms via serialized compact/full state and 10 ms events caches (now 10 ms TTLs),
+  100-event default pages, parallel state assembly, coalesced options sequence probes (5 ms),
+  chain ETag cache (100 ms), shared resolved backends state and typed options serializers, plus
+  front-door nginx upstream HTTP/1.1 keep-alive (removes per-request `Connection: close`).
+  **2026-12-27 finish measurements** (`0.0.41-67finish1/3`, bots stopped, probe user 3): canonical
+  `httpx` sequential p50 0.47–1.06 ms for state/book/events/assets/backends/chain/mark (overview
+  1.062, fresh state 0.912–0.931 max; p99 ≤3.5 ms except backends 10.17 host stall); raw
+  `http.client` ingress sequential p50 0.23–0.82 ms (fresh state 1.15; p99 ≤4.67 except fresh
+  17.60 host stall). Raw ingress 16-worker state spot 11,114 rps at 1.17/2.10 ms p50/p90 (p99
+  3.42), perp 10,424 rps at 1.31/2.21 (p99 3.17); events spot 7,841 rps at 1.70/2.84, perp
+  1.77/3.05, options 1.92/2.84 (raw health floor 1.04/1.84). Canonical `httpx` 16-worker state
+  spot 3,126 rps at 4.43/7.37, perp 2,432 rps at 5.46/9.23, events 4.80/8.21 — at the same
+  harness's concurrent `/health` floor 4.69/8.05 ms (2,923 rps), so that path is Python-client
+  bound rather than server-bound. **Remaining:** strict canonical `httpx` state gate and rare
+  host p99 outliers / options overview 1.06 ms p50 remain; partial.
+- **#67i (P2; partial) — Engine/BFF write tail and admission at HFT load.** Added the
+  process-wide multi-thread BFF gRPC transport runtime, sync client cache, payload move, targeted
+  write-cache invalidation, bounded JSON caches and weighted write admission (8,192 order units,
+  HTTP+gRPC, `/admission/status`), then in the finish pass added async-WAL inline page-cache
+  append/`save_committed`, OpenRaft `broadcast_submitted_on_append`, and control-plane
+  `raft.asyncWal`/`coreWorkers` (all quickstart engine shards now every-append async WAL with
+  `RAFT_CORE_WORKERS=2`). Local single-node no-fsync `e2e` 5k offered/s with
+  `RAFT_CORE_WORKERS=2`: service p50 1.223/p90 2.749/p99 4.431 ms (from 8.47 ms), `raft_client_write`
+  p50 590 µs/p99 2.36 ms; four-node no-fsync preconnected 256/512/1024 in flight p99
+  3.80/13.87/6.97 ms (median 87,877/84,657/97,919 writes/s); four-node every-append async WAL
+  sequential 79 writes/s p50 12.08/p99 18.28 ms (leader `wal_fsync` p50 3.93/p99 12.58 ms);
+  live three-voter leaders `raft_client_write` p50 2.88/p99 6.3–11.5 ms, `wal_fsync` p50
+  1.18–1.44/p99 3.7–6.8 ms. **Remaining:** 5k service p99 ≤1 ms, sustained peak-admitted p99
+  ≤5 ms at 512/1024 in flight and durable p99 ≤2 ms are not met; needs a separate pinned host
+  (#67b/#67e) and further OpenRaft/WAL group-commit work. Partial.
 - **#67k (P3; open) — Durable write path and WAL fsync tail.** Profile B single-node every-append
   is 262 writes/s with p50/p99 3.9/5.0 ms (fsync ~97% of sequential latency); 10 ms periodic gets
-  p99 2.2–3.0 ms but is still lossy; four-voter every-append is unmeasured and async WAL's 6.6×
-  storage gain did not move e2e request throughput. Measure four-voter durable modes on Linux/NVMe;
-  optimize group commit/fsync pipelining without weakening the four-voter durable contract; target
-  durable p99 ≤2 ms (or publish explicit durability-profile gates if hardware-bound).
+  p99 2.2–3.0 ms but is still lossy. 2026-12-27 local four-node every-append async WAL
+  (`RAFT_CORE_WORKERS=2`) measured 79 writes/s, sequential p50 12.08/p99 18.28 ms (leader
+  `wal_fsync` p50 3.93/p99 12.58, followers 9.44/18.87–20.97), concurrent 100×32 batches 81,769
+  orders/s; live three-voter async-WAL leaders report `wal_fsync` p50 1.31–1.44/p99 3.67–6.82 ms.
+  Measure four-voter durable modes on Linux/NVMe; optimize group commit/fsync pipelining without
+  weakening the four-voter durable contract; target durable p99 ≤2 ms (or publish explicit
+  durability-profile gates if hardware-bound).
 - **#67l (P3; open) — Options-ledger 1M-position apply/risk tail.** At 1M positions, overlapping
   apply COW copy is 88–152 ms (2.59 ms at 100k), 128-contract risk sweep 313.9 ms (25.7 ms at
   100k), snapshot encode+write 206.9 ms and restore 829.2 ms. Move COW/risk/snapshot work off the

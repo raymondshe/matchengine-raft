@@ -585,12 +585,10 @@ impl<C: RaftTypeConfig> Inner<C> {
         let payload = postcard::to_allocvec(&WalRecordRef::<C>::Committed(&committed))
             .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
 
+        // Do not rotate here: rotation fsyncs the previous segment when fsync
+        // is enabled, and save_committed runs on the commit/apply hot path.
+        // The next append checks the segment size and rotates before writing.
         let mut disk = self.disk.write().unwrap();
-        if disk.writer_len > SEGMENT_HEADER_LEN
-            && disk.writer_len + payload.len() as u64 > self.segment_size
-        {
-            disk.rotate(&self.dir, self.fsync, self.latency.as_deref())?;
-        }
         let base = disk.writer_len;
         if let Err(e) = disk.write_frame(&payload) {
             // Undo the partial frame so the next append starts at a record boundary.
@@ -1274,7 +1272,10 @@ impl<C: RaftTypeConfig> LogStore<C> {
             callback.io_completed(Err(io::Error::new(error.kind(), error.to_string())));
             return Err(error);
         };
-        let write_result = blocking(move || inner.append_blocking_deferred(entries)).await;
+        // The synchronous write only touches the page cache; the blocking
+        // fsync runs on the dedicated worker. Keep the write inline so the
+        // common small-batch path does not pay a blocking-pool round trip.
+        let write_result = inner.append_blocking_deferred(entries);
 
         if let Err(error) = write_result {
             callback.io_completed(Err(io::Error::new(error.kind(), error.to_string())));
@@ -1341,6 +1342,12 @@ impl<C: RaftTypeConfig> LogStore<C> {
         }
 
         let _order = self.inner.write_order.lock().await;
+        // With fsync disabled the write only touches the page cache, so avoid
+        // a blocking-pool round trip on the hot path. Fsync modes stay on the
+        // blocking pool because sync_data can stall an async worker.
+        if self.inner.fsync == FsyncPolicy::None {
+            return self.inner.append_blocking(entries);
+        }
         let inner = self.inner.clone();
         blocking(move || inner.append_blocking(entries)).await
     }
@@ -1429,8 +1436,9 @@ where
 
     async fn save_committed(&mut self, committed: Option<LogIdOf<C>>) -> Result<(), io::Error> {
         let _order = self.inner.write_order.lock().await;
-        let inner = self.inner.clone();
-        blocking(move || inner.save_committed_blocking(committed)).await
+        // A commit marker is a small frame written without fsync; write it
+        // inline instead of paying a blocking-pool round trip before apply.
+        self.inner.save_committed_blocking(committed)
     }
 
     async fn read_committed(&mut self) -> Result<Option<LogIdOf<C>>, io::Error> {

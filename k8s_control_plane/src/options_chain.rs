@@ -99,10 +99,9 @@ pub fn materialize_with_retired(
         .option_underlying(&listing.underlying)
         .ok_or_else(|| format!("unknown option underlying {}", listing.underlying))?;
     let template_shard_name = listing.placement.template_shard_name();
-    let shard = catalog
-        .shards
-        .get(template_shard_name)
+    let template = resolve_template_shard(catalog, service)
         .ok_or_else(|| format!("unknown placement shard {template_shard_name}"))?;
+    let shard = &template;
     let per_expiry = listing.placement.shard_per_expiry;
     let existing_slots: Vec<(u16, String)> = catalog
         .deployments
@@ -611,6 +610,35 @@ pub fn materialize_with_retired(
         bindings,
         changed,
     })
+}
+
+/// Resolve the supervisor shard used to clone per-expiry date shards. Prefer
+/// the live `SymbolShard` CR (so edits to it are picked up immediately) and
+/// fall back to the status snapshot recorded by the operator before an expired
+/// template shard was deleted.
+pub fn resolve_template_shard(
+    catalog: &Catalog,
+    service: &OptionLedgerService,
+) -> Option<SymbolShard> {
+    let listing = service.spec.listing.as_ref()?;
+    let name = listing.placement.template_shard_name();
+    if let Some(shard) = catalog.shards.get(name) {
+        return Some(shard.clone());
+    }
+    if !listing.placement.shard_per_expiry {
+        return None;
+    }
+    service
+        .status
+        .template_shard
+        .as_ref()
+        .filter(|template| template.name == name)
+        .map(|template| SymbolShard {
+            name: template.name.clone(),
+            namespace: service_namespace(catalog, service),
+            spec: template.spec.clone(),
+            status: Default::default(),
+        })
 }
 
 /// Restore generated bindings that are present as live `OptionSeries` and
@@ -1322,6 +1350,36 @@ mod tests {
                 shard.name
             );
         }
+    }
+
+    #[test]
+    fn snapshot_template_shard_materializes_after_shard_is_deleted() {
+        let mut catalog = test_catalog();
+        let mut template = catalog.shards.get("quick-options").unwrap().clone();
+        template.name = "quick-options-261225".to_string();
+        let snapshot = crate::model::OptionShardTemplate {
+            name: template.name.clone(),
+            spec: template.spec.clone(),
+        };
+        catalog.shards.remove("quick-options");
+        let mut service = service();
+        let listing = service.spec.listing.as_mut().unwrap();
+        listing.session.live_expiries = 1;
+        listing.strike.each_side = 1;
+        listing.strike.min_strikes = 1;
+        listing.placement.shard_per_expiry = true;
+        listing.placement.template_shard = "quick-options-261225".to_string();
+        service.status.template_shard = Some(snapshot);
+        let materialized = materialize(&catalog, &service, now(), Some("650")).unwrap();
+        assert_eq!(materialized.shards.len(), 1);
+        assert!(materialized.shards[0].name.starts_with("quick-options-2"));
+        assert!(!materialized.shards[0].name.contains("261225"));
+        assert!(!catalog.shards.contains_key("quick-options-261225"));
+
+        let mut stale = service.clone();
+        stale.status.template_shard.as_mut().unwrap().name = "other-shard".to_string();
+        let error = materialize(&catalog, &stale, now(), Some("650")).unwrap_err();
+        assert!(error.contains("unknown placement shard"), "{error}");
     }
 
     #[test]

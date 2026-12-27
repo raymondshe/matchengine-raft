@@ -39,13 +39,13 @@ use crate::model::{
     CapacityBlock, Condition, DeliveryLedgerServiceStatus, DeploymentState, DeploymentStatus,
     LedgerServiceStatus, LiveContract, LiveContractSettlement, LiveContractTombstone,
     MarketDataService, MarketDataSymbolStatus, OptionChainExpiry, OptionChainStatus,
-    OptionLedgerServiceStatus, OptionListingStatus, OrderSystemDisruptionValue,
-    OrderSystemHpaStatus, OrderSystemPdbStatus, OrderSystemProduct, OrderSystemShardStatus,
-    OrderSystemStatus, PackingMode, PerpLedgerServiceStatus, Phase, PhaseStatus, Release,
-    ReleaseBlock, Resources, RouteState, RouteStatus, ShardClass, ShardNodeStatus,
-    ShardRolloutStatus, ShardStatus, ShardSymbolStatus, SymbolDeployment, SymbolRoute, SymbolShard,
-    TradingSymbol, TradingSymbolStatus, TradingTerminal, TradingTerminalStatus,
-    desired_config_hash, dns_label, option_expiry_phase,
+    OptionLedgerServiceStatus, OptionListingStatus, OptionShardTemplate,
+    OrderSystemDisruptionValue, OrderSystemHpaStatus, OrderSystemPdbStatus, OrderSystemProduct,
+    OrderSystemShardStatus, OrderSystemStatus, PackingMode, PerpLedgerServiceStatus, Phase,
+    PhaseStatus, Release, ReleaseBlock, Resources, RouteState, RouteStatus, ShardClass,
+    ShardNodeStatus, ShardRolloutStatus, ShardStatus, ShardSymbolStatus, SymbolDeployment,
+    SymbolRoute, SymbolShard, TradingSymbol, TradingSymbolStatus, TradingTerminal,
+    TradingTerminalStatus, desired_config_hash, dns_label, option_expiry_phase,
 };
 use crate::options_chain;
 use crate::reconcile::MarketDataObservation;
@@ -1007,13 +1007,13 @@ fn option_retire_retention_elapsed(
             .saturating_add(u64::from(keep_expired_days).saturating_mul(86_400_000))
 }
 
-/// True when a date is safe to retire: the ledger reports the contract
-/// `Delisted`, or it is terminally `Settled` after the configured calendar
-/// delist point (its expiry worker missed the tombstone because the binding or
-/// target disappeared), or the terminal ring already archived it (missing from
-/// a reachable ledger and the CR is `Delisted`), and the calendar retention
-/// window has elapsed. A calendar `Delisted` with a non-terminal ledger
-/// contract is never enough.
+/// True when a date is safe to retire: the ledger reports every contract
+/// `Delisted`, or terminally `Settled` after the configured post-settlement
+/// delist delay (a settled ledger contract has no open orders and every
+/// position has been settled, so only the retained settlement history remains),
+/// or the terminal ring already archived it (missing from a reachable ledger
+/// and the CR is `Delisted`), and the retention window has elapsed. A calendar
+/// `Delisted` with a non-terminal ledger contract is never enough.
 fn should_retire_option(
     calendar: Phase,
     ledger_status: Option<&str>,
@@ -1022,19 +1022,22 @@ fn should_retire_option(
     now_ms: u64,
 ) -> bool {
     let delisted = ledger_status.is_some_and(|status| status.eq_ignore_ascii_case("Delisted"));
-    let settled_after_delist = ledger_status
-        .is_some_and(|status| status.eq_ignore_ascii_case("Settled"))
-        && calendar == Phase::Delisted;
+    let settled = ledger_status.is_some_and(|status| status.eq_ignore_ascii_case("Settled"));
+    let settled_at = expiry
+        .settlement_ts
+        .saturating_add(expiry.settlement_delay_ms);
+    let settled_after_delist =
+        settled && now_ms >= settled_at.saturating_add(expiry.delist_after_ms);
     let archived = ledger_status.is_none() && calendar == Phase::Delisted;
     let retention_elapsed = option_retire_retention_elapsed(expiry, keep_expired_days, now_ms);
     (delisted || settled_after_delist || archived) && retention_elapsed
 }
 
-/// One generated option expiry date discovered from labels and catalog
-/// references. The discovery intentionally does not depend on the date still
-/// appearing in `OptionLedgerService.spec.contracts`: a manifest re-apply or a
-/// manual symbol shutdown removes those bindings before the generated CRs are
-/// retired, and those orphans used to leak forever.
+/// One option expiry date discovered from labels and catalog references.
+/// The discovery intentionally does not depend on the date still appearing in
+/// `OptionLedgerService.spec.contracts`: a manifest re-apply or a manual
+/// symbol shutdown removes those bindings before resources are retired, and
+/// manifest-owned chains carry no generated labels.
 #[derive(Debug, Default, Clone)]
 struct OptionChainDate {
     date: String,
@@ -1046,6 +1049,13 @@ struct OptionChainDate {
     shards: BTreeSet<String>,
     contracts: BTreeSet<u32>,
     targets: BTreeSet<u64>,
+    /// Ledger contract ids supplied directly by active service bindings.
+    bound_contracts: BTreeSet<u32>,
+    /// Engine symbol ids used as provisional contract ids for series whose
+    /// binding was already removed. A manifest-owned chain can use different
+    /// `symbolId` and ledger contract ids, so retirement resolves these
+    /// against the ledger summary's `symbol_id -> contract_id` mapping.
+    unbound_symbol_ids: BTreeSet<u32>,
     unresolved_series: BTreeSet<String>,
     retire_since_ms: Option<u64>,
     /// At least one generated `OptionExpiry` for this date carries the
@@ -1072,6 +1082,65 @@ fn option_service_retired_dates(service: &crate::model::OptionLedgerService) -> 
         .as_ref()
         .map(|listing| listing.retired_dates.iter().cloned().collect())
         .unwrap_or_default()
+}
+
+/// Keep the per-expiry clone template available after its source `SymbolShard`
+/// is retired and deleted. The live shard wins so template edits refresh the
+/// snapshot; once deleted, the last snapshot remains in the service status.
+fn option_template_shard(
+    catalog: &Catalog,
+    service: &crate::model::OptionLedgerService,
+) -> Option<OptionShardTemplate> {
+    let listing = service.spec.listing.as_ref()?;
+    if !listing.placement.shard_per_expiry {
+        return None;
+    }
+    let name = listing.placement.template_shard_name();
+    if name.is_empty() {
+        return None;
+    }
+    if let Some(shard) = catalog.shards.get(name) {
+        return Some(OptionShardTemplate {
+            name: name.to_string(),
+            spec: shard.spec.clone(),
+        });
+    }
+    service
+        .status
+        .template_shard
+        .as_ref()
+        .filter(|template| template.name == name)
+        .cloned()
+}
+
+/// A per-expiry template shard can be deleted once its spec is snapshotted in
+/// service status and no deployment still references it. The template CR was
+/// historically the static expiration date's shard; keeping it after that
+/// chain retires leaks a reserved shard into every engine catalog and panel.
+fn option_template_shard_reapable<'a>(
+    catalog: &'a Catalog,
+    service: &'a crate::model::OptionLedgerService,
+) -> Option<&'a str> {
+    let listing = service.spec.listing.as_ref()?;
+    if !listing.placement.shard_per_expiry {
+        return None;
+    }
+    let name = listing.placement.template_shard_name();
+    if name.is_empty() || !catalog.shards.contains_key(name) {
+        return None;
+    }
+    let snapshot = service.status.template_shard.as_ref()?;
+    if snapshot.name != name {
+        return None;
+    }
+    if catalog
+        .deployments
+        .values()
+        .any(|deployment| deployment.spec.shard_ref == name)
+    {
+        return None;
+    }
+    Some(name)
 }
 
 async fn mark_option_date_retired(
@@ -1194,6 +1263,42 @@ fn discover_option_chain_dates(
             _ => {}
         }
     }
+
+    // Manifest-owned chains (for example the historical static quickstart
+    // chain) predate the generator and carry no chain labels. Discover them
+    // from the catalog's OptionSeries/OptionExpiry ownership instead so an
+    // expired, settled date can be swept just like a generated one. A service
+    // owns one underlying/cell, so all series for the listing underlying and
+    // an existing OptionExpiry belong to this retirement universe.
+    if let Some(listing) = service.spec.listing.as_ref() {
+        let underlying = listing.underlying.trim();
+        if !underlying.is_empty() {
+            for series in catalog.option_series.values() {
+                if !series.namespace.is_empty() && series.namespace != namespace {
+                    continue;
+                }
+                if series.spec.underlying.trim() != underlying {
+                    continue;
+                }
+                let Some(expiry) = catalog.option_expiries.get(&series.spec.expiry) else {
+                    continue;
+                };
+                let date = options_chain::option_date_label(&series.spec.expiry).to_string();
+                let entry = dates
+                    .entry(date.clone())
+                    .or_insert_with(|| OptionChainDate {
+                        date,
+                        ..Default::default()
+                    });
+                entry.expiries.insert(expiry.name.clone());
+                entry.series.insert(series.name.clone());
+                if expiry.spec.admin_close {
+                    entry.admin_close = true;
+                }
+            }
+        }
+    }
+
     for entry in dates.values_mut() {
         if entry.expiries.iter().any(|name| {
             catalog
@@ -1229,18 +1334,50 @@ fn discover_option_chain_dates(
             entry.symbols.insert(series.spec.symbol.clone());
             match catalog.symbols.get(&series.spec.symbol) {
                 Some(symbol) => {
-                    entry.contracts.insert(symbol.spec.symbol_id);
-                    entry.targets.insert(u64::from(symbol.spec.symbol_id));
+                    // The ledger contract/target binding is authoritative
+                    // when one exists; TradingSymbol.symbolId is the engine
+                    // symbol id and can differ for manifest-owned chains.
+                    if !service
+                        .spec
+                        .contracts
+                        .iter()
+                        .any(|binding| binding.series == series_name)
+                    {
+                        entry.contracts.insert(symbol.spec.symbol_id);
+                        entry.targets.insert(u64::from(symbol.spec.symbol_id));
+                        entry.unbound_symbol_ids.insert(symbol.spec.symbol_id);
+                    }
                 }
                 None => {
                     entry.unresolved_series.insert(series_name);
                 }
             }
         }
+        let bound_symbols: BTreeSet<String> = entry
+            .series
+            .iter()
+            .filter(|series_name| {
+                service
+                    .spec
+                    .contracts
+                    .iter()
+                    .any(|binding| binding.series == **series_name)
+            })
+            .filter_map(|series_name| {
+                catalog
+                    .option_series
+                    .get(series_name)
+                    .map(|series| series.spec.symbol.clone())
+            })
+            .collect();
         for symbol_name in entry.symbols.clone() {
+            if bound_symbols.contains(&symbol_name) {
+                continue;
+            }
             if let Some(symbol) = catalog.symbols.get(&symbol_name) {
                 entry.contracts.insert(symbol.spec.symbol_id);
                 entry.targets.insert(u64::from(symbol.spec.symbol_id));
+                entry.unbound_symbol_ids.insert(symbol.spec.symbol_id);
             }
         }
         for deployment in catalog.deployments.values() {
@@ -1260,6 +1397,7 @@ fn discover_option_chain_dates(
                 entry.series.insert(binding.series.clone());
                 entry.contracts.insert(binding.contract);
                 entry.targets.insert(binding.target);
+                entry.bound_contracts.insert(binding.contract);
                 if let Some(series) = catalog.option_series.get(&binding.series) {
                     entry.expiries.insert(series.spec.expiry.clone());
                 }
@@ -1289,6 +1427,25 @@ fn option_chain_expiry<'a>(
             .get(name)
             .map(|expiry| (name.clone(), expiry))
     })
+}
+
+/// Replace provisional engine symbol ids on an unbound manifest-owned chain
+/// with the ledger's authoritative contract/target ids. This matters after
+/// the first retirement pass removes the service binding: the static QQQ
+/// chain's `TradingSymbol.symbolId` values (3..22) differ from its ledger
+/// contract ids (1..20).
+fn resolve_option_chain_contracts(chain: &mut OptionChainDate, summary: &OptionLedgerSummary) {
+    for symbol_id in chain.unbound_symbol_ids.clone() {
+        let Some(mapped) = summary.contracts_by_symbol_id.get(&symbol_id) else {
+            continue;
+        };
+        if !chain.bound_contracts.contains(&symbol_id) {
+            chain.contracts.remove(&symbol_id);
+            chain.targets.remove(&u64::from(symbol_id));
+        }
+        chain.contracts.insert(mapped.contract);
+        chain.targets.insert(mapped.target);
+    }
 }
 
 /// A whole date retires only when every known contract is terminal in the
@@ -1865,8 +2022,9 @@ struct OptionRetireOutcome {
 
 /// Retires expired options dates after the retention window (#56/D3).
 ///
-/// Discovery is label-driven and works even after `OptionLedgerService.spec.contracts`
-/// lost the generated bindings. Each eligible date is paused in place first:
+/// Discovery uses labels plus catalog references and works even after
+/// `OptionLedgerService.spec.contracts` lost the bindings (including unlabeled
+/// manifest-owned chains). Each eligible date is paused in place first:
 /// its bindings are removed (dispatcher/ingestor targets, expiry/risk workers,
 /// BFF targets and market-data registrations), its routes go `Disabled`, and
 /// its engine deployments go `Disabled` so supervisors send SIGTERM and flush.
@@ -1892,7 +2050,7 @@ async fn retire_option_chains(client: &Client, view: &CrdView) -> OptionRetireOu
             continue;
         };
         let namespace = namespace_or_default(&service.namespace);
-        let chains = discover_option_chain_dates(catalog, view, service);
+        let mut chains = discover_option_chain_dates(catalog, view, service);
         if chains.is_empty() {
             continue;
         }
@@ -1908,11 +2066,17 @@ async fn retire_option_chains(client: &Client, view: &CrdView) -> OptionRetireOu
             || chains
                 .iter()
                 .any(|chain| admin_dates.contains(&chain.date) && chain.admin_close);
-        let statuses = if needs_ledger {
-            fetch_option_ledger_statuses(&http, service, namespace).await
+        let summary = if needs_ledger {
+            fetch_option_ledger_summary(&http, service, namespace).await
         } else {
             None
         };
+        if let Some(summary) = &summary {
+            for chain in &mut chains {
+                resolve_option_chain_contracts(chain, summary);
+            }
+        }
+        let statuses = summary.as_ref().map(|summary| &summary.contracts);
         let eligible: Vec<OptionChainDate> = chains
             .into_iter()
             .filter(|chain| {
@@ -1922,7 +2086,7 @@ async fn retire_option_chains(client: &Client, view: &CrdView) -> OptionRetireOu
                     chain,
                     listing_enabled,
                     &admin_dates,
-                    statuses.as_ref(),
+                    statuses,
                     now,
                 )
             })
@@ -1939,9 +2103,7 @@ async fn retire_option_chains(client: &Client, view: &CrdView) -> OptionRetireOu
             let mut retire_series = BTreeSet::new();
             let mut retire_contracts = BTreeSet::new();
             for chain in &eligible {
-                if chain.admin_close
-                    && !option_admin_close_settled(statuses.as_ref(), &chain.contracts)
-                {
+                if chain.admin_close && !option_admin_close_settled(statuses, &chain.contracts) {
                     // The expiry worker still owns the ledger close: expire
                     // working orders, settle open positions and release
                     // holds/margin before bindings, targets and workers are
@@ -2249,6 +2411,33 @@ async fn retire_option_chains(client: &Client, view: &CrdView) -> OptionRetireOu
             }
             Err(error) => {
                 warn!(service = %service.name, %error, "cannot retire option date");
+                outcome.failed.insert(service.name.clone());
+            }
+        }
+    }
+    // Delete empty per-expiry template shards once their clone spec has been
+    // persisted in `OptionLedgerService.status.templateShard`. This runs even
+    // when no date is currently pending, so an already-paused legacy template
+    // left by an earlier release is cleaned up on the first reconcile after
+    // its snapshot is written.
+    for service in catalog.option_ledger_services.values() {
+        let Some(template) = option_template_shard_reapable(catalog, service) else {
+            continue;
+        };
+        let namespace = namespace_or_default(&service.namespace);
+        match delete_generated_object(client, namespace, CrdKind::Shard, template).await {
+            Ok(deleted) => {
+                if deleted {
+                    outcome.changed = true;
+                    info!(
+                        service = %service.name,
+                        shard = %template,
+                        "deleted retired option template shard after persisting its clone spec"
+                    );
+                }
+            }
+            Err(error) => {
+                warn!(service = %service.name, shard = %template, %error, "cannot delete retired option template shard");
                 outcome.failed.insert(service.name.clone());
             }
         }
@@ -8609,17 +8798,17 @@ async fn rollout_option_ledger_services(client: &Client, catalog: &Catalog) -> R
 /// status listener is unreachable or the payload is malformed.
 struct OptionLedgerSummary {
     contracts: std::collections::BTreeMap<u32, String>,
+    /// Ledger contract and target ids keyed by the engine `symbol_id`
+    /// reported in each contract spec. Manifest-owned static chains use a
+    /// different symbol-id range from their ledger contract ids.
+    contracts_by_symbol_id: std::collections::BTreeMap<u32, OptionLedgerContractRef>,
     settlements: std::collections::BTreeMap<u32, LiveContractSettlement>,
 }
 
-async fn fetch_option_ledger_statuses(
-    http: &reqwest::Client,
-    service: &crate::model::OptionLedgerService,
-    namespace: &str,
-) -> Option<std::collections::BTreeMap<u32, String>> {
-    fetch_option_ledger_summary(http, service, namespace)
-        .await
-        .map(|summary| summary.contracts)
+#[derive(Clone, Copy, Debug)]
+struct OptionLedgerContractRef {
+    contract: u32,
+    target: u64,
 }
 
 async fn fetch_option_ledger_summary(
@@ -8643,6 +8832,7 @@ async fn fetch_option_ledger_summary(
 fn parse_option_ledger_summary(value: &Value) -> Option<OptionLedgerSummary> {
     let contracts = value.get("contracts")?.as_array()?;
     let mut statuses = std::collections::BTreeMap::new();
+    let mut contracts_by_symbol_id = std::collections::BTreeMap::new();
     for contract in contracts {
         let id = contract
             .get("contract_id")
@@ -8653,6 +8843,25 @@ fn parse_option_ledger_summary(value: &Value) -> Option<OptionLedgerSummary> {
             && let Ok(id) = u32::try_from(id)
         {
             statuses.insert(id, status.to_string());
+            if let Some(symbol_id) = contract
+                .get("symbol_id")
+                .or_else(|| contract.get("symbolId"))
+                .and_then(Value::as_u64)
+                .and_then(|value| u32::try_from(value).ok())
+            {
+                let target = contract
+                    .get("target")
+                    .or_else(|| contract.get("targetId"))
+                    .and_then(Value::as_u64)
+                    .unwrap_or(u64::from(id));
+                contracts_by_symbol_id.insert(
+                    symbol_id,
+                    OptionLedgerContractRef {
+                        contract: id,
+                        target,
+                    },
+                );
+            }
         }
     }
     let mut settlements = std::collections::BTreeMap::new();
@@ -8705,6 +8914,7 @@ fn parse_option_ledger_summary(value: &Value) -> Option<OptionLedgerSummary> {
     }
     Some(OptionLedgerSummary {
         contracts: statuses,
+        contracts_by_symbol_id,
         settlements,
     })
 }
@@ -9476,6 +9686,7 @@ fn option_ledger_service_status(
     }
     OptionLedgerServiceStatus {
         chain,
+        template_shard: option_template_shard(catalog, service),
         phase,
         conditions,
         replicas,
@@ -13061,7 +13272,7 @@ mod tests {
             1,
             after_retention
         ));
-        assert!(!should_retire_option(
+        assert!(should_retire_option(
             Phase::Settled,
             Some("Settled"),
             &expiry,
@@ -13082,8 +13293,37 @@ mod tests {
             1,
             1_100_000
         ));
-        // A reachable ledger that no longer has the contract is the terminal
-        // ring archive path; only a calendar Delisted qualifies.
+        assert!(!should_retire_option(
+            Phase::Settled,
+            Some("Settled"),
+            &expiry,
+            1,
+            1_100_000
+        ));
+        // A configured delist delay still applies to a ledger-Settled date.
+        let mut delayed = expiry.clone();
+        delayed.delist_after_ms = 10_000;
+        assert!(!should_retire_option(
+            Phase::Settled,
+            Some("Settled"),
+            &delayed,
+            0,
+            1_109_999
+        ));
+        assert!(should_retire_option(
+            Phase::Settled,
+            Some("Settled"),
+            &delayed,
+            0,
+            1_110_000
+        ));
+        assert!(should_retire_option(
+            Phase::Delisted,
+            None,
+            &expiry,
+            1,
+            after_retention
+        ));
     }
 
     fn labeled_option_object(mut object: DynamicObject, chain: &str, date: &str) -> DynamicObject {
@@ -13281,6 +13521,169 @@ mod tests {
     }
 
     #[test]
+    fn unlabeled_manifest_chain_is_discovered_and_retirable_when_settled() {
+        let (mut catalog, mut view, service, _) = option_chain_test_fixture();
+        for object in view.objects.values_mut() {
+            object.metadata.labels = None;
+        }
+        catalog
+            .symbols
+            .get_mut("qqq-261221-650-c")
+            .unwrap()
+            .spec
+            .owner = "quickstart".to_string();
+        catalog
+            .option_expiries
+            .get_mut("qqq-261221")
+            .unwrap()
+            .spec
+            .delist_after_ms = 0;
+        view.catalog = catalog.clone();
+
+        let chains = discover_option_chain_dates(&catalog, &view, &service);
+        assert_eq!(1, chains.len());
+        let chain = &chains[0];
+        assert_eq!("261221", chain.date);
+        assert!(chain.expiries.contains("qqq-261221"));
+        assert!(chain.series.contains("qqq-261221-650-c"));
+        assert!(chain.symbols.contains("qqq-261221-650-c"));
+        assert!(chain.contracts.contains(&42));
+
+        let settled = BTreeMap::from([(42u32, "Settled".to_string())]);
+        assert!(option_chain_should_retire(
+            &catalog, &service, chain, &settled, 10_000_000
+        ));
+        let trading = BTreeMap::from([(42u32, "Trading".to_string())]);
+        assert!(!option_chain_should_retire(
+            &catalog, &service, chain, &trading, 10_000_000
+        ));
+    }
+
+    #[test]
+    fn chain_discovery_uses_ledger_binding_ids_not_engine_symbol_ids() {
+        let (catalog, view, mut service, _) = option_chain_test_fixture();
+        service
+            .spec
+            .contracts
+            .push(crate::model::OptionContractBinding {
+                contract: 7,
+                target: 7,
+                series: "qqq-261221-650-c".to_string(),
+                engine_id: 1,
+            });
+        let chains = discover_option_chain_dates(&catalog, &view, &service);
+        assert_eq!(1, chains.len());
+        assert_eq!(BTreeSet::from([7u32]), chains[0].contracts);
+        assert_eq!(BTreeSet::from([7u64]), chains[0].targets);
+        let statuses = BTreeMap::from([(7u32, "Settled".to_string())]);
+        assert!(option_chain_should_retire(
+            &catalog, &service, &chains[0], &statuses, 10_000_000
+        ));
+    }
+
+    #[test]
+    fn unbound_static_chain_resolves_symbol_ids_through_the_ledger_summary() {
+        let (catalog, view, mut service, _) = option_chain_test_fixture();
+        service.spec.contracts.clear();
+        let mut chains = discover_option_chain_dates(&catalog, &view, &service);
+        assert_eq!(1, chains.len());
+        assert_eq!(BTreeSet::from([42u32]), chains[0].contracts);
+        assert_eq!(BTreeSet::from([42u32]), chains[0].unbound_symbol_ids);
+
+        let summary = OptionLedgerSummary {
+            contracts: BTreeMap::from([(7u32, "Settled".to_string())]),
+            contracts_by_symbol_id: BTreeMap::from([(
+                42u32,
+                OptionLedgerContractRef {
+                    contract: 7,
+                    target: 7,
+                },
+            )]),
+            settlements: BTreeMap::new(),
+        };
+        resolve_option_chain_contracts(&mut chains[0], &summary);
+        assert_eq!(BTreeSet::from([7u32]), chains[0].contracts);
+        assert_eq!(BTreeSet::from([7u64]), chains[0].targets);
+        assert!(option_chain_should_retire(
+            &catalog,
+            &service,
+            &chains[0],
+            &summary.contracts,
+            10_000_000
+        ));
+    }
+
+    #[test]
+    fn option_template_shard_is_snapshotted_then_reapable() {
+        let (mut catalog, _view, mut service, _) = option_chain_test_fixture();
+        let template: crate::model::SymbolShard = serde_json::from_value(json!({
+            "name": "quick-options-261225",
+            "namespace": "match-quickstart",
+            "spec": {
+                "cell": "quickstart",
+                "class": "Packed",
+                "image": "matchengine-raft:test",
+                "replicas": 3,
+                "network": { "httpBasePort": 21201 },
+                "packing": { "mode": "supervisor", "maxProcessesPerPod": 64 }
+            }
+        }))
+        .unwrap();
+        catalog
+            .shards
+            .insert(template.name.clone(), template.clone());
+        assert!(service.status.template_shard.is_none());
+        assert!(option_template_shard_reapable(&catalog, &service).is_none());
+
+        let status = option_ledger_service_status(
+            &catalog,
+            &service,
+            &OptionLedgerObservation::default(),
+            &Observations::new(),
+            false,
+        );
+        assert_eq!(status.template_shard.as_ref().unwrap().name, template.name);
+        assert_eq!(status.template_shard.as_ref().unwrap().spec, template.spec);
+        service.status.template_shard = status.template_shard.clone();
+        assert_eq!(
+            Some(template.name.as_str()),
+            option_template_shard_reapable(&catalog, &service)
+        );
+
+        let deployment: SymbolDeployment = serde_json::from_value(json!({
+            "name": "qqq-261225-650-c-q1",
+            "namespace": "match-quickstart",
+            "spec": {
+                "symbolRef": "qqq-261225-650-c",
+                "shardRef": "quick-options-261225",
+                "placement": { "slot": 0, "httpPort": 21201 },
+                "desiredState": "Active"
+            }
+        }))
+        .unwrap();
+        catalog
+            .deployments
+            .insert(deployment.name.clone(), deployment.clone());
+        assert!(option_template_shard_reapable(&catalog, &service).is_none());
+        catalog.deployments.remove(&deployment.name);
+        assert_eq!(
+            Some(template.name.as_str()),
+            option_template_shard_reapable(&catalog, &service)
+        );
+
+        catalog.shards.remove(&template.name);
+        assert!(option_template_shard_reapable(&catalog, &service).is_none());
+        let after = option_ledger_service_status(
+            &catalog,
+            &service,
+            &OptionLedgerObservation::default(),
+            &Observations::new(),
+            false,
+        );
+        assert_eq!(after.template_shard, service.status.template_shard);
+    }
+
+    #[test]
     fn retired_dates_come_from_the_listing_spec() {
         let (_catalog, _view, mut service, _) = option_chain_test_fixture();
         assert!(option_service_retired_dates(&service).is_empty());
@@ -13320,6 +13723,8 @@ mod tests {
             shards: BTreeSet::new(),
             contracts: BTreeSet::from([600_000_000]),
             targets: BTreeSet::from([600_000_000]),
+            bound_contracts: BTreeSet::new(),
+            unbound_symbol_ids: BTreeSet::new(),
             unresolved_series: BTreeSet::new(),
             retire_since_ms: None,
             admin_close: false,

@@ -17,7 +17,7 @@
 | OpenRaft 批处理 | 默认 `max_payload_entries=300`、`purge_batch_size=1`、`api_batch_linger_ms=0` |
 | 写入准入 | 每节点 1,024 个并发 `/write` 或 `/write_batch` 请求及 8,192 个在途订单单位（批次按条目数计）；超出返回 `429`；`512` 为更紧尾延迟选项，`--max-inflight-writes 0` 关闭两项限制 |
 | 快照 | 默认每 100,000 条日志或 30 分钟 |
-| 异步 WAL | 关闭 |
+| 异步 WAL | 默认关闭；2026-12-27 起 quickstart 由 `SymbolShard.spec.raft.asyncWal: true` 显式启用（仍为每次追加 fsync，见英文 [PERFORMANCE.md](../PERFORMANCE.md#canonical-hft-gates-and-live-order-api-baseline-2026-12-27)） |
 | 构建 | 默认 release profile，无需 LTO |
 | 行情 | 8,192 帧队列、默认 leader-only、生产使用外部 sink |
 
@@ -52,7 +52,7 @@
 | `api_batch_linger_ms=1` | 37.4k，p99 19.75ms | 保留 0 |
 | `RAFT_CORE_WORKERS=2` | 65.7k vs 90.6k；配对 A/B 在噪声内；单 worker 再低约 7% | 共享；仅用于隔离 |
 | Thin LTO + `codegen-units=1` | 77.8k vs 74.1k 对照，在主机波动内 | 保留默认 profile |
-| 异步 WAL | 存储 6.6x，但 e2e 18.3k vs 17.3k（噪声） | 关闭；请求路径无收益 |
+| 异步 WAL | 存储 6.6x，但 e2e 18.3k vs 17.3k（噪声） | 默认关闭；2026-12-27 quickstart 通过 `raft.asyncWal` 显式启用，以页缓存写入 + 后台 fsync 与 `broadcast_submitted_on_append` 压低尾延迟（每次追加持久性不变） |
 | 10ms fsync | 7,374 writes/s，p99 2.2-3.0ms | 不采用：被两种方案同时压制 |
 | 100ms fsync | 9,495 vs 9,648 writes/s；仍有损且无四投票者保护 | 不选；仅在接受 100ms 丢失窗口且有 4 投票者时使用 |
 | 每价位 bucket | sweep 2.00x / deep cancel 3.27x / amend 2.28–2.74x / BBO query 6.09x；但稀疏 amend 0.88x、depth 0.94x | 保留当前订单簿；原型基准已移除，实测结论保留在英文性能文档 |

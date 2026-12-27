@@ -7202,7 +7202,8 @@ async fn option_ledger_service_plan(
         .unwrap_or(&listing.underlying);
     let existing_series: BTreeSet<String> = catalog.option_series.keys().cloned().collect();
     let template_shard_name = listing.placement.template_shard_name();
-    let shard = catalog.shards.get(template_shard_name);
+    let template = crate::options_chain::resolve_template_shard(&catalog, service);
+    let shard = template.as_ref();
     let shard_missing = shard.is_none();
     // A per-expiry plan has one shard per date, so the single template's
     // capacity/slot set cannot describe the result. The operator validates
@@ -14119,6 +14120,89 @@ mod tests {
                 .iter()
                 .any(|conflict| conflict["code"] == "shard_missing")
         );
+    }
+
+    #[tokio::test]
+    async fn option_ledger_plan_uses_template_snapshot_after_shard_deleted() {
+        let store = Arc::new(Store::in_memory(true));
+        store
+            .mutate(|catalog| {
+                let service: crate::model::OptionLedgerService = serde_json::from_value(json!({
+                    "name": "options-daily",
+                    "namespace": "match-eu-1",
+                    "spec": {
+                        "cell": "eu-1",
+                        "image": "matchengine-options-ledger:v1",
+                        "replicas": 1,
+                        "storage": { "className": "local-path", "size": "1Gi" },
+                        "apiPort": 7400,
+                        "instancePrefix": "options",
+                        "spotLedger": "ledger-ha",
+                        "asset": "USD",
+                        "listing": {
+                            "enabled": true,
+                            "dryRun": true,
+                            "cadence": "daily",
+                            "timezone": "America/New_York",
+                            "underlying": "qqq",
+                            "session": { "liveExpiries": 1 },
+                            "strike": {
+                                "anchor": "fixed",
+                                "fixedAnchor": "650",
+                                "spacing": "10",
+                                "eachSide": 1,
+                                "minStrikes": 1
+                            },
+                            "placement": {
+                                "shard": "qqq-options",
+                                "templateShard": "qqq-options-261225",
+                                "shardPerExpiry": true,
+                                "firstContractId": 100000000
+                            }
+                        }
+                    },
+                    "status": {
+                        "templateShard": {
+                            "name": "qqq-options-261225",
+                            "spec": {
+                                "cell": "eu-1",
+                                "image": "matchengine-raft:v1",
+                                "packing": {
+                                    "mode": "supervisor",
+                                    "maxProcessesPerPod": 64
+                                }
+                            }
+                        }
+                    }
+                }))
+                .unwrap();
+                catalog
+                    .option_ledger_services
+                    .insert(service.name.clone(), service);
+                Ok(())
+            })
+            .await
+            .unwrap();
+        let app = router(store.clone());
+        assert!(
+            !store.snapshot().shards.contains_key("qqq-options-261225"),
+            "template shard CR is already deleted"
+        );
+        let (status, plan) = get_json_from(
+            app,
+            "/api/v1/option-ledger-services/options-daily/plan?nowMs=1797026400000&anchor=630.35",
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{plan}");
+        assert!(
+            plan["conflicts"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .all(|conflict| conflict["code"] != "shard_missing"),
+            "{plan}"
+        );
+        assert!(!plan["expiries"].as_array().unwrap().is_empty(), "{plan}");
     }
 
     #[tokio::test]

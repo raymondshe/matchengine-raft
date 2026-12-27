@@ -1406,8 +1406,9 @@ After the rollout, every Ingress shows the controller ClusterIP in `ADDRESS`:
 kubectl get ingress -A
 ```
 
-The front door keeps the `Host` header, forwards WebSocket upgrades, and targets the controller
-Service by ClusterIP, so it survives controller pod restarts. Re-run `start` after the controller
+The front door keeps the `Host` header, forwards WebSocket upgrades, reuses upstream HTTP/1.1
+keep-alive connections to the controller, and targets the controller Service by ClusterIP, so it
+survives controller pod restarts. Re-run `start` after the controller
 Service is recreated (its ClusterIP changes); `status` checks the container and the listening port,
 and `stop` removes it. If port 80 is already taken, pass another port:
 `./scripts/ingress-frontdoor.sh start 8080`.

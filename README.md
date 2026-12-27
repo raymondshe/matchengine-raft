@@ -714,8 +714,8 @@ The script installs the shared `ingress-nginx` controller if needed and starts t
 `match-quickstart-frontdoor` Docker container (`--restart unless-stopped`) on loopback ports 8080,
 8099 and 18081. The three Ingress hosts are in
 `k8s_control_plane/deploy/quickstart/ingress.yaml`; the front door rewrites `Host` and `Origin` per
-listener so same-origin browser mutations pass the manager and order-system guards. No port-forward
-shell stays open. `status` reports the front door, `down` removes it, and `--no-forward` (alias
+listener so same-origin browser mutations pass the manager and order-system guards, and reuses
+HTTP/1.1 keep-alive upstream connections to ingress-nginx. No port-forward shell stays open. `status` reports the front door, `down` removes it, and `--no-forward` (alias
 `--no-ingress`) deploys without starting it.
 
 Users 0–9 are funded on the spot ledger with GBP, USD, USDT, BTC and ETH; use the terminal **Wallet**
@@ -777,35 +777,41 @@ rows exclude HTTP, Raft and WAL; replicated rows use four in-process loopback vo
 disabled. Methodology, percentiles, durability modes and caveats are in
 [`docs/PERFORMANCE.md`](./docs/PERFORMANCE.md).
 
-**Order API latency — canonical 2026-12-27 run.** Measured on OrbStack `match-quickstart`
-(`trade_sim` paused; source `f1e2ade` plus the 2026-12-27 working tree; order BFF and engine shards
-`0.0.41-67i1`; spot/perp/delivery ledgers `0.0.41-wait1`, options ledger `0.0.41-wait2`). The
-harness uses one persistent `httpx.Client`, a persistent private WebSocket per product, and runs
-in separate client processes from the services (`bench_mm_latency.py`: 80 read samples/endpoint,
-20 single cycles/product, 12 × 10-order batches; `bench_private_ws_latency.py`: 30 cycles/product).
-Full provenance, gates, tables and caveats are in
+**Order API latency — canonical 2026-12-27 finish run.** Measured on OrbStack `match-quickstart`
+(`liquidity-rs` bots stopped; probe user 3; source `f1e2ade` plus the 2026-12-27 working tree;
+order BFF `matchengine-order-system:0.0.41-67finish3`; engine shards
+`matchengine-raft:0.0.41-67finish1` with `RAFT_WAL_FSYNC_MS=0`, `MATCHENGINE_ASYNC_WAL=1` and
+`RAFT_CORE_WORKERS=2`; spot/perp/delivery ledgers `0.0.41-wait1`, options ledger
+`0.0.41-wait2`; HPA at 1 replica for the canonical/wait/options runs and 2 replicas after the
+private-WS scale-up). The harness uses one persistent `httpx.Client`, persistent private
+WebSockets and separate client processes (`bench_mm_latency.py`: 80 read samples/endpoint,
+20 single cycles/product, 12 × 10-order batches; `bench_private_ws_latency.py`: 30
+cycles/product). Full provenance, gates, raw-ingress and local write-tail tables are in
 [`docs/PERFORMANCE.md`](./docs/PERFORMANCE.md#canonical-hft-gates-and-live-order-api-baseline-2026-12-27).
 
-| Live order-API path | Canonical 2026-12-27 result |
+| Live order-API path | Canonical 2026-12-27 finish result |
 |---|---:|
-| State p50 — spot / spot `fresh=1` / perp / delivery / options | **0.85 / 1.44 / 1.19 / 0.87 / 0.90 ms** (p99 1.55 / 2.94 / 12.15 / 5.01 / 4.65 ms) |
-| Book / backends / option mark / events spot | **0.97 / 1.05 / 0.69 / 1.12 ms** p50 (events p99 3.78 ms, 100-event page) |
-| 16-worker polling — state spot / state perp / events spot | **1,706 / 996 / 1,498 rps**; p50 **5.76 / 7.62 / 5.47 ms**, p90 **11.91 / 53.39 / 31.74 ms** |
-| Single place — spot / perp / delivery / options | **10.52 / 9.75 / 5.49 / 5.17 ms** p50 (spot/perp bound includes 5 ms REST polling; delivery/options include ticket `wait_ms`) |
-| Single amend / cancel — spot / perp / delivery / options | **6.50 / 5.41 / 5.96 / 1.49 ms** · **6.08 / 5.29 / 5.69 / 1.43 ms** p50 |
-| 10-order batch — delivery / options server-wait bound | **7.30 / 9.75 ms** p50 (p99 8.65 / 12.97 ms); spot/perp HTTP accept 1.88 ms, async all-bound client poll 19.48 / 18.02 ms (harness-inflated) |
-| Native options batch cancel (`/options/v1/orders/cancel/batch`) | **9.30 ms** p50 / **11.68 ms** p99 (5 contracts, 10 orders) |
-| Private WebSocket place WS — spot / perp / delivery / options | **9.50 / 6.97 / 8.13 / 1.63 ms** p50; zero missing WS events; options WS amend/cancel 0.25 / 0.28 ms p50 |
-| BFF `bff_outbox_wait` / `bff_ledger` / `bff_total` | **4.72 / 0.36 / 0.92 ms** p50 (p99 6.82 / 1.57 / 7.34 ms) |
+| State p50 — spot / spot `fresh=1` / perp / delivery / options | **0.50 / 0.91 / 0.51 / 0.50 / 0.49 ms** (p99 2.47 / 1.22 / 1.01 / 1.06 / 1.07 ms) |
+| Book / backends / option mark / events spot | **0.71 / 0.54 / 0.47 / 0.55 ms** p50 (events p99 1.04 ms, 100-event page; backends p99 10.17 ms host outlier) |
+| 16-worker polling — raw `http.client` ingress: state spot / state perp / events spot | **11,114 / 10,424 / 7,841 rps**; p50 **1.17 / 1.31 / 1.70 ms**, p90 **2.10 / 2.21 / 2.84 ms** (raw health floor 1.04/1.84 ms) |
+| 16-worker polling — canonical `httpx`: state spot / state perp / events spot | **3,126 / 2,432 / 2,797 rps**; p50 **4.43 / 5.46 / 4.80 ms**, p90 **7.37 / 9.23 / 8.21 ms** (`httpx` health floor 4.69/8.05 ms) |
+| Single place — spot / perp / delivery / options | **9.45 / 9.02 / 4.63 / 5.04 ms** p50 (spot/perp bound includes 5 ms REST polling; delivery/options include ticket `wait_ms`; dedicated wait harness place 4.46–5.31 ms p50) |
+| Single amend / cancel — spot / perp / delivery / options | **5.49 / 4.99 / 4.93 / 1.52 ms** · **5.59 / 4.93 / 4.51 / 1.35 ms** p50 |
+| 10-order batch — delivery / options server-wait bound | **6.45 / 8.98 ms** p50 (p99 9.03 / 11.16 ms); spot/perp HTTP accept 1.79 / 1.66 ms, async all-bound client poll 21.17 / 18.70 ms (harness-inflated) |
+| Native options batch cancel (`/options/v1/orders/cancel/batch`) | **6.95 ms p50 / 9.14 ms p99** dedicated run (canonical run 8.69/13.78 with host outlier; 5 contracts, 10 orders); steady accept 80-sample p50 1.45 / p99 5.19 ms |
+| Private WebSocket place WS — spot / perp / delivery / options | **5.76 / 5.12 / 7.61 / 1.52 ms** p50; amend WS **5.25 / 5.47 / 5.34 / 0.25 ms**; cancel WS **4.99 / 4.45 / 4.72 / 0.26 ms**; zero missing WS events |
+| BFF `bff_outbox_wait` / `bff_ledger` / `bff_total` | **4.19 / 0.30 / 0.85 ms** p50 (p99 10.49 / 1.44 / 8.39 ms) |
+| Engine local 5k offered/s (`e2e`, `RAFT_CORE_WORKERS=2`) | service p50 **1.22 ms** / p99 **4.43 ms**; four-node every-append async WAL sequential p50 **12.08 ms** / p99 **18.28 ms** |
 
-The published gates are mostly **not yet met**: sequential reads are near the ≤1 ms p50 gate for
-core endpoints but options/backends ledger probes and host tails remain; concurrent state/events,
-waited single orders and 10-order server-wait batches remain above their targets (the former
-"best observed" 1.1/1.7 ms reads and 7.6/5.7/9.2 ms binds mixed earlier deployment tags and are
-retained only as historical measurements in `PERFORMANCE.md`). The async spot/perp
-`place_bound_all` rows in `bench_mm_latency.py` still include a fresh `httpx.Client` per intent
-and a 5 ms poll loop; they are not server-wait measurements. Release-mode book/engine re-pins on
-current HEAD are in the table below; older per-hop/durability/storage sections are historical.
+The published gates remain mostly **partial**: sequential reads now sit at 0.47–1.06 ms p50
+(near the ≤1 ms gate) with rare host p99 outliers; raw-ingress 16-worker state and event polling
+meet their targets while the Python `httpx` 16-worker path sits at its client `/health` floor;
+options accept meets p50 and 20-sample p99 (80-sample p99 5.19 ms), but waited orders and
+batch-cancel p50 remain above target; 5k service p99 (4.43 ms) and four-voter every-append async
+WAL/durable p99 are still above their gates. The async spot/perp `place_bound_all` rows in
+`bench_mm_latency.py` include a fresh `httpx.Client` per intent and a 5 ms poll loop; they are
+not server-wait measurements. Release-mode book/engine re-pins on current HEAD are in the table
+below; older per-hop/durability/storage sections are historical.
 
 **Small footprint.** The complete 12-process spot + perpetual Rust path—two engines, two ledgers,
 BFF, market-data service and workers—measured about **153 MiB RSS** in release with market data and

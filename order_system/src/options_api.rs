@@ -76,15 +76,37 @@ use crate::state::SCHEMA_VERSION;
 
 const MAX_WAIT_MS: u64 = crate::state::MAX_ORDER_WAIT_MS;
 const MAX_OPTIONS_READ_CACHE: usize = 64;
+const MAX_OPTIONS_CHAIN_CACHE: usize = 64;
+/// Poll-coalescing window for the lightweight ledger `stats` sequence probe.
+/// Response caches still validate against the returned sequence, so an
+/// external write becomes visible within this bounded window and local writes
+/// clear this cache immediately.
+const OPTIONS_SEQ_CACHE_TTL: Duration = Duration::from_millis(5);
+/// The pricer publishes at most once per second; coalesce hot chain polls for
+/// a short window so a burst does not fan out HTTP + ledger reads per client.
+const OPTIONS_CHAIN_CACHE_TTL: Duration = Duration::from_millis(100);
+
+type OptionsSeqSlot = Arc<tokio::sync::Mutex<Option<(Instant, u64)>>>;
+type OptionsChainSlot = Arc<tokio::sync::Mutex<Option<CachedOptionsChain>>>;
+
+struct CachedOptionsChain {
+    fetched_at: Instant,
+    etag: String,
+    bytes: Bytes,
+}
 
 #[derive(Default)]
 pub(crate) struct OptionsReadCache {
     entries: HashMap<String, CachedOptionsResponse>,
+    seq_slots: HashMap<String, OptionsSeqSlot>,
+    chain_slots: HashMap<String, OptionsChainSlot>,
 }
 
 impl OptionsReadCache {
     pub(crate) fn clear(&mut self) {
         self.entries.clear();
+        self.seq_slots.clear();
+        self.chain_slots.clear();
     }
 }
 
@@ -140,6 +162,54 @@ pub(crate) async fn options_ledger_seq(client: &OptionLedgerClient) -> Option<u6
     stats.get("seq").and_then(serde_json::Value::as_u64)
 }
 
+/// Coalesced applied-sequence probe used by read-cache validation. Concurrent
+/// callers share one ledger `stats` RPC and a burst reuses the result for
+/// [`OPTIONS_SEQ_CACHE_TTL`]; local writes clear the slot.
+pub(crate) async fn options_ledger_seq_cached(
+    app: &DemoApp,
+    addr: &str,
+    client: &OptionLedgerClient,
+) -> Option<u64> {
+    let slot = {
+        let mut cache = app
+            .options_read_cache
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if cache.seq_slots.len() >= MAX_OPTIONS_READ_CACHE && !cache.seq_slots.contains_key(addr) {
+            cache.seq_slots.clear();
+        }
+        cache
+            .seq_slots
+            .entry(addr.to_string())
+            .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(None)))
+            .clone()
+    };
+    let mut guard = slot.lock().await;
+    if let Some((fetched_at, seq)) = *guard
+        && fetched_at.elapsed() < OPTIONS_SEQ_CACHE_TTL
+    {
+        return Some(seq);
+    }
+    let seq = options_ledger_seq(client).await?;
+    *guard = Some((Instant::now(), seq));
+    Some(seq)
+}
+
+fn options_chain_slot(app: &DemoApp, key: &str) -> OptionsChainSlot {
+    let mut cache = app
+        .options_read_cache
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    if cache.chain_slots.len() >= MAX_OPTIONS_CHAIN_CACHE && !cache.chain_slots.contains_key(key) {
+        cache.chain_slots.clear();
+    }
+    cache
+        .chain_slots
+        .entry(key.to_string())
+        .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(None)))
+        .clone()
+}
+
 /// Combined applied-sequence token across every configured options ledger plus
 /// the target catalog revision. `None` skips caching rather than failing the
 /// read when the lightweight sequence probe is unavailable.
@@ -150,7 +220,7 @@ pub(crate) async fn options_read_token(app: &DemoApp) -> Option<String> {
     }
     let mut token = format!("rv{}", app.catalog_revision());
     for (addr, client) in handles {
-        let seq = options_ledger_seq(&client).await?;
+        let seq = options_ledger_seq_cached(app, &addr, &client).await?;
         token.push_str(&format!("|{addr}={seq}"));
     }
     Some(token)
@@ -924,6 +994,25 @@ pub async fn chain_handler(
         Ok(options) => options,
         Err(error) => return api_error(error),
     };
+    let cache_key = format!(
+        "{}:{}:{}:{}:{}",
+        backend.target_id(),
+        query.limit.unwrap_or(50),
+        query.offset.unwrap_or(0),
+        query.expiry_ts.unwrap_or(0),
+        match right {
+            Some(OptionRight::Call) => "call",
+            Some(OptionRight::Put) => "put",
+            None => "",
+        }
+    );
+    let slot = options_chain_slot(&app, &cache_key);
+    let mut guard = slot.lock().await;
+    if let Some(cached) = guard.as_ref()
+        && cached.fetched_at.elapsed() < OPTIONS_CHAIN_CACHE_TTL
+    {
+        return chain_http_response(&request, cached.etag.clone(), cached.bytes.clone());
+    }
     match options
         .chain(
             query.limit.unwrap_or(50),
@@ -939,25 +1028,42 @@ pub async fn chain_handler(
             let body = serde_json::to_vec(&view).unwrap_or_default();
             let hash = blake3::hash(&body);
             let etag = format!("\"{}\"", &hash.to_hex().to_string()[..16]);
-            let matched = request
-                .headers()
-                .get("If-None-Match")
-                .and_then(|value| value.to_str().ok())
-                .is_some_and(|header| {
-                    header.split(',').any(|candidate| {
-                        let candidate = candidate.trim();
-                        candidate == "*" || candidate == etag || candidate == format!("W/{etag}")
-                    })
-                });
-            if matched {
-                return HttpResponse::NotModified()
-                    .insert_header(("ETag", etag))
-                    .finish();
-            }
-            HttpResponse::Ok().insert_header(("ETag", etag)).json(view)
+            let bytes = Bytes::from(body);
+            *guard = Some(CachedOptionsChain {
+                fetched_at: Instant::now(),
+                etag: etag.clone(),
+                bytes: bytes.clone(),
+            });
+            chain_http_response(&request, etag, bytes)
         }
         Err(error) => api_error(error),
     }
+}
+
+fn chain_http_response(
+    request: &actix_web::HttpRequest,
+    etag: String,
+    bytes: Bytes,
+) -> HttpResponse {
+    let matched = request
+        .headers()
+        .get("If-None-Match")
+        .and_then(|value| value.to_str().ok())
+        .is_some_and(|header| {
+            header.split(',').any(|candidate| {
+                let candidate = candidate.trim();
+                candidate == "*" || candidate == etag || candidate == format!("W/{etag}")
+            })
+        });
+    if matched {
+        return HttpResponse::NotModified()
+            .insert_header(("ETag", etag))
+            .finish();
+    }
+    HttpResponse::Ok()
+        .insert_header(("ETag", etag))
+        .content_type("application/json")
+        .body(bytes)
 }
 
 #[get("/options/v1/mark")]
@@ -2019,7 +2125,7 @@ pub async fn overview_handler(app: Data<DemoApp>, query: Query<UserQuery>) -> Ht
         Err(error) => return api_error(error),
     };
     let cache_key = format!("overview:{}:{}", backend.public_id(), query.user_id);
-    let token = options_ledger_seq(options.client())
+    let token = options_ledger_seq_cached(&app, options.ledger_addr(), options.client())
         .await
         .map(|seq| format!("rv{}|seq={seq}", app.catalog_revision()));
     if let Some(token) = token.as_deref()

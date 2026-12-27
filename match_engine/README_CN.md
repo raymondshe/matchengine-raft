@@ -77,15 +77,16 @@ OrbStack Linux 实验环境见 [`docs/ORBSTACK_LAB.md`](../docs/ORBSTACK_LAB.md)
 | `--snapshot-interval-ms N` | 快照定时器；`0` 只关闭定时器，不关闭日志条数策略 |
 | `--match-event-log FILE` | 节点本地 JSONL 调试 sink，不复制 |
 | `--market-data-log FILE` | 确定性行情 JSONL sink |
-| `--async-wal` | 原型异步 WAL；需要 `--features async-wal` 和 `RAFT_WAL_FSYNC_MS=0` |
+| `--async-wal` | 异步 WAL：页缓存写入 + 后台 fsync，并通过 `broadcast_submitted_on_append` 与复制重叠；需要 `--features async-wal` 和 `RAFT_WAL_FSYNC_MS=0` |
 
 关键环境变量：
 
 - `RAFT_WAL_FSYNC_MS` — 未设置 = 不 fsync（默认；要求至少 4 个投票成员），`0` = 每次追加，
   `N > 0` = 每 N ms 周期。
-- `RAFT_CORE_WORKERS` — 正数时 OpenRaft 运行在独立 `raft-worker` runtime。
+- `RAFT_CORE_WORKERS` — 正数时 OpenRaft 运行在独立 `raft-worker` runtime（quickstart 分片模板
+  设置 `raft.coreWorkers: 2` 以压低尾延迟）。
 - `MATCHENGINE_READ_POLICY`、`MATCHENGINE_MAX_INFLIGHT_WRITES` — 对应 flag 的默认值。
-- `MATCHENGINE_ASYNC_WAL` — 启用原型异步 WAL。
+- `MATCHENGINE_ASYNC_WAL` — 启用异步 WAL（`--async-wal`）。
 - `MATCHENGINE_HTTP_WRITES=0` — 拒绝 JSON `/write`/`/write_batch` 的订单变更，保留
   `ConfigureSymbol`；gRPC `MatchEngineApi.Write` 仍是内部下单路径。
 

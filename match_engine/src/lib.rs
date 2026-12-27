@@ -446,6 +446,17 @@ pub fn default_raft_config() -> Config {
     }
 }
 
+/// Apply storage-dependent Raft tuning. The async WAL returns from append
+/// before the local fsync completes; publishing submitted entries immediately
+/// lets leader fsync overlap follower replication/fsync, while commit still
+/// waits for a quorum of durable (flushed) logs before responding.
+fn tune_raft_config(mut config: Config, storage: &StorageConfig) -> Config {
+    if storage.async_wal {
+        config.broadcast_submitted_on_append = Some(true);
+    }
+    config
+}
+
 /// Starts a node with an explicit Raft configuration and the default storage location.
 ///
 /// Useful for tests and benchmarks that need a shorter snapshot interval or
@@ -641,6 +652,7 @@ pub async fn build_match_engine_node_with_sink(
     if storage.read_policy == crate::network::read_policy::ReadPolicyMode::LocalLease {
         config.enable_local_lease_read = Some(true);
     }
+    config = tune_raft_config(config, &storage);
     let config = Arc::new(
         config
             .validate()
@@ -1146,6 +1158,23 @@ mod tests {
     #[test]
     fn default_config_enables_pre_vote() {
         assert_eq!(Some(true), default_raft_config().enable_pre_vote);
+    }
+
+    #[test]
+    fn async_wal_publishes_submitted_entries_before_local_fsync() {
+        let sync = tune_raft_config(
+            default_raft_config(),
+            &StorageConfig::new("/data").with_wal_fsync(Some(Duration::ZERO)),
+        );
+        assert_eq!(None, sync.broadcast_submitted_on_append);
+        let async_wal = tune_raft_config(
+            default_raft_config(),
+            &StorageConfig::new("/data")
+                .with_wal_fsync(Some(Duration::ZERO))
+                .with_async_wal(true),
+        );
+        assert_eq!(Some(true), async_wal.broadcast_submitted_on_append);
+        async_wal.validate().expect("async WAL config validates");
     }
 
     #[test]

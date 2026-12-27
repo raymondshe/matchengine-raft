@@ -92,13 +92,20 @@ scripts default to `RAFT_WAL_FSYNC_MS=0` so their three-node and single-node set
 Manual bootstrap, grow/shrink and the ledger's voter rules are in
 [`VOTER_SIZING.md`](./VOTER_SIZING.md).
 
-### Async WAL prototype (`async-wal` feature)
+### Async WAL (`async-wal` feature)
 
-The async WAL path is **off by default** and requires a binary built with `--features async-wal`
-plus `--async-wal` (env `MATCHENGINE_ASYNC_WAL`) and `RAFT_WAL_FSYNC_MS=0`:
+The async WAL path is **opt-in** and requires a binary built with `--features async-wal` plus
+`--async-wal` (env `MATCHENGINE_ASYNC_WAL`) and `RAFT_WAL_FSYNC_MS=0`:
 
-- `append` writes the batch and updates the visible log, but defers `sync_data` to a Tokio
-  `async-wal` worker. Openraft's `IOFlushed` callback fires only after the fsync.
+- `append` writes the batch into the page cache and updates the visible log, then defers
+  `sync_data` to a Tokio `async-wal` worker. Openraft's `IOFlushed` callback fires only after the
+  fsync. The page-cache write is done inline (no blocking-pool round trip); the small un-fsynced
+  `save_committed` marker is also written inline and no longer rotates/fsyncs a segment on the
+  commit path.
+- With the async WAL enabled the node sets Openraft
+  `broadcast_submitted_on_append = true`: submitted entries are published to replication before
+  the local fsync finishes, so the leader fsync overlaps follower replication/fsync. Commit still
+  waits for a quorum of flushed (durable) logs before any client response is returned.
 - Entries pending durability are served from an in-memory pending cache, so
   `try_get_log_entries` remains correct before the callback.
 - `truncate_after` and `purge` wait for pending appends to flush before changing the log.
@@ -106,13 +113,15 @@ plus `--async-wal` (env `MATCHENGINE_ASYNC_WAL`) and `RAFT_WAL_FSYNC_MS=0`:
   durable, and recovery keeps the valid prefix; `tests/cluster/test_storage.rs` and
   `tests/cluster/test_async_wal.rs` cover the callback gate, lost-tail recovery and a Raft
   commit/reopen path.
-- Only every-append mode is supported by the prototype; periodic and no-fsync modes keep their
+- Only every-append mode is supported by the async WAL; periodic and no-fsync modes keep their
   existing behavior.
-- The pending cache is unbounded while fsyncs lag behind appends; productionizing needs a cap or
-  backpressure so a slow disk cannot grow memory without limit.
+- The pending cache is unbounded while fsyncs lag behind appends; keep this opt-in profile to
+  bounded-rate cells until a cap/backpressure is added. The quickstart lab enables it through
+  `SymbolShard.spec.raft.asyncWal: true`.
 
-The prototype is not the default. Productionizing it still needs a Raft-level A/B, periodic-mode
-support if desired, and broader crash/failover coverage.
+The async WAL is enabled on the quickstart engine shards with the `async-wal` image feature. Direct
+`append` calls without fsync (no-fsync mode) and `save_committed` also avoid the blocking-pool hop;
+fsync modes still run blocking disk I/O on the blocking pool.
 
 ## Snapshots (`src/store/state_machine.rs`)
 

@@ -84,6 +84,8 @@ spec:
     readPolicy: local_lease
     walFsync:
       mode: every
+    asyncWal: true
+    coreWorkers: 2
     snapshot:
       everyMinutes: 30
   quotas:
@@ -251,6 +253,8 @@ spec:
     readPolicy: local_lease
     walFsync:
       mode: every
+    asyncWal: true
+    coreWorkers: 2
     snapshot:
       everyMinutes: 30
   quotas:
@@ -1622,6 +1626,8 @@ spec:
     readPolicy: local_lease
     walFsync:
       mode: every
+    asyncWal: true
+    coreWorkers: 2
     snapshot:
       everyMinutes: 30
   quotas:
@@ -3042,15 +3048,20 @@ spec:
       toUser: "18446744073709551615"
   walSync: false
   riskPolicy: qqq-policy
-  # The lab keeps the historical 20-contract static 2026-12-25 chain in
-  # quick-options-261225 (ledger settlement history retained) and rotates one
-  # generated weekly date at a time in its own quick-options-<YYMMDD> shard.
-  # retiredDates suppress the historical/administratively closed dates while
-  # historical bindings remain; the next unretired weekly expiry is 270212.
-  # The operator serializes per-date shards: a successor is materialized only
-  # after the expired generated date has drained and been retired. The manager
-  # can still close any date with POST /api/v1/option-ledger-services/{name}/
-  # chains/{date}/close.
+  # The lab ships the historical 20-contract static 2026-12-25 chain in
+  # quick-options-261225 and rotates one generated weekly date at a time in
+  # its own quick-options-<YYMMDD> shard. The operator retires expired chains
+  # once their ledger contracts are terminally settled (no open orders or
+  # positions) and keepExpiredDays has elapsed: it removes bindings/targets,
+  # pauses the shard, deletes generated/manifest chain CRs, and retains ledger
+  # settlement history. The quick-options-261225 template spec is snapshotted
+  # in OptionLedgerService.status.templateShard so the empty template shard can
+  # be deleted while future <YYMMDD> shards still clone from the snapshot.
+  # retiredDates suppress the historical/administratively closed dates; the
+  # next unretired weekly expiry is 270212. The operator serializes per-date
+  # shards: a successor is materialized only after the expired generated date
+  # has drained and been retired. The manager can still close any date with
+  # POST /api/v1/option-ledger-services/{name}/chains/{date}/close.
   listing:
     enabled: true
     dryRun: false
@@ -3131,8 +3142,10 @@ spec:
     placement:
       # `shard` is the generated-shard prefix: one date gets
       # quick-options-<YYMMDD>. The static 2026-12-25 chain lives in
-      # quick-options-261225, which doubles as the clone template. Each
-      # generated date gets its own 3 pods and 14-contract ladder in place of
+      # quick-options-261225, which doubles as the clone template; its spec is
+      # snapshotted in status and the empty shard is deleted after that chain
+      # expires and is retired, so no reserved shard leaks into the catalog.
+      # Each generated date gets its own 3 pods and 14-contract ladder in place of
       # the retired 42-child budget, so one supervisor owns one expiry chain.
       shard: quick-options
       templateShard: quick-options-261225

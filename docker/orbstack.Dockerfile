@@ -162,7 +162,7 @@ RUN --mount=type=cache,target=/usr/local/cargo/registry,sharing=locked \
     fi; \
     if want raft; then \
       cargo build --release --locked --manifest-path match_engine/Cargo.toml \
-        --features market-data-nats \
+        --features market-data-nats,async-wal \
         --bin matchengine-raft --bin match_supervisor --bin raft-backup; \
       add_bins matchengine-raft match_supervisor raft-backup; \
     elif want ledger || want perp_ledger || want options_ledger || want delivery_ledger; then \

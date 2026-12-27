@@ -226,6 +226,17 @@ impl Cluster {
         let mut nodes = Vec::with_capacity(NODE_COUNT as usize);
         let mut clients = Vec::with_capacity(NODE_COUNT as usize);
         let mut addrs = Vec::with_capacity(NODE_COUNT as usize);
+        let wal_fsync = matchengine_raft::store::config::wal_fsync_from_env();
+        let async_wal = std::env::var("MATCHENGINE_ASYNC_WAL")
+            .is_ok_and(|value| value == "1" || value.eq_ignore_ascii_case("true"));
+        if async_wal {
+            #[cfg(not(feature = "async-wal"))]
+            bail!("MATCHENGINE_ASYNC_WAL requires --features async-wal");
+            #[cfg(feature = "async-wal")]
+            if wal_fsync != Some(Duration::ZERO) {
+                bail!("async WAL requires RAFT_WAL_FSYNC_MS=0");
+            }
+        }
 
         for id in 1..=NODE_COUNT {
             let addr = http_addr(id);
@@ -237,7 +248,8 @@ impl Cluster {
             let storage = StorageConfig::new(root.clone())
                 .with_instance_prefix("cluster-e2e")
                 .with_snapshot_interval(Duration::ZERO)
-                .with_wal_fsync(None)
+                .with_wal_fsync(wal_fsync)
+                .with_async_wal(async_wal)
                 .with_min_voters(NODE_COUNT as usize)
                 .with_max_inflight_writes(max_inflight_writes)
                 .with_read_policy(read_policy);
@@ -1009,9 +1021,20 @@ fn main() -> anyhow::Result<()> {
         return Ok(());
     }
     let args = parse_args()?;
-    println!("four-node no-fsync cluster benchmark ({NODE_COUNT} voters, quorum 3/4, loopback)");
+    let wal_fsync = matchengine_raft::store::config::wal_fsync_from_env();
+    let async_wal = std::env::var("MATCHENGINE_ASYNC_WAL")
+        .is_ok_and(|value| value == "1" || value.eq_ignore_ascii_case("true"));
+    println!("four-node cluster benchmark ({NODE_COUNT} voters, quorum 3/4, loopback)");
     println!("all nodes run in one process; each has its own storage, HTTP and gRPC listener");
-    println!("WAL fsync disabled; {WARMUP_WRITES} warm-up writes per round are excluded");
+    match wal_fsync {
+        None => println!("WAL fsync disabled (RAFT_WAL_FSYNC_MS unset)"),
+        Some(interval) if interval.is_zero() => println!("WAL fsync: every append"),
+        Some(interval) => println!("WAL fsync: every {}ms", interval.as_millis()),
+    }
+    if async_wal {
+        println!("async WAL: on");
+    }
+    println!("{WARMUP_WRITES} warm-up writes per round are excluded");
     println!(
         "config: clients={:?}, preconnect={}, max_inflight_writes={}, max_payload_entries={}, purge_batch_size={}, api_batch_linger_ms={:?}, snapshot_logs={:?}, RAFT_CORE_WORKERS={}",
         args.clients,

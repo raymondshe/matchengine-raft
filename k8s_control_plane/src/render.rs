@@ -1138,6 +1138,15 @@ fn supervisor_stateful_set(ctx: &Ctx<'_>) -> Value {
     if let Some(value) = ctx.shard.spec.raft.wal_fsync.env_value() {
         env.push(json!({ "name": "RAFT_WAL_FSYNC_MS", "value": value }));
     }
+    if ctx.shard.spec.raft.async_wal {
+        env.push(json!({ "name": "MATCHENGINE_ASYNC_WAL", "value": "1" }));
+    }
+    if ctx.shard.spec.raft.core_workers > 0 {
+        env.push(json!({
+            "name": "RAFT_CORE_WORKERS",
+            "value": ctx.shard.spec.raft.core_workers.to_string()
+        }));
+    }
     if !ctx.shard.spec.http_writes {
         env.push(json!({ "name": "MATCHENGINE_HTTP_WRITES", "value": "0" }));
     }
@@ -1370,6 +1379,15 @@ fn container(ctx: &Ctx<'_>, deployment: &SymbolDeployment, symbol: &TradingSymbo
     ];
     if let Some(value) = ctx.shard.spec.raft.wal_fsync.env_value() {
         env.push(json!({ "name": "RAFT_WAL_FSYNC_MS", "value": value }));
+    }
+    if ctx.shard.spec.raft.async_wal {
+        env.push(json!({ "name": "MATCHENGINE_ASYNC_WAL", "value": "1" }));
+    }
+    if ctx.shard.spec.raft.core_workers > 0 {
+        env.push(json!({
+            "name": "RAFT_CORE_WORKERS",
+            "value": ctx.shard.spec.raft.core_workers.to_string()
+        }));
     }
     if !ctx.shard.spec.http_writes {
         env.push(json!({ "name": "MATCHENGINE_HTTP_WRITES", "value": "0" }));
@@ -11869,6 +11887,49 @@ mod tests {
                 .unwrap()["value"],
             "0"
         );
+    }
+
+    #[test]
+    fn async_wal_sets_the_engine_env() {
+        let mut catalog = demo_catalog();
+        catalog
+            .shards
+            .get_mut("fx-eu-01")
+            .expect("packed shard")
+            .spec
+            .raft
+            .async_wal = true;
+        let objects = render_shard(&catalog, "fx-eu-01", &RenderOptions::default()).unwrap();
+        let stateful_set = object(&objects, "StatefulSet");
+        let env = stateful_set["spec"]["template"]["spec"]["containers"][0]["env"]
+            .as_array()
+            .expect("container env");
+        let async_wal = env
+            .iter()
+            .find(|entry| entry["name"] == "MATCHENGINE_ASYNC_WAL")
+            .expect("async WAL env");
+        assert_eq!(async_wal["value"], "1");
+        assert!(
+            env.iter().all(|entry| entry["name"] != "RAFT_CORE_WORKERS"),
+            "core workers stay unset by default"
+        );
+        catalog
+            .shards
+            .get_mut("fx-eu-01")
+            .expect("packed shard")
+            .spec
+            .raft
+            .core_workers = 2;
+        let objects = render_shard(&catalog, "fx-eu-01", &RenderOptions::default()).unwrap();
+        let stateful_set = object(&objects, "StatefulSet");
+        let env = stateful_set["spec"]["template"]["spec"]["containers"][0]["env"]
+            .as_array()
+            .expect("container env");
+        let core_workers = env
+            .iter()
+            .find(|entry| entry["name"] == "RAFT_CORE_WORKERS")
+            .expect("core workers env");
+        assert_eq!(core_workers["value"], "2");
     }
 
     #[test]

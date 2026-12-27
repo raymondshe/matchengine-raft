@@ -296,8 +296,10 @@ daily dates, strikes and deterministic contract ids from the additive
 `spec.listing` block without writing. The operator materializes the generated
 expiry/series/symbol/deployment/route CRs (and, with `placement.shardPerExpiry`,
 one `<target>-<YYMMDD>` supervisor shard per date, where `target` is `placement.shard` and
-`placement.templateShard` names the clone template), appends the ledger
-binding and publishes `status.chain` (revision, next listing, per-expiry ready/phase) with
+`placement.templateShard` names the clone template; the operator snapshots its spec into
+`OptionLedgerService.status.templateShard` while it exists, so the template `SymbolShard` can be
+deleted after its own chain retires and future date shards still clone from the snapshot), appends
+the ledger binding and publishes `status.chain` (revision, next listing, per-expiry ready/phase) with
 `ListingPartial`/`ChainReady` conditions. A paused `OptionLedgerService` freezes listing
 materialization and retirement as well as scaling its voters/workers to zero, so shutting down
 a paused cell does not recreate chains. The static 12-25 chain is
@@ -313,14 +315,18 @@ reload on a content hash, so a new date needs no rollout. Planner cadence can be
 slot refill. Dates in `spec.listing.retiredDates` are administratively closed
 and swept even when the planner is disabled or paused; the manager close
 endpoint records that marker after disabling the date. After the ledger
-reports `Delisted` and the retention window elapses, the operator finds the date
-from its `matching.io/options-chain[-date]` labels even when bindings are
+reports the date's contracts terminal (`Delisted`, or `Settled` after the
+configured post-settlement delay, with no open orders or positions) and the
+retention window elapses, the operator finds the date from its
+`matching.io/options-chain[-date]` labels or catalog `OptionSeries`/`OptionExpiry`
+references (including unlabeled manifest-owned chains) even when bindings are
 already gone, removes the binding, disables routes/deployments, waits for
 dispatcher/ingestor targets, BFF targets, feed registrations, worker children
 and engine children to drain, then records the date in `spec.listing.retiredDates` (suppressing future
 rematerialization) and deletes the generated
 `TradingSymbol`/series/expiry/deployment CRs and the date shard once its last
-deployment is gone (a retired template is paused instead). The
+deployment is gone. An empty per-expiry template shard is deleted once its clone spec is retained
+in `status.templateShard`. The
 supervisor's `--data-retention-days` prunes the retired engine data directory,
 and `--retention-seconds` bounds the retired date's PVC window; ledger history
 is retained. The private/public
@@ -1346,7 +1352,8 @@ blocked and returns the backup step first.
 
 - DNS-1123 names, one symbol per process, unique slot and HTTP port per shard;
 - `httpPort == httpBasePort + slot` and `raftPort == httpPort + 1000`;
-- at least 3 voters; unset WAL fsync requires 4 voters;
+- at least 3 voters; unset WAL fsync requires 4 voters; `raft.asyncWal` requires
+  `walFsync.mode: every`; `raft.coreWorkers` is bounded to 16;
 - dedicated shards use exactly one process per pod; packed shards default to 20 (lab full-chain
   profile 100, validator ceiling 128);
 - `priceTick` precision ≤ `priceDecimals`, `baseLot` precision ≤ base decimals;

@@ -140,7 +140,7 @@ const STATE_CACHE_TTL: Duration = Duration::from_millis(1_000);
 /// local writes clear it immediately and out-of-process updates become visible
 /// within this bounded window (a few millisecond poll coalescing, not a 1 s
 /// snapshot cache).
-const STATE_JSON_CACHE_TTL: Duration = Duration::from_millis(5);
+const STATE_JSON_CACHE_TTL: Duration = Duration::from_millis(10);
 /// Short poll-coalescing window for serialized `/api/v1/events` pages. A burst
 /// of identical `wait_ms=0` polls shares one engine event read and one JSON
 /// serialization; new events/cursors become visible within this bounded window
@@ -154,11 +154,11 @@ const MAX_STATE_FULL_JSON_CACHE_ENTRIES: usize = 256;
 const MAX_EVENTS_JSON_CACHE_ENTRIES: usize = 64;
 /// Poll-coalescing window for serialized full state responses that embed the
 /// backends catalog (`include_backends=true`).
-const STATE_FULL_JSON_CACHE_TTL: Duration = Duration::from_millis(5);
+const STATE_FULL_JSON_CACHE_TTL: Duration = Duration::from_millis(10);
 /// Poll-coalescing window for the serialized `/api/v1/backends` body; after it
 /// elapses the body is revalidated against the options/delivery ledger applied
 /// sequences, target phases and catalog revision.
-const BACKENDS_JSON_CACHE_TTL: Duration = Duration::from_millis(5);
+const BACKENDS_JSON_CACHE_TTL: Duration = Duration::from_millis(10);
 /// Shared full-book snapshot TTL. One engine read serves every user/depth
 /// view for this window; the BFF filters by owner locally.
 const FULL_BOOK_CACHE_TTL: Duration = Duration::from_millis(1_000);
@@ -482,6 +482,7 @@ struct CachedEventsJson {
 struct CachedBackends {
     fetched_at: Instant,
     token: String,
+    state: BackendsState,
     bytes: Bytes,
 }
 
@@ -7247,7 +7248,7 @@ impl DemoApp {
             backend.info_resolved(),
             async {
                 if include_backends {
-                    Some(self.backends_resolved().await)
+                    Some(self.backends_resolved_cached(fresh).await)
                 } else {
                     None
                 }
@@ -7318,6 +7319,40 @@ impl DemoApp {
         Ok(bytes)
     }
 
+    /// Cached resolved backend catalog shared by `/api/v1/backends` and the
+    /// full `/api/v1/state` view. A short TTL coalesces poll bursts, then the
+    /// previous entry is revalidated against the options/delivery ledger
+    /// sequences, target phases and catalog revision before rebuilding.
+    pub(crate) async fn backends_resolved_cached(&self, fresh: bool) -> BackendsState {
+        let mut cache = self.backends_cache.lock().await;
+        if !fresh
+            && let Some(cached) = cache.as_ref()
+            && cached.fetched_at.elapsed() < BACKENDS_JSON_CACHE_TTL
+        {
+            return cached.state.clone();
+        }
+        let token = self.backends_token().await;
+        if !fresh
+            && let Some(token) = token.as_deref()
+            && let Some(cached) = cache.as_mut()
+            && cached.token == token
+        {
+            cached.fetched_at = Instant::now();
+            return cached.state.clone();
+        }
+        let state = self.backends_resolved().await;
+        if let Some(token) = token {
+            let bytes = Bytes::from(serde_json::to_vec(&state).unwrap_or_default());
+            *cache = Some(CachedBackends {
+                fetched_at: Instant::now(),
+                token,
+                state: state.clone(),
+                bytes,
+            });
+        }
+        state
+    }
+
     /// Serialized `/api/v1/backends` catalog cached against the options and
     /// delivery ledger applied sequences, target phases and catalog revision.
     /// The shared async slot coalesces concurrent catalog polls; a failed
@@ -7346,6 +7381,7 @@ impl DemoApp {
             *cache = Some(CachedBackends {
                 fetched_at: Instant::now(),
                 token,
+                state,
                 bytes: bytes.clone(),
             });
         }
@@ -7355,7 +7391,7 @@ impl DemoApp {
     async fn backends_token(&self) -> Option<String> {
         let mut token = format!("rv{}", self.catalog_revision());
         for (addr, client) in crate::options_api::option_ledger_handles(self) {
-            let seq = crate::options_api::options_ledger_seq(&client).await?;
+            let seq = crate::options_api::options_ledger_seq_cached(self, &addr, &client).await?;
             token.push_str(&format!("|opt:{addr}={seq}"));
         }
         for target in self.targets() {

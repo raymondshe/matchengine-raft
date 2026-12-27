@@ -26,13 +26,16 @@ The demo has two pieces:
   event cursor outside the state-cache mutex, coalescing concurrent cursor checks into one
   `EventsStatus` RPC; the cache lock is held only for snapshot lookup and refresh.
   Serialized compact `/api/v1/state` bodies (`include_backends=false`) and full state pages
-  (`include_backends=true`) share short poll-coalescing JSON caches (5 ms) behind per-query async
+  (`include_backends=true`) share short poll-coalescing JSON caches (10 ms) behind per-query async
   slots, and `wait_ms=0` `/api/v1/events` pages share a 10 ms serialized cache; `fresh=1`, long-poll
   requests and local writes bypass or clear them. Event pages default to a smaller 100-event
   window (max 1,000) and page with `after_log_index`/`after_ordinal`; `/api/v1/backends` caches
-  its serialized catalog against options/delivery ledger applied sequences, target phases and the
-  catalog revision, while `/options/v1/overview` and `/options/v1/orders` cache serialized bodies
-  against the options ledger applied sequence and catalog revision. State reads issue book depth,
+  its resolved state and serialized catalog (shared with full `/api/v1/state`) against
+  options/delivery ledger applied sequences, target phases and the catalog revision, while
+  `/options/v1/overview` and `/options/v1/orders` cache serialized bodies against the options
+  ledger applied sequence and catalog revision. Options sequence probes are coalesced per ledger
+  for 5 ms and cleared on local writes, and `/options/v1/chain` coalesces pricer/ledger reads for
+  100 ms with ETag/304 handling. State reads issue book depth,
   sequence, spread, last-trade, node-status and market-data reads in parallel and compute state,
   perp and target metadata concurrently; the options catalog uses typed row/overview serializers.
   Outbound engine and ledger gRPC channels are built on a process-wide multi-thread
@@ -112,35 +115,40 @@ the two cannot share a book.
 
 ## ⚡ Measured latency
 
-Canonical live-API baseline measured **2026-12-27** on OrbStack (`match-quickstart`,
-`trade_sim` paused; source `f1e2ade` plus the 2026-12-27 working tree; order BFF and engine
-shards `matchengine-order-system:0.0.41-67i1` / `matchengine-raft:0.0.41-67i1`; spot/perp/delivery
-ledgers `0.0.41-wait1`, options ledger `0.0.41-wait2`). The harness runs in separate client
-processes with a persistent `httpx.Client` and one persistent private WebSocket per product:
-`liquidity-rs/scripts/bench_mm_latency.py` (80 read samples/endpoint, 20 single cycles/product,
-12 × 10-order batches, events `limit=100`) and `bench_private_ws_latency.py` (30 cycles/product,
-1 ms REST bound polling). Full provenance, gates, tables and caveats are in
+Canonical live-API baseline measured **2026-12-27** (`14:26Z` canonical run) on OrbStack
+(`match-quickstart`, `liquidity-rs` bots stopped, probe user 3; source `f1e2ade` plus the
+2026-12-27 working tree; order BFF `matchengine-order-system:0.0.41-67finish3`; engine shards
+`matchengine-raft:0.0.41-67finish1` with every-append async WAL + `RAFT_CORE_WORKERS=2`;
+spot/perp/delivery ledgers `0.0.41-wait1`, options ledger `0.0.41-wait2`). The harness runs in
+separate client processes with a persistent `httpx.Client` and one persistent private WebSocket
+per product: `liquidity-rs/scripts/bench_mm_latency.py` (80 read samples/endpoint, 20 single
+cycles/product, 12 × 10-order batches, events `limit=100`) and
+`bench_private_ws_latency.py` (30 cycles/product, 1 ms REST bound polling). Full provenance,
+gates, raw-ingress tables and caveats are in
 [`docs/PERFORMANCE.md`](../docs/PERFORMANCE.md#canonical-hft-gates-and-live-order-api-baseline-2026-12-27).
 
-| BFF path | Canonical 2026-12-27 result |
+| BFF path | Canonical 2026-12-27 finish result |
 |---|---:|
-| State read p50 — spot / spot `fresh=1` / perp / delivery / options | **0.85 / 1.44 / 1.19 / 0.87 / 0.90 ms** (p99 1.55 / 2.94 / 12.15 / 5.01 / 4.65 ms) |
-| Book / assets spot / backends / events spot | p50 **0.97 / 1.04 / 1.05 / 1.12 ms**; events p99 3.78 ms, 100-event page |
-| 16-worker polling — state spot / state perp / events spot | **1,706 / 996 / 1,498 rps**; p50 **5.76 / 7.62 / 5.47 ms**, p90 **11.91 / 53.39 / 31.74 ms** |
-| Single waited place — spot / perp / delivery / options | p50 **10.52 / 9.75 / 5.49 / 5.17 ms** (spot/perp includes 5 ms REST polling; delivery/options include ticket `wait_ms`) |
-| Single amend / cancel — spot / perp / delivery / options | amend p50 **6.50 / 5.41 / 5.96 / 1.49 ms**; cancel p50 **6.08 / 5.29 / 5.69 / 1.43 ms** |
-| 10-order batch — delivery / options server-wait bound | p50 **7.30 / 9.75 ms** (p99 8.65 / 12.97 ms); spot/perp HTTP accept 1.88 ms, async all-bound client poll 19.48 / 18.02 ms (fresh-client/5 ms poll harness) |
-| Native options batch cancel (`POST /options/v1/orders/cancel/batch`) | **9.30 ms** p50 / **11.68 ms** p99 (5 contracts, 10 orders) |
-| Private WebSocket place WS — spot / perp / delivery / options | p50 **9.50 / 6.97 / 8.13 / 1.63 ms**; amend WS **6.63 / 6.66 / 6.03 / 0.25 ms**; cancel WS **6.15 / 5.92 / 5.35 / 0.28 ms**; zero missing WS events, 30/30 client IDs preserved |
-| BFF hops `bff_ledger` / `bff_outbox_wait` / `bff_total` | p50 **0.36 / 4.72 / 0.92 ms**; p99 **1.57 / 6.82 / 7.34 ms** |
+| State read p50 — spot / spot `fresh=1` / perp / delivery / options | **0.50 / 0.91 / 0.51 / 0.50 / 0.49 ms** (p99 2.47 / 1.22 / 1.01 / 1.06 / 1.07 ms) |
+| Book / assets spot / backends / events spot | p50 **0.71 / 0.93 / 0.54 / 0.55 ms**; events p99 1.04 ms, 100-event page (backends p99 10.17 ms host outlier) |
+| 16-worker polling — raw `http.client` ingress: state spot / state perp / events spot | **11,114 / 10,424 / 7,841 rps**; p50 **1.17 / 1.31 / 1.70 ms**, p90 **2.10 / 2.21 / 2.84 ms** |
+| 16-worker polling — canonical `httpx`: state spot / state perp / events spot | **3,126 / 2,432 / 2,797 rps**; p50 **4.43 / 5.46 / 4.80 ms**, p90 **7.37 / 9.23 / 8.21 ms** (`/health` floor 4.69/8.05 ms) |
+| Single waited place — spot / perp / delivery / options | p50 **9.45 / 9.02 / 4.63 / 5.04 ms** (spot/perp includes 5 ms REST polling; delivery/options include ticket `wait_ms`; dedicated wait harness place 4.46–5.31 ms p50) |
+| Single amend / cancel — spot / perp / delivery / options | amend p50 **5.49 / 4.99 / 4.93 / 1.52 ms**; cancel p50 **5.59 / 4.93 / 4.51 / 1.35 ms** |
+| 10-order batch — delivery / options server-wait bound | p50 **6.45 / 8.98 ms** (p99 9.03 / 11.16 ms); spot/perp HTTP accept 1.79 / 1.66 ms, async all-bound client poll 21.17 / 18.70 ms (fresh-client/5 ms poll harness) |
+| Native options batch cancel (`POST /options/v1/orders/cancel/batch`) | **6.95 ms** p50 / **9.14 ms** p99 dedicated run (canonical run 8.69/13.78 with host outlier; 5 contracts, 10 orders); steady accept 80-sample p50 1.45 / p99 5.19 ms |
+| Private WebSocket place WS — spot / perp / delivery / options | p50 **5.76 / 5.12 / 7.61 / 1.52 ms**; amend WS **5.25 / 5.47 / 5.34 / 0.25 ms**; cancel WS **4.99 / 4.45 / 4.72 / 0.26 ms**; zero missing WS events |
+| BFF hops `bff_ledger` / `bff_outbox_wait` / `bff_total` | p50 **0.30 / 4.19 / 0.85 ms**; p99 **1.44 / 10.49 / 8.39 ms** |
 
-**Readiness gates:** sequential core reads are near the ≤1 ms p50 gate but options/backends
-ledger probes and host tails remain; 16-worker state/events, waited single orders, and 10-order
-server-wait batches remain above their targets. Earlier `0.0.41-wait2` / `opt67g4` / `67h7` /
-`67i1` partial follow-up runs are retained as dated historical measurements in
+**Readiness gates:** sequential reads now sit at 0.47–1.06 ms p50 with rare host p99 outliers;
+raw-ingress 16-worker state/events meet their targets while the canonical `httpx` client path
+sits at its `/health` floor; options accept meets p50 and 20-sample p99 (80-sample p99 5.19 ms),
+but waited orders and batch-cancel p50 remain above target; engine 5k service p99 4.43 ms and
+four-node every-append async WAL p50 12.08 ms remain open. Earlier `0.0.41-wait2` / `opt67g4` /
+`67h7` / `67i1` partial follow-up runs are retained as dated historical measurements in
 [`docs/PERFORMANCE.md`](../docs/PERFORMANCE.md#historical-live-order-api-latency-2026-12-26-hft-pass-and-2026-12-27-partial-follow-ups);
-the #67i follow-up added the shared multi-thread outbound gRPC runtime, target-scoped write-side
-cache invalidation and weighted engine write admission described above.
+the finish pass added async WAL overlap, two OpenRaft core workers, front-door upstream
+keep-alive, coalesced options sequence/chain/backends caches and 10 ms poll-coalescing JSON TTLs.
 
 ## 🚀 Run
 

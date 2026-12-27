@@ -2576,6 +2576,20 @@ fn validate_shard(
             Some(_) => {}
         }
     }
+    if shard.spec.raft.async_wal && shard.spec.raft.wal_fsync.mode != FsyncMode::Every {
+        report.error(
+            "async_wal_fsync",
+            object,
+            "raft.asyncWal requires walFsync.mode every (RAFT_WAL_FSYNC_MS=0)",
+        );
+    }
+    if shard.spec.raft.core_workers > 16 {
+        report.error(
+            "raft_core_workers",
+            object,
+            "raft.coreWorkers must be at most 16",
+        );
+    }
 
     let max_processes = shard.spec.packing.max_processes_per_pod;
     if max_processes == 0 {
@@ -3833,6 +3847,28 @@ mod tests {
         );
         bundle.shard.spec.raft.wal_fsync = WalFsync::every();
         assert!(validate_bundle(&bundle).is_ok());
+    }
+
+    #[test]
+    fn async_wal_requires_every_append_fsync() {
+        let mut bundle = demo_bundles().remove(0);
+        bundle.shard.spec.raft.async_wal = true;
+        bundle.shard.spec.raft.wal_fsync = WalFsync::every();
+        assert!(validate_bundle(&bundle).is_ok());
+        bundle.shard.spec.raft.wal_fsync = WalFsync::interval(10);
+        let report = validate_bundle(&bundle);
+        assert!(
+            report.errors.iter().any(|e| e.code == "async_wal_fsync"),
+            "{}",
+            report.to_text()
+        );
+        bundle.shard.spec.raft.wal_fsync = WalFsync::none();
+        let report = validate_bundle(&bundle);
+        assert!(
+            report.errors.iter().any(|e| e.code == "async_wal_fsync"),
+            "{}",
+            report.to_text()
+        );
     }
 
     #[test]

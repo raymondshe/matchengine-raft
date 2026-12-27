@@ -136,6 +136,8 @@ spec:
     readPolicy: local_lease
     walFsync:
       mode: every
+    asyncWal: true
+    coreWorkers: 2
     snapshot:
       everyMinutes: 30
   quotas:

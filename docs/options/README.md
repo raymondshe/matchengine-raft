@@ -39,11 +39,15 @@ ledger settlement history. `scripts/options-weekly-rotation-drill.sh` exercises 
 end. Date shards are named
 `<target>-<YYMMDD>`; the static 12-25 chain is `quick-options-261225` and pins
 `spec.workloadName: quick-options`, so the catalog rename adopted its existing StatefulSet, Services
-and PVCs instead of recreating per-contract engine state. Retirement is label-driven and staged: after the ledger reports `Delisted` and the retention
-window elapses, the operator discovers old dates even without live bindings, pauses routes and
-deployments, waits for engine children, worker children, dispatcher/ingestor lanes, BFF targets
-and feed registrations to drain, then deletes the date's generated
-`TradingSymbol`/series/expiry/deployment CRs and its shard (a retired template is paused). The OrbStack
+and PVCs instead of recreating per-contract engine state. Retirement is catalog/label-driven and
+staged: after the ledger reports the date's contracts terminal (`Delisted`, or `Settled` with no
+open orders/positions after the configured post-settlement delay) and the retention window
+elapses, the operator discovers old dates even without live bindings or labels (manifest-owned
+chains included), pauses routes and deployments, waits for engine children, worker children,
+dispatcher/ingestor lanes, BFF targets and feed registrations to drain, then deletes the date's
+`TradingSymbol`/series/expiry/deployment CRs and its shard; the per-expiry clone template spec is
+snapshotted in `OptionLedgerService.status.templateShard`, so the empty template shard is deleted
+once retired while future date shards still clone from the snapshot. The OrbStack
 `match-quickstart` lab runs the daily chain on the current `0.0.41` quickstart images; the listing
 and zero-restart evidence is recorded in `OPTIONS_DAILY_EXPIRY.md`.
 The #49c WebSocket surface is implemented in

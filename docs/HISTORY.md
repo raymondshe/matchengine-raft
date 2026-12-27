@@ -2,6 +2,113 @@
 
 Completed work record moved out of [`TODO.md`](../TODO.md). Newest first; `git log -- TODO.md` preserves the full inline record from earlier revisions.
 
+- **2026-12-27 — #67f–#67i finish: async-WAL overlap, core workers, front-door keepalive and poll-coalesced read caches (partial on latency gates).**
+  - **Engine async WAL + core workers:** `log_store.rs` now writes page-cache WAL appends inline
+    on the async-WAL/no-fsync paths (fsync stays on the blocking worker), writes the un-fsynced
+    `save_committed` marker inline without rotating segments (the next append checks rotation),
+    and `tune_raft_config` sets OpenRaft `broadcast_submitted_on_append = true` for async WAL so
+    leader fsync overlaps follower replication/fsync while commit still waits for a quorum of
+    durable logs. `StorageConfig`/`cluster_e2e` accept `RAFT_WAL_FSYNC_MS` and
+    `MATCHENGINE_ASYNC_WAL`; the image builds `async-wal`.
+  - **Control plane:** `RaftSettings` gains `asyncWal` (validated to require `walFsync.mode:
+    every`) and `coreWorkers` (validated ≤16); the renderer emits `MATCHENGINE_ASYNC_WAL=1` and
+    `RAFT_CORE_WORKERS`. Quickstart shards (`platform.yaml`/`delivery.yaml`) set `asyncWal: true`
+    and `coreWorkers: 2`; `OptionLedgerService.status.templateShard` persists the retired
+    `quick-options-261225` template snapshot with the same settings so future clones keep them.
+  - **BFF caches and front door:** `order_system` uses 10 ms poll-coalescing TTLs for compact/
+    full state and `/api/v1/backends`, a shared cached resolved backends state for
+    `/api/v1/backends` and full `/api/v1/state`, a 5 ms single-flight per-ledger options
+    sequence probe used by read/backends/options caches, and a 100 ms coalesced
+    `/options/v1/chain` cache with ETag/304 handling; local writes clear the relevant caches.
+    `scripts/quickstart-orbstack.sh` and `scripts/ingress-frontdoor.sh` nginx configs now keep
+    HTTP/1.1 keep-alive to the ingress controller instead of sending `Connection: close` per
+    request.
+  - **Live OrbStack deployment (`match-quickstart`):** rolled control plane
+    `matchengine-k8s-control-plane:0.0.41-67finish2`, order BFF
+    `matchengine-order-system:0.0.41-67finish3` (manager order-system upgrade API) and engine
+    `matchengine-raft:0.0.41-67finish1` to `quick-spot`, `quick-perp`, `quick-delivery`,
+    `quick-options-270212` by updating the shard specs (`image`, `raft.asyncWal`,
+    `raft.coreWorkers`) and letting the operator roll them serially (all 12 pods Ready with
+    `RAFT_WAL_FSYNC_MS=0`, `MATCHENGINE_ASYNC_WAL=1`, `RAFT_CORE_WORKERS=2`; manager
+    `/api/v1/ready` clean). Retired
+    `quick-options-261225` stays absent from shard/deployment catalog; the active `QQQ-270212`
+    chain is 14/14 `TRADING`; options collateral/probe user 3 was funded via the wallet bridge
+    (100,000 USDT perp, 10 BTC delivery, ~3.0M USD options) and `liquidity-rs` bots/supervisor
+    were stopped before measurements.
+  - **Measured evidence (canonical tables in `docs/PERFORMANCE.md`):** canonical `bench_mm_latency`
+    (user 3, HPA 1 replica, 14:26Z): sequential p50 0.47–1.06 ms (state spot/perp/delivery/options
+    0.50/0.51/0.50/0.49, book 0.71, events 0.55, backends 0.54, chain 0.51, mark 0.47; overview
+    1.06; p99 ≤3.5 except backends 10.17 host stall); raw `http.client` ingress sequential p50
+    0.23–0.82 ms (fresh state 1.15; p99 ≤4.67 except fresh 17.60 outlier) and 16-worker state
+    spot 11,114 rps 1.17/2.10/3.42 ms, perp 10,424 rps 1.31/2.21/3.17, events spot 7,841 rps
+    1.70/2.84/4.30 (health floor 1.04/1.84). Canonical `httpx` 16-worker state 4.43/7.37 (spot),
+    5.46/9.23 (perp), events 4.80/8.21, but its concurrent `/health` floor is 4.69/8.05 ms
+    (Python client-bound). Waited single place bounds 9.45/9.02/4.63/5.04 ms p50 (spot/perp
+    include 5 ms REST polling; delivery/options ticket waits); dedicated 20-cycle
+    place/amend/cancel p50 4.46–5.96 ms; batches 6.45/8.98 delivery/options server-wait p50;
+    `bff_outbox_wait` 4.19/7.34/10.49 p50/p90/p99. Engine leaders now report
+    `raft_client_write` p50 2.88 ms/p99 6.3–11.5 ms and `wal_fsync` p50 1.18–1.44/p99 3.7–6.8 ms
+    (from pre-finish p50 4.72/p90 27.26). Options dedicated run: 20 warm accept 1.18/1.34 p50/p99
+    (80 warm 1.45/5.19), cold 4.36/14.92, waited place/amend/cancel 4.94/5.20/5.02 p50, batch
+    place wait 7.19/16.00, native batch cancel 6.95/9.14 p50/p99 vs old sequential 30.39/44.96.
+    Local `e2e` 5k offered/s with `RAFT_CORE_WORKERS=2`: service p50 1.22/p99 4.43 ms (from
+    8.47); four-node no-fsync preconnected 256/512/1024 in-flight p99 3.80/13.87/6.97 ms;
+    four-node every-append async WAL sequential p50 12.08/p99 18.28 ms (79 writes/s; leader
+    `wal_fsync` p50 3.93/p99 12.58). Private-WS refresh (HPA 2 replicas): zero missing WS events;
+    place WS p50 5.76/5.12/7.61/1.52 ms spot/perp/delivery/options (one 429 ms spot host stall in
+    combined run; spot-only repeat 30/30 client IDs and 7.17/12.89 p50/p99; spot combined run
+    29/30 IDs, others 30/30).
+  - **Status:** #67f, #67g, #67h, #67i remain **partial**. Met: 16-worker event polling, raw
+    ingress state/event targets, options accept p50 and 20-sample p99. Not met: strict canonical
+    `httpx` state concurrency, waited order p50 ≤2/p99 ≤5 (every-append fsync + serial ledger
+    steps), options 80-sample accept p99 5.19 ms, batch-cancel p50 6.95 ms (>5), 5k service p99
+    4.43 ms (>1), sustained peak-admitted p99 at 512/1024 in flight, four-voter durable p99
+    18.28 ms (>2). No gate was marked met on a host/durability exception; closing the remaining
+    gaps needs Linux/NVMe or a separate pinned load generator plus further write-tail work
+    (#67b/#67e/#67k).
+  - **Docs/checks:** canonical tables/provenance/gates in `docs/PERFORMANCE.md`; updated
+    `README.md`, `README_CN.md`, `order_system/README.md`, `TODO.md`, `docs/STORAGE.md`,
+    `match_engine/README.md`, `match_engine/README_CN.md`, `docs/KUBERNETES_CONTROL_PLANE.md`,
+    `k8s_control_plane/README.md`, `docs/RUNBOOK.md` and public performance pages.
+  - **Checks:** `match_engine` fmt, clippy `--all-targets --locked -- -D warnings` (default and
+    `--features async-wal`), full `cargo test --locked` (255 lib + 5 + 8 + 117 cluster; 0 failed)
+    and `--features async-wal --test cluster async_wal` (3 passed); `order_system` fmt, clippy and
+    `cargo test --locked --bin matchengine-raft-demo` (213 passed, 2 ignored); `k8s_control_plane`
+    fmt, clippy and full `cargo test --locked` (472 lib + 9 bin + 5 + 5 + 16 passed);
+    `kubectl kustomize` for `deploy`, `deploy/quickstart` and `overlays/lab`; Rust 1.95.0
+    `cargo check --all-targets --locked` for `match_engine` and `k8s_control_plane`;
+    `scripts/check-docs.py`, `scripts/check-pins.py`, `git diff --check`.
+
+- **2026-12-27 — Expired options chain resource cleanup after settlement (completed).**
+  - **Operator retirement:** options retirement now discovers unlabeled manifest-owned chains from
+    catalog `OptionSeries`/`OptionExpiry` ownership (not only `matching.io/options-chain[-date]`
+    labels). A date is eligible when every ledger contract is `Delisted`, terminally `Settled` past
+    `settlementTs + settlementDelayMs + delistAfterMs` (the ledger sets `Settled` only after no
+    open orders remain and every position is settled; retained settlement history is untouched),
+    or archived after calendar `Delisted`, and `settlementTs + settlementDelayMs +
+    keepExpiredDays` has elapsed. Unbound manifest-owned series resolve provisional engine
+    `symbolId` values through the ledger summary's `symbol_id -> contract_id/target` mapping, so
+    chains whose engine symbol ids differ from ledger contract ids still drain and retire.
+  - **Template cleanup:** the operator now snapshots the per-expiry clone template into
+    `OptionLedgerService.status.templateShard` (live `SymbolShard` wins while present) and deletes
+    an empty template shard only after the snapshot is persisted and no deployment references it;
+    `options_chain::materialize` and the manager `/plan` endpoint resolve the live shard first and
+    the status snapshot otherwise, so future `<target>-<YYMMDD>` clones survive template deletion.
+  - **Live OrbStack cleanup:** built/rolled `matchengine-k8s-control-plane:0.0.41-expiryclean3`
+    onto `quickstart-manager`/`quickstart-operator`, then rolled `0.0.41-expiryclean4` with template
+    snapshot/deletion. The operator removed the 20 static `qqq-261225` ledger bindings/targets,
+    pruned its 20 MDRs, Services and StatefulSet, deleted the static `OptionExpiry`/20
+    `OptionSeries`/20 `TradingSymbol`/20 `SymbolDeployment`/20 `SymbolRoute` CRs, recorded `261225`
+    in `listing.retiredDates`, persisted the template snapshot, then deleted
+    `SymbolShard/quick-options-261225` and its remaining shard ConfigMap/PDB/NetworkPolicy (its
+    PVCs are marked orphaned for the 7-day retention); the engine catalog/panel now has 4 shards.
+    The active `qqq-270212` chain stayed 14/14 `Trading`/ready on its own shard; options ledger
+    still retains 382 contract records, 368 settlements and 0 pending outbox; manager
+    `/api/v1/ready` clean.
+  - **Checks:** `k8s_control_plane` fmt, clippy `--all-targets --locked -- -D warnings`, full
+    `--locked` suite (470 lib + 9 bin + 5+5 backup + 16 quickstart); `scripts/check-docs.py`,
+    `scripts/check-pins.py`, `git diff --check`.
+
 - **2026-12-27 — #67j canonical HFT baseline, readiness gates and documentation consistency (completed).**
   - **Canonical live baseline:** re-ran the live venue matrix on `match-quickstart` with
     `trade_sim` paused (2026-12-27T07:04:53Z UTC mm run; 07:05:05Z private WS run) on source

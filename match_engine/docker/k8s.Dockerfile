@@ -34,7 +34,7 @@ COPY shared ./shared
 
 # Optional features, e.g. `market-data-aeron` for a shard that publishes the
 # market-data feed. The default image stays lean.
-ARG CARGO_FEATURES=""
+ARG CARGO_FEATURES="async-wal"
 RUN cargo build --manifest-path match_engine/Cargo.toml --release \
     ${CARGO_FEATURES:+--features "$CARGO_FEATURES"} \
     --bin matchengine-raft --bin match_supervisor --bin raft-backup

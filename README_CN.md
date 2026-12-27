@@ -682,30 +682,36 @@ cargo run --release --bin matchengine-raft -- --id 1 --http-addr 127.0.0.1:21001
 四个进程内 loopback voter 且关闭 WAL fsync。方法、分位数、持久化模式和注意事项见
 [`docs/PERFORMANCE.md`](./docs/PERFORMANCE.md)。
 
-**下单 API 延迟——2026-12-27 权威基线。** 在 OrbStack `match-quickstart` 实测（暂停
-`trade_sim`；源码 `f1e2ade` 加 2026-12-27 未提交工作树；订单 BFF 与引擎分片
-`0.0.41-67i1`；现货/永续/交割账本 `0.0.41-wait1`，期权账本 `0.0.41-wait2`）。测量脚本使用
-单个持久化 `httpx.Client`、每产品一个持久化私有 WebSocket，并与服务端分进程运行
-（`bench_mm_latency.py`：每读端点 80 个样本、每产品 20 次单笔循环、12 × 10 笔批次；
-`bench_private_ws_latency.py`：每产品 30 次循环）。完整来源、门槛、表格与注意事项见
+**下单 API 延迟——2026-12-27 收尾权威基线。** 在 OrbStack `match-quickstart` 实测
+（`liquidity-rs` 机器人停止，探针用户 3；源码 `f1e2ade` 加 2026-12-27 未提交工作树；订单 BFF
+`matchengine-order-system:0.0.41-67finish3`；引擎分片 `matchengine-raft:0.0.41-67finish1` 且全部
+启用 `RAFT_WAL_FSYNC_MS=0`、`MATCHENGINE_ASYNC_WAL=1`、`RAFT_CORE_WORKERS=2`；
+现货/永续/交割账本 `0.0.41-wait1`，期权账本 `0.0.41-wait2`；HPA 在规范/等待/期权测试时为 1
+副本，私有 WS 触发扩容后为 2 副本）。测量脚本使用单个持久化 `httpx.Client`、每产品一个持久化
+私有 WebSocket，并与服务端分进程运行（`bench_mm_latency.py`：每读端点 80 个样本、每产品 20 次
+单笔循环、12 × 10 笔批次；`bench_private_ws_latency.py`：每产品 30 次循环）。完整来源、门槛、
+原始 `http.client` 入口表、本地写入尾部表与注意事项见
 [`docs/PERFORMANCE.md`](./docs/PERFORMANCE.md#canonical-hft-gates-and-live-order-api-baseline-2026-12-27)。
 
-| 实时下单 API 路径 | 2026-12-27 权威结果 |
+| 实时下单 API 路径 | 2026-12-27 收尾权威结果 |
 |---|---:|
-| State p50——现货 / 现货 `fresh=1` / 永续 / 交割 / 期权 | **0.85 / 1.44 / 1.19 / 0.87 / 0.90 ms**（p99 1.55 / 2.94 / 12.15 / 5.01 / 4.65 ms） |
-| 盘口 / backends / 期权 mark / 现货事件 | p50 **0.97 / 1.05 / 0.69 / 1.12 ms**（事件 p99 3.78 ms，100 笔分页） |
-| 16 worker 轮询——state 现货 / state 永续 / 事件现货 | **1,706 / 996 / 1,498 rps**；p50 **5.76 / 7.62 / 5.47 ms**，p90 **11.91 / 53.39 / 31.74 ms** |
-| 单笔 place——现货 / 永续 / 交割 / 期权 | p50 **10.52 / 9.75 / 5.49 / 5.17 ms**（现货/永续 bound 含 5 ms REST 轮询；交割/期权含票据 `wait_ms`） |
-| 单笔 amend / cancel——现货 / 永续 / 交割 / 期权 | amend p50 **6.50 / 5.41 / 5.96 / 1.49 ms**；cancel p50 **6.08 / 5.29 / 5.69 / 1.43 ms** |
-| 10 笔批次——交割 / 期权服务端等待 bound | p50 **7.30 / 9.75 ms**（p99 8.65 / 12.97 ms）；现货/永续 HTTP 接受 1.88 ms，客户端异步全 bound 轮询 19.48 / 18.02 ms（含测试工具开销） |
-| 原生期权批量撤单（`/options/v1/orders/cancel/batch`） | p50 **9.30 ms** / p99 **11.68 ms**（5 合约、10 单） |
-| 私有 WebSocket place WS——现货 / 永续 / 交割 / 期权 | p50 **9.50 / 6.97 / 8.13 / 1.63 ms**；无丢失 WS 事件；期权 WS amend/cancel p50 0.25 / 0.28 ms |
-| BFF `bff_outbox_wait` / `bff_ledger` / `bff_total` | p50 **4.72 / 0.36 / 0.92 ms**（p99 6.82 / 1.57 / 7.34 ms） |
+| State p50——现货 / 现货 `fresh=1` / 永续 / 交割 / 期权 | **0.50 / 0.91 / 0.51 / 0.50 / 0.49 ms**（p99 2.47 / 1.22 / 1.01 / 1.06 / 1.07 ms） |
+| 盘口 / backends / 期权 mark / 现货事件 | p50 **0.71 / 0.54 / 0.47 / 0.55 ms**（事件 p99 1.04 ms，100 笔分页；backends p99 10.17 ms 为主机尖峰） |
+| 16 worker 轮询——原始 `http.client` 入口：state 现货 / state 永续 / 事件现货 | **11,114 / 10,424 / 7,841 rps**；p50 **1.17 / 1.31 / 1.70 ms**，p90 **2.10 / 2.21 / 2.84 ms** |
+| 16 worker 轮询——规范 `httpx`：state 现货 / state 永续 / 事件现货 | **3,126 / 2,432 / 2,797 rps**；p50 **4.43 / 5.46 / 4.80 ms**，p90 **7.37 / 9.23 / 8.21 ms**（`/health` 下限 4.69/8.05 ms） |
+| 单笔 place——现货 / 永续 / 交割 / 期权 | p50 **9.45 / 9.02 / 4.63 / 5.04 ms**（现货/永续 bound 含 5 ms REST 轮询；交割/期权含票据 `wait_ms`；专用等待脚本 place 4.46–5.31 ms p50） |
+| 单笔 amend / cancel——现货 / 永续 / 交割 / 期权 | amend p50 **5.49 / 4.99 / 4.93 / 1.52 ms**；cancel p50 **5.59 / 4.93 / 4.51 / 1.35 ms** |
+| 10 笔批次——交割 / 期权服务端等待 bound | p50 **6.45 / 8.98 ms**（p99 9.03 / 11.16 ms）；现货/永续 HTTP 接受 1.79 / 1.66 ms，客户端异步全 bound 轮询 21.17 / 18.70 ms（含测试工具开销） |
+| 原生期权批量撤单（`/options/v1/orders/cancel/batch`） | 专用运行 p50 **6.95 ms** / p99 **9.14 ms**（规范运行含主机尖峰 8.69/13.78；5 合约、10 单）；80 样本稳态接受 p50 1.45 / p99 5.19 ms |
+| 私有 WebSocket place WS——现货 / 永续 / 交割 / 期权 | p50 **5.76 / 5.12 / 7.61 / 1.52 ms**；amend WS **5.25 / 5.47 / 5.34 / 0.25 ms**；cancel WS **4.99 / 4.45 / 4.72 / 0.26 ms**；无丢失 WS 事件 |
+| BFF `bff_outbox_wait` / `bff_ledger` / `bff_total` | p50 **4.19 / 0.30 / 0.85 ms**（p99 10.49 / 1.44 / 8.39 ms） |
+| 引擎本地 5k offered/s（`e2e`，`RAFT_CORE_WORKERS=2`） | 服务端 p50 **1.22 ms** / p99 **4.43 ms**；四节点每次追加异步 WAL 串行 p50 **12.08 ms** / p99 **18.28 ms** |
 
-发布门槛大多**尚未达标**：核心顺序读接近 p50 ≤1 ms 门槛，但期权/backends 的账本探测与主机长尾仍超标；
-16 worker 状态/事件、等待型单笔与 10 笔服务端等待批次均高于目标（旧版“最佳观测” 1.1/1.7 ms 读与
-7.6/5.7/9.2 ms bind 混合了较早镜像标签，仅在 `PERFORMANCE.md` 中作为历史数据保留）。现货/永续
-`place_bound_all` 异步行仍包含每笔新建 `httpx.Client` 及 5 ms 轮询，不是服务端等待指标。当前 HEAD 的
+发布门槛仍大多为 **partial**：顺序读 p50 0.47–1.06 ms，接近 ≤1 ms 门槛，仍有偶发主机 p99 尖峰；
+原始入口 16 worker state/事件达到目标，但 Python `httpx` 路径受其 `/health` 客户端下限限制；
+期权接受 p50 与 20 样本 p99 达标（80 样本 p99 5.19 ms），等待型下单与批量撤单 p50 仍高于目标；
+引擎 5k 服务端 p99（4.43 ms）和四投票者每次追加异步 WAL/持久化 p99 也仍高于门槛。现货/永续
+`place_bound_all` 异步行包含每笔新建 `httpx.Client` 及 5 ms 轮询，不是服务端等待指标。当前 HEAD 的
 release 订单簿/引擎重新基线见下表；更早的 per-hop/持久化/存储章节均为历史记录。
 
 **小体积。** 完整 12 进程的现货 + 永续 Rust 路径——两个引擎、两个账本、BFF、行情服务和 worker——

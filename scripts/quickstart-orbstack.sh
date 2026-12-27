@@ -237,7 +237,15 @@ cleanup_frontdoor() {
 
 write_frontdoor_server() {
   local listen_port="$1" host="$2" upstream="$3"
+  local upstream_name="upstream_${listen_port}"
   cat <<EOF
+upstream $upstream_name {
+    server $upstream;
+    keepalive 64;
+    keepalive_timeout 60s;
+    keepalive_requests 10000;
+}
+
 server {
     listen $listen_port;
     server_name _;
@@ -256,7 +264,7 @@ server {
     proxy_buffering off;
 
     location / {
-        proxy_pass http://$upstream;
+        proxy_pass http://$upstream_name;
     }
 }
 
@@ -288,7 +296,7 @@ start_frontdoor() {
 # and order BFF accept same-origin browser mutations through the front door.
 map $http_upgrade $connection_upgrade {
     default upgrade;
-    ''      close;
+    ''      "";
 }
 
 EOF

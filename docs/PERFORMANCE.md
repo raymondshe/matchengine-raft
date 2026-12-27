@@ -4,14 +4,15 @@
 > `--manifest-path match_engine/Cargo.toml` from the repository root. Standalone-project benchmarks
 > use their own manifests.
 
-**Current live order-API results:** re-baselined **2026-12-27** on the reference Apple M4
-(`arm64`) OrbStack lab; see
+**Current live order-API results:** re-baselined **2026-12-27** (`14:26Z` canonical run) on the
+reference Apple M4 (`arm64`) OrbStack lab after the #67f–#67i finish deployment; see
 [Canonical HFT gates and live order-API baseline](#canonical-hft-gates-and-live-order-api-baseline-2026-12-27)
 below. That section is the single source of truth for current API figures, deployment tags,
 source commit, gates and harness configuration. The older 2026-12-26 HFT pass and the
 2026-12-27 #67f–#67i partial follow-up sections below it are marked **historical** and are kept
-only for comparison. These are millisecond-class baseline measurements, not yet HFT-ready; the
-gap audit and tuning tasks are tracked in [`TODO.md`](./TODO.md) as #67f–#67m.
+only for comparison; the earlier `07:04Z` #67j canonical snapshot is recorded in
+[`HISTORY.md`](./HISTORY.md). These are millisecond-class baseline measurements, not yet
+HFT-ready; the gap audit and tuning tasks are tracked in [`TODO.md`](./TODO.md) as #67f–#67m.
 
 The remaining sections after the historical live-API block are dated engineering benchmarks for
 the engine, ledger, storage, market-data and client paths. Each section states its own date,
@@ -22,32 +23,41 @@ them for sizing.
 
 ## Canonical HFT gates and live order-API baseline (2026-12-27)
 
-This is the reproducible current table set for the live order API. It replaces the earlier
-"best observed" rows in the root READMEs, the order-system README and the public site.
+This is the reproducible current table set for the live order API. It replaces the earlier 07:04Z
+#67j baseline and the older "best observed" rows in the root READMEs, the order-system README and
+the public site.
 
 ### Measurement provenance and harness
 
 | Field | Value |
 |---|---|
-| Run timestamp (UTC) | `2026-12-27T07:04:53Z` (`bench_mm_latency.py`); `2026-12-27T07:05:05Z` (`bench_private_ws_latency.py`) |
-| Source | `f1e2ade12cfc72b15fcc8e91242d9f018931f19a` plus the uncommitted 2026-12-27 `#67f–#67j` working tree |
-| Live deployment | Order BFF `matchengine-order-system:0.0.41-67i1`; engine shards `matchengine-raft:0.0.41-67i1` (spot/perp/delivery/options-261225/options-270212); spot ledger `matchengine-ledger:0.0.41-wait1` (router `0.0.41-spotfast2`); perp ledger `matchengine-perp-ledger:0.0.41-wait1` (router `0.0.41-fast1`); delivery ledger `matchengine-delivery-ledger:0.0.41-wait1`; options ledger `matchengine-options-ledger:0.0.41-wait2` (pricer `0.0.41-fast2`) |
-| Host / venue | Apple M4 (`arm64`), local OrbStack Kubernetes lab `match-quickstart`, `http://127.0.0.1:8080` / `ws://127.0.0.1:8080` |
-| Load conditions | `trade_sim` paused; probe user `2`; background makers active; all scripts run in separate client processes from the services; no leftover open orders after either run |
-| Read/write harness | `liquidity-rs/scripts/bench_mm_latency.py`: persistent `httpx.Client` (64 keep-alive connections), 80 sequential samples per read endpoint, 20 single cycles per product, 12 × 10-order batches; options single `wait_ms=500`, options batch cancel uses `POST /options/v1/orders/cancel/batch` with `wait_ms=2000`, events pages `limit=100` |
+| Run timestamp (UTC) | `2026-12-27T14:26:49Z` (`bench_mm_latency.py`); `2026-12-27T14:33:31Z` (`bench_private_ws_latency.py`); raw ingress, dedicated options and wait runs in the same `14:25–14:35Z` window |
+| Source | `f1e2ade12cfc72b15fcc8e91242d9f018931f19a` plus the uncommitted 2026-12-27 `#67f–#67i` finish working tree |
+| Live deployment | Order BFF `matchengine-order-system:0.0.41-67finish3`; engine shards `matchengine-raft:0.0.41-67finish1` on `quick-spot`, `quick-perp`, `quick-delivery` and `quick-options-270212` (all twelve pods carry `RAFT_WAL_FSYNC_MS=0`, `MATCHENGINE_ASYNC_WAL=1`, `RAFT_CORE_WORKERS=2`; retired `quick-options-261225` deleted, its clone template persisted in `OptionLedgerService.status.templateShard`); spot/perp/delivery ledgers `matchengine-ledger`/`matchengine-perp-ledger`/`matchengine-delivery-ledger:0.0.41-wait1` (spot router `0.0.41-spotfast2`, perp router `0.0.41-fast1`); options ledger `matchengine-options-ledger:0.0.41-wait2` (pricer `0.0.41-fast2`); control plane `matchengine-k8s-control-plane:0.0.41-67finish2` |
+| Host / venue | Apple M4 (`arm64`), local OrbStack Kubernetes lab `match-quickstart`, `http://127.0.0.1:18081` / `ws://127.0.0.1:18081`; shared host load average ~4.2–5.5 (OrbStack helper + desktop processes) |
+| Load conditions | `liquidity-rs` makers and `trade_sim` stopped; probe user `3` (funded via the wallet bridge: 100,000 USDT perp, 10 BTC delivery, ~3.0M USD options; spot seeded); HPA `quick-orders` at **1 replica** for the canonical, raw-ingress, wait and options runs, then at **2 replicas** after a CPU scale-up during the private-WS/80-sample accept runs; no leftover open orders after any run |
+| Read/write harness | `liquidity-rs/scripts/bench_mm_latency.py`: persistent `httpx.Client` (64 keep-alive connections), 80 sequential samples per read endpoint, 20 single cycles per product, 12 × 10-order batches; options single `wait_ms=500`, options batch cancel `POST /options/v1/orders/cancel/batch` with `wait_ms=2000`, events pages `limit=100` |
 | Private-WS harness | `liquidity-rs/scripts/bench_private_ws_latency.py`: persistent HTTP client + one persistent private WebSocket per product, 30 cycles/product, 5 account-update samples, 1 ms REST bound polling |
-| Raw output | `/tmp/67j-mm.json` and `/tmp/67j-ws.json` (kept outside the repository; not checked-in report fixtures) |
+| Raw ingress harness | `/tmp/bench_ingress_raw.py`: `http.client` persistent keep-alive connections, 80 sequential samples per endpoint, 16 workers × 256 (state/health/backends/options) or 128 (events) requests through the front door `127.0.0.1:18081`; `/tmp/bench_wait_67f.py` (20 single cycles × 4 products, 12 × 10-order batches) and `/tmp/bench_options_67g.py` (20 warm + 10 cold accepts, 20 waited cycles, 12 batch cancels + 8 old sequential cancels) |
+| Raw output | `/tmp/67finish-*.json` (kept outside the repository; not checked-in report fixtures) |
 
-Reproduce from the `liquidity-rs` workspace while `trade_sim` is paused and cleaned up:
+Reproduce from the `liquidity-rs` workspace with bots stopped and cleaned up:
 
 ```shell
-kill -STOP $(pgrep -f 'target/debug/trade_sim')
-python3 scripts/bench_mm_latency.py --base-url http://127.0.0.1:8080 \
-  --read-samples 80 --write-samples 20 --batch-samples 12 --batch-size 10 --out /tmp/67j-mm.json
-python3 scripts/bench_private_ws_latency.py --base-url http://127.0.0.1:8080 \
-  --ws-url ws://127.0.0.1:8080 --iterations 30 --account-samples 5 \
-  --products spot,perp,delivery,options --out /tmp/67j-ws.json
-kill -CONT $(pgrep -f 'target/debug/trade_sim')
+# Stop the supervisor and children so no maker/trade_sim load remains.
+pkill -f scripts/supervise-bots.sh
+python3 scripts/bench_mm_latency.py --base-url http://127.0.0.1:18081 --user 3 \
+  --read-samples 80 --write-samples 20 --batch-samples 12 --batch-size 10 --out /tmp/67finish-mm.json
+python3 scripts/bench_private_ws_latency.py --base-url http://127.0.0.1:18081 \
+  --ws-url ws://127.0.0.1:18081 --iterations 30 --account-samples 5 \
+  --products spot,perp,delivery,options --out /tmp/67finish-ws.json
+python3 /tmp/bench_ingress_raw.py --host 127.0.0.1 --port 18081 \
+  --samples 80 --workers 16 --total 256 --events-total 128 --out /tmp/67finish-ingress.json
+python3 /tmp/bench_wait_67f.py --base-url http://127.0.0.1:18081 --user 3 \
+  --samples 20 --batch-samples 12 --batch-size 10 --out /tmp/67finish-wait.json
+python3 /tmp/bench_options_67g.py --base-url http://127.0.0.1:18081 --user 3 \
+  --samples 20 --cold-samples 10 --batch-samples 12 --old-batch-samples 8 \
+  --batch-size 10 --out /tmp/67finish-options.json
 ```
 
 ### Published HFT readiness gates (current status)
@@ -58,14 +68,14 @@ change the status.
 
 | Gate | Target | Current evidence | Status |
 |---|---|---|---:|
-| Sequential reads (#67h) | p50 ≤1 ms, p99 ≤5 ms | Spot state 0.85/1.55 ms, book 0.97/1.92 ms, perp state 1.19/12.15 ms, events 1.12/3.78 ms, options mark 0.69/1.08 ms, backends 1.05/7.41 ms, options overview 2.16/20.79 ms, options orders 1.51/14.70 ms (p50/p99) | **Partial**: most core reads meet; options/backends ledger probes and host tails remain |
-| 16-worker state polling (#67h) | p50 ≤2 ms, p90 ≤5 ms | Spot 5.76 / 11.91 ms (1,706 rps), perp 7.62 / 53.39 ms (996 rps) | **Not met** (shared ingress/httpx/host tail) |
-| 16-worker event polling (#67h) | p50 ≤5 ms, p90 ≤20 ms | Spot 5.47 / 31.74 ms (1,498 rps, 100-event pages) | **Not met** (p50 borderline; p90 tail) |
-| Waited single order path (#67f) | p50 ≤2 ms, p99 ≤5 ms | Place bound/poll: spot 10.52/16.73 ms, perp 9.75/15.20 ms; delivery place 5.49/6.97 ms; options place (`wait_ms=500`) 5.17/6.75 ms; amend/cancel: spot 6.50/6.08, perp 5.41/5.29, delivery 5.96/5.69, options 1.49/1.43 ms p50 | **Not met** except options amend/cancel; engine/ledger write floor dominates |
-| Options order path / batch cancel (#67g) | Accept ≤2/≤5 ms; batch cancel ≤5/≤10 ms | Canonical options place (`wait_ms=500`) 5.17/6.75 ms; amend/cancel 1.49/1.43 ms p50; native `cancel/batch` option batch cancel HTTP 9.30/11.68 ms p50/p99 across five contracts (12 batches); steady `wait_ms=0` accept on earlier `opt67g4` run 1.419/3.775 ms | **Partial**: steady accept met on earlier tag; waited/batch cancel not met |
-| 10-order batches (#67f/#67i) | Server-wait p50 ≤2 ms / p99 ≤5 ms; 128-order batch p99 ≤2 ms | Delivery server-wait bound 7.30/8.65 ms, options batch place (`wait_ms=500`) 9.75/12.97 ms; spot/perp immediate HTTP 1.88 ms, async all-bound client poll 19.48/18.02 ms (fresh-client/5 ms poll harness, not server wait); sequential 128-order batch historical clean-host p50/p99 563/622 µs | **Not met** for 10-order server wait; 128-order batch clean-host target met historically |
-| Engine 5k offered/s + admission (#67i) | Service p99 ≤1 ms; sustained peak-admitted p99 ≤5 ms | Host-loaded 5k HTTP e2e service p99 8.47 ms (p50 1.20, p90 2.73); `raft_client_write` p50 720.9 µs / p99 7.34 ms; four-node preconnect clean-host historical p99 5.76/8.74 ms at 512/1,024 in flight | **Not met**; OpenRaft wait + host scheduling remain |
-| Durable write path (#67k) | Durable p99 ≤2 ms | Historical single-node every-append p50/p99 3.9/5.0 ms (fsync ~97% of sequential); four-voter every-append unmeasured | **Not met**; Linux/NVMe node measurement open |
+| Sequential reads (#67h) | p50 ≤1 ms, p99 ≤5 ms | Canonical httpx p50: state spot 0.50, spot `fresh=1` 0.91, perp 0.51, delivery 0.50, options 0.49, book 0.71, events 0.55/0.55, assets 0.57–0.93, backends 0.54, chain 0.51, overview 1.06, mark 0.47 ms; p99 ≤3.5 ms except backends 10.17 (one host stall). Raw ingress sequential p50 0.23–0.82 ms (fresh spot 1.15), p99 ≤4.67 ms except fresh spot 17.60 (one host stall) | **Partial**: p50 met except options overview 1.06 and `fresh=1` 0.91–1.15; rare host p99 outliers remain |
+| 16-worker state polling (#67h) | p50 ≤2 ms, p90 ≤5 ms | Raw `http.client` ingress: spot 11,114 rps at **1.17 / 2.10 ms** p50/p90 (p99 3.42), perp 10,424 rps at **1.31 / 2.21 ms** (p99 3.17), against a raw `/health` floor 1.04 / 1.84 ms. Canonical Python `httpx` 16-worker path: spot 3,126 rps at 4.43 / 7.37 ms, perp 2,432 rps at 5.46 / 9.23 ms; the same `httpx` harness measures `/health` at 4.69 / 8.05 ms (client-bound) | **Partial**: raw ingress path meets; canonical `httpx` path is at its Python client floor |
+| 16-worker event polling (#67h) | p50 ≤5 ms, p90 ≤20 ms | Canonical `httpx`: events spot 2,797 rps at **4.80 / 8.21 ms** (p99 9.89, 100-event pages); raw `http.client` ingress: spot 7,841 rps at **1.70 / 2.84 ms**, perp 7,131 rps at 1.77 / 3.05 ms, options 7,157 rps at 1.92 / 2.84 ms | **Met** |
+| Waited single order path (#67f) | p50 ≤2 ms, p99 ≤5 ms | Canonical p50/p90/p99 (ms): spot place bound 9.45/16.60/16.82 (includes 5 ms REST polling), perp 9.02/11.39/14.80, delivery 4.63/5.53/6.07, options 5.04/5.54/6.55; amend spot/perp/delivery/options 5.49/4.99/4.93/1.52 p50, cancel 5.59/4.93/4.51/1.35 p50; dedicated wait script place 4.46–5.31, amend 4.43–5.96, cancel 4.51–5.81 p50 across products; `bff_outbox_wait` 4.19 / 7.34 / 10.49 ms | **Partial**: improved from 5.2–6.6 ms p50; waited place/amend/cancel p50 ≤2 and most p99 ≤5 still missed (options amend/cancel meet) |
+| Options order path / batch cancel (#67g) | Accept ≤2/≤5 ms; batch cancel ≤5/≤10 ms | `wait_ms=0` accept: 20-sample p50 1.182 / p99 1.341 ms; 80-sample p50 1.446 / p90 2.181 / p99 **5.193** ms; cold >350 ms p50 4.355/p99 14.916. Waited place/amend/cancel p50 4.94/5.20/5.02 ms (p99 5.91/6.24/6.10); batch place wait 7.19/16.00 p50/p99. Native batch cancel (5 contracts, 10 orders): **6.95 ms p50 / 9.14 ms p99** dedicated run (canonical run 8.69/13.78 with host outlier), vs old sequential 30.39/44.96 ms | **Partial**: accept p50 met and 20-sample p99 met (80-sample p99 5.19 just above 5); waited place/amend/cancel and batch-cancel p50 remain above targets |
+| 10-order batches (#67f/#67i) | Server-wait p50 ≤2 ms / p99 ≤5 ms; 128-order batch p99 ≤2 ms | Delivery server-wait bound 6.45/9.03 ms, options 8.98/11.16 ms p50/p99; spot/perp HTTP accept 1.79/1.66 ms, async all-bound client poll 21.17/18.70 ms (fresh-client/5 ms poll harness, not server wait); sequential 128-order batch historical clean-host p50/p99 563/622 µs | **Not met** for 10-order server wait; 128-order batch clean-host target met historically |
+| Engine 5k offered/s + admission (#67i) | Service p99 ≤1 ms; sustained peak-admitted p99 ≤5 ms | Local `e2e` with `RAFT_CORE_WORKERS=2` (64 clients, 8 s, 5,000 offered/s, 200-write burst, market data): service p50 1.223 / p90 2.749 / p99 **4.431** / p99.9 6.358 ms, `raft_client_write` p50 590 µs / p99 2.36 ms; four-node no-fsync `RAFT_CORE_WORKERS=2` preconnected 256/512/1024 in flight p99 **3.80 / 13.87 / 6.97 ms** | **Not met**: 5k service p99 improved 8.47 → 4.43 ms; sustained peak-admitted p99 ≤5 missed at 512/1024 in flight |
+| Durable write path (#67k) | Durable p99 ≤2 ms | Live three-voter every-append async WAL leaders: `wal_fsync` p50 1.31–1.44 / p90 2.36–3.15 / p99 3.67–6.82 ms, `raft_client_write` p50 2.88 / p99 5.77–11.53 ms; local four-node every-append async WAL sequential p50 12.08 / p99 18.28 ms (79 writes/s, host-loaded); single-node every-append historical p50/p99 3.9/5.0 ms | **Not met**; Linux/NVMe node measurement remains open |
 | Options 1M-position apply (#67l) | Apply p99 ≤100 µs and no >1 ms stall | `PlaceOptionIntent` apply p99 3.9 µs uncontended / 35.7 µs under 4-reader contention; overlapping snapshot COW copy 88–152 ms (only an apply racing snapshot encode) | **Partial**: hot-path apply meets; snapshot-overlap stall exceeds 1 ms |
 | Market-data end-to-end latency (#67m) | p50 ≤500 µs, p99 ≤2 ms | Throughput/bytes/RSS evidence only; no publish→Aeron/NATS→WS timestamp histograms yet | **Not met / unmeasured** |
 
@@ -73,113 +83,218 @@ change the status.
 
 | Endpoint | p50 | p90 | p99 | Mean bytes |
 |---|---:|---:|---:|---:|
-| `/api/v1/state` spot (`depth=20`, `include_backends=false`) | 0.85 | 1.14 | 1.55 | 13,693 |
-| `/api/v1/state` spot `fresh=1` | 1.44 | 2.24 | 2.94 | 13,693 |
-| `/api/v1/state` perp | 1.19 | 2.63 | 12.15 | 13,884 |
-| `/api/v1/state` perp `fresh=1` | 1.77 | 2.62 | 3.50 | 13,888 |
-| `/api/v1/state` delivery | 0.87 | 1.29 | 5.01 | 11,767 |
-| `/api/v1/state` options | 0.90 | 1.26 | 4.65 | 6,240 |
-| `/api/v1/assets` spot | 1.04 | 2.88 | 8.68 | 457 |
-| `/api/v1/assets` perp | 1.08 | 1.54 | 2.65 | 574 |
-| `/api/v1/assets` delivery | 0.94 | 1.08 | 1.68 | 557 |
-| `/api/v1/assets` options | 0.75 | 0.86 | 1.35 | 199 |
-| `/api/v1/book` spot (`limit=50`) | 0.97 | 1.22 | 1.92 | 12,295 |
-| `/api/v1/events` spot (`limit=100`, `wait_ms=0`) | 1.12 | 2.23 | 3.78 | 31,481 |
-| `/api/v1/events` perp (`limit=100`, `wait_ms=0`) | 0.84 | 1.21 | 1.59 | 32,529 |
-| `/api/v1/backends` | 1.05 | 3.19 | 7.41 | 63,866 |
-| `/demo/api/perp/positions` | 0.62 | 0.71 | 0.84 | 323 |
-| `/demo/api/state` option (`depth=5`) | 1.09 | 1.88 | 2.78 | 68,145 |
-| `/options/v1/chain` (`limit=500`) | 1.42 | 1.86 | 7.37 | 13,881 |
-| `/options/v1/overview` | 2.16 | 4.20 | 20.79 | 234,445 |
-| `/options/v1/orders` (`open=true`, `limit=512`) | 1.51 | 1.77 | 14.70 | 196,347 |
-| `/options/v1/mark` | 0.69 | 0.81 | 1.08 | 1,123 |
+| `/api/v1/state` spot (`depth=20`, `include_backends=false`) | 0.50 | 0.58 | 2.47 | 2,706 |
+| `/api/v1/state` spot `fresh=1` | 0.91 | 1.02 | 1.22 | 2,706 |
+| `/api/v1/state` perp | 0.51 | 0.60 | 1.01 | 4,408 |
+| `/api/v1/state` perp `fresh=1` | 0.88 | 1.42 | 3.13 | 4,408 |
+| `/api/v1/state` delivery | 0.50 | 0.55 | 1.06 | 3,826 |
+| `/api/v1/state` options | 0.49 | 0.55 | 1.07 | 3,121 |
+| `/api/v1/assets` spot | 0.93 | 1.17 | 1.58 | 391 |
+| `/api/v1/assets` perp | 0.83 | 1.20 | 2.55 | 504 |
+| `/api/v1/assets` delivery | 0.82 | 1.20 | 1.82 | 482 |
+| `/api/v1/assets` options | 0.57 | 0.65 | 0.84 | 193 |
+| `/api/v1/book` spot (`limit=50`) | 0.71 | 0.81 | 0.93 | 1,390 |
+| `/api/v1/events` spot (`limit=100`, `wait_ms=0`) | 0.55 | 0.70 | 1.04 | 32,459 |
+| `/api/v1/events` perp (`limit=100`, `wait_ms=0`) | 0.55 | 0.66 | 1.03 | 32,495 |
+| `/api/v1/backends` | 0.54 | 0.87 | 10.17 | 35,382 |
+| `/demo/api/perp/positions` | 0.46 | 0.53 | 1.15 | 340 |
+| `/demo/api/state` option (`depth=5`) | 0.56 | 0.72 | 3.50 | 39,500 |
+| `/options/v1/chain` (`limit=500`) | 0.51 | 0.56 | 0.68 | 13,880 |
+| `/options/v1/overview` | 1.06 | 1.35 | 1.85 | 229,784 |
+| `/options/v1/orders` (`open=true`, `limit=512`) | 0.50 | 0.72 | 1.33 | 2 (empty; user 3 had no open orders after bots stopped) |
+| `/options/v1/mark` | 0.47 | 0.53 | 0.61 | 1,120 |
+
+### Raw `http.client` ingress reads (80 sequential samples; ms)
+
+The front door now keeps upstream HTTP/1.1 keep-alive connections to ingress-nginx. These raw
+client numbers are the server/ingress path without `httpx` client overhead:
+
+| Endpoint | p50 | p90 | p99 | Mean bytes |
+|---|---:|---:|---:|---:|
+| `/health` | 0.26 | 0.41 | 0.91 | 15 |
+| `/api/v1/state` spot | 0.29 | 0.43 | 0.79 | 2,706 |
+| `/api/v1/state` spot `fresh=1` | 1.15 | 3.26 | 17.60 | 2,706 |
+| `/api/v1/state` perp | 0.30 | 0.39 | 1.68 | 4,393 |
+| `/api/v1/state` delivery | 0.26 | 0.32 | 0.92 | 3,826 |
+| `/api/v1/state` options | 0.27 | 0.37 | 1.32 | 3,153 |
+| `/api/v1/state` spot full (`include_backends=true`) | 0.33 | 0.66 | 3.26 | 38,100 |
+| `/api/v1/events` spot / perp / options (`limit=100`, `wait_ms=0`) | 0.30 / 0.29 / 0.36 | 0.37 / 0.36 / 0.97 | 0.82 / 0.95 / 3.32 | 32,465 / 32,482 / 30,096 |
+| `/api/v1/backends` | 0.44 | 0.74 | 4.67 | 35,382 |
+| `/api/v1/assets` spot / options | 0.82 / 0.48 | 1.36 / 0.89 | 1.95 / 2.02 | 391 / 193 |
+| `/options/v1/chain` (`limit=500`) | 0.38 | 0.78 | 1.87 | 13,841 |
+| `/options/v1/overview` | 0.67 | 0.95 | 2.77 | 233,512 |
+| `/options/v1/orders` (`open=true`) | 0.23 | 0.27 | 0.60 | 2 (empty) |
+| `/options/v1/mark` | 0.23 | 0.26 | 0.28 | 1,123 |
 
 ### Canonical concurrent reads (16 persistent keep-alive clients)
 
 | Workload | Requests | Throughput | p50 | p90 | p99 |
 |---|---:|---:|---:|---:|---:|
-| Spot state (`target=gbpusd`) | 256 | 1,706 rps | 5.76 ms | 11.91 ms | 55.45 ms |
-| Perp state (`target=btcusdt-perp`) | 256 | 996 rps | 7.62 ms | 53.39 ms | 63.23 ms |
-| Spot events (`limit=100`, `wait_ms=0`) | 128 | 1,498 rps | 5.47 ms | 31.74 ms | 39.66 ms |
+| Spot state (`target=gbpusd`), `httpx` client | 256 | 3,126 rps | 4.43 ms | 7.37 ms | 11.18 ms |
+| Perp state (`target=btcusdt-perp`), `httpx` client | 256 | 2,432 rps | 5.46 ms | 9.23 ms | 13.84 ms |
+| Spot events (`limit=100`, `wait_ms=0`), `httpx` client | 128 | 2,797 rps | 4.80 ms | 8.21 ms | 9.89 ms |
+| Spot state, raw `http.client` ingress | 256 | 11,114 rps | 1.17 ms | 2.10 ms | 3.42 ms |
+| Perp state, raw `http.client` ingress | 256 | 10,424 rps | 1.31 ms | 2.21 ms | 3.17 ms |
+| Spot events, raw `http.client` ingress | 128 | 7,841 rps | 1.70 ms | 2.84 ms | 4.30 ms |
+| Perp events, raw `http.client` ingress | 128 | 7,131 rps | 1.77 ms | 3.05 ms | 3.99 ms |
+| Options events, raw `http.client` ingress | 128 | 7,157 rps | 1.92 ms | 2.84 ms | 3.99 ms |
+| `/health` floor, raw `http.client` ingress | 256 | 12,349 rps | 1.04 ms | 1.84 ms | 3.13 ms |
+| `/health` floor, `httpx` client | 256 | 2,923 rps | 4.69 ms | 8.05 ms | 12.68 ms |
+
+The `httpx` 16-worker rows are bounded by the Python client harness itself: its concurrent
+`/health` floor is 4.69 / 8.05 ms p50/p90 at 2.9k rps, while the raw `http.client` path reaches
+1.04 / 1.84 ms at 12.3k rps and the state/events endpoints sit just above that raw health floor.
 
 ### Canonical single-order cycles (20 iterations/product; ms p50 / p90 / p99)
 
 | Product | Operation | p50 | p90 | p99 |
 |---|---|---:|---:|---:|
-| spot | place HTTP (`202`) | 1.26 | 1.68 | 3.28 |
-| spot | place bound (HTTP + 5 ms `wait_intent` polling) | 10.52 | 11.20 | 16.73 |
-| spot | amend (`wait_ms=1000`) | 6.50 | 7.54 | 12.85 |
-| spot | cancel (`wait_ms=1000`) | 6.08 | 8.07 | 16.07 |
-| perp | place HTTP (`202`) | 1.35 | 1.79 | 2.74 |
-| perp | place bound (HTTP + REST polling) | 9.75 | 11.85 | 15.20 |
-| perp | amend (`wait_ms=1000`) | 5.41 | 6.65 | 12.79 |
-| perp | cancel (`wait_ms=1000`) | 5.29 | 5.94 | 13.91 |
-| delivery | place (`wait_ms=1000`) | 5.49 | 6.44 | 6.97 |
-| delivery | amend (`wait_ms=1000`) | 5.96 | 7.36 | 11.29 |
-| delivery | cancel (`wait_ms=1000`) | 5.69 | 7.24 | 9.62 |
-| options | place (`wait_ms=500`) | 5.17 | 6.07 | 6.75 |
-| options | place bound (`wait_ms=500`) | 5.19 | 6.09 | 6.77 |
-| options | amend | 1.49 | 1.63 | 1.93 |
-| options | cancel HTTP | 1.43 | 1.68 | 1.92 |
-| options | cancel settle (HTTP + terminal wait) | 11.04 | 11.83 | 13.61 |
+| spot | place HTTP (`202`) | 1.21 | 1.76 | 2.53 |
+| spot | place bound (HTTP + 5 ms `wait_intent` polling) | 9.45 | 16.60 | 16.82 |
+| spot | amend (`wait_ms=1000`) | 5.49 | 8.81 | 12.61 |
+| spot | cancel (`wait_ms=1000`) | 5.59 | 7.00 | 9.72 |
+| perp | place HTTP (`202`) | 0.98 | 1.28 | 1.88 |
+| perp | place bound (HTTP + REST polling) | 9.02 | 11.39 | 14.80 |
+| perp | amend (`wait_ms=1000`) | 4.99 | 5.59 | 15.47 |
+| perp | cancel (`wait_ms=1000`) | 4.93 | 5.58 | 5.83 |
+| delivery | place (`wait_ms=1000`) | 4.63 | 5.53 | 6.07 |
+| delivery | amend (`wait_ms=1000`) | 4.93 | 5.91 | 9.48 |
+| delivery | cancel (`wait_ms=1000`) | 4.51 | 5.14 | 5.42 |
+| options | place (`wait_ms=500`) | 5.04 | 5.54 | 6.55 |
+| options | place bound (`wait_ms=500`) | 5.06 | 5.55 | 6.57 |
+| options | amend | 1.52 | 2.06 | 2.18 |
+| options | cancel HTTP | 1.35 | 1.53 | 1.71 |
+| options | cancel settle (HTTP + terminal wait) | 9.57 | 10.35 | 12.46 |
 
 `place_bound` for spot/perp includes the harness's 5 ms REST poll; delivery/options place
 requests include their ticket `wait_ms` and fall back to a 5 ms bound check if not returned bound.
+The dedicated wait harness (ticket `wait_ms=1000`, 20 cycles) measured place/amend/cancel p50/p99:
+spot 5.29/12.49, 5.61/9.30, 5.54/8.52; perp 4.94/6.99, 5.82/7.50, 5.65/12.90; delivery
+4.46/6.33, 4.43/7.15, 4.51/11.25; options 5.31/8.09, 5.96/8.86, 5.81/8.07 ms.
 
 ### Canonical batch cycles (12 iterations × 10 orders; ms p50 / p90 / p99)
 
 | Product | Operation | p50 | p90 | p99 |
 |---|---|---:|---:|---:|
-| spot | batch place HTTP (`202`) | 1.88 | 2.20 | 2.32 |
-| spot | async all-10 bound (client poll; fresh `httpx` per order + 5 ms poll) | 19.48 | 22.50 | 28.42 |
-| spot | batch cancel HTTP (`wait_ms=1000`) | 2.19 | 2.35 | 2.42 |
-| perp | batch place HTTP (`202`) | 1.88 | 2.73 | 2.89 |
-| perp | async all-10 bound (client poll; harness-inflated) | 18.02 | 22.34 | 22.56 |
-| perp | batch cancel HTTP (`wait_ms=1000`) | 1.89 | 2.33 | 2.35 |
-| delivery | batch place server-wait bound (`wait_ms=1000`) | 7.30 | 8.21 | 8.65 |
-| delivery | batch cancel HTTP (`wait_ms=1000`) | 1.92 | 2.41 | 2.82 |
-| options | batch place (`wait_ms=500`, 5 contracts) | 9.75 | 12.72 | 12.97 |
-| options | batch cancel (`POST /options/v1/orders/cancel/batch`, `wait_ms=2000`) | 9.30 | 11.61 | 11.68 |
+| spot | batch place HTTP (`202`) | 1.79 | 2.44 | 2.71 |
+| spot | async all-10 bound (client poll; fresh `httpx` per order + 5 ms poll) | 21.17 | 26.36 | 28.56 |
+| spot | batch cancel HTTP (`wait_ms=1000`) | 2.04 | 3.10 | 3.45 |
+| perp | batch place HTTP (`202`) | 1.66 | 1.94 | 2.47 |
+| perp | async all-10 bound (client poll; harness-inflated) | 18.70 | 19.33 | 19.68 |
+| perp | batch cancel HTTP (`wait_ms=1000`) | 1.82 | 1.99 | 2.06 |
+| delivery | batch place server-wait bound (`wait_ms=1000`) | 6.45 | 8.11 | 9.03 |
+| delivery | batch cancel HTTP (`wait_ms=1000`) | 1.67 | 2.04 | 2.13 |
+| options | batch place (`wait_ms=500`, 5 contracts) | 8.98 | 11.02 | 11.16 |
+| options | batch cancel (`POST /options/v1/orders/cancel/batch`, `wait_ms=2000`) | 8.69 | 12.69 | 13.78 |
 
 The spot/perp async all-bound rows are **not** server-wait measurements: `poll_many_intents`
-creates a fresh `httpx.Client` per intent and polls every 5 ms, which costs ~18–19 ms on this
+creates a fresh `httpx.Client` per intent and polls every 5 ms, which costs ~18–21 ms on this
 host even for already-bound orders. For server-wait batch bounds use the delivery/options rows
-above or pass explicit per-ticket `wait_ms` to the BFF.
+above or pass explicit per-ticket `wait_ms` to the BFF. The dedicated wait harness batches
+(12 × 10 orders) measured p50/p99: spot 8.12/10.22, perp 7.21/9.81, delivery 6.92/16.32,
+options 6.50/14.08 ms.
 
-### Canonical BFF server-side hops (bucket-bound quantiles; 50 observed mutations)
+### Dedicated options path and batch-cancel run
+
+Measured with `/tmp/bench_options_67g.py` (user 3, bots stopped) on the same deployment:
+
+| Measurement | p50 ms | p95 ms | p99 ms |
+|---|---:|---:|---:|
+| `wait_ms=0` accept, 20 warm samples | **1.182** | 1.276 | **1.341** |
+| `wait_ms=0` accept, 80 warm samples | **1.446** | 2.737 | 5.193 |
+| `wait_ms=0` accept after >350 ms idle (10 samples) | 4.355 | 14.916 | 14.916 |
+| Waited place (`wait_ms=1000`) | 4.938 | 5.733 | 5.907 |
+| Waited amend | 5.204 | 6.039 | 6.242 |
+| Waited cancel | 5.018 | 5.532 | 6.103 |
+| 10-order batch place wait (`wait_ms=1000`) | 7.185 | 16.003 | 16.003 |
+| Native batch cancel (5 contracts, 10 orders, `wait_ms=2000`) | **6.952** | 9.142 | **9.142** |
+| Old sequential DELETE + terminal polling (8 samples) | 30.387 | 44.962 | 44.962 |
+
+The 80-sample accept sweep was run after HPA scaled `quick-orders` to 2 replicas; the 20-sample
+measurement and waited/batch run ran at 1 replica. A prior cold-accept sample is dominated by the
+contract read and host wake; batch cancel is ~4.4× faster at p50 and ~4.9× faster at p99 than the
+old sequential route while keeping per-item terminal status checks and idempotency.
+
+### Canonical BFF server-side hops (bucket-bound quantiles)
 
 | Hop | Count | p50 | p90 | p99 |
 |---|---:|---:|---:|---:|
-| `bff_ledger` (reserve/bind/amend/cancel/reject command RPC) | 34 | 0.36 ms | 0.79 ms | 1.57 ms |
-| `bff_outbox_wait` (ledger applied wait + dispatcher claim/engine write/bind) | 24 | 4.72 ms | 6.29 ms | 6.82 ms |
-| `bff_total` (mixed immediate accepts + waited mutations) | 50 | 0.92 ms | 5.77 ms | 7.34 ms |
+| `bff_ledger` (reserve/bind/amend/cancel/reject command RPC) | 60 | 0.30 ms | 0.49 ms | 1.44 ms |
+| `bff_outbox_wait` (ledger applied wait + dispatcher claim/engine write/bind) | 40 | 4.19 ms | 7.34 ms | 10.49 ms |
+| `bff_total` (mixed immediate accepts + waited mutations) | 96 | 0.85 ms | 5.77 ms | 8.39 ms |
+
+### Canonical engine-leader write hops (canonical mm writes; bucket-bound quantiles, 84 writes/product)
+
+`kubectl exec` `/latency/status` diffs on the leaders of the four benchmark targets:
+
+| Product leader | `raft_client_write` p50 / p90 / p99 | `wal_fsync` p50 / p90 / p99 | `wal_append` p50 / p99 | `sm_apply` p50 / p99 |
+|---|---|---|---|---|
+| spot (`quick-spot-0`) | 2.88 / 6.29 / 8.39 ms | 1.18 / 2.88 / 6.29 ms | 0.012 / 0.033 ms | 0.098 / 1.311 ms |
+| perp (`quick-perp-1`) | 2.88 / 4.72 / 11.53 ms | 1.31 / 2.36 / 6.82 ms | 0.011 / 0.031 ms | 0.037 / 0.426 ms |
+| delivery (`quick-delivery-1`) | 2.88 / 4.19 / 6.82 ms | 1.44 / 2.88 / 5.24 ms | 0.011 / 0.027 ms | 0.025 / 0.492 ms |
+| options (`quick-options-270212-1`) | 2.88 / 4.72 / 6.29 ms | 1.31 / 2.62 / 3.67 ms | 0.009 / 0.057 ms | 0.012 / 0.426 ms |
+
+The async WAL keeps page-cache append and `save_committed` inline and runs fsync on a dedicated
+worker; with `broadcast_submitted_on_append` the leader's fsync overlaps follower replication and
+commit still waits for a quorum of durable logs. Compared with the pre-finish engine floor
+(`raft_client_write` p50 4.72 / p90 27.26 ms, `wal_fsync` p50 1.57 ms), leader p50 dropped to
+~2.9 ms and p90 to 4–6 ms; the every-append fsync plus ledger claim/bind writes still keep waited
+order p50 above 2 ms and p99 above 5 ms on spot/perp/delivery/options. One delivery host stall
+(279 ms max) is visible in the raw histogram and in the canonical p99 outlier for delivery.
 
 ### Canonical private WebSocket push vs REST (30 cycles/product)
 
-Each product used one persistent HTTP client and one persistent private WebSocket. No WebSocket
-events were lost (`missing_ws_events` all 0), all 30/30 `client_order_id`s per product were
-preserved, and cleanup left zero open orders before and after the run. `delta` is WS arrival
-minus the corresponding HTTP/REST completion; negative deltas mean the push arrived before the
-REST request returned (expected where the REST request waits for bind/terminal confirmation).
+Measured at `14:33:31Z` with `bench_private_ws_latency.py` after HPA scaled `quick-orders` to
+2 replicas. Zero WebSocket events were missing across all four products; perp/delivery/options
+preserved 30/30 client order IDs, while the combined-run spot pass preserved 29/30 (a spot-only
+repeat preserved 30/30 with zero missing events). `delta` is WS arrival minus the corresponding
+HTTP/REST completion; negative deltas mean the push arrived before the REST request returned
+(expected where the REST request waits for bind/terminal confirmation).
 
 | Product | Place HTTP p50/p99 | Place REST-poll bind p50/p99 | Place WS p50/p99 | Place WS−bind p50/p99 |
 |---|---:|---:|---:|---:|
-| spot | 1.38 / 3.44 ms | 7.74 / 16.71 ms | 9.50 / 18.57 ms | +0.11 / +4.94 ms |
-| perp | 1.65 / 8.38 ms | 7.90 / 24.07 ms | 6.97 / 21.24 ms | −0.69 / +3.01 ms |
-| delivery | 5.74 / 17.71 ms | 5.74 / 17.71 ms | 8.13 / 17.82 ms | +1.71 / +5.08 ms |
-| options | 5.46 / 12.75 ms | 5.46 / 12.75 ms | 1.63 / 6.16 ms | −3.94 / −2.73 ms |
+| spot | 1.25 / 4.43 ms | 5.40 / 10.85 ms | 5.76 / 429.01 ms* | −0.40 / +418.16 ms* |
+| perp | 1.13 / 9.38 ms | 5.97 / 25.63 ms | 5.12 / 24.29 ms | −0.74 / +5.36 ms |
+| delivery | 4.93 / 19.68 ms | 4.93 / 19.68 ms | 7.61 / 20.22 ms | +2.69 / +4.43 ms |
+| options | 5.25 / 10.55 ms | 5.25 / 10.55 ms | 1.52 / 6.20 ms | −3.52 / −1.91 ms |
+
+\*One spot place-WS sample hit a 429 ms host stall; the spot-only repeat measured place WS
+7.17 / 12.89 ms p50/p99 and 30/30 client IDs.
 
 | Product | Amend HTTP / WS / Δ p50 | Cancel HTTP / WS / Δ p50 | Amend / cancel terminal WS p50 |
 |---|---:|---:|---:|
-| spot | 6.71 / 6.63 / −0.07 ms | 7.13 / 6.15 / −1.04 ms | — |
-| perp | 6.60 / 6.66 / +0.03 ms | 6.32 / 5.92 / −0.58 ms | — |
-| delivery | 6.15 / 6.03 / −0.04 ms | 6.03 / 5.35 / −0.65 ms | — |
-| options | 1.68 / 0.25 / −1.44 ms | 1.81 / 0.28 / −1.51 ms | 5.55 / 5.45 ms (amend done / cancel done) |
+| spot | 5.04 / 5.25 / +0.03 ms | 5.52 / 4.99 / −0.48 ms | — |
+| perp | 5.44 / 5.47 / −0.04 ms | 5.12 / 4.45 / −0.75 ms | — |
+| delivery | 5.55 / 5.34 / −0.06 ms | 5.21 / 4.72 / −0.53 ms | — |
+| options | 1.60 / 0.25 / −1.35 ms | 1.66 / 0.26 / −1.40 ms | 5.55 / 5.45 ms (amend done / cancel done) |
 
-The separate five-sample account-update stream check recorded options sub-ms updates (p50
-0.26–0.29 ms); spot/perp/delivery account pushes are governed by their adaptive asset poll and
-ranged roughly 17 ms (spot place sample), ~160 ms (perp/delivery samples), with one noisy 1.13 s
-spot cancel sample, so they are not used as order-event gates.
+Options account-update pushes measured p50 0.25–0.28 ms (place/amend/cancel); spot/perp/delivery
+account pushes remain governed by their adaptive asset poll (roughly 7–21 ms spot and ~160 ms
+perp/delivery on this run) and are not used as order-event gates.
+
+### Local write-tail benchmark evidence (2026-12-27 finish)
+
+Run on the same host from the repository working tree after the finish changes:
+
+- **Single-node no-fsync `e2e` with `RAFT_CORE_WORKERS=2`** (`--duration 8 --clients 64 --rate
+  5000 --burst 200 --burst-at-ms 4000 --market-data`): 5,015 writes/s; service p50 **1.223 ms** /
+  p90 **2.749 ms** / p99 **4.431 ms** / p99.9 6.358 ms (previous host-loaded run 8.47 ms p99);
+  open-loop+microburst p50 2.745 / p99 7.448 ms; `raft_client_write` p50 590 µs / p99 2.36 ms;
+  `wal_append` p50 5.6 µs / p99 180 µs; `sm_apply` p50 1.15 µs / p99 13.3 µs; microburst service
+  p50 10.73 / p99 13.21 ms. The 5k service p99 ≤1 ms gate remains unmet; the remaining floor is
+  OpenRaft wait + host scheduling.
+- **Four-node no-fsync `cluster_e2e` with `RAFT_CORE_WORKERS=2`** (`--rounds 1
+  --concurrency-only --preconnect --clients 256,512,1024 --max-inflight-writes 1024`):
+  256 clients 87,877 writes/s, p50 2.75 / p99 **3.80 ms**; 512 clients 84,657 writes/s, p50 4.22
+  / p99 **13.87 ms** (host outlier); 1,024 clients 97,919 writes/s, p50 4.67 / p99 **6.97 ms**
+  (3/4 quorum); all requests accepted within the 1,024-request admission bound.
+- **Four-node every-append async WAL with `RAFT_CORE_WORKERS=2`** (`RAFT_WAL_FSYNC_MS=0
+  MATCHENGINE_ASYNC_WAL=1`, `--rounds 1`): sequential `/write` 79 writes/s, p50 **12.08 ms** /
+  p99 **18.28 ms** (host-loaded; earlier loaded sample p50 10.77 ms); 128-order batch 8,976
+  orders/s p50 14.38 / p99 21.07 ms; 100×32 concurrent batches 81,769 orders/s p50 37.9 / p99
+  39.1 ms; leader `wal_fsync` p50 3.93 ms / p99 12.58 ms, follower `wal_fsync` p50 9.44 ms /
+  p99 18.87–20.97 ms. The four-voter durable p99 ≤2 ms gate remains open and needs a Linux/NVMe
+  node measurement plus group-commit/fsync work.
 
 ### Current-HEAD book-only re-pin (2026-12-27)
 
@@ -210,10 +325,10 @@ end-to-end capacity; historical `ee07ba0` values remain below for comparison.
 > `0.0.41-latency2` rows predate `batchperf2` wait scheduling and spot per-ticket `wait_ms`, and
 > the async `place_bound_all` rows use a fresh `httpx` client per order plus 5 ms polling.
 > The #67a BFF ledger-only 14.10/32.82 ms row in the earlier per-hop study is a pre-fix
-> fixed-poll fixture (now superseded by `bff_outbox_wait` p50 4.72 ms above).
+> fixed-poll fixture (now superseded by `bff_outbox_wait` p50 4.19 ms above).
 
-These are the current millisecond-class baseline, **not HFT-ready**; see `TODO.md` #67f–#67m
-for the gap audit and tuning tasks.
+These historical rows are millisecond-class baseline measurements, **not HFT-ready**; see
+`TODO.md` #67f–#67m and the canonical tables above for the current gap status.
 
 Measured against the live local venue at `http://127.0.0.1:8080` (`match-quickstart` on OrbStack)
 with `trade_sim` paused:

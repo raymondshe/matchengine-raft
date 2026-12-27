@@ -103,15 +103,16 @@ BFF, market data, terminal and simulators), start with
 | `--snapshot-interval-ms N` | Snapshot timer; `0` disables only the timer, not the log-count policy |
 | `--match-event-log FILE` | Node-local JSONL debugging sink, not replicated |
 | `--market-data-log FILE` | Deterministic market-data JSONL sink |
-| `--async-wal` | Prototype async WAL; requires `--features async-wal` and `RAFT_WAL_FSYNC_MS=0` |
+| `--async-wal` | Async WAL: page-cache append with background fsync (overlaps replication via `broadcast_submitted_on_append`); requires `--features async-wal` and `RAFT_WAL_FSYNC_MS=0` |
 
 Important environment variables:
 
 - `RAFT_WAL_FSYNC_MS` — unset = no fsync (default; requires at least four voters), `0` = every
   append, `N > 0` = periodic every N ms.
-- `RAFT_CORE_WORKERS` — positive value runs OpenRaft on a dedicated `raft-worker` runtime.
+- `RAFT_CORE_WORKERS` — positive value runs OpenRaft on a dedicated `raft-worker` runtime
+  (the quickstart shard template sets `raft.coreWorkers: 2` for tail latency).
 - `MATCHENGINE_READ_POLICY`, `MATCHENGINE_MAX_INFLIGHT_WRITES`, `MATCHENGINE_MAX_INFLIGHT_WRITE_ORDERS` — defaults for the flags above.
-- `MATCHENGINE_ASYNC_WAL` — enables the prototype async WAL.
+- `MATCHENGINE_ASYNC_WAL` — enables the async WAL (`--async-wal`).
 - `MATCHENGINE_HTTP_WRITES=0` — refuses order mutations on JSON `/write` and `/write_batch`; the
   gRPC `MatchEngineApi.Write` remains the internal order-entry path. `ConfigureSymbol` stays
   available for the operator.

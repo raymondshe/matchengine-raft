@@ -537,6 +537,14 @@ impl Default for StorageSpec {
 pub struct RaftSettings {
     #[serde(default)]
     pub wal_fsync: WalFsync,
+    /// Overlap the local every-append WAL fsync with leader replication.
+    /// Requires the `async-wal` engine build and `walFsync.mode: every`.
+    #[serde(default)]
+    pub async_wal: bool,
+    /// Dedicated OpenRaft core/state-machine runtime workers (`RAFT_CORE_WORKERS`).
+    /// Zero keeps Raft on the shared node runtime.
+    #[serde(default)]
+    pub core_workers: u8,
     #[serde(default)]
     pub read_policy: ReadPolicy,
     #[serde(default)]
@@ -4572,12 +4580,30 @@ pub struct OptionLedgerServiceStatus {
     /// Compact chain summary written by the listing planner.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub chain: Option<OptionChainStatus>,
+    /// Snapshot of the per-expiry clone template. The operator records this
+    /// while the template `SymbolShard` exists so future date shards can still
+    /// be cloned after an expired template shard itself is deleted.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub template_shard: Option<OptionShardTemplate>,
     #[serde(default)]
     pub previous_image: Option<String>,
     #[serde(default)]
     pub previous_release: Option<OptionLedgerRelease>,
     #[serde(default)]
     pub message: String,
+}
+
+/// Immutable copy of the supervisor shard spec used as the per-expiry clone
+/// template on an `OptionLedgerService` status. Keeping it in status lets
+/// retirement delete an expired template `SymbolShard` without breaking future
+/// daily-chain materialization.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct OptionShardTemplate {
+    #[serde(default)]
+    pub name: String,
+    #[serde(default)]
+    pub spec: ShardSpec,
 }
 
 /// Minimal phase/status wrapper for reference-data CRDs.

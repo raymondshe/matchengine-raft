@@ -59,22 +59,25 @@ p99 2.2-3.0ms），不作为生产选择。详见 [`PERFORMANCE.md`](./PERFORMAN
 演示脚本默认设置 `RAFT_WAL_FSYNC_MS=0`，因此三节点和单节点示例仍然可用。手动 bootstrap、
 扩缩容以及账本的投票规则见 [`VOTER_SIZING.md`](../VOTER_SIZING.md)。
 
-### 异步 WAL 原型（`async-wal` feature）
+### 异步 WAL（`async-wal` feature）
 
-异步 WAL **默认关闭**，需要 `--features async-wal` 构建，并同时使用 `--async-wal`
+异步 WAL **可选开启**，需要 `--features async-wal` 构建，并同时使用 `--async-wal`
 （环境变量 `MATCHENGINE_ASYNC_WAL`）和 `RAFT_WAL_FSYNC_MS=0`：
 
-- `append` 写入批次并更新可见日志，但把 `sync_data` 交给 Tokio `async-wal` worker；
-  只有 fsync 完成后才触发 OpenRaft 的 `IOFlushed`。
+- `append` 将批次写入页缓存并更新可见日志，把 `sync_data` 交给 Tokio `async-wal` worker；
+  只有 fsync 完成后才触发 OpenRaft 的 `IOFlushed`。页缓存写入和未 fsync 的小型
+  `save_committed` 标记均为内联路径，避免阻塞线程池往返，且提交路径不再触发分段轮转/fsync。
+- 启用异步 WAL 时节点设置 OpenRaft `broadcast_submitted_on_append = true`，在本地 fsync 完成前
+  就把已提交条目发布到复制任务，使 leader fsync 与 follower 复制/fsync 重叠；提交仍需等待
+  quorum 的持久化日志刷盘完成后才响应客户端。
 - 尚未持久化的条目由内存 pending cache 提供，`try_get_log_entries` 在回调前仍能读到。
 - `truncate_after` 和 `purge` 会先等待 pending append 完成。
 - fsync 前崩溃可能丢失尾部；这些条目尚未被确认持久化，恢复只保留合法前缀。
   `tests/cluster/test_storage.rs` 和 `tests/cluster/test_async_wal.rs` 覆盖回调门控、
   丢失尾部恢复以及 Raft 提交/重开路径。
-- 原型只支持每次追加模式；周期和不 fsync 模式保持原行为。
-- fsync 落后于追加时 pending cache 没有上限；生产化需要加上限或背压，避免慢盘导致内存无限增长。
-
-该原型不是默认路径。生产化仍需 Raft 级 A/B、可选的周期模式支持以及更广的崩溃/故障转移覆盖。
+- 异步 WAL 只支持每次追加模式；周期和不 fsync 模式保持原行为。
+- fsync 落后于追加时 pending cache 没有上限；在加上限/背压前仅建议用于有界速率 cell。
+  quickstart lab 通过 `SymbolShard.spec.raft.asyncWal: true` 启用。
 
 ## 快照（`src/store/state_machine.rs`）
 

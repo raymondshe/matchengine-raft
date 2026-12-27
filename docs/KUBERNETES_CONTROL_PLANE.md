@@ -1071,20 +1071,24 @@ block, resolves dates/strikes/ids and reports conflicts without writing. The
 operator materializes the generated expiry/series/symbol/deployment/route CRs,
 appends the ledger binding and publishes `status.chain` (revision, next listing,
 per-expiry ready/phase) with `ListingPartial`/`ChainReady`/`SettlementPending`
-conditions. Terminal `Settled`/`Delisted` expiries remain in the chain history but
+conditions. It also snapshots the per-expiry clone template into
+`status.templateShard` so the template `SymbolShard` can be deleted once empty without breaking
+future clones; `/plan` resolves the live shard first and the status snapshot otherwise. Terminal `Settled`/`Delisted` expiries remain in the chain history but
 do not gate `ChainReady`/`ListingPartial`; with `shardPerExpiry` the operator waits
 for an expired generated date to drain/retire before materializing its successor,
 and an empty `session.openTime` omits the pre-open gate so a new chain is `Trading`
 immediately. It renders `<cell>-targets`, `<cell>-pricer` and
 `<system>-options-targets` from the resolved set; the ledger bootstrap,
 dispatcher/ingestor targets, pricer and BFF hot-reload them, so a daily date
-needs no rollout. Ledger-aware phase projection never invents `Settled`; after
-`Delisted` plus the retention window the operator discovers the generated date from its
-`matching.io/options-chain[-date]` labels even if its service bindings were already dropped,
+needs no rollout. Ledger-aware phase projection never invents `Settled`; after the date's ledger contracts are
+terminal (`Delisted`, or `Settled` after the configured post-settlement delay with no open orders
+or positions) and the retention window elapses, the operator discovers the date from its
+`matching.io/options-chain[-date]` labels or catalog `OptionSeries`/`OptionExpiry` references
+(including unlabeled manifest-owned chains) even if its service bindings were already dropped,
 removes the binding, disables the routes/deployments, verifies that the dispatcher/ingestor
 targets, BFF targets, feed registrations, worker supervisor children and engine children have
 drained, and then deletes the generated `TradingSymbol`/series/expiry/deployment CRs and date
-shard (a retired template is paused). The ingestor drains bounded pending pages before dropping
+shard (and an empty template shard once its clone spec is retained in `status.templateShard`). The ingestor drains bounded pending pages before dropping
 a target; the worker supervisor gives removed/changed children a 30 s SIGTERM drain. The engine
 supervisor prunes the idle data directory, and the date's PVCs follow the operator's
 `--retention-seconds` window; ledger history is retained. The
@@ -1263,6 +1267,8 @@ spec:
     limits:   { cpu: "1", memory: 1Gi }
   raft:
     walFsync: every          # every | none | intervalMillis: 100
+    asyncWal: false          # overlap local fsync with replication; needs every + async-wal image
+    coreWorkers: 0           # RAFT_CORE_WORKERS dedicated runtime workers (0 = shared)
     readPolicy: local_lease
     snapshot:
       everyMinutes: 30       # maps to --snapshot-interval-ms; everyLogs is fixed at 100_000 today
@@ -1362,7 +1368,7 @@ spec:
   defaultProcessResources:
     requests: { cpu: "250m", memory: 512Mi }
     limits:   { cpu: "1", memory: 1Gi }
-  raft: { walFsync: every, readPolicy: local_lease }
+  raft: { walFsync: every, asyncWal: false, coreWorkers: 0, readPolicy: local_lease }
   network: { httpBasePort: 21001 }   # Raft port is always +1000
 ```
 
