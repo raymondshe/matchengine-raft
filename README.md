@@ -930,6 +930,7 @@ bridge for engine/market-data `/metrics`. Installation, verification and the oth
 - [Trading terminal](./trading_terminal/README.md) — shared React/TS desk: spot/perp/delivery/options/wallet, date-qualified delivery contracts, chain-first options UX and mobile layout.
 - [Kubernetes control plane](./k8s_control_plane/README.md) — CRDs (including `DeliveryLedgerService`), operator, rendering/rollouts, manager GUI/API, cells and signed backups.
 - [Product API reference](./docs/API_REFERENCE.md) — Spot, Perpetual, Options and Delivery futures BFF REST, shared public market-data WebSocket, unified desk private stream and options listen-key stream.
+- [Generated client API docs](https://raymondshe.github.io/docs/api/index.html) · [Rust crate docs](https://raymondshe.github.io/docs/rust/index.html) — trader-facing REST JSON, public/private WebSocket references, generated route catalogue and rustdoc; regenerate into `../docs` with `python3 scripts/generate-rust-docs.py`.
 - [Engine API](./docs/API.md) — HTTP application/admin routes, the gRPC Raft service and `MatchEngineApi`.
 - [Storage](./docs/STORAGE.md) — WAL, snapshots, recovery and dump tools.
 - [Matching](./docs/MATCHING.md) — order types and amendment rules.

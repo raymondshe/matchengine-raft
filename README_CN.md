@@ -818,6 +818,7 @@ HTTP API 和 gRPC 监听器（HTTP 端口 + 1000、Raft、`MatchEngineApi` 和 e
 - [交易终端](./trading_terminal/README.md) — 共享 React/TS 终端：现货/永续/交割/期权/钱包、带到期日的交割合约、chain-first 期权 UX 和移动端布局。
 - [Kubernetes 控制平面](./k8s_control_plane/README.md) — CRD（含 `DeliveryLedgerService`）、operator、渲染/滚动、manager GUI/API、cell 和签名备份。
 - [产品 API 参考](./docs/API_REFERENCE.md) — Spot、Perpetual、Options 和 Delivery futures 的 BFF REST、共享公共行情 WebSocket、统一 desk 私有流和 options listen-key 私有流。
+- [生成的客户端 API 文档](https://raymondshe.github.io/docs/api/index.html) · [Rust crate 文档](https://raymondshe.github.io/docs/rust/index.html) — 面向自动化交易客户端的 REST JSON、公共/私有 WebSocket 参考、路由目录和 rustdoc；在 `../docs` 中用 `python3 scripts/generate-rust-docs.py` 重新生成。
 - [引擎 API](./docs/API.md) — HTTP 应用/管理路由、gRPC Raft 服务和 `MatchEngineApi`。
 - [存储](./docs/zh-CN/STORAGE.md) — WAL、快照、恢复和导出工具。
 - [撮合](./docs/zh-CN/MATCHING.md) — 订单类型和改单规则。

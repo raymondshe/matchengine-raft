@@ -709,14 +709,14 @@ connection.
 | `<symbol>@depth5/10/20@100ms` / `@1000ms` | assembler cache from 2003/2004 | `@depthN@speed` | P1 |
 | `<symbol>@kline_<interval>` | 2007 `BAR` | `@kline_<interval>` | P1 |
 | `<symbol>@miniTicker` / `@ticker` | service 24 h rolling window | `@miniTicker` / `@ticker` | P2 |
+| `<symbol>@lifecycle` | 2005 `LIFECYCLE` | — (extension, ops) | P1 |
+| `<symbol>@status` | 2006 `STATUS` + heartbeat | — (extension) | P1 |
+| `resync` notice | service on gap/reset | — (extension) | P1 |
 
 The Binance **Options** aliases (`optionTrade`, `optionTicker`, `optionMarkPrice`,
 `optionOpenInterest`, `!optionSymbol`) and their payloads are specified in
 [`docs/options/OPTIONS_BINANCE_API.md`](./options/OPTIONS_BINANCE_API.md); the hub normalizes them
 to the same assembler data and keeps the native names above.
-| `<symbol>@lifecycle` | 2005 `LIFECYCLE` | — (extension, ops) | P1 |
-| `<symbol>@status` | 2006 `STATUS` + heartbeat | — (extension) | P1 |
-| `resync` notice | service on gap/reset | — (extension) | P1 |
 
 Kline intervals accept the Binance strings (`1s 1m 3m 5m 15m 30m 1h 2h 4h 6h 8h 12h 1d 3d 1w 1M`)
 plus `<ms>ms` for any configured bar interval; they must match the engine's

@@ -51,6 +51,8 @@ Standard per crate: `cargo fmt [--all] -- --check`, `cargo clippy --all-targets 
 
 Local run: from `match_engine/`, `cargo run --bin matchengine-raft -- --id 1 --http-addr 127.0.0.1:21001` (gRPC `port + 1000`; single-node init `POST /init -d '[]'`). `RAFT_WAL_FSYNC_MS`: unset = no fsync and binary `min_voters = 4`; `0` = every append; `N` = periodic; `--async-wal` needs `--features async-wal` and `RAFT_WAL_FSYNC_MS=0` (demos set `0`). Scripts/walkthroughs: `scripts/test-cluster.sh`, `scripts/orbstack-cluster.sh`, `scripts/demo-*.sh`, `docs/RUNBOOK.md`, `docs/ORBSTACK_LAB.md`.
 
+Docs site: `python3 scripts/generate-rust-docs.py` builds rustdoc for every crate and renders the trader-facing REST, public WebSocket, private WebSocket and Binance-compatibility pages plus the source route catalogue into `../docs/{rust,api}` (GitHub Pages). Use `--skip-rustdoc`, `--skip-api` or `--skip-build` while editing docs.
+
 ## Invariants and gotchas
 
 - **Engine:** one symbol per process/cluster; wrong symbols rejected at edge and in `apply`. `apply` never reads a clock (intake stamps `Order.timestamp`; event time `(log_index, ordinal)`); prices/fees use 18-scale `Fixed` (`exact_*` accessors; engine holds no balances). `execute_order` is the full lifecycle, `place_order` returns fills; makers keep identity; `Order::new` has `id: 0`; stops are off-book; rejected orders consume a sequence and emit `rejected`; `resting_volume` is authoritative. Market-data tap runs off the matching path (bounded `try_send`; GAP on overflow). Peer transport is gRPC on `port + 1000`; the HTTP/gRPC edge is plaintext/unauthenticated by design. See `docs/MATCHING.md`, `docs/ORDER_TYPES_V11.md`, `docs/STORAGE.md`, `docs/MATCH_RESULTS.md`, `docs/API.md`.
