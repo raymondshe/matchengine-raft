@@ -758,8 +758,10 @@ ledger's `StreamUserEvents`/`GetUserOverview` feed, the BFF `OptionsWsHub` and t
 `/options/v1/private/listen-key` routes (`POST`/`PUT`/`DELETE`); `/eapi/v1/listenKey` shares the
 same store. The store uses a NATS JetStream KV bucket when `--nats-url` is set (shared across
 replicas, 60-minute max age, one `<bucket>.revoked` subscription per process fanning out to both
-desk and options revocation hooks). A configured NATS backend never falls back to process-local
-key operations: a failed KV call returns typed `503`/`Retry-After`
+desk and options revocation hooks). Keepalive refreshes both the key entry and its `user-<id>`
+index in that bucket, and expiry/deletion only clears the index when it still points at the
+expiring key, so a stale socket cannot orphan a newer key. A configured NATS backend never falls
+back to process-local key operations: a failed KV call returns typed `503`/`Retry-After`
 (`listen_key_store_unavailable`) and does not mint a key. The process-local map is used only when
 no NATS backend is configured (single-replica/dev); multi-replica systems require the shared
 bucket and render `--require-shared-listen-keys`. The hub emits order/account/position, aggregate

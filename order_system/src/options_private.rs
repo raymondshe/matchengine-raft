@@ -312,6 +312,11 @@ impl ListenKeyStore {
                 nats_put(backend, &key, user, now + ttl_ms())
                     .await
                     .map_err(|error| self.backend_failure("refresh key", error))?;
+                // The index shares the bucket's 60-minute max_age; refresh it
+                // with the key so keepalive never loses the user -> key map.
+                nats_put_index(backend, user, &key)
+                    .await
+                    .map_err(|error| self.backend_failure("refresh user index", error))?;
                 return Ok(key);
             }
         }
@@ -319,11 +324,7 @@ impl ListenKeyStore {
         nats_put(backend, &key, user, now + ttl_ms())
             .await
             .map_err(|error| self.backend_failure("store key", error))?;
-        if let Err(error) = backend
-            .kv
-            .put(user_index(user), bytes::Bytes::from(key.clone()))
-            .await
-        {
+        if let Err(error) = nats_put_index(backend, user, &key).await {
             // Do not leave an unreferenced bearer token behind when the index
             // write fails.
             let _ = backend.kv.delete(&key).await;
@@ -353,7 +354,13 @@ impl ListenKeyStore {
             if backend.kv.delete(key).await.is_err() {
                 self.errors.fetch_add(1, Ordering::Relaxed);
             }
-            if backend.kv.delete(user_index(entry.user)).await.is_err() {
+            // Only clear the user index if it still points at this expired
+            // key. A stale socket's key must not delete the index of a newer
+            // key that a keepalive or reconnect already installed.
+            if clear_index_if_matches(backend, entry.user, key)
+                .await
+                .is_err()
+            {
                 self.errors.fetch_add(1, Ordering::Relaxed);
             }
             self.notify_revoked(key);
@@ -398,6 +405,9 @@ impl ListenKeyStore {
         nats_put(backend, &key, user, now + ttl_ms())
             .await
             .map_err(|error| self.backend_failure("refresh key", error))?;
+        nats_put_index(backend, user, &key)
+            .await
+            .map_err(|error| self.backend_failure("refresh user index", error))?;
         Ok(true)
     }
 
@@ -465,10 +475,11 @@ impl ListenKeyStore {
                     .await
                     .map_err(|error| self.backend_failure("delete key", error))?;
                 if let Some(entry) = entry
-                    && let Err(error) = backend.kv.delete(user_index(entry.user)).await
+                    && clear_index_if_matches(backend, entry.user, key)
+                        .await
+                        .is_err()
                 {
                     self.errors.fetch_add(1, Ordering::Relaxed);
-                    let _ = error;
                 }
                 backend
                     .client
@@ -581,6 +592,38 @@ async fn nats_put(
         .await
         .map(|_| ())
         .map_err(|error| error.to_string())
+}
+
+async fn nats_put_index(backend: &NatsKeyBackend, user: u64, key: &str) -> Result<(), String> {
+    backend
+        .kv
+        .put(user_index(user), bytes::Bytes::from(key.to_string()))
+        .await
+        .map(|_| ())
+        .map_err(|error| error.to_string())
+}
+
+/// Deletes a user's index only when it still maps the user to `key`.
+async fn clear_index_if_matches(
+    backend: &NatsKeyBackend,
+    user: u64,
+    key: &str,
+) -> Result<(), String> {
+    let index_key = user_index(user);
+    let current = backend
+        .kv
+        .get(&index_key)
+        .await
+        .map_err(|error| error.to_string())?;
+    if current.as_deref() != Some(key.as_bytes()) {
+        return Ok(());
+    }
+    backend
+        .kv
+        .delete(&index_key)
+        .await
+        .map_err(|error| error.to_string())?;
+    Ok(())
 }
 
 /// Retryable error response for a failed shared listen-key store operation.
@@ -2308,11 +2351,62 @@ mod tests {
             .await
             .expect("second store");
         let key = first.create(7).await.expect("create");
+        let backend = match &first.backend {
+            ListenBackend::Nats(backend) => backend,
+            _ => unreachable!("test store uses NATS"),
+        };
+        let index_key = user_index(7);
+        let index_revision = backend
+            .kv
+            .entry(&index_key)
+            .await
+            .unwrap()
+            .expect("index entry")
+            .revision;
         assert_eq!(
             Some(7),
             second.validate(&key).await.expect("validate on peer")
         );
         assert_eq!(key, second.keepalive(7).await.expect("keepalive on peer"));
+        // keepalive must refresh the index entry in the same 60-minute KV
+        // bucket; otherwise the index ages out while the socket key lives on.
+        let refreshed = backend
+            .kv
+            .entry(&index_key)
+            .await
+            .unwrap()
+            .expect("refreshed index entry");
+        assert!(refreshed.revision > index_revision);
+        assert_eq!(refreshed.value.as_ref(), key.as_bytes());
+        assert!(second.extend(7).await.unwrap());
+        let extended = backend
+            .kv
+            .entry(&index_key)
+            .await
+            .unwrap()
+            .expect("extended index entry");
+        assert!(extended.revision > refreshed.revision);
+
+        // Expiring or deleting a stale key must not clear the user index that
+        // now points at a newer key.
+        let current = first.create(9).await.unwrap();
+        let stale = "stale-expired-key";
+        nats_put(backend, stale, 9, 0).await.unwrap();
+        assert_eq!(None, first.validate(stale).await.unwrap());
+        assert_eq!(current, first.create(9).await.unwrap());
+        let stale_live = "stale-live-key";
+        nats_put(backend, stale_live, 9, now_ms() + 60_000)
+            .await
+            .unwrap();
+        assert!(first.delete_by_key(stale_live).await.unwrap());
+        assert_eq!(current, first.create(9).await.unwrap());
+
+        // Expiring the indexed key itself does clear its index.
+        let expired = first.create(11).await.unwrap();
+        nats_put(backend, &expired, 11, 0).await.unwrap();
+        assert_eq!(None, first.validate(&expired).await.unwrap());
+        assert!(backend.kv.get(user_index(11)).await.unwrap().is_none());
+
         assert_eq!(Some(key.clone()), second.delete(7).await.expect("delete"));
         assert_eq!(
             None,
@@ -2320,6 +2414,9 @@ mod tests {
         );
         assert_eq!(0, first.error_count());
         assert_eq!(0, second.error_count());
+        let _ = async_nats::jetstream::new(backend.client.clone())
+            .delete_key_value(&bucket)
+            .await;
     }
 
     #[tokio::test]

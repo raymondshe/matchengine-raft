@@ -16,6 +16,7 @@
 //! `GET /v1/mark/{instrument}`.
 
 use std::collections::BTreeMap;
+use std::future::Future;
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -248,10 +249,11 @@ async fn main() -> anyhow::Result<()> {
         .live
         .then(|| LiveSources::new(&opt))
         .transpose()
-        .context("configure live mark sources")?;
+        .context("configure live mark sources")?
+        .map(Arc::new);
     info!(
         live = live.is_some(),
-        venues = ?live.as_ref().map(LiveSources::venue_names),
+        venues = ?live.as_ref().map(|sources| sources.venue_names()),
         proxy = ?opt.proxy,
         source_file = opt
             .source_file
@@ -261,6 +263,13 @@ async fn main() -> anyhow::Result<()> {
     );
 
     let mut engine = MarkEngine::new();
+    // Each venue refreshes independently into a latest-value cache. The mark
+    // tick only snapshots that cache, so a slow DNS lookup or HTTP timeout on
+    // one optional venue cannot stretch the publication cadence. Freshness is
+    // still enforced by MarkEngine using each quote's completion timestamp.
+    let live_feed = live.as_ref().map(|sources| {
+        LiveQuoteFeed::start(sources.clone(), Duration::from_millis(opt.interval_ms))
+    });
     let mut ticker = tokio::time::interval(Duration::from_millis(opt.interval_ms));
     ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     // The NATS feed is a latest-value watch: a slow or reconnecting publisher
@@ -491,6 +500,9 @@ async fn main() -> anyhow::Result<()> {
             _ = matchengine_perp_ledger::shutdown_signal() => {
                 info!("perp mark service shutting down");
                 server.abort();
+                if let Some(feed) = &live_feed {
+                    feed.abort();
+                }
                 if let Some(task) = &trigger_task {
                     task.abort();
                 }
@@ -501,8 +513,8 @@ async fn main() -> anyhow::Result<()> {
             }
         }
         let now_ms = now_ms();
-        let mut quotes = if let Some(live) = &live {
-            live.quotes(now_ms).await
+        let mut quotes = if let Some(feed) = &live_feed {
+            feed.snapshot()
         } else {
             match &opt.source_file {
                 Some(path) => match load_quotes(path) {
@@ -573,7 +585,7 @@ async fn main() -> anyhow::Result<()> {
 async fn probe(opt: &Opt) -> anyhow::Result<()> {
     let now = now_ms();
     let quotes = if opt.live {
-        LiveSources::new(opt)?.quotes(now).await
+        LiveSources::new(opt)?.probe_quotes().await
     } else if let Some(path) = &opt.source_file {
         load_quotes(path).map_err(anyhow::Error::msg)?
     } else {
@@ -623,6 +635,26 @@ async fn wait_for_instrument(
     }
 }
 
+/// One configured live venue.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum LiveVenue {
+    Binance,
+    Okx,
+    Bybit,
+    Gate,
+}
+
+impl LiveVenue {
+    fn name(self) -> &'static str {
+        match self {
+            Self::Binance => "binance",
+            Self::Okx => "okx",
+            Self::Bybit => "bybit",
+            Self::Gate => "gate",
+        }
+    }
+}
+
 /// Enabled live venues.
 #[derive(Debug, Clone, Copy)]
 struct LiveVenues {
@@ -661,28 +693,42 @@ impl LiveVenues {
         Ok(venues)
     }
 
-    fn names(&self) -> Vec<&'static str> {
-        let mut names = Vec::with_capacity(4);
+    fn kinds(&self) -> Vec<LiveVenue> {
+        let mut venues = Vec::with_capacity(4);
         if self.binance {
-            names.push("binance");
+            venues.push(LiveVenue::Binance);
         }
         if self.okx {
-            names.push("okx");
+            venues.push(LiveVenue::Okx);
         }
         if self.bybit {
-            names.push("bybit");
+            venues.push(LiveVenue::Bybit);
         }
         if self.gate {
-            names.push("gate");
+            venues.push(LiveVenue::Gate);
         }
-        names
+        venues
+    }
+
+    fn enabled(&self, venue: LiveVenue) -> bool {
+        match venue {
+            LiveVenue::Binance => self.binance,
+            LiveVenue::Okx => self.okx,
+            LiveVenue::Bybit => self.bybit,
+            LiveVenue::Gate => self.gate,
+        }
+    }
+
+    fn names(&self) -> Vec<&'static str> {
+        self.kinds().into_iter().map(LiveVenue::name).collect()
     }
 }
 
-/// Live multi-venue source adapters. One failed venue is omitted rather than
-/// failing the whole tick; the instrument's `min_sources` quorum then decides
-/// whether the mark is healthy. Binance/OKX/Bybit use the optional proxy;
+/// Live multi-venue source adapters. Binance/OKX/Bybit use the optional proxy;
 /// Gate is fetched directly so it still works when the proxy is unavailable.
+/// Each enabled venue is refreshed by its own background task into
+/// `LiveQuoteFeed`; a failed venue is omitted by the mark engine's freshness
+/// filter rather than failing the whole publication tick.
 struct LiveSources {
     http: reqwest::Client,
     direct_http: reqwest::Client,
@@ -736,166 +782,237 @@ impl LiveSources {
         self.venues.names()
     }
 
-    async fn quotes(&self, now_ms: u64) -> Vec<VenueQuote> {
+    /// One-shot concurrent fetch used by `--probe`. Long-running mode uses
+    /// `LiveQuoteFeed` instead so network latency never blocks mark ticks.
+    async fn probe_quotes(&self) -> Vec<VenueQuote> {
         let (binance, okx, bybit, gate) = tokio::join!(
-            async {
-                if self.venues.binance {
-                    self.binance(now_ms).await
-                } else {
-                    None
-                }
-            },
-            async {
-                if self.venues.okx {
-                    self.okx(now_ms).await
-                } else {
-                    None
-                }
-            },
-            async {
-                if self.venues.bybit {
-                    self.bybit(now_ms).await
-                } else {
-                    None
-                }
-            },
-            async {
-                if self.venues.gate {
-                    self.gate(now_ms).await
-                } else {
-                    None
-                }
-            },
+            self.probe_venue(LiveVenue::Binance),
+            self.probe_venue(LiveVenue::Okx),
+            self.probe_venue(LiveVenue::Bybit),
+            self.probe_venue(LiveVenue::Gate),
         );
         [binance, okx, bybit, gate].into_iter().flatten().collect()
     }
 
-    async fn get_json(&self, venue: &str, url: String) -> Option<Value> {
-        Self::get_json_with(&self.http, venue, url).await
-    }
-
-    async fn get_json_direct(&self, venue: &str, url: String) -> Option<Value> {
-        Self::get_json_with(&self.direct_http, venue, url).await
-    }
-
-    async fn get_json_with(client: &reqwest::Client, venue: &str, url: String) -> Option<Value> {
-        match client.get(&url).send().await {
-            Ok(response) if response.status().is_success() => {
-                match response.json::<Value>().await {
-                    Ok(value) => Some(value),
-                    Err(error) => {
-                        warn!(venue, %url, %error, "mark source decode failed");
-                        None
-                    }
-                }
-            }
-            Ok(response) => {
-                warn!(venue, %url, status = %response.status(), "mark source rejected");
-                None
-            }
+    async fn probe_venue(&self, venue: LiveVenue) -> Option<VenueQuote> {
+        if !self.venues.enabled(venue) {
+            return None;
+        }
+        match self.fetch(venue).await {
+            Ok(quote) => Some(quote),
             Err(error) => {
-                warn!(venue, %url, %error, "mark source unreachable");
+                warn!(venue = venue.name(), %error, "mark source unavailable");
                 None
             }
         }
     }
 
-    async fn binance(&self, now_ms: u64) -> Option<VenueQuote> {
+    async fn fetch(&self, venue: LiveVenue) -> Result<VenueQuote, String> {
+        match venue {
+            LiveVenue::Binance => self.binance().await,
+            LiveVenue::Okx => self.okx().await,
+            LiveVenue::Bybit => self.bybit().await,
+            LiveVenue::Gate => self.gate().await,
+        }
+    }
+
+    async fn get_json(&self, url: String) -> Result<Value, String> {
+        Self::get_json_with(&self.http, url).await
+    }
+
+    async fn get_json_direct(&self, url: String) -> Result<Value, String> {
+        Self::get_json_with(&self.direct_http, url).await
+    }
+
+    async fn get_json_with(client: &reqwest::Client, url: String) -> Result<Value, String> {
+        match client.get(&url).send().await {
+            Ok(response) if response.status().is_success() => response
+                .json::<Value>()
+                .await
+                .map_err(|error| format!("{url}: decode: {error}")),
+            Ok(response) => Err(format!("{url}: HTTP {}", response.status())),
+            Err(error) => Err(format!("{url}: {error}")),
+        }
+    }
+
+    async fn binance(&self) -> Result<VenueQuote, String> {
         let premium = self
-            .get_json(
-                "binance",
-                format!(
-                    "{}/fapi/v1/premiumIndex?symbol={}",
-                    self.binance_url, self.binance_symbol
-                ),
-            )
+            .get_json(format!(
+                "{}/fapi/v1/premiumIndex?symbol={}",
+                self.binance_url, self.binance_symbol
+            ))
             .await?;
         let book = self
-            .get_json(
-                "binance",
-                format!(
-                    "{}/fapi/v1/ticker/bookTicker?symbol={}",
-                    self.binance_url, self.binance_symbol
-                ),
-            )
+            .get_json(format!(
+                "{}/fapi/v1/ticker/bookTicker?symbol={}",
+                self.binance_url, self.binance_symbol
+            ))
             .await?;
         let ticker = self
-            .get_json(
-                "binance",
-                format!(
-                    "{}/fapi/v1/ticker/price?symbol={}",
-                    self.binance_url, self.binance_symbol
-                ),
-            )
+            .get_json(format!(
+                "{}/fapi/v1/ticker/price?symbol={}",
+                self.binance_url, self.binance_symbol
+            ))
             .await?;
-        binance_quote(&premium, &book, &ticker, now_ms)
+        // Timestamp at response completion, not request start, so a slow fetch
+        // cannot enter the cache with an already aged timestamp.
+        let timestamp_ms = now_ms();
+        binance_quote(&premium, &book, &ticker, timestamp_ms)
+            .ok_or_else(|| "binance payload missing required quote fields".to_string())
     }
 
-    async fn okx(&self, now_ms: u64) -> Option<VenueQuote> {
+    async fn okx(&self) -> Result<VenueQuote, String> {
         let (mark, index, ticker, funding) = tokio::join!(
-            self.get_json(
-                "okx",
-                format!(
-                    "{}/api/v5/public/mark-price?instId={}",
-                    self.okx_url, self.okx_inst
-                ),
-            ),
-            self.get_json(
-                "okx",
-                format!(
-                    "{}/api/v5/market/index-tickers?instId={}",
-                    self.okx_url, self.okx_index
-                ),
-            ),
-            self.get_json(
-                "okx",
-                format!(
-                    "{}/api/v5/market/ticker?instId={}",
-                    self.okx_url, self.okx_inst
-                ),
-            ),
-            self.get_json(
-                "okx",
-                format!(
-                    "{}/api/v5/public/funding-rate?instId={}",
-                    self.okx_url, self.okx_inst
-                ),
-            ),
+            self.get_json(format!(
+                "{}/api/v5/public/mark-price?instId={}",
+                self.okx_url, self.okx_inst
+            )),
+            self.get_json(format!(
+                "{}/api/v5/market/index-tickers?instId={}",
+                self.okx_url, self.okx_index
+            )),
+            self.get_json(format!(
+                "{}/api/v5/market/ticker?instId={}",
+                self.okx_url, self.okx_inst
+            )),
+            self.get_json(format!(
+                "{}/api/v5/public/funding-rate?instId={}",
+                self.okx_url, self.okx_inst
+            )),
         );
-        okx_quote(&mark?, &index?, &ticker?, &funding?, now_ms)
+        let (mark, index, ticker, funding) = (mark?, index?, ticker?, funding?);
+        let timestamp_ms = now_ms();
+        okx_quote(&mark, &index, &ticker, &funding, timestamp_ms)
+            .ok_or_else(|| "okx payload missing required quote fields".to_string())
     }
 
-    async fn bybit(&self, now_ms: u64) -> Option<VenueQuote> {
+    async fn bybit(&self) -> Result<VenueQuote, String> {
         let tickers = self
-            .get_json(
-                "bybit",
-                format!(
-                    "{}/v5/market/tickers?category=linear&symbol={}",
-                    self.bybit_url, self.bybit_symbol
-                ),
-            )
+            .get_json(format!(
+                "{}/v5/market/tickers?category=linear&symbol={}",
+                self.bybit_url, self.bybit_symbol
+            ))
             .await?;
-        bybit_quote(&tickers, now_ms)
+        let timestamp_ms = now_ms();
+        bybit_quote(&tickers, timestamp_ms)
+            .ok_or_else(|| "bybit payload missing required quote fields".to_string())
     }
 
-    async fn gate(&self, now_ms: u64) -> Option<VenueQuote> {
+    async fn gate(&self) -> Result<VenueQuote, String> {
         let (tickers, contract) = tokio::join!(
-            self.get_json_direct(
-                "gate",
-                format!(
-                    "{}/api/v4/futures/usdt/tickers?contract={}",
-                    self.gate_url, self.gate_contract
-                ),
-            ),
-            self.get_json_direct(
-                "gate",
-                format!(
-                    "{}/api/v4/futures/usdt/contracts/{}",
-                    self.gate_url, self.gate_contract
-                ),
-            ),
+            self.get_json_direct(format!(
+                "{}/api/v4/futures/usdt/tickers?contract={}",
+                self.gate_url, self.gate_contract
+            )),
+            self.get_json_direct(format!(
+                "{}/api/v4/futures/usdt/contracts/{}",
+                self.gate_url, self.gate_contract
+            )),
         );
-        gate_quote(&tickers?, &contract?, now_ms)
+        let (tickers, contract) = (tickers?, contract?);
+        let timestamp_ms = now_ms();
+        gate_quote(&tickers, &contract, timestamp_ms)
+            .ok_or_else(|| "gate payload missing required quote fields".to_string())
+    }
+}
+
+/// Latest successfully fetched quote per venue plus the refresh tasks.
+struct LiveQuoteFeed {
+    quotes: Arc<RwLock<BTreeMap<String, VenueQuote>>>,
+    order: Vec<&'static str>,
+    tasks: Vec<tokio::task::JoinHandle<()>>,
+}
+
+impl LiveQuoteFeed {
+    fn start(sources: Arc<LiveSources>, refresh: Duration) -> Self {
+        let quotes = Arc::new(RwLock::new(BTreeMap::new()));
+        let order = sources.venue_names();
+        let refresh = refresh.max(Duration::from_millis(10));
+        let mut tasks = Vec::with_capacity(order.len());
+        for venue in sources.venues.kinds() {
+            let sources_for_venue = sources.clone();
+            let quotes_for_venue = quotes.clone();
+            tasks.push(tokio::spawn(run_venue_feed(
+                venue.name(),
+                refresh,
+                move || {
+                    let sources = sources_for_venue.clone();
+                    async move { sources.fetch(venue).await }
+                },
+                quotes_for_venue,
+            )));
+        }
+        Self {
+            quotes,
+            order,
+            tasks,
+        }
+    }
+
+    /// Non-blocking snapshot in configured venue order. Freshness filtering
+    /// still happens in `MarkEngine::observe`.
+    fn snapshot(&self) -> Vec<VenueQuote> {
+        let quotes = self.quotes.read().expect("live quote cache lock");
+        self.order
+            .iter()
+            .filter_map(|venue| quotes.get(*venue).cloned())
+            .collect()
+    }
+
+    fn abort(&self) {
+        for task in &self.tasks {
+            task.abort();
+        }
+    }
+}
+
+async fn run_venue_feed<F, Fut>(
+    venue: &'static str,
+    refresh: Duration,
+    mut fetch: F,
+    quotes: Arc<RwLock<BTreeMap<String, VenueQuote>>>,
+) where
+    F: FnMut() -> Fut,
+    Fut: Future<Output = Result<VenueQuote, String>>,
+{
+    let mut failures = FailureLog::new(Duration::from_secs(30));
+    let mut retry = Backoff::new(
+        refresh.max(Duration::from_millis(100)),
+        Duration::from_secs(15),
+    );
+    loop {
+        match fetch().await {
+            Ok(quote) => {
+                if let Some(recovered) = failures.succeed() {
+                    info!(
+                        venue,
+                        attempts = recovered.attempts,
+                        elapsed_ms = recovered.elapsed_ms,
+                        suppressed = recovered.suppressed,
+                        "mark source recovered"
+                    );
+                }
+                quotes
+                    .write()
+                    .expect("live quote cache lock")
+                    .insert(venue.to_string(), quote);
+                retry.reset();
+                tokio::time::sleep(refresh).await;
+            }
+            Err(error) => {
+                if let Some(notice) = failures.fail() {
+                    warn!(
+                        venue,
+                        %error,
+                        attempts = notice.attempts,
+                        elapsed_ms = notice.elapsed_ms,
+                        suppressed = notice.suppressed,
+                        "mark source failed; keeping last cached quote"
+                    );
+                }
+                tokio::time::sleep(retry.next_delay()).await;
+            }
+        }
     }
 }
 
@@ -1144,5 +1261,239 @@ mod tests {
             ready(State(state)).await.into_response().status(),
             StatusCode::SERVICE_UNAVAILABLE
         );
+    }
+
+    fn test_quote(venue: &str, timestamp_ms: u64) -> VenueQuote {
+        VenueQuote {
+            venue: venue.to_string(),
+            index: "60000".parse().unwrap(),
+            bid: "59990".parse().unwrap(),
+            ask: "60010".parse().unwrap(),
+            last: "60000".parse().unwrap(),
+            funding_rate: "0.0001".parse().unwrap(),
+            next_funding_ms: timestamp_ms.saturating_add(3_600_000),
+            timestamp_ms,
+        }
+    }
+
+    fn test_mark_config(max_age_ms: u64) -> MarkConfig {
+        MarkConfig {
+            min_sources: 1,
+            max_source_deviation_bps: 500,
+            max_mark_deviation_bps: 500,
+            funding_interval_ms: 8 * 60 * 60 * 1000,
+            basis_alpha: Fixed::from_raw(matchengine_raft::order_book::fixed::SCALE / 5),
+            max_age_ms,
+        }
+    }
+
+    #[tokio::test]
+    async fn live_quote_timestamp_is_taken_when_the_response_completes() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let app = axum::Router::new().route(
+            "/v5/market/tickers",
+            get(|| async {
+                tokio::time::sleep(Duration::from_millis(75)).await;
+                Json(json!({
+                    "result": {
+                        "list": [{
+                            "indexPrice": "60000",
+                            "bid1Price": "59990",
+                            "ask1Price": "60010",
+                            "lastPrice": "60000",
+                            "fundingRate": "0.0001",
+                            "nextFundingTime": "1796630400000"
+                        }]
+                    }
+                }))
+            }),
+        );
+        let server = tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+        let opt = Opt::parse_from([
+            "perp-mark",
+            "--live",
+            "--venues",
+            "bybit",
+            "--bybit-url",
+            &format!("http://{addr}"),
+        ]);
+        let sources = LiveSources::new(&opt).unwrap();
+        let started = now_ms();
+        let quote = sources.fetch(LiveVenue::Bybit).await.expect("bybit quote");
+        assert_eq!(quote.venue, "bybit");
+        assert!(
+            quote.timestamp_ms >= started.saturating_add(60),
+            "timestamp must be taken after the delayed response: started={started} quote={}",
+            quote.timestamp_ms
+        );
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn slow_or_failing_venue_neither_blocks_ticks_nor_bypasses_freshness() {
+        let gate_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let ticker_calls = gate_calls.clone();
+        let contract_calls = gate_calls.clone();
+        let app = axum::Router::new()
+            .route(
+                "/v5/market/tickers",
+                get(|| async {
+                    Json(json!({
+                        "result": {
+                            "list": [{
+                                "indexPrice": "60000",
+                                "bid1Price": "59990",
+                                "ask1Price": "60010",
+                                "lastPrice": "60000",
+                                "fundingRate": "0.0001",
+                                "nextFundingTime": "1796630400000"
+                            }]
+                        }
+                    }))
+                }),
+            )
+            .route(
+                "/api/v4/futures/usdt/tickers",
+                get(move || {
+                    let calls = ticker_calls.clone();
+                    async move {
+                        if calls.fetch_add(1, Ordering::SeqCst) < 2 {
+                            Json(json!([{
+                                "last": "60000",
+                                "funding_rate": "0.0001",
+                                "index_price": "60000",
+                                "highest_bid": "59990",
+                                "lowest_ask": "60010"
+                            }]))
+                        } else {
+                            // The second Gate refresh hangs like the slow DNS
+                            // path; the tick loop must keep publishing from
+                            // other venues while this request is pending.
+                            tokio::time::sleep(Duration::from_secs(30)).await;
+                            Json(json!([]))
+                        }
+                    }
+                }),
+            )
+            .route(
+                "/api/v4/futures/usdt/contracts/{contract}",
+                get(move || {
+                    let calls = contract_calls.clone();
+                    async move {
+                        if calls.fetch_add(1, Ordering::SeqCst) < 2 {
+                            Json(json!({
+                                "name": "BTC_USDT",
+                                "funding_next_apply": 1796630400u64
+                            }))
+                        } else {
+                            tokio::time::sleep(Duration::from_secs(30)).await;
+                            Json(json!({}))
+                        }
+                    }
+                }),
+            );
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+        let base = format!("http://{addr}");
+        let opt = Opt::parse_from([
+            "perp-mark",
+            "--live",
+            "--venues",
+            "bybit,gate",
+            "--bybit-url",
+            &base,
+            "--gate-url",
+            &base,
+        ]);
+        let feed = LiveQuoteFeed::start(
+            Arc::new(LiveSources::new(&opt).unwrap()),
+            Duration::from_millis(10),
+        );
+        tokio::time::timeout(Duration::from_millis(500), async {
+            loop {
+                if feed.snapshot().len() == 2 {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("initial bybit and gate quotes");
+
+        // Let the cached Gate quote age past the freshness window while its
+        // second fetch is stuck; bybit keeps refreshing.
+        tokio::time::sleep(Duration::from_millis(150)).await;
+        let config = test_mark_config(80);
+        let mut engine = MarkEngine::new();
+        let snapshot = feed.snapshot();
+        assert!(
+            snapshot.iter().any(|quote| quote.venue == "gate"),
+            "last-good Gate quote stays cached for audit/backoff"
+        );
+        let view = engine.observe(1, &snapshot, &config, now_ms());
+        assert!(view.healthy, "{view:?}");
+        assert_eq!(view.sources, ["bybit"]);
+
+        // Healthy mark ticks keep running promptly while Gate is still pending.
+        let deadline = tokio::time::Instant::now() + Duration::from_millis(150);
+        let mut healthy_ticks = 0usize;
+        while tokio::time::Instant::now() < deadline {
+            let view = engine.observe(1, &feed.snapshot(), &config, now_ms());
+            if view.healthy && view.sources == ["bybit"] {
+                healthy_ticks += 1;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(
+            healthy_ticks >= 3,
+            "expected healthy ticks with stuck Gate source, got {healthy_ticks}"
+        );
+        feed.abort();
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn failed_source_keeps_last_quote_but_engine_filters_it_once_stale() {
+        let cache = Arc::new(RwLock::new(BTreeMap::new()));
+        let old_ts = 1_000_000u64;
+        cache
+            .write()
+            .unwrap()
+            .insert("slow".to_string(), test_quote("slow", old_ts));
+        let (failed_tx, failed_rx) = tokio::sync::oneshot::channel();
+        let mut failed_tx = Some(failed_tx);
+        let task = tokio::spawn(run_venue_feed(
+            "slow",
+            Duration::from_millis(10),
+            move || {
+                let failed_tx = failed_tx.take();
+                async move {
+                    if let Some(tx) = failed_tx {
+                        let _ = tx.send(());
+                    }
+                    Err("venue down".to_string())
+                }
+            },
+            cache.clone(),
+        ));
+        failed_rx.await.expect("first failed fetch");
+        let quotes: Vec<VenueQuote> = cache.read().unwrap().values().cloned().collect();
+        assert_eq!(quotes.len(), 1);
+        assert_eq!(quotes[0].timestamp_ms, old_ts);
+
+        let config = test_mark_config(50);
+        let mut engine = MarkEngine::new();
+        let fresh = engine.observe(1, &quotes, &config, old_ts + 50);
+        assert!(fresh.healthy, "{fresh:?}");
+        let stale = engine.observe(1, &quotes, &config, old_ts + 51);
+        assert!(!stale.healthy, "stale cached quote must not be accepted");
+        assert!(stale.reason.contains("fresh"), "{}", stale.reason);
+        task.abort();
     }
 }

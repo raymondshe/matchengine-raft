@@ -229,9 +229,11 @@ bucket max_age: 60 minutes (each put resets the entry age)
 - `POST /eapi/v1/listenKey` reads the `user:<id>` index; if it points to a live key, it returns that
   key (the current REST behavior), otherwise creates a random key and writes both entries. The body
   is `{"listenKey":"..."}`.
-- `PUT /eapi/v1/listenKey` re-puts the same key/value (and a new `expiresMs`), which resets the
-  entry age; Binance keeps the key string stable. JetStream KV 0.53 has no per-key TTL API, so the
-  bucket `max_age` is the TTL and every keepalive is a put.
+- `PUT /eapi/v1/listenKey` re-puts the same key/value (and a new `expiresMs`) and refreshes the
+  `user:<id>` index, so both entries share the same 60-minute age; Binance keeps the key string
+  stable. JetStream KV 0.53 has no per-key TTL API, so the bucket `max_age` is the TTL and every
+  keepalive is a put. Expiry or key deletion clears `user:<id>` only when it still points at that
+  key, so a stale socket cannot remove the index for a newer key.
 - The NATS deployment must run JetStream (`jetstream { store_dir }`); the quickstart uses an
   emptyDir, production a PVC. Without JetStream the KV bucket cannot be created. A single-replica
   BFF can use the process-local fallback; multi-replica key validation is the only reason #49c

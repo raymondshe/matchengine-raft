@@ -42,6 +42,12 @@ and consumers halt new risk.
 - A mark/index divergence over `max_mark_deviation_bps` makes the view unhealthy. The published
   `mark` is still the computed value (audit), but `healthy=false` with a reason.
 - Bid/ask/last/funding are the medians across accepted sources, so one venue cannot move any leg.
+- Live mode refreshes each configured venue in its own background task into a latest-value cache;
+  the publication tick only snapshots that cache, so a slow DNS lookup or HTTP timeout on one venue
+  cannot stretch the mark cadence. Quotes are timestamped when the fetch completes (not when it
+  starts), a failed venue keeps its last-good quote only until `max_mark_age_ms` filters it out,
+  and repeated source failures are logged through the shared 30-second `FailureLog` with retry
+  backoff. `--probe` remains a one-shot concurrent fetch and prints the available quotes.
 
 ## Exchange adapters
 
