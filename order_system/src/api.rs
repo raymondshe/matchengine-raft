@@ -130,7 +130,12 @@ pub async fn ready(app: Data<DemoApp>) -> HttpResponse {
 #[get("/api/v1/backends")]
 pub async fn backends(app: Data<DemoApp>) -> HttpResponse {
     app.trigger_phase_refresh();
-    HttpResponse::Ok().json(app.backends_resolved().await)
+    match app.backends_json_resolved().await {
+        Ok(bytes) => HttpResponse::Ok()
+            .content_type("application/json")
+            .body(bytes),
+        Err(error) => api_error(error),
+    }
 }
 
 #[routes]
@@ -139,7 +144,7 @@ pub async fn backends(app: Data<DemoApp>) -> HttpResponse {
 pub async fn state(app: Data<DemoApp>, query: Query<StateQuery>) -> HttpResponse {
     let target = query.product.as_deref().unwrap_or("");
     match app
-        .state_with_fresh(
+        .state_json_with_fresh(
             target,
             query.depth.unwrap_or(20),
             query.user_id,
@@ -148,7 +153,9 @@ pub async fn state(app: Data<DemoApp>, query: Query<StateQuery>) -> HttpResponse
         )
         .await
     {
-        Ok(state) => HttpResponse::Ok().json(state),
+        Ok(bytes) => HttpResponse::Ok()
+            .content_type("application/json")
+            .body(bytes),
         Err(error) => api_error(error),
     }
 }
@@ -413,7 +420,7 @@ pub async fn events(app: Data<DemoApp>, query: Query<EventsQuery>) -> HttpRespon
         return api_error(ApiError::bad_request("wait_ms must be 0..=1000"));
     }
     match app
-        .events_with_wait(
+        .events_json_with_wait(
             query.product.as_deref().unwrap_or(""),
             after,
             limit,
@@ -421,7 +428,9 @@ pub async fn events(app: Data<DemoApp>, query: Query<EventsQuery>) -> HttpRespon
         )
         .await
     {
-        Ok(page) => HttpResponse::Ok().json(page),
+        Ok(bytes) => HttpResponse::Ok()
+            .content_type("application/json")
+            .body(bytes),
         Err(error) => api_error(error),
     }
 }

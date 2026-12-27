@@ -727,8 +727,15 @@ impl Dispatcher {
     /// returned records are a preview; `run_once` still claims them and the
     /// replicated lease remains the authority.
     pub async fn wait_for_work(&mut self) -> bool {
+        !matches!(
+            self.wait_for_work_status().await,
+            WaitForWorkStatus::Unavailable
+        )
+    }
+
+    async fn wait_for_work_status(&mut self) -> WaitForWorkStatus {
         if self.await_pending.is_zero() {
-            return false;
+            return WaitForWorkStatus::Unavailable;
         }
         let wait_ms = self.await_pending.as_millis().min(5_000) as u64;
         let mut targets = self.targets.keys().copied().collect::<Vec<_>>();
@@ -755,9 +762,9 @@ impl Dispatcher {
                     );
                 }
                 self.stats.await_timeouts = self.stats.await_timeouts.saturating_add(1);
-                true
+                WaitForWorkStatus::Timeout
             }
-            Ok(_) => {
+            Ok(records) => {
                 if let Some(recovered) = self.await_failures.succeed() {
                     tracing::info!(
                         attempts = recovered.attempts,
@@ -767,13 +774,13 @@ impl Dispatcher {
                     );
                 }
                 self.stats.await_ready = self.stats.await_ready.saturating_add(1);
-                true
+                WaitForWorkStatus::Preview(records)
             }
             Err(ClientError::Status(status)) if status.code() == tonic::Code::Unimplemented => {
                 self.stats.await_errors = self.stats.await_errors.saturating_add(1);
                 self.await_pending = Duration::ZERO;
                 warn!("ledger has no AwaitPending RPC; falling back to idle polling");
-                false
+                WaitForWorkStatus::Unavailable
             }
             Err(error) => {
                 self.stats.await_errors = self.stats.await_errors.saturating_add(1);
@@ -786,7 +793,7 @@ impl Dispatcher {
                         "await_pending failed; falling back to idle polling"
                     );
                 }
-                false
+                WaitForWorkStatus::Unavailable
             }
         }
     }
@@ -798,8 +805,6 @@ impl Dispatcher {
     /// client-order id and the ledger bind/reject commands remain the final
     /// idempotency barrier if a worker dies mid-call.
     pub async fn run_once(&mut self) -> Result<usize, DispatchError> {
-        let mut targets = self.targets.keys().copied().collect::<Vec<_>>();
-        targets.sort_unstable();
         // A claim is a replicated write. Check the cheap local pending page
         // first so an idle dispatcher does not append an empty `ClaimOutbox`
         // entry on every poll; the next poll catches a newly committed intent.
@@ -808,6 +813,24 @@ impl Dispatcher {
             .pending_outbox(self.page_limit)
             .await
             .map_err(ledger_error)?;
+        self.run_once_with_preview(peek).await
+    }
+
+    /// Continues a claimed-page pass from the `AwaitPending` preview page,
+    /// skipping the redundant `PendingOutbox` peek on the wake path.
+    async fn run_once_prefetched(
+        &mut self,
+        preview: Vec<OutboxRecord>,
+    ) -> Result<usize, DispatchError> {
+        self.run_once_with_preview(preview).await
+    }
+
+    async fn run_once_with_preview(
+        &mut self,
+        peek: Vec<OutboxRecord>,
+    ) -> Result<usize, DispatchError> {
+        let mut targets = self.targets.keys().copied().collect::<Vec<_>>();
+        targets.sort_unstable();
         let now = Instant::now();
         let due_deferred = self.deferred.iter().any(|(at, _)| *at <= now);
         if peek.is_empty() && !due_deferred {
@@ -1489,36 +1512,74 @@ impl Dispatcher {
         F: std::future::Future<Output = ()> + Send,
     {
         tokio::pin!(shutdown);
+        let mut preview: Option<Vec<OutboxRecord>> = None;
+        let mut wait_again = false;
         loop {
             if self.retention_due() {
                 self.check_retention_once().await;
             }
-            tokio::select! {
-                () = &mut shutdown => break,
-                result = self.run_once() => match result {
-                    Ok(0) => {
-                        self.note_poll_success();
-                        if !self.wait_for_work().await {
-                            sleep(self.idle).await;
+            let result = if wait_again {
+                wait_again = false;
+                Ok(0)
+            } else if let Some(records) = preview.take() {
+                self.run_once_prefetched(records).await
+            } else {
+                tokio::select! {
+                    () = &mut shutdown => break,
+                    result = self.run_once() => result,
+                }
+            };
+            match result {
+                Ok(0) => {
+                    self.note_poll_success();
+                    let status = tokio::select! {
+                        () = &mut shutdown => break,
+                        status = self.wait_for_work_status() => status,
+                    };
+                    match status {
+                        WaitForWorkStatus::Preview(records) => preview = Some(records),
+                        WaitForWorkStatus::Timeout => {
+                            let now = Instant::now();
+                            if self.deferred.iter().any(|(at, _)| *at <= now) {
+                                preview = Some(Vec::new());
+                            } else {
+                                wait_again = true;
+                            }
+                        }
+                        WaitForWorkStatus::Unavailable => {
+                            tokio::select! {
+                                () = &mut shutdown => break,
+                                _ = sleep(self.idle) => {}
+                            }
                         }
                     }
-                    Ok(_) => self.note_poll_success(),
-                    Err(error) => {
-                        if let Some(notice) = self.poll_failures.fail() {
-                            warn!(
-                                ?error,
-                                attempts = notice.attempts,
-                                elapsed_ms = notice.elapsed_ms,
-                                suppressed = notice.suppressed,
-                                "ledger dispatcher poll failed; retrying with backoff"
-                            );
-                        }
-                        sleep(self.poll_backoff.next_delay()).await;
+                }
+                Ok(_) => self.note_poll_success(),
+                Err(error) => {
+                    if let Some(notice) = self.poll_failures.fail() {
+                        warn!(
+                            ?error,
+                            attempts = notice.attempts,
+                            elapsed_ms = notice.elapsed_ms,
+                            suppressed = notice.suppressed,
+                            "ledger dispatcher poll failed; retrying with backoff"
+                        );
+                    }
+                    let backoff = self.poll_backoff.next_delay();
+                    tokio::select! {
+                        () = &mut shutdown => break,
+                        _ = sleep(backoff) => {}
                     }
                 }
             }
         }
     }
+}
+
+enum WaitForWorkStatus {
+    Preview(Vec<OutboxRecord>),
+    Timeout,
+    Unavailable,
 }
 
 #[derive(Debug)]

@@ -1,3 +1,5 @@
+> **当前实时 API 权威基线（2026-12-27）：** 见英文文档 [Canonical HFT gates and live order-API baseline](../PERFORMANCE.md#canonical-hft-gates-and-live-order-api-baseline-2026-12-27)。本文件其余表格为历史或子系统级基准。
+
 # 性能细节
 
 ## 生产配置决策（2026-11-08）
@@ -13,7 +15,7 @@
 | 读策略 | `local_lease`（默认）使用 OpenRaft 调用侧 lease 缓存；NTP/PTP 时钟漂移有界且 `/read-policy/status` 显示 lease 命中时保留，否则设置 `--read-policy read_index`；核心 `lease` 路径保留用于对比 |
 | Raft 运行时 | `RAFT_CORE_WORKERS` 未设置或 0（共享运行时） |
 | OpenRaft 批处理 | 默认 `max_payload_entries=300`、`purge_batch_size=1`、`api_batch_linger_ms=0` |
-| 写入准入 | 每节点 1,024 个并发 `/write` 或 `/write_batch` 请求；超出返回 `429`；`512` 为更紧尾延迟选项，`--max-inflight-writes 0` 关闭 |
+| 写入准入 | 每节点 1,024 个并发 `/write` 或 `/write_batch` 请求及 8,192 个在途订单单位（批次按条目数计）；超出返回 `429`；`512` 为更紧尾延迟选项，`--max-inflight-writes 0` 关闭两项限制 |
 | 快照 | 默认每 100,000 条日志或 30 分钟 |
 | 异步 WAL | 关闭 |
 | 构建 | 默认 release profile，无需 LTO |
@@ -30,7 +32,8 @@
 **216,163 单/s**。单节点无 fsync 串行更高（9,648/s），因为没有 3/4 quorum 往返；容量估算用集群行。
 
 客户端：`/write_batch` 每批 32–128 单。128 单吞吐最高；32–64 延迟更低。服务端默认每节点最多
-**1,024** 个并发 `/write` 或 `/write_batch` 请求；超出返回 `429`，客户端应退避重试。约 1,024 个
+**1,024** 个并发 `/write` 或 `/write_batch` 请求和 **8,192** 个在途订单单位（批次按条目数计）；
+超出返回 `429`，客户端应退避重试。约 1,024 个
 并发客户端且需要更紧尾延迟时降到 `512`；`--max-inflight-writes 0` 可关闭拒绝。批量实测形状为
 100 个并发 32 单批次，远低于该上限。`apply` 在整批期间持有状态机锁，不要超过 128 单上限。
 
@@ -68,7 +71,7 @@
 
 ## 已实现的性能设计
 
-- 每节点写入准入默认限制 1,024 个并发 `/write` 和 `/write_batch` 请求，超出返回 `429`，并在 `/admission/status` 暴露上限、在途、峰值、准入和拒绝计数；512 为更紧尾延迟选项，0 关闭拒绝。
+- 每节点写入准入默认限制 1,024 个并发 `/write` 和 `/write_batch` 请求及 8,192 个在途订单单位（批次按条目数计），超出返回 `429`，并在 `/admission/status` 暴露请求/订单单位上限、在途、峰值、准入和拒绝计数；512 为更紧尾延迟选项，`--max-inflight-writes 0` 关闭两项限制。
 - 每个复制追加批次按 `--max-wal-append-bytes`（默认 8 MiB）切成按字节有界的写入，但仍共用一次磁盘锁和一次 fsync；fsync 由 `RAFT_WAL_FSYNC_MS` 控制（未设置 = 不 fsync，`0` = 每次追加，`N` = 每 N ms 周期）。默认 8 MiB 不会切分 100 条的 storage 基准批次，追加速率保持在既有运行波动范围内（两次本机运行 1.26M–3.30M 条/s，既有基线 2.15M）。
 - `pread` 读取配缓存文件句柄，追加与复制读取互不阻塞。
 - 订单簿、事件窗口和去重表常驻内存，`apply` 不做磁盘 IO。

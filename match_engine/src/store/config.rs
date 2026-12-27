@@ -20,6 +20,7 @@ use crate::DEFAULT_SNAPSHOT_INTERVAL;
 use crate::MatchEngineNodeId;
 use crate::market_data::MarketDataConfig;
 use crate::network::admission::DEFAULT_MAX_INFLIGHT_EVENT_WAITS;
+use crate::network::admission::DEFAULT_MAX_INFLIGHT_WRITE_ORDERS;
 use crate::network::admission::DEFAULT_MAX_INFLIGHT_WRITES;
 use crate::network::read_policy::ReadPolicyMode;
 use crate::store::state_machine::DEFAULT_MAX_EVENTS;
@@ -43,6 +44,8 @@ pub const WAL_FSYNC_MS_ENV: &str = "RAFT_WAL_FSYNC_MS";
 
 /// Environment variable for the maximum bytes written by one WAL append call.
 pub const MAX_WAL_APPEND_BYTES_ENV: &str = "MATCHENGINE_MAX_WAL_APPEND_BYTES";
+/// Environment variable overriding the concurrent write-order admission budget.
+pub const MAX_INFLIGHT_WRITE_ORDERS_ENV: &str = "MATCHENGINE_MAX_INFLIGHT_WRITE_ORDERS";
 
 /// Default root directory for node data.
 pub const DEFAULT_DATA_DIR: &str = "/tmp/matchengine-raft";
@@ -123,6 +126,12 @@ pub struct StorageConfig {
     /// `0` disables rejection while still collecting in-flight counters.
     pub max_inflight_writes: usize,
 
+    /// Maximum in-flight order units across concurrent write requests.
+    ///
+    /// A single request costs one unit; a batch costs its order count. `0`
+    /// disables the order bound; a zero request limit disables both.
+    pub max_inflight_write_orders: usize,
+
     /// Maximum concurrent `/events` long-poll requests per node.
     ///
     /// `0` disables rejection while still collecting in-flight counters.
@@ -168,6 +177,20 @@ pub fn max_wal_append_bytes_from_env() -> usize {
     }
 }
 
+/// Reads the in-flight order budget from `MATCHENGINE_MAX_INFLIGHT_WRITE_ORDERS`.
+pub fn max_inflight_write_orders_from_env() -> usize {
+    match std::env::var(MAX_INFLIGHT_WRITE_ORDERS_ENV) {
+        Ok(value) => value.parse().unwrap_or_else(|_| {
+            tracing::warn!(
+                value,
+                "MATCHENGINE_MAX_INFLIGHT_WRITE_ORDERS must be a non-negative integer; using the default"
+            );
+            DEFAULT_MAX_INFLIGHT_WRITE_ORDERS
+        }),
+        Err(_) => DEFAULT_MAX_INFLIGHT_WRITE_ORDERS,
+    }
+}
+
 impl Default for StorageConfig {
     fn default() -> Self {
         let data_dir = std::env::var_os(DATA_DIR_ENV)
@@ -207,6 +230,7 @@ impl Default for StorageConfig {
             min_voters,
             read_policy: ReadPolicyMode::default(),
             max_inflight_writes: DEFAULT_MAX_INFLIGHT_WRITES,
+            max_inflight_write_orders: max_inflight_write_orders_from_env(),
             max_inflight_event_waits: DEFAULT_MAX_INFLIGHT_EVENT_WAITS,
             async_wal: false,
         }
@@ -228,6 +252,7 @@ impl StorageConfig {
             min_voters: 1,
             read_policy: ReadPolicyMode::default(),
             max_inflight_writes: DEFAULT_MAX_INFLIGHT_WRITES,
+            max_inflight_write_orders: DEFAULT_MAX_INFLIGHT_WRITE_ORDERS,
             max_inflight_event_waits: DEFAULT_MAX_INFLIGHT_EVENT_WAITS,
             async_wal: false,
         }
@@ -299,6 +324,14 @@ impl StorageConfig {
     /// `0` disables rejection while still collecting in-flight counters.
     pub fn with_max_inflight_writes(mut self, max_inflight_writes: usize) -> Self {
         self.max_inflight_writes = max_inflight_writes;
+        self
+    }
+
+    /// Sets the concurrent write-order admission budget.
+    ///
+    /// `0` disables the order bound; a zero request limit disables both.
+    pub fn with_max_inflight_write_orders(mut self, max_inflight_write_orders: usize) -> Self {
+        self.max_inflight_write_orders = max_inflight_write_orders;
         self
     }
 
@@ -445,6 +478,27 @@ mod tests {
             StorageConfig::new("/data")
                 .with_read_policy(ReadPolicyMode::LocalLease)
                 .read_policy
+        );
+    }
+
+    #[test]
+    fn max_inflight_write_orders_defaults_to_8192_and_is_configurable() {
+        assert_eq!(8_192, DEFAULT_MAX_INFLIGHT_WRITE_ORDERS);
+        assert_eq!(
+            DEFAULT_MAX_INFLIGHT_WRITE_ORDERS,
+            StorageConfig::new("/data").max_inflight_write_orders
+        );
+        assert_eq!(
+            0,
+            StorageConfig::new("/data")
+                .with_max_inflight_write_orders(0)
+                .max_inflight_write_orders
+        );
+        assert_eq!(
+            4_096,
+            StorageConfig::new("/data")
+                .with_max_inflight_write_orders(4_096)
+                .max_inflight_write_orders
         );
     }
 

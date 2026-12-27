@@ -253,15 +253,16 @@ rejected/margin, `-2011`/`-2013` unknown order and `-2018` insufficient balance.
 
 | Surface | Bound |
 |---|---|
-| `/api/v1/state` | one bounded per-user snapshot (up to 200 orders/stops) per depth; cached for 1 s |
+| `/api/v1/state` | one bounded per-user snapshot (up to 200 orders/stops) per depth; snapshot cached for 1 s, serialized bodies poll-coalesced for 5 ms (`fresh=1` bypasses) |
 | `/api/v1/book` | 200 rows per response |
-| `/api/v1/events` | page limit 1–1000 |
+| `/api/v1/events` | page limit 1–1000 (default 100); `wait_ms=0` pages share a 10 ms serialized poll-coalescing cache |
 | `/api/v1/orders/batch` | up to 64 intents (spot/perp/delivery; see route notes) |
 | `/api/v1/orders/cancel/batch` | up to 128 cancels (spot/perp/delivery) |
 | `/options/v1/orders/batch` | up to 64 option intents, optionally across contracts |
+| `/options/v1/orders/cancel/batch` | up to 128 unique option cancels, optionally across contracts |
 | `/options/v1/chain` | bounded chain page (limit/offset/expiry/right) |
-| `/options/v1/orders` | 1–512 rows per page (`before`/`cursor` pagination; `X-Options-Next-Before`/`X-Options-Has-More`) |
-| `/options/v1/overview` | one ledger-wide snapshot (200 orders, 64 transfers) |
+| `/options/v1/orders` | 1–512 rows per page (`before`/`cursor` pagination; `X-Options-Next-Before`/`X-Options-Has-More`); serialized body cached until the options ledger applied sequence/catalog revision changes |
+| `/options/v1/overview` | one ledger-wide snapshot (200 orders, 64 transfers); serialized body cached until the options ledger applied sequence/catalog revision changes |
 | `/eapi/v1` depth | 1–1000 levels |
 | Public WS | 1,024 streams per connection, one symbol stream set per subscription |
 
@@ -612,6 +613,7 @@ and `status_url` carry the symbol.
 | `GET` | `/options/v1/orders/{id}?symbol=…` | Intent/engine-order projection |
 | `DELETE` | `/options/v1/orders/{id}?symbol=…` | Replicated cancel intent; `202` |
 | `POST` | `/options/v1/orders/{id}/amend?symbol=…` | Replicated amend + hold delta; `202` |
+| `POST` | `/options/v1/orders/cancel/batch` | Explicit server-side batch cancel: `{"user_id":…,"wait_ms":…,"symbol":…,"target":…,"orders":[{"order_id":"…","symbol":"…","target":"…"}]}` (1–128 unique ids; top-level `symbol`/`target` defaults). One `GetOrders` read and one `SubmitBatch` of `CancelOptionIntent` per options ledger, then `wait_ms` (cap 2 s) waits on one `WaitOrders` applied-sequence watch per ledger for terminal or cancel-dead outcomes. Returns `{schema_version,target,product:"options",results:[BatchOrderResult…]}` in request order (`target` empty when mixed contracts); unknown/foreign/mismatched rows are per-item `REJECTED` errors, already-terminal rows are idempotent successes, waits that expire stay `PENDING_CANCEL`, and cancels remain allowed in close-only. Older ledgers fall back to coalesced `GetOrders` polling on `Unimplemented`. |
 | `DELETE` | `/options/v1/orders?user_id=…&symbol=&underlying=&group=&side=&expiry_ts=` | Scoped mass cancel across matching contracts (at least one filter); paginates all open orders and returns `{cancelled,pending,errors}` per-order outcomes |
 | `POST` | `/options/v1/orders/cancel-all` | Same scoped mass cancel over query filters (`symbol`/`target`/`underlying`/`group`/`side`/`expiry_ts`); `202` with per-order `{cancelled,pending,errors}` |
 
@@ -653,7 +655,13 @@ the target's projected `phase` is close-only/settling, the ledger contract is no
 risk (`listed`/pending, `close_only`, `expiry_halt`, `settling`, `settled`, `delisted`), or the
 last-trade cutoff has passed; the check runs before premium/IM is reserved or an intent is
 created, and `/options/v1/margin/quote` applies the same gate before quoting. Reduce-only
-cancels/orders continue only while the ledger accepts reduction. Response `202`:
+cancels/orders continue only while the ledger accepts reduction. The entry path caches the
+contract spec briefly (non-trading states always refresh) and relies on the ledger reserve's
+own target close-only and contract gates, so it performs no separate synchronous target-status
+read; a fresh `wait_ms=0` placement returns `202` straight from the durable
+`PlaceOptionIntent` write without a follow-up bound probe, while a positive `wait_ms` uses the
+ledger `WaitOrders` applied-sequence watch (with the legacy polling fallback on
+`Unimplemented`). Response `202`:
 
 ```json
 {
@@ -1109,12 +1117,13 @@ events are product push sockets, not Binance's `executionReport`/`ORDER_TRADE_UP
 | `/api/v1/orders/batch` | 64 intents; spot/perp/delivery ledger products, same target per batch |
 | `/api/v1/orders/cancel/batch` | 128 cancels; spot/perp/delivery, ledger-mode batches per shard |
 | `/options/v1/orders/batch` | 64 intents; optionally across option contracts, grouped per options ledger |
+| `/options/v1/orders/cancel/batch` | 128 explicit cancels; optionally across option contracts, one `SubmitBatch` + terminal `WaitOrders` per options ledger |
 | Options chain | bounded page; `limit`/`offset`/`expiry_ts`/`right` |
 | Options orders | 1–512 rows |
 | Unified REST rate limits | Per-identity counters shared across `/api/v3/*`, `/fapi/v1/*`, `/eapi/v1/*` and public market-data REST: 2,400 request weight/minute; 300 orders/10 seconds and 1,200 orders/minute. Every response carries `X-MBX-USED-WEIGHT-1M`, `X-MBX-ORDER-COUNT-10S` and `X-MBX-ORDER-COUNT-1M` (identity is the mapped API-key user or demo `userId`; unsigned public traffic uses a hashed key/public bucket). The first over-limit request returns `429` with the shared envelope (`-1003` weight, `-1015` order count), `Retry-After: 1` and `retryAfterMs: 1000`; repeated over-limit requests in the same window escalate to `418` with the same envelope/headers. Order counts are charged on order-mutating requests (single order POST/DELETE/cancelReplace, batch/all-open cancel requests). `GET /api/v3/rateLimit/order` and `/fapi/v1/rateLimit/order` return the current 10-second and 1-minute `ORDERS` counts/limits for that identity (`rateLimitType`, `interval`, `intervalNum`, `limit`, `count`). |
 | Public WS | 1,024 streams/connection; queue/byte budgets; `1013` on slow consumer |
 | Event page | 1–1000; long-poll `wait_ms` ≤1000 |
-| Engine write admission | 1,024 in-flight per node by default; `429`/`RESOURCE_EXHAUSTED` over the limit |
+| Engine write admission | 1,024 in-flight requests and 8,192 in-flight order units per node by default (`/write_batch` costs one request slot plus one order unit per request); `429`/`RESOURCE_EXHAUSTED` over either bound; `--max-inflight-writes 0` disables both |
 
 Failure rules:
 

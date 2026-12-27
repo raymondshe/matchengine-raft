@@ -9,6 +9,7 @@ mod error;
 mod event_hub;
 mod exchange_api;
 mod freeze;
+mod grpc_runtime;
 mod health;
 mod ledger_flow;
 mod load_shed;
@@ -1039,6 +1040,7 @@ async fn main() -> anyhow::Result<()> {
             .service(options_api::place_batch_handler)
             .service(options_api::order_handler)
             .service(options_api::cancel_handler)
+            .service(options_api::cancel_batch_handler)
             .service(options_api::amend_handler)
             .service(options_api::state_handler)
             .service(options_api::overview_handler)

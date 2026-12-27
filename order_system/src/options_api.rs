@@ -6,6 +6,7 @@
 //! from the engine's replicated depth/last-trade/event window and, when
 //! configured, from the market-data service for kline history.
 
+use std::collections::BTreeMap;
 use std::collections::BTreeSet;
 use std::collections::HashMap;
 use std::collections::HashSet;
@@ -16,22 +17,31 @@ use std::time::Instant;
 use actix_web::HttpResponse;
 use actix_web::get;
 use actix_web::post;
+use actix_web::web::Bytes;
 use actix_web::web::Data;
 use actix_web::web::Json;
 use actix_web::web::Path;
 use actix_web::web::Query;
 use serde::Deserialize;
+use serde::Deserializer;
 use serde::Serialize;
 
+use matchengine_options_ledger::client::ClientError as OptionLedgerClientError;
 use matchengine_options_ledger::client::OptionLedgerClient;
 use matchengine_options_ledger::risk::ChainPage;
 use matchengine_options_ledger::risk::ChainRow;
 use matchengine_options_ledger::types::OptionAccountRisk;
+use matchengine_options_ledger::types::OptionCommand;
 use matchengine_options_ledger::types::OptionContractSpec;
 use matchengine_options_ledger::types::OptionOutcome;
 use matchengine_options_ledger::types::OptionPositionView;
 use matchengine_options_ledger::types::OptionRight;
+use matchengine_options_ledger::types::OrderIntent;
+use matchengine_options_ledger::types::OrderState;
 use matchengine_options_ledger::types::OrderView;
+use matchengine_options_ledger::types::OutboxKind as OptionOutboxKind;
+use matchengine_options_ledger::types::OutboxState;
+use matchengine_options_ledger::types::WaitOrder as OptionWaitOrder;
 use matchengine_raft::match_result::EventId;
 use matchengine_raft::match_result::MatchEvent;
 use matchengine_raft::match_result::MatchEventKind;
@@ -65,6 +75,86 @@ use crate::state::PlaceBatchOutcome;
 use crate::state::SCHEMA_VERSION;
 
 const MAX_WAIT_MS: u64 = crate::state::MAX_ORDER_WAIT_MS;
+const MAX_OPTIONS_READ_CACHE: usize = 64;
+
+#[derive(Default)]
+pub(crate) struct OptionsReadCache {
+    entries: HashMap<String, CachedOptionsResponse>,
+}
+
+impl OptionsReadCache {
+    pub(crate) fn clear(&mut self) {
+        self.entries.clear();
+    }
+}
+
+#[derive(Clone)]
+struct CachedOptionsResponse {
+    token: String,
+    bytes: Bytes,
+    next_before: Option<u64>,
+}
+
+fn options_cache_get(app: &DemoApp, key: &str, token: &str) -> Option<(Bytes, Option<u64>)> {
+    let cache = app
+        .options_read_cache
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let entry = cache.entries.get(key)?;
+    (entry.token == token).then(|| (entry.bytes.clone(), entry.next_before))
+}
+
+fn options_cache_put(
+    app: &DemoApp,
+    key: String,
+    token: String,
+    bytes: Bytes,
+    next_before: Option<u64>,
+) {
+    let mut cache = app
+        .options_read_cache
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    if cache.entries.len() >= MAX_OPTIONS_READ_CACHE && !cache.entries.contains_key(&key) {
+        cache.entries.clear();
+    }
+    cache.entries.insert(
+        key,
+        CachedOptionsResponse {
+            token,
+            bytes,
+            next_before,
+        },
+    );
+}
+
+/// Applied-sequence token for one options ledger client's small `stats` read.
+pub(crate) async fn options_ledger_seq(client: &OptionLedgerClient) -> Option<u64> {
+    let stats = tokio::time::timeout(
+        std::time::Duration::from_millis(250),
+        client.read_json("stats"),
+    )
+    .await
+    .ok()?
+    .ok()?;
+    stats.get("seq").and_then(serde_json::Value::as_u64)
+}
+
+/// Combined applied-sequence token across every configured options ledger plus
+/// the target catalog revision. `None` skips caching rather than failing the
+/// read when the lightweight sequence probe is unavailable.
+pub(crate) async fn options_read_token(app: &DemoApp) -> Option<String> {
+    let handles = option_ledger_handles(app);
+    if handles.is_empty() {
+        return None;
+    }
+    let mut token = format!("rv{}", app.catalog_revision());
+    for (addr, client) in handles {
+        let seq = options_ledger_seq(&client).await?;
+        token.push_str(&format!("|{addr}={seq}"));
+    }
+    Some(token)
+}
 
 #[derive(Deserialize, Default)]
 pub struct TargetQuery {
@@ -425,16 +515,24 @@ pub(crate) fn history_contract_scope(
     }
 }
 
-/// Scoped newest-first order page across one or more option ledgers (#63d).
-/// Returns the rows plus an optional `created_seq` cursor for the next page.
-pub(crate) async fn scoped_orders_page(
+/// Scoped order page plus contract metadata resolved from the same ledger
+/// `contracts()` read, so the native order list does not fetch the catalog a
+/// second time.
+pub(crate) struct OrdersPageWithMeta {
+    pub rows: Vec<OrderView>,
+    pub next_before: Option<u64>,
+    pub meta: HashMap<u32, (OptionContractSpec, String)>,
+}
+
+async fn scoped_orders_page_inner(
     app: &DemoApp,
     user: u64,
     open_only: bool,
     filters: &CancelFilters,
     before: u64,
     limit: usize,
-) -> Result<(Vec<OrderView>, Option<u64>), ApiError> {
+    include_meta: bool,
+) -> Result<OrdersPageWithMeta, ApiError> {
     let scoped_single = filters
         .symbol
         .as_deref()
@@ -450,14 +548,52 @@ pub(crate) async fn scoped_orders_page(
     let (backends, side) = resolve_option_backends(app, filters).await?;
     let groups = ledger_contract_groups(backends)?;
     let mut rows = Vec::new();
+    let mut meta = HashMap::new();
     for (backend, contracts) in groups {
         let options = backend.options_required()?;
+        let specs = if !scoped_single || include_meta {
+            Some(options.client().contracts().await.map_err(ledger_error)?)
+        } else {
+            None
+        };
         let contract_ids = if scoped_single {
             contracts
         } else {
-            let specs = options.client().contracts().await.map_err(ledger_error)?;
-            history_contract_scope(&specs, &contracts, filters.expiry_ts, group_scoped)
+            history_contract_scope(
+                specs.as_deref().unwrap_or(&[]),
+                &contracts,
+                filters.expiry_ts,
+                group_scoped,
+            )
         };
+        if include_meta && let Some(specs) = &specs {
+            let ledger_addr = options.ledger_addr();
+            let mut underlying_by_id = HashMap::new();
+            for target in app.targets() {
+                let Some(other) = target.options() else {
+                    continue;
+                };
+                if other.ledger_addr() != ledger_addr {
+                    continue;
+                }
+                if let Some(spec) = specs
+                    .iter()
+                    .find(|spec| spec.contract_id == other.contract_id())
+                {
+                    underlying_by_id
+                        .entry(spec.underlying_id)
+                        .or_insert_with(|| target.options_underlying().to_string());
+                }
+            }
+            for spec in specs {
+                let underlying = underlying_by_id
+                    .get(&spec.underlying_id)
+                    .cloned()
+                    .unwrap_or_default();
+                meta.entry(spec.contract_id)
+                    .or_insert_with(|| (spec.clone(), underlying));
+            }
+        }
         let mut page = options
             .orders_filtered(user, open_only, Some(&contract_ids), side, before, limit)
             .await?;
@@ -477,7 +613,26 @@ pub(crate) async fn scoped_orders_page(
     } else {
         None
     };
-    Ok((rows, next_before))
+    Ok(OrdersPageWithMeta {
+        rows,
+        next_before,
+        meta,
+    })
+}
+
+/// Scoped newest-first order page across one or more option ledgers (#63d).
+/// Returns the rows plus an optional `created_seq` cursor for the next page.
+pub(crate) async fn scoped_orders_page(
+    app: &DemoApp,
+    user: u64,
+    open_only: bool,
+    filters: &CancelFilters,
+    before: u64,
+    limit: usize,
+) -> Result<(Vec<OrderView>, Option<u64>), ApiError> {
+    let page =
+        scoped_orders_page_inner(app, user, open_only, filters, before, limit, false).await?;
+    Ok((page.rows, page.next_before))
 }
 
 /// Resolve all positions for one user matching an optional underlying/scope
@@ -831,24 +986,70 @@ pub async fn orders_handler(app: Data<DemoApp>, query: Query<OrdersQuery>) -> Ht
         &query.side,
         query.expiry_ts,
     );
-    match scoped_orders_page(&app, query.user_id, query.open, &filters, before, limit).await {
-        Ok((rows, next_before)) => {
-            let meta = if rows.is_empty() {
-                HashMap::new()
-            } else {
-                option_contract_meta_map(&app).await
-            };
-            let rows: Vec<serde_json::Value> = rows
+    let cache_key = format!(
+        "orders:{}:{}:{}:{}:{}:{}:{}:{:?}:{}:{}",
+        query.user_id,
+        query.open,
+        query.target.as_deref().unwrap_or(""),
+        query.symbol.as_deref().unwrap_or(""),
+        query.underlying.as_deref().unwrap_or(""),
+        query.group.as_deref().unwrap_or(""),
+        query.side.as_deref().unwrap_or(""),
+        query.expiry_ts,
+        before,
+        limit
+    );
+    let token = options_read_token(&app).await;
+    if let Some(token) = token.as_deref()
+        && let Some((bytes, next_before)) = options_cache_get(&app, &cache_key, token)
+    {
+        let mut response = HttpResponse::Ok();
+        if let Some(next) = next_before {
+            response.insert_header(("X-Options-Next-Before", next.to_string()));
+            response.insert_header(("X-Options-Has-More", "true"));
+        } else {
+            response.insert_header(("X-Options-Has-More", "false"));
+        }
+        return response.content_type("application/json").body(bytes);
+    }
+    match scoped_orders_page_inner(
+        &app,
+        query.user_id,
+        query.open,
+        &filters,
+        before,
+        limit,
+        true,
+    )
+    .await
+    {
+        Ok(page) => {
+            let next_before = page.next_before;
+            let metas: Vec<OrderContractMeta> = page
+                .rows
                 .iter()
                 .map(|view| {
-                    let contract = meta.get(&view.order.contract);
-                    order_view_json_with(
-                        view,
-                        contract.map(|(spec, _)| spec),
-                        contract.map_or("", |(_, underlying)| underlying.as_str()),
-                    )
+                    page.meta
+                        .get(&view.order.contract)
+                        .map(|(spec, underlying)| order_contract_meta(Some(spec), underlying))
+                        .unwrap_or_default()
                 })
                 .collect();
+            let rows: Vec<OptionOrderRow> = page
+                .rows
+                .iter()
+                .zip(metas.iter())
+                .map(|(view, meta)| option_order_row(view, meta))
+                .collect();
+            let bytes = match serde_json::to_vec(&rows) {
+                Ok(bytes) => Bytes::from(bytes),
+                Err(error) => {
+                    return api_error(ApiError::decode(format!("options orders json: {error}")));
+                }
+            };
+            if let Some(token) = token {
+                options_cache_put(&app, cache_key, token, bytes.clone(), next_before);
+            }
             let mut response = HttpResponse::Ok();
             if let Some(next) = next_before {
                 response.insert_header(("X-Options-Next-Before", next.to_string()));
@@ -856,7 +1057,7 @@ pub async fn orders_handler(app: Data<DemoApp>, query: Query<OrdersQuery>) -> Ht
             } else {
                 response.insert_header(("X-Options-Has-More", "false"));
             }
-            response.json(rows)
+            response.content_type("application/json").body(bytes)
         }
         Err(error) => api_error(error),
     }
@@ -887,6 +1088,7 @@ pub async fn place_handler(app: Data<DemoApp>, ticket: Json<PlaceTicket>) -> Htt
         Ok(tif) => tif,
         Err(error) => return api_error(error),
     };
+    app.invalidate_read_caches();
     let intent = match options
         .place_intent(
             ticket.user_id,
@@ -907,10 +1109,18 @@ pub async fn place_handler(app: Data<DemoApp>, ticket: Json<PlaceTicket>) -> Htt
         Ok(intent) => intent,
         Err(error) => return api_error(error),
     };
+    app.invalidate_read_caches();
     let wait = ticket.wait_ms.unwrap_or(0).min(MAX_WAIT_MS);
-    let view = match wait_for_bound(options, intent.order_id, wait).await {
-        Ok(view) => view,
-        Err(error) => return api_error(error),
+    // A fresh durable intent cannot be bound yet; skip the zero-wait probe so
+    // the HTTP 202 acceptance path stays one ledger write. A retry against an
+    // existing non-pending intent still reads its bound/terminal view.
+    let view = if wait == 0 && intent.state == OrderState::PendingSubmit {
+        None
+    } else {
+        match wait_for_bound(options, intent.order_id, wait).await {
+            Ok(view) => view,
+            Err(error) => return api_error(error),
+        }
     };
     let bound = view
         .as_ref()
@@ -1168,7 +1378,9 @@ pub async fn place_batch_handler(
         }
     }
 
+    app.invalidate_read_caches();
     let outcomes = submit_place_batch(commands).await;
+    app.invalidate_read_caches();
     if outcomes.len() != pending.len() {
         return api_error(ApiError::decode(format!(
             "options batch returned {} outcomes for {} tickets",
@@ -1292,7 +1504,7 @@ struct LocatedOptionOrder {
     underlying: String,
 }
 
-fn option_ledger_handles(app: &DemoApp) -> Vec<(String, OptionLedgerClient)> {
+pub(crate) fn option_ledger_handles(app: &DemoApp) -> Vec<(String, OptionLedgerClient)> {
     let mut handles: Vec<(String, OptionLedgerClient)> = Vec::new();
     for backend in app.targets() {
         let Some(options) = backend.options() else {
@@ -1391,94 +1603,97 @@ async fn find_option_order(
     Ok(None)
 }
 
-async fn option_contract_meta_map(app: &DemoApp) -> HashMap<u32, (OptionContractSpec, String)> {
-    let mut rows = HashMap::new();
-    for (ledger_addr, client) in option_ledger_handles(app) {
-        let Ok(specs) = client.contracts().await else {
-            continue;
-        };
-        let mut underlying_by_id = HashMap::new();
-        for backend in app.targets() {
-            let Some(options) = backend.options() else {
-                continue;
-            };
-            if options.ledger_addr() != ledger_addr {
-                continue;
-            }
-            if let Some(spec) = specs
-                .iter()
-                .find(|spec| spec.contract_id == options.contract_id())
-            {
-                underlying_by_id
-                    .entry(spec.underlying_id)
-                    .or_insert_with(|| backend.options_underlying().to_string());
-            }
-        }
-        for spec in specs {
-            let underlying = underlying_by_id
-                .get(&spec.underlying_id)
-                .cloned()
-                .unwrap_or_default();
-            rows.entry(spec.contract_id).or_insert((spec, underlying));
-        }
-    }
-    rows
+/// Contract metadata fields merged onto option order rows. Borrowed by the
+/// row serializer so a large order page does not build a `serde_json::Value`
+/// tree or clone contract strings for every row.
+#[derive(Serialize, Default)]
+struct OrderContractMeta {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    symbol: Option<String>,
+    #[serde(rename = "contractId", skip_serializing_if = "Option::is_none")]
+    contract_id: Option<u32>,
+    #[serde(rename = "expiryTs", skip_serializing_if = "Option::is_none")]
+    expiry_ts: Option<u64>,
+    #[serde(rename = "expiryDate", skip_serializing_if = "Option::is_none")]
+    expiry_date: Option<u64>,
+    #[serde(rename = "lastTradeTs", skip_serializing_if = "Option::is_none")]
+    last_trade_ts: Option<u64>,
+    #[serde(rename = "settlementTs", skip_serializing_if = "Option::is_none")]
+    settlement_ts: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    strike: Option<Fixed>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    right: Option<&'static str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    underlying: Option<String>,
+    #[serde(rename = "underlyingCode", skip_serializing_if = "Option::is_none")]
+    underlying_code: Option<String>,
+    #[serde(rename = "contractStatus", skip_serializing_if = "Option::is_none")]
+    contract_status: Option<&'static str>,
 }
 
-fn merge_order_contract_metadata(
-    value: &mut serde_json::Value,
-    spec: &OptionContractSpec,
-    underlying: &str,
-) {
-    let symbol = option_api_symbol(underlying, spec);
-    let fields = [
-        ("symbol", serde_json::json!(symbol)),
-        ("contractId", serde_json::json!(spec.contract_id)),
-        ("expiryTs", serde_json::json!(spec.expiry_ts)),
-        ("expiryDate", serde_json::json!(spec.expiry_ts)),
-        ("lastTradeTs", serde_json::json!(spec.last_trade_ts)),
-        ("settlementTs", serde_json::json!(spec.settlement_ts)),
-        ("strike", serde_json::json!(spec.strike)),
-        ("right", serde_json::json!(spec.right.as_str())),
-        (
-            "underlying",
-            serde_json::json!(crate::options_flow::api_underlying(underlying)),
-        ),
-        (
-            "underlyingCode",
-            serde_json::json!(underlying_base(underlying)),
-        ),
-        ("contractStatus", serde_json::json!(spec.status.as_str())),
-    ];
-    if let Some(object) = value.as_object_mut() {
-        for (key, field) in &fields {
-            object.insert((*key).to_string(), field.clone());
-        }
-        if let Some(order) = object
-            .get_mut("order")
-            .and_then(serde_json::Value::as_object_mut)
-        {
-            for (key, field) in fields {
-                order.entry(key.to_string()).or_insert(field);
-            }
-        }
+fn order_contract_meta(spec: Option<&OptionContractSpec>, underlying: &str) -> OrderContractMeta {
+    let Some(spec) = spec else {
+        return OrderContractMeta::default();
+    };
+    OrderContractMeta {
+        symbol: Some(option_api_symbol(underlying, spec)),
+        contract_id: Some(spec.contract_id),
+        expiry_ts: Some(spec.expiry_ts),
+        expiry_date: Some(spec.expiry_ts),
+        last_trade_ts: Some(spec.last_trade_ts),
+        settlement_ts: Some(spec.settlement_ts),
+        strike: Some(spec.strike),
+        right: Some(spec.right.as_str()),
+        underlying: Some(crate::options_flow::api_underlying(underlying)),
+        underlying_code: Some(underlying_base(underlying).to_string()),
+        contract_status: Some(spec.status.as_str()),
     }
 }
 
-fn order_view_json_with(
-    view: &OrderView,
-    spec: Option<&OptionContractSpec>,
-    underlying: &str,
-) -> serde_json::Value {
-    let mut value = order_view_json(view);
-    if let Some(spec) = spec {
-        merge_order_contract_metadata(&mut value, spec, underlying);
-    }
-    value
+#[derive(Serialize)]
+struct OrderIntentRow<'a> {
+    #[serde(flatten)]
+    order: &'a OrderIntent,
+    #[serde(flatten)]
+    meta: &'a OrderContractMeta,
 }
 
-fn order_lookup_json(found: &LocatedOptionOrder) -> serde_json::Value {
-    order_view_json_with(&found.view, found.spec.as_ref(), &found.underlying)
+#[derive(Serialize)]
+struct OptionOrderRow<'a> {
+    order: OrderIntentRow<'a>,
+    submit: &'a OutboxState,
+    cancel: &'a Option<OutboxState>,
+    amend: &'a Option<OutboxState>,
+    client_order_id: &'a Option<String>,
+    status: &'static str,
+    #[serde(rename = "isWorking")]
+    is_working: bool,
+    #[serde(flatten)]
+    meta: &'a OrderContractMeta,
+}
+
+fn option_order_row<'a>(view: &'a OrderView, meta: &'a OrderContractMeta) -> OptionOrderRow<'a> {
+    let status = crate::options_flow::binance_lifecycle_status(
+        view.order.state,
+        view.order.cancel_pending,
+        view.order.pending_amend.is_some(),
+    );
+    let is_working =
+        !view.order.state.is_terminal() && !matches!(view.order.state, OrderState::PendingSubmit);
+    OptionOrderRow {
+        order: OrderIntentRow {
+            order: &view.order,
+            meta,
+        },
+        submit: &view.submit,
+        cancel: &view.cancel,
+        amend: &view.amend,
+        client_order_id: &view.client_order_id,
+        status,
+        is_working,
+        meta,
+    }
 }
 
 #[get("/options/v1/orders/{order_id}")]
@@ -1493,7 +1708,10 @@ pub async fn order_handler(
     let preferred =
         preferred_option_ledger(&app, query.target.as_deref(), query.symbol.as_deref()).await;
     match find_option_order(&app, order_id, preferred.as_deref()).await {
-        Ok(Some(found)) => HttpResponse::Ok().json(order_lookup_json(&found)),
+        Ok(Some(found)) => {
+            let meta = order_contract_meta(found.spec.as_ref(), &found.underlying);
+            HttpResponse::Ok().json(option_order_row(&found.view, &meta))
+        }
         Ok(None) => api_error(ApiError::new(
             actix_web::http::StatusCode::NOT_FOUND,
             "options_unknown_order",
@@ -1503,30 +1721,28 @@ pub async fn order_handler(
     }
 }
 
-fn order_view_json(view: &OrderView) -> serde_json::Value {
-    let status = crate::options_flow::binance_lifecycle_status(
-        view.order.state,
-        view.order.cancel_pending,
-        view.order.pending_amend.is_some(),
-    );
-    let mut value = serde_json::to_value(view).unwrap_or(serde_json::Value::Null);
-    if let Some(object) = value.as_object_mut() {
-        object.insert("status".to_string(), serde_json::json!(status));
-        object.insert(
-            "isWorking".to_string(),
-            serde_json::json!(
-                !view.order.state.is_terminal()
-                    && !matches!(
-                        view.order.state,
-                        matchengine_options_ledger::types::OrderState::PendingSubmit
-                    )
-            ),
-        );
+pub(crate) async fn wait_for_cancel_settled(
+    client: &OptionLedgerClient,
+    order_id: u128,
+    wait_ms: u64,
+) -> Result<Option<OrderView>, ApiError> {
+    let wait = OptionWaitOrder {
+        order_id,
+        kind: OptionOutboxKind::Cancel,
+        wait_ms: wait_ms.min(MAX_WAIT_MS),
+    };
+    match client.wait_orders(std::slice::from_ref(&wait)).await {
+        Ok(views) => Ok(views.into_iter().next().flatten()),
+        Err(OptionLedgerClientError::Status(status))
+            if status.code() == tonic::Code::Unimplemented =>
+        {
+            wait_for_cancel_settled_polling(client, order_id, wait_ms).await
+        }
+        Err(error) => Err(ledger_error(error)),
     }
-    value
 }
 
-pub(crate) async fn wait_for_cancel_settled(
+async fn wait_for_cancel_settled_polling(
     client: &OptionLedgerClient,
     order_id: u128,
     wait_ms: u64,
@@ -1555,6 +1771,27 @@ pub(crate) async fn wait_for_cancel_settled(
 }
 
 pub(crate) async fn wait_for_amend_settled(
+    client: &OptionLedgerClient,
+    order_id: u128,
+    wait_ms: u64,
+) -> Result<Option<OrderView>, ApiError> {
+    let wait = OptionWaitOrder {
+        order_id,
+        kind: OptionOutboxKind::Amend,
+        wait_ms: wait_ms.min(MAX_WAIT_MS),
+    };
+    match client.wait_orders(std::slice::from_ref(&wait)).await {
+        Ok(views) => Ok(views.into_iter().next().flatten()),
+        Err(OptionLedgerClientError::Status(status))
+            if status.code() == tonic::Code::Unimplemented =>
+        {
+            wait_for_amend_settled_polling(client, order_id, wait_ms).await
+        }
+        Err(error) => Err(ledger_error(error)),
+    }
+}
+
+async fn wait_for_amend_settled_polling(
     client: &OptionLedgerClient,
     order_id: u128,
     wait_ms: u64,
@@ -1605,6 +1842,7 @@ pub async fn cancel_handler(
         }
         Err(error) => return api_error(error),
     };
+    app.invalidate_read_caches();
     match found
         .client
         .cancel_intent(order_id)
@@ -1618,6 +1856,7 @@ pub async fn cancel_handler(
         }
         Err(error) => return api_error(error),
     }
+    app.invalidate_read_caches();
     let wait = query.wait_ms.unwrap_or(0).min(MAX_WAIT_MS);
     let view = match wait_for_cancel_settled(&found.client, order_id, wait).await {
         Ok(Some(view)) => view,
@@ -1641,7 +1880,8 @@ pub async fn cancel_handler(
             "the engine rejected the cancel; the order remains open",
         ));
     }
-    let payload = order_view_json_with(&view, found.spec.as_ref(), &found.underlying);
+    let meta = order_contract_meta(found.spec.as_ref(), &found.underlying);
+    let payload = option_order_row(&view, &meta);
     if view.order.state.is_terminal() {
         HttpResponse::Ok().json(payload)
     } else if !view.order.cancel_pending
@@ -1681,6 +1921,7 @@ pub async fn amend_handler(
         }
         Err(error) => return api_error(error),
     };
+    app.invalidate_read_caches();
     match found
         .client
         .amend_intent(order_id, ticket.price, ticket.volume, now_ms())
@@ -1694,6 +1935,7 @@ pub async fn amend_handler(
         }
         Err(error) => return api_error(error),
     }
+    app.invalidate_read_caches();
     let wait = query.wait_ms.unwrap_or(0).min(MAX_WAIT_MS);
     let view = match wait_for_amend_settled(&found.client, order_id, wait).await {
         Ok(Some(view)) => view,
@@ -1714,7 +1956,8 @@ pub async fn amend_handler(
             "the engine rejected the amend; the previous terms remain",
         ));
     }
-    let payload = order_view_json_with(&view, found.spec.as_ref(), &found.underlying);
+    let meta = order_contract_meta(found.spec.as_ref(), &found.underlying);
+    let payload = option_order_row(&view, &meta);
     if view.order.pending_amend.is_none() || view.order.state.is_terminal() {
         HttpResponse::Ok().json(payload)
     } else {
@@ -1755,6 +1998,15 @@ pub async fn state_handler(app: Data<DemoApp>, query: Query<UserQuery>) -> HttpR
     }
 }
 
+#[derive(Serialize)]
+struct OptionsOverviewResponse<'a> {
+    #[serde(rename = "schemaVersion")]
+    schema_version: u8,
+    target: String,
+    user: u64,
+    overview: &'a matchengine_options_ledger::types::UserOverviewView,
+}
+
 #[get("/options/v1/overview")]
 pub async fn overview_handler(app: Data<DemoApp>, query: Query<UserQuery>) -> HttpResponse {
     let backend =
@@ -1766,13 +2018,37 @@ pub async fn overview_handler(app: Data<DemoApp>, query: Query<UserQuery>) -> Ht
         Ok(options) => options,
         Err(error) => return api_error(error),
     };
+    let cache_key = format!("overview:{}:{}", backend.public_id(), query.user_id);
+    let token = options_ledger_seq(options.client())
+        .await
+        .map(|seq| format!("rv{}|seq={seq}", app.catalog_revision()));
+    if let Some(token) = token.as_deref()
+        && let Some((bytes, _)) = options_cache_get(&app, &cache_key, token)
+    {
+        return HttpResponse::Ok()
+            .content_type("application/json")
+            .body(bytes);
+    }
     match options.user_overview(query.user_id, 200, 64).await {
-        Ok(overview) => HttpResponse::Ok().json(serde_json::json!({
-            "schemaVersion": 1,
-            "target": backend.public_id(),
-            "user": query.user_id,
-            "overview": overview,
-        })),
+        Ok(overview) => {
+            let bytes = match serde_json::to_vec(&OptionsOverviewResponse {
+                schema_version: 1,
+                target: backend.public_id(),
+                user: query.user_id,
+                overview: &overview,
+            }) {
+                Ok(bytes) => Bytes::from(bytes),
+                Err(error) => {
+                    return api_error(ApiError::decode(format!("options overview json: {error}")));
+                }
+            };
+            if let Some(token) = token {
+                options_cache_put(&app, cache_key, token, bytes.clone(), None);
+            }
+            HttpResponse::Ok()
+                .content_type("application/json")
+                .body(bytes)
+        }
         Err(error) => api_error(error),
     }
 }
@@ -1979,6 +2255,786 @@ pub async fn settlement_handler(app: Data<DemoApp>, query: Query<UserQuery>) -> 
     }
 }
 
+const MAX_OPTIONS_CANCEL_BATCH: usize = crate::state::MAX_CANCEL_BATCH;
+
+fn deserialize_u128_id<'de, D>(deserializer: D) -> Result<u128, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    struct IdVisitor;
+    impl serde::de::Visitor<'_> for IdVisitor {
+        type Value = u128;
+
+        fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            formatter.write_str("a decimal order id string or integer")
+        }
+
+        fn visit_str<E: serde::de::Error>(self, value: &str) -> Result<u128, E> {
+            value.parse().map_err(E::custom)
+        }
+
+        fn visit_string<E: serde::de::Error>(self, value: String) -> Result<u128, E> {
+            value.parse().map_err(E::custom)
+        }
+
+        fn visit_u64<E: serde::de::Error>(self, value: u64) -> Result<u128, E> {
+            Ok(u128::from(value))
+        }
+
+        fn visit_u128<E: serde::de::Error>(self, value: u128) -> Result<u128, E> {
+            Ok(value)
+        }
+    }
+    deserializer.deserialize_any(IdVisitor)
+}
+
+#[derive(Deserialize)]
+pub struct CancelBatchTicket {
+    #[serde(
+        alias = "orderId",
+        alias = "intent_id",
+        deserialize_with = "deserialize_u128_id"
+    )]
+    pub order_id: u128,
+    #[serde(default)]
+    pub symbol: Option<String>,
+    #[serde(default)]
+    pub target: Option<String>,
+}
+
+#[derive(Deserialize)]
+pub struct CancelBatchRequest {
+    pub user_id: u64,
+    #[serde(default, alias = "waitMs")]
+    pub wait_ms: Option<u64>,
+    /// Default symbol/target for tickets that omit one.
+    #[serde(default)]
+    pub symbol: Option<String>,
+    #[serde(default)]
+    pub target: Option<String>,
+    pub orders: Vec<CancelBatchTicket>,
+}
+
+#[derive(Serialize)]
+pub struct CancelBatchOutcome {
+    pub schema_version: u8,
+    pub target: String,
+    pub product: Product,
+    pub results: Vec<BatchOrderResult>,
+}
+
+struct CancelGroupItem {
+    row: usize,
+    order_id: u128,
+    expected_contract: Option<u32>,
+    target: String,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn cancel_batch_result(
+    order_id: u128,
+    target: String,
+    view: Option<&OrderView>,
+    status: &str,
+    error: Option<String>,
+) -> BatchOrderResult {
+    let order = view.map(|view| &view.order);
+    BatchOrderResult {
+        intent_id: order_id.to_string(),
+        result: OrderResult {
+            schema_version: SCHEMA_VERSION,
+            target,
+            product: Product::Options,
+            sequence: order.and_then(|order| order.engine_sequence),
+            log_index: 0,
+            events: Vec::new(),
+            events_truncated: false,
+            error,
+            intent_id: None,
+            state: order.map(|order| order.state.as_str().to_string()),
+            status: status.to_string(),
+            client_order_id: view.and_then(|view| view.client_order_id.clone()),
+            price: order.map(|order| order.price),
+            orig_qty: order.map(|order| order.volume),
+            executed_qty: order.map(|order| order.filled_volume),
+        },
+    }
+}
+
+fn cancel_view_pending(view: &OrderView) -> bool {
+    view.order.cancel_pending || matches!(view.cancel, Some(OutboxState::Pending))
+}
+
+fn cancel_view_rejected(view: &OrderView) -> bool {
+    !view.order.state.is_terminal() && matches!(view.cancel, Some(OutboxState::Dead))
+}
+
+fn cancel_view_status(view: &OrderView) -> &'static str {
+    crate::options_flow::binance_lifecycle_status(
+        view.order.state,
+        view.order.cancel_pending,
+        view.order.pending_amend.is_some(),
+    )
+}
+
+fn cancel_view_with_terminal_state(mut view: OrderView, state: OrderState) -> OrderView {
+    if state.is_terminal() {
+        view.order.state = state;
+        view.order.cancel_pending = false;
+        view.order.pending_amend = None;
+    }
+    view
+}
+
+fn cancel_batch_unknown(
+    order_id: u128,
+    target: String,
+    view: Option<&OrderView>,
+    message: String,
+) -> BatchOrderResult {
+    cancel_batch_result(order_id, target, view, "REJECTED", Some(message))
+}
+
+async fn wait_cancel_batch(
+    client: &OptionLedgerClient,
+    waits: &[OptionWaitOrder],
+    wait_ms: u64,
+) -> Result<Vec<Option<OrderView>>, ApiError> {
+    match client.wait_orders(waits).await {
+        Ok(views) if views.len() == waits.len() => Ok(views),
+        Ok(views) => Err(ApiError::decode(format!(
+            "options ledger WaitOrders returned {} views for {} waits",
+            views.len(),
+            waits.len()
+        ))),
+        Err(OptionLedgerClientError::Status(status))
+            if status.code() == tonic::Code::Unimplemented =>
+        {
+            wait_cancel_batch_polling(client, waits, wait_ms).await
+        }
+        Err(error) => Err(ledger_error(error)),
+    }
+}
+
+async fn wait_cancel_batch_polling(
+    client: &OptionLedgerClient,
+    waits: &[OptionWaitOrder],
+    wait_ms: u64,
+) -> Result<Vec<Option<OrderView>>, ApiError> {
+    let deadline = Instant::now() + Duration::from_millis(wait_ms.min(MAX_WAIT_MS));
+    let mut last: Vec<Option<OrderView>> = vec![None; waits.len()];
+    let mut pending: Vec<usize> = (0..waits.len()).collect();
+    let mut attempt = 0usize;
+    loop {
+        let ids: Vec<u128> = pending.iter().map(|index| waits[*index].order_id).collect();
+        let views = client.orders(&ids).await.map_err(ledger_error)?;
+        if views.len() != ids.len() {
+            return Err(ApiError::decode(format!(
+                "options ledger GetOrders returned {} views for {} ids",
+                views.len(),
+                ids.len()
+            )));
+        }
+        let mut remaining = Vec::new();
+        for (index, view) in pending.into_iter().zip(views) {
+            if let Some(view) = &view {
+                last[index] = Some(view.clone());
+            }
+            let settled = last[index]
+                .as_ref()
+                .is_some_and(|view| view.order.state.is_terminal() || cancel_view_rejected(view));
+            if !settled {
+                remaining.push(index);
+            }
+        }
+        if remaining.is_empty() || Instant::now() >= deadline {
+            break;
+        }
+        pending = remaining;
+        tokio::time::sleep(crate::poll::wait_delay(attempt)).await;
+        attempt += 1;
+    }
+    Ok(last)
+}
+
+async fn process_cancel_group(
+    client: OptionLedgerClient,
+    items: Vec<CancelGroupItem>,
+    user: u64,
+    wait_ms: u64,
+    contract_targets: Arc<HashMap<u32, String>>,
+) -> Vec<(usize, BatchOrderResult)> {
+    let ids: Vec<u128> = items.iter().map(|item| item.order_id).collect();
+    let views = match client.orders(&ids).await {
+        Ok(views) if views.len() == ids.len() => views,
+        Ok(views) => {
+            let message = format!(
+                "options ledger GetOrders returned {} views for {} ids",
+                views.len(),
+                ids.len()
+            );
+            return items
+                .iter()
+                .map(|item| {
+                    (
+                        item.row,
+                        cancel_batch_unknown(
+                            item.order_id,
+                            item.target.clone(),
+                            None,
+                            message.clone(),
+                        ),
+                    )
+                })
+                .collect();
+        }
+        Err(error) => {
+            let message = ledger_error(error).message;
+            return items
+                .iter()
+                .map(|item| {
+                    (
+                        item.row,
+                        cancel_batch_unknown(
+                            item.order_id,
+                            item.target.clone(),
+                            None,
+                            message.clone(),
+                        ),
+                    )
+                })
+                .collect();
+        }
+    };
+    let mut results: Vec<Option<BatchOrderResult>> = (0..items.len()).map(|_| None).collect();
+    let target_for = |item: &CancelGroupItem, view: Option<&OrderView>| -> String {
+        if !item.target.is_empty() {
+            return item.target.clone();
+        }
+        view.and_then(|view| contract_targets.get(&view.order.contract).cloned())
+            .unwrap_or_default()
+    };
+    let mut commands = Vec::new();
+    let mut command_rows = Vec::new();
+    let mut accepted_rows = Vec::new();
+    for (pos, item) in items.iter().enumerate() {
+        let view = views[pos].as_ref();
+        let target = target_for(item, view);
+        let Some(view) = view else {
+            results[pos] = Some(cancel_batch_unknown(
+                item.order_id,
+                target,
+                None,
+                format!("unknown options order {}", item.order_id),
+            ));
+            continue;
+        };
+        if view.order.user != user {
+            results[pos] = Some(cancel_batch_unknown(
+                item.order_id,
+                target,
+                Some(view),
+                format!("unknown options order {}", item.order_id),
+            ));
+            continue;
+        }
+        if let Some(expected) = item.expected_contract
+            && view.order.contract != expected
+        {
+            results[pos] = Some(cancel_batch_unknown(
+                item.order_id,
+                target,
+                Some(view),
+                format!("order {} does not belong to {}", item.order_id, item.target),
+            ));
+            continue;
+        }
+        if view.order.state.is_terminal() {
+            results[pos] = Some(cancel_batch_result(
+                item.order_id,
+                target,
+                Some(view),
+                cancel_view_status(view),
+                None,
+            ));
+            continue;
+        }
+        if cancel_view_pending(view) {
+            if wait_ms == 0 {
+                results[pos] = Some(cancel_batch_result(
+                    item.order_id,
+                    target,
+                    Some(view),
+                    "PENDING_CANCEL",
+                    None,
+                ));
+            } else {
+                accepted_rows.push(pos);
+            }
+            continue;
+        }
+        commands.push(OptionCommand::CancelOptionIntent {
+            order_id: item.order_id,
+        });
+        command_rows.push(pos);
+    }
+    if !commands.is_empty() {
+        match client.submit_batch(&commands).await {
+            Ok(responses) if responses.len() == commands.len() => {
+                for (pos, response) in command_rows.into_iter().zip(responses) {
+                    let item = &items[pos];
+                    let view = views[pos].as_ref();
+                    let target = target_for(item, view);
+                    match response.outcome {
+                        OptionOutcome::Rejected { code } => {
+                            let error = option_error(code);
+                            results[pos] = Some(cancel_batch_unknown(
+                                item.order_id,
+                                target,
+                                view,
+                                error.message,
+                            ));
+                        }
+                        OptionOutcome::Intent { state, .. } => {
+                            if wait_ms == 0 {
+                                if state.is_terminal() {
+                                    let updated = view.map(|view| {
+                                        cancel_view_with_terminal_state(view.clone(), state)
+                                    });
+                                    let status =
+                                        updated.as_ref().map(cancel_view_status).unwrap_or_else(
+                                            || crate::options_flow::binance_order_status(state),
+                                        );
+                                    results[pos] = Some(cancel_batch_result(
+                                        item.order_id,
+                                        target,
+                                        updated.as_ref(),
+                                        status,
+                                        None,
+                                    ));
+                                } else {
+                                    results[pos] = Some(cancel_batch_result(
+                                        item.order_id,
+                                        target,
+                                        view,
+                                        "PENDING_CANCEL",
+                                        None,
+                                    ));
+                                }
+                            } else {
+                                accepted_rows.push(pos);
+                            }
+                        }
+                        _ => {
+                            if wait_ms == 0 {
+                                results[pos] = Some(cancel_batch_result(
+                                    item.order_id,
+                                    target,
+                                    view,
+                                    "PENDING_CANCEL",
+                                    None,
+                                ));
+                            } else {
+                                accepted_rows.push(pos);
+                            }
+                        }
+                    }
+                }
+            }
+            Ok(responses) => {
+                let message = format!(
+                    "options ledger SubmitBatch returned {} responses for {} cancels",
+                    responses.len(),
+                    commands.len()
+                );
+                for pos in command_rows {
+                    let item = &items[pos];
+                    let view = views[pos].as_ref();
+                    let target = target_for(item, view);
+                    results[pos] = Some(cancel_batch_unknown(
+                        item.order_id,
+                        target,
+                        view,
+                        message.clone(),
+                    ));
+                }
+            }
+            Err(error) => {
+                let message = ledger_error(error).message;
+                for pos in command_rows {
+                    let item = &items[pos];
+                    let view = views[pos].as_ref();
+                    let target = target_for(item, view);
+                    results[pos] = Some(cancel_batch_unknown(
+                        item.order_id,
+                        target,
+                        view,
+                        message.clone(),
+                    ));
+                }
+            }
+        }
+    }
+    if wait_ms > 0 && !accepted_rows.is_empty() {
+        let specs: Vec<OptionWaitOrder> = accepted_rows
+            .iter()
+            .map(|&pos| OptionWaitOrder {
+                order_id: items[pos].order_id,
+                kind: OptionOutboxKind::Cancel,
+                wait_ms: wait_ms.min(MAX_WAIT_MS),
+            })
+            .collect();
+        match wait_cancel_batch(&client, &specs, wait_ms).await {
+            Ok(waited) if waited.len() == accepted_rows.len() => {
+                for (pos, waited_view) in accepted_rows.iter().copied().zip(waited) {
+                    let item = &items[pos];
+                    let target = target_for(item, waited_view.as_ref().or(views[pos].as_ref()));
+                    let Some(view) = waited_view else {
+                        results[pos] = Some(cancel_batch_unknown(
+                            item.order_id,
+                            target,
+                            views[pos].as_ref(),
+                            format!("unknown options order {}", item.order_id),
+                        ));
+                        continue;
+                    };
+                    let result = if view.order.state.is_terminal() {
+                        cancel_batch_result(
+                            item.order_id,
+                            target,
+                            Some(&view),
+                            cancel_view_status(&view),
+                            None,
+                        )
+                    } else if cancel_view_rejected(&view) {
+                        cancel_batch_unknown(
+                            item.order_id,
+                            target,
+                            Some(&view),
+                            "the engine rejected the cancel; the order remains open".to_string(),
+                        )
+                    } else if cancel_view_pending(&view) {
+                        cancel_batch_result(
+                            item.order_id,
+                            target,
+                            Some(&view),
+                            "PENDING_CANCEL",
+                            None,
+                        )
+                    } else {
+                        cancel_batch_unknown(
+                            item.order_id,
+                            target,
+                            Some(&view),
+                            "the cancel was not accepted; the order remains open".to_string(),
+                        )
+                    };
+                    results[pos] = Some(result);
+                }
+            }
+            Ok(waited) => {
+                let message = format!(
+                    "options ledger WaitOrders returned {} views for {} cancels",
+                    waited.len(),
+                    accepted_rows.len()
+                );
+                for pos in accepted_rows {
+                    let item = &items[pos];
+                    let view = views[pos].as_ref();
+                    let target = target_for(item, view);
+                    results[pos] = Some(cancel_batch_unknown(
+                        item.order_id,
+                        target,
+                        view,
+                        message.clone(),
+                    ));
+                }
+            }
+            Err(error) => {
+                let message = format!("cancel wait failed: {}", error.message);
+                for pos in accepted_rows {
+                    let item = &items[pos];
+                    let mut view = views[pos].clone();
+                    if let Some(view) = view.as_mut() {
+                        view.order.cancel_pending = true;
+                    }
+                    let target = target_for(item, view.as_ref());
+                    results[pos] = Some(cancel_batch_result(
+                        item.order_id,
+                        target,
+                        view.as_ref(),
+                        "PENDING_CANCEL",
+                        Some(message.clone()),
+                    ));
+                }
+            }
+        }
+    }
+    items
+        .into_iter()
+        .enumerate()
+        .map(|(pos, item)| {
+            let result = results[pos].take().unwrap_or_else(|| {
+                cancel_batch_unknown(
+                    item.order_id,
+                    item.target.clone(),
+                    views[pos].as_ref(),
+                    "missing batch cancel result".to_string(),
+                )
+            });
+            (item.row, result)
+        })
+        .collect()
+}
+
+async fn execute_cancel_batch(
+    app: &DemoApp,
+    user: u64,
+    default_symbol: Option<&str>,
+    default_target: Option<&str>,
+    tickets: &[CancelBatchTicket],
+    wait_ms: u64,
+) -> Result<CancelBatchOutcome, ApiError> {
+    let handles = option_ledger_handles(app);
+    if handles.is_empty() {
+        return Err(ApiError::not_configured("no options target is configured"));
+    }
+    let mut clients: BTreeMap<String, OptionLedgerClient> = BTreeMap::new();
+    for (addr, client) in &handles {
+        clients
+            .entry(addr.clone())
+            .or_insert_with(|| client.clone());
+    }
+    let mut contract_targets: HashMap<u32, String> = HashMap::new();
+    for backend in app.targets() {
+        let Some(options) = backend.options() else {
+            continue;
+        };
+        contract_targets
+            .entry(options.contract_id())
+            .or_insert_with(|| backend.public_id());
+    }
+    let contract_targets = Arc::new(contract_targets);
+    let mut groups: BTreeMap<String, Vec<CancelGroupItem>> = BTreeMap::new();
+    let mut results: Vec<Option<BatchOrderResult>> = (0..tickets.len()).map(|_| None).collect();
+    let mut unresolved: Vec<(usize, u128)> = Vec::new();
+    for (row, ticket) in tickets.iter().enumerate() {
+        let symbol = ticket
+            .symbol
+            .as_deref()
+            .or(default_symbol)
+            .map(str::trim)
+            .filter(|value| !value.is_empty());
+        let target = ticket
+            .target
+            .as_deref()
+            .or(default_target)
+            .map(str::trim)
+            .filter(|value| !value.is_empty());
+        if symbol.is_none() && target.is_none() {
+            unresolved.push((row, ticket.order_id));
+            continue;
+        }
+        let label = symbol.or(target).unwrap_or_default();
+        match options_backend_for(app, target, symbol).await {
+            Ok(backend) => {
+                let options = match backend.options_required() {
+                    Ok(options) => options,
+                    Err(error) => {
+                        results[row] = Some(cancel_batch_unknown(
+                            ticket.order_id,
+                            label.to_string(),
+                            None,
+                            error.message,
+                        ));
+                        continue;
+                    }
+                };
+                let addr = options.ledger_addr().to_string();
+                clients
+                    .entry(addr.clone())
+                    .or_insert_with(|| options.client().clone());
+                groups.entry(addr).or_default().push(CancelGroupItem {
+                    row,
+                    order_id: ticket.order_id,
+                    expected_contract: Some(options.contract_id()),
+                    target: backend.public_id(),
+                });
+            }
+            Err(error) => {
+                results[row] = Some(cancel_batch_unknown(
+                    ticket.order_id,
+                    label.to_string(),
+                    None,
+                    error.message,
+                ));
+            }
+        }
+    }
+    if !unresolved.is_empty() {
+        if handles.len() == 1 {
+            let (addr, _) = &handles[0];
+            for (row, order_id) in unresolved {
+                groups
+                    .entry(addr.clone())
+                    .or_default()
+                    .push(CancelGroupItem {
+                        row,
+                        order_id,
+                        expected_contract: None,
+                        target: String::new(),
+                    });
+            }
+        } else {
+            let mut assigned = vec![false; unresolved.len()];
+            let mut last_error: Option<String> = None;
+            for (addr, client) in &handles {
+                let unassigned: Vec<usize> = unresolved
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(index, _)| (!assigned[index]).then_some(index))
+                    .collect();
+                if unassigned.is_empty() {
+                    break;
+                }
+                let ids: Vec<u128> = unassigned
+                    .iter()
+                    .map(|index| unresolved[*index].1)
+                    .collect();
+                match client.orders(&ids).await {
+                    Ok(views) if views.len() == ids.len() => {
+                        for (index, view) in unassigned.into_iter().zip(views) {
+                            let Some(view) = view else {
+                                continue;
+                            };
+                            if view.order.user != user {
+                                continue;
+                            }
+                            let (row, order_id) = unresolved[index];
+                            assigned[index] = true;
+                            groups
+                                .entry(addr.clone())
+                                .or_default()
+                                .push(CancelGroupItem {
+                                    row,
+                                    order_id,
+                                    expected_contract: None,
+                                    target: contract_targets
+                                        .get(&view.order.contract)
+                                        .cloned()
+                                        .unwrap_or_default(),
+                                });
+                        }
+                    }
+                    Ok(views) => {
+                        last_error = Some(format!(
+                            "options ledger GetOrders returned {} views for {} ids",
+                            views.len(),
+                            ids.len()
+                        ));
+                    }
+                    Err(error) => {
+                        last_error = Some(ledger_error(error).message);
+                    }
+                }
+            }
+            for (index, (row, order_id)) in unresolved.into_iter().enumerate() {
+                if assigned[index] {
+                    continue;
+                }
+                results[row] = Some(cancel_batch_unknown(
+                    order_id,
+                    String::new(),
+                    None,
+                    last_error
+                        .clone()
+                        .unwrap_or_else(|| format!("unknown options order {order_id}")),
+                ));
+            }
+        }
+    }
+    let group_futures = groups.into_iter().map(|(addr, items)| {
+        let client = clients
+            .get(&addr)
+            .cloned()
+            .expect("options ledger client for grouped cancel");
+        let contract_targets = Arc::clone(&contract_targets);
+        async move { process_cancel_group(client, items, user, wait_ms, contract_targets).await }
+    });
+    for rows in futures::future::join_all(group_futures).await {
+        for (row, result) in rows {
+            results[row] = Some(result);
+        }
+    }
+    let results: Vec<BatchOrderResult> = results
+        .into_iter()
+        .enumerate()
+        .map(|(row, result)| {
+            result.unwrap_or_else(|| {
+                cancel_batch_unknown(
+                    tickets[row].order_id,
+                    String::new(),
+                    None,
+                    "missing batch cancel result".to_string(),
+                )
+            })
+        })
+        .collect();
+    let target = results
+        .first()
+        .map(|result| result.result.target.clone())
+        .filter(|first| {
+            !first.is_empty() && results.iter().all(|result| result.result.target == *first)
+        })
+        .unwrap_or_default();
+    Ok(CancelBatchOutcome {
+        schema_version: SCHEMA_VERSION,
+        target,
+        product: Product::Options,
+        results,
+    })
+}
+
+#[post("/options/v1/orders/cancel/batch")]
+pub async fn cancel_batch_handler(
+    app: Data<DemoApp>,
+    body: Json<CancelBatchRequest>,
+) -> HttpResponse {
+    let body = body.into_inner();
+    if body.orders.is_empty() {
+        return api_error(ApiError::bad_request(
+            "batch must contain at least one cancel",
+        ));
+    }
+    if body.orders.len() > MAX_OPTIONS_CANCEL_BATCH {
+        return api_error(ApiError::bad_request(format!(
+            "batch must contain at most {MAX_OPTIONS_CANCEL_BATCH} cancels"
+        )));
+    }
+    let mut order_ids = HashSet::new();
+    for ticket in &body.orders {
+        if !order_ids.insert(ticket.order_id) {
+            return api_error(ApiError::bad_request("duplicate order_id in batch"));
+        }
+    }
+    let wait_ms = body.wait_ms.unwrap_or(0).min(MAX_WAIT_MS);
+    app.invalidate_read_caches();
+    let result = execute_cancel_batch(
+        &app,
+        body.user_id,
+        body.symbol.as_deref(),
+        body.target.as_deref(),
+        &body.orders,
+        wait_ms,
+    )
+    .await;
+    app.invalidate_read_caches();
+    match result {
+        Ok(outcome) => HttpResponse::Ok().json(outcome),
+        Err(error) => api_error(error),
+    }
+}
+
 async fn run_cancel_all(
     app: &DemoApp,
     filters: &CancelFilters,
@@ -1990,6 +3046,7 @@ async fn run_cancel_all(
         let options = backend.options_required()?;
         report.merge(options.cancel_open_orders(user, side).await?);
     }
+    app.invalidate_read_caches();
     Ok(report)
 }
 
@@ -2441,6 +3498,32 @@ pub(crate) async fn wait_for_bound(
     order_id: u128,
     wait_ms: u64,
 ) -> Result<Option<OrderView>, ApiError> {
+    let wait_ms = wait_ms.min(MAX_WAIT_MS);
+    let wait = OptionWaitOrder {
+        order_id,
+        kind: OptionOutboxKind::Submit,
+        wait_ms,
+    };
+    match options
+        .client()
+        .wait_orders(std::slice::from_ref(&wait))
+        .await
+    {
+        Ok(views) => Ok(views.into_iter().next().flatten()),
+        Err(OptionLedgerClientError::Status(status))
+            if status.code() == tonic::Code::Unimplemented =>
+        {
+            wait_for_bound_polling(options, order_id, wait_ms).await
+        }
+        Err(error) => Err(ledger_error(error)),
+    }
+}
+
+async fn wait_for_bound_polling(
+    options: &crate::options_flow::OptionsEnforcement,
+    order_id: u128,
+    wait_ms: u64,
+) -> Result<Option<OrderView>, ApiError> {
     let deadline = Instant::now() + Duration::from_millis(wait_ms.min(MAX_WAIT_MS));
     let mut last = None;
     let mut attempt = 0usize;
@@ -2460,8 +3543,9 @@ pub(crate) async fn wait_for_bound(
     }
 }
 
-/// Batched form of [`wait_for_bound`]: polls all pending intents on one
-/// options ledger with one `GetOrders` RPC per attempt.
+/// Batched form of [`wait_for_bound`]: one ledger `WaitOrders` RPC on the
+/// options ledger, falling back to coalesced `GetOrders` polling against an
+/// older voter.
 pub(crate) async fn wait_for_bound_many(
     client: &OptionLedgerClient,
     waits: &[(u128, u64)],
@@ -2481,6 +3565,60 @@ pub(crate) async fn wait_for_bound_many(
             )
         })
         .collect();
+    let now = Instant::now();
+    let specs: Vec<OptionWaitOrder> = items
+        .iter()
+        .map(|(_, order_id, deadline, _)| OptionWaitOrder {
+            order_id: *order_id,
+            kind: OptionOutboxKind::Submit,
+            wait_ms: crate::poll::wait_millis(deadline.saturating_duration_since(now)),
+        })
+        .collect();
+    match client.wait_orders(&specs).await {
+        Ok(views) if views.len() == items.len() => {
+            for ((position, _, _, _), view) in items.into_iter().zip(views) {
+                results[position] = Some(Ok(view));
+            }
+        }
+        Ok(views) => {
+            let error = ApiError::decode(format!(
+                "options ledger WaitOrders returned {} views for {} ids",
+                views.len(),
+                items.len()
+            ));
+            for (position, _, _, last) in items.drain(..) {
+                results[position] = Some(match last {
+                    Some(view) => Ok(Some(view)),
+                    None => Err(error.clone()),
+                });
+            }
+        }
+        Err(OptionLedgerClientError::Status(status))
+            if status.code() == tonic::Code::Unimplemented =>
+        {
+            wait_for_bound_many_polling(client, items, &mut results).await;
+        }
+        Err(error) => {
+            let error = ledger_error(error);
+            for (position, _, _, last) in items.drain(..) {
+                results[position] = Some(match last {
+                    Some(view) => Ok(Some(view)),
+                    None => Err(error.clone()),
+                });
+            }
+        }
+    }
+    results
+        .into_iter()
+        .map(|result| result.unwrap_or_else(|| Err(ApiError::decode("missing batch wait result"))))
+        .collect()
+}
+
+async fn wait_for_bound_many_polling(
+    client: &OptionLedgerClient,
+    mut items: Vec<(usize, u128, Instant, Option<OrderView>)>,
+    results: &mut [Option<Result<Option<OrderView>, ApiError>>],
+) {
     let mut attempt = 0usize;
     loop {
         let ids: Vec<u128> = items.iter().map(|(_, order_id, _, _)| *order_id).collect();
@@ -2533,10 +3671,6 @@ pub(crate) async fn wait_for_bound_many(
         tokio::time::sleep(crate::poll::wait_delay(attempt)).await;
         attempt += 1;
     }
-    results
-        .into_iter()
-        .map(|result| result.unwrap_or_else(|| Err(ApiError::decode("missing batch wait result"))))
-        .collect()
 }
 
 /// One aggregated engine depth snapshot for the options contract.

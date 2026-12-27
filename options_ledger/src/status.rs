@@ -347,6 +347,26 @@ async fn metrics(State(state): State<Arc<StatusState>>) -> Response {
         "options_await_pending_wakeups {}",
         crate::api::AWAIT_PENDING_WAKEUPS.load(Ordering::Relaxed)
     );
+    let _ = writeln!(
+        text,
+        "options_wait_orders_waits {}",
+        crate::api::WAIT_ORDERS_WAITS.load(Ordering::Relaxed)
+    );
+    let _ = writeln!(
+        text,
+        "options_wait_orders_ready {}",
+        crate::api::WAIT_ORDERS_READY.load(Ordering::Relaxed)
+    );
+    let _ = writeln!(
+        text,
+        "options_wait_orders_timeouts {}",
+        crate::api::WAIT_ORDERS_TIMEOUTS.load(Ordering::Relaxed)
+    );
+    let _ = writeln!(
+        text,
+        "options_wait_orders_wakeups {}",
+        crate::api::WAIT_ORDERS_WAKEUPS.load(Ordering::Relaxed)
+    );
     (StatusCode::OK, text).into_response()
 }
 

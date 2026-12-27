@@ -58,6 +58,12 @@ struct Opt {
     read_policy: String,
     #[arg(long, default_value_t = 1024)]
     max_inflight_writes: u32,
+    #[arg(
+        long,
+        env = "MATCHENGINE_MAX_INFLIGHT_WRITE_ORDERS",
+        default_value_t = 8192
+    )]
+    max_inflight_write_orders: usize,
     #[arg(long, default_value_t = 262_144)]
     max_events: usize,
     /// How often the rendered process list is re-read.
@@ -857,6 +863,8 @@ async fn spawn_child(opt: &Opt, spec: &ProcessSpec) -> io::Result<SpawnedChild> 
         .arg(&opt.read_policy)
         .arg("--max-inflight-writes")
         .arg(opt.max_inflight_writes.to_string())
+        .arg("--max-inflight-write-orders")
+        .arg(opt.max_inflight_write_orders.to_string())
         .arg("--max-events")
         .arg(opt.max_events.to_string());
     if let Some(market_data) = &spec.market_data {

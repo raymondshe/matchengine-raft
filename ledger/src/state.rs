@@ -875,6 +875,48 @@ impl LedgerState {
         })
     }
 
+    /// Preview one `WaitOrders` predicate without cloning a still-pending
+    /// view. Returns the view only once the requested completion predicate is
+    /// satisfied; the same predicate backs the BFF wait/fail fast behavior.
+    pub fn wait_order_view(&self, wait: &crate::types::WaitOrder) -> Option<OrderView> {
+        let order = *self.orders.get(&wait.order_id)?;
+        let submit = self
+            .outbox
+            .get(&(wait.order_id, OutboxKind::Submit))
+            .map(|record| record.state)
+            .unwrap_or(OutboxState::Done);
+        let cancel = self
+            .outbox
+            .get(&(wait.order_id, OutboxKind::Cancel))
+            .map(|record| record.state);
+        let amend = self
+            .outbox
+            .get(&(wait.order_id, OutboxKind::Amend))
+            .map(|record| record.state);
+        let pending = if order.state.is_terminal() {
+            false
+        } else {
+            match wait.kind {
+                OutboxKind::Submit => {
+                    submit == OutboxState::Pending && order.state == OrderState::PendingSubmit
+                }
+                OutboxKind::Cancel => cancel == Some(OutboxState::Pending) && order.cancel_pending,
+                OutboxKind::Amend => order.pending_amend.is_some(),
+            }
+        };
+        let settled = !pending && (wait.kind != OutboxKind::Amend || order.pending_amend.is_none());
+        if !settled {
+            return None;
+        }
+        Some(OrderView {
+            order,
+            submit,
+            cancel,
+            amend,
+            client_order_id: self.client_order_ids.get(&wait.order_id).cloned(),
+        })
+    }
+
     /// Durable original client order id for an intent, when one was supplied.
     pub fn client_order_id(&self, order_id: OrderId) -> Option<&str> {
         self.client_order_ids.get(&order_id).map(String::as_str)

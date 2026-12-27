@@ -234,6 +234,18 @@ fn validate_batch(requests: &[MatchEngineRequest]) -> Result<(), String> {
     Ok(())
 }
 
+/// Order units charged to write admission for one request.
+///
+/// One single-order request costs one unit; a batch costs its order count so
+/// a burst of 128-order batches cannot multiply queueing by 128 while each
+/// request still consumes one request slot.
+pub(crate) fn request_admission_orders(request: &MatchEngineRequest) -> usize {
+    match request {
+        MatchEngineRequest::Batch { requests } => requests.len().max(1),
+        _ => 1,
+    }
+}
+
 /// Rejects an order addressed to a symbol this process does not trade.
 ///
 /// The state machine remains authoritative and still rejects a wrong symbol
@@ -398,10 +410,14 @@ pub async fn write(
     let mut request = req.into_inner();
     ensure_http_writes_enabled(std::slice::from_ref(&request))?;
     validate_request(&request).map_err(actix_web::error::ErrorBadRequest)?;
-    let Some(_admission) = app.admission.try_enter() else {
+    let Some(_admission) = app
+        .admission
+        .try_enter_orders(request_admission_orders(&request))
+    else {
         return Err(actix_web::error::ErrorTooManyRequests(format!(
-            "write admission limit reached ({} concurrent requests); retry later",
-            app.admission.limit()
+            "write admission limit reached ({} concurrent requests, {} in-flight orders); retry later",
+            app.admission.limit(),
+            app.admission.order_limit()
         )));
     };
     guard_request_symbol(&app, &request).map_err(actix_web::error::ErrorBadRequest)?;
@@ -457,11 +473,13 @@ pub async fn write_batch(
     let requests = req.into_inner();
     ensure_http_writes_enabled(&requests)?;
     validate_batch(&requests).map_err(actix_web::error::ErrorBadRequest)?;
+    let order_units = requests.len().max(1);
     let mut request = MatchEngineRequest::Batch { requests };
-    let Some(_admission) = app.admission.try_enter() else {
+    let Some(_admission) = app.admission.try_enter_orders(order_units) else {
         return Err(actix_web::error::ErrorTooManyRequests(format!(
-            "write-batch admission limit reached ({} concurrent requests); retry later",
-            app.admission.limit()
+            "write-batch admission limit reached ({} concurrent requests, {} in-flight orders); retry later",
+            app.admission.limit(),
+            app.admission.order_limit()
         )));
     };
     guard_request_symbol(&app, &request).map_err(actix_web::error::ErrorBadRequest)?;

@@ -292,6 +292,26 @@ async fn metrics(State(state): State<Arc<StatusState>>) -> Response {
         "perp_await_pending_wakeups {}",
         crate::api::AWAIT_PENDING_WAKEUPS.load(Ordering::Relaxed)
     );
+    let _ = writeln!(
+        text,
+        "perp_wait_orders_waits {}",
+        crate::api::WAIT_ORDERS_WAITS.load(Ordering::Relaxed)
+    );
+    let _ = writeln!(
+        text,
+        "perp_wait_orders_ready {}",
+        crate::api::WAIT_ORDERS_READY.load(Ordering::Relaxed)
+    );
+    let _ = writeln!(
+        text,
+        "perp_wait_orders_timeouts {}",
+        crate::api::WAIT_ORDERS_TIMEOUTS.load(Ordering::Relaxed)
+    );
+    let _ = writeln!(
+        text,
+        "perp_wait_orders_wakeups {}",
+        crate::api::WAIT_ORDERS_WAKEUPS.load(Ordering::Relaxed)
+    );
     let read = state.read_budget.status();
     let _ = writeln!(
         text,

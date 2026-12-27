@@ -240,6 +240,33 @@ impl LedgerStateMachine {
             .collect()
     }
 
+    /// Reads a view page and its applied-sequence watermark under one lock.
+    pub async fn orders_view_with_seq(
+        &self,
+        order_ids: &[OrderId],
+    ) -> (Vec<Option<OrderView>>, u64) {
+        let inner = self.inner.lock().await;
+        let views = order_ids
+            .iter()
+            .map(|order_id| inner.state.order_view(*order_id))
+            .collect();
+        (views, inner.state.seq())
+    }
+
+    /// Evaluates `WaitOrders` predicates in one state-lock acquisition,
+    /// cloning only orders that have satisfied their predicate.
+    pub async fn wait_orders_probe_with_seq(
+        &self,
+        waits: &[crate::types::WaitOrder],
+    ) -> (Vec<Option<OrderView>>, u64) {
+        let inner = self.inner.lock().await;
+        let views = waits
+            .iter()
+            .map(|wait| inner.state.wait_order_view(wait))
+            .collect();
+        (views, inner.state.seq())
+    }
+
     /// Reads one order intent by target and engine sequence.
     pub async fn order_by_sequence(&self, target: TargetId, sequence: u64) -> Option<OrderView> {
         let inner = self.inner.lock().await;

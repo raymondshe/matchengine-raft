@@ -33,6 +33,7 @@ use crate::network::api::MAX_EVENTS_WAIT_MS;
 use crate::network::api::guard_request_symbol;
 use crate::network::api::read_events_page;
 use crate::network::api::read_state_owned;
+use crate::network::api::request_admission_orders;
 use crate::network::api::stamp_intake_time;
 use crate::network::api::validate_read_key;
 use crate::network::api::validate_request;
@@ -152,12 +153,17 @@ impl MatchEngineApi for MatchEngineApiService {
             .map_err(|error| Status::invalid_argument(error.to_string()))?;
         voters_ready(&self.app).map_err(Status::unavailable)?;
         validate_request(&request).map_err(Status::invalid_argument)?;
-        let _admission = self.app.admission.try_enter().ok_or_else(|| {
-            Status::resource_exhausted(format!(
-                "write admission limit reached ({} concurrent requests)",
-                self.app.admission.limit()
-            ))
-        })?;
+        let _admission = self
+            .app
+            .admission
+            .try_enter_orders(request_admission_orders(&request))
+            .ok_or_else(|| {
+                Status::resource_exhausted(format!(
+                    "write admission limit reached ({} concurrent requests, {} in-flight orders)",
+                    self.app.admission.limit(),
+                    self.app.admission.order_limit()
+                ))
+            })?;
         guard_request_symbol(&self.app, &request).map_err(Status::invalid_argument)?;
         stamp_intake_time(&mut request);
         self.app.latency.record(Hop::GrpcEdge, started.elapsed());

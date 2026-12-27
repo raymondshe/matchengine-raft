@@ -242,7 +242,11 @@ fn metrics_text(
          ledger_await_pending_waits {await_waits}\n\
          ledger_await_pending_ready {await_ready}\n\
          ledger_await_pending_timeouts {await_timeouts}\n\
-         ledger_await_pending_wakeups {await_wakeups}\n",
+         ledger_await_pending_wakeups {await_wakeups}\n\
+         ledger_wait_orders_waits {wait_order_waits}\n\
+         ledger_wait_orders_ready {wait_order_ready}\n\
+         ledger_wait_orders_timeouts {wait_order_timeouts}\n\
+         ledger_wait_orders_wakeups {wait_order_wakeups}\n",
         term = metrics.current_term,
         last_log = metrics.last_log_index.unwrap_or(0),
         seq = stats.seq,
@@ -272,6 +276,12 @@ fn metrics_text(
             crate::api::AWAIT_PENDING_TIMEOUTS.load(std::sync::atomic::Ordering::Relaxed),
         await_wakeups =
             crate::api::AWAIT_PENDING_WAKEUPS.load(std::sync::atomic::Ordering::Relaxed),
+        wait_order_waits = crate::api::WAIT_ORDERS_WAITS.load(std::sync::atomic::Ordering::Relaxed),
+        wait_order_ready = crate::api::WAIT_ORDERS_READY.load(std::sync::atomic::Ordering::Relaxed),
+        wait_order_timeouts =
+            crate::api::WAIT_ORDERS_TIMEOUTS.load(std::sync::atomic::Ordering::Relaxed),
+        wait_order_wakeups =
+            crate::api::WAIT_ORDERS_WAKEUPS.load(std::sync::atomic::Ordering::Relaxed),
     )
 }
 

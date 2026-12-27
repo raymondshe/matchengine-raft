@@ -54,12 +54,9 @@ const CONTRACT_CACHE_TTL: Duration = Duration::from_secs(1);
 /// Entry-path contract cache window. A cached record is used for placement
 /// only while it is non-trading-safe; non-trading cached statuses are refreshed
 /// immediately so a reopened contract is not rejected from stale state. The
-/// ledger repeats contract/status/terms gates authoritatively on reserve.
+/// ledger repeats contract/status/terms and target-close gates authoritatively
+/// on reserve, so placement does not add a synchronous target-status read.
 const ENTRY_CONTRACT_CACHE_TTL: Duration = Duration::from_millis(250);
-/// Entry-path target close-only cache window for an open cached gate. A closed
-/// cached gate is always re-probed; the ledger's target gate remains
-/// authoritative if a target closes inside the open window.
-const ENTRY_TARGET_STATUS_CACHE_TTL: Duration = Duration::from_millis(250);
 /// Bound the catalog/backends contract snapshot so a slow or unreachable
 /// options ledger never stalls `/api/v1/backends` or exchangeInfo (#64b).
 pub(crate) const CATALOG_CONTRACT_READ_TIMEOUT: Duration = Duration::from_millis(100);
@@ -167,8 +164,6 @@ pub struct OptionsEnforcement {
     /// Fresh contract reads coalesced by arrival time (no stale reuse after a
     /// completed read).
     contract_fresh_last: tokio::sync::Mutex<Option<(Instant, OptionContractSpec)>>,
-    /// Short-lived entry-path target close-only cache for an open gate.
-    target_status_cache: tokio::sync::Mutex<Option<(Instant, Option<bool>)>>,
     /// Fresh target-status reads coalesced by arrival time.
     target_status_last: tokio::sync::Mutex<Option<(Instant, Option<bool>)>>,
     /// Latest replicated contract status observed for `contract_id`. `info()`
@@ -255,7 +250,7 @@ impl OptionsEnforcement {
         contract: u32,
         phase: String,
     ) -> Result<Self, ApiError> {
-        let client = OptionLedgerClient::connect_lazy_uri(addr)
+        let client = crate::grpc_runtime::enter(|| OptionLedgerClient::connect_lazy_uri(addr))
             .map_err(|error| ApiError::decode(format!("options ledger client: {error}")))?;
         Self::new_with_client(addr, client, pricer_addr, target, contract, phase)
     }
@@ -288,7 +283,6 @@ impl OptionsEnforcement {
             next_id: AtomicU64::new(1),
             contract_cache: tokio::sync::Mutex::new(None),
             contract_fresh_last: tokio::sync::Mutex::new(None),
-            target_status_cache: tokio::sync::Mutex::new(None),
             target_status_last: tokio::sync::Mutex::new(None),
             cached_status: std::sync::Mutex::new(None),
         })
@@ -324,21 +318,6 @@ impl OptionsEnforcement {
             }
             Err(_) => Err(tonic::Code::Unavailable),
         }
-    }
-
-    /// Entry-path target gate: reuse an open cached answer for a short window
-    /// and always re-probe a closed gate so reopen is immediate.
-    async fn target_close_only_for_entry(&self) -> Result<Option<bool>, tonic::Code> {
-        let mut cache = self.target_status_cache.lock().await;
-        if let Some((fetched_at, value)) = *cache
-            && fetched_at.elapsed() < ENTRY_TARGET_STATUS_CACHE_TTL
-            && value != Some(true)
-        {
-            return Ok(value);
-        }
-        let value = self.fetch_target_close_only().await?;
-        *cache = Some((Instant::now(), value));
-        Ok(value)
     }
 
     pub fn contract_id(&self) -> u32 {
@@ -492,7 +471,29 @@ impl OptionsEnforcement {
         spec: &OptionContractSpec,
         reduce_only: bool,
         now_ms: u64,
-        cache_target: bool,
+    ) -> Result<(), ApiError> {
+        self.ensure_contract_entry_gates(spec, reduce_only, now_ms)?;
+        // The replicated target close-only gate is overlaid onto the catalog
+        // phase/tradingStatus (#63h). Quote reads check it before producing a
+        // quote (#64b); placement lets the ledger reserve enforce it
+        // authoritatively so the hot order path avoids an extra read.
+        if !reduce_only {
+            match self.target_close_only().await {
+                Ok(Some(true)) => {
+                    return Err(option_error(OptionErrorCode::ContractNotTrading));
+                }
+                Ok(_) | Err(tonic::Code::Unimplemented) => {}
+                Err(_) => return Err(option_error(OptionErrorCode::ContractNotTrading)),
+            }
+        }
+        Ok(())
+    }
+
+    fn ensure_contract_entry_gates(
+        &self,
+        spec: &OptionContractSpec,
+        reduce_only: bool,
+        now_ms: u64,
     ) -> Result<(), ApiError> {
         if !(spec.status.accepts_new_risk() || (reduce_only && spec.status.accepts_reduction())) {
             return Err(option_error(OptionErrorCode::ContractNotTrading));
@@ -506,24 +507,6 @@ impl OptionsEnforcement {
         }
         if !reduce_only && now_ms >= spec.last_trade_ts {
             return Err(option_error(OptionErrorCode::ContractNotTrading));
-        }
-        // The replicated target close-only gate is overlaid onto the catalog
-        // phase/tradingStatus (#63h). Check it here too so a quote or intent
-        // cannot disagree with the advertised CLOSE_ONLY status while the
-        // background phase cache is refreshing (#64b).
-        if !reduce_only {
-            let target = if cache_target {
-                self.target_close_only_for_entry().await
-            } else {
-                self.target_close_only().await
-            };
-            match target {
-                Ok(Some(true)) => {
-                    return Err(option_error(OptionErrorCode::ContractNotTrading));
-                }
-                Ok(_) | Err(tonic::Code::Unimplemented) => {}
-                Err(_) => return Err(option_error(OptionErrorCode::ContractNotTrading)),
-            }
         }
         Ok(())
     }
@@ -549,8 +532,7 @@ impl OptionsEnforcement {
     ) -> Result<(u128, OptionCommand), ApiError> {
         let spec = self.contract_for_entry(reduce_only).await?;
         let now = now_ms();
-        self.ensure_contract_tradable(&spec, reduce_only, now, true)
-            .await?;
+        self.ensure_contract_entry_gates(&spec, reduce_only, now)?;
         if price <= Fixed::ZERO || volume <= Fixed::ZERO {
             return Err(ApiError::bad_request(
                 "option price and quantity must be positive",
@@ -735,7 +717,7 @@ impl OptionsEnforcement {
             .map_err(ledger_error)
     }
 
-    pub async fn cancel_intent(&self, order_id: u128) -> Result<OrderView, ApiError> {
+    pub async fn cancel_intent(&self, order_id: u128) -> Result<(), ApiError> {
         let response = self
             .client
             .cancel_intent(order_id)
@@ -743,12 +725,7 @@ impl OptionsEnforcement {
             .map_err(ledger_error)?;
         match response.outcome {
             OptionOutcome::Rejected { code } => Err(option_error(code)),
-            _ => self
-                .client
-                .order(order_id)
-                .await
-                .map_err(ledger_error)?
-                .ok_or_else(|| option_error(OptionErrorCode::UnknownOrder)),
+            _ => Ok(()),
         }
     }
 
@@ -928,7 +905,7 @@ impl OptionsEnforcement {
     ) -> Result<OptionMarginQuote, ApiError> {
         let spec = self.contract_fresh().await?;
         let now = now_ms();
-        self.ensure_contract_tradable(&spec, reduce_only, now, false)
+        self.ensure_contract_tradable(&spec, reduce_only, now)
             .await?;
         let side = match side {
             OptionSide::Buy => "buy",

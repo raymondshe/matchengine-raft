@@ -2326,6 +2326,16 @@ mod tests {
             Err(tonic::Status::unimplemented("test ledger"))
         }
 
+        async fn wait_orders(
+            &self,
+            _: tonic::Request<matchengine_options_ledger::api::pb::WaitOrdersRequest>,
+        ) -> Result<
+            tonic::Response<matchengine_options_ledger::api::pb::WaitOrdersResponse>,
+            tonic::Status,
+        > {
+            Err(tonic::Status::unimplemented("test ledger"))
+        }
+
         async fn claim_outbox(
             &self,
             _: tonic::Request<matchengine_options_ledger::api::pb::OutboxClaimRequest>,

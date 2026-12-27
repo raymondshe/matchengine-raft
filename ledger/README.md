@@ -65,7 +65,7 @@ them:
 - a durable Raft log plus state-machine snapshots; PostgreSQL is planned as an asynchronous
   projection, not the order-path authority;
 - a binary internal API (`Submit`, `SubmitBatch`, `GetAccount`, `GetOrder`, `GetOrders`, `GetOrderBySequence`, `GetCursor`,
-  `GetTargetStatus`, `PendingOutbox`, `AwaitPending`, `ClaimOutbox`) and a node binary.
+  `GetTargetStatus`, `PendingOutbox`, `AwaitPending`, `WaitOrders`, `ClaimOutbox`) and a node binary.
 
 ## 📈 Scale-out
 
@@ -240,7 +240,10 @@ the postings, so a crash cannot advance the cursor without settling the page.
 - One-node Raft harness with restart/snapshot recovery tests.
 - Versioned postcard wire codec and `wire` benchmark.
 - Internal gRPC ledger API (`Submit`, `SubmitBatch`, `GetAccount`, `GetOrder`, `GetOrders`, `GetOrderBySequence`, `GetCursor`,
-  `GetTargetStatus`, `PendingOutbox`, `AwaitPending`, `ClaimOutbox`) using `bytes`/postcard payloads.
+  `GetTargetStatus`, `PendingOutbox`, `AwaitPending`, `WaitOrders`, `ClaimOutbox`) using `bytes`/postcard payloads.
+  `WaitOrders` blocks on the applied-sequence watch for per-order submit/cancel/amend predicates
+  with the caller's read-your-writes barrier, capped per item at 5 s; it is additive and older
+  peers return `Unimplemented`.
   `GetTargetStatus` is a local read of the replicated close-only gate; the order-system BFF uses it
   to project `close_only`/`unavailable` into its phase surfaces instead of advertising `trading`
   while new places are rejected.

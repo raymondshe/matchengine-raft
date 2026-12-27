@@ -97,7 +97,8 @@ BFF, market data, terminal and simulators), start with
 | `--data-dir`, `--instance-prefix` | Durable root and node directory prefix (default `/tmp/matchengine-raft`, `matchengine`) |
 | `--id-offset` | Adds to `--id` for both the Raft node ID and data-directory suffix; migration shadows use a non-overlapping range |
 | `--read-policy local_lease\|lease\|read_index` | Leader-consistent read path; `local_lease` is the default, `read_index` forces a fresh quorum round |
-| `--max-inflight-writes N` | Per-node write admission cap for JSON and gRPC writes (default 1024, `0` disables) |
+| `--max-inflight-writes N` | Per-node write request cap for JSON and gRPC writes (default 1024, `0` disables both bounds) |
+| `--max-inflight-write-orders N` | Per-node in-flight order-unit budget; each batch request costs its order count (default 8192, `0` disables the order bound) |
 | `--max-wal-append-bytes N` | Splits one apply batch into byte-bounded WAL writes (default 8 MiB, `0` disables) |
 | `--snapshot-interval-ms N` | Snapshot timer; `0` disables only the timer, not the log-count policy |
 | `--match-event-log FILE` | Node-local JSONL debugging sink, not replicated |
@@ -109,7 +110,7 @@ Important environment variables:
 - `RAFT_WAL_FSYNC_MS` — unset = no fsync (default; requires at least four voters), `0` = every
   append, `N > 0` = periodic every N ms.
 - `RAFT_CORE_WORKERS` — positive value runs OpenRaft on a dedicated `raft-worker` runtime.
-- `MATCHENGINE_READ_POLICY`, `MATCHENGINE_MAX_INFLIGHT_WRITES` — defaults for the flags above.
+- `MATCHENGINE_READ_POLICY`, `MATCHENGINE_MAX_INFLIGHT_WRITES`, `MATCHENGINE_MAX_INFLIGHT_WRITE_ORDERS` — defaults for the flags above.
 - `MATCHENGINE_ASYNC_WAL` — enables the prototype async WAL.
 - `MATCHENGINE_HTTP_WRITES=0` — refuses order mutations on JSON `/write` and `/write_batch`; the
   gRPC `MatchEngineApi.Write` remains the internal order-entry path. `ConfigureSymbol` stays

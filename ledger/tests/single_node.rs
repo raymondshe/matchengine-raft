@@ -190,6 +190,298 @@ async fn await_pending_wakes_on_a_new_intent_and_times_out() {
     let _ = std::fs::remove_dir_all(dir);
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn wait_orders_wakes_on_completion_and_times_out() {
+    use matchengine_ledger::types::OrderState;
+    use matchengine_ledger::types::OutboxKind;
+    use matchengine_ledger::types::WaitOrder;
+
+    let dir = unique_dir();
+    let harness = open(dir.clone()).await;
+    harness
+        .raft
+        .initialize(BTreeMap::from([(1, BasicNode::new("ledger-1"))]))
+        .await
+        .unwrap();
+    wait_for_leader(&harness.raft).await;
+    let api = matchengine_ledger::api::spawn(harness.raft.clone(), harness.state_machine.clone())
+        .await
+        .unwrap();
+    let client = Arc::new(
+        matchengine_ledger::client::LedgerClient::connect(api.addr)
+            .await
+            .unwrap(),
+    );
+    client
+        .submit_shared(&LedgerCommand::Deposit {
+            user: 7,
+            asset: 2,
+            amount: Fixed::from_units(500),
+            external_ref: 1,
+        })
+        .await
+        .unwrap();
+    for order_id in [100u128, 101, 102] {
+        client
+            .submit_shared(&LedgerCommand::PlaceIntent {
+                order_id,
+                client_key: order_id,
+                user: 7,
+                target: 1,
+                side: matchengine_ledger::types::OrderSide::Buy,
+                base_asset: 1,
+                quote_asset: 2,
+                price: Fixed::from_units(100),
+                volume: Fixed::from_units(1),
+                hold_id: order_id + 10,
+                hold_asset: 2,
+                hold_amount: Fixed::from_units(100),
+                engine_order: engine_order(matchengine_ledger::types::OrderSide::Buy, 100, 1),
+            })
+            .await
+            .unwrap();
+    }
+
+    // A pending submit wakes as soon as the bind is replicated.
+    let waiting = {
+        let client = client.clone();
+        tokio::spawn(async move {
+            client
+                .wait_orders(&[WaitOrder {
+                    order_id: 100,
+                    kind: OutboxKind::Submit,
+                    wait_ms: 5_000,
+                }])
+                .await
+        })
+    };
+    tokio::time::sleep(Duration::from_millis(30)).await;
+    assert!(!waiting.is_finished(), "pending submit returned early");
+    client
+        .submit_shared(&LedgerCommand::BindOrder {
+            order_id: 100,
+            engine_id: 1,
+            engine_sequence: 7,
+        })
+        .await
+        .unwrap();
+    let views = waiting.await.unwrap().unwrap();
+    let view = views[0].as_ref().expect("bound view");
+    assert_eq!(view.order.state, OrderState::Open);
+    assert_eq!(view.order.engine_sequence, Some(7));
+
+    // A rejected submit also resolves the wait.
+    let waiting = {
+        let client = client.clone();
+        tokio::spawn(async move {
+            client
+                .wait_orders(&[WaitOrder {
+                    order_id: 101,
+                    kind: OutboxKind::Submit,
+                    wait_ms: 5_000,
+                }])
+                .await
+        })
+    };
+    tokio::time::sleep(Duration::from_millis(20)).await;
+    client
+        .submit_shared(&LedgerCommand::RejectOrder { order_id: 101 })
+        .await
+        .unwrap();
+    let views = waiting.await.unwrap().unwrap();
+    assert_eq!(
+        views[0].as_ref().expect("rejected view").order.state,
+        OrderState::Rejected
+    );
+
+    // A still-pending item returns its latest pending view at the deadline.
+    let began = Instant::now();
+    let views = client
+        .wait_orders(&[WaitOrder {
+            order_id: 102,
+            kind: OutboxKind::Submit,
+            wait_ms: 60,
+        }])
+        .await
+        .unwrap();
+    assert!(
+        began.elapsed() >= Duration::from_millis(50),
+        "returned after {:?}",
+        began.elapsed()
+    );
+    assert_eq!(
+        views[0].as_ref().expect("pending view").order.state,
+        OrderState::PendingSubmit
+    );
+
+    // A missing order with a zero wait returns `None` immediately.
+    let missing = client
+        .wait_orders(&[WaitOrder {
+            order_id: 9_999,
+            kind: OutboxKind::Submit,
+            wait_ms: 0,
+        }])
+        .await
+        .unwrap();
+    assert!(missing[0].is_none());
+
+    // Cancel and amend waits follow the same watch.
+    client
+        .submit_shared(&LedgerCommand::BindOrder {
+            order_id: 102,
+            engine_id: 1,
+            engine_sequence: 8,
+        })
+        .await
+        .unwrap();
+    for (kind, begin, complete) in [
+        (
+            OutboxKind::Amend,
+            LedgerCommand::AmendIntent {
+                order_id: 102,
+                new_price: Fixed::from_units(101),
+                new_volume: Fixed::from_units(1),
+                new_hold_amount: Fixed::from_units(100),
+            },
+            LedgerCommand::ConfirmAmend { order_id: 102 },
+        ),
+        (
+            OutboxKind::Cancel,
+            LedgerCommand::CancelIntent { order_id: 102 },
+            LedgerCommand::CancelOrder { order_id: 102 },
+        ),
+    ] {
+        client.submit_shared(&begin).await.unwrap();
+        let waiting = {
+            let client = client.clone();
+            tokio::spawn(async move {
+                client
+                    .wait_orders(&[WaitOrder {
+                        order_id: 102,
+                        kind,
+                        wait_ms: 5_000,
+                    }])
+                    .await
+            })
+        };
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        assert!(
+            !waiting.is_finished(),
+            "{kind:?} wait returned before completion"
+        );
+        client.submit_shared(&complete).await.unwrap();
+        let views = waiting.await.unwrap().unwrap();
+        assert!(views[0].is_some(), "{kind:?} wait returned none");
+    }
+
+    api.shutdown().await;
+    harness.raft.shutdown().await.unwrap();
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn wait_orders_honors_the_min_seq_barrier() {
+    use matchengine_ledger::api::pb::WaitOrdersRequest;
+    use matchengine_ledger::api::pb::ledger_api_client::LedgerApiClient;
+    use matchengine_ledger::types::OutboxKind;
+    use matchengine_ledger::types::WaitOrder;
+
+    let dir = unique_dir();
+    let harness = open(dir.clone()).await;
+    harness
+        .raft
+        .initialize(BTreeMap::from([(1, BasicNode::new("ledger-1"))]))
+        .await
+        .unwrap();
+    wait_for_leader(&harness.raft).await;
+    let api = matchengine_ledger::api::spawn(harness.raft.clone(), harness.state_machine.clone())
+        .await
+        .unwrap();
+    let client = matchengine_ledger::client::LedgerClient::connect(api.addr)
+        .await
+        .unwrap();
+    client
+        .submit_shared(&LedgerCommand::Deposit {
+            user: 7,
+            asset: 2,
+            amount: Fixed::from_units(500),
+            external_ref: 1,
+        })
+        .await
+        .unwrap();
+    client
+        .submit_shared(&LedgerCommand::PlaceIntent {
+            order_id: 100,
+            client_key: 100,
+            user: 7,
+            target: 1,
+            side: matchengine_ledger::types::OrderSide::Buy,
+            base_asset: 1,
+            quote_asset: 2,
+            price: Fixed::from_units(100),
+            volume: Fixed::from_units(1),
+            hold_id: 110,
+            hold_asset: 2,
+            hold_amount: Fixed::from_units(100),
+            engine_order: engine_order(matchengine_ledger::types::OrderSide::Buy, 100, 1),
+        })
+        .await
+        .unwrap();
+    let waits = vec![WaitOrder {
+        order_id: 100,
+        kind: OutboxKind::Submit,
+        wait_ms: 500,
+    }];
+    let mut payload = Vec::new();
+    matchengine_ledger::wire::encode_value(&waits, &mut payload).unwrap();
+    let seq = harness.state_machine.ledger_seq().await;
+    let mut raw = LedgerApiClient::connect(format!("http://{}", api.addr))
+        .await
+        .unwrap();
+
+    // A zero wait cannot satisfy a future barrier and redirects (a single
+    // node has no other leader, so the redirect is unavailable).
+    let refused = raw
+        .wait_orders(WaitOrdersRequest {
+            payload: payload.clone().into(),
+            min_seq: seq + 10,
+        })
+        .await
+        .unwrap_err();
+    assert_eq!(refused.code(), tonic::Code::Unavailable);
+
+    // A positive wait watches the applied sequence and resolves once the
+    // barrier is crossed, returning a watermark at or above it.
+    let mut request_payload = Vec::new();
+    matchengine_ledger::wire::encode_value(&waits, &mut request_payload).unwrap();
+    let pending = tokio::spawn(async move {
+        raw.wait_orders(WaitOrdersRequest {
+            payload: request_payload.into(),
+            min_seq: seq + 1,
+        })
+        .await
+    });
+    tokio::time::sleep(Duration::from_millis(20)).await;
+    assert!(!pending.is_finished(), "future barrier returned early");
+    client
+        .submit_shared(&LedgerCommand::BindOrder {
+            order_id: 100,
+            engine_id: 1,
+            engine_sequence: 9,
+        })
+        .await
+        .unwrap();
+    let response = pending.await.unwrap().unwrap().into_inner();
+    assert!(response.seq > seq);
+    let views: Vec<Option<matchengine_ledger::types::OrderView>> =
+        matchengine_ledger::wire::decode_value(&response.payload).unwrap();
+    assert_eq!(views[0].as_ref().unwrap().order.engine_sequence, Some(9));
+
+    api.shutdown().await;
+    harness.raft.shutdown().await.unwrap();
+    let _ = std::fs::remove_dir_all(dir);
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn one_node_ledger_applies_reserves_and_recovers() {
     let dir = unique_dir();

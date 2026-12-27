@@ -87,6 +87,8 @@ use pb::SubmitResponse;
 use pb::TransferLeaderRequest;
 use pb::UserStateRequest;
 use pb::UserStateResponse;
+use pb::WaitOrdersRequest;
+use pb::WaitOrdersResponse;
 use pb::ledger_api_server::LedgerApi;
 use pb::ledger_api_server::LedgerApiServer;
 
@@ -103,6 +105,19 @@ pub(crate) static AWAIT_PENDING_READY: AtomicU64 = AtomicU64::new(0);
 pub(crate) static AWAIT_PENDING_TIMEOUTS: AtomicU64 = AtomicU64::new(0);
 /// Applied-sequence wakeups observed while waiting.
 pub(crate) static AWAIT_PENDING_WAKEUPS: AtomicU64 = AtomicU64::new(0);
+
+/// Hard cap on one `WaitOrders` request.
+pub(crate) const MAX_WAIT_ORDERS: usize = 256;
+/// Hard cap on one per-order wait in milliseconds.
+pub(crate) const MAX_WAIT_ORDERS_MS: u64 = 5_000;
+/// `WaitOrders` calls served.
+pub(crate) static WAIT_ORDERS_WAITS: AtomicU64 = AtomicU64::new(0);
+/// `WaitOrders` calls whose requested predicates all completed.
+pub(crate) static WAIT_ORDERS_READY: AtomicU64 = AtomicU64::new(0);
+/// `WaitOrders` calls that returned at least one deadline still pending.
+pub(crate) static WAIT_ORDERS_TIMEOUTS: AtomicU64 = AtomicU64::new(0);
+/// Applied-sequence wakeups observed while waiting for order predicates.
+pub(crate) static WAIT_ORDERS_WAKEUPS: AtomicU64 = AtomicU64::new(0);
 
 /// Half-open user-ID ranges owned by one delivery shard. Empty keeps the legacy
 /// single-shard behavior (every user accepted).
@@ -305,7 +320,9 @@ impl LedgerApiService {
             return Ok(());
         }
         let deadline = Instant::now() + Duration::from_secs(2);
+        let mut changed = self.state_machine.subscribe_state();
         loop {
+            let _ = changed.borrow_and_update();
             let seq = self.state_machine.seq().await;
             if seq >= min_seq {
                 return Ok(());
@@ -315,7 +332,10 @@ impl LedgerApiService {
                     self.leader_redirect(format!("ledger seq {seq} is below min_seq {min_seq}"))
                 );
             }
-            tokio::time::sleep(Duration::from_millis(10)).await;
+            tokio::select! {
+                _ = changed.changed() => {}
+                _ = tokio::time::sleep_until(deadline) => {}
+            }
         }
     }
 
@@ -1096,6 +1116,125 @@ impl LedgerApi for LedgerApiService {
                     AWAIT_PENDING_WAKEUPS.fetch_add(1, Ordering::Relaxed);
                 }
                 _ = tokio::time::sleep_until(deadline) => {}
+            }
+        }
+    }
+
+    async fn wait_orders(
+        &self,
+        request: Request<WaitOrdersRequest>,
+    ) -> Result<Response<WaitOrdersResponse>, Status> {
+        let request = request.get_ref();
+        let waits: Vec<crate::types::WaitOrder> =
+            decode_value(&request.payload).map_err(|error| {
+                Status::invalid_argument(format!("invalid WaitOrders payload: {error}"))
+            })?;
+        if waits.is_empty() || waits.len() > MAX_WAIT_ORDERS {
+            return Err(Status::invalid_argument(format!(
+                "WaitOrders needs 1..={MAX_WAIT_ORDERS} order waits"
+            )));
+        }
+        let started = Instant::now();
+        let deadlines: Vec<Instant> = waits
+            .iter()
+            .map(|wait| started + Duration::from_millis(wait.wait_ms.min(MAX_WAIT_ORDERS_MS)))
+            .collect();
+        let max_deadline = deadlines.iter().copied().max().unwrap_or(started);
+
+        // Subscribe before the first probe so an apply between the probe and
+        // the wait cannot be lost. `borrow_and_update` marks the current
+        // applied sequence seen before evaluating state; a wakeup then only
+        // re-reads locally applied state.
+        let mut changed = self.state_machine.subscribe_state();
+        WAIT_ORDERS_WAITS.fetch_add(1, Ordering::Relaxed);
+        let mut last: Vec<Option<OrderView>> = vec![None; waits.len()];
+        let mut finalized = vec![false; waits.len()];
+        let mut timed_out = false;
+
+        loop {
+            let _ = changed.borrow_and_update();
+            let (probe, mut seq) = {
+                let _permit = self.admit_read(1)?;
+                self.state_machine.wait_orders_probe_with_seq(&waits).await
+            };
+            if request.min_seq > 0 && seq < request.min_seq {
+                if Instant::now() >= max_deadline {
+                    return Err(self.leader_redirect(format!(
+                        "ledger seq {seq} is below min_seq {}",
+                        request.min_seq
+                    )));
+                }
+                if changed.has_changed().unwrap_or(false) {
+                    continue;
+                }
+                tokio::select! {
+                    _ = changed.changed() => {
+                        WAIT_ORDERS_WAKEUPS.fetch_add(1, Ordering::Relaxed);
+                    }
+                    _ = tokio::time::sleep_until(max_deadline) => {}
+                }
+                continue;
+            }
+
+            let now = Instant::now();
+            let mut expired = Vec::new();
+            let mut next_deadline: Option<Instant> = None;
+            for (index, _wait) in waits.iter().enumerate() {
+                if finalized[index] {
+                    continue;
+                }
+                if let Some(view) = &probe[index] {
+                    last[index] = Some(view.clone());
+                    finalized[index] = true;
+                    continue;
+                }
+                if now >= deadlines[index] {
+                    finalized[index] = true;
+                    timed_out = true;
+                    expired.push(index);
+                } else {
+                    next_deadline = Some(match next_deadline {
+                        Some(current) => current.min(deadlines[index]),
+                        None => deadlines[index],
+                    });
+                }
+            }
+            if !expired.is_empty() {
+                let ids: Vec<OrderId> =
+                    expired.iter().map(|index| waits[*index].order_id).collect();
+                let (views, current_seq) = {
+                    let _permit = self.admit_read(1)?;
+                    self.state_machine.order_views_with_seq(&ids).await
+                };
+                for (index, view) in expired.into_iter().zip(views) {
+                    if view.is_some() {
+                        last[index] = view;
+                    }
+                }
+                seq = current_seq;
+            }
+            if finalized.iter().all(|done| *done) {
+                if timed_out {
+                    WAIT_ORDERS_TIMEOUTS.fetch_add(1, Ordering::Relaxed);
+                } else {
+                    WAIT_ORDERS_READY.fetch_add(1, Ordering::Relaxed);
+                }
+                let buffer = encode_value_pooled(&last, &self.buffers)
+                    .map_err(|error| Status::internal(error.to_string()))?;
+                return Ok(Response::new(WaitOrdersResponse {
+                    payload: buffer,
+                    seq,
+                }));
+            }
+            let wake = next_deadline.expect("unsettled wait has a future deadline");
+            if changed.has_changed().unwrap_or(false) {
+                continue;
+            }
+            tokio::select! {
+                _ = changed.changed() => {
+                    WAIT_ORDERS_WAKEUPS.fetch_add(1, Ordering::Relaxed);
+                }
+                _ = tokio::time::sleep_until(wake) => {}
             }
         }
     }

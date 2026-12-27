@@ -1650,6 +1650,14 @@ pub struct OrderView {
     pub client_order_id: Option<String>,
 }
 
+/// One order predicate watched by the additive `WaitOrders` RPC.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WaitOrder {
+    pub order_id: OrderId,
+    pub kind: OutboxKind,
+    pub wait_ms: u64,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct OptionPositionView {
     pub position: OptionPosition,

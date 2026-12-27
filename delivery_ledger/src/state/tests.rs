@@ -2,7 +2,9 @@ use super::*;
 use crate::types::DeliveryContractStatus;
 use crate::types::DeliveryContractType;
 use crate::types::DeliveryMarginTier;
+use crate::types::OutboxKind;
 use crate::types::PostingRole;
+use crate::types::WaitOrder;
 use std::sync::Arc;
 
 fn f(value: &str) -> Fixed {
@@ -1372,6 +1374,54 @@ fn admin_closed_contract_ignores_late_fills_and_rejects_new_risk() {
         }
     ));
     assert!(state.validate().is_ok());
+}
+
+#[test]
+fn wait_order_view_tracks_submit_cancel_and_amend_predicates() {
+    let mut state = funded_state("1000000");
+    let placed = place(&mut state, 10, 7, OrderSide::Buy, "10000", "100", 10, false);
+    assert!(placed.is_ok(), "{:?}", placed.outcome);
+    let wait = |kind: OutboxKind| WaitOrder {
+        order_id: 10,
+        kind,
+        wait_ms: 1_000,
+    };
+    assert!(state.wait_order_view(&wait(OutboxKind::Submit)).is_none());
+    bind(&mut state, 10, 1);
+    assert!(state.wait_order_view(&wait(OutboxKind::Submit)).is_some());
+
+    let hold = state.orders.get(&10).unwrap().hold_amount;
+    assert!(
+        state
+            .apply(&DeliveryCommand::AmendDeliveryIntent {
+                order_id: 10,
+                new_price: f("10000"),
+                new_volume: f("100"),
+                new_hold_amount: hold,
+            })
+            .is_ok()
+    );
+    assert!(state.wait_order_view(&wait(OutboxKind::Amend)).is_none());
+    assert!(
+        state
+            .apply(&DeliveryCommand::ConfirmAmend { order_id: 10 })
+            .is_ok()
+    );
+    assert!(state.wait_order_view(&wait(OutboxKind::Amend)).is_some());
+
+    assert!(
+        state
+            .apply(&DeliveryCommand::CancelDeliveryIntent { order_id: 10 })
+            .is_ok()
+    );
+    assert!(state.wait_order_view(&wait(OutboxKind::Cancel)).is_none());
+    assert!(
+        state
+            .apply(&DeliveryCommand::CancelDeliveryOrder { order_id: 10 })
+            .is_ok()
+    );
+    assert!(state.wait_order_view(&wait(OutboxKind::Cancel)).is_some());
+    assert!(state.wait_order_view(&wait(OutboxKind::Submit)).is_some());
 }
 
 #[test]

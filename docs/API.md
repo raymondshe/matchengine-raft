@@ -90,7 +90,7 @@ remains enabled for tools, tests and the demo scripts.
   flags and the `reasons` pre-trade readiness is false. It is the probe behind the client
   provisioning helper; `/ready` remains the operational gate.
 - `GET /read-policy/status` - Configured leader-read policy and per-endpoint lease/ReadIndex counters
-- `GET /admission/status` - Per-node write admission limit and current/peak/admitted/rejected counters
+- `GET /admission/status` - Per-node write request/order admission limits and current/peak/in-flight/admitted/rejected counters
 - `GET /latency/status` - Per-hop fixed-bucket latency snapshot for interval diffs
 - `GET /console/` - Embedded operational console (HTML/CSS/JS); no build step or external assets
 - `GET /console/api/node` - Stable node snapshot: health, Raft role, storage frontier, events and feed
@@ -115,14 +115,19 @@ the internal-only HTTP contract; TLS and operator authentication stay at the gat
   also accepted; `/write_batch` takes the same requests as a bare JSON array.
 - `POST /write_batch` - Submit 1–128 non-nested requests in one Raft entry. The response contains a
   `batch` array with one response per request; event ordinals are continuous across the entry.
-- `/write` and `/write_batch` share a per-node in-flight admission limit (default **1,024**
-  requests). At the limit the edge returns `429 Too Many Requests`; clients should retry with
-  backoff. The limit counts requests, not orders, so one 128-order batch consumes one slot.
-  `MATCHENGINE_HTTP_WRITES=0` refuses order mutations on both JSON write routes but keeps
-  `ConfigureSymbol` for provisioning; use the gRPC `MatchEngineApi` for order entry.
-  Lower it to `512` for a tighter tail at roughly 1,024 concurrent clients; `--max-inflight-writes
-  0` disables rejection. `GET /admission/status` reports the limit, current in-flight count, peak,
-  admitted and rejected totals.
+- `/write` and `/write_batch` share per-node in-flight admission bounds: `--max-inflight-writes`
+  (default **1,024** requests) and `--max-inflight-write-orders` (default **8,192** order units,
+  env `MATCHENGINE_MAX_INFLIGHT_WRITE_ORDERS`). One single-order request costs one request slot
+  and one order unit; one `/write_batch` costs one request slot and one order unit per contained
+  request, so a 128-order batch no longer multiplies queued work by 128 under the single request
+  cap. At either limit the edge returns `429 Too Many Requests` (gRPC `RESOURCE_EXHAUSTED`);
+  clients should retry with backoff. `--max-inflight-writes 0` disables both bounds; a zero
+  `--max-inflight-write-orders` disables only the order budget. `MATCHENGINE_HTTP_WRITES=0`
+  refuses order mutations on both JSON write routes but keeps `ConfigureSymbol` for provisioning;
+  use the gRPC `MatchEngineApi` for order entry. `GET /admission/status` reports `limit`,
+  `order_limit`, `in_flight`, `in_flight_orders`, `peak`, `peak_orders`, `admitted` and
+  `rejected`. Lower the request limit to `512` for a tighter tail at roughly 1,024 concurrent
+  clients.
 - `POST /read` - Read from the local state machine (may be stale)
 - `POST /linearizable_read` - Linearizable read; the request must reach the leader
 - `POST /follower_read` - Linearizable read served locally after fetching a fresh leader linearizer per read; the follower does not cache linearizers because an older one could miss a completed write. Reuses one process-wide HTTP client for the hop. gRPC `ReadLinearizable` and follower `StreamEvents` use the same leader anchor over gRPC.

@@ -11,8 +11,10 @@ use anyhow::Context;
 use clap::Parser;
 use matchengine_options_ledger::client::OptionLedgerClient;
 use matchengine_options_ledger::ingest::EngineEvents;
+use matchengine_options_ledger::ingest::IngestStats;
 use matchengine_options_ledger::ingest::OptionIngestor;
 use matchengine_options_ledger::ingest::OptionIngestorSet;
+use matchengine_options_ledger::ingest::OptionIngestorTasks;
 use matchengine_options_ledger::targets::OptionTargetEntry;
 use matchengine_options_ledger::targets::OptionTargetsFile;
 use matchengine_options_ledger::targets::revision_is_stale;
@@ -184,27 +186,31 @@ async fn main() -> anyhow::Result<()> {
                 }
             }
         }
-        let mut set = OptionIngestorSet::new(ingestors).with_max_inflight(opt.max_inflight);
+        let cursors: Vec<_> = ingestors
+            .iter()
+            .map(|ingestor| (ingestor.target(), ingestor.cursor()))
+            .collect();
         println!(
             "option ingestor set: ledger={} targets={} cursors={:?}",
             opt.ledger_addr,
-            set.len(),
-            set.cursors()
+            ingestors.len(),
+            cursors
         );
+        let mut tasks = OptionIngestorTasks::new(opt.max_inflight);
+        for ingestor in ingestors {
+            tasks.insert(ingestor);
+        }
         let shutdown = matchengine_options_ledger::shutdown_signal();
         tokio::pin!(shutdown);
         let mut reload = tokio::time::interval(Duration::from_millis(
             opt.targets_reload_ms.clamp(500, 60_000),
         ));
         reload.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-        let mut tick = tokio::time::interval(Duration::from_millis(50));
-        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         let mut observed_hash: Option<u64> = None;
         let mut observed_revision: Option<u64> = None;
         loop {
             tokio::select! {
                 _ = &mut shutdown => break,
-                _ = tick.tick() => set.tick_all().await,
                 _ = reload.tick() => {
                     let bytes = match std::fs::read(path) {
                         Ok(bytes) => bytes,
@@ -243,10 +249,15 @@ async fn main() -> anyhow::Result<()> {
                                         )
                                     })
                                     .collect();
-                                for target in set.targets() {
+                                for target in tasks.targets() {
                                     if !desired.contains_key(&target) {
-                                        let drained = set.drain_target(target, 16).await;
-                                        set.remove(target);
+                                        let drained = if let Some(mut ingestor) =
+                                            tasks.stop_target(target).await
+                                        {
+                                            ingestor.drain_bounded(16).await
+                                        } else {
+                                            0
+                                        };
                                         pending.remove(&target);
                                         current.remove(&target);
                                         println!(
@@ -265,7 +276,7 @@ async fn main() -> anyhow::Result<()> {
                                         ));
                                     if changed {
                                         changed_any = true;
-                                        set.remove(entry.target);
+                                        let _ = tasks.stop_target(entry.target).await;
                                         pending.insert(entry.target, entry.clone());
                                     }
                                 }
@@ -307,7 +318,7 @@ async fn main() -> anyhow::Result<()> {
                                     (entry.engine.clone(), entry.engine_id, entry.contract),
                                 );
                                 println!("option ingestor: added target {}", entry.target);
-                                set.insert(ingestor);
+                                tasks.insert(ingestor);
                             }
                             Err(error) => eprintln!(
                                 "option ingestor: target {} not ready yet: {error:#}",
@@ -318,7 +329,19 @@ async fn main() -> anyhow::Result<()> {
                 }
             }
         }
-        let stats = set.stats();
+        let mut stats = IngestStats::default();
+        for ingestor in tasks.stop_all().await {
+            let ingestor_stats = ingestor.stats();
+            stats.pages = stats.pages.saturating_add(ingestor_stats.pages);
+            stats.events = stats.events.saturating_add(ingestor_stats.events);
+            stats.applied = stats.applied.saturating_add(ingestor_stats.applied);
+            stats.skipped = stats.skipped.saturating_add(ingestor_stats.skipped);
+            stats.failures = stats.failures.saturating_add(ingestor_stats.failures);
+            stats.unbound_retries = stats
+                .unbound_retries
+                .saturating_add(ingestor_stats.unbound_retries);
+            stats.halted |= ingestor_stats.halted;
+        }
         println!(
             "option ingestor set stopped: pages={} events={} applied={} skipped={} failures={} unbound_retries={} halted={}",
             stats.pages,

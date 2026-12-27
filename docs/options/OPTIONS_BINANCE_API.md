@@ -674,8 +674,13 @@ per-item errors. `DELETE /eapi/v1/batchOrders` and the scoped mass-cancel routes
 also batch their cancel intents through `SubmitBatch` and return `{cancelled,pending,errors}`
 arrays of `{code,msg,orderId,intentId,clientOrderId,status,engineSequence}` outcomes; mass cancel
 cursor-pages all matching open orders, so more than 128 open orders are fully processed without
-touching another symbol or underlying. Batch amend is not provided; use batch cancel + batch
-placement to replace a ladder (single-order amend remains available).
+touching another symbol or underlying. `POST /options/v1/orders/cancel/batch` is the explicit
+id-list server-side batch cancel: it groups orders across contracts on one options ledger, sends
+one ledger `SubmitBatch` and one dispatcher engine batch per target, and with a positive `wait_ms`
+waits on one `WaitOrders` watch for terminal or cancel-dead outcomes, returning per-item
+`BatchOrderResult` rows in request order (unknown/foreign/symbol-mismatched rows stay item-local).
+Batch amend is not provided; use batch cancel + batch placement to replace a ladder (single-order
+amend remains available).
 
 Query parameters for the read endpoints:
 
@@ -954,6 +959,7 @@ These are not Binance endpoints. They expose the options product without pretend
 | `GET /options/v1/orders/{id}?symbol=…` | order/intent state, outbox state and engine sequence |
 | `DELETE /options/v1/orders/{id}?symbol=…` | replicated `CancelOptionIntent`; `202` |
 | `POST /options/v1/orders/{id}/amend?symbol=…` | replicated `AmendOptionIntent`; `202` |
+| `POST /options/v1/orders/cancel/batch` | explicit server-side batch cancel (`orders:[{order_id,symbol?/target?}]`, 1–128 unique ids, optional `wait_ms` ≤2 s); one `GetOrders` read and one `SubmitBatch` of `CancelOptionIntent` per ledger followed by one `WaitOrders` terminal wait per ledger, per-item `BatchOrderResult` results in request order, item-local unknown/foreign/mismatch errors, idempotent terminal rows, allowed in close-only |
 
 Every options target is addressed by its canonical Binance symbol (`QQQ-261225-600-C`). The
 lowercase engine/CR target id (`qqq-600c`) is internal: the BFF still accepts `target=` for

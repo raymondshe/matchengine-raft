@@ -33,6 +33,8 @@ use matchengine_ledger::api::pb::SubmitResponse;
 use matchengine_ledger::api::pb::TargetStatusRequest;
 use matchengine_ledger::api::pb::TargetStatusResponse;
 use matchengine_ledger::api::pb::TransferLeaderRequest;
+use matchengine_ledger::api::pb::WaitOrdersRequest;
+use matchengine_ledger::api::pb::WaitOrdersResponse;
 use matchengine_ledger::api::pb::ledger_api_server::LedgerApi;
 use matchengine_ledger::api::pb::ledger_api_server::LedgerApiServer;
 use matchengine_ledger::client::LedgerClient;
@@ -154,6 +156,13 @@ impl LedgerApi for Follower {
         &self,
         _request: Request<AwaitPendingRequest>,
     ) -> Result<Response<OutboxResponse>, Status> {
+        Err(self.redirect())
+    }
+
+    async fn wait_orders(
+        &self,
+        _request: Request<WaitOrdersRequest>,
+    ) -> Result<Response<WaitOrdersResponse>, Status> {
         Err(self.redirect())
     }
 
@@ -385,6 +394,23 @@ impl LedgerApi for Leader {
         }))
     }
 
+    async fn wait_orders(
+        &self,
+        request: Request<WaitOrdersRequest>,
+    ) -> Result<Response<WaitOrdersResponse>, Status> {
+        self.hits.fetch_add(1, Ordering::SeqCst);
+        let waits: Vec<matchengine_ledger::types::WaitOrder> =
+            matchengine_ledger::wire::decode_value(&request.get_ref().payload)
+                .map_err(|error| Status::invalid_argument(error.to_string()))?;
+        let views = vec![None::<matchengine_ledger::types::OrderView>; waits.len()];
+        let mut payload = Vec::new();
+        encode_value(&views, &mut payload).unwrap();
+        Ok(Response::new(WaitOrdersResponse {
+            payload: payload.into(),
+            seq: 7,
+        }))
+    }
+
     async fn claim_outbox(
         &self,
         _request: Request<OutboxClaimRequest>,
@@ -564,6 +590,40 @@ async fn a_dead_cached_leader_reconnects_after_restart() {
 
     let _ = replacement_shutdown.send(());
     let _ = replacement.await;
+    follower_task.abort();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn wait_orders_follows_the_leader_redirect() {
+    let leader_hits = Arc::new(AtomicU32::new(0));
+    let follower_hits = Arc::new(AtomicU32::new(0));
+    let (leader_addr, leader_task) = serve(Leader {
+        hits: leader_hits.clone(),
+        account_hits: Arc::new(AtomicU32::new(0)),
+    })
+    .await;
+    let (follower_addr, follower_task) = serve(Follower {
+        leader: leader_addr.to_string(),
+        hits: follower_hits.clone(),
+    })
+    .await;
+
+    let client = LedgerClient::connect_uri(&follower_addr.to_string())
+        .await
+        .unwrap();
+    let views = client
+        .wait_orders(&[matchengine_ledger::types::WaitOrder {
+            order_id: 1,
+            kind: matchengine_ledger::types::OutboxKind::Submit,
+            wait_ms: 0,
+        }])
+        .await
+        .unwrap();
+    assert_eq!(views, vec![None]);
+    assert_eq!(1, follower_hits.load(Ordering::SeqCst));
+    assert_eq!(1, leader_hits.load(Ordering::SeqCst));
+
+    leader_task.abort();
     follower_task.abort();
 }
 

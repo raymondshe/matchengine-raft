@@ -428,6 +428,7 @@ async fn options_bff_native_and_binance_surfaces_round_trip() {
             .service(crate::options_api::margin_handler)
             .service(crate::options_api::account_handler)
             .service(crate::options_api::cancel_handler)
+            .service(crate::options_api::cancel_batch_handler)
             .service(crate::options_api::amend_handler)
             .service(crate::options_api::contract_handler)
             .service(crate::options_api::contracts_handler)
@@ -1951,6 +1952,25 @@ async fn options_bff_native_and_binance_surfaces_round_trip() {
             .unwrap()
             .is_ok()
     );
+    // The serialized overview response cache must invalidate when the
+    // options ledger applied sequence advances through a direct ledger write.
+    let closed_overview: serde_json::Value = actix_web::test::read_body_json(
+        actix_web::test::call_service(
+            &app,
+            actix_web::test::TestRequest::get()
+                .uri("/options/v1/overview?user_id=7")
+                .to_request(),
+        )
+        .await,
+    )
+    .await;
+    let closed_position = closed_overview["overview"]["positions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| row["position"]["contract"] == CONTRACT)
+        .expect("overview position carries its contract spec");
+    assert_eq!(closed_position["contract"]["status"], "CloseOnly");
     let sym_contract: serde_json::Value = actix_web::test::read_body_json(
         actix_web::test::call_service(
             &app,
@@ -2332,6 +2352,154 @@ async fn options_bff_native_and_binance_surfaces_round_trip() {
     .await;
     assert_eq!(halted_contract["status"], "expiry_halt");
     assert_eq!(halted_contract["tradingStatus"], "HALTED");
+    assert!(
+        option
+            .submit(&OptionCommand::SetContractStatus {
+                contract: CONTRACT,
+                status: matchengine_options_ledger::types::ContractStatus::Trading,
+            })
+            .await
+            .unwrap()
+            .is_ok()
+    );
+
+    // #67g: one server-side batch cancel settles explicit orders through one
+    // ledger SubmitBatch/WaitOrders and the dispatcher's batched engine path,
+    // while cancel remains allowed in close-only and reports per-item errors.
+    let held_before_batch_orders = option.account(7, quote).await.unwrap().held;
+    let mut batch_cancel_ids = Vec::new();
+    for index in 0..2 {
+        let response = actix_web::test::call_service(
+            &app,
+            actix_web::test::TestRequest::post()
+                .uri("/options/v1/orders")
+                .set_json(serde_json::json!({
+                    "user_id": 7,
+                    "side": "buy",
+                    "price": "5",
+                    "volume": "1",
+                    "client_order_id": format!("batch-cancel-{index}"),
+                    "wait_ms": 0,
+                }))
+                .to_request(),
+        )
+        .await;
+        assert_eq!(actix_web::http::StatusCode::ACCEPTED, response.status());
+        let body: serde_json::Value = actix_web::test::read_body_json(response).await;
+        let order_id: u128 = body["order_id"].as_str().unwrap().parse().unwrap();
+        wait_for("batch-cancel order bind", || async {
+            option.order(order_id).await.unwrap().is_some_and(|view| {
+                view.order.engine_sequence.is_some() || view.order.state.is_terminal()
+            })
+        })
+        .await;
+        batch_cancel_ids.push(order_id);
+    }
+    let held_before_close_only = option.account(7, quote).await.unwrap().held;
+    assert!(held_before_close_only > held_before_batch_orders);
+    assert!(
+        option
+            .submit(&OptionCommand::SetContractStatus {
+                contract: CONTRACT,
+                status: matchengine_options_ledger::types::ContractStatus::CloseOnly,
+            })
+            .await
+            .unwrap()
+            .is_ok()
+    );
+    let response = actix_web::test::call_service(
+        &app,
+        actix_web::test::TestRequest::post()
+            .uri("/options/v1/orders/cancel/batch")
+            .set_json(serde_json::json!({
+                "user_id": 7,
+                "wait_ms": 2000,
+                "orders": [
+                    {"order_id": batch_cancel_ids[0].to_string(), "symbol": contract_symbol},
+                    {"order_id": batch_cancel_ids[1], "symbol": contract_symbol},
+                    {"order_id": "999999999999", "symbol": contract_symbol},
+                ],
+            }))
+            .to_request(),
+    )
+    .await;
+    assert_eq!(actix_web::http::StatusCode::OK, response.status());
+    let body: serde_json::Value = actix_web::test::read_body_json(response).await;
+    assert_eq!(body["product"], "options");
+    assert_eq!(body["target"], contract_symbol);
+    let results = body["results"].as_array().unwrap();
+    assert_eq!(results.len(), 3);
+    assert_eq!("CANCELED", results[0]["status"]);
+    assert_eq!("CANCELED", results[1]["status"]);
+    assert!(results[0]["error"].is_null());
+    assert!(results[1]["error"].is_null());
+    assert!(results[0]["sequence"].is_u64());
+    assert_eq!("REJECTED", results[2]["status"]);
+    assert_eq!("999999999999", results[2]["intent_id"]);
+    assert!(
+        results[2]["error"]
+            .as_str()
+            .is_some_and(|message| message.contains("unknown options order"))
+    );
+    for order_id in &batch_cancel_ids {
+        assert_eq!(
+            option.order(*order_id).await.unwrap().unwrap().order.state,
+            matchengine_options_ledger::types::OrderState::Cancelled
+        );
+    }
+    assert_eq!(
+        held_before_batch_orders,
+        option.account(7, quote).await.unwrap().held
+    );
+    // Repeating the terminal orders is idempotent; another user sees unknown.
+    let response = actix_web::test::call_service(
+        &app,
+        actix_web::test::TestRequest::post()
+            .uri("/options/v1/orders/cancel/batch")
+            .set_json(serde_json::json!({
+                "user_id": 7,
+                "orders": [{"order_id": batch_cancel_ids[0].to_string()}],
+            }))
+            .to_request(),
+    )
+    .await;
+    assert_eq!(actix_web::http::StatusCode::OK, response.status());
+    let body: serde_json::Value = actix_web::test::read_body_json(response).await;
+    assert_eq!("CANCELED", body["results"][0]["status"]);
+    let response = actix_web::test::call_service(
+        &app,
+        actix_web::test::TestRequest::post()
+            .uri("/options/v1/orders/cancel/batch")
+            .set_json(serde_json::json!({
+                "user_id": 8,
+                "orders": [{"order_id": batch_cancel_ids[0].to_string()}],
+            }))
+            .to_request(),
+    )
+    .await;
+    assert_eq!(actix_web::http::StatusCode::OK, response.status());
+    let body: serde_json::Value = actix_web::test::read_body_json(response).await;
+    assert_eq!("REJECTED", body["results"][0]["status"]);
+    assert!(
+        body["results"][0]["error"]
+            .as_str()
+            .is_some_and(|message| message.starts_with("unknown options order"))
+    );
+    let response = actix_web::test::call_service(
+        &app,
+        actix_web::test::TestRequest::post()
+            .uri("/options/v1/orders/cancel/batch")
+            .set_json(serde_json::json!({
+                "user_id": 7,
+                "orders": [
+                    {"order_id": batch_cancel_ids[0].to_string()},
+                    {"order_id": batch_cancel_ids[0].to_string()},
+                ],
+            }))
+            .to_request(),
+    )
+    .await;
+    assert_eq!(actix_web::http::StatusCode::BAD_REQUEST, response.status());
     assert!(
         option
             .submit(&OptionCommand::SetContractStatus {
@@ -2766,6 +2934,7 @@ async fn options_mass_cancel_is_scoped_and_paginates_past_128() {
             .app_data(web::Data::new(demo))
             .app_data(web::Data::new(api_state))
             .service(crate::options_api::cancel_all_handler)
+            .service(crate::options_api::cancel_batch_handler)
             .service(crate::options_api::delete_orders_handler)
             .service(crate::options_api::orders_handler)
             .service(crate::options_api::contracts_handler)
@@ -3491,6 +3660,121 @@ async fn options_mass_cancel_is_scoped_and_paginates_past_128() {
             .contains("batch item 0")
     );
     assert!(mixed_body["results"][1]["error"].is_null());
+
+    // #67g: explicit batch cancel groups orders across contracts on one
+    // ledger, preserves request order and reports unknown/mismatched rows
+    // item-locally. Without a dispatcher `wait_ms=0` reports PENDING_CANCEL.
+    let bc_a = 16_000u128;
+    let bc_b = 16_001u128;
+    let bc_c = 16_002u128;
+    submit_commands(
+        &option,
+        vec![
+            place_option_command(
+                &specs[0],
+                7,
+                "bc-a",
+                bc_a,
+                41_000,
+                matchengine_options_ledger::types::OrderSide::Buy,
+                price,
+                volume,
+                now,
+            ),
+            place_option_command(
+                &specs[1],
+                7,
+                "bc-b",
+                bc_b,
+                41_001,
+                matchengine_options_ledger::types::OrderSide::Buy,
+                price,
+                volume,
+                now,
+            ),
+            place_option_command(
+                &specs[1],
+                7,
+                "bc-c",
+                bc_c,
+                41_002,
+                matchengine_options_ledger::types::OrderSide::Buy,
+                price,
+                volume,
+                now,
+            ),
+        ],
+    )
+    .await;
+    let response = actix_web::test::call_service(
+        &app,
+        actix_web::test::TestRequest::post()
+            .uri("/options/v1/orders/cancel/batch")
+            .set_json(serde_json::json!({
+                "user_id": 7,
+                "orders": [
+                    {"order_id": bc_a.to_string(), "symbol": symbol_500},
+                    {"order_id": bc_b, "symbol": symbol_510},
+                    {"order_id": bc_c.to_string(), "symbol": symbol_500},
+                    {"order_id": "16999", "symbol": symbol_500},
+                ],
+            }))
+            .to_request(),
+    )
+    .await;
+    assert_eq!(actix_web::http::StatusCode::OK, response.status());
+    let body: serde_json::Value = actix_web::test::read_body_json(response).await;
+    assert_eq!(body["product"], "options");
+    assert_eq!("", body["target"]);
+    let rows = body["results"].as_array().unwrap();
+    assert_eq!(rows.len(), 4);
+    assert_eq!(rows[0]["intent_id"], bc_a.to_string());
+    assert_eq!(rows[0]["status"], "PENDING_CANCEL");
+    assert_eq!(rows[1]["status"], "PENDING_CANCEL");
+    assert_eq!(rows[2]["status"], "REJECTED");
+    assert!(
+        rows[2]["error"]
+            .as_str()
+            .unwrap()
+            .contains("does not belong")
+    );
+    assert_eq!(rows[3]["status"], "REJECTED");
+    assert!(
+        rows[3]["error"]
+            .as_str()
+            .unwrap()
+            .contains("unknown options order")
+    );
+    assert!(cancel_pending(&option, bc_a).await);
+    assert!(cancel_pending(&option, bc_b).await);
+    assert!(!cancel_pending(&option, bc_c).await);
+    let response = actix_web::test::call_service(
+        &app,
+        actix_web::test::TestRequest::post()
+            .uri("/options/v1/orders/cancel/batch")
+            .set_json(serde_json::json!({
+                "user_id": 8,
+                "symbol": symbol_500,
+                "orders": [{"order_id": bc_a.to_string()}],
+            }))
+            .to_request(),
+    )
+    .await;
+    assert_eq!(actix_web::http::StatusCode::OK, response.status());
+    let body: serde_json::Value = actix_web::test::read_body_json(response).await;
+    assert_eq!(body["results"][0]["status"], "REJECTED");
+    let response = actix_web::test::call_service(
+        &app,
+        actix_web::test::TestRequest::post()
+            .uri("/options/v1/orders/cancel/batch")
+            .set_json(serde_json::json!({
+                "user_id": 7,
+                "orders": [],
+            }))
+            .to_request(),
+    )
+    .await;
+    assert_eq!(actix_web::http::StatusCode::BAD_REQUEST, response.status());
 
     // EAPI batchOrders shares the same grouped SubmitBatch path across
     // contracts and keeps one result row per requested order.

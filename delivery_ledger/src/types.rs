@@ -1655,6 +1655,14 @@ pub struct OrderView {
     pub client_order_id: Option<String>,
 }
 
+/// One order predicate watched by the additive `WaitOrders` RPC.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WaitOrder {
+    pub order_id: OrderId,
+    pub kind: OutboxKind,
+    pub wait_ms: u64,
+}
+
 /// JSON-safe wire mirror for order-read RPCs: 128-bit ids are decimal strings
 /// because JSON numbers cannot carry the full u128 range.
 #[derive(Debug, Clone, Serialize, Deserialize)]

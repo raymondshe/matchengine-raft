@@ -74,9 +74,18 @@ workload.
   apply and snapshot install.
 - `LedgerApi.AwaitPending` anchors an optional `min_seq` barrier once, then waits on that watch for
   a **claimable** outbox page (the same lease predicate as `ClaimOutbox`) or the wait deadline.
-  `/metrics` exposes `ledger_await_pending_waits`, `_ready`, `_timeouts` and `_wakeups`.
+  `/metrics` exposes `ledger_await_pending_waits`, `_ready`, `_timeouts` and `_wakeups`;
+  `ledger_wait_orders_*` (and the perp/delivery/options prefixes) count the BFF's event-driven
+  `WaitOrders` watches.
+- `WaitOrders` takes a versioned list of `{order_id, kind: Submit|Cancel|Amend, wait_ms}`
+  predicates, waits on the same applied-sequence watch with a coherent `min_seq` barrier, and
+  returns one `Option<OrderView>` per item in request order. It serves BFF single and batch waits
+  with no polling loop; older ledgers return `Unimplemented` and the BFF falls back to adaptive
+  `GetOrder`/`GetOrders` polling.
 - The dispatcher uses `--await-pending-ms` (default 1000, 0 = off) while idle and falls back to
-  `--poll-ms` when the ledger has no `AwaitPending` RPC.
+  `--poll-ms` when the ledger has no `AwaitPending` RPC. The spot dispatcher continues a wake with
+  the preview page directly (`run_once_prefetched`) instead of issuing a second `PendingOutbox`
+  peek, and perp/delivery/options dispatch groups commit completion in the same wake tick.
 - The ingestor's first retry is 10 ms; `--persistent-event-stream true` keeps one
   `StreamEvents` stream, re-anchored at most every 10 s. `run_until` no longer
   sleeps `idle_wait_ms` after an empty page: the source's wait (long-poll,

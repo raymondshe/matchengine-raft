@@ -38,6 +38,11 @@ service LedgerApi {
   // Wait for a claimable pending outbox record (or the wait deadline) using
   // the applied-sequence watch, then return the pending page. Read-only.
   rpc AwaitPending(AwaitPendingRequest) returns (OutboxResponse);
+  // Wait for order intents to satisfy their completion predicate using the
+  // applied-sequence watch, then return a coherent view page in request order.
+  // Bodies are versioned postcard payloads: `Vec<WaitOrder>` and
+  // `Vec<Option<OrderView>>`. Additive; older servers return Unimplemented.
+  rpc WaitOrders(WaitOrdersRequest) returns (WaitOrdersResponse);
   // Leader-only replicated claim for dispatcher replicas. The lease is stored
   // in the ledger state and snapshot.
   rpc ClaimOutbox(OutboxClaimRequest) returns (OutboxResponse);
@@ -175,6 +180,22 @@ message OutboxResponse {
   bytes payload = 1;
   // Applied ledger sequence at the time of the response. Clients use it as a
   // staleness clock for outbox quarantine decisions.
+  uint64 seq = 2;
+}
+
+message WaitOrdersRequest {
+  // Versioned postcard `Vec<WaitOrder>`: order id, completion predicate kind
+  // (Submit/Cancel/Amend) and per-item wait in milliseconds (server-capped at
+  // 5,000). 1..=256 items.
+  bytes payload = 1;
+  // Optional read-your-writes barrier; 0 skips.
+  uint64 min_seq = 2;
+}
+
+message WaitOrdersResponse {
+  // Versioned postcard `Vec<Option<OrderView>>` in request order.
+  bytes payload = 1;
+  // Applied ledger sequence at the time of the response.
   uint64 seq = 2;
 }
 

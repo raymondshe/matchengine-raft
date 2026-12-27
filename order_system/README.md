@@ -25,6 +25,21 @@ The demo has two pieces:
   `min_seq` satisfies the caller's watermark. Cached target `/state` snapshots validate their engine
   event cursor outside the state-cache mutex, coalescing concurrent cursor checks into one
   `EventsStatus` RPC; the cache lock is held only for snapshot lookup and refresh.
+  Serialized compact `/api/v1/state` bodies (`include_backends=false`) and full state pages
+  (`include_backends=true`) share short poll-coalescing JSON caches (5 ms) behind per-query async
+  slots, and `wait_ms=0` `/api/v1/events` pages share a 10 ms serialized cache; `fresh=1`, long-poll
+  requests and local writes bypass or clear them. Event pages default to a smaller 100-event
+  window (max 1,000) and page with `after_log_index`/`after_ordinal`; `/api/v1/backends` caches
+  its serialized catalog against options/delivery ledger applied sequences, target phases and the
+  catalog revision, while `/options/v1/overview` and `/options/v1/orders` cache serialized bodies
+  against the options ledger applied sequence and catalog revision. State reads issue book depth,
+  sequence, spread, last-trade, node-status and market-data reads in parallel and compute state,
+  perp and target metadata concurrently; the options catalog uses typed row/overview serializers.
+  Outbound engine and ledger gRPC channels are built on a process-wide multi-thread
+  `order-grpc` transport runtime (`ORDER_SYSTEM_GRPC_WORKERS`, default 2–4 workers) instead of an
+  Actix worker's single-thread runtime, so tonic channel drivers are not pinned to one worker;
+  the client cache uses a short synchronous mutex and the first write attempt moves its encoded
+  payload rather than cloning it.
   Ledger-only waits (place/cancel/amend/options and
   batch binds) poll `GetOrder` adaptively at 250 µs, 500 µs, 1 ms, 2 ms, 5 ms, then 10 ms, and
   spot amend returns once the ingestor's `Amended` apply clears `pending_amend` with no fixed
@@ -97,23 +112,35 @@ the two cannot share a book.
 
 ## ⚡ Measured latency
 
-Best observed medians from the live OrbStack (`match-quickstart`) HFT pass and batch follow-up
-on 2026-12-26 with `trade_sim` paused and the latest `0.0.41-*` images (batch follow-up
-`0.0.41-batchperf1/2`):
+Canonical live-API baseline measured **2026-12-27** on OrbStack (`match-quickstart`,
+`trade_sim` paused; source `f1e2ade` plus the 2026-12-27 working tree; order BFF and engine
+shards `matchengine-order-system:0.0.41-67i1` / `matchengine-raft:0.0.41-67i1`; spot/perp/delivery
+ledgers `0.0.41-wait1`, options ledger `0.0.41-wait2`). The harness runs in separate client
+processes with a persistent `httpx.Client` and one persistent private WebSocket per product:
+`liquidity-rs/scripts/bench_mm_latency.py` (80 read samples/endpoint, 20 single cycles/product,
+12 × 10-order batches, events `limit=100`) and `bench_private_ws_latency.py` (30 cycles/product,
+1 ms REST bound polling). Full provenance, gates, tables and caveats are in
+[`docs/PERFORMANCE.md`](../docs/PERFORMANCE.md#canonical-hft-gates-and-live-order-api-baseline-2026-12-27).
 
-| Path | Best p50 latency |
+| BFF path | Canonical 2026-12-27 result |
 |---|---:|
-| Perp `/api/v1/state` / spot `fresh=1` | **1.1 ms** / **1.7 ms** |
-| Book / backends / option mark | **0.90 ms** / **1.41 ms** / **0.67 ms** |
-| 16-worker state polling — spot / perp | **1,957 rps / 5.3 ms** · **1,729 rps / 5.95 ms** |
-| Single effective bind: spot / perp / delivery | **7.6 ms** / **5.7 ms** / **9.2 ms** |
-| Single amend / cancel: spot, perp & delivery | **~7–10 ms** |
-| Options place / amend / cancel | **6.6 ms** / **1.5 ms** / **1.5 ms** |
-| 10-order batch bound (server `wait_ms`): spot / perp / delivery / options | **10.8 ms** / **10.2 ms** / **9.5 ms** / **10.8 ms** |
-| 10-order async client-poll bound: spot / perp | **19.6 ms** / **18.4 ms** (harness floor ~19 ms) |
+| State read p50 — spot / spot `fresh=1` / perp / delivery / options | **0.85 / 1.44 / 1.19 / 0.87 / 0.90 ms** (p99 1.55 / 2.94 / 12.15 / 5.01 / 4.65 ms) |
+| Book / assets spot / backends / events spot | p50 **0.97 / 1.04 / 1.05 / 1.12 ms**; events p99 3.78 ms, 100-event page |
+| 16-worker polling — state spot / state perp / events spot | **1,706 / 996 / 1,498 rps**; p50 **5.76 / 7.62 / 5.47 ms**, p90 **11.91 / 53.39 / 31.74 ms** |
+| Single waited place — spot / perp / delivery / options | p50 **10.52 / 9.75 / 5.49 / 5.17 ms** (spot/perp includes 5 ms REST polling; delivery/options include ticket `wait_ms`) |
+| Single amend / cancel — spot / perp / delivery / options | amend p50 **6.50 / 5.41 / 5.96 / 1.49 ms**; cancel p50 **6.08 / 5.29 / 5.69 / 1.43 ms** |
+| 10-order batch — delivery / options server-wait bound | p50 **7.30 / 9.75 ms** (p99 8.65 / 12.97 ms); spot/perp HTTP accept 1.88 ms, async all-bound client poll 19.48 / 18.02 ms (fresh-client/5 ms poll harness) |
+| Native options batch cancel (`POST /options/v1/orders/cancel/batch`) | **9.30 ms** p50 / **11.68 ms** p99 (5 contracts, 10 orders) |
+| Private WebSocket place WS — spot / perp / delivery / options | p50 **9.50 / 6.97 / 8.13 / 1.63 ms**; amend WS **6.63 / 6.66 / 6.03 / 0.25 ms**; cancel WS **6.15 / 5.92 / 5.35 / 0.28 ms**; zero missing WS events, 30/30 client IDs preserved |
+| BFF hops `bff_ledger` / `bff_outbox_wait` / `bff_total` | p50 **0.36 / 4.72 / 0.92 ms**; p99 **1.57 / 6.82 / 7.34 ms** |
 
-Full method, server-hop breakdown and caveats are in
-[`docs/PERFORMANCE.md`](../docs/PERFORMANCE.md#live-order-api-latency-2026-12-26-hft-pass).
+**Readiness gates:** sequential core reads are near the ≤1 ms p50 gate but options/backends
+ledger probes and host tails remain; 16-worker state/events, waited single orders, and 10-order
+server-wait batches remain above their targets. Earlier `0.0.41-wait2` / `opt67g4` / `67h7` /
+`67i1` partial follow-up runs are retained as dated historical measurements in
+[`docs/PERFORMANCE.md`](../docs/PERFORMANCE.md#historical-live-order-api-latency-2026-12-26-hft-pass-and-2026-12-27-partial-follow-ups);
+the #67i follow-up added the shared multi-thread outbound gRPC runtime, target-scoped write-side
+cache invalidation and weighted engine write admission described above.
 
 ## 🚀 Run
 
@@ -180,6 +207,8 @@ Open <http://127.0.0.1:24300/demo/>: the tabs cover the order ticket, the full o
   and exposes a `health` container/Service port for kubelet probes and port-forwarding.
 - `--workers <n>`: Actix worker threads (`0` = default). The operator pins `2..8` from the CPU
   limit so a one-vCPU quota does not leave a single event loop for every API request and push hub.
+- `ORDER_SYSTEM_GRPC_WORKERS`: worker threads for the shared outbound gRPC transport runtime
+  (default `2..=4`, clamped to available CPUs; idle threads do not consume CPU).
 - `--backlog <n>`: main HTTP listener TCP backlog (default 4096; the Actix default is 1024).
 - `--max-inflight-requests <n>`: process-wide cap for concurrent non-probe requests (default
   1024; `0` disables). Excess requests get a retryable `503` shared envelope with
@@ -456,26 +485,35 @@ confirms or rejects in the ledger. Placement ends at the durable reservation: th
 state. `--order-wait-ms N` opts into waiting up to N ms for the bound result; a request body may
 override it with `wait_ms`. Retry with the same
 `client_order_id`; never use a new key after a durable reserve. When a caller opts into waiting,
-the BFF polls the intent adaptively (250 µs→1 ms through the bind window, then 2/5/10 ms) rather
-than on a fixed 10 ms cadence. The ledger event ingestor must be running because it applies
-ordered fills and terminal cancel events, and the ledger `dispatcher` drains a committed intent
-if the BFF dies.
+the BFF issues one additive ledger `WaitOrders` RPC (per shard) and blocks on the ledger's
+applied-sequence watch until the requested submit/cancel/amend predicate completes or its
+deadline expires; there is no client polling loop against a new ledger. Older ledgers that
+return `Unimplemented` fall back to the previous adaptive polling (`GetOrder`/`GetOrders`,
+250 µs→1 ms through the bind window, then 2/5/10 ms). The ledger event ingestor must be running
+because it applies ordered fills and terminal cancel events, and the ledger `dispatcher` drains
+a committed intent if the BFF dies.
 
 `POST /api/v1/orders/batch` supports spot, perpetual and delivery targets: it validates the
 same-target tickets (max 64, unique `client_order_id`), reserves every intent in one ledger
 `SubmitBatch` RPC and Raft entry per user shard, and in the inline rollback path writes one engine
 `Batch` and binds every resting sequence with one ledger batch. Ledger mode returns a per-item
 `pending_submit` result; a positive per-ticket `wait_ms` (or `--order-wait-ms`) waits for all
-intents using one coalesced `GetOrders` read per shard attempt rather than one poll loop per
-order. Waits poll at 250 µs→1 ms through the first ~11 ms bind window, then 2/5/10 ms.
+intents using one ledger `WaitOrders` RPC per shard, falling back to one coalesced `GetOrders`
+read per shard attempt against an older ledger. The options ingestor in the combined worker
+supervisor runs one independent long-poll loop per option target, so an idle target cannot delay
+another contract's engine event (for example an amend confirmation).
 `POST /api/v1/orders/cancel/batch` records up to 128 cancels in one ledger batch in ledger mode for
 spot, perp and delivery; the dispatcher performs the engine cancels and the ingestor applies the
 terminal events. Inline perp/delivery cancel batches fall back to sequential engine cancels.
 Options expose `POST /options/v1/orders/batch` (up to 64 tickets, optionally across contracts;
 valid items are grouped per ledger into one `SubmitBatch`, malformed rows stay item-local) and the
 `/eapi/v1/batchOrders` POST/DELETE routes batch across contracts through the same ledger batch
-path; native scoped mass-cancel batches each page of cancels. Batch amend is not offered; use
-batch cancel + batch place to replace ladders, while single-order amend remains available.
+path; native scoped mass-cancel batches each page of cancels. `POST /options/v1/orders/cancel/batch`
+cancels an explicit list of up to 128 unique option order ids (optionally across contracts): one
+`GetOrders` read and one `SubmitBatch` per options ledger, a positive `wait_ms` (cap 2 s) waits on
+one `WaitOrders` watch for terminal/cancel-dead outcomes, and per-item `BatchOrderResult` rows
+stay in request order with unknown/foreign/mismatched rows item-local. Batch amend is not offered;
+use batch cancel + batch place to replace ladders, while single-order amend remains available.
 Batch execution follows `--batch-max` (default 1 = one engine write per intent; 128 = one engine
 `Batch` and one ledger `Batch` per claimed page).
 
@@ -613,6 +651,7 @@ Native reads and mutations:
 | `POST /options/v1/orders/{id}/amend` | Ledger-side amend and hold delta. |
 | `GET /options/v1/orders` | Scoped user order history (`open=true` for open orders); `symbol`/`target`/`underlying`/`group`/`side`/`expiry_ts` filters intersect, `limit` is 1–512 and `before`/`cursor` page via `X-Options-Next-Before`/`X-Options-Has-More`. An `underlying=` query expands to every contract retained on that ledger for the underlying, including retired contracts whose target left the catalog. |
 | `DELETE /options/v1/orders` | Scoped mass cancel over `symbol`/`target`/`underlying`/`group`/`side`/`expiry_ts` (at least one filter), returning `{cancelled,pending,errors}` per-order outcomes. |
+| `POST /options/v1/orders/cancel/batch` | Explicit batch cancel of 1–128 unique `order_id`s with optional per-item/top-level `symbol`/`target` and `wait_ms` (cap 2 s); one ledger `SubmitBatch` + `WaitOrders` terminal wait per ledger, per-item `BatchOrderResult` outcomes in request order. |
 | `POST /options/v1/orders/cancel-all` | Scoped mass cancel over the same query filters; `202` with the same outcome object. |
 | `GET /options/v1/state` | One contract's account/position context (compatibility and focused reads). |
 | `GET /options/v1/overview` | One ledger-wide account snapshot: account, positions, orders, transfers, settlements and aggregate risk. |

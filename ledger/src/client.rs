@@ -31,6 +31,7 @@ use crate::api::pb::SubmitBatchResponse;
 use crate::api::pb::SubmitRequest;
 use crate::api::pb::TargetStatusRequest;
 use crate::api::pb::TransferLeaderRequest;
+use crate::api::pb::WaitOrdersRequest;
 use crate::api::pb::ledger_api_client::LedgerApiClient;
 use crate::network::grpc::MAX_MESSAGE_SIZE;
 use crate::types::AccountView;
@@ -737,6 +738,44 @@ impl LedgerClient {
                 self.decode_outbox(response.into_inner())
             }
         }
+    }
+
+    /// Waits up to each item's `wait_ms` for its completion predicate on the
+    /// applied-sequence watch, then returns one view per item in request
+    /// order. The response watermark advances `last_seq` as a read
+    /// read-your-writes barrier. Additive: callers fall back to polling on
+    /// `Unimplemented`.
+    pub async fn wait_orders(
+        &self,
+        waits: &[crate::types::WaitOrder],
+    ) -> Result<Vec<Option<OrderView>>, ClientError> {
+        if waits.is_empty() {
+            return Ok(Vec::new());
+        }
+        let payload = encode_value_pooled(&waits, &self.buffers)?;
+        let request = WaitOrdersRequest {
+            payload,
+            min_seq: self.last_seq(),
+        };
+        let mut client = self.read_client().await;
+        let response = match client.wait_orders(request.clone()).await {
+            Ok(response) => response.into_inner(),
+            Err(status) => {
+                let mut leader = self.read_leader(status).await?;
+                leader.wait_orders(request).await?.into_inner()
+            }
+        };
+        self.note_seq(response.seq);
+        let views: Vec<Option<OrderView>> =
+            decode_value(&response.payload).map_err(ClientError::Wire)?;
+        if views.len() != waits.len() {
+            return Err(ClientError::Decode(format!(
+                "WaitOrders returned {} views for {} waits",
+                views.len(),
+                waits.len()
+            )));
+        }
+        Ok(views)
     }
 
     /// Claims one page of pending outbox records for this dispatcher. Claims

@@ -75,7 +75,7 @@ JSON `/write`/`/write_batch` 订单变更；`ConfigureSymbol` 仍供 operator �
   `symbol_locked`、挂单/止损计数、`sequence`、健康/领导者/恢复标记以及阻止 `ready` 的
   `reasons`；它是客户端 provisioning helper 的探针（`/ready` 仍是运维门禁）。
 - `GET /read-policy/status` - 当前 leader 读策略及各读路径的 lease/ReadIndex 计数
-- `GET /admission/status` - 每节点写入准入上限及当前/峰值/准入/拒绝计数
+- `GET /admission/status` - 每节点写入请求/订单单位准入上限及当前在途/峰值/准入/拒绝计数
 - `GET /console/` - 内置运维控制台（HTML/CSS/JS），无需构建步骤或外部资源
 - `GET /console/api/node` - 稳定的节点快照：健康、Raft 角色、存储前沿、事件和 feed
 - `GET /console/api/cluster` - 当前成员关系中的本节点与对端快照
@@ -98,12 +98,17 @@ JSON `/write`/`/write_batch` 订单变更；`ConfigureSymbol` 仍供 operator �
   `/write` 也接受 `Batch { requests }` 信封；`/write_batch` 则以裸 JSON 数组接收同样的请求。
 - `POST /write_batch` - 将 1–128 个非嵌套请求放入一个 Raft entry；响应中的 `batch` 数组逐项返回结果，
   事件序号在整个 entry 内连续。
-- `/write` 和 `/write_batch` 共享每节点在途准入上限（默认 **1,024** 个请求）。达到上限时返回
-  `429 Too Many Requests`，客户端应退避重试。上限按请求计数，不按订单计数，因此一个 128 单批次
-  只占一个名额。约 1,024 个并发客户端且需要更紧尾延迟时可降到 `512`；`--max-inflight-writes`
-  设为 `0` 可关闭拒绝。`GET /admission/status` 报告上限、当前在途、峰值、准入和拒绝总数。
-  `MATCHENGINE_HTTP_WRITES=0` 拒绝两条 JSON 写路由上的订单变更，但保留 `ConfigureSymbol` 供
-  provisioning 使用；订单入口改走 gRPC `MatchEngineApi`。
+- `/write` 和 `/write_batch` 共享每节点在途准入上限：`--max-inflight-writes`（默认 **1,024**
+  个请求）和 `--max-inflight-write-orders`（默认 **8,192** 个订单单位，环境变量
+  `MATCHENGINE_MAX_INFLIGHT_WRITE_ORDERS`）。单个请求占一个请求名额和一个订单单位；一个
+  `/write_batch` 占一个请求名额并按条目数占订单单位，避免 128 单批次在请求上限下把排队量放大
+  128 倍。达到任一上限时返回 `429 Too Many Requests`（gRPC `RESOURCE_EXHAUSTED`），客户端应
+  退避重试。`--max-inflight-writes 0` 关闭两项限制；`--max-inflight-write-orders 0` 只关闭订单
+  单位预算。`GET /admission/status` 报告 `limit`、`order_limit`、`in_flight`、
+  `in_flight_orders`、`peak`、`peak_orders`、`admitted` 和 `rejected`。约 1,024 个并发客户端且
+  需要更紧尾延迟时可把请求上限降到 `512`。`MATCHENGINE_HTTP_WRITES=0` 拒绝两条 JSON 写路由上的
+  订单变更，但保留 `ConfigureSymbol` 供 provisioning 使用；订单入口改走 gRPC
+  `MatchEngineApi`。
 - `POST /read` - 从本地状态机读取（可能读到旧值）
 - `POST /linearizable_read` - 线性一致性读；请求必须到达领导者
 - `POST /follower_read` - 先获取新的领导者 linearizer 再在本地完成的线性一致性读；follower

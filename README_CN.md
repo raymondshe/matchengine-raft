@@ -682,27 +682,31 @@ cargo run --release --bin matchengine-raft -- --id 1 --http-addr 127.0.0.1:21001
 四个进程内 loopback voter 且关闭 WAL fsync。方法、分位数、持久化模式和注意事项见
 [`docs/PERFORMANCE.md`](./docs/PERFORMANCE.md)。
 
-**下单 API 延迟——本地 HFT 优化轮及 batch 后续优化（2026-12-26）。** 在 OrbStack 实验环境
-（`match-quickstart`，暂停 `trade_sim`，最新 `0.0.41-*` 镜像；batch 后续优化 `0.0.41-batchperf1/2`）
-观测到的最佳中位数：
+**下单 API 延迟——2026-12-27 权威基线。** 在 OrbStack `match-quickstart` 实测（暂停
+`trade_sim`；源码 `f1e2ade` 加 2026-12-27 未提交工作树；订单 BFF 与引擎分片
+`0.0.41-67i1`；现货/永续/交割账本 `0.0.41-wait1`，期权账本 `0.0.41-wait2`）。测量脚本使用
+单个持久化 `httpx.Client`、每产品一个持久化私有 WebSocket，并与服务端分进程运行
+（`bench_mm_latency.py`：每读端点 80 个样本、每产品 20 次单笔循环、12 × 10 笔批次；
+`bench_private_ws_latency.py`：每产品 30 次循环）。完整来源、门槛、表格与注意事项见
+[`docs/PERFORMANCE.md`](./docs/PERFORMANCE.md#canonical-hft-gates-and-live-order-api-baseline-2026-12-27)。
 
-| 实时下单 API 路径 | 最佳结果 |
+| 实时下单 API 路径 | 2026-12-27 权威结果 |
 |---|---:|
-| 永续 state / 现货 `fresh=1` state | p50 **1.1 ms** / **1.7 ms** |
-| 盘口 / backends / 期权 mark | p50 **0.90 ms** / **1.41 ms** / **0.67 ms** |
-| 16 worker 并发 state 轮询——现货 / 永续 | **1,957 rps / 5.3 ms** · **1,729 rps / 5.95 ms** |
-| 单笔有效 bind——现货 / 永续 / 交割 | p50 **7.6 ms** / **5.7 ms** / **9.2 ms** |
-| 单笔 amend / cancel——现货、永续与交割 | p50 **~7–10 ms** |
-| 期权单笔 place / amend / cancel | p50 **6.6 ms** / **1.5 ms** / **1.5 ms** |
-| 10 笔 batch 全部 bound（服务端 `wait_ms`）——现货 / 永续 / 交割 / 期权 | p50 **10.8 ms** / **10.2 ms** / **9.5 ms** / **10.8 ms** |
-| BFF `bff_outbox_wait` | p50 **6.8 ms** |
+| State p50——现货 / 现货 `fresh=1` / 永续 / 交割 / 期权 | **0.85 / 1.44 / 1.19 / 0.87 / 0.90 ms**（p99 1.55 / 2.94 / 12.15 / 5.01 / 4.65 ms） |
+| 盘口 / backends / 期权 mark / 现货事件 | p50 **0.97 / 1.05 / 0.69 / 1.12 ms**（事件 p99 3.78 ms，100 笔分页） |
+| 16 worker 轮询——state 现货 / state 永续 / 事件现货 | **1,706 / 996 / 1,498 rps**；p50 **5.76 / 7.62 / 5.47 ms**，p90 **11.91 / 53.39 / 31.74 ms** |
+| 单笔 place——现货 / 永续 / 交割 / 期权 | p50 **10.52 / 9.75 / 5.49 / 5.17 ms**（现货/永续 bound 含 5 ms REST 轮询；交割/期权含票据 `wait_ms`） |
+| 单笔 amend / cancel——现货 / 永续 / 交割 / 期权 | amend p50 **6.50 / 5.41 / 5.96 / 1.49 ms**；cancel p50 **6.08 / 5.29 / 5.69 / 1.43 ms** |
+| 10 笔批次——交割 / 期权服务端等待 bound | p50 **7.30 / 9.75 ms**（p99 8.65 / 12.97 ms）；现货/永续 HTTP 接受 1.88 ms，客户端异步全 bound 轮询 19.48 / 18.02 ms（含测试工具开销） |
+| 原生期权批量撤单（`/options/v1/orders/cancel/batch`） | p50 **9.30 ms** / p99 **11.68 ms**（5 合约、10 单） |
+| 私有 WebSocket place WS——现货 / 永续 / 交割 / 期权 | p50 **9.50 / 6.97 / 8.13 / 1.63 ms**；无丢失 WS 事件；期权 WS amend/cancel p50 0.25 / 0.28 ms |
+| BFF `bff_outbox_wait` / `bff_ledger` / `bff_total` | p50 **4.72 / 0.36 / 0.92 ms**（p99 6.82 / 1.57 / 7.34 ms） |
 
-batch 行按每笔 `wait_ms` 等待全部 intent bound（现货/永续/交割 1000 ms，期权 500 ms）。异步
-`bench_mm_latency.py` 的现货/永续 `place_bound_all`（p50 19.6 / 18.4 ms）包含客户端每笔新建
-`httpx` 客户端及 5 ms 轮询循环的开销；在同一主机对已 bound 订单执行该轮询本身约需 p50 18.7 ms。
-
-完整表格、BFF 内部 hop 分解、方法和长尾说明见
-[`docs/PERFORMANCE.md`](./docs/PERFORMANCE.md#live-order-api-latency-2026-12-26-hft-pass)。
+发布门槛大多**尚未达标**：核心顺序读接近 p50 ≤1 ms 门槛，但期权/backends 的账本探测与主机长尾仍超标；
+16 worker 状态/事件、等待型单笔与 10 笔服务端等待批次均高于目标（旧版“最佳观测” 1.1/1.7 ms 读与
+7.6/5.7/9.2 ms bind 混合了较早镜像标签，仅在 `PERFORMANCE.md` 中作为历史数据保留）。现货/永续
+`place_bound_all` 异步行仍包含每笔新建 `httpx.Client` 及 5 ms 轮询，不是服务端等待指标。当前 HEAD 的
+release 订单簿/引擎重新基线见下表；更早的 per-hop/持久化/存储章节均为历史记录。
 
 **小体积。** 完整 12 进程的现货 + 永续 Rust 路径——两个引擎、两个账本、BFF、行情服务和 worker——
 在 release 且无终端时约 **153 MiB RSS**（debug demo、两个模拟器交易时约 **257 MiB**）。`top` 采样
@@ -749,18 +753,20 @@ BFF 在持久预留后返回 `202`；执行（dispatcher 的引擎写入和 bind
 
 | 工作负载 | 结果 |
 |---|---:|
-| 订单簿深层 sweep（100 档） | 11.66M fills/s |
-| 订单簿深层撤单 | 19.63M cancels/s |
-| BBO advance / BBO query | 20.37M advances/s / 434.5M queries/s |
-| 真实混合回放（add/cancel/amend/stop/iceberg/taker） | 3.09M ops/s |
-| 复制写，512 在途（预连接） | 114,484 writes/s，p99 5.76 ms |
-| 复制顺序 128 订单 batch | 227,319 orders/s |
-| local-lease 线性一致读（1 / 64 读者） | 27,357 / 56,924 reads/s；p50 34.8 / 53.5 µs |
-| 行情 feed（null sink） | 495k fills/s，8,192 帧队列 0 drop |
+| 订单簿深层 sweep（100 档，2026-12-27 重新基线） | 8.94M fills/s |
+| 订单簿深层撤单（2026-12-27 重新基线） | 14.87M cancels/s |
+| BBO advance / BBO query（2026-12-27 重新基线） | 15.10M advances/s / 387.3M queries/s |
+| 真实混合回放（add/cancel/amend/stop/iceberg/taker，2026-12-27 重新基线） | 3.08M ops/s |
+| 订单簿占用矩阵最差场景（`static`，2026-12-27 重新基线） | 3.38M ops/s 中位数（范围 3.30–3.58） |
+| 复制写，512 在途（预连接，2026-11-07 集群） | 114,484 writes/s，p99 5.76 ms |
+| 复制顺序 128 订单 batch（2026-11-07 集群） | 227,319 orders/s |
+| local-lease 线性一致读（1 / 64 读者，2026-11-07 集群） | 27,357 / 56,924 reads/s；p50 34.8 / 53.5 µs |
+| 行情 feed（null sink，历史） | 495k fills/s，8,192 帧队列 0 drop |
 
-仅订单簿数字是单进程最佳情况，不是端到端容量。复制行使用 loopback 上的 3-of-4 quorum，所有节点在
-同一进程，不建模跨主机延迟或独立磁盘竞争。包括 `/write_batch` 尺寸、fsync 模式、写入准入和推荐配置
-在内的生产调优指南见
+仅订单簿行是当前 HEAD（2026-12-27，源码 `f1e2ade` 加未提交工作树）的单进程订单簿基准重新基线，
+不是端到端容量。复制行是 2026-11-07 四节点无 fsync 集群的历史测量（loopback 3-of-4 quorum，所有节点
+在同一进程），不建模跨主机延迟或独立磁盘竞争；包括 `/write_batch` 尺寸、fsync 模式、写入准入和推荐
+配置在内的生产调优指南见
 [`docs/PERFORMANCE.md`](./docs/PERFORMANCE.md#production-configuration-decisions-2026-11-08)。
 
 <a name="安全与部署边界"></a>

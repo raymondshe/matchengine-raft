@@ -10,6 +10,7 @@ use std::time::SystemTime;
 use std::time::UNIX_EPOCH;
 
 use actix_web::http::StatusCode;
+use actix_web::web::Bytes;
 use serde::Deserialize;
 use serde::Serialize;
 use serde::de::DeserializeOwned;
@@ -84,7 +85,7 @@ use crate::perp_flow::validate_order_shape;
 pub const MAX_STATE_ORDERS: usize = matchengine_raft::network::api::MAX_ORDER_READ_PAGE;
 /// Bound the number of per-user state snapshots held by one BFF target.
 const MAX_STATE_CACHE_ENTRIES: usize = 256;
-pub const DEFAULT_EVENTS_LIMIT: usize = 500;
+pub const DEFAULT_EVENTS_LIMIT: usize = 100;
 pub const SCHEMA_VERSION: u8 = 3;
 /// Hard cap for a synchronous order wait (`wait_ms`/`waitMs`). Older clients
 /// keep the compatibility default (0 = immediate, or RESULT/FULL 1000 ms).
@@ -134,6 +135,30 @@ const PERPETUAL_POLICY_HINT: &str =
 /// Full desk-state snapshot TTL. Client polls at ~1 Hz should all read the
 /// same cached snapshot; a successful write invalidates it immediately.
 const STATE_CACHE_TTL: Duration = Duration::from_millis(1_000);
+/// Serialized `/api/v1/state` response cache window. Sub-10 ms poll bursts hit
+/// the cached JSON bytes instead of re-cloning and re-serializing the snapshot;
+/// local writes clear it immediately and out-of-process updates become visible
+/// within this bounded window (a few millisecond poll coalescing, not a 1 s
+/// snapshot cache).
+const STATE_JSON_CACHE_TTL: Duration = Duration::from_millis(5);
+/// Short poll-coalescing window for serialized `/api/v1/events` pages. A burst
+/// of identical `wait_ms=0` polls shares one engine event read and one JSON
+/// serialization; new events/cursors become visible within this bounded window
+/// (`wait_ms>0` long-polls bypass the cache).
+const EVENTS_JSON_CACHE_TTL: Duration = Duration::from_millis(10);
+/// Bounds for transient serialized-body cache maps. Entries are keyed by query
+/// shape/cursor; clearing on the cap keeps a long-running poller with moving
+/// cursors or many users from growing the maps without bound.
+const MAX_STATE_JSON_CACHE_ENTRIES: usize = 256;
+const MAX_STATE_FULL_JSON_CACHE_ENTRIES: usize = 256;
+const MAX_EVENTS_JSON_CACHE_ENTRIES: usize = 64;
+/// Poll-coalescing window for serialized full state responses that embed the
+/// backends catalog (`include_backends=true`).
+const STATE_FULL_JSON_CACHE_TTL: Duration = Duration::from_millis(5);
+/// Poll-coalescing window for the serialized `/api/v1/backends` body; after it
+/// elapses the body is revalidated against the options/delivery ledger applied
+/// sequences, target phases and catalog revision.
+const BACKENDS_JSON_CACHE_TTL: Duration = Duration::from_millis(5);
 /// Shared full-book snapshot TTL. One engine read serves every user/depth
 /// view for this window; the BFF filters by owner locally.
 const FULL_BOOK_CACHE_TTL: Duration = Duration::from_millis(1_000);
@@ -437,6 +462,41 @@ struct CachedState {
     version: Option<EventId>,
     state: EngineState,
 }
+
+/// Serialized compact state response (`include_backends=false`) shared by
+/// concurrent pollers behind one per-query async slot.
+struct CachedStateJson {
+    fetched_at: Instant,
+    bytes: Bytes,
+}
+
+type StateJsonSlot = Arc<AsyncMutex<Option<CachedStateJson>>>;
+type StateJsonCache = std::sync::Mutex<HashMap<(usize, Option<u64>), StateJsonSlot>>;
+
+/// Serialized `wait_ms=0` event page shared by identical poll bursts.
+struct CachedEventsJson {
+    fetched_at: Instant,
+    bytes: Bytes,
+}
+
+struct CachedBackends {
+    fetched_at: Instant,
+    token: String,
+    bytes: Bytes,
+}
+
+struct CachedPollJson {
+    fetched_at: Instant,
+    bytes: Bytes,
+}
+
+type EventsJsonKey = (Option<(u64, u32)>, usize);
+type EventsJsonSlot = Arc<AsyncMutex<Option<CachedEventsJson>>>;
+type EventsJsonCache = std::sync::Mutex<HashMap<EventsJsonKey, EventsJsonSlot>>;
+
+type StateFullJsonKey = (String, usize, Option<u64>);
+type StateFullJsonSlot = Arc<AsyncMutex<Option<CachedPollJson>>>;
+type StateFullJsonCache = std::sync::Mutex<HashMap<StateFullJsonKey, StateFullJsonSlot>>;
 
 /// One shared full-book snapshot per engine target. All user views filter
 /// this snapshot instead of issuing an engine read per user.
@@ -853,6 +913,11 @@ pub struct EngineBackend {
     /// Per-user (or legacy all-user) snapshot per depth, shared by every client
     /// of this engine. Each entry is already bounded to the display page.
     state_cache: AsyncMutex<HashMap<(usize, Option<u64>), CachedState>>,
+    /// Serialized compact state responses keyed by `(depth, user_id)` with a
+    /// per-key async slot so poll bursts coalesce one response build.
+    state_json_cache: StateJsonCache,
+    /// Serialized event pages keyed by `(after, limit)` with a per-query slot.
+    events_json_cache: EventsJsonCache,
     /// Coalesces concurrent engine `events_status` cursor checks so a burst of
     /// state pollers does not serialize behind one status RPC each.
     status_flight: crate::poll::SingleFlight<EventsStatus>,
@@ -969,9 +1034,11 @@ impl EngineBackend {
                 let client = options_clients
                     .entry(addr.to_string())
                     .or_insert_with(|| {
-                        matchengine_options_ledger::client::OptionLedgerClient::connect_lazy_uri(
-                            addr,
-                        )
+                        crate::grpc_runtime::enter(|| {
+                            matchengine_options_ledger::client::OptionLedgerClient::connect_lazy_uri(
+                                addr,
+                            )
+                        })
                         .expect("options ledger endpoint address is valid")
                     })
                     .clone();
@@ -1138,6 +1205,8 @@ impl EngineBackend {
             market_data_symbol,
             leverages: Mutex::new(HashMap::new()),
             state_cache: AsyncMutex::new(HashMap::new()),
+            state_json_cache: std::sync::Mutex::new(HashMap::new()),
+            events_json_cache: std::sync::Mutex::new(HashMap::new()),
             status_flight: crate::poll::SingleFlight::new(),
             full_book_cache: AsyncMutex::new(None),
             min_applied: AtomicU64::new(0),
@@ -2015,6 +2084,19 @@ impl EngineBackend {
             .insert(sequence, leverage);
     }
 
+    /// Clears only the short-lived serialized state/event bodies; callers
+    /// that hold `&DemoApp` can use this synchronously after a local write.
+    pub(crate) fn invalidate_json_caches(&self) {
+        self.state_json_cache
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clear();
+        self.events_json_cache
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clear();
+    }
+
     /// Called after every accepted engine or ledger write so the desk never
     /// shows a stale own order for longer than the engine's own
     /// read-after-write visibility.
@@ -2022,6 +2104,7 @@ impl EngineBackend {
         // Symbol config is separate and immutable once trading starts; its
         // cache is cleared on ConfigureSymbol rather than every write.
         self.state_cache.lock().await.clear();
+        self.invalidate_json_caches();
         *self.full_book_cache.lock().await = None;
         if let Some(perp) = &self.perp {
             perp.clear_user_state_cache().await;
@@ -2324,6 +2407,64 @@ impl EngineBackend {
             }
         }
         Ok((state, true))
+    }
+
+    /// Serialized compact `/api/v1/state` snapshot (`include_backends=false`).
+    /// A short per-query cache serves sub-10 ms poll bursts from cached JSON
+    /// bytes; local writes clear it and the cached build is still validated by
+    /// the engine event cursor through [`Self::state`].
+    async fn state_json_compact(
+        &self,
+        depth: usize,
+        user_id: Option<u64>,
+        fresh: bool,
+    ) -> Result<Bytes, ApiError> {
+        let depth = depth.clamp(1, 200);
+        let key = (depth, user_id);
+        let slot = {
+            let mut map = self
+                .state_json_cache
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if map.len() >= MAX_STATE_JSON_CACHE_ENTRIES && !map.contains_key(&key) {
+                map.clear();
+            }
+            map.entry(key)
+                .or_insert_with(|| Arc::new(AsyncMutex::new(None)))
+                .clone()
+        };
+        let mut guard = slot.lock().await;
+        if !fresh
+            && let Some(cached) = guard.as_ref()
+            && cached.fetched_at.elapsed() < STATE_JSON_CACHE_TTL
+        {
+            return Ok(cached.bytes.clone());
+        }
+        let (state_result, perp_result, backend_info) = tokio::join!(
+            self.state(depth, user_id, fresh),
+            self.perp_view(user_id.unwrap_or(0)),
+            self.info_resolved(),
+        );
+        let (state, _) = state_result?;
+        let perp = perp_result?;
+        let response = build_state_response(
+            self.public_id(),
+            self.target_id().to_string(),
+            self.product,
+            backend_info,
+            None,
+            state,
+            perp,
+        );
+        let bytes = Bytes::from(
+            serde_json::to_vec(&response)
+                .map_err(|error| ApiError::decode(format!("state json: {error}")))?,
+        );
+        *guard = Some(CachedStateJson {
+            fetched_at: Instant::now(),
+            bytes: bytes.clone(),
+        });
+        Ok(bytes)
     }
 
     /// Ledger-backed balances for the terminal wallet. A target without a
@@ -2779,22 +2920,6 @@ impl EngineBackend {
         Ok(rows)
     }
 
-    async fn state_page(
-        &self,
-        book: StateBook,
-        owner: Option<u64>,
-        fresh_book: bool,
-        version: Option<EventId>,
-    ) -> Result<OrderPage, ApiError> {
-        let (orders, stops) = self.full_book_at(fresh_book, version).await?;
-        Ok(page_from_book(
-            orders.as_slice(),
-            stops.as_slice(),
-            book,
-            owner,
-        ))
-    }
-
     async fn fetch_state(
         &self,
         depth: usize,
@@ -2807,28 +2932,52 @@ impl EngineBackend {
             Some(events) => events,
             None => self.shared_events_status().await?,
         };
-        let order_page = self
-            .state_page(StateBook::Orders, user_id, fresh_book, events.last_event_id)
-            .await?;
-        let stop_page = self
-            .state_page(StateBook::Stops, user_id, fresh_book, events.last_event_id)
-            .await?;
-        let depth_state: BookDepth = self.read_json(&format!("orderbook_depth:{depth}")).await?;
-        let sequence: u64 = self
-            .read_text("orderbook_sequence")
-            .await?
-            .parse()
-            .map_err(|error| ApiError::decode(format!("orderbook_sequence: {error}")))?;
-        let spread = self.read_optional_fixed("orderbook_spread").await?;
-        let last_trade_price = self
-            .read_optional_fixed("orderbook_last_trade_price")
-            .await?;
-        let status = self.client.node_status().await?;
-        let market_data = self
-            .read_json::<Value>("marketdata_status")
-            .await
-            .ok()
-            .filter(|value| value.as_object().is_some_and(|object| !object.is_empty()));
+        let depth_key = format!("orderbook_depth:{depth}");
+        let (
+            book_result,
+            depth_result,
+            sequence_result,
+            spread_result,
+            last_result,
+            status_result,
+            market_data,
+        ) = tokio::join!(
+            self.full_book_at(fresh_book, events.last_event_id),
+            self.read_json::<BookDepth>(&depth_key),
+            async {
+                let sequence = self.read_text("orderbook_sequence").await?;
+                sequence
+                    .parse::<u64>()
+                    .map_err(|error| ApiError::decode(format!("orderbook_sequence: {error}")))
+            },
+            self.read_optional_fixed("orderbook_spread"),
+            self.read_optional_fixed("orderbook_last_trade_price"),
+            self.client.node_status(),
+            async {
+                self.read_json::<Value>("marketdata_status")
+                    .await
+                    .ok()
+                    .filter(|value| value.as_object().is_some_and(|object| !object.is_empty()))
+            },
+        );
+        let (orders, stops) = book_result?;
+        let order_page = page_from_book(
+            orders.as_slice(),
+            stops.as_slice(),
+            StateBook::Orders,
+            user_id,
+        );
+        let stop_page = page_from_book(
+            orders.as_slice(),
+            stops.as_slice(),
+            StateBook::Stops,
+            user_id,
+        );
+        let depth_state = depth_result?;
+        let sequence = sequence_result?;
+        let spread = spread_result?;
+        let last_trade_price = last_result?;
+        let status = status_result?;
 
         let leader_id = status.leader_id;
         let leader_addr = (!status.leader_addr.is_empty()).then_some(status.leader_addr);
@@ -3024,6 +3173,52 @@ impl EngineBackend {
             last_event_id: page.last_event_id,
             has_more: page.has_more,
         })
+    }
+
+    /// Serialized `/api/v1/events` page. `wait_ms=0` polls share one cached
+    /// page/serialization for the short poll-coalescing window; long-polls
+    /// bypass the cache and serialize their one response directly.
+    pub async fn events_json_with_wait(
+        &self,
+        after: Option<EventId>,
+        limit: usize,
+        wait_ms: u64,
+    ) -> Result<Bytes, ApiError> {
+        if wait_ms > 0 {
+            let page = self.events_with_wait(after, limit, wait_ms).await?;
+            return serde_json::to_vec(&page)
+                .map(Bytes::from)
+                .map_err(|error| ApiError::decode(format!("events json: {error}")));
+        }
+        let key = (after.map(|event| (event.log_index, event.ordinal)), limit);
+        let slot = {
+            let mut map = self
+                .events_json_cache
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if map.len() >= MAX_EVENTS_JSON_CACHE_ENTRIES && !map.contains_key(&key) {
+                map.clear();
+            }
+            map.entry(key)
+                .or_insert_with(|| Arc::new(AsyncMutex::new(None)))
+                .clone()
+        };
+        let mut guard = slot.lock().await;
+        if let Some(cached) = guard.as_ref()
+            && cached.fetched_at.elapsed() < EVENTS_JSON_CACHE_TTL
+        {
+            return Ok(cached.bytes.clone());
+        }
+        let page = self.events_with_wait(after, limit, 0).await?;
+        let bytes = Bytes::from(
+            serde_json::to_vec(&page)
+                .map_err(|error| ApiError::decode(format!("events json: {error}")))?,
+        );
+        *guard = Some(CachedEventsJson {
+            fetched_at: Instant::now(),
+            bytes: bytes.clone(),
+        });
+        Ok(bytes)
     }
 
     pub async fn place(&self, ticket: PlaceTicket) -> Result<PlaceOutcome, ApiError> {
@@ -4395,27 +4590,20 @@ impl EngineBackend {
                     "the perp intent is durable; the dispatcher submits it asynchronously",
                 ));
             }
-            let deadline = Instant::now() + order_wait;
-            let mut attempt = 0usize;
-            loop {
-                if let Some(view) = perp.order(intent.order_id).await?
-                    && (view.order.state.is_terminal() || view.order.engine_sequence.is_some())
-                {
-                    if !view.order.state.is_terminal() {
-                        self.remember_leverage(view.order.engine_sequence, view.order.leverage);
-                    }
-                    return Ok(PlaceOutcome::Accepted(self.perp_result(&intent, &view)));
+            let view = perp.wait_for_submit(intent.order_id, order_wait).await?;
+            if let Some(view) = view
+                && (view.order.state.is_terminal() || view.order.engine_sequence.is_some())
+            {
+                if !view.order.state.is_terminal() {
+                    self.remember_leverage(view.order.engine_sequence, view.order.leverage);
                 }
-                if Instant::now() >= deadline {
-                    return Ok(self.perp_pending_order(
-                        &intent,
-                        "pending_submit",
-                        "the perp dispatcher has not bound the intent yet",
-                    ));
-                }
-                tokio::time::sleep(crate::poll::wait_delay(attempt)).await;
-                attempt += 1;
+                return Ok(PlaceOutcome::Accepted(self.perp_result(&intent, &view)));
             }
+            return Ok(self.perp_pending_order(
+                &intent,
+                "pending_submit",
+                "the perp dispatcher has not bound the intent yet",
+            ));
         }
 
         let result = self
@@ -4820,30 +5008,25 @@ impl EngineBackend {
                     ticket.client_order_id.clone(),
                 ));
             }
-            let deadline = Instant::now() + order_wait;
-            let mut attempt = 0usize;
-            loop {
-                if let Some(view) = delivery.order(intent.order_id).await?
-                    && (view.order.state.is_terminal() || view.order.engine_sequence.is_some())
-                {
-                    if !view.order.state.is_terminal() {
-                        self.remember_leverage(view.order.engine_sequence, view.order.leverage);
-                    }
-                    return Ok(PlaceOutcome::Accepted(
-                        self.delivery_result_from_view(&view),
-                    ));
+            let view = delivery
+                .wait_for_submit(intent.order_id, order_wait)
+                .await?;
+            if let Some(view) = view
+                && (view.order.state.is_terminal() || view.order.engine_sequence.is_some())
+            {
+                if !view.order.state.is_terminal() {
+                    self.remember_leverage(view.order.engine_sequence, view.order.leverage);
                 }
-                if Instant::now() >= deadline {
-                    return Ok(self.pending_delivery_order(
-                        intent.order_id,
-                        "pending_submit",
-                        "the delivery dispatcher has not bound the intent yet",
-                        ticket.client_order_id.clone(),
-                    ));
-                }
-                tokio::time::sleep(crate::poll::wait_delay(attempt)).await;
-                attempt += 1;
+                return Ok(PlaceOutcome::Accepted(
+                    self.delivery_result_from_view(&view),
+                ));
             }
+            return Ok(self.pending_delivery_order(
+                intent.order_id,
+                "pending_submit",
+                "the delivery dispatcher has not bound the intent yet",
+                ticket.client_order_id.clone(),
+            ));
         }
 
         let result = self
@@ -4901,7 +5084,7 @@ impl EngineBackend {
     async fn cancel_delivery(&self, request: CancelTicket) -> Result<OrderResult, ApiError> {
         let delivery = self.delivery.as_ref().expect("delivery checked");
         let view = delivery
-            .order_by_sequence(request.sequence)
+            .order_by_sequence_for_user(request.sequence, request.user_id)
             .await?
             .ok_or_else(|| {
                 ApiError::new(
@@ -4989,7 +5172,7 @@ impl EngineBackend {
     async fn amend_delivery(&self, request: AmendTicket) -> Result<OrderResult, ApiError> {
         let delivery = self.delivery.as_ref().expect("delivery checked");
         let view = delivery
-            .order_by_sequence(request.sequence)
+            .order_by_sequence_for_user(request.sequence, request.user_id)
             .await?
             .ok_or_else(|| {
                 ApiError::new(
@@ -5725,12 +5908,30 @@ impl EngineBackend {
             return self.cancel_delivery(request).await;
         }
         let sequence = request.sequence;
-        self.ensure_order_owner(sequence, request.user_id).await?;
+        let ledger_only = self.order_entry == OrderEntryMode::Ledger && self.ledger.is_some();
+        if !ledger_only {
+            self.ensure_order_owner(sequence, request.user_id).await?;
+        }
         let mut order = Order::new(request.side, request.price, Fixed::ZERO, sequence);
-        order.symbol_id = self.symbol_id().await?;
+        if !ledger_only {
+            order.symbol_id = self.symbol_id().await?;
+        }
         let mut ledger_intent = None;
         if let Some(ledger) = &self.ledger {
-            let intent = ledger.order_by_sequence(sequence).await?;
+            let intent = if ledger_only {
+                let intent = ledger
+                    .order_by_sequence_for_user(sequence, request.user_id)
+                    .await?;
+                if intent.user != request.user_id {
+                    return Err(ApiError::conflict(
+                        "not_order_owner",
+                        format!("order {sequence} belongs to user {}", intent.user),
+                    ));
+                }
+                intent
+            } else {
+                ledger.order_by_sequence(sequence).await?
+            };
             // The ledger holds the authoritative current terms. A stale price
             // from an old UI row must not select a different engine key or
             // turn a valid cancel into `order_not_found`.
@@ -5812,7 +6013,7 @@ impl EngineBackend {
     async fn cancel_perp(&self, request: CancelTicket) -> Result<OrderResult, ApiError> {
         let perp = self.perp.as_ref().expect("perp checked");
         let view = perp
-            .order_by_sequence(request.sequence)
+            .order_by_sequence_for_user(request.sequence, request.user_id)
             .await?
             .ok_or_else(|| {
                 ApiError::new(
@@ -5904,7 +6105,7 @@ impl EngineBackend {
     async fn amend_perp(&self, request: AmendTicket) -> Result<OrderResult, ApiError> {
         let perp = self.perp.as_ref().expect("perp checked");
         let view = perp
-            .order_by_sequence(request.sequence)
+            .order_by_sequence_for_user(request.sequence, request.user_id)
             .await?
             .ok_or_else(|| {
                 ApiError::new(
@@ -6049,9 +6250,23 @@ impl EngineBackend {
 
         let mut intents = Vec::with_capacity(orders.len());
         for order in orders {
-            self.ensure_order_owner(order.sequence, order.user_id)
-                .await?;
-            intents.push(ledger.order_by_sequence(order.sequence).await?);
+            let intent = if self.order_entry == OrderEntryMode::Ledger {
+                let intent = ledger
+                    .order_by_sequence_for_user(order.sequence, order.user_id)
+                    .await?;
+                if intent.user != order.user_id {
+                    return Err(ApiError::conflict(
+                        "not_order_owner",
+                        format!("order {} belongs to user {}", order.sequence, intent.user),
+                    ));
+                }
+                intent
+            } else {
+                self.ensure_order_owner(order.sequence, order.user_id)
+                    .await?;
+                ledger.order_by_sequence(order.sequence).await?
+            };
+            intents.push(intent);
         }
         let intent_ids: Vec<u128> = intents.iter().map(|intent| intent.id).collect();
         let responses = ledger.cancel_intents(&intent_ids).await?;
@@ -6082,7 +6297,7 @@ impl EngineBackend {
         let mut intents = Vec::with_capacity(orders.len());
         for order in orders {
             let view = perp
-                .order_by_sequence(order.sequence)
+                .order_by_sequence_for_user(order.sequence, order.user_id)
                 .await?
                 .ok_or_else(|| {
                     ApiError::new(
@@ -6137,7 +6352,7 @@ impl EngineBackend {
         let mut intents = Vec::with_capacity(orders.len());
         for order in orders {
             let view = delivery
-                .order_by_sequence(order.sequence)
+                .order_by_sequence_for_user(order.sequence, order.user_id)
                 .await?
                 .ok_or_else(|| {
                     ApiError::new(
@@ -6191,13 +6406,31 @@ impl EngineBackend {
             return self.amend_delivery(request).await;
         }
         let old_sequence = request.sequence;
-        self.ensure_order_owner(old_sequence, request.user_id)
-            .await?;
+        let ledger_only = self.order_entry == OrderEntryMode::Ledger && self.ledger.is_some();
+        if !ledger_only {
+            self.ensure_order_owner(old_sequence, request.user_id)
+                .await?;
+        }
         let mut order = Order::new(request.side, request.price, Fixed::ZERO, old_sequence);
-        order.symbol_id = self.symbol_id().await?;
+        if !ledger_only {
+            order.symbol_id = self.symbol_id().await?;
+        }
 
         let (ledger_amend, ledger_amend_terms) = if let Some(ledger) = &self.ledger {
-            let intent = ledger.order_by_sequence(old_sequence).await?;
+            let intent = if ledger_only {
+                let intent = ledger
+                    .order_by_sequence_for_user(old_sequence, request.user_id)
+                    .await?;
+                if intent.user != request.user_id {
+                    return Err(ApiError::conflict(
+                        "not_order_owner",
+                        format!("order {old_sequence} belongs to user {}", intent.user),
+                    ));
+                }
+                intent
+            } else {
+                ledger.order_by_sequence(old_sequence).await?
+            };
             order.side = engine_order_side(intent.side);
             order.price = intent.price;
             let new_price = request.new_price.unwrap_or(intent.price);
@@ -6279,17 +6512,12 @@ impl EngineBackend {
                     }
                     return self.finish_amend(old_sequence, None, Ok(result));
                 }
-                let settled = ledger.settle_amend(intent.id).await?;
+                let settled = view;
                 let intent_view = LedgerIntent {
                     order_id: intent.id,
                     state: settled.order.state,
                 };
-                let mut result = self.ledger_result(&intent_view, &settled);
-                if settled.order.pending_amend.is_some() {
-                    result.state = Some("pending_amend".to_string());
-                    result.status = "PENDING_AMEND".to_string();
-                    return self.finish_amend(old_sequence, None, Ok(result));
-                }
+                let result = self.ledger_result(&intent_view, &settled);
                 let new_sequence = settled.order.engine_sequence;
                 return self.finish_amend(old_sequence, new_sequence, Ok(result));
             }
@@ -6485,6 +6713,16 @@ pub struct DemoApp {
     health: Arc<crate::health::HealthState>,
     /// Process-local per-hop latency histograms.
     latency: Arc<LatencyMetrics>,
+    /// Options overview/order response bodies cached until their ledger
+    /// applied sequence (or the target catalog revision) changes.
+    pub(crate) options_read_cache: std::sync::Mutex<crate::options_api::OptionsReadCache>,
+    /// Serialized `/api/v1/backends` response and state cached against options
+    /// ledger sequence, effective phases and delivery/options status
+    /// fingerprints.
+    backends_cache: AsyncMutex<Option<CachedBackends>>,
+    /// Serialized full state responses (`include_backends=true`) shared by
+    /// short poll bursts behind one per-query async slot.
+    state_full_json_cache: StateFullJsonCache,
 }
 
 /// Asset codes known to the spot wallet: every spot pair contributes both
@@ -6562,6 +6800,9 @@ impl DemoApp {
             phase_refresh: Notify::new(),
             health,
             latency,
+            options_read_cache: std::sync::Mutex::new(Default::default()),
+            backends_cache: AsyncMutex::new(None),
+            state_full_json_cache: std::sync::Mutex::new(HashMap::new()),
         }
     }
 
@@ -6590,6 +6831,10 @@ impl DemoApp {
 
     pub fn target_count(&self) -> usize {
         self.health.targets()
+    }
+
+    pub(crate) fn catalog_revision(&self) -> u64 {
+        self.catalog_revision.load(Ordering::Acquire)
     }
 
     pub fn health_state(&self) -> Arc<crate::health::HealthState> {
@@ -6658,6 +6903,10 @@ impl DemoApp {
         self.health.set_targets(self.targets().len());
         if revision > previous {
             self.catalog_revision.store(revision, Ordering::Release);
+        }
+        self.invalidate_read_caches();
+        if let Ok(mut cache) = self.backends_cache.try_lock() {
+            *cache = None;
         }
         self.trigger_phase_refresh();
         Ok(())
@@ -6992,34 +7241,167 @@ impl DemoApp {
     ) -> Result<StateResponse, ApiError> {
         self.trigger_phase_refresh();
         let backend = self.backend(target)?;
-        let (state, _freshly_fetched) = backend.state(depth, user_id, fresh).await?;
-        let backend_info = backend.info_resolved().await;
-        let backends = if include_backends {
-            Some(self.backends_resolved().await)
-        } else {
-            None
-        };
-        let perp = backend.perp_view(user_id.unwrap_or(0)).await?;
-        let ledger_seq = perp.as_ref().map(|view| view.seq);
-        Ok(StateResponse {
-            schema_version: SCHEMA_VERSION,
-            target: backend.public_id(),
-            target_id: backend.target_id().to_string(),
-            product: backend.product,
-            backend: backend_info,
+        let (state_result, perp_result, backend_info, backends) = tokio::join!(
+            backend.state(depth, user_id, fresh),
+            backend.perp_view(user_id.unwrap_or(0)),
+            backend.info_resolved(),
+            async {
+                if include_backends {
+                    Some(self.backends_resolved().await)
+                } else {
+                    None
+                }
+            },
+        );
+        let (state, _) = state_result?;
+        let perp = perp_result?;
+        Ok(build_state_response(
+            backend.public_id(),
+            backend.target_id().to_string(),
+            backend.product,
+            backend_info,
             backends,
-            state_version: state.events.last_event_id,
-            ledger_seq,
-            node: state.node,
-            symbol: state.symbol,
-            book: state.book,
-            orders: state.orders,
-            stops: state.stops,
-            freeze: state.freeze,
-            events: state.events,
-            market_data: state.market_data,
+            state,
             perp,
-        })
+        ))
+    }
+
+    /// Serialized `/api/v1/state` response for the HTTP handler. Responses
+    /// share cached JSON bytes for short poll bursts (`include_backends=false`
+    /// per backend/query, full responses per target/query); `fresh=1` bypasses
+    /// both JSON and state caches.
+    pub async fn state_json_with_fresh(
+        &self,
+        target: &str,
+        depth: usize,
+        user_id: Option<u64>,
+        include_backends: bool,
+        fresh: bool,
+    ) -> Result<Bytes, ApiError> {
+        self.trigger_phase_refresh();
+        let backend = self.backend(target)?;
+        if !include_backends {
+            return backend.state_json_compact(depth, user_id, fresh).await;
+        }
+        let depth = depth.clamp(1, 200);
+        let key = (backend.public_id(), depth, user_id);
+        let slot = {
+            let mut map = self
+                .state_full_json_cache
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if map.len() >= MAX_STATE_FULL_JSON_CACHE_ENTRIES && !map.contains_key(&key) {
+                map.clear();
+            }
+            map.entry(key)
+                .or_insert_with(|| Arc::new(AsyncMutex::new(None)))
+                .clone()
+        };
+        let mut guard = slot.lock().await;
+        if !fresh
+            && let Some(cached) = guard.as_ref()
+            && cached.fetched_at.elapsed() < STATE_FULL_JSON_CACHE_TTL
+        {
+            return Ok(cached.bytes.clone());
+        }
+        let response = self
+            .state_with_fresh(target, depth, user_id, true, fresh)
+            .await?;
+        let bytes = Bytes::from(
+            serde_json::to_vec(&response)
+                .map_err(|error| ApiError::decode(format!("state json: {error}")))?,
+        );
+        *guard = Some(CachedPollJson {
+            fetched_at: Instant::now(),
+            bytes: bytes.clone(),
+        });
+        Ok(bytes)
+    }
+
+    /// Serialized `/api/v1/backends` catalog cached against the options and
+    /// delivery ledger applied sequences, target phases and catalog revision.
+    /// The shared async slot coalesces concurrent catalog polls; a failed
+    /// sequence probe skips the cache rather than failing the read.
+    pub(crate) async fn backends_json_resolved(&self) -> Result<Bytes, ApiError> {
+        let mut cache = self.backends_cache.lock().await;
+        if let Some(cached) = cache.as_ref()
+            && cached.fetched_at.elapsed() < BACKENDS_JSON_CACHE_TTL
+        {
+            return Ok(cached.bytes.clone());
+        }
+        let token = self.backends_token().await;
+        if let Some(token) = token.as_deref()
+            && let Some(cached) = cache.as_mut()
+            && cached.token == token
+        {
+            cached.fetched_at = Instant::now();
+            return Ok(cached.bytes.clone());
+        }
+        let state = self.backends_resolved().await;
+        let bytes = Bytes::from(
+            serde_json::to_vec(&state)
+                .map_err(|error| ApiError::decode(format!("backends json: {error}")))?,
+        );
+        if let Some(token) = token {
+            *cache = Some(CachedBackends {
+                fetched_at: Instant::now(),
+                token,
+                bytes: bytes.clone(),
+            });
+        }
+        Ok(bytes)
+    }
+
+    async fn backends_token(&self) -> Option<String> {
+        let mut token = format!("rv{}", self.catalog_revision());
+        for (addr, client) in crate::options_api::option_ledger_handles(self) {
+            let seq = crate::options_api::options_ledger_seq(&client).await?;
+            token.push_str(&format!("|opt:{addr}={seq}"));
+        }
+        for target in self.targets() {
+            token.push_str(&format!(
+                "|{}={}",
+                target.public_id(),
+                target.effective_phase()
+            ));
+            if let Some(delivery) = target.delivery() {
+                let seq = tokio::time::timeout(Duration::from_millis(250), delivery.ledger_seq())
+                    .await
+                    .ok()?
+                    .ok()?;
+                token.push_str(&format!("|del:{}={seq}", delivery.target()));
+            }
+        }
+        Some(token)
+    }
+
+    /// Clears the serialized full-state entries for one target after a local
+    /// write. Backend-level JSON/state/book caches are already invalidated by
+    /// the backend write path; unrelated targets and ledger-read caches are
+    /// left untouched so a hot single-target write path does not contend on
+    /// every global cache lock.
+    fn invalidate_target_read_caches(&self, backend: &EngineBackend) {
+        let target = backend.public_id();
+        self.state_full_json_cache
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .retain(|(key_target, _, _), _| key_target != &target);
+    }
+
+    /// Clears process-local read caches after a local mutation so read-your-
+    /// writes is immediate even for short poll-coalesced response bodies.
+    pub(crate) fn invalidate_read_caches(&self) {
+        self.options_read_cache
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clear();
+        self.state_full_json_cache
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clear();
+        for backend in self.targets() {
+            backend.invalidate_json_caches();
+        }
     }
 
     pub async fn book(&self, target: &str, limit: usize) -> Result<FullBookResponse, ApiError> {
@@ -7814,10 +8196,26 @@ impl DemoApp {
             .await
     }
 
+    pub async fn events_json_with_wait(
+        &self,
+        target: &str,
+        after: Option<EventId>,
+        limit: usize,
+        wait_ms: u64,
+    ) -> Result<Bytes, ApiError> {
+        self.backend(target)?
+            .events_json_with_wait(after, limit, wait_ms)
+            .await
+    }
+
     pub async fn place(&self, ticket: PlaceTicket) -> Result<PlaceOutcome, ApiError> {
         let started = std::time::Instant::now();
         let result = match self.backend(&ticket.target) {
-            Ok(backend) => backend.place(ticket).await,
+            Ok(backend) => {
+                let result = backend.place(ticket).await;
+                self.invalidate_target_read_caches(backend.as_ref());
+                result
+            }
             Err(error) => Err(error),
         };
         self.latency.record(Hop::BffTotal, started.elapsed());
@@ -7845,7 +8243,11 @@ impl DemoApp {
             ));
         }
         let result = match self.backend(target) {
-            Ok(backend) => backend.place_batch(request.orders).await,
+            Ok(backend) => {
+                let result = backend.place_batch(request.orders).await;
+                self.invalidate_target_read_caches(backend.as_ref());
+                result
+            }
             Err(error) => Err(error),
         };
         self.latency.record(Hop::BffTotal, started.elapsed());
@@ -7865,7 +8267,10 @@ impl DemoApp {
     }
 
     pub async fn cancel(&self, request: CancelTicket) -> Result<OrderResult, ApiError> {
-        self.backend(&request.target)?.cancel(request).await
+        let backend = self.backend(&request.target)?;
+        let result = backend.cancel(request).await;
+        self.invalidate_target_read_caches(backend.as_ref());
+        result
     }
 
     pub async fn cancel_batch(
@@ -7888,7 +8293,10 @@ impl DemoApp {
                 "every order in a batch must name the same target",
             ));
         }
-        let results = self.backend(&target)?.cancel_batch(request.orders).await?;
+        let backend = self.backend(&target)?;
+        let results = backend.cancel_batch(request.orders).await;
+        self.invalidate_target_read_caches(backend.as_ref());
+        let results = results?;
         Ok(BatchCancelOutcome {
             schema_version: SCHEMA_VERSION,
             target,
@@ -7897,7 +8305,10 @@ impl DemoApp {
     }
 
     pub async fn amend(&self, request: AmendTicket) -> Result<OrderResult, ApiError> {
-        self.backend(&request.target)?.amend(request).await
+        let backend = self.backend(&request.target)?;
+        let result = backend.amend(request).await;
+        self.invalidate_target_read_caches(backend.as_ref());
+        result
     }
 
     pub async fn configure_symbol(
@@ -7905,7 +8316,10 @@ impl DemoApp {
         target: &str,
         config: SymbolConfig,
     ) -> Result<OrderResult, ApiError> {
-        self.backend(target)?.configure_symbol(config).await
+        let backend = self.backend(target)?;
+        let result = backend.configure_symbol(config).await;
+        self.invalidate_target_read_caches(backend.as_ref());
+        result
     }
 }
 
@@ -8494,6 +8908,37 @@ pub struct StateResponse {
     pub perp: Option<PerpStateView>,
 }
 
+fn build_state_response(
+    target: String,
+    target_id: String,
+    product: Product,
+    backend: BackendInfo,
+    backends: Option<BackendsState>,
+    state: EngineState,
+    perp: Option<PerpStateView>,
+) -> StateResponse {
+    let ledger_seq = perp.as_ref().map(|view| view.seq);
+    StateResponse {
+        schema_version: SCHEMA_VERSION,
+        target,
+        target_id,
+        product,
+        backend,
+        backends,
+        state_version: state.events.last_event_id,
+        ledger_seq,
+        node: state.node,
+        symbol: state.symbol,
+        book: state.book,
+        orders: state.orders,
+        stops: state.stops,
+        freeze: state.freeze,
+        events: state.events,
+        market_data: state.market_data,
+        perp,
+    }
+}
+
 #[derive(Serialize, Clone)]
 pub struct PerpStateView {
     pub instrument: u32,
@@ -8782,7 +9227,7 @@ impl BackendInfo {
 
 /// Both demo backends. `perpetual` is `null` when the demo was started without
 /// `--perp-engine`, in which case the UI disables the Perpetual product.
-#[derive(Serialize)]
+#[derive(Serialize, Clone)]
 pub struct BackendsState {
     pub spot: Option<BackendInfo>,
     pub perpetual: Option<BackendInfo>,

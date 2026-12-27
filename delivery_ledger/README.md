@@ -63,7 +63,8 @@ cargo run --manifest-path delivery_ledger/Cargo.toml --bin delivery-worker-super
 ```
 
 The gRPC API uses zero-copy `Bytes` protobuf envelopes and a bounded pooled postcard buffer path
-through `matchengine-ledger-kit` (wire v1/snapshot v1 unchanged; additive `GetOrders` batches up
+through `matchengine-ledger-kit` (wire v1/snapshot v1 unchanged; additive `WaitOrders` waits on
+the applied-sequence watch for per-order completion predicates, and `GetOrders` batches up
 to 4096 order ids in one state lock over existing postcard view types, with
 bounded-concurrency single-read fallback on older voters); `RAFT_CORE_WORKERS` optionally
 runs OpenRaft on a dedicated runtime (unset/`0` keeps the shared runtime). The #41c measurements

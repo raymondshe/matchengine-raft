@@ -4,19 +4,213 @@
 > `--manifest-path match_engine/Cargo.toml` from the repository root. Standalone-project benchmarks
 > use their own manifests.
 
-**Current live order-API results:** measured **2026-12-26** on the reference Apple M4
-(`arm64`) OrbStack lab; see [Live order-API latency](#live-order-api-latency-2026-12-26-hft-pass)
-below. Batch placement rows include the later same-day `0.0.41-batchperf1/2` follow-up. These are
-millisecond-class baseline measurements, not yet HFT-ready; the gap audit and tuning tasks are
-tracked in [`TODO.md`](./TODO.md) as #67f–#67m.
+**Current live order-API results:** re-baselined **2026-12-27** on the reference Apple M4
+(`arm64`) OrbStack lab; see
+[Canonical HFT gates and live order-API baseline](#canonical-hft-gates-and-live-order-api-baseline-2026-12-27)
+below. That section is the single source of truth for current API figures, deployment tags,
+source commit, gates and harness configuration. The older 2026-12-26 HFT pass and the
+2026-12-27 #67f–#67i partial follow-up sections below it are marked **historical** and are kept
+only for comparison. These are millisecond-class baseline measurements, not yet HFT-ready; the
+gap audit and tuning tasks are tracked in [`TODO.md`](./TODO.md) as #67f–#67m.
 
-The remaining sections are dated historical engineering benchmarks for the engine, ledger,
-storage, market-data and client paths. Each section states its own date, toolchain and setup
-(older runs used Rust 1.93.1/1.100.1; the current Docker/release toolchain is Rust 1.100.1).
-They are retained for regression context, not as current API numbers. All results are engineering
-baselines, not capacity guarantees; rerun on the deployment hardware before using them for sizing.
+The remaining sections after the historical live-API block are dated engineering benchmarks for
+the engine, ledger, storage, market-data and client paths. Each section states its own date,
+toolchain and setup (older runs used Rust 1.93.1/1.100.1; the current Docker/release toolchain is
+Rust 1.100.1). They are retained for regression context, not as current API numbers. All results
+are engineering baselines, not capacity guarantees; rerun on the deployment hardware before using
+them for sizing.
 
-## Live order-API latency (2026-12-26, HFT pass)
+## Canonical HFT gates and live order-API baseline (2026-12-27)
+
+This is the reproducible current table set for the live order API. It replaces the earlier
+"best observed" rows in the root READMEs, the order-system README and the public site.
+
+### Measurement provenance and harness
+
+| Field | Value |
+|---|---|
+| Run timestamp (UTC) | `2026-12-27T07:04:53Z` (`bench_mm_latency.py`); `2026-12-27T07:05:05Z` (`bench_private_ws_latency.py`) |
+| Source | `f1e2ade12cfc72b15fcc8e91242d9f018931f19a` plus the uncommitted 2026-12-27 `#67f–#67j` working tree |
+| Live deployment | Order BFF `matchengine-order-system:0.0.41-67i1`; engine shards `matchengine-raft:0.0.41-67i1` (spot/perp/delivery/options-261225/options-270212); spot ledger `matchengine-ledger:0.0.41-wait1` (router `0.0.41-spotfast2`); perp ledger `matchengine-perp-ledger:0.0.41-wait1` (router `0.0.41-fast1`); delivery ledger `matchengine-delivery-ledger:0.0.41-wait1`; options ledger `matchengine-options-ledger:0.0.41-wait2` (pricer `0.0.41-fast2`) |
+| Host / venue | Apple M4 (`arm64`), local OrbStack Kubernetes lab `match-quickstart`, `http://127.0.0.1:8080` / `ws://127.0.0.1:8080` |
+| Load conditions | `trade_sim` paused; probe user `2`; background makers active; all scripts run in separate client processes from the services; no leftover open orders after either run |
+| Read/write harness | `liquidity-rs/scripts/bench_mm_latency.py`: persistent `httpx.Client` (64 keep-alive connections), 80 sequential samples per read endpoint, 20 single cycles per product, 12 × 10-order batches; options single `wait_ms=500`, options batch cancel uses `POST /options/v1/orders/cancel/batch` with `wait_ms=2000`, events pages `limit=100` |
+| Private-WS harness | `liquidity-rs/scripts/bench_private_ws_latency.py`: persistent HTTP client + one persistent private WebSocket per product, 30 cycles/product, 5 account-update samples, 1 ms REST bound polling |
+| Raw output | `/tmp/67j-mm.json` and `/tmp/67j-ws.json` (kept outside the repository; not checked-in report fixtures) |
+
+Reproduce from the `liquidity-rs` workspace while `trade_sim` is paused and cleaned up:
+
+```shell
+kill -STOP $(pgrep -f 'target/debug/trade_sim')
+python3 scripts/bench_mm_latency.py --base-url http://127.0.0.1:8080 \
+  --read-samples 80 --write-samples 20 --batch-samples 12 --batch-size 10 --out /tmp/67j-mm.json
+python3 scripts/bench_private_ws_latency.py --base-url http://127.0.0.1:8080 \
+  --ws-url ws://127.0.0.1:8080 --iterations 30 --account-samples 5 \
+  --products spot,perp,delivery,options --out /tmp/67j-ws.json
+kill -CONT $(pgrep -f 'target/debug/trade_sim')
+```
+
+### Published HFT readiness gates (current status)
+
+These are the published gates from `TODO.md` #67f–#67m evaluated against the canonical run and
+the latest subsystem evidence. A gate is **met** only on the target path; host/load caveats do not
+change the status.
+
+| Gate | Target | Current evidence | Status |
+|---|---|---|---:|
+| Sequential reads (#67h) | p50 ≤1 ms, p99 ≤5 ms | Spot state 0.85/1.55 ms, book 0.97/1.92 ms, perp state 1.19/12.15 ms, events 1.12/3.78 ms, options mark 0.69/1.08 ms, backends 1.05/7.41 ms, options overview 2.16/20.79 ms, options orders 1.51/14.70 ms (p50/p99) | **Partial**: most core reads meet; options/backends ledger probes and host tails remain |
+| 16-worker state polling (#67h) | p50 ≤2 ms, p90 ≤5 ms | Spot 5.76 / 11.91 ms (1,706 rps), perp 7.62 / 53.39 ms (996 rps) | **Not met** (shared ingress/httpx/host tail) |
+| 16-worker event polling (#67h) | p50 ≤5 ms, p90 ≤20 ms | Spot 5.47 / 31.74 ms (1,498 rps, 100-event pages) | **Not met** (p50 borderline; p90 tail) |
+| Waited single order path (#67f) | p50 ≤2 ms, p99 ≤5 ms | Place bound/poll: spot 10.52/16.73 ms, perp 9.75/15.20 ms; delivery place 5.49/6.97 ms; options place (`wait_ms=500`) 5.17/6.75 ms; amend/cancel: spot 6.50/6.08, perp 5.41/5.29, delivery 5.96/5.69, options 1.49/1.43 ms p50 | **Not met** except options amend/cancel; engine/ledger write floor dominates |
+| Options order path / batch cancel (#67g) | Accept ≤2/≤5 ms; batch cancel ≤5/≤10 ms | Canonical options place (`wait_ms=500`) 5.17/6.75 ms; amend/cancel 1.49/1.43 ms p50; native `cancel/batch` option batch cancel HTTP 9.30/11.68 ms p50/p99 across five contracts (12 batches); steady `wait_ms=0` accept on earlier `opt67g4` run 1.419/3.775 ms | **Partial**: steady accept met on earlier tag; waited/batch cancel not met |
+| 10-order batches (#67f/#67i) | Server-wait p50 ≤2 ms / p99 ≤5 ms; 128-order batch p99 ≤2 ms | Delivery server-wait bound 7.30/8.65 ms, options batch place (`wait_ms=500`) 9.75/12.97 ms; spot/perp immediate HTTP 1.88 ms, async all-bound client poll 19.48/18.02 ms (fresh-client/5 ms poll harness, not server wait); sequential 128-order batch historical clean-host p50/p99 563/622 µs | **Not met** for 10-order server wait; 128-order batch clean-host target met historically |
+| Engine 5k offered/s + admission (#67i) | Service p99 ≤1 ms; sustained peak-admitted p99 ≤5 ms | Host-loaded 5k HTTP e2e service p99 8.47 ms (p50 1.20, p90 2.73); `raft_client_write` p50 720.9 µs / p99 7.34 ms; four-node preconnect clean-host historical p99 5.76/8.74 ms at 512/1,024 in flight | **Not met**; OpenRaft wait + host scheduling remain |
+| Durable write path (#67k) | Durable p99 ≤2 ms | Historical single-node every-append p50/p99 3.9/5.0 ms (fsync ~97% of sequential); four-voter every-append unmeasured | **Not met**; Linux/NVMe node measurement open |
+| Options 1M-position apply (#67l) | Apply p99 ≤100 µs and no >1 ms stall | `PlaceOptionIntent` apply p99 3.9 µs uncontended / 35.7 µs under 4-reader contention; overlapping snapshot COW copy 88–152 ms (only an apply racing snapshot encode) | **Partial**: hot-path apply meets; snapshot-overlap stall exceeds 1 ms |
+| Market-data end-to-end latency (#67m) | p50 ≤500 µs, p99 ≤2 ms | Throughput/bytes/RSS evidence only; no publish→Aeron/NATS→WS timestamp histograms yet | **Not met / unmeasured** |
+
+### Canonical reads (80 sequential samples; ms, mean bytes)
+
+| Endpoint | p50 | p90 | p99 | Mean bytes |
+|---|---:|---:|---:|---:|
+| `/api/v1/state` spot (`depth=20`, `include_backends=false`) | 0.85 | 1.14 | 1.55 | 13,693 |
+| `/api/v1/state` spot `fresh=1` | 1.44 | 2.24 | 2.94 | 13,693 |
+| `/api/v1/state` perp | 1.19 | 2.63 | 12.15 | 13,884 |
+| `/api/v1/state` perp `fresh=1` | 1.77 | 2.62 | 3.50 | 13,888 |
+| `/api/v1/state` delivery | 0.87 | 1.29 | 5.01 | 11,767 |
+| `/api/v1/state` options | 0.90 | 1.26 | 4.65 | 6,240 |
+| `/api/v1/assets` spot | 1.04 | 2.88 | 8.68 | 457 |
+| `/api/v1/assets` perp | 1.08 | 1.54 | 2.65 | 574 |
+| `/api/v1/assets` delivery | 0.94 | 1.08 | 1.68 | 557 |
+| `/api/v1/assets` options | 0.75 | 0.86 | 1.35 | 199 |
+| `/api/v1/book` spot (`limit=50`) | 0.97 | 1.22 | 1.92 | 12,295 |
+| `/api/v1/events` spot (`limit=100`, `wait_ms=0`) | 1.12 | 2.23 | 3.78 | 31,481 |
+| `/api/v1/events` perp (`limit=100`, `wait_ms=0`) | 0.84 | 1.21 | 1.59 | 32,529 |
+| `/api/v1/backends` | 1.05 | 3.19 | 7.41 | 63,866 |
+| `/demo/api/perp/positions` | 0.62 | 0.71 | 0.84 | 323 |
+| `/demo/api/state` option (`depth=5`) | 1.09 | 1.88 | 2.78 | 68,145 |
+| `/options/v1/chain` (`limit=500`) | 1.42 | 1.86 | 7.37 | 13,881 |
+| `/options/v1/overview` | 2.16 | 4.20 | 20.79 | 234,445 |
+| `/options/v1/orders` (`open=true`, `limit=512`) | 1.51 | 1.77 | 14.70 | 196,347 |
+| `/options/v1/mark` | 0.69 | 0.81 | 1.08 | 1,123 |
+
+### Canonical concurrent reads (16 persistent keep-alive clients)
+
+| Workload | Requests | Throughput | p50 | p90 | p99 |
+|---|---:|---:|---:|---:|---:|
+| Spot state (`target=gbpusd`) | 256 | 1,706 rps | 5.76 ms | 11.91 ms | 55.45 ms |
+| Perp state (`target=btcusdt-perp`) | 256 | 996 rps | 7.62 ms | 53.39 ms | 63.23 ms |
+| Spot events (`limit=100`, `wait_ms=0`) | 128 | 1,498 rps | 5.47 ms | 31.74 ms | 39.66 ms |
+
+### Canonical single-order cycles (20 iterations/product; ms p50 / p90 / p99)
+
+| Product | Operation | p50 | p90 | p99 |
+|---|---|---:|---:|---:|
+| spot | place HTTP (`202`) | 1.26 | 1.68 | 3.28 |
+| spot | place bound (HTTP + 5 ms `wait_intent` polling) | 10.52 | 11.20 | 16.73 |
+| spot | amend (`wait_ms=1000`) | 6.50 | 7.54 | 12.85 |
+| spot | cancel (`wait_ms=1000`) | 6.08 | 8.07 | 16.07 |
+| perp | place HTTP (`202`) | 1.35 | 1.79 | 2.74 |
+| perp | place bound (HTTP + REST polling) | 9.75 | 11.85 | 15.20 |
+| perp | amend (`wait_ms=1000`) | 5.41 | 6.65 | 12.79 |
+| perp | cancel (`wait_ms=1000`) | 5.29 | 5.94 | 13.91 |
+| delivery | place (`wait_ms=1000`) | 5.49 | 6.44 | 6.97 |
+| delivery | amend (`wait_ms=1000`) | 5.96 | 7.36 | 11.29 |
+| delivery | cancel (`wait_ms=1000`) | 5.69 | 7.24 | 9.62 |
+| options | place (`wait_ms=500`) | 5.17 | 6.07 | 6.75 |
+| options | place bound (`wait_ms=500`) | 5.19 | 6.09 | 6.77 |
+| options | amend | 1.49 | 1.63 | 1.93 |
+| options | cancel HTTP | 1.43 | 1.68 | 1.92 |
+| options | cancel settle (HTTP + terminal wait) | 11.04 | 11.83 | 13.61 |
+
+`place_bound` for spot/perp includes the harness's 5 ms REST poll; delivery/options place
+requests include their ticket `wait_ms` and fall back to a 5 ms bound check if not returned bound.
+
+### Canonical batch cycles (12 iterations × 10 orders; ms p50 / p90 / p99)
+
+| Product | Operation | p50 | p90 | p99 |
+|---|---|---:|---:|---:|
+| spot | batch place HTTP (`202`) | 1.88 | 2.20 | 2.32 |
+| spot | async all-10 bound (client poll; fresh `httpx` per order + 5 ms poll) | 19.48 | 22.50 | 28.42 |
+| spot | batch cancel HTTP (`wait_ms=1000`) | 2.19 | 2.35 | 2.42 |
+| perp | batch place HTTP (`202`) | 1.88 | 2.73 | 2.89 |
+| perp | async all-10 bound (client poll; harness-inflated) | 18.02 | 22.34 | 22.56 |
+| perp | batch cancel HTTP (`wait_ms=1000`) | 1.89 | 2.33 | 2.35 |
+| delivery | batch place server-wait bound (`wait_ms=1000`) | 7.30 | 8.21 | 8.65 |
+| delivery | batch cancel HTTP (`wait_ms=1000`) | 1.92 | 2.41 | 2.82 |
+| options | batch place (`wait_ms=500`, 5 contracts) | 9.75 | 12.72 | 12.97 |
+| options | batch cancel (`POST /options/v1/orders/cancel/batch`, `wait_ms=2000`) | 9.30 | 11.61 | 11.68 |
+
+The spot/perp async all-bound rows are **not** server-wait measurements: `poll_many_intents`
+creates a fresh `httpx.Client` per intent and polls every 5 ms, which costs ~18–19 ms on this
+host even for already-bound orders. For server-wait batch bounds use the delivery/options rows
+above or pass explicit per-ticket `wait_ms` to the BFF.
+
+### Canonical BFF server-side hops (bucket-bound quantiles; 50 observed mutations)
+
+| Hop | Count | p50 | p90 | p99 |
+|---|---:|---:|---:|---:|
+| `bff_ledger` (reserve/bind/amend/cancel/reject command RPC) | 34 | 0.36 ms | 0.79 ms | 1.57 ms |
+| `bff_outbox_wait` (ledger applied wait + dispatcher claim/engine write/bind) | 24 | 4.72 ms | 6.29 ms | 6.82 ms |
+| `bff_total` (mixed immediate accepts + waited mutations) | 50 | 0.92 ms | 5.77 ms | 7.34 ms |
+
+### Canonical private WebSocket push vs REST (30 cycles/product)
+
+Each product used one persistent HTTP client and one persistent private WebSocket. No WebSocket
+events were lost (`missing_ws_events` all 0), all 30/30 `client_order_id`s per product were
+preserved, and cleanup left zero open orders before and after the run. `delta` is WS arrival
+minus the corresponding HTTP/REST completion; negative deltas mean the push arrived before the
+REST request returned (expected where the REST request waits for bind/terminal confirmation).
+
+| Product | Place HTTP p50/p99 | Place REST-poll bind p50/p99 | Place WS p50/p99 | Place WS−bind p50/p99 |
+|---|---:|---:|---:|---:|
+| spot | 1.38 / 3.44 ms | 7.74 / 16.71 ms | 9.50 / 18.57 ms | +0.11 / +4.94 ms |
+| perp | 1.65 / 8.38 ms | 7.90 / 24.07 ms | 6.97 / 21.24 ms | −0.69 / +3.01 ms |
+| delivery | 5.74 / 17.71 ms | 5.74 / 17.71 ms | 8.13 / 17.82 ms | +1.71 / +5.08 ms |
+| options | 5.46 / 12.75 ms | 5.46 / 12.75 ms | 1.63 / 6.16 ms | −3.94 / −2.73 ms |
+
+| Product | Amend HTTP / WS / Δ p50 | Cancel HTTP / WS / Δ p50 | Amend / cancel terminal WS p50 |
+|---|---:|---:|---:|
+| spot | 6.71 / 6.63 / −0.07 ms | 7.13 / 6.15 / −1.04 ms | — |
+| perp | 6.60 / 6.66 / +0.03 ms | 6.32 / 5.92 / −0.58 ms | — |
+| delivery | 6.15 / 6.03 / −0.04 ms | 6.03 / 5.35 / −0.65 ms | — |
+| options | 1.68 / 0.25 / −1.44 ms | 1.81 / 0.28 / −1.51 ms | 5.55 / 5.45 ms (amend done / cancel done) |
+
+The separate five-sample account-update stream check recorded options sub-ms updates (p50
+0.26–0.29 ms); spot/perp/delivery account pushes are governed by their adaptive asset poll and
+ranged roughly 17 ms (spot place sample), ~160 ms (perp/delivery samples), with one noisy 1.13 s
+spot cancel sample, so they are not used as order-event gates.
+
+### Current-HEAD book-only re-pin (2026-12-27)
+
+`book_replay --matrix` (3 fresh runs, `f1e2ade` plus the current working tree, no other local
+nodes) re-pins the occupancy envelope on current HEAD:
+
+| Scenario | Median | M ops/s (median) | Range M ops/s | CV |
+|---|---:|---:|---:|---:|
+| `static` | 13.99–15.17 ms | **3.38** | 3.30–3.58 | 1.9–8.9% |
+| `normal` | 8.63–9.58 ms | 5.63 | 5.22–5.79 | 1.1–5.8% |
+| `wide-swing` | 8.27–8.65 ms | 5.89 | 5.78–6.04 | 2.3–6.2% |
+| `flash-crash` | 7.45–8.43 ms | 6.43 | 5.93–6.72 | 1.3–9.7% |
+
+The current-HEAD worst-case `static` shape is **3.30–3.58 M ops/s** (median 3.38), replacing the
+2026-11-10 `ee07ba0` snapshot in the historical section below. `book_replay` standard cases on the
+same tree: deep sweep 100 levels best 111.8 µs (8.94M fills/s), deep sweep single level 3.86 ms
+(5.19M fills/s), deep cancel 336.1 µs (14.87M cancels/s), BBO advance 132.4 µs (15.10M
+advances/s), BBO query 2.582 ms (387.3M queries/s). `replay_mix` warm whole-replay best 32.51 ms
+/ p50 35.33 ms / p99 50.73 ms (**3.08M ops/s**). These are single-process book-only numbers, not
+end-to-end capacity; historical `ee07ba0` values remain below for comparison.
+
+## Historical: live order-API latency (2026-12-26 HFT pass and 2026-12-27 partial follow-ups)
+
+> **Historical measurements only.** Everything in this section through the `### Reproduce`
+> subsection predates the canonical 2026-12-27 deployment/table above and mixes earlier image
+> tags (`0.0.41-latency2` / `fast*` / `batchperf1/2` / `wait1/2` / `opt67g4` / `67h7`). It is
+> retained for comparison; do not cite these rows as current baselines. In particular the
+> `0.0.41-latency2` rows predate `batchperf2` wait scheduling and spot per-ticket `wait_ms`, and
+> the async `place_bound_all` rows use a fresh `httpx` client per order plus 5 ms polling.
+> The #67a BFF ledger-only 14.10/32.82 ms row in the earlier per-hop study is a pre-fix
+> fixed-poll fixture (now superseded by `bff_outbox_wait` p50 4.72 ms above).
 
 These are the current millisecond-class baseline, **not HFT-ready**; see `TODO.md` #67f–#67m
 for the gap audit and tuning tasks.
@@ -38,7 +232,7 @@ with `trade_sim` paused:
   `0.0.41-batchperf2`, perp/delivery/options ledgers and workers `0.0.41-logfix1`, spot ledger
   `0.0.41-spotfast2`, engine shards `0.0.41-nodelay1` (`logfix1` changes startup/health/retry
   only). Single-order and BFF-hop rows predate the `batchperf2` wait-schedule changes (`wait_delay`
-  and spot per-ticket `wait_ms`) and are stale; re-baseline is #67j. Raw benchmark output stayed
+  and spot per-ticket `wait_ms`) and are stale; superseded by the canonical 2026-12-27 baseline above. Raw benchmark output stayed
   outside `reports/`.
 - Tail caveat: the BFF HPA ran at 1–3 replicas and macOS/OrbStack scheduling adds occasional
   millisecond-to-hundred-millisecond outliers. Compare p50/p90 and rerun warm; a single-replica
@@ -78,7 +272,7 @@ collapses under 16 pollers (baseline: 48.5 rps, 325 ms p50).
 ### Single-order cycles (ms, p50 / p95)
 
 > **Stale rows:** measured on the pre-batch-follow-up `0.0.41-latency2` deployment; the later
-> `wait_delay` and spot per-ticket `wait_ms` changes were not re-measured here (#67j).
+> `wait_delay` and spot per-ticket `wait_ms` changes were not re-measured here; superseded by the canonical 2026-12-27 baseline above.
 
 `place_http` is the immediate HTTP response; spot/perp place HTTP returns `202 pending_submit`.
 Effective bind time includes client polling until `submit=done` and an engine sequence is present.
@@ -128,13 +322,14 @@ rows instead return `202` immediately and then run `poll_many_intents`, which cr
 already-bound orders through that harness costs **18.7 ms p50**, so the async rows are dominated
 by client-harness overhead rather than venue handoff; before the follow-up they were 22.02 /
 21.05 ms. `cancel_all` includes the client's ten sequential `DELETE` calls plus terminal polling;
-it is not a single server-side batch-cancel route. The 2026-12-26 options dispatcher fix removes
+it is not a single server-side batch-cancel route (the 2026-12-27 #67g follow-up below adds
+`POST /options/v1/orders/cancel/batch` and updates the benchmark to use it). The 2026-12-26 options dispatcher fix removes
 the periodic ~500 ms batch-place tail seen in the baseline run.
 
 ### BFF server-side hops (interval, ms; fixed-bucket bounds)
 
 > **Historical wait cadence:** the `bff_outbox_wait` row predates the batch-follow-up wait
-> schedule and coalesced batch waits; re-measure before using it as a current gate (#67j).
+> schedule and coalesced batch waits; use the canonical 2026-12-27 `bff_outbox_wait` row above instead.
 
 | Hop | Count | p50 | p90 | p99 |
 |---|---:|---:|---:|---:|
@@ -174,6 +369,169 @@ was 17.2 ms p50; delivery/options were 12.5/12.9 ms in the previous pass.
   read a claimed page in one RPC and cache immutable instrument/contract→target mappings. The
   options dispatcher caches contract→target mappings instead of re-reading all contract specs on
   every tick. No engine protocol or snapshot changes.
+
+### 2026-12-27 #67f event-driven wait follow-up (partial)
+
+Deployed `matchengine-order-system:0.0.41-wait2` and `matchengine-options-ledger:0.0.41-wait2`
+over the `0.0.41-wait1` ledgers/dispatchers/workers (spot, perp, delivery, options and BFF pods
+Ready). Method: same local `http://127.0.0.1:8080` venue with `trade_sim` paused, 20 single
+cycles and 12×10-order batches; batch orders are cancelled between iterations so collateral and
+book depth do not accumulate. Waited options amend now settles (the `--targets` ingestor runs
+independent per-target long-poll loops).
+
+| Product | Wait path | p50 ms | p99 ms |
+|---|---|---:|---:|
+| spot | place / amend / cancel | 6.50 / 6.32 / 6.26 | 8.19 / 7.68 / 7.28 |
+| perp | place / amend / cancel | 6.49 / 6.60 / 6.38 | 8.21 / 12.26 / 12.62 |
+| delivery | place / amend / cancel | 5.96 / 6.69 / 6.00 | 9.84 / 10.66 / 10.59 |
+| options | place / amend / cancel | 5.66 / 5.61 / 5.60 | 14.25 / 11.89 / 13.15 |
+| batch | 10-order place (spot/perp/delivery/options) | 8.33 / 6.54 / 6.42 / 6.45 | 11.81 / 9.01 / 8.06 / 8.41 |
+
+Controlled 20-cycle spot hop delta on one BFF pod: `bff_ledger` p50 0.295 ms / p99 3.67 ms,
+`bff_outbox_wait` p50 5.243 ms / p99 7.864 ms (2026-12-26 baseline: p50 6.82 / p99 18.87 ms),
+`bff_total` p50 5.767 ms / p99 11.534 ms. Compared with the 2026-12-26 single/batch baseline,
+waited p50 drops from 10.78/10.75/9.64 ms (spot/perp/delivery) to 6.50/6.49/5.96 ms and batch
+p50 from 10.8/10.2/9.5/10.8 ms to 8.33/6.54/6.42/6.45 ms. The **≤2 ms p50 / ≤5 ms p99 target
+is not met**: the engine leader reports `raft_client_write` p50 4.72 ms / p90 27.26 ms and
+`wal_fsync` p50 1.57 ms with `RAFT_WAL_FSYNC_MS=0`, and the ledger claim/bind writes add two
+more serial Raft steps around that engine write. Polling cadence and per-attempt `GetOrders`
+loops are gone; the remaining floor needs #67i write-tail work or a durability-profile decision
+(the engine pods keep every-append fsync).
+
+### 2026-12-27 #67g options order path and server-side batch cancel (partial)
+
+Measured on `match-quickstart` with order BFF `0.0.41-opt67g4` (the `opt67g1`-`g3` rollouts in
+between tuned the entry path), `trade_sim` paused, 20 single cycles, 20×10-order batches and a
+separate 80-sample steady HTTP-accept sweep. The external `bench_mm_latency.py` options
+batch-cancel step now calls `POST /options/v1/orders/cancel/batch` with `wait_ms=2000` instead of
+ten sequential DELETEs plus polling.
+
+| Measurement | p50 ms | p99 ms | Target |
+|---|---:|---:|---|
+| Options HTTP accept (`wait_ms=0`), 80 steady samples | **1.419** | **3.775** | ≤2 / ≤5 **met** |
+| Options HTTP accept after >350 ms idle (20/10 samples) | 3.41 | 5.54 | cold-gap caveat |
+| Options waited place (`wait_ms=1000`) | 5.83 | 13.31 | ≤2 / ≤5 not met |
+| Options waited amend / cancel | 6.25 / 6.33 | 7.46 / 10.84 | not met |
+| Options 10-order batch place wait | 9.28 | 13.64 | - |
+| Options batch cancel (new route, 5 contracts) | **9.29** | **14.57** | ≤5 / ≤10 not met |
+| Options batch cancel (old sequential DELETE + poll) | 32.72 | 65.18 | baseline |
+| Options batch cancel old baseline (2026-12-26 doc) | 33.01 | 43.92 | baseline |
+
+The steady accept path returns `202` straight from the durable `PlaceOptionIntent` write without a
+follow-up zero-wait bound probe and no longer performs a synchronous target close-only read; the
+ledger reserve still validates contract/status/terms and target-close gates before any premium or
+margin is held. The new explicit batch-cancel route does one `GetOrders` read and one `SubmitBatch`
+per options ledger, groups engine cancels per target, and waits on one `WaitOrders` watch per
+ledger for terminal/cancel-dead outcomes; it is ~3.5× faster than sequential cancels but remains
+above the ≤5/≤10 target because the options engine leader reports `raft_client_write` p50 3.67 /
+p90 12.58 ms with `wal_fsync` p50 1.44 / p90 5.24 ms under `RAFT_WAL_FSYNC_MS=0` (every-append
+fsync), and the ledger claim/terminal batches add serial Raft steps. Waited place is likewise
+blocked by that write floor. Closing either gap needs #67i write-tail work or a durability-profile
+decision.
+
+### 2026-12-27 #67h read/event concurrency and paging-tail latency (partial)
+
+Measured on `match-quickstart` with order BFF `0.0.41-67h7` (all `quick-orders` pods Ready,
+`/api/v1/ready` clean), `trade_sim` paused, 80 warm sequential samples per endpoint, 16 workers
+for concurrent probes, and separate direct-pod (`kubectl port-forward` to one BFF replica) and
+canonical ingress (`http://127.0.0.1:8080`) runs. The host was busy during these runs (OrbStack
+helper CPU plus load average 6–20); the `health` floor was ~1.3–2.4 ms p50, so treat p99/tails as
+host-sensitive. Event pages now default to **100** rows (`limit=100`, max 1,000) with the existing
+`after_log_index`/`after_ordinal` cursor instead of ~160 KB 500-row pages; byte sizes below are
+for the same endpoints.
+
+| Change | Result |
+|---|---|
+| Compact `/api/v1/state` and full `/api/v1/state` (`include_backends=true`) serialized response caches | 5 ms poll-coalescing per `(target, depth, user)` / full `(target, depth, user)` behind per-query async slots; cleared on local writes/invalidation, `fresh=1` bypasses and repopulates |
+| `/api/v1/events` serialized page cache | 10 ms poll-coalescing for `wait_ms=0` identical `(after, limit)` pages behind a per-query slot; long-polls bypass and serialize directly |
+| `/api/v1/backends` serialized catalog cache | 5 ms coalescing then revalidated against options/delivery ledger applied sequences, target phases and catalog revision; cleared on catalog reload |
+| Options reads | `/options/v1/overview` and `/options/v1/orders` cache serialized bodies validated every request against options ledger applied sequence + catalog revision; typed borrowed row/overview serializers replace per-row `serde_json::Value` trees; one `contracts()` read per options ledger for order pages |
+| State assembly | One full-book snapshot read and parallel depth/sequence/spread/last-trade/node-status/market-data reads (`tokio::join!`); state, perp view, target metadata and backends catalog assembled concurrently |
+
+**Direct one-pod sequential (p50 / p99 ms):** state spot 0.60–0.76 / 1.12–10.90, state perp
+0.61–0.62 / 1.86–2.02, state delivery 1.35 / 4.04, state options 0.64 / 3.06, book 0.80–1.04 /
+1.58–5.08, events spot 0.70–0.99 / 3.93–6.00, events perp 0.82–1.30 / 2.13–3.73, assets
+0.68–1.27 / 0.94–3.74, backends 0.97–0.99 / 5.35–6.40, demo state option 0.84–0.95 / 2.38–2.60,
+options chain 1.24–1.29 / 1.66–1.95, options overview 1.46–1.54 / 2.38–4.03, options orders
+1.44–2.56 / 2.27–12.95, mark 0.65–1.16 / 2.29–4.56. Most core reads meet p50 ≤1 ms (state,
+book, events, assets, backends, demo state) or are just above it (options overview/orders/chain
+are bounded by the per-request ledger `stats` sequence probe; p99 outliers are host stalls).
+Raw `http.client` 16-worker direct pod: state spot 2.26 / 3.77 p50/p90 (p99 5.61), state perp
+2.15 / 3.55, events spot 2.89 / 5.37 (p99 7.04), events perp 2.85 / 4.60 — against a `health`
+floor of 2.43 / 5.38 p50/p90 under the same host load.
+
+**Canonical ingress + Python httpx 16-worker run (same deployment, p50 / p90 ms):** state spot
+7.44 / 43.15, state perp 8.55 / 61.56, events spot 28.47 / 94.70, events perp 26.55 / 81.93;
+ingress sequential p50 state 1.90 ms, events 1.05 ms, backends 4.90 ms. These runs did not meet
+the concurrent state p50 ≤2 / p90 ≤5 ms or events p50 ≤5 / p90 ≤20 ms targets: the measured
+`health` endpoint over the same ingress/httpx path was already ~2.3 ms p50 / ~5.5 ms p90 and
+tens-of-ms at p99, the ingress opens an upstream connection per request without keepalive across
+three BFF replicas (diluting per-process 5–10 ms caches), and the shared host was loaded. On the
+direct raw-client path events meet the target and state is at the health floor; the ingress /
+client-pool and sequence-probe tail work remains open.
+
+### 2026-12-27 #67i write-tail profiling, BFF transport runtime and weighted admission (partial)
+
+Measured on the reference host while the OrbStack VM was under heavy shared load (load average
+8–44), so absolute tails are inflated relative to the earlier clean-host #67a tables; compare
+within-run/paired numbers and treat the unchanged target as open. Work completed:
+
+- **BFF outbound gRPC transport runtime (`order_system/src/grpc_runtime.rs`):** Actix gives each
+  worker its own single-thread Tokio runtime. Tonic's lazy `Channel::new` spawns its HTTP/2 buffer
+  driver on the runtime current at construction, which pinned every channel created by one worker
+  to that worker's runtime and bounced traffic across Actix-worker runtimes. Engine and ledger
+  channels now build inside a process-wide multi-thread `order-grpc` runtime
+  (`ORDER_SYSTEM_GRPC_WORKERS`, default `2..=4`), the client cache is a short non-async mutex, and
+  the first write attempt moves its postcard payload into the RPC instead of cloning it.
+- **BFF write-side cache invalidation:** local engine writes clear only the affected target's
+  serialized full-state entries and leave unrelated targets/ledger-read caches alone (backend
+  JSON/state caches are already invalidated by the backend write path). Transient state/event
+  serialized-body maps now clear at bounded entry counts so moving cursors or many users cannot
+  grow them without bound.
+- **Engine weighted write admission:** added `--max-inflight-write-orders` (env
+  `MATCHENGINE_MAX_INFLIGHT_WRITE_ORDERS`, default **8,192**, `0` disables) alongside the
+  existing request limit. Single requests cost one request slot and one order unit; a batch
+  costs one request slot and its request count in order units. `GET /admission/status` adds
+  `order_limit`, `in_flight_orders` and `peak_orders`; `--max-inflight-writes 0` still disables
+  both bounds. This caps a 1,024-request storm of 128-order batches at 8,192 queued orders
+  instead of 131,072 while admitting the measured 100×32 batch shape and preconnected single
+  write sweeps unchanged. HTTP `/write` (including a `Batch` envelope), `/write_batch` and gRPC
+  `Write` charge the same weight.
+
+**5,000 offered writes/s, single-node no-fsync HTTP e2e** (current source, 8 s, 64 clients,
+200-request burst at +4 s, market data enabled; host-loaded): service p50 1.20 ms / p90 2.73 ms /
+p99 8.47 ms / p99.9 35.63 ms; `raft_client_write` p50 720.9 µs / p99 7.34 ms, `http_edge` p50
+0.64 µs, `http_egress` p50 2.56 µs, `wal_append` p50 65.5 µs / p99 1.18 ms, `sm_apply` p50 0.64 µs,
+market-data hops sub-µs at p50. The edge, JSON response and state-machine apply are not the
+bottleneck; OpenRaft proposal/replication/commit wait and host scheduling dominate. Microburst
+service p50 5.73 ms / p99 6.97 ms.
+
+**BFF inline spot path, old vs new runtime A/B** (4 alternating 5 s runs each, 64 clients,
+5,000 requested/s, 200 microburst, separate engine/BFF processes, `trade_sim` paused):
+
+| Metric (median of 4 runs) | Old runtime | New transport runtime |
+|---|---:|---:|
+| BFF client service p50 / p90 / p99 | 2.46 / 4.73 / 15.98 ms | 2.41 / 4.08 / 8.16 ms |
+| `bff_total` p50 / p90 | 2.10 / 4.19 ms | 2.16 / 3.54 ms |
+| `bff_engine_write` p50 / p90 | 1.64 / 3.41 ms | 1.77 / 2.88 ms |
+| engine `grpc_total` (same server code) | 0.72 ms p50 | 0.72 ms p50 |
+| microburst service p50 | 8.68 ms | 9.07 ms |
+
+The BFF outside-engine gap (`bff_total - bff_engine_write` p50) dropped from ~0.46 to ~0.39 ms
+and service p90 improved ~14%, while p99 remains dominated by host stalls (range 6.8–14.9 ms new
+vs 5.7–75.9 ms old). There is no clear p50 regression from the runtime split.
+
+**Admission tests and open gap:** unit tests cover order-unit rejection/release and zero-limit
+disabling; cluster integration verifies a 3-order batch returns `429` under a 2-unit budget, a
+2-order batch and a single write are admitted, and `/admission/status` reports the new fields.
+The 5k/s single-write target (service p99 ≤1 ms), sustained peak-admitted p99 ≤5 ms and the
+host-loaded preconnected sweep remain **unmet**: the engine `raft_client_write` floor is ~0.6–0.7 ms
+p50 and host/scheduler stalls lift p99 to multiple milliseconds; sequential 128-order batches
+remain sub-ms on a clean host (historical `cluster_e2e` p50/p99 563/622 µs). Closing the
+single-write gap needs an engine/OpenRaft tail investigation or a clean separate-host load
+generator, not another BFF hop removal. Rolled out as `matchengine-order-system:0.0.41-67i1`
+and `matchengine-raft:0.0.41-67i1` on all five engine shards through the manager upgrade API
+(same wire v7/snapshot v11; shards report three updated/ready replicas and manager ready clean).
 
 ### Reproduce
 
@@ -307,7 +665,7 @@ bounds (conservative; at 1 ms the bucket width is about 6%). Recorded hops:
 | `bff_total` | Order BFF `DemoApp::place`/`place_batch` through backend submission | Excludes HTTP extractor/serialization |
 | `bff_engine_write` | BFF client-side gRPC `Write` attempt | Includes BFF gRPC channel/tonic overhead plus engine `grpc_total`; absent in ledger-only mode (the dispatcher writes) |
 | `bff_ledger` | BFF spot-ledger submit RPC (`Submit`/`SubmitBatch`: reserve, bind, amend, cancel, reject) | One observation per ledger command RPC; a ledger placement records reserve and bind separately |
-| `bff_outbox_wait` | BFF ledger-only wait for the dispatcher/outbox to resolve a mutation | Includes adaptive ledger polls (250 µs→1 ms through the bind window, then 2/5/10 ms) and dispatcher wake-ups; independent of the former fixed 10 ms/20 ms wait cadence |
+| `bff_outbox_wait` | BFF ledger-only wait for the dispatcher/outbox to resolve a mutation | Includes the ledger `WaitOrders`/applied-sequence wait (formerly adaptive ledger polling 250 µs→1 ms then 2/5/10 ms) and the dispatcher claim/engine-write/bind path; measured on the initial #67a cadence, then re-measured after #67f |
 
 Engine `GET /metrics` adds a `latency` object with per-hop count, sum, mean, max and
 P50/P90/P99/P99.9 (bucket upper bounds). Engine `GET /latency/status` returns cumulative bucket
@@ -555,7 +913,7 @@ engine in ledger-only mode; the engine hops appear from the dispatcher's writes.
 historical fixture the outbox wait was dominated by the then 25 ms dispatcher poll cadence and
 batch processing, not engine apply or WAL append. The current path uses `AwaitPending`
 dispatcher wake-ups and adaptive BFF `GetOrder` polling; see the live order-API results at the
-top of this document (`bff_outbox_wait` p50 6.8 ms). One-second buckets: second 0 (480 accepted) P50/P99/P99.9/max 15.94/39.79/40.45/
+canonical 2026-12-27 tables (`bff_outbox_wait` p50 4.72 ms). One-second buckets: second 0 (480 accepted) P50/P99/P99.9/max 15.94/39.79/40.45/
 40.45 ms; seconds 1–3 ~15.8–15.9 ms P50, P99 27.9–39.6 ms; burst second 4 (530 accepted) P50/P99/
 P99.9/max 15.88/39.51/39.72/39.74 ms; through second 7 P50 15.7–15.9 ms, P99 ~28–29 ms. Worst
 second by P99 was second 0 (P99 39.79 ms).
@@ -965,11 +1323,11 @@ The manual Linux benchmark workflow (`.github/workflows/bench-linux.yml`) runs t
 sustained e2e passes and then the occupancy matrix, so a pinned-host envelope is captured without a
 separate command. The regular `--check` mode still runs only the five case-level gates above.
 
-### Book-only re-pin (2026-11-10 snapshot; not current HEAD)
+### Historical book-only re-pin (2026-11-10 snapshot `ee07ba0`)
 
-This historical pin used production code `ee07ba0` (2026-11-10). Later engine commits added
-indexed stop/peg paths and split the engine modules (for example `1c27487`, `3c9ca90`), so this
-is **not current HEAD**; re-pin before using it as a regression baseline (#67j). Three clean
+This superseded pin used production code `ee07ba0` (2026-11-10); the current-HEAD re-pin is in
+the canonical section above. Later engine commits added indexed stop/peg paths and split the
+engine modules, so do not use these rows as the current baseline. Three clean
 `book_replay --matrix` runs with no other local nodes running gave:
 
 | Scenario | Median | M ops/s (median) | Range M ops/s | CV |
@@ -979,9 +1337,9 @@ is **not current HEAD**; re-pin before using it as a regression baseline (#67j).
 | `wide-swing` | 8.10 ms | 6.18 | 6.14-6.28 | 0.7-0.9% |
 | `flash-crash` | 7.38 ms | 6.78 | 6.77-6.85 | 0.8-2.6% |
 
-The worst-case `static` shape is **3.62-4.23 M ops/s** across runs (median 3.68), which is the
-current-HEAD local re-pin. The earlier 4.66-5.00 M ops/s run above remains historical; the spread
-is host/run variance, not a code change. The scope is a local 50k-operation occupancy envelope,
+The worst-case `static` shape was **3.62-4.23 M ops/s** across runs (median 3.68) on that
+historical snapshot. The earlier 4.66-5.00 M ops/s run above remains historical; the spread is
+host/run variance, not a code change. The scope is a local 50k-operation occupancy envelope,
 not the external 2M-message flow. The FlashOne survey still pins this repository at `5597532` and
 reports 7.20 M ops/s; that number is not comparable to this matrix (different hardware, workload
 and operation mix).

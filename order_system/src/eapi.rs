@@ -1967,6 +1967,7 @@ pub async fn place_order(
         .get("maxInitialMargin")
         .and_then(|value| value.parse::<Fixed>().ok())
         .unwrap_or(Fixed::ZERO);
+    app.invalidate_read_caches();
     let intent = match options
         .place_intent(
             auth.user,
@@ -1987,6 +1988,7 @@ pub async fn place_order(
         Ok(intent) => intent,
         Err(error) => return eapi_error(EapiError::from_api(error), used),
     };
+    app.invalidate_read_caches();
     let explicit_response_type = params.contains_key("newOrderRespType");
     let response_type = params
         .get("newOrderRespType")
@@ -2128,9 +2130,11 @@ pub async fn cancel_order(
         Err(error) => return eapi_error(error, used),
     };
     let order_id = view.order.id;
+    app.invalidate_read_caches();
     if let Err(error) = options.cancel_intent(order_id).await {
         return eapi_error(EapiError::from_api(error), used);
     }
+    app.invalidate_read_caches();
     let wait = params
         .get("waitMs")
         .or_else(|| params.get("wait_ms"))
@@ -2736,7 +2740,9 @@ pub async fn batch_orders(
     // One ledger Raft entry reserves every valid intent on a ledger, even
     // when the batch crosses several option contracts. Per-item build errors
     // already have their response row; valid items share this SubmitBatch.
+    app.invalidate_read_caches();
     let outcomes = crate::options_flow::submit_place_batch(commands).await;
+    app.invalidate_read_caches();
     for (item, outcome) in pending.into_iter().zip(outcomes) {
         let row = match outcome {
             Ok(intent) => match item.backend.options_required() {
@@ -2922,6 +2928,7 @@ async fn eapi_cancel_report(
             .map_err(EapiError::from_api)?;
         report.merge(part);
     }
+    app.invalidate_read_caches();
     Ok(cancel_report_json(&report))
 }
 

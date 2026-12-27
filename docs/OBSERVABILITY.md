@@ -203,7 +203,8 @@ The `PerpLedgerService` renderer adds the same scrape annotations to every perp 
 labelled `app.kubernetes.io/name=match-perp-ledger` and scrapes the read-only status listener.
 Metrics include `perp_raft_has_leader`, `perp_raft_last_applied`, `perp_state_seq`,
 `perp_positions`, `perp_pending_outbox`, `perp_outbox_leases`, `perp_liquidations`,
-`perp_bridge_pending`, `perp_submit_*` and `perp_await_pending_*`. Per-cell read budgets export
+`perp_bridge_pending`, `perp_submit_*`, `perp_await_pending_*` and `perp_wait_orders_*`
+(`waits`/`ready`/`timeouts`/`wakeups`). Per-cell read budgets export
 `perp_read_budget_requests_limit`, `perp_read_budget_units_limit`,
 `perp_read_budget_units_per_sec`, `perp_read_budget_inflight_reads`, `perp_read_budget_peak_reads`,
 `perp_read_budget_inflight_units`, `perp_read_budget_peak_units`,
@@ -221,8 +222,8 @@ the read-only status listener. Metrics include `options_raft_has_leader`,
 `options_raft_last_applied`, `options_state_seq`, `options_contracts`,
 `options_positions` (open positions only), `options_pending_outbox`, `options_outbox_leases`, `options_bridge_pending`,
 `options_liquidations`, `options_contracts_trading`, `options_contracts_close_only`,
-`options_contracts_expired`, `options_contracts_settled`, `options_submit_*` and
-`options_await_pending_*`. `/ready` is 503 without a known leader or an applied state machine, and
+`options_contracts_expired`, `options_contracts_settled`, `options_submit_*`,
+`options_await_pending_*` and `options_wait_orders_*`. `/ready` is 503 without a known leader or an applied state machine, and
 every options binary drains on SIGTERM.
 
 ### Order BFF probes and shedding

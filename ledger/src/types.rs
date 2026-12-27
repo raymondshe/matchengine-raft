@@ -275,6 +275,16 @@ pub struct OrderView {
     pub client_order_id: Option<String>,
 }
 
+/// One order predicate watched by the additive `WaitOrders` RPC. `kind`
+/// selects the completion predicate: Submit waits for the intake/outbox
+/// outcome, Cancel for a settled cancel and Amend for a settled amend.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WaitOrder {
+    pub order_id: OrderId,
+    pub kind: OutboxKind,
+    pub wait_ms: u64,
+}
+
 /// Which side of the pair a fee is charged in.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 pub enum FeeLeg {

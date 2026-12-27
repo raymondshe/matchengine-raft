@@ -3017,6 +3017,166 @@ async fn idle_dispatcher_awaits_without_replicating_claims() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn wait_orders_wakes_on_options_bind_and_cancel() {
+    use matchengine_options_ledger::types::OrderState;
+    use matchengine_options_ledger::types::OutboxKind;
+    use matchengine_options_ledger::types::WaitOrder;
+
+    let harness = open().await;
+    let mut client = LedgerApiClient::connect(format!("http://{}", harness.api.addr))
+        .await
+        .unwrap();
+    assert!(
+        submit(
+            &mut client,
+            OptionCommand::ConfigureContract { spec: spec() }
+        )
+        .await
+        .is_ok()
+    );
+    assert!(
+        submit(
+            &mut client,
+            OptionCommand::SetRiskPolicy { policy: policy() }
+        )
+        .await
+        .is_ok()
+    );
+    assert!(
+        submit(
+            &mut client,
+            OptionCommand::SetRiskCheckpoint {
+                checkpoint: checkpoint()
+            }
+        )
+        .await
+        .is_ok()
+    );
+    assert!(
+        submit(
+            &mut client,
+            OptionCommand::CreditCollateral {
+                transfer_id: 1,
+                user: 7,
+                asset: asset_id("USD"),
+                amount: Fixed::from_units(100_000),
+            },
+        )
+        .await
+        .is_ok()
+    );
+    let ledger =
+        OptionLedgerClient::connect_lazy_uri(&format!("http://{}", harness.api.addr)).unwrap();
+    for order_id in [100u128, 101] {
+        assert!(matches!(
+            submit(
+                &mut client,
+                place(order_id, 7, OrderSide::Buy, order_id + 10, 100, 1)
+            )
+            .await
+            .outcome,
+            OptionOutcome::Intent { .. }
+        ));
+    }
+
+    let waiting = {
+        let ledger = ledger.clone();
+        tokio::spawn(async move {
+            ledger
+                .wait_orders(&[WaitOrder {
+                    order_id: 100,
+                    kind: OutboxKind::Submit,
+                    wait_ms: 5_000,
+                }])
+                .await
+        })
+    };
+    tokio::time::sleep(Duration::from_millis(30)).await;
+    assert!(!waiting.is_finished(), "pending submit returned early");
+    assert!(
+        submit(
+            &mut client,
+            OptionCommand::BindOptionOrder {
+                order_id: 100,
+                engine_id: 1,
+                engine_sequence: 1,
+            },
+        )
+        .await
+        .is_ok()
+    );
+    let views = waiting.await.unwrap().unwrap();
+    let view = views[0].as_ref().expect("bound options view");
+    assert_eq!(view.order.engine_sequence, Some(1));
+
+    let began = std::time::Instant::now();
+    let views = ledger
+        .wait_orders(&[WaitOrder {
+            order_id: 101,
+            kind: OutboxKind::Submit,
+            wait_ms: 60,
+        }])
+        .await
+        .unwrap();
+    assert!(began.elapsed() >= Duration::from_millis(50));
+    assert_eq!(
+        views[0].as_ref().expect("pending view").order.state,
+        OrderState::PendingSubmit
+    );
+
+    assert!(
+        submit(
+            &mut client,
+            OptionCommand::BindOptionOrder {
+                order_id: 101,
+                engine_id: 1,
+                engine_sequence: 2,
+            },
+        )
+        .await
+        .is_ok()
+    );
+    assert!(
+        submit(
+            &mut client,
+            OptionCommand::CancelOptionIntent { order_id: 101 }
+        )
+        .await
+        .is_ok()
+    );
+    let waiting = {
+        let ledger = ledger.clone();
+        tokio::spawn(async move {
+            ledger
+                .wait_orders(&[WaitOrder {
+                    order_id: 101,
+                    kind: OutboxKind::Cancel,
+                    wait_ms: 5_000,
+                }])
+                .await
+        })
+    };
+    tokio::time::sleep(Duration::from_millis(20)).await;
+    assert!(!waiting.is_finished(), "pending cancel returned early");
+    assert!(
+        submit(
+            &mut client,
+            OptionCommand::CancelOptionOrder { order_id: 101 }
+        )
+        .await
+        .is_ok()
+    );
+    let views = waiting.await.unwrap().unwrap();
+    assert_eq!(
+        views[0].as_ref().expect("cancelled view").order.state,
+        OrderState::Cancelled
+    );
+
+    harness.api.shutdown().await;
+    harness.raft.shutdown().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn backup_and_restore_preserve_the_options_state_digest() {
     let harness = open().await;
     let mut client = LedgerApiClient::connect(format!("http://{}", harness.api.addr))

@@ -605,7 +605,9 @@ See [`docs/perp/PERPETUAL_MVP.md`](../docs/perp/PERPETUAL_MVP.md).
 The API is the gRPC `LedgerApi` (protobuf envelope, postcard payloads).
 `GetUserState` returns one coherent per-user postcard view (account, positions,
 conditionals, bridge transfers, mark and risk) for the BFF's 1 Hz poll; it holds
-the state lock once and replaces five serial RPCs. `GetOrders` batches up to
+the state lock once and replaces five serial RPCs. `WaitOrders` blocks on the applied-sequence watch for per-order submit/cancel/amend predicates
+(with an optional `min_seq` barrier and per-item wait capped at 5 s) and returns a coherent view
+page. `GetOrders` batches up to
 4096 order ids under one state lock for the dispatcher and BFF batch waits
 (additive RPC over existing postcard view types; wire v8/snapshot v9 unchanged,
 with bounded-concurrency single-read fallback on older voters). The optional

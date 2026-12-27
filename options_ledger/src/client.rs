@@ -40,6 +40,7 @@ use crate::api::pb::TransferLeaderRequest;
 use crate::api::pb::UserEventBatch;
 use crate::api::pb::UserOverviewRequest;
 use crate::api::pb::UserStateRequest;
+use crate::api::pb::WaitOrdersRequest;
 use crate::api::pb::ledger_api_client::LedgerApiClient;
 use crate::network::grpc::MAX_MESSAGE_SIZE;
 use crate::types::AccountView;
@@ -888,6 +889,40 @@ impl OptionLedgerClient {
             .into_inner();
         self.note_seq(response.seq);
         decode_value(&response.payload).map_err(ClientError::Wire)
+    }
+
+    /// Waits up to each item's `wait_ms` for its completion predicate on the
+    /// applied-sequence watch, then returns one view per item in request
+    /// order. Additive: callers fall back to polling on `Unimplemented`.
+    pub async fn wait_orders(
+        &self,
+        waits: &[crate::types::WaitOrder],
+    ) -> Result<Vec<Option<OrderView>>, ClientError> {
+        if waits.is_empty() {
+            return Ok(Vec::new());
+        }
+        let payload = encode_value_pooled(&waits, &self.buffers)?;
+        let response = self
+            .with_leader(|mut client| {
+                let request = WaitOrdersRequest {
+                    payload: payload.clone(),
+                    min_seq: self.last_seq(),
+                };
+                async move { client.wait_orders(request).await }
+            })
+            .await?
+            .into_inner();
+        self.note_seq(response.seq);
+        let views: Vec<Option<OrderView>> =
+            decode_value(&response.payload).map_err(ClientError::Wire)?;
+        if views.len() != waits.len() {
+            return Err(ClientError::Decode(format!(
+                "WaitOrders returned {} views for {} waits",
+                views.len(),
+                waits.len()
+            )));
+        }
+        Ok(views)
     }
 
     pub async fn cursor(

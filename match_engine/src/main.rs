@@ -8,6 +8,7 @@ use matchengine_raft::StorageConfig;
 use matchengine_raft::build_match_engine_node;
 use matchengine_raft::market_data::MarketDataConfig;
 use matchengine_raft::network::admission::DEFAULT_MAX_INFLIGHT_EVENT_WAITS;
+use matchengine_raft::network::admission::DEFAULT_MAX_INFLIGHT_WRITE_ORDERS;
 use matchengine_raft::network::admission::DEFAULT_MAX_INFLIGHT_WRITES;
 use matchengine_raft::network::read_policy::ReadPolicyMode;
 use matchengine_raft::store::state_machine::DEFAULT_MAX_EVENTS;
@@ -62,6 +63,16 @@ pub struct Opt {
         default_value_t = DEFAULT_MAX_INFLIGHT_WRITES
     )]
     pub max_inflight_writes: usize,
+
+    /// Maximum in-flight order units across concurrent write requests on one
+    /// node. A single request costs one unit and a batch costs its order count;
+    /// `0` disables the order bound. A zero request limit disables both bounds.
+    #[clap(
+        long,
+        env = "MATCHENGINE_MAX_INFLIGHT_WRITE_ORDERS",
+        default_value_t = DEFAULT_MAX_INFLIGHT_WRITE_ORDERS
+    )]
+    pub max_inflight_write_orders: usize,
 
     /// Maximum concurrent `/events` long-poll requests on one node. `0`
     /// disables rejection; normal non-waiting pages are never gated.
@@ -213,6 +224,7 @@ async fn main() -> std::io::Result<()> {
     } else {
         tracing::info!(
             limit = options.max_inflight_writes,
+            order_limit = options.max_inflight_write_orders,
             "write admission limit enabled"
         );
     }
@@ -242,6 +254,7 @@ async fn main() -> std::io::Result<()> {
         .with_min_voters(min_voters)
         .with_read_policy(options.read_policy)
         .with_max_inflight_writes(options.max_inflight_writes)
+        .with_max_inflight_write_orders(options.max_inflight_write_orders)
         .with_max_inflight_event_waits(options.max_inflight_event_waits)
         .with_async_wal(options.async_wal);
     if let Some(path) = options.match_event_log {

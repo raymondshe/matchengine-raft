@@ -865,7 +865,10 @@ pub async fn build_match_engine_node_with_sink(
     // Create the shared application state before both servers so the gRPC
     // application API and the HTTP API read the same admission, read policy and
     // console state.
-    let admission = AdmissionControl::new(storage.max_inflight_writes);
+    let admission = AdmissionControl::new_with_order_limit(
+        storage.max_inflight_writes,
+        storage.max_inflight_write_orders,
+    );
     let event_wait_admission = AdmissionControl::new(storage.max_inflight_event_waits);
     let app_data = Data::new(MatchEngineApp {
         id: node_id,

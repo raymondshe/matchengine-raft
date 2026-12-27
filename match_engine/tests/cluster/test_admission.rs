@@ -185,6 +185,99 @@ fn admission_limit_rejects_excess_writes_and_reports_counters() {
     });
 }
 
+#[test]
+fn order_budget_rejects_oversized_batches_and_reports_units() {
+    const ORDER_ADDR: TestAddr = TestAddr::new(21983);
+    C::run(async {
+        let temp = TempDir::new("admission-orders");
+        let storage = StorageConfig::new(temp.path())
+            .with_instance_prefix("admission-orders")
+            .with_max_inflight_writes(64)
+            .with_max_inflight_write_orders(2);
+        let node =
+            build_match_engine_node(1, ORDER_ADDR.to_string(), default_raft_config(), storage)
+                .await
+                .unwrap();
+        let client = MatchEngineClient::<C>::new(1, ORDER_ADDR.to_string());
+        client.init().await.unwrap().unwrap();
+        wait_for_leader(&client).await;
+
+        let http = reqwest::Client::builder()
+            .no_proxy()
+            .pool_max_idle_per_host(0)
+            .build()
+            .unwrap();
+        let status_url = format!("http://{ORDER_ADDR}/admission/status");
+        let status: AdmissionStatus = http
+            .get(&status_url)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(64, status.limit);
+        assert_eq!(2, status.order_limit);
+        assert_eq!(0, status.in_flight_orders);
+
+        let order = || MatchEngineRequest::place(Order::new(OrderSide::Buy, 100.0, 1.0, 0));
+        let send_batch = |count: usize| {
+            let http = http.clone();
+            let url = format!("http://{ORDER_ADDR}/write_batch");
+            async move {
+                let body =
+                    serde_json::to_vec(&(0..count).map(|_| order()).collect::<Vec<_>>()).unwrap();
+                http.post(url)
+                    .header(reqwest::header::CONTENT_TYPE, "application/json")
+                    .body(body)
+                    .send()
+                    .await
+                    .unwrap()
+                    .status()
+                    .as_u16()
+            }
+        };
+        assert_eq!(
+            429,
+            send_batch(3).await,
+            "three orders exceed the two-unit budget"
+        );
+        assert_eq!(200, send_batch(2).await, "a two-order batch fits exactly");
+        // The budget is released after the response, so one single fits again.
+        let single = serde_json::to_vec(&order()).unwrap();
+        let response = http
+            .post(format!("http://{ORDER_ADDR}/write"))
+            .header(reqwest::header::CONTENT_TYPE, "application/json")
+            .body(single)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(200, response.status().as_u16());
+
+        let status: AdmissionStatus = http
+            .get(&status_url)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(0, status.in_flight);
+        assert_eq!(0, status.in_flight_orders);
+        assert_eq!(2, status.admitted);
+        assert_eq!(1, status.rejected);
+        assert_eq!(2, status.peak_orders);
+        assert_eq!(
+            "3",
+            client
+                .read(&"orderbook_sequence".to_string())
+                .await
+                .unwrap()
+        );
+        node.shutdown().await.unwrap();
+    });
+}
+
 async fn wait_for_leader(client: &MatchEngineClient<C>) {
     let deadline = Instant::now() + crate::common::wait_secs(15);
     loop {

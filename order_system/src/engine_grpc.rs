@@ -27,7 +27,6 @@ use matchengine_raft::network::raft_addr_from_http;
 use matchengine_raft::store::MatchEngineRequest;
 use matchengine_service::Hop;
 use matchengine_service::LatencyMetrics;
-use tokio::sync::Mutex as AsyncMutex;
 use tonic::Status;
 use tonic::transport::Channel;
 
@@ -41,7 +40,7 @@ const RPC_TIMEOUT: Duration = Duration::from_secs(5);
 pub struct EngineGrpcClient {
     members: Vec<(u64, String)>,
     current: Mutex<(u64, String)>,
-    clients: AsyncMutex<HashMap<String, Client>>,
+    clients: Mutex<HashMap<String, Client>>,
     latency: Option<std::sync::Arc<LatencyMetrics>>,
 }
 
@@ -54,7 +53,7 @@ impl EngineGrpcClient {
         Self {
             members,
             current: Mutex::new((leader_id, leader_addr)),
-            clients: AsyncMutex::new(HashMap::new()),
+            clients: Mutex::new(HashMap::new()),
             latency: None,
         }
     }
@@ -101,8 +100,15 @@ impl EngineGrpcClient {
         self.read_candidate()
     }
 
-    async fn client(&self, addr: &str) -> Result<Client, ApiError> {
-        let mut clients = self.clients.lock().await;
+    /// Looks up or lazily builds one leader/member channel. The short std
+    /// mutex is never held across an await; channel construction enters the
+    /// dedicated gRPC runtime so the transport tasks do not pin to one Actix
+    /// worker runtime.
+    fn client(&self, addr: &str) -> Result<Client, ApiError> {
+        let mut clients = self
+            .clients
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         if let Some(client) = clients.get(addr) {
             return Ok(client.clone());
         }
@@ -112,7 +118,7 @@ impl EngineGrpcClient {
             .with_request_timeout(RPC_TIMEOUT)
             .endpoint(&grpc_addr)
             .map_err(ApiError::decode)?;
-        let channel = endpoint.connect_lazy();
+        let channel = crate::grpc_runtime::enter(|| endpoint.connect_lazy());
         let client = MatchEngineApiClient::new(channel)
             .max_decoding_message_size(MAX_MESSAGE_SIZE)
             .max_encoding_message_size(MAX_MESSAGE_SIZE);
@@ -123,22 +129,25 @@ impl EngineGrpcClient {
     /// Drops a cached channel after a transport failure or timeout. The next
     /// request builds a fresh endpoint, forcing a new connection/DNS lookup
     /// instead of reusing a channel that may still be bound to a dead pod.
-    async fn evict_client(&self, addr: &str) {
-        self.clients.lock().await.remove(addr);
+    fn evict_client(&self, addr: &str) {
+        self.clients
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .remove(addr);
     }
 
     async fn status_from(&self, addr: &str) -> Result<NodeStatusReply, ApiError> {
-        let mut client = self.client(addr).await?;
+        let mut client = self.client(addr)?;
         match tokio::time::timeout(RPC_TIMEOUT, client.node_status(Empty {})).await {
             Ok(Ok(response)) => Ok(response.into_inner()),
             Ok(Err(status)) => {
                 if Self::transport(&status) {
-                    self.evict_client(addr).await;
+                    self.evict_client(addr);
                 }
                 Err(grpc_error(status))
             }
             Err(_) => {
-                self.evict_client(addr).await;
+                self.evict_client(addr);
                 Err(ApiError::unavailable("engine status timed out"))
             }
         }
@@ -217,19 +226,21 @@ impl EngineGrpcClient {
     pub async fn write(&self, request: &MatchEngineRequest) -> Result<EngineWriteResult, ApiError> {
         let payload =
             postcard::to_allocvec(request).map_err(|error| ApiError::decode(error.to_string()))?;
+        let mut first_payload = Some(payload);
         let mut last = None;
         let attempts = self.members.len() + 1;
         for attempt in 0..attempts {
             let (_, addr) = self.current();
-            let mut client = self.client(&addr).await?;
+            let mut client = self.client(&addr)?;
+            let bytes = match first_payload.take() {
+                Some(bytes) => bytes,
+                None => postcard::to_allocvec(request)
+                    .map_err(|error| ApiError::decode(error.to_string()))?,
+            };
             let started = self.latency.as_ref().map(|_| Instant::now());
-            let write = tokio::time::timeout(
-                RPC_TIMEOUT,
-                client.write(WriteCommand {
-                    request: payload.clone(),
-                }),
-            )
-            .await;
+            let write =
+                tokio::time::timeout(RPC_TIMEOUT, client.write(WriteCommand { request: bytes }))
+                    .await;
             if let (Some(latency), Some(started)) = (&self.latency, started) {
                 latency.record(Hop::BffEngineWrite, started.elapsed());
             }
@@ -240,7 +251,7 @@ impl EngineGrpcClient {
                 }
                 Ok(Err(status)) => {
                     if Self::transport(&status) {
-                        self.evict_client(&addr).await;
+                        self.evict_client(&addr);
                     }
                     if let Some((leader_id, leader_addr)) = Self::leader_hint(&status) {
                         self.set_current(leader_id, leader_addr);
@@ -253,7 +264,7 @@ impl EngineGrpcClient {
                     last = Some(status);
                 }
                 Err(_) => {
-                    self.evict_client(&addr).await;
+                    self.evict_client(&addr);
                     last = Some(Status::deadline_exceeded("engine write timed out"));
                     let _ = self.discover().await;
                 }
@@ -278,7 +289,7 @@ impl EngineGrpcClient {
             } else {
                 self.current()
             };
-            let mut client = self.client(&addr).await?;
+            let mut client = self.client(&addr)?;
             match tokio::time::timeout(
                 RPC_TIMEOUT,
                 client.read(ReadCommand {
@@ -291,7 +302,7 @@ impl EngineGrpcClient {
                 Ok(Ok(response)) => return Ok(response.into_inner().value),
                 Ok(Err(status)) => {
                     if Self::transport(&status) {
-                        self.evict_client(&addr).await;
+                        self.evict_client(&addr);
                     }
                     if let Some((leader_id, leader_addr)) = Self::leader_hint(&status) {
                         self.set_current(leader_id, leader_addr);
@@ -304,7 +315,7 @@ impl EngineGrpcClient {
                     last = Some(status);
                 }
                 Err(_) => {
-                    self.evict_client(&addr).await;
+                    self.evict_client(&addr);
                     last = Some(Status::deadline_exceeded("engine read timed out"));
                     let _ = self.discover().await;
                 }
@@ -329,7 +340,7 @@ impl EngineGrpcClient {
             } else {
                 self.current()
             };
-            let mut client = self.client(&addr).await?;
+            let mut client = self.client(&addr)?;
             match tokio::time::timeout(
                 RPC_TIMEOUT,
                 client.read_linearizable(ReadCommand {
@@ -342,7 +353,7 @@ impl EngineGrpcClient {
                 Ok(Ok(response)) => return Ok(response.into_inner().value),
                 Ok(Err(status)) => {
                     if Self::transport(&status) {
-                        self.evict_client(&addr).await;
+                        self.evict_client(&addr);
                     }
                     if let Some((leader_id, leader_addr)) = Self::leader_hint(&status) {
                         self.set_current(leader_id, leader_addr);
@@ -355,7 +366,7 @@ impl EngineGrpcClient {
                     last = Some(status);
                 }
                 Err(_) => {
-                    self.evict_client(&addr).await;
+                    self.evict_client(&addr);
                     last = Some(Status::deadline_exceeded(
                         "engine linearizable read timed out",
                     ));
@@ -385,7 +396,7 @@ impl EngineGrpcClient {
         let attempts = self.members.len() + 1;
         for attempt in 0..attempts {
             let (_, addr) = self.current();
-            let mut client = self.client(&addr).await?;
+            let mut client = self.client(&addr)?;
             match tokio::time::timeout(RPC_TIMEOUT, client.events(query)).await {
                 Ok(Ok(response)) => {
                     return decode_event_page(&response.into_inner().payload)
@@ -393,7 +404,7 @@ impl EngineGrpcClient {
                 }
                 Ok(Err(status)) => {
                     if Self::transport(&status) {
-                        self.evict_client(&addr).await;
+                        self.evict_client(&addr);
                     }
                     if let Some((leader_id, leader_addr)) = Self::leader_hint(&status) {
                         self.set_current(leader_id, leader_addr);
@@ -406,7 +417,7 @@ impl EngineGrpcClient {
                     last = Some(status);
                 }
                 Err(_) => {
-                    self.evict_client(&addr).await;
+                    self.evict_client(&addr);
                     last = Some(Status::deadline_exceeded("engine events timed out"));
                     let _ = self.discover().await;
                 }
@@ -422,7 +433,7 @@ impl EngineGrpcClient {
         let attempts = self.members.len() + 1;
         for attempt in 0..attempts {
             let (_, addr) = self.current();
-            let mut client = self.client(&addr).await?;
+            let mut client = self.client(&addr)?;
             match tokio::time::timeout(RPC_TIMEOUT, client.events_status(Empty {})).await {
                 Ok(Ok(response)) => {
                     return postcard::from_bytes(&response.into_inner().payload)
@@ -430,7 +441,7 @@ impl EngineGrpcClient {
                 }
                 Ok(Err(status)) => {
                     if Self::transport(&status) {
-                        self.evict_client(&addr).await;
+                        self.evict_client(&addr);
                     }
                     if let Some((leader_id, leader_addr)) = Self::leader_hint(&status) {
                         self.set_current(leader_id, leader_addr);
@@ -443,7 +454,7 @@ impl EngineGrpcClient {
                     last = Some(status);
                 }
                 Err(_) => {
-                    self.evict_client(&addr).await;
+                    self.evict_client(&addr);
                     last = Some(Status::deadline_exceeded("engine status timed out"));
                     let _ = self.discover().await;
                 }
@@ -554,14 +565,14 @@ mod tests {
 
         let client = EngineGrpcClient::new(1, addr.to_string(), Vec::new());
         assert_eq!(client.node_status().await.unwrap().leader_id, Some(1));
-        assert_eq!(client.clients.lock().await.len(), 1);
+        assert_eq!(client.clients.lock().unwrap().len(), 1);
 
         // Stop the engine: the cached channel is now bound to a dead peer.
         node.shutdown().await.unwrap();
         let error = client.node_status().await.unwrap_err();
         assert_eq!(error.status, StatusCode::SERVICE_UNAVAILABLE);
         assert!(
-            client.clients.lock().await.is_empty(),
+            client.clients.lock().unwrap().is_empty(),
             "a transport failure must evict the cached channel"
         );
 
@@ -592,7 +603,7 @@ mod tests {
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
         assert_eq!(client.node_status().await.unwrap().leader_id, Some(1));
-        assert_eq!(client.clients.lock().await.len(), 1);
+        assert_eq!(client.clients.lock().unwrap().len(), 1);
 
         replacement.shutdown().await.unwrap();
         let _ = std::fs::remove_dir_all(temp);

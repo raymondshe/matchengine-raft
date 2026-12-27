@@ -61,6 +61,16 @@ pub(crate) fn wait_delay(attempt: usize) -> Duration {
     WAIT_DELAYS[attempt.min(WAIT_DELAYS.len() - 1)]
 }
 
+/// Rounds a remaining wait up to whole milliseconds for the ledger
+/// `WaitOrders` per-item `wait_ms` field. Zero stays zero (an immediate probe).
+pub(crate) fn wait_millis(duration: Duration) -> u64 {
+    let nanos = duration.as_nanos();
+    if nanos == 0 {
+        return 0;
+    }
+    nanos.div_ceil(1_000_000).min(u128::from(u64::MAX)) as u64
+}
+
 static NEXT_USER_STATE_FLIGHT: AtomicU64 = AtomicU64::new(1);
 
 /// One in-flight authoritative user-state read shared by concurrent pollers.
@@ -264,6 +274,16 @@ async fn wait_single_flight<T: Clone>(
 mod tests {
     use super::*;
     use tokio::sync::Notify;
+
+    #[test]
+    fn wait_millis_rounds_up_and_preserves_zero() {
+        assert_eq!(wait_millis(Duration::ZERO), 0);
+        assert_eq!(wait_millis(Duration::from_nanos(1)), 1);
+        assert_eq!(wait_millis(Duration::from_micros(250)), 1);
+        assert_eq!(wait_millis(Duration::from_millis(1)), 1);
+        assert_eq!(wait_millis(Duration::from_micros(1_001)), 2);
+        assert_eq!(wait_millis(Duration::from_millis(2_000)), 2_000);
+    }
 
     #[test]
     fn retry_delay_starts_sub_millisecond_and_caps_at_ten_ms() {

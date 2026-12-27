@@ -11,6 +11,7 @@
 //! cannot stall another target. The event page is retried while a just-placed
 //! sequence is unbound, then the page advances only after the ledger accepts it.
 
+use std::collections::HashMap;
 use std::fmt;
 use std::sync::Arc;
 use std::sync::Mutex;
@@ -633,6 +634,80 @@ async fn run_slot_loop<T, F>(
             _ = work(item) => {}
         }
         drop(permit);
+    }
+}
+
+/// Independently running per-target ingestor tasks. Unlike [`OptionIngestorSet::tick_all`],
+/// each target has its own long-poll loop, so one target's idle wait cannot
+/// delay another target's event wakeup; a loader can stop one target (or all)
+/// while retaining its cursor and stats.
+pub struct OptionIngestorTasks {
+    permits: Arc<tokio::sync::Semaphore>,
+    tasks: HashMap<
+        TargetId,
+        (
+            tokio::sync::watch::Sender<bool>,
+            tokio::task::JoinHandle<OptionIngestor>,
+        ),
+    >,
+}
+
+impl OptionIngestorTasks {
+    pub fn new(max_inflight: usize) -> Self {
+        let max_inflight = max_inflight.clamp(1, 4096);
+        Self {
+            permits: Arc::new(tokio::sync::Semaphore::new(max_inflight)),
+            tasks: HashMap::new(),
+        }
+    }
+
+    pub fn len(&self) -> usize {
+        self.tasks.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.tasks.is_empty()
+    }
+
+    pub fn targets(&self) -> Vec<TargetId> {
+        self.tasks.keys().copied().collect()
+    }
+
+    pub fn insert(&mut self, mut ingestor: OptionIngestor) {
+        let target = ingestor.target();
+        if self.tasks.contains_key(&target) {
+            return;
+        }
+        let (stop_tx, stop_rx) = tokio::sync::watch::channel(false);
+        let permits = Arc::clone(&self.permits);
+        let handle = tokio::spawn(async move {
+            run_slot_loop(&mut ingestor, permits, stop_rx, |ingestor| {
+                Box::pin(ingestor.tick())
+            })
+            .await;
+            ingestor
+        });
+        self.tasks.insert(target, (stop_tx, handle));
+    }
+
+    /// Signals one target to stop at the next await point and returns its
+    /// ingestor (with cursor and stats intact) after the task exits.
+    pub async fn stop_target(&mut self, target: TargetId) -> Option<OptionIngestor> {
+        let (stop, handle) = self.tasks.remove(&target)?;
+        let _ = stop.send(true);
+        handle.await.ok()
+    }
+
+    pub async fn stop_all(&mut self) -> Vec<OptionIngestor> {
+        let tasks: Vec<_> = self.tasks.drain().collect();
+        let mut stopped = Vec::with_capacity(tasks.len());
+        for (_, (stop, handle)) in tasks {
+            let _ = stop.send(true);
+            if let Ok(ingestor) = handle.await {
+                stopped.push(ingestor);
+            }
+        }
+        stopped
     }
 }
 

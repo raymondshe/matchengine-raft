@@ -66,7 +66,7 @@ once settled, and the idle cadence (1 s by default) is a local timer check rathe
 |---|---|---|
 | **`options-ledger`** | Raft state machine: contracts, USD collateral/holds, positions, risk checkpoints, intents/outbox, expiry settlement, bridge transfers | this README |
 | **`options-dispatcher`** | Sole engine writer. Claims pending submit/cancel/amend records under a replicated lease, reads claimed orders in one `GetOrders` batch, caches immutable contract→target mappings, groups by target and coalesces one engine `Batch` | this README |
-| **`options-ingestor`** | Ordered fill/lifecycle ingestion (`ApplyOptionEvents`); one loop per target in `--ingest` multi-target mode | this README |
+| **`options-ingestor`** | Ordered fill/lifecycle ingestion (`ApplyOptionEvents`); one long-poll loop per target in both `--ingest` and `--targets` supervisor modes | this README |
 | **`options-bridge`** | Spot escrow ↔ option collateral worker: deposit, withdraw, reconcile, stuck-transfer reporting and the `bridge_not_backed` gate | this README |
 | **`options-cli`** | Contract/account/position/risk/settlement/liquidation admin, `admin-close` contract rotation, `reschedule-contract` session schedule repair, membership, stats, state digest and pending-outbox reads; `cancel-engine-order` cancels one resting engine order over gRPC for `httpWrites: false` recovery | this README |
 | **`options-pricer`** | Off-ledger marks/IV/Greeks, stress checkpoint (`SetRiskCheckpoint`), NATS mark view and HTTP chain/surface read model | this README |
@@ -259,10 +259,14 @@ follower. `ReadRequest.binary` returns a postcard payload for hot internal reads
 remains JSON for operator/UI consumers. The client tries the member set first (follower-preferred)
 and follows a stale follower's leader hint; a mixed-version voter that ignores the binary flag is
 handled by a JSON fallback. `SubmitBatch` accepts 1..=128 non-nested commands as one caller batch.
-`GetOrders` batches up to 4096 order ids in one state lock (the dispatcher reads its claimed page
+`WaitOrders` blocks on the applied-sequence watch for per-order submit/cancel/amend predicates
+(with an optional `min_seq` barrier and per-item wait capped at 5 s) and returns a coherent view
+page. `GetOrders` batches up to 4096 order ids in one state lock (the dispatcher reads its claimed page
 with it and falls back to bounded-concurrency single reads on an older voter). The dispatcher
 caches immutable contract→target mappings after first use, so warm batches issue no per-tick
-contract-spec RPCs. The client's
+contract-spec RPCs. In the target-file supervisor mode, `options-ingestor` runs one independent
+long-poll loop per target so one contract's event wait does not delay another; an older voter
+without `WaitOrders` falls back to BFF polling. The client's
 `user_state_after`/`orders_after` variants carry an explicit `min_seq` barrier; the BFF options
 private stream uses them for per-contract order/fill updates and reserves the ledger-wide
 `user_overview_after` read for a gap/reconnect.

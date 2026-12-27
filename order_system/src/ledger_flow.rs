@@ -33,6 +33,7 @@ use matchengine_ledger::types::OrderView;
 use matchengine_ledger::types::OutboxKind;
 use matchengine_ledger::types::OutboxState;
 use matchengine_ledger::types::TargetStatus;
+use matchengine_ledger::types::WaitOrder;
 use matchengine_ledger::types::asset_id;
 use matchengine_raft::order_book::Fixed;
 use matchengine_raft::order_book::Order;
@@ -94,7 +95,8 @@ pub struct LedgerEnforcement {
     latency: Option<Arc<LatencyMetrics>>,
 }
 
-type SpotSubmitWaitGroups = BTreeMap<usize, Vec<(usize, u128, Instant, Option<OrderView>)>>;
+type SpotSubmitWaitItem = (usize, u128, Instant, Option<OrderView>);
+type SpotSubmitWaitGroups = BTreeMap<usize, Vec<SpotSubmitWaitItem>>;
 
 pub struct LedgerIntent {
     pub order_id: u128,
@@ -119,7 +121,7 @@ impl LedgerEnforcement {
     /// The address is `host:port` (including Kubernetes service DNS) or an
     /// `http://` URI.
     pub fn new(addr: &str, target: u64, engine_id: u64) -> Result<Self, ApiError> {
-        let client = LedgerClient::connect_lazy_uri(addr)
+        let client = crate::grpc_runtime::enter(|| LedgerClient::connect_lazy_uri(addr))
             .map_err(|error| ApiError::decode(format!("ledger client: {error}")))?
             .with_read_mode(LedgerReadMode::PreferFollower);
         Ok(Self::with_clients(
@@ -135,9 +137,11 @@ impl LedgerEnforcement {
         engine_id: u64,
     ) -> Result<Self, ApiError> {
         let clients = RoutedClient::from_endpoints(shards, |addr| {
-            Ok(LedgerClient::connect_lazy_uri(addr)
-                .map_err(|error| ApiError::decode(format!("ledger client: {error}")))?
-                .with_read_mode(LedgerReadMode::PreferFollower))
+            Ok(
+                crate::grpc_runtime::enter(|| LedgerClient::connect_lazy_uri(addr))
+                    .map_err(|error| ApiError::decode(format!("ledger client: {error}")))?
+                    .with_read_mode(LedgerReadMode::PreferFollower),
+            )
         })?;
         Ok(Self::with_clients(clients, target, engine_id))
     }
@@ -186,6 +190,16 @@ impl LedgerEnforcement {
             .copied()
     }
 
+    /// Shard for an event-driven wait. Intents created or resolved on this BFF
+    /// are already cached; only an unknown id pays the locate read. The
+    /// ledger-side wait validates the intent and its predicate.
+    async fn wait_order_shard(&self, order_id: u128) -> Result<usize, ApiError> {
+        if let Some(index) = self.cached_order_shard(order_id) {
+            return Ok(index);
+        }
+        self.order_shard_or_primary(order_id).await
+    }
+
     async fn locate_order(&self, order_id: u128) -> Result<Option<(usize, OrderView)>, ApiError> {
         if let Some(index) = self.cached_order_shard(order_id) {
             let view = self
@@ -218,6 +232,9 @@ impl LedgerEnforcement {
     }
 
     async fn order_shard_or_primary(&self, order_id: u128) -> Result<usize, ApiError> {
+        if let Some(index) = self.cached_order_shard(order_id) {
+            return Ok(index);
+        }
         Ok(self
             .locate_order(order_id)
             .await?
@@ -681,6 +698,28 @@ impl LedgerEnforcement {
         Ok(None)
     }
 
+    /// Resolves an engine sequence on the caller's ledger shard first, then
+    /// falls back to the full route scan (so a cross-user sequence still
+    /// resolves to the not-owner conflict rather than not-found).
+    pub async fn order_by_sequence_for_user(
+        &self,
+        sequence: u64,
+        user: u64,
+    ) -> Result<OrderIntent, ApiError> {
+        if let Ok(index) = self.clients.index_for_user(user)
+            && let Some(view) = self
+                .clients
+                .client_at(index)
+                .order_by_sequence_shared_leader(self.target, sequence)
+                .await
+                .map_err(ledger_client_error)?
+        {
+            self.remember_order(view.order.id, index);
+            return Ok(view.order);
+        }
+        self.order_by_sequence(sequence).await
+    }
+
     /// Non-erroring sequence lookup for the Binance-compatible query.
     pub async fn find_by_sequence(&self, sequence: u64) -> Result<Option<OrderIntent>, ApiError> {
         Ok(self
@@ -734,8 +773,9 @@ impl LedgerEnforcement {
             .await
     }
 
-    /// Bounded wait for several spot submits using one batched `GetOrders`
-    /// read per shard attempt. Returns one result per requested order.
+    /// Bounded wait for several spot submits using one ledger `WaitOrders`
+    /// RPC per shard (falling back to coalesced `GetOrders` polling against an
+    /// older ledger). Returns one result per requested order.
     pub async fn wait_for_submits(
         &self,
         waits: &[(u128, Duration)],
@@ -761,67 +801,56 @@ impl LedgerEnforcement {
                 .push((position, *order_id, started + *timeout, None));
         }
         for (index, mut items) in groups {
-            let mut attempt = 0usize;
-            loop {
-                let ids: Vec<u128> = items.iter().map(|(_, id, _, _)| *id).collect();
-                let views = match self.clients.client_at(index).orders(&ids).await {
-                    Ok(views) if views.len() == ids.len() => views,
-                    Ok(views) => {
-                        let error = ApiError::decode(format!(
-                            "ledger GetOrders returned {} views for {} ids",
-                            views.len(),
-                            ids.len()
-                        ));
-                        for (position, _, _, last) in items.drain(..) {
-                            results[position] = Some(match last {
-                                Some(view) => Ok(view),
-                                None => Err(error.clone()),
-                            });
-                        }
-                        break;
+            let now = Instant::now();
+            let specs: Vec<WaitOrder> = items
+                .iter()
+                .map(|(_, order_id, deadline, _)| WaitOrder {
+                    order_id: *order_id,
+                    kind: OutboxKind::Submit,
+                    wait_ms: crate::poll::wait_millis(deadline.saturating_duration_since(now)),
+                })
+                .collect();
+            match self.clients.client_at(index).wait_orders(&specs).await {
+                Ok(views) if views.len() == items.len() => {
+                    for ((position, order_id, _, _), view) in items.into_iter().zip(views) {
+                        results[position] = Some(match view {
+                            Some(view) => Ok(view),
+                            None => Err(ApiError::new(
+                                StatusCode::NOT_FOUND,
+                                "intent_not_found",
+                                format!("ledger intent {order_id} disappeared"),
+                            )),
+                        });
                     }
-                    Err(error) => {
-                        let error = ledger_client_error(error);
-                        for (position, _, _, last) in items.drain(..) {
-                            results[position] = Some(match last {
-                                Some(view) => Ok(view),
-                                None => Err(error.clone()),
-                            });
-                        }
-                        break;
+                }
+                Ok(views) => {
+                    let error = ApiError::decode(format!(
+                        "ledger WaitOrders returned {} views for {} ids",
+                        views.len(),
+                        items.len()
+                    ));
+                    for (position, _, _, last) in items.drain(..) {
+                        results[position] = Some(match last {
+                            Some(view) => Ok(view),
+                            None => Err(error.clone()),
+                        });
                     }
-                };
-                let now = Instant::now();
-                let mut remaining = Vec::with_capacity(items.len());
-                for ((position, order_id, deadline, mut last), view) in items.into_iter().zip(views)
+                }
+                Err(LedgerClientError::Status(status))
+                    if status.code() == tonic::Code::Unimplemented =>
                 {
-                    if view.is_some() {
-                        last = view;
-                    }
-                    let settled = last
-                        .as_ref()
-                        .is_some_and(|view| !outbox_pending(view, OutboxKind::Submit));
-                    if settled || now >= deadline {
-                        match last {
-                            Some(view) => results[position] = Some(Ok(view)),
-                            None => {
-                                results[position] = Some(Err(ApiError::new(
-                                    StatusCode::NOT_FOUND,
-                                    "intent_not_found",
-                                    format!("ledger intent {order_id} disappeared"),
-                                )));
-                            }
-                        }
-                    } else {
-                        remaining.push((position, order_id, deadline, last));
+                    self.wait_for_submits_polling(index, items, &mut results)
+                        .await;
+                }
+                Err(error) => {
+                    let error = ledger_client_error(error);
+                    for (position, _, _, last) in items.drain(..) {
+                        results[position] = Some(match last {
+                            Some(view) => Ok(view),
+                            None => Err(error.clone()),
+                        });
                     }
                 }
-                if remaining.is_empty() {
-                    break;
-                }
-                items = remaining;
-                tokio::time::sleep(crate::poll::wait_delay(attempt)).await;
-                attempt += 1;
             }
         }
         results
@@ -830,6 +859,75 @@ impl LedgerEnforcement {
                 result.unwrap_or_else(|| Err(ApiError::decode("missing submit wait result")))
             })
             .collect()
+    }
+
+    async fn wait_for_submits_polling(
+        &self,
+        index: usize,
+        mut items: Vec<SpotSubmitWaitItem>,
+        results: &mut [Option<Result<OrderView, ApiError>>],
+    ) {
+        let mut attempt = 0usize;
+        loop {
+            let ids: Vec<u128> = items.iter().map(|(_, id, _, _)| *id).collect();
+            let views = match self.clients.client_at(index).orders(&ids).await {
+                Ok(views) if views.len() == ids.len() => views,
+                Ok(views) => {
+                    let error = ApiError::decode(format!(
+                        "ledger GetOrders returned {} views for {} ids",
+                        views.len(),
+                        ids.len()
+                    ));
+                    for (position, _, _, last) in items.drain(..) {
+                        results[position] = Some(match last {
+                            Some(view) => Ok(view),
+                            None => Err(error.clone()),
+                        });
+                    }
+                    break;
+                }
+                Err(error) => {
+                    let error = ledger_client_error(error);
+                    for (position, _, _, last) in items.drain(..) {
+                        results[position] = Some(match last {
+                            Some(view) => Ok(view),
+                            None => Err(error.clone()),
+                        });
+                    }
+                    break;
+                }
+            };
+            let now = Instant::now();
+            let mut remaining = Vec::with_capacity(items.len());
+            for ((position, order_id, deadline, mut last), view) in items.into_iter().zip(views) {
+                if view.is_some() {
+                    last = view;
+                }
+                let settled = last
+                    .as_ref()
+                    .is_some_and(|view| !outbox_pending(view, OutboxKind::Submit));
+                if settled || now >= deadline {
+                    match last {
+                        Some(view) => results[position] = Some(Ok(view)),
+                        None => {
+                            results[position] = Some(Err(ApiError::new(
+                                StatusCode::NOT_FOUND,
+                                "intent_not_found",
+                                format!("ledger intent {order_id} disappeared"),
+                            )));
+                        }
+                    }
+                } else {
+                    remaining.push((position, order_id, deadline, last));
+                }
+            }
+            if remaining.is_empty() {
+                break;
+            }
+            items = remaining;
+            tokio::time::sleep(crate::poll::wait_delay(attempt)).await;
+            attempt += 1;
+        }
     }
 
     async fn wait_for_outbox(
@@ -847,6 +945,41 @@ impl LedgerEnforcement {
     }
 
     async fn wait_for_outbox_inner(
+        &self,
+        order_id: u128,
+        kind: OutboxKind,
+        timeout: Duration,
+    ) -> Result<OrderView, ApiError> {
+        let index = self.wait_order_shard(order_id).await?;
+        let wait = WaitOrder {
+            order_id,
+            kind,
+            wait_ms: crate::poll::wait_millis(timeout),
+        };
+        match self
+            .clients
+            .client_at(index)
+            .wait_orders(std::slice::from_ref(&wait))
+            .await
+        {
+            Ok(views) => match views.into_iter().next().flatten() {
+                Some(view) => Ok(view),
+                None => Err(ApiError::new(
+                    StatusCode::NOT_FOUND,
+                    "intent_not_found",
+                    format!("ledger intent {order_id} disappeared"),
+                )),
+            },
+            Err(LedgerClientError::Status(status))
+                if status.code() == tonic::Code::Unimplemented =>
+            {
+                self.wait_for_outbox_polling(order_id, kind, timeout).await
+            }
+            Err(error) => Err(ledger_client_error(error)),
+        }
+    }
+
+    async fn wait_for_outbox_polling(
         &self,
         order_id: u128,
         kind: OutboxKind,
@@ -870,20 +1003,6 @@ impl LedgerEnforcement {
             tokio::time::sleep(crate::poll::wait_delay(attempt)).await;
             attempt += 1;
         }
-    }
-
-    /// Re-reads the intent after an accepted amend. The ingestor confirms the
-    /// terms and binds the new engine sequence in one replicated apply, so the
-    /// settled view from [`Self::wait_for_amend`] is already final; this read
-    /// keeps the returned sequence authoritative without a fixed settle sleep.
-    pub async fn settle_amend(&self, order_id: u128) -> Result<OrderView, ApiError> {
-        self.order(order_id).await?.ok_or_else(|| {
-            ApiError::new(
-                StatusCode::NOT_FOUND,
-                "intent_not_found",
-                format!("ledger intent {order_id} disappeared"),
-            )
-        })
     }
 
     pub async fn cancel_intent(&self, order_id: u128) -> Result<(), ApiError> {

@@ -42,6 +42,7 @@ use matchengine_delivery_ledger::types::OrderIntent as DeliveryOrderIntent;
 use matchengine_delivery_ledger::types::OrderSide as DeliveryOrderSide;
 use matchengine_delivery_ledger::types::OrderState as DeliveryOrderState;
 use matchengine_delivery_ledger::types::OrderView as DeliveryOrderView;
+use matchengine_delivery_ledger::types::OutboxKind as DeliveryOutboxKind;
 use matchengine_delivery_ledger::types::OutboxState as DeliveryOutboxState;
 use matchengine_delivery_ledger::types::PendingAmend as DeliveryPendingAmend;
 use matchengine_delivery_ledger::types::Position as DeliveryPosition;
@@ -51,6 +52,7 @@ use matchengine_delivery_ledger::types::PositionView as DeliveryPositionView;
 use matchengine_delivery_ledger::types::TriggerKind as DeliveryTriggerKind;
 use matchengine_delivery_ledger::types::TriggerSource as DeliveryTriggerSource;
 use matchengine_delivery_ledger::types::UserStateView as DeliveryUserStateView;
+use matchengine_delivery_ledger::types::WaitOrder as DeliveryWaitOrder;
 use matchengine_perp_ledger::types as perp_types;
 use matchengine_raft::order_book::Fixed;
 use matchengine_raft::order_book::Order;
@@ -437,8 +439,8 @@ pub struct DeliveryEnforcement {
     last_accepted_mark: std::sync::Mutex<Option<(Fixed, u64)>>,
 }
 
-type DeliverySubmitWaitGroups =
-    std::collections::BTreeMap<usize, Vec<(usize, u128, Instant, Option<perp_types::OrderView>)>>;
+type DeliverySubmitWaitItem = (usize, u128, Instant, Option<perp_types::OrderView>);
+type DeliverySubmitWaitGroups = std::collections::BTreeMap<usize, Vec<DeliverySubmitWaitItem>>;
 
 #[derive(Debug, Clone, Copy)]
 pub struct DeliveryIntent {
@@ -471,7 +473,7 @@ impl DeliveryEnforcement {
         contract: u32,
         engine_id: u64,
     ) -> Result<Self, ApiError> {
-        let client = DeliveryLedgerClient::connect_lazy_uri(addr)
+        let client = crate::grpc_runtime::enter(|| DeliveryLedgerClient::connect_lazy_uri(addr))
             .map_err(|error| ApiError::decode(format!("delivery ledger client: {error}")))?;
         let mark = mark_addr.map(MarkClient::new).transpose()?;
         Ok(Self::with_clients(
@@ -491,7 +493,7 @@ impl DeliveryEnforcement {
         engine_id: u64,
     ) -> Result<Self, ApiError> {
         let clients = RoutedClient::from_endpoints(shards, |addr| {
-            DeliveryLedgerClient::connect_lazy_uri(addr)
+            crate::grpc_runtime::enter(|| DeliveryLedgerClient::connect_lazy_uri(addr))
                 .map_err(|error| ApiError::decode(format!("delivery ledger client: {error}")))
         })?;
         let mark = mark_addr.map(MarkClient::new).transpose()?;
@@ -536,6 +538,19 @@ impl DeliveryEnforcement {
         self.target
     }
 
+    /// Applied delivery-ledger sequence used to validate cached read bodies.
+    pub(crate) async fn ledger_seq(&self) -> Result<u64, ApiError> {
+        let stats = self
+            .clients
+            .primary()
+            .read_json("stats")
+            .await
+            .map_err(delivery_client_error)?;
+        stats.get("seq").and_then(Value::as_u64).ok_or_else(|| {
+            ApiError::decode("delivery ledger stats did not carry an applied sequence")
+        })
+    }
+
     pub fn cached_status(&self) -> Option<DeliveryContractStatus> {
         *self
             .cached_status
@@ -574,6 +589,15 @@ impl DeliveryEnforcement {
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .get(&order_id)
             .copied()
+    }
+
+    /// Shard for an event-driven wait. Intents created or resolved on this BFF
+    /// are already cached; only an unknown id pays the locate read.
+    async fn wait_order_shard(&self, order_id: u128) -> Result<usize, ApiError> {
+        if let Some(index) = self.cached_order_shard(order_id) {
+            return Ok(index);
+        }
+        self.order_shard_or_primary(order_id).await
     }
 
     async fn locate_order_raw(
@@ -617,8 +641,11 @@ impl DeliveryEnforcement {
     }
 
     async fn order_shard_or_primary(&self, order_id: u128) -> Result<usize, ApiError> {
+        if let Some(index) = self.cached_order_shard(order_id) {
+            return Ok(index);
+        }
         Ok(self
-            .locate_order(order_id)
+            .locate_order_raw(order_id)
             .await?
             .map_or(0, |(index, _)| index))
     }
@@ -1311,6 +1338,27 @@ impl DeliveryEnforcement {
         Ok(None)
     }
 
+    /// Resolves an engine sequence on the caller's ledger shard first, then
+    /// falls back to the full route scan.
+    pub async fn order_by_sequence_for_user(
+        &self,
+        sequence: u64,
+        user: u64,
+    ) -> Result<Option<perp_types::OrderView>, ApiError> {
+        if let Ok(index) = self.clients.index_for_user(user)
+            && let Some(view) = self
+                .clients
+                .client_at(index)
+                .order_by_sequence(self.target, sequence)
+                .await
+                .map_err(delivery_client_error)?
+        {
+            self.remember_order(view.order.id, index);
+            return Ok(Some(to_perp_order_view(view)));
+        }
+        self.order_by_sequence(sequence).await
+    }
+
     pub async fn find_by_client_key(
         &self,
         user: u64,
@@ -1327,7 +1375,93 @@ impl DeliveryEnforcement {
             .map(to_perp_order_view))
     }
 
+    pub async fn wait_for_submit(
+        &self,
+        order_id: u128,
+        timeout: Duration,
+    ) -> Result<Option<perp_types::OrderView>, ApiError> {
+        let index = self.wait_order_shard(order_id).await?;
+        let wait = DeliveryWaitOrder {
+            order_id,
+            kind: DeliveryOutboxKind::Submit,
+            wait_ms: crate::poll::wait_millis(timeout),
+        };
+        match self
+            .clients
+            .client_at(index)
+            .wait_orders(std::slice::from_ref(&wait))
+            .await
+        {
+            Ok(views) => Ok(views.into_iter().next().flatten().map(to_perp_order_view)),
+            Err(DeliveryClientError::Status(status))
+                if status.code() == tonic::Code::Unimplemented =>
+            {
+                self.wait_for_submit_polling(order_id, timeout).await
+            }
+            Err(error) => Err(delivery_client_error(error)),
+        }
+    }
+
+    async fn wait_for_submit_polling(
+        &self,
+        order_id: u128,
+        timeout: Duration,
+    ) -> Result<Option<perp_types::OrderView>, ApiError> {
+        let deadline = Instant::now() + timeout;
+        let mut attempt = 0usize;
+        let mut last = None;
+        loop {
+            if let Some(view) = self.order(order_id).await? {
+                let settled =
+                    view.order.state.is_terminal() || view.order.engine_sequence.is_some();
+                last = Some(view);
+                if settled || Instant::now() >= deadline {
+                    return Ok(last);
+                }
+            }
+            if Instant::now() >= deadline {
+                return Ok(last);
+            }
+            tokio::time::sleep(crate::poll::wait_delay(attempt)).await;
+            attempt += 1;
+        }
+    }
+
     pub async fn wait_for_cancel(
+        &self,
+        order_id: u128,
+        timeout: Duration,
+    ) -> Result<perp_types::OrderView, ApiError> {
+        let index = self.wait_order_shard(order_id).await?;
+        let wait = DeliveryWaitOrder {
+            order_id,
+            kind: DeliveryOutboxKind::Cancel,
+            wait_ms: crate::poll::wait_millis(timeout),
+        };
+        match self
+            .clients
+            .client_at(index)
+            .wait_orders(std::slice::from_ref(&wait))
+            .await
+        {
+            Ok(views) => match views.into_iter().next().flatten() {
+                Some(view) => Ok(to_perp_order_view(view)),
+                None => Err(ApiError::new(
+                    StatusCode::NOT_FOUND,
+                    "order_not_found",
+                    format!("no delivery order for intent {order_id}"),
+                )),
+            },
+            Err(DeliveryClientError::Status(status))
+                if status.code() == tonic::Code::Unimplemented =>
+            {
+                self.wait_for_cancel_polling(order_id, timeout).await
+            }
+            Err(error) => Err(delivery_client_error(error)),
+        }
+    }
+
+    async fn wait_for_cancel_polling(
         &self,
         order_id: u128,
         timeout: Duration,
@@ -1354,6 +1488,40 @@ impl DeliveryEnforcement {
     }
 
     pub async fn wait_for_amend(
+        &self,
+        order_id: u128,
+        timeout: Duration,
+    ) -> Result<perp_types::OrderView, ApiError> {
+        let index = self.wait_order_shard(order_id).await?;
+        let wait = DeliveryWaitOrder {
+            order_id,
+            kind: DeliveryOutboxKind::Amend,
+            wait_ms: crate::poll::wait_millis(timeout),
+        };
+        match self
+            .clients
+            .client_at(index)
+            .wait_orders(std::slice::from_ref(&wait))
+            .await
+        {
+            Ok(views) => match views.into_iter().next().flatten() {
+                Some(view) => Ok(to_perp_order_view(view)),
+                None => Err(ApiError::new(
+                    StatusCode::NOT_FOUND,
+                    "order_not_found",
+                    format!("no delivery order for intent {order_id}"),
+                )),
+            },
+            Err(DeliveryClientError::Status(status))
+                if status.code() == tonic::Code::Unimplemented =>
+            {
+                self.wait_for_amend_polling(order_id, timeout).await
+            }
+            Err(error) => Err(delivery_client_error(error)),
+        }
+    }
+
+    async fn wait_for_amend_polling(
         &self,
         order_id: u128,
         timeout: Duration,
@@ -1791,8 +1959,9 @@ impl DeliveryEnforcement {
             .await
     }
 
-    /// Bounded wait for several delivery intents using one batched `GetOrders`
-    /// read per shard attempt instead of one `GetOrder` loop per order.
+    /// Bounded wait for several delivery intents using one ledger
+    /// `WaitOrders` RPC per shard (falling back to coalesced `GetOrders`
+    /// polling against an older ledger).
     pub async fn wait_for_submits(
         &self,
         waits: &[(u128, Duration)],
@@ -1818,59 +1987,49 @@ impl DeliveryEnforcement {
                 .push((position, *order_id, started + *timeout, None));
         }
         for (index, mut items) in groups {
-            let mut attempt = 0usize;
-            loop {
-                let ids: Vec<u128> = items.iter().map(|(_, id, _, _)| *id).collect();
-                let views = match self.clients.client_at(index).orders(&ids).await {
-                    Ok(views) if views.len() == ids.len() => views,
-                    Ok(views) => {
-                        let error = ApiError::decode(format!(
-                            "delivery ledger GetOrders returned {} views for {} ids",
-                            views.len(),
-                            ids.len()
-                        ));
-                        for (position, _, _, last) in items.drain(..) {
-                            results[position] = Some(match last {
-                                Some(view) => Ok(Some(view)),
-                                None => Err(error.clone()),
-                            });
-                        }
-                        break;
+            let now = Instant::now();
+            let specs: Vec<DeliveryWaitOrder> = items
+                .iter()
+                .map(|(_, order_id, deadline, _)| DeliveryWaitOrder {
+                    order_id: *order_id,
+                    kind: DeliveryOutboxKind::Submit,
+                    wait_ms: crate::poll::wait_millis(deadline.saturating_duration_since(now)),
+                })
+                .collect();
+            match self.clients.client_at(index).wait_orders(&specs).await {
+                Ok(views) if views.len() == items.len() => {
+                    for ((position, _, _, _), view) in items.into_iter().zip(views) {
+                        results[position] = Some(Ok(view.map(to_perp_order_view)));
                     }
-                    Err(error) => {
-                        let error = delivery_client_error(error);
-                        for (position, _, _, last) in items.drain(..) {
-                            results[position] = Some(match last {
-                                Some(view) => Ok(Some(view)),
-                                None => Err(error.clone()),
-                            });
-                        }
-                        break;
+                }
+                Ok(views) => {
+                    let error = ApiError::decode(format!(
+                        "delivery ledger WaitOrders returned {} views for {} ids",
+                        views.len(),
+                        items.len()
+                    ));
+                    for (position, _, _, last) in items.drain(..) {
+                        results[position] = Some(match last {
+                            Some(view) => Ok(Some(view)),
+                            None => Err(error.clone()),
+                        });
                     }
-                };
-                let now = Instant::now();
-                let mut remaining = Vec::with_capacity(items.len());
-                for ((position, order_id, deadline, mut last), view) in items.into_iter().zip(views)
+                }
+                Err(DeliveryClientError::Status(status))
+                    if status.code() == tonic::Code::Unimplemented =>
                 {
-                    let converted = view.map(to_perp_order_view);
-                    if converted.is_some() {
-                        last = converted;
-                    }
-                    let settled = last.as_ref().is_some_and(|view| {
-                        view.order.state.is_terminal() || view.order.engine_sequence.is_some()
-                    });
-                    if settled || now >= deadline {
-                        results[position] = Some(Ok(last));
-                    } else {
-                        remaining.push((position, order_id, deadline, last));
+                    self.wait_for_submits_polling(index, items, &mut results)
+                        .await;
+                }
+                Err(error) => {
+                    let error = delivery_client_error(error);
+                    for (position, _, _, last) in items.drain(..) {
+                        results[position] = Some(match last {
+                            Some(view) => Ok(Some(view)),
+                            None => Err(error.clone()),
+                        });
                     }
                 }
-                if remaining.is_empty() {
-                    break;
-                }
-                items = remaining;
-                tokio::time::sleep(crate::poll::wait_delay(attempt)).await;
-                attempt += 1;
             }
         }
         results
@@ -1879,6 +2038,67 @@ impl DeliveryEnforcement {
                 result.unwrap_or_else(|| Err(ApiError::decode("missing submit wait result")))
             })
             .collect()
+    }
+
+    async fn wait_for_submits_polling(
+        &self,
+        index: usize,
+        mut items: Vec<DeliverySubmitWaitItem>,
+        results: &mut [Option<Result<Option<perp_types::OrderView>, ApiError>>],
+    ) {
+        let mut attempt = 0usize;
+        loop {
+            let ids: Vec<u128> = items.iter().map(|(_, id, _, _)| *id).collect();
+            let views = match self.clients.client_at(index).orders(&ids).await {
+                Ok(views) if views.len() == ids.len() => views,
+                Ok(views) => {
+                    let error = ApiError::decode(format!(
+                        "delivery ledger GetOrders returned {} views for {} ids",
+                        views.len(),
+                        ids.len()
+                    ));
+                    for (position, _, _, last) in items.drain(..) {
+                        results[position] = Some(match last {
+                            Some(view) => Ok(Some(view)),
+                            None => Err(error.clone()),
+                        });
+                    }
+                    break;
+                }
+                Err(error) => {
+                    let error = delivery_client_error(error);
+                    for (position, _, _, last) in items.drain(..) {
+                        results[position] = Some(match last {
+                            Some(view) => Ok(Some(view)),
+                            None => Err(error.clone()),
+                        });
+                    }
+                    break;
+                }
+            };
+            let now = Instant::now();
+            let mut remaining = Vec::with_capacity(items.len());
+            for ((position, order_id, deadline, mut last), view) in items.into_iter().zip(views) {
+                let converted = view.map(to_perp_order_view);
+                if converted.is_some() {
+                    last = converted;
+                }
+                let settled = last.as_ref().is_some_and(|view| {
+                    view.order.state.is_terminal() || view.order.engine_sequence.is_some()
+                });
+                if settled || now >= deadline {
+                    results[position] = Some(Ok(last));
+                } else {
+                    remaining.push((position, order_id, deadline, last));
+                }
+            }
+            if remaining.is_empty() {
+                break;
+            }
+            items = remaining;
+            tokio::time::sleep(crate::poll::wait_delay(attempt)).await;
+            attempt += 1;
+        }
     }
 
     async fn expect_ok(

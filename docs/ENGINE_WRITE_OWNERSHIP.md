@@ -105,8 +105,10 @@ for holds, intents and settlement.
   cancels in one ledger `SubmitBatch` in ledger mode for spot/perp/delivery; inline perp/delivery
   fall back to sequential engine cancels. Options `/options/v1/orders/batch` and
   `/eapi/v1/batchOrders` group valid commands per options ledger into one `SubmitBatch` (cross
-  contracts allowed) with item-local errors, and scoped options mass-cancel batches each page.
-  Batch amend is not provided; use batch cancel + batch place to replace ladders.
+  contracts allowed) with item-local errors; scoped options mass-cancel batches each page and
+  `/options/v1/orders/cancel/batch` cancels explicit ids across contracts with one `SubmitBatch`
+  plus one `WaitOrders` terminal watch per ledger. Batch amend is not provided; use batch cancel +
+  batch place to replace ladders.
 - The dispatcher defaults to `--grace-ms 0` and `--poll-ms 25`. `run_once` checks the local pending
   page before appending a replicated `ClaimOutbox`, so an idle dispatcher does not write a Raft
   entry on every poll.
@@ -139,12 +141,13 @@ for holds, intents and settlement.
 
 ## Landed implementation (#37f)
 
-1. `LedgerEnforcement` waits on `GetOrder` (`wait_for_submit`, `wait_for_cancel`,
-   `wait_for_amend`) with adaptive 250 µs→10 ms backoff; perp, delivery and options waits use the
-   same schedule. The ingestor confirms and binds an amended order in one `Amended` apply, so the
-   spot amend path returns that settled view without the former fixed 25 ms settle sleep. A
-   `WaitOrder` long-poll RPC remains an optional wire-additive follow-up if ledger poll QPS under
-   wait-heavy load ever warrants it.
+1. `LedgerEnforcement` waits on the additive `WaitOrders` applied-sequence watch RPC
+   (`wait_for_submit`, `wait_for_cancel`, `wait_for_amend`, batched `wait_for_submits`) with
+   per-order predicates and the read-your-writes barrier; perp, delivery and options waits use the
+   same watch and per-shard batching. The ingestor confirms and binds an amended order in one
+   `Amended` apply, so the spot amend path returns that settled view without a fixed settle sleep.
+   Older ledgers that return `Unimplemented` fall back to the adaptive `GetOrder`/`GetOrders` poll
+   schedule (250 µs→10 ms), and the ledger wire/snapshot versions are unchanged.
 2. BFF mutation paths:
    - `place_ledger` calls only `PlaceIntent` and waits; the inline engine `Place` is behind
      `--order-entry inline`.

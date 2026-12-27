@@ -777,28 +777,35 @@ rows exclude HTTP, Raft and WAL; replicated rows use four in-process loopback vo
 disabled. Methodology, percentiles, durability modes and caveats are in
 [`docs/PERFORMANCE.md`](./docs/PERFORMANCE.md).
 
-**Order API latency — live venue HFT pass and batch follow-up (2026-12-26).** Best observed
-medians on OrbStack (`match-quickstart`, `trade_sim` paused, latest `0.0.41-*` images; batch
-follow-up `0.0.41-batchperf1/2`):
+**Order API latency — canonical 2026-12-27 run.** Measured on OrbStack `match-quickstart`
+(`trade_sim` paused; source `f1e2ade` plus the 2026-12-27 working tree; order BFF and engine shards
+`0.0.41-67i1`; spot/perp/delivery ledgers `0.0.41-wait1`, options ledger `0.0.41-wait2`). The
+harness uses one persistent `httpx.Client`, a persistent private WebSocket per product, and runs
+in separate client processes from the services (`bench_mm_latency.py`: 80 read samples/endpoint,
+20 single cycles/product, 12 × 10-order batches; `bench_private_ws_latency.py`: 30 cycles/product).
+Full provenance, gates, tables and caveats are in
+[`docs/PERFORMANCE.md`](./docs/PERFORMANCE.md#canonical-hft-gates-and-live-order-api-baseline-2026-12-27).
 
-| Live order-API path | Best result |
+| Live order-API path | Canonical 2026-12-27 result |
 |---|---:|
-| Perp state / spot `fresh=1` state | **1.1 ms** / **1.7 ms** p50 |
-| Book / backends / option mark | **0.90 ms** / **1.41 ms** / **0.67 ms** p50 |
-| 16-worker state polling — spot / perp | **1,957 rps / 5.3 ms** · **1,729 rps / 5.95 ms** |
-| Single effective bind — spot / perp / delivery | **7.6 ms** / **5.7 ms** / **9.2 ms** p50 |
-| Single amend / cancel — spot & perp & delivery | **~7–10 ms** p50 |
-| Options single place / amend / cancel | **6.6 ms** / **1.5 ms** / **1.5 ms** p50 |
-| 10-order batch bound (server `wait_ms`) — spot / perp / delivery / options | **10.8 ms** / **10.2 ms** / **9.5 ms** / **10.8 ms** p50 |
-| BFF `bff_outbox_wait` | **6.8 ms** p50 |
+| State p50 — spot / spot `fresh=1` / perp / delivery / options | **0.85 / 1.44 / 1.19 / 0.87 / 0.90 ms** (p99 1.55 / 2.94 / 12.15 / 5.01 / 4.65 ms) |
+| Book / backends / option mark / events spot | **0.97 / 1.05 / 0.69 / 1.12 ms** p50 (events p99 3.78 ms, 100-event page) |
+| 16-worker polling — state spot / state perp / events spot | **1,706 / 996 / 1,498 rps**; p50 **5.76 / 7.62 / 5.47 ms**, p90 **11.91 / 53.39 / 31.74 ms** |
+| Single place — spot / perp / delivery / options | **10.52 / 9.75 / 5.49 / 5.17 ms** p50 (spot/perp bound includes 5 ms REST polling; delivery/options include ticket `wait_ms`) |
+| Single amend / cancel — spot / perp / delivery / options | **6.50 / 5.41 / 5.96 / 1.49 ms** · **6.08 / 5.29 / 5.69 / 1.43 ms** p50 |
+| 10-order batch — delivery / options server-wait bound | **7.30 / 9.75 ms** p50 (p99 8.65 / 12.97 ms); spot/perp HTTP accept 1.88 ms, async all-bound client poll 19.48 / 18.02 ms (harness-inflated) |
+| Native options batch cancel (`/options/v1/orders/cancel/batch`) | **9.30 ms** p50 / **11.68 ms** p99 (5 contracts, 10 orders) |
+| Private WebSocket place WS — spot / perp / delivery / options | **9.50 / 6.97 / 8.13 / 1.63 ms** p50; zero missing WS events; options WS amend/cancel 0.25 / 0.28 ms p50 |
+| BFF `bff_outbox_wait` / `bff_ledger` / `bff_total` | **4.72 / 0.36 / 0.92 ms** p50 (p99 6.82 / 1.57 / 7.34 ms) |
 
-Batch rows measure one 10-order batch until every intent is bound, with per-ticket `wait_ms`
-(spot/perp/delivery 1000 ms, options 500 ms). The async `bench_mm_latency.py` spot/perp
-`place_bound_all` numbers (19.6 / 18.4 ms p50) include the client harness's fresh `httpx` client
-per order and 5 ms poll loop; polling already-bound orders costs 18.7 ms p50 on the same host.
-
-Full tables, server-hop breakdown, method and tail caveats are in
-[`docs/PERFORMANCE.md`](./docs/PERFORMANCE.md#live-order-api-latency-2026-12-26-hft-pass).
+The published gates are mostly **not yet met**: sequential reads are near the ≤1 ms p50 gate for
+core endpoints but options/backends ledger probes and host tails remain; concurrent state/events,
+waited single orders and 10-order server-wait batches remain above their targets (the former
+"best observed" 1.1/1.7 ms reads and 7.6/5.7/9.2 ms binds mixed earlier deployment tags and are
+retained only as historical measurements in `PERFORMANCE.md`). The async spot/perp
+`place_bound_all` rows in `bench_mm_latency.py` still include a fresh `httpx.Client` per intent
+and a 5 ms poll loop; they are not server-wait measurements. Release-mode book/engine re-pins on
+current HEAD are in the table below; older per-hop/durability/storage sections are historical.
 
 **Small footprint.** The complete 12-process spot + perpetual Rust path—two engines, two ledgers,
 BFF, market-data service and workers—measured about **153 MiB RSS** in release with market data and
@@ -850,19 +857,22 @@ reference machine; method and per-concurrency percentiles are in
 
 | Workload | Result |
 |---|---:|
-| Order-book deep sweep (100 levels) | 11.66M fills/s |
-| Order-book deep cancels | 19.63M cancels/s |
-| BBO advance / BBO query | 20.37M advances/s / 434.5M queries/s |
-| Realistic mixed replay (add/cancel/amend/stop/iceberg/taker) | 3.09M ops/s |
-| Replicated writes, 512 in flight (pre-connected) | 114,484 writes/s, p99 5.76 ms |
-| Replicated sequential 128-order batches | 227,319 orders/s |
-| Local-lease linearizable reads (1 / 64 readers) | 27,357 / 56,924 reads/s; p50 34.8 / 53.5 µs |
-| Market-data feed (null sink) | 495k fills/s, 0 drops at an 8,192-frame queue |
+| Order-book deep sweep (100 levels, 2026-12-27 re-pin) | 8.94M fills/s |
+| Order-book deep cancels (2026-12-27 re-pin) | 14.87M cancels/s |
+| BBO advance / BBO query (2026-12-27 re-pin) | 15.10M advances/s / 387.3M queries/s |
+| Realistic mixed replay (add/cancel/amend/stop/iceberg/taker, 2026-12-27 re-pin) | 3.08M ops/s |
+| Book occupancy matrix worst case (`static`, 2026-12-27 re-pin) | 3.38M ops/s median (range 3.30–3.58) |
+| Replicated writes, 512 in flight (pre-connected, 2026-11-07 cluster) | 114,484 writes/s, p99 5.76 ms |
+| Replicated sequential 128-order batches (2026-11-07 cluster) | 227,319 orders/s |
+| Local-lease linearizable reads (1 / 64 readers, 2026-11-07 cluster) | 27,357 / 56,924 reads/s; p50 34.8 / 53.5 µs |
+| Market-data feed (null sink, historical) | 495k fills/s, 0 drops at an 8,192-frame queue |
 
-Book-only figures are best-case single-process order-book numbers, not end-to-end capacity. The
-replicated rows use a 3-of-4 quorum on loopback with all nodes in one process and do not model
-cross-host latency or independent disk contention. Production tuning guidance—including
-`/write_batch` sizing, fsync modes, write admission and the recommended profile—is in
+Book-only rows are current-HEAD re-pins (2026-12-27, source `f1e2ade` plus uncommitted working
+tree) of single-process order-book benchmarks, not end-to-end capacity. The replicated rows are
+the dated 2026-11-07 four-node no-fsync cluster measurements (3-of-4 quorum on loopback, all
+nodes in one process) and do not model cross-host latency or independent disk contention;
+production tuning guidance—including `/write_batch` sizing, fsync modes, write admission and the
+recommended profile—is in
 [`docs/PERFORMANCE.md`](./docs/PERFORMANCE.md#production-configuration-decisions-2026-11-08).
 
 <a name="security-and-deployment-boundary"></a>
