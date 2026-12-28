@@ -9,19 +9,6 @@
 
 # ⚡ Matchengine Raft
 
-> [!WARNING]
-> **Educational and technical discussion use only — not for production use.**
->
-> This project is provided **strictly for education and technical discussion/debate**. It is **not
-> intended for production use at all**, including real-money trading, asset custody, exchange
-> operations, or any regulated financial service. The code, architecture, security model, risk
-> controls and operational tooling are experimental reference material and have not been audited,
-> hardened, or certified for production deployment. Do not deploy this project with real funds,
-> real user data, or in any production environment. **Any use for illegal financial activities is
-> strictly forbidden**, including fraud, money laundering, terrorist financing, illegal
-> fundraising, unlicensed financial services, market manipulation, or facilitating any criminal
-> offense.
-
 <p align="center">
   <img src="./match_engine/MatchEngineRaft.png" alt="Matchengine Raft logo" width="380">
 </p>
@@ -998,3 +985,16 @@ The project started as a fork of
 [OpenRaft](https://github.com/datafuselabs/openraft) project, which is dual-licensed under MIT or
 Apache-2.0. The original copyright and license notices continue to apply to code derived from it;
 this repository is distributed under the MIT license in `LICENSE`.
+
+> [!WARNING]
+> **Educational and technical discussion use only — not for production use.**
+>
+> This project is provided **strictly for education and technical discussion/debate**. It is **not
+> intended for production use at all**, including real-money trading, asset custody, exchange
+> operations, or any regulated financial service. The code, architecture, security model, risk
+> controls and operational tooling are experimental reference material and have not been audited,
+> hardened, or certified for production deployment. Do not deploy this project with real funds,
+> real user data, or in any production environment. **Any use for illegal financial activities is
+> strictly forbidden**, including fraud, money laundering, terrorist financing, illegal
+> fundraising, unlicensed financial services, market manipulation, or facilitating any criminal
+> offense.
