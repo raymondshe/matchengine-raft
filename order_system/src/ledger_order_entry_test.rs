@@ -1151,6 +1151,166 @@ async fn ledger_only_place_is_submitted_once_by_the_dispatcher() {
         .unwrap();
     assert!(filtered.is_empty());
 
+    // #64n: concurrent intents can commit in a different order than their
+    // intake timestamps. Trade history must sort by time (then trade id and
+    // order sequence) and page with the time cursor rather than trade-id order.
+    for (user, external_ref, asset, amount) in [
+        (9u64, 9001u128, quote, Fixed::from_units(1_000)),
+        (9u64, 9002u128, base, Fixed::from_units(10)),
+    ] {
+        assert!(
+            ledger
+                .submit(&LedgerCommand::Deposit {
+                    user,
+                    asset,
+                    amount,
+                    external_ref,
+                })
+                .await
+                .unwrap()
+                .is_ok()
+        );
+    }
+    for (order_id, side, price, timestamp, client_order_id, hold_asset, hold_amount) in [
+        (
+            9_000_001u128,
+            OrderSide::Sell,
+            100i128,
+            10_000u64,
+            "mixed-old-time-maker",
+            base,
+            Fixed::from_units(1),
+        ),
+        (
+            9_000_002u128,
+            OrderSide::Buy,
+            100i128,
+            30_000u64,
+            "mixed-old-time-taker",
+            quote,
+            Fixed::from_units(100),
+        ),
+        (
+            9_000_003u128,
+            OrderSide::Sell,
+            101i128,
+            50_000u64,
+            "mixed-newer-id-maker",
+            base,
+            Fixed::from_units(1),
+        ),
+        (
+            9_000_004u128,
+            OrderSide::Buy,
+            101i128,
+            20_000u64,
+            "mixed-newer-id-taker",
+            quote,
+            Fixed::from_units(101),
+        ),
+    ] {
+        let ledger_side = match side {
+            OrderSide::Buy => matchengine_ledger::types::OrderSide::Buy,
+            OrderSide::Sell => matchengine_ledger::types::OrderSide::Sell,
+        };
+        let mut order = Order::new(side, Fixed::from_units(price), Fixed::from_units(1), 0);
+        order.owner_id = Some(9);
+        order.symbol_id = 1;
+        order.timestamp = timestamp;
+        assert!(
+            ledger
+                .submit(&LedgerCommand::PlaceIntentWithClientOrderId {
+                    order_id,
+                    client_key: order_id,
+                    user: 9,
+                    target: LEDGER_TARGET,
+                    side: ledger_side,
+                    base_asset: base,
+                    quote_asset: quote,
+                    price: Fixed::from_units(price),
+                    volume: Fixed::from_units(1),
+                    hold_id: order_id,
+                    hold_asset,
+                    hold_amount,
+                    client_order_id: client_order_id.to_string(),
+                    engine_order: order,
+                })
+                .await
+                .unwrap()
+                .is_ok()
+        );
+    }
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        let mut filled = true;
+        for order_id in [9_000_001u128, 9_000_002, 9_000_003, 9_000_004] {
+            if !ledger
+                .order_shared(order_id)
+                .await
+                .unwrap()
+                .is_some_and(|view| view.order.state == OrderState::Filled)
+            {
+                filled = false;
+                break;
+            }
+        }
+        if filled {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "direct mixed-timestamp ledger orders did not fill"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    let mut mixed_params = trade_params();
+    mixed_params.user_id = Some(9);
+    let (mixed, _) = crate::exchange_api::trades_history_inner(&app, mixed_params, false)
+        .await
+        .unwrap();
+    let mixed_ids: Vec<_> = mixed
+        .iter()
+        .map(|row| row["clientOrderId"].as_str().unwrap())
+        .collect();
+    assert_eq!(mixed.len(), 4, "{mixed:?}");
+    assert!(
+        mixed_ids[..2]
+            .iter()
+            .all(|id| id.starts_with("mixed-old-time")),
+        "{mixed_ids:?}"
+    );
+    assert!(
+        mixed_ids[2..]
+            .iter()
+            .all(|id| id.starts_with("mixed-newer-id")),
+        "{mixed_ids:?}"
+    );
+    assert_eq!(mixed[0]["time"], 30_000);
+    assert_eq!(mixed[2]["time"], 20_000);
+    assert!(
+        mixed[0]["tradeId"].as_u64().unwrap() < mixed[2]["tradeId"].as_u64().unwrap(),
+        "the newer-time trade must have the earlier trade id: {mixed:?}"
+    );
+    let mut first_params = trade_params();
+    first_params.user_id = Some(9);
+    first_params.limit = Some(2);
+    let (first_page, cursor) = crate::exchange_api::trades_history_inner(&app, first_params, false)
+        .await
+        .unwrap();
+    assert_eq!(first_page.len(), 2);
+    let cursor = cursor.expect("time cursor for a second page");
+    assert!(cursor.starts_with("30000:"), "unexpected cursor {cursor}");
+    let mut second_params = trade_params();
+    second_params.user_id = Some(9);
+    second_params.limit = Some(2);
+    second_params.cursor = Some(cursor);
+    let (second_page, next) = crate::exchange_api::trades_history_inner(&app, second_params, false)
+        .await
+        .unwrap();
+    assert_eq!(second_page.len(), 2);
+    assert!(next.is_none());
+    assert_eq!(second_page[0]["time"], 20_000);
+
     // Repricing the remaining unit changes the live sequence, but the
     // original maker execution must stay queryable by its original ID.
     let mut maker = ticket("repriced-maker");

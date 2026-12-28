@@ -174,8 +174,9 @@ engine is log order `(log_index, ordinal)`, not wall-clock order. `/events` curs
 ### 2.3 IDs and idempotency
 
 Spot and perpetual trade history use the taker intent's intake timestamp for
-both participants. The fill event has no wall-clock timestamp. If the taker
-timestamp is unavailable, `time` is zero and does not change between reads.
+both participants and return rows newest-first by `(time, tradeId, orderId)`.
+The fill event has no wall-clock timestamp. If the taker timestamp is
+unavailable, `time` is zero and does not change between reads.
 
 | ID | Scope | Notes |
 |---|---|---|
@@ -402,9 +403,10 @@ The BFF also exposes a small adapter for clients that already use Binance conven
 Binance and uses no Binance credentials; the demo is unsigned and `userId` selects the account.
 
 For spot `myTrades` and perpetual `userTrades`, pass `X-Next-Cursor` back unchanged
-as `cursor` or `before`. A numeric cursor excludes that entire trade. When a page
-ends between two rows of the same trade, the server returns `tradeId:orderId`
-so the next page can include the second row. The `fromId` filter stays numeric.
+as `cursor` or `before`. New responses return an opaque `time:tradeId:orderId`
+cursor matching the time-descending sort, then `tradeId` and `orderId` descending.
+Legacy cursors remain accepted: a numeric cursor excludes that entire trade, and a
+`tradeId:orderId` cursor resumes after that tied row. The `fromId` filter stays numeric.
 
 | Method | Path | Notes |
 |---|---|---|
@@ -425,7 +427,7 @@ so the next page can include the second row. The `fromId` filter stays numeric.
 | `GET` | `/api/v3/ticker/24hr` | Engine-window rolling ticker (`priceChange`, `priceChangePercent` as a percentage, `weightedAvgPrice`, `lastPrice`/`lastQty`, `bidPrice`/`bidQty`, `askPrice`/`askQty`, `openPrice`, `highPrice`, `lowPrice`, `volume`, `quoteVolume`, `openTime`, `closeTime`, `firstId`, `lastId`, `count`); optional `symbol`, otherwise an array over all spot targets |
 | `GET` | `/api/v3/ticker/bookTicker` | Top-of-book (`symbol`, `bidPrice`, `bidQty`, `askPrice`, `askQty`, `time`, `lastUpdateId`); optional `symbol` or array |
 | `GET` | `/api/v3/allOrders` | User order history across all lifecycle states (`symbol`, `userId`, `orderId?` exact, `fromId?` created-seq floor, `startTime?`, `endTime?`, `limit` 1..=1000 default 500, `cursor`/`before` exclusive created-seq); newest-first `ExchangeOrder` rows with durable `clientOrderId`/`intentId`, real placement `time`/`transactTime`; `X-Next-Cursor`/`X-Has-More` headers when paged |
-| `GET` | `/api/v3/myTrades` | User fill history from the retained engine event window (`symbol`, `userId`, `orderId?` exact, `fromId?` inclusive trade-id floor, `startTime?`, `endTime?`, `limit` 1..=1000 default 500, `cursor`/`before` exclusive trade-id cursor); newest-first rows with real `tradeId`/`id`, `orderId`, `intentId`, `clientOrderId`, `price`, `qty`, `quoteQty`, `commission`, `commissionAsset`, `time`, `isBuyer`, `isMaker`, `isBestMatch`; `X-Next-Cursor`/`X-Has-More` headers |
+| `GET` | `/api/v3/myTrades` | User fill history from the retained engine event window (`symbol`, `userId`, `orderId?` exact, `fromId?` inclusive trade-id floor, `startTime?`, `endTime?`, `limit` 1..=1000 default 500, `cursor`/`before` opaque time cursor, legacy trade-id cursors accepted); newest-first rows by `time` (then `tradeId`/`orderId`) with real `tradeId`/`id`, `orderId`, `intentId`, `clientOrderId`, `price`, `qty`, `quoteQty`, `commission`, `commissionAsset`, `time`, `isBuyer`, `isMaker`, `isBestMatch`; `X-Next-Cursor`/`X-Has-More` headers |
 
 Spot order queries report `cummulativeQuoteQty` as the sum of execution notionals,
 including fills before repricing. A value of `-1` means the retained events cannot
@@ -470,7 +472,7 @@ A perpetual target uses the same `/api/v1` place/cancel/amend and user-scoped ac
 | `POST/DELETE/GET` | `/fapi/v1/order` | Perp order place/cancel/query with `newOrderRespType=ACK|RESULT|FULL`, `waitMs` (0..=2000), explicit lifecycle statuses and `origClientOrderId` lookup |
 | `DELETE` | `/fapi/v1/allOpenOrders` | Required `symbol`; cancels every open perp order for `userId` on that target with per-order `cancelled`/`pending`/`errors` outcomes |
 | `GET` | `/fapi/v1/allOrders` | Perp order history across all lifecycle states (`symbol`, `userId`, `orderId?` exact, `fromId?` created-seq floor, `startTime?`, `endTime?`, `limit` 1..=1000, `cursor`/`before` exclusive created-seq) with durable `clientOrderId`/`intentId` and `X-Next-Cursor`/`X-Has-More` headers |
-| `GET` | `/fapi/v1/userTrades` | User fill history (`symbol`, `userId`, `orderId?` exact, `fromId?` inclusive trade-id floor, `startTime?`, `endTime?`, `limit` 1..=1000, `cursor`/`before` exclusive trade-id cursor); real `tradeId`, `orderId`, `intentId`, `clientOrderId`, `side`, `buyer`, `maker`, `price`, `qty`, `quoteQty`, `realizedPnl` (replayed per user position for the retained fills), `commission`, `commissionAsset`, `time`, `positionSide`, `marginAsset` |
+| `GET` | `/fapi/v1/userTrades` | User fill history (`symbol`, `userId`, `orderId?` exact, `fromId?` inclusive trade-id floor, `startTime?`, `endTime?`, `limit` 1..=1000, `cursor`/`before` opaque time cursor, legacy trade-id cursors accepted); newest-first rows by `time` (then `tradeId`/`orderId`) with real `tradeId`, `orderId`, `intentId`, `clientOrderId`, `side`, `buyer`, `maker`, `price`, `qty`, `quoteQty`, `realizedPnl` (replayed per user position for the retained fills), `commission`, `commissionAsset`, `time`, `positionSide`, `marginAsset` |
 | `GET` | `/fapi/v1/income` | Income history projection (`symbol?`, `userId`, `incomeType?` comma list, `startTime?`, `endTime?`, `limit` 1..=1000, opaque `cursor`/`before` + `X-Next-Cursor`): `REALIZED_PNL` and signed `COMMISSION` rows from fills plus completed `TRANSFER` rows with `income`, `asset`, `time`, `tradeId`/`transactionId`, `orderId`/`intentId`, `info` |
 | `GET` | `/fapi/v1/positionRisk` | Required `symbol`, optional `userId`. Read-only projection of the replicated perp position risk: `symbol`, `positionSide`, `positionAmt`, `entryPrice`, `markPrice`, `unRealizedProfit`, `liquidationPrice`, `isolatedMargin`/`isolatedWallet`, `notional`, `marginAsset`, `updateTime`, plus additive `maintenanceMargin`, `equity`, `health` and `adlRank` (`0` when no mark/risk checkpoint exists) |
 

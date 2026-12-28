@@ -628,9 +628,13 @@ BFF 和 clearing worker 使用 gRPC；`MATCHENGINE_HTTP_WRITES=0` 可在客户�
 端口转发 shell；`status` 显示前门状态，`down` 会将其删除，`--no-forward`（别名
 `--no-ingress`）可在不启动前门的情况下部署。
 
-用户 0–9 已在现货账本入金 GBP、USD、USDT、BTC 和 ETH；在终端 **Wallet** 把 USDT 转到永续、
-BTC/ETH 转到交割、USD 转到期权。`/?view=delivery` 的交割页面显示带到期日的 BTC/ETH 当季与次季
-合约；期权链在实时到期日期上显示 mark、IV、Greeks 和压力保证金。
+用户 0–9 和专用模拟器账户 9001–9003 已在现货账本入金 GBP、USD、USDT、BTC 和 ETH。用户 1–4
+保留给手动交易者；用户 1 是终端默认的干净 demo 账户，用户 2 则配置了更高余额用于深度手动/
+期权测试（100,000,000 USD 和 USDT、10,000,000 GBP、1,000 BTC、10,000 ETH）。外部
+`liquidity-rs` 机器人使用 9001（现货/永续/交割做市）、9002（成交流水模拟器）和 9003（期权做市）。
+在终端 **Wallet** 把 USDT
+转到永续、BTC/ETH 转到交割、USD 转到期权。`/?view=delivery` 的交割页面显示带到期日的 BTC/ETH
+当季与次季合约；期权链在实时到期日期上显示 mark、IV、Greeks 和压力保证金。
 `./scripts/quickstart-orbstack.sh status` 查看 pod 和 CR 状态；`down` 删除命名空间和 demo 数据，
 保留共享 CRD 和已构建镜像。单节点 TDengine 保存历史 K 线，不含 Prometheus/Grafana/Loki 可观测性栈；
 适合首次体验，不是持久化生产 cell。

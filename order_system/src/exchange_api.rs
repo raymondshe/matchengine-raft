@@ -2996,15 +2996,94 @@ pub async fn perp_user_trades(
     finish_rate(usage, response)
 }
 
-/// A legacy numeric cursor excludes the whole trade. At a boundary inside
-/// a trade, carry the last order sequence too, matching the descending sort.
-fn trade_cursor(value: &str) -> Result<(u64, u64), ExchangeError> {
-    let (trade, order) = value.split_once(':').unwrap_or((value, "0"));
-    let parse = |part: &str| {
-        part.parse::<u64>()
-            .map_err(|_| ExchangeError::new(400, -1130, "Invalid trade cursor."))
-    };
-    Ok((parse(trade)?, parse(order)?))
+/// Opaque trade-history cursor. New responses use a time key
+/// (`time:tradeId:orderId`) so paging follows the chronological sort even when
+/// trade ids and intake timestamps are interleaved. Legacy numeric and
+/// `tradeId:orderId` cursors keep their original trade-id semantics.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TradeCursor {
+    TradeOnly {
+        trade_id: u64,
+    },
+    TiedTrade {
+        trade_id: u64,
+        order_sequence: u64,
+    },
+    TimeKey {
+        time: u64,
+        trade_id: u64,
+        order_sequence: u64,
+    },
+}
+
+impl TradeCursor {
+    fn parse(value: &str) -> Result<Self, ExchangeError> {
+        let invalid = || ExchangeError::new(400, -1130, "Invalid trade cursor.");
+        let parse = |part: &str| part.parse::<u64>().map_err(|_| invalid());
+        let mut parts = value.split(':');
+        let first = parts.next().unwrap_or("");
+        match (first, parts.next(), parts.next(), parts.next()) {
+            (trade, None, None, None) => Ok(Self::TradeOnly {
+                trade_id: parse(trade)?,
+            }),
+            (trade, Some(order), None, None) => Ok(Self::TiedTrade {
+                trade_id: parse(trade)?,
+                order_sequence: parse(order)?,
+            }),
+            (time, Some(trade), Some(order), None) => Ok(Self::TimeKey {
+                time: parse(time)?,
+                trade_id: parse(trade)?,
+                order_sequence: parse(order)?,
+            }),
+            _ => Err(invalid()),
+        }
+    }
+
+    fn after(row: &TradeHistoryRow) -> Self {
+        Self::TimeKey {
+            time: row.time,
+            trade_id: row.trade_id,
+            order_sequence: row.order_sequence,
+        }
+    }
+
+    fn to_key(self) -> String {
+        match self {
+            Self::TradeOnly { trade_id } => trade_id.to_string(),
+            Self::TiedTrade {
+                trade_id,
+                order_sequence,
+            } => format!("{trade_id}:{order_sequence}"),
+            Self::TimeKey {
+                time,
+                trade_id,
+                order_sequence,
+            } => format!("{time}:{trade_id}:{order_sequence}"),
+        }
+    }
+
+    fn allows(self, row: &TradeHistoryRow) -> bool {
+        match self {
+            Self::TradeOnly { trade_id } => row.trade_id < trade_id,
+            Self::TiedTrade {
+                trade_id,
+                order_sequence,
+            } => (row.trade_id, row.order_sequence) < (trade_id, order_sequence),
+            Self::TimeKey {
+                time,
+                trade_id,
+                order_sequence,
+            } => (row.time, row.trade_id, row.order_sequence) < (time, trade_id, order_sequence),
+        }
+    }
+}
+
+fn trade_sort_key(row: &TradeHistoryRow) -> (u64, u64, u64) {
+    (row.time, row.trade_id, row.order_sequence)
+}
+
+fn sort_trade_rows(rows: &mut [TradeHistoryRow]) {
+    rows.sort_by_key(|row| std::cmp::Reverse(trade_sort_key(row)));
 }
 
 pub(crate) async fn trades_history_inner(
@@ -3017,7 +3096,7 @@ pub(crate) async fn trades_history_inner(
     let limit = history_limit(params.limit, 500)?;
     let rows = collect_trade_rows(&backend, perp, user, params.order_id).await?;
     let cursor = params.cursor.or(params.before);
-    let cursor = cursor.as_deref().map(trade_cursor).transpose()?;
+    let cursor = cursor.as_deref().map(TradeCursor::parse).transpose()?;
     let mut filtered: Vec<TradeHistoryRow> = rows
         .into_iter()
         .filter(|row| {
@@ -3025,20 +3104,14 @@ pub(crate) async fn trades_history_inner(
                 .order_id
                 .is_none_or(|order_id| row.order_sequence == order_id)
                 && params.from_id.is_none_or(|from_id| row.trade_id >= from_id)
-                && cursor.is_none_or(|cursor| (row.trade_id, row.order_sequence) < cursor)
+                && cursor.is_none_or(|cursor| cursor.allows(row))
                 && params.start_time.is_none_or(|start| row.time >= start)
                 && params.end_time.is_none_or(|end| row.time <= end)
         })
         .collect();
-    filtered.sort_by_key(|row| std::cmp::Reverse((row.trade_id, row.order_sequence)));
-    let next_cursor = filtered.get(limit).map(|next| {
-        let last = &filtered[limit - 1];
-        if next.trade_id == last.trade_id {
-            format!("{}:{}", last.trade_id, last.order_sequence)
-        } else {
-            last.trade_id.to_string()
-        }
-    });
+    sort_trade_rows(&mut filtered);
+    let next_cursor =
+        (filtered.len() > limit).then(|| TradeCursor::after(&filtered[limit - 1]).to_key());
     filtered.truncate(limit);
     let output = filtered
         .into_iter()
@@ -3327,12 +3400,101 @@ mod tests {
     }
 
     #[test]
-    fn trade_cursor_accepts_legacy_and_tied_positions() {
-        assert_eq!(trade_cursor("15").unwrap(), (15, 0));
-        assert_eq!(trade_cursor("15:12").unwrap(), (15, 12));
-        for bad in ["", "15:", ":1", "1:2:3", "a", "-1"] {
-            assert!(trade_cursor(bad).is_err());
+    fn trade_cursor_accepts_legacy_tied_and_time_positions() {
+        assert_eq!(
+            TradeCursor::parse("15").unwrap(),
+            TradeCursor::TradeOnly { trade_id: 15 }
+        );
+        assert_eq!(
+            TradeCursor::parse("15:12").unwrap(),
+            TradeCursor::TiedTrade {
+                trade_id: 15,
+                order_sequence: 12
+            }
+        );
+        assert_eq!(
+            TradeCursor::parse("1700000000000:15:12").unwrap(),
+            TradeCursor::TimeKey {
+                time: 1_700_000_000_000,
+                trade_id: 15,
+                order_sequence: 12
+            }
+        );
+        for bad in ["", "15:", ":1", "1:2:3:4", "a", "-1"] {
+            assert!(TradeCursor::parse(bad).is_err());
         }
+    }
+
+    fn test_trade_row(
+        time: u64,
+        trade_id: u64,
+        order_sequence: u64,
+        client_order_id: &str,
+    ) -> TradeHistoryRow {
+        TradeHistoryRow {
+            symbol: "BTCUSDT".to_string(),
+            quote_asset: "USDT".to_string(),
+            trade_id,
+            order_sequence,
+            side: OrderSide::Buy,
+            price: Fixed::from_units(100),
+            qty: Fixed::from_units(1),
+            quote_qty: Fixed::from_units(100),
+            time,
+            fee: Fixed::ZERO,
+            fee_asset: "USDT".to_string(),
+            is_maker: false,
+            intent_id: u128::from(order_sequence),
+            client_order_id: Some(client_order_id.to_string()),
+            realized_pnl: Fixed::ZERO,
+        }
+    }
+
+    #[test]
+    fn trade_history_sorts_mixed_timestamps_and_pages_by_time_cursor() {
+        // Trade 20 has a newer trade id but an older intake timestamp than
+        // trade 5, mirroring concurrent intents whose timestamps are stamped
+        // before the Raft log commits them.
+        let mut rows = vec![
+            test_trade_row(100, 20, 1, "old-time-early-order"),
+            test_trade_row(300, 5, 2, "newer-time"),
+            test_trade_row(200, 7, 4, "middle-time"),
+            test_trade_row(100, 20, 2, "old-time-late-order"),
+        ];
+        sort_trade_rows(&mut rows);
+        let ordered: Vec<_> = rows
+            .iter()
+            .map(|row| (row.time, row.trade_id, row.order_sequence))
+            .collect();
+        assert_eq!(
+            ordered,
+            vec![(300, 5, 2), (200, 7, 4), (100, 20, 2), (100, 20, 1)]
+        );
+
+        let cursor = TradeCursor::after(&rows[1]);
+        assert_eq!(cursor.to_key(), "200:7:4");
+        assert_eq!(cursor, TradeCursor::parse("200:7:4").unwrap());
+        let after: Vec<_> = rows
+            .iter()
+            .filter(|row| cursor.allows(row))
+            .map(|row| row.client_order_id.as_deref().unwrap())
+            .collect();
+        assert_eq!(after, vec!["old-time-late-order", "old-time-early-order"]);
+
+        // Legacy cursors retain their trade-id semantics.
+        let legacy = TradeCursor::parse("20").unwrap();
+        assert!(
+            rows.iter()
+                .filter(|row| legacy.allows(row))
+                .all(|row| row.trade_id < 20)
+        );
+        let tied = TradeCursor::parse("20:2").unwrap();
+        let tied_after: Vec<_> = rows
+            .iter()
+            .filter(|row| tied.allows(row))
+            .map(|row| (row.trade_id, row.order_sequence))
+            .collect();
+        assert_eq!(tied_after, vec![(5, 2), (7, 4), (20, 1)]);
     }
 
     #[test]

@@ -2,6 +2,41 @@
 
 Completed work record moved out of [`TODO.md`](../TODO.md). Newest first; `git log -- TODO.md` preserves the full inline record from earlier revisions.
 
+- **2026-12-28 — #64o simulator account isolation and clean demo user (complete; #64 closed).**
+  - **External `liquidity-rs`:** spot/perp/delivery makers now default to dedicated account `9001`,
+    the trade simulator to `9002`, and the options maker to `9003` (code defaults, `.env.example`,
+    `scripts/supervise-bots.sh`, README). `trade_sim` preserves top-level `clientOrderId` on open
+    orders and stale-order recovery only cancels `trade-sim-` client ids on its configured account,
+    never manual orders; unit coverage verifies manual/foreign/untagged orders are skipped.
+    External gate passed: `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings`,
+    `cargo test` (111 passed); changes left uncommitted in the sibling repository.
+  - **Quickstart/seeding/docs:** `quick-seed` now seeds users `0-9` on the 0-999 spot shard and the
+    dedicated bot accounts `9001-9003` on `quick-spot-ledger-1` (the 1000+ shard); users `1-4`
+    remain reserved for manual traders and user `1` is documented as the clean terminal demo
+    default in README, RUNBOOK and quickstart output. Closed #64o and parent #64; active queue
+    0 P0 / 6 P1 / 12 P2 / 17 P3. Checks: `k8s_control_plane` fmt, clippy, full `--locked` suite
+    (472 + 9 + backup 5+5 + quickstart 16 passed), Rust 1.95.0 check; `kubectl kustomize` for
+    deploy/quickstart/lab/production; rendered quick-seed shell syntax; docs/pins checks; regenerated
+    `../docs/{rust,api}`.
+
+- **2026-12-28 — #64n spot/perp trade-history chronological ordering (complete).**
+  - **BFF:** `/api/v3/myTrades` and `/fapi/v1/userTrades` now sort newest-first by `(time,
+    tradeId, orderId)` rather than trade id, so concurrent intents whose intake timestamps land
+    out of log order render chronologically. New `X-Next-Cursor` values are opaque
+    `time:tradeId:orderId` keys matching that order; legacy numeric and `tradeId:orderId`
+    cursors remain accepted, and `fromId` stays numeric. Perp realized PnL still replays fills
+    in engine-log order before sorting.
+  - **Terminal:** `parseTradeRows` applies the same time-descending tie-break locally so loaded
+    history pages render newest-first as received.
+  - **Tests:** unit coverage for mixed-timestamp sorting and cursor parsing/legacy semantics, an
+    integration test that submits direct ledger intents with out-of-order timestamps and walks
+    the time cursor, and terminal `deskHistory` mixed-timestamp coverage.
+  - **Docs:** updated `docs/API_REFERENCE.md`, `trading_terminal/README.md` and `TODO.md`
+    (closed #64n; #64o follows).
+  - **Checks:** `order_system` fmt, clippy `--all-targets -- -D warnings`, `cargo test --locked`
+    (214 passed, 2 ignored + drain), Rust 1.95.0 `cargo check --all-targets --locked`; terminal
+    `npm run check`, `npm test`, `npm run build`.
+
 - **2026-12-28 — Terminal state API retired; user-scoped WebSocket snapshot and scoped reads.**
   - **Root cause:** `useDesk` scheduled a debounced/max-wait `fresh=1` `/api/v1/state` read for
     every private order-report state change, and the heavy combined state view exposed

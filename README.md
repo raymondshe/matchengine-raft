@@ -718,7 +718,11 @@ listener so same-origin browser mutations pass the manager and order-system guar
 HTTP/1.1 keep-alive upstream connections to ingress-nginx. No port-forward shell stays open. `status` reports the front door, `down` removes it, and `--no-forward` (alias
 `--no-ingress`) deploys without starting it.
 
-Users 0–9 are funded on the spot ledger with GBP, USD, USDT, BTC and ETH; use the terminal **Wallet**
+Users 0–9 and dedicated simulator accounts 9001–9003 are funded on the spot ledger with GBP, USD,
+USDT, BTC and ETH. Users 1–4 are reserved for manual traders; user 1 is the clean terminal demo
+default, while user 2 is boosted for deep manual/options testing (100,000,000 USD and USDT,
+10,000,000 GBP, 1,000 BTC and 10,000 ETH). External `liquidity-rs` bots use 9001
+(spot/perp/delivery makers), 9002 (trade simulator) and 9003 (options maker). Use the terminal **Wallet**
 to bridge USDT to perpetual, BTC/ETH to delivery and USD to options. The Delivery page at
 `/?view=delivery` shows the date-qualified BTC/ETH current and next quarter contracts, while the
 options chain shows marks, IV, Greeks and stress margin across its live expiry dates.

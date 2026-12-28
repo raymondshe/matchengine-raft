@@ -4342,7 +4342,12 @@ spec:
 ---
 
 # ---------------------------------------------------------------------------
-# Demo balances: users 0-9 get USD, GBP, USDT, BTC and ETH on the spot ledger.
+# Demo balances: manual trader users 0-9 and dedicated simulator accounts
+# 9001-9003 get USD, GBP, USDT, BTC and ETH on the spot ledger. Users 1-4 are
+# reserved for manual traders (terminal default user 1 is a clean demo user);
+# user 2 is boosted for deep manual/options testing (100M USD/USDT, 10M GBP,
+# 1,000 BTC, 10,000 ETH). External liquidity-rs bots use 9001 (spot/perp/
+# delivery makers), 9002 (trade simulator) and 9003 (options maker).
 # Perp/options/delivery collateral is moved through the terminal wallet bridge.
 # ---------------------------------------------------------------------------
 apiVersion: batch/v1
@@ -4382,12 +4387,13 @@ spec:
           args:
             - |
               set -eu
-              seed() {
-                label="$1"
-                shift
+              seed_at() {
+                addr="$1"
+                label="$2"
+                shift 2
                 while true; do
                   if out=$(/usr/local/bin/ledger-cli \
-                    --addr quick-spot-ledger.match-quickstart.svc.cluster.local:7100 \
+                    --addr "$addr" \
                     seed "$@" 2>&1); then
                     echo "$out"
                     return 0
@@ -4402,11 +4408,26 @@ spec:
                   sleep 2
                 done
               }
+              seed() {
+                seed_at quick-spot-ledger.match-quickstart.svc.cluster.local:7100 "$@"
+              }
+              seed_bots() {
+                seed_at quick-spot-ledger-1.match-quickstart.svc.cluster.local:7110 "$@"
+              }
               seed eth --users 0-9 --fund ETH=1000
               seed btc --users 0-9 --fund BTC=10
               seed usd --users 0-9 --fund USD=1000000
               seed gbp --users 0-9 --fund GBP=1000000
               seed usdt --users 0-9 --fund USDT=1000000
+              # Dedicated liquidity-rs accounts live in the 1000+ user shard.
+              seed_bots eth-bots --users 9001-9003 --fund ETH=1000
+              seed_bots btc-bots --users 9001-9003 --fund BTC=10
+              seed_bots usd-bots --users 9001-9003 --fund USD=1000000
+              seed_bots gbp-bots --users 9001-9003 --fund GBP=1000000
+              seed_bots usdt-bots --users 9001-9003 --fund USDT=1000000
+              # User 2 is the boosted demo/options account, especially USD.
+              seed user2-boost --users 2 --fund ETH=10000 --fund BTC=1000 \
+                --fund USD=100000000 --fund GBP=10000000 --fund USDT=100000000
           resources:
             requests:
               cpu: 10m

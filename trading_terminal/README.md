@@ -81,7 +81,8 @@ symbol, and cancel/reject reasons map to typed copy (`fok_unfillable`, `post_onl
 mark-band phrase, and the options page emits one fill notification per order instead of a
 duplicate "submitted" + "filled" pair. The Orders panel includes per-user Trade/Order History sourced from the BFF history
 endpoints (role, fee asset/amount, realized PnL, symbol, filters, cursor pagination, CSV) and keeps
-the raw engine stream as a collapsed debug disclosure. History is request-based, not live: it loads
+the raw engine stream as a collapsed debug disclosure. Trade history renders newest-first by
+intake time (then trade id and order id), matching the BFF time cursor. History is request-based, not live: it loads
 on opening the History view or changing target/tab/date filters, and otherwise refreshes only when
 the user clicks **Refresh**, so active trading does not induce background history traffic. Tickets reset per product/target/user and
 show a review-before-post summary; spot Mid snaps via exact decimal helpers; perp conditionals

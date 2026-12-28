@@ -55,6 +55,24 @@ test("spot and perp trade rows preserve role, fee, realized PnL and timestamps",
   assert.equal(perp[0].side, "SELL");
 });
 
+test("trade rows sort by time descending across mixed trade ids", () => {
+  const rows = parseTradeRows("spot", [
+    { tradeId: 20, orderId: 1, time: 100, isBuyer: true, isMaker: false },
+    { tradeId: 5, orderId: 2, time: 300, isBuyer: true, isMaker: false },
+    { tradeId: 7, orderId: 4, time: 200, isBuyer: false, isMaker: true },
+    { tradeId: 20, orderId: 3, time: 100, isBuyer: true, isMaker: false },
+  ]);
+  assert.deepEqual(
+    rows.map((row) => [row.time, row.tradeId, row.orderId]),
+    [
+      [300, "5", "2"],
+      [200, "7", "4"],
+      [100, "20", "3"],
+      [100, "20", "1"],
+    ],
+  );
+});
+
 test("filters and CSV export escape commas and quotes", () => {
   const trades = parseTradeRows("perpetual", [
     { tradeId: 1, orderId: 1, side: "BUY", maker: false, price: "100", qty: "1", time: 10, symbol: "BTCUSDT" },

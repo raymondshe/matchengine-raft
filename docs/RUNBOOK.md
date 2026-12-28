@@ -124,7 +124,14 @@ Three lab clients keep the books and tapes moving without manual order entry. Th
 BFF → ledger → dispatcher → engine → ingestor path as the UI. The spot and perpetual examples run
 against the bare-metal stack (`./scripts/demo-local-mvp.sh --terminal`); the options example runs
 against the OrbStack QQQ cell. Start the target stack if it is not already running, then run the
-simulators in separate terminals.
+simulators in separate terminals. These in-repo Python simulators are bare-metal lab clients and
+take explicit `--maker-user`/`--taker-user` flags. The quickstart's external `liquidity-rs` bots use
+dedicated accounts instead: `9001` for the spot/perp/delivery makers, `9002` for the trade
+simulator and `9003` for the options maker; the trade simulator's stale-order sweep only cancels
+`trade-sim-` client ids. Manual traders retain reserved accounts **1–4**, and **user 1** is the clean demo
+default in the terminal; **user 2** is boosted for deep manual/options testing (100,000,000 USD and
+USDT, 10,000,000 GBP, 1,000 BTC and 10,000 ETH). The quickstart seed funds both users `0–9` and the
+bot accounts `9001–9003`.
 
 Spot (fixed reference price; spot has no mark feed):
 

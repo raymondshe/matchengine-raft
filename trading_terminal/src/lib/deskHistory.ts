@@ -70,9 +70,18 @@ function record(value: unknown): Record<string, unknown> {
   return value && typeof value === "object" ? (value as Record<string, unknown>) : {};
 }
 
+function descendingId(left: string, right: string): number {
+  if (/^\d+$/.test(left) && /^\d+$/.test(right)) {
+    const a = BigInt(left);
+    const b = BigInt(right);
+    return a === b ? 0 : a > b ? -1 : 1;
+  }
+  return right.localeCompare(left);
+}
+
 export function parseTradeRows(product: HistoryProduct, raw: unknown): DeskTradeRow[] {
   if (!Array.isArray(raw)) return [];
-  return raw.map((item) => {
+  const rows = raw.map<DeskTradeRow>((item) => {
     const row = record(item);
     const isSpot = product === "spot";
     const maker = isSpot ? row.isMaker === true : row.maker === true;
@@ -99,6 +108,14 @@ export function parseTradeRows(product: HistoryProduct, raw: unknown): DeskTrade
       time: num(row.time),
     };
   });
+  // The BFF orders fills by time descending; keep the same deterministic
+  // tie-break client-side so merged/historical pages never reshuffle.
+  return rows.sort(
+    (a, b) =>
+      b.time - a.time ||
+      descendingId(a.tradeId, b.tradeId) ||
+      descendingId(a.orderId, b.orderId),
+  );
 }
 
 export function parseOrderRows(raw: unknown): DeskOrderRow[] {

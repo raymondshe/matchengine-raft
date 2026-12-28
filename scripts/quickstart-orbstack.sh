@@ -406,10 +406,15 @@ quickstart is ready.
   Order BFF      http://127.0.0.1:$ORDERS_PORT/  (demo UI: http://127.0.0.1:$ORDERS_PORT/demo/)
 
 Demo users 0-9 have 1,000,000 USD, GBP and USDT plus 1,000 ETH and 10 BTC on
-the spot ledger. Use the terminal Wallet page to bridge USDT to the perpetual
-ledger, BTC/ETH to the delivery cell and USD to the options ledger. The
-delivery page is at /?view=delivery; the option chain has 10 calls and 10 puts
-at strikes 600-690.
+the spot ledger. Users 1-4 are reserved for manual traders; the terminal
+defaults to clean demo user 1; user 2 is boosted for deep manual/options
+testing (100,000,000 USD/USDT, 10,000,000 GBP, 1,000 BTC and 10,000 ETH). The
+external liquidity-rs bots use dedicated accounts 9001 (spot/perp/delivery
+makers), 9002 (trade simulator) and 9003 (options maker), also seeded on the
+spot ledger. Use the terminal Wallet page
+to bridge USDT to the perpetual ledger, BTC/ETH to the delivery cell and USD to
+the options ledger. The delivery page is at /?view=delivery; the option chain
+has 10 calls and 10 puts at strikes 600-690.
 
 EOF
   if [ "$NO_FORWARD" -eq 0 ]; then
