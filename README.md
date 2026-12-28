@@ -17,7 +17,10 @@
 > operations, or any regulated financial service. The code, architecture, security model, risk
 > controls and operational tooling are experimental reference material and have not been audited,
 > hardened, or certified for production deployment. Do not deploy this project with real funds,
-> real user data, or in any production environment.
+> real user data, or in any production environment. **Any use for illegal financial activities is
+> strictly forbidden**, including fraud, money laundering, terrorist financing, illegal
+> fundraising, unlicensed financial services, market manipulation, or facilitating any criminal
+> offense.
 
 <p align="center">
   <img src="./match_engine/MatchEngineRaft.png" alt="Matchengine Raft logo" width="380">
