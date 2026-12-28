@@ -9,6 +9,16 @@
 
 # ⚡ Matchengine Raft
 
+> [!WARNING]
+> **Educational and technical discussion use only — not for production use.**
+>
+> This project is provided **strictly for education and technical discussion/debate**. It is **not
+> intended for production use at all**, including real-money trading, asset custody, exchange
+> operations, or any regulated financial service. The code, architecture, security model, risk
+> controls and operational tooling are experimental reference material and have not been audited,
+> hardened, or certified for production deployment. Do not deploy this project with real funds,
+> real user data, or in any production environment.
+
 <p align="center">
   <img src="./match_engine/MatchEngineRaft.png" alt="Matchengine Raft logo" width="380">
 </p>
