@@ -248,14 +248,53 @@ async fn serve_desk_stream(
 
     actix_web::rt::spawn(async move {
         let _lease = lease;
-        let snapshot_assets = app.assets(&target, user_id).await.ok();
-        let snapshot = json!({
+        // The desk SNAPSHOT is the terminal's single initial user-state read:
+        // assets plus own open orders and (for perp/delivery) account/risk,
+        // conditionals and transfers. Live changes then arrive as push frames
+        // on this socket; no REST /state snapshot is exposed to the terminal.
+        let (snapshot_assets, state_version, orders, perp) = match app
+            .backend(&target)
+            .ok()
+            .filter(|backend| backend.product != Product::Options)
+        {
+            Some(backend) => {
+                // Capture the event cursor before the owner-order read so
+                // a concurrent event makes the snapshot conservatively
+                // stale rather than silently dropping an update.
+                let state_version = backend.events_version().await;
+                let (assets, orders, perp) = tokio::join!(
+                    app.assets(&target, user_id),
+                    backend.user_open_orders(user_id),
+                    backend.perp_view(user_id),
+                );
+                (assets.ok(), state_version, orders.ok(), perp.ok().flatten())
+            }
+            None => (app.assets(&target, user_id).await.ok(), None, None, None),
+        };
+        let mut snapshot = json!({
             "e": "SNAPSHOT",
             "E": now_ms(),
             "target": target,
             "user_id": user_id,
             "assets": snapshot_assets,
         });
+        if let Some(state_version) = state_version {
+            snapshot["stateVersion"] = json!({
+                "log_index": state_version.log_index,
+                "ordinal": state_version.ordinal,
+            });
+        }
+        if let Some(orders) = orders {
+            snapshot["orders"] = json!(
+                orders
+                    .into_iter()
+                    .map(|order| order.projection)
+                    .collect::<Vec<_>>()
+            );
+        }
+        if let Some(perp) = perp {
+            snapshot["perp"] = json!(perp);
+        }
         let _ = session.text(snapshot.to_string()).await;
         let mut ping = tokio::time::interval(std::time::Duration::from_secs(180));
         let mut expiry = tokio::time::interval(std::time::Duration::from_secs(60));

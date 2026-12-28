@@ -2,6 +2,37 @@
 
 Completed work record moved out of [`TODO.md`](../TODO.md). Newest first; `git log -- TODO.md` preserves the full inline record from earlier revisions.
 
+- **2026-12-28 — Terminal state API retired; user-scoped WebSocket snapshot and scoped reads.**
+  - **Root cause:** `useDesk` scheduled a debounced/max-wait `fresh=1` `/api/v1/state` read for
+    every private order-report state change, and the heavy combined state view exposed
+    node/engine/ledger/topology/book internals to the browser.
+  - **BFF:** removed the public `/api/v1/state` route (the legacy `/demo/api/state` stays
+    internal to the embedded demo console and is no longer proxied by the terminal edge).
+    `/api/v1/backends` is now a sanitized public projection with engine/ledger addresses,
+    internal target ids and routing modes removed. Added user-scoped
+    `/api/v1/perp/account` (perp/delivery account, positions, mark/risk, conditionals,
+    transfers, `seq`) and `/fapi/v1/openOrders`; both desktop openOrders routes now read only
+    the owner-indexed order pages, attach additive `desk` freeze/leverage/parked metadata and
+    `X-Desk-State-Version`, and no longer fan out through `app.state`. The desk private-stream
+    `SNAPSHOT` now carries assets, own open orders/stops and the perp/delivery account block
+    with a conservative event cursor. ExchangeInfo and `/delivery/v1/contracts` publish the
+    public symbol-config metadata the terminal needs for client-side estimates; internal
+    perp/options/delivery ledger target ids are no longer published in those public discovery
+    documents.
+  - **Terminal:** initial/reconnect desk state comes from the WebSocket `SNAPSHOT`; normalized
+    `executionReport`/`ORDER_TRADE_UPDATE`/`ACCOUNT_UPDATE` frames patch locally with no
+    follow-up REST read. Only explicit writes/errors, a bounded reconciliation and a one-shot
+    disconnected fallback use scoped openOrders/perp-account reads (with delayed asset fallback
+    on the private feed). Delivery discovery uses `/delivery/v1/contracts`; the SPA never calls
+    `/api/v1/state`, `/api/v1/backends` or `/demo/api/*`. Added `deskSnapshot` pure helpers and
+    transport/source regression tests.
+  - **Rollout/verification:** rolled `matchengine-order-system:0.0.41-statefree4` and
+    `matchengine-trading-terminal:0.0.41-statefree5` through the manager public upgrade APIs
+    (`quick-orders`, `quick-terminal` both `Ready`). Live spot/perp/delivery/wallet checks show
+    zero `/api/v1/state` or `/api/v1/backends` calls, WS `SNAPSHOT` rows/freezes/risk, and one
+    scoped write reconciliation on ticket submit; order-system tests 213 passed/2 ignored, plus
+    terminal `check`/`test`/`build`, docs and pins checks.
+
 - **2026-12-27 — #67f–#67i finish: async-WAL overlap, core workers, front-door keepalive and poll-coalesced read caches (partial on latency gates).**
   - **Engine async WAL + core workers:** `log_store.rs` now writes page-cache WAL appends inline
     on the async-WAL/no-fsync paths (fsync stays on the blocking worker), writes the un-fsynced

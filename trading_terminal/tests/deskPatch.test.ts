@@ -67,17 +67,6 @@ function perpEconomics(
 
 function state(orders: DeskOrderEntry[]): DeskState {
   return {
-    node: {
-      id: 1,
-      http_addr: "http://127.0.0.1:21001",
-      healthy: true,
-      ready: true,
-      is_leader: true,
-      leader_id: 1,
-      leader_addr: "http://127.0.0.1:21001",
-      raft_state: "Leader",
-      term: 1,
-    },
     symbol: {
       config: {
         symbol_id: 1,
@@ -90,15 +79,9 @@ function state(orders: DeskOrderEntry[]): DeskState {
       },
       locked: true,
     },
-    book: {
-      sequence: 10,
-      spread: null,
-      last_trade_price: null,
-      depth: { bids: [], asks: [] },
-    },
+    book: { last_trade_price: null },
     orders: { items: orders, total: orders.length },
     stops: { items: [] },
-    freeze: null,
   };
 }
 
@@ -280,7 +263,7 @@ test("perp private amendments and new rows re-price freeze from sibling metadata
   assert.equal(amendedEntry.economics?.perpetual?.initial_margin, "110");
 
   // A brand-new sequence inherits the sibling's leverage/fee metadata and
-  // uses the private frame's reduce-only flag instead of waiting for `/state`.
+  // uses the private frame's reduce-only flag instead of waiting for a REST snapshot.
   const reduceOnly = patchDeskStateOrder(
     amended,
     report({

@@ -58,6 +58,13 @@ export interface SymbolInfo {
   quantity_decimals?: number | null;
   quantity_step?: string | null;
   quote_decimals?: number | null;
+  /** Public symbol config metadata carried by exchangeInfo/delivery contracts. */
+  symbolId?: number | null;
+  baseAssetClass?: string | null;
+  baseAssetDecimals?: number | null;
+  quoteAssetClass?: string | null;
+  quoteAssetDecimals?: number | null;
+  feeAssetPolicy?: string | null;
   /** Canonical option/feed terms from exchangeInfo (no `/md/info` needed). */
   underlying?: string;
   expiryDate?: number;
@@ -269,17 +276,6 @@ export interface DeskSymbol {
   locked: boolean;
 }
 
-export interface DeskNode {
-  id: number;
-  http_addr: string;
-  healthy: boolean;
-  ready: boolean;
-  is_leader: boolean;
-  leader_id: number | null;
-  leader_addr: string | null;
-  raft_state: string;
-  term: number;
-}
 
 export interface DepthEntry {
   price: string;
@@ -435,33 +431,62 @@ export interface DeskEventsState {
 }
 
 export interface DeskState {
-  backends?: DeskBackends;
   /** Target product (`spot`, `perpetual`, `delivery`, `options`). */
   product?: string;
-  node: DeskNode;
   symbol: DeskSymbol;
-  book: DeskBook;
+  /** Only the last trade is kept for client-side market-order estimates. */
+  book: { last_trade_price: string | null };
   orders: { items: DeskOrderEntry[]; total: number };
   stops: { items: DeskOrderEntry[] };
-  freeze: { total: { amount: string; asset: string; orders: number }[]; estimated: number; unestimated: number } | null;
   /** Engine event cursor this snapshot was built from (stale-response guard). */
   stateVersion?: DeskEventId | null;
   /** Ledger applied sequence for the perp/options view, when present. */
   ledgerSeq?: number | null;
-  events?: DeskEventsState;
-  /** Present on a perpetual target; carries replicated open interest/risk. */
+  /** Present on a perpetual or delivery target; user-scoped account state. */
+  perp?: DeskPerpState | null;
+}
+
+/** Additive metadata on the Binance-shaped openOrders row. */
+export interface DeskOrderProjection {
+  order: DeskOrderEntry["order"];
+  economics: Economics | null;
+  leverage?: number;
+  parked?: boolean;
+}
+
+export interface DeskOpenOrderRow {
+  desk?: DeskOrderProjection | null;
+}
+
+/** User-scoped private-stream SNAPSHOT payload for spot/perp/delivery. */
+export interface DeskStreamSnapshot {
+  type?: string;
+  e?: "SNAPSHOT";
+  E?: number;
+  target?: string;
+  user_id?: number;
+  assets?: {
+    balances?: DeskAssets["balances"];
+    schema_version?: number;
+    target?: string;
+    user_id?: number;
+    enforced?: boolean;
+    ledger?: boolean;
+    source_target?: string;
+    spot_balances?: DeskAssets["spot_balances"] | null;
+  } | null;
+  stateVersion?: DeskEventId | null;
+  orders?: DeskOrderProjection[] | null;
   perp?: DeskPerpState | null;
 }
 
 export interface DeskTarget {
   id: string;
   label?: string;
-  http_addr?: string;
   product?: string;
   /** Present on options targets; contract id served by the engine. */
   options_ledger?: boolean;
   options_contract?: number | null;
-  options_target?: number | null;
   options_pricer?: boolean;
   options_underlying?: string;
   /** Public option symbol (the options target's public id). */
@@ -490,7 +515,6 @@ export interface DeskTarget {
   /** Inverse COIN-M delivery futures terms (one ledger cell per collateral coin). */
   delivery_ledger?: boolean;
   delivery_contract?: number | null;
-  delivery_target?: number | null;
   delivery_expiry_ts?: number | null;
   delivery_last_trade_ts?: number | null;
   delivery_settlement_ts?: number | null;
@@ -504,6 +528,13 @@ export interface DeskTarget {
   quantity_decimals?: number | null;
   quantity_step?: string | null;
   quote_decimals?: number | null;
+  /** Public symbol metadata from exchangeInfo/delivery contracts. */
+  symbolId?: number | null;
+  baseAssetClass?: string | null;
+  baseAssetDecimals?: number | null;
+  quoteAssetClass?: string | null;
+  quoteAssetDecimals?: number | null;
+  feeAssetPolicy?: string | null;
 }
 
 export interface DeskBackends {

@@ -4,8 +4,8 @@ This is the product-facing API map for the three markets served by one order-ent
 
 | Product | BFF REST | Binance-compatible REST | Public WebSocket | Private user data |
 |---|---|---|---|---|
-| **Spot** | `/api/v1/*` | `/api/v3/*` (demo subset, incl. `POST/PUT/DELETE /api/v3/userDataStream`) | `/ws`, `/ws/<stream>`, `/stream` | Unified `/api/v1/private/stream` or `/private/stream` (listen key via `/api/v3/userDataStream`, or legacy `user_id`): balances, match events, normalized `executionReport` plus REST state |
-| **Perpetual** | `/api/v1/*`, `/api/v1/perp/*` | no Binance `/fapi/v1` order API; `POST/PUT/DELETE /fapi/v1/listenKey` plus `/fapi/v1/premiumIndex`, `/fapi/v1/indexPriceKlines` and `/fapi/v1/markPriceKlines` (market data) | same public hub, including `<symbol>@markPrice` | Unified `/api/v1/private/stream` or `/private/stream` (same listen-key store): balances, match events, normalized `ORDER_TRADE_UPDATE`/`ACCOUNT_UPDATE` plus REST state/positions/conditionals |
+| **Spot** | `/api/v1/*` | `/api/v3/*` (demo subset, incl. `POST/PUT/DELETE /api/v3/userDataStream`) | `/ws`, `/ws/<stream>`, `/stream` | Unified `/api/v1/private/stream` or `/private/stream` (listen key via `/api/v3/userDataStream`, or legacy `user_id`): assets, initial user snapshot, match events and normalized `executionReport`; REST stays for writes and scoped reconciliation |
+| **Perpetual** | `/api/v1/*`, `/api/v1/perp/*` | no Binance `/fapi/v1` order API; `POST/PUT/DELETE /fapi/v1/listenKey` plus `/fapi/v1/premiumIndex`, `/fapi/v1/indexPriceKlines` and `/fapi/v1/markPriceKlines` (market data) | same public hub, including `<symbol>@markPrice` | Unified `/api/v1/private/stream` or `/private/stream` (same listen-key store): assets, initial user snapshot, match events and normalized `ORDER_TRADE_UPDATE`/`ACCOUNT_UPDATE`; `/api/v1/perp/account` and conditionals provide scoped REST reads |
 | **Options** | `/options/v1/*` | `/eapi/v1/*` | public hub plus `optionMarkPrice`/`optionTicker`/`optionOpenInterest`/`!index@arr`/`!optionSymbol`; `/market/stream` and `/public/stream` aliases | `/private/stream` or `/api/v1/private/stream?target=<option>` (same listen-key store) |
 
 Deep dives:
@@ -41,8 +41,10 @@ order-entry BFF  ──gRPC──►  spot ledger / perp ledger / options ledger
   engine/symbol (one options contract for an options target). `--targets targets.json` lists them;
   every replica can serve every user.
 - **Spot/perp** requests select a target with `target=<target-id>` (for example `gbpusd` or
-  `btcusdt-perp`). The order BFF's `/api/v1/backends` and `/api/v1/state` return the configured
-  target list.
+  `btcusdt-perp`). The terminal discovers products from the Binance-compatible `exchangeInfo`
+  documents plus `/delivery/v1/contracts`; `/api/v1/backends` is a sanitized public catalog for
+  runtimes that still need it. It never exposes engine/ledger addresses, target ids or routing
+  metadata, and the legacy combined `/state` view is internal to the embedded demo console only.
 - **Options** requests prefer `symbol=<canonical option symbol>` (for example
   `QQQ-261225-600-C`). `target=` remains accepted for target files and operator scripts; responses
   and status URLs use the public symbol, never the lowercase internal target id
@@ -67,10 +69,9 @@ ledger ports are internal trusted-service endpoints.
 
 ### 1.2 Live target metadata
 
-`/api/v1/backends` and the `backends` block of `/api/v1/state` carry the operator's
-`LiveContract` projection on every target. `/api/v1/state` accepts `include_backends=false` for
-a poller that already holds the catalog; the terminal reads `/api/v1/backends` once and sends
-that flag on its initial/after-write/event-triggered state reads. Spot/perp targets use the same fields; options targets
+`/api/v1/backends`, the product `exchangeInfo` documents and `/delivery/v1/contracts` carry the
+operator's `LiveContract` projection on every target (the public `/api/v1/backends` projection
+strips internal topology/routing fields). Spot/perp targets use the same fields; options targets
 add the family projection used to gate a chain refresh:
 
 | Field | Product | Meaning |
@@ -87,14 +88,14 @@ catalog also carries a root `catalogRevision` (monotonic across reloads) and per
 Following Binance, discovery and lifecycle metadata have one client-facing source: the three
 product `exchangeInfo` documents (`/api/v3/exchangeInfo`, `/fapi/v1/exchangeInfo`,
 `/eapi/v1/exchangeInfo`). They carry the target/feed identity, precision, option terms, `phase`,
-`tradingStatus` and `chainRevision`; `/api/v1/backends` and `/api/v1/state` expose the same fields
-for native clients. The terminal loads these documents on session start and refreshes them on tab
-visibility or after a `target_closed` rejection — there is no dedicated target-phase endpoint and
-no periodic metadata poll. Live feed readiness comes from the public `/md/ws` `status` frame, not
+`tradingStatus` and `chainRevision`; the sanitized `/api/v1/backends` projection exposes the same public
+fields for native clients. The terminal loads these documents (plus `/delivery/v1/contracts` for
+delivery) on session start and refreshes them on tab visibility or after a `target_closed`
+rejection — there is no dedicated target-phase endpoint and no periodic metadata poll. Live feed readiness comes from the public `/md/ws` `status` frame, not
 from `/md/ready`; `/md/info` and `/md/ready` remain market-data service internals/probes and are
-not read by the terminal. The legacy `/demo/api/*` paths remain as compatibility aliases for old
-clients; new clients use `/api/v1/*` (plus the Binance-shaped `/api/v3/*`, `/fapi/v1/*`,
-`/eapi/v1/*`).
+not read by the terminal. `/demo/api/*` belongs to the embedded internal demo console and is not
+proxied by the terminal edge; browser/partner clients use the user-scoped `/api/v1/*` routes plus
+the Binance-shaped `/api/v3/*`, `/fapi/v1/*` and `/eapi/v1/*` surfaces.
 
 An options target in `close_only`, `settling`, `expired`, `settled` or `delisted` is close-only for
 new risk: the BFF returns `400 options_contract_not_trading` for a non-reduce-only placement before
@@ -107,7 +108,7 @@ deployment, engine not ready or ledger contract not applied) remain non-tradeabl
 
 For a ledger-enforced spot target, the BFF overlays the ledger's replicated close-only gate
 (`GetTargetStatus`, cached for 500 ms) onto every phase surface: `/api/v1/backends`,
-`/api/v1/state`, and `/api/v3/exchangeInfo` (`status: BREAK`,
+`/api/v3/exchangeInfo`, and `/delivery/v1/contracts` (`status: BREAK`,
 `isSpotTradingAllowed: false`) report `close_only` while the gate is closed and `unavailable` when
 the gate cannot be read. The terminal shows a “Trading unavailable / close-only” banner in the
 ticket, disables new spot Buy/Sell entry (and new perp risk except reduce-only closes), and maps
@@ -131,16 +132,19 @@ strings. The engine uses 18-scale fixed-point integers; the JSON never uses a bi
 The BFF and the engine reject values with more fractional digits than the replicated symbol config
 allows. Tick/lot rules come from `GET /api/v3/exchangeInfo` (spot),
 `GET /fapi/v1/exchangeInfo` (perpetual) or `GET /eapi/v1/exchangeInfo` (options). The terminal
-uses those three Binance-shaped documents as its tradeable-product catalog and falls back to the
-BFF's `/api/v1/backends` when an older BFF omits the target extensions.
+uses those three Binance-shaped documents plus `/delivery/v1/contracts` as its tradeable-product
+catalog. It does not read the internal demo-console catalog.
 
 All discovery surfaces publish the same canonical identity and precision metadata (#63g):
 `symbol` is the canonical public API symbol (uppercase for spot/perp, `QQQ-YYMMDD-STRIKE-C|P` for
 options), `targetId` is the internal BFF target id, `contractId` is the options-ledger contract id
 when applicable, and `marketDataSymbol` is the `/md/ws` feed/topic key. Precision fields are
 camelCase (`priceDecimals`, `priceTick`, `quantityDecimals`, `quantityStep`, `quoteDecimals`) and
-Binance `filters` carry the same `tickSize`/`stepSize`; `/api/v1/backends` and `/api/v1/state`
-keep their snake_case aliases (`price_decimals`, `price_tick`, `quantity_step`, …), and native
+Binance `filters` carry the same `tickSize`/`stepSize`; the exchangeInfo documents and delivery
+contracts also publish the public symbol-config fields (`symbolId`, `baseAssetClass`,
+`quoteAssetClass`, `feeAssetPolicy`, base/quote precision) the terminal needs for client-side
+estimates; `/api/v1/backends` keeps its snake_case aliases (`price_decimals`, `price_tick`,
+`quantity_step`, …), and native
 `/options/v1/contract` also keeps `qtyStep`/`stepSize`. Market-data `/md/info` (service-internal; terminal discovery uses exchangeInfo) keys streams by
 `symbol`/`marketDataSymbol`, adds `apiSymbol`, `targetId`, `contractId` and flat option terms
 (`underlying`, `expiryDate`, `strikePrice`, `side`, `multiplier`), and its `symbol_id` is opaque:
@@ -238,22 +242,24 @@ rejected/margin, `-2011`/`-2013` unknown order and `-2018` insufficient balance.
 
 ### 2.5 BFF auth and browser safety
 
-- `/api/v1/*` is the native BFF API (the legacy `/demo/api/*` alias remains for old clients and
-  the embedded WebUI). Mutations require an `X-Demo-Action: submit` action header and refuse
-  cross-origin browser requests. There is no user authentication in the BFF; `user_id` selects
-  the account.
+- `/api/v1/*` is the user-scoped native BFF API. `/demo/api/*` is the embedded internal demo
+  console (not proxied by the terminal nginx edge); `/api/v1/state` is retired and the terminal
+  never reads the demo state view. Mutations require an `X-Demo-Action: submit` action header and
+  refuse cross-origin browser requests. There is no user authentication in the BFF; `user_id`
+  selects the account.
 - `/api/v3/*` is a local unsigned adapter: `X-MBX-APIKEY`, `timestamp`, `recvWindow` and
   `signature` are accepted but ignored. The account is selected with `userId` (default `0`).
 - `/eapi/v1/*` private routes require `X-MBX-APIKEY` plus HMAC-SHA256
   `timestamp`/`recvWindow`/`signature`; `--options-api-allow-user-id` is the explicit demo fallback.
 - The BFF is intended behind a gateway that owns TLS, authentication and rate limiting. Do not
-  expose `/api/v1/*`, `/demo/api/*`, or the internal engine/ledger ports directly to the public internet.
+  expose `/api/v1/*`, the internal demo console `/demo/api/*`, or the internal engine/ledger
+  ports directly to the public internet. Engine/ledger addresses and target routing metadata are
+  stripped from public catalog responses.
 
 ### 2.6 Pagination and bounds
 
 | Surface | Bound |
 |---|---|
-| `/api/v1/state` | one bounded per-user snapshot (up to 200 orders/stops) per depth; snapshot cached for 1 s, serialized bodies poll-coalesced for 5 ms (`fresh=1` bypasses) |
 | `/api/v1/book` | 200 rows per response |
 | `/api/v1/events` | page limit 1–1000 (default 100); `wait_ms=0` pages share a 10 ms serialized poll-coalescing cache |
 | `/api/v1/orders/batch` | up to 64 intents (spot/perp/delivery; see route notes) |
@@ -270,14 +276,14 @@ rejected/margin, `-2011`/`-2013` unknown order and `-2018` insufficient balance.
 
 ## 3. Spot BFF
 
-Base path: `http://<bff>/api/v1` (legacy alias: `/demo/api`). Mutations require the action header (`X-Demo-Action: submit`, retained for compatibility).
+Base path: `http://<bff>/api/v1`. The embedded internal demo console uses `/demo/api`. Mutations require the action header (`X-Demo-Action: submit`, retained for compatibility).
 
 ### 3.1 Routes
 
 | Method | Path | Purpose |
 |---|---|---|
-| `GET` | `/backends` | Configured targets and product metadata: `symbol`, `targetId`, `contractId` (options), `marketDataSymbol`, `tradingStatus`, option terms (`underlying`, `expiryDate`, `lastTradeTs`, `settlementTs`, `cutoffTime`, `strikePrice`, `side`, `multiplier`) and camelCase precision fields plus the legacy snake_case aliases |
-| `GET` | `/state?target=…&depth=…&user_id=…&include_backends=false` | Per-user spot/perp state: book, own orders/stops, freeze, perp overlay/positions, node health; the target catalog is included unless `include_backends=false` |
+| `GET` | `/backends` | Sanitized public target/product metadata: `symbol`, `targetId`, `contractId` (options), `marketDataSymbol`, `tradingStatus`, option terms and precision fields. Internal engine/ledger addresses, target ids and order-routing fields are removed |
+| `GET` | `/perp/account?target=…&user_id=…` | User-scoped perp/delivery account block: `account`, `positions`, `mark`, `risk`, `account_risk`, `conditionals`, `transfers`, `seq` (no node/book/catalog internals) |
 | `GET` | `/assets?target=…&user_id=…` | Ledger-backed balances (`asset`, `free`, `locked`) |
 | `GET` | `/book?target=…&depth=…` | Full book view (bids/asks/stops, capped) |
 | `GET` | `/events?target=…&after_log_index=…&after_ordinal=…&limit=…` | Replicated match-event cursor page |
@@ -357,15 +363,16 @@ batch and amend); the message names the tick/step.
 `/freeze` returns the estimated frozen asset/amount and fill deliveries from the replicated symbol
 config and fee policy; it is an estimate, not a ledger balance.
 
-### 3.3 State and balances
+### 3.3 User-scoped reads and balances
 
-`GET /api/v1/state` returns:
-
-- `target`, `product`, `backend` (configured target) and `backends` (all targets; omitted when
-  `include_backends=false`);
-- `symbol` config, `book`, own `orders`/`stops`, `events` and node health;
-- for a perp target, a `perp` block with positions, conditionals, transfers and instrument risk;
-- a user-specific bounded snapshot, not a clone of the full book.
+`GET /api/v1/state` is retired for terminal clients: the legacy combined snapshot exposed
+node/engine/ledger/topology internals and a full book/catalog view to the browser. The terminal
+instead receives its initial user snapshot over the private WebSocket (`SNAPSHOT` with assets,
+own open orders/stops and the perp/delivery account block), applies live updates from that socket,
+and uses focused user-scoped REST reads only for writes, errors and reconciliation:
+`GET /api/v3/openOrders` / `GET /fapi/v1/openOrders`, `GET /api/v1/perp/account` and
+`GET /api/v1/perp/conditionals`. The embedded demo console still uses `/demo/api/state`, which is
+internal-only and not proxied by the terminal edge.
 
 `GET /api/v1/assets` returns the selected ledger balances. A spot target aggregates every
 spot-ledger asset code known to the target catalog (its pair plus bridge collateral advertised by
@@ -405,7 +412,7 @@ so the next page can include the second row. The `fromId` filter stays numeric.
 | `POST` | `/api/v3/order/cancelReplace` | Atomic cancel-then-place (`STOP_ON_FAILURE`/`ALLOW_FAILURE`) by `cancelOrderId` or `origClientOrderId` |
 | `DELETE` | `/api/v3/order` | `symbol` plus `orderId` or `origClientOrderId` |
 | `GET` | `/api/v3/order` | `symbol` plus `orderId` or `origClientOrderId` |
-| `GET` | `/api/v3/openOrders` | Optional `symbol`; all spot targets otherwise |
+| `GET` | `/api/v3/openOrders` | Optional `symbol`; all spot targets otherwise. User-scoped rows carry an additive `desk` object (`order`, `economics`, `leverage`, `parked`) and `X-Desk-State-Version` cursor header |
 | `DELETE` | `/api/v3/openOrders` | Required `symbol`; cancels every open order for `userId` on that spot symbol (paginated; per-order `cancelled`/`pending`/`errors` outcomes) |
 | `GET` | `/api/v3/account` | Ledger balances; optional `symbol` |
 | `GET` | `/api/v3/exchangeInfo` | Replicated symbol filters |
@@ -438,7 +445,7 @@ engine fill rows (`tradeId`, `price`, `qty`, `commission`, `commissionAsset`, `m
 
 ## 4. Perpetual BFF
 
-A perpetual target uses the same `/api/v1` place/cancel/amend/state routes with
+A perpetual target uses the same `/api/v1` place/cancel/amend and user-scoped account routes with
 `"target":"<perp-target>"` and the perp-only fields:
 
 | Field | Notes |
@@ -457,7 +464,8 @@ A perpetual target uses the same `/api/v1` place/cancel/amend/state routes with
 | `GET` | `/api/v1/perp/conditionals?target=…&user_id=…&limit=…` | Conditional list |
 | `GET` | `/api/v1/perp/conditionals/{order_id}` | One conditional |
 | `POST` | `/api/v1/perp/conditionals/{order_id}/cancel` | Cancel a conditional |
-| `GET` | `/api/v1/state?target=…&user_id=…` | The `perp` block: positions, conditionals, transfers, risk |
+| `GET` | `/api/v1/perp/account?target=…&user_id=…` | The user-scoped perp/delivery account block: account, positions, mark, instrument risk, account risk, conditionals, transfers and ledger `seq` (no node/book/catalog internals) |
+| `GET` | `/fapi/v1/openOrders` | Optional perp/delivery `symbol` (`BTCUSDT-PERP`, target id or delivery contract); user-scoped rows carry additive `desk` metadata (`order`, `economics`, `leverage`, `parked`) and `X-Desk-State-Version` |
 | `POST` | `/api/v1/wallet/transfer` | Spot ↔ perp collateral bridge |
 | `POST/DELETE/GET` | `/fapi/v1/order` | Perp order place/cancel/query with `newOrderRespType=ACK|RESULT|FULL`, `waitMs` (0..=2000), explicit lifecycle statuses and `origClientOrderId` lookup |
 | `DELETE` | `/fapi/v1/allOpenOrders` | Required `symbol`; cancels every open perp order for `userId` on that target with per-order `cancelled`/`pending`/`errors` outcomes |
@@ -529,28 +537,30 @@ market-data `/fapi/v1/premiumIndex` fallback, then the replicated perp risk view
 mark service returns `503` with the shared error envelope. Depth/trades/ticker endpoints are the
 REST snapshot fallback after a public WS `resync`.
 
-The `/fapi/v1/order`, `/allOpenOrders`, history (`/allOrders`, `/userTrades`, `/income`) and
-listen-key route subset is implemented, but the broader Binance account/position/leverage/
-margin-type/position-mode API is not; perp mutations outside the order subset still use the BFF
-`/api/v1/*` routes with a perp target.
+The `/fapi/v1/order`, `/openOrders`, `/allOpenOrders`, history (`/allOrders`, `/userTrades`,
+`/income`) and listen-key route subset is implemented, but the broader Binance
+account/position/leverage/margin-type/position-mode API is not; perp mutations outside the order
+subset still use the BFF `/api/v1/*` routes with a perp target.
 
 ### 4.3 Perp private data
 
 The perp collateral balance and the shared spot bridge balances (`spot_balances`) are pushed over
-the private desk/assets socket and match events over the private events socket (see §7.3); the
-terminal no longer polls `/api/v1/assets`, `/api/v1/events` or `/api/v1/state` periodically
-for a perp target. Open orders, account, positions, mark, instrument risk and account risk update
-in place from normalized `ORDER_TRADE_UPDATE`/`ACCOUNT_UPDATE` frames; `/api/v1/state` is the
-initial snapshot and reconnect/write read, while `/perp/positions` and `/perp/conditionals` remain
-explicit REST reads.
+the private desk socket together with the initial `SNAPSHOT` (assets + own open orders + the
+perp/delivery account block), and match events arrive on the same socket or the private events
+socket (see §7.3). The terminal never polls `/api/v1/assets`, `/api/v1/events` or a combined state
+view. Open orders, account, positions, mark, instrument risk and account risk update in place from
+normalized `ORDER_TRADE_UPDATE`/`ACCOUNT_UPDATE` frames; explicit writes/errors use the scoped
+`/fapi/v1/openOrders` and `/api/v1/perp/account` reads, while `/api/v1/perp/positions` and
+`/api/v1/perp/conditionals` remain available for partners.
 
 ---
 
 ### 4.4 Delivery futures BFF
 
-Inverse COIN-M quarterly delivery targets (`product: "delivery"`) use the same native
-`/api/v1/state`, `/api/v1/assets`, `/api/v1/orders`, `/api/v1/perp/positions`, conditional and
-wallet-transfer routes as perpetuals, with base-coin collateral and inverse margin/PnL. Contract
+Inverse COIN-M quarterly delivery targets (`product: "delivery"`) use the same scoped
+`/api/v1/perp/account`, `/api/v1/assets`, `/api/v1/orders`, `/api/v1/perp/positions`,
+conditional and wallet-transfer routes as perpetuals, with base-coin collateral and inverse
+margin/PnL. Contract
 lifecycle status (`listed`, `trading`, `close_only`, `expiry_halt`, `settling`, `settled`,
 `delisted`) gates new risk; reduce-only orders are allowed in `close_only` and post no initial
 margin (only the worst-case base-coin fee reserve is held); delivery ledger engine-order fee rates
@@ -558,7 +568,7 @@ are zero and BFF quotes base-coin holds/fees from the replicated contract spec.
 
 | Method | Path | Notes |
 |---|---|---|
-| `GET` | `/delivery/v1/contracts` | Configured delivery targets with replicated contract metadata (contract/target ids, expiry/cutoff/settlement timestamps, contract type, display alias, multiplier, fees, margin limits and status) |
+| `GET` | `/delivery/v1/contracts` | Configured delivery targets with replicated contract metadata (contract ids, expiry/cutoff/settlement timestamps, contract type, display alias, multiplier, fees, margin limits, status and public symbol-config metadata for terminal discovery) |
 | `GET` | `/delivery/v1/mark/{symbol}` | Delivery index/mark view (V1 `mark = index`; basis/funding fields zero; `live` flags live mode and `sources` names the provenance) proxied from the cell's `delivery-mark` service; accepts target id, public symbol, display alias or contract id |
 | `GET` | `/delivery/v1/positions?user_id=…[&target=…\|&symbol=…]` | User delivery positions with inverse entry, margin, liquidation price and mark |
 | `GET` | `/delivery/v1/account?user_id=…[&target=…\|&symbol=…]` | Base-coin delivery collateral account (available/held) |
@@ -622,8 +632,8 @@ Native contract/chain/mark/state responses publish canonical identity and precis
 `quantityStep`/`stepSize`, `quantityDecimals`, `quoteDecimals`, `underlying`, `underlyingCode`,
 `expiryDate`, `strikePrice`, `side`, `multiplier`) plus `tradingStatus`, `lastTradeTs`,
 `settlementTs` and `cutoffTime` alongside the existing `contractId`/`target`/`expiryTs`/
-`strike`/`right`/`qtyStep` aliases; chain rows also include the raw ledger `status`. `/options/v1/state` and `/api/v1/state` (via `backend` and
-`backends`) keep the public `target` alias while adding `targetId`; `/eapi/v1/exchangeInfo` keeps
+`strike`/`right`/`qtyStep` aliases; chain rows also include the raw ledger `status`. `/options/v1/state` keeps the public `target` alias while adding `targetId`;
+ `/eapi/v1/exchangeInfo` keeps
 `priceScale`/`quantityScale` and adds the same camelCase precision metadata.
 
 Place ticket:
@@ -1055,11 +1065,10 @@ event page:
 Spot uses flat `executionReport`; perp uses `{"e":"ORDER_TRADE_UPDATE","o":{…}}` plus a fresh
 `{"e":"ACCOUNT_UPDATE","a":{"B":[…],"P":[…]},"mark":…,"instrument_risk":…,"account_risk":…}`
 after the ledger ingestor commits (contracts without a position are omitted from `P`). The
-terminal patches open orders, account, positions, mark and risk in place from these frames; the
-desk only reads `/api/v1/state` for the initial snapshot, after a write, or on a socket reconnect
-(no periodic pull and no per-event refresh). The old 700 ms REST cursor poll is no longer needed;
-`GET /api/v1/events` remains for snapshots and non-browser clients, and accepts `wait_ms` up to
-1000.
+terminal patches open orders, account, positions, mark and risk in place from these frames. Its
+frequently changing user state rides this WebSocket; REST reads are limited to initial/fallback
+snapshots, writes, errors and bounded reconciliation. `GET /api/v1/events` remains for snapshots
+and non-browser clients, and accepts `wait_ms` up to 1000.
 
 The terminal uses one multiplexed desk socket for both feeds:
 
@@ -1069,9 +1078,10 @@ ws://<bff>/private/stream?target=btcusdt-perp&listenKey=<key>
 ```
 
 It carries the same `assets`/`events`/`resync` frame types, a connect
-`{"e":"SNAPSHOT","target":…,"user_id":…,"assets":…}` frame, and normalized
-`executionReport`/`ORDER_TRADE_UPDATE`/`ACCOUNT_UPDATE` frames with both the
-flat Binance fields and explicit `clientOrderId`/`intentId`/`eventId`
+`{"e":"SNAPSHOT","target":…,"user_id":…,"stateVersion":…,"assets":…,"orders":[…],"perp":…}`
+frame (own open orders/stops with freeze economics and the user-scoped perp/delivery account
+block), and normalized `executionReport`/`ORDER_TRADE_UPDATE`/`ACCOUNT_UPDATE` frames with both
+the flat Binance fields and explicit `clientOrderId`/`intentId`/`eventId`
 (plus `logIndex`/`ordinal`) identifiers. A listen key validates through the
 same shared store as options and revocation sends `listenKeyExpired` before
 closing; legacy `user_id` remains accepted for the demo trust model. A
@@ -1097,14 +1107,16 @@ listen-key socket closes the previous one, a superseded socket does not
 reconnect, and the open state is readable as
 `document.documentElement.dataset.privateSockets` (`"1"`/`"0"`).
 
-Orders and positions are not part of the assets frame; use:
+Orders and positions are not part of the assets frame; the stream's initial `SNAPSHOT` carries
+them for the terminal, and explicit user-scoped REST reads are:
 
-- `GET /api/v1/state?target=…&user_id=…` — own orders/stops, freeze and perp positions;
-- `GET /api/v1/perp/positions`, `/api/v1/perp/conditionals` — perp-only reads;
+- `GET /api/v3/openOrders`, `/fapi/v1/openOrders` — own resting orders/stops with `desk` metadata;
+- `GET /api/v1/perp/account` — perp/delivery account, positions, risk, conditionals, transfers;
+- `GET /api/v1/perp/positions`, `/api/v1/perp/conditionals` — partner-friendly focused reads;
 - `GET /api/v1/wallet/transfers` — collateral history.
 
-There is no Binance-style spot/perp order/fill user-data stream in this build; the assets and match
-events are product push sockets, not Binance's `executionReport`/`ORDER_TRADE_UPDATE` shapes.
+The normalized `executionReport`/`ORDER_TRADE_UPDATE` frames are Binance-shaped order/account
+pushes on the same product socket; there is no separate Binance user-data stream URL.
 
 ---
 
@@ -1177,7 +1189,7 @@ WebSocket, fill-history, depth-consistency, error/cutoff and listen-key checks i
 |---|---|---|
 | `POST/DELETE/PUT/GET /fapi/v1/order`, `/order/test`, `/batchOrders`, `/countdownCancelAll` | ◐ | `POST/DELETE/GET /fapi/v1/order` implement the perp order subset with ACK/RESULT/FULL and bounded waits; `/order/test`, `/batchOrders` and `/countdownCancelAll` are not exposed on `/fapi/v1`, while native `/api/v1/orders/batch` and `/api/v1/orders/cancel/batch` support perp placement/cancel |
 | `DELETE /fapi/v1/allOpenOrders` | ✅ | Symbol-required scoped mass cancel for the perp target with per-order outcomes |
-| `GET /fapi/v1/openOrders`, `/allOrders`, `/myTrades`, `/income`, `/commissionRate`, `/forceOrders` | ◐ | `/allOrders`, `/userTrades` and `/income` are served from the ledger/retained engine window with pagination, real fees and replayed realized PnL; `/fapi/v1/openOrders`/`myTrades` aliases, `commissionRate` and `forceOrders` remain missing (custom `/api/v1/perp/positions` and conditionals exist) |
+| `GET /fapi/v1/openOrders`, `/allOrders`, `/myTrades`, `/income`, `/commissionRate`, `/forceOrders` | ◐ | `/openOrders`, `/allOrders`, `/userTrades` and `/income` are served from the ledger/retained window with user-scoped desk metadata, pagination, real fees and replayed realized PnL; `/myTrades` alias, `commissionRate` and `forceOrders` remain missing (custom `/api/v1/perp/positions`, `/api/v1/perp/account` and conditionals exist) |
 | `GET /fapi/v2/account`, `/balance`, `/fapi/v2/positionRisk` | ◐ | `/fapi/v1/positionRisk` exposes the isolated position, liquidation price, mark/uPnL and additive `adlRank`/`health`; `/api/v3`-style account/balance remain on `/api/v1/perp/positions`/`state` and `/fapi/v2` aliases are not present |
 | `POST /fapi/v1/leverage`, `/marginType`, `/positionMargin`, `/positionMode`, `/multiAssetsMargin` | ✗ | Leverage is chosen on the order ticket; no account-level leverage/margin-mode mutation routes |
 | `POST/PUT/DELETE /fapi/v1/listenKey`; WS `ACCOUNT_UPDATE`, `ORDER_TRADE_UPDATE`, `MARGIN_CALL`, `ACCOUNT_CONFIG_UPDATE`, `TRADE_LITE` | ◐ | Shared listen-key lifecycle is implemented on `POST/PUT/DELETE /fapi/v1/listenKey`; the unified private sockets push normalized `ORDER_TRADE_UPDATE` and `ACCOUNT_UPDATE` frames with `clientOrderId`/`intentId`/`eventId` and cursor backfill. `MARGIN_CALL`, `ACCOUNT_CONFIG_UPDATE`, `TRADE_LITE` and orders/leverage `/fapi` mutations remain missing |

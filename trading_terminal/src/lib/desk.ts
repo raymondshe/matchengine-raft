@@ -8,13 +8,14 @@
 import type {
   ConditionalBody,
   DeskAssets,
-  DeskBackends,
   DeskConditionalOrder,
   DeskConditionalResult,
+  DeskEventId,
   DeskEventPage,
+  DeskOpenOrderRow,
   DeskOrderStatus,
   DeskPerpPosition,
-  DeskState,
+  DeskPerpState,
   DeskTransferAccount,
   DeskWalletTransfer,
   DeskWalletTransferResult,
@@ -35,11 +36,11 @@ export class DeskError extends Error {
   }
 }
 
-export async function fetchJSON<T>(
+export async function fetchJSONWithHeaders<T>(
   url: string,
   options: RequestInit = {},
   timeoutMs = TIMEOUT_MS,
-): Promise<T> {
+): Promise<{ body: T; headers: Headers }> {
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), timeoutMs);
   try {
@@ -55,10 +56,18 @@ export async function fetchJSON<T>(
       const message = body?.error?.message ?? `${response.status} ${response.statusText}`;
       throw new DeskError(message, response.status, body);
     }
-    return body as T;
+    return { body: body as T, headers: response.headers };
   } finally {
     clearTimeout(timer);
   }
+}
+
+export async function fetchJSON<T>(
+  url: string,
+  options: RequestInit = {},
+  timeoutMs = TIMEOUT_MS,
+): Promise<T> {
+  return (await fetchJSONWithHeaders<T>(url, options, timeoutMs)).body;
 }
 
 function postJSON<T>(url: string, body: unknown): Promise<T> {
@@ -69,22 +78,56 @@ function postJSON<T>(url: string, body: unknown): Promise<T> {
   });
 }
 
-export function getBackends(): Promise<DeskBackends> {
-  return fetchJSON<DeskBackends>("/api/v1/backends");
+function parseDeskStateVersion(value: string | null): DeskEventId | null {
+  const text = (value ?? "").trim();
+  if (!text) return null;
+  const [left, right] = text.split(":");
+  const log_index = Number(left);
+  const ordinal = Number(right ?? "0");
+  if (
+    !Number.isFinite(log_index) ||
+    log_index < 0 ||
+    !Number.isFinite(ordinal) ||
+    ordinal < 0
+  ) {
+    return null;
+  }
+  return { log_index, ordinal };
 }
 
-export function getState(
+/**
+ * User-scoped open orders for one target. `X-Desk-State-Version` carries the
+ * engine cursor captured before the owner-order read so callers can reject a
+ * snapshot that raced a newer private execution report.
+ */
+export async function getOpenOrders(
   target: string,
-  depth = 20,
-  userId?: number,
-  options: { fresh?: boolean } = {},
-): Promise<DeskState> {
-  const user = userId === undefined ? "" : `&user_id=${encodeURIComponent(String(userId))}`;
-  const fresh = options.fresh ? "&fresh=1" : "";
-  // The target catalog is fetched once by `useDesk` and refreshed slowly; do
-  // not repeat the full catalog in this one-second poll.
-  return fetchJSON<DeskState>(
-    `/api/v1/state?depth=${depth}&target=${encodeURIComponent(target)}${user}&include_backends=false${fresh}`,
+  product: string | undefined,
+  apiSymbol: string | undefined,
+  userId: number,
+): Promise<{ orders: DeskOpenOrderRow[]; stateVersion: DeskEventId | null }> {
+  const derivative = product === "perpetual" || product === "delivery";
+  const params = new URLSearchParams({
+    symbol: apiSymbol?.trim() || target,
+    userId: String(userId),
+  });
+  const path = derivative ? "/fapi/v1/openOrders" : "/api/v3/openOrders";
+  const { body, headers } = await fetchJSONWithHeaders<DeskOpenOrderRow[]>(
+    `${path}?${params.toString()}`,
+  );
+  return {
+    orders: Array.isArray(body) ? body : [],
+    stateVersion: parseDeskStateVersion(headers.get("X-Desk-State-Version")),
+  };
+}
+
+/** User-scoped perpetual/delivery account snapshot (no node/book/catalog internals). */
+export function getPerpAccount(
+  target: string,
+  userId: number,
+): Promise<DeskPerpState> {
+  return fetchJSON<DeskPerpState>(
+    `/api/v1/perp/account?target=${encodeURIComponent(target)}&user_id=${encodeURIComponent(String(userId))}`,
   );
 }
 

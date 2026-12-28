@@ -2,8 +2,8 @@
 //
 // The private stream emits `executionReport` (spot) / `ORDER_TRADE_UPDATE`
 // (perp) frames before the raw event page. Patching open orders here lets a
-// fill/cancel update the table without a `/demo/api/state` snapshot read; any
-// unpatched event still falls back to that snapshot path in `useDesk`.
+// fill/cancel update the table without a REST snapshot read; explicit writes
+// and errors reconcile through the scoped openOrders/perp-account reads.
 
 import type {
   DeskAccountPositionUpdate,
@@ -13,6 +13,7 @@ import type {
   DeskOrderReport,
   DeskPerpMark,
   DeskPerpPosition,
+  DeskPerpState,
   DeskState,
   Economics,
 } from "./types";
@@ -127,7 +128,7 @@ export function patchDeskStateOrder(
       } else {
         // NEW/REPLACED/AMENDMENT carry the post-event open volume; prefer it
         // over the pre-amend row's volume so an amend patches without a
-        // `/demo/api/state` snapshot.
+        // REST snapshot.
         volume = report.remaining ?? report.q ?? base?.volume ?? "0";
       }
       const product = derivativeProduct(current, existing);
@@ -264,6 +265,55 @@ export function patchDeskConditionals(
   );
 }
 
+/** Apply one pushed perp `ACCOUNT_UPDATE` to the user-scoped account block. */
+export function patchDeskPerpState(
+  perp: DeskPerpState,
+  positions: DeskPerpPosition[] | null,
+  update: DeskAccountUpdate,
+  userId: number,
+): { perp: DeskPerpState; positions: DeskPerpPosition[] | null } {
+  const nextMark =
+    update.mark !== undefined ? update.mark : (perp.mark ?? null);
+  let nextPositions = patchDeskPositions(
+    positions,
+    update.a?.P,
+    nextMark,
+    perp.instrument,
+    userId,
+  );
+  // A mark-only push still refreshes every displayed position's (and the
+  // aggregate PnL's) mark without another REST snapshot.
+  if (nextPositions && update.a?.P === undefined && update.mark !== undefined) {
+    nextPositions = nextPositions.map((entry) => ({
+      ...entry,
+      mark: nextMark,
+    }));
+  }
+  const next: DeskPerpState = { ...perp };
+  let changed = false;
+  if (update.acct) {
+    next.account = update.acct;
+    changed = true;
+  }
+  if (nextPositions !== null) {
+    next.positions = nextPositions;
+    changed = true;
+  }
+  if (update.mark !== undefined) {
+    next.mark = update.mark;
+    changed = true;
+  }
+  if (update.instrument_risk !== undefined) {
+    next.risk = update.instrument_risk;
+    changed = true;
+  }
+  if (update.account_risk !== undefined) {
+    next.account_risk = update.account_risk;
+    changed = true;
+  }
+  return { perp: changed ? next : perp, positions: nextPositions };
+}
+
 /**
  * Apply a pushed perp `ACCOUNT_UPDATE` to both the standalone positions list
  * and the cached perp state block. Keeps marks when a delta omits them and
@@ -275,48 +325,11 @@ export function patchDeskAccountState(
   update: DeskAccountUpdate,
   userId: number,
 ): { state: DeskState; positions: DeskPerpPosition[] | null } {
-  const nextMark =
-    update.mark !== undefined ? update.mark : (state.perp?.mark ?? null);
-  let nextPositions = patchDeskPositions(
-    positions,
-    update.a?.P,
-    nextMark,
-    state.perp?.instrument,
-    userId,
-  );
-  // A mark-only push still refreshes every displayed position's (and the
-  // aggregate PnL's) mark without another REST snapshot.
-  if (nextPositions && update.a?.P === undefined && update.mark !== undefined) {
-    nextPositions = nextPositions.map((entry) => ({
-      ...entry,
-      mark: nextMark,
-    }));
-  }
-  let nextState = state;
-  if (state.perp) {
-    const perp = { ...state.perp };
-    let changed = false;
-    if (update.acct) {
-      perp.account = update.acct;
-      changed = true;
-    }
-    if (nextPositions !== null) {
-      perp.positions = nextPositions;
-      changed = true;
-    }
-    if (update.mark !== undefined) {
-      perp.mark = update.mark;
-      changed = true;
-    }
-    if (update.instrument_risk !== undefined) {
-      perp.risk = update.instrument_risk;
-      changed = true;
-    }
-    if (update.account_risk !== undefined) {
-      perp.account_risk = update.account_risk;
-      changed = true;
-    }
-    if (changed) nextState = { ...state, perp };
-  }
-  return { state: nextState, positions: nextPositions };
+  if (!state.perp) return { state, positions };
+  const patched = patchDeskPerpState(state.perp, positions, update, userId);
+  return {
+    state:
+      patched.perp === state.perp ? state : { ...state, perp: patched.perp },
+    positions: patched.positions,
+  };
 }

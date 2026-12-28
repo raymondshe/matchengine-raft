@@ -35,17 +35,6 @@ function status(overrides: Partial<DeskOrderStatus> = {}): DeskOrderStatus {
 
 function state(sequence: number, price = "100", volume = "1"): DeskState {
   return {
-    node: {
-      id: 1,
-      http_addr: "http://127.0.0.1:21001",
-      healthy: true,
-      ready: true,
-      is_leader: true,
-      leader_id: 1,
-      leader_addr: null,
-      term: 1,
-      raft_state: "Leader",
-    },
     symbol: {
       config: {
         symbol_id: 1,
@@ -58,12 +47,7 @@ function state(sequence: number, price = "100", volume = "1"): DeskState {
       },
       locked: true,
     },
-    book: {
-      sequence: 10,
-      spread: null,
-      last_trade_price: null,
-      depth: { bids: [], asks: [] },
-    },
+    book: { last_trade_price: null },
     orders: {
       items: [
         {
@@ -85,9 +69,7 @@ function state(sequence: number, price = "100", volume = "1"): DeskState {
       total: 1,
     },
     stops: { items: [] },
-    freeze: null,
     stateVersion: { log_index: 5, ordinal: 0 },
-    events: { last_event_id: { log_index: 5, ordinal: 0 } },
   };
 }
 
@@ -105,9 +87,9 @@ test("event cursors compare by log index then ordinal", () => {
   assert.deepEqual(reportEventCursor(nested), { log_index: 8, ordinal: 3 });
   assert.equal(reportEventCursor({ i: 9 } as unknown as DeskOrderReport), null);
 
-  const withLegacy = state(9);
-  delete withLegacy.stateVersion;
-  assert.deepEqual(stateSnapshotCursor(withLegacy), { log_index: 5, ordinal: 0 });
+  const unversioned = state(9);
+  delete unversioned.stateVersion;
+  assert.equal(stateSnapshotCursor(unversioned), null);
 });
 
 test("a cached state snapshot without a newer cursor cannot overwrite a private patch", () => {

@@ -125,9 +125,7 @@ pub async fn ready(app: Data<DemoApp>) -> HttpResponse {
     }
 }
 
-#[routes]
 #[get("/demo/api/backends")]
-#[get("/api/v1/backends")]
 pub async fn backends(app: Data<DemoApp>) -> HttpResponse {
     app.trigger_phase_refresh();
     match app.backends_json_resolved().await {
@@ -138,9 +136,25 @@ pub async fn backends(app: Data<DemoApp>) -> HttpResponse {
     }
 }
 
-#[routes]
+/// Public target catalog without internal engine/ledger addresses or routing
+/// metadata. The embedded `/demo` WebUI keeps the full catalog for local
+/// operator diagnostics.
+#[get("/api/v1/backends")]
+pub async fn public_backends(app: Data<DemoApp>) -> HttpResponse {
+    app.trigger_phase_refresh();
+    match app.backends_json_public().await {
+        Ok(bytes) => HttpResponse::Ok()
+            .content_type("application/json")
+            .body(bytes),
+        Err(error) => api_error(error),
+    }
+}
+
+/// Internal demo-console state. The product terminal uses user-scoped
+/// account/orders APIs and the private WebSocket instead; this legacy view is
+/// intentionally not exposed under `/api/v1` and the terminal edge does not
+/// proxy `/demo/api/*`.
 #[get("/demo/api/state")]
-#[get("/api/v1/state")]
 pub async fn state(app: Data<DemoApp>, query: Query<StateQuery>) -> HttpResponse {
     let target = query.product.as_deref().unwrap_or("");
     match app
@@ -251,6 +265,30 @@ pub async fn perp_positions(app: Data<DemoApp>, query: Query<PerpPositionsQuery>
         .await
     {
         Ok(positions) => HttpResponse::Ok().json(positions),
+        Err(error) => api_error(error),
+    }
+}
+
+#[derive(Deserialize, Default)]
+pub struct PerpAccountQuery {
+    #[serde(default, alias = "product")]
+    pub target: Option<String>,
+    #[serde(default, alias = "userId")]
+    pub user_id: Option<u64>,
+}
+
+#[routes]
+#[get("/demo/api/perp/account")]
+#[get("/api/v1/perp/account")]
+pub async fn perp_account(app: Data<DemoApp>, query: Query<PerpAccountQuery>) -> HttpResponse {
+    match app
+        .perp_account(
+            query.target.as_deref().unwrap_or(""),
+            query.user_id.unwrap_or(0),
+        )
+        .await
+    {
+        Ok(account) => HttpResponse::Ok().json(account),
         Err(error) => api_error(error),
     }
 }

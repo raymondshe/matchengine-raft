@@ -98,7 +98,7 @@ test("quote and base fee policies mirror the BFF freeze rules", () => {
   );
   assert.equal(quoteBuy?.amount, "1501.5");
   assert.equal(quoteBuy?.basis, "quote_notional_plus_fee");
-  // Without fee metadata a new private quote-policy row waits for `/state`.
+  // Without fee metadata a new private quote-policy row waits for a REST snapshot.
   assert.equal(
     estimateSpotFreeze(order("Buy", "100", "10", { maker_fee_rate: undefined }), quote),
     null,

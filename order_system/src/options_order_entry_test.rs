@@ -440,6 +440,7 @@ async fn options_bff_native_and_binance_surfaces_round_trip() {
             .service(crate::options_api::cancel_all_handler)
             .service(crate::options_api::delete_orders_handler)
             .service(crate::api::backends)
+            .service(crate::api::public_backends)
             .service(crate::api::state)
             .service(crate::api::wallet_transfer)
             .service(crate::eapi::exchange_info_handler)

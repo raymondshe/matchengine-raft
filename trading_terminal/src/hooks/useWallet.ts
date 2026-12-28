@@ -12,9 +12,9 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useLiveTab } from "./useLiveTab";
 import { useNotifications } from "./useNotifications";
-import { usePrivateFeed } from "./usePrivateFeed";
+import { usePrivateFeed, type DeskStreamSnapshotPayload } from "./usePrivateFeed";
 import * as desk from "../lib/desk";
-import { patchDeskAccountState } from "../lib/deskPatch";
+import { patchDeskPerpState } from "../lib/deskPatch";
 import { feedSymbolForTarget } from "../lib/catalog";
 import {
   hasPendingTransfers,
@@ -26,7 +26,7 @@ import type {
   DeskBalance,
   DeskBackends,
   DeskPerpPosition,
-  DeskState,
+  DeskPerpState,
   DeskTarget,
   DeskTransferAccount,
   DeskWalletTransfer,
@@ -54,8 +54,8 @@ export interface WalletSnapshot {
   spotBalances: DeskBalance[];
   transfers: DeskWalletTransfer[];
   positions: DeskPerpPosition[];
-  perpState: DeskState | null;
-  deliveryState: DeskState | null;
+  perpState: DeskPerpState | null;
+  deliveryState: DeskPerpState | null;
   loading: boolean;
   refreshing: boolean;
   error: string | null;
@@ -87,7 +87,7 @@ export function useWallet(
   userId: number,
   activeTarget: string | null = null,
   activeAssets: DeskAssets | null = null,
-  activeState: DeskState | null = null,
+  activeState: DeskPerpState | null = null,
 ): WalletSnapshot {
   const live = useLiveTab();
   const { notifyTransfer, notifyTransferResult } = useNotifications();
@@ -196,8 +196,8 @@ export function useWallet(
     Record<string, DeskAssets | null>
   >({});
   const [transfers, setTransfers] = useState<DeskWalletTransfer[]>([]);
-  const [perpState, setPerpState] = useState<DeskState | null>(null);
-  const [deliveryState, setDeliveryState] = useState<DeskState | null>(null);
+  const [perpState, setPerpState] = useState<DeskPerpState | null>(null);
+  const [deliveryState, setDeliveryState] = useState<DeskPerpState | null>(null);
   const [loading, setLoading] = useState(true);
   const [refreshing, setRefreshing] = useState(false);
   const [error] = useState<string | null>(null);
@@ -214,30 +214,50 @@ export function useWallet(
   const applyAccountUpdate = useCallback(
     (update: DeskAccountUpdate) => {
       setPerpState((current) => {
-        if (!current?.perp) return current;
-        const next = patchDeskAccountState(
+        if (!current) return current;
+        const next = patchDeskPerpState(
           current,
-          current.perp.positions ?? null,
+          current.positions ?? null,
           update,
           userIdRef.current,
         );
-        return next.state;
+        return next.perp;
       });
       touch();
     },
     [touch],
   );
 
-  // One private desk stream on the wallet page: the connect SNAPSHOT and
-  // AssetHub frames push perp balances + shared spot_balances, ACCOUNT_UPDATE
-  // frames patch positions/risk/mark, and the hook falls back to REST assets
-  // only while the socket is unavailable.
+  const applyPerpSnapshot = useCallback(
+    (snapshot: DeskStreamSnapshotPayload) => {
+      const targetId = perpTarget?.id;
+      if (!targetId || !snapshot.perp) return;
+      if (snapshot.target && snapshot.target !== targetId) return;
+      if (
+        snapshot.user_id !== undefined &&
+        snapshot.user_id !== userIdRef.current
+      ) {
+        return;
+      }
+      lastPerpStateAt.current = Date.now();
+      setPerpState(snapshot.perp);
+      setLoading(false);
+      touch();
+    },
+    [perpTarget?.id, touch],
+  );
+
+  // One private desk stream on the wallet page: the connect SNAPSHOT pushes
+  // the perp account/positions/risk (plus balances), AssetHub frames push perp
+  // balances + shared spot_balances, ACCOUNT_UPDATE frames patch positions/
+  // risk/mark, and the hook falls back to REST assets only while the socket
+  // is unavailable.
   const perpFeed = usePrivateFeed(
     perpTarget?.id ?? "",
     userId,
     Boolean(perpTarget) && !perpUsesDesk && live,
     false,
-    { onAccount: applyAccountUpdate },
+    { onSnapshot: applyPerpSnapshot, onAccount: applyAccountUpdate },
   );
 
   // Mirror pushed asset frames into the display map so a targeted REST refresh
@@ -260,7 +280,7 @@ export function useWallet(
     const requestUser = userId;
     lastPerpStateAt.current = Date.now();
     try {
-      const next = await desk.getState(targetId, 1, requestUser);
+      const next = await desk.getPerpAccount(targetId, requestUser);
       if (
         requestUser !== userIdRef.current ||
         targetId !== perpIdRef.current ||
@@ -308,7 +328,7 @@ export function useWallet(
     if (!targetId || !live) return;
     const requestUser = userId;
     try {
-      const next = await desk.getState(targetId, 1, requestUser);
+      const next = await desk.getPerpAccount(targetId, requestUser);
       if (
         requestUser !== userIdRef.current ||
         targetId !== deliveryIdRef.current ||
@@ -486,11 +506,6 @@ export function useWallet(
   }, [backends, live, loadTransfers]);
 
   useEffect(() => {
-    if (!live || !perpTarget) return;
-    void loadPerpState();
-  }, [live, perpTarget?.id, loadPerpState, userId]);
-
-  useEffect(() => {
     if (!live || !optionsTarget) return;
     void loadOptionsAssets();
   }, [live, loadOptionsAssets, optionsTarget?.id, userId]);
@@ -506,18 +521,6 @@ export function useWallet(
     loadDeliveryState,
     userId,
   ]);
-
-  // Re-sync the perp account after a reconnect; the initial connect within
-  // 2 s of the first read is skipped so it does not duplicate the seed call.
-  const connectedRef = useRef(false);
-  useEffect(() => {
-    const wasConnected = connectedRef.current;
-    connectedRef.current = perpFeed.connected;
-    if (!perpFeed.connected || wasConnected) return;
-    if (Date.now() - lastPerpStateAt.current > 2_000) {
-      void loadPerpState();
-    }
-  }, [loadPerpState, perpFeed.connected]);
 
   // Slow state fallback only while the private stream is disconnected.
   useEffect(() => {
@@ -642,7 +645,7 @@ export function useWallet(
     : null;
   const spotBalances = spotAssets?.balances ?? [];
   const positions = useMemo(
-    () => perpState?.perp?.positions ?? [],
+    () => perpState?.positions ?? [],
     [perpState],
   );
 

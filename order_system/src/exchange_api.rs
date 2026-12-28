@@ -27,7 +27,9 @@ use serde::Serialize;
 use matchengine_raft::match_result::EventId;
 use matchengine_raft::match_result::MatchEvent;
 use matchengine_raft::match_result::MatchEventKind;
+use matchengine_raft::order_book::AssetClass;
 use matchengine_raft::order_book::FeeAsset;
+use matchengine_raft::order_book::FeeAssetPolicy;
 use matchengine_raft::order_book::Fixed;
 use matchengine_raft::order_book::Order;
 use matchengine_raft::order_book::OrderSide;
@@ -322,6 +324,11 @@ pub(crate) struct ExchangeOrder {
     /// Durable BFF intent id for ledger-mode orders.
     #[serde(rename = "intentId", skip_serializing_if = "Option::is_none")]
     intent_id: Option<String>,
+    /// Additive user-scoped desk metadata (freeze economics, leverage,
+    /// parked-stop flag) for the trading terminal. Never carries engine/node
+    /// or target-catalog internals.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) desk: Option<crate::state::DeskOrderProjection>,
     /// True when the bounded wait elapsed with the intent still unresolved;
     /// the route returns 202 and the status is PENDING_NEW, never REJECTED.
     #[serde(skip)]
@@ -455,6 +462,14 @@ struct ExchangeSymbol {
     quantity_step: Option<String>,
     #[serde(rename = "quoteDecimals", skip_serializing_if = "Option::is_none")]
     quote_decimals: Option<u8>,
+    #[serde(rename = "symbolId", skip_serializing_if = "Option::is_none")]
+    symbol_id: Option<u32>,
+    #[serde(rename = "baseAssetClass", skip_serializing_if = "Option::is_none")]
+    base_asset_class: Option<String>,
+    #[serde(rename = "quoteAssetClass", skip_serializing_if = "Option::is_none")]
+    quote_asset_class: Option<String>,
+    #[serde(rename = "feeAssetPolicy", skip_serializing_if = "Option::is_none")]
+    fee_asset_policy: Option<String>,
     /// Explicit canonical trading status (#63h).
     #[serde(rename = "tradingStatus")]
     trading_status: String,
@@ -703,7 +718,24 @@ pub async fn open_orders(
     request: actix_web::HttpRequest,
     query: web::Query<OpenOrdersParams>,
 ) -> HttpResponse {
-    let params = query.into_inner();
+    open_orders_response(&app, &request, query.into_inner(), false).await
+}
+
+#[get("/fapi/v1/openOrders")]
+pub async fn perp_open_orders(
+    app: web::Data<DemoApp>,
+    request: actix_web::HttpRequest,
+    query: web::Query<OpenOrdersParams>,
+) -> HttpResponse {
+    open_orders_response(&app, &request, query.into_inner(), true).await
+}
+
+async fn open_orders_response(
+    app: &DemoApp,
+    request: &actix_web::HttpRequest,
+    params: OpenOrdersParams,
+    derivative: bool,
+) -> HttpResponse {
     let weight = if params
         .symbol
         .as_deref()
@@ -713,12 +745,21 @@ pub async fn open_orders(
     } else {
         40
     };
-    let usage = match rate_charge(&app, &request, params.user_id, weight, 0).await {
+    let usage = match rate_charge(app, request, params.user_id, weight, 0).await {
         Ok(usage) => usage,
         Err(response) => return response,
     };
-    let response = match open_orders_inner(&app, params).await {
-        Ok(orders) => HttpResponse::Ok().json(orders),
+    let response = match open_orders_inner_for(app, params, derivative).await {
+        Ok((orders, version)) => {
+            let mut response = HttpResponse::Ok();
+            if let Some(version) = version {
+                response.insert_header((
+                    "X-Desk-State-Version",
+                    format!("{}:{}", version.log_index, version.ordinal),
+                ));
+            }
+            response.json(orders)
+        }
         Err(error) => error.response(),
     };
     finish_rate(usage, response)
@@ -896,7 +937,7 @@ pub async fn exchange_info(
 
 /// Binance USDⓈ-M futures discovery. The lab BFF serves the public subset the
 /// terminal needs (symbols, contract type, status, filters and the BFF target
-/// extensions); the order/account surface remains `/demo/api/*`.
+/// extensions).
 #[get("/fapi/v1/exchangeInfo")]
 pub async fn perp_exchange_info(
     app: web::Data<DemoApp>,
@@ -967,6 +1008,10 @@ pub(crate) async fn perp_exchange_info_inner(
             "priceTick": price_tick,
             "quantityStep": quantity_step,
             "quoteDecimals": quote_decimals,
+            "symbolId": config.symbol_id,
+            "baseAssetClass": asset_class_label(config.base_asset.class),
+            "quoteAssetClass": asset_class_label(config.quote_asset.class),
+            "feeAssetPolicy": fee_asset_policy_label(config.fee_asset_policy),
             "underlyingType": "COIN",
             "underlyingSubType": [],
             "orderTypes": [
@@ -1009,8 +1054,6 @@ pub(crate) async fn perp_exchange_info_inner(
             "marketData": info.market_data,
             "marketDataSymbol": info.canonical_market_data_symbol,
             "ledger": info.perp_ledger,
-            "instrument": info.perp_instrument,
-            "perpTarget": info.perp_target,
         }));
     }
     Ok(serde_json::json!({
@@ -1438,6 +1481,7 @@ async fn place_inner_with(
                 },
                 fills: (response_type == "FULL").then_some(fills),
                 intent_id: result.intent_id.clone(),
+                desk: None,
                 pending: false,
             })
         }
@@ -1474,6 +1518,7 @@ async fn place_inner_with(
             },
             fills: (response_type == "FULL").then_some(Vec::new()),
             intent_id: Some(pending.intent_id),
+            desk: None,
             pending: true,
         }),
     }
@@ -1665,6 +1710,7 @@ fn exchange_order_from_summary(
         },
         fills: None,
         intent_id: Some(summary.intent_id.to_string()),
+        desk: None,
         pending: false,
     }
 }
@@ -1968,35 +2014,87 @@ pub(crate) async fn perp_cancel_open_orders_inner(
     cancel_all_orders_inner(&backend, params.user_id.unwrap_or(0), side).await
 }
 
-pub(crate) async fn open_orders_inner(
+fn derivative_backend_by_symbol(
+    app: &DemoApp,
+    symbol: &str,
+) -> Result<std::sync::Arc<crate::state::EngineBackend>, ExchangeError> {
+    let wanted = compact_symbol(symbol);
+    if wanted.is_empty() {
+        return Err(ExchangeError::new(400, -1121, "Invalid symbol."));
+    }
+    app.targets()
+        .into_iter()
+        .find(|backend| {
+            if !matches!(
+                backend.product,
+                crate::freeze::Product::Perpetual | crate::freeze::Product::Delivery
+            ) {
+                return false;
+            }
+            let id = compact_symbol(&backend.id);
+            id == wanted
+                || id.strip_suffix("perp") == Some(wanted.as_str())
+                || wanted.strip_suffix("perp") == Some(id.as_str())
+                || compact_symbol(&backend.public_symbol()) == wanted
+                || compact_symbol(&backend.label) == wanted
+                || compact_symbol(backend.market_data_symbol()) == wanted
+        })
+        .ok_or_else(|| ExchangeError::new(400, -1121, "Invalid symbol."))
+}
+
+pub(crate) async fn open_orders_inner_for(
     app: &DemoApp,
     params: OpenOrdersParams,
-) -> Result<Vec<ExchangeOrder>, ExchangeError> {
+    derivative: bool,
+) -> Result<(Vec<ExchangeOrder>, Option<EventId>), ExchangeError> {
     let user = params.user_id.unwrap_or(0);
-    let backends: Vec<std::sync::Arc<crate::state::EngineBackend>> = match params.symbol.as_deref()
-    {
-        Some(symbol) => vec![app.backend_by_symbol(symbol)?],
-        None => app.targets(),
+    let (backends, version) = match params.symbol.as_deref() {
+        Some(symbol) => {
+            let backend = if derivative {
+                derivative_backend_by_symbol(app, symbol)?
+            } else {
+                app.backend_by_symbol(symbol)?
+            };
+            // Capture the engine cursor before the owner-indexed order read:
+            // an event arriving while the snapshot is built leaves it
+            // conservatively stale rather than silently dropping an update.
+            let version = backend.events_version().await;
+            (vec![backend], version)
+        }
+        None => {
+            let backends: Vec<std::sync::Arc<crate::state::EngineBackend>> = app
+                .targets()
+                .into_iter()
+                .filter(|backend| {
+                    if derivative {
+                        matches!(
+                            backend.product,
+                            crate::freeze::Product::Perpetual | crate::freeze::Product::Delivery
+                        )
+                    } else {
+                        backend.product == crate::freeze::Product::Spot
+                    }
+                })
+                .collect();
+            (backends, None)
+        }
     };
     let mut orders = Vec::new();
     for backend in backends {
         let start = orders.len();
-        let state = app.state(&backend.id, 200, Some(user), false).await?;
-        for entry in state.orders.items.iter().chain(state.stops.items.iter()) {
-            let query = backend.ledger_view_by_sequence(entry.order.sequence).await;
-            if let Ok(Some(view)) = query {
-                orders.push(exchange_order_from_intent(
-                    &backend.id,
-                    &view.order,
-                    view.client_order_id.as_deref(),
-                ));
+        let rows = backend.user_open_orders(user).await?;
+        for row in rows {
+            let mut order = if let Some(summary) = &row.summary {
+                exchange_order_from_summary(&backend.id, summary, None, None)
             } else {
-                orders.push(exchange_order_from_engine(&backend.id, &entry.order));
-            }
+                exchange_order_from_engine(&backend.id, &row.engine_order)
+            };
+            order.desk = Some(row.projection);
+            orders.push(order);
         }
         apply_spot_quotes(&backend, &mut orders[start..]).await;
     }
-    Ok(orders)
+    Ok((orders, version))
 }
 
 pub(crate) async fn account_inner(
@@ -2054,6 +2152,25 @@ pub(crate) async fn exchange_info_inner(app: &DemoApp) -> Result<ExchangeInfo, E
         exchange_filters: Vec::new(),
         symbols,
     })
+}
+
+fn asset_class_label(class: AssetClass) -> &'static str {
+    match class {
+        AssetClass::Fiat => "fiat",
+        AssetClass::Stablecoin => "stablecoin",
+        AssetClass::Crypto => "crypto",
+        AssetClass::Equity => "equity",
+        AssetClass::Etf => "etf",
+        AssetClass::Unknown => "unknown",
+    }
+}
+
+fn fee_asset_policy_label(policy: FeeAssetPolicy) -> &'static str {
+    match policy {
+        FeeAssetPolicy::Received => "received",
+        FeeAssetPolicy::Quote => "quote",
+        FeeAssetPolicy::Base => "base",
+    }
 }
 
 fn exchange_symbol(info: &crate::state::BackendInfo, config: &SymbolConfig) -> ExchangeSymbol {
@@ -2128,6 +2245,10 @@ fn exchange_symbol(info: &crate::state::BackendInfo, config: &SymbolConfig) -> E
         quantity_decimals: Some(quantity_decimals),
         quantity_step: Some(quantity_step.clone()),
         quote_decimals: Some(quote_decimals),
+        symbol_id: Some(config.symbol_id),
+        base_asset_class: Some(asset_class_label(config.base_asset.class).to_string()),
+        quote_asset_class: Some(asset_class_label(config.quote_asset.class).to_string()),
+        fee_asset_policy: Some(fee_asset_policy_label(config.fee_asset_policy).to_string()),
         trading_status: crate::state::trading_status_for_phase(&info.phase).to_string(),
         expiry_date: info.expiry_date,
         last_trade_ts: info.last_trade_ts,
@@ -2143,56 +2264,6 @@ fn exchange_symbol(info: &crate::state::BackendInfo, config: &SymbolConfig) -> E
         market_data: info.market_data,
         market_data_symbol: info.canonical_market_data_symbol.clone(),
         ledger: info.ledger_target > 0,
-    }
-}
-
-fn exchange_order_from_intent(
-    target: &str,
-    intent: &matchengine_ledger::types::OrderIntent,
-    client_order_id: Option<&str>,
-) -> ExchangeOrder {
-    let order = &intent.engine_order;
-    ExchangeOrder {
-        symbol: symbol_name(target),
-        order_id: intent.engine_sequence.unwrap_or(0),
-        order_list_id: ORDER_LIST_ID,
-        client_order_id: client_order_id
-            .map(ToOwned::to_owned)
-            .unwrap_or_else(|| format!("seq-{}", intent.engine_sequence.unwrap_or(0))),
-        orig_client_order_id: None,
-        transact_time: order.timestamp,
-        price: intent.price,
-        orig_qty: intent.volume,
-        executed_qty: intent.filled_volume,
-        cummulative_quote_qty: Fixed::notional(intent.price, intent.filled_volume)
-            .unwrap_or(Fixed::ZERO),
-        status: crate::state::lifecycle_status(
-            intent.state.as_str(),
-            intent.cancel_pending,
-            intent.pending_amend.is_some(),
-        ),
-        time_in_force: exchange_tif(order.tif),
-        order_type: exchange_order_type_from_order(order),
-        side: exchange_side(engine_side(intent.side)),
-        stop_price: order.stop_price,
-        iceberg_qty: order.display_volume,
-        time: order.timestamp,
-        update_time: order.timestamp,
-        is_working: matches!(
-            intent.state,
-            matchengine_ledger::types::OrderState::Open
-                | matchengine_ledger::types::OrderState::PartiallyFilled
-        ),
-        working_time: order.timestamp,
-        self_trade_prevention_mode: "NONE".to_string(),
-        orig_quote_order_qty: if order.volume_unit == VolumeUnit::Quote {
-            order.requested_volume
-        } else {
-            Fixed::ZERO
-        },
-        fills: None,
-        intent_id: None,
-        pending: false,
     }
 }
 
@@ -2226,6 +2297,7 @@ fn exchange_order_from_engine(target: &str, order: &Order) -> ExchangeOrder {
         },
         fills: None,
         intent_id: None,
+        desk: None,
         pending: false,
     }
 }
@@ -2312,13 +2384,6 @@ fn exchange_side(side: OrderSide) -> String {
         OrderSide::Sell => "SELL",
     }
     .to_string()
-}
-
-fn engine_side(side: matchengine_ledger::types::OrderSide) -> OrderSide {
-    match side {
-        matchengine_ledger::types::OrderSide::Buy => OrderSide::Buy,
-        matchengine_ledger::types::OrderSide::Sell => OrderSide::Sell,
-    }
 }
 
 fn exchange_order_type(requested: &str, post_only: bool) -> String {

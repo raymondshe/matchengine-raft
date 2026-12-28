@@ -1,4 +1,4 @@
-// Order-state freshness rules shared by the desk hook and tests.
+// User-scoped desk snapshot freshness rules shared by the desk hook and tests.
 //
 // State snapshots and private execution reports both carry the engine event
 // cursor (`log_index`/`ordinal`). A state snapshot older than the latest
@@ -67,15 +67,11 @@ export function reportEventCursor(report: DeskOrderReport): EventCursor | null {
   return null;
 }
 
-/** Cursor of an authoritative `/state` snapshot. */
+/** Cursor of an authoritative user-scoped snapshot. */
 export function stateSnapshotCursor(state: DeskState): EventCursor | null {
   const explicit = state.stateVersion;
   if (explicit && Number.isFinite(Number(explicit.log_index)) && Number.isFinite(Number(explicit.ordinal))) {
     return { log_index: Number(explicit.log_index), ordinal: Number(explicit.ordinal) };
-  }
-  const legacy = state.events?.last_event_id;
-  if (legacy && Number.isFinite(Number(legacy.log_index)) && Number.isFinite(Number(legacy.ordinal))) {
-    return { log_index: Number(legacy.log_index), ordinal: Number(legacy.ordinal) };
   }
   return null;
 }
@@ -388,7 +384,7 @@ export type SnapshotApplyResult =
     };
 
 /**
- * Decide whether a `/state` snapshot may replace the current desk view. A
+ * Decide whether a user-scoped snapshot may replace the current desk view. A
  * snapshot older than the latest private report, the last applied state
  * cursor, or the latest perp ledger sequence is rejected.
  */

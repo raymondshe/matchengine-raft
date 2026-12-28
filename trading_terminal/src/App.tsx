@@ -105,9 +105,8 @@ export function App() {
   const tradeTriggerRef = useRef<HTMLButtonElement | null>(null);
   const tradeSheetRef = useRef<HTMLElement | null>(null);
   const tradeSheetWasOpen = useRef(false);
-  // `useDesk` receives a fresh backends object from the state poll every
-  // second. Key the target list by content so the options hooks (which reset
-  // on a target-list identity change) do not tear down their intervals.
+  // Key the target list by content so the options hooks (which reset on a
+  // target-list identity change) do not tear down their subscriptions.
   const targetsKey = JSON.stringify(desk.backends?.targets ?? []);
   const targets = useMemo(() => desk.backends?.targets ?? [], [targetsKey]);
 
@@ -362,7 +361,7 @@ export function App() {
             userId={userId}
             activeTarget={tradingView ? feed.symbol : null}
             activeAssets={tradingView ? desk.assets : null}
-            activeState={tradingView ? desk.state : null}
+            activeState={tradingView ? desk.state?.perp ?? null : null}
           />
         ) : view === "options" ? (
           <OptionsPage
@@ -442,8 +441,8 @@ export function App() {
                   ? "wallet · spot, perpetual, delivery and options collateral"
                   : desk.reconnecting
                     ? "order desk reconnecting…"
-                    : debug && desk.state?.node
-                      ? `engine ${desk.state.node.http_addr} · ${desk.state.node.ready ? "ready" : "not ready"}${desk.state.node.is_leader ? "" : ` · follower of ${desk.state.node.leader_addr ?? desk.state.node.leader_id}`}`
+                    : debug && activeTarget
+                      ? `${activeTarget.product ?? "spot"} · ${activeTarget.id} · user ${userId}`
                       : "order desk connected"}
           </span>
         </footer>

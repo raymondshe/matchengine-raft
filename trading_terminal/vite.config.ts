@@ -53,16 +53,15 @@ export default defineConfig({
         changeOrigin: true,
         ws: true,
       },
-      "/demo/api": {
-        target: deskTarget,
-        changeOrigin: true,
-        ws: true,
-      },
       "/api/v3": {
         target: deskTarget,
         changeOrigin: true,
       },
       "/fapi/v1": {
+        target: deskTarget,
+        changeOrigin: true,
+      },
+      "/delivery/v1": {
         target: deskTarget,
         changeOrigin: true,
       },

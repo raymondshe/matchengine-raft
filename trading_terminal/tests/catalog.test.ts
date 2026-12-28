@@ -30,6 +30,12 @@ test("spot and perp symbols use the BFF target id and feed name", () => {
     quantity_decimals: null,
     quantity_step: null,
     quote_decimals: null,
+    symbolId: null,
+    baseAssetClass: null,
+    baseAssetDecimals: null,
+    quoteAssetClass: null,
+    quoteAssetDecimals: null,
+    feeAssetPolicy: null,
   });
   const perp = perpTarget({
     symbol: "BTCUSDT-PERP",
@@ -66,7 +72,6 @@ test("options exchangeInfo keeps the contract, feed and lifecycle terms", () => 
     strikePrice: "600",
     expiryDate: 1798156800000,
     contractId: 7,
-    optionsTarget: 7,
     pricer: true,
     underlyingCode: "QQQ",
     phase: "trading",

@@ -502,6 +502,52 @@ async fn bff_serves_a_perp_target_and_binds_the_perp_intent() {
     let perp_state = state.perp.expect("perp state is present");
     assert_eq!(perp_state.instrument, PERP_INSTRUMENT);
     assert_eq!(perp_state.account.held, Fixed::from_units(10));
+    let account_view = app.perp_account("btcusdt", 7).await.unwrap();
+    assert_eq!(account_view.instrument, PERP_INSTRUMENT);
+    assert_eq!(account_view.account.held, Fixed::from_units(10));
+    assert!(
+        account_view
+            .positions
+            .iter()
+            .all(|row| row.position.user == 7),
+        "perp account read stays user-scoped"
+    );
+    let (open_rows, version) = crate::exchange_api::open_orders_inner_for(
+        &app,
+        crate::exchange_api::OpenOrdersParams {
+            symbol: Some("BTCUSDT-PERP".to_string()),
+            user_id: Some(7),
+        },
+        true,
+    )
+    .await
+    .unwrap();
+    assert!(version.is_some(), "openOrders carries the engine cursor");
+    let open_row = open_rows
+        .iter()
+        .find(|row| row.order_id() == sequence)
+        .expect("resting perp order is in user-scoped openOrders");
+    let open_json = serde_json::to_value(open_row).unwrap();
+    assert_eq!(
+        Some(10),
+        open_row.desk.as_ref().and_then(|desk| desk.leverage)
+    );
+    assert_eq!(open_json["desk"]["order"]["sequence"], sequence);
+    assert_eq!(open_json["desk"]["order"]["side"], "Buy");
+    assert_eq!(open_json["desk"]["order"]["live"], "Limit");
+    assert_eq!(open_json["desk"]["parked"], false);
+    assert_eq!(open_json["desk"]["economics"]["freeze"]["asset"], "USDT");
+    assert_eq!(open_json["desk"]["economics"]["freeze"]["amount"], "10");
+    assert_eq!(open_json["clientOrderId"], "perp-1");
+    assert!(open_json.get("owner_id").is_none());
+    assert!(open_json["desk"]["order"].get("owner_id").is_none());
+    assert!(open_json["desk"]["order"].get("symbol_id").is_none());
+    let public_backends = app.backends_json_public().await.unwrap();
+    let public_backends: serde_json::Value = serde_json::from_slice(&public_backends).unwrap();
+    assert_eq!(public_backends["perpetual"]["symbol"], "BTCUSDT");
+    assert!(public_backends["perpetual"].get("http_addr").is_none());
+    assert!(public_backends["perpetual"].get("perp_target").is_none());
+    assert!(public_backends["targets"][0].get("ledger_target").is_none());
     // Binance-shaped discovery carries the BFF target and product metadata the
     // terminal uses to build the market list.
     let info = crate::exchange_api::perp_exchange_info_inner(&app)
@@ -1519,7 +1565,9 @@ async fn bff_serves_a_perp_target_and_binds_the_perp_intent() {
             .service(crate::exchange_api::perp_all_orders)
             .service(crate::exchange_api::perp_user_trades)
             .service(crate::exchange_api::perp_income)
-            .service(crate::exchange_api::perp_position_risk),
+            .service(crate::exchange_api::perp_position_risk)
+            .service(crate::exchange_api::perp_open_orders)
+            .service(crate::api::perp_account),
     )
     .await;
     let response = actix_web::test::call_service(
@@ -1583,6 +1631,33 @@ async fn bff_serves_a_perp_target_and_binds_the_perp_intent() {
     assert_eq!(actix_web::http::StatusCode::OK, response.status());
     let position_risk: serde_json::Value = actix_web::test::read_body_json(response).await;
     assert!(position_risk.is_array(), "{position_risk}");
+    let response = actix_web::test::call_service(
+        &app_http,
+        actix_web::test::TestRequest::get()
+            .uri("/fapi/v1/openOrders?symbol=BTCUSDT-PERP&userId=7")
+            .to_request(),
+    )
+    .await;
+    assert_eq!(actix_web::http::StatusCode::OK, response.status());
+    assert!(
+        response.headers().get("X-Desk-State-Version").is_some(),
+        "openOrders exposes the snapshot cursor header"
+    );
+    let open_orders: serde_json::Value = actix_web::test::read_body_json(response).await;
+    assert!(open_orders.is_array(), "{open_orders}");
+    let response = actix_web::test::call_service(
+        &app_http,
+        actix_web::test::TestRequest::get()
+            .uri("/api/v1/perp/account?target=btcusdt&user_id=7")
+            .to_request(),
+    )
+    .await;
+    assert_eq!(actix_web::http::StatusCode::OK, response.status());
+    let account_body: serde_json::Value = actix_web::test::read_body_json(response).await;
+    assert_eq!(account_body["instrument"], PERP_INSTRUMENT);
+    assert!(account_body.get("node").is_none());
+    assert!(account_body.get("book").is_none());
+    assert!(account_body.get("backend").is_none());
     let response = actix_web::test::call_service(
         &app_http,
         actix_web::test::TestRequest::get()

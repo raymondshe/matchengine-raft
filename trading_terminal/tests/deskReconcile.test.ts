@@ -66,17 +66,6 @@ function state(
   conditionals?: DeskConditionalOrder[],
 ): DeskState {
   return {
-    node: {
-      id: 1,
-      http_addr: "http://127.0.0.1:21001",
-      healthy: true,
-      ready: true,
-      is_leader: true,
-      leader_id: 1,
-      leader_addr: null,
-      term: 1,
-      raft_state: "Leader",
-    },
     symbol: {
       config: {
         symbol_id: 1,
@@ -89,17 +78,10 @@ function state(
       },
       locked: true,
     },
-    book: {
-      sequence: 10,
-      spread: null,
-      last_trade_price: null,
-      depth: { bids: [], asks: [] },
-    },
+    book: { last_trade_price: null },
     orders: { items: orders, total: orders.length },
     stops: { items: [] },
-    freeze: null,
     stateVersion: cursor,
-    events: { last_event_id: cursor },
     ledgerSeq,
     perp: conditionals
       ? {
@@ -197,7 +179,7 @@ test("spot place/cancel/amend ignore delayed cached snapshots and reconcile fres
   assert.deepEqual(initial.stateCursor, { log_index: 5, ordinal: 0 });
 
   // Delayed dispatcher bind: the private NEW report arrives, then an eager
-  // cached /state snapshot from before the bind must be rejected.
+  // cached user snapshot from before the bind must be rejected.
   const rested = report();
   const placed = reduceOrderReport(
     { state: initial.state, conditionals: [] },

@@ -191,6 +191,69 @@ pub(crate) struct ExchangeOrderSummary {
     pub client_order_id: Option<String>,
     pub engine_order: Order,
     pub side_buy: bool,
+    /// Authoritative derivative leverage from the ledger order view.
+    pub leverage: Option<u32>,
+    /// Authoritative derivative reduce-only flag from the ledger order view.
+    pub reduce_only: bool,
+}
+
+/// User-facing order terms for the terminal's private snapshot and
+/// Binance-shaped openOrders extension. Internal engine fields the terminal
+/// never displays (owner id, symbol id, trailing/peg metadata) are omitted.
+#[derive(Debug, Clone, Serialize)]
+pub(crate) struct DeskOrderTerms {
+    pub sequence: u64,
+    pub side: OrderSide,
+    pub price: Fixed,
+    pub volume: Fixed,
+    pub live: OrderType,
+    pub tif: TimeInForce,
+    pub post_only: bool,
+    pub display_volume: Fixed,
+    pub hidden_volume: Fixed,
+    pub stop_price: Fixed,
+    pub volume_unit: VolumeUnit,
+    pub maker_fee_rate: Fixed,
+    pub taker_fee_rate: Fixed,
+}
+
+impl DeskOrderTerms {
+    pub(crate) fn from_order(order: &Order) -> Self {
+        Self {
+            sequence: order.sequence,
+            side: order.side,
+            price: order.price,
+            volume: order.volume,
+            live: order.live,
+            tif: order.tif,
+            post_only: order.post_only,
+            display_volume: order.display_volume,
+            hidden_volume: order.hidden_volume,
+            stop_price: order.stop_price,
+            volume_unit: order.volume_unit,
+            maker_fee_rate: order.maker_fee_rate,
+            taker_fee_rate: order.taker_fee_rate,
+        }
+    }
+}
+
+/// One user-scoped open order with its freeze estimate. `parked` marks an
+/// off-book stop so callers can split resting orders from parked stops
+/// without querying the engine book internals.
+#[derive(Debug, Clone, Serialize)]
+pub(crate) struct DeskOrderProjection {
+    pub order: DeskOrderTerms,
+    pub economics: Option<OrderEconomics>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub leverage: Option<u32>,
+    pub parked: bool,
+}
+
+#[derive(Clone)]
+pub(crate) struct DeskUserOrder {
+    pub engine_order: Order,
+    pub projection: DeskOrderProjection,
+    pub summary: Option<ExchangeOrderSummary>,
 }
 
 #[derive(Debug, Clone)]
@@ -1734,6 +1797,8 @@ impl EngineBackend {
                 client_order_id: view.client_order_id.clone(),
                 engine_order: order.engine_order,
                 side_buy: matches!(order.side, matchengine_ledger::types::OrderSide::Buy),
+                leverage: None,
+                reduce_only: false,
             }
         }))
     }
@@ -1774,6 +1839,8 @@ impl EngineBackend {
                 client_order_id: view.client_order_id.clone(),
                 engine_order: order.engine_order,
                 side_buy: matches!(order.side, matchengine_ledger::types::OrderSide::Buy),
+                leverage: None,
+                reduce_only: false,
             }
         }))
     }
@@ -1817,6 +1884,8 @@ impl EngineBackend {
             client_order_id: view.client_order_id.clone(),
             engine_order: order.engine_order,
             side_buy: matches!(order.side, matchengine_ledger::types::OrderSide::Buy),
+            leverage: None,
+            reduce_only: false,
         }
     }
 
@@ -1838,6 +1907,8 @@ impl EngineBackend {
             client_order_id: view.client_order_id.clone(),
             engine_order: order.engine_order,
             side_buy: matches!(order.side, matchengine_perp_ledger::types::OrderSide::Buy),
+            leverage: (order.leverage != 0).then_some(order.leverage),
+            reduce_only: order.reduce_only,
         }
     }
 
@@ -2327,6 +2398,17 @@ impl EngineBackend {
         flight.run(|| client.events_status()).await
     }
 
+    /// Monotonic engine event cursor for one user-scoped snapshot response.
+    /// The cursor is captured before reading user orders/account data so a
+    /// concurrent private event makes the snapshot conservatively stale
+    /// instead of silently dropping an update.
+    pub(crate) async fn events_version(&self) -> Option<EventId> {
+        self.shared_events_status()
+            .await
+            .ok()
+            .and_then(|status| status.last_event_id)
+    }
+
     /// Returns a cached bounded snapshot for one user (or the legacy all-user
     /// view), gated by the engine event cursor. A cached snapshot is reused
     /// only while the cursor and TTL still match; an out-of-process dispatcher
@@ -2786,7 +2868,7 @@ impl EngineBackend {
     /// Per-user perp collateral/positions/mark for the state response. Spot
     /// targets return `None`; a perpetual target with no perp ledger configured
     /// also returns `None`.
-    async fn perp_view(&self, user_id: u64) -> Result<Option<PerpStateView>, ApiError> {
+    pub(crate) async fn perp_view(&self, user_id: u64) -> Result<Option<PerpStateView>, ApiError> {
         if self.perp.is_none() && self.delivery.is_none() {
             return Ok(None);
         }
@@ -2892,33 +2974,217 @@ impl EngineBackend {
     /// including parked stops. The cursor walks `sequence < before`, so a
     /// caller can page through >200 open orders and cancel all of them without
     /// a truncated display window.
-    pub(crate) async fn open_orders_for_owner(&self, user_id: u64) -> Result<Vec<Order>, ApiError> {
-        let mut seen = std::collections::HashSet::new();
+    async fn owner_orders_in_book(
+        &self,
+        prefix: &str,
+        user_id: u64,
+    ) -> Result<Vec<Order>, ApiError> {
         let mut rows = Vec::new();
-        for prefix in ["orderbook_orders_by_owner", "orderbook_stops_by_owner"] {
-            let mut before = u64::MAX;
-            loop {
-                let page: OrderPage = self
-                    .read_json(&format!("{prefix}:{user_id}:{before}:200"))
-                    .await?;
-                let has_more = page.has_more;
-                let next_before = page.next_before;
-                for order in page.orders {
-                    if seen.insert(order.sequence) {
-                        rows.push(order);
-                    }
-                }
-                if !has_more {
-                    break;
-                }
-                match next_before {
-                    Some(next) if next < before => before = next,
-                    _ => break,
-                }
+        let mut before = u64::MAX;
+        loop {
+            let page: OrderPage = self
+                .read_json(&format!("{prefix}:{user_id}:{before}:200"))
+                .await?;
+            let has_more = page.has_more;
+            let next_before = page.next_before;
+            rows.extend(page.orders);
+            if !has_more {
+                break;
+            }
+            match next_before {
+                Some(next) if next < before => before = next,
+                _ => break,
+            }
+        }
+        Ok(rows)
+    }
+
+    /// The owner's complete resting orders and parked stops, kept separate so
+    /// the user-scoped desk APIs do not need to read or expose the full book.
+    pub(crate) async fn open_orders_for_owner_partitioned(
+        &self,
+        user_id: u64,
+    ) -> Result<(Vec<Order>, Vec<Order>), ApiError> {
+        let orders = self
+            .owner_orders_in_book("orderbook_orders_by_owner", user_id)
+            .await?;
+        let stops = self
+            .owner_orders_in_book("orderbook_stops_by_owner", user_id)
+            .await?;
+        Ok((orders, stops))
+    }
+
+    pub(crate) async fn open_orders_for_owner(&self, user_id: u64) -> Result<Vec<Order>, ApiError> {
+        let (orders, stops) = self.open_orders_for_owner_partitioned(user_id).await?;
+        let mut seen = std::collections::HashSet::new();
+        let mut rows = Vec::with_capacity(orders.len() + stops.len());
+        for order in orders.into_iter().chain(stops) {
+            if seen.insert(order.sequence) {
+                rows.push(order);
             }
         }
         rows.sort_by_key(|order| order.sequence);
         Ok(rows)
+    }
+
+    /// User-scoped open orders with freeze/leverage metadata for the terminal
+    /// snapshot, openOrders routes and write reconciliation. Reads only the
+    /// caller's owner-indexed pages and their ledger order views; never the
+    /// full engine book, node status, target catalog or event retention.
+    pub(crate) async fn user_open_orders(
+        &self,
+        user_id: u64,
+    ) -> Result<Vec<DeskUserOrder>, ApiError> {
+        use futures::StreamExt;
+        let symbol = self.symbol_config_cached().await?;
+        let (orders, stops) = self.open_orders_for_owner_partitioned(user_id).await?;
+        let sequences: Vec<u64> = orders
+            .iter()
+            .chain(stops.iter())
+            .map(|order| order.sequence)
+            .collect();
+        let mut summaries: HashMap<u64, ExchangeOrderSummary> = HashMap::new();
+        if self.perp.is_some() || self.delivery.is_some() || self.ledger.is_some() {
+            let attempts = if self.order_entry == OrderEntryMode::Ledger {
+                4
+            } else {
+                1
+            };
+            let mut pending = sequences;
+            for attempt in 0..attempts {
+                if pending.is_empty() {
+                    break;
+                }
+                if attempt > 0 {
+                    tokio::time::sleep(crate::poll::retry_delay(attempt - 1)).await;
+                }
+                let fetched: Vec<(u64, Option<ExchangeOrderSummary>)> =
+                    futures::stream::iter(pending)
+                        .map(|sequence| async move {
+                            let summary = self
+                                .exchange_summary_by_sequence(sequence)
+                                .await
+                                .ok()
+                                .flatten();
+                            (sequence, summary)
+                        })
+                        .buffer_unordered(8)
+                        .collect()
+                        .await;
+                let mut missing = Vec::new();
+                for (sequence, summary) in fetched {
+                    match summary {
+                        Some(summary) => {
+                            summaries.insert(sequence, summary);
+                        }
+                        None => missing.push(sequence),
+                    }
+                }
+                pending = missing;
+            }
+        }
+        let delivery_economics = if self.product == Product::Delivery {
+            let spec = match &self.delivery {
+                Some(delivery) => delivery.contract().await.ok().flatten(),
+                None => None,
+            };
+            let multiplier = spec
+                .as_ref()
+                .map(|spec| spec.contract_multiplier)
+                .or(self.delivery_multiplier_fixed)
+                .unwrap_or(Fixed::from_units(1));
+            let fee_rate = spec.as_ref().map(|spec| {
+                spec.maker_fee_rate
+                    .max(spec.taker_fee_rate)
+                    .max(Fixed::ZERO)
+            });
+            Some((multiplier, fee_rate))
+        } else {
+            None
+        };
+        let mut result = Vec::with_capacity(orders.len() + stops.len());
+        for (mut list, parked) in [(orders, false), (stops, true)] {
+            list.sort_by_key(|order| std::cmp::Reverse(order.sequence));
+            for order in list {
+                let summary = summaries.get(&order.sequence).cloned();
+                let leverage = if matches!(self.product, Product::Perpetual | Product::Delivery) {
+                    summary
+                        .as_ref()
+                        .and_then(|summary| summary.leverage)
+                        .or_else(|| {
+                            self.leverages
+                                .lock()
+                                .ok()
+                                .and_then(|map| map.get(&order.sequence).copied())
+                        })
+                } else {
+                    None
+                };
+                let reduce_only = summary.as_ref().is_some_and(|summary| summary.reduce_only);
+                let economics = match self.product {
+                    Product::Spot => estimate_order_economics(&order, &symbol, Product::Spot, 1),
+                    Product::Perpetual => match leverage {
+                        Some(leverage) if leverage != 0 => {
+                            if summary
+                                .as_ref()
+                                .is_some_and(|summary| summary.leverage.is_some())
+                            {
+                                estimate_perp_ledger_economics(
+                                    &order,
+                                    &symbol,
+                                    leverage,
+                                    reduce_only,
+                                )
+                            } else {
+                                estimate_order_economics(
+                                    &order,
+                                    &symbol,
+                                    Product::Perpetual,
+                                    leverage,
+                                )
+                            }
+                        }
+                        _ => None,
+                    },
+                    Product::Delivery => {
+                        let (multiplier, fee_rate) =
+                            delivery_economics.unwrap_or((Fixed::from_units(1), None));
+                        match leverage {
+                            Some(leverage) if leverage != 0 => match fee_rate {
+                                Some(fee_rate) => estimate_delivery_contract_ledger_economics(
+                                    &order,
+                                    &symbol,
+                                    multiplier,
+                                    leverage,
+                                    reduce_only,
+                                    fee_rate,
+                                ),
+                                None => estimate_delivery_ledger_economics(
+                                    &order,
+                                    &symbol,
+                                    multiplier,
+                                    leverage,
+                                    reduce_only,
+                                ),
+                            },
+                            _ => None,
+                        }
+                    }
+                    Product::Options => None,
+                };
+                result.push(DeskUserOrder {
+                    engine_order: order,
+                    projection: DeskOrderProjection {
+                        order: DeskOrderTerms::from_order(&order),
+                        economics,
+                        leverage,
+                        parked,
+                    },
+                    summary,
+                });
+            }
+        }
+        Ok(result)
     }
 
     async fn fetch_state(
@@ -7219,6 +7485,7 @@ impl DemoApp {
             })
     }
 
+    #[cfg(test)]
     pub async fn state(
         &self,
         target: &str,
@@ -7386,6 +7653,20 @@ impl DemoApp {
             });
         }
         Ok(bytes)
+    }
+
+    /// Public `/api/v1/backends` projection: strips internal engine/ledger
+    /// addresses, target ids and order-entry modes that the terminal never
+    /// needs. The embedded demo WebUI keeps the full `/demo/api/backends`
+    /// catalog for local operator diagnostics.
+    pub(crate) async fn backends_json_public(&self) -> Result<Bytes, ApiError> {
+        let state = self.backends_resolved_cached(false).await;
+        let mut value = serde_json::to_value(&state)
+            .map_err(|error| ApiError::decode(format!("backends json: {error}")))?;
+        strip_internal_backend_fields(&mut value);
+        serde_json::to_vec(&value)
+            .map(Bytes::from)
+            .map_err(|error| ApiError::decode(format!("backends json: {error}")))
     }
 
     async fn backends_token(&self) -> Option<String> {
@@ -7980,6 +8261,22 @@ impl DemoApp {
         Err(ApiError::bad_request(
             "perpetual or delivery target required",
         ))
+    }
+
+    /// User-scoped perpetual/delivery account snapshot: account, positions,
+    /// mark, instrument/account risk, TP/SL conditionals and bridge transfers.
+    /// Unlike the legacy combined demo state view it exposes no node, engine
+    /// book, event retention or target-catalog internals.
+    pub async fn perp_account(
+        &self,
+        target: &str,
+        user_id: u64,
+    ) -> Result<PerpStateView, ApiError> {
+        let backend = self.backend(target)?;
+        backend
+            .perp_view(user_id)
+            .await?
+            .ok_or_else(|| ApiError::bad_request("perpetual or delivery target required"))
     }
 
     /// Current positions for one user on the selected perpetual or delivery
@@ -8910,6 +9207,42 @@ impl EngineState {
         self.stops.truncated = self.stops.total > MAX_STATE_ORDERS;
         self.stops.items.truncate(MAX_STATE_ORDERS);
         self
+    }
+}
+
+/// Keys in `BackendInfo` that describe internal topology/order routing.
+const INTERNAL_BACKEND_KEYS: &[&str] = &[
+    "http_addr",
+    "engine_id",
+    "ledger_target",
+    "perp_ledger",
+    "perp_instrument",
+    "perp_target",
+    "delivery_target",
+    "options_target",
+    "order_entry",
+    "order_wait_ms",
+];
+
+fn strip_internal_backend_fields(value: &mut Value) {
+    let Some(object) = value.as_object_mut() else {
+        return;
+    };
+    for key in ["spot", "perpetual", "options", "delivery"] {
+        if let Some(entry) = object.get_mut(key).and_then(Value::as_object_mut) {
+            for internal in INTERNAL_BACKEND_KEYS {
+                entry.remove(*internal);
+            }
+        }
+    }
+    if let Some(targets) = object.get_mut("targets").and_then(Value::as_array_mut) {
+        for target in targets {
+            if let Some(entry) = target.as_object_mut() {
+                for internal in INTERNAL_BACKEND_KEYS {
+                    entry.remove(*internal);
+                }
+            }
+        }
     }
 }
 

@@ -1,9 +1,10 @@
 //! Native delivery-futures API (`/delivery/v1`).
 //!
 //! Minimal auth-free contract and mark routes plus per-user derivative read
-//! aliases. Order placement/cancel/amend and the generic desk state routes stay
-//! on `/api/v1/orders*` and `/api/v1/state`; delivery targets reuse the same
-//! JSON shapes so the terminal can share the perp workspace.
+//! aliases. Order placement/cancel/amend and user-scoped account reads stay on
+//! `/api/v1/orders*`, `/api/v1/perp/account` and `/fapi/v1/openOrders`;
+//! delivery targets reuse the same JSON shapes so the terminal can share the
+//! perp workspace.
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -38,6 +39,13 @@ fn invalid_symbol(symbol: &str) -> ApiError {
         "invalid_symbol",
         format!("Invalid symbol: {symbol}"),
     )
+}
+
+fn fixed_decimals(value: matchengine_raft::order_book::Fixed) -> u8 {
+    value
+        .to_string()
+        .split_once('.')
+        .map_or(0, |(_, fraction)| fraction.len() as u8)
 }
 
 fn resolve_delivery_backend(app: &DemoApp, value: &str) -> Result<Arc<EngineBackend>, ApiError> {
@@ -82,6 +90,22 @@ async fn contract_json(backend: &EngineBackend) -> Value {
     let quote = symbol_config
         .as_ref()
         .map(|config| config.quote_asset.code.clone());
+    let symbol_id = symbol_config.as_ref().map(|config| config.symbol_id);
+    let base_asset_precision = symbol_config
+        .as_ref()
+        .map(|config| config.base_asset.decimals);
+    let quote_asset_precision = symbol_config
+        .as_ref()
+        .map(|config| config.quote_asset.decimals);
+    let base_asset_class = symbol_config
+        .as_ref()
+        .and_then(|config| serde_json::to_value(config.base_asset.class).ok());
+    let quote_asset_class = symbol_config
+        .as_ref()
+        .and_then(|config| serde_json::to_value(config.quote_asset.class).ok());
+    let fee_asset_policy = symbol_config
+        .as_ref()
+        .and_then(|config| serde_json::to_value(config.fee_asset_policy).ok());
     let live = match backend.delivery() {
         Some(delivery) => tokio::time::timeout(DELIVERY_CATALOG_TIMEOUT, delivery.contract())
             .await
@@ -109,10 +133,9 @@ async fn contract_json(backend: &EngineBackend) -> Value {
             "label": backend.public_label(),
             "contract": spec.contract_id,
             "contractId": spec.contract_id,
-            "target": spec.target,
-            "symbolId": spec.symbol_id,
             "status": spec.status.as_str(),
             "phase": phase,
+            "tradingStatus": info.trading_status,
             "expiryTs": spec.expiry_ts,
             "lastTradeTs": spec.last_trade_ts,
             "settlementTs": spec.settlement_ts,
@@ -134,6 +157,19 @@ async fn contract_json(backend: &EngineBackend) -> Value {
             "quote": quote,
             "baseAsset": base,
             "quoteAsset": quote,
+            "symbolId": symbol_id,
+            "baseAssetPrecision": base_asset_precision,
+            "quoteAssetPrecision": quote_asset_precision,
+            "baseAssetClass": base_asset_class,
+            "quoteAssetClass": quote_asset_class,
+            "feeAssetPolicy": fee_asset_policy,
+            "priceDecimals": info
+                .price_decimals
+                .unwrap_or_else(|| fixed_decimals(spec.price_tick)),
+            "quantityDecimals": info
+                .quantity_decimals
+                .unwrap_or_else(|| fixed_decimals(spec.qty_step)),
+            "quoteDecimals": info.quote_decimals.or(quote_asset_precision),
             "makerFeeRate": spec.maker_fee_rate,
             "takerFeeRate": spec.taker_fee_rate,
             "priceBandBps": spec.price_band_bps,
@@ -177,9 +213,9 @@ async fn contract_json(backend: &EngineBackend) -> Value {
         "label": backend.public_label(),
         "contract": info.delivery_contract,
         "contractId": info.delivery_contract,
-        "target": info.delivery_target,
         "status": status,
         "phase": phase,
+        "tradingStatus": info.trading_status,
         "expiryTs": info.delivery_expiry_ts,
         "lastTradeTs": info.delivery_last_trade_ts,
         "settlementTs": info.delivery_settlement_ts,
@@ -201,6 +237,15 @@ async fn contract_json(backend: &EngineBackend) -> Value {
         "quote": quote,
         "baseAsset": base,
         "quoteAsset": quote,
+        "symbolId": symbol_id,
+        "baseAssetPrecision": base_asset_precision,
+        "quoteAssetPrecision": quote_asset_precision,
+        "baseAssetClass": base_asset_class,
+        "quoteAssetClass": quote_asset_class,
+        "feeAssetPolicy": fee_asset_policy,
+        "priceDecimals": info.price_decimals,
+        "quantityDecimals": info.quantity_decimals,
+        "quoteDecimals": info.quote_decimals.or(quote_asset_precision),
     })
 }
 

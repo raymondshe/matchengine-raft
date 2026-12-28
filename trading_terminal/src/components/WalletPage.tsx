@@ -10,7 +10,7 @@ import type {
   DeskAssets,
   DeskBackends,
   DeskPerpPosition,
-  DeskState,
+  DeskPerpState,
   DeskTransferAccount,
   DeskWalletTransfer,
 } from "../lib/types";
@@ -54,7 +54,7 @@ interface Props {
   userId: number;
   activeTarget?: string | null;
   activeAssets?: DeskAssets | null;
-  activeState?: DeskState | null;
+  activeState?: DeskPerpState | null;
 }
 
 type DirectionFilter = "all" | "deposit" | "withdraw";
@@ -126,7 +126,7 @@ function RiskPanel({
   quote,
   markPrice,
 }: {
-  state: DeskState | null;
+  state: DeskPerpState | null;
   quote: string;
   markPrice: MarkPriceFrame | null;
 }) {
@@ -135,10 +135,10 @@ function RiskPanel({
     const timer = setInterval(() => setNow(Date.now()), 1000);
     return () => clearInterval(timer);
   }, []);
-  const risk = state?.perp?.risk ?? null;
+  const risk = state?.risk ?? null;
   const funding = risk?.funding ?? null;
   const insurance = risk?.insurance ?? null;
-  const positionRisk = state?.perp?.account_risk ?? null;
+  const positionRisk = state?.account_risk ?? null;
   const mark = Number(markPrice?.p ?? risk?.mark?.mark ?? 0);
   const openInterest = Number(risk?.open_interest ?? 0);
   const openInterestUsdt = mark > 0 ? openInterest * mark : null;
@@ -592,7 +592,7 @@ export function WalletPage({
   const openPositions = wallet.positions.filter(
     (entry) => Number(entry.position.size) !== 0,
   );
-  const openDeliveryPositions = (wallet.deliveryState?.perp?.positions ?? []).filter(
+  const openDeliveryPositions = (wallet.deliveryState?.positions ?? []).filter(
     (entry) => Number(entry.position.size) !== 0,
   );
 

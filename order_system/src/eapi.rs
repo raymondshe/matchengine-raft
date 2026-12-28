@@ -754,7 +754,6 @@ async fn exchange_info(app: &DemoApp, now: u64) -> serde_json::Value {
             "chainRevision": info.chain_revision,
             "group": info.group,
             "contractId": options.contract_id(),
-            "optionsTarget": options.target(),
             "pricer": options.pricer().is_some(),
             "marketData": backend.market_data_addr().is_some(),
             "marketDataSymbol": backend.market_data_symbol(),

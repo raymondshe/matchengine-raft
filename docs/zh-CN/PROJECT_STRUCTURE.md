@@ -72,7 +72,7 @@
 │   │   ├── components/options/   # chain 页面、ticket、payoff、底部标签页
 │   │   ├── lib/options.ts        # 原生 /options/v1 BFF 客户端
 │   │   └── hooks/useOption*.ts   # chain/account/orders/portfolio/mark 轮询
-│   ├── nginx/                    # 同源 /md、/demo/api 和 /options/v1 代理
+│   ├── nginx/                    # 同源 /md、/api/v1、/delivery/v1 和 /options/v1 代理
 │   └── Dockerfile
 ├── docs/                         # 公共设计、API、runbook 和性能文档
 │   ├── spot/                     # 现货手续费、账本和流水线文档

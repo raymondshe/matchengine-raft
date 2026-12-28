@@ -39,12 +39,16 @@ patches positions/risk; `/api/v1/private/assets` remains the BFF balance push ro
 lease and close both sockets, and a stale claim is taken over after 6 s. `data-live-tab` and
 `data-private-sockets` expose the state for diagnostics.
 
-The desk socket also carries normalized `executionReport` (spot) or `ORDER_TRADE_UPDATE` +
-`ACCOUNT_UPDATE` (perp) frames; `patchDeskStateOrder` and `patchDeskAccountState` update open
-orders, account, positions, mark, instrument risk and account risk in place without a periodic
-`/api/v1/state` read (state is read on session start, writes and socket reconnects only). For a
-perp target the pushed asset frame includes the shared spot escrow balances as `spot_balances`, so
-the collateral bridge does not poll `/api/v1/assets` either. The options `SNAPSHOT` carries a
+The private WebSocket `SNAPSHOT` is the terminal's initial user-state read: it carries assets,
+own open orders/stops with freeze economics and the user-scoped perp/delivery account block (no
+node, engine book, catalog or routing internals). Live changes then arrive as normalized
+`executionReport` (spot) or `ORDER_TRADE_UPDATE` + `ACCOUNT_UPDATE` frames; `patchDeskStateOrder`,
+`patchDeskAccountState` and the SNAPSHOT handler update open orders, account, positions, mark,
+instrument risk and account risk in place. The SPA never calls `/api/v1/state` or
+`/api/v1/backends`; focused user-scoped REST reads (`openOrders`/`perp/account`) run only for
+explicit writes/errors, a one-shot disconnected fallback and bounded reconciliation. For a perp
+target the pushed asset frame includes the shared spot escrow balances as `spot_balances`, so the
+collateral bridge does not poll `/api/v1/assets` either. The options `SNAPSHOT` carries a
 bounded 50-order recent window and the history tab clamps its live preview to the same window;
 opening the tab loads one 100-row page from `/options/v1/orders?underlying=…` and appends older
 cursor pages only on explicit **Load more** clicks, capped at 5 pages / 500 loaded rows so the
@@ -133,10 +137,10 @@ ledger/pricer) and shares only their wire contracts:
 | Concern | Backend | Contract |
 | --- | --- | --- |
 | Market data | `market_data_system` (global terminal service) | Binance-style WebSocket: `SUBSCRIBE`/`UNSUBSCRIBE`/`LIST_SUBSCRIPTIONS`, `bookTicker`, `trade` (last 50 cached prints on subscribe, then live), `depthSnapshot` + `depthUpdate` (contiguous `U`/`u`), `kline_1s`/`kline_1m`, `status`, `resync`; `GET /info` and `GET /ready` remain service/ops and discovery endpoints and are not polled by the SPA |
-| Order entry | `order_system` BFF | `GET /api/v3/exchangeInfo`, `GET /fapi/v1/exchangeInfo`, `GET /eapi/v1/exchangeInfo` for product discovery (with the legacy `GET /api/v1/backends` fallback), `/api/v1/state`, `/api/v1/perp/positions`, `/api/v1/wallet/transfers`, `POST /api/v1/orders`, `/api/v1/orders/cancel`, `/api/v1/orders/amend`, `/api/v1/wallet/transfer`, `/api/v1/freeze` — every POST carries `X-Demo-Action: submit` |
+| Order entry | `order_system` BFF | `GET /api/v3/exchangeInfo`, `/fapi/v1/exchangeInfo`, `/eapi/v1/exchangeInfo`, `/delivery/v1/contracts` for public discovery; `GET /api/v3/openOrders` / `/fapi/v1/openOrders`, `/api/v1/perp/account`, `/api/v1/wallet/transfers` for scoped reads/reconciliation; `POST /api/v1/orders`, `/api/v1/orders/cancel`, `/api/v1/orders/amend`, `/api/v1/perp/conditional`, `/api/v1/wallet/transfer`, `/api/v1/freeze` — every POST carries `X-Demo-Action: submit` |
 | Spot/perp private data | `order_system` BFF | `/api/v1/private/stream?target=…&user_id=…` multiplexes `assets`, match `events` and normalized frames on one socket (the wallet reuses it for pushed perp + shared spot balances and `ACCOUNT_UPDATE` position/risk); `/api/v1/private/assets` remains the standalone balance push route; `/api/v1/assets` and `/api/v1/events` remain REST fallbacks |
 | Options | `order_system` BFF + `options-pricer` | `GET /options/v1/contract`, `/chain`, `/mark`, `/state`, `/orders`, `/overview`, `/margin/quote`; `POST /options/v1/orders`; `DELETE /options/v1/orders/{id}`; private `/private/stream`; public `/eapi/v1/depth`, `/trades`, `/klines` |
-| Delivery futures | `order_system` BFF + delivery ledger/mark workers | `GET /delivery/v1/contracts`, `/mark/{symbol}`, `/positions`, `/account`, `/orders`, `/settlements` for reads; shared `/api/v1/state`, `/api/v1/orders*`, conditionals, `/api/v1/wallet/transfer` and `/api/v1/private/stream` for entry/account updates; engine book/tape over the shared `/md/ws` |
+| Delivery futures | `order_system` BFF + delivery ledger/mark workers | `GET /delivery/v1/contracts` for public discovery; shared `/api/v1/perp/account`, `/fapi/v1/openOrders`, `/api/v1/orders*`, conditionals, `/api/v1/wallet/transfer` and `/api/v1/private/stream` for user-scoped account/entry updates; engine book/tape over the shared `/md/ws` |
 | Options book | global market-data service | the selected contract's `bookTicker`/`depth`/`trade`/`kline_*` streams ride the shared `/md/ws`; `/mdopt/ws` is only a fallback for a deployment whose global feed does not cover the contract, otherwise the page reads BFF `/eapi/v1/depth|trades` |
 
 The browser never talks to the matching engine directly; the order path is
@@ -156,7 +160,7 @@ same-origin:
 - `/private/stream` → the options listen-key user-data WebSocket on the order-system BFF
 - `/api/v1/private/stream`, `/api/v1/private/(assets|events)` → the desk and wallet private
   push sockets on the order-system BFF (WebSocket upgrade headers are preserved)
-- `/api/v1/*`, `/api/v3/*`, `/fapi/v1/*`, `/options/v1/*` and `/eapi/v1/*` → the order-system BFF (legacy `/demo/api/*` aliases remain for old clients)
+- `/api/v1/*`, `/api/v3/*`, `/fapi/v1/*`, `/delivery/v1/*`, `/options/v1/*` and `/eapi/v1/*` → the order-system BFF (the internal `/demo/api/*` console is not proxied)
 - `Host $host` is preserved so the BFF's `X-Demo-Action`/Origin check passes.
 
 Upstreams resolve at request time through `resolver ${DNS_UPSTREAM}` (the
@@ -268,7 +272,8 @@ URLs, and an explicit `?view=` takes precedence over the `/options` pathname.
 **Push-first wallet and on-demand options margin (#64k).** The Wallet page reuses the desk
 private stream on its perp target: the connect `SNAPSHOT`/AssetHub asset frames push perp
 collateral plus shared spot `spot_balances`, and `ACCOUNT_UPDATE` frames patch positions, mark
-and account risk without a 3 s `/api/v1/state`/`/api/v1/assets`/`/api/v1/wallet/transfers` loop.
+and account risk without a 3 s `/api/v1/assets`/`/api/v1/wallet/transfers` loop; the wallet's
+private-stream `SNAPSHOT` also seeds the selected perp account in place of the old state read.
 Options collateral and merged transfer history are read on initial paint, on tab visibility and
 a 30 s idle reconciliation; while any bridge leg is pending the page polls transfers at 1 s and
 refreshes the affected perp/spot/options assets on the Pending→Completed/Failed transition. The
@@ -571,7 +576,7 @@ single-symbol stream remains live-only, matching Binance's `<symbol>@trade`.
 ```sh
 cd trading_terminal
 npm install
-npm run dev          # proxies /md, /mdopt, /api/v1, /demo/api, /api/v3, /fapi/v1, /options/v1 and /eapi/v1
+npm run dev          # proxies /md, /mdopt, /api/v1, /api/v3, /fapi/v1, /delivery/v1, /options/v1 and /eapi/v1
 npm run check        # tsc --noEmit
 npm test             # unit suites: catalog, desk patches/history, notifications, options, validation, formatting…
 npm run build        # dist/
@@ -613,23 +618,24 @@ terminal with `kubectl`; do not apply it while a `TradingTerminal` CR is active,
 
 - The spot freeze/estimate panel is a demo estimate from the order-system BFF;
   the engine holds no balances. Private `executionReport`/`ORDER_TRADE_UPDATE`
-  patches clear stale row estimates and schedule a debounced fresh `/state`
-  reconcile (bounded max wait under sustained order flow); spot rows estimate
-  freeze locally from the patched terms so the Freeze column updates
-  immediately between authoritative snapshots. For a perp target the state
-  projection resolves each resting order's leverage and reduce-only flag from
-  the perp ledger order, exposing freeze/IM/fee economics (with a breakdown
-  tooltip in the Freeze column); reduce-only shows only the estimated fee and
-  the ledger remains the authority for account holds (#64l). Perp and inverse
-  delivery rows that change between snapshots are re-priced immediately with
-  the same 18-scale fixed math as the ledger, recovering per-order
+  frames patch open orders locally with no follow-up REST read; only explicit
+  writes, errors or a bounded reconciliation refresh the scoped snapshot. Spot
+  rows estimate freeze locally from the patched terms so the Freeze column
+  updates immediately. For a perp target the SNAPSHOT/openOrders projection
+  resolves each resting order's leverage and reduce-only flag from the perp
+  ledger order, exposing freeze/IM/fee economics (with a breakdown tooltip in
+  the Freeze column); reduce-only shows only the estimated fee and the ledger
+  remains the authority for account holds (#64l). Perp and inverse delivery
+  rows that change after patches are re-priced immediately with the same
+  18-scale fixed math as the ledger, recovering per-order
   leverage/multiplier/fee metadata from the previous row or a sibling resting
   order (`OrdersPanel` also fills a snapshot row whose ledger bind lagged).
   Options open orders live on the options page, which reads
-  `/options/v1/overview` and has no Freeze column; generic `/api/v1/state`
-  option orders still carry `economics: null` because collateral is reserved in
-  the options ledger.
-- Symbols/targets: the terminal loads the three Binance-style `exchangeInfo` documents (with the shared catalog and refreshed on tab visibility), merges delivery targets from the BFF `/api/v1/backends`, and pairs each with the order-desk target of the same id. A target whose engine is stopped shows the desk's transport error
-  in the warning banner.
+  `/options/v1/overview` and has no Freeze column; the terminal never reads
+  the internal demo state view.
+- Symbols/targets: the terminal loads the three Binance-style `exchangeInfo` documents plus
+  `/delivery/v1/contracts` (with the shared catalog refreshed on tab visibility) and pairs each
+  with the public order-desk target of the same id; it never reads the internal BFF backends
+  catalog. A target whose engine is stopped shows the desk's transport error in the warning banner.
 - `client_order_id` is generated per submit, so double-clicks place two
   orders — same semantics as the order desk.

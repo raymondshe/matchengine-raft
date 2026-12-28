@@ -86,7 +86,7 @@ Dockerfiles stay at the root.
 │   │   ├── components/options/   # chain page, ticket, payoff, bottom tabs
 │   │   ├── lib/options.ts        # native /options/v1 BFF client
 │   │   └── hooks/useOption*.ts   # chain/account/orders/portfolio/mark polls
-│   ├── nginx/                    # same-origin /md, /demo/api and /options/v1 proxies
+│   ├── nginx/                    # same-origin /md, /api/v1, /delivery/v1 and /options/v1 proxies
 │   └── Dockerfile
 ├── docs/                         # common design, API, runbook and performance notes
 │   ├── spot/                     # spot-specific fee, ledger and pipeline docs

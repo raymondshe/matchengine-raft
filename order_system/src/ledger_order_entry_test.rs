@@ -348,6 +348,34 @@ async fn ledger_only_place_is_submitted_once_by_the_dispatcher() {
     assert_eq!(stream_ctx.user, 7);
     assert_eq!(stream_ctx.intent_id, Some(intent_id));
     assert_eq!(stream_ctx.client_order_id.as_deref(), Some("flow-1"));
+    let (open_rows, version) = crate::exchange_api::open_orders_inner_for(
+        &app,
+        crate::exchange_api::OpenOrdersParams {
+            symbol: Some("BTCUSDT".to_string()),
+            user_id: Some(7),
+        },
+        false,
+    )
+    .await
+    .unwrap();
+    assert!(
+        version.is_some(),
+        "spot openOrders carries the engine cursor"
+    );
+    let open_row = open_rows
+        .iter()
+        .find(|row| row.order_id() == sequence)
+        .expect("resting spot order is in user-scoped openOrders");
+    assert_eq!(open_row.client_order_id(), "flow-1");
+    assert_eq!(open_row.desk.as_ref().map(|desk| desk.parked), Some(false));
+    assert!(
+        open_row
+            .desk
+            .as_ref()
+            .and_then(|desk| desk.economics.as_ref())
+            .is_some(),
+        "spot openOrders row carries its freeze estimate"
+    );
 
     // The same client key returns the existing intent and performs no second
     // engine write.

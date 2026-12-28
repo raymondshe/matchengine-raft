@@ -17,7 +17,10 @@ import type {
   DeskAccountUpdate,
   DeskAssets,
   DeskEvent,
+  DeskEventId,
+  DeskOrderProjection,
   DeskOrderReport,
+  DeskPerpState,
 } from "../lib/types";
 
 const SOFT_CAP = 5_000;
@@ -37,7 +40,16 @@ export interface PrivateFeedState {
   reset: () => void;
 }
 
+export interface DeskStreamSnapshotPayload {
+  target?: string;
+  user_id?: number;
+  stateVersion?: DeskEventId | null;
+  orders?: DeskOrderProjection[] | null;
+  perp?: DeskPerpState | null;
+}
+
 export interface PrivateFeedHandlers {
+  onSnapshot?: (snapshot: DeskStreamSnapshotPayload) => void;
   onOrder?: (report: DeskOrderReport) => void;
   onAccount?: (update: DeskAccountUpdate) => void;
 }
@@ -56,8 +68,15 @@ interface PushedAssets {
 interface Frame {
   type?: string;
   e?: string;
-  // Connect SNAPSHOT carries the initial assets object at the top level.
+  E?: number;
+  target?: string;
+  user_id?: number;
+  // Connect SNAPSHOT carries the initial user-scoped desk state at the top
+  // level (assets + own open orders + perp/delivery account).
   assets?: PushedAssets | null;
+  stateVersion?: DeskEventId | null;
+  orders?: DeskOrderProjection[] | null;
+  perp?: DeskPerpState | null;
   data?: PushedAssets & {
     reason?: string;
     // events
@@ -197,6 +216,13 @@ export function usePrivateFeed(
       }
       if (frame.e === "SNAPSHOT") {
         if (frame.assets) applyPushedAssets(frame.assets);
+        handlersRef.current.onSnapshot?.({
+          target: frame.target,
+          user_id: frame.user_id,
+          stateVersion: frame.stateVersion ?? null,
+          orders: frame.orders ?? null,
+          perp: frame.perp ?? null,
+        });
         return;
       }
       if (frame.type === "error") {
@@ -318,21 +344,27 @@ export function usePrivateFeed(
     };
   }, [target, userId, enabled, paused, generation]);
 
-  // One slow REST snapshot only while the socket is unavailable; the socket
-  // replaces it on connect. This is not the old per-second asset poll.
+  // One slow REST snapshot only after the WebSocket has failed to connect for
+  // a short grace period; a normal connect receives the SNAPSHOT frame and
+  // never issues this REST read. This is not the old per-second asset poll.
   useEffect(() => {
     if (!enabled || !target || connected) return;
     let cancelled = false;
+    let interval: number | undefined;
     const tick = async () => {
       if (document.hidden) return;
       const next = await getAssets(target, userId).catch(() => null);
       if (!cancelled && next) setAssets(next);
     };
-    void tick();
-    const timer = setInterval(tick, ASSETS_FALLBACK_MS);
+    const delay = window.setTimeout(() => {
+      if (cancelled) return;
+      void tick();
+      interval = window.setInterval(tick, ASSETS_FALLBACK_MS);
+    }, 1_500);
     return () => {
       cancelled = true;
-      clearInterval(timer);
+      window.clearTimeout(delay);
+      if (interval !== undefined) window.clearInterval(interval);
     };
   }, [target, userId, enabled, connected]);
 
