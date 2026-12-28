@@ -231,6 +231,26 @@ fn target(ledger_addr: String) -> TargetSpec {
     }
 }
 
+/// Submit a direct (out-of-band) contract-status write and wait past the BFF's
+/// 5 ms coalesced applied-sequence probe so subsequent read-cache checks see
+/// the new ledger sequence deterministically.
+async fn set_contract_status(
+    option: &OptionLedgerClient,
+    status: matchengine_options_ledger::types::ContractStatus,
+) {
+    assert!(
+        option
+            .submit(&OptionCommand::SetContractStatus {
+                contract: CONTRACT,
+                status,
+            })
+            .await
+            .unwrap()
+            .is_ok()
+    );
+    tokio::time::sleep(Duration::from_millis(10)).await;
+}
+
 async fn wait_for<F, Fut>(label: &str, mut check: F)
 where
     F: FnMut() -> Fut,
@@ -1943,16 +1963,11 @@ async fn options_bff_native_and_binance_surfaces_round_trip() {
     // #63h: a close-only contract surfaces CLOSE_ONLY and rejects new risk
     // with contract-not-trading (eapi -2010, native options_contract_not_trading),
     // while cancel/reduce-only paths remain governed by the ledger gate.
-    assert!(
-        option
-            .submit(&OptionCommand::SetContractStatus {
-                contract: CONTRACT,
-                status: matchengine_options_ledger::types::ContractStatus::CloseOnly,
-            })
-            .await
-            .unwrap()
-            .is_ok()
-    );
+    set_contract_status(
+        &option,
+        matchengine_options_ledger::types::ContractStatus::CloseOnly,
+    )
+    .await;
     // The serialized overview response cache must invalidate when the
     // options ledger applied sequence advances through a direct ledger write.
     let closed_overview: serde_json::Value = actix_web::test::read_body_json(
@@ -2137,30 +2152,20 @@ async fn options_bff_native_and_binance_surfaces_round_trip() {
     })
     .await;
     // Restore Trading for any later cleanup in this shared fixture.
-    assert!(
-        option
-            .submit(&OptionCommand::SetContractStatus {
-                contract: CONTRACT,
-                status: matchengine_options_ledger::types::ContractStatus::Trading,
-            })
-            .await
-            .unwrap()
-            .is_ok()
-    );
+    set_contract_status(
+        &option,
+        matchengine_options_ledger::types::ContractStatus::Trading,
+    )
+    .await;
 
     // #64b: a listed (pre-open) contract is HALTED consistently across every
     // discovery/contract/chain/backends surface, rejects margin quotes, and
     // creates no intent for either new-risk or reduce-only placements.
-    assert!(
-        option
-            .submit(&OptionCommand::SetContractStatus {
-                contract: CONTRACT,
-                status: matchengine_options_ledger::types::ContractStatus::Listed,
-            })
-            .await
-            .unwrap()
-            .is_ok()
-    );
+    set_contract_status(
+        &option,
+        matchengine_options_ledger::types::ContractStatus::Listed,
+    )
+    .await;
     let listed_contract: serde_json::Value = actix_web::test::read_body_json(
         actix_web::test::call_service(
             &app,
@@ -2294,29 +2299,19 @@ async fn options_bff_native_and_binance_surfaces_round_trip() {
     let listed_eapi: serde_json::Value = actix_web::test::read_body_json(response).await;
     assert_eq!(-2010, listed_eapi["code"].as_i64().unwrap());
     assert_eq!("contract_not_trading", listed_eapi["reason"]);
-    assert!(
-        option
-            .submit(&OptionCommand::SetContractStatus {
-                contract: CONTRACT,
-                status: matchengine_options_ledger::types::ContractStatus::Trading,
-            })
-            .await
-            .unwrap()
-            .is_ok()
-    );
+    set_contract_status(
+        &option,
+        matchengine_options_ledger::types::ContractStatus::Trading,
+    )
+    .await;
 
     // #64d: overview position rows embed the full replicated contract spec so
     // the terminal can label and classify historical/rotated contracts.
-    assert!(
-        option
-            .submit(&OptionCommand::SetContractStatus {
-                contract: CONTRACT,
-                status: matchengine_options_ledger::types::ContractStatus::ExpiryHalt,
-            })
-            .await
-            .unwrap()
-            .is_ok()
-    );
+    set_contract_status(
+        &option,
+        matchengine_options_ledger::types::ContractStatus::ExpiryHalt,
+    )
+    .await;
     let halted_overview: serde_json::Value = actix_web::test::read_body_json(
         actix_web::test::call_service(
             &app,
@@ -2353,16 +2348,11 @@ async fn options_bff_native_and_binance_surfaces_round_trip() {
     .await;
     assert_eq!(halted_contract["status"], "expiry_halt");
     assert_eq!(halted_contract["tradingStatus"], "HALTED");
-    assert!(
-        option
-            .submit(&OptionCommand::SetContractStatus {
-                contract: CONTRACT,
-                status: matchengine_options_ledger::types::ContractStatus::Trading,
-            })
-            .await
-            .unwrap()
-            .is_ok()
-    );
+    set_contract_status(
+        &option,
+        matchengine_options_ledger::types::ContractStatus::Trading,
+    )
+    .await;
 
     // #67g: one server-side batch cancel settles explicit orders through one
     // ledger SubmitBatch/WaitOrders and the dispatcher's batched engine path,
@@ -2398,16 +2388,11 @@ async fn options_bff_native_and_binance_surfaces_round_trip() {
     }
     let held_before_close_only = option.account(7, quote).await.unwrap().held;
     assert!(held_before_close_only > held_before_batch_orders);
-    assert!(
-        option
-            .submit(&OptionCommand::SetContractStatus {
-                contract: CONTRACT,
-                status: matchengine_options_ledger::types::ContractStatus::CloseOnly,
-            })
-            .await
-            .unwrap()
-            .is_ok()
-    );
+    set_contract_status(
+        &option,
+        matchengine_options_ledger::types::ContractStatus::CloseOnly,
+    )
+    .await;
     let response = actix_web::test::call_service(
         &app,
         actix_web::test::TestRequest::post()
@@ -2501,16 +2486,11 @@ async fn options_bff_native_and_binance_surfaces_round_trip() {
     )
     .await;
     assert_eq!(actix_web::http::StatusCode::BAD_REQUEST, response.status());
-    assert!(
-        option
-            .submit(&OptionCommand::SetContractStatus {
-                contract: CONTRACT,
-                status: matchengine_options_ledger::types::ContractStatus::Trading,
-            })
-            .await
-            .unwrap()
-            .is_ok()
-    );
+    set_contract_status(
+        &option,
+        matchengine_options_ledger::types::ContractStatus::Trading,
+    )
+    .await;
 
     // #63b regression: with the dispatcher stopped, a bounded wait returns
     // explicit PENDING_NEW / PENDING_CANCEL, never REJECTED.
