@@ -33,28 +33,6 @@ Matchengine Raft 是一个用 Rust 编写的**通用撮合、账本与清算基�
 价格—时间撮合引擎、复制账本与清算流程、行情传输和 Kubernetes 原生运维能力。它**不是**开箱即用的
 交易所、券商、清算机构、托管机构、支付服务或虚拟货币交易解决方案。
 
-<a name="scope-and-compliance"></a>
-## ⚖️ 项目定位与合规
-
-Matchengine Raft 仅用于合法研究、教育、技术讨论、性能评测以及持牌机构的技术评估。适用场景包括
-券商/期货公司的订单路由或后台原型、持牌交易场所与清算参与机构对清算结算技术的评估、高校教学与
-可复现研究，以及在隔离实验室中开展性能、故障注入、持久化与恢复测试。本项目不提供、不推广且不
-背书虚拟货币交易、托管、支付或其他无牌金融服务。**严禁将本项目用于任何非法金融活动**，包括但不
-限于未经许可的证券、期货、期权、外汇、大宗商品或虚拟货币交易、欺诈、洗钱、恐怖融资、非法集资、
-赌博、市场操纵、规避制裁或协助任何违法犯罪行为。
-
-详见 [`COMPLIANCE.md`](./COMPLIANCE.md)、[`USAGE_POLICY.md`](./USAGE_POLICY.md)、
-[`ETHICS.md`](./ETHICS.md)、[`DISCLAIMER`](./DISCLAIMER) 和 [`SECURITY.md`](./SECURITY.md)。
-
-当前参考模块包括现货式资产账本、连续远期保证金、欧式期权和有到期日的交割合约，均为实验性实验室/
-参考实现。部分现有实验室配置仍使用加密风格符号作为技术夹具；这些符号**不构成**对虚拟货币交易的
-支持或背书，并将按计划替换为中性的传统金融示例。交割参考账本
-（[`delivery_ledger/`](./delivery_ledger/README.md)，wire **v1** / snapshot **v1**，`MRDLVSNAP`）
-作为技术性清算/账本示例保留。当前设计与加固状态见
-[`docs/delivery/README.md`](./docs/delivery/README.md)、
-[`docs/delivery/DELIVERY_FUTURES_DESIGN.md`](./docs/delivery/DELIVERY_FUTURES_DESIGN.md) 和
-[`TODO.md`](./TODO.md)。
-
 **本页导航：** ☁️ [云原生设计](#云原生设计) · 🚚 [交割合约](#交割合约) ·
 📈 [期权](#期权服务) · ♾️ [永续](#永续服务) · 💱 [现货](#现货服务) ·
 🧱 [共享平台](#所有服务共用的基础) · 🏗️ [架构](#架构) · 🚀 [快速开始](#快速开始) ·
@@ -867,6 +845,28 @@ cargo test --manifest-path perp_ledger/Cargo.toml --locked
 cargo test --manifest-path options_ledger/Cargo.toml --locked
 cargo test --manifest-path delivery_ledger/Cargo.toml --locked
 ```
+
+<a name="scope-and-compliance"></a>
+## ⚖️ 项目定位与合规
+
+Matchengine Raft 仅用于合法研究、教育、技术讨论、性能评测以及持牌机构的技术评估。适用场景包括
+券商/期货公司的订单路由或后台原型、持牌交易场所与清算参与机构对清算结算技术的评估、高校教学与
+可复现研究，以及在隔离实验室中开展性能、故障注入、持久化与恢复测试。本项目不提供、不推广且不
+背书虚拟货币交易、托管、支付或其他无牌金融服务。**严禁将本项目用于任何非法金融活动**，包括但不
+限于未经许可的证券、期货、期权、外汇、大宗商品或虚拟货币交易、欺诈、洗钱、恐怖融资、非法集资、
+赌博、市场操纵、规避制裁或协助任何违法犯罪行为。
+
+详见 [`COMPLIANCE.md`](./COMPLIANCE.md)、[`USAGE_POLICY.md`](./USAGE_POLICY.md)、
+[`ETHICS.md`](./ETHICS.md)、[`DISCLAIMER`](./DISCLAIMER) 和 [`SECURITY.md`](./SECURITY.md)。
+
+当前参考模块包括现货式资产账本、连续远期保证金、欧式期权和有到期日的交割合约，均为实验性实验室/
+参考实现。部分现有实验室配置仍使用加密风格符号作为技术夹具；这些符号**不构成**对虚拟货币交易的
+支持或背书，并将按计划替换为中性的传统金融示例。交割参考账本
+（[`delivery_ledger/`](./delivery_ledger/README.md)，wire **v1** / snapshot **v1**，`MRDLVSNAP`）
+作为技术性清算/账本示例保留。当前设计与加固状态见
+[`docs/delivery/README.md`](./docs/delivery/README.md)、
+[`docs/delivery/DELIVERY_FUTURES_DESIGN.md`](./docs/delivery/DELIVERY_FUTURES_DESIGN.md) 和
+[`TODO.md`](./TODO.md)。
 
 ## 🤝 联系方式与致谢
 

@@ -36,34 +36,6 @@ clearing workflows, market-data transport and Kubernetes-native operations for t
 experimentation. It is **not a turnkey exchange, brokerage, clearing agency, custodian, payment
 service, or virtual-currency trading solution**.
 
-<a name="scope-and-compliance"></a>
-## ⚖️ Scope and compliance
-
-Matchengine Raft is intended for lawful research, education, technical discussion, benchmarking and
-technology evaluation by licensed institutions. Intended scenarios include broker/dealer and
-futures-company order-routing or back-office prototypes, clearing and settlement technology
-evaluation by licensed venues and clearing participants, university teaching and reproducible
-research, and performance, fault-injection, durability and recovery benchmarking in isolated labs.
-It does not provide, market or endorse virtual-currency trading, custody, payment or other
-unlicensed financial services. **Use for illegal financial activities is strictly prohibited**,
-including unlicensed securities, futures, options, FX, commodity or virtual-currency trading,
-fraud, money laundering, terrorist financing, illegal fundraising, gambling, market manipulation,
-sanctions evasion or facilitating any criminal offense.
-
-See [`COMPLIANCE.md`](./COMPLIANCE.md), [`USAGE_POLICY.md`](./USAGE_POLICY.md),
-[`ETHICS.md`](./ETHICS.md), [`DISCLAIMER`](./DISCLAIMER) and [`SECURITY.md`](./SECURITY.md).
-
-Current reference modules cover spot-style asset ledgers, continuous-forward margin, European
-options and dated delivery contracts. They are experimental lab/reference implementations. Some
-existing lab manifests use crypto-style symbols as technical fixtures; these are **not**
-endorsements or support for virtual-currency trading and are scheduled to be replaced with
-neutral/traditional-finance fixtures. The delivery reference ledger
-([`delivery_ledger/`](./delivery_ledger/README.md), wire **v1** / snapshot **v1**, `MRDLVSNAP`)
-also exists as a technical clearing/ledger example. See
-[`docs/delivery/README.md`](./docs/delivery/README.md),
-[`docs/delivery/DELIVERY_FUTURES_DESIGN.md`](./docs/delivery/DELIVERY_FUTURES_DESIGN.md) and
-[`TODO.md`](./TODO.md) for current design and hardening status.
-
 **This page:** ☁️ [Cloud-native](#cloud-native-by-design) · 🚚 [Delivery futures](#delivery-futures) ·
 📈 [Options](#options-service) · ♾️ [Perpetual](#perpetual-service) · 💱 [Spot](#spot-service) ·
 🧱 [Shared platform](#shared-foundation-for-all-services) · 🏗️ [Architecture](#architecture) ·
@@ -984,6 +956,34 @@ cargo test --manifest-path perp_ledger/Cargo.toml --locked
 cargo test --manifest-path options_ledger/Cargo.toml --locked
 cargo test --manifest-path delivery_ledger/Cargo.toml --locked
 ```
+
+<a name="scope-and-compliance"></a>
+## ⚖️ Scope and compliance
+
+Matchengine Raft is intended for lawful research, education, technical discussion, benchmarking and
+technology evaluation by licensed institutions. Intended scenarios include broker/dealer and
+futures-company order-routing or back-office prototypes, clearing and settlement technology
+evaluation by licensed venues and clearing participants, university teaching and reproducible
+research, and performance, fault-injection, durability and recovery benchmarking in isolated labs.
+It does not provide, market or endorse virtual-currency trading, custody, payment or other
+unlicensed financial services. **Use for illegal financial activities is strictly prohibited**,
+including unlicensed securities, futures, options, FX, commodity or virtual-currency trading,
+fraud, money laundering, terrorist financing, illegal fundraising, gambling, market manipulation,
+sanctions evasion or facilitating any criminal offense.
+
+See [`COMPLIANCE.md`](./COMPLIANCE.md), [`USAGE_POLICY.md`](./USAGE_POLICY.md),
+[`ETHICS.md`](./ETHICS.md), [`DISCLAIMER`](./DISCLAIMER) and [`SECURITY.md`](./SECURITY.md).
+
+Current reference modules cover spot-style asset ledgers, continuous-forward margin, European
+options and dated delivery contracts. They are experimental lab/reference implementations. Some
+existing lab manifests use crypto-style symbols as technical fixtures; these are **not**
+endorsements or support for virtual-currency trading and are scheduled to be replaced with
+neutral/traditional-finance fixtures. The delivery reference ledger
+([`delivery_ledger/`](./delivery_ledger/README.md), wire **v1** / snapshot **v1**, `MRDLVSNAP`)
+also exists as a technical clearing/ledger example. See
+[`docs/delivery/README.md`](./docs/delivery/README.md),
+[`docs/delivery/DELIVERY_FUTURES_DESIGN.md`](./docs/delivery/DELIVERY_FUTURES_DESIGN.md) and
+[`TODO.md`](./TODO.md) for current design and hardening status.
 
 ## 🤝 Contact and credits
 
