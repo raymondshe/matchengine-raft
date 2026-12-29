@@ -17,3 +17,6 @@ k8s_control_plane/overlays/production/images.patch.yaml
 k8s_control_plane/deploy/tdengine-credentials.yaml
 k8s_control_plane/deploy/backup-rclone.yaml
 k8s_control_plane/deploy/backup-signing-key.yaml
+
+# Local planning notes (not part of the repository)
+REBRAND_PLAN.md

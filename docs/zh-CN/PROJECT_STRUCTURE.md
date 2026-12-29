@@ -82,6 +82,12 @@
 ├── .github/workflows/            # CI、fuzz 和 benchmark workflow
 ├── README.md
 ├── README_CN.md
+├── COMPLIANCE.md                 # 合规声明（中英双语）
+├── USAGE_POLICY.md               # 允许与禁止用途（中英双语）
+├── ETHICS.md                     # 工程伦理政策（中英双语）
+├── DISCLAIMER                    # 金融/法律免责声明（中英双语）
+├── SECURITY.md                   # 漏洞披露与安全防护要求（中英双语）
+├── NOTICE                        # fork 与第三方声明
 ├── AGENTS.md
 ├── TODO.md
 └── LICENSE

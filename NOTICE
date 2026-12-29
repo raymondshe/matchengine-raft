@@ -1,0 +1,25 @@
+Matchengine Raft
+Copyright (c) 2026 Raymond Shen
+
+This repository is distributed under the MIT License; see LICENSE.
+
+Fork and third-party notices / 来源与第三方声明
+------------------------------------------------
+
+- The project originated as a fork of the OpenRaft `example-raft-kv` example project
+  (https://github.com/datafuselabs/openraft/tree/main/example-raft-kv), which is dual-licensed
+  under MIT or Apache-2.0. The original copyright and license notices continue to apply to code
+  derived from that project. See README.md and README_CN.md for attribution.
+- Third-party Rust crates, npm packages, fonts, diagrams, container base images and other
+  dependencies remain governed by their respective licenses and notices as recorded in their
+  manifests, lockfiles and bundled license files. Inclusion does not imply endorsement,
+  sponsorship or affiliation.
+- No trademark, brand, exchange, regulatory or certification rights are granted by this project.
+  References to third-party names are for technical identification only.
+
+本仓库以 MIT License 分发，详见 LICENSE。
+
+本项目最初 fork 自 OpenRaft 的 `example-raft-kv` 示例项目
+（https://github.com/datafuselabs/openraft/tree/main/example-raft-kv），原项目采用 MIT 或
+Apache-2.0 双许可；原始版权和许可声明继续适用于派生代码。第三方 Rust/npm 依赖、字体、图表、
+基础镜像等仍适用其各自清单、锁文件和随附许可文件中的条款，不表示任何背书、赞助或关联。

@@ -25,24 +25,34 @@
 [![交割 wire/snapshot v1](https://img.shields.io/badge/%E4%BA%A4%E5%89%B2%20wire%2Fsnapshot-v1-blue.svg)](./delivery_ledger/README.md)
 [![WAL fsync: 可配置](https://img.shields.io/badge/WAL%20fsync-%E5%8F%AF%E9%85%8D%E7%BD%AE-blue.svg)](./docs/zh-CN/STORAGE.md)
 
-**一套确定性、Raft 复制的撮合核心，同时支撑现货、USDT 本位永续、欧式期权和反向 COIN-M 交割合约。**
+**一套用于研究、教育、技术讨论以及持牌机构技术评估的确定性、Raft 复制撮合与清算内核。**
 
 <sub>[English README](./README.md)</sub>
 
-Matchengine Raft 是一套**云原生（cloud-native）交易所技术栈**：所有服务按 Kubernetes 原生方式
-设计，同一套接近生产形态的栈既能在 OrbStack 笔记本上运行，也能部署到生产 Kubernetes 集群。四套
-产品各自拥有独立的 Raft 账本、订单生命周期和风险模型，同时共用同一套撮合引擎、行情链路、
-下单 BFF、React 交易终端和控制平面。
+Matchengine Raft 是一个用 Rust 编写的**通用撮合、账本与清算基础设施项目**，为技术实验提供确定性
+价格—时间撮合引擎、复制账本与清算流程、行情传输和 Kubernetes 原生运维能力。它**不是**开箱即用的
+交易所、券商、清算机构、托管机构、支付服务或虚拟货币交易解决方案。
 
-**状态：** 现货、永续 V1、期权 V1 和**交割合约 V1**已端到端实现，并在 OrbStack 实验室验证。
-交割合约包含独立的 [`delivery_ledger/`](./delivery_ledger/README.md) Raft 账本与 workers（wire
-**v1** / snapshot **v1**，`MRDLVSNAP`）、[`order_system/`](./order_system/README.md) 的
-`Product::Delivery` 与原生 `/delivery/v1` 读接口、[`trading_terminal/`](./trading_terminal/README.md)
-的 Delivery 工作区、控制平面的 `DeliveryLedgerService`（可选自动季度挂牌/移仓规划器、交割
-`LiveContract`/`MarketDataRegistration` 投影与 `backup --kind delivery-ledger`），以及 quickstart
-实验室中的 BTC/ETH 当季 + 次季合约。`/dapi/v1` 兼容、SMA basis mark 细化和生产加固仍在规划中。V1
-架构、决策 D1–D16 和剩余工作见 [`docs/delivery/README.md`](./docs/delivery/README.md) 与
-[`docs/delivery/DELIVERY_FUTURES_DESIGN.md`](./docs/delivery/DELIVERY_FUTURES_DESIGN.md)。生产加固事项见
+<a name="scope-and-compliance"></a>
+## ⚖️ 项目定位与合规
+
+Matchengine Raft 仅用于合法研究、教育、技术讨论、性能评测以及持牌机构的技术评估。适用场景包括
+券商/期货公司的订单路由或后台原型、持牌交易场所与清算参与机构对清算结算技术的评估、高校教学与
+可复现研究，以及在隔离实验室中开展性能、故障注入、持久化与恢复测试。本项目不提供、不推广且不
+背书虚拟货币交易、托管、支付或其他无牌金融服务。**严禁将本项目用于任何非法金融活动**，包括但不
+限于未经许可的证券、期货、期权、外汇、大宗商品或虚拟货币交易、欺诈、洗钱、恐怖融资、非法集资、
+赌博、市场操纵、规避制裁或协助任何违法犯罪行为。
+
+详见 [`COMPLIANCE.md`](./COMPLIANCE.md)、[`USAGE_POLICY.md`](./USAGE_POLICY.md)、
+[`ETHICS.md`](./ETHICS.md)、[`DISCLAIMER`](./DISCLAIMER) 和 [`SECURITY.md`](./SECURITY.md)。
+
+当前参考模块包括现货式资产账本、连续远期保证金、欧式期权和有到期日的交割合约，均为实验性实验室/
+参考实现。部分现有实验室配置仍使用加密风格符号作为技术夹具；这些符号**不构成**对虚拟货币交易的
+支持或背书，并将按计划替换为中性的传统金融示例。交割参考账本
+（[`delivery_ledger/`](./delivery_ledger/README.md)，wire **v1** / snapshot **v1**，`MRDLVSNAP`）
+作为技术性清算/账本示例保留。当前设计与加固状态见
+[`docs/delivery/README.md`](./docs/delivery/README.md)、
+[`docs/delivery/DELIVERY_FUTURES_DESIGN.md`](./docs/delivery/DELIVERY_FUTURES_DESIGN.md) 和
 [`TODO.md`](./TODO.md)。
 
 **本页导航：** ☁️ [云原生设计](#云原生设计) · 🚚 [交割合约](#交割合约) ·
@@ -871,12 +881,3 @@ MIT — 见 [`LICENSE`](./LICENSE)。
 [example-raft-kv](https://github.com/datafuselabs/openraft/tree/main/example-raft-kv) 的 fork，
 原项目采用 MIT 或 Apache-2.0 双许可。原始版权和许可声明继续适用于派生代码；本仓库以 `LICENSE`
 中的 MIT 许可分发。
-
-> [!WARNING]
-> **仅用于教育与技术讨论/辩论——完全不适合生产使用。**
->
-> 本项目**仅用于教育以及技术讨论和辩论**，**完全不适合任何生产环境使用**，包括但不限于真实资金
-> 交易、资产托管、交易所运营或任何受监管的金融服务。代码、架构、安全模型、风控机制与运维工具均为
-> 实验性参考资料，未经过生产级审计、加固或认证。请勿将本项目用于真实资金、真实用户数据或任何生产
-> 环境。**严禁将本项目用于任何非法金融活动**，包括但不限于欺诈、洗钱、恐怖融资、非法集资、无牌或
-> 未经许可的金融服务、市场操纵或协助任何违法犯罪行为。

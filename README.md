@@ -25,30 +25,44 @@
 [![Delivery wire/snapshot v1](https://img.shields.io/badge/delivery%20wire%2Fsnapshot-v1-blue.svg)](./delivery_ledger/README.md)
 [![WAL fsync: configurable](https://img.shields.io/badge/WAL%20fsync-configurable-blue.svg)](./docs/STORAGE.md)
 
-**One deterministic, Raft-replicated matching core for spot, USDT-margined perpetuals,
-European options and inverse COIN-M delivery futures.**
+**A deterministic, Raft-replicated matching and clearing core for research, education and
+licensed-institution technology evaluation.**
 
 <sub>[中文 README](./README_CN.md)</sub>
 
-Matchengine Raft is a **cloud-native exchange stack**: every service is designed to run on
-Kubernetes, and the same production-shaped stack runs on a laptop through OrbStack. Each product
-has its own Raft ledger, order lifecycle and risk model, while all four share the same matching
-engine, market-data plane, order-entry BFF, React trading terminal and control plane.
+Matchengine Raft is a **general-purpose matching, ledger and clearing infrastructure project**
+written in Rust. It provides a deterministic price-time matching engine, replicated ledgers and
+clearing workflows, market-data transport and Kubernetes-native operations for technical
+experimentation. It is **not a turnkey exchange, brokerage, clearing agency, custodian, payment
+service, or virtual-currency trading solution**.
 
-**Status:** Spot, Perpetual V1, Options V1 and **Delivery futures V1** are implemented end to end
-and exercised in the OrbStack lab. Delivery futures include the separate
-[`delivery_ledger/`](./delivery_ledger/README.md) Raft ledger and workers (wire **v1** / snapshot
-**v1**, `MRDLVSNAP`), `Product::Delivery` with native `/delivery/v1` reads in
-[`order_system/`](./order_system/README.md), the Delivery workspace in
-[`trading_terminal/`](./trading_terminal/README.md), `DeliveryLedgerService` in the control plane
-with an opt-in quarterly listing/rollover planner, delivery `LiveContract` /
-`MarketDataRegistration` projections, `backup --kind delivery-ledger`, and BTC/ETH current + next
-quarter contracts in the quickstart lab. `/dapi/v1` compatibility, SMA-basis mark refinement and
-production hardening remain planned. The V1 architecture,
-decisions D1–D16 and remaining work are in
-[`docs/delivery/README.md`](./docs/delivery/README.md) and
-[`docs/delivery/DELIVERY_FUTURES_DESIGN.md`](./docs/delivery/DELIVERY_FUTURES_DESIGN.md).
-Production-hardening items are tracked in [`TODO.md`](./TODO.md).
+<a name="scope-and-compliance"></a>
+## ⚖️ Scope and compliance
+
+Matchengine Raft is intended for lawful research, education, technical discussion, benchmarking and
+technology evaluation by licensed institutions. Intended scenarios include broker/dealer and
+futures-company order-routing or back-office prototypes, clearing and settlement technology
+evaluation by licensed venues and clearing participants, university teaching and reproducible
+research, and performance, fault-injection, durability and recovery benchmarking in isolated labs.
+It does not provide, market or endorse virtual-currency trading, custody, payment or other
+unlicensed financial services. **Use for illegal financial activities is strictly prohibited**,
+including unlicensed securities, futures, options, FX, commodity or virtual-currency trading,
+fraud, money laundering, terrorist financing, illegal fundraising, gambling, market manipulation,
+sanctions evasion or facilitating any criminal offense.
+
+See [`COMPLIANCE.md`](./COMPLIANCE.md), [`USAGE_POLICY.md`](./USAGE_POLICY.md),
+[`ETHICS.md`](./ETHICS.md), [`DISCLAIMER`](./DISCLAIMER) and [`SECURITY.md`](./SECURITY.md).
+
+Current reference modules cover spot-style asset ledgers, continuous-forward margin, European
+options and dated delivery contracts. They are experimental lab/reference implementations. Some
+existing lab manifests use crypto-style symbols as technical fixtures; these are **not**
+endorsements or support for virtual-currency trading and are scheduled to be replaced with
+neutral/traditional-finance fixtures. The delivery reference ledger
+([`delivery_ledger/`](./delivery_ledger/README.md), wire **v1** / snapshot **v1**, `MRDLVSNAP`)
+also exists as a technical clearing/ledger example. See
+[`docs/delivery/README.md`](./docs/delivery/README.md),
+[`docs/delivery/DELIVERY_FUTURES_DESIGN.md`](./docs/delivery/DELIVERY_FUTURES_DESIGN.md) and
+[`TODO.md`](./TODO.md) for current design and hardening status.
 
 **This page:** ☁️ [Cloud-native](#cloud-native-by-design) · 🚚 [Delivery futures](#delivery-futures) ·
 📈 [Options](#options-service) · ♾️ [Perpetual](#perpetual-service) · 💱 [Spot](#spot-service) ·
@@ -985,16 +999,3 @@ The project started as a fork of
 [OpenRaft](https://github.com/datafuselabs/openraft) project, which is dual-licensed under MIT or
 Apache-2.0. The original copyright and license notices continue to apply to code derived from it;
 this repository is distributed under the MIT license in `LICENSE`.
-
-> [!WARNING]
-> **Educational and technical discussion use only — not for production use.**
->
-> This project is provided **strictly for education and technical discussion/debate**. It is **not
-> intended for production use at all**, including real-money trading, asset custody, exchange
-> operations, or any regulated financial service. The code, architecture, security model, risk
-> controls and operational tooling are experimental reference material and have not been audited,
-> hardened, or certified for production deployment. Do not deploy this project with real funds,
-> real user data, or in any production environment. **Any use for illegal financial activities is
-> strictly forbidden**, including fraud, money laundering, terrorist financing, illegal
-> fundraising, unlicensed financial services, market manipulation, or facilitating any criminal
-> offense.

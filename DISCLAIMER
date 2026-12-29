@@ -1,0 +1,41 @@
+DISCLAIMER
+
+English
+-------
+
+Matchengine Raft is experimental, general-purpose matching and clearing reference software
+provided for education, technical discussion and lawful evaluation only.
+
+1. No financial, investment, trading, legal, tax or accounting advice. Nothing in this repository
+   is an offer, solicitation, recommendation or advice to buy or sell any security, derivative,
+   commodity, currency, token or other financial instrument.
+2. No production fitness. The software is provided "AS IS", without warranties or conditions of
+   any kind, and has not been audited, certified, stress-tested or hardened for production,
+   regulated or real-funds use.
+3. No liability. To the maximum extent permitted by law, the authors and contributors are not
+   liable for any direct, indirect, incidental, special, consequential or punitive loss arising
+   from use of, inability to use, or reliance on this repository or its documentation.
+4. No authorization for unlawful use. The project does not authorize, support or provide any
+   virtual-currency trading, unlicensed financial service, gambling, fraud, money laundering,
+   market manipulation or other illegal financial activity. Users are solely responsible for
+   complying with all applicable laws and regulations.
+5. No affiliation or endorsement. References to third-party products, exchanges, standards or
+   trademarks are for technical identification only and do not imply affiliation, endorsement or
+   certification.
+6. This disclaimer is a notice and does not modify the MIT license in LICENSE.
+
+中文
+----
+
+Matchengine Raft 是实验性的通用撮合与清算参考软件，仅用于教育、技术讨论及合法评估用途。
+
+1. 本仓库中的任何内容均不构成金融、投资、交易、法律、税务或会计建议，也不构成购买或出售任何
+   证券、衍生品、大宗商品、货币、代币或其他金融工具的邀约、招揽或推荐。
+2. 本项目不保证适合生产使用。软件按“现状”提供，不附带任何明示或默示保证，且未经过针对生产、
+   受监管场景或真实资金用途的审计、认证、压测或加固。
+3. 在适用法律允许的最大范围内，作者与贡献者不对因使用、无法使用或依赖本仓库及其文档而产生的任何
+   直接、间接、附带、特殊、后果性或惩罚性损失承担责任。
+4. 本项目不授权、不支持亦不提供任何虚拟货币交易、无牌金融服务、赌博、欺诈、洗钱、市场操纵或
+   其他非法金融活动。使用者应自行确保其行为符合所有适用法律法规。
+5. 对第三方产品、交易所、标准或商标的引用仅用于技术说明，不表示关联、背书或认证。
+6. 本免责声明为告知性文件，不修改 LICENSE 中的 MIT 许可证。

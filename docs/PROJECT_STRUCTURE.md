@@ -97,6 +97,12 @@ Dockerfiles stay at the root.
 ├── .github/workflows/            # CI, fuzz and benchmark workflows
 ├── README.md
 ├── README_CN.md
+├── COMPLIANCE.md                 # compliance policy (EN/ZH)
+├── USAGE_POLICY.md               # permitted and prohibited uses (EN/ZH)
+├── ETHICS.md                     # engineering ethics policy (EN/ZH)
+├── DISCLAIMER                    # financial/legal disclaimer (EN/ZH)
+├── SECURITY.md                   # vulnerability disclosure and safeguards (EN/ZH)
+├── NOTICE                        # fork and third-party notices
 ├── AGENTS.md
 ├── TODO.md
 └── LICENSE
