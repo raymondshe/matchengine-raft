@@ -223,7 +223,7 @@ export function Ticket({ desk, userId, pendingPrice, onConsumePrice, debug = fal
   const multiplier = Number(activeTarget?.delivery_multiplier ?? 0);
   const marketPhase = activeTarget?.phase;
   const phaseBlocksRisk = phaseBlocksTrading(marketPhase);
-  const phaseBanner = phaseBlockedBanner(marketPhase, isDerivative);
+  const phaseBanner = phaseBlockedBanner(marketPhase, isDerivative, activeTarget?.marketHours);
   const sessionKey = `${deskSessionKey(target, userId)}:${isDelivery ? "delivery" : isPerp ? "perp" : "spot"}`;
   const sessionRef = useRef(sessionKey);
 

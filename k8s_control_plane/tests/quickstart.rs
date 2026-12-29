@@ -1398,6 +1398,51 @@ fn quickstart_spyi_market_price_source_is_wired() {
         "match-spyi-index"
     );
 
+    let target_objects = render_order_system(&catalog, "quick-orders", None).unwrap();
+    let target_config_map = target_objects
+        .iter()
+        .find(|object| {
+            object["kind"] == "ConfigMap" && object["metadata"]["name"] == "quick-orders-config"
+        })
+        .expect("quick-orders targets ConfigMap");
+    let target_config: Value =
+        serde_json::from_str(target_config_map["data"]["targets.json"].as_str().unwrap()).unwrap();
+    let targets = target_config["targets"].as_array().unwrap();
+    let spyiusd = targets
+        .iter()
+        .find(|target| target["id"] == "spyiusd")
+        .expect("spyiusd order-system target");
+    assert_eq!(spyiusd["marketHours"]["timezone"], "America/New_York");
+    assert_eq!(spyiusd["marketHours"]["openTime"], "09:30");
+    assert_eq!(spyiusd["marketHours"]["closeTime"], "16:00");
+    assert_eq!(
+        spyiusd["marketHours"]["weekdays"],
+        serde_json::json!(["Mon", "Tue", "Wed", "Thu", "Fri"])
+    );
+    assert!(
+        spyiusd["marketHours"]["holidays"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|day| day == "2027-01-01"),
+        "SPYI calendar must include New Year's Day: {}",
+        spyiusd["marketHours"]
+    );
+    assert!(
+        spyiusd["marketHours"]["earlyCloses"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|row| row["date"] == "2026-12-24" && row["closeTime"] == "13:00"),
+        "SPYI calendar must include the Christmas Eve early close: {}",
+        spyiusd["marketHours"]
+    );
+    let gbpusd = targets
+        .iter()
+        .find(|target| target["id"] == "gbpusd")
+        .expect("gbpusd order-system target");
+    assert!(gbpusd.get("marketHours").is_none());
+
     let script = include_str!("../../scripts/quickstart-orbstack.sh");
     assert!(
         script.contains("quick-spyi-index"),

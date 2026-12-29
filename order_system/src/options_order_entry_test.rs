@@ -228,6 +228,7 @@ fn target(ledger_addr: String) -> TargetSpec {
         order_entry: Some(OrderEntryMode::Ledger),
         ledger_shards: Vec::new(),
         perp_ledger_shards: Vec::new(),
+        market_hours: None,
     }
 }
 

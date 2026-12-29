@@ -131,7 +131,17 @@ payload is rejected with `duplicate_client_key`. The engine submission is an ide
    engine's ordered `Amended` event confirms the pending terms and binds the new
    identity: a same-price volume reduction keeps the resting sequence, while a
    price move re-inserts under a new one. The amend request's own `sequence` is
-   never an order identity;
+   never an order identity. The dispatcher periodically scans non-terminal
+   intents with a pending amend (`PendingAmends`); once the ledger event cursor
+   has caught up to the engine's latest event, it reads the live engine order and
+   either completes the amend with `ReconcileAmend` (applying the pending terms
+   and binding the observed sequence) or, if the engine still shows the old
+   terms, retries the amend with a fresh deterministic key. A terminal intent is
+   never rebound by a recovered submission; a stale Submit whose bind sequence
+   is held by a terminal ledger order takes the sequence over, while a conflict
+   with a live order is quarantined once with an explicit reason instead of
+   looping. Stale Submit recovery also cancels the recovered engine order when
+   the intent is already terminal;
 2. `CancelIntent`/`AmendIntent` append their own outbox records; a cancel never releases the hold
    until the engine confirms a terminal event, and an amend reserves an increase before dispatch;
 3. `SettleFill` settles both order sides and fees in one entry, consumes the holds, advances
@@ -149,9 +159,11 @@ volume to the updated filled volume and reconciles the hold to the amended
 target (including a top-up after a pre-amend fill consumed part of the old
 hold). A `CancelIntent` supersedes an unconfirmed pending amend: an amend that
 the dispatcher never claimed is rejected and its reserved delta released; an
-amend that is acknowledged or claimed is left pending and the dispatcher defers
-the cancel request until the ingestor's `Amended` event confirms the new terms
-and sequence.
+amend that is acknowledged or claimed is left pending, and the dispatcher
+resolves the live engine order matching either the old or pending terms,
+reconciles a moved sequence when the event cursor is caught up, and cancels it
+instead of deferring forever. The ordered `Cancelled` event clears both the
+cancel and amend flags and releases the hold.
 
 ## 📥 Engine event ingestion
 
@@ -240,10 +252,11 @@ the postings, so a crash cannot advance the cursor without settling the page.
 - One-node Raft harness with restart/snapshot recovery tests.
 - Versioned postcard wire codec and `wire` benchmark.
 - Internal gRPC ledger API (`Submit`, `SubmitBatch`, `GetAccount`, `GetOrder`, `GetOrders`, `GetOrderBySequence`, `GetCursor`,
-  `GetTargetStatus`, `PendingOutbox`, `AwaitPending`, `WaitOrders`, `ClaimOutbox`) using `bytes`/postcard payloads.
+  `GetTargetStatus`, `PendingOutbox`, `AwaitPending`, `WaitOrders`, `PendingAmends`, `ClaimOutbox`) using `bytes`/postcard payloads.
   `WaitOrders` blocks on the applied-sequence watch for per-order submit/cancel/amend predicates
   with the caller's read-your-writes barrier, capped per item at 5 s; it is additive and older
-  peers return `Unimplemented`.
+  peers return `Unimplemented`. `PendingAmends` is the additive read that lists dispatched amends
+  still awaiting ordered-event confirmation for dispatcher reconciliation.
   `GetTargetStatus` is a local read of the replicated close-only gate; the order-system BFF uses it
   to project `close_only`/`unavailable` into its phase surfaces instead of advertising `trading`
   while new places are rejected.
@@ -327,9 +340,10 @@ the postings, so a crash cannot advance the cursor without settling the page.
   `SettleFill`; maker/taker fees post to the fee account.
 
 Order lifecycle commands: `PlaceIntent`, `CancelIntent`, `AmendIntent`, `BindOrder`, `RejectOrder`,
-`CancelOrder`, `ExpireOrder`, `ConfirmAmend`, `RejectAmend`, `AckAmendDispatch`, `SettleFill`,
-`SettleBatch`, `ApplyEngineEvents`, `QuarantineOutbox`, `SetTargetStatus`, `ClaimOutbox` and
-`Batch`.
+`CancelOrder`, `ExpireOrder`, `ConfirmAmend`, `RejectAmend`, `AckAmendDispatch`, `ReconcileAmend`,
+`SettleFill`, `SettleBatch`, `ApplyEngineEvents`, `QuarantineOutbox`, `SetTargetStatus`,
+`ClaimOutbox` and `Batch`. `ReconcileAmend` is appended last so existing postcard command indices
+stay stable.
 
 The dispatcher lease is a replicated `ClaimOutbox` write persisted in snapshot v7. It prevents a
 leader change or worker restart from handing the same record to another replica before expiry;
@@ -536,7 +550,8 @@ embedded operational console at `/console/` (the separate ingestor worker's `--s
 serves its own `/health`, `/ready` and `ledger_ingest_*` `/metrics`). The console shows node/cluster
 state, Raft replication, accounts,
 order intents, holds, outbox records and per-target cursors; it can transfer leadership, request a
-snapshot, purge a local log and repair an order intent's engine sequence or release its ledger hold.
+snapshot, purge a local log and repair an order intent's engine sequence, confirm or reject a
+pending amend (`reconcile-amend`/`reject-amend`) or release its ledger hold.
 Set `spec.consoleHost` on a `LedgerService` to render one Ingress to the `status` Service port (7102
 in the lab). Console actions are leader-forwarded, so a load-balanced Service may land on any voter;
 the Ingress and NetworkPolicy admit the `ingress-nginx` namespace. The lab URL is
@@ -649,10 +664,13 @@ versions are unchanged.
 ## 🔌 Compatibility
 
 The spot wire envelope is v7 and snapshots are v9. The new `BridgeWithdraw`
-command is appended after `ApplySpotPostings`. Existing command indices and
-the snapshot layout are unchanged. Drain pending transfers on the old workers
-and stop them. Upgrade **all spot voters** before starting the new bridge
-workers. Older voters cannot replay the new command.
+command is appended after `ApplySpotPostings`, and `ReconcileAmend` is appended
+after `BridgeWithdraw`. Existing command indices and the snapshot layout are
+unchanged. Drain pending transfers on the old workers and stop them. Upgrade
+**all spot voters** before starting the new bridge workers. Older voters cannot
+replay the new commands. `PendingAmends` is an additive gRPC read; older servers
+return `Unimplemented` and the dispatcher disables automatic amend
+reconciliation until upgraded.
 
 Both user and escrow debits now record the original decision in
 `seen_external`. Alongside the ordinary withdrawal reference (tag 1), tag 2

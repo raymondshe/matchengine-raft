@@ -146,6 +146,8 @@ pub(crate) fn router(
         .route("/console/api/actions/snapshot", post(snapshot))
         .route("/console/api/actions/purge-log", post(purge_log))
         .route("/console/api/ledger/rebind", post(rebind))
+        .route("/console/api/ledger/reject-amend", post(reject_amend))
+        .route("/console/api/ledger/reconcile-amend", post(reconcile_amend))
         .route("/console/api/ledger/cancel-intent", post(cancel_intent))
         .route("/console/api/ledger/target-status", post(target_status))
         .route(
@@ -1007,6 +1009,22 @@ struct CancelIntentAction {
 
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
+struct RejectAmendAction {
+    order_id: String,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ReconcileAmendAction {
+    order_id: String,
+    #[serde(default)]
+    engine_id: Option<u64>,
+    #[serde(default)]
+    sequence: Option<u64>,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 struct TargetStatusAction {
     target: u64,
     close_only: bool,
@@ -1302,6 +1320,200 @@ async fn rebind(
     action_response(
         accepted,
         "rebind",
+        None,
+        metrics.id,
+        metrics.current_leader,
+        metrics.current_term,
+        message,
+    )
+}
+
+async fn reject_amend(
+    State(state): State<Arc<ConsoleState>>,
+    headers: HeaderMap,
+    Json(body): Json<RejectAmendAction>,
+) -> Response {
+    if !action_headers_ok(&headers) {
+        return action_error(
+            StatusCode::BAD_REQUEST,
+            "missing X-Console-Action header or cross-origin request",
+        );
+    }
+    let order_id = match body.order_id.parse::<u128>() {
+        Ok(id) => id,
+        Err(error) => {
+            return action_error(StatusCode::BAD_REQUEST, format!("invalid orderId: {error}"));
+        }
+    };
+    let metrics = state.raft.metrics().borrow_watched().clone();
+    if metrics.current_leader != Some(metrics.id) {
+        return forward_action(
+            &state,
+            "/console/api/ledger/reject-amend",
+            &body,
+            "reject-amend",
+            None,
+        )
+        .await;
+    }
+    let current = state.state_machine.state().await;
+    let Some(order) = current.order(order_id) else {
+        return action_error(StatusCode::NOT_FOUND, "unknown ledger order intent");
+    };
+    if order.pending_amend.is_none() {
+        return action_error(
+            StatusCode::CONFLICT,
+            format!("order {order_id} has no pending amend"),
+        );
+    }
+    drop(current);
+    let guard = match state.action_guard().await {
+        Ok(guard) => guard,
+        Err(()) => {
+            return action_error(
+                StatusCode::TOO_MANY_REQUESTS,
+                "another console action is in progress",
+            );
+        }
+    };
+    let result = state
+        .raft
+        .client_write(LedgerCommand::RejectAmend { order_id })
+        .await;
+    let (accepted, message) = match &result {
+        Ok(_) => (
+            true,
+            format!("pending amend {order_id} rejected and its reserved delta released"),
+        ),
+        Err(error) => (false, format!("reject amend failed: {error}")),
+    };
+    state.record(ActionRecord {
+        at_ms: now_ms(),
+        action: "reject-amend".to_string(),
+        target: None,
+        result: if accepted { "accepted" } else { "failed" }.to_string(),
+        error: (!accepted).then(|| message.clone()),
+        detail: Some(format!("order={order_id}")),
+    });
+    drop(guard);
+    action_response(
+        accepted,
+        "reject-amend",
+        None,
+        metrics.id,
+        metrics.current_leader,
+        metrics.current_term,
+        message,
+    )
+}
+
+async fn reconcile_amend(
+    State(state): State<Arc<ConsoleState>>,
+    headers: HeaderMap,
+    Json(body): Json<ReconcileAmendAction>,
+) -> Response {
+    if !action_headers_ok(&headers) {
+        return action_error(
+            StatusCode::BAD_REQUEST,
+            "missing X-Console-Action header or cross-origin request",
+        );
+    }
+    let order_id = match body.order_id.parse::<u128>() {
+        Ok(id) => id,
+        Err(error) => {
+            return action_error(StatusCode::BAD_REQUEST, format!("invalid orderId: {error}"));
+        }
+    };
+    let metrics = state.raft.metrics().borrow_watched().clone();
+    if metrics.current_leader != Some(metrics.id) {
+        return forward_action(
+            &state,
+            "/console/api/ledger/reconcile-amend",
+            &body,
+            "reconcile-amend",
+            None,
+        )
+        .await;
+    }
+    let current = state.state_machine.state().await;
+    let Some(order) = current.order(order_id) else {
+        return action_error(StatusCode::NOT_FOUND, "unknown ledger order intent");
+    };
+    if order.state.is_terminal() {
+        return action_error(
+            StatusCode::CONFLICT,
+            format!("order {order_id} is already {}", order.state.as_str()),
+        );
+    }
+    if order.pending_amend.is_none() {
+        return action_error(
+            StatusCode::CONFLICT,
+            format!("order {order_id} has no pending amend"),
+        );
+    }
+    let Some(engine_id) = body.engine_id.or(order.engine_id) else {
+        return action_error(
+            StatusCode::BAD_REQUEST,
+            "engineId is required because the intent has no bound engine",
+        );
+    };
+    let Some(sequence) = body.sequence.or(order.engine_sequence) else {
+        return action_error(
+            StatusCode::BAD_REQUEST,
+            "sequence is required because the intent has no bound engine sequence",
+        );
+    };
+    drop(current);
+    let guard = match state.action_guard().await {
+        Ok(guard) => guard,
+        Err(()) => {
+            return action_error(
+                StatusCode::TOO_MANY_REQUESTS,
+                "another console action is in progress",
+            );
+        }
+    };
+    let command = LedgerCommand::ReconcileAmend {
+        order_id,
+        engine_id,
+        engine_sequence: sequence,
+    };
+    let result = state.raft.client_write(command).await;
+    let (accepted, message) = match &result {
+        Ok(response)
+            if matches!(
+                &response.data.outcome,
+                LedgerOutcome::Rejected { .. } | LedgerOutcome::Empty
+            ) =>
+        {
+            (
+                false,
+                format!(
+                    "reconcile amend {order_id} rejected: {:?}",
+                    response.data.outcome
+                ),
+            )
+        }
+        Ok(_) => (
+            true,
+            format!("order {order_id} pending amend confirmed at engine sequence {sequence}"),
+        ),
+        Err(error) => (false, format!("reconcile amend failed: {error}")),
+    };
+    state.record(ActionRecord {
+        at_ms: now_ms(),
+        action: "reconcile-amend".to_string(),
+        target: None,
+        result: if accepted { "accepted" } else { "failed" }.to_string(),
+        error: (!accepted).then(|| message.clone()),
+        detail: Some(format!(
+            "order={order_id} engine={engine_id} sequence={sequence}"
+        )),
+    });
+    drop(guard);
+    action_response(
+        accepted,
+        "reconcile-amend",
         None,
         metrics.id,
         metrics.current_leader,

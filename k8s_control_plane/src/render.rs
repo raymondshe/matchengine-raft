@@ -2981,6 +2981,8 @@ struct OrderSystemTargetResolved {
     quantity_decimals: Option<u8>,
     quantity_step: Option<String>,
     quote_decimals: Option<u8>,
+    /// Optional exchange calendar/regular-session hours from the symbol.
+    market_hours: Option<crate::model::MarketHoursSpec>,
     /// LiveContract phase/revision projection (empty/0 when not yet available).
     phase: String,
     chain_revision: u64,
@@ -3192,6 +3194,9 @@ fn order_system_target_value(target: &OrderSystemTargetResolved) -> Value {
     }
     if let Some(decimals) = target.quote_decimals {
         entry["quoteDecimals"] = json!(decimals);
+    }
+    if let Some(market_hours) = &target.market_hours {
+        entry["marketHours"] = json!(market_hours);
     }
     if !target.phase.is_empty() {
         entry["phase"] = json!(target.phase);
@@ -3474,6 +3479,7 @@ fn order_system_options_targets(
                     .filter(|lot| !lot.is_empty())
                     .or_else(|| Some(series.spec.qty_step.clone())),
                 quote_decimals: Some(2),
+                market_hours: None,
             });
         }
     }
@@ -3672,6 +3678,7 @@ fn order_system_delivery_targets(
                 quantity_decimals: crate::validate::decimal_places(&contract.qty_step),
                 quantity_step: Some(contract.qty_step.clone()),
                 quote_decimals: Some(symbol.spec.quote.decimals),
+                market_hours: None,
                 options_expiry_ts: None,
                 options_strike: None,
                 options_right: None,
@@ -4795,6 +4802,7 @@ pub fn render_order_system_with_live(
                 .filter(|lot| !lot.is_empty())
                 .or_else(|| Some(symbol.spec.base_lot.clone())),
             quote_decimals: Some(symbol.spec.quote.decimals),
+            market_hours: symbol.spec.market_hours.clone(),
             phase: "trading".to_string(),
             chain_revision: 0,
             group: String::new(),

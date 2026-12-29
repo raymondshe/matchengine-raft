@@ -20,6 +20,9 @@ use matchengine_ledger::client::LedgerClient;
 use matchengine_ledger::dispatch::Dispatcher;
 use matchengine_ledger::dispatch::EngineTarget;
 use matchengine_ledger::network::NoopNetworkFactory;
+use matchengine_ledger::types::EngineEvent;
+use matchengine_ledger::types::EngineEventKind;
+use matchengine_ledger::types::FeeLeg;
 use matchengine_ledger::types::OrderState;
 use matchengine_raft::MatchEngineTypeConfig;
 use matchengine_raft::StorageConfig;
@@ -569,6 +572,627 @@ async fn stalled_targets_do_not_block_the_live_target() {
     for task in stalled {
         task.abort();
     }
+    engine.shutdown().await.unwrap();
+    api.shutdown().await;
+    raft.shutdown().await.unwrap();
+    let _ = std::fs::remove_dir_all(engine_dir);
+    let _ = std::fs::remove_dir_all(ledger_dir);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn pending_amend_reconciles_from_the_engine_and_cancel_breaks_a_stuck_amend() {
+    const RECONCILE_ENGINE_ADDR: &str = "127.0.0.1:21998";
+    let ledger_dir = unique_dir("reconcile-ledger");
+    let engine_dir = unique_dir("reconcile-engine");
+    std::fs::create_dir_all(&ledger_dir).unwrap();
+    std::fs::create_dir_all(&engine_dir).unwrap();
+    let log =
+        LedgerLogStore::open_with_segment_size_and_sync(ledger_dir.join("log"), 1 << 20, true)
+            .unwrap();
+    let state_machine = LedgerStateMachine::open(ledger_dir.join("snapshot")).unwrap();
+    let config = openraft::Config {
+        cluster_name: "ledger-dispatch-reconcile".to_string(),
+        election_timeout_min: 100,
+        election_timeout_max: 200,
+        heartbeat_interval: 50,
+        ..Default::default()
+    };
+    let raft = openraft::Raft::new(
+        1,
+        Arc::new(config.validate().unwrap()),
+        NoopNetworkFactory,
+        log,
+        state_machine.clone(),
+    )
+    .await
+    .unwrap();
+    raft.initialize(BTreeMap::from([(1, openraft::BasicNode::new("ledger-1"))]))
+        .await
+        .unwrap();
+    wait_ledger_leader(&raft).await;
+    let api = matchengine_ledger::api::spawn(raft.clone(), state_machine.clone())
+        .await
+        .unwrap();
+    let mut ledger = LedgerClient::connect(api.addr).await.unwrap();
+    assert!(
+        ledger
+            .submit(&LedgerCommand::Deposit {
+                user: 7,
+                asset: 2,
+                amount: Fixed::from_units(1_000),
+                external_ref: 1,
+            })
+            .await
+            .unwrap()
+            .is_ok()
+    );
+
+    let engine = build_match_engine_node(
+        1,
+        RECONCILE_ENGINE_ADDR.to_string(),
+        default_raft_config(),
+        StorageConfig::new(&engine_dir).with_instance_prefix("dispatch-reconcile"),
+    )
+    .await
+    .unwrap();
+    let engine_client =
+        MatchEngineClient::<MatchEngineTypeConfig>::new(1, RECONCILE_ENGINE_ADDR.to_string());
+    engine_client.init().await.unwrap().unwrap();
+    wait_engine_leader(&engine_client).await;
+    engine_client
+        .provision_symbol(SymbolConfig::new(1, 2, 4).unwrap())
+        .await
+        .unwrap()
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(100)).await;
+
+    let targets = HashMap::from([(
+        1,
+        EngineTarget {
+            http_addr: RECONCILE_ENGINE_ADDR.to_string(),
+            engine_id: 1,
+        },
+    )]);
+    let mut dispatcher = Dispatcher::new(
+        LedgerClient::connect(api.addr).await.unwrap(),
+        targets.clone(),
+        16,
+        Duration::from_millis(50),
+    )
+    .unwrap()
+    .with_lease(808, 5_000)
+    .with_grace(0)
+    .with_reconcile_interval(Duration::from_millis(1));
+
+    // Place and amend order 20; the engine applies the amend but no ingestor
+    // consumes the `Amended` event, leaving the ledger's pending amend stuck.
+    place_intent_on(&mut ledger, 1, 20, 120, 220, 90, TimeInForce::Gtc).await;
+    assert_eq!(dispatcher.run_once().await.unwrap(), 1);
+    let old_sequence = ledger
+        .order(20)
+        .await
+        .unwrap()
+        .unwrap()
+        .order
+        .engine_sequence
+        .expect("initial bind");
+    assert!(
+        ledger
+            .submit(&LedgerCommand::AmendIntent {
+                order_id: 20,
+                new_price: Fixed::from_units(95),
+                new_volume: Fixed::from_units(1),
+                new_hold_amount: Fixed::from_units(95),
+            })
+            .await
+            .unwrap()
+            .is_ok()
+    );
+    assert_eq!(dispatcher.run_once().await.unwrap(), 1);
+    assert_eq!(dispatcher.stats().amended, 1);
+    let raw = engine_client
+        .read(&"orderbook_orders".to_string())
+        .await
+        .unwrap();
+    let orders: Vec<Order> = serde_json::from_str(&raw).unwrap();
+    let moved = orders
+        .iter()
+        .find(|order| order.price == Fixed::from_units(95))
+        .expect("engine moved the amended order");
+    let moved_sequence = moved.sequence;
+    assert_ne!(old_sequence, moved_sequence);
+    let stuck = ledger.order(20).await.unwrap().unwrap();
+    assert!(stuck.order.pending_amend.is_some());
+    assert_eq!(
+        stuck.amend,
+        Some(matchengine_ledger::types::OutboxState::Done)
+    );
+
+    // Advance the replicated ledger cursor to the engine's latest event
+    // without consuming the real Amended event; reconciliation must then read
+    // the live book and finish the pending amend.
+    let last_event = engine_client
+        .events_status()
+        .await
+        .unwrap()
+        .last_event_id
+        .expect("engine retains the placement/amend events");
+    let applied = ledger
+        .submit(&LedgerCommand::ApplyEngineEvents {
+            target: 1,
+            engine_id: 1,
+            events: vec![EngineEvent {
+                event_id: last_event,
+                kind: EngineEventKind::Rested,
+                order_sequence: 999_999,
+                counterparty_sequence: None,
+                previous_sequence: None,
+                side: matchengine_ledger::types::OrderSide::Buy,
+                price: Fixed::from_units(1),
+                volume: Fixed::from_units(1),
+                notional: Fixed::ZERO,
+                taker_fee: Fixed::ZERO,
+                taker_fee_leg: FeeLeg::Quote,
+                maker_fee: Fixed::ZERO,
+                maker_fee_leg: FeeLeg::Quote,
+            }],
+        })
+        .await
+        .unwrap();
+    assert!(applied.is_ok(), "{applied}");
+    tokio::time::sleep(Duration::from_millis(5)).await;
+    assert_eq!(dispatcher.run_once().await.unwrap(), 1);
+    assert_eq!(dispatcher.stats().amends_reconciled, 1);
+    let reconciled = ledger.order(20).await.unwrap().unwrap();
+    assert_eq!(reconciled.order.price, Fixed::from_units(95));
+    assert_eq!(reconciled.order.engine_sequence, Some(moved_sequence));
+    assert!(reconciled.order.pending_amend.is_none());
+    assert!(
+        ledger
+            .order_by_sequence(1, old_sequence)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert_eq!(
+        ledger
+            .order_by_sequence(1, moved_sequence)
+            .await
+            .unwrap()
+            .unwrap()
+            .order
+            .id,
+        20
+    );
+
+    // A stuck pending amend also resolves through the cancel path instead of
+    // deferring forever.
+    place_intent_on(&mut ledger, 1, 21, 121, 221, 80, TimeInForce::Gtc).await;
+    assert_eq!(dispatcher.run_once().await.unwrap(), 1);
+    assert!(
+        ledger
+            .submit(&LedgerCommand::AmendIntent {
+                order_id: 21,
+                new_price: Fixed::from_units(85),
+                new_volume: Fixed::from_units(1),
+                new_hold_amount: Fixed::from_units(85),
+            })
+            .await
+            .unwrap()
+            .is_ok()
+    );
+    assert_eq!(dispatcher.run_once().await.unwrap(), 1);
+    assert_eq!(dispatcher.stats().amended, 2);
+    let raw = engine_client
+        .read(&"orderbook_orders".to_string())
+        .await
+        .unwrap();
+    let orders: Vec<Order> = serde_json::from_str(&raw).unwrap();
+    let second_moved = orders
+        .iter()
+        .find(|order| order.price == Fixed::from_units(85))
+        .expect("second amended order moved")
+        .sequence;
+    let last_event = engine_client
+        .events_status()
+        .await
+        .unwrap()
+        .last_event_id
+        .unwrap();
+    let applied = ledger
+        .submit(&LedgerCommand::ApplyEngineEvents {
+            target: 1,
+            engine_id: 1,
+            events: vec![EngineEvent {
+                event_id: last_event,
+                kind: EngineEventKind::Rested,
+                order_sequence: 999_998,
+                counterparty_sequence: None,
+                previous_sequence: None,
+                side: matchengine_ledger::types::OrderSide::Buy,
+                price: Fixed::from_units(1),
+                volume: Fixed::from_units(1),
+                notional: Fixed::ZERO,
+                taker_fee: Fixed::ZERO,
+                taker_fee_leg: FeeLeg::Quote,
+                maker_fee: Fixed::ZERO,
+                maker_fee_leg: FeeLeg::Quote,
+            }],
+        })
+        .await
+        .unwrap();
+    assert!(applied.is_ok(), "{applied}");
+    assert!(
+        ledger
+            .submit(&LedgerCommand::CancelIntent { order_id: 21 })
+            .await
+            .unwrap()
+            .is_ok()
+    );
+    let mut cancel_dispatcher = Dispatcher::new(
+        LedgerClient::connect(api.addr).await.unwrap(),
+        targets,
+        16,
+        Duration::from_millis(50),
+    )
+    .unwrap()
+    .with_lease(809, 5_000)
+    .with_grace(0)
+    .with_reconcile_interval(Duration::ZERO);
+    assert_eq!(cancel_dispatcher.run_once().await.unwrap(), 1);
+    let raw = engine_client
+        .read(&"orderbook_orders".to_string())
+        .await
+        .unwrap();
+    let orders: Vec<Order> = serde_json::from_str(&raw).unwrap();
+    assert!(
+        orders.iter().all(|order| order.sequence != second_moved),
+        "cancel with a pending amend must remove the live engine order"
+    );
+    let mid_cancel = ledger.order(21).await.unwrap().unwrap();
+    assert!(mid_cancel.order.pending_amend.is_none());
+    assert_eq!(mid_cancel.order.engine_sequence, Some(second_moved));
+    assert!(mid_cancel.order.cancel_pending);
+
+    // Consume the engine's Cancelled event for the new sequence; the intent
+    // must release its hold and clear both pending flags.
+    let last_event = engine_client
+        .events_status()
+        .await
+        .unwrap()
+        .last_event_id
+        .unwrap();
+    let cancelled = ledger
+        .submit(&LedgerCommand::ApplyEngineEvents {
+            target: 1,
+            engine_id: 1,
+            events: vec![EngineEvent {
+                event_id: last_event,
+                kind: EngineEventKind::Cancelled,
+                order_sequence: second_moved,
+                counterparty_sequence: None,
+                previous_sequence: None,
+                side: matchengine_ledger::types::OrderSide::Buy,
+                price: Fixed::from_units(85),
+                volume: Fixed::from_units(1),
+                notional: Fixed::ZERO,
+                taker_fee: Fixed::ZERO,
+                taker_fee_leg: FeeLeg::Quote,
+                maker_fee: Fixed::ZERO,
+                maker_fee_leg: FeeLeg::Quote,
+            }],
+        })
+        .await
+        .unwrap();
+    assert!(cancelled.is_ok(), "{cancelled}");
+    let done = ledger.order(21).await.unwrap().unwrap();
+    assert_eq!(done.order.state, OrderState::Cancelled);
+    assert!(!done.order.cancel_pending);
+    assert!(done.order.pending_amend.is_none());
+    assert_eq!(
+        ledger.account(7, 2).await.unwrap().held,
+        Fixed::from_units(95)
+    );
+
+    engine.shutdown().await.unwrap();
+    api.shutdown().await;
+    raft.shutdown().await.unwrap();
+    let _ = std::fs::remove_dir_all(engine_dir);
+    let _ = std::fs::remove_dir_all(ledger_dir);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn stale_submit_bind_conflicts_recover_or_quarantine_once() {
+    const CONFLICT_ENGINE_ADDR: &str = "127.0.0.1:21989";
+    let ledger_dir = unique_dir("conflict-ledger");
+    let engine_dir = unique_dir("conflict-engine");
+    std::fs::create_dir_all(&ledger_dir).unwrap();
+    std::fs::create_dir_all(&engine_dir).unwrap();
+    let log =
+        LedgerLogStore::open_with_segment_size_and_sync(ledger_dir.join("log"), 1 << 20, true)
+            .unwrap();
+    let state_machine = LedgerStateMachine::open(ledger_dir.join("snapshot")).unwrap();
+    let config = openraft::Config {
+        cluster_name: "ledger-dispatch-conflict".to_string(),
+        election_timeout_min: 100,
+        election_timeout_max: 200,
+        heartbeat_interval: 50,
+        ..Default::default()
+    };
+    let raft = openraft::Raft::new(
+        1,
+        Arc::new(config.validate().unwrap()),
+        NoopNetworkFactory,
+        log,
+        state_machine.clone(),
+    )
+    .await
+    .unwrap();
+    raft.initialize(BTreeMap::from([(1, openraft::BasicNode::new("ledger-1"))]))
+        .await
+        .unwrap();
+    wait_ledger_leader(&raft).await;
+    let api = matchengine_ledger::api::spawn(raft.clone(), state_machine.clone())
+        .await
+        .unwrap();
+    let mut ledger = LedgerClient::connect(api.addr).await.unwrap();
+    assert!(
+        ledger
+            .submit(&LedgerCommand::Deposit {
+                user: 7,
+                asset: 2,
+                amount: Fixed::from_units(10_000),
+                external_ref: 1,
+            })
+            .await
+            .unwrap()
+            .is_ok()
+    );
+
+    let engine = build_match_engine_node(
+        1,
+        CONFLICT_ENGINE_ADDR.to_string(),
+        default_raft_config(),
+        StorageConfig::new(&engine_dir).with_instance_prefix("dispatch-conflict"),
+    )
+    .await
+    .unwrap();
+    let engine_client =
+        MatchEngineClient::<MatchEngineTypeConfig>::new(1, CONFLICT_ENGINE_ADDR.to_string());
+    engine_client.init().await.unwrap().unwrap();
+    wait_engine_leader(&engine_client).await;
+    engine_client
+        .provision_symbol(SymbolConfig::new(1, 2, 4).unwrap())
+        .await
+        .unwrap()
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(100)).await;
+
+    let targets = HashMap::from([(
+        1,
+        EngineTarget {
+            http_addr: CONFLICT_ENGINE_ADDR.to_string(),
+            engine_id: 1,
+        },
+    )]);
+
+    // Terminal conflict: intent 40 has an engine submission at the sequence
+    // still mapped to a retained cancelled ledger order 30. Recovery takes the
+    // sequence over instead of looping.
+    place_intent_on(&mut ledger, 1, 40, 140, 240, 80, TimeInForce::Gtc).await;
+    let direct = engine_client
+        .write(&matchengine_raft::store::MatchEngineRequest::Place {
+            order: intent_order(80, TimeInForce::Gtc),
+            client_order_id: Some("intent:40".to_string()),
+        })
+        .await
+        .unwrap()
+        .unwrap();
+    let first_sequence = direct.data.sequence.expect("direct placement sequence");
+    place_intent_on(&mut ledger, 1, 30, 130, 230, 80, TimeInForce::Gtc).await;
+    assert!(
+        ledger
+            .submit(&LedgerCommand::BindOrder {
+                order_id: 30,
+                engine_id: 1,
+                engine_sequence: first_sequence,
+            })
+            .await
+            .unwrap()
+            .is_ok()
+    );
+    assert!(
+        ledger
+            .submit(&LedgerCommand::CancelOrder { order_id: 30 })
+            .await
+            .unwrap()
+            .is_ok()
+    );
+    let now_ms = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as u64;
+    let claimed = ledger.claim_outbox(701, now_ms, 1, 16, &[]).await.unwrap();
+    assert!(
+        claimed.iter().any(|record| record.order_id == 40),
+        "{claimed:?}"
+    );
+    tokio::time::sleep(Duration::from_millis(10)).await;
+    let mut recovery = Dispatcher::new(
+        LedgerClient::connect(api.addr).await.unwrap(),
+        targets.clone(),
+        16,
+        Duration::from_millis(50),
+    )
+    .unwrap()
+    .with_lease(702, 5_000)
+    .with_grace(0)
+    .with_quarantine_after(1)
+    .with_reconcile_interval(Duration::ZERO);
+    assert_eq!(recovery.run_once().await.unwrap(), 1);
+    assert_eq!(recovery.stats().recovered, 1);
+    assert_eq!(recovery.stats().failures, 0);
+    let recovered = ledger.order(40).await.unwrap().unwrap();
+    assert_eq!(recovered.order.state, OrderState::Open);
+    assert_eq!(recovered.order.engine_sequence, Some(first_sequence));
+    assert_eq!(
+        ledger
+            .order(30)
+            .await
+            .unwrap()
+            .unwrap()
+            .order
+            .engine_sequence,
+        None
+    );
+    assert_eq!(
+        ledger
+            .order_by_sequence(1, first_sequence)
+            .await
+            .unwrap()
+            .unwrap()
+            .order
+            .id,
+        40
+    );
+
+    // Non-terminal conflict: intent 41 has an engine submission at the
+    // sequence owned by live intent 31. Recovery quarantines 41 once with an
+    // explicit reason and stops retrying.
+    place_intent_on(&mut ledger, 1, 41, 141, 241, 81, TimeInForce::Gtc).await;
+    let direct = engine_client
+        .write(&matchengine_raft::store::MatchEngineRequest::Place {
+            order: intent_order(81, TimeInForce::Gtc),
+            client_order_id: Some("intent:41".to_string()),
+        })
+        .await
+        .unwrap()
+        .unwrap();
+    let second_sequence = direct.data.sequence.expect("second direct sequence");
+    place_intent_on(&mut ledger, 1, 31, 131, 231, 81, TimeInForce::Gtc).await;
+    assert!(
+        ledger
+            .submit(&LedgerCommand::BindOrder {
+                order_id: 31,
+                engine_id: 1,
+                engine_sequence: second_sequence,
+            })
+            .await
+            .unwrap()
+            .is_ok()
+    );
+    let claimed = ledger.claim_outbox(703, now_ms, 1, 16, &[]).await.unwrap();
+    assert!(
+        claimed.iter().any(|record| record.order_id == 41),
+        "{claimed:?}"
+    );
+    tokio::time::sleep(Duration::from_millis(10)).await;
+    let mut quarantine = Dispatcher::new(
+        LedgerClient::connect(api.addr).await.unwrap(),
+        targets.clone(),
+        16,
+        Duration::from_millis(50),
+    )
+    .unwrap()
+    .with_lease(704, 5_000)
+    .with_grace(0)
+    .with_quarantine_after(1)
+    .with_reconcile_interval(Duration::ZERO);
+    assert_eq!(quarantine.run_once().await.unwrap(), 1);
+    assert_eq!(quarantine.stats().quarantined, 1);
+    assert_eq!(quarantine.stats().failures, 0);
+    let quarantined = ledger.order(41).await.unwrap().unwrap();
+    assert_eq!(quarantined.order.state, OrderState::Unknown);
+    assert_eq!(quarantined.order.engine_sequence, None);
+    assert_eq!(
+        quarantined.submit,
+        matchengine_ledger::types::OutboxState::Quarantined
+    );
+    assert_eq!(quarantine.run_once().await.unwrap(), 0);
+    assert_eq!(quarantine.stats().quarantined, 1);
+    assert_eq!(quarantine.stats().failures, 0);
+
+    // Stale Cancel: the order is still resting in the engine, so the stale
+    // cancel dispatches the engine cancel instead of quarantining the record
+    // and leaving an orphan order behind.
+    place_intent_on(&mut ledger, 1, 50, 150, 250, 82, TimeInForce::Gtc).await;
+    let direct = engine_client
+        .write(&matchengine_raft::store::MatchEngineRequest::Place {
+            order: intent_order(82, TimeInForce::Gtc),
+            client_order_id: Some("intent:50".to_string()),
+        })
+        .await
+        .unwrap()
+        .unwrap();
+    let cancel_sequence = direct.data.sequence.expect("cancel placement sequence");
+    assert!(
+        ledger
+            .submit(&LedgerCommand::BindOrder {
+                order_id: 50,
+                engine_id: 1,
+                engine_sequence: cancel_sequence,
+            })
+            .await
+            .unwrap()
+            .is_ok()
+    );
+    assert!(
+        ledger
+            .submit(&LedgerCommand::CancelIntent { order_id: 50 })
+            .await
+            .unwrap()
+            .is_ok()
+    );
+    assert!(
+        ledger
+            .submit(&LedgerCommand::Deposit {
+                user: 7,
+                asset: 2,
+                amount: Fixed::from_units(1),
+                external_ref: 2,
+            })
+            .await
+            .unwrap()
+            .is_ok()
+    );
+    let claimed = ledger.claim_outbox(705, now_ms, 1, 16, &[]).await.unwrap();
+    assert!(
+        claimed.iter().any(|record| record.order_id == 50
+            && record.kind == matchengine_ledger::types::OutboxKind::Cancel),
+        "{claimed:?}"
+    );
+    tokio::time::sleep(Duration::from_millis(10)).await;
+    let mut stale_cancel = Dispatcher::new(
+        LedgerClient::connect(api.addr).await.unwrap(),
+        targets,
+        16,
+        Duration::from_millis(50),
+    )
+    .unwrap()
+    .with_lease(706, 5_000)
+    .with_grace(0)
+    .with_quarantine_after(1)
+    .with_reconcile_interval(Duration::ZERO);
+    assert_eq!(stale_cancel.run_once().await.unwrap(), 1);
+    assert_eq!(stale_cancel.stats().cancelled, 1);
+    assert_eq!(stale_cancel.stats().quarantined, 0);
+    assert_eq!(stale_cancel.stats().failures, 0);
+    let raw = engine_client
+        .read(&"orderbook_orders".to_string())
+        .await
+        .unwrap();
+    let orders: Vec<Order> = serde_json::from_str(&raw).unwrap();
+    assert!(
+        orders.iter().all(|order| order.sequence != cancel_sequence),
+        "stale cancel left the engine order resting"
+    );
+    let cancel_view = ledger.order(50).await.unwrap().unwrap();
+    assert_eq!(
+        cancel_view.cancel,
+        Some(matchengine_ledger::types::OutboxState::Pending)
+    );
+    assert!(cancel_view.order.cancel_pending);
+
     engine.shutdown().await.unwrap();
     api.shutdown().await;
     raft.shutdown().await.unwrap();

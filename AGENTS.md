@@ -3,7 +3,7 @@
 Agent operating guide. Detailed contracts live in crate READMEs and `docs/`; keep this file short.
 
 ## Rules
-
+- **All functions should be covered by unit test.** Please make the test coverage by function point 100%
 - **Do not commit unless the user explicitly asks.** Leave changes in the working tree and summarize them.
 - **Please use operator public API to roll out new images onto OrbStack lab and deploy new feature to it. If it can't, we'd rather implement those features.**
 - **Before any commit, run the local CI matrix for touched crates and fix failures** (full matrix

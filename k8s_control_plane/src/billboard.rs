@@ -1329,6 +1329,8 @@ mod tests {
                 stp: crate::model::StpMode::CancelResting,
                 owner: String::new(),
                 generation: 1,
+
+                market_hours: None,
             },
             status: Default::default(),
         };

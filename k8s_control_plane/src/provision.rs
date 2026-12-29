@@ -3035,6 +3035,8 @@ mod tests {
                 stp: StpMode::Off,
                 owner: "test".to_string(),
                 generation: 1,
+
+                market_hours: None,
             },
             status: Default::default(),
         }

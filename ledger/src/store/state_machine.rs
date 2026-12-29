@@ -320,6 +320,16 @@ impl LedgerStateMachine {
         self.inner.lock().await.state.pending_outbox(limit)
     }
 
+    /// Dispatched-amend views awaiting ordered-event confirmation, with the
+    /// applied sequence watermark under one state lock.
+    pub async fn pending_amends_with_seq(
+        &self,
+        limit: usize,
+    ) -> (Vec<crate::types::OrderView>, u64) {
+        let inner = self.inner.lock().await;
+        (inner.state.pending_amends(limit), inner.state.seq())
+    }
+
     /// Record page and applied sequence from one state lock, used by
     /// `AwaitPending` to avoid a torn read between the emptiness check and the
     /// watch subscription.

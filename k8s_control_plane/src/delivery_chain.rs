@@ -345,6 +345,8 @@ pub fn materialize_with_status(
             stp: listing.contract.stp,
             owner: service.name.clone(),
             generation: 1,
+
+            market_hours: None,
         };
         match catalog.symbols.get(&contract.contract.symbol) {
             Some(existing) if existing.spec == spec => {}

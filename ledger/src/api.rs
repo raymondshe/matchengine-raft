@@ -69,6 +69,8 @@ use pb::OrdersResponse;
 use pb::OutboxClaimRequest;
 use pb::OutboxRequest;
 use pb::OutboxResponse;
+use pb::PendingAmendsRequest;
+use pb::PendingAmendsResponse;
 use pb::SequenceRequest;
 use pb::StateDigestRequest;
 use pb::StateDigestResponse;
@@ -728,6 +730,22 @@ impl LedgerApi for LedgerApiService {
                 _ = tokio::time::sleep_until(wake) => {}
             }
         }
+    }
+
+    async fn pending_amends(
+        &self,
+        request: Request<PendingAmendsRequest>,
+    ) -> Result<Response<PendingAmendsResponse>, Status> {
+        let request = request.get_ref();
+        self.ensure_read_seq(request.min_seq).await?;
+        let limit = request.limit.clamp(1, 4096) as usize;
+        let (views, seq) = self.state_machine.pending_amends_with_seq(limit).await;
+        let buffer = encode_value_pooled(&views, &self.buffers)
+            .map_err(|error| Status::internal(error.to_string()))?;
+        Ok(Response::new(PendingAmendsResponse {
+            payload: buffer,
+            seq,
+        }))
     }
 
     async fn claim_outbox(

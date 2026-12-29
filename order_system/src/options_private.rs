@@ -2575,6 +2575,8 @@ mod tests {
             quote_decimals: None,
             ledger_shards: Vec::new(),
             perp_ledger_shards: Vec::new(),
+
+            market_hours: None,
         }]))
     }
 

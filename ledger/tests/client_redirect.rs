@@ -23,6 +23,8 @@ use matchengine_ledger::api::pb::OrdersResponse;
 use matchengine_ledger::api::pb::OutboxClaimRequest;
 use matchengine_ledger::api::pb::OutboxRequest;
 use matchengine_ledger::api::pb::OutboxResponse;
+use matchengine_ledger::api::pb::PendingAmendsRequest;
+use matchengine_ledger::api::pb::PendingAmendsResponse;
 use matchengine_ledger::api::pb::SequenceRequest;
 use matchengine_ledger::api::pb::StateDigestRequest;
 use matchengine_ledger::api::pb::StateDigestResponse;
@@ -163,6 +165,13 @@ impl LedgerApi for Follower {
         &self,
         _request: Request<WaitOrdersRequest>,
     ) -> Result<Response<WaitOrdersResponse>, Status> {
+        Err(self.redirect())
+    }
+
+    async fn pending_amends(
+        &self,
+        _request: Request<PendingAmendsRequest>,
+    ) -> Result<Response<PendingAmendsResponse>, Status> {
         Err(self.redirect())
     }
 
@@ -406,6 +415,23 @@ impl LedgerApi for Leader {
         let mut payload = Vec::new();
         encode_value(&views, &mut payload).unwrap();
         Ok(Response::new(WaitOrdersResponse {
+            payload: payload.into(),
+            seq: 7,
+        }))
+    }
+
+    async fn pending_amends(
+        &self,
+        _request: Request<PendingAmendsRequest>,
+    ) -> Result<Response<PendingAmendsResponse>, Status> {
+        self.hits.fetch_add(1, Ordering::SeqCst);
+        let mut payload = Vec::new();
+        encode_value(
+            &Vec::<matchengine_ledger::types::OrderView>::new(),
+            &mut payload,
+        )
+        .unwrap();
+        Ok(Response::new(PendingAmendsResponse {
             payload: payload.into(),
             seq: 7,
         }))

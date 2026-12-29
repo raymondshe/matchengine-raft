@@ -29,6 +29,7 @@ use matchengine_raft::network::grpc::pb::ReadCommand;
 use matchengine_raft::network::grpc::pb::WriteCommand;
 use matchengine_raft::network::grpc::pb::match_engine_api_client::MatchEngineApiClient;
 use matchengine_raft::network::raft_addr_from_http;
+use matchengine_raft::order_book::Order;
 use matchengine_raft::store::MatchEngineRequest;
 use matchengine_raft::store::MatchEngineResponse;
 use matchengine_service::Backoff;
@@ -41,6 +42,8 @@ use tracing::warn;
 use crate::client::ClientError;
 use crate::client::LedgerClient;
 use crate::types::LedgerCommand;
+use crate::types::LedgerErrorCode;
+use crate::types::LedgerOutcome;
 use crate::types::OrderId;
 use crate::types::OrderIntent;
 use crate::types::OrderState;
@@ -355,39 +358,21 @@ impl TargetClient {
             .map_err(|error| DispatchError::Unknown(format!("decode events status: {error}")))
     }
 
-    /// Looks up the engine's retained submission record for a client id.
-    ///
-    /// `Ok(None)` means the engine does not currently retain the key; it does
-    /// not prove the engine never accepted it, so the caller must still fail
-    /// closed. Errors are retryable uncertainty and must not be treated as
-    /// `None`.
-    pub(crate) async fn lookup_submission(
-        &mut self,
-        client_order_id: &str,
-    ) -> Result<Option<EngineSubmission>, DispatchError> {
-        let key = format!("submission:{client_order_id}");
+    /// Linearizable text read against the engine leader, following one leader
+    /// hint when the connected node moved.
+    async fn read_linearizable_value(&mut self, key: &str) -> Result<String, DispatchError> {
         for _ in 0..3 {
             let mut client = self.client.clone();
             let result = tokio::time::timeout(
                 RPC_TIMEOUT,
                 client.read_linearizable(ReadCommand {
-                    key: key.clone(),
+                    key: key.to_string(),
                     min_applied_index: None,
                 }),
             )
             .await;
             match result {
-                Ok(Ok(response)) => {
-                    let value = response.into_inner().value;
-                    if value.is_empty() || value == "null" {
-                        return Ok(None);
-                    }
-                    return serde_json::from_str(&value).map(Some).map_err(|error| {
-                        DispatchError::Unknown(format!(
-                            "decode retained submission for {client_order_id}: {error}"
-                        ))
-                    });
-                }
+                Ok(Ok(response)) => return Ok(response.into_inner().value),
                 Ok(Err(status)) => {
                     if let Some(addr) = leader_addr(&status) {
                         self.set_http_addr(addr)?;
@@ -402,20 +387,63 @@ impl TargetClient {
                         continue;
                     }
                     return Err(DispatchError::Unknown(format!(
-                        "engine submission lookup: {status}"
+                        "engine read {key}: {status}"
                     )));
                 }
                 Err(_) => {
-                    return Err(DispatchError::Unknown(
-                        "engine submission lookup timed out".to_string(),
-                    ));
+                    return Err(DispatchError::Unknown(format!(
+                        "engine read {key} timed out"
+                    )));
                 }
             }
         }
         Err(DispatchError::Unknown(format!(
-            "engine target {} did not answer the submission lookup",
+            "engine target {} did not answer the read for {key}",
             self.grpc_addr
         )))
+    }
+
+    /// Looks up the engine's retained submission record for a client id.
+    ///
+    /// `Ok(None)` means the engine does not currently retain the key; it does
+    /// not prove the engine never accepted it, so the caller must still fail
+    /// closed. Errors are retryable uncertainty and must not be treated as
+    /// `None`.
+    pub(crate) async fn lookup_submission(
+        &mut self,
+        client_order_id: &str,
+    ) -> Result<Option<EngineSubmission>, DispatchError> {
+        let key = format!("submission:{client_order_id}");
+        let value = self.read_linearizable_value(&key).await?;
+        if value.is_empty() || value == "null" {
+            return Ok(None);
+        }
+        serde_json::from_str(&value).map(Some).map_err(|error| {
+            DispatchError::Unknown(format!(
+                "decode retained submission for {client_order_id}: {error}"
+            ))
+        })
+    }
+
+    /// Reads one resting or parked order by engine sequence, linearly.
+    async fn engine_order(&mut self, sequence: u64) -> Result<Option<Order>, DispatchError> {
+        let key = format!("orderbook_order:{sequence}");
+        let value = self.read_linearizable_value(&key).await?;
+        if value.is_empty() || value == "null" {
+            return Ok(None);
+        }
+        serde_json::from_str(&value).map(Some).map_err(|error| {
+            DispatchError::Unknown(format!("decode engine order {sequence}: {error}"))
+        })
+    }
+
+    async fn engine_orders(&mut self, key: &str) -> Result<Vec<Order>, DispatchError> {
+        let value = self.read_linearizable_value(key).await?;
+        if value.is_empty() || value == "null" {
+            return Ok(Vec::new());
+        }
+        serde_json::from_str(&value)
+            .map_err(|error| DispatchError::Unknown(format!("decode engine {key}: {error}")))
     }
 }
 
@@ -437,6 +465,12 @@ pub struct DispatchStats {
     pub recovered: u64,
     pub quarantined: u64,
     pub retention_closed: u64,
+    /// Pending amends completed from an engine-state reconciliation.
+    pub amends_reconciled: u64,
+    /// Pending amends re-sent because the engine still showed the old terms.
+    pub amends_retried: u64,
+    /// Pending amends the engine rejected during reconciliation.
+    pub amends_rejected: u64,
     /// Engine `Batch` requests sent by the coalesced path.
     pub batched: u64,
     pub failures: u64,
@@ -464,6 +498,55 @@ fn prepare_batch(
     (requests, prepared)
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum AmendReconcileOutcome {
+    /// The engine book does not yet disambiguate the order or its events have
+    /// not been ingested up to a safe point.
+    Waiting,
+    /// The engine still showed the old terms; an amend retry was sent.
+    Retried,
+    /// The ledger applied the pending amend and bound the observed sequence.
+    Confirmed,
+    /// The engine rejected the retried amend; the ledger released its delta.
+    Rejected,
+}
+
+/// Finds the live engine order for an intent. The bound sequence is checked
+/// first; when an amend moved the order to a fresh sequence, the book is
+/// scanned for the owner/side and either the old or the pending terms.
+async fn locate_live_order(
+    target: &mut TargetClient,
+    intent: &OrderIntent,
+) -> Result<Option<Order>, DispatchError> {
+    if let Some(sequence) = intent.engine_sequence
+        && let Some(order) = target.engine_order(sequence).await?
+    {
+        return Ok(Some(order));
+    }
+    let Some(pending) = intent.pending_amend else {
+        return Ok(None);
+    };
+    let mut orders = target.engine_orders("orderbook_orders").await?;
+    orders.extend(target.engine_orders("orderbook_stops").await?);
+    let owner = intent.engine_order.owner_id;
+    let side = intent.engine_order.side;
+    let old_price = intent.price;
+    let old_open = intent.open_volume();
+    let mut matches: Vec<Order> = orders
+        .into_iter()
+        .filter(|order| {
+            order.owner_id == owner
+                && order.side == side
+                && ((order.price == pending.new_price && order.open_volume() == pending.new_volume)
+                    || (order.price == old_price && order.open_volume() == old_open))
+        })
+        .collect();
+    if matches.len() == 1 {
+        return Ok(matches.pop());
+    }
+    Ok(None)
+}
+
 pub struct Dispatcher {
     ledger: LedgerClient,
     targets: HashMap<u64, TargetClient>,
@@ -482,6 +565,11 @@ pub struct Dispatcher {
     /// How often to compare each target's ledger cursor with the engine's
     /// retained-event window. Zero disables the monitor.
     retention_interval: Duration,
+    /// How often to reconcile dispatched amends whose ordered `Amended` event
+    /// has not confirmed them. Zero disables the reconciler.
+    reconcile_interval: Duration,
+    last_reconcile: Option<Instant>,
+    reconcile_failures: FailureLog,
     /// Maximum requests coalesced into one engine `Batch`. 1 keeps the
     /// per-record path; the claim page remains the coalescing window.
     batch_max: usize,
@@ -537,6 +625,9 @@ impl Dispatcher {
             grace: Duration::ZERO,
             quarantine_after_seqs: 100_000,
             retention_interval: Duration::from_secs(5),
+            reconcile_interval: Duration::from_secs(1),
+            last_reconcile: None,
+            reconcile_failures: FailureLog::new(WORKER_LOG_INTERVAL),
             batch_max: 1,
             target_concurrency: 8,
             await_pending: Duration::from_millis(1_000),
@@ -603,6 +694,12 @@ impl Dispatcher {
     /// Sets the cursor-vs-event-window monitor interval; zero disables it.
     pub fn with_retention_interval(mut self, interval: Duration) -> Self {
         self.retention_interval = interval;
+        self
+    }
+
+    /// Sets the pending-amend reconciliation interval; zero disables it.
+    pub fn with_reconcile_interval(mut self, interval: Duration) -> Self {
+        self.reconcile_interval = interval;
         self
     }
 
@@ -829,12 +926,13 @@ impl Dispatcher {
         &mut self,
         peek: Vec<OutboxRecord>,
     ) -> Result<usize, DispatchError> {
+        let reconciled = self.reconcile_awaiting_amends_if_due().await;
         let mut targets = self.targets.keys().copied().collect::<Vec<_>>();
         targets.sort_unstable();
         let now = Instant::now();
         let due_deferred = self.deferred.iter().any(|(at, _)| *at <= now);
         if peek.is_empty() && !due_deferred {
-            return Ok(0);
+            return Ok(reconciled);
         }
         let records = match self
             .ledger
@@ -887,7 +985,7 @@ impl Dispatcher {
         self.seen
             .retain(|_, seen| now.duration_since(*seen) < Duration::from_secs(300));
         self.stats.scanned = self.stats.scanned.saturating_add(scanned as u64);
-        Ok(dispatched)
+        Ok(dispatched.saturating_add(reconciled))
     }
 
     /// Dispatches a claimed page, coalescing per target when batching is
@@ -949,8 +1047,9 @@ impl Dispatcher {
                 continue;
             }
             if record.kind == OutboxKind::Cancel && intent.pending_amend.is_some() {
-                // Wait for the ingestor's ordered Amended event to confirm the
-                // new terms and sequence before cancelling against them.
+                // Resolve against the live engine order on the per-record path;
+                // a stuck pending amend must not block cancel forever.
+                fallback.push(record);
                 continue;
             }
             // Keep the existing lookup/claim guard on the per-record path; it
@@ -1267,9 +1366,18 @@ impl Dispatcher {
             return Ok(());
         }
         if record.kind == OutboxKind::Cancel && intent.pending_amend.is_some() {
-            // The ingestor will confirm the pending amend terms and bind the
-            // new sequence; the next tick cancels the amended engine order.
-            return Ok(());
+            // Break an orphaned pending amend instead of deferring forever:
+            // cancel the live engine order matching either the old or pending
+            // terms and let the ordered Cancelled event clear both flags.
+            let mut target = self.targets.remove(&intent.target).ok_or_else(|| {
+                DispatchError::Config(format!(
+                    "no engine mapping for ledger target {}",
+                    intent.target
+                ))
+            })?;
+            let result = self.cancel_pending_amend(&mut target, &intent).await;
+            self.targets.insert(intent.target, target);
+            return result;
         }
         let current = self.ledger.last_seq();
         // `attempts` is the claim count as it stood before this claim, so a
@@ -1295,35 +1403,33 @@ impl Dispatcher {
                 let lookup = target
                     .lookup_submission(&engine_intent_key(record.order_id))
                     .await;
-                self.targets.insert(intent.target, target);
-                match lookup {
-                    Ok(Some(submission)) => {
-                        let response = self
-                            .ledger
-                            .submit(&LedgerCommand::BindOrder {
-                                order_id: record.order_id,
-                                engine_id,
-                                engine_sequence: submission.order_sequence,
-                            })
-                            .await
-                            .map_err(ledger_error)?;
-                        if response.is_ok() {
-                            self.stats.recovered = self.stats.recovered.saturating_add(1);
-                            tracing::info!(
-                                order = record.order_id,
-                                sequence = submission.order_sequence,
-                                "recovered a stale engine submission"
-                            );
-                            return Ok(());
-                        }
-                        return Err(DispatchError::Ledger(format!(
-                            "engine submission {}:{} found but bind rejected: {:?}",
-                            submission.log_index, submission.order_sequence, response.outcome
-                        )));
+                let recovery = match lookup {
+                    Ok(Some(submission)) => Some(
+                        self.recover_stale_submission(&mut target, &intent, submission, engine_id)
+                            .await,
+                    ),
+                    Ok(None) => None,
+                    Err(error) => {
+                        self.targets.insert(intent.target, target);
+                        return Err(error);
                     }
-                    Ok(None) => {}
-                    Err(error) => return Err(error),
+                };
+                self.targets.insert(intent.target, target);
+                if let Some(result) = recovery {
+                    return result;
                 }
+            } else if record.kind == OutboxKind::Cancel {
+                // A stale cancel must still remove a live engine order; do not
+                // quarantine it while the order rests in the book.
+                let mut target = self.targets.remove(&intent.target).ok_or_else(|| {
+                    DispatchError::Config(format!(
+                        "no engine mapping for ledger target {}",
+                        intent.target
+                    ))
+                })?;
+                let result = self.cancel_stale_order(&mut target, &intent).await;
+                self.targets.insert(intent.target, target);
+                return result;
             }
             let reason = format!(
                 "outbox seq {} is at least {} behind ledger seq {} after {} earlier claim(s); engine submission lookup did not resolve the intent",
@@ -1353,6 +1459,459 @@ impl Dispatcher {
         };
         self.targets.insert(intent.target, target);
         result
+    }
+
+    async fn cursor_caught_up(
+        &mut self,
+        target: &mut TargetClient,
+        target_id: u64,
+        engine_id: u64,
+    ) -> Result<bool, DispatchError> {
+        let status = target.events_status().await?;
+        let Some(last) = status.last_event_id else {
+            return Ok(true);
+        };
+        let cursor = self
+            .ledger
+            .cursor(target_id, engine_id)
+            .await
+            .map_err(ledger_error)?;
+        Ok(cursor.is_some_and(|cursor| cursor >= last))
+    }
+
+    /// Resolves a stale Submit whose bind was rejected. A terminal mapping may
+    /// be displaced by the replicated `BindOrder` rule; a conflicting live
+    /// mapping is quarantined once instead of retrying forever. A terminal
+    /// intent is never rebound: the recovered engine order is cancelled instead.
+    async fn recover_stale_submission(
+        &mut self,
+        target: &mut TargetClient,
+        intent: &OrderIntent,
+        submission: EngineSubmission,
+        engine_id: u64,
+    ) -> Result<(), DispatchError> {
+        let response = self
+            .ledger
+            .submit(&LedgerCommand::BindOrder {
+                order_id: intent.id,
+                engine_id,
+                engine_sequence: submission.order_sequence,
+            })
+            .await
+            .map_err(ledger_error)?;
+        if response.is_ok() {
+            self.stats.recovered = self.stats.recovered.saturating_add(1);
+            tracing::info!(
+                order = intent.id,
+                sequence = submission.order_sequence,
+                "recovered a stale engine submission"
+            );
+            return Ok(());
+        }
+        match &response.outcome {
+            LedgerOutcome::Rejected {
+                code: LedgerErrorCode::OrderTerminal,
+            } => {
+                // A cancelled/rejected intent must not be resurrected by a
+                // late engine submission. Clean up the live engine order best
+                // effort so it cannot remain resting as an orphan.
+                if let Ok(Some(live)) = target.engine_order(submission.order_sequence).await {
+                    let key = format!(
+                        "cancel-stale:{}:{}:{}",
+                        intent.id,
+                        live.sequence,
+                        live.price.raw()
+                    );
+                    if let Err(error) = target
+                        .write(&MatchEngineRequest::Cancel {
+                            order: live,
+                            client_request_id: Some(key),
+                        })
+                        .await
+                    {
+                        warn!(
+                            order = intent.id,
+                            sequence = submission.order_sequence,
+                            ?error,
+                            "failed to cancel an engine order recovered for a terminal intent"
+                        );
+                    }
+                }
+                tracing::info!(
+                    order = intent.id,
+                    sequence = submission.order_sequence,
+                    state = intent.state.as_str(),
+                    "ignored a stale engine submission for a terminal intent"
+                );
+                Ok(())
+            }
+            LedgerOutcome::Rejected {
+                code: LedgerErrorCode::SequenceAlreadyBound,
+            } => {
+                let conflict = self
+                    .ledger
+                    .order_by_sequence_shared(intent.target, submission.order_sequence)
+                    .await
+                    .map_err(ledger_error)?;
+                if let Some(conflict) = &conflict
+                    && conflict.order.state.is_terminal()
+                {
+                    let retry = self
+                        .ledger
+                        .submit(&LedgerCommand::BindOrder {
+                            order_id: intent.id,
+                            engine_id,
+                            engine_sequence: submission.order_sequence,
+                        })
+                        .await
+                        .map_err(ledger_error)?;
+                    if retry.is_ok() {
+                        self.stats.recovered = self.stats.recovered.saturating_add(1);
+                        tracing::info!(
+                            order = intent.id,
+                            sequence = submission.order_sequence,
+                            "recovered a stale engine submission over a terminal conflict"
+                        );
+                        return Ok(());
+                    }
+                }
+                let conflict_label = conflict.map_or_else(
+                    || "unknown".to_string(),
+                    |view| format!("{} ({})", view.order.id, view.order.state.as_str()),
+                );
+                let reason = format!(
+                    "engine submission {}:{} conflicts with ledger order {conflict_label} at the same sequence",
+                    submission.log_index, submission.order_sequence
+                );
+                let _ = self
+                    .ledger
+                    .submit(&LedgerCommand::QuarantineOutbox {
+                        order_id: intent.id,
+                        kind: OutboxKind::Submit,
+                        reason: reason.clone(),
+                    })
+                    .await;
+                self.stats.quarantined = self.stats.quarantined.saturating_add(1);
+                warn!(
+                    order = intent.id,
+                    sequence = submission.order_sequence,
+                    %reason,
+                    "quarantined stale engine submission with a conflicting ledger sequence"
+                );
+                Ok(())
+            }
+            _ => {
+                let reason = format!(
+                    "engine submission {}:{} found but bind rejected: {:?}",
+                    submission.log_index, submission.order_sequence, response.outcome
+                );
+                let _ = self
+                    .ledger
+                    .submit(&LedgerCommand::QuarantineOutbox {
+                        order_id: intent.id,
+                        kind: OutboxKind::Submit,
+                        reason: reason.clone(),
+                    })
+                    .await;
+                self.stats.quarantined = self.stats.quarantined.saturating_add(1);
+                warn!(
+                    order = intent.id,
+                    sequence = submission.order_sequence,
+                    %reason,
+                    "quarantined stale engine submission after bind rejection"
+                );
+                Ok(())
+            }
+        }
+    }
+
+    /// Handles a Cancel outbox record that outlived the quarantine window. If
+    /// the engine order still rests, cancel it directly so a stuck old record
+    /// cannot leave an orphan resting order; quarantine only when the engine
+    /// has no such order under the bound sequence.
+    async fn cancel_stale_order(
+        &mut self,
+        target: &mut TargetClient,
+        intent: &OrderIntent,
+    ) -> Result<(), DispatchError> {
+        let live = match intent.engine_sequence {
+            Some(sequence) => target.engine_order(sequence).await?,
+            None => None,
+        };
+        let Some(live) = live else {
+            let reason = format!(
+                "stale cancel outbox for order {} found no resting engine order at sequence {:?}",
+                intent.id, intent.engine_sequence
+            );
+            let _ = self
+                .ledger
+                .submit(&LedgerCommand::QuarantineOutbox {
+                    order_id: intent.id,
+                    kind: OutboxKind::Cancel,
+                    reason: reason.clone(),
+                })
+                .await;
+            self.stats.quarantined = self.stats.quarantined.saturating_add(1);
+            warn!(order = intent.id, %reason, "quarantined stale cancel with no live engine order");
+            return Ok(());
+        };
+        let request = MatchEngineRequest::Cancel {
+            order: live,
+            client_request_id: Some(engine_cancel_key(&live, intent.id)),
+        };
+        match target.write(&request).await {
+            Ok(result) => {
+                if result.response.error.is_none()
+                    && !result
+                        .response
+                        .events
+                        .iter()
+                        .any(|event| event.kind == MatchEventKind::Rejected)
+                {
+                    self.stats.cancelled = self.stats.cancelled.saturating_add(1);
+                }
+                Ok(())
+            }
+            Err(DispatchError::Definite(_)) => Ok(()),
+            Err(error) => Err(error),
+        }
+    }
+
+    /// Cancels the live engine order for an intent with a pending amend,
+    /// matching either its old or new terms. If the amend moved the order to a
+    /// fresh sequence, the ledger is reconciled to that sequence first so the
+    /// ordered `Cancelled` event can finish the intent.
+    async fn cancel_pending_amend(
+        &mut self,
+        target: &mut TargetClient,
+        intent: &OrderIntent,
+    ) -> Result<(), DispatchError> {
+        let Some(live) = locate_live_order(target, intent).await? else {
+            return Ok(());
+        };
+        if intent.engine_sequence != Some(live.sequence) {
+            if !self
+                .cursor_caught_up(target, intent.target, target.engine_id())
+                .await?
+            {
+                return Ok(());
+            }
+            let Some(pending) = intent.pending_amend else {
+                return Ok(());
+            };
+            if live.price != pending.new_price || live.open_volume() != pending.new_volume {
+                return Ok(());
+            }
+            let response = self
+                .ledger
+                .submit(&LedgerCommand::ReconcileAmend {
+                    order_id: intent.id,
+                    engine_id: target.engine_id(),
+                    engine_sequence: live.sequence,
+                })
+                .await
+                .map_err(ledger_error)?;
+            if !response.is_ok() {
+                return Ok(());
+            }
+            self.stats.amends_reconciled = self.stats.amends_reconciled.saturating_add(1);
+        }
+        let request = MatchEngineRequest::Cancel {
+            order: live,
+            client_request_id: Some(engine_cancel_key(&live, intent.id)),
+        };
+        match target.write(&request).await {
+            Ok(result) => {
+                if result.response.error.is_none()
+                    && !result
+                        .response
+                        .events
+                        .iter()
+                        .any(|event| event.kind == MatchEventKind::Rejected)
+                {
+                    self.stats.cancelled = self.stats.cancelled.saturating_add(1);
+                }
+                Ok(())
+            }
+            Err(DispatchError::Definite(_)) => Ok(()),
+            Err(error) => Err(error),
+        }
+    }
+
+    /// Reconciles one dispatched amend whose ordered `Amended` event has not
+    /// confirmed it. Confirms the observed engine terms when the event cursor
+    /// is caught up, retries the amend with a fresh deterministic key when the
+    /// engine still shows the old terms, or waits for the ingestor.
+    async fn reconcile_one_pending_amend(
+        &mut self,
+        target: &mut TargetClient,
+        intent: &OrderIntent,
+    ) -> Result<AmendReconcileOutcome, DispatchError> {
+        let Some(pending) = intent.pending_amend else {
+            return Ok(AmendReconcileOutcome::Waiting);
+        };
+        if !self
+            .cursor_caught_up(target, intent.target, target.engine_id())
+            .await?
+        {
+            return Ok(AmendReconcileOutcome::Waiting);
+        }
+        let Some(live) = locate_live_order(target, intent).await? else {
+            return Ok(AmendReconcileOutcome::Waiting);
+        };
+        if live.price == pending.new_price && live.open_volume() == pending.new_volume {
+            let response = self
+                .ledger
+                .submit(&LedgerCommand::ReconcileAmend {
+                    order_id: intent.id,
+                    engine_id: target.engine_id(),
+                    engine_sequence: live.sequence,
+                })
+                .await
+                .map_err(ledger_error)?;
+            if response.is_ok() {
+                self.stats.amends_reconciled = self.stats.amends_reconciled.saturating_add(1);
+                tracing::info!(
+                    order = intent.id,
+                    sequence = live.sequence,
+                    "reconciled a pending amend from the engine book"
+                );
+                return Ok(AmendReconcileOutcome::Confirmed);
+            }
+            return match response.outcome {
+                LedgerOutcome::Rejected {
+                    code: LedgerErrorCode::NoPendingAmend | LedgerErrorCode::OrderTerminal,
+                } => Ok(AmendReconcileOutcome::Waiting),
+                other => Err(DispatchError::Ledger(format!(
+                    "reconcile amend {} rejected: {other:?}",
+                    intent.id
+                ))),
+            };
+        }
+        if live.price == intent.price && live.open_volume() == intent.open_volume() {
+            // The engine still shows the old terms: the acked amend did not
+            // apply (for example an idempotency-key collision). Retry with a
+            // distinct deterministic key; a later reconciliation confirms the
+            // resulting engine state even if the fresh event is not observed.
+            let key = format!(
+                "{}:reconcile",
+                engine_amend_key(
+                    &live,
+                    intent.id,
+                    live.open_volume(),
+                    Some(pending.new_price),
+                    Some(pending.new_volume),
+                )
+            );
+            let request = MatchEngineRequest::Amend {
+                order: live,
+                price: Some(pending.new_price),
+                volume: Some(pending.new_volume),
+                client_request_id: Some(key),
+            };
+            match target.write(&request).await {
+                Ok(result) => {
+                    if result.response.error.is_some() || amend_rejected(&result.response) {
+                        log_engine_rejection(intent, &result.response);
+                        let _ = self
+                            .ledger
+                            .submit(&LedgerCommand::RejectAmend {
+                                order_id: intent.id,
+                            })
+                            .await;
+                        self.stats.amends_rejected = self.stats.amends_rejected.saturating_add(1);
+                        Ok(AmendReconcileOutcome::Rejected)
+                    } else {
+                        self.stats.amends_retried = self.stats.amends_retried.saturating_add(1);
+                        Ok(AmendReconcileOutcome::Retried)
+                    }
+                }
+                Err(DispatchError::Definite(_)) => {
+                    let _ = self
+                        .ledger
+                        .submit(&LedgerCommand::RejectAmend {
+                            order_id: intent.id,
+                        })
+                        .await;
+                    self.stats.amends_rejected = self.stats.amends_rejected.saturating_add(1);
+                    Ok(AmendReconcileOutcome::Rejected)
+                }
+                Err(error) => Err(error),
+            }
+        } else {
+            Ok(AmendReconcileOutcome::Waiting)
+        }
+    }
+
+    /// Periodic recovery for pending amends whose ordered `Amended` event was
+    /// lost or never emitted. Returns the number of actions attempted.
+    async fn reconcile_awaiting_amends_if_due(&mut self) -> usize {
+        if self.reconcile_interval.is_zero()
+            || self
+                .last_reconcile
+                .is_some_and(|last| last.elapsed() < self.reconcile_interval)
+        {
+            return 0;
+        }
+        self.last_reconcile = Some(Instant::now());
+        let views = match self.ledger.pending_amends(256).await {
+            Ok(views) => views,
+            Err(ClientError::Status(status)) if status.code() == tonic::Code::Unimplemented => {
+                self.reconcile_interval = Duration::ZERO;
+                warn!("ledger has no PendingAmends RPC; amend reconciliation disabled");
+                return 0;
+            }
+            Err(error) => {
+                if let Some(notice) = self.reconcile_failures.fail() {
+                    warn!(
+                        ?error,
+                        attempts = notice.attempts,
+                        elapsed_ms = notice.elapsed_ms,
+                        suppressed = notice.suppressed,
+                        "pending amend reconciliation scan failed"
+                    );
+                }
+                return 0;
+            }
+        };
+        if let Some(recovered) = self.reconcile_failures.succeed() {
+            tracing::info!(
+                attempts = recovered.attempts,
+                elapsed_ms = recovered.elapsed_ms,
+                suppressed = recovered.suppressed,
+                "pending amend reconciliation recovered"
+            );
+        }
+        let mut actions = 0usize;
+        for view in views {
+            let intent = view.order;
+            let Some(mut target) = self.targets.remove(&intent.target) else {
+                continue;
+            };
+            let result = self.reconcile_one_pending_amend(&mut target, &intent).await;
+            self.targets.insert(intent.target, target);
+            match result {
+                Ok(AmendReconcileOutcome::Waiting) => {}
+                Ok(AmendReconcileOutcome::Retried)
+                | Ok(AmendReconcileOutcome::Confirmed)
+                | Ok(AmendReconcileOutcome::Rejected) => {
+                    actions = actions.saturating_add(1);
+                }
+                Err(error) => {
+                    if let Some(notice) = self.reconcile_failures.fail() {
+                        warn!(
+                            order = intent.id,
+                            ?error,
+                            attempts = notice.attempts,
+                            elapsed_ms = notice.elapsed_ms,
+                            suppressed = notice.suppressed,
+                            "pending amend reconciliation failed"
+                        );
+                    }
+                }
+            }
+        }
+        actions
     }
 
     async fn submit(

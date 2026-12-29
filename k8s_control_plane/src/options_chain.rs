@@ -467,6 +467,8 @@ pub fn materialize_with_retired(
                     stp: parse_stp(&listing.contract.stp)?,
                     owner: service.name.clone(),
                     generation: 1,
+
+                    market_hours: None,
                 },
                 status: Default::default(),
             };

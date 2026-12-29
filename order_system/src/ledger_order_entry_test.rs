@@ -316,6 +316,7 @@ async fn ledger_only_place_is_submitted_once_by_the_dispatcher() {
         order_entry: Some(OrderEntryMode::Ledger),
         ledger_shards: Vec::new(),
         perp_ledger_shards: Vec::new(),
+        market_hours: None,
     }];
     let app = DemoApp::new_with_config(
         targets.clone(),
@@ -1870,6 +1871,66 @@ async fn ledger_only_place_is_submitted_once_by_the_dispatcher() {
         "the resolver must wait out the bind window before falling back: {:?}",
         started.elapsed()
     );
+    // An unbound resting engine order must not appear as a normal `NEW` row
+    // in openOrders or the private snapshot.
+    let (open_orders, _) = crate::exchange_api::open_orders_inner_for(
+        &app,
+        crate::exchange_api::OpenOrdersParams {
+            symbol: Some("BTCUSDT".to_string()),
+            user_id: Some(7),
+        },
+        false,
+    )
+    .await
+    .unwrap();
+    assert!(
+        open_orders
+            .iter()
+            .all(|row| row.order_id() != orphan_sequence),
+        "unbound engine order leaked into openOrders"
+    );
+    let user_orders = orphan_backend.user_open_orders(7).await.unwrap();
+    assert!(
+        user_orders
+            .iter()
+            .all(|row| row.engine_order.sequence != orphan_sequence),
+        "unbound engine order leaked into the private snapshot"
+    );
+    // Owner verification blocks cleanup by another user.
+    let Err(conflict) = app
+        .cancel(CancelTicket {
+            user_id: 8,
+            target: "btcusdt".to_string(),
+            side: OrderSide::Buy,
+            price: Fixed::from_units(50),
+            sequence: orphan_sequence,
+            wait_ms: None,
+        })
+        .await
+    else {
+        panic!("another user must not cancel an unbound order");
+    };
+    assert_eq!("not_order_owner", conflict.kind);
+    // A supported public cancel by engine sequence removes the orphan.
+    let cancelled = app
+        .cancel(CancelTicket {
+            user_id: 7,
+            target: "btcusdt".to_string(),
+            side: OrderSide::Buy,
+            price: Fixed::from_units(50),
+            sequence: orphan_sequence,
+            wait_ms: None,
+        })
+        .await
+        .expect("owner can cancel an unbound engine order");
+    assert_eq!("CANCELED", cancelled.status);
+    assert!(
+        engine_orders(&engine_client)
+            .await
+            .iter()
+            .all(|order| order.sequence != orphan_sequence),
+        "orphan engine order survived the direct sequence cancel"
+    );
 
     let _ = ingest_shutdown_tx.send(());
     ingestor_task.await.unwrap();
@@ -2036,6 +2097,7 @@ async fn state_cache_follows_out_of_process_dispatcher_bind_cancel_and_amend() {
         order_entry: Some(OrderEntryMode::Ledger),
         ledger_shards: Vec::new(),
         perp_ledger_shards: Vec::new(),
+        market_hours: None,
     };
     let app = DemoApp::new_with_config(
         vec![target.clone()],

@@ -14,6 +14,7 @@ mod health;
 mod ledger_flow;
 mod load_shed;
 mod market_data_api;
+mod market_hours;
 mod metrics;
 mod options_api;
 mod options_flow;
@@ -412,6 +413,8 @@ async fn main() -> anyhow::Result<()> {
             quote_decimals: None,
             ledger_shards: Vec::new(),
             perp_ledger_shards: Vec::new(),
+
+            market_hours: None,
         }];
         if let Some(engine) = opt.perp_engine.clone() {
             targets.push(TargetSpec {
@@ -463,6 +466,8 @@ async fn main() -> anyhow::Result<()> {
                 quote_decimals: None,
                 ledger_shards: Vec::new(),
                 perp_ledger_shards: Vec::new(),
+
+                market_hours: None,
             });
         }
         if let Some(engine) = opt.options_engine.clone() {
@@ -515,6 +520,8 @@ async fn main() -> anyhow::Result<()> {
                 quote_decimals: None,
                 ledger_shards: Vec::new(),
                 perp_ledger_shards: Vec::new(),
+
+                market_hours: None,
             });
         }
         targets
@@ -547,6 +554,11 @@ async fn main() -> anyhow::Result<()> {
         }
         if let Err(message) = crate::state::validate_delivery_target(target) {
             anyhow::bail!(message);
+        }
+        if let Err(message) =
+            crate::market_hours::MarketCalendar::from_option(target.market_hours.clone())
+        {
+            anyhow::bail!("target {} invalid marketHours: {message}", target.id);
         }
         if target.product == crate::freeze::Product::Spot && target.perp_ledger_addr.is_some() {
             anyhow::bail!("target {} sets perpLedgerAddr on a spot target", target.id);

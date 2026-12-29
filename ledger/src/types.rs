@@ -529,10 +529,12 @@ pub enum LedgerCommand {
     /// sequence and response, so the batch is only a storage/transport
     /// optimization. Nested batches are allowed but never produced.
     Batch { commands: Vec<LedgerCommand> },
-    /// The dispatcher accepted the engine amend response. This only closes the
-    /// engine-write outbox record; the pending terms stay unconfirmed until the
-    /// ingestor applies the replicated `Amended` event in engine order, so a
-    /// fill ordered before that event still settles against the old terms.
+    /// The dispatcher accepted the engine amend response. The pending terms
+    /// stay unconfirmed until the ingestor applies the replicated `Amended`
+    /// event in engine order, so a fill ordered before that event still settles
+    /// against the old terms. The dispatcher's periodic reconciliation uses the
+    /// engine book to finish a pending amend whose event was lost or whose
+    /// idempotency key returned an older response.
     AckAmendDispatch { order_id: OrderId },
     /// `PlaceIntent` with the original client order id persisted in the
     /// ledger mapping. Appended last so existing postcard variant indices
@@ -570,6 +572,15 @@ pub enum LedgerCommand {
         asset: AssetId,
         amount: Fixed,
         external_ref: ExternalRef,
+    },
+    /// Complete a pending amend from an engine-state reconciliation. Unlike
+    /// `ConfirmAmend`, this atomically applies the pending terms and binds the
+    /// engine sequence observed for the resting order. Appended last so
+    /// existing postcard variant indices stay stable.
+    ReconcileAmend {
+        order_id: OrderId,
+        engine_id: u64,
+        engine_sequence: u64,
     },
 }
 
@@ -849,6 +860,14 @@ impl std::fmt::Display for LedgerCommand {
             Self::AckAmendDispatch { order_id } => {
                 write!(f, "ack_amend_dispatch(order={order_id})")
             }
+            Self::ReconcileAmend {
+                order_id,
+                engine_id,
+                engine_sequence,
+            } => write!(
+                f,
+                "reconcile_amend(order={order_id},engine={engine_id},sequence={engine_sequence})"
+            ),
             Self::ApplySpotPostings {
                 target,
                 engine_id,

@@ -447,9 +447,11 @@
       </div>
       <div class="result-actions">
         <button class="btn" type="button" id="search-rebind">Rebind engine sequence</button>
+        <button class="btn" type="button" id="search-confirm-amend">Confirm pending amend</button>
+        <button class="btn" type="button" id="search-reject-amend">Reject pending amend</button>
         <button class="btn" type="button" id="search-cancel">Release ledger hold</button>
       </div>
-      <p class="inline-note">Rebind moves the sequence index without changing terms. Use it only to repair a lost or moved engine sequence; release only when the engine order is already gone.</p>`;
+      <p class="inline-note">Rebind moves the sequence index without changing terms. Confirm applies the pending amend terms and binds the engine sequence; reject releases its reserved delta. Release only when the engine order is already gone.</p>`;
 
     $("search-rebind").addEventListener("click", async () => {
       const engine = window.prompt("Engine id", String(order.engineId ?? 0));
@@ -461,6 +463,28 @@
         { orderId: order.id, engineId: Number(engine), sequence: Number(sequence) },
         null,
       );
+      await searchOrder();
+    });
+    $("search-confirm-amend").addEventListener("click", async () => {
+      const sequence = window.prompt(
+        "Engine sequence of the amended resting order",
+        String(order.engineSequence ?? ""),
+      );
+      if (sequence === null || sequence.trim() === "") return;
+      await action(
+        "/console/api/ledger/reconcile-amend",
+        {
+          orderId: order.id,
+          engineId: order.engineId ?? undefined,
+          sequence: Number(sequence),
+        },
+        null,
+      );
+      await searchOrder();
+    });
+    $("search-reject-amend").addEventListener("click", async () => {
+      if (!window.confirm("Reject the pending amend and release its reserved hold delta?")) return;
+      await action("/console/api/ledger/reject-amend", { orderId: order.id }, null);
       await searchOrder();
     });
     $("search-cancel").addEventListener("click", async () => {

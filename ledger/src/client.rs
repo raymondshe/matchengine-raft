@@ -24,6 +24,7 @@ use crate::api::pb::OrdersByIdRequest;
 use crate::api::pb::OutboxClaimRequest;
 use crate::api::pb::OutboxRequest;
 use crate::api::pb::OutboxResponse;
+use crate::api::pb::PendingAmendsRequest;
 use crate::api::pb::SequenceRequest;
 use crate::api::pb::StateDigestRequest;
 use crate::api::pb::SubmitBatchRequest;
@@ -768,6 +769,25 @@ impl LedgerClient {
             )));
         }
         Ok(views)
+    }
+
+    /// Non-terminal intents whose dispatched amend is still awaiting ordered
+    /// event confirmation. Additive read; older servers return Unimplemented.
+    pub async fn pending_amends(&self, limit: u32) -> Result<Vec<OrderView>, ClientError> {
+        let request = PendingAmendsRequest {
+            limit,
+            min_seq: self.last_seq(),
+        };
+        let mut client = self.read_client().await;
+        let response = match client.pending_amends(request).await {
+            Ok(response) => response.into_inner(),
+            Err(status) => {
+                let mut leader = self.read_leader(status).await?;
+                leader.pending_amends(request).await?.into_inner()
+            }
+        };
+        self.note_seq(response.seq);
+        decode_value(&response.payload).map_err(ClientError::Wire)
     }
 
     /// Claims one page of pending outbox records for this dispatcher. Claims

@@ -36,6 +36,20 @@ export interface MdRegistration {
   contract?: MdOptionContract | null;
 }
 
+export interface MarketHours {
+  timezone: string;
+  weekdays?: string[];
+  openTime?: string;
+  closeTime?: string;
+  holidays?: string[];
+  earlyCloses?: { date: string; closeTime: string }[];
+  /** Current regular-session state computed by the BFF. */
+  status?: "open" | "closed" | string;
+  sessionPhase?: "regular" | "before_open" | "after_close" | "weekend" | "holiday" | string;
+  nextOpenTs?: number;
+  nextCloseTs?: number;
+}
+
 export interface SymbolInfo {
   /** Feed/topic key (also `marketDataSymbol`); `symbol_id` stays opaque. */
   symbol: string;
@@ -73,6 +87,8 @@ export interface SymbolInfo {
   multiplier?: string;
   phase?: string;
   chainRevision?: number;
+  /** Exchange calendar and regular-session state for market-hours symbols. */
+  marketHours?: MarketHours;
   /** Product kind when known from exchangeInfo/BFF discovery. */
   product?: "spot" | "perpetual" | "options" | "delivery";
   /** Delivery futures lifecycle/settlement metadata. */
@@ -500,7 +516,9 @@ export interface DeskTarget {
   market_data_symbol?: string;
   /** LiveContract lifecycle phase (`trading`, `close_only`, `settling`, ...). */
   phase?: string;
-  /** Explicit lifecycle trading status (`TRADING`, `CLOSE_ONLY`, `SETTLING`, `EXPIRED`, `HALTED`). */
+  /** Exchange calendar and regular-session state for market-hours symbols. */
+  marketHours?: MarketHours;
+  /** Explicit lifecycle trading status (`TRADING`, `CLOSE_ONLY`, `SETTLING`, `EXPIRED`, `HALTED`, `CLOSED`). */
   tradingStatus?: string;
   /** Raw replicated option contract status (`trading`, `listed`, `expiry_halt`, ...). */
   status?: string;

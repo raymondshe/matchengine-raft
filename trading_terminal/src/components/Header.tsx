@@ -10,6 +10,11 @@ import { formatContractDate, formatLocalDateTime } from "../lib/time";
 import { midDecimalStrings, subtractDecimalStrings } from "../lib/decimal";
 import { listedOptionTarget } from "../lib/optionLifecycle";
 import { feedSymbolForTarget, orderDeliverySymbols } from "../lib/catalog";
+import {
+  marketHoursLabel,
+  marketStatusLabel,
+  marketStatusTone,
+} from "../lib/marketHours";
 import { displayForInfo, displayForTarget, formatSymbolPrice, mergeDisplay } from "../lib/symbolFormat";
 import type { DeskTarget } from "../lib/types";
 
@@ -365,6 +370,15 @@ export function Header({
         </label>
         {!isWallet && !isOptions ? (
           <>
+            {activeTarget?.marketHours ? (
+              <span
+                className={`chip ${marketStatusTone(activeTarget.marketHours)}`}
+                title={`${marketStatusLabel(activeTarget.marketHours)} · ${marketHoursLabel(activeTarget.marketHours)}`}
+              >
+                <span className={`dot ${marketStatusTone(activeTarget.marketHours)}`} />
+                {marketStatusLabel(activeTarget.marketHours).toLowerCase()}
+              </span>
+            ) : null}
             <span className={`chip ${connTone}`}>
               <span className={`dot ${connTone}`} />
               {connLabel}

@@ -1,19 +1,32 @@
 // Spot/perp lifecycle-phase presentation shared by the ticket gate and tests.
 
+import { formatMarketTime, marketCountdown, marketHoursLabel } from "./marketHours";
 import { riskPhaseAllowed } from "./optionLifecycle";
+import type { MarketHours } from "./types";
 
 export function phaseBlocksTrading(phase: string | undefined): boolean {
   const normalized = phase?.trim().toLowerCase() ?? "";
   return normalized !== "" && !riskPhaseAllowed(normalized);
 }
 
-export function phaseBlockedBanner(phase: string | undefined, isPerp: boolean): string | null {
+export function phaseBlockedBanner(
+  phase: string | undefined,
+  isPerp: boolean,
+  marketHours?: MarketHours | null,
+): string | null {
   if (!phaseBlocksTrading(phase)) return null;
   const normalized = phase?.trim().toLowerCase() ?? "";
   if (normalized === "close_only") {
     return isPerp
       ? "Trading unavailable — this market is close-only. Reduce-only closes are allowed; new risk is disabled."
       : "Trading unavailable — this market is close-only. New orders are disabled; existing orders can still be cancelled.";
+  }
+  if (normalized === "closed" && marketHours) {
+    const session = marketHoursLabel(marketHours);
+    const nextOpen = marketHours.nextOpenTs
+      ? ` Next open ${formatMarketTime(marketHours.nextOpenTs, marketHours.timezone)} (in ${marketCountdown(marketHours.nextOpenTs, Date.now())}).`
+      : "";
+    return `Market closed — regular session ${session}.${nextOpen} New orders and amends are disabled; open orders can still be cancelled.`;
   }
   const label = normalized.replaceAll("_", " ");
   return isPerp

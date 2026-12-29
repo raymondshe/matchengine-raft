@@ -73,6 +73,8 @@ fn symbol(
             stp: rules.stp,
             owner: owner.to_string(),
             generation: 1,
+
+            market_hours: None,
         },
         status: Default::default(),
     }

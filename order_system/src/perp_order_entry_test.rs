@@ -336,6 +336,7 @@ async fn bff_serves_a_perp_target_and_binds_the_perp_intent() {
         order_entry: Some(OrderEntryMode::Ledger),
         ledger_shards: Vec::new(),
         perp_ledger_shards: Vec::new(),
+        market_hours: None,
     }];
     let mut inline_targets = targets.clone();
     inline_targets[0].order_entry = Some(OrderEntryMode::Inline);
@@ -439,6 +440,7 @@ async fn bff_serves_a_perp_target_and_binds_the_perp_intent() {
         order_entry: Some(OrderEntryMode::Ledger),
         ledger_shards: Vec::new(),
         perp_ledger_shards: Vec::new(),
+        market_hours: None,
     }];
     let bad_app = DemoApp::new_with_config(mismatched, OrderEntryMode::Auto, Duration::ZERO);
     let error = match bad_app.place(ticket("perp-bad-target")).await {
@@ -1807,6 +1809,7 @@ async fn perp_state_cache_follows_out_of_process_dispatcher_and_oco_cancel() {
         order_entry: Some(OrderEntryMode::Ledger),
         ledger_shards: Vec::new(),
         perp_ledger_shards: Vec::new(),
+        market_hours: None,
     };
     let app = DemoApp::new_with_config(vec![target], OrderEntryMode::Auto, Duration::ZERO);
 

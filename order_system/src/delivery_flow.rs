@@ -3280,6 +3280,8 @@ mod tests {
             quantity_decimals: None,
             quantity_step: None,
             quote_decimals: None,
+
+            market_hours: None,
         };
         let app =
             DemoApp::new_with_config(vec![target_spec], OrderEntryMode::Inline, Duration::ZERO);

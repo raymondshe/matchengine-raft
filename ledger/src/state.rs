@@ -942,6 +942,30 @@ impl LedgerState {
         records
     }
 
+    /// Non-terminal intents whose amend has been sent to the engine but is
+    /// still awaiting an `Amended` event confirmation. Includes legacy records
+    /// whose amend outbox was already marked `Done`, so the dispatcher can
+    /// reconcile an event that was lost or never emitted. Records whose amend
+    /// outbox is still `Pending` are still owned by the normal dispatch path.
+    pub fn pending_amends(&self, limit: usize) -> Vec<OrderView> {
+        let mut rows: Vec<(u64, OrderId)> = self
+            .orders
+            .values()
+            .filter(|order| !order.state.is_terminal() && order.pending_amend.is_some())
+            .filter(|order| {
+                self.outbox
+                    .get(&(order.id, OutboxKind::Amend))
+                    .is_none_or(|record| record.state != OutboxState::Pending)
+            })
+            .map(|order| (order.updated_seq, order.id))
+            .collect();
+        rows.sort_unstable();
+        rows.truncate(limit);
+        rows.into_iter()
+            .filter_map(|(_, order_id)| self.order_view(order_id))
+            .collect()
+    }
+
     /// Read-only preview of the records `claim_outbox` would take for this
     /// worker at `now_ms`. `AwaitPending` uses it as its wakeup condition so a
     /// dispatcher waiting on another worker's unexpired lease does not spin.
@@ -1256,6 +1280,11 @@ impl LedgerState {
             LedgerCommand::ConfirmAmend { order_id } => self.confirm_amend(*order_id, seq),
             LedgerCommand::RejectAmend { order_id } => self.reject_amend(*order_id, seq),
             LedgerCommand::AckAmendDispatch { order_id } => self.ack_amend_dispatch(*order_id, seq),
+            LedgerCommand::ReconcileAmend {
+                order_id,
+                engine_id,
+                engine_sequence,
+            } => self.reconcile_amend(*order_id, *engine_id, *engine_sequence, seq),
             LedgerCommand::SettleBatch {
                 settlement_id,
                 fills,
@@ -1504,7 +1533,12 @@ impl LedgerState {
             .orders
             .get(&order_id)
             .ok_or(LedgerErrorCode::OrderNotFound)?;
-        if order.cancel_pending {
+        if order.cancel_pending
+            && self
+                .outbox
+                .get(&(order_id, OutboxKind::Cancel))
+                .is_some_and(|record| record.state == OutboxState::Pending)
+        {
             return Ok(self.intent_outcome(&order));
         }
         let Some(order) = self.orders.get_mut(&order_id) else {
@@ -1646,15 +1680,30 @@ impl LedgerState {
         if order.state.is_terminal() && order.engine_sequence.is_some() {
             return Err(LedgerErrorCode::OrderTerminal);
         }
+        // A terminal intent cannot be reopened by a late engine bind. A fill
+        // can arrive before its bind, so only `Filled` is allowed to attach a
+        // late sequence; cancelled/rejected intents must stay terminal.
+        if order.state.is_terminal() && order.state != OrderState::Filled {
+            return Err(LedgerErrorCode::OrderTerminal);
+        }
         let target = order.target;
-        if let Some(mapped) = self
+        let conflicting_terminal = if let Some(mapped) = self
             .sequence_orders
             .get(&(target, engine_sequence))
             .copied()
             && mapped != order_id
         {
-            return Err(LedgerErrorCode::SequenceAlreadyBound);
-        }
+            let terminal = self
+                .orders
+                .get(&mapped)
+                .is_some_and(|conflict| conflict.state.is_terminal());
+            if !terminal {
+                return Err(LedgerErrorCode::SequenceAlreadyBound);
+            }
+            Some(mapped)
+        } else {
+            None
+        };
         let previous_sequence = order.engine_sequence;
         let previous_updated_seq = order.updated_seq;
         let was_terminal = order.state.is_terminal();
@@ -1666,6 +1715,16 @@ impl LedgerState {
         if was_terminal {
             self.journal_terminal((previous_updated_seq, order_id));
             self.journal_terminal((seq, order_id));
+        }
+        if let Some(mapped) = conflicting_terminal {
+            // A retained terminal order's sequence mapping is no longer needed
+            // for lifecycle events. Detach it so a recovered stale submission
+            // can take ownership of its live engine sequence instead of
+            // retrying `SequenceAlreadyBound` until terminal retention prunes it.
+            self.journal_order(mapped);
+            if let Some(conflict) = self.orders.get_mut(&mapped) {
+                conflict.engine_sequence = None;
+            }
         }
         {
             let Some(order) = self.orders.get_mut(&order_id) else {
@@ -1735,11 +1794,18 @@ impl LedgerState {
             if order.state.is_terminal() && order.engine_sequence.is_some() {
                 return Err(LedgerErrorCode::OrderTerminal);
             }
+            if order.state.is_terminal() && order.state != OrderState::Filled {
+                return Err(LedgerErrorCode::OrderTerminal);
+            }
             if let Some(mapped) = self
                 .sequence_orders
                 .get(&(order.target, engine_sequence))
                 .copied()
                 && mapped != order_id
+                && !self
+                    .orders
+                    .get(&mapped)
+                    .is_some_and(|conflict| conflict.state.is_terminal())
             {
                 return Err(LedgerErrorCode::SequenceAlreadyBound);
             }
@@ -1979,11 +2045,59 @@ impl LedgerState {
         Ok(outcome)
     }
 
+    /// Completes a pending amend from an engine-state read after its ordered
+    /// `Amended` event could not be ingested (for example an idempotency-key
+    /// collision returned an older response, or the event was lost). The
+    /// dispatcher only calls this after the ledger's engine-event cursor has
+    /// caught up to the engine's latest event, so no older fill can settle
+    /// against the new terms out of order.
+    fn reconcile_amend(
+        &mut self,
+        order_id: OrderId,
+        engine_id: u64,
+        engine_sequence: u64,
+        seq: u64,
+    ) -> Result<LedgerOutcome, LedgerErrorCode> {
+        let order = *self
+            .orders
+            .get(&order_id)
+            .ok_or(LedgerErrorCode::OrderNotFound)?;
+        if order.state.is_terminal() {
+            return Err(LedgerErrorCode::OrderTerminal);
+        }
+        if order.pending_amend.is_none() {
+            if order.engine_sequence == Some(engine_sequence) && order.engine_id == Some(engine_id)
+            {
+                return Ok(self.intent_outcome(&order));
+            }
+            return Err(LedgerErrorCode::NoPendingAmend);
+        }
+        if let Some(mapped) = self
+            .sequence_orders
+            .get(&(order.target, engine_sequence))
+            .copied()
+            && mapped != order_id
+            && !self
+                .orders
+                .get(&mapped)
+                .is_some_and(|conflict| conflict.state.is_terminal())
+        {
+            return Err(LedgerErrorCode::SequenceAlreadyBound);
+        }
+        self.confirm_amend(order_id, seq)?;
+        self.bind_order(order_id, engine_id, engine_sequence, seq)?;
+        let order = *self
+            .orders
+            .get(&order_id)
+            .ok_or(LedgerErrorCode::OrderNotFound)?;
+        Ok(self.intent_outcome(&order))
+    }
+
     /// Closes the engine-write outbox record after the dispatcher accepted an
     /// amend response without confirming the terms. The ingestor's ordered
-    /// `Amended` event remains the only place that reprices the order and moves
-    /// its engine sequence, so fills ordered before that event apply against
-    /// the old terms and volume.
+    /// `Amended` event remains the normal confirmation path; a pending amend
+    /// whose event is missing is reconciled by the dispatcher from the engine
+    /// book (`ReconcileAmend`).
     fn ack_amend_dispatch(
         &mut self,
         order_id: OrderId,
@@ -4587,6 +4701,45 @@ mod tests {
     }
 
     #[test]
+    fn cancel_intent_reopens_a_quarantined_cancel_record() {
+        let mut state = LedgerState::default();
+        deposit(&mut state, 7, QUOTE, 10_000, 1);
+        place_buy(&mut state, 100, 900, 7, 100, 1, 100);
+        bind(&mut state, 100, 7, 10);
+        assert!(
+            state
+                .apply(&LedgerCommand::CancelIntent { order_id: 100 })
+                .is_ok()
+        );
+        assert!(
+            state
+                .apply(&LedgerCommand::QuarantineOutbox {
+                    order_id: 100,
+                    kind: OutboxKind::Cancel,
+                    reason: "stale cancel".to_string(),
+                })
+                .is_ok()
+        );
+        let quarantined = *state.order(100).unwrap();
+        assert_eq!(quarantined.state, OrderState::Unknown);
+        assert!(quarantined.cancel_pending);
+        assert_eq!(
+            state.order_view(100).unwrap().cancel,
+            Some(OutboxState::Quarantined)
+        );
+        assert!(state.pending_outbox(10).is_empty());
+
+        let retry = state.apply(&LedgerCommand::CancelIntent { order_id: 100 });
+        assert!(retry.is_ok(), "{retry}");
+        let view = state.order_view(100).unwrap();
+        assert!(view.order.cancel_pending);
+        assert_eq!(view.cancel, Some(OutboxState::Pending));
+        assert_eq!(state.pending_outbox(10).len(), 1);
+        assert_eq!(state.pending_outbox(10)[0].kind, OutboxKind::Cancel);
+        state.validate().unwrap();
+    }
+
+    #[test]
     fn quarantine_counts_keep_bound_records_for_manual_reconciliation() {
         let mut state = LedgerState::default();
         deposit(&mut state, 7, QUOTE, 10_000, 1);
@@ -5437,6 +5590,97 @@ mod tests {
         bind(&mut state, 100, 7, 11);
         assert!(state.order_by_sequence(1, 10).is_none());
         assert_eq!(state.order_by_sequence(1, 11).unwrap().id, 100);
+        state.validate().unwrap();
+    }
+
+    #[test]
+    fn bind_rejects_terminal_intents_and_replaces_terminal_sequence_mappings() {
+        let mut state = LedgerState::default();
+        deposit(&mut state, 7, QUOTE, 10_000, 1);
+        place_buy(&mut state, 100, 900, 7, 100, 1, 100);
+        bind(&mut state, 100, 7, 10);
+        let cancelled = state.apply(&LedgerCommand::CancelOrder { order_id: 100 });
+        assert!(cancelled.is_ok(), "{cancelled}");
+        assert_eq!(state.order_by_sequence(1, 10).unwrap().id, 100);
+
+        // A live ledger order can take over a sequence whose previous mapping
+        // belongs to an already-terminal intent. The terminal intent's stale
+        // sequence field is detached so the index stays consistent.
+        place_buy(&mut state, 101, 901, 7, 100, 1, 100);
+        bind(&mut state, 101, 7, 10);
+        assert_eq!(state.order(100).unwrap().engine_sequence, None);
+        assert_eq!(state.order_by_sequence(1, 10).unwrap().id, 101);
+        state.validate().unwrap();
+
+        // A terminal intent with no prior engine sequence must never be bound
+        // by a recovered stale submission.
+        place_buy(&mut state, 102, 902, 7, 100, 1, 100);
+        let cancelled = state.apply(&LedgerCommand::CancelOrder { order_id: 102 });
+        assert!(cancelled.is_ok(), "{cancelled}");
+        let stale = state.apply(&LedgerCommand::BindOrder {
+            order_id: 102,
+            engine_id: 7,
+            engine_sequence: 11,
+        });
+        assert_eq!(
+            stale.outcome,
+            LedgerOutcome::Rejected {
+                code: LedgerErrorCode::OrderTerminal
+            }
+        );
+        assert_eq!(state.order(102).unwrap().engine_sequence, None);
+        state.validate().unwrap();
+    }
+
+    #[test]
+    fn reconcile_amend_confirms_terms_and_binds_the_observed_sequence() {
+        let mut state = LedgerState::default();
+        deposit(&mut state, 7, QUOTE, 10_000, 1);
+        place_buy(&mut state, 100, 900, 7, 100, 10, 1_000);
+        bind(&mut state, 100, 7, 10);
+        let amend = state.apply(&LedgerCommand::AmendIntent {
+            order_id: 100,
+            new_price: Fixed::from_units(101),
+            new_volume: Fixed::from_units(4),
+            new_hold_amount: Fixed::from_units(404),
+        });
+        assert!(amend.is_ok(), "{amend:?}");
+        let ack = state.apply(&LedgerCommand::AckAmendDispatch { order_id: 100 });
+        assert!(ack.is_ok(), "{ack:?}");
+        assert_eq!(
+            state.order_view(100).unwrap().amend,
+            Some(OutboxState::Done)
+        );
+        let awaiting = state.pending_amends(10);
+        assert_eq!(awaiting.len(), 1, "{awaiting:?}");
+        assert_eq!(awaiting[0].order.id, 100);
+        assert!(awaiting[0].order.pending_amend.is_some());
+
+        // The ordered Amended event never landed; the engine state observed
+        // the move to sequence 11 and the dispatcher reconciles it directly.
+        let response = state.apply(&LedgerCommand::ReconcileAmend {
+            order_id: 100,
+            engine_id: 7,
+            engine_sequence: 11,
+        });
+        assert!(
+            matches!(response.outcome, LedgerOutcome::Intent { .. }),
+            "{response:?}"
+        );
+        let order = state.order(100).unwrap();
+        assert_eq!(order.price, Fixed::from_units(101));
+        assert_eq!(order.volume, Fixed::from_units(4));
+        assert_eq!(order.pending_amend, None);
+        assert_eq!(order.engine_sequence, Some(11));
+        assert_eq!(order.hold_amount, Fixed::from_units(404));
+        assert_eq!(state.held(7, QUOTE), Fixed::from_units(404));
+        assert!(state.order_by_sequence(1, 10).is_none());
+        assert_eq!(state.order_by_sequence(1, 11).unwrap().id, 100);
+        assert_eq!(
+            state.order_view(100).unwrap().amend,
+            Some(OutboxState::Done)
+        );
+        assert!(state.pending_amends(10).is_empty());
         state.validate().unwrap();
     }
 

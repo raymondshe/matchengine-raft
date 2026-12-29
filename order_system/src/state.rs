@@ -78,6 +78,10 @@ use crate::ledger_flow::AssetBalance;
 use crate::ledger_flow::LedgerEnforcement;
 use crate::ledger_flow::LedgerIntent;
 use crate::ledger_flow::validate_spot_order_terms;
+use crate::market_hours::MarketCalendar;
+use crate::market_hours::MarketHoursSpec;
+use crate::market_hours::MarketHoursView;
+use crate::market_hours::phase_allows_trading;
 use crate::options_flow::OptionsEnforcement;
 use crate::perp_flow::PerpEnforcement;
 use crate::perp_flow::validate_order_shape;
@@ -93,6 +97,14 @@ pub const MAX_ORDER_WAIT_MS: u64 = 2_000;
 
 /// Normalize an internal intent state plus pending flags to the public
 /// lifecycle enum shared by the BFF and Binance-shaped routes (#63b).
+/// Public exchange statuses that mean the order can no longer rest or trade.
+pub(crate) fn terminal_exchange_status(status: &str) -> bool {
+    matches!(
+        status.trim().to_ascii_uppercase().as_str(),
+        "FILLED" | "CANCELED" | "CANCELLED" | "REJECTED" | "EXPIRED"
+    )
+}
+
 pub(crate) fn lifecycle_status(state: &str, cancel_pending: bool, amend_pending: bool) -> String {
     let normalized = state.trim().to_ascii_lowercase();
     let terminal = matches!(
@@ -439,6 +451,11 @@ pub struct TargetSpec {
     /// Quote/settlement asset display precision for notional values.
     #[serde(default)]
     pub quote_decimals: Option<u8>,
+    /// Optional exchange calendar and regular-session hours. When present, new
+    /// orders and amends are rejected outside the session and the target
+    /// reports `closed`/`CLOSED`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub market_hours: Option<MarketHoursSpec>,
 }
 
 /// Who submits an order mutation to the engine.
@@ -747,6 +764,7 @@ pub(crate) fn trading_status_for_phase(phase: &str) -> &'static str {
         "close_only" | "close-only" | "closeonly" => "CLOSE_ONLY",
         "settling" => "SETTLING",
         "expired" | "settled" | "delisted" => "EXPIRED",
+        "closed" => "CLOSED",
         _ => "HALTED",
     }
 }
@@ -912,8 +930,11 @@ pub struct EngineBackend {
     /// LiveContract phase/revision/group projection from the target file.
     phase: String,
     /// Effective phase including the replicated ledger close-only gate. Phase
-    /// readers use this cached value; `refresh_effective_phase()` updates it.
+    /// readers use this cached value plus the market-hours session overlay;
+    /// `refresh_effective_phase()` updates the ledger part.
     effective_phase: Mutex<EffectivePhase>,
+    /// Optional regular-session calendar for spot symbols such as SPYI/USD.
+    market_hours: Option<MarketCalendar>,
     chain_revision: u64,
     group: String,
     pub engine_id: u64,
@@ -1034,6 +1055,19 @@ impl EngineBackend {
         latency: Arc<LatencyMetrics>,
     ) -> Self {
         let engine = normalize_engine_addr(&target.engine);
+        // Startup/reload validates marketHours; keep a defensive parse here so
+        // a malformed hand-written target file cannot make a closed market
+        // look continuously open.
+        let market_hours = match MarketCalendar::from_option(target.market_hours.clone()) {
+            Ok(calendar) => calendar,
+            Err(error) => {
+                eprintln!(
+                    "order system: target {} invalid marketHours: {error}",
+                    target.id
+                );
+                None
+            }
+        };
         // When the renderer supplies the full Raft member set, enable
         // leader discovery so a dead target pod fails over to the current
         // leader instead of blocking order entry. Otherwise keep the original
@@ -1230,6 +1264,7 @@ impl EngineBackend {
                 phase: configured_phase,
                 checked_at: None,
             }),
+            market_hours,
             chain_revision: target.chain_revision,
             group: target.group,
             engine_id: target.engine_id,
@@ -1321,11 +1356,53 @@ impl EngineBackend {
     }
 
     fn effective_phase(&self) -> String {
-        self.effective_phase
+        self.effective_phase_at(now_ms())
+    }
+
+    fn effective_phase_at(&self, now_ms: u64) -> String {
+        let phase = self
+            .effective_phase
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .phase
-            .clone()
+            .clone();
+        if !phase_allows_trading(&phase) {
+            return phase;
+        }
+        if self
+            .market_hours
+            .as_ref()
+            .is_some_and(|calendar| !calendar.is_open(now_ms))
+        {
+            return "closed".to_string();
+        }
+        phase
+    }
+
+    fn market_hours_view(&self, now_ms: u64) -> Option<MarketHoursView> {
+        self.market_hours
+            .as_ref()
+            .map(|calendar| calendar.view(now_ms))
+    }
+
+    /// Gate new risk (place/amend) while the regular session is closed. The
+    /// BFF owns the calendar; the matching engine never reads a clock.
+    fn ensure_market_open(&self) -> Result<(), ApiError> {
+        let Some(calendar) = self.market_hours.as_ref() else {
+            return Ok(());
+        };
+        let view = calendar.view(now_ms());
+        if view.is_open() {
+            return Ok(());
+        }
+        Err(ApiError::new(
+            StatusCode::BAD_REQUEST,
+            "target_closed",
+            format!(
+                "market is closed ({}; next open at {})",
+                view.session_phase, view.next_open_ts
+            ),
+        ))
     }
 
     /// True when this target has a ledger gate whose cached phase is older
@@ -1439,6 +1516,8 @@ impl EngineBackend {
         } else {
             (None, None, None, None, None)
         };
+        let now = now_ms();
+        let market_hours = self.market_hours_view(now);
         let mut info = BackendInfo {
             id: self.public_id(),
             symbol: self.public_symbol(),
@@ -1486,7 +1565,8 @@ impl EngineBackend {
             quantity_decimals: self.quantity_decimals,
             quantity_step: self.quantity_step.clone(),
             quote_decimals: self.quote_decimals,
-            phase: self.effective_phase(),
+            phase: self.effective_phase_at(now),
+            market_hours,
             chain_revision: self.chain_revision,
             group: self.group.clone(),
             market_data: self.market_data_addr.is_some(),
@@ -3102,11 +3182,27 @@ impl EngineBackend {
         } else {
             None
         };
+        let ledger_backed = self.ledger.is_some() || self.perp.is_some() || self.delivery.is_some();
         let mut result = Vec::with_capacity(orders.len() + stops.len());
         for (mut list, parked) in [(orders, false), (stops, true)] {
             list.sort_by_key(|order| std::cmp::Reverse(order.sequence));
             for order in list {
                 let summary = summaries.get(&order.sequence).cloned();
+                // In ledger-backed modes the engine owner index can briefly
+                // contain an order whose ledger intent is already terminal or
+                // was pruned, or a legacy unbound engine order. Never expose
+                // either as a normal NEW row; an unbound resting order can be
+                // cancelled directly by engine sequence through the public
+                // cancel path.
+                if ledger_backed && summary.is_none() {
+                    continue;
+                }
+                if summary
+                    .as_ref()
+                    .is_some_and(|summary| terminal_exchange_status(&summary.status))
+                {
+                    continue;
+                }
                 let leverage = if matches!(self.product, Product::Perpetual | Product::Delivery) {
                     summary
                         .as_ref()
@@ -3490,6 +3586,7 @@ impl EngineBackend {
 
     pub async fn place(&self, ticket: PlaceTicket) -> Result<PlaceOutcome, ApiError> {
         self.reject_options_mutation()?;
+        self.ensure_market_open()?;
         if self.perp.is_some() {
             return self.place_perp(ticket).await;
         }
@@ -3529,6 +3626,7 @@ impl EngineBackend {
         tickets: Vec<PlaceTicket>,
     ) -> Result<PlaceBatchOutcome, ApiError> {
         self.reject_options_mutation()?;
+        self.ensure_market_open()?;
         if tickets.is_empty() {
             return Err(ApiError::bad_request(
                 "batch must contain at least one order",
@@ -6048,6 +6146,7 @@ impl EngineBackend {
     /// derives the estimate from the replicated symbol configuration, the
     /// order fields and the entered fee rates.
     pub async fn preview_freeze(&self, ticket: PlaceTicket) -> Result<FreezePreview, ApiError> {
+        self.ensure_market_open()?;
         let product = self.product;
         let leverage = ticket.leverage.unwrap_or(1);
         if product == Product::Perpetual {
@@ -6178,6 +6277,23 @@ impl EngineBackend {
         let ledger_only = self.order_entry == OrderEntryMode::Ledger && self.ledger.is_some();
         if !ledger_only {
             self.ensure_order_owner(sequence, request.user_id).await?;
+        }
+        if ledger_only {
+            // A resting engine order whose ledger intent was pruned or never
+            // existed has no ledger binding to cancel through. Verify ownership
+            // from the engine and cancel it directly by sequence so stale book
+            // rows have a supported cleanup path.
+            if let Some(ledger) = &self.ledger
+                && let Err(error) = ledger
+                    .order_by_sequence_for_user(sequence, request.user_id)
+                    .await
+                && error.status == StatusCode::NOT_FOUND
+                && error.kind == "order_not_found"
+            {
+                return self
+                    .cancel_unbound_engine_order(sequence, request.user_id)
+                    .await;
+            }
         }
         let mut order = Order::new(request.side, request.price, Fixed::ZERO, sequence);
         if !ledger_only {
@@ -6666,6 +6782,7 @@ impl EngineBackend {
 
     pub async fn amend(&self, request: AmendTicket) -> Result<OrderResult, ApiError> {
         self.reject_options_mutation()?;
+        self.ensure_market_open()?;
         if self.perp.is_some() {
             return self.amend_perp(request).await;
         }
@@ -6946,6 +7063,66 @@ impl EngineBackend {
             .map_err(|error| ApiError::decode(format!("{key} decode failed: {error}")))
     }
 
+    /// Linearizable engine order read by sequence. Used to verify ownership
+    /// before cancelling an unbound legacy/orphan resting order.
+    pub(crate) async fn engine_order_linearizable(
+        &self,
+        sequence: u64,
+    ) -> Result<Option<Order>, ApiError> {
+        let key = format!("orderbook_order:{sequence}");
+        let raw = self.client.read_linearizable(&key).await?;
+        if raw.is_empty() || raw == "null" {
+            return Ok(None);
+        }
+        serde_json::from_str(&raw)
+            .map(Some)
+            .map_err(|error| ApiError::decode(format!("{key}: {error}")))
+    }
+
+    async fn cancel_unbound_engine_order(
+        &self,
+        sequence: u64,
+        user_id: u64,
+    ) -> Result<OrderResult, ApiError> {
+        let Some(mut order) = self.engine_order_linearizable(sequence).await? else {
+            return Err(ApiError::new(
+                StatusCode::NOT_FOUND,
+                "order_not_found",
+                format!("order {sequence} is not resting in the engine"),
+            ));
+        };
+        if order.owner_id != Some(user_id) {
+            return Err(ApiError::conflict(
+                "not_order_owner",
+                format!(
+                    "order {sequence} belongs to user {}",
+                    order.owner_id.unwrap_or(0)
+                ),
+            ));
+        }
+        order.symbol_id = self.symbol_id().await?;
+        let side = match order.side {
+            OrderSide::Buy => "buy",
+            OrderSide::Sell => "sell",
+        };
+        let client_request_id = format!(
+            "cancel-orphan:{}:{}:{side}:{}",
+            self.id,
+            sequence,
+            order.price.raw()
+        );
+        let result = self
+            .write(MatchEngineRequest::Cancel {
+                order,
+                client_request_id: Some(client_request_id),
+            })
+            .await?;
+        if result.error.is_none() {
+            self.invalidate_caches().await;
+        }
+        Ok(result)
+    }
+
     async fn read_optional_fixed(&self, key: &str) -> Result<Option<Fixed>, ApiError> {
         let raw = self.read_text(key).await?;
         if raw.is_empty() || raw == "null" {
@@ -7161,6 +7338,8 @@ impl DemoApp {
                     target.id
                 ));
             }
+            MarketCalendar::from_option(target.market_hours.clone())
+                .map_err(|error| format!("target {} invalid marketHours: {error}", target.id))?;
         }
         let next = Self::build_backends(&self.latency, targets, self.default_mode, self.order_wait);
         *self
@@ -9479,6 +9658,9 @@ pub struct BackendInfo {
     pub quote_decimals: Option<u8>,
     #[serde(skip_serializing_if = "String::is_empty")]
     pub phase: String,
+    /// Optional regular-session calendar plus its computed open/closed state.
+    #[serde(rename = "marketHours", skip_serializing_if = "Option::is_none")]
+    pub market_hours: Option<MarketHoursView>,
     #[serde(skip_serializing_if = "is_zero_u64")]
     pub chain_revision: u64,
     #[serde(skip_serializing_if = "String::is_empty")]
@@ -10081,6 +10263,8 @@ mod tests {
             order_entry: None,
             ledger_shards: Vec::new(),
             perp_ledger_shards: Vec::new(),
+
+            market_hours: None,
         }
     }
 
@@ -10735,6 +10919,7 @@ mod tests {
             ("expired", "EXPIRED"),
             ("settled", "EXPIRED"),
             ("delisted", "EXPIRED"),
+            ("closed", "CLOSED"),
             ("unavailable", "HALTED"),
             ("halted", "HALTED"),
         ] {
@@ -11372,6 +11557,114 @@ mod tests {
             "EXPIRED",
             delivery_trading_status(None, "", 1_000, Some(500), None, 1_000)
         );
+    }
+
+    fn market_hours_ticket() -> PlaceTicket {
+        PlaceTicket {
+            side: OrderSide::Buy,
+            user_id: 7,
+            target: "spyiusd".to_string(),
+            leverage: None,
+            order_type: OrderType::Limit,
+            tif: "GTC".to_string(),
+            price: Some(Fixed::from_units(50)),
+            volume: Fixed::from_units(1),
+            volume_unit: VolumeUnit::Base,
+            post_only: false,
+            reduce_only: false,
+            stop_price: None,
+            display_volume: None,
+            expiry_ms: None,
+            maker_fee_rate: Fixed::ZERO,
+            taker_fee_rate: Fixed::ZERO,
+            client_order_id: Some("closed-market".to_string()),
+            wait_ms: None,
+        }
+    }
+
+    fn all_week_market_hours(holidays: Vec<String>) -> MarketHoursSpec {
+        MarketHoursSpec {
+            timezone: "UTC".to_string(),
+            weekdays: ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"]
+                .into_iter()
+                .map(str::to_string)
+                .collect(),
+            open_time: "00:00".to_string(),
+            close_time: "24:00".to_string(),
+            holidays,
+            early_closes: Vec::new(),
+        }
+    }
+
+    #[tokio::test]
+    async fn closed_market_hours_report_closed_and_block_place_batch_and_amend() {
+        let now = now_ms();
+        let today = crate::market_hours::utc_date_string(now);
+        let tomorrow = crate::market_hours::utc_date_string(now + 86_400_000);
+        let mut target = target("spyiusd", Product::Spot, 1, "127.0.0.1:1");
+        target.phase = "trading".to_string();
+        target.market_hours = Some(all_week_market_hours(vec![today, tomorrow]));
+        let app = DemoApp::new(vec![target]);
+
+        let spot = app.backends().spot.expect("spot backend");
+        assert_eq!("closed", spot.phase);
+        assert_eq!("CLOSED", spot.trading_status);
+        let hours = spot.market_hours.expect("market hours view");
+        assert_eq!("closed", hours.status);
+        assert_eq!("holiday", hours.session_phase);
+        assert!(hours.next_open_ts > now);
+
+        let Err(error) = app.place(market_hours_ticket()).await else {
+            panic!("closed market accepted a place");
+        };
+        assert_eq!("target_closed", error.kind);
+        assert!(
+            error.message.contains("market is closed"),
+            "{}",
+            error.message
+        );
+
+        let Err(error) = app
+            .place_batch(PlaceBatchTicket {
+                orders: vec![market_hours_ticket()],
+            })
+            .await
+        else {
+            panic!("closed market accepted a place batch");
+        };
+        assert_eq!("target_closed", error.kind);
+
+        let Err(error) = app
+            .amend(AmendTicket {
+                user_id: 7,
+                target: "spyiusd".to_string(),
+                side: OrderSide::Buy,
+                price: Fixed::from_units(50),
+                sequence: 1,
+                new_price: Some(Fixed::from_units(51)),
+                new_volume: None,
+                wait_ms: None,
+            })
+            .await
+        else {
+            panic!("closed market accepted an amend");
+        };
+        assert_eq!("target_closed", error.kind);
+    }
+
+    #[tokio::test]
+    async fn open_market_hours_keep_the_target_trading() {
+        let mut target = target("spyiusd", Product::Spot, 1, "127.0.0.1:1");
+        target.phase = "trading".to_string();
+        target.market_hours = Some(all_week_market_hours(Vec::new()));
+        let app = DemoApp::new(vec![target]);
+        let spot = app.backends().spot.expect("spot backend");
+        assert_eq!("trading", spot.phase);
+        assert_eq!("TRADING", spot.trading_status);
+        let hours = spot.market_hours.expect("market hours view");
+        assert_eq!("open", hours.status);
+        assert_eq!("regular", hours.session_phase);
+        assert!(hours.next_close_ts > now_ms());
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

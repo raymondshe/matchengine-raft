@@ -114,6 +114,13 @@ fn issue_field(code: &str) -> Option<String> {
         | "order_system_symbol"
         | "order_system_ledger_required"
         | "order_system_deployment" => "spec.targets",
+        "market_hours_timezone"
+        | "market_hours_weekdays"
+        | "market_hours_open_time"
+        | "market_hours_close_time"
+        | "market_hours_range"
+        | "market_hours_holiday"
+        | "market_hours_early_close" => "spec.marketHours",
         "order_system_shared_listen_keys" => "spec.optionsListenKeyBucket",
         "ledger_service_port" => "spec.apiPort",
         "ledger_service_instance_prefix" => "spec.instancePrefix",
@@ -3078,7 +3085,168 @@ pub fn validate_symbol(symbol: &TradingSymbol) -> Report {
             "asset class is unknown; downstream fee/settlement logic will treat it as legacy",
         );
     }
+    if let Some(hours) = &symbol.spec.market_hours {
+        validate_market_hours(hours, object, &mut report);
+    }
     report
+}
+
+fn market_weekday(value: &str) -> Option<u8> {
+    match value.trim().to_ascii_lowercase().as_str() {
+        "mon" | "monday" => Some(0),
+        "tue" | "tues" | "tuesday" => Some(1),
+        "wed" | "weds" | "wednesday" => Some(2),
+        "thu" | "thur" | "thurs" | "thursday" => Some(3),
+        "fri" | "friday" => Some(4),
+        "sat" | "saturday" => Some(5),
+        "sun" | "sunday" => Some(6),
+        _ => None,
+    }
+}
+
+fn market_hhmm(value: &str) -> Option<u32> {
+    let mut parts = value.trim().split(':');
+    let hour: u32 = parts.next()?.parse().ok()?;
+    let minute: u32 = parts.next()?.parse().ok()?;
+    if parts.next().is_some() || minute > 59 || hour > 24 || (hour == 24 && minute != 0) {
+        return None;
+    }
+    Some(hour * 3_600 + minute * 60)
+}
+
+fn market_date(value: &str) -> Option<(i32, u32, u32)> {
+    let mut parts = value.trim().split('-');
+    let year: i32 = parts.next()?.parse().ok()?;
+    let month: u32 = parts.next()?.parse().ok()?;
+    let day: u32 = parts.next()?.parse().ok()?;
+    if parts.next().is_some() || !(1..=12).contains(&month) || day == 0 {
+        return None;
+    }
+    let days = match month {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        4 | 6 | 9 | 11 => 30,
+        2 if (year % 4 == 0 && year % 100 != 0) || year % 400 == 0 => 29,
+        2 => 28,
+        _ => 0,
+    };
+    (day <= days).then_some((year, month, day))
+}
+
+fn validate_market_hours(hours: &crate::model::MarketHoursSpec, object: &str, report: &mut Report) {
+    if !matches!(
+        hours.timezone.trim().to_ascii_lowercase().as_str(),
+        "utc" | "etc/utc" | "america/new_york" | "us/eastern"
+    ) {
+        report.error(
+            "market_hours_timezone",
+            object,
+            format!(
+                "marketHours.timezone {:?} is not supported; use UTC or America/New_York",
+                hours.timezone
+            ),
+        );
+    }
+    if hours.weekdays.is_empty() {
+        report.error(
+            "market_hours_weekdays",
+            object,
+            "marketHours.weekdays must contain at least one trading day",
+        );
+    }
+    for weekday in &hours.weekdays {
+        if market_weekday(weekday).is_none() {
+            report.error(
+                "market_hours_weekdays",
+                object,
+                format!("marketHours weekday {weekday:?} is invalid; use Mon..Sun"),
+            );
+        }
+    }
+    let open = match market_hhmm(&hours.open_time) {
+        Some(seconds) => Some(seconds),
+        None => {
+            report.error(
+                "market_hours_open_time",
+                object,
+                format!("marketHours.openTime {:?} must be HH:MM", hours.open_time),
+            );
+            None
+        }
+    };
+    let close = match market_hhmm(&hours.close_time) {
+        Some(seconds) => Some(seconds),
+        None => {
+            report.error(
+                "market_hours_close_time",
+                object,
+                format!("marketHours.closeTime {:?} must be HH:MM", hours.close_time),
+            );
+            None
+        }
+    };
+    if let (Some(open), Some(close)) = (open, close)
+        && open >= close
+    {
+        report.error(
+            "market_hours_range",
+            object,
+            "marketHours.openTime must be before closeTime",
+        );
+    }
+    let mut holidays = BTreeSet::new();
+    for holiday in &hours.holidays {
+        match market_date(holiday) {
+            Some(date) if holidays.insert(date) => {}
+            Some(_) => report.error(
+                "market_hours_holiday",
+                object,
+                format!("marketHours holiday {holiday:?} is duplicated"),
+            ),
+            None => report.error(
+                "market_hours_holiday",
+                object,
+                format!("marketHours holiday {holiday:?} must be YYYY-MM-DD"),
+            ),
+        }
+    }
+    let mut early_dates = BTreeSet::new();
+    for early in &hours.early_closes {
+        match market_date(&early.date) {
+            Some(date) if early_dates.insert(date) => {}
+            Some(_) => report.error(
+                "market_hours_early_close",
+                object,
+                format!("marketHours early close {:?} is duplicated", early.date),
+            ),
+            None => report.error(
+                "market_hours_early_close",
+                object,
+                format!(
+                    "marketHours early close {:?} must be YYYY-MM-DD",
+                    early.date
+                ),
+            ),
+        }
+        match market_hhmm(&early.close_time) {
+            None => report.error(
+                "market_hours_early_close",
+                object,
+                format!(
+                    "marketHours early close {:?} closeTime {:?} must be HH:MM",
+                    early.date, early.close_time
+                ),
+            ),
+            Some(early_close) if close.is_some_and(|close| early_close > close) => report.error(
+                "market_hours_early_close",
+                object,
+                format!(
+                    "marketHours early close {:?} cannot be after closeTime {}",
+                    early.date, hours.close_time
+                ),
+            ),
+            Some(_) => {}
+        }
+    }
 }
 
 /// Per-pod totals for a shard's deployments, using their per-process resources.
@@ -4465,6 +4633,113 @@ mod tests {
             },
             "delivery_ledger_service_workers",
         );
+    }
+
+    #[test]
+    fn market_hours_validation_rejects_bad_calendars() {
+        use crate::model::{MarketEarlyClose, MarketHoursSpec};
+        let valid = MarketHoursSpec {
+            timezone: "America/New_York".to_string(),
+            weekdays: vec![
+                "Mon".to_string(),
+                "Tue".to_string(),
+                "Wed".to_string(),
+                "Thu".to_string(),
+                "Fri".to_string(),
+            ],
+            open_time: "09:30".to_string(),
+            close_time: "16:00".to_string(),
+            holidays: vec!["2026-12-25".to_string()],
+            early_closes: vec![MarketEarlyClose {
+                date: "2026-12-24".to_string(),
+                close_time: "13:00".to_string(),
+            }],
+        };
+        let mut catalog = crate::store::demo_catalog();
+        catalog
+            .symbols
+            .get_mut("eurusd")
+            .expect("eurusd")
+            .spec
+            .market_hours = Some(valid.clone());
+        let report = validate_catalog(&catalog);
+        assert!(
+            !report
+                .errors
+                .iter()
+                .any(|issue| issue.code.starts_with("market_hours_")),
+            "{}",
+            report.to_text()
+        );
+
+        for (spec, code) in [
+            (
+                MarketHoursSpec {
+                    timezone: "Europe/London".to_string(),
+                    ..valid.clone()
+                },
+                "market_hours_timezone",
+            ),
+            (
+                MarketHoursSpec {
+                    weekdays: vec!["Funday".to_string()],
+                    ..valid.clone()
+                },
+                "market_hours_weekdays",
+            ),
+            (
+                MarketHoursSpec {
+                    open_time: "25:00".to_string(),
+                    ..valid.clone()
+                },
+                "market_hours_open_time",
+            ),
+            (
+                MarketHoursSpec {
+                    close_time: "16:00:00".to_string(),
+                    ..valid.clone()
+                },
+                "market_hours_close_time",
+            ),
+            (
+                MarketHoursSpec {
+                    open_time: "16:00".to_string(),
+                    close_time: "09:30".to_string(),
+                    ..valid.clone()
+                },
+                "market_hours_range",
+            ),
+            (
+                MarketHoursSpec {
+                    holidays: vec!["12/25/2026".to_string()],
+                    ..valid.clone()
+                },
+                "market_hours_holiday",
+            ),
+            (
+                MarketHoursSpec {
+                    early_closes: vec![MarketEarlyClose {
+                        date: "2026-12-24".to_string(),
+                        close_time: "17:00".to_string(),
+                    }],
+                    ..valid.clone()
+                },
+                "market_hours_early_close",
+            ),
+        ] {
+            let mut bad = catalog.clone();
+            bad.symbols
+                .get_mut("eurusd")
+                .expect("eurusd")
+                .spec
+                .market_hours = Some(spec);
+            let report = validate_catalog(&bad);
+            assert!(
+                report.errors.iter().any(|issue| issue.code == code),
+                "expected {code}, got:\n{}",
+                report.to_text()
+            );
+        }
     }
 
     #[test]

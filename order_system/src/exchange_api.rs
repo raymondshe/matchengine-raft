@@ -462,6 +462,8 @@ struct ExchangeSymbol {
     quantity_step: Option<String>,
     #[serde(rename = "quoteDecimals", skip_serializing_if = "Option::is_none")]
     quote_decimals: Option<u8>,
+    #[serde(rename = "marketHours", skip_serializing_if = "Option::is_none")]
+    market_hours: Option<crate::market_hours::MarketHoursView>,
     #[serde(rename = "symbolId", skip_serializing_if = "Option::is_none")]
     symbol_id: Option<u32>,
     #[serde(rename = "baseAssetClass", skip_serializing_if = "Option::is_none")]
@@ -1737,11 +1739,56 @@ async fn cancel_inner_with(
     let backend = resolve_exchange_backend(app, &params.symbol, perp)?;
     let user = params.user_id.unwrap_or(0);
     let (sequence, summary, orig_client_order_id) = if let Some(order_id) = params.order_id {
-        let summary = backend
-            .exchange_summary_by_sequence(order_id)
-            .await?
-            .ok_or_else(|| ExchangeError::new(400, -2011, "Unknown order sent."))?;
-        (order_id, summary, params.orig_client_order_id.clone())
+        if let Some(summary) = backend.exchange_summary_by_sequence(order_id).await? {
+            (order_id, summary, params.orig_client_order_id.clone())
+        } else if !perp
+            && let Some(engine_order) = backend.engine_order_linearizable(order_id).await?
+        {
+            if engine_order.owner_id != Some(user) {
+                return Err(ExchangeError::new(400, -2011, "Unknown order sent."));
+            }
+            let result = backend
+                .cancel(CancelTicket {
+                    user_id: user,
+                    target: backend.id.clone(),
+                    side: engine_order.side,
+                    price: engine_order.price,
+                    sequence: order_id,
+                    wait_ms: params.wait_ms,
+                })
+                .await?;
+            if let Some(error) = result.error.clone() {
+                return Err(ExchangeError::new(400, -2010, error));
+            }
+            if result.status == "REJECTED" {
+                return Err(ExchangeError::new(400, -2011, "Unknown order sent."));
+            }
+            let mut order = exchange_order_from_engine(&backend.id, &engine_order);
+            if let Some(orig) = params.orig_client_order_id.clone() {
+                order.orig_client_order_id = Some(orig);
+            }
+            if let Some(client) = params.new_client_order_id.clone() {
+                order.client_order_id = client;
+            }
+            let pending_cancel = result.status == "PENDING_CANCEL"
+                || result.state.as_deref() == Some("pending_cancel");
+            if pending_cancel {
+                order.status = "PENDING_CANCEL".to_string();
+                order.is_working = true;
+            } else if matches!(
+                result.status.as_str(),
+                "CANCELED" | "FILLED" | "EXPIRED" | "REJECTED"
+            ) {
+                order.status = result.status.clone();
+                order.is_working = false;
+            }
+            order.transact_time = now_ms();
+            order.update_time = now_ms();
+            apply_spot_quotes(&backend, std::slice::from_mut(&mut order)).await;
+            return Ok(order);
+        } else {
+            return Err(ExchangeError::new(400, -2011, "Unknown order sent."));
+        }
     } else if let Some(client_id) = params.orig_client_order_id.as_deref() {
         let summary = backend
             .exchange_summary_by_client_id(user, client_id)
@@ -2245,6 +2292,7 @@ fn exchange_symbol(info: &crate::state::BackendInfo, config: &SymbolConfig) -> E
         quantity_decimals: Some(quantity_decimals),
         quantity_step: Some(quantity_step.clone()),
         quote_decimals: Some(quote_decimals),
+        market_hours: info.market_hours.clone(),
         symbol_id: Some(config.symbol_id),
         base_asset_class: Some(asset_class_label(config.base_asset.class).to_string()),
         quote_asset_class: Some(asset_class_label(config.quote_asset.class).to_string()),
@@ -3528,6 +3576,18 @@ mod tests {
             "PENDING_NEW",
             crate::state::lifecycle_status("pending_submit", false, false)
         );
+        for terminal in ["FILLED", "CANCELED", "CANCELLED", "REJECTED", "EXPIRED"] {
+            assert!(crate::state::terminal_exchange_status(terminal));
+        }
+        for open in [
+            "NEW",
+            "PARTIALLY_FILLED",
+            "PENDING_CANCEL",
+            "PENDING_AMEND",
+            "PENDING_NEW",
+        ] {
+            assert!(!crate::state::terminal_exchange_status(open));
+        }
     }
 
     #[test]
@@ -3687,6 +3747,8 @@ mod tests {
             order_entry: Some(OrderEntryMode::Inline),
             ledger_shards: Vec::new(),
             perp_ledger_shards: Vec::new(),
+
+            market_hours: None,
         }];
         let app = web::Data::new(DemoApp::new_with_config(
             targets,

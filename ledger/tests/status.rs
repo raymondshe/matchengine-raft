@@ -325,3 +325,119 @@ async fn console_prunes_unbound_quarantined_submits_and_releases_holds() {
     raft.shutdown().await.unwrap();
     let _ = std::fs::remove_dir_all(dir);
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn console_reconciles_or_rejects_a_pending_amend() {
+    let (raft, state_machine, dir) = spawn_node().await;
+    let status = status::spawn(
+        raft.clone(),
+        state_machine.clone(),
+        "127.0.0.1:0".parse().unwrap(),
+        1,
+    )
+    .await
+    .unwrap();
+    raft.initialize(BTreeMap::from([(1, BasicNode::new("127.0.0.1:1"))]))
+        .await
+        .unwrap();
+    wait_for_leader(&raft).await;
+
+    raft.client_write(LedgerCommand::Deposit {
+        user: 7,
+        asset: 2,
+        amount: Fixed::from_units(200),
+        external_ref: 1,
+    })
+    .await
+    .unwrap();
+    let mut engine_order = Order::new(
+        OrderSide::Buy,
+        Fixed::from_units(100),
+        Fixed::from_units(1),
+        0,
+    );
+    engine_order.symbol_id = 1;
+    raft.client_write(LedgerCommand::PlaceIntent {
+        order_id: 100,
+        client_key: 900,
+        user: 7,
+        target: 1,
+        side: LedgerSide::Buy,
+        base_asset: 1,
+        quote_asset: 2,
+        price: Fixed::from_units(100),
+        volume: Fixed::from_units(1),
+        hold_id: 1_100,
+        hold_asset: 2,
+        hold_amount: Fixed::from_units(100),
+        engine_order,
+    })
+    .await
+    .unwrap();
+    raft.client_write(LedgerCommand::BindOrder {
+        order_id: 100,
+        engine_id: 7,
+        engine_sequence: 10,
+    })
+    .await
+    .unwrap();
+    raft.client_write(LedgerCommand::AmendIntent {
+        order_id: 100,
+        new_price: Fixed::from_units(101),
+        new_volume: Fixed::from_units(1),
+        new_hold_amount: Fixed::from_units(101),
+    })
+    .await
+    .unwrap();
+    raft.client_write(LedgerCommand::AckAmendDispatch { order_id: 100 })
+        .await
+        .unwrap();
+
+    let app = fetch(status.addr, "/console/app.js").await;
+    assert!(app.contains("/console/api/ledger/reconcile-amend"), "{app}");
+    assert!(app.contains("/console/api/ledger/reject-amend"), "{app}");
+
+    let response = post_json(
+        status.addr,
+        "/console/api/ledger/reconcile-amend",
+        json!({"orderId": "100", "sequence": 11}),
+    )
+    .await;
+    assert!(response.contains("202 Accepted"), "{response}");
+    let state = state_machine.state().await;
+    let order = state.order(100).unwrap();
+    assert_eq!(order.price, Fixed::from_units(101));
+    assert_eq!(order.engine_sequence, Some(11));
+    assert!(order.pending_amend.is_none());
+    drop(state);
+
+    raft.client_write(LedgerCommand::AmendIntent {
+        order_id: 100,
+        new_price: Fixed::from_units(102),
+        new_volume: Fixed::from_units(1),
+        new_hold_amount: Fixed::from_units(102),
+    })
+    .await
+    .unwrap();
+    let response = post_json(
+        status.addr,
+        "/console/api/ledger/reject-amend",
+        json!({"orderId": "100"}),
+    )
+    .await;
+    assert!(response.contains("202 Accepted"), "{response}");
+    let state = state_machine.state().await;
+    let order = state.order(100).unwrap();
+    assert_eq!(order.price, Fixed::from_units(101));
+    assert_eq!(order.hold_amount, Fixed::from_units(101));
+    assert!(order.pending_amend.is_none());
+    assert_eq!(
+        state.order_view(100).unwrap().amend,
+        Some(matchengine_ledger::types::OutboxState::Dead)
+    );
+    state.validate().unwrap();
+
+    status.shutdown().await;
+    raft.shutdown().await.unwrap();
+    let _ = std::fs::remove_dir_all(dir);
+}

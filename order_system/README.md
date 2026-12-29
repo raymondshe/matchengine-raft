@@ -506,7 +506,12 @@ deadline expires; there is no client polling loop against a new ledger. Older le
 return `Unimplemented` fall back to the previous adaptive polling (`GetOrder`/`GetOrders`,
 250 µs→1 ms through the bind window, then 2/5/10 ms). The ledger event ingestor must be running
 because it applies ordered fills and terminal cancel events, and the ledger `dispatcher` drains
-a committed intent if the BFF dies.
+a committed intent if the BFF dies. When a dispatched amend has not been confirmed by an ordered
+event, the dispatcher reconciles the live engine order and completes or retries the amend, and a
+cancel against a stuck pending amend resolves the live engine order directly instead of waiting
+forever. Ledger-backed open-order reads suppress rows whose ledger intent is terminal or missing;
+an unbound resting engine order can still be cancelled by engine sequence after an owner check,
+which provides a supported cleanup path for orphan orders left by earlier state.
 
 `POST /api/v1/orders/batch` supports spot, perpetual and delivery targets: it validates the
 same-target tickets (max 64, unique `client_order_id`), reserves every intent in one ledger
@@ -576,9 +581,9 @@ depend on a Binance client. The demo is unsigned (`X-MBX-APIKEY`, `timestamp`, `
 | POST | `/api/v3/order` | `symbol`, `side`, `type`, `quantity`/`quoteOrderQty`, `price`, `stopPrice`, `timeInForce`, `goodTillDate`, `icebergQty`, `newClientOrderId`, `newOrderRespType` (`ACK`/`RESULT`/`FULL`), `waitMs` (0..=2000), `userId`. Supports `LIMIT`, `MARKET`, `STOP_LOSS`, `STOP_LOSS_LIMIT` and `LIMIT_MAKER`; `TAKE_PROFIT*` is rejected. |
 | POST | `/api/v3/order/cancelReplace` | Atomic cancel-then-place (`STOP_ON_FAILURE`/`ALLOW_FAILURE`), resolving the old order by `cancelOrderId` or `origClientOrderId`; returns the replacement order or `409` before placement when `STOP_ON_FAILURE` cannot cancel. |
 | POST/DELETE/GET | `/fapi/v1/order` | Perp equivalent of the order routes with the same response types, lifecycle, `waitMs` cap and `origClientOrderId` lookup. |
-| DELETE | `/api/v3/order` | `symbol` plus `orderId` or `origClientOrderId`. |
+| DELETE | `/api/v3/order` | `symbol` plus `orderId` or `origClientOrderId`. A ledger-unbound resting engine order found by `orderId` is cancelled directly after owner verification. |
 | GET | `/api/v3/order` | `symbol` plus `orderId` or `origClientOrderId`. |
-| GET | `/api/v3/openOrders` | Optional `symbol`; all spot targets otherwise. User-scoped rows include additive `desk` (`order`, `economics`, `leverage`, `parked`) and `X-Desk-State-Version`; does not read the full state/book. |
+| GET | `/api/v3/openOrders` | Optional `symbol`; all spot targets otherwise. User-scoped rows include additive `desk` (`order`, `economics`, `leverage`, `parked`) and `X-Desk-State-Version`; does not read the full state/book. Ledger-backed targets omit terminal intents and unbound engine rows. |
 | DELETE | `/api/v3/openOrders` | Required `symbol`; cancels every open order for `userId` on that symbol (paged past 200) and returns `{symbol,cancelled,pending,errors}` per-order outcomes. Optional `side` narrows the cancel. |
 | GET | `/api/v3/account` | Ledger balances for `userId`; optional `symbol`. |
 | GET | `/api/v1/perp/account` | User-scoped perp/delivery account, positions, mark/risk, conditionals, transfers and ledger `seq`. |

@@ -6,6 +6,7 @@ import { DeliveryInfoBar } from "./components/DeliveryInfoBar";
 import { Header } from "./components/Header";
 import type { TerminalView } from "./components/Header";
 import { HotkeyHelp } from "./components/HotkeyHelp";
+import { MarketHoursBar } from "./components/MarketHoursBar";
 import { OrderBook } from "./components/OrderBook";
 import { OrdersPanel } from "./components/OrdersPanel";
 import { StarGate, hasStarred, rememberSkipped, rememberStarred } from "./components/StarGate";
@@ -318,6 +319,9 @@ export function App() {
           onToggleDebug={toggleDebug}
           onHelp={() => setHelpOpen(true)}
         />
+        {live && tradingView && activeTarget?.marketHours ? (
+          <MarketHoursBar target={activeTarget} />
+        ) : null}
         {buildUpdate ? (
           <div className="build-update-banner" role="status" data-build-update={buildUpdate}>
             <span>A new terminal build is available.</span>
