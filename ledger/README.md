@@ -672,6 +672,13 @@ replay the new commands. `PendingAmends` is an additive gRPC read; older servers
 return `Unimplemented` and the dispatcher disables automatic amend
 reconciliation until upgraded.
 
+Standalone multi-shard spot routers (`ingestor --cell ...`) are separate
+Deployments and use this gRPC client's `min_seq` read barrier. Roll them with
+the ledger servers: a pre-watermark-fix router paired with a server that
+reports post-apply watermarks sets `min_seq` one past the applied state,
+`GetOrderBySequence` fails its barrier, and the router latches the target
+close-only after the unknown-sequence grace window.
+
 Both user and escrow debits now record the original decision in
 `seen_external`. Alongside the ordinary withdrawal reference (tag 1), tag 2
 records success and tag 3 records insufficient funds. The decision key binds
