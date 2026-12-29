@@ -127,7 +127,7 @@ market makers.
 | 21–26 Aug 2026 | **Post-window** in the paper: six trading days, >90% of order-entry messages routed through Starbase; average daily volume $4.93B (~4× pre) |
 | 24–25 Aug 2026 | High-volume study period: 1.02B matching-engine events; load-band, microburst and public/private timing analyses |
 | 21 Sep 2026 | Deribit Insights publishes the headline 76 µs / 106 µs / 234 µs P50/P90/P99 summary |
-| 17 / 23 Sep 2026 | Speed-bump policy extended to linear SOL/XRP/HYPE perps (17 Sep) and linear BTC/ETH perps (23 Sep); current docs leave only non-linear BTC/ETH perps exempt |
+| 17 / 23 Sep 2026 | Speed-bump policy extended to linear XRP/HYPE perps (17 Sep) and linear BTC/ETH perps (23 Sep); current docs leave only non-linear BTC/ETH perps exempt |
 
 The critical measurement caveat: the paper's pre-window already used the Starbase matching engine.
 The measured improvement therefore reflects the **order-entry/gateway stack migration** (Classic
@@ -467,8 +467,8 @@ engineering philosophy for that shared platform:
   cross-connected traders identical access speeds (subject to the equalization caveat in §5.1).
 - **Speed bump:** a fixed-length **10 ms** delay on aggressing orders/quotes in derivatives. The
   paper describes the post-window rule as applying to derivatives with an exemption for perpetuals
-  on BTC, ETH, SOL, XRP and HYPE. Current docs (accessed 2026-12-21) reflect later policy changes:
-  10 ms applies to all instruments except **non-linear BTC and ETH perpetuals**; linear SOL/XRP/HYPE
+  on BTC, ETH, XRP and HYPE. Current docs (accessed 2026-12-21) reflect later policy changes:
+  10 ms applies to all instruments except **non-linear BTC and ETH perpetuals**; linear XRP/HYPE
   perps were added on 17 Sep 2026 and linear BTC/ETH perps on 23 Sep 2026. The exemption set is
   therefore policy-dependent and changed after the paper's study window.
 - **Mechanics:** an aggressive order/quote (one that would immediately match) is made pending for

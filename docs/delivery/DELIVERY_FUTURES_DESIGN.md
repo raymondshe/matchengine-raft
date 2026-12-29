@@ -26,7 +26,7 @@
   current quarter; canonical API symbols are dated (`BTCUSD_260327`).
 - **Contract unit:** integer contracts; USD multiplier `M` per contract (BTC/ETH 100, altcoins 10);
   tick/step and min/max order/position per contract; one engine target/symbol per contract.
-- **Collateral/settlement:** base coin (BTC/ETH/BNB/XRP/SOL/etc.) only; spot bridge moves base coin
+- **Collateral/settlement:** base coin (BTC/ETH/BNB/XRP/etc.) only; spot bridge moves base coin
   into the delivery ledger; fees, margin, PnL, insurance and settlement are in base coin.
 - **Margin V1:** isolated per `(user, contract)`, one-way net position, tiered leverage with
   base-coin notional brackets and tax-bracket maintenance amount; base-coin collateral accounts and

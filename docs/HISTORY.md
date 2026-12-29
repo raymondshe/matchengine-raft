@@ -1841,7 +1841,7 @@ Completed work record moved out of [`TODO.md`](../TODO.md). Newest first; `git l
   - **Verification:** all pods Running/Ready; existing users 1/2/3 balances and orders preserved;
     wrong-shard writes rejected (`wrong_shard`); user 1000 deposits on shard 1 and the BFF reads
     them from shard 1; cross-shard spot fills on `gbpusd` (user 1000 against shard-0 liquidity)
-    and `solusdt` produced exact-opposite clearing balances on the two shards (GBP ±2.5212256,
+    and `spyiusd` produced exact-opposite clearing balances on the two shards (GBP ±2.5212256,
     USD ∓2); perp cross-shard fill engine sequences 896329/896324 applied on both shards (user
     1000 position on shard 1); user 1000 spot→perp transfer complete with escrow `4294967295` on
     spot shard 0; user 1000 spot→options transfer complete, options bridge `backed: true` and
@@ -1851,7 +1851,7 @@ Completed work record moved out of [`TODO.md`](../TODO.md). Newest first; `git l
     blocked fill at engine sequence 896865/order 897064 and the later cancel at 896879); post-fix
     live checks placed a new cross-shard perp fill (engine sequences 897969/897970 applied on
     shards 0/1) and a resting order amend/cancel (898082→898085) with target 1 remaining open and
-    no router warnings; terminal/BFF views for `gbpusd`, `solusdt`, `btcusdt-perp`,
+    no router warnings; terminal/BFF views for `gbpusd`, `spyiusd`, `btcusdt-perp`,
     `ethusdt-perp` and `qqq-680c` (contract 17) OK.
   - **Checks:** `ledger`, `perp_ledger`, `order_system`, `options_ledger` and `k8s_control_plane`
     fmt/clippy/tests pass (including updated `quickstart` tests and new billboard/router tests);

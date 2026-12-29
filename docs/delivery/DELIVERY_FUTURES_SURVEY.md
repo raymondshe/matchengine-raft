@@ -45,8 +45,8 @@ Primary Binance sources used:
   and [common definitions](https://developers.binance.com/en/docs/products/derivatives-trading-coin-futures/common-definition):
   `exchangeInfo`, contractType enum, filters, order types, precision fields, `deliveryDate`.
 - Binance listing announcements (e.g., [Quarterly 0925 listing](https://www.binance.com/en/support/announcement/detail/39998757afa54c85a80091896cecd62b),
-  2026-03-19): current 2026 examples show COIN-M BTC/ETH quarterly max leverage 50x, BNB/XRP/SOL
-  quarterly max leverage 20x, tick sizes 0.1/0.01/0.01/0.0001/0.01, close-only 10 minutes before
+  2026-03-19): current 2026 examples show COIN-M BTC/ETH quarterly max leverage 50x, BNB/XRP
+  quarterly max leverage 20x, tick sizes 0.1/0.01/0.01/0.0001, close-only 10 minutes before
   delivery.
 - Binance Clearing Procedures PDF excerpt (COIN-M delivery sections): corroborates 08:00 UTC
   (12:00 UTC+4) delivery, 30-minute arithmetic-mean index, realized PnL formula and settlement fee.
@@ -68,15 +68,15 @@ Two source discrepancies were found and resolved for this design:
 | Property | Binance COIN-M delivery futures | Design implication |
 |---|---|---|
 | Quote | USD per base coin (e.g., BTC/USD) | Engine price is USD; `quote_asset` is USD (not USDT) |
-| Collateral / margin asset | Base coin (BTC, ETH, BNB, XRP, SOL) | Ledger collateral, margin, fees, PnL and insurance are in base coin |
+| Collateral / margin asset | Base coin (BTC, ETH, BNB, XRP) | Ledger collateral, margin, fees, PnL and insurance are in base coin |
 | Settlement | Cash-settled in the base coin | No physical delivery; close position at settlement price in base coin |
 | Contract unit | Integer contracts; BTC/ETH multiplier **100 USD**, altcoins **10 USD** | Ledger tracks signed contract count; engine volume is contracts; multiplier converts to USD notional |
-| Tick / quantity step | e.g., BTC 0.1 USD, ETH/BNB/SOL 0.01, XRP 0.0001; quantity step 1 contract; min 1 contract | Engine `price_tick` / `qty_step`; BFF validates before hold/intent |
+| Tick / quantity step | e.g., BTC 0.1 USD, ETH/BNB 0.01, XRP 0.0001; quantity step 1 contract; min 1 contract | Engine `price_tick` / `qty_step`; BFF validates before hold/intent |
 | Expiry cycle | Last Friday of March, June, September, December at **08:00 UTC** | Quarterly calendar in operator/planner; `expiry_ts`/`last_trade_ts` |
 | Live contracts | Current quarter and next quarter (`CURRENT_QUARTER`, `NEXT_QUARTER`); new next-quarter listed after current expires | One ledger cell per collateral coin holds current + next contracts; alias `BTCUSD_QUARTER` resolves to current |
 | Funding | None | No funding producer/sweeps; no funding index or funding fields in position |
 | Trading hours | 24/7 until close-only/expiry | Same session model as perp, with expiry status gates |
-| Max leverage | 2026 examples: BTC/ETH quarterly **50x**, BNB/XRP/SOL quarterly **20x** (perpetual BTC can be higher; quarterly is policy-capped) | Configurable per contract; tier table caps effective leverage |
+| Max leverage | 2026 examples: BTC/ETH quarterly **50x**, BNB/XRP quarterly **20x** (perpetual BTC can be higher; quarterly is policy-capped) | Configurable per contract; tier table caps effective leverage |
 | Trading fees | Regular maker **0.020%**, taker **0.050%** (VIP tiers); charged in base coin as `notional_base × rate` | Configurable maker/taker per contract; ledger computes fees, engine order fee rates zero |
 | Settlement fee | Same as taker fee for every position settled at delivery | `settlement_fee_rate` defaults to taker fee; charged in base coin on `|contracts| × multiplier / settlement_price` |
 | Price bands / limits | `exchangeInfo` filters (e.g., multiplierUp/Down ±5%, marketTakeBound 30%, price protection); per-symbol rules | Reuse perp price-band/order-shape gates; keep limits in spec/control plane |
@@ -156,7 +156,7 @@ net         = gross - fee                = 0.0036849... BTC
 Binance COIN-M uses tiered leverage with a **tax-bracket maintenance margin**: each tier has a
 position-value bracket in base coin, max leverage, maintenance margin rate (MMR) and maintenance
 amount (in base coin). The current leverage page shows the tax-bracket structure; 2026 quarterly
-listings cap BTC/ETH at 50x and BNB/XRP/SOL at 20x. Representative structure (tiers configurable):
+listings cap BTC/ETH at 50x and BNB/XRP at 20x. Representative structure (tiers configurable):
 
 ```text
 N_base = |q| * M / mark                       (position value in base coin)
