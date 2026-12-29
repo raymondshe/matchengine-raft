@@ -22,7 +22,7 @@
 | 现货引擎 | `127.0.0.1:24901`（gRPC `25901`） | BTC/USDT 现货，symbol 1 |
 | 永续引擎 | `127.0.0.1:24902`（gRPC `25902`） | BTC/USDT 永续，symbol 2 |
 | 永续 mark | `127.0.0.1:27950` | 确定性 mock，固定 60000 |
-| 订单 BFF | `127.0.0.1:24900` | desk 位于 `/demo/` |
+| 订单 BFF | `127.0.0.1:24900` | REST/WS API（`/api/v1/*`） |
 | 行情数据 | `127.0.0.1:24980` | 可选；两个 symbol |
 | 终端 | `127.0.0.1:24990` | 可选 Vite 开发服务器 |
 
@@ -45,8 +45,9 @@ worker。永续 funding 与 liquidator worker 默认关闭（`--risk-workers` �
 ./scripts/demo-local-mvp.sh
 ```
 
-打开 <http://127.0.0.1:24900/demo/>。交易票据的 target 选择器包含 **BTC/USDT Spot** 和
-**BTC/USDT Perp**。脚本就绪时会打印确切的 URL 和日志路径。
+BFF API 监听于 `http://127.0.0.1:24900`（`/api/v1/*`）。使用
+`./scripts/demo-local-mvp.sh --terminal` 启动浏览器界面并打开 <http://127.0.0.1:24990/>。
+脚本就绪时会打印确切的 URL 和日志路径。
 
 **冒烟模式**
 
@@ -83,8 +84,8 @@ python3 scripts/local-stack-smoke.py \
 ```
 
 这会运行两个引擎、两个单 voter 账本、四个 worker、bridge、mark 服务和 BFF——不启动行情服务和
-UI 进程。交易票据和 `/demo/api/*` 仍可使用；只有 WebSocket 订单簿/图表和 React 终端需要行情
-数据。`--terminal` 默认关闭。实测 RSS 见[笔记本上的资源占用](#笔记本上的资源占用)。
+UI 进程。`/api/v1/*` 下的 BFF REST API 和下单仍可使用；只有 WebSocket 订单簿/图表和 React 终端
+需要行情数据。`--terminal` 默认关闭。实测 RSS 见[笔记本上的资源占用](#笔记本上的资源占用)。
 
 **Release 二进制**
 
@@ -178,7 +179,7 @@ live rotation 演练是 `scripts/options-daily-rotation.sh`（#56 的 D4 章节�
 的验收运行）。
 
 `--target` 接受已配置的 BFF target id（`qqq-630c`）、合约 symbol（`QQQ-261225-630-C`），
-或行权价别名如 `qqq-500c`；symbol 和别名形式会通过 `/demo/api/backends` 和期权链解析。Maker
+或行权价别名如 `qqq-500c`；symbol 和别名形式会通过 `/api/v1/backends` 和期权链解析。Maker
 会在 mark 周围加入小幅随机抖动和有界随机游走（`--jitter`/`--drift`），taker 先把库存累积到
 `--max-position` 再卖出，因此成交带会出现连续的买入和卖出。打开
 <http://terminal.match-eu-1.example/?underlying=QQQ&expiry=1798156800000&view=options&contract=47&tab=chart>
@@ -276,21 +277,21 @@ locked-symbol 错误。
 
 **手动现货流程**
 
-1. 打开 desk，选择 **BTC/USDT Spot**、用户 `1`，下 `Buy 0.1 BTC @ 60000`（GTC）。
+1. 使用 `--terminal` 启动，打开终端 <http://127.0.0.1:24990/>，选择 **BTC/USDT Spot**、用户 `1`，下 `Buy 0.1 BTC @ 60000`（GTC）。
 2. 把用户切换到 `2`，下 `Sell 0.1 BTC @ 60000`。
 3. 成交通过现货账本结算；钱包和
-   `GET /demo/api/assets?target=btcusdt&user_id=1` 会显示 BTC/USDT 变化。
+   `GET /api/v1/assets?target=btcusdt&user_id=1` 会显示 BTC/USDT 变化。
 
 ```sh
 # 下现货买单；响应为 202，带有 intent_id 和 status_url。
-curl -sS -X POST http://127.0.0.1:24900/demo/api/orders \
+curl -sS -X POST http://127.0.0.1:24900/api/v1/orders \
   -H 'Content-Type: application/json' -H 'X-Demo-Action: submit' \
   -d '{"side":"Buy","user_id":1,"target":"btcusdt","type":"Limit","tif":"GTC",
        "price":"60000","volume":"0.1","volume_unit":"base",
        "client_order_id":"manual-spot-buy"}'
 
 # 轮询 intent 直到 open/filled。
-curl -sS 'http://127.0.0.1:24900/demo/api/orders/<intent_id>?target=btcusdt'
+curl -sS 'http://127.0.0.1:24900/api/v1/orders/<intent_id>?target=btcusdt'
 
 # 用户账本余额。
 ./ledger/target/debug/ledger-cli --addr 127.0.0.1:27800 account --user 1 --asset USDT
@@ -302,8 +303,8 @@ quote 数量的现货单和 `Base` 费用策略会被 intent 路径拒绝。脚�
 
 **手动永续流程**
 
-1. 选择 **BTC/USDT Perp**，使用钱包的 collateral 面板从现货存入（例如 1000 USDT）。等待转账
-   状态变为 `complete`。
+1. 在终端中选择 **BTC/USDT Perp**，使用钱包的 collateral 面板从现货存入（例如 1000 USDT）。
+   等待转账状态变为 `complete`。
 2. 以用户 `1` 使用 10x 杠杆下 `Buy 0.1 BTC @ 60000`，再以用户 `2` 下
    `Sell 0.1 BTC @ 60000`。positions 页会显示多头和空头。
 3. mark 头部、funding 倒计时和风险卡片来自 mock mark 服务。对反向使用 **Reduce-only** 平仓；
@@ -312,13 +313,13 @@ quote 数量的现货单和 `Base` 费用策略会被 intent 路径拒绝。脚�
 
 ```sh
 # 从现货把 USDT 存入永续 collateral。
-curl -sS -X POST http://127.0.0.1:24900/demo/api/wallet/transfer \
+curl -sS -X POST http://127.0.0.1:24900/api/v1/wallet/transfer \
   -H 'Content-Type: application/json' -H 'X-Demo-Action: submit' \
   -d '{"user_id":1,"target":"btcusdt-perp","direction":"deposit",
        "amount":"1000","client_transfer_id":"manual-perp-deposit"}'
 
 # 持仓和永续账户。
-curl -sS 'http://127.0.0.1:24900/demo/api/perp/positions?target=btcusdt-perp&user_id=1'
+curl -sS 'http://127.0.0.1:24900/api/v1/perp/positions?target=btcusdt-perp&user_id=1'
 ./perp_ledger/target/debug/perp-cli --perp-addr 127.0.0.1:27900 positions --user 1
 ```
 
@@ -696,7 +697,7 @@ cargo run --bin k8s-control-plane -- backup options-qqq --kind option-ledger \
 
 ```sh
 curl -s http://console.match-eu-1.example/api/v1/health
-curl -s -o /dev/null -w '%{http_code}\n' http://orders.match-eu-1.example/demo/
+curl -s -o /dev/null -w '%{http_code}\n' http://orders.match-eu-1.example/health
 curl -s -o /dev/null -w '%{http_code}\n' http://terminal.match-eu-1.example/
 curl -s -D - 'http://terminal.match-eu-1.example/md/klines?symbol=gbpusd&interval=1s&limit=5' \
   | head -20
@@ -1266,7 +1267,7 @@ kubectl apply -f k8s_control_plane/deploy/web-ingress.yaml
 
 # 控制台、shard 链接和行情数据主机现在通过 OrbStack DNS + front door 解析
 curl -s -o /dev/null -w '%{http_code}\n' http://console.match-eu-1.example/
-curl -s -o /dev/null -w '%{http_code}\n' http://orders.match-eu-1.example/demo/
+curl -s -o /dev/null -w '%{http_code}\n' http://orders.match-eu-1.example/health
 curl -s -o /dev/null -w '%{http_code}\n' http://ws-fx-eu-02.match-eu-1.example/
 ```
 
@@ -1276,8 +1277,8 @@ curl -s -o /dev/null -w '%{http_code}\n' http://ws-fx-eu-02.match-eu-1.example/
 |---|---|
 | `console.match-eu-1.example` | 控制平面 GUI、管理器 API 和逐 Pod 引擎控制台代理。 |
 | `engine.match-eu-1.example` | 稳定的引擎控制台 origin。根路径重定向到 `console.match-eu-1.example/?view=engine`；在 `http://engine.match-eu-1.example/api/v1/shards/<shard>/processes/<symbol>/pods/<pod>/console/` 打开控制台。 |
-| `orders.match-eu-1.example` | 单个无状态订单 desk（`/demo/`），在所有订单系统副本间负载均衡。 |
-| `users-<n>.orders.match-eu-1.example` | 原 per-shard WebUI 的迁移别名；指向同一个订单 desk。 |
+| `orders.match-eu-1.example` | 单个无状态订单 BFF API（`/api/v1/*`），在所有订单系统副本间负载均衡。 |
+| `users-<n>.orders.match-eu-1.example` | 原 per-shard 主机的迁移别名；指向同一个订单 BFF。 |
 | `fast-ws-*.match-eu-1.example`、`ws-fx-eu-02.match-eu-1.example` | 行情数据 fast/终端 WebSocket 主机。 |
 
 演示中管理器和订单主机仍然是明文且无认证。`orders` 主机不需要 user-ID 路由：每个订单系统
@@ -1729,14 +1730,13 @@ GUI 的 **upgrade** 动作会打开由 `GET /api/v1/images?orderSystem={name}` �
 
 单个无状态 Deployment 以 `maxUnavailable: 0` 和 `maxSurge: 1` 滚动，没有 quorum 或 leader
 转移门禁。每个实例都服务所有用户——BFF 不再强制用户范围——并在新订单上设置 `owner_id`。
-base host `http://<spec.ingress>/demo/` 就是唯一的订单 desk（原 `users-<n>.<ingress>` 主机
-保留为别名）。管理器的 **order systems** 页列出容量范围、target、HPA 边界、readiness 和一个
-指向 base host 的 **WebUI** 链接（配置 `tlsSecret` 时为 `https`），并提供 **upgrade** 动作。
-订单录入在订单系统 WebUI 中完成；管理器既不渲染交易票据也不代理订单，也不需要 user-ID 路由
-网关。要让这些主机在本地演示中加载，请安装[访问演示 Ingress 主机](#访问演示-ingress-主机)
-中描述的 ingress controller 和 front door；例如打开
-`http://orders.match-eu-1.example/demo/`。如果未安装 ingress，port-forward `orders` Service
-并打开 `/demo/`。
+base host `http://<spec.ingress>` 提供唯一的订单 BFF API（配置 `tlsSecret` 时为 `https`；原
+`users-<n>.<ingress>` 主机保留为别名）。管理器的 **order systems** 页列出容量范围、target、
+HPA 边界、readiness 和 BFF base URL，并提供 **upgrade** 动作。订单录入在交易终端中完成；
+管理器既不渲染交易票据也不代理订单，也不需要 user-ID 路由网关。要让这些主机在本地演示中加载，
+请安装[访问演示 Ingress 主机](#访问演示-ingress-主机)中描述的 ingress controller 和 front
+door；例如请求 `http://orders.match-eu-1.example/api/v1/backends`。如果未安装 ingress，
+port-forward `orders` Service 并使用 `/api/v1/*`。
 
 要获得 Binance 风格的全屏体验，可部署 React 交易终端（`trading_terminal/`，见其 README）：
 `kubectl apply -f k8s_control_plane/deploy/terminal.yaml`，然后打开
@@ -1921,8 +1921,8 @@ done
 打开 target。
 
 `seed` 会先读取每个账户，只存入差额，因此重复运行会收敛。第一笔强制订单成交后，游标必须推进
-到 ingestor 启动时的尾部之后。`POST /demo/api/orders` 返回 `202` 表示 intent 已提交，但引擎
-结果未知；轮询 `Location` 头（`GET /demo/api/orders/{intent_id}?target=<target>`），直到报告
+到 ingestor 启动时的尾部之后。`POST /api/v1/orders` 返回 `202` 表示 intent 已提交，但引擎
+结果未知；轮询 `Location` 头（`GET /api/v1/orders/{intent_id}?target=<target>`），直到报告
 `open`、`partially_filled`、`filled` 或 `cancelled`。
 
 BFF 对所有带 `ledgerAddr` 的 target 使用 ledger-only 入口：它绝不亲自向引擎提交订单，

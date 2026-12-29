@@ -199,7 +199,7 @@ contract spec and settlement record.
   resolver and autoscaling; the operator renders the Deployment/Service/Ingress/PDB/HPA and
   NetworkPolicies.
 
-Neither the BFF nor the terminal reads etcd; they read `/demo/api/*`, `/options/v1/*`, `/md/*`
+Neither the BFF nor the terminal reads etcd; they read `/api/v1/*`, `/options/v1/*`, `/md/*`
 and the rendered CR-derived state through the API server / ConfigMaps.
 
 ### 3.5 Market-data registration

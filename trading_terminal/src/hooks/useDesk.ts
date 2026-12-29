@@ -1,5 +1,4 @@
-// Order-desk state: the BFF REST loops from `order_system/web/app.js` ported
-// to React. State is event-driven (one fresh read on session start, a write or
+// Order-desk state: the BFF REST loops ported to React. State is event-driven (one fresh read on session start, a write or
 // a private-socket reconnect), with versioned snapshots so an older cached
 // response can never overwrite a newer executionReport patch.
 

@@ -59,7 +59,7 @@ window before it recommends one. This is a tuning/measurement issue, not a corre
   `POST /api/v1/orders` and the perp/options equivalents return a durable `202` and status URL.
 - The target catalog is ConfigMap/JSON; dynamic options targets reload on a content hash and reject
   a reverted `catalogRevision`.
-- Read caches (`/api/v1/state`, full book, perp user state, `trade_fills`, target phase, options
+- Read caches (full book, perp/delivery user state, `trade_fills`, target phase, options
   contracts) are bounded per-pod caches with TTL/version/sequence guards; pod loss only causes a
   read-through.
 - `EventHub` watchers start on demand and the engine's retained event window is shared; options

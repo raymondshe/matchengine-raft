@@ -60,11 +60,11 @@ use crate::state::OrderEntryMode;
 use crate::state::TargetSpec;
 use crate::state::TargetsFile;
 
-/// Standalone demo order desk for a running matchengine-raft node.
+/// Standalone order system BFF for running matchengine-raft nodes.
 #[derive(Parser, Debug)]
-#[command(about = "Demo order desk WebUI for a running matchengine-raft node")]
+#[command(about = "Order system BFF for running matchengine-raft nodes")]
 struct Opt {
-    /// Address for the demo WebUI and its BFF API.
+    /// Address for the BFF API.
     #[arg(long, default_value = "127.0.0.1:24300")]
     addr: String,
 
@@ -924,8 +924,8 @@ async fn main() -> anyhow::Result<()> {
         ),
     };
     let private_limits = web::Data::from(limiter_arc.clone());
-    // One shared asset poller for every `/demo/api/private/assets` and
-    // `/demo/api/private/stream` socket. N idle tabs for the same account cost
+    // One shared asset poller for every `/api/v1/private/assets` and
+    // `/api/v1/private/stream` socket. N idle tabs for the same account cost
     // one ledger read per adaptive interval, not N.
     let asset_hub_arc = private_assets::AssetHub::new(app.clone());
     let asset_hub: web::Data<private_assets::AssetHub> = web::Data::from(asset_hub_arc.clone());
@@ -966,18 +966,11 @@ async fn main() -> anyhow::Result<()> {
             .app_data(user_data_state.clone())
             .app_data(web::JsonConfig::default().limit(1024 * 1024))
             .app_data(web::PayloadConfig::new(1024 * 1024))
-            .service(api::redirect)
-            .service(api::redirect_demo)
-            .service(api::index)
-            .service(api::js)
-            .service(api::css)
             .service(api::health)
             .service(api::ready)
             .service(metrics::metrics)
             .service(metrics::latency_status)
-            .service(api::backends)
             .service(api::public_backends)
-            .service(api::state)
             .service(api::assets)
             .service(private_assets::private_assets)
             .service(private_events::private_events)
@@ -1141,7 +1134,7 @@ async fn main() -> anyhow::Result<()> {
         .bind(&opt.addr)?;
 
     println!(
-        "demo order desk: http://{}/demo/ (all users; targets {}; legacy spot engine {})",
+        "order system BFF: http://{} (all users; targets {}; legacy spot engine {})",
         opt.addr, target_summary, opt.engine
     );
     let _health_server = health_server;

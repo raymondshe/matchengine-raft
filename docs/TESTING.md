@@ -105,6 +105,54 @@ matrix covers GTC, IOC, FOK, GTD, Day, market, post-only, iceberg, stop-market, 
 cancel, maker/taker fee deduction, quote-asset fees and fee overflow. Run everything with
 `./match_engine/tests/replay/run-all.sh`, or one case with `./match_engine/tests/replay/<case>/run.sh`.
 
+## Public REST functional suite (Rust)
+
+Track A of TODO #68 — Public REST functional assurance ([detailed plan](./API_FUNCTIONAL_TEST_PLAN.md)) is a standalone,
+dependency-light Rust crate under [`tests/api/`](../tests/api/README.md). It drives the public
+product REST API (`/api/v1`, `/api/v3`, `/fapi/v1`, `/delivery/v1`, `/options/v1`, `/eapi/v1`)
+against the quickstart/OrbStack lab without asserting on internal/legacy routes, ledger gRPC or
+engine routes. It follows the replay layout: one directory per case with `case.rs`, executable
+`run.sh` and `README.md`, discovered by `build.rs`, plus a top-level `run-all.sh`.
+
+```shell
+./tests/api/run-all.sh                 # all implemented cases
+./tests/api/run-all.sh foundation      # suite filter
+./tests/api/run-all.sh contract        # source route attributes vs manifests/routes.json
+./tests/api/cases/foundation/API-CON-01/run.sh
+cargo test --manifest-path tests/api/Cargo.toml --locked
+```
+
+By default the suite targets the OrbStack lab front door `http://127.0.0.1:8080` and the
+pre-provisioned account `fixed_user: 1000`. Set `API_TEST_UNIQUE_USERS=1` to allocate/seed a unique
+high user block per case through `kubectl exec … ledger-cli seed` on `quick-spot-ledger-1-0`
+(`API_TEST_SEED_MODE=auto|kubectl|skip`, `API_TEST_REQUIRE_SEED=1` to require seeding);
+`API_TEST_BASE_URL` points at another lab origin and `API_TEST_USER_ID` overrides the fixed user.
+`manifests/profiles.json` pins the fixture symbols, precision, fees, user slots and known-gap
+flags; `manifests/routes.json`
+maps all 131 public source routes to case IDs or an explicit exclusion and pins the order-type
+allowlists and known gaps. Assertions use exact decimal strings (`rust_decimal`) and an
+independent oracle; no binary float is used for prices, quantities, fees, margin or PnL.
+
+All Track A phases are implemented: 46 cases cover foundation/contracts (`API-CON-01`–`API-CON-07`),
+public-REST smoke (`API-SMOKE-01`), spot (`API-SPT-01`–`API-SPT-11`), perpetual
+(`API-PER-01`–`API-PER-08`), delivery (`API-DLV-01`–`API-DLV-07`), options
+(`API-OPT-01`–`API-OPT-08`) and cross-product hardening (`API-X-01`–`API-X-04`). The route
+manifest maps all 131 public source routes: 125 implemented, 6 explicit exclusions, 0 unowned.
+
+```
+./tests/api/run-all.sh                 # full live OrbStack matrix
+./tests/api/run-all.sh spot            # one suite (foundation|smoke|spot|perp|delivery|options|cross_product)
+./tests/api/run-all.sh contract        # route manifest/source parity check (125/6/0)
+```
+
+Fixture-only setup/cleanup uses `kubectl exec` ledger CLIs (`ledger-cli`, `perp-cli`,
+`delivery-cli`, `delivery-expiry`, `options-cli`) and `kubectl delete pod` on one of the two
+`quick-orders` replicas in `API-X-02`; assertions are public REST only. Known contract and fixture
+gaps (extractor errors, route/auth/profile quirks, funding/expiry/stale-mark/worker-restart
+fixtures) are pinned explicitly in tests and `tests/api/manifests/routes.json` rather than skipped.
+The CI `api-tests` job runs formatting, clippy, unit tests and the route contract check; the live
+matrix runs against the OrbStack lab (`./tests/api/run-all.sh` + JSON/JUnit reports) on release.
+
 ## Consensus edge-case roadmap
 
 The table above is the inventory of what exists. The design and acceptance

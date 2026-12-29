@@ -1,7 +1,7 @@
 //! Shared BFF/API error envelope (#63i).
 //!
 //! Every failure surface emits `{code, msg, kind, retryable, retryAfterMs,
-//! data}` with a Binance-compatible numeric code. `/demo/api/*` and
+//! data}` with a Binance-compatible numeric code. `/api/v1/*` and
 //! `/options/v1/*` keep the legacy `error: {kind, message, leader_id,
 //! leader_addr, ...}` compatibility object alongside the shared top-level
 //! fields.

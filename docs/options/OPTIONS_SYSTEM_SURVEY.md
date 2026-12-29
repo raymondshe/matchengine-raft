@@ -273,7 +273,6 @@ Repository: [`SHARED_COMPONENTS.md`](../SHARED_COMPONENTS.md),
 [`LIQUIDATION_AND_FUNDING.md`](../perp/LIQUIDATION_AND_FUNDING.md),
 [`MARK_PRICE.md`](../perp/MARK_PRICE.md), [`MATCH_RESULTS.md`](../MATCH_RESULTS.md),
 [`PERFORMANCE.md`](../PERFORMANCE.md), [`API.md`](../API.md),
-[`DEMO_ORDER_SYSTEM.md`](../DEMO_ORDER_SYSTEM.md),
 [`KUBERNETES_CONTROL_PLANE.md`](../KUBERNETES_CONTROL_PLANE.md).
 
 Public venue references used as design inputs (parameters must be re-validated before listing):

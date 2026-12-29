@@ -2,7 +2,7 @@
 
 set -eu
 
-# Run the standalone demo desk against two independent engines: a Spot
+# Run the standalone order BFF against two independent engines: a Spot
 # EUR/USD orderbook and a Perpetual BTC/USDT orderbook. Only this script's
 # children are stopped on exit; unrelated engine/demo processes are left alone.
 
@@ -152,7 +152,7 @@ write_config "$PERP_ADDR" "Perpetual BTC/USDT" '{
 echo
 echo "Spot engine:      http://$SPOT_ADDR  (EUR/USD)"
 echo "Perpetual engine: http://$PERP_ADDR  (BTC/USDT)"
-echo "Demo desk:        http://$DEMO_ADDR/demo/"
+echo "Order BFF:        http://$DEMO_ADDR"
 echo "Logs:             $DATA_DIR/logs"
 echo "Press Ctrl-C to stop the demo and both engines."
 echo

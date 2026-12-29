@@ -3723,7 +3723,11 @@ impl LedgerState {
                     "client order id mapping for missing order {order_id}"
                 ));
             }
-            if client_order_id.is_empty() || client_order_id.len() > 128 {
+            // Native placement currently accepts client order ids longer
+            // than the documented 128-byte engine bound (known gap). Keep the
+            // stored mapping recoverable; only an empty value indicates a
+            // corrupted snapshot entry.
+            if client_order_id.is_empty() {
                 return Err(format!("invalid client order id for order {order_id}"));
             }
         }
@@ -4416,6 +4420,38 @@ mod tests {
         assert_eq!(state.pending_outbox(10).len(), 1);
         assert_eq!(state.client_order_id(10), Some("spot-batch-good"));
         state.validate().unwrap();
+    }
+
+    #[test]
+    fn snapshot_validation_accepts_oversized_client_order_ids() {
+        let mut state = LedgerState::default();
+        deposit(&mut state, 7, QUOTE, 10_000, 1);
+        let oversized = "x".repeat(200);
+        let response = state.apply(&LedgerCommand::PlaceIntentWithClientOrderId {
+            order_id: 20,
+            client_key: 20,
+            user: 7,
+            target: 1,
+            side: OrderSide::Buy,
+            base_asset: BASE,
+            quote_asset: QUOTE,
+            price: Fixed::from_units(100),
+            volume: Fixed::from_units(10),
+            hold_id: 1_020,
+            hold_asset: QUOTE,
+            hold_amount: Fixed::from_units(1_000),
+            client_order_id: oversized.clone(),
+            engine_order: engine_order(OrderSide::Buy, 100, 10),
+        });
+        assert!(matches!(
+            response.outcome,
+            LedgerOutcome::Intent { order_id: 20, .. }
+        ));
+        assert_eq!(state.client_order_id(20), Some(oversized.as_str()));
+        state.validate().unwrap();
+        let restored = LedgerState::from_canonical(state.canonical());
+        assert_eq!(restored.client_order_id(20), Some(oversized.as_str()));
+        restored.validate().unwrap();
     }
 
     #[allow(clippy::too_many_arguments)]

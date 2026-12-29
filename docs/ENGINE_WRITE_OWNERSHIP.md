@@ -72,7 +72,7 @@ BFF                         Ledger                         Dispatcher           
   `PartiallyFilled`, `Filled`, `Cancelled`, `Expired` or `Rejected`, polling `GetOrder`
   adaptively (250 µs, 500 µs, 1 ms, 2 ms, 5 ms, then 10 ms) so a fast bind is observed without a
   fixed poll quantum or hot-spinning.
-- A still-`PendingSubmit` intent returns `Location: /demo/api/orders/{intent_id}` for polling.
+- A still-`PendingSubmit` intent returns `Location: /api/v1/orders/{intent_id}` for polling.
 - The BFF never turns a timeout into a new intent or a direct engine write.
 
 ### Cancel and amend

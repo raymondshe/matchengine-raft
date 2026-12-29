@@ -64,11 +64,6 @@ CHINESE_NUMBERS = {
 
 # Routes that are infrastructure/UI rather than the browser/partner product API.
 ROUTE_ALLOWLIST = {
-    "/",
-    "/demo",
-    "/demo/",
-    "/demo/app.css",
-    "/demo/app.js",
     "/health",
     "/ready",
     "/ws/{}",
@@ -299,12 +294,8 @@ def check_routes() -> None:
                 failures.append(f"docs/API_REFERENCE.md: missing `/eapi/v1/{tail}` ({source})")
             continue
         candidates = [route]
-        if route.startswith("/demo/api/"):
-            tail = route.removeprefix("/demo/api")
-            candidates.extend([tail, f"/api/v1{tail}"])
-        elif route.startswith("/api/v1/"):
-            tail = route.removeprefix("/api/v1")
-            candidates.extend([tail, f"/demo/api{tail}"])
+        if route.startswith("/api/v1/"):
+            candidates.append(route.removeprefix("/api/v1"))
         if not any(candidate in normalized_doc for candidate in candidates):
             failures.append(f"docs/API_REFERENCE.md: missing `{route}` ({source})")
 

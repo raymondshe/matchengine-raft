@@ -630,7 +630,7 @@ async fn sustained_load(
             "target": bff.target,
         });
         (
-            format!("{base}/demo/api/orders"),
+            format!("{base}/api/v1/orders"),
             serde_json::to_vec(&payload)?,
             format!("{base}/health"),
             true,

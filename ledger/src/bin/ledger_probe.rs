@@ -216,7 +216,7 @@ async fn handoff_probe(client: &reqwest::Client, opt: &Opt) -> Result<Duration, 
         "client_order_id": client_order_id,
     });
     let response = client
-        .post(format!("{}/demo/api/orders", trim_url(&opt.bff_url)))
+        .post(format!("{}/api/v1/orders", trim_url(&opt.bff_url)))
         .header("X-Demo-Action", "submit")
         .json(&body)
         .send()
@@ -285,7 +285,7 @@ async fn handoff_probe(client: &reqwest::Client, opt: &Opt) -> Result<Duration, 
             "sequence": sequence,
         });
         let cancel_status = client
-            .post(format!("{}/demo/api/orders/cancel", trim_url(&opt.bff_url)))
+            .post(format!("{}/api/v1/orders/cancel", trim_url(&opt.bff_url)))
             .header("X-Demo-Action", "submit")
             .json(&cancel)
             .send()
@@ -515,8 +515,8 @@ mod tests {
     #[test]
     fn urls_join_relative_status_links() {
         assert_eq!(
-            absolute_url("http://bff/", "/demo/api/orders/1?target=eurusd"),
-            "http://bff/demo/api/orders/1?target=eurusd"
+            absolute_url("http://bff/", "/api/v1/orders/1?target=eurusd"),
+            "http://bff/api/v1/orders/1?target=eurusd"
         );
         assert_eq!(
             absolute_url("http://bff", "http://other/x"),

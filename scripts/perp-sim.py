@@ -102,15 +102,13 @@ class Bff:
         return self._request("POST", path, body, action=True)[1]
 
     def targets(self) -> List[dict]:
-        return self.get("/demo/api/backends").get("targets") or []
+        return self.get("/api/v1/backends").get("targets") or []
 
     def book(self, user: int) -> tuple:
         """Return the live best bid/ask, if the target has a book."""
-        query = urllib.parse.urlencode(
-            {"product": self.target, "user_id": user, "include_backends": "false"}
-        )
-        data = self.get(f"/demo/api/state?{query}")
-        depth = (data.get("book") or {}).get("depth") or {}
+        query = urllib.parse.urlencode({"target": self.target, "limit": 1})
+        data = self.get(f"/api/v1/book?{query}")
+        depth = data.get("depth") or {}
         bids = [
             Decimal(str(row["price"]))
             for row in depth.get("bids") or []
@@ -142,7 +140,7 @@ class Bff:
 
     def _assets(self, product: str, user: int) -> Dict[str, Decimal]:
         query = urllib.parse.urlencode({"product": product, "user_id": user})
-        data = self.get(f"/demo/api/assets?{query}")
+        data = self.get(f"/api/v1/assets?{query}")
         balances: Dict[str, Decimal] = {}
         for balance in data.get("balances") or []:
             asset = balance.get("asset")
@@ -158,7 +156,7 @@ class Bff:
 
     def positions(self, user: int) -> List[dict]:
         query = urllib.parse.urlencode({"target": self.target, "user_id": user})
-        return self.get(f"/demo/api/perp/positions?{query}") or []
+        return self.get(f"/api/v1/perp/positions?{query}") or []
 
     def position_size(self, user: int) -> Decimal:
         size = Decimal("0")
@@ -169,7 +167,7 @@ class Bff:
 
     def transfer_to_perp(self, user: int, amount: Decimal, client_id: str) -> None:
         self.post(
-            "/demo/api/wallet/transfer",
+            "/api/v1/wallet/transfer",
             {
                 "user_id": user,
                 "target": self.target,
@@ -204,11 +202,11 @@ class Bff:
         }
         if price is not None:
             body["price"] = fmt(price)
-        return self.post("/demo/api/orders", body)
+        return self.post("/api/v1/orders", body)
 
     def cancel_order(self, user: int, side: str, price: Decimal, sequence: int) -> None:
         self.post(
-            "/demo/api/orders/cancel",
+            "/api/v1/orders/cancel",
             {
                 "user_id": user,
                 "target": self.target,
@@ -224,18 +222,23 @@ class Bff:
         self.cancel_order(user, quote.side, quote.price, quote.sequence)
 
     def open_orders(self, user: int) -> List[dict]:
-        query = urllib.parse.urlencode({"product": self.target, "user_id": user})
-        data = self.get(f"/demo/api/state?{query}")
+        query = urllib.parse.urlencode({"symbol": self.target, "userId": user})
+        data = self.get(f"/fapi/v1/openOrders?{query}")
         orders: List[dict] = []
-        for item in (data.get("orders") or {}).get("items") or []:
-            order = item.get("order") or {}
-            sequence = order.get("sequence")
+        for row in data or []:
+            desk = row.get("desk") or {}
+            if desk.get("parked"):
+                continue
+            order = desk.get("order") or {}
+            sequence = order.get("sequence", row.get("orderId"))
             if sequence is None:
                 continue
+            side = str(order.get("side") or row.get("side") or "")
+            side = {"buy": "Buy", "sell": "Sell"}.get(side.lower(), side)
             orders.append(
                 {
-                    "side": order.get("side"),
-                    "price": Decimal(str(order.get("price", "0"))),
+                    "side": side,
+                    "price": Decimal(str(order.get("price", row.get("price", "0")))),
                     "sequence": int(sequence),
                 }
             )
@@ -495,7 +498,7 @@ class Simulator:
         )
         if not quote.status_url and quote.intent_id:
             query = urllib.parse.urlencode({"target": self.args.target})
-            quote.status_url = f"/demo/api/orders/{quote.intent_id}?{query}"
+            quote.status_url = f"/api/v1/orders/{quote.intent_id}?{query}"
         # Submit asynchronously: the dispatcher opens many levels faster than
         # sequential status waits would allow. `refresh_quotes` adopts the
         # sequence on the next pass.
@@ -557,7 +560,7 @@ class Simulator:
         )
         if not quote.status_url and quote.intent_id:
             query = urllib.parse.urlencode({"target": self.args.target})
-            quote.status_url = f"/demo/api/orders/{quote.intent_id}?{query}"
+            quote.status_url = f"/api/v1/orders/{quote.intent_id}?{query}"
         deadline = time.monotonic() + self.args.order_wait
         state = "pending_submit"
         while time.monotonic() < deadline:

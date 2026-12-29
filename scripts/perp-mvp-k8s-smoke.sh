@@ -24,7 +24,7 @@ USER_B=${USER_B:-102}
 COLLATERAL=${COLLATERAL:-1000}
 PRICE=${PRICE:-60000}
 RUN_ID=${RUN_ID:-$(date +%s)}
-API="$BASE_URL/demo/api"
+API="$BASE_URL/api/v1"
 
 if [ "${SEED:-0}" = "1" ]; then
     command -v kubectl >/dev/null || { echo "kubectl is required for SEED=1" >&2; exit 1; }

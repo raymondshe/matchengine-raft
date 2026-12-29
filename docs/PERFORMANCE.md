@@ -97,8 +97,8 @@ change the status.
 | `/api/v1/events` spot (`limit=100`, `wait_ms=0`) | 0.55 | 0.70 | 1.04 | 32,459 |
 | `/api/v1/events` perp (`limit=100`, `wait_ms=0`) | 0.55 | 0.66 | 1.03 | 32,495 |
 | `/api/v1/backends` | 0.54 | 0.87 | 10.17 | 35,382 |
-| `/demo/api/perp/positions` | 0.46 | 0.53 | 1.15 | 340 |
-| `/demo/api/state` option (`depth=5`) | 0.56 | 0.72 | 3.50 | 39,500 |
+| `/api/v1/perp/positions` | 0.46 | 0.53 | 1.15 | 340 |
+| `/api/v1/state` option (`depth=5`) | 0.56 | 0.72 | 3.50 | 39,500 |
 | `/options/v1/chain` (`limit=500`) | 0.51 | 0.56 | 0.68 | 13,880 |
 | `/options/v1/overview` | 1.06 | 1.35 | 1.85 | 229,784 |
 | `/options/v1/orders` (`open=true`, `limit=512`) | 0.50 | 0.72 | 1.33 | 2 (empty; user 3 had no open orders after bots stopped) |
@@ -367,7 +367,7 @@ Sequential warm requests, 80 samples/endpoint. p50 is stable across runs; normal
 | `/api/v1/events` spot | 1.48 | `/api/v1/events` perp | 1.69 |
 | `/api/v1/assets` spot | 1.30 | `/api/v1/assets` perp | 1.18 |
 | `/api/v1/assets` delivery | 1.31 | `/api/v1/assets` options | 0.98 |
-| `/demo/api/perp/positions` | 0.74 | `/demo/api/state` option | 3.09 |
+| `/api/v1/perp/positions` | 0.74 | `/api/v1/state` option | 3.09 |
 | `/options/v1/chain` | 2.12 | `/options/v1/mark` | 0.68 |
 | `/options/v1/orders` (open) | 2.50 | `/options/v1/overview` | 3.59 |
 
@@ -1210,8 +1210,8 @@ allocation profile; do not infer it from these whole-process peaks.
 The bounded read path (#43b) caps a page at `MAX_ORDER_READ_PAGE = 200` and exposes
 `orderbook_orders_page`/`..._by_owner`, stop pages, best-price `orderbook_bids`/`asks`,
 `orderbook_order:<sequence>`, `orderbook_counts` and the existing capped `orderbook_depth:N`.
-The order BFF now uses per-user pages for `/demo/api/state` and side pages for
-`/demo/api/book` instead of cloning the full book. `p0_bench read-page` measured 20 polls at
+The order BFF now uses per-user pages for `/api/v1/state` and side pages for
+`/api/v1/book` instead of cloning the full book. `p0_bench read-page` measured 20 polls at
 p50 11.95 ms / p99 16.38 ms and 308,766 bytes/poll on the 100k-order fixture; the old full read
 was 4.8 MB per response and 1.49 GiB peak RSS.
 
@@ -2066,7 +2066,7 @@ guarantee, so it stays per-read. Follower `/read` is still the local, possibly s
 
 ### Leader read offload: BFF state reads and event streaming (2026-12-02)
 
-The order-system BFF polls `GET /demo/api/state` every second. Each poll reads `symbol_config`,
+The order-system BFF polls `GET /api/v1/state` every second. Each poll reads `symbol_config`,
 `orderbook_orders`, `orderbook_stops`, `orderbook_sequence`, `orderbook_spread` and
 `orderbook_last_trade_price` through the leader-aware gRPC client; `read()` uses the currently
 discovered leader. `orderbook_orders` is every resting order, and on the eurusd book the JSON is
@@ -2555,9 +2555,9 @@ The quickstart desk measured on a 146-contract options chain:
 
 | Surface | Bytes | Cadence |
 |---|---:|---|
-| `GET /demo/api/state?target=gbpusd&user_id=1` with the catalog | 102,749 | 1/s (old terminal) |
+| `GET /api/v1/state?target=gbpusd&user_id=1` with the catalog | 102,749 | 1/s (old terminal) |
 | the same response with `include_backends=false` | 7,547–8,356 | 1/s (new terminal) |
-| `GET /demo/api/backends` (legacy catalog) | 95,202 | not read by the React terminal |
+| `GET /api/v1/backends` (legacy catalog) | 95,202 | not read by the React terminal |
 | `GET /api/v3/exchangeInfo` (spot) | 1,035 | once + 60 s refresh |
 | `GET /fapi/v1/exchangeInfo` (perp) | 939 | once + 60 s refresh |
 | `GET /eapi/v1/exchangeInfo` (146 options) | 120,798 | once + 60 s refresh, shared contract cache |
@@ -2581,7 +2581,7 @@ order window fails CI.
 
 #59 also closed the remaining private-push scale gaps (2026-12-15):
 
-- **Admission and overflow (#59a).** Desk `/demo/api/private/{assets,events,stream}` and the
+- **Admission and overflow (#59a).** Desk `/api/v1/private/{assets,events,stream}` and the
   options `/private/stream` share one `PrivateSocketLimiter`: global default 8,192 connections per
   replica, per-user default 16 (`--private-ws-max-connections{,-per-user}`). A per-user cap answers
   `429` with `Retry-After: 1`; the global cap answers `503`; the RAII lease releases on socket exit.
@@ -2592,7 +2592,7 @@ order window fails CI.
   shared match-event watcher observes events for that target. `/metrics` exposes
   `order_private_asset_accounts`, `_subscribers`, `_polls_total`, `_changed_total`,
   `_polls_per_second`, `_changed_frame_ratio`, plus event hub and socket/limit/rejection gauges.
-- **Shared events and soak (#59c).** `/demo/api/private/events` and `/demo/api/private/stream` both
+- **Shared events and soak (#59c).** `/api/v1/private/events` and `/api/v1/private/stream` both
   use the shared per-target `EventHub`. A fresh subscriber starts at the retained tail without
   replaying history; burst pages advance by `next_after` (never the engine tail) and retention loss
   resyncs with reason `trimmed`. Unit tests fan one page to 1,000 sockets with one in-flight
@@ -2609,7 +2609,7 @@ order window fails CI.
   `ORDER_TRADE_UPDATE` + `ACCOUNT_UPDATE` (perp) frames scoped to the subscribed user before the
   raw event page. Terminal `patchDeskStateOrder` updates/removes open orders from fills, cancels,
   amends and new rests, and `ACCOUNT_UPDATE` patches positions/account balance; the
-  `/demo/api/state` fallback still runs for unpatched events, reconnect and the 30 s reconcile.
+  `/api/v1/state` fallback still runs for unpatched events, reconnect and the 30 s reconcile.
   Perp terminal orders remain resolvable for event projection through the retained router binding
   (`Read` key `binding:<target>:<sequence>`).
 

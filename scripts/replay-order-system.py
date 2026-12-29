@@ -1,13 +1,13 @@
 #!/usr/bin/env python3
-"""Replay the checked-in match_engine/tests/replay cases through the demo order system.
+"""Replay the checked-in match_engine/tests/replay cases through the order system.
 
 The sibling `replay-test-cases.py` posts engine requests straight to `/write`.
-This driver posts **order tickets** to the demo order desk
-(`POST /demo/api/orders`, `/orders/cancel`, `/orders/amend`) exposed by the
+This driver posts **order tickets** to the order BFF
+(`POST /api/v1/orders`, `/orders/cancel`, `/orders/amend`) exposed by the
 control-plane Ingress, so the replay exercises the BFF, the user-ID shard
 routing, leader forwarding and the matching engine together.
 
-Each replay case runs under one demo user, and the users are spread across the
+Each replay case runs under one lab user, and the users are spread across the
 `OrderSystem` shards, so every order-system pod receives traffic. Prices are
 scaled from the fixtures' ~100 band into the target's band; the fixtures assume
 a fresh engine, so Cancel/Amend keys are offset by the live book sequence.
@@ -84,13 +84,18 @@ def http_json(base, method, path, body=None, timeout=15.0):
         return 0, {"error": {"kind": "transport", "message": str(error)}}
 
 
-def state(base, target):
-    _, body = http_json(base, "GET", f"/demo/api/state?target={target}&depth=5")
+def book(base, target, limit=1):
+    _, body = http_json(base, "GET", f"/api/v1/book?target={target}&limit={limit}")
+    return body
+
+
+def backends(base):
+    _, body = http_json(base, "GET", "/api/v1/backends")
     return body
 
 
 def book_sequence(base, target):
-    return int(state(base, target).get("book", {}).get("sequence", 0))
+    return int(book(base, target).get("market_seq", 0))
 
 
 def scale_price(value, scale, offset, decimals):
@@ -172,9 +177,10 @@ def amend_ticket(payload, user_id, target, sequence, options):
 
 def owners_by_host(base, target, hosts, users):
     """Map each open order/stop to the shard host that owns its user."""
+    snapshot = book(base, target, 200)
     items = []
-    for key in ("orders", "stops"):
-        for entry in state(base, target).get(key, {}).get("items", []):
+    for key in ("bids", "asks", "stops"):
+        for entry in snapshot.get(key, []):
             order = entry["order"]
             items.append(order)
     routed = []
@@ -191,7 +197,7 @@ def cancel_all(base, target, hosts, users, options):
     cancelled = 0
     for host, order in owners_by_host(base, target, hosts, users):
         ticket = cancel_ticket(order, order["owner_id"], target, order["sequence"], options)
-        status, body = http_json(host, "POST", "/demo/api/orders/cancel", ticket)
+        status, body = http_json(host, "POST", "/api/v1/orders/cancel", ticket)
         if status == 200 and not body.get("error"):
             cancelled += 1
         else:
@@ -255,13 +261,13 @@ def replay_case(base, case, user_id, hosts, users, options, run_id, stats):
             ticket = place_ticket(
                 payload["order"], user_id, options.target, options, run_id, case, index
             )
-            path_name = "/demo/api/orders"
+            path_name = "/api/v1/orders"
         elif key == "Cancel":
             order = payload["order"]
             fallback = int(order.get("sequence", 0)) + offset
             sequence = sequences.get(order.get("id"), fallback)
             ticket = cancel_ticket(order, user_id, options.target, sequence, options)
-            path_name = "/demo/api/orders/cancel"
+            path_name = "/api/v1/orders/cancel"
         elif key == "Amend":
             order = payload["order"]
             fallback = int(order.get("sequence", 0)) + offset
@@ -269,7 +275,7 @@ def replay_case(base, case, user_id, hosts, users, options, run_id, stats):
             ticket = amend_ticket(
                 payload, user_id, options.target, sequence, options
             )
-            path_name = "/demo/api/orders/amend"
+            path_name = "/api/v1/orders/amend"
         else:
             stats["skipped"] += 1
             print(f"  {case}: skip {key} (no desk endpoint)", flush=True)
@@ -354,15 +360,15 @@ def main():
         parser.error("--hosts and --users must have the same length")
 
     base = args.hosts[0]
-    snapshot = state(base, args.target)
-    targets = [entry["id"] for entry in snapshot.get("backends", {}).get("targets", [])]
+    snapshot = backends(base)
+    targets_info = snapshot.get("targets", [])
+    targets = [entry["id"] for entry in targets_info]
     if args.target not in targets:
         sys.exit(f"target {args.target} is not served; available: {', '.join(targets)}")
-    symbol = snapshot.get("symbol", {}).get("config", {})
+    target_info = next(entry for entry in targets_info if entry["id"] == args.target)
     print(
-        f"target {args.target} symbol_id={symbol.get('symbol_id')} "
-        f"tick={symbol.get('price_tick')} lot={symbol.get('base_lot')} "
-        f"policy={symbol.get('fee_asset_policy')}",
+        f"target {args.target} symbol={target_info.get('symbol')} "
+        f"tick={target_info.get('price_tick')} step={target_info.get('quantity_step')}",
         flush=True,
     )
 
@@ -396,16 +402,16 @@ def main():
         print(f"  user {user_id}: {count}", flush=True)
 
     if not args.dry_run:
-        final = state(base, args.target)
-        book = final.get("book", {})
-        depth = book.get("depth", {})
+        final = book(base, args.target, 1)
+        depth = final.get("depth", {})
         best_bid = (depth.get("bids") or [{}])[0].get("price")
         best_ask = (depth.get("asks") or [{}])[0].get("price")
+        counts = final.get("counts", {})
         print(
-            f"book sequence={book.get('sequence')} "
+            f"book sequence={final.get('market_seq')} "
             f"best_bid={best_bid} best_ask={best_ask} "
-            f"open_orders={final.get('orders', {}).get('total')} "
-            f"stops={final.get('stops', {}).get('total')}",
+            f"open_orders={int(counts.get('bids', 0)) + int(counts.get('asks', 0))} "
+            f"stops={counts.get('stops')}",
             flush=True,
         )
 

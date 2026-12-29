@@ -5,9 +5,9 @@ set -eu
 # V1 perpetual MVP: spot ledger (USDT custody/escrow), perp ledger, one perp
 # engine, perp dispatcher, perp ingestor, collateral bridge and the demo BFF.
 #
-# Open http://127.0.0.1:24500/demo/ after it starts. Users 1 and 2 are funded
-# with spot USDT; use the Collateral wallet panel to bridge into perp, then
-# trade BTC/USDT from the order ticket.
+# The BFF listens on http://127.0.0.1:24500. Users 1 and 2 are funded with spot
+# USDT; start trading_terminal (see the end of this script) to bridge into perp
+# from the Collateral wallet, then trade BTC/USDT from the order ticket.
 
 cd "$(dirname "$0")/.."
 
@@ -325,7 +325,7 @@ fi
 if [ -n "${MVP_SMOKE:-}" ]; then
     echo "Running MVP smoke flow..."
     sleep 1
-    api="http://$BFF_ADDR/demo/api"
+    api="http://$BFF_ADDR/api/v1"
 
     wallet_transfer() {
         curl -sS -X POST "$api/wallet/transfer" \
@@ -501,7 +501,7 @@ if [ -n "${MVP_SMOKE:-}" ]; then
 fi
 
 echo
-echo "Perp MVP desk:   http://$BFF_ADDR/demo/"
+echo "Order BFF:       http://$BFF_ADDR"
 echo "Perp engine:     http://$PERP_ENGINE  (BTC/USDT)"
 echo "Spot ledger:     $SPOT_LEDGER_API"
 echo "Perp ledger:     $PERP_LEDGER_API"
@@ -515,14 +515,14 @@ echo "    npm run dev -- --port $(echo "$TERMINAL_ADDR" | sed 's/.*://')"
 echo "  open http://$TERMINAL_ADDR/"
 echo
 echo "Users $USER_A and $USER_B each have $FUND spot USDT."
-echo "1. User $USER_A: Collateral wallet -> Deposit 5000, wait for 'complete'."
+echo "1. User $USER_A: open the terminal, Collateral wallet -> Deposit 5000, wait for 'complete'."
 echo "2. Place a Buy 0.1 BTC @ 60000 limit order."
 echo "3. Switch User ID to $USER_B, deposit 5000, then Sell 0.1 BTC @ 60000."
 echo "4. The wallet's Perp positions table shows +0.1 / -0.1 after the fill."
 echo "5. Tick Reduce-only and submit the opposite side to close the position."
 echo "6. Withdraw part of the collateral and watch the transfer settle."
 echo
-echo "Check without the UI:"
+echo "Check without the terminal:"
 echo "  ./perp_ledger/target/debug/perp-cli --perp-addr $PERP_LEDGER_API positions --user $USER_A"
 echo "  ./perp_ledger/target/debug/perp-cli --perp-addr $PERP_LEDGER_API account --user $USER_A --asset USDT"
 echo "  ./ledger/target/debug/ledger-cli --addr $SPOT_LEDGER_API account --user $USER_A --asset USDT"

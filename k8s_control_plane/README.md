@@ -38,8 +38,8 @@ upstreams, readiness and an image upgrade; it never renders an order ticket or c
 `/write` — order entry stays on the order-system BFF. The market-data view has **terminal**
 (multi-symbol services with `websocket.fastOnly=false`) and **fast** (single-symbol shard services
 with `websocket.fastOnly=true`) second-level tabs. Both market-data tabs are independent of the
-selected shard. The order-systems view lists the capacity ranges, engine targets, readiness and one
-**Demo order desk** link to the base host, plus an **upgrade** action; long target lists show the
+selected shard. The order-systems view lists the capacity ranges, engine targets, readiness and the BFF
+base URL, plus an **upgrade** action; long target lists show the
 first three plus an expandable `+N more of M` scroller. Its image picker lists every
 node-cached, running, or catalog-recorded order-system image. The matching-engine shard tabs are
 **overview**, **upgrade**, **backup**, **preview plan**, **manifests** and **objects**; the
@@ -148,7 +148,7 @@ The smoke script drives the real BFF: spot seed, collateral deposit, limit and
 market fills, a reduce-only close and a withdrawal. The namespace hosts are
 `http://terminal.match-eu-1.example/` (shared terminal),
 `http://console.match-eu-1.example/` (manager/API),
-`http://orders.match-eu-1.example/demo/` (shared order BFF) and
+`http://orders.match-eu-1.example/api/v1/` (shared order BFF) and
 `ws://ws-perp-btcusdt.match-eu-1.example/ws` (perp market data).
 
 ## 🚚 Delivery futures ledger service
@@ -365,7 +365,7 @@ the ledgers. It then installs the shared ingress-nginx controller (if needed) an
 detached Docker front door (`match-quickstart-frontdoor`) that publishes the **terminal at
 [http://127.0.0.1:8080](http://127.0.0.1:8080)**, the **control plane at
 [http://127.0.0.1:8099](http://127.0.0.1:8099)** and the **order BFF at
-[http://127.0.0.1:18081](http://127.0.0.1:18081)** (demo UI at `/demo/`). The Ingress hosts are
+[http://127.0.0.1:18081](http://127.0.0.1:18081)** (API base `/api/v1/`). The Ingress hosts are
 `terminal.match-quickstart.example`, `console.match-quickstart.example` and
 `orders.match-quickstart.example` in `deploy/quickstart/ingress.yaml`; the front door rewrites
 `Host` and `Origin` per listener so same-origin browser mutations pass the manager and
@@ -862,7 +862,7 @@ provides search, state filters and paged rows instead of a 150-row table.
 | `GET/POST` | `/api/v1/order-systems` | list or upsert an `OrderSystem`; `spec.shards` ranges are capacity metadata and `spec.targets` lists every engine symbol the stateless desk may trade, as spot (`ledgerAddr`) or perpetual (`perpLedgerAddr`) targets |
 | `GET/PUT/DELETE` | `/api/v1/order-systems/{name}` | order-system detail with the single service/URL, capacity ranges and scoped validation; `PUT` updates the spec with candidate validation/audit, `DELETE ?confirm={name}` removes desired state |
 | `GET` | `/api/v1/order-systems/{name}/manifests` | rendered ConfigMap, one Deployment/Service/PDB/HPA, and a base-host Ingress plus per-shard alias Ingresses |
-| — | `http://<shard>.<spec.ingress>/demo/` | the order system's own WebUI; the manager **order systems** table links each shard here and does not proxy order entry |
+| — | `http://<spec.ingress>/` | the order BFF API base; the manager **order systems** table shows it and does not proxy order entry |
 | `POST` | `/api/v1/order-systems/{name}/upgrade` | write a new `spec.image`; the GUI picker is backed by `GET /api/v1/images?orderSystem={name}`, and the operator rolls one stateless Deployment with `maxUnavailable: 0` and one surge pod |
 | `POST` | `/api/v1/order-systems/{name}/start`, `/pause` | resume the configured replica floor/HPA or scale the stateless order shards to zero; the GUI requires typed confirmation in the guarded-action modal |
 | `GET/POST` | `/api/v1/ledger-services`, `/api/v1/perp-ledger-services`, `/api/v1/option-ledger-services` | list or create a spot/perpetual/options ledger cell (detail, manifests, plan and console proxy siblings) |
@@ -1303,8 +1303,8 @@ kubectl apply -f deploy/web-ingress.yaml
 
 Then open `http://console.match-eu-1.example/` for the control plane,
 `http://engine.match-eu-1.example/` for the engine-console index, or
-`http://orders.match-eu-1.example/demo/` for the single stateless order desk. The former
-`users-<n>.orders.match-eu-1.example/demo/` hosts remain as migration aliases to the same Service.
+`http://orders.match-eu-1.example/api/v1/` for the single stateless order BFF. The former
+`users-<n>.orders.match-eu-1.example` hosts remain as migration aliases to the same Service.
 
 `deploy/ingress-nginx.yaml` is a single-controller ingress-nginx install that watches Ingresses
 without a class, so the existing objects need no annotation. `scripts/ingress-frontdoor.sh` labels

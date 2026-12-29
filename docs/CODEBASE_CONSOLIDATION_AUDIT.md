@@ -157,7 +157,7 @@ and license notices, then one SVG diagram and optional source-evidence JSON.
 | `match_engine/web/console` | `index.html`, `app.js`, `app.css` | 1,459 | Embedded by `network/console.rs` |
 | `ledger/web/console` | `index.html`, `app.js`, `app.css` | 1,347 | Full ledger console |
 | `ledger/web/console-lite` | `index.html`, `app.js`, `app.css` | 429 | Shared by perp/options status consoles via relative `include_str!` |
-| `order_system/web` | `index.html`, `app.js`, `app.css` | 2,960 | Already includes `match_engine/web/console/app.css` |
+| `order_system/web` | removed | — | Embedded demo console deleted |
 | `market_data_system/web` | `index.html`, `app.js`, `app.css` | 1,438 | Plus 198.6 KB vendored `lightweight-charts.js` |
 | `k8s_control_plane/static` | `index.html` | 3,690 | Inline SPA |
 | `trading_terminal` | React/TS/CSS | 19,184 | Includes tests; CSS is 2,190 lines |
@@ -227,7 +227,7 @@ history/decisions.
 | Path | Lines | Evidence / assessment |
 | --- | ---: | --- |
 | `docs/spot/IN_MEMORY_ASSET_MANAGEMENT.md` | 2,377 | Investigation/design dated 2026-12-01; slices 0-4 implemented in `ledger/`, current contract is summarized in `ledger/README.md` and `AGENTS.md`. Condense to decisions/links: save ~1,500-2,000. |
-| `docs/DEMO_ORDER_SYSTEM.md` | 1,366 | Last updated 2026-11-04; predates ledger-only default, perp/options BFF and terminal changes; `order_system/README.md` is the current 491-line reference. Condense/retire old design detail: save ~800-1,000. |
+| `docs/DEMO_ORDER_SYSTEM.md` | removed | Retired with the embedded demo console; `order_system/README.md` is the current reference. |
 | `docs/THIRD_PARTY_INVESTIGATION.md` | 1,638 | Historical external-repo survey; conclusions already in TODO/PERFORMANCE; archive or condense: save ~800-1,200. |
 | `docs/perp/PERPETUAL_DESIGN.md` | 1,422 | Design proposal whose foundation/vertical slices are implemented; product README + AGENTS own the current contract. Keep decisions, trim implemented guide: save ~600-800. |
 | `docs/AERON_SOLUTION.md` | 1,195 | Explicitly stale status: says "No Aeron code exists in this repo" and "Aeron adapter ... pending" against alpha.37 baseline, while `match_engine/src/market_data/aeron.rs` (426 lines), `market_data_system/src/aeron_source.rs` (613 lines) and the Aeron lab exist. Archive/condense: save ~800-1,000. |

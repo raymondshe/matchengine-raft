@@ -4,17 +4,13 @@
 > [Perpetual](../README.md#perpetual-service), [Options](../README.md#options-service) and
 > [Delivery futures](../README.md#delivery-futures) targets.
 
-A standalone order-entry WebUI for a running `matchengine-raft` node. It runs as a **separate
+A standalone order-entry BFF for running `matchengine-raft` nodes. It runs as a **separate
 process** in `order_system/`; the engine binary is not modified. The product-facing REST/WS map is
 [`docs/API_REFERENCE.md`](../docs/API_REFERENCE.md); this README covers the current implementation
-and demo workflow. See
-[`docs/DEMO_ORDER_SYSTEM.md`](../docs/DEMO_ORDER_SYSTEM.md) for the condensed historical design
-record (BFF rationale, freeze policy and demo limits).
+and lab workflow.
 
-The demo has two pieces:
-
-- an Actix Web BFF (`order_system/src/`) that exposes the browser-facing JSON API and calls every
-  internal engine/ledger API over gRPC. It follows engine leadership through `leader-addr` metadata
+The service is an Actix Web BFF (`order_system/src/`) that exposes the JSON/WebSocket API and calls
+every internal engine/ledger API over gRPC. It follows engine leadership through `leader-addr` metadata
   and uses the compact `MatchEngineApi`/`LedgerApi` postcard payloads. Periodic state/book polls
   prefer a non-leader `engineMembers` address; after a write the BFF passes that write's log index
   as `min_applied_index`, so a follower read waits for the write or the client falls back to the
@@ -23,26 +19,18 @@ The demo has two pieces:
   Authoritative perp/delivery account reads (`/api/v1/perp/account`) and the private-stream
   SNAPSHOT bypass the 1 s poll cache and coalesce concurrent uncached `GetUserState` calls per
   `(user, asset)`; a shared result is reused only when its launch `min_seq` satisfies the caller's
-  watermark. Cached legacy demo-console `/demo/api/state` snapshots validate their engine event
-  cursor outside the state-cache mutex, coalescing concurrent cursor checks into one `EventsStatus`
-  RPC; the cache lock is held only for snapshot lookup and refresh. `/api/v1/state` is retired
-  (the terminal never reads node/book/catalog/topology internals); `/demo/api/state` is an
-  internal console-only view and is not proxied by the terminal edge.
-  Serialized compact `/demo/api/state` bodies (`include_backends=false`) and full state pages
-  (`include_backends=true`) share short poll-coalescing JSON caches (10 ms) behind per-query async
-  slots, and `wait_ms=0` `/api/v1/events` pages share a 10 ms serialized cache; `fresh=1`, long-poll
-  requests and local writes bypass or clear them. Event pages default to a smaller 100-event
-  window (max 1,000) and page with `after_log_index`/`after_ordinal`; `/api/v1/backends` returns
-  a sanitized public catalog (no engine/ledger addresses or target routing ids) while
-  `/demo/api/backends` keeps the full internal console catalog; both share the resolved catalog
-  cache against
-  options/delivery ledger applied sequences, target phases and the catalog revision, while
-  `/options/v1/overview` and `/options/v1/orders` cache serialized bodies against the options
-  ledger applied sequence and catalog revision. Options sequence probes are coalesced per ledger
-  for 5 ms and cleared on local writes, and `/options/v1/chain` coalesces pricer/ledger reads for
-  100 ms with ETag/304 handling. State reads issue book depth,
-  sequence, spread, last-trade, node-status and market-data reads in parallel and compute state,
-  perp and target metadata concurrently; the options catalog uses typed row/overview serializers.
+  watermark. The combined public state view and the embedded demo console were removed; the
+  terminal receives its initial user snapshot from the private stream and uses scoped
+  `/api/v1/*` reads. `wait_ms=0` `/api/v1/events` pages share a 10 ms serialized cache; long-poll
+  requests and local writes bypass or clear it. Event pages default to a 100-event window (max
+  1,000) and page with `after_log_index`/`after_ordinal`; `/api/v1/backends` returns a sanitized
+  public catalog (no engine/ledger addresses or target routing ids) and shares the resolved
+  catalog cache against options/delivery ledger applied sequences, target phases and the catalog
+  revision, while `/options/v1/overview` and `/options/v1/orders` cache serialized bodies against
+  the options ledger applied sequence and catalog revision. Options sequence probes are coalesced
+  per ledger for 5 ms and cleared on local writes, and `/options/v1/chain` coalesces
+  pricer/ledger reads for 100 ms with ETag/304 handling. The options catalog uses typed
+  row/overview serializers.
   Outbound engine and ledger gRPC channels are built on a process-wide multi-thread
   `order-grpc` transport runtime (`ORDER_SYSTEM_GRPC_WORKERS`, default 2–4 workers) instead of an
   Actix worker's single-thread runtime, so tonic channel drivers are not pinned to one worker;
@@ -56,8 +44,6 @@ The demo has two pieces:
   filters it by `owner_id` locally, so adding clients does not multiply engine order-book reads.
   Freeze/settlement and linear-perpetual margin estimates live in
   `order_system/src/freeze.rs`.
-- a dependency-free HTML/CSS/JavaScript UI (`order_system/web/`) that reuses the engine
-  console stylesheet at `../match_engine/web/console/app.css` and adds only the trading-desk layout.
 
 **Multi-product by default.** The BFF is multi-ledger: a spot target uses
 `ledgerAddr`/`ledgerTarget`, a perpetual target uses
@@ -79,14 +65,13 @@ catalog (including perp bridge USDT, options USD and delivery base coin), so the
 account and validates transfers against the real source balance.
 `perp-bridge` moves collateral between the spot escrow and the perp account with crash-safe
 idempotent legs and a `bridge_not_backed` risk gate; `delivery-bridge` does the same for the
-delivery cell's base coin. The demo desk has a **Wallet** page backed
+delivery cell's base coin. The trading terminal's **Wallet** page is backed
 by `POST /api/v1/wallet/transfer`, `GET /api/v1/wallet/transfers` and
 `GET /api/v1/perp/positions`, covering spot, perpetual, delivery and options accounts so a user can
 deposit, trade and withdraw from the browser. See `trading_terminal/` for the UI; the page polls
 only the spot pairs plus the selected perp/delivery/options accounts instead of all 82 option contracts.
 `GET /api/v1/perp/account` carries the same positions, conditionals, transfers and risk from one
-cached per-user `GetUserState` read; the legacy internal `/demo/api/state` remains for the demo
-console only. The terminal receives its initial user snapshot over `/api/v1/private/stream` and
+cached per-user `GetUserState` read. The terminal receives its initial user snapshot over `/api/v1/private/stream` and
 uses the scoped endpoints for writes/fallback reconciliation. The
 full V1 stack is [`scripts/demo-perp-mvp.sh`](../scripts/demo-perp-mvp.sh); see
 [`docs/perp/PERPETUAL_MVP.md`](../docs/perp/PERPETUAL_MVP.md). The index/mark service, funding,
@@ -117,8 +102,6 @@ Spot, Perpetual, Options and Delivery futures each use **their own engine proces
 process trades exactly one symbol (one option contract for options), and the pair script's Spot
 EUR/USD uses `fee_asset_policy = received` while the linear Perpetual BTC/USDT uses `quote`, so
 the two cannot share a book.
-
-![Demo order desk](../docs/demo-order-desk.png)
 
 ## ⚡ Measured latency
 
@@ -160,7 +143,7 @@ keep-alive, coalesced options sequence/chain/backends caches and 10 ms poll-coal
 ## 🚀 Run
 
 The pair script builds both binaries, starts a Spot engine and a separate Perpetual engine, configures
-Spot EUR/USD and Perpetual BTC/USDT, and then starts the demo:
+Spot EUR/USD and Perpetual BTC/USDT, and then starts the order BFF:
 
 ```shell
 ../scripts/demo-pair.sh
@@ -171,10 +154,11 @@ Defaults: demo `127.0.0.1:24400`, Spot engine `127.0.0.1:24401` (gRPC `25401`), 
 `DEMO_ADDR`, `SPOT_ADDR`, `PERP_ADDR` and `DEMO_PAIR_DATA_DIR`. Ctrl-C stops the demo and both
 engines; an explicit `DEMO_PAIR_DATA_DIR` is reused rather than wiped.
 
-Open <http://127.0.0.1:24400/demo/>.
+The BFF API is at `http://127.0.0.1:24400/api/v1`; start `trading_terminal/` against it for the
+browser UI.
 
-The minimal OrbStack quickstart (`./scripts/quickstart-orbstack.sh`) publishes this BFF's
-demo UI at `http://127.0.0.1:18081/demo/` through the shared ingress front door. The quickstart
+The minimal OrbStack quickstart (`./scripts/quickstart-orbstack.sh`) publishes this BFF at
+`http://127.0.0.1:18081/api/v1` through the shared ingress front door. The quickstart
 `OrderSystem` allows up to three replicas (`autoscaling.maxReplicas: 3`, CPU request `100m`),
 and `python3 scripts/order-system-soak.py --base-url http://127.0.0.1:18081 --health-url
 http://127.0.0.1:24301 --sockets 148 --duration 30` soaks 148 private sockets across all targets
@@ -198,7 +182,7 @@ curl -s -X POST http://127.0.0.1:24301/init \
   -H 'Content-Type: application/json' -d '[]'
 ```
 
-Then start the demo process with only the Spot backend:
+Then start the BFF with only the Spot backend:
 
 ```shell
 cargo run --manifest-path order_system/Cargo.toml -- \
@@ -207,14 +191,14 @@ cargo run --manifest-path order_system/Cargo.toml -- \
   --engine-id 1
 ```
 
-Open <http://127.0.0.1:24300/demo/>: the tabs cover the order ticket, the full order book, the
-`/events` cursor tape and symbol configuration.
+The BFF API is at `http://127.0.0.1:24300/api/v1`; start `trading_terminal/` against it for the
+browser UI.
 
 - All REST errors use the shared `{code,msg,kind,retryable,retryAfterMs,data}` envelope with
   Binance numeric codes; 429/503 add `Retry-After: 1`, timeouts are 504/-1007/`timeout` and never
   `REJECTED`, and `/api/v1/*`/`/options/v1/*` keep the legacy `error` wrapper alongside the
   shared top-level fields.
-- `--addr`: demo WebUI/BFF address.
+- `--addr`: BFF API address.
 - `--health-addr <addr>`: optional dedicated health/readiness listener (for example
   `0.0.0.0:24301`). It runs on its own OS thread and answers `/health` and `/ready` from atomics,
   isolated from Actix workers, the private push hubs and the dynamic-target reloader; the main
@@ -329,8 +313,8 @@ camelCase precision (`priceDecimals`/`priceTick`/`quantityDecimals`/`quantitySte
 and `id`/`target` kept), resolving effective precision from the replicated symbol config or ledger
 contract when a target file omits it. Delivery targets additionally publish `delivery_ledger`,
 `delivery_contract`, `delivery_target`, `delivery_expiry_ts`/`delivery_last_trade_ts`/`delivery_settlement_ts`,
-`delivery_contract_type`, `delivery_display_alias` and `delivery_multiplier` in `/delivery/v1/contracts`
-and the internal `/demo/api/backends`; `/delivery/v1/*` resolves a target by id, public symbol, display alias or contract
+`delivery_contract_type`, `delivery_display_alias` and `delivery_multiplier` in `/delivery/v1/contracts`;
+`/delivery/v1/*` resolves a target by id, public symbol, display alias or contract
 id. All three `exchangeInfo` documents expose the same canonical
 identity and precision plus `tradingStatus` (`TRADING`/`CLOSE_ONLY`/`SETTLING`/`EXPIRED`/`HALTED`)
 and, for options, `expiryDate`/`lastTradeTs`/`settlementTs`/`cutoffTime` (from `optionsExpiryTs`/
@@ -341,7 +325,7 @@ raw `status`), so a `listed`/`PENDING` contract reports `HALTED` on every surfac
 `contracts()` read per ledger seeds the catalog metadata cache with a bounded timeout. `/eapi/v1/exchangeInfo`'s
 `targetId` is the internal target id, not the public contract symbol. The phase overlay is refreshed in a
 background coalesced task (bounded concurrency, one shared lazy options-ledger client per ledger
-address across the whole chain), so `/api/v1/backends`, `/demo/api/state` and exchangeInfo never
+address across the whole chain), so `/api/v1/backends` and exchangeInfo never
 await a 146-contract ledger fan-out; per-target event watchers also run off the Actix worker
 runtime. `GET /ready` reads the atomic target count and returns immediately. The BFF overlays the
 replicated ledger close-only gate for spot, perp, options and delivery onto `phase`/`tradingStatus`; an
@@ -362,8 +346,8 @@ or after a `target_closed` rejection (no dedicated target-phase endpoint), re-se
 changes, and blocks new risk on a close-only/settling group; `feed_pending` remains orderable,
 matching the BFF risk-phase gate. For a ledger-enforced spot target, the BFF overlays the
 replicated ledger close-only gate read over `GetTargetStatus` (500 ms cache): closed →
-`close_only`, unreadable → `unavailable`, otherwise the configured phase; `/api/v1/backends`,
-`/demo/api/state` and `/api/v3/exchangeInfo` (`status: BREAK`) all agree, and the terminal disables
+`close_only`, unreadable → `unavailable`, otherwise the configured phase; `/api/v1/backends`
+and `/api/v3/exchangeInfo` (`status: BREAK`) all agree, and the terminal disables
 new spot risk with a banner and humanized `target_closed` error. Optional per-target `marketHours`
 (rendered from `TradingSymbol.spec.marketHours`) overlays a regular-session calendar for ETFs such
 as SPYI/USD: when closed, `/api/v1/backends` and exchangeInfo report `phase: closed` and
@@ -377,13 +361,13 @@ symbol to its target from the catalog with no ledger read. A legacy target witho
 fields keeps the per-backend contract fallback.
 
 Every target is an independent engine process/cluster with its own symbol and book. The trading
-pair selector in the WebUI lists all targets; changing it switches the book, events, orders and
+terminal's market selector lists all targets; changing it switches the book, events, orders and
 freeze estimates without restarting the process. The same stateless BFF can therefore place orders
 on every configured engine/symbol. The Kubernetes control plane renders one
 Deployment/Service/PDB/HPA for the whole `OrderSystem` and passes the same target list to it;
 `spec.shards` is capacity metadata used to render per-shard alias Ingresses, not one workload per
-range. The control plane **order systems** page links each alias to this WebUI
-(`http://<shard>.<spec.ingress>/demo/`); it does not proxy order entry.
+range. The control plane **order systems** page shows the BFF API base URL; it does not proxy
+order entry.
 
 Each engine must already be initialized and have a leader before its product accepts orders. The
 demo can start earlier; it shows a "no leader" banner per backend. Point each flag at a leader for

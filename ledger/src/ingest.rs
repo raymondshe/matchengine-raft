@@ -701,6 +701,14 @@ fn spot_posting_for(
     }
 }
 
+/// Lifecycle events that carry no ledger postings when the engine sequence was
+/// never bound. The ledger state machine already ignores unbound lifecycle
+/// events; the multi-shard router must skip them too instead of latching
+/// close-only forever while waiting for a binding that will never appear.
+fn ignorable_unbound_lifecycle(kind: EngineEventKind) -> bool {
+    matches!(kind, EngineEventKind::Rejected)
+}
+
 /// Spot sequence→shard router. Consumes each engine target stream once,
 /// resolves sequences through the shards' replicated order tables, keeps
 /// same-shard fills atomic, and splits cross-shard fills into one clearing
@@ -918,6 +926,7 @@ impl<E: EngineEventSource> SpotRouter<E> {
                 _ => {
                     let cell = match self.resolve_cell(event.order_sequence).await {
                         Ok(Some(cell)) => cell,
+                        Ok(None) if ignorable_unbound_lifecycle(event.kind) => continue,
                         Ok(None) => return Err(event.order_sequence),
                         Err(_) => return Err(event.order_sequence),
                     };
@@ -2665,6 +2674,17 @@ mod tests {
         assert_eq!(event.kind, EngineEventKind::Fill);
         assert_eq!(event.notional, Fixed::from_units(400));
         assert_eq!(event.taker_fee_leg, FeeLeg::Quote);
+    }
+
+    #[test]
+    fn unbound_rejection_is_the_only_ignorable_lifecycle_event() {
+        assert!(ignorable_unbound_lifecycle(EngineEventKind::Rejected));
+        assert!(!ignorable_unbound_lifecycle(EngineEventKind::Fill));
+        assert!(!ignorable_unbound_lifecycle(EngineEventKind::Rested));
+        assert!(!ignorable_unbound_lifecycle(EngineEventKind::Cancelled));
+        assert!(!ignorable_unbound_lifecycle(EngineEventKind::Triggered));
+        assert!(!ignorable_unbound_lifecycle(EngineEventKind::Expired));
+        assert!(!ignorable_unbound_lifecycle(EngineEventKind::Amended));
     }
 
     #[test]

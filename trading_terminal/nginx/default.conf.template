@@ -6,9 +6,6 @@
 #   /api/v1/*                  -> order-system BFF (native user-scoped API)
 #   /api/v3/*, /fapi/v1/*      -> Binance-compatible discovery/reads
 #   /delivery/v1/*             -> delivery contract discovery/reads
-#
-# The internal demo console (/demo and /demo/api/*) is intentionally not
-# proxied: its state view carries engine/node/catalog internals.
 # `Host $host` is preserved so the BFF's action/Origin guard sees the
 # terminal's own origin and accepts the request without CORS changes.
 #

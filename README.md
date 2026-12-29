@@ -695,7 +695,7 @@ Linux binaries once and the remaining targets add their small runtime layers:
 **Open in your browser:**
 - **Terminal:** **[http://127.0.0.1:8080](http://127.0.0.1:8080)** (delivery view: `/?view=delivery`)
 - **Control plane:** **[http://127.0.0.1:8099](http://127.0.0.1:8099)**
-- **Order BFF:** **[http://127.0.0.1:18081](http://127.0.0.1:18081)** (demo UI at `/demo/`)
+- **Order BFF:** **[http://127.0.0.1:18081](http://127.0.0.1:18081)** (REST/WS API base `/api/v1`)
 
 The script installs the shared `ingress-nginx` controller if needed and starts the detached
 `match-quickstart-frontdoor` Docker container (`--restart unless-stopped`) on loopback ports 8080,

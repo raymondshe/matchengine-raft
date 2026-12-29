@@ -22,7 +22,7 @@
 All reviewed paths were additions in the initial range; skipped files were generated artifacts
 (Archify HTML, `k8s_control_plane/static/index.html`, LICENSE/dockerignores) or vendored/static
 assets (`web/app.css`, TradingView lightweight-charts v5.3.0 Apache-2.0 with notices,
-`order_system/web/app.css`). Spot-checks ruled out suspected issues: backup uninstall patch indices,
+the removed `order_system/web/app.css`). Spot-checks ruled out suspected issues: backup uninstall patch indices,
 fuzz snapshot version, symbol validators, duplicate-name inserts, console event wiring, terminal
 leverage handling, TDengine HA `TAOS_FQDN`, market-data driver flags, replay response text,
 `check-30m-rollup.py` Decimal comparison, orbstack dual-fsync check, `RaftThread` startup channel,
@@ -92,7 +92,7 @@ approval for destructive operations, narrower ServiceAccount.
   Secret-backed credentials/TLS; lab REST Ingress publishes default creds and production overlay
   reused renderer. **Still open** under `#1d` credentials/TLS and `#7b`/`#29` lab ingress hardening
   (see MDS audit MDS-I21).
-- **S5 unauthenticated order entry and symbol configuration** — `/demo/api/orders`, cancel/amend and
+- **S5 unauthenticated order entry and symbol configuration** — `/api/v1/orders`, cancel/amend and
   `/symbol` rely on `X-Demo-Action` + optional Origin; caller-supplied `user_id`; production overlay
   uses same renderer and terminal proxies same-origin. **Still open** (`#1a/#1b/#61a`; user auth
   postponed with user management); spot ledger enforcement bounds financial impact but not identity

@@ -4850,7 +4850,7 @@ async fn order_system_detail(
         format!("http://{base}")
     };
     // Shard ranges are capacity metadata; every instance serves every user,
-    // so all shard rows link to the same stateless order desk.
+    // so all shard rows expose the same stateless order BFF URL.
     let shards: Vec<Value> = system
         .spec
         .shards
@@ -5097,7 +5097,7 @@ async fn upgrade_order_system(
 }
 
 /// The URL a browser uses to reach the terminal. The terminal proxies market data at `/md/*`
-/// and order entry at `/demo/api/*`; the manager never calls the engine itself.
+/// and order entry at `/api/v1/*`; the manager never calls the engine itself.
 fn trading_terminal_url(terminal: &TradingTerminal, cell: Option<&str>) -> String {
     let configured = terminal.spec.ingress.trim().trim_end_matches('.');
     let host = if configured.is_empty() {
@@ -8499,7 +8499,7 @@ async fn upgrade_trading_terminal(
                 ],
                 "notes": [
                     "the terminal is stateless, no quorum: no Raft leader transfer or snapshot is involved",
-                    "the GUI links to the terminal WebUI, which proxies /md/* and /demo/api/* itself"
+                    "the GUI links to the terminal WebUI, which proxies /md/* and /api/v1/* itself"
                 ],
             });
             Ok(())

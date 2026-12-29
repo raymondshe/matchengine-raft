@@ -33,11 +33,12 @@ ledger; only explicit user deposits/withdrawals cross through `perp-bridge`.
 ./scripts/demo-perp-mvp.sh
 ```
 
-Open <http://127.0.0.1:24500/demo/>. The script builds and starts:
+The BFF API listens on `http://127.0.0.1:24500` (the script prints how to start the trading
+terminal against it). It builds and starts:
 
 | Component | Address |
 |---|---|
-| Demo BFF / order desk | `127.0.0.1:24500` |
+| Order BFF | `127.0.0.1:24500` |
 | Perp engine (HTTP/gRPC) | `127.0.0.1:24501` / `:25501` |
 | Spot ledger API/Raft | `127.0.0.1:27500` / `:27501` |
 | Perp ledger API/Raft | `127.0.0.1:27600` / `:27601` |
@@ -133,7 +134,7 @@ The namespace-scoped lab endpoints are:
 |---|---|
 | Shared trading terminal | `http://terminal.match-eu-1.example/` |
 | Manager console and API | `http://console.match-eu-1.example/` |
-| Shared order BFF | `http://orders.match-eu-1.example/demo/` |
+| Shared order BFF API | `http://orders.match-eu-1.example/api/v1/` |
 | Perp market data (HTTP) | `http://ws-perp-btcusdt.match-eu-1.example/` |
 | Perp market data (WebSocket) | `ws://ws-perp-btcusdt.match-eu-1.example/ws` |
 | Perp ledger API (in-cluster) | `perp-btcusdt.match-eu-1.svc.cluster.local:7200` |
@@ -158,8 +159,8 @@ TDengine-backed `/klines`/`/bars`. Its streams are `bookTicker`, `trade`,
 the same service at `http://terminal.match-eu-1.example/md/*`. The OrbStack example enables TDengine history for the
 perp feed (`spec.history` in the manifest), so the chart loads bars from the
 existing `market_bars` database. The mark service writes a coarse checkpoint
-every 60 s, so `/demo/api/state` now carries a `mark`; mark-based uPnL panels
-are later UI polish (the #46g P2 read-budget residual is complete).
+every 60 s and `/api/v1/perp/account` carries the mark/risk view; mark-based uPnL
+panels are shown in the terminal (the #46g P2 read-budget residual is complete).
 
 ## Trading terminal
 
@@ -197,10 +198,10 @@ perp account cards, a spot ↔ perp **transfer** form with `Max` and validation,
 the durable transfer history (time, direction, amount, state, reason) and open
 positions/all-target balances. The wallet also shows funding, insurance-pool,
 open-interest, margin-ratio and ADL-rank cards from the replicated perp state.
-It polls every configured target's `/demo/api/assets` plus the selected
-perpetual target's `/demo/api/wallet/transfers`, `/demo/api/perp/positions` and
-`/demo/api/state` every 3 s, so it also works while the Trade view is on a spot
-market. The OrbStack terminal is rolled to
+It follows the private-stream snapshot and uses `/api/v1/assets`,
+`/api/v1/wallet/transfers`, `/api/v1/perp/positions` and `/api/v1/perp/account`
+for reconciliation, so it also works while the Trade view is on a spot market.
+The OrbStack terminal is rolled to
 `matchengine-trading-terminal:arm64-v40`.
 
 ## Manual demo
@@ -256,8 +257,8 @@ Without the browser:
   mark drop from 60000 to 54000 liquidated users 101/107, with the deficit clawed back from user
   102's profitable short and the insurance pool balanced. See
   [`LIQUIDATION_AND_FUNDING.md`](./LIQUIDATION_AND_FUNDING.md).
-- Wallet and position views in the order desk; `/demo/api/assets`,
-  `/demo/api/wallet/transfers` and `/demo/api/perp/positions` for clients.
+- Wallet and position views in the trading terminal; `/api/v1/assets`,
+  `/api/v1/wallet/transfers`, `/api/v1/perp/positions` and `/api/v1/perp/account` for clients.
 - The engine shard and perp ledger each run three voters in the lab; the perp ledger has a
   three-voter leader-kill test and a live graceful leader kill, and `PerpLedgerClient` follows the
   new leader (redirect cache, member fallback and a `min_seq` read barrier). The Kubernetes
@@ -292,7 +293,6 @@ Without the browser:
 - `perp_ledger/src/bin/perp-cli.rs` — instrument/account/position admin.
 - `order_system/src/state.rs` — `wallet_transfer`, `wallet_transfers` and
   `perp_positions`.
-- `order_system/web/index.html` — collateral wallet and perp positions panel.
 - `scripts/demo-perp-mvp.sh` — full-stack perp launcher and smoke harness.
 - `scripts/demo-local-mvp.sh` — single-node spot+perp launcher (no Kubernetes);
   `--smoke` runs `scripts/local-stack-smoke.py`.

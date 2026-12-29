@@ -398,10 +398,9 @@ mod tests {
         assert!(!INDEX.contains("orderTicketForm"));
         assert!(!INDEX.contains("submitOrderTicket"));
         assert!(!INDEX.contains("/shards/${encodeURIComponent(selection.shard.name)}/orders"));
-        assert!(INDEX.contains("function orderSystemWebuiUrl"));
-        assert!(INDEX.contains("/demo/"));
-        assert!(INDEX.contains("<th>Order desk</th>"));
-        assert!(INDEX.contains("Demo order desk"));
+        assert!(INDEX.contains("function orderSystemBffUrl"));
+        assert!(INDEX.contains("<th>BFF API</th>"));
+        assert!(INDEX.contains("order BFF API"));
         assert!(INDEX.contains("market-table order-system-table"));
         assert!(INDEX.contains(".order-system-table th:nth-child(3)"));
         assert!(INDEX.contains(".service-image"));
@@ -536,7 +535,7 @@ mod tests {
         assert!(INDEX.contains("Shared terminal"));
         assert!(INDEX.contains("Open trading terminal ↗"));
         assert!(INDEX.contains("/md/*"));
-        assert!(INDEX.contains("/demo/api/*"));
+        assert!(INDEX.contains("/api/v1/*"));
         // View switching, hash boot mapping and live refresh.
         assert!(INDEX.contains("currentView === \"tradingterminal\""));
         assert!(INDEX.contains("view === \"tradingterminal\""));
@@ -724,9 +723,9 @@ mod tests {
         assert!(INDEX.contains("function issueHtml("));
         // #61k options live refresh and quickstart order-desk front door hint.
         assert!(INDEX.contains("currentView === \"options\" && liveTicks % 3 === 0"));
-        assert!(INDEX.contains("function orderDeskFallbackUrl("));
+        assert!(INDEX.contains("function orderBffFallbackUrl("));
         assert!(INDEX.contains("quickstart front door"));
-        assert!(INDEX.contains("18081/demo/"));
+        assert!(INDEX.contains(":18081"));
         // #61l server-side contract explorer, conditions/chain, cache, search palette.
         assert!(INDEX.contains("optionContractsView"));
         assert!(INDEX.contains("/contracts?"));

@@ -1,6 +1,6 @@
 //! Private asset-balance push socket for the spot/perp/options desk.
 //!
-//! The terminal used to poll `/demo/api/assets` once per second for the
+//! The terminal used to poll `/api/v1/assets` once per second for the
 //! selected target and once per wallet account every three seconds. The BFF
 //! already owns a one-second perp user-state cache, so this socket pushes the
 //! same `AssetsState` snapshot from one server-side read and only sends a
@@ -15,7 +15,7 @@
 //! receives the same changed frame, so the server cost is bounded by the
 //! number of distinct logged-in accounts, not by the number of sockets.
 //!
-//! REST `/demo/api/assets` remains the fallback for clients without a socket.
+//! REST `/api/v1/assets` remains the fallback for clients without a socket.
 
 use std::collections::HashMap;
 use std::future::Future;
@@ -29,7 +29,7 @@ use std::time::Instant;
 
 use actix_web::HttpRequest;
 use actix_web::HttpResponse;
-use actix_web::routes;
+use actix_web::get;
 use actix_web::web;
 use actix_ws::CloseCode;
 use actix_ws::CloseReason;
@@ -327,15 +327,13 @@ async fn poll_loop(hub: Arc<AssetHub>) {
 
 #[derive(Deserialize)]
 pub struct PrivateAssetsQuery {
-    /// Target id (the `product` alias is kept for the existing WebUI/scripts).
+    /// Target id (`product` is accepted as a legacy alias).
     #[serde(default, alias = "target")]
     pub product: Option<String>,
     #[serde(default)]
     pub user_id: Option<u64>,
 }
 
-#[routes]
-#[get("/demo/api/private/assets")]
 #[get("/api/v1/private/assets")]
 pub async fn private_assets(
     request: HttpRequest,

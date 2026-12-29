@@ -84,7 +84,6 @@ COPY delivery_ledger/src ./delivery_ledger/src
 
 COPY order_system/Cargo.toml order_system/Cargo.lock ./order_system/
 COPY order_system/src ./order_system/src
-COPY order_system/web ./order_system/web
 
 COPY market_data_system/Cargo.toml market_data_system/Cargo.lock ./market_data_system/
 COPY market_data_system/src ./market_data_system/src

@@ -460,9 +460,7 @@ async fn options_bff_native_and_binance_surfaces_round_trip() {
             .service(crate::options_api::margin_quote_handler)
             .service(crate::options_api::cancel_all_handler)
             .service(crate::options_api::delete_orders_handler)
-            .service(crate::api::backends)
             .service(crate::api::public_backends)
-            .service(crate::api::state)
             .service(crate::api::wallet_transfer)
             .service(crate::eapi::exchange_info_handler)
             .service(crate::eapi::place_order)
@@ -738,13 +736,13 @@ async fn options_bff_native_and_binance_surfaces_round_trip() {
     assert_eq!(mark_body["tradingStatus"], "TRADING");
     assert_eq!(mark_body["cutoffTime"], 1_799_999_000_000u64);
 
-    // #63g: /demo/api/backends and /demo/api/state publish the same canonical
-    // symbol/feed identity, terms and camelCase precision metadata (with the
-    // legacy snake_case fields kept as aliases).
+    // #63g: /api/v1/backends publishes the canonical symbol/feed identity,
+    // terms and camelCase precision metadata (with the legacy snake_case
+    // fields kept as aliases) without internal topology fields.
     let response = actix_web::test::call_service(
         &app,
         actix_web::test::TestRequest::get()
-            .uri("/demo/api/backends")
+            .uri("/api/v1/backends")
             .to_request(),
     )
     .await;
@@ -779,43 +777,9 @@ async fn options_bff_native_and_binance_surfaces_round_trip() {
     assert_eq!(options_backend["stepSize"], "1");
     assert_eq!(backends["targets"][0]["symbol"], contract_symbol);
     assert_eq!(backends["targets"][0]["targetId"], "qqq-options");
-
-    let response = actix_web::test::call_service(
-        &app,
-        actix_web::test::TestRequest::get()
-            .uri(&format!(
-                "/demo/api/state?target={contract_symbol}&user_id=7&include_backends=false"
-            ))
-            .to_request(),
-    )
-    .await;
-    assert_eq!(actix_web::http::StatusCode::OK, response.status());
-    let demo_state: serde_json::Value = actix_web::test::read_body_json(response).await;
-    assert_eq!(demo_state["target"], contract_symbol);
-    assert_eq!(demo_state["targetId"], "qqq-options");
-    assert_eq!(demo_state["backend"]["symbol"], contract_symbol);
-    assert_eq!(demo_state["backend"]["targetId"], "qqq-options");
-    assert_eq!(demo_state["backend"]["contractId"], CONTRACT);
-    assert_eq!(demo_state["backend"]["marketDataSymbol"], "qqq-options");
-    assert_eq!(demo_state["backend"]["priceTick"], "0.01");
-    assert!(demo_state.get("backends").is_none());
-
-    let response = actix_web::test::call_service(
-        &app,
-        actix_web::test::TestRequest::get()
-            .uri(&format!(
-                "/demo/api/state?target={contract_symbol}&user_id=7"
-            ))
-            .to_request(),
-    )
-    .await;
-    assert_eq!(actix_web::http::StatusCode::OK, response.status());
-    let demo_state: serde_json::Value = actix_web::test::read_body_json(response).await;
-    assert_eq!(demo_state["backends"]["options"]["symbol"], contract_symbol);
-    assert_eq!(
-        demo_state["backends"]["options"]["marketDataSymbol"],
-        "qqq-options"
-    );
+    assert!(options_backend.get("http_addr").is_none());
+    assert!(options_backend.get("engine_id").is_none());
+    assert!(options_backend.get("order_entry").is_none());
 
     let response = actix_web::test::call_service(
         &app,
@@ -1114,7 +1078,7 @@ async fn options_bff_native_and_binance_surfaces_round_trip() {
     assert_eq!("QQQ-270115-500-C", symbols[0]["symbol"]);
     assert_eq!(100, symbols[0]["unit"]);
     assert_eq!(2, symbols[0]["priceScale"]);
-    // Canonical metadata matches native/demo surfaces; targetId is the
+    // Canonical metadata matches native surfaces; targetId is the
     // internal BFF target id, never the public symbol (#63g).
     assert_eq!("qqq-options", symbols[0]["targetId"]);
     assert_eq!(1, symbols[0]["contractId"]);
@@ -1818,7 +1782,7 @@ async fn options_bff_native_and_binance_surfaces_round_trip() {
     let response = actix_web::test::call_service(
         &app,
         actix_web::test::TestRequest::post()
-            .uri("/demo/api/wallet/transfer")
+            .uri("/api/v1/wallet/transfer")
             .insert_header(("X-Demo-Action", "submit"))
             .set_json(serde_json::json!({
                 "user_id": 7,

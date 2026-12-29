@@ -161,7 +161,7 @@ same-origin:
 - `/private/stream` → the options listen-key user-data WebSocket on the order-system BFF
 - `/api/v1/private/stream`, `/api/v1/private/(assets|events)` → the desk and wallet private
   push sockets on the order-system BFF (WebSocket upgrade headers are preserved)
-- `/api/v1/*`, `/api/v3/*`, `/fapi/v1/*`, `/delivery/v1/*`, `/options/v1/*` and `/eapi/v1/*` → the order-system BFF (the internal `/demo/api/*` console is not proxied)
+- `/api/v1/*`, `/api/v3/*`, `/fapi/v1/*`, `/delivery/v1/*`, `/options/v1/*` and `/eapi/v1/*` → the order-system BFF
 - `Host $host` is preserved so the BFF's `X-Demo-Action`/Origin check passes.
 
 Upstreams resolve at request time through `resolver ${DNS_UPSTREAM}` (the
@@ -178,7 +178,7 @@ reinvented:
 - `src/lib/book.ts` — the snapshot/diff assembler (`U <= lastUpdateId + 1 <= u`,
   gap → stale until resync) from the same page
 - `src/lib/desk.ts` — the order-desk REST client (`fetchJSON`/`postJSON`,
-  ticket bodies) from `order_system/web/app.js`
+  ticket bodies)
 - `src/lib/options.ts` — options chain/contract/mark/state/order/margin
   client, including the durable 202 intent and cancel path
 - `src/lib/optionTicket.ts` — pure option deep-link parsing, positive-price

@@ -16,7 +16,7 @@ products. `/api/v3/userDataStream`, `/fapi/v1/listenKey`, `/eapi/v1/listenKey` a
 `/options/v1/private/listen-key` all create/keepalive/delete in the same `ListenKeyStore`
 (shared NATS JetStream KV when `--nats-url` is set, process-local fallback otherwise), and every
 store revocation runs local hooks that close matching options and desk sockets with
-`listenKeyExpired`. `/private/stream`, `/ws/<listenKey>` and `/demo/api/private/stream` resolve
+`listenKeyExpired`. `/private/stream`, `/ws/<listenKey>` and `/api/v1/private/stream` resolve
 the target/product alias to the options or desk protocol; spot/perp sockets also accept a shared
 listen key (legacy `user_id` remains for the demo trust model). Options reconnects accept
 `afterSeq`/`cursor` and replay a bounded 512-frame per-user ring strictly after the cursor

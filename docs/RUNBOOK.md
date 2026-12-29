@@ -25,7 +25,7 @@ fast functional checks; it is **not** a production or HA profile.
 | Spot engine | `127.0.0.1:24901` (gRPC `25901`) | BTC/USDT spot, symbol 1 |
 | Perp engine | `127.0.0.1:24902` (gRPC `25902`) | BTC/USDT perp, symbol 2 |
 | Perp mark | `127.0.0.1:27950` | deterministic mock at 60000 |
-| Order BFF | `127.0.0.1:24900` | desk at `/demo/` |
+| Order BFF | `127.0.0.1:24900` | REST/WS API (`/api/v1/*`) |
 | Market data | `127.0.0.1:24980` | optional; both symbols |
 | Terminal | `127.0.0.1:24990` | optional Vite dev server |
 
@@ -49,8 +49,9 @@ with **10 BTC** and **1,000,000 USDT** on the spot ledger.
 ./scripts/demo-local-mvp.sh
 ```
 
-Open <http://127.0.0.1:24900/demo/>. The ticket's target selector has **BTC/USDT Spot** and
-**BTC/USDT Perp**. The script prints the exact URLs and log path when it is ready.
+The BFF API listens on `http://127.0.0.1:24900` (`/api/v1/*`). Start the browser UI with
+`./scripts/demo-local-mvp.sh --terminal` and open <http://127.0.0.1:24990/>. The script prints the
+exact URLs and log path when it is ready.
 
 **Smoke mode**
 
@@ -88,8 +89,9 @@ python3 scripts/local-stack-smoke.py \
 ```
 
 This runs two engines, two single-voter ledgers, four workers, the bridge, the mark service and
-the BFF — no feed service and no UI process. The ticket and `/demo/api/*` still work; only the
-WebSocket book/chart and the React terminal need market data. `--terminal` is off by default.
+the BFF — no feed service and no UI process. The BFF REST API under `/api/v1/*` and order entry
+still work; only the WebSocket book/chart and the React terminal need market data. `--terminal`
+is off by default.
 See [Resource footprint](#resource-footprint-on-a-laptop) for measured RSS.
 
 **Release binaries**
@@ -224,7 +226,7 @@ oldest retained engine event when no cursor exists.
 
 `--target` accepts a configured BFF target id (`qqq-630c`), the contract symbol
 (`QQQ-261225-630-C`), or a strike alias such as `qqq-500c`; the symbol and
-alias forms are resolved through `/demo/api/backends` and the chain. The maker
+alias forms are resolved through `/api/v1/backends` and the chain. The maker
 adds a small random jitter and a bounded random walk around the mark
 (`--jitter`/`--drift`), and the taker builds inventory up to `--max-position`
 before selling it down, so the tape prints runs of buys and sells. Open
@@ -330,21 +332,21 @@ directory. The default (delete on start) avoids stale Raft membership and locked
 
 **Manual spot flow**
 
-1. Open the desk, choose **BTC/USDT Spot**, user `1`, and place `Buy 0.1 BTC @ 60000` (GTC).
+1. Start with `--terminal`, open the terminal at <http://127.0.0.1:24990/>, choose **BTC/USDT Spot**, user `1`, and place `Buy 0.1 BTC @ 60000` (GTC).
 2. Switch the user to `2` and place `Sell 0.1 BTC @ 60000`.
 3. The fills settle through the spot ledger; the wallet and
-   `GET /demo/api/assets?target=btcusdt&user_id=1` show the BTC/USDT movement.
+   `GET /api/v1/assets?target=btcusdt&user_id=1` show the BTC/USDT movement.
 
 ```sh
 # Place a spot buy; the response is 202 with an intent_id and status_url.
-curl -sS -X POST http://127.0.0.1:24900/demo/api/orders \
+curl -sS -X POST http://127.0.0.1:24900/api/v1/orders \
   -H 'Content-Type: application/json' -H 'X-Demo-Action: submit' \
   -d '{"side":"Buy","user_id":1,"target":"btcusdt","type":"Limit","tif":"GTC",
        "price":"60000","volume":"0.1","volume_unit":"base",
        "client_order_id":"manual-spot-buy"}'
 
 # Poll the intent until it is open/filled.
-curl -sS 'http://127.0.0.1:24900/demo/api/orders/<intent_id>?target=btcusdt'
+curl -sS 'http://127.0.0.1:24900/api/v1/orders/<intent_id>?target=btcusdt'
 
 # Ledger balances for the user.
 ./ledger/target/debug/ledger-cli --addr 127.0.0.1:27800 account --user 1 --asset USDT
@@ -356,8 +358,8 @@ the intent path. The script configures BTC/USDT spot with `fee_asset_policy: rec
 
 **Manual perpetual flow**
 
-1. Choose **BTC/USDT Perp** and use the wallet's collateral panel to deposit (for example 1000
-   USDT) from spot. Wait for the transfer state `complete`.
+1. In the terminal choose **BTC/USDT Perp** and use the wallet's collateral panel to deposit (for
+   example 1000 USDT) from spot. Wait for the transfer state `complete`.
 2. Place `Buy 0.1 BTC @ 60000` with 10x leverage as user `1`, then `Sell 0.1 BTC @ 60000` as
    user `2`. The positions tab shows the long and short.
 3. The mark header, funding countdown and risk cards come from the mock mark service. Use
@@ -366,13 +368,13 @@ the intent path. The script configures BTC/USDT spot with `fee_asset_policy: rec
 
 ```sh
 # Deposit spot USDT into perp collateral.
-curl -sS -X POST http://127.0.0.1:24900/demo/api/wallet/transfer \
+curl -sS -X POST http://127.0.0.1:24900/api/v1/wallet/transfer \
   -H 'Content-Type: application/json' -H 'X-Demo-Action: submit' \
   -d '{"user_id":1,"target":"btcusdt-perp","direction":"deposit",
        "amount":"1000","client_transfer_id":"manual-perp-deposit"}'
 
 # Positions and perp account.
-curl -sS 'http://127.0.0.1:24900/demo/api/perp/positions?target=btcusdt-perp&user_id=1'
+curl -sS 'http://127.0.0.1:24900/api/v1/perp/positions?target=btcusdt-perp&user_id=1'
 ./perp_ledger/target/debug/perp-cli --perp-addr 127.0.0.1:27900 positions --user 1
 ```
 
@@ -791,7 +793,7 @@ cargo run --bin k8s-control-plane -- restore --input /tmp/delivery-backup --dril
 
 ```sh
 curl -s http://console.match-eu-1.example/api/v1/health
-curl -s -o /dev/null -w '%{http_code}\n' http://orders.match-eu-1.example/demo/
+curl -s -o /dev/null -w '%{http_code}\n' http://orders.match-eu-1.example/health
 curl -s -o /dev/null -w '%{http_code}\n' http://terminal.match-eu-1.example/
 curl -s -D - 'http://terminal.match-eu-1.example/md/klines?symbol=gbpusd&interval=1s&limit=5' \
   | head -20
@@ -1389,7 +1391,7 @@ kubectl apply -f k8s_control_plane/deploy/web-ingress.yaml
 
 # The console, shard links and market-data hosts now resolve through OrbStack DNS + the front door
 curl -s -o /dev/null -w '%{http_code}\n' http://console.match-eu-1.example/
-curl -s -o /dev/null -w '%{http_code}\n' http://orders.match-eu-1.example/demo/
+curl -s -o /dev/null -w '%{http_code}\n' http://orders.match-eu-1.example/health
 curl -s -o /dev/null -w '%{http_code}\n' http://ws-fx-eu-02.match-eu-1.example/
 ```
 
@@ -1399,8 +1401,8 @@ The static web hosts are:
 |---|---|
 | `console.match-eu-1.example` | Control-plane GUI, manager API and the per-pod engine-console proxy. |
 | `engine.match-eu-1.example` | Stable engine-console origin. The root redirects to `console.match-eu-1.example/?view=engine`; open a console at `http://engine.match-eu-1.example/api/v1/shards/<shard>/processes/<symbol>/pods/<pod>/console/`. |
-| `orders.match-eu-1.example` | The single stateless order desk (`/demo/`), load-balanced across all order-system replicas. |
-| `users-<n>.orders.match-eu-1.example` | Migration aliases for the former per-shard WebUIs; they point at the same order desk. |
+| `orders.match-eu-1.example` | The single stateless order BFF API (`/api/v1/*`), load-balanced across all order-system replicas. |
+| `users-<n>.orders.match-eu-1.example` | Migration aliases for the former per-shard hosts; they point at the same order BFF. |
 | `fast-ws-*.match-eu-1.example`, `ws-fx-eu-02.match-eu-1.example` | Market-data fast/terminal WebSocket hosts. |
 
 The manager and order hosts are still plaintext and unauthenticated in the demo. The `orders` host
@@ -1903,15 +1905,15 @@ digest-pinned field for a new reference.
 
 One stateless Deployment rolls with `maxUnavailable: 0` and `maxSurge: 1`; there is no quorum or
 leader-transfer gate. Every instance serves every user — the BFF no longer enforces user ranges —
-and sets `owner_id` on new orders. The base host `http://<spec.ingress>/demo/` is the one order desk
-(the former `users-<n>.<ingress>` hosts remain as aliases). The manager **order systems** tab lists
-the capacity ranges, targets, HPA bounds, readiness and one **WebUI** link to the base host
-(`https` with `tlsSecret`), and has an **upgrade** action. Order entry happens in the order-system
-WebUI; the manager neither renders an order ticket nor proxies orders, and no user-ID routing
-gateway is needed. For the hosts to load in the local demo, install the ingress controller and front
-door described in [Reach the demo ingress hosts](#reach-the-demo-ingress-hosts); for example open
-`http://orders.match-eu-1.example/demo/`. If the ingress is not installed, port-forward the
-`orders` Service and open `/demo/`.
+and sets `owner_id` on new orders. The base host `http://<spec.ingress>` serves the one order BFF
+API (`https` with `tlsSecret`; the former `users-<n>.<ingress>` hosts remain as aliases). The
+manager **order systems** tab lists the capacity ranges, targets, HPA bounds, readiness and the BFF
+base URL, and has an **upgrade** action. Order entry happens in the trading terminal; the manager
+neither renders an order ticket nor proxies orders, and no user-ID routing gateway is needed. For
+the hosts to load in the local demo, install the ingress controller and front door described in
+[Reach the demo ingress hosts](#reach-the-demo-ingress-hosts); for example call
+`http://orders.match-eu-1.example/api/v1/backends`. If the ingress is not installed, port-forward
+the `orders` Service and use `/api/v1/*`.
 
 For a Binance-style full-screen experience, deploy the React trading terminal
 (`trading_terminal/`, see its README) with
@@ -2114,8 +2116,8 @@ are deliberately untouched: the engine may hold the order, so they still need pe
 
 `seed` reads each account first and deposits only the shortfall, so a re-run converges. The cursor
 must advance past the tail the ingestor started at once the first enforced order fills. A `202` from
-`POST /demo/api/orders` means the intent is committed but the engine outcome is unknown; poll the
-`Location` header (`GET /demo/api/orders/{intent_id}?target=<target>`) until it reports `open`,
+`POST /api/v1/orders` means the intent is committed but the engine outcome is unknown; poll the
+`Location` header (`GET /api/v1/orders/{intent_id}?target=<target>`) until it reports `open`,
 `partially_filled`, `filled` or `cancelled`.
 
 The BFF uses ledger-only entry for every target with `ledgerAddr`: it never submits an order to the

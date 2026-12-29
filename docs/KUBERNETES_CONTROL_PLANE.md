@@ -2452,7 +2452,7 @@ reports `Disabled`). `POST .../upgrade` writes `spec.image`, validates the scope
 the operator roll one shard at a time; upgrades are refused while paused. There is no Raft quorum,
 leader transfer or wire-version gate. The order system is **stateless**: every
 instance serves every user, one Deployment/Service/PDB/HPA is rendered per `OrderSystem`, and the
-base host `http://<spec.ingress>/demo/` is the single order desk (`https` when `spec.tlsSecret` is
+base host `http://<spec.ingress>` serves the single order BFF (`https` when `spec.tlsSecret` is
 set); the former `<shard>.<ingress>` hosts remain as migration aliases pointing at the same
 Service. `OrderSystem.spec.shards` is now capacity metadata only — no user-ID range is enforced in
 the BFF. The manager **order systems** view lists the ranges, targets, configured HPA bounds and

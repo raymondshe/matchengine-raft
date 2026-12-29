@@ -223,9 +223,9 @@ at 128 per `/write_batch`, while the ledger also updates holds, intents and the
 outbox. C=32 is the better operating point: it reaches ~155k/s with a 45.9 ms
 p99, while C=64 holds ~152k/s with a 156 ms p99.
 
-The BFF's `/demo/api/orders/batch` now reserves all tickets with one
+The BFF's `/api/v1/orders/batch` now reserves all tickets with one
 `SubmitBatch` RPC instead of N concurrent `Submit` calls, and
-`/demo/api/orders/cancel/batch` records all cancels in one batch entry. Both are
+`/api/v1/orders/cancel/batch` records all cancels in one batch entry. Both are
 covered end-to-end by the ledger-only BFF acceptance test.
 
 ### Fsync interval after group commit (2026-12-05)

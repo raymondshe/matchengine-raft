@@ -87,8 +87,6 @@ use crate::perp_flow::PerpEnforcement;
 use crate::perp_flow::validate_order_shape;
 
 pub const MAX_STATE_ORDERS: usize = matchengine_raft::network::api::MAX_ORDER_READ_PAGE;
-/// Bound the number of per-user state snapshots held by one BFF target.
-const MAX_STATE_CACHE_ENTRIES: usize = 256;
 pub const DEFAULT_EVENTS_LIMIT: usize = 100;
 pub const SCHEMA_VERSION: u8 = 3;
 /// Hard cap for a synchronous order wait (`wait_ms`/`waitMs`). Older clients
@@ -141,18 +139,6 @@ static NEXT_WALLET_REF: AtomicU64 = AtomicU64::new(1);
 pub const DEFAULT_ORDER_WAIT_MS: u64 = 0;
 const PERPETUAL_POLICY_HINT: &str =
     "linear perpetual requires fee_asset_policy=quote; configure the symbol before trading";
-/// A 1 Hz desk poll must not clone the whole engine book on every request.
-/// 250 ms is short enough that an external fill is visible on the next poll,
-/// while concurrent/consecutive pollers share one full-book read.
-/// Full desk-state snapshot TTL. Client polls at ~1 Hz should all read the
-/// same cached snapshot; a successful write invalidates it immediately.
-const STATE_CACHE_TTL: Duration = Duration::from_millis(1_000);
-/// Serialized `/api/v1/state` response cache window. Sub-10 ms poll bursts hit
-/// the cached JSON bytes instead of re-cloning and re-serializing the snapshot;
-/// local writes clear it immediately and out-of-process updates become visible
-/// within this bounded window (a few millisecond poll coalescing, not a 1 s
-/// snapshot cache).
-const STATE_JSON_CACHE_TTL: Duration = Duration::from_millis(10);
 /// Short poll-coalescing window for serialized `/api/v1/events` pages. A burst
 /// of identical `wait_ms=0` polls shares one engine event read and one JSON
 /// serialization; new events/cursors become visible within this bounded window
@@ -161,12 +147,7 @@ const EVENTS_JSON_CACHE_TTL: Duration = Duration::from_millis(10);
 /// Bounds for transient serialized-body cache maps. Entries are keyed by query
 /// shape/cursor; clearing on the cap keeps a long-running poller with moving
 /// cursors or many users from growing the maps without bound.
-const MAX_STATE_JSON_CACHE_ENTRIES: usize = 256;
-const MAX_STATE_FULL_JSON_CACHE_ENTRIES: usize = 256;
 const MAX_EVENTS_JSON_CACHE_ENTRIES: usize = 64;
-/// Poll-coalescing window for serialized full state responses that embed the
-/// backends catalog (`include_backends=true`).
-const STATE_FULL_JSON_CACHE_TTL: Duration = Duration::from_millis(10);
 /// Poll-coalescing window for the serialized `/api/v1/backends` body; after it
 /// elapses the body is revalidated against the options/delivery ledger applied
 /// sequences, target phases and catalog revision.
@@ -531,28 +512,6 @@ pub struct TargetsFile {
     pub targets: Vec<TargetSpec>,
 }
 
-/// One bounded (per-user or legacy all-user) state snapshot for an engine
-/// target. Refreshed at most once per second per user/depth view.
-#[derive(Clone)]
-struct CachedState {
-    fetched_at: Instant,
-    /// Engine event cursor the snapshot was built from. Out-of-process
-    /// dispatcher binds/cancels/amends advance it and invalidate the cache even
-    /// inside the 1 s TTL.
-    version: Option<EventId>,
-    state: EngineState,
-}
-
-/// Serialized compact state response (`include_backends=false`) shared by
-/// concurrent pollers behind one per-query async slot.
-struct CachedStateJson {
-    fetched_at: Instant,
-    bytes: Bytes,
-}
-
-type StateJsonSlot = Arc<AsyncMutex<Option<CachedStateJson>>>;
-type StateJsonCache = std::sync::Mutex<HashMap<(usize, Option<u64>), StateJsonSlot>>;
-
 /// Serialized `wait_ms=0` event page shared by identical poll bursts.
 struct CachedEventsJson {
     fetched_at: Instant,
@@ -563,21 +522,11 @@ struct CachedBackends {
     fetched_at: Instant,
     token: String,
     state: BackendsState,
-    bytes: Bytes,
-}
-
-struct CachedPollJson {
-    fetched_at: Instant,
-    bytes: Bytes,
 }
 
 type EventsJsonKey = (Option<(u64, u32)>, usize);
 type EventsJsonSlot = Arc<AsyncMutex<Option<CachedEventsJson>>>;
 type EventsJsonCache = std::sync::Mutex<HashMap<EventsJsonKey, EventsJsonSlot>>;
-
-type StateFullJsonKey = (String, usize, Option<u64>);
-type StateFullJsonSlot = Arc<AsyncMutex<Option<CachedPollJson>>>;
-type StateFullJsonCache = std::sync::Mutex<HashMap<StateFullJsonKey, StateFullJsonSlot>>;
 
 /// One shared full-book snapshot per engine target. All user views filter
 /// this snapshot instead of issuing an engine read per user.
@@ -586,12 +535,6 @@ struct FullBookCache {
     version: Option<EventId>,
     orders: Arc<Vec<Order>>,
     stops: Arc<Vec<Order>>,
-}
-
-#[derive(Clone, Copy)]
-enum StateBook {
-    Orders,
-    Stops,
 }
 
 fn default_wallet_transfer_ref() -> String {
@@ -616,6 +559,29 @@ fn wallet_transfer_id(user: u64, target: &str, client_ref: &str) -> u128 {
     let mut bytes = [0u8; 16];
     bytes.copy_from_slice(&digest.as_bytes()[..16]);
     (u128::from_le_bytes(bytes) & !BRIDGE_REF_NAMESPACE).max(1)
+}
+
+/// Preserve the live hold/principal ratio across a spot amend, releasing or
+/// reserving the difference. The result stays strictly positive without
+/// rounding sub-unit holds up to a whole currency unit.
+pub(crate) fn amended_spot_hold_amount(
+    previous_hold: Fixed,
+    current_principal: Fixed,
+    new_principal: Fixed,
+) -> Fixed {
+    let scale = if current_principal > Fixed::ZERO {
+        previous_hold
+            .checked_div(current_principal)
+            .unwrap_or(Fixed::from_units(1))
+            .max(Fixed::ZERO)
+    } else {
+        Fixed::from_units(1)
+    };
+    new_principal
+        .checked_mul(scale)
+        .unwrap_or(new_principal)
+        .max(new_principal)
+        .max(Fixed::from_raw(1))
 }
 
 /// One collateral account in the unified wallet. The perp and options ledgers
@@ -995,12 +961,6 @@ pub struct EngineBackend {
     /// risk, margin, reservation or correctness path reads this map; losing it
     /// on pod loss only drops an estimate from a read view.
     leverages: Mutex<HashMap<u64, u32>>,
-    /// Per-user (or legacy all-user) snapshot per depth, shared by every client
-    /// of this engine. Each entry is already bounded to the display page.
-    state_cache: AsyncMutex<HashMap<(usize, Option<u64>), CachedState>>,
-    /// Serialized compact state responses keyed by `(depth, user_id)` with a
-    /// per-key async slot so poll bursts coalesce one response build.
-    state_json_cache: StateJsonCache,
     /// Serialized event pages keyed by `(after, limit)` with a per-query slot.
     events_json_cache: EventsJsonCache,
     /// Coalesces concurrent engine `events_status` cursor checks so a burst of
@@ -1303,8 +1263,6 @@ impl EngineBackend {
             market_data_addr,
             market_data_symbol,
             leverages: Mutex::new(HashMap::new()),
-            state_cache: AsyncMutex::new(HashMap::new()),
-            state_json_cache: std::sync::Mutex::new(HashMap::new()),
             events_json_cache: std::sync::Mutex::new(HashMap::new()),
             status_flight: crate::poll::SingleFlight::new(),
             full_book_cache: AsyncMutex::new(None),
@@ -2236,13 +2194,9 @@ impl EngineBackend {
             .insert(sequence, leverage);
     }
 
-    /// Clears only the short-lived serialized state/event bodies; callers
-    /// that hold `&DemoApp` can use this synchronously after a local write.
+    /// Clears the short-lived serialized event bodies; callers that hold
+    /// `&DemoApp` can use this synchronously after a local write.
     pub(crate) fn invalidate_json_caches(&self) {
-        self.state_json_cache
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .clear();
         self.events_json_cache
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
@@ -2255,7 +2209,6 @@ impl EngineBackend {
     pub(crate) async fn invalidate_caches(&self) {
         // Symbol config is separate and immutable once trading starts; its
         // cache is cleared on ConfigureSymbol rather than every write.
-        self.state_cache.lock().await.clear();
         self.invalidate_json_caches();
         *self.full_book_cache.lock().await = None;
         if let Some(perp) = &self.perp {
@@ -2489,147 +2442,6 @@ impl EngineBackend {
             .and_then(|status| status.last_event_id)
     }
 
-    /// Returns a cached bounded snapshot for one user (or the legacy all-user
-    /// view), gated by the engine event cursor. A cached snapshot is reused
-    /// only while the cursor and TTL still match; an out-of-process dispatcher
-    /// bind/cancel/amend advances the cursor and forces a fresh state read.
-    /// `fresh` bypasses and repopulates both the state and full-book caches.
-    /// Returns `(state, freshly_fetched)` so the caller can also refresh
-    /// per-user ledger views.
-    async fn state(
-        &self,
-        depth: usize,
-        user_id: Option<u64>,
-        fresh: bool,
-    ) -> Result<(EngineState, bool), ApiError> {
-        let depth = depth.clamp(1, 200);
-        let key = (depth, user_id);
-        let mut prefetched = None;
-        if !fresh {
-            // Validate a cached snapshot without holding the cache lock across
-            // the status RPC: concurrent readers share one coalesced status
-            // check and no longer queue behind a single global mutex.
-            let cached = {
-                let cache = self.state_cache.lock().await;
-                cache
-                    .get(&key)
-                    .filter(|cached| cached.fetched_at.elapsed() < STATE_CACHE_TTL)
-                    .cloned()
-            };
-            if let Some(cached) = cached {
-                match self.shared_events_status().await {
-                    Ok(status) if status.last_event_id == cached.version => {
-                        return Ok((cached.state, false));
-                    }
-                    Ok(status) => prefetched = Some(status),
-                    Err(_) => {
-                        // Keep serving the last good snapshot while the engine
-                        // status RPC is unavailable; the TTL still expires.
-                        return Ok((cached.state, false));
-                    }
-                }
-            }
-        }
-        // Held across the fetch so concurrent pollers for the same view queue
-        // behind one refresh; a peer may have refreshed while we waited.
-        let mut cache = self.state_cache.lock().await;
-        if !fresh
-            && let Some(cached) = cache.get(&key).cloned()
-            && cached.fetched_at.elapsed() < STATE_CACHE_TTL
-        {
-            let status = match prefetched.take() {
-                Some(status) => Some(status),
-                None => match self.shared_events_status().await {
-                    Ok(status) => Some(status),
-                    Err(_) => return Ok((cached.state, false)),
-                },
-            };
-            if let Some(status) = status {
-                if status.last_event_id == cached.version {
-                    return Ok((cached.state, false));
-                }
-                prefetched = Some(status);
-            }
-        }
-        let state = self.fetch_state(depth, user_id, prefetched, fresh).await?;
-        cache.insert(
-            key,
-            CachedState {
-                fetched_at: Instant::now(),
-                version: state.events.last_event_id,
-                state: state.clone(),
-            },
-        );
-        if cache.len() > MAX_STATE_CACHE_ENTRIES {
-            let oldest = cache
-                .iter()
-                .min_by_key(|(_, cached)| cached.fetched_at)
-                .map(|(key, _)| *key);
-            if let Some(key) = oldest {
-                cache.remove(&key);
-            }
-        }
-        Ok((state, true))
-    }
-
-    /// Serialized compact `/api/v1/state` snapshot (`include_backends=false`).
-    /// A short per-query cache serves sub-10 ms poll bursts from cached JSON
-    /// bytes; local writes clear it and the cached build is still validated by
-    /// the engine event cursor through [`Self::state`].
-    async fn state_json_compact(
-        &self,
-        depth: usize,
-        user_id: Option<u64>,
-        fresh: bool,
-    ) -> Result<Bytes, ApiError> {
-        let depth = depth.clamp(1, 200);
-        let key = (depth, user_id);
-        let slot = {
-            let mut map = self
-                .state_json_cache
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
-            if map.len() >= MAX_STATE_JSON_CACHE_ENTRIES && !map.contains_key(&key) {
-                map.clear();
-            }
-            map.entry(key)
-                .or_insert_with(|| Arc::new(AsyncMutex::new(None)))
-                .clone()
-        };
-        let mut guard = slot.lock().await;
-        if !fresh
-            && let Some(cached) = guard.as_ref()
-            && cached.fetched_at.elapsed() < STATE_JSON_CACHE_TTL
-        {
-            return Ok(cached.bytes.clone());
-        }
-        let (state_result, perp_result, backend_info) = tokio::join!(
-            self.state(depth, user_id, fresh),
-            self.perp_view(user_id.unwrap_or(0)),
-            self.info_resolved(),
-        );
-        let (state, _) = state_result?;
-        let perp = perp_result?;
-        let response = build_state_response(
-            self.public_id(),
-            self.target_id().to_string(),
-            self.product,
-            backend_info,
-            None,
-            state,
-            perp,
-        );
-        let bytes = Bytes::from(
-            serde_json::to_vec(&response)
-                .map_err(|error| ApiError::decode(format!("state json: {error}")))?,
-        );
-        *guard = Some(CachedStateJson {
-            fetched_at: Instant::now(),
-            bytes: bytes.clone(),
-        });
-        Ok(bytes)
-    }
-
     /// Ledger-backed balances for the terminal wallet. A target without a
     /// ledger returns `ledger: false`; the desk never presents its demo freeze
     /// estimate as a real balance. Non-enforced targets skip the engine read.
@@ -2673,7 +2485,7 @@ impl EngineBackend {
             });
         }
         // Options collateral lives in the options ledger, not the spot ledger.
-        // The wallet reads it through the same `/demo/api/assets` surface so
+        // The wallet reads it through the same `/api/v1/assets` surface so
         // spot, perp and options accounts share one balance shape.
         if let Some(options) = &self.options {
             let symbol: SymbolConfig = self.symbol_config_cached().await?;
@@ -2955,7 +2767,7 @@ impl EngineBackend {
         let symbol: SymbolConfig = self.symbol_config_cached().await?;
         let (instrument, view) = if let Some(perp) = &self.perp {
             let asset = matchengine_ledger::types::asset_id(&symbol.quote_asset.code);
-            // /state is the authoritative desk snapshot: bypass the 1 s poll
+            // The account/snapshot view is authoritative: bypass the 1 s poll
             // cache so an out-of-process ledger mutation (conditional cancel,
             // fill, bind) is reflected as soon as the engine event cursor
             // advances.
@@ -3281,134 +3093,6 @@ impl EngineBackend {
             }
         }
         Ok(result)
-    }
-
-    async fn fetch_state(
-        &self,
-        depth: usize,
-        user_id: Option<u64>,
-        events: Option<EventsStatus>,
-        fresh_book: bool,
-    ) -> Result<EngineState, ApiError> {
-        let symbol: SymbolConfig = self.symbol_config_cached().await?;
-        let events = match events {
-            Some(events) => events,
-            None => self.shared_events_status().await?,
-        };
-        let depth_key = format!("orderbook_depth:{depth}");
-        let (
-            book_result,
-            depth_result,
-            sequence_result,
-            spread_result,
-            last_result,
-            status_result,
-            market_data,
-        ) = tokio::join!(
-            self.full_book_at(fresh_book, events.last_event_id),
-            self.read_json::<BookDepth>(&depth_key),
-            async {
-                let sequence = self.read_text("orderbook_sequence").await?;
-                sequence
-                    .parse::<u64>()
-                    .map_err(|error| ApiError::decode(format!("orderbook_sequence: {error}")))
-            },
-            self.read_optional_fixed("orderbook_spread"),
-            self.read_optional_fixed("orderbook_last_trade_price"),
-            self.client.node_status(),
-            async {
-                self.read_json::<Value>("marketdata_status")
-                    .await
-                    .ok()
-                    .filter(|value| value.as_object().is_some_and(|object| !object.is_empty()))
-            },
-        );
-        let (orders, stops) = book_result?;
-        let order_page = page_from_book(
-            orders.as_slice(),
-            stops.as_slice(),
-            StateBook::Orders,
-            user_id,
-        );
-        let stop_page = page_from_book(
-            orders.as_slice(),
-            stops.as_slice(),
-            StateBook::Stops,
-            user_id,
-        );
-        let depth_state = depth_result?;
-        let sequence = sequence_result?;
-        let spread = spread_result?;
-        let last_trade_price = last_result?;
-        let status = status_result?;
-
-        let leader_id = status.leader_id;
-        let leader_addr = (!status.leader_addr.is_empty()).then_some(status.leader_addr);
-
-        let mut all_orders = self.desk_orders(order_page.orders.as_slice(), &symbol);
-        let mut all_stops = self.desk_orders(stop_page.orders.as_slice(), &symbol);
-        self.enrich_perp_economics(&mut all_orders, &symbol).await;
-        self.enrich_perp_economics(&mut all_stops, &symbol).await;
-        self.enrich_delivery_economics(&mut all_orders, &symbol)
-            .await;
-        self.enrich_delivery_economics(&mut all_stops, &symbol)
-            .await;
-        // The bounded display page is also the freeze-estimate unit. Ledger
-        // balances remain the authority when enforcement is enabled.
-        let freeze = freeze_state(&all_orders, &all_stops);
-        let orders_total = usize::try_from(order_page.total).unwrap_or(usize::MAX);
-        let stops_total = usize::try_from(stop_page.total).unwrap_or(usize::MAX);
-
-        Ok(EngineState {
-            node: NodeState {
-                id: self.engine_id,
-                http_addr: self.http_addr.clone(),
-                is_leader: leader_id == Some(self.engine_id),
-                leader_id,
-                leader_addr,
-                term: status.term,
-                raft_state: status.raft_state,
-                healthy: status.healthy,
-                ready: status.ready,
-            },
-            symbol: SymbolState {
-                config: symbol,
-                // There is no public `symbol_locked` read key; the first accepted
-                // order is the point after which configuration is refused.
-                locked: sequence > 0,
-            },
-            book: BookState {
-                sequence,
-                spread,
-                last_trade_price,
-                depth: DepthState {
-                    bids: depth_state.bids,
-                    asks: depth_state.asks,
-                },
-            },
-            orders: OrdersState {
-                total: orders_total,
-                truncated: order_page.has_more,
-                items: all_orders,
-            },
-            stops: OrdersState {
-                total: stops_total,
-                truncated: stop_page.has_more,
-                items: all_stops,
-            },
-            freeze,
-            events: EventsState {
-                oldest_event_id: events.oldest_event_id,
-                last_event_id: events.last_event_id,
-                retained_events: events.retained_events,
-                evictions_total: events.evictions_total,
-                retention_limit: events.retention_limit,
-            },
-            market_data: MarketDataState {
-                enabled: market_data.is_some(),
-                status: market_data,
-            },
-        })
     }
 
     pub async fn book(&self, limit: usize) -> Result<FullBookResponse, ApiError> {
@@ -3797,7 +3481,7 @@ impl EngineBackend {
             // The dispatcher submits each reserved intent. Wait for all of
             // them, but keep the batch response shape: an item that is still
             // pending reports its intent id and state, and the client polls
-            // `/demo/api/orders/{id}`.
+            // `/api/v1/orders/{intent_id}`.
             let waits: Vec<(u128, Duration)> = ready
                 .iter()
                 .map(|(_, wait_ms, intent)| (intent.order_id, Duration::from_millis(*wait_ms)))
@@ -6836,18 +6520,8 @@ impl EngineBackend {
             };
             // Preserve the existing fee/price-improvement reserve ratio while
             // allowing a reduction to release the difference.
-            let scale = if current_principal > Fixed::ZERO {
-                intent
-                    .hold_amount
-                    .checked_div(current_principal)
-                    .unwrap_or(Fixed::from_units(1))
-            } else {
-                Fixed::from_units(1)
-            };
-            let new_hold = principal
-                .checked_mul(scale)
-                .unwrap_or(principal)
-                .max(Fixed::from_units(1));
+            let new_hold =
+                amended_spot_hold_amount(intent.hold_amount, current_principal, principal);
             ledger
                 .amend_intent(intent.id, new_price, new_open, new_hold)
                 .await?;
@@ -7160,13 +6834,10 @@ pub struct DemoApp {
     /// Options overview/order response bodies cached until their ledger
     /// applied sequence (or the target catalog revision) changes.
     pub(crate) options_read_cache: std::sync::Mutex<crate::options_api::OptionsReadCache>,
-    /// Serialized `/api/v1/backends` response and state cached against options
+    /// Resolved `/api/v1/backends` catalog state cached against options
     /// ledger sequence, effective phases and delivery/options status
     /// fingerprints.
     backends_cache: AsyncMutex<Option<CachedBackends>>,
-    /// Serialized full state responses (`include_backends=true`) shared by
-    /// short poll bursts behind one per-query async slot.
-    state_full_json_cache: StateFullJsonCache,
 }
 
 /// Asset codes known to the spot wallet: every spot pair contributes both
@@ -7246,7 +6917,6 @@ impl DemoApp {
             latency,
             options_read_cache: std::sync::Mutex::new(Default::default()),
             backends_cache: AsyncMutex::new(None),
-            state_full_json_cache: std::sync::Mutex::new(HashMap::new()),
         }
     }
 
@@ -7370,7 +7040,7 @@ impl DemoApp {
     /// Schedules a background phase refresh when a target's cached phase is
     /// stale. Request handlers call this instead of awaiting a fan-out over
     /// every target ledger, so a slow or unreachable ledger cannot stall
-    /// `/api/v1/backends`, `/api/v1/state` or the exchange-info catalogue.
+    /// `/api/v1/backends` or the exchange-info catalogue.
     pub fn trigger_phase_refresh(&self) {
         if self.phase_refresh_needed() {
             self.phase_refresh.notify_one();
@@ -7523,7 +7193,7 @@ impl DemoApp {
 
     /// Resolves a Binance spot `symbol` (for example `BTCUSDT` or `btc/usdt`)
     /// to the configured spot target id. The `/api/v3` surface is spot-only;
-    /// perpetual entry uses `/demo/api` targets.
+    /// perpetual entry uses perpetual target ids.
     pub(crate) fn backend_by_symbol(&self, symbol: &str) -> Result<Arc<EngineBackend>, ApiError> {
         let normalized = normalize_symbol(symbol);
         if normalized.is_empty() {
@@ -7664,111 +7334,10 @@ impl DemoApp {
             })
     }
 
-    #[cfg(test)]
-    pub async fn state(
-        &self,
-        target: &str,
-        depth: usize,
-        user_id: Option<u64>,
-        include_backends: bool,
-    ) -> Result<StateResponse, ApiError> {
-        self.state_with_fresh(target, depth, user_id, include_backends, false)
-            .await
-    }
-
-    /// Read one desk snapshot. `fresh` bypasses and repopulates the cached
-    /// state/book snapshots for post-write reconciliation (`?fresh=1`).
-    pub async fn state_with_fresh(
-        &self,
-        target: &str,
-        depth: usize,
-        user_id: Option<u64>,
-        include_backends: bool,
-        fresh: bool,
-    ) -> Result<StateResponse, ApiError> {
-        self.trigger_phase_refresh();
-        let backend = self.backend(target)?;
-        let (state_result, perp_result, backend_info, backends) = tokio::join!(
-            backend.state(depth, user_id, fresh),
-            backend.perp_view(user_id.unwrap_or(0)),
-            backend.info_resolved(),
-            async {
-                if include_backends {
-                    Some(self.backends_resolved_cached(fresh).await)
-                } else {
-                    None
-                }
-            },
-        );
-        let (state, _) = state_result?;
-        let perp = perp_result?;
-        Ok(build_state_response(
-            backend.public_id(),
-            backend.target_id().to_string(),
-            backend.product,
-            backend_info,
-            backends,
-            state,
-            perp,
-        ))
-    }
-
-    /// Serialized `/api/v1/state` response for the HTTP handler. Responses
-    /// share cached JSON bytes for short poll bursts (`include_backends=false`
-    /// per backend/query, full responses per target/query); `fresh=1` bypasses
-    /// both JSON and state caches.
-    pub async fn state_json_with_fresh(
-        &self,
-        target: &str,
-        depth: usize,
-        user_id: Option<u64>,
-        include_backends: bool,
-        fresh: bool,
-    ) -> Result<Bytes, ApiError> {
-        self.trigger_phase_refresh();
-        let backend = self.backend(target)?;
-        if !include_backends {
-            return backend.state_json_compact(depth, user_id, fresh).await;
-        }
-        let depth = depth.clamp(1, 200);
-        let key = (backend.public_id(), depth, user_id);
-        let slot = {
-            let mut map = self
-                .state_full_json_cache
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
-            if map.len() >= MAX_STATE_FULL_JSON_CACHE_ENTRIES && !map.contains_key(&key) {
-                map.clear();
-            }
-            map.entry(key)
-                .or_insert_with(|| Arc::new(AsyncMutex::new(None)))
-                .clone()
-        };
-        let mut guard = slot.lock().await;
-        if !fresh
-            && let Some(cached) = guard.as_ref()
-            && cached.fetched_at.elapsed() < STATE_FULL_JSON_CACHE_TTL
-        {
-            return Ok(cached.bytes.clone());
-        }
-        let response = self
-            .state_with_fresh(target, depth, user_id, true, fresh)
-            .await?;
-        let bytes = Bytes::from(
-            serde_json::to_vec(&response)
-                .map_err(|error| ApiError::decode(format!("state json: {error}")))?,
-        );
-        *guard = Some(CachedPollJson {
-            fetched_at: Instant::now(),
-            bytes: bytes.clone(),
-        });
-        Ok(bytes)
-    }
-
-    /// Cached resolved backend catalog shared by `/api/v1/backends` and the
-    /// full `/api/v1/state` view. A short TTL coalesces poll bursts, then the
-    /// previous entry is revalidated against the options/delivery ledger
-    /// sequences, target phases and catalog revision before rebuilding.
+    /// Cached resolved backend catalog shared by `/api/v1/backends`. A short
+    /// TTL coalesces poll bursts, then the previous entry is revalidated
+    /// against the options/delivery ledger sequences, target phases and catalog
+    /// revision before rebuilding.
     pub(crate) async fn backends_resolved_cached(&self, fresh: bool) -> BackendsState {
         let mut cache = self.backends_cache.lock().await;
         if !fresh
@@ -7788,56 +7357,18 @@ impl DemoApp {
         }
         let state = self.backends_resolved().await;
         if let Some(token) = token {
-            let bytes = Bytes::from(serde_json::to_vec(&state).unwrap_or_default());
             *cache = Some(CachedBackends {
                 fetched_at: Instant::now(),
                 token,
                 state: state.clone(),
-                bytes,
             });
         }
         state
     }
 
-    /// Serialized `/api/v1/backends` catalog cached against the options and
-    /// delivery ledger applied sequences, target phases and catalog revision.
-    /// The shared async slot coalesces concurrent catalog polls; a failed
-    /// sequence probe skips the cache rather than failing the read.
-    pub(crate) async fn backends_json_resolved(&self) -> Result<Bytes, ApiError> {
-        let mut cache = self.backends_cache.lock().await;
-        if let Some(cached) = cache.as_ref()
-            && cached.fetched_at.elapsed() < BACKENDS_JSON_CACHE_TTL
-        {
-            return Ok(cached.bytes.clone());
-        }
-        let token = self.backends_token().await;
-        if let Some(token) = token.as_deref()
-            && let Some(cached) = cache.as_mut()
-            && cached.token == token
-        {
-            cached.fetched_at = Instant::now();
-            return Ok(cached.bytes.clone());
-        }
-        let state = self.backends_resolved().await;
-        let bytes = Bytes::from(
-            serde_json::to_vec(&state)
-                .map_err(|error| ApiError::decode(format!("backends json: {error}")))?,
-        );
-        if let Some(token) = token {
-            *cache = Some(CachedBackends {
-                fetched_at: Instant::now(),
-                token,
-                state,
-                bytes: bytes.clone(),
-            });
-        }
-        Ok(bytes)
-    }
-
     /// Public `/api/v1/backends` projection: strips internal engine/ledger
     /// addresses, target ids and order-entry modes that the terminal never
-    /// needs. The embedded demo WebUI keeps the full `/demo/api/backends`
-    /// catalog for local operator diagnostics.
+    /// needs.
     pub(crate) async fn backends_json_public(&self) -> Result<Bytes, ApiError> {
         let state = self.backends_resolved_cached(false).await;
         let mut value = serde_json::to_value(&state)
@@ -7871,27 +7402,10 @@ impl DemoApp {
         Some(token)
     }
 
-    /// Clears the serialized full-state entries for one target after a local
-    /// write. Backend-level JSON/state/book caches are already invalidated by
-    /// the backend write path; unrelated targets and ledger-read caches are
-    /// left untouched so a hot single-target write path does not contend on
-    /// every global cache lock.
-    fn invalidate_target_read_caches(&self, backend: &EngineBackend) {
-        let target = backend.public_id();
-        self.state_full_json_cache
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .retain(|(key_target, _, _), _| key_target != &target);
-    }
-
     /// Clears process-local read caches after a local mutation so read-your-
     /// writes is immediate even for short poll-coalesced response bodies.
     pub(crate) fn invalidate_read_caches(&self) {
         self.options_read_cache
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .clear();
-        self.state_full_json_cache
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .clear();
@@ -8723,11 +8237,7 @@ impl DemoApp {
     pub async fn place(&self, ticket: PlaceTicket) -> Result<PlaceOutcome, ApiError> {
         let started = std::time::Instant::now();
         let result = match self.backend(&ticket.target) {
-            Ok(backend) => {
-                let result = backend.place(ticket).await;
-                self.invalidate_target_read_caches(backend.as_ref());
-                result
-            }
+            Ok(backend) => backend.place(ticket).await,
             Err(error) => Err(error),
         };
         self.latency.record(Hop::BffTotal, started.elapsed());
@@ -8755,11 +8265,7 @@ impl DemoApp {
             ));
         }
         let result = match self.backend(target) {
-            Ok(backend) => {
-                let result = backend.place_batch(request.orders).await;
-                self.invalidate_target_read_caches(backend.as_ref());
-                result
-            }
+            Ok(backend) => backend.place_batch(request.orders).await,
             Err(error) => Err(error),
         };
         self.latency.record(Hop::BffTotal, started.elapsed());
@@ -8779,10 +8285,7 @@ impl DemoApp {
     }
 
     pub async fn cancel(&self, request: CancelTicket) -> Result<OrderResult, ApiError> {
-        let backend = self.backend(&request.target)?;
-        let result = backend.cancel(request).await;
-        self.invalidate_target_read_caches(backend.as_ref());
-        result
+        self.backend(&request.target)?.cancel(request).await
     }
 
     pub async fn cancel_batch(
@@ -8805,10 +8308,7 @@ impl DemoApp {
                 "every order in a batch must name the same target",
             ));
         }
-        let backend = self.backend(&target)?;
-        let results = backend.cancel_batch(request.orders).await;
-        self.invalidate_target_read_caches(backend.as_ref());
-        let results = results?;
+        let results = self.backend(&target)?.cancel_batch(request.orders).await?;
         Ok(BatchCancelOutcome {
             schema_version: SCHEMA_VERSION,
             target,
@@ -8817,10 +8317,7 @@ impl DemoApp {
     }
 
     pub async fn amend(&self, request: AmendTicket) -> Result<OrderResult, ApiError> {
-        let backend = self.backend(&request.target)?;
-        let result = backend.amend(request).await;
-        self.invalidate_target_read_caches(backend.as_ref());
-        result
+        self.backend(&request.target)?.amend(request).await
     }
 
     pub async fn configure_symbol(
@@ -8828,10 +8325,7 @@ impl DemoApp {
         target: &str,
         config: SymbolConfig,
     ) -> Result<OrderResult, ApiError> {
-        let backend = self.backend(target)?;
-        let result = backend.configure_symbol(config).await;
-        self.invalidate_target_read_caches(backend.as_ref());
-        result
+        self.backend(target)?.configure_symbol(config).await
     }
 }
 
@@ -9125,35 +8619,6 @@ fn depth_from_orders(orders: &[Order], side: OrderSide, levels: usize) -> Vec<De
     depth
 }
 
-/// Filter and bound one cached full-book side for a user/depth view.
-fn page_from_book(
-    orders: &[Order],
-    stops: &[Order],
-    book: StateBook,
-    owner: Option<u64>,
-) -> OrderPage {
-    let source = match book {
-        StateBook::Orders => orders,
-        StateBook::Stops => stops,
-    };
-    let mut rows: Vec<Order> = source
-        .iter()
-        .copied()
-        .filter(|order| owner.is_none_or(|owner| order.owner_id == Some(owner)))
-        .collect();
-    rows.sort_by_key(|a| std::cmp::Reverse(a.sequence));
-    let total = rows.len() as u64;
-    let has_more = rows.len() > MAX_STATE_ORDERS;
-    rows.truncate(MAX_STATE_ORDERS);
-    let next_before = rows.last().map(|order| order.sequence);
-    OrderPage {
-        orders: rows,
-        next_before,
-        has_more,
-        total,
-    }
-}
-
 #[derive(Debug, Clone, Copy)]
 enum WriteKind {
     Place { volume: Fixed },
@@ -9340,55 +8805,6 @@ fn validate_fee_rate(rate: Fixed, field: &str) -> Result<Fixed, ApiError> {
     Ok(rate)
 }
 
-/// Engine-owned portion of one product's state; `DemoApp` adds the backend
-/// metadata shared by both products.
-#[derive(Clone)]
-struct EngineState {
-    node: NodeState,
-    symbol: SymbolState,
-    book: BookState,
-    orders: OrdersState,
-    stops: OrdersState,
-    freeze: FreezeState,
-    events: EventsState,
-    market_data: MarketDataState,
-}
-
-impl EngineState {
-    /// Returns a copy containing only the requested user's orders and stops,
-    /// with the freeze estimate recomputed for that subset and the display cap
-    /// applied. `None` keeps the legacy all-user desk view.
-    #[cfg(test)]
-    fn for_user(mut self, user_id: Option<u64>) -> Self {
-        if let Some(owner) = user_id {
-            self.orders
-                .items
-                .retain(|entry| entry.order.owner_id == Some(owner));
-            self.stops
-                .items
-                .retain(|entry| entry.order.owner_id == Some(owner));
-            self.freeze = freeze_state(&self.orders.items, &self.stops.items);
-        }
-        // Show the newest sequences first. An amend that changes price or
-        // increases volume re-inserts the order under a new sequence, so a
-        // first-200-by-ascending-sequence window would hide the amended order
-        // even though the write succeeded.
-        self.orders
-            .items
-            .sort_by_key(|entry| std::cmp::Reverse(entry.order.sequence));
-        self.stops
-            .items
-            .sort_by_key(|entry| std::cmp::Reverse(entry.order.sequence));
-        self.orders.total = self.orders.items.len();
-        self.orders.truncated = self.orders.total > MAX_STATE_ORDERS;
-        self.orders.items.truncate(MAX_STATE_ORDERS);
-        self.stops.total = self.stops.items.len();
-        self.stops.truncated = self.stops.total > MAX_STATE_ORDERS;
-        self.stops.items.truncate(MAX_STATE_ORDERS);
-        self
-    }
-}
-
 /// Keys in `BackendInfo` that describe internal topology/order routing.
 const INTERNAL_BACKEND_KEYS: &[&str] = &[
     "http_addr",
@@ -9422,68 +8838,6 @@ fn strip_internal_backend_fields(value: &mut Value) {
                 }
             }
         }
-    }
-}
-
-#[derive(Serialize)]
-pub struct StateResponse {
-    pub schema_version: u8,
-    pub target: String,
-    /// Internal target id; `target` stays the public symbol alias.
-    #[serde(rename = "targetId")]
-    pub target_id: String,
-    pub product: Product,
-    pub backend: BackendInfo,
-    /// Omitted when the caller sends `include_backends=false`; the terminal
-    /// reads the catalog from `/demo/api/backends` instead of every poll.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub backends: Option<BackendsState>,
-    pub node: NodeState,
-    pub symbol: SymbolState,
-    pub book: BookState,
-    pub orders: OrdersState,
-    pub stops: OrdersState,
-    pub freeze: FreezeState,
-    pub events: EventsState,
-    pub market_data: MarketDataState,
-    /// Monotonic snapshot cursor (engine event log id). Clients drop a state
-    /// response whose cursor is older than the latest private execution report.
-    #[serde(default)]
-    pub state_version: Option<EventId>,
-    /// Applied ledger sequence for the perp/options-derived view, when present.
-    #[serde(default)]
-    pub ledger_seq: Option<u64>,
-    pub perp: Option<PerpStateView>,
-}
-
-fn build_state_response(
-    target: String,
-    target_id: String,
-    product: Product,
-    backend: BackendInfo,
-    backends: Option<BackendsState>,
-    state: EngineState,
-    perp: Option<PerpStateView>,
-) -> StateResponse {
-    let ledger_seq = perp.as_ref().map(|view| view.seq);
-    StateResponse {
-        schema_version: SCHEMA_VERSION,
-        target,
-        target_id,
-        product,
-        backend,
-        backends,
-        state_version: state.events.last_event_id,
-        ledger_seq,
-        node: state.node,
-        symbol: state.symbol,
-        book: state.book,
-        orders: state.orders,
-        stops: state.stops,
-        freeze: state.freeze,
-        events: state.events,
-        market_data: state.market_data,
-        perp,
     }
 }
 
@@ -9675,7 +9029,7 @@ pub struct BackendInfo {
     #[serde(rename = "marketDataSymbol")]
     pub canonical_market_data_symbol: String,
     /// Canonical camelCase precision metadata aliases. The snake_case fields
-    /// above stay for `/demo/api/*` compatibility.
+    /// above stay for legacy clients.
     #[serde(rename = "priceDecimals", skip_serializing_if = "Option::is_none")]
     pub canonical_price_decimals: Option<u8>,
     #[serde(rename = "priceTick", skip_serializing_if = "Option::is_none")]
@@ -9788,33 +9142,6 @@ pub struct BackendsState {
 }
 
 #[derive(Serialize, Clone)]
-pub struct NodeState {
-    pub id: u64,
-    pub http_addr: String,
-    pub is_leader: bool,
-    pub leader_id: Option<u64>,
-    pub leader_addr: Option<String>,
-    pub term: u64,
-    pub raft_state: String,
-    pub healthy: bool,
-    pub ready: bool,
-}
-
-#[derive(Serialize, Clone)]
-pub struct SymbolState {
-    pub config: SymbolConfig,
-    pub locked: bool,
-}
-
-#[derive(Serialize, Clone)]
-pub struct BookState {
-    pub sequence: u64,
-    pub spread: Option<Fixed>,
-    pub last_trade_price: Option<Fixed>,
-    pub depth: DepthState,
-}
-
-#[derive(Serialize, Clone)]
 pub struct DepthState {
     pub bids: Vec<DepthLevel>,
     pub asks: Vec<DepthLevel>,
@@ -9853,14 +9180,7 @@ pub(crate) struct StreamOrder {
     pub reduce_only: bool,
 }
 
-#[derive(Serialize, Clone)]
-pub struct OrdersState {
-    pub total: usize,
-    pub truncated: bool,
-    pub items: Vec<DeskOrder>,
-}
-
-/// Aggregate estimated freezes for every order the demo can price.
+/// Aggregate estimated freezes for every order the product can price.
 #[derive(Serialize, Clone)]
 pub struct FreezeState {
     pub orders: Vec<AssetFreeze>,
@@ -9868,21 +9188,6 @@ pub struct FreezeState {
     pub total: Vec<AssetFreeze>,
     pub estimated: usize,
     pub unestimated: usize,
-}
-
-#[derive(Serialize, Clone)]
-pub struct EventsState {
-    pub oldest_event_id: Option<EventId>,
-    pub last_event_id: Option<EventId>,
-    pub retained_events: usize,
-    pub evictions_total: u64,
-    pub retention_limit: usize,
-}
-
-#[derive(Serialize, Clone)]
-pub struct MarketDataState {
-    pub enabled: bool,
-    pub status: Option<Value>,
 }
 
 #[derive(Serialize)]
@@ -9971,7 +9276,7 @@ pub struct OrderResult {
     pub events_truncated: bool,
     pub error: Option<String>,
     /// Durable ledger intent for a ledger-enforced place. Present so a client
-    /// can poll `/demo/api/orders/{intent_id}` without a second lookup.
+    /// can poll `/api/v1/orders/{intent_id}` without a second lookup.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub intent_id: Option<String>,
     /// Ledger state when the request short-circuited to an existing intent.
@@ -10269,6 +9574,24 @@ mod tests {
     }
 
     #[test]
+    fn spot_amend_preserves_sub_unit_hold_ratio() {
+        // 0.04 @ 1.50301 = 0.0601204 principal reserved as 0.07.
+        let old_principal: Fixed = "0.0601204".parse().unwrap();
+        let old_hold = Fixed::from_units(7) / Fixed::from_units(100);
+        let new_principal: Fixed = "0.0450903".parse().unwrap();
+        let new_hold = amended_spot_hold_amount(old_hold, old_principal, new_principal);
+        assert!(
+            new_hold < Fixed::from_units(1),
+            "hold must stay sub-unit: {new_hold}"
+        );
+        assert!(new_hold > new_principal);
+        let shrunk = amended_spot_hold_amount(new_hold, new_principal, Fixed::ZERO);
+        assert_eq!(shrunk, Fixed::from_raw(1));
+        let unchanged = amended_spot_hold_amount(old_hold, old_principal, old_principal);
+        assert!(unchanged <= old_hold && unchanged > old_principal);
+    }
+
+    #[test]
     fn spot_wallet_asset_codes_include_perp_bridge_collateral() {
         let mut spot = target("gbpusd", Product::Spot, 1, "127.0.0.1:1");
         spot.label = "GBP/USD".to_string();
@@ -10490,35 +9813,6 @@ mod tests {
     }
 
     #[test]
-    fn cached_pages_filter_by_owner_and_keep_newest_first() {
-        let mut first = order(OrderSide::Buy, 100, 1, 1);
-        first.owner_id = Some(1);
-        let mut second = order(OrderSide::Buy, 100, 1, 2);
-        second.owner_id = Some(2);
-        let mut third = order(OrderSide::Sell, 101, 1, 3);
-        third.owner_id = Some(1);
-        let mut stop = order(OrderSide::Sell, 99, 1, 4);
-        stop.owner_id = Some(1);
-
-        let page = page_from_book(&[first, second, third], &[stop], StateBook::Orders, Some(1));
-        assert_eq!(2, page.total);
-        assert_eq!(
-            vec![3, 1],
-            page.orders
-                .iter()
-                .map(|order| order.sequence)
-                .collect::<Vec<_>>()
-        );
-
-        let all = page_from_book(&[first, second, third], &[stop], StateBook::Orders, None);
-        assert_eq!(3, all.total);
-
-        let stops = page_from_book(&[first, second, third], &[stop], StateBook::Stops, Some(1));
-        assert_eq!(1, stops.total);
-        assert_eq!(4, stops.orders[0].sequence);
-    }
-
-    #[test]
     fn cancel_request_id_includes_side_and_price() {
         let sell = order(OrderSide::Sell, 1, 1, 7);
         let key = cancel_request_id(&sell, None);
@@ -10572,174 +9866,6 @@ mod tests {
                 Some(Fixed::from_units(1))
             )
         );
-    }
-
-    #[test]
-    fn cached_state_filters_orders_by_owner() {
-        let symbol = SymbolConfig::default();
-        let mut alice_order = order(OrderSide::Buy, 100, 1, 1);
-        alice_order.owner_id = Some(7);
-        let mut bob_order = order(OrderSide::Buy, 99, 1, 2);
-        bob_order.owner_id = Some(8);
-        let alice_econ = spot_economics(&alice_order, &symbol);
-        let bob_econ = spot_economics(&bob_order, &symbol);
-        let entries = vec![
-            DeskOrder {
-                order: alice_order,
-                product: Product::Spot,
-                leverage: None,
-                economics: alice_econ,
-            },
-            DeskOrder {
-                order: bob_order,
-                product: Product::Spot,
-                leverage: None,
-                economics: bob_econ,
-            },
-        ];
-        let state = EngineState {
-            node: NodeState {
-                id: 1,
-                http_addr: "127.0.0.1:21001".into(),
-                is_leader: true,
-                leader_id: Some(1),
-                leader_addr: None,
-                term: 1,
-                raft_state: "Leader".into(),
-                healthy: true,
-                ready: true,
-            },
-            symbol: SymbolState {
-                config: symbol,
-                locked: true,
-            },
-            book: BookState {
-                sequence: 2,
-                spread: None,
-                last_trade_price: None,
-                depth: DepthState {
-                    bids: Vec::new(),
-                    asks: Vec::new(),
-                },
-            },
-            orders: OrdersState {
-                total: entries.len(),
-                truncated: false,
-                items: entries,
-            },
-            stops: OrdersState {
-                total: 0,
-                truncated: false,
-                items: Vec::new(),
-            },
-            freeze: FreezeState {
-                orders: Vec::new(),
-                stops: Vec::new(),
-                total: Vec::new(),
-                estimated: 0,
-                unestimated: 0,
-            },
-            events: EventsState {
-                oldest_event_id: None,
-                last_event_id: None,
-                retained_events: 0,
-                evictions_total: 0,
-                retention_limit: 262_144,
-            },
-            market_data: MarketDataState {
-                enabled: false,
-                status: None,
-            },
-        };
-
-        let alice = state.clone().for_user(Some(7));
-        assert_eq!(1, alice.orders.items.len());
-        assert_eq!(1, alice.orders.total);
-        assert_eq!(Some(7), alice.orders.items[0].order.owner_id);
-
-        let bob = state.for_user(Some(8));
-        assert_eq!(1, bob.orders.items.len());
-        assert_eq!(2, bob.orders.items[0].order.sequence);
-    }
-
-    #[test]
-    fn display_cap_keeps_the_newest_sequences() {
-        let symbol = SymbolConfig::default();
-        let entries: Vec<DeskOrder> = (0..(MAX_STATE_ORDERS as u64 + 5))
-            .map(|index| {
-                let mut order = order(OrderSide::Sell, 100, 1, index + 1);
-                order.owner_id = Some(1);
-                DeskOrder {
-                    order,
-                    product: Product::Spot,
-                    leverage: None,
-                    economics: None,
-                }
-            })
-            .collect();
-        let state = EngineState {
-            node: NodeState {
-                id: 1,
-                http_addr: "127.0.0.1:21001".into(),
-                is_leader: true,
-                leader_id: Some(1),
-                leader_addr: None,
-                term: 1,
-                raft_state: "Leader".into(),
-                healthy: true,
-                ready: true,
-            },
-            symbol: SymbolState {
-                config: symbol,
-                locked: true,
-            },
-            book: BookState {
-                sequence: 1,
-                spread: None,
-                last_trade_price: None,
-                depth: DepthState {
-                    bids: Vec::new(),
-                    asks: Vec::new(),
-                },
-            },
-            orders: OrdersState {
-                total: entries.len(),
-                truncated: false,
-                items: entries,
-            },
-            stops: OrdersState {
-                total: 0,
-                truncated: false,
-                items: Vec::new(),
-            },
-            freeze: FreezeState {
-                orders: Vec::new(),
-                stops: Vec::new(),
-                total: Vec::new(),
-                estimated: 0,
-                unestimated: 0,
-            },
-            events: EventsState {
-                oldest_event_id: None,
-                last_event_id: None,
-                retained_events: 0,
-                evictions_total: 0,
-                retention_limit: 262_144,
-            },
-            market_data: MarketDataState {
-                enabled: false,
-                status: None,
-            },
-        };
-        let view = state.for_user(Some(1));
-        assert_eq!(MAX_STATE_ORDERS + 5, view.orders.total);
-        assert!(view.orders.truncated);
-        assert_eq!(MAX_STATE_ORDERS, view.orders.items.len());
-        assert_eq!(
-            (MAX_STATE_ORDERS + 5) as u64,
-            view.orders.items[0].order.sequence
-        );
-        assert_eq!(6, view.orders.items[MAX_STATE_ORDERS - 1].order.sequence);
     }
 
     #[test]

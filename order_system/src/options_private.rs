@@ -1890,7 +1890,7 @@ pub(crate) fn same_origin(request: &HttpRequest) -> bool {
 }
 
 /// Shared options private stream worker used by both product aliases
-/// (`/private/stream` and `/demo/api/private/stream?target=<option>`).
+/// (`/private/stream` and `/api/v1/private/stream?target=<option>`).
 pub(crate) async fn serve_options_stream(
     request: HttpRequest,
     body: web::Payload,

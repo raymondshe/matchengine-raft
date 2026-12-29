@@ -53,7 +53,7 @@ bff_expiry_count() {
     # The BFF target list is the catalog the terminal builds its chain
     # from; /options/v1/chain without a target selects one underlying/pricer
     # page and is not a whole-cell count.
-    curl -fsS "$BFF/demo/api/backends" | python3 -c '
+    curl -fsS "$BFF/api/v1/backends" | python3 -c '
 import json,sys
 d=json.load(sys.stdin)
 expiries={t.get("options_expiry_ts") for t in d.get("targets",[]) if t.get("product")=="options" and t.get("options_expiry_ts")}

@@ -700,8 +700,8 @@ command in order; the edge rejects empty, oversized, nested-`Batch` and over-wei
 Raft. It does not change the command wire, so old `Submit` clients keep working; upgrade every
 ledger voter before rolling the BFF that calls it. On the bare-metal 3-voter every-append profile it
 measures 14.4k intents/s at C=1/batch=128, 155k/s at C=32/batch=128 and 159-161k/s at C=64-128 (see
-`docs/RAFT_3NODE_COMPARISON.md`). The BFF's `/demo/api/orders/batch` and
-`/demo/api/orders/cancel/batch` use it.
+`docs/RAFT_3NODE_COMPARISON.md`). The BFF's `/api/v1/orders/batch` and
+`/api/v1/orders/cancel/batch` use it.
 
 `ClaimOutbox` and `OutboxClaimed` carry the replicated dispatcher lease; `ClaimOutbox` also
 increments the record's replicated `attempts` count, which gates quarantine (a record is only

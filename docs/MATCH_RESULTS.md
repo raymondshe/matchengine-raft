@@ -395,7 +395,7 @@ held while waiting, and only the request's initial linearizer is used — events
 committed by definition, so no extra quorum round-trip is needed per wake.
 
 A `wait_ms` beyond the cap is rejected with `400`, consistent with `limit`; neither is silently
-clamped. The long-poll is the recommended polling mode for clearing daemons and the demo desk.
+clamped. The long-poll is the recommended polling mode for clearing daemons and the order BFF.
 
 #### 4.6.2 gRPC `StreamEvents` (implemented)
 

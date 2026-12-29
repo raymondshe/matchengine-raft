@@ -737,7 +737,7 @@ async fn exchange_info(app: &DemoApp, now: u64) -> serde_json::Value {
                 "stepSize": spec.qty_step,
             }],
             // Canonical precision/terms metadata (#63g) shared with the other
-            // exchangeInfo documents, /demo/api/backends and /md/info.
+            // exchangeInfo documents, /api/v1/backends and /md/info.
             "priceDecimals": price_decimals,
             "priceTick": spec.price_tick,
             "quantityDecimals": quantity_decimals,

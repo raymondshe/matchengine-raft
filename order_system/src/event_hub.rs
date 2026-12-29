@@ -1,6 +1,6 @@
 //! Shared match-event fan-out for the desk private sockets.
 //!
-//! `/demo/api/private/stream` and `/demo/api/private/events` used to run one
+//! `/api/v1/private/stream` and `/api/v1/private/events` used to run one
 //! engine `/events` long-poll per socket. With N idle terminals that is N
 //! requests per second for the same page. `EventHub` keeps one watcher per
 //! target, a bounded recent-event ring for reconnect backfill and a local
@@ -507,7 +507,7 @@ pub async fn watch(hub: web::Data<EventHub>, target: String) {
                     }) {
                         // The watcher fell behind retention. Skip the page and
                         // resync every subscriber to the retained tail; the
-                        // terminal reconciles with `/demo/api/state` on resync.
+                        // terminal reconciles with the private snapshot on resync.
                         state.recent.clear();
                         state.cursor = Some(
                             page.last_event_id

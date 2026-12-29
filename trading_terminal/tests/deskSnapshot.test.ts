@@ -162,8 +162,8 @@ test("terminal source uses user-scoped websocket/order APIs, never state or back
   ]
     .map((path) => readFileSync(join(root, path), "utf8"))
     .join("\n");
-  assert.equal(/\/api\/v1\/state|\/demo\/api\/state|scheduleOrderRefresh/.test(sweep), false);
-  assert.equal(/getState\(|\/api\/v1\/backends|\/demo\/api\/backends/.test(sweep), false);
+  assert.equal(/\/api\/v1\/state|scheduleOrderRefresh/.test(sweep), false);
+  assert.equal(/getState\(|\/api\/v1\/backends/.test(sweep), false);
   const desk = readFileSync(join(root, "src/hooks/useDesk.ts"), "utf8");
   assert.match(desk, /onSnapshot:\s*applyStreamSnapshot/);
   assert.match(desk, /desk\.getOpenOrders/);

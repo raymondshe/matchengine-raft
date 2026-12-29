@@ -31,8 +31,7 @@ control-plane stack, with an in-memory perp ledger for positions, margin and ris
 [`ORDER_TYPES_V11.md`](../ORDER_TYPES_V11.md), [`MATCH_RESULTS.md`](../MATCH_RESULTS.md),
 [`VOTER_SIZING.md`](../VOTER_SIZING.md), [`PERPETUAL_SCALE_AUDIT.md`](./PERPETUAL_SCALE_AUDIT.md),
 [`PERPETUAL_INDUSTRY_NOTES.md`](./PERPETUAL_INDUSTRY_NOTES.md),
-[`MARK_PRICE.md`](./MARK_PRICE.md), [`LIQUIDATION_AND_FUNDING.md`](./LIQUIDATION_AND_FUNDING.md),
-[`DEMO_ORDER_SYSTEM.md`](../DEMO_ORDER_SYSTEM.md).
+[`MARK_PRICE.md`](./MARK_PRICE.md), [`LIQUIDATION_AND_FUNDING.md`](./LIQUIDATION_AND_FUNDING.md).
 
 ## 1. Executive summary and architecture
 
@@ -481,7 +480,6 @@ isolated/USDT v1 and explicit deferrals.
 [`PERPETUAL_SCALE_AUDIT.md`](./PERPETUAL_SCALE_AUDIT.md) (capacity, 1M positions, WAL/snapshot math),
 [`PERPETUAL_INDUSTRY_NOTES.md`](./PERPETUAL_INDUSTRY_NOTES.md) (venue mechanics/sources),
 [`FEE_DEDUCTION.md`](../spot/FEE_DEDUCTION.md) §3.2 (risk layer owns margin/PnL/liquidation),
-[`DEMO_ORDER_SYSTEM.md`](../DEMO_ORDER_SYSTEM.md) (demo/legacy overlay limits),
 [`IN_MEMORY_ASSET_MANAGEMENT.md`](../spot/IN_MEMORY_ASSET_MANAGEMENT.md) (single-writer/journal/
 projection principles), [`LEDGER_SCALING.md`](../LEDGER_SCALING.md) and
 [`LEDGER_SCALE_DESIGN.md`](../LEDGER_SCALE_DESIGN.md) (user-range cells/clearing),

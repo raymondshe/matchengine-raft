@@ -80,7 +80,7 @@ def wait_for(
 
 
 def balances(client: Client, target: str, user: int) -> dict[str, Decimal]:
-    body = client.get(f"/demo/api/assets?target={target}&user_id={user}")
+    body = client.get(f"/api/v1/assets?target={target}&user_id={user}")
     rows = body.get("balances", []) if isinstance(body, dict) else []
     return {
         str(row["asset"]): Decimal(str(row["free"])) + Decimal(str(row["locked"]))
@@ -111,7 +111,7 @@ def submit_order(
     body: dict[str, Any],
 ) -> tuple[Optional[str], Optional[str]]:
     payload = {"target": target, **body}
-    result = client.post("/demo/api/orders", payload)
+    result = client.post("/api/v1/orders", payload)
     if not isinstance(result, dict):
         raise RuntimeError(f"unexpected order response: {result!r}")
     intent = result.get("intent_id")
@@ -136,7 +136,7 @@ def wait_order(
         raise RuntimeError(f"order has no intent and state {state!r} not in {wanted}")
 
     def check() -> Optional[dict[str, Any]]:
-        view = client.get(f"/demo/api/orders/{intent}?target={target}")
+        view = client.get(f"/api/v1/orders/{intent}?target={target}")
         current = view.get("state")
         if current in wanted or current == "rejected":
             return view
@@ -158,7 +158,7 @@ def wallet_transfer(
     timeout: float,
 ) -> None:
     result = client.post(
-        "/demo/api/wallet/transfer",
+        "/api/v1/wallet/transfer",
         {
             "user_id": user,
             "target": target,
@@ -173,7 +173,7 @@ def wallet_transfer(
 
     def check() -> Optional[dict[str, Any]]:
         rows = client.get(
-            f"/demo/api/wallet/transfers?target={target}&user_id={user}&limit=32"
+            f"/api/v1/wallet/transfers?target={target}&user_id={user}&limit=32"
         )
         row = next(
             (entry for entry in rows if str(entry.get("transfer_id")) == str(transfer_id)),
@@ -189,7 +189,7 @@ def wallet_transfer(
 
 
 def position_size(client: Client, target: str, user: int) -> Decimal:
-    rows = client.get(f"/demo/api/perp/positions?target={target}&user_id={user}")
+    rows = client.get(f"/api/v1/perp/positions?target={target}&user_id={user}")
     for row in rows:
         size = Decimal(str(row["position"]["size"]))
         if size != 0:

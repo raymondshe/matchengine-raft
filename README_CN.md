@@ -607,7 +607,7 @@ BFF 和 clearing worker 使用 gRPC；`MATCHENGINE_HTTP_WRITES=0` 可在客户�
 **在浏览器中打开：**
 - **终端：** **[http://127.0.0.1:8080](http://127.0.0.1:8080)**（交割视图：`/?view=delivery`）
 - **控制平面：** **[http://127.0.0.1:8099](http://127.0.0.1:8099)**
-- **下单 BFF：** **[http://127.0.0.1:18081](http://127.0.0.1:18081)**（demo UI 位于 `/demo/`）
+- **下单 BFF：** **[http://127.0.0.1:18081](http://127.0.0.1:18081)**（REST/WS API 基路径 `/api/v1`）
 
 脚本会在需要时安装共享的 `ingress-nginx` 控制器，并启动后台 Docker 容器
 `match-quickstart-frontdoor`（`--restart unless-stopped`），发布本机回环端口 8080、8099 和

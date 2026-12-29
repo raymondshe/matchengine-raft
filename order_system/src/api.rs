@@ -1,7 +1,7 @@
 use actix_web::HttpRequest;
 use actix_web::HttpResponse;
 use actix_web::get;
-use actix_web::routes;
+use actix_web::post;
 use actix_web::web::Data;
 use actix_web::web::Json;
 use actix_web::web::Path;
@@ -24,52 +24,11 @@ use crate::state::PlaceOutcome;
 use crate::state::PlaceTicket;
 use crate::state::WalletTransferTicket;
 
-const INDEX_HTML: &str = include_str!("../web/index.html");
-const APP_JS: &str = include_str!("../web/app.js");
-const APP_CSS: &str = concat!(
-    include_str!("../../match_engine/web/console/app.css"),
-    "\n",
-    include_str!("../web/app.css")
-);
-
-const CSP: &str = "default-src 'self'; script-src 'self'; style-src 'self'; \
-                   connect-src 'self'; img-src 'self' data:; base-uri 'none'; \
-                   form-action 'self'; frame-ancestors 'none'";
 const ACTION_HEADER: &str = "x-demo-action";
-
-#[get("/")]
-pub async fn redirect() -> HttpResponse {
-    HttpResponse::Found()
-        .insert_header(("Location", "/demo/"))
-        .finish()
-}
-
-#[get("/demo")]
-pub async fn redirect_demo() -> HttpResponse {
-    HttpResponse::Found()
-        .insert_header(("Location", "/demo/"))
-        .finish()
-}
-
-#[get("/demo/")]
-pub async fn index() -> HttpResponse {
-    asset("text/html; charset=utf-8", INDEX_HTML)
-}
-
-#[get("/demo/app.js")]
-pub async fn js() -> HttpResponse {
-    asset("application/javascript; charset=utf-8", APP_JS)
-}
-
-#[get("/demo/app.css")]
-pub async fn css() -> HttpResponse {
-    asset("text/css; charset=utf-8", APP_CSS)
-}
 
 #[derive(Deserialize, Default)]
 pub struct ProductQuery {
-    /// Target id. The query key remains `product` for compatibility with the
-    /// existing WebUI and scripts.
+    /// Target id (`product` is accepted as a legacy alias).
     #[serde(default, alias = "target")]
     pub product: Option<String>,
 }
@@ -78,34 +37,6 @@ impl ProductQuery {
     fn target(&self) -> &str {
         self.product.as_deref().unwrap_or("")
     }
-}
-
-#[derive(Deserialize, Default)]
-pub struct StateQuery {
-    #[serde(default, alias = "target")]
-    pub product: Option<String>,
-    pub depth: Option<usize>,
-    /// When present, the response contains only this user's orders/stops.
-    /// Omitted for the standalone demo desk, which intentionally shows all users.
-    pub user_id: Option<u64>,
-    /// Include the full target catalog (`backends`). Defaults to `true` for the
-    /// WebUI and scripts. The React terminal fetches `/demo/api/backends` once
-    /// and sends `include_backends=false` on the one-second state poll, so the
-    /// ~100 KB catalog is not serialized on every poll.
-    pub include_backends: Option<bool>,
-    /// Bypass and repopulate the BFF state/book snapshots (`fresh=1`, alias
-    /// `no_cache=1`). Used for post-write reconciliation.
-    #[serde(default, alias = "no_cache", alias = "noCache", alias = "nocache")]
-    pub fresh: Option<String>,
-}
-
-fn query_truthy(value: Option<&str>) -> bool {
-    value.is_some_and(|value| {
-        matches!(
-            value.trim().to_ascii_lowercase().as_str(),
-            "1" | "true" | "yes" | "on"
-        )
-    })
 }
 
 #[get("/health")]
@@ -125,20 +56,8 @@ pub async fn ready(app: Data<DemoApp>) -> HttpResponse {
     }
 }
 
-#[get("/demo/api/backends")]
-pub async fn backends(app: Data<DemoApp>) -> HttpResponse {
-    app.trigger_phase_refresh();
-    match app.backends_json_resolved().await {
-        Ok(bytes) => HttpResponse::Ok()
-            .content_type("application/json")
-            .body(bytes),
-        Err(error) => api_error(error),
-    }
-}
-
 /// Public target catalog without internal engine/ledger addresses or routing
-/// metadata. The embedded `/demo` WebUI keeps the full catalog for local
-/// operator diagnostics.
+/// metadata.
 #[get("/api/v1/backends")]
 pub async fn public_backends(app: Data<DemoApp>) -> HttpResponse {
     app.trigger_phase_refresh();
@@ -150,41 +69,15 @@ pub async fn public_backends(app: Data<DemoApp>) -> HttpResponse {
     }
 }
 
-/// Internal demo-console state. The product terminal uses user-scoped
-/// account/orders APIs and the private WebSocket instead; this legacy view is
-/// intentionally not exposed under `/api/v1` and the terminal edge does not
-/// proxy `/demo/api/*`.
-#[get("/demo/api/state")]
-pub async fn state(app: Data<DemoApp>, query: Query<StateQuery>) -> HttpResponse {
-    let target = query.product.as_deref().unwrap_or("");
-    match app
-        .state_json_with_fresh(
-            target,
-            query.depth.unwrap_or(20),
-            query.user_id,
-            query.include_backends.unwrap_or(true),
-            query_truthy(query.fresh.as_deref()),
-        )
-        .await
-    {
-        Ok(bytes) => HttpResponse::Ok()
-            .content_type("application/json")
-            .body(bytes),
-        Err(error) => api_error(error),
-    }
-}
-
 #[derive(Deserialize, Default)]
 pub struct AssetsQuery {
-    /// Target id (the `product` alias is kept for the existing WebUI/scripts).
+    /// Target id (`product` is accepted as a legacy alias).
     #[serde(default, alias = "target")]
     pub product: Option<String>,
     /// The user whose ledger balances are returned. Defaults to user 0.
     pub user_id: Option<u64>,
 }
 
-#[routes]
-#[get("/demo/api/assets")]
 #[get("/api/v1/assets")]
 pub async fn assets(app: Data<DemoApp>, query: Query<AssetsQuery>) -> HttpResponse {
     match app
@@ -199,8 +92,6 @@ pub async fn assets(app: Data<DemoApp>, query: Query<AssetsQuery>) -> HttpRespon
     }
 }
 
-#[routes]
-#[post("/demo/api/wallet/transfer")]
 #[post("/api/v1/wallet/transfer")]
 pub async fn wallet_transfer(
     app: Data<DemoApp>,
@@ -226,8 +117,6 @@ pub struct WalletTransfersQuery {
     pub limit: Option<usize>,
 }
 
-#[routes]
-#[get("/demo/api/wallet/transfers")]
 #[get("/api/v1/wallet/transfers")]
 pub async fn wallet_transfers(
     app: Data<DemoApp>,
@@ -253,8 +142,6 @@ pub struct PerpPositionsQuery {
     pub user_id: Option<u64>,
 }
 
-#[routes]
-#[get("/demo/api/perp/positions")]
 #[get("/api/v1/perp/positions")]
 pub async fn perp_positions(app: Data<DemoApp>, query: Query<PerpPositionsQuery>) -> HttpResponse {
     match app
@@ -277,8 +164,6 @@ pub struct PerpAccountQuery {
     pub user_id: Option<u64>,
 }
 
-#[routes]
-#[get("/demo/api/perp/account")]
 #[get("/api/v1/perp/account")]
 pub async fn perp_account(app: Data<DemoApp>, query: Query<PerpAccountQuery>) -> HttpResponse {
     match app
@@ -293,8 +178,6 @@ pub async fn perp_account(app: Data<DemoApp>, query: Query<PerpAccountQuery>) ->
     }
 }
 
-#[routes]
-#[post("/demo/api/perp/conditional")]
 #[post("/api/v1/perp/conditional")]
 pub async fn place_conditional(
     app: Data<DemoApp>,
@@ -323,8 +206,6 @@ pub struct ConditionalQuery {
     pub limit: Option<usize>,
 }
 
-#[routes]
-#[get("/demo/api/perp/conditionals")]
 #[get("/api/v1/perp/conditionals")]
 pub async fn perp_conditionals(app: Data<DemoApp>, query: Query<ConditionalQuery>) -> HttpResponse {
     match app
@@ -340,8 +221,6 @@ pub async fn perp_conditionals(app: Data<DemoApp>, query: Query<ConditionalQuery
     }
 }
 
-#[routes]
-#[get("/demo/api/perp/conditionals/{order_id}")]
 #[get("/api/v1/perp/conditionals/{order_id}")]
 pub async fn perp_conditional(
     app: Data<DemoApp>,
@@ -365,8 +244,6 @@ pub async fn perp_conditional(
     }
 }
 
-#[routes]
-#[post("/demo/api/perp/conditionals/{order_id}/cancel")]
 #[post("/api/v1/perp/conditionals/{order_id}/cancel")]
 pub async fn cancel_perp_conditional(
     app: Data<DemoApp>,
@@ -401,11 +278,9 @@ pub struct BookQuery {
     pub limit: Option<usize>,
 }
 
-#[routes]
-#[get("/demo/api/book")]
 #[get("/api/v1/book")]
 pub async fn book(app: Data<DemoApp>, query: Query<BookQuery>) -> HttpResponse {
-    // The demo serves at most MAX_STATE_ORDERS rows; the backend reads only
+    // The BFF serves at most MAX_STATE_ORDERS rows; the backend reads only
     // those bounded side/stop pages.
     let limit = query
         .limit
@@ -434,8 +309,6 @@ pub struct EventsQuery {
     pub wait_ms: Option<u64>,
 }
 
-#[routes]
-#[get("/demo/api/events")]
 #[get("/api/v1/events")]
 pub async fn events(app: Data<DemoApp>, query: Query<EventsQuery>) -> HttpResponse {
     let after = match (query.after_log_index, query.after_ordinal) {
@@ -473,8 +346,6 @@ pub async fn events(app: Data<DemoApp>, query: Query<EventsQuery>) -> HttpRespon
     }
 }
 
-#[routes]
-#[post("/demo/api/orders")]
 #[post("/api/v1/orders")]
 pub async fn place(
     app: Data<DemoApp>,
@@ -496,8 +367,6 @@ pub async fn place(
     }
 }
 
-#[routes]
-#[post("/demo/api/orders/batch")]
 #[post("/api/v1/orders/batch")]
 pub async fn place_batch(
     app: Data<DemoApp>,
@@ -518,8 +387,6 @@ pub async fn place_batch(
 /// Poll the durable ledger intent when a place returned `202`. The ledger is
 /// the authority, so this works even if the BFF that submitted the order is
 /// gone or the client reconnects to another replica.
-#[routes]
-#[get("/demo/api/orders/{intent_id}")]
 #[get("/api/v1/orders/{intent_id}")]
 pub async fn order_status(
     app: Data<DemoApp>,
@@ -535,8 +402,6 @@ pub async fn order_status(
     }
 }
 
-#[routes]
-#[post("/demo/api/freeze")]
 #[post("/api/v1/freeze")]
 pub async fn freeze_preview(
     app: Data<DemoApp>,
@@ -554,8 +419,6 @@ pub async fn freeze_preview(
     }
 }
 
-#[routes]
-#[post("/demo/api/orders/cancel")]
 #[post("/api/v1/orders/cancel")]
 pub async fn cancel(
     app: Data<DemoApp>,
@@ -573,8 +436,6 @@ pub async fn cancel(
     }
 }
 
-#[routes]
-#[post("/demo/api/orders/cancel/batch")]
 #[post("/api/v1/orders/cancel/batch")]
 pub async fn cancel_batch(
     app: Data<DemoApp>,
@@ -592,8 +453,6 @@ pub async fn cancel_batch(
     }
 }
 
-#[routes]
-#[post("/demo/api/orders/amend")]
 #[post("/api/v1/orders/amend")]
 pub async fn amend(
     app: Data<DemoApp>,
@@ -611,8 +470,6 @@ pub async fn amend(
     }
 }
 
-#[routes]
-#[post("/demo/api/symbol")]
 #[post("/api/v1/symbol")]
 pub async fn configure_symbol(
     app: Data<DemoApp>,
@@ -663,37 +520,4 @@ pub(crate) fn api_error(error: ApiError) -> HttpResponse {
     let mut response = HttpResponse::build(error.status).json(body);
     crate::error::apply_retry_headers(&mut response, error.status);
     response
-}
-
-fn asset(content_type: &'static str, body: &'static str) -> HttpResponse {
-    HttpResponse::Ok()
-        .content_type(content_type)
-        .insert_header(("Content-Security-Policy", CSP))
-        .insert_header(("X-Content-Type-Options", "nosniff"))
-        .insert_header(("Referrer-Policy", "no-referrer"))
-        .insert_header(("Cache-Control", "no-cache"))
-        .body(body)
-}
-
-#[cfg(test)]
-mod tests {
-    use super::{StateQuery, query_truthy};
-
-    #[test]
-    fn state_query_accepts_fresh_and_no_cache_aliases() {
-        for query in ["fresh=1", "fresh=true", "no_cache=1", "noCache=true"] {
-            let parsed: StateQuery = serde_urlencoded::from_str(query).unwrap();
-            assert!(
-                query_truthy(parsed.fresh.as_deref()),
-                "expected {query} to request a fresh state"
-            );
-        }
-        for query in ["fresh=0", "fresh=false", "no_cache=off", "depth=20"] {
-            let parsed: StateQuery = serde_urlencoded::from_str(query).unwrap();
-            assert!(
-                !query_truthy(parsed.fresh.as_deref()),
-                "expected {query} to keep the cached state"
-            );
-        }
-    }
 }

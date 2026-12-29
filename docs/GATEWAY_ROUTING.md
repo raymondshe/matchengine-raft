@@ -283,7 +283,7 @@ moves the route to `Active`. This is why the gateway reads `previousDeploymentRe
 
 ### 5.3 User-ID shard routing (phase 1 interim; removed by phase 2/F)
 
-- The gateway reads `userId` from the POST body (`/demo/api/orders`, `orders/cancel`, `orders/amend`)
+- The gateway reads `userId` from the POST body (`/api/v1/orders`, `/api/v1/orders/cancel`, `/api/v1/orders/amend`)
   or `X-User-Id` for GET/other calls. A client-supplied header must be overwritten by the auth
   edge from the verified identity — the order system re-checks the range against the body's
   `user_id`, so cross-user orders fail with `409`, but routing churn is still possible.
@@ -302,7 +302,7 @@ moves the route to `Active`. This is why the gateway reads `previousDeploymentRe
   `linearizable_read`, `follower_read`, `events`, `events/status`) are proxied to engines.
   `/init`, `/console*`, `/metrics`, `/get_linearizer`, `/read-policy/status`, `/admission/status`,
   `/health`, `/ready`, `/pretrade/status` and all `/console/api/actions/*` are never routed.
-- To order systems only `/demo/api/*` and `/health`/`/ready` are proxied.
+- To order systems the product API prefixes (`/api/v1/*`, `/api/v3/*`, `/fapi/v1/*`, `/delivery/v1/*`, `/options/v1/*`, `/eapi/v1/*`, `/private/*`, `/ws/*`) and `/health`/`/ready` are proxied.
 - Request/response size limits mirror the engine (1 MiB JSON body, 128-byte `client_order_id`).
 - TLS, auth and rate limits remain the P1 security workstream; the gateway exposes plaintext in the
   lab and document that it must sit behind the secured edge in production.
@@ -468,7 +468,7 @@ eventually.
   workloads; this removed all four old per-shard Deployments/Services/PDBs/HPAs/Ingresses on the
   live roll.
 - 2026-11-20 — live OrbStack validation of G: one `orders` Deployment on `arm64-v5` with no
-  user-range args, one `orders` Service, base `orders.match-eu-1.example/demo/` plus four alias
+  user-range args, one `orders` Service, base `orders.match-eu-1.example` plus four alias
   Ingresses; users 1, 300, 600, 900 and 9999 (outside every old range) all placed orders on one
   host with no `409 user_shard`; aliases still serve the WebUI; `operator-acceptance.sh render`
   passes.

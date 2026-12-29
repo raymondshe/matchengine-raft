@@ -1,5 +1,4 @@
-// Order-desk REST client, ported from `order_system/web/app.js`
-// (`fetchJSON`/`postJSON` and the ticket bodies).
+// Order-desk REST client (`fetchJSON`/`postJSON` and the ticket bodies).
 //
 // Every POST carries `X-Demo-Action: submit`; the BFF rejects requests
 // without it. Same-origin via the nginx proxy keeps the BFF's Origin check

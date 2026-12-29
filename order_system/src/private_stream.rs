@@ -1,15 +1,14 @@
 //! Unified private WebSocket for spot/perp desk targets and options aliases.
 //!
-//! `/demo/api/private/stream` and `/private/stream` are product aliases around
-//! one handshake: an optional listen key (shared across spot/perp/options) or
-//! the legacy desk `user_id`, a connect `SNAPSHOT`, incremental normalized
-//! `executionReport` / `ORDER_TRADE_UPDATE` / `ACCOUNT_UPDATE` / desk asset
-//! frames and cursor replay exactly once (#63f).
+//! `/api/v1/private/stream`, `/private/stream` and `/ws/{listenKey}` are
+//! product aliases around one handshake: an optional listen key (shared across
+//! spot/perp/options) or the legacy desk `user_id`, a connect `SNAPSHOT`,
+//! incremental normalized `executionReport` / `ORDER_TRADE_UPDATE` /
+//! `ACCOUNT_UPDATE` / desk asset frames and cursor replay exactly once (#63f).
 
 use actix_web::HttpRequest;
 use actix_web::HttpResponse;
 use actix_web::get;
-use actix_web::routes;
 use actix_web::web;
 use actix_ws::CloseCode;
 use actix_ws::CloseReason;
@@ -73,7 +72,7 @@ struct StreamContext {
 /// Explicit `target`/`product` values resolve through the target catalog
 /// (`options` also works as a bare product name); `/private/stream` without
 /// an explicit product defaults to options when an options target exists, and
-/// `/demo/api/private/stream` defaults to the spot/perp desk protocol.
+/// `/api/v1/private/stream` defaults to the spot/perp desk protocol.
 fn options_stream_selected(
     explicit: Option<&str>,
     backend: Option<&std::sync::Arc<crate::state::EngineBackend>>,
@@ -402,8 +401,6 @@ async fn serve_desk_stream(
     Ok(response)
 }
 
-#[routes]
-#[get("/demo/api/private/stream")]
 #[get("/api/v1/private/stream")]
 #[allow(clippy::too_many_arguments)]
 pub async fn private_stream(
@@ -515,7 +512,7 @@ mod tests {
             false
         ));
         // `/private/stream` defaults options only when an options target is
-        // configured; `/demo/api/private/stream` always defaults to the desk.
+        // configured; `/api/v1/private/stream` always defaults to the desk.
         assert!(options_stream_selected(None, None, true, true));
         assert!(!options_stream_selected(None, None, true, false));
         assert!(!options_stream_selected(None, None, false, true));

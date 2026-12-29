@@ -687,16 +687,15 @@
       <div class="aside-head">
         <div>
           <h3>Order-system services</h3>
-          <p class="muted" style="margin:0">Each user-ID shard has its own Deployment, Service and WebUI,
-            and can target every engine shard and trading symbol. Open a shard's
-            <strong>Demo order desk</strong> link to place and manage orders there; the manager does not proxy
-            order entry. Dynamic options targets resolved from each shard's
+          <p class="muted" style="margin:0">Each user-ID shard has its own Deployment, Service and stateless
+            order BFF API, and can target every engine shard and trading symbol. Trade through the
+            Trading terminal or call the BFF API directly; the manager does not proxy order entry.
+            Dynamic options targets resolved from each shard's
             <span class="mono">spec.optionsDiscovery</span> (options ledger, pricer and market data) are
-            shown alongside the static targets. The links use each
-            shard's Ingress host. On OrbStack, install
-            <span class="mono">k8s_control_plane/deploy/ingress-nginx.yaml</span> and run
+            shown alongside the static targets. The links use each shard's Ingress host. On OrbStack,
+            install <span class="mono">k8s_control_plane/deploy/ingress-nginx.yaml</span> and run
             <span class="mono">scripts/ingress-frontdoor.sh start</span>; otherwise port-forward the shard
-            and open <span class="mono">/demo/</span>.</p>
+            Service for API access.</p>
         </div>
       </div>
       <div id="orderSystemRows"></div>
@@ -864,7 +863,7 @@
           <p class="muted" style="margin:0">Each <span class="mono">TradingTerminal</span> renders a
             Deployment, Service, optional Ingress and HPA. The terminal is a client of the existing
             services: it proxies market data at <span class="mono">/md/*</span> and order entry at
-            <span class="mono">/demo/api/*</span>. Open the WebUI link to trade there; this manager
+            <span class="mono">/api/v1/*</span>. Open the WebUI link to trade there; this manager
             never submits orders or holds a user session. Upgrades roll the SPA with
             <span class="mono">maxUnavailable: 0</span> and one surge pod — no quorum and no leader
             transfer are involved.</p>
@@ -3506,25 +3505,25 @@ async function loadOrderSystems() {
   }
 }
 
-function orderSystemWebuiUrl(spec) {
+function orderSystemBffUrl(spec) {
   const ingress = String(spec?.ingress || "").trim().replace(/\.+$/, "");
   if (!ingress) return "";
   const scheme = String(spec?.tlsSecret || "").trim() ? "https" : "http";
-  // One stateless order desk on the base host; per-shard hosts remain as
-  // migration aliases but are not the canonical client URL.
-  return `${scheme}://${ingress}/demo/`;
+  // One stateless BFF on the base host; per-shard hosts remain as migration
+  // aliases but are not the canonical client URL.
+  return `${scheme}://${ingress}`;
 }
 
-// Quickstart runs the order desk behind its local Docker front door
+// Quickstart runs the order BFF behind its local Docker front door
 // (console :8099 -> order BFF :18081). When a system has no Ingress, point
 // operators at that front door instead of leaving a dead "no ingress" cell.
-function orderDeskFallbackUrl() {
+function orderBffFallbackUrl() {
   const host = location.hostname;
   if (host.startsWith("console.")) {
-    return `${location.protocol}//orders.${host.slice("console.".length)}/demo/`;
+    return `${location.protocol}//orders.${host.slice("console.".length)}`;
   }
   if (host === "127.0.0.1" || host === "localhost" || host === "[::1]") {
-    return `${location.protocol}//${host}:18081/demo/`;
+    return `${location.protocol}//${host}:18081`;
   }
   return "";
 }
@@ -3621,14 +3620,13 @@ function renderOrderSystems() {
     const phaseClass = phase === "Ready" ? "ok" : phase === "Failed" || phase === "Degraded" ? "err" : "warn";
     const serviceRows = (status.shards || []).map((shard) =>
       `${esc(shard.name)} ${esc(shard.readyReplicas ?? 0)}/${esc(shard.replicas ?? 0)}`).join("<br>");
-    const webuiUrl = orderSystemWebuiUrl(spec);
-    const deskFallback = orderDeskFallbackUrl();
-    const webuiRows = webuiUrl
-      ? `<a class="mono" href="${esc(webuiUrl)}" target="_blank" rel="noreferrer" title="${esc(webuiUrl)}">Demo order desk</a>`
-      : deskFallback
+    const bffUrl = orderSystemBffUrl(spec);
+    const bffFallback = orderBffFallbackUrl();
+    const webuiRows = bffUrl
+      ? `<span class="mono">${esc(bffUrl)}</span>`
+      : bffFallback
         ? `<span class="muted">no ingress — quickstart front door</span>
-           <div><a class="mono" href="${esc(deskFallback)}" target="_blank" rel="noreferrer" title="${esc(deskFallback)}">Demo order desk ↗</a></div>
-           <div class="muted mono" style="font-size:10px">${esc(deskFallback)}</div>`
+           <div class="mono">${esc(bffFallback)}</div>`
         : `<span class="muted">no ingress —</span>`;
     const minReplicas = spec.autoscaling?.minReplicas ?? 1;
     const maxReplicas = spec.autoscaling?.maxReplicas || spec.replicas || minReplicas;
@@ -3689,7 +3687,7 @@ function renderOrderSystems() {
     </tr>`;
   }).join("");
   const changed = setHtmlIfChanged("orderSystemRows", rows
-    ? `<div class="table-scroll"><table class="market-table order-system-table"><thead><tr><th>Service</th><th>User-ID shards</th><th>Engine targets</th><th>Ready</th><th>Order desk</th><th>Phase</th></tr></thead><tbody>${rows}</tbody></table></div>`
+    ? `<div class="table-scroll"><table class="market-table order-system-table"><thead><tr><th>Service</th><th>User-ID shards</th><th>Engine targets</th><th>Ready</th><th>BFF API</th><th>Phase</th></tr></thead><tbody>${rows}</tbody></table></div>`
     : `<div class="muted" style="padding:18px 0">No <span class="mono">OrderSystem</span> objects yet. Create one with
        <span class="mono">POST /api/v1/order-systems</span>.</div>`);
   if (!changed) return;

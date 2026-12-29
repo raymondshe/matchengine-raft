@@ -1,7 +1,7 @@
 // Private per-user asset balance push socket.
 //
 // The BFF sends one `{type:"assets", data:...}` frame on connect and then only
-// when the balances change. REST `/demo/api/assets` remains the fallback while
+// when the balances change. REST `/api/v1/assets` remains the fallback while
 // the socket is disconnected (or for a very old BFF without the route).
 
 import { useEffect, useState } from "react";

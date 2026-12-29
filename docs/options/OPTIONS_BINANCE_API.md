@@ -103,14 +103,14 @@ contractId      = 1                  (options-ledger contract id)
 marketDataSymbol = qqq-261225-500-c  (the /md/ws feed/topic key)
 ```
 
-The shared metadata names are the same across `/demo/api/backends`, `/demo/api/state`, all three
+The shared metadata names are the same across `/api/v1/backends`, all three
 `exchangeInfo` documents, the native `/options/v1` responses and market-data `/info`: `symbol`,
 `targetId`, `contractId`, `marketDataSymbol`, `priceDecimals`, `priceTick`, `quantityDecimals`,
 `quantityStep`/`stepSize`, `quoteDecimals` and `tradingStatus`, with option terms
 `underlying`/`underlyingCode`, `expiryDate`, `lastTradeTs`, `settlementTs`, `cutoffTime`,
 `strikePrice`, `side` and `multiplier`. Binance `filters` retain `tickSize`/`stepSize`; native
 `/options/v1/contract` also keeps `qtyStep`/`stepSize`, and `/eapi/v1/exchangeInfo` keeps
-`priceScale`/`quantityScale`. `/demo/api/*` keeps the legacy snake_case precision aliases.
+`priceScale`/`quantityScale`. `/api/v1/*` keeps the legacy snake_case precision aliases.
 Market-data `/md/info` entries (service-internal; terminal discovery uses exchangeInfo) are keyed by their feed `symbol` (also `marketDataSymbol`) and publish
 `apiSymbol`, `targetId`, `contractId` and precision/terms so a client can bind the exchange symbol
 to the feed without guessing; `/md/info.symbol_id` is opaque and is **not** the contract id.
@@ -177,7 +177,7 @@ Additive `reason` is used for machine-readable margin/risk rejects:
 ```
 
 Ambiguous timeouts use `504` / `-1007` / `kind: "timeout"` / `retryable: true` and never report
-`REJECTED`. Native `/demo/api/*` and `/options/v1/*` expose the shared envelope at the top level
+`REJECTED`. Native `/api/v1/*` and `/options/v1/*` expose the shared envelope at the top level
 and keep the legacy `error: {kind,message,leader_id,leader_addr,code,msg,retryable,retryAfterMs,data}`
 compatibility object.
 
@@ -474,7 +474,7 @@ market-data history design applies.
 | `/eapi/v1/commission` | GET | yes | fee schedule |
 | `/eapi/v1/exerciseRecord` | GET | yes | user exercises |
 | `/eapi/v1/listenKey` | POST/PUT/DELETE | yes | user stream session |
-| `/eapi/v1/transfer` | POST | no | collateral transfer is `/demo/api/wallet/transfer` only |
+| `/eapi/v1/transfer` | POST | no | collateral transfer is `/api/v1/wallet/transfer` only |
 | `/eapi/v1/stock/contract` | POST | later | TradFi only; `-1020` |
 | `/eapi/v1/mmp*`, `/countdownCancelAll*` | — | later | MM protection; `-1020` |
 | `/eapi/v1/block/*`, `/blockTrades` | — | later | block/RFQ phase; `-1020` |
@@ -727,7 +727,7 @@ and `POST/PUT/DELETE /fapi/v1/listenKey` (`userId`/`listenKey` query, form or JS
   the key).
 - The key is valid for 60 minutes after creation/keepalive.
 - The private WS URL is `/private/stream` with `?listenKey=...` (and the native
-  `/ws/<listenKey>` alias), or `/demo/api/private/stream`; the target/product alias selects the
+  `/ws/<listenKey>` alias), or `/api/v1/private/stream`; the target/product alias selects the
   options or desk protocol. A shared key validates on every product's socket.
 - Expiry/delete sends `{"e":"listenKeyExpired","E":...,"u":<user>,"reason":...}` and closes the
   socket; the same revocation hook closes matching desk sockets.
@@ -918,7 +918,7 @@ duplicate `BALANCE_POSITION_UPDATE`; the native `OVERVIEW_PATCH` is the precise 
 1. `POST /eapi/v1/listenKey` (or the spot/perp/native routes, one shared store) creates a key for
    the authenticated user; one active key per user.
 2. Connect to `/private/stream?listenKey=...` (or `/ws/<listenKey>`, or the unified
-   `/demo/api/private/stream` alias; pass `afterSeq=`/`cursor=` to replay a retained options
+   `/api/v1/private/stream` alias; pass `afterSeq=`/`cursor=` to replay a retained options
    cursor).
 3. `PUT /eapi/v1/listenKey` every ≤60 min; the key expiry resets.
 4. `DELETE` closes; local options and desk sockets carrying the key receive `listenKeyExpired`

@@ -34,7 +34,6 @@ Related documents: [`MARKET_DATA_PLAN.md`](./MARKET_DATA_PLAN.md) (the implement
 [`AERON_SOLUTION.md`](./AERON_SOLUTION.md) Part II §11–26 (the Aeron egress design this builds
 on), [`MATCH_RESULTS.md`](./MATCH_RESULTS.md) (the pull-based replicated event log),
 [`DECIMAL.md`](./DECIMAL.md) (scale-18 `Fixed` rendering),
-[`DEMO_ORDER_SYSTEM.md`](./DEMO_ORDER_SYSTEM.md) (the precedent for a separate crate),
 [`AGENTS.md`](../AGENTS.md).
 
 ## 1. Summary

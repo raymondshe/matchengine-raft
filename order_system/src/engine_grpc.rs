@@ -462,21 +462,6 @@ impl EngineGrpcClient {
         }
         Err(last.map_or_else(|| ApiError::unavailable("engine status failed"), grpc_error))
     }
-
-    pub async fn node_status(&self) -> Result<NodeStatusReply, ApiError> {
-        let mut last = None;
-        for _ in 0..(self.members.len() + 1) {
-            let (_, addr) = self.current();
-            match self.status_from(&addr).await {
-                Ok(status) => return Ok(status),
-                Err(error) => {
-                    last = Some(error);
-                    let _ = self.discover().await;
-                }
-            }
-        }
-        Err(last.unwrap_or_else(|| ApiError::unavailable("engine status failed")))
-    }
 }
 
 /// Pause before re-asking a cluster that is mid-election. Without it the
@@ -564,12 +549,12 @@ mod tests {
         }
 
         let client = EngineGrpcClient::new(1, addr.to_string(), Vec::new());
-        assert_eq!(client.node_status().await.unwrap().leader_id, Some(1));
+        assert_eq!(client.status_from(addr).await.unwrap().leader_id, Some(1));
         assert_eq!(client.clients.lock().unwrap().len(), 1);
 
         // Stop the engine: the cached channel is now bound to a dead peer.
         node.shutdown().await.unwrap();
-        let error = client.node_status().await.unwrap_err();
+        let error = client.status_from(addr).await.unwrap_err();
         assert_eq!(error.status, StatusCode::SERVICE_UNAVAILABLE);
         assert!(
             client.clients.lock().unwrap().is_empty(),
@@ -602,7 +587,7 @@ mod tests {
             }
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
-        assert_eq!(client.node_status().await.unwrap().leader_id, Some(1));
+        assert_eq!(client.status_from(addr).await.unwrap().leader_id, Some(1));
         assert_eq!(client.clients.lock().unwrap().len(), 1);
 
         replacement.shutdown().await.unwrap();
@@ -637,7 +622,7 @@ mod tests {
         }
 
         let client = EngineGrpcClient::new(1, addr.to_string(), Vec::new());
-        let status = client.node_status().await.unwrap();
+        let status = client.status_from(addr).await.unwrap();
         assert_eq!(status.leader_id, Some(1));
         client
             .write(&MatchEngineRequest::ConfigureSymbol {

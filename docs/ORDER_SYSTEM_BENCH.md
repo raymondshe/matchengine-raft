@@ -200,7 +200,7 @@ asynchronous and is not included in the placement latency above.
 3. **Batched binds and batch entry.** The ledger has a `BindOrders` command that
    applies many `(order_id, sequence)` binds in one Raft entry, with a
    pre-validation pass so a conflict cannot partially bind a batch. The BFF has
-   `POST /demo/api/orders/batch` (up to 64 orders, one target): it reserves all
+   `POST /api/v1/orders/batch` (up to 64 orders, one target): it reserves all
    intents with one ledger `SubmitBatch` RPC/entry, submits one engine `Batch`
    entry, and binds the resting results with one `BindOrders` entry. Single-order
    placement still uses the two synchronous ledger writes; a full single-order
@@ -255,7 +255,7 @@ throughput path.
   touched entries instead of cloning the state per page, so this size sensitivity should
   shrink; the batch path below remains the throughput path.
 
-**Batch entry (`POST /demo/api/orders/batch`, 64 resting limits per batch):**
+**Batch entry (`POST /api/v1/orders/batch`, 64 resting limits per batch):**
 
 | Run | Batches | Orders | Batch p50 | Per-order ms | Orders/s | Bind errors |
 |---|---:|---:|---:|---:|---:|---:|
@@ -495,7 +495,7 @@ latency grew to 72 ms. The controller now requests one CPU
 measurement uses an in-cluster generator and bypasses the proxy hop.
 
 Method: `fortio load` in a `fortio/fortio` pod in `match-eu-1`, 10 s per step,
-keep-alive, `POST http://<orders ClusterIP>:24300/demo/api/orders` with
+keep-alive, `POST http://<orders ClusterIP>:24300/api/v1/orders` with
 `X-Demo-Action: submit`, IOC buy at 1.2 for user 9001 / target `eurusd`.
 Ledger `matchengine-ledger:arm64-v38`, wire 6, every-append fsync (durable
 default), three voters, one BFF replica (1 CPU limit). The sweep ran while the
@@ -741,7 +741,7 @@ its tails as a regression signal.
   shared cross-replica quota.
 - **`PlaceIntents` batch reservation**: audit confirmed the BFF already sends
   one ledger `SubmitBatch` per shard via `LedgerEnforcement::place_intents`
-  (grouping by user shard) from `POST /demo/api/orders/batch`; the ledger
+  (grouping by user shard) from `POST /api/v1/orders/batch`; the ledger
   `SubmitBatch` RPC is single-request and the ledger/order-system batch tests
   cover the batch path. The stale "one PlaceIntent RPC per order" note was
   removed from Still open rather than adding a redundant RPC.

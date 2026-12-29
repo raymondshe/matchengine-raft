@@ -105,7 +105,7 @@ fn assert_shared_envelope(body: &Value, code: i64, kind: &str, retryable: bool) 
 }
 
 #[actix_web::test]
-async fn spot_perp_options_and_demo_errors_share_the_envelope() {
+async fn spot_perp_options_and_bff_errors_share_the_envelope() {
     let state = web::Data::new(
         OptionsApiState::new(&[], true)
             .unwrap()
@@ -119,7 +119,7 @@ async fn spot_perp_options_and_demo_errors_share_the_envelope() {
             .service(crate::exchange_api::perp_place_order)
             .service(crate::options_api::contract_handler)
             .service(crate::options_api::orders_handler)
-            .service(crate::api::state)
+            .service(crate::api::book)
             .service(crate::api::place)
             .service(crate::eapi::mark_handler),
     )
@@ -166,12 +166,12 @@ async fn spot_perp_options_and_demo_errors_share_the_envelope() {
     assert!(body["error"]["leader_id"].is_null());
     assert!(body["error"]["leader_addr"].is_null());
 
-    // `/demo/api` compatibility wrapper: unknown target and missing action
-    // header still expose error.kind/message plus the shared fields.
+    // Native BFF errors: unknown target and missing action header expose
+    // error.kind/message plus the shared fields.
     let response = actix_web::test::call_service(
         &app,
         actix_web::test::TestRequest::get()
-            .uri("/demo/api/state?product=missing")
+            .uri("/api/v1/book?product=missing")
             .to_request(),
     )
     .await;
@@ -190,7 +190,7 @@ async fn spot_perp_options_and_demo_errors_share_the_envelope() {
     let response = actix_web::test::call_service(
         &app,
         actix_web::test::TestRequest::post()
-            .uri("/demo/api/orders")
+            .uri("/api/v1/orders")
             .set_json(json!({
                 "side": "Buy",
                 "user_id": 7,
@@ -315,11 +315,11 @@ async fn spot_perp_options_and_demo_errors_share_the_envelope() {
     let body: Value = actix_web::test::read_body_json(response).await;
     assert_shared_envelope(&body, -1001, "unavailable", true);
 
-    // `/demo/api` write path keeps its legacy error object plus Retry-After.
+    // The BFF write path keeps its legacy error object plus Retry-After.
     let response = actix_web::test::call_service(
         &app,
         actix_web::test::TestRequest::post()
-            .uri("/demo/api/orders")
+            .uri("/api/v1/orders")
             .insert_header(("X-Demo-Action", "submit"))
             .set_json(json!({
                 "side": "Buy",

@@ -1147,10 +1147,9 @@ def classify_route(rel_path: str, path: str) -> tuple[str, str]:
             return "rest-binance-perp", "Binance perpetual-compatible REST"
         if path.startswith("/eapi/v1/"):
             return "rest-binance-options", "Binance options-compatible REST"
-        if path.startswith(("/options/v1/", "/delivery/v1/", "/api/v1/", "/demo/api/")):
-            note = "legacy /demo alias" if path.startswith("/demo/api/") else "Native BFF REST"
-            return "rest-native", note
-        return "service", "BFF UI / health / ops"
+        if path.startswith(("/options/v1/", "/delivery/v1/", "/api/v1/")):
+            return "rest-native", "Native BFF REST"
+        return "service", "BFF health / ops"
     return "service", "Service route"
 
 
@@ -1436,7 +1435,7 @@ def render_api_home(routes: list[dict[str, object]], counts: dict[str, int]) -> 
         <a class="card" href="rest-api.html">
           <div class="card-kicker">REST · JSON payloads</div>
           <h3>REST API</h3>
-          <p>Native BFF <code>/api/v1</code>, <code>/options/v1</code>, <code>/delivery/v1</code> and legacy <code>/demo/api</code> endpoints plus Binance-shaped <code>/api/v3</code>, <code>/fapi/v1</code> and <code>/eapi/v1</code>. Exact decimal strings, error envelopes, pagination, order tickets, state and wallet shapes.</p>
+          <p>Native BFF <code>/api/v1</code>, <code>/options/v1</code> and <code>/delivery/v1</code> endpoints plus Binance-shaped <code>/api/v3</code>, <code>/fapi/v1</code> and <code>/eapi/v1</code>. Exact decimal strings, error envelopes, pagination, order tickets, book and wallet shapes.</p>
           <div class="card-links"><span>REST API reference →</span><span>REST routes →</span></div>
         </a>
         <a class="card" href="public-websocket.html">

@@ -12,7 +12,7 @@
 **Scope:** order-system balances, holds, settlement, persistence and database synchronization.
 
 **Related:** [`FEE_DEDUCTION.md`](./FEE_DEDUCTION.md) §6.6,
-[`DEMO_ORDER_SYSTEM.md`](../DEMO_ORDER_SYSTEM.md), [`GATEWAY_ROUTING.md`](../GATEWAY_ROUTING.md),
+[`GATEWAY_ROUTING.md`](../GATEWAY_ROUTING.md),
 [`MATCH_RESULTS.md`](../MATCH_RESULTS.md), [`STORAGE.md`](../STORAGE.md),
 [`LEDGER_RAFT_IMPLEMENTATION.md`](./LEDGER_RAFT_IMPLEMENTATION.md),
 [`LEDGER_SCALE_DESIGN.md`](../LEDGER_SCALE_DESIGN.md),

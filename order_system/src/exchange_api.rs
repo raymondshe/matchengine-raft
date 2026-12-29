@@ -1,13 +1,13 @@
-//! Borrowed Binance-style spot REST shape for the demo order BFF.
+//! Borrowed Binance-style spot REST shape for the order BFF.
 //!
 //! We do not call Binance, use Binance credentials, or depend on a Binance
 //! client: this module only reuses the public parameter and response
 //! conventions of `/api/v3/*` and maps them onto the local ledger/engine path.
 //!
-//! The demo is unsigned: `X-MBX-APIKEY`, `timestamp`, `recvWindow` and
+//! The BFF is unsigned: `X-MBX-APIKEY`, `timestamp`, `recvWindow` and
 //! `signature` are accepted but not checked. The account is selected with the
 //! extension parameter `userId` (default 0). All mutations go through the same
-//! ledger-only path as `/demo/api/*`.
+//! ledger-only path as `/api/v1/*`.
 
 #![allow(clippy::result_large_err)]
 
@@ -488,7 +488,7 @@ struct ExchangeSymbol {
     #[serde(rename = "multiplier", skip_serializing_if = "Option::is_none")]
     multiplier: Option<String>,
     /// BFF target id; the terminal uses it instead of the uppercase Binance
-    /// symbol so `/demo/api/state` and the ledger routes keep their lowercase
+    /// symbol so the ledger routes keep their lowercase
     /// ids (`gbpusd`).
     #[serde(rename = "targetId")]
     target_id: String,

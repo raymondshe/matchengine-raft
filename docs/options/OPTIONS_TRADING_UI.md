@@ -177,7 +177,7 @@ The right panel is 320–360 px on desktop and contains:
 5. **Account strip:** available USD, free margin, IM/MM, health; "Add margin" shortcut. The
    terminal **Wallet** page now lists spot, perpetual and options accounts together, with a
    from/to transfer form and one merged transfer history; options collateral is read from the
-   options ledger (`GET /demo/api/assets` on an options target).
+   options ledger (`GET /api/v1/assets` on an options target).
 6. **Sell-only margin block:** margin mode (`Cash-secured` / `Margin`), leverage slider 1–8,
    IM, MM, effective leverage, max contracts, post-trade health, indicative liquidation price.
 7. **Preview:** premium received/paid, fee, payoff at expiry, breakeven, max profit/loss (short call
@@ -312,7 +312,7 @@ The **Strategy & IV** workspace tab is a multi-leg analysis surface, not an atom
    pending/halted expiry never arms a quote or submit button.
 3. For a buy, compute premium = price × 100 × contracts + fee.
 4. Submit through the BFF (`/eapi/v1/order` or the native intent path); show `Pending`.
-5. Follow `/demo/api/orders/{id}` or the private stream until `FILLED`/`CANCELED`/`REJECTED`;
+5. Follow `/options/v1/orders/{id}` or the private stream until `FILLED`/`CANCELED`/`REJECTED`;
    refresh positions/account.
 6. A stale `risk_epoch` fetches a fresh quote and retries the same submit once; a second stale
    rejection stops with the review-and-submit message instead of silently placing a different

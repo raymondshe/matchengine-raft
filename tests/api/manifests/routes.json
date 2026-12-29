@@ -1,0 +1,2719 @@
+{
+  "schema_version": 1,
+  "description": "Coverage manifest for every public REST/stream route registered by order_system. Generated from order_system/src route attributes and checked by tests/api/run.py --check-contract and API-CON-01.",
+  "source": {
+    "glob": "order_system/src/*.rs",
+    "attribute_pattern": "#[get|post|put|delete|patch|head(\"...\")] and #[actix_web::...]",
+    "excluded_internal_prefixes": [
+      "/health",
+      "/ready",
+      "/metrics",
+      "/latency"
+    ],
+    "excluded_internal_paths": [],
+    "expected_public_route_count": 131
+  },
+  "surfaces": {
+    "native": {
+      "prefixes": [
+        "/api/v1"
+      ],
+      "auth": "user_id trusted; mutations require X-Demo-Action: submit and same-origin Origin",
+      "error_wrapper": "shared envelope plus legacy error object"
+    },
+    "spot_compat": {
+      "prefixes": [
+        "/api/v3"
+      ],
+      "auth": "unsigned compatibility adapter; userId query selects account; X-MBX-APIKEY accepted but ignored",
+      "error_wrapper": "shared envelope"
+    },
+    "perp_compat": {
+      "prefixes": [
+        "/fapi/v1"
+      ],
+      "auth": "unsigned compatibility adapter; userId query selects account; X-MBX-APIKEY accepted but ignored",
+      "error_wrapper": "shared envelope"
+    },
+    "delivery": {
+      "prefixes": [
+        "/delivery/v1"
+      ],
+      "auth": "unsigned read-only projection; user_id query",
+      "error_wrapper": "shared envelope plus legacy error object"
+    },
+    "options": {
+      "prefixes": [
+        "/options/v1"
+      ],
+      "auth": "user_id query for native reads/writes; listen-key routes use same-origin/user key store",
+      "error_wrapper": "shared envelope plus legacy error object"
+    },
+    "options_compat": {
+      "prefixes": [
+        "/eapi/v1"
+      ],
+      "auth": "public routes unsigned; private routes require X-MBX-APIKEY + HMAC-SHA256 timestamp/recvWindow/signature unless allow-user-id fallback enabled",
+      "error_wrapper": "shared envelope (eapi additive reason on -2010/simple errors)"
+    },
+    "websocket": {
+      "prefixes": [
+        "/api/v1/private",
+        "/private",
+        "/ws"
+      ],
+      "auth": "listen key / user_id as documented; out of REST assertions"
+    }
+  },
+  "order_type_allowlist": {
+    "native_ticket": {
+      "spot": {
+        "type": [
+          "Limit",
+          "Market"
+        ],
+        "side": [
+          "Buy",
+          "Sell"
+        ],
+        "tif": [
+          "GTC",
+          "IOC",
+          "FOK",
+          "GTD",
+          "Day"
+        ],
+        "fields": [
+          "price",
+          "volume",
+          "volume_unit",
+          "post_only",
+          "stop_price",
+          "display_volume",
+          "expiry_ms",
+          "maker_fee_rate",
+          "taker_fee_rate",
+          "client_order_id",
+          "wait_ms"
+        ],
+        "volume_units": [
+          "base",
+          "quote"
+        ]
+      },
+      "perpetual": {
+        "type": [
+          "Limit",
+          "Market"
+        ],
+        "tif": [
+          "GTC",
+          "IOC",
+          "FOK",
+          "GTD"
+        ],
+        "fields": [
+          "price",
+          "volume",
+          "leverage",
+          "reduce_only",
+          "post_only",
+          "expiry_ms",
+          "maker_fee_rate",
+          "taker_fee_rate",
+          "client_order_id",
+          "wait_ms"
+        ],
+        "rejected_fields": [
+          "stop_price",
+          "display_volume",
+          "volume_unit=quote"
+        ],
+        "conditionals": "POST /api/v1/perp/conditional (take_profit/stop_loss, Limit/Market trigger at mark)"
+      },
+      "delivery": {
+        "type": [
+          "Limit",
+          "Market"
+        ],
+        "tif": [
+          "GTC",
+          "IOC",
+          "FOK",
+          "GTD"
+        ],
+        "fields": [
+          "price",
+          "volume",
+          "leverage",
+          "reduce_only",
+          "post_only",
+          "expiry_ms",
+          "maker_fee_rate",
+          "taker_fee_rate",
+          "client_order_id",
+          "wait_ms"
+        ],
+        "rejected_fields": [
+          "stop_price",
+          "display_volume",
+          "volume_unit=quote"
+        ],
+        "conditionals": "shared /api/v1/perp/conditional (delivery target)"
+      },
+      "engine_only_not_exposed_on_rest": [
+        "MarketToLimit",
+        "TrailingStop",
+        "PegReference",
+        "SelfTradePrevention owner identity"
+      ],
+      "decision": "Engine schema-v11 shapes not present on PlaceTicket are documented as engine-only and are not claimed by REST; negative/no-claim tests stay in API-CON-02/API-SPT-08."
+    },
+    "spot_compat": {
+      "advertised": [
+        "LIMIT",
+        "MARKET",
+        "STOP_LOSS",
+        "STOP_LOSS_LIMIT",
+        "LIMIT_MAKER"
+      ],
+      "accepted": [
+        "LIMIT",
+        "MARKET",
+        "STOP_LOSS",
+        "STOP_LOSS_LIMIT",
+        "LIMIT_MAKER"
+      ],
+      "rejected": [
+        "TAKE_PROFIT",
+        "TAKE_PROFIT_LIMIT",
+        "OCO"
+      ],
+      "fields": [
+        "symbol",
+        "side",
+        "type",
+        "timeInForce",
+        "quantity",
+        "quoteOrderQty",
+        "price",
+        "stopPrice",
+        "icebergQty",
+        "newClientOrderId",
+        "newOrderRespType",
+        "cancelReplaceMode"
+      ]
+    },
+    "perp_compat": {
+      "advertised": [
+        "LIMIT",
+        "MARKET",
+        "STOP",
+        "STOP_MARKET",
+        "TAKE_PROFIT",
+        "TAKE_PROFIT_MARKET"
+      ],
+      "accepted": [
+        "LIMIT",
+        "MARKET"
+      ],
+      "rejected": [
+        "STOP",
+        "STOP_MARKET",
+        "TAKE_PROFIT",
+        "TAKE_PROFIT_MARKET",
+        "TRAILING_STOP_MARKET"
+      ],
+      "gap": "exchangeInfo advertises STOP/TAKE_PROFIT* but place rejects them; ledger conditionals use native /api/v1/perp/conditional"
+    },
+    "options_native": {
+      "type": [
+        "LIMIT",
+        "MARKET"
+      ],
+      "side": [
+        "BUY",
+        "SELL"
+      ],
+      "tif": [
+        "GTC",
+        "IOC",
+        "FOK",
+        "GTX"
+      ],
+      "fields": [
+        "symbol",
+        "target",
+        "price",
+        "volume",
+        "reduce_only",
+        "margin_mode",
+        "leverage",
+        "expected_risk_epoch",
+        "max_initial_margin",
+        "client_order_id",
+        "tif",
+        "post_only",
+        "wait_ms"
+      ],
+      "gap": "selfTradePreventionMode/STP is not a PlaceTicket field; STP matrix stays a documented gap until exposed"
+    },
+    "options_compat": {
+      "advertised_via_fields": [
+        "LIMIT",
+        "MARKET",
+        "reduceOnly",
+        "postOnly",
+        "timeInForce",
+        "marginMode",
+        "leverage",
+        "expectedRiskEpoch",
+        "maxInitialMargin",
+        "newOrderRespType",
+        "clientOrderId"
+      ],
+      "gap": "isMmp is not implemented"
+    }
+  },
+  "known_gaps": [
+    {
+      "id": "extractor-errors-plain-text",
+      "cases": [
+        "API-CON-02"
+      ],
+      "summary": "Actix Json/Form/Query extractor failures return text/plain (400/415), while the payload-limit error may be a BFF text/plain 413 or a 413 HTML page from the 8080 front door, not the shared JSON envelope.",
+      "pinned_behavior": {
+        "malformed_json": {
+          "status": 400,
+          "content_type_prefix": "text/plain"
+        },
+        "wrong_content_type": {
+          "status": 415,
+          "content_type_prefix": "text/plain"
+        },
+        "oversized_body": {
+          "status": 413,
+          "content_type_prefix": "text/plain or text/html"
+        }
+      }
+    },
+    {
+      "id": "unknown-route-empty-404",
+      "cases": [
+        "API-CON-05"
+      ],
+      "summary": "Unknown routes return 404 with an empty body and unsupported methods return 405 with an empty body (not the shared envelope)."
+    },
+    {
+      "id": "unknown-query-parameters-ignored",
+      "cases": [
+        "API-CON-02"
+      ],
+      "summary": "Unknown query parameters and unknown JSON fields are ignored by serde defaults rather than rejected."
+    },
+    {
+      "id": "oversized-client-id-accepted",
+      "cases": [
+        "API-CON-02"
+      ],
+      "summary": "Native PlaceTicket accepts client_order_id longer than the documented 128-byte limit (e.g. 256 bytes accepted and rests)."
+    },
+    {
+      "id": "kline-history-requires-market-data",
+      "cases": [
+        "API-CON-01"
+      ],
+      "summary": "/api/v3/klines and /fapi/v1/klines return 503 -1001 when no market-data history service is configured for the target; options /eapi/v1/klines serves from the options ledger event window.",
+      "pinned_status": 503,
+      "pinned_code": -1001
+    },
+    {
+      "id": "perp-advertises-unaccepted-order-types",
+      "cases": [
+        "API-CON-01",
+        "API-CON-02"
+      ],
+      "summary": "/fapi/v1/exchangeInfo advertises STOP/STOP_MARKET/TAKE_PROFIT/TAKE_PROFIT_MARKET while /fapi/v1/order accepts only LIMIT and MARKET.",
+      "pinned_error": {
+        "status": 400,
+        "code": -1100
+      }
+    },
+    {
+      "id": "options-index-requires-api-underlying",
+      "cases": [
+        "API-CON-01"
+      ],
+      "summary": "/eapi/v1/index expects underlying=QQQUSD (api_underlying), returns 400 -1121 for underlying=QQQ.",
+      "pinned_error": {
+        "status": 400,
+        "code": -1121
+      }
+    },
+    {
+      "id": "options-depth-limit-subset",
+      "cases": [
+        "API-CON-02"
+      ],
+      "summary": "/eapi/v1/depth accepts limits 10|20|50|100|500|1000 (source line), rejecting limit=5 with 400 -1130 despite docs saying 1-1000.",
+      "pinned_error": {
+        "status": 400,
+        "code": -1130
+      }
+    },
+    {
+      "id": "options-private-auth-unconfigured-on-quickstart",
+      "cases": [
+        "API-CON-05"
+      ],
+      "summary": "Quickstart BFF has no --options-api-key/--options-api-allow-user-id; positive signed /eapi/v1 private tests run only when API_TEST_EAPI_API_KEY/SECRET are supplied; otherwise auth rejection matrix is asserted."
+    },
+    {
+      "id": "options-native-stp-field-absent",
+      "cases": [
+        "API-OPT-04"
+      ],
+      "summary": "Options PlaceTicket has no selfTradePreventionMode field; STP modes remain an explicit contract gap."
+    },
+    {
+      "id": "native-options-delivery-no-rate-headers",
+      "cases": [
+        "API-CON-05"
+      ],
+      "summary": "X-MBX rate-limit headers apply to /api/v3, /fapi/v1, /eapi/v1 and public market-data REST, not native /api/v1, /options/v1 or /delivery/v1."
+    },
+    {
+      "id": "compat-order-query-not-owner-scoped",
+      "cases": [
+        "API-CON-06"
+      ],
+      "summary": "GET /api/v3/order and /fapi/v1/order with orderId do not check that userId owns the order; origClientOrderId lookup is user-scoped and returns -2011 for another user."
+    },
+    {
+      "id": "fapi-pnl-projection-assumes-flat-start",
+      "cases": [
+        "API-SMOKE-01",
+        "API-CON-06"
+      ],
+      "summary": "/fapi/v1/userTrades realizedPnl and /fapi/v1/income REALIZED_PNL replay the retained fill window from a flat position; with a pre-existing position (fixed user 1000) they disagree with /api/v1/perp/account position realized_pnl, which uses the ledger weighted entry price."
+    },
+    {
+      "id": "options-mark-health-live-source",
+      "cases": [
+        "API-CON-01"
+      ],
+      "summary": "On the live OrbStack lab the options mark can report healthy=false/degraded=true with sourceError stale_underlying when external underlying quotes are stale; API-CON-01 only asserts the health/degraded/sourceError consistency until a deterministic mark fixture is added."
+    },
+    {
+      "id": "spot-day-tif-projected-as-gtc-in-compat-orders",
+      "cases": [
+        "API-SPT-02"
+      ],
+      "summary": "Native Spot PlaceTicket accepts tif=Day and the engine/book order retains tif=DAY, but the compatibility /api/v3/order projection reports timeInForce=GTC for Day orders."
+    },
+    {
+      "id": "spot-quote-volume-rejected-in-ledger-mode",
+      "cases": [
+        "API-SPT-03"
+      ],
+      "summary": "Native spot volume_unit=quote and /api/v3 quoteOrderQty are rejected with 400 -1100 \"ledger enforcement currently requires base-volume orders\" even though exchangeInfo advertises quoteOrderQtyMarketAllowed=true."
+    },
+    {
+      "id": "spot-v3-stop-loss-rejected",
+      "cases": [
+        "API-SPT-05"
+      ],
+      "summary": "/api/v3/order type=STOP_LOSS maps to a market stop with IOC TIF and is rejected by the engine (400 -2010 rejected); STOP_LOSS_LIMIT works."
+    },
+    {
+      "id": "rest-stp-owner-identity-not-exposed",
+      "cases": [
+        "API-SPT-08"
+      ],
+      "summary": "Native Spot/Perp PlaceTicket has no selfTradePreventionMode/owner-identity control; README order types list STP as engine schema-v11 only. Orders execute same-owner self-trades and project selfTradePreventionMode=NONE; unknown STP fields are ignored."
+    },
+    {
+      "id": "delivery-wallet-transfer-history-target-quirk",
+      "cases": [
+        "API-SPT-10",
+        "API-DLV-07"
+      ],
+      "summary": "The unified /api/v1/wallet/transfers projection labels delivery transfer rows with the first configured delivery target (currently the expired BTCUSD-261225) even when the transfer targeted another delivery contract."
+    },
+    {
+      "id": "perp-mark-health-outage-fixture-required",
+      "cases": [
+        "API-PER-04",
+        "API-PER-05",
+        "API-PER-07"
+      ],
+      "summary": "The live quickstart perp mark service is healthy and externally sourced; stale/unhealthy mark outage injection, mark band sweeps and controlled liquidation mark checkpoints are not exposed through a public or test fixture hook yet, so only live-healthy mark gates are asserted."
+    },
+    {
+      "id": "perp-income-lacks-funding-rows",
+      "cases": [
+        "API-PER-06"
+      ],
+      "summary": "/fapi/v1/income projects REALIZED_PNL, COMMISSION and TRANSFER rows only; perp funding settlements are observable through position margin/funding_index and account risk.funding but produce no FUNDING income row."
+    },
+    {
+      "id": "perp-funding-shortfall-fixture-required",
+      "cases": [
+        "API-PER-06"
+      ],
+      "summary": "Normal positive/negative funding epochs are driven through the fixture-only perp-cli funding-settle admin hook and asserted via public account/position/risk reads; insurance shortfall/socialized-loss paths need under-margined fixture positions and remain a Track A fixture gap."
+    },
+    {
+      "id": "fapi-liquidation-userTrades-empty-client-order-id",
+      "cases": [
+        "API-PER-07"
+      ],
+      "summary": "Liquidation orders appear in /fapi/v1/allOrders with a generated seq-<id> clientOrderId, while their /fapi/v1/userTrades fills carry an empty clientOrderId (linkable only by orderId) and realizedPnl follows raw-fill replay rather than ledger liquidation PnL; liquidation economics and insurance surplus are asserted through /api/v1/perp/account."
+    },
+    {
+      "id": "perp-no-force-orders-read-route",
+      "cases": [
+        "API-PER-07"
+      ],
+      "summary": "There is no public perp forceOrders/liquidation-history API route; liquidation outcomes are observed through account, positions, allOrders and positionRisk."
+    },
+    {
+      "id": "perp-adl-auction-fixture-required",
+      "cases": [
+        "API-PER-07"
+      ],
+      "summary": "Simple mark-price liquidation and insurance surplus are exercised through the perp-cli admin fixture; engine-order ADL auction/backstop pairing with profitable counterparties needs a controlled multi-user mark fixture."
+    },
+    {
+      "id": "delivery-conditional-trigger-worker-missing",
+      "cases": [
+        "API-DLV-03"
+      ],
+      "summary": "Delivery conditional placement/list/get/cancel and holds work, but no delivery worker (delivery-mark/expiry/liquidator) sweeps triggerable delivery conditionals or invokes TriggerDeliveryConditional; mark-crossed delivery conditionals remain pending."
+    },
+    {
+      "id": "delivery-mark-health-outage-fixture-required",
+      "cases": [
+        "API-DLV-03"
+      ],
+      "summary": "The quickstart delivery mark service is live and healthy from an external Binance source; stale/unhealthy mark and mark-deviation outage injection require a fixture hook, so live-healthy and price-band gates are asserted."
+    },
+    {
+      "id": "delivery-conditional-reduce-only-not-validated-at-placement",
+      "cases": [
+        "API-DLV-03"
+      ],
+      "summary": "The delivery ledger rejects a flat reduce-only ordinary placement but accepts a flat reduce-only conditional at placement (202 pending) with only a fee reserve; the reduce-only position check only runs when the conditional tries to trigger."
+    },
+    {
+      "id": "delivery-order-history-omits-created-seq-cursor",
+      "cases": [
+        "API-DLV-04"
+      ],
+      "summary": "GET /delivery/v1/orders filters by a ledger created_seq `before` cursor and clamps limit, but rows omit created_seq and the response carries no next cursor; clients cannot page precisely without estimating from account seq."
+    },
+    {
+      "id": "delivery-time-driven-expiry-clock-fixture-required",
+      "cases": [
+        "API-DLV-05",
+        "API-DLV-06"
+      ],
+      "summary": "The live quickstart delivery contract expires in 2027; wall-clock cutoff/expiry transitions and settlement cannot be reached without a controlled clock or disposable contract. Close-only/expiry-halt gates are entered via the delivery-cli admin fixture and one delivery-expiry tick, then restored to trading."
+    },
+    {
+      "id": "delivery-settlement-records-user-filter-ignored",
+      "cases": [
+        "API-DLV-06"
+      ],
+      "summary": "GET /delivery/v1/settlements ignores the user_id query parameter and returns the ledger-wide settlement record page (limited by limit), so per-user settlement history requires client-side filtering."
+    },
+    {
+      "id": "delivery-live-settlement-payout-fixture-required",
+      "cases": [
+        "API-DLV-06"
+      ],
+      "summary": "Historical expired-contract settlement read, inverse payout/fee math, idempotent retry and conflict rejection are asserted; settling live open long/short positions at a controlled index mean with insurance/shortfall payout needs a disposable contract or clock fixture."
+    },
+    {
+      "id": "delivery-bridge-down-fixture-required",
+      "cases": [
+        "API-DLV-07"
+      ],
+      "summary": "Spot<->delivery bridge duplicate-id idempotency, insufficient-withdrawal failure and normal roundtrip are tested through the public wallet API; forcing the bridge worker down/backing-unreconciled to assert bridge_not_backed rejection needs a fixture pause hook."
+    },
+    {
+      "id": "delivery-terminal-amend-returns-not-found",
+      "cases": [
+        "API-DLV-07"
+      ],
+      "summary": "Native POST /api/v1/orders/amend for an already-canceled delivery order returns 404 -2011 order_not_found because sequence lookup drops terminal orders, rather than spot/perp 409 -1000 order_terminal; the order remains visible in /delivery/v1/orders history."
+    },
+    {
+      "id": "options-retired-contract-quote-unknown-target",
+      "cases": [
+        "API-OPT-01"
+      ],
+      "summary": "Settled/retired historical contracts stay visible in /options/v1/contracts metadata but are no longer in the BFF target catalog, so /options/v1/margin/quote and order entry resolve them as 404 unknown_target (-1121) rather than options_contract_not_trading; active target status gates are asserted in API-OPT-07."
+    },
+    {
+      "id": "options-market-extension-eapi-only",
+      "cases": [
+        "API-OPT-03"
+      ],
+      "summary": "Native /options/v1/orders PlaceTicket has no order-type field and always builds LIMIT orders; the MARKET IOC-style extension exists only on signed /eapi/v1/order, which the quickstart BFF cannot serve without --options-api-key."
+    },
+    {
+      "id": "options-pricer-stale-checkpoint-fixture-required",
+      "cases": [
+        "API-OPT-03"
+      ],
+      "summary": "Stale/future expected_risk_epoch tolerance and options_stale_risk rejection are asserted through the public order gate; expiring the real replicated risk checkpoint age (>maxRiskAgeMs) requires a pricer pause/clock fixture."
+    },
+    {
+      "id": "options-default-leverage-risk-remark-uses-1x",
+      "cases": [
+        "API-OPT-05"
+      ],
+      "summary": "When an order omits leverage (requested_leverage=0), quote/placement stress IM uses the contract/policy cap (5x), but account_risk re-marks a short position with requested_leverage.clamp(1,cap)=1x; /options/v1/margin therefore reports initial_margin several times the position margin/free_margin discrepancy while cash/maintenance and position margin stay at 5x values. Explicit leverage=5 avoids it."
+    },
+    {
+      "id": "options-overview-symbol-does-not-filter-shared-ledger",
+      "cases": [
+        "API-OPT-05"
+      ],
+      "summary": "All QQQ contracts in the quickstart chain share one options ledger cell, so /options/v1/overview?symbol= returns ledger-wide positions/orders across contracts instead of filtering to the selected symbol; /options/v1/positions?symbol= and /state?symbol= remain contract-scoped, while ?underlying= aggregates."
+    },
+    {
+      "id": "options-expiry-exercise-settlement-fixture-required",
+      "cases": [
+        "API-OPT-06"
+      ],
+      "summary": "Options expiry boundary/automatic exercise intrinsics, settlement/exercise fees, insurance/shortfall, bill/exerciseRecord projections and idempotent retry need a disposable contract chain or controlled expiry clock; the quickstart active 270212 chain is shared and future-dated, so only active null-settlement/no-early-exercise and eapi public/unconfigured-auth responses are asserted."
+    },
+    {
+      "id": "options-retired-contract-settlement-not-addressable",
+      "cases": [
+        "API-OPT-06"
+      ],
+      "summary": "Historical settled option contracts are retained in /options/v1/contracts metadata, but the BFF active target catalog no longer resolves them: /options/v1/settlement?symbol= returns 404 unknown_target and /eapi/v1/mark returns 400 invalid_symbol."
+    },
+    {
+      "id": "options-stale-last-trade-cutoff-fixture-required",
+      "cases": [
+        "API-OPT-07"
+      ],
+      "summary": "Close-only non-reduce/reduce-only/cancel gates are entered via the fixture-only options-cli set-status close_only and restored to trading; advancing wall-clock time past cutoff/last_trade/expiry to drive automatic close-only/expiry-halt/stale cutoff requires a controlled clock or disposable chain."
+    },
+    {
+      "id": "restart-worker-ledger-continuity-fixture-required",
+      "cases": [
+        "API-X-02"
+      ],
+      "summary": "API-X-02 deletes one ready replica of the two-replica stateless quick-orders deployment and verifies public REST reads/status/idempotency/positions/balances/transfers/settlement continuity. Restarting the single dispatch/ledger/mark/settlement workers mid-pending/settlement on a disposable stack requires a controlled worker-restart fixture; the shared quickstart lab exposes no safe drain/restart hook."
+    },
+    {
+      "id": "fapi-income-cursor-drops-tied-fill-rows",
+      "cases": [
+        "API-CON-04"
+      ],
+      "summary": "GET /fapi/v1/income pages using limit smaller than a tied fill-row group (for example limit=1 when REALIZED_PNL/COMMISSION rows share the same fill timestamp) can advance the cursor past sibling rows that have no transactionId, omitting them from the paged sequence; full-page reads include them. API-CON-04 verifies all transfer rows page exactly and pins the missing tied fill rows as a known gap."
+    }
+  ],
+  "routes": [
+    {
+      "method": "GET",
+      "path": "/api/v1/assets",
+      "surface": "native",
+      "source": "api.rs:188",
+      "case_ids": [
+        "API-CON-06",
+        "API-SPT-11",
+        "API-X-03",
+        "API-X-01",
+        "API-X-02",
+        "API-X-04"
+      ],
+      "status": "implemented",
+      "implemented_case_ids": [
+        "API-CON-06",
+        "API-SPT-11",
+        "API-X-01",
+        "API-X-02",
+        "API-X-03",
+        "API-X-04"
+      ]
+    },
+    {
+      "method": "GET",
+      "path": "/api/v1/backends",
+      "surface": "native",
+      "source": "api.rs:142",
+      "case_ids": [
+        "API-CON-01"
+      ],
+      "status": "implemented",
+      "implemented_case_ids": [
+        "API-CON-01"
+      ]
+    },
+    {
+      "method": "GET",
+      "path": "/api/v1/book",
+      "surface": "native",
+      "source": "api.rs:406",
+      "case_ids": [
+        "API-SPT-01",
+        "API-CON-06",
+        "API-X-01",
+        "API-X-03"
+      ],
+      "status": "implemented",
+      "implemented_case_ids": [
+        "API-CON-06",
+        "API-SPT-01",
+        "API-X-01",
+        "API-X-03"
+      ]
+    },
+    {
+      "method": "GET",
+      "path": "/api/v1/events",
+      "surface": "native",
+      "source": "api.rs:439",
+      "case_ids": [
+        "API-CON-06",
+        "API-SPT-11",
+        "API-X-03"
+      ],
+      "status": "implemented",
+      "implemented_case_ids": [
+        "API-CON-06",
+        "API-SPT-11",
+        "API-X-03"
+      ]
+    },
+    {
+      "method": "POST",
+      "path": "/api/v1/freeze",
+      "surface": "native",
+      "source": "api.rs:540",
+      "case_ids": [
+        "API-SPT-01",
+        "API-CON-02",
+        "API-X-04"
+      ],
+      "status": "implemented",
+      "implemented_case_ids": [
+        "API-CON-02",
+        "API-SPT-01",
+        "API-X-04"
+      ]
+    },
+    {
+      "method": "POST",
+      "path": "/api/v1/orders",
+      "surface": "native",
+      "source": "api.rs:478",
+      "case_ids": [
+        "API-CON-02",
+        "API-CON-03",
+        "API-CON-07",
+        "API-SPT-01",
+        "API-SPT-11",
+        "API-SMOKE-01",
+        "API-X-01",
+        "API-X-02",
+        "API-X-03",
+        "API-X-04"
+      ],
+      "status": "implemented",
+      "implemented_case_ids": [
+        "API-CON-02",
+        "API-CON-03",
+        "API-CON-07",
+        "API-SMOKE-01",
+        "API-SPT-01",
+        "API-SPT-11",
+        "API-X-01",
+        "API-X-02",
+        "API-X-03",
+        "API-X-04"
+      ]
+    },
+    {
+      "method": "POST",
+      "path": "/api/v1/orders/amend",
+      "surface": "native",
+      "source": "api.rs:597",
+      "case_ids": [
+        "API-CON-03",
+        "API-SPT-07",
+        "API-X-04"
+      ],
+      "status": "implemented",
+      "implemented_case_ids": [
+        "API-CON-03",
+        "API-SPT-07",
+        "API-X-04"
+      ]
+    },
+    {
+      "method": "POST",
+      "path": "/api/v1/orders/batch",
+      "surface": "native",
+      "source": "api.rs:501",
+      "case_ids": [
+        "API-SPT-07",
+        "API-CON-03",
+        "API-X-04"
+      ],
+      "status": "implemented",
+      "implemented_case_ids": [
+        "API-CON-03",
+        "API-SPT-07",
+        "API-X-04"
+      ]
+    },
+    {
+      "method": "POST",
+      "path": "/api/v1/orders/cancel",
+      "surface": "native",
+      "source": "api.rs:559",
+      "case_ids": [
+        "API-CON-03",
+        "API-CON-07",
+        "API-SPT-07",
+        "API-X-04"
+      ],
+      "status": "implemented",
+      "implemented_case_ids": [
+        "API-CON-03",
+        "API-CON-07",
+        "API-SPT-07",
+        "API-X-04"
+      ]
+    },
+    {
+      "method": "POST",
+      "path": "/api/v1/orders/cancel/batch",
+      "surface": "native",
+      "source": "api.rs:578",
+      "case_ids": [
+        "API-SPT-07"
+      ],
+      "status": "implemented",
+      "implemented_case_ids": [
+        "API-SPT-07"
+      ]
+    },
+    {
+      "method": "GET",
+      "path": "/api/v1/orders/{intent_id}",
+      "surface": "native",
+      "source": "api.rs:523",
+      "case_ids": [
+        "API-CON-06",
+        "API-CON-07",
+        "API-SPT-01",
+        "API-SMOKE-01",
+        "API-X-02"
+      ],
+      "status": "implemented",
+      "implemented_case_ids": [
+        "API-CON-06",
+        "API-CON-07",
+        "API-SMOKE-01",
+        "API-SPT-01",
+        "API-X-02"
+      ]
+    },
+    {
+      "method": "GET",
+      "path": "/api/v1/perp/account",
+      "surface": "native",
+      "source": "api.rs:282",
+      "case_ids": [
+        "API-CON-06",
+        "API-PER-02",
+        "API-PER-03",
+        "API-SMOKE-01",
+        "API-X-01",
+        "API-X-02",
+        "API-X-03"
+      ],
+      "status": "implemented",
+      "implemented_case_ids": [
+        "API-CON-06",
+        "API-PER-02",
+        "API-PER-03",
+        "API-SMOKE-01",
+        "API-X-01",
+        "API-X-02",
+        "API-X-03"
+      ]
+    },
+    {
+      "method": "POST",
+      "path": "/api/v1/perp/conditional",
+      "surface": "native",
+      "source": "api.rs:298",
+      "case_ids": [
+        "API-PER-04",
+        "API-DLV-03"
+      ],
+      "status": "implemented",
+      "implemented_case_ids": [
+        "API-DLV-03",
+        "API-PER-04"
+      ]
+    },
+    {
+      "method": "GET",
+      "path": "/api/v1/perp/conditionals",
+      "surface": "native",
+      "source": "api.rs:328",
+      "case_ids": [
+        "API-PER-04",
+        "API-DLV-03"
+      ],
+      "status": "implemented",
+      "implemented_case_ids": [
+        "API-DLV-03",
+        "API-PER-04"
+      ]
+    },
+    {
+      "method": "GET",
+      "path": "/api/v1/perp/conditionals/{order_id}",
+      "surface": "native",
+      "source": "api.rs:345",
+      "case_ids": [
+        "API-PER-04"
+      ],
+      "status": "implemented",
+      "implemented_case_ids": [
+        "API-PER-04"
+      ]
+    },
+    {
+      "method": "POST",
+      "path": "/api/v1/perp/conditionals/{order_id}/cancel",
+      "surface": "native",
+      "source": "api.rs:370",
+      "case_ids": [
+        "API-PER-04"
+      ],
+      "status": "implemented",
+      "implemented_case_ids": [
+        "API-PER-04"
+      ]
+    },
+    {
+      "method": "GET",
+      "path": "/api/v1/perp/positions",
+      "surface": "native",
+      "source": "api.rs:258",
+      "case_ids": [
+        "API-CON-06",
+        "API-PER-02",
+        "API-SMOKE-01"
+      ],
+      "status": "implemented",
+      "implemented_case_ids": [
+        "API-CON-06",
+        "API-PER-02",
+        "API-SMOKE-01"
+      ]
+    },
+    {
+      "method": "GET",
+      "path": "/api/v1/private/assets",
+      "surface": "native",
+      "source": "private_assets.rs:339",
+      "case_ids": [],
+      "exclusion": {
+        "reason": "WebSocket stream endpoint; Track A is REST-only and stream assertions belong to the follow-up WebSocket suite"
+      },
+      "status": "excluded"
+    },
+    {
+      "method": "GET",
+      "path": "/api/v1/private/events",
+      "surface": "native",
+      "source": "private_events.rs:43",
+      "case_ids": [],
+      "exclusion": {
+        "reason": "WebSocket stream endpoint; Track A is REST-only and stream assertions belong to the follow-up WebSocket suite"
+      },
+      "status": "excluded"
+    },
+    {
+      "method": "GET",
+      "path": "/api/v1/private/stream",
+      "surface": "native",
+      "source": "private_stream.rs:407",
+      "case_ids": [],
+      "exclusion": {
+        "reason": "WebSocket stream endpoint; Track A is REST-only and stream assertions belong to the follow-up WebSocket suite"
+      },
+      "status": "excluded"
+    },
+    {
+      "method": "POST",
+      "path": "/api/v1/symbol",
+      "surface": "native",
+      "source": "api.rs:616",
+      "case_ids": [],
+      "exclusion": {
+        "reason": "Operator/lab symbol configuration route; the fixture profile provisions symbols and tests assert public discovery, not runtime reconfiguration"
+      },
+      "status": "excluded"
+    },
+    {
+      "method": "POST",
+      "path": "/api/v1/wallet/transfer",
+      "surface": "native",
+      "source": "api.rs:204",
+      "case_ids": [
+        "API-CON-02",
+        "API-CON-03",
+        "API-SPT-10",
+        "API-SMOKE-01",
+        "API-X-01",
+        "API-X-02",
+        "API-X-03",
+        "API-OPT-07",
+        "API-OPT-08"
+      ],
+      "status": "implemented",
+      "implemented_case_ids": [
+        "API-CON-02",
+        "API-CON-03",
+        "API-OPT-07",
+        "API-OPT-08",
+        "API-SMOKE-01",
+        "API-SPT-10",
+        "API-X-01",
+        "API-X-02",
+        "API-X-03"
+      ]
+    },
+    {
+      "method": "GET",
+      "path": "/api/v1/wallet/transfers",
+      "surface": "native",
+      "source": "api.rs:231",
+      "case_ids": [
+        "API-CON-04",
+        "API-SPT-10",
+        "API-SMOKE-01",
+        "API-X-01",
+        "API-X-02",
+        "API-X-03",
+        "API-OPT-07",
+        "API-OPT-08"
+      ],
+      "status": "implemented",
+      "implemented_case_ids": [
+        "API-CON-04",
+        "API-OPT-07",
+        "API-OPT-08",
+        "API-SMOKE-01",
+        "API-SPT-10",
+        "API-X-01",
+        "API-X-02",
+        "API-X-03"
+      ]
+    },
+    {
+      "method": "GET",
+      "path": "/api/v3/account",
+      "surface": "spot_compat",
+      "source": "exchange_api.rs:806",
+      "case_ids": [
+        "API-CON-06",
+        "API-SPT-11"
+      ],
+      "status": "implemented",
+      "implemented_case_ids": [
+        "API-CON-06",
+        "API-SPT-11"
+      ]
+    },
+    {
+      "method": "GET",
+      "path": "/api/v3/aggTrades",
+      "surface": "spot_compat",
+      "source": "market_data_api.rs:769",
+      "case_ids": [
+        "API-CON-01",
+        "API-SPT-01"
+      ],
+      "status": "implemented",
+      "implemented_case_ids": [
+        "API-CON-01",
+        "API-SPT-01"
+      ]
+    },
+    {
+      "method": "GET",
+      "path": "/api/v3/allOrders",
+      "surface": "spot_compat",
+      "source": "exchange_api.rs:2596",
+      "case_ids": [
+        "API-CON-04",
+        "API-CON-06",
+        "API-X-01",
+        "API-X-02",
+        "API-X-04"
+      ],
+      "status": "implemented",
+      "implemented_case_ids": [
+        "API-CON-04",
+        "API-CON-06",
+        "API-X-01",
+        "API-X-02",
+        "API-X-04"
+      ]
+    },
+    {
+      "method": "GET",
+      "path": "/api/v3/depth",
+      "surface": "spot_compat",
+      "source": "market_data_api.rs:690",
+      "case_ids": [
+        "API-CON-01",
+        "API-CON-05",
+        "API-X-01",
+        "API-X-04"
+      ],
+      "status": "implemented",
+      "implemented_case_ids": [
+        "API-CON-01",
+        "API-CON-05",
+        "API-X-01",
+        "API-X-04"
+      ]
+    },
+    {
+      "method": "GET",
+      "path": "/api/v3/exchangeInfo",
+      "surface": "spot_compat",
+      "source": "exchange_api.rs:924",
+      "case_ids": [
+        "API-CON-01",
+        "API-X-04"
+      ],
+      "status": "implemented",
+      "implemented_case_ids": [
+        "API-CON-01",
+        "API-X-04"
+      ]
+    },
+    {
+      "method": "GET",
+      "path": "/api/v3/historicalTrades",
+      "surface": "spot_compat",
+      "source": "market_data_api.rs:732",
+      "case_ids": [
+        "API-CON-01",
+        "API-SPT-01"
+      ],
+      "status": "implemented",
+      "implemented_case_ids": [
+        "API-CON-01",
+        "API-SPT-01"
+      ]
+    },
+    {
+      "method": "GET",
+      "path": "/api/v3/klines",
+      "surface": "spot_compat",
+      "source": "market_data_api.rs:794",
+      "case_ids": [
+        "API-CON-01"
+      ],
+      "status": "implemented",
+      "implemented_case_ids": [
+        "API-CON-01"
+      ]
+    },
+    {
+      "method": "GET",
+      "path": "/api/v3/myTrades",
+      "surface": "spot_compat",
+      "source": "exchange_api.rs:3011",
+      "case_ids": [
+        "API-CON-04",
+        "API-CON-06",
+        "API-SMOKE-01",
+        "API-X-03"
+      ],
+      "status": "implemented",
+      "implemented_case_ids": [
+        "API-CON-04",
+        "API-CON-06",
+        "API-SMOKE-01",
+        "API-X-03"
+      ]
+    },
+    {
+      "method": "DELETE",
+      "path": "/api/v3/openOrders",
+      "surface": "spot_compat",
+      "source": "exchange_api.rs:770",
+      "case_ids": [
+        "API-SPT-07"
+      ],
+      "status": "implemented",
+      "implemented_case_ids": [
+        "API-SPT-07"
+      ]
+    },
+    {
+      "method": "GET",
+      "path": "/api/v3/openOrders",
+      "surface": "spot_compat",
+      "source": "exchange_api.rs:717",
+      "case_ids": [
+        "API-CON-04",
+        "API-CON-06",
+        "API-X-01",
+        "API-X-02",
+        "API-X-04"
+      ],
+      "status": "implemented",
+      "implemented_case_ids": [
+        "API-CON-04",
+        "API-CON-06",
+        "API-X-01",
+        "API-X-02",
+        "API-X-04"
+      ]
+    },
+    {
+      "method": "DELETE",
+      "path": "/api/v3/order",
+      "surface": "spot_compat",
+      "source": "exchange_api.rs:629",
+      "case_ids": [
+        "API-CON-03",
+        "API-SPT-07",
+        "API-X-01",
+        "API-X-02",
+        "API-X-04"
+      ],
+      "status": "implemented",
+      "implemented_case_ids": [
+        "API-CON-03",
+        "API-SPT-07",
+        "API-X-01",
+        "API-X-02",
+        "API-X-04"
+      ]
+    },
+    {
+      "method": "GET",
+      "path": "/api/v3/order",
+      "surface": "spot_compat",
+      "source": "exchange_api.rs:681",
+      "case_ids": [
+        "API-CON-06",
+        "API-CON-07",
+        "API-X-01",
+        "API-X-02",
+        "API-X-04"
+      ],
+      "status": "implemented",
+      "implemented_case_ids": [
+        "API-CON-06",
+        "API-CON-07",
+        "API-X-01",
+        "API-X-02",
+        "API-X-04"
+      ]
+    },
+    {
+      "method": "POST",
+      "path": "/api/v3/order",
+      "surface": "spot_compat",
+      "source": "exchange_api.rs:535",
+      "case_ids": [
+        "API-CON-02",
+        "API-CON-03",
+        "API-CON-05",
+        "API-CON-06",
+        "API-X-01"
+      ],
+      "status": "implemented",
+      "implemented_case_ids": [
+        "API-CON-02",
+        "API-CON-03",
+        "API-CON-05",
+        "API-CON-06",
+        "API-X-01"
+      ]
+    },
+    {
+      "method": "POST",
+      "path": "/api/v3/order/cancelReplace",
+      "surface": "spot_compat",
+      "source": "exchange_api.rs:569",
+      "case_ids": [
+        "API-SPT-07"
+      ],
+      "status": "implemented",
+      "implemented_case_ids": [
+        "API-SPT-07"
+      ]
+    },
+    {
+      "method": "GET",
+      "path": "/api/v3/rateLimit/order",
+      "surface": "spot_compat",
+      "source": "exchange_api.rs:1119",
+      "case_ids": [
+        "API-CON-05"
+      ],
+      "status": "implemented",
+      "implemented_case_ids": [
+        "API-CON-05"
+      ]
+    },
+    {
+      "method": "GET",
+      "path": "/api/v3/ticker/24hr",
+      "surface": "spot_compat",
+      "source": "market_data_api.rs:823",
+      "case_ids": [
+        "API-CON-01"
+      ],
+      "status": "implemented",
+      "implemented_case_ids": [
+        "API-CON-01"
+      ]
+    },
+    {
+      "method": "GET",
+      "path": "/api/v3/ticker/bookTicker",
+      "surface": "spot_compat",
+      "source": "market_data_api.rs:836",
+      "case_ids": [
+        "API-CON-01"
+      ],
+      "status": "implemented",
+      "implemented_case_ids": [
+        "API-CON-01"
+      ]
+    },
+    {
+      "method": "GET",
+      "path": "/api/v3/time",
+      "surface": "spot_compat",
+      "source": "exchange_api.rs:1070",
+      "case_ids": [
+        "API-CON-01",
+        "API-CON-05"
+      ],
+      "status": "implemented",
+      "implemented_case_ids": [
+        "API-CON-01",
+        "API-CON-05"
+      ]
+    },
+    {
+      "method": "GET",
+      "path": "/api/v3/trades",
+      "surface": "spot_compat",
+      "source": "market_data_api.rs:719",
+      "case_ids": [
+        "API-CON-01",
+        "API-SPT-01"
+      ],
+      "status": "implemented",
+      "implemented_case_ids": [
+        "API-CON-01",
+        "API-SPT-01"
+      ]
+    },
+    {
+      "method": "DELETE",
+      "path": "/api/v3/userDataStream",
+      "surface": "spot_compat",
+      "source": "user_data.rs:279",
+      "case_ids": [
+        "API-OPT-08"
+      ],
+      "status": "implemented",
+      "implemented_case_ids": [
+        "API-OPT-08"
+      ]
+    },
+    {
+      "method": "POST",
+      "path": "/api/v3/userDataStream",
+      "surface": "spot_compat",
+      "source": "user_data.rs:261",
+      "case_ids": [
+        "API-OPT-08"
+      ],
+      "status": "implemented",
+      "implemented_case_ids": [
+        "API-OPT-08"
+      ]
+    },
+    {
+      "method": "PUT",
+      "path": "/api/v3/userDataStream",
+      "surface": "spot_compat",
+      "source": "user_data.rs:270",
+      "case_ids": [
+        "API-OPT-08"
+      ],
+      "status": "implemented",
+      "implemented_case_ids": [
+        "API-OPT-08"
+      ]
+    },
+    {
+      "method": "GET",
+      "path": "/delivery/v1/account",
+      "surface": "delivery",
+      "source": "delivery_api.rs:357",
+      "case_ids": [
+        "API-CON-06",
+        "API-DLV-07",
+        "API-X-01",
+        "API-X-03"
+      ],
+      "status": "implemented",
+      "implemented_case_ids": [
+        "API-CON-06",
+        "API-DLV-07",
+        "API-X-01",
+        "API-X-03"
+      ]
+    },
+    {
+      "method": "GET",
+      "path": "/delivery/v1/contracts",
+      "surface": "delivery",
+      "source": "delivery_api.rs:254",
+      "case_ids": [
+        "API-CON-01",
+        "API-DLV-01"
+      ],
+      "status": "implemented",
+      "implemented_case_ids": [
+        "API-CON-01",
+        "API-DLV-01"
+      ]
+    },
+    {
+      "method": "GET",
+      "path": "/delivery/v1/mark/{symbol}",
+      "surface": "delivery",
+      "source": "delivery_api.rs:269",
+      "case_ids": [
+        "API-CON-01",
+        "API-DLV-01"
+      ],
+      "status": "implemented",
+      "implemented_case_ids": [
+        "API-CON-01",
+        "API-DLV-01"
+      ]
+    },
+    {
+      "method": "GET",
+      "path": "/delivery/v1/orders",
+      "surface": "delivery",
+      "source": "delivery_api.rs:374",
+      "case_ids": [
+        "API-CON-04",
+        "API-DLV-04",
+        "API-X-01"
+      ],
+      "status": "implemented",
+      "implemented_case_ids": [
+        "API-CON-04",
+        "API-DLV-04",
+        "API-X-01"
+      ]
+    },
+    {
+      "method": "GET",
+      "path": "/delivery/v1/positions",
+      "surface": "delivery",
+      "source": "delivery_api.rs:340",
+      "case_ids": [
+        "API-CON-02",
+        "API-CON-06",
+        "API-DLV-04",
+        "API-X-01"
+      ],
+      "status": "implemented",
+      "implemented_case_ids": [
+        "API-CON-02",
+        "API-CON-06",
+        "API-DLV-04",
+        "API-X-01"
+      ]
+    },
+    {
+      "method": "GET",
+      "path": "/delivery/v1/settlements",
+      "surface": "delivery",
+      "source": "delivery_api.rs:411",
+      "case_ids": [
+        "API-CON-04",
+        "API-DLV-06",
+        "API-X-02"
+      ],
+      "status": "implemented",
+      "implemented_case_ids": [
+        "API-CON-04",
+        "API-DLV-06",
+        "API-X-02"
+      ]
+    },
+    {
+      "method": "GET",
+      "path": "/eapi/v1/account",
+      "surface": "options_compat",
+      "source": "eapi.rs:1688",
+      "case_ids": [
+        "API-CON-05",
+        "API-OPT-05",
+        "API-OPT-08"
+      ],
+      "status": "implemented",
+      "implemented_case_ids": [
+        "API-CON-05",
+        "API-OPT-05",
+        "API-OPT-08"
+      ]
+    },
+    {
+      "method": "DELETE",
+      "path": "/eapi/v1/allOpenOrders",
+      "surface": "options_compat",
+      "source": "eapi.rs:2934",
+      "case_ids": [
+        "API-OPT-08"
+      ],
+      "status": "implemented",
+      "implemented_case_ids": [
+        "API-OPT-08"
+      ]
+    },
+    {
+      "method": "DELETE",
+      "path": "/eapi/v1/allOpenOrdersByUnderlying",
+      "surface": "options_compat",
+      "source": "eapi.rs:2958",
+      "case_ids": [
+        "API-OPT-08"
+      ],
+      "status": "implemented",
+      "implemented_case_ids": [
+        "API-OPT-08"
+      ]
+    },
+    {
+      "method": "DELETE",
+      "path": "/eapi/v1/batchOrders",
+      "surface": "options_compat",
+      "source": "eapi.rs:2785",
+      "case_ids": [
+        "API-OPT-08"
+      ],
+      "status": "implemented",
+      "implemented_case_ids": [
+        "API-OPT-08"
+      ]
+    },
+    {
+      "method": "POST",
+      "path": "/eapi/v1/batchOrders",
+      "surface": "options_compat",
+      "source": "eapi.rs:2562",
+      "case_ids": [
+        "API-OPT-08"
+      ],
+      "status": "implemented",
+      "implemented_case_ids": [
+        "API-OPT-08"
+      ]
+    },
+    {
+      "method": "GET",
+      "path": "/eapi/v1/bill",
+      "surface": "options_compat",
+      "source": "eapi.rs:3226",
+      "case_ids": [
+        "API-CON-04",
+        "API-OPT-05",
+        "API-OPT-08"
+      ],
+      "status": "implemented",
+      "implemented_case_ids": [
+        "API-CON-04",
+        "API-OPT-05",
+        "API-OPT-08"
+      ]
+    },
+    {
+      "method": "GET",
+      "path": "/eapi/v1/commission",
+      "surface": "options_compat",
+      "source": "eapi.rs:2998",
+      "case_ids": [
+        "API-OPT-03",
+        "API-OPT-08"
+      ],
+      "status": "implemented",
+      "implemented_case_ids": [
+        "API-OPT-03",
+        "API-OPT-08"
+      ]
+    },
+    {
+      "method": "GET",
+      "path": "/eapi/v1/depth",
+      "surface": "options_compat",
+      "source": "eapi.rs:821",
+      "case_ids": [
+        "API-CON-01",
+        "API-OPT-01"
+      ],
+      "status": "implemented",
+      "implemented_case_ids": [
+        "API-CON-01",
+        "API-OPT-01"
+      ]
+    },
+    {
+      "method": "GET",
+      "path": "/eapi/v1/exchangeInfo",
+      "surface": "options_compat",
+      "source": "eapi.rs:806",
+      "case_ids": [
+        "API-CON-01",
+        "API-OPT-01"
+      ],
+      "status": "implemented",
+      "implemented_case_ids": [
+        "API-CON-01",
+        "API-OPT-01"
+      ]
+    },
+    {
+      "method": "GET",
+      "path": "/eapi/v1/exerciseHistory",
+      "surface": "options_compat",
+      "source": "eapi.rs:1449",
+      "case_ids": [
+        "API-OPT-01",
+        "API-OPT-06"
+      ],
+      "status": "implemented",
+      "implemented_case_ids": [
+        "API-OPT-01",
+        "API-OPT-06"
+      ]
+    },
+    {
+      "method": "GET",
+      "path": "/eapi/v1/exerciseRecord",
+      "surface": "options_compat",
+      "source": "eapi.rs:3034",
+      "case_ids": [
+        "API-OPT-06",
+        "API-OPT-08"
+      ],
+      "status": "implemented",
+      "implemented_case_ids": [
+        "API-OPT-06",
+        "API-OPT-08"
+      ]
+    },
+    {
+      "method": "GET",
+      "path": "/eapi/v1/historicalTrades",
+      "surface": "options_compat",
+      "source": "eapi.rs:947",
+      "case_ids": [
+        "API-CON-01",
+        "API-OPT-01"
+      ],
+      "status": "implemented",
+      "implemented_case_ids": [
+        "API-CON-01",
+        "API-OPT-01"
+      ]
+    },
+    {
+      "method": "GET",
+      "path": "/eapi/v1/historyOrders",
+      "surface": "options_compat",
+      "source": "eapi.rs:2286",
+      "case_ids": [
+        "API-CON-04",
+        "API-OPT-05",
+        "API-OPT-08"
+      ],
+      "status": "implemented",
+      "implemented_case_ids": [
+        "API-CON-04",
+        "API-OPT-05",
+        "API-OPT-08"
+      ]
+    },
+    {
+      "method": "GET",
+      "path": "/eapi/v1/index",
+      "surface": "options_compat",
+      "source": "eapi.rs:1227",
+      "case_ids": [
+        "API-CON-01",
+        "API-OPT-01"
+      ],
+      "status": "implemented",
+      "implemented_case_ids": [
+        "API-CON-01",
+        "API-OPT-01"
+      ]
+    },
+    {
+      "method": "GET",
+      "path": "/eapi/v1/klines",
+      "surface": "options_compat",
+      "source": "eapi.rs:1021",
+      "case_ids": [
+        "API-CON-01",
+        "API-OPT-01"
+      ],
+      "status": "implemented",
+      "implemented_case_ids": [
+        "API-CON-01",
+        "API-OPT-01"
+      ]
+    },
+    {
+      "method": "DELETE",
+      "path": "/eapi/v1/listenKey",
+      "surface": "options_compat",
+      "source": "eapi.rs:3434",
+      "case_ids": [
+        "API-OPT-08"
+      ],
+      "status": "implemented",
+      "implemented_case_ids": [
+        "API-OPT-08"
+      ]
+    },
+    {
+      "method": "POST",
+      "path": "/eapi/v1/listenKey",
+      "surface": "options_compat",
+      "source": "eapi.rs:3404",
+      "case_ids": [
+        "API-OPT-08"
+      ],
+      "status": "implemented",
+      "implemented_case_ids": [
+        "API-OPT-08"
+      ]
+    },
+    {
+      "method": "PUT",
+      "path": "/eapi/v1/listenKey",
+      "surface": "options_compat",
+      "source": "eapi.rs:3419",
+      "case_ids": [
+        "API-OPT-08"
+      ],
+      "status": "implemented",
+      "implemented_case_ids": [
+        "API-OPT-08"
+      ]
+    },
+    {
+      "method": "GET",
+      "path": "/eapi/v1/marginAccount",
+      "surface": "options_compat",
+      "source": "eapi.rs:1679",
+      "case_ids": [
+        "API-CON-05",
+        "API-OPT-05",
+        "API-OPT-08"
+      ],
+      "status": "implemented",
+      "implemented_case_ids": [
+        "API-CON-05",
+        "API-OPT-05",
+        "API-OPT-08"
+      ]
+    },
+    {
+      "method": "GET",
+      "path": "/eapi/v1/mark",
+      "surface": "options_compat",
+      "source": "eapi.rs:1108",
+      "case_ids": [
+        "API-CON-01",
+        "API-OPT-01"
+      ],
+      "status": "implemented",
+      "implemented_case_ids": [
+        "API-CON-01",
+        "API-OPT-01"
+      ]
+    },
+    {
+      "method": "GET",
+      "path": "/eapi/v1/openInterest",
+      "surface": "options_compat",
+      "source": "eapi.rs:1289",
+      "case_ids": [
+        "API-CON-01",
+        "API-OPT-01"
+      ],
+      "status": "implemented",
+      "implemented_case_ids": [
+        "API-CON-01",
+        "API-OPT-01"
+      ]
+    },
+    {
+      "method": "GET",
+      "path": "/eapi/v1/openOrders",
+      "surface": "options_compat",
+      "source": "eapi.rs:2228",
+      "case_ids": [
+        "API-CON-04",
+        "API-OPT-05",
+        "API-OPT-08"
+      ],
+      "status": "implemented",
+      "implemented_case_ids": [
+        "API-CON-04",
+        "API-OPT-05",
+        "API-OPT-08"
+      ]
+    },
+    {
+      "method": "DELETE",
+      "path": "/eapi/v1/order",
+      "surface": "options_compat",
+      "source": "eapi.rs:2099",
+      "case_ids": [
+        "API-OPT-02",
+        "API-OPT-08"
+      ],
+      "status": "implemented",
+      "implemented_case_ids": [
+        "API-OPT-02",
+        "API-OPT-08"
+      ]
+    },
+    {
+      "method": "GET",
+      "path": "/eapi/v1/order",
+      "surface": "options_compat",
+      "source": "eapi.rs:2187",
+      "case_ids": [
+        "API-CON-05",
+        "API-OPT-02"
+      ],
+      "status": "implemented",
+      "implemented_case_ids": [
+        "API-CON-05",
+        "API-OPT-02"
+      ]
+    },
+    {
+      "method": "POST",
+      "path": "/eapi/v1/order",
+      "surface": "options_compat",
+      "source": "eapi.rs:1881",
+      "case_ids": [
+        "API-CON-02",
+        "API-OPT-02"
+      ],
+      "status": "implemented",
+      "implemented_case_ids": [
+        "API-CON-02",
+        "API-OPT-02"
+      ]
+    },
+    {
+      "method": "GET",
+      "path": "/eapi/v1/ping",
+      "surface": "options_compat",
+      "source": "eapi.rs:787",
+      "case_ids": [
+        "API-CON-01",
+        "API-OPT-01"
+      ],
+      "status": "implemented",
+      "implemented_case_ids": [
+        "API-CON-01",
+        "API-OPT-01"
+      ]
+    },
+    {
+      "method": "GET",
+      "path": "/eapi/v1/position",
+      "surface": "options_compat",
+      "source": "eapi.rs:1697",
+      "case_ids": [
+        "API-OPT-05",
+        "API-OPT-08"
+      ],
+      "status": "implemented",
+      "implemented_case_ids": [
+        "API-OPT-05",
+        "API-OPT-08"
+      ]
+    },
+    {
+      "method": "GET",
+      "path": "/eapi/v1/ticker",
+      "surface": "options_compat",
+      "source": "eapi.rs:1146",
+      "case_ids": [
+        "API-CON-01",
+        "API-OPT-01"
+      ],
+      "status": "implemented",
+      "implemented_case_ids": [
+        "API-CON-01",
+        "API-OPT-01"
+      ]
+    },
+    {
+      "method": "GET",
+      "path": "/eapi/v1/time",
+      "surface": "options_compat",
+      "source": "eapi.rs:795",
+      "case_ids": [
+        "API-CON-01",
+        "API-OPT-01"
+      ],
+      "status": "implemented",
+      "implemented_case_ids": [
+        "API-CON-01",
+        "API-OPT-01"
+      ]
+    },
+    {
+      "method": "GET",
+      "path": "/eapi/v1/trades",
+      "surface": "options_compat",
+      "source": "eapi.rs:880",
+      "case_ids": [
+        "API-CON-01",
+        "API-OPT-01"
+      ],
+      "status": "implemented",
+      "implemented_case_ids": [
+        "API-CON-01",
+        "API-OPT-01"
+      ]
+    },
+    {
+      "method": "GET",
+      "path": "/eapi/v1/userTrades",
+      "surface": "options_compat",
+      "source": "eapi.rs:2436",
+      "case_ids": [
+        "API-CON-04",
+        "API-OPT-05",
+        "API-OPT-08"
+      ],
+      "status": "implemented",
+      "implemented_case_ids": [
+        "API-CON-04",
+        "API-OPT-05",
+        "API-OPT-08"
+      ]
+    },
+    {
+      "method": "GET",
+      "path": "/fapi/v1/aggTrades",
+      "surface": "perp_compat",
+      "source": "market_data_api.rs:991",
+      "case_ids": [
+        "API-CON-01"
+      ],
+      "status": "implemented",
+      "implemented_case_ids": [
+        "API-CON-01"
+      ]
+    },
+    {
+      "method": "DELETE",
+      "path": "/fapi/v1/allOpenOrders",
+      "surface": "perp_compat",
+      "source": "exchange_api.rs:788",
+      "case_ids": [
+        "API-PER-08"
+      ],
+      "status": "implemented",
+      "implemented_case_ids": [
+        "API-PER-08"
+      ]
+    },
+    {
+      "method": "GET",
+      "path": "/fapi/v1/allOrders",
+      "surface": "perp_compat",
+      "source": "exchange_api.rs:2614",
+      "case_ids": [
+        "API-CON-04",
+        "API-CON-06",
+        "API-PER-01",
+        "API-X-02"
+      ],
+      "status": "implemented",
+      "implemented_case_ids": [
+        "API-CON-04",
+        "API-CON-06",
+        "API-PER-01",
+        "API-X-02"
+      ]
+    },
+    {
+      "method": "GET",
+      "path": "/fapi/v1/depth",
+      "surface": "perp_compat",
+      "source": "market_data_api.rs:911",
+      "case_ids": [
+        "API-CON-01",
+        "API-X-01",
+        "API-X-02"
+      ],
+      "status": "implemented",
+      "implemented_case_ids": [
+        "API-CON-01",
+        "API-X-01",
+        "API-X-02"
+      ]
+    },
+    {
+      "method": "GET",
+      "path": "/fapi/v1/exchangeInfo",
+      "surface": "perp_compat",
+      "source": "exchange_api.rs:943",
+      "case_ids": [
+        "API-CON-01",
+        "API-CON-02"
+      ],
+      "status": "implemented",
+      "implemented_case_ids": [
+        "API-CON-01",
+        "API-CON-02"
+      ]
+    },
+    {
+      "method": "GET",
+      "path": "/fapi/v1/fundingRate",
+      "surface": "perp_compat",
+      "source": "market_data_api.rs:1109",
+      "case_ids": [
+        "API-PER-06"
+      ],
+      "status": "implemented",
+      "implemented_case_ids": [
+        "API-PER-06"
+      ]
+    },
+    {
+      "method": "GET",
+      "path": "/fapi/v1/historicalTrades",
+      "surface": "perp_compat",
+      "source": "market_data_api.rs:954",
+      "case_ids": [
+        "API-CON-01"
+      ],
+      "status": "implemented",
+      "implemented_case_ids": [
+        "API-CON-01"
+      ]
+    },
+    {
+      "method": "GET",
+      "path": "/fapi/v1/income",
+      "surface": "perp_compat",
+      "source": "exchange_api.rs:3213",
+      "case_ids": [
+        "API-CON-04",
+        "API-PER-03",
+        "API-SMOKE-01"
+      ],
+      "status": "implemented",
+      "implemented_case_ids": [
+        "API-CON-04",
+        "API-PER-03",
+        "API-SMOKE-01"
+      ]
+    },
+    {
+      "method": "GET",
+      "path": "/fapi/v1/klines",
+      "surface": "perp_compat",
+      "source": "market_data_api.rs:1016",
+      "case_ids": [
+        "API-CON-01"
+      ],
+      "status": "implemented",
+      "implemented_case_ids": [
+        "API-CON-01"
+      ]
+    },
+    {
+      "method": "DELETE",
+      "path": "/fapi/v1/listenKey",
+      "surface": "perp_compat",
+      "source": "user_data.rs:306",
+      "case_ids": [
+        "API-OPT-08"
+      ],
+      "status": "implemented",
+      "implemented_case_ids": [
+        "API-OPT-08"
+      ]
+    },
+    {
+      "method": "POST",
+      "path": "/fapi/v1/listenKey",
+      "surface": "perp_compat",
+      "source": "user_data.rs:288",
+      "case_ids": [
+        "API-OPT-08"
+      ],
+      "status": "implemented",
+      "implemented_case_ids": [
+        "API-OPT-08"
+      ]
+    },
+    {
+      "method": "PUT",
+      "path": "/fapi/v1/listenKey",
+      "surface": "perp_compat",
+      "source": "user_data.rs:297",
+      "case_ids": [
+        "API-OPT-08"
+      ],
+      "status": "implemented",
+      "implemented_case_ids": [
+        "API-OPT-08"
+      ]
+    },
+    {
+      "method": "GET",
+      "path": "/fapi/v1/openInterest",
+      "surface": "perp_compat",
+      "source": "market_data_api.rs:1167",
+      "case_ids": [
+        "API-CON-01",
+        "API-PER-06"
+      ],
+      "status": "implemented",
+      "implemented_case_ids": [
+        "API-CON-01",
+        "API-PER-06"
+      ]
+    },
+    {
+      "method": "GET",
+      "path": "/fapi/v1/openOrders",
+      "surface": "perp_compat",
+      "source": "exchange_api.rs:726",
+      "case_ids": [
+        "API-CON-04",
+        "API-CON-06",
+        "API-PER-01",
+        "API-X-01",
+        "API-X-02"
+      ],
+      "status": "implemented",
+      "implemented_case_ids": [
+        "API-CON-04",
+        "API-CON-06",
+        "API-PER-01",
+        "API-X-01",
+        "API-X-02"
+      ]
+    },
+    {
+      "method": "DELETE",
+      "path": "/fapi/v1/order",
+      "surface": "perp_compat",
+      "source": "exchange_api.rs:655",
+      "case_ids": [
+        "API-CON-03",
+        "API-PER-01",
+        "API-PER-08",
+        "API-X-01",
+        "API-X-02"
+      ],
+      "status": "implemented",
+      "implemented_case_ids": [
+        "API-CON-03",
+        "API-PER-01",
+        "API-PER-08",
+        "API-X-01",
+        "API-X-02"
+      ]
+    },
+    {
+      "method": "GET",
+      "path": "/fapi/v1/order",
+      "surface": "perp_compat",
+      "source": "exchange_api.rs:699",
+      "case_ids": [
+        "API-CON-06",
+        "API-PER-01",
+        "API-X-02"
+      ],
+      "status": "implemented",
+      "implemented_case_ids": [
+        "API-CON-06",
+        "API-PER-01",
+        "API-X-02"
+      ]
+    },
+    {
+      "method": "POST",
+      "path": "/fapi/v1/order",
+      "surface": "perp_compat",
+      "source": "exchange_api.rs:595",
+      "case_ids": [
+        "API-CON-02",
+        "API-CON-03",
+        "API-PER-01",
+        "API-X-01"
+      ],
+      "status": "implemented",
+      "implemented_case_ids": [
+        "API-CON-02",
+        "API-CON-03",
+        "API-PER-01",
+        "API-X-01"
+      ]
+    },
+    {
+      "method": "GET",
+      "path": "/fapi/v1/positionRisk",
+      "surface": "perp_compat",
+      "source": "exchange_api.rs:824",
+      "case_ids": [
+        "API-CON-06",
+        "API-PER-02",
+        "API-SMOKE-01"
+      ],
+      "status": "implemented",
+      "implemented_case_ids": [
+        "API-CON-06",
+        "API-PER-02",
+        "API-SMOKE-01"
+      ]
+    },
+    {
+      "method": "GET",
+      "path": "/fapi/v1/premiumIndex",
+      "surface": "perp_compat",
+      "source": "market_data_api.rs:1071",
+      "case_ids": [
+        "API-CON-01",
+        "API-PER-04"
+      ],
+      "status": "implemented",
+      "implemented_case_ids": [
+        "API-CON-01",
+        "API-PER-04"
+      ]
+    },
+    {
+      "method": "GET",
+      "path": "/fapi/v1/rateLimit/order",
+      "surface": "perp_compat",
+      "source": "exchange_api.rs:1131",
+      "case_ids": [
+        "API-CON-05"
+      ],
+      "status": "implemented",
+      "implemented_case_ids": [
+        "API-CON-05"
+      ]
+    },
+    {
+      "method": "GET",
+      "path": "/fapi/v1/ticker/24hr",
+      "surface": "perp_compat",
+      "source": "market_data_api.rs:1045",
+      "case_ids": [
+        "API-CON-01"
+      ],
+      "status": "implemented",
+      "implemented_case_ids": [
+        "API-CON-01"
+      ]
+    },
+    {
+      "method": "GET",
+      "path": "/fapi/v1/ticker/bookTicker",
+      "surface": "perp_compat",
+      "source": "market_data_api.rs:1058",
+      "case_ids": [
+        "API-CON-01"
+      ],
+      "status": "implemented",
+      "implemented_case_ids": [
+        "API-CON-01"
+      ]
+    },
+    {
+      "method": "GET",
+      "path": "/fapi/v1/trades",
+      "surface": "perp_compat",
+      "source": "market_data_api.rs:941",
+      "case_ids": [
+        "API-CON-01"
+      ],
+      "status": "implemented",
+      "implemented_case_ids": [
+        "API-CON-01"
+      ]
+    },
+    {
+      "method": "GET",
+      "path": "/fapi/v1/userTrades",
+      "surface": "perp_compat",
+      "source": "exchange_api.rs:3029",
+      "case_ids": [
+        "API-CON-04",
+        "API-CON-06",
+        "API-PER-02",
+        "API-SMOKE-01",
+        "API-X-03"
+      ],
+      "status": "implemented",
+      "implemented_case_ids": [
+        "API-CON-04",
+        "API-CON-06",
+        "API-PER-02",
+        "API-SMOKE-01",
+        "API-X-03"
+      ]
+    },
+    {
+      "method": "GET",
+      "path": "/options/v1/account",
+      "surface": "options",
+      "source": "options_api.rs:2162",
+      "case_ids": [
+        "API-CON-06",
+        "API-OPT-05",
+        "API-X-01",
+        "API-X-02",
+        "API-X-03",
+        "API-OPT-07",
+        "API-OPT-08"
+      ],
+      "status": "implemented",
+      "implemented_case_ids": [
+        "API-CON-06",
+        "API-OPT-05",
+        "API-OPT-07",
+        "API-OPT-08",
+        "API-X-01",
+        "API-X-02",
+        "API-X-03"
+      ]
+    },
+    {
+      "method": "GET",
+      "path": "/options/v1/chain",
+      "surface": "options",
+      "source": "options_api.rs:972",
+      "case_ids": [
+        "API-CON-01",
+        "API-OPT-01",
+        "API-OPT-07"
+      ],
+      "status": "implemented",
+      "implemented_case_ids": [
+        "API-CON-01",
+        "API-OPT-01",
+        "API-OPT-07"
+      ]
+    },
+    {
+      "method": "GET",
+      "path": "/options/v1/contract",
+      "surface": "options",
+      "source": "options_api.rs:955",
+      "case_ids": [
+        "API-CON-01",
+        "API-OPT-01",
+        "API-X-01",
+        "API-OPT-07"
+      ],
+      "status": "implemented",
+      "implemented_case_ids": [
+        "API-CON-01",
+        "API-OPT-01",
+        "API-OPT-07",
+        "API-X-01"
+      ]
+    },
+    {
+      "method": "GET",
+      "path": "/options/v1/contracts",
+      "surface": "options",
+      "source": "options_api.rs:863",
+      "case_ids": [
+        "API-CON-01",
+        "API-OPT-01",
+        "API-OPT-07"
+      ],
+      "status": "implemented",
+      "implemented_case_ids": [
+        "API-CON-01",
+        "API-OPT-01",
+        "API-OPT-07"
+      ]
+    },
+    {
+      "method": "GET",
+      "path": "/options/v1/margin",
+      "surface": "options",
+      "source": "options_api.rs:2289",
+      "case_ids": [
+        "API-OPT-05"
+      ],
+      "status": "implemented",
+      "implemented_case_ids": [
+        "API-OPT-05"
+      ]
+    },
+    {
+      "method": "GET",
+      "path": "/options/v1/margin/quote",
+      "surface": "options",
+      "source": "options_api.rs:2306",
+      "case_ids": [
+        "API-CON-02",
+        "API-OPT-01",
+        "API-OPT-03",
+        "API-X-01"
+      ],
+      "status": "implemented",
+      "implemented_case_ids": [
+        "API-CON-02",
+        "API-OPT-01",
+        "API-OPT-03",
+        "API-X-01"
+      ]
+    },
+    {
+      "method": "GET",
+      "path": "/options/v1/mark",
+      "surface": "options",
+      "source": "options_api.rs:1069",
+      "case_ids": [
+        "API-CON-01",
+        "API-OPT-01",
+        "API-X-01"
+      ],
+      "status": "implemented",
+      "implemented_case_ids": [
+        "API-CON-01",
+        "API-OPT-01",
+        "API-X-01"
+      ]
+    },
+    {
+      "method": "DELETE",
+      "path": "/options/v1/orders",
+      "surface": "options",
+      "source": "options_api.rs:3169",
+      "case_ids": [
+        "API-OPT-08"
+      ],
+      "status": "implemented",
+      "implemented_case_ids": [
+        "API-OPT-08"
+      ]
+    },
+    {
+      "method": "GET",
+      "path": "/options/v1/orders",
+      "surface": "options",
+      "source": "options_api.rs:1080",
+      "case_ids": [
+        "API-CON-04",
+        "API-CON-06",
+        "API-OPT-02",
+        "API-X-02",
+        "API-OPT-07",
+        "API-OPT-08"
+      ],
+      "status": "implemented",
+      "implemented_case_ids": [
+        "API-CON-04",
+        "API-CON-06",
+        "API-OPT-02",
+        "API-OPT-07",
+        "API-OPT-08",
+        "API-X-02"
+      ]
+    },
+    {
+      "method": "POST",
+      "path": "/options/v1/orders",
+      "surface": "options",
+      "source": "options_api.rs:1172",
+      "case_ids": [
+        "API-CON-02",
+        "API-CON-06",
+        "API-OPT-02",
+        "API-X-01",
+        "API-X-02",
+        "API-X-03",
+        "API-OPT-07",
+        "API-OPT-08"
+      ],
+      "status": "implemented",
+      "implemented_case_ids": [
+        "API-CON-02",
+        "API-CON-06",
+        "API-OPT-02",
+        "API-OPT-07",
+        "API-OPT-08",
+        "API-X-01",
+        "API-X-02",
+        "API-X-03"
+      ]
+    },
+    {
+      "method": "POST",
+      "path": "/options/v1/orders/batch",
+      "surface": "options",
+      "source": "options_api.rs:1380",
+      "case_ids": [
+        "API-OPT-08"
+      ],
+      "status": "implemented",
+      "implemented_case_ids": [
+        "API-OPT-08"
+      ]
+    },
+    {
+      "method": "POST",
+      "path": "/options/v1/orders/cancel-all",
+      "surface": "options",
+      "source": "options_api.rs:3159",
+      "case_ids": [
+        "API-OPT-08"
+      ],
+      "status": "implemented",
+      "implemented_case_ids": [
+        "API-OPT-08"
+      ]
+    },
+    {
+      "method": "POST",
+      "path": "/options/v1/orders/cancel/batch",
+      "surface": "options",
+      "source": "options_api.rs:3104",
+      "case_ids": [
+        "API-OPT-08"
+      ],
+      "status": "implemented",
+      "implemented_case_ids": [
+        "API-OPT-08"
+      ]
+    },
+    {
+      "method": "DELETE",
+      "path": "/options/v1/orders/{order_id}",
+      "surface": "options",
+      "source": "options_api.rs:1929",
+      "case_ids": [
+        "API-OPT-02",
+        "API-OPT-07",
+        "API-OPT-08"
+      ],
+      "status": "implemented",
+      "implemented_case_ids": [
+        "API-OPT-02",
+        "API-OPT-07",
+        "API-OPT-08"
+      ]
+    },
+    {
+      "method": "GET",
+      "path": "/options/v1/orders/{order_id}",
+      "surface": "options",
+      "source": "options_api.rs:1805",
+      "case_ids": [
+        "API-CON-07",
+        "API-OPT-02",
+        "API-X-02",
+        "API-OPT-07"
+      ],
+      "status": "implemented",
+      "implemented_case_ids": [
+        "API-CON-07",
+        "API-OPT-02",
+        "API-OPT-07",
+        "API-X-02"
+      ]
+    },
+    {
+      "method": "POST",
+      "path": "/options/v1/orders/{order_id}/amend",
+      "surface": "options",
+      "source": "options_api.rs:2007",
+      "case_ids": [
+        "API-OPT-02"
+      ],
+      "status": "implemented",
+      "implemented_case_ids": [
+        "API-OPT-02"
+      ]
+    },
+    {
+      "method": "GET",
+      "path": "/options/v1/overview",
+      "surface": "options",
+      "source": "options_api.rs:2116",
+      "case_ids": [
+        "API-OPT-05",
+        "API-X-01"
+      ],
+      "status": "implemented",
+      "implemented_case_ids": [
+        "API-OPT-05",
+        "API-X-01"
+      ]
+    },
+    {
+      "method": "GET",
+      "path": "/options/v1/positions",
+      "surface": "options",
+      "source": "options_api.rs:2273",
+      "case_ids": [
+        "API-CON-06",
+        "API-OPT-05",
+        "API-X-01",
+        "API-X-02",
+        "API-X-03",
+        "API-OPT-07",
+        "API-OPT-08"
+      ],
+      "status": "implemented",
+      "implemented_case_ids": [
+        "API-CON-06",
+        "API-OPT-05",
+        "API-OPT-07",
+        "API-OPT-08",
+        "API-X-01",
+        "API-X-02",
+        "API-X-03"
+      ]
+    },
+    {
+      "method": "DELETE",
+      "path": "/options/v1/private/listen-key",
+      "surface": "options",
+      "source": "options_private.rs:2163",
+      "case_ids": [
+        "API-OPT-08"
+      ],
+      "status": "implemented",
+      "implemented_case_ids": [
+        "API-OPT-08"
+      ]
+    },
+    {
+      "method": "POST",
+      "path": "/options/v1/private/listen-key",
+      "surface": "options",
+      "source": "options_private.rs:2125",
+      "case_ids": [
+        "API-OPT-08"
+      ],
+      "status": "implemented",
+      "implemented_case_ids": [
+        "API-OPT-08"
+      ]
+    },
+    {
+      "method": "PUT",
+      "path": "/options/v1/private/listen-key",
+      "surface": "options",
+      "source": "options_private.rs:2144",
+      "case_ids": [
+        "API-OPT-08"
+      ],
+      "status": "implemented",
+      "implemented_case_ids": [
+        "API-OPT-08"
+      ]
+    },
+    {
+      "method": "GET",
+      "path": "/options/v1/settlement",
+      "surface": "options",
+      "source": "options_api.rs:2343",
+      "case_ids": [
+        "API-OPT-06"
+      ],
+      "status": "implemented",
+      "implemented_case_ids": [
+        "API-OPT-06"
+      ]
+    },
+    {
+      "method": "GET",
+      "path": "/options/v1/state",
+      "surface": "options",
+      "source": "options_api.rs:2076",
+      "case_ids": [
+        "API-OPT-05"
+      ],
+      "status": "implemented",
+      "implemented_case_ids": [
+        "API-OPT-05"
+      ]
+    },
+    {
+      "method": "GET",
+      "path": "/private/stream",
+      "surface": "websocket",
+      "source": "private_stream.rs:438",
+      "case_ids": [],
+      "exclusion": {
+        "reason": "WebSocket stream endpoint; Track A is REST-only and stream assertions belong to the follow-up WebSocket suite"
+      },
+      "status": "excluded"
+    },
+    {
+      "method": "GET",
+      "path": "/ws/{listenKey}",
+      "surface": "websocket",
+      "source": "private_stream.rs:469",
+      "case_ids": [],
+      "exclusion": {
+        "reason": "WebSocket stream endpoint; Track A is REST-only and stream assertions belong to the follow-up WebSocket suite"
+      },
+      "status": "excluded"
+    }
+  ]
+}

@@ -404,7 +404,7 @@ quickstart is ready.
 
   Terminal       http://127.0.0.1:$TERMINAL_PORT/
   Control plane  http://127.0.0.1:$CONSOLE_PORT/
-  Order BFF      http://127.0.0.1:$ORDERS_PORT/  (demo UI: http://127.0.0.1:$ORDERS_PORT/demo/)
+  Order BFF API  http://127.0.0.1:$ORDERS_PORT/api/v1
 
 Demo users 0-9 have 1,000,000 USD, GBP and USDT plus 1,000 ETH and 10 BTC on
 the spot ledger. Users 1-4 are reserved for manual traders; the terminal
@@ -451,7 +451,7 @@ status() {
   echo
   echo "Terminal       http://127.0.0.1:$TERMINAL_PORT/"
   echo "Control plane  http://127.0.0.1:$CONSOLE_PORT/"
-  echo "Order BFF      http://127.0.0.1:$ORDERS_PORT/  (demo UI: http://127.0.0.1:$ORDERS_PORT/demo/)"
+  echo "Order BFF API  http://127.0.0.1:$ORDERS_PORT/api/v1"
   if command -v docker >/dev/null 2>&1 \
     && [ "$(docker inspect -f '{{.State.Running}}' "$FRONTDOOR_NAME" 2>/dev/null)" = "true" ]; then
     echo "Front door     $FRONTDOOR_NAME (docker)"

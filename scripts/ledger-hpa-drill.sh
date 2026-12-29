@@ -286,7 +286,7 @@ def wait(url, wanted, timeout=20):
     raise SystemExit(f"order {url} did not reach {wanted}: {state}")
 
 sell_price = f"{float(price) + float(step) * 10:.5f}"
-sell = post("/demo/api/orders", {
+sell = post("/api/v1/orders", {
     "user_id": int(maker),
     "side": "Sell",
     "type": "Limit",
@@ -296,7 +296,7 @@ sell = post("/demo/api/orders", {
     "client_order_id": f"hpa-cross-sell-{time.time_ns()}",
 })
 wait(sell["status_url"], {"open", "partially_filled"})
-buy = post("/demo/api/orders", {
+buy = post("/api/v1/orders", {
     "user_id": int(taker),
     "side": "Buy",
     "type": "Market",

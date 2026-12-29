@@ -696,7 +696,7 @@ if [ "$SMOKE" = 1 ]; then
 fi
 
 echo
-echo "Spot + perp desk:  http://$BFF_ADDR/demo/"
+echo "Order BFF:         http://$BFF_ADDR"
 echo "Spot engine:       http://$SPOT_ENGINE  ($SPOT_TARGET)"
 echo "Perp engine:       http://$PERP_ENGINE  ($PERP_TARGET)"
 echo "Spot ledger:       $SPOT_LEDGER_API  (target $SPOT_LEDGER_TARGET)"
@@ -714,11 +714,11 @@ echo "Logs:              $DATA_DIR/logs"
 echo "Data:              $DATA_DIR"
 echo
 echo "Users $USER_A and $USER_B each have $SPOT_BASE BTC and $SPOT_QUOTE USDT on spot."
-echo "1. Open the desk, choose 'BTC/USDT Spot', and place a buy and a sell at $PRICE."
+echo "1. Start the terminal with --terminal, choose 'BTC/USDT Spot', and place a buy and a sell at $PRICE."
 echo "2. Choose 'BTC/USDT Perp', deposit collateral from the wallet, then trade."
 echo "3. The perp ticket supports leverage, market orders and a reduce-only close."
 echo
-echo "Check without the UI:"
+echo "Check without the terminal:"
 echo "  $LEDGER_CLI --addr $SPOT_LEDGER_API account --user $USER_A --asset USDT"
 echo "  $PERP_CLI --perp-addr $PERP_LEDGER_API positions --user $USER_A"
 echo

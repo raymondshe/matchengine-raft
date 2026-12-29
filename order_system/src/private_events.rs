@@ -1,12 +1,12 @@
 //! Private match-event push socket for the spot/perp desk.
 //!
 //! This legacy single-purpose endpoint shares the same per-target `EventHub`
-//! watcher as `/demo/api/private/stream`, so N sockets on one target still run
+//! watcher as `/api/v1/private/stream`, so N sockets on one target still run
 //! one engine `/events` long-poll and receive the same reconnect backfill.
 
 use actix_web::HttpRequest;
 use actix_web::HttpResponse;
-use actix_web::routes;
+use actix_web::get;
 use actix_web::web;
 use actix_ws::CloseCode;
 use actix_ws::CloseReason;
@@ -38,8 +38,6 @@ pub struct PrivateEventsQuery {
     pub limit: Option<usize>,
 }
 
-#[routes]
-#[get("/demo/api/private/events")]
 #[get("/api/v1/private/events")]
 pub async fn private_events(
     request: HttpRequest,

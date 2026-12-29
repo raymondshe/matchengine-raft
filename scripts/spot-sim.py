@@ -97,7 +97,7 @@ class Bff:
 
     def assets(self, user: int) -> Dict[str, Decimal]:
         query = urllib.parse.urlencode({"target": self.target, "user_id": user})
-        data = self.get(f"/demo/api/assets?{query}")
+        data = self.get(f"/api/v1/assets?{query}")
         balances: Dict[str, Decimal] = {}
         for balance in data.get("balances") or []:
             asset = balance.get("asset")
@@ -107,19 +107,24 @@ class Bff:
 
     def open_orders(self, user: int) -> List[dict]:
         query = urllib.parse.urlencode(
-            {"product": self.target, "user_id": user, "depth": 1}
+            {"symbol": self.target, "userId": user}
         )
-        data = self.get(f"/demo/api/state?{query}")
+        data = self.get(f"/api/v3/openOrders?{query}")
         orders: List[dict] = []
-        for item in (data.get("orders") or {}).get("items") or []:
-            order = item.get("order") or {}
-            sequence = order.get("sequence")
+        for row in data or []:
+            desk = row.get("desk") or {}
+            if desk.get("parked"):
+                continue
+            order = desk.get("order") or {}
+            sequence = order.get("sequence", row.get("orderId"))
             if sequence is None:
                 continue
+            side = str(order.get("side") or row.get("side") or "")
+            side = {"buy": "Buy", "sell": "Sell"}.get(side.lower(), side)
             orders.append(
                 {
-                    "side": order.get("side"),
-                    "price": Decimal(str(order.get("price", "0"))),
+                    "side": side,
+                    "price": Decimal(str(order.get("price", row.get("price", "0")))),
                     "sequence": int(sequence),
                 }
             )
@@ -152,11 +157,11 @@ class Bff:
         }
         if price is not None:
             body["price"] = fmt(price)
-        return self.post("/demo/api/orders", body)
+        return self.post("/api/v1/orders", body)
 
     def cancel_order(self, user: int, side: str, price: Decimal, sequence: int) -> None:
         self.post(
-            "/demo/api/orders/cancel",
+            "/api/v1/orders/cancel",
             {
                 "user_id": user,
                 "target": self.target,
@@ -220,11 +225,11 @@ class Simulator:
         status_url = str(response.get("status_url") or "")
         if not status_url and intent_id:
             query = urllib.parse.urlencode({"target": self.args.target})
-            status_url = f"/demo/api/orders/{intent_id}?{query}"
+            status_url = f"/api/v1/orders/{intent_id}?{query}"
         sequence = response.get("sequence")
         state = str(response.get("state") or "pending_submit")
         if sequence is not None and not intent_id:
-            # The inline/demo path returns an already-applied order.
+            # The inline path returns an already-applied order.
             state = "filled" if response.get("events") else "open"
         return Quote(
             side=side,

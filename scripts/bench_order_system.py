@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
-"""Closed-loop benchmark for the demo order-system BFF.
+"""Closed-loop benchmark for the order-system BFF.
 
-The script talks to `/demo/api/orders` (and the amend/cancel routes) over
+The script talks to `/api/v1/orders` (and the amend/cancel routes) over
 HTTP/1.1 keep-alive, measures client-side latency per request and keeps the
 engine sequences of resting orders so a run can be cleaned up.
 
@@ -302,7 +302,7 @@ async def place_spec(
     warmup: int,
     orders: list[dict[str, Any]],
 ) -> dict[str, Any]:
-    url = f"{base_url}/demo/api/orders"
+    url = f"{base_url}/api/v1/orders"
     payload = dict(spec.payload)
     payload["user_id"] = user
     payload["target"] = target
@@ -395,7 +395,7 @@ async def amend_orders(
     concurrency: int,
     new_volume: str,
 ) -> dict[str, Any]:
-    url = f"{base_url}/demo/api/orders/amend"
+    url = f"{base_url}/api/v1/orders/amend"
     selected = [order for order in orders if order["label"] == "limit_buy"]
     if not selected:
         # Fall back to any resting buy.
@@ -473,7 +473,7 @@ async def cancel_orders(
     concurrency: int,
     keep_failures: bool,
 ) -> tuple[dict[str, Any], list[dict[str, Any]]]:
-    url = f"{base_url}/demo/api/orders/cancel"
+    url = f"{base_url}/api/v1/orders/cancel"
     sem = asyncio.Semaphore(concurrency)
 
     async def run_one(
@@ -634,9 +634,9 @@ async def run_throughput(args: argparse.Namespace) -> None:
 
 
 async def run_batch(args: argparse.Namespace) -> None:
-    """Concurrent `/demo/api/orders/batch` calls (one engine entry per batch)."""
+    """Concurrent `/api/v1/orders/batch` calls (one engine entry per batch)."""
     base_url = args.base_url.rstrip("/")
-    url = f"{base_url}/demo/api/orders/batch"
+    url = f"{base_url}/api/v1/orders/batch"
     orders: list[dict[str, Any]] = []
 
     def tickets() -> list[dict[str, Any]]:
@@ -836,7 +836,7 @@ async def run_seed(args: argparse.Namespace) -> None:
                 "tif": "GTC",
             }
             latency, status, body, error = await post(
-                client, asyncio.Semaphore(1), f"{base_url}/demo/api/orders", payload
+                client, asyncio.Semaphore(1), f"{base_url}/api/v1/orders", payload
             )
             print(
                 json.dumps(
@@ -1055,7 +1055,7 @@ def print_load_table(
 
 async def run_load(args: argparse.Namespace) -> None:
     base_url = args.base_url.rstrip("/")
-    url = f"{base_url}/demo/api/orders"
+    url = f"{base_url}/api/v1/orders"
     expiry_ms = int(time.time() * 1000) + 3600_000
     spec = specs(args.last_trade, expiry_ms)[args.type]
     payload = dict(spec.payload)

@@ -113,7 +113,7 @@ export function Header({
   // Only symbols with a matching desk target are tradeable. The feed also
   // carries synthetic option streams (`!index`, `!optionSymbol`) and the
   // underlying (`qqq`) that have no BFF target; including them made the spot
-  // page poll `/demo/api/*` and klines with `target=!index` (400).
+  // page poll `/api/v1/*` and klines with `target=!index` (400).
   const spotSymbols = symbols.filter((entry) => {
     const target = targetById.get(entry.symbol);
     return (

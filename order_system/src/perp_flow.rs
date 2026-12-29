@@ -132,11 +132,11 @@ pub(crate) fn amended_hold_amount(
             };
             let new_fee = new_notional.checked_mul(fee_rate)?;
             let fallback = new_required.saturating_add(new_fee);
-            return Some(fallback.max(new_required).max(Fixed::from_units(1)));
+            return Some(fallback.max(new_required).max(Fixed::from_raw(1)));
         }
     };
     let new_hold = new_required.checked_mul(scale)?;
-    Some(new_hold.max(new_required).max(Fixed::from_units(1)))
+    Some(new_hold.max(new_required).max(Fixed::from_raw(1)))
 }
 
 /// Cache window for a successful mark HTTP read. The risk check still
@@ -2043,6 +2043,35 @@ mod tests {
         )
         .unwrap();
         assert_eq!(reduced, Fixed::from_units(606) / Fixed::from_units(10));
+    }
+
+    #[test]
+    fn small_amend_holds_stay_sub_unit() {
+        let spec = spec();
+        let price = Fixed::from_units(100);
+        let order = intent(
+            price,
+            Fixed::from_units(1) / Fixed::from_units(10_000),
+            Fixed::ZERO,
+            10,
+            Fixed::from_units(1) / Fixed::from_units(10_000),
+            Fixed::from_units(1) / Fixed::from_units(1_000),
+            Fixed::from_units(1) / Fixed::from_units(1_000),
+        );
+        let hold = amended_hold_amount(
+            &spec,
+            &order,
+            price,
+            Fixed::from_units(2) / Fixed::from_units(10_000),
+            None,
+        )
+        .unwrap();
+        // 2e-4 @ 100 = 0.02 notional -> 0.002 margin + 0.00002 fee.
+        assert!(
+            hold < Fixed::from_units(1),
+            "unexpected inflated hold: {hold}"
+        );
+        assert_eq!(hold, Fixed::from_units(202) / Fixed::from_units(100_000));
     }
 
     #[test]

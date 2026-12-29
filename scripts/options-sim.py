@@ -17,7 +17,7 @@ Example (live OrbStack services):
 
 `--target` accepts a configured BFF target id (`qqq-630c`, `qqq-options`), a
 contract symbol (`QQQ-261225-630-C`), or a strike alias (`qqq-500c`). The
-symbol and alias forms are resolved through `/demo/api/backends` and the chain,
+symbol and alias forms are resolved through `/api/v1/backends` and the chain,
 so an operator does not need to know the lab's ad-hoc target ids. The ladder
 adds a small random jitter and a bounded random walk around the mark, and the
 taker builds inventory up to `--max-position` before selling it down, so both
@@ -119,7 +119,7 @@ class Bff:
         return self.get(f"/options/v1/contract?{query}")
 
     def backends(self) -> dict:
-        return self.get("/demo/api/backends")
+        return self.get("/api/v1/backends")
 
     def chain(self, target: str) -> List[dict]:
         query = urllib.parse.urlencode({"target": target, "limit": 500})
@@ -211,7 +211,7 @@ class Bff:
 
     def spot_assets(self, spot_target: str, user: int) -> Dict[str, Decimal]:
         query = urllib.parse.urlencode({"target": spot_target, "user_id": user})
-        data = self.get(f"/demo/api/assets?{query}")
+        data = self.get(f"/api/v1/assets?{query}")
         balances: Dict[str, Decimal] = {}
         for balance in data.get("balances") or []:
             asset = balance.get("asset")
@@ -221,7 +221,7 @@ class Bff:
 
     def book(self) -> dict:
         query = urllib.parse.urlencode({"target": self.target, "limit": 20})
-        return self.get(f"/demo/api/book?{query}")
+        return self.get(f"/api/v1/book?{query}")
 
     def positions(self, user: int) -> List[dict]:
         query = urllib.parse.urlencode({"target": self.target, "user_id": user})
@@ -313,7 +313,7 @@ class Bff:
 
     def transfer_to_options(self, user: int, amount: Decimal) -> None:
         self.post(
-            "/demo/api/wallet/transfer",
+            "/api/v1/wallet/transfer",
             {
                 "user_id": user,
                 "target": self.target,

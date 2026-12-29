@@ -107,8 +107,8 @@ The `SubmitBatch` RPC accepts 1..=128 commands, wraps them in one
 `LedgerCommand::Batch`, and returns one response per command in order. It
 rejects empty, oversized, nested-`Batch` and over-weight requests before Raft,
 so a bad batch costs no sequence. `LedgerClient::submit_batch_shared` follows
-the leader redirect; the BFF's `/demo/api/orders/batch` now reserves every
-ticket with one RPC and `/demo/api/orders/cancel/batch` records all cancels in
+the leader redirect; the BFF's `/api/v1/orders/batch` now reserves every
+ticket with one RPC and `/api/v1/orders/cancel/batch` records all cancels in
 one entry. Partial-failure cleanup uses a batched `reject_intents`.
 
 Measured on the bare-metal 3-voter every-append profile: 7.5k intents/s at

@@ -316,11 +316,7 @@ def load_worker(
     _, host, port, secure = parse_url(args.base_url)
     counter = worker_index
     while not stop.is_set():
-        target = slots[counter % len(slots)]["id"] if slots else ""
-        if args.load_path == "/api/v1/state" and target:
-            path = f"/api/v1/state?target={urllib.parse.quote(str(target), safe='')}&user_id={counter % 16}&include_backends=true"
-        else:
-            path = args.load_path
+        path = args.load_path
         try:
             status, _, elapsed = http_request(
                 host,

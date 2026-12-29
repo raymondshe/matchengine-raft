@@ -118,7 +118,7 @@ start() {
     "$IMAGE" >/dev/null
   sleep 1
   echo "front door: http://127.0.0.1:${port}/ -> ${NAMESPACE}/${SERVICE} (${ip}:80)"
-  echo "try: curl -s -o /dev/null -w '%{http_code}\\n' -H 'Host: users-0.orders.match-eu-1.example' http://127.0.0.1:${port}/demo/"
+  echo "try: curl -s -o /dev/null -w '%{http_code}\\n' -H 'Host: orders.match-eu-1.example' http://127.0.0.1:${port}/health"
 }
 
 stop() {

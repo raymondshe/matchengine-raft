@@ -3658,7 +3658,7 @@ pub struct TradingTerminalSpec {
     /// Market-data WebSocket service upstream, proxied same-origin at `/md/*`.
     #[serde(default = "default_trading_terminal_md_upstream")]
     pub md_upstream: String,
-    /// Order-system BFF upstream, proxied same-origin at `/demo/api/*`.
+    /// Order-system BFF upstream, proxied same-origin at `/api/v1/*` and the other product prefixes.
     #[serde(default = "default_trading_terminal_desk_upstream")]
     pub desk_upstream: String,
     /// DNS resolver for the nginx variable `proxy_pass`. Empty resolves from `/etc/resolv.conf`.
