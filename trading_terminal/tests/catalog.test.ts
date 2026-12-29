@@ -64,6 +64,49 @@ test("spot fallback derives the lowercase target from the Binance symbol", () =>
   assert.equal(target.market_data_symbol, "eurusd");
 });
 
+test("spot market hours are carried from exchangeInfo into targets and feed symbols", () => {
+  const marketHours = {
+    timezone: "America/New_York",
+    weekdays: ["Mon", "Tue", "Wed", "Thu", "Fri"],
+    openTime: "09:30",
+    closeTime: "16:00",
+    holidays: ["2026-12-25"],
+    earlyCloses: [{ date: "2026-11-27", closeTime: "13:00" }],
+    status: "closed" as const,
+    sessionPhase: "before_open",
+    nextOpenTs: 1798557000000,
+    nextCloseTs: 1798580400000,
+  };
+  const target = spotTarget({
+    symbol: "SPYIUSD",
+    targetId: "spyiusd",
+    label: "SPYI/USD",
+    phase: "closed",
+    tradingStatus: "CLOSED",
+    marketHours,
+  });
+  assert.deepEqual(target.marketHours, marketHours);
+  assert.equal(target.phase, "closed");
+  assert.equal(target.tradingStatus, "CLOSED");
+  const catalog = catalogFromExchangeInfo(
+    [
+      {
+        symbol: "SPYIUSD",
+        targetId: "spyiusd",
+        label: "SPYI/USD",
+        phase: "closed",
+        tradingStatus: "CLOSED",
+        marketHours,
+      },
+    ],
+    [],
+    [],
+  );
+  assert.deepEqual(catalog?.targets[0]?.marketHours, marketHours);
+  assert.deepEqual(catalog?.info.symbols[0]?.marketHours, marketHours);
+  assert.equal(catalog?.info.symbols[0]?.tradingStatus, "CLOSED");
+});
+
 test("options exchangeInfo keeps the contract, feed and lifecycle terms", () => {
   const target = optionsTarget({
     symbol: "QQQ-261225-600-C",

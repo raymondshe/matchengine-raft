@@ -1184,6 +1184,113 @@ body {
   .header-user span { display: none; }
 }
 
+/* ---------- spot market hours / exchange calendar strip ---------- */
+
+.market-hours-bar {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  padding: 6px 12px;
+  border-bottom: 1px solid var(--border);
+  background: var(--panel);
+  flex: none;
+  min-height: 34px;
+  font-size: 11px;
+  position: relative;
+  z-index: 4;
+}
+.market-hours-bar.warn {
+  border-bottom-color: color-mix(in srgb, var(--warn) 35%, var(--border));
+}
+.market-hours-main {
+  display: flex;
+  align-items: center;
+  gap: 14px;
+  flex-wrap: wrap;
+  min-width: 0;
+}
+.market-hours-session,
+.market-hours-boundary {
+  white-space: nowrap;
+}
+.market-hours-session strong,
+.market-hours-boundary strong {
+  color: var(--text);
+  font-weight: 600;
+}
+.market-hours-calendar {
+  margin-left: auto;
+  position: relative;
+  flex: none;
+}
+.market-hours-calendar summary {
+  cursor: pointer;
+  color: var(--muted);
+  list-style: none;
+  padding: 2px 8px;
+  border: 1px solid var(--border);
+  border-radius: 4px;
+  background: var(--panel-2);
+  user-select: none;
+}
+.market-hours-calendar summary::-webkit-details-marker {
+  display: none;
+}
+.market-hours-calendar summary:hover,
+.market-hours-calendar[open] summary {
+  color: var(--text);
+  border-color: var(--muted);
+}
+.market-hours-calendar-popover {
+  position: absolute;
+  right: 0;
+  top: calc(100% + 6px);
+  width: 310px;
+  max-height: 320px;
+  overflow: auto;
+  padding: 10px 12px;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  background: var(--panel-2);
+  box-shadow: 0 12px 28px rgba(0, 0, 0, 0.45);
+  z-index: 60;
+}
+.market-hours-calendar-title {
+  color: var(--muted);
+  font-weight: 600;
+  margin-bottom: 8px;
+}
+.market-hours-calendar ul {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+}
+.market-hours-calendar li {
+  display: flex;
+  justify-content: space-between;
+  gap: 12px;
+  align-items: baseline;
+}
+.market-hours-calendar li > span:first-child {
+  color: var(--text);
+}
+@media (max-width: 900px) {
+  .market-hours-bar {
+    align-items: flex-start;
+    flex-wrap: wrap;
+  }
+  .market-hours-calendar {
+    margin-left: 0;
+  }
+  .market-hours-calendar-popover {
+    left: 0;
+    right: auto;
+  }
+}
+
 /* ---------- perpetual contract strip ---------- */
 
 .contract-strip {

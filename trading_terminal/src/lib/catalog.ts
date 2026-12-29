@@ -458,7 +458,7 @@ export function symbolFromExchange(
       ? { marketHours: raw.marketHours ?? target.marketHours }
       : {}),
     product,
-    tradingStatus: target.tradingStatus,
+    tradingStatus: raw.tradingStatus ?? target.tradingStatus,
     lastTradeTs:
       product === "delivery"
         ? target.delivery_last_trade_ts ?? target.lastTradeTs ?? undefined
@@ -541,6 +541,7 @@ export function spotTarget(symbol: ExchangeSymbol): DeskTarget {
     label: symbol.label?.trim() || symbol.symbol,
     product: "spot",
     phase: phaseFor(symbol),
+    ...(symbol.tradingStatus ? { tradingStatus: symbol.tradingStatus } : {}),
     ...(symbol.marketHours ? { marketHours: symbol.marketHours } : {}),
     chain_revision: symbol.chainRevision ?? 0,
     group: symbol.group ?? "",
@@ -567,6 +568,7 @@ export function perpTarget(symbol: ExchangeSymbol): DeskTarget {
     label: symbol.label?.trim() || symbol.symbol,
     product: "perpetual",
     phase: phaseFor(symbol),
+    ...(symbol.tradingStatus ? { tradingStatus: symbol.tradingStatus } : {}),
     ...(symbol.marketHours ? { marketHours: symbol.marketHours } : {}),
     chain_revision: symbol.chainRevision ?? 0,
     group: symbol.group ?? "",

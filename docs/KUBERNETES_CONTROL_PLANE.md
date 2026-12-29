@@ -373,7 +373,7 @@ For a dedicated shard named `me-eurusd-prod` in namespace `match-eu-1`:
 | `SymbolShard` | Capacity, pod template and observed status (see §6). |
 | `SymbolDeployment` | One symbol generation's placement (shard, slot, ports, image); the single owner of slot/port (see §6.7). |
 | `SymbolRoute` | Gateway routing intent: symbol → cell/gateway and active generation (see §6.7). |
-| `TradingSymbol` | The immutable symbol definition and config hash. |
+| `TradingSymbol` | The immutable symbol definition and config hash. Optional `spec.marketHours` carries an exchange calendar (`timezone`, `openTime`, `closeTime`, `weekdays`, `holidays`, `earlyCloses`) validated by the manager and rendered into the order-system `targets.json`; it is excluded from the engine config hash so calendar edits do not trigger `ConfigureSymbol`. |
 
 ### 5.2 Naming and labels
 
@@ -2022,6 +2022,7 @@ the no-direct-etcd rule) are in [`CONTRACT_BILLBOARD.md`](./CONTRACT_BILLBOARD.m
 GET    /api/v1/cells
 GET    /api/v1/symbols?cell=&shard=&phase=&q=&page=&pageSize=
 POST   /api/v1/symbols                     create TradingSymbol + SymbolDeployment + SymbolRoute
+PUT    /api/v1/symbols/{name}/market-hours  set/clear TradingSymbol marketHours calendar (BFF-only gate)
 GET    /api/v1/symbols/{symbol}
 PATCH  /api/v1/symbols/{symbol}            only while unlocked; otherwise new generation
 POST   /api/v1/symbols/{symbol}/promote    packed shard -> dedicated shard

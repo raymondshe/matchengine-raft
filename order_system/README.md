@@ -355,16 +355,23 @@ errors (`delivery_contract_not_trading`, `delivery_mark_stale`, `delivery_mark_u
 same contract-status gate before quoting or creating an intent (`400 options_contract_not_trading`,
 reduce-only only while the ledger accepts reduction). Native `/options/v1/chain` rows carry
 per-contract `status`/`tradingStatus`, terms and precision plus page `revision`/`updatedSince`, an
-`ETag` header and `If-None-Match` → `304`. The BFF publishes `phase`/`chainRevision`/`group` on the
+`ETag` header and `If-None-Match` → `304`. The BFF publishes `phase`/`chainRevision`/`group`/`marketHours` on the
 three Binance-style `exchangeInfo` documents (and `/api/v1/backends`); the
-terminal refreshes that catalog on tab visibility or after a `target_closed` rejection (no
-dedicated target-phase endpoint), re-seeds the chain only when the family revision or structure
+terminal refreshes that catalog on tab visibility, at the next market-hours open/close boundary,
+or after a `target_closed` rejection (no dedicated target-phase endpoint), re-seeds the chain only when the family revision or structure
 changes, and blocks new risk on a close-only/settling group; `feed_pending` remains orderable,
 matching the BFF risk-phase gate. For a ledger-enforced spot target, the BFF overlays the
 replicated ledger close-only gate read over `GetTargetStatus` (500 ms cache): closed →
 `close_only`, unreadable → `unavailable`, otherwise the configured phase; `/api/v1/backends`,
 `/demo/api/state` and `/api/v3/exchangeInfo` (`status: BREAK`) all agree, and the terminal disables
-new spot risk with a banner and humanized `target_closed` error. The same projection adds
+new spot risk with a banner and humanized `target_closed` error. Optional per-target `marketHours`
+(rendered from `TradingSymbol.spec.marketHours`) overlays a regular-session calendar for ETFs such
+as SPYI/USD: when closed, `/api/v1/backends` and exchangeInfo report `phase: closed` and
+`tradingStatus: CLOSED`, the BFF rejects new place/batch/amend/preview calls with `target_closed`
+before reserving holds, cancels remain allowed, and every catalog surface carries the calendar plus
+`nextOpenTs`/`nextCloseTs`. Startup and hot reload validate the calendar; the engine fingerprint
+ignores it so holiday edits do not reconfigure the engine. The calendar math and its unit tests
+live in `src/market_hours.rs`. The same projection adds
 `optionsExpiryTs`, `optionsStrike` and `optionsRight`, so `GET /eapi/v1/*` can resolve a contract
 symbol to its target from the catalog with no ledger read. A legacy target without those three
 fields keeps the per-backend contract fallback.

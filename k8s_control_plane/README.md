@@ -590,7 +590,7 @@ A manager started with `--crd` and no existing objects seeds the built-in demo c
 
 | Data | Store |
 |---|---|
-| Desired state (`TradingSymbol`, `SymbolShard`, `SymbolDeployment`, `SymbolRoute`, `Cell`, `MarketDataService`) | CRDs through the Kubernetes API server |
+| Desired state (`TradingSymbol`, `SymbolShard`, `SymbolDeployment`, `SymbolRoute`, `Cell`, `MarketDataService`) | CRDs through the Kubernetes API server; optional `TradingSymbol.spec.marketHours` calendars are validated and rendered into order-system `targets.json` only (not the engine config hash) |
 | Status/conditions/leader address | CRD `/status` subresource, rate-limited to one write per object per second |
 | Audit/action history | Append-only JSONL file via `--audit-log` (`/data/audit.jsonl` on the manager PVC in the bundled manifests), fsynced per mutation; the in-memory fallback is only for runs without the flag; never etcd |
 | Engine WAL/snapshot/order book/events/market data | Engine PVC and feed, never CRDs/etcd |
@@ -888,6 +888,7 @@ provides search, state filters and paged rows instead of a 150-row table.
 | `POST` | `/api/v1/shards/{name}/simulate` | patch route/deployment status from a scenario (JSON/memory demo only; CRD mode returns `409 simulate_live_mode` and the GUI hides the button) |
 | `GET` | `/api/v1/symbols` | symbols with their deployment, shard and validation |
 | `POST` | `/api/v1/symbols` | create a symbol; bind it to `shard`, or auto-place in `cell`; `allowRestart` defaults to `false`; optional `product: spot\|perpetual` binds feed, ledger target/market, mark source and order-system targets (dedicated single-symbol or packed supervisor shard required) |
+| `PUT` | `/api/v1/symbols/{name}/market-hours` | set or clear the optional `TradingSymbol.spec.marketHours` calendar (`{"marketHours": {…}}` or `null`); validates timezone/weekdays/holidays/early closes and leaves the engine config hash unchanged; the operator renders it into order-system `targets.json` |
 | `POST` | `/api/v1/symbols/{symbol}/migrate` | create a shadow deployment in `targetShard` and return the migration plan; the target must be zero-impact unless `allowRestart` |
 | `POST` | `/api/v1/symbols/{symbol}/shutdown` | gracefully stop one engine; mark its deployment/route `Disabled`, retain data and slot; a non-empty containers shard needs `allowRestart` |
 | `POST` | `/api/v1/symbols/{symbol}/start` | re-enable a disabled engine from its retained data/slot; supervisor starts only that child; same `allowRestart` guard |

@@ -24,6 +24,7 @@ import {
 } from "../lib/book";
 import { loadCatalog, seedMarketSymbol, type CatalogLoad } from "../lib/catalog";
 import { MarketFeed, TERMINAL_STREAMS, streamName, type FeedStatus } from "../lib/feed";
+import { nextCatalogRefreshAt } from "../lib/marketHours";
 import {
   readStorage,
   readStoredSymbol,
@@ -218,6 +219,7 @@ export function MarketFeedProvider({ children }: { children: ReactNode }) {
         entry.settlementTs ?? null,
         entry.contractType ?? null,
         entry.displayAlias ?? null,
+        entry.marketHours ?? null,
       ]),
       streams: loaded.info.streams,
       fastOnly: loaded.info.fast_only,
@@ -247,6 +249,7 @@ export function MarketFeedProvider({ children }: { children: ReactNode }) {
         target.delivery_last_trade_ts ?? null,
         target.delivery_settlement_ts ?? null,
         target.delivery_multiplier ?? null,
+        target.marketHours ?? null,
       ]),
     });
     if (key === lastCatalogKey.current) return;
@@ -279,13 +282,35 @@ export function MarketFeedProvider({ children }: { children: ReactNode }) {
     if (!live) return;
     let cancelled = false;
     let retry: number | undefined;
+    let marketBoundary: number | undefined;
     let attempt = 0;
+    const clearMarketBoundary = () => {
+      if (marketBoundary !== undefined) {
+        window.clearTimeout(marketBoundary);
+        marketBoundary = undefined;
+      }
+    };
+    const scheduleMarketBoundary = (loaded: CatalogLoad) => {
+      clearMarketBoundary();
+      const now = Date.now();
+      const next = nextCatalogRefreshAt(loaded.backends.targets, now);
+      if (next === null) return;
+      // Refresh just after the open/close boundary so the BFF's newly computed
+      // phase/status/next timestamps replace the previous session snapshot.
+      const delay = Math.min(Math.max(next - now + 250, 250), 2_147_483_647);
+      marketBoundary = window.setTimeout(() => {
+        marketBoundary = undefined;
+        if (!cancelled) void load();
+      }, delay);
+    };
     const load = async () => {
+      clearMarketBoundary();
       try {
         const loaded = await loadCatalog();
         if (cancelled) return;
         applyCatalog(loaded);
         setCatalogError(null);
+        scheduleMarketBoundary(loaded);
         if (loaded.info.symbols.length === 0) {
           attempt += 1;
           retry = window.setTimeout(
@@ -304,14 +329,15 @@ export function MarketFeedProvider({ children }: { children: ReactNode }) {
       }
     };
     void load();
-    // Refresh lifecycle/catalog metadata when the tab becomes visible; there
-    // is no timer polling exchangeInfo or separate phase/info/ready routes.
+    // Refresh lifecycle/catalog metadata when the tab becomes visible or at
+    // the next exchange session boundary; there is no bitmask polling loop.
     const onVisibility = () => {
       if (!document.hidden) void load();
     };
     document.addEventListener("visibilitychange", onVisibility);
     return () => {
       cancelled = true;
+      clearMarketBoundary();
       if (retry !== undefined) clearTimeout(retry);
       document.removeEventListener("visibilitychange", onVisibility);
     };

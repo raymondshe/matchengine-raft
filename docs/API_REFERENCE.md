@@ -76,7 +76,8 @@ add the family projection used to gate a chain refresh:
 
 | Field | Product | Meaning |
 |---|---|---|
-| `phase` | all | `trading`, `close_only`, `settling`, `expired`, `settled`, `delisted`, `unavailable`, …. For a ledger-enforced spot target the BFF overlays the replicated ledger close-only gate: a closed gate reports `close_only`, and an unreadable gate reports `unavailable` instead of claiming `trading`. |
+| `phase` | all | `trading`, `close_only`, `closed`, `settling`, `expired`, `settled`, `delisted`, `unavailable`, …. For a ledger-enforced spot target the BFF overlays the replicated ledger close-only gate: a closed gate reports `close_only`, and an unreadable gate reports `unavailable` instead of claiming `trading`. |
+| `marketHours` | spot with a calendar | Static exchange calendar (`timezone`, `weekdays`, `openTime`, `closeTime`, `holidays`, `earlyCloses`) plus computed session state: `status` (`open`/`closed`), `sessionPhase` (`regular`, `before_open`, `after_close`, `weekend`, `holiday`), `nextOpenTs` and `nextCloseTs`. Present on `/api/v1/backends` and the spot `exchangeInfo` symbol when the operator configures `TradingSymbol.spec.marketHours`. Outside the regular session `phase=closed` and `tradingStatus=CLOSED`. |
 | `chain_revision` | options | Monotonic per-family chain revision; the terminal re-seeds the chain only when it changes |
 | `group` | options | LiveContract family name (`QQQ-261225`) |
 
@@ -88,9 +89,9 @@ catalog also carries a root `catalogRevision` (monotonic across reloads) and per
 Following Binance, discovery and lifecycle metadata have one client-facing source: the three
 product `exchangeInfo` documents (`/api/v3/exchangeInfo`, `/fapi/v1/exchangeInfo`,
 `/eapi/v1/exchangeInfo`). They carry the target/feed identity, precision, option terms, `phase`,
-`tradingStatus` and `chainRevision`; the sanitized `/api/v1/backends` projection exposes the same public
+`tradingStatus`, `marketHours` (where configured) and `chainRevision`; the sanitized `/api/v1/backends` projection exposes the same public
 fields for native clients. The terminal loads these documents (plus `/delivery/v1/contracts` for
-delivery) on session start and refreshes them on tab visibility or after a `target_closed`
+delivery) on session start and refreshes them on tab visibility, at the next `marketHours` open/close boundary, or after a `target_closed`
 rejection — there is no dedicated target-phase endpoint and no periodic metadata poll. Live feed readiness comes from the public `/md/ws` `status` frame, not
 from `/md/ready`; `/md/info` and `/md/ready` remain market-data service internals/probes and are
 not read by the terminal. `/demo/api/*` belongs to the embedded internal demo console and is not
@@ -118,6 +119,16 @@ ledger/mark checks; the ticket enforces the same phase gate. The phase smoke tes
 `order_system/src/ledger_order_entry_test.rs` asserts that `phase=trading` implies the ledger
 accepts a minimum order and that closing the gate surfaces `close_only`/`BREAK` and rejects a new
 order with `target_closed`.
+
+For a spot target with `marketHours`, the BFF's calendar gate rejects `POST /api/v1/orders`,
+`POST /api/v1/orders/batch`, `POST /api/v1/orders/amend` and `/api/v1/freeze` outside the regular
+session with `400 target_closed` before reserving a ledger hold or writing an engine order. Cancels
+and cancel batches remain available; the calendar is evaluated in the BFF (the matching engine
+never reads a clock). The terminal shows the session strip with current status, next open/close
+countdown, holidays and early closes, disables new risk with a closed-session banner, and refreshes
+the catalog at the next session boundary. `TradingSymbol.spec.marketHours` drives this state; the
+calendar is excluded from the engine config fingerprint so holiday updates roll the BFF config
+without calling the engine `ConfigureSymbol` path.
 
 ---
 

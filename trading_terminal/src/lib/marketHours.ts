@@ -88,6 +88,29 @@ export function marketCountdown(targetTs: number | null | undefined, now: number
   return `${total}s`;
 }
 
+/** Next instant at which this market's open/closed status changes. */
+export function nextMarketTransitionTs(
+  hours: MarketHours | null | undefined,
+  now: number = Date.now(),
+): number | null {
+  if (!hours) return null;
+  const ts = hours.status === "open" ? hours.nextCloseTs : hours.nextOpenTs;
+  return typeof ts === "number" && Number.isFinite(ts) && ts > now ? ts : null;
+}
+
+/** Earliest market session boundary across the catalog, for refresh scheduling. */
+export function nextCatalogRefreshAt(
+  targets: readonly { marketHours?: MarketHours | null }[],
+  now: number = Date.now(),
+): number | null {
+  let next: number | null = null;
+  for (const target of targets) {
+    const ts = nextMarketTransitionTs(target.marketHours, now);
+    if (ts !== null && (next === null || ts < next)) next = ts;
+  }
+  return next;
+}
+
 function pad(value: string): string {
   return value.padStart(2, "0");
 }

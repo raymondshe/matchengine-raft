@@ -15,7 +15,7 @@ use axum::extract::{Path, Query, Request, State};
 use axum::http::{HeaderMap, HeaderName, HeaderValue, Method, StatusCode, header};
 use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::response::{IntoResponse, Response};
-use axum::routing::{any, get, post};
+use axum::routing::{any, get, post, put};
 use axum::{Extension, Json, Router};
 use http_body_util::{BodyExt, Full};
 use hyper_util::client::legacy::Client;
@@ -32,9 +32,9 @@ use crate::error::ApiError;
 use crate::model::dns_label;
 use crate::model::{
     Cell, DeliveryLedgerRelease, DeliveryLedgerService, DeploymentState, LedgerService,
-    MarketDataService, MarketDataServiceSpec, OptionLedgerRelease, OptionLedgerService,
-    OrderSystem, PerpLedgerService, Release, ShardSymbolStatus, SymbolDeployment, SymbolRoute,
-    SymbolShard, TradingSymbol, TradingTerminal,
+    MarketDataService, MarketDataServiceSpec, MarketHoursSpec, OptionLedgerRelease,
+    OptionLedgerService, OrderSystem, PerpLedgerService, Release, ShardSymbolStatus,
+    SymbolDeployment, SymbolRoute, SymbolShard, TradingSymbol, TradingTerminal,
 };
 use crate::options_plan;
 use crate::provision::{self, CreateSymbolRequest};
@@ -119,6 +119,10 @@ pub fn router_with_options(store: Arc<Store>, console: ConsoleOptions) -> Router
             any(console_proxy),
         )
         .route("/api/v1/symbols", get(symbols).post(create_symbol))
+        .route(
+            "/api/v1/symbols/{name}/market-hours",
+            put(update_symbol_market_hours),
+        )
         .route("/api/v1/symbols/{name}/migrate", post(migrate_symbol))
         .route("/api/v1/symbols/{name}/shutdown", post(shutdown_symbol))
         .route("/api/v1/symbols/{name}/start", post(start_symbol))
@@ -1645,6 +1649,51 @@ async fn create_symbol(
         })
         .await?;
     Ok(Json(json!({ "placement": placement })))
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct UpdateSymbolMarketHoursRequest {
+    /// Calendar to set; `null` clears the symbol's market-hours gate.
+    #[serde(default)]
+    market_hours: Option<MarketHoursSpec>,
+}
+
+/// Set or clear the optional exchange calendar on a TradingSymbol. The
+/// calendar is rendered into order-system target configs but excluded from the
+/// engine config hash, so calendar edits do not call `ConfigureSymbol`.
+async fn update_symbol_market_hours(
+    State(store): State<Arc<Store>>,
+    Path(name): Path<String>,
+    Json(request): Json<UpdateSymbolMarketHoursRequest>,
+) -> Result<Json<Value>, ApiError> {
+    let mut updated = None;
+    store
+        .mutate(|catalog| {
+            let mut symbol = catalog.symbols.get(&name).cloned().ok_or_else(|| {
+                ApiError::not_found("symbol_not_found", format!("unknown symbol {name}"))
+            })?;
+            symbol.spec.market_hours = request.market_hours.clone();
+            catalog.symbols.insert(name.clone(), symbol.clone());
+            let report = validate_catalog(catalog);
+            if !report.is_ok() {
+                return Err(ApiError::unprocessable(report));
+            }
+            catalog.audit(
+                "api",
+                "update-symbol-market-hours",
+                &name,
+                if symbol.spec.market_hours.is_some() {
+                    "updated marketHours calendar"
+                } else {
+                    "cleared marketHours calendar"
+                },
+            );
+            updated = Some(symbol);
+            Ok(())
+        })
+        .await?;
+    Ok(Json(json!({ "symbol": updated })))
 }
 
 #[derive(Debug, Deserialize)]
@@ -13343,6 +13392,86 @@ mod tests {
         assert_eq!(
             detail["deployments"][0]["spec"]["placement"]["httpPort"],
             21041
+        );
+    }
+
+    #[tokio::test]
+    async fn update_symbol_market_hours_validates_and_persists_calendar() {
+        let store = Arc::new(Store::in_memory(true));
+        let app = router(store.clone());
+        let body = json!({
+            "marketHours": {
+                "timezone": "America/New_York",
+                "weekdays": ["Mon", "Tue", "Wed", "Thu", "Fri"],
+                "openTime": "09:30",
+                "closeTime": "16:00",
+                "holidays": ["2026-12-25"],
+                "earlyCloses": [{"date": "2026-11-27", "closeTime": "13:00"}]
+            }
+        });
+        let (status, response) =
+            put_json_to(app.clone(), "/api/v1/symbols/eurusd/market-hours", body).await;
+        assert_eq!(status, StatusCode::OK, "{response}");
+        assert_eq!(
+            response["symbol"]["spec"]["marketHours"]["timezone"],
+            "America/New_York"
+        );
+        assert_eq!(
+            store
+                .snapshot()
+                .symbols
+                .get("eurusd")
+                .unwrap()
+                .spec
+                .market_hours
+                .as_ref()
+                .unwrap()
+                .open_time,
+            "09:30"
+        );
+
+        let (status, response) = put_json_to(
+            app.clone(),
+            "/api/v1/symbols/eurusd/market-hours",
+            json!({"marketHours": {"timezone": "Europe/London"}}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{response}");
+        assert!(
+            response.to_string().contains("market_hours_timezone"),
+            "{response}"
+        );
+        assert_eq!(
+            store
+                .snapshot()
+                .symbols
+                .get("eurusd")
+                .unwrap()
+                .spec
+                .market_hours
+                .as_ref()
+                .unwrap()
+                .timezone,
+            "America/New_York",
+            "a rejected edit must not mutate the catalog"
+        );
+
+        let (status, response) = put_json_to(
+            app,
+            "/api/v1/symbols/eurusd/market-hours",
+            json!({"marketHours": null}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{response}");
+        assert!(
+            store
+                .snapshot()
+                .symbols
+                .get("eurusd")
+                .unwrap()
+                .spec
+                .market_hours
+                .is_none()
         );
     }
 

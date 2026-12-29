@@ -224,10 +224,13 @@ reinvented:
   1.2 s `useOptionsOrders` hook is not mounted; the options history comes from the private-stream
   overview and on-demand `/options/v1/orders` reads. The options chain re-seeds only when the target
   structure or the BFF `chain_revision` (LiveContract family revision) changes; a
-  `close_only`/`settling` target shows a banner and blocks new risk. `MarketFeedProvider` loads the
-  three Binance-style `exchangeInfo` discovery documents once (and on tab visibility / after a
-  `target_closed` rejection) and shares targets plus feed symbols with `useDesk`; there is no
-  periodic `/md/info`, `/md/ready` or a target-phase endpoint poll. Live per-symbol readiness comes
+  `close_only`/`settling` target shows a banner and blocks new risk. For spot symbols carrying
+  `marketHours` (for example SPYI/USD), a session strip below the header shows the current market
+  status, regular session hours, next open/close countdown, and a holiday/early-close calendar, while
+  a closed session disables the ticket with the next-open banner. `MarketFeedProvider` loads the
+  three Binance-style `exchangeInfo` discovery documents once (and on tab visibility, at the next
+  market-hours boundary, or after a `target_closed` rejection) and shares targets plus feed symbols
+  with `useDesk`; there is no periodic `/md/info`, `/md/ready` or a target-phase endpoint poll. Live per-symbol readiness comes
   from the public `/md/ws` `status` frame (and requires a depth snapshot when no status frame is
   present). `feed_pending` is allowed alongside `trading`/`listed`/`ready` to match the BFF. A
   blocked spot market disables the Buy/Sell side tabs and ticket with a “Trading unavailable /
