@@ -1522,4 +1522,16 @@ mod tests {
     fn empty_member_set_is_rejected() {
         assert!(PerpLedgerClient::connect_lazy_uris(&[]).is_err());
     }
+
+    #[tokio::test]
+    async fn response_watermark_tracks_the_post_apply_sequence() {
+        let client = PerpLedgerClient::connect_lazy_uri("http://127.0.0.1:1").unwrap();
+        client.note_response(&PerpResponse {
+            seq: 7,
+            outcome: crate::types::PerpOutcome::Empty,
+            records: Vec::new(),
+            batch: Vec::new(),
+        });
+        assert_eq!(client.last_seq(), 7);
+    }
 }

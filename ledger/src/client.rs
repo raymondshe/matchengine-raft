@@ -36,7 +36,6 @@ use crate::api::pb::ledger_api_client::LedgerApiClient;
 use crate::network::grpc::MAX_MESSAGE_SIZE;
 use crate::types::AccountView;
 use crate::types::LedgerCommand;
-use crate::types::LedgerOutcome;
 use crate::types::LedgerResponse;
 use crate::types::OrderId;
 use crate::types::OrderView;
@@ -162,10 +161,9 @@ impl LedgerClient {
         self.read_mode
     }
 
-    /// State-sequence watermark this client has observed. A write response at
-    /// `seq` means the state machine is at least at `seq + 1`; a query view's
-    /// `seq` is already the state sequence. Query methods send it as the
-    /// `min_seq` barrier.
+    /// State-sequence watermark this client has observed. Write responses and
+    /// query views both report the post-apply state sequence. Query methods
+    /// send it as the `min_seq` barrier.
     pub fn last_seq(&self) -> u64 {
         self.last_seq.load(Ordering::Acquire)
     }
@@ -174,17 +172,11 @@ impl LedgerClient {
         self.last_seq.fetch_max(seq, Ordering::AcqRel);
     }
 
-    /// Records the state watermark a write response proves. A single command
-    /// reports the sequence it consumed, so the state is at least one past it.
-    /// `Batch` is one Raft entry that applies its sub-commands in order and
-    /// reports the resulting watermark directly; adding one there would put
-    /// the client one sequence ahead of the state machine and every following
-    /// read would fail its `min_seq` barrier until another write lands.
+    /// Records the state watermark a write response proves. Every command
+    /// reports the post-apply watermark, including the `Batch` wrapper, so no
+    /// adjustment is needed.
     fn note_response(&self, response: &LedgerResponse) {
-        match response.outcome {
-            LedgerOutcome::Batch { .. } => self.note_seq(response.seq),
-            _ => self.note_seq(response.seq.saturating_add(1)),
-        }
+        self.note_seq(response.seq);
     }
 
     pub async fn submit(&mut self, command: &LedgerCommand) -> Result<LedgerResponse, ClientError> {
@@ -971,23 +963,23 @@ pub fn command_from_wire(bytes: &[u8]) -> Result<LedgerCommand, WireError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::types::LedgerOutcome;
 
     #[tokio::test]
     async fn response_watermarks_track_single_commands_and_batches() {
         let client = LedgerClient::connect_lazy_uri("http://127.0.0.1:1").unwrap();
 
-        // A single command at seq 9 proves the state is at least at 10.
+        // A single command at seq 9 reports the post-apply watermark itself.
         client.note_response(&LedgerResponse {
             seq: 9,
             outcome: LedgerOutcome::Empty,
             records: Vec::new(),
             batch: Vec::new(),
         });
-        assert_eq!(client.last_seq(), 10);
+        assert_eq!(client.last_seq(), 9);
 
-        // A batch reports the post-apply watermark (12 after three commands),
-        // not the sequence of its last sub-command; adding one would put the
-        // client past the state machine.
+        // A batch also reports the post-apply watermark (12 after three
+        // commands), not the sequence of its last sub-command.
         client.note_response(&LedgerResponse {
             seq: 12,
             outcome: LedgerOutcome::Batch { applied: 3 },

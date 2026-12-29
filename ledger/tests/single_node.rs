@@ -94,6 +94,83 @@ async fn write(raft: &LedgerRaft, command: LedgerCommand) -> matchengine_ledger:
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn stale_follower_cannot_serve_a_read_before_its_min_seq_barrier() {
+    use matchengine_ledger::api::pb::AccountRequest;
+    use matchengine_ledger::api::pb::ledger_api_client::LedgerApiClient;
+    use openraft::RaftSnapshotBuilder;
+
+    let dir = unique_dir();
+    let harness = open(dir.clone()).await;
+    harness
+        .raft
+        .initialize(BTreeMap::from([(1, BasicNode::new("ledger-1"))]))
+        .await
+        .unwrap();
+    wait_for_leader(&harness.raft).await;
+
+    let mut snapshotter = harness.state_machine.clone();
+    snapshotter.build_snapshot().await.unwrap();
+    let stale_root = unique_dir();
+    let stale_snapshot_dir = stale_root.join("snapshot");
+    std::fs::create_dir_all(&stale_snapshot_dir).unwrap();
+    std::fs::copy(
+        dir.join("snapshot").join("current.snap"),
+        stale_snapshot_dir.join("current.snap"),
+    )
+    .unwrap();
+    let stale_state = LedgerStateMachine::open(&stale_snapshot_dir).unwrap();
+    assert_eq!(stale_state.ledger_seq().await, 0);
+    let stale_api = matchengine_ledger::api::spawn(harness.raft.clone(), stale_state)
+        .await
+        .unwrap();
+
+    let response = write(
+        &harness.raft,
+        LedgerCommand::Deposit {
+            user: 7,
+            asset: 2,
+            amount: Fixed::from_units(100),
+            external_ref: 1,
+        },
+    )
+    .await;
+    assert!(response.is_ok(), "{response}");
+    assert_eq!(response.seq, 1);
+    assert_eq!(harness.state_machine.ledger_seq().await, 1);
+
+    let mut stale_client = LedgerApiClient::connect(format!("http://{}", stale_api.addr))
+        .await
+        .unwrap();
+    let result = tokio::time::timeout(
+        Duration::from_secs(5),
+        stale_client.get_account(AccountRequest {
+            user: 7,
+            asset: 2,
+            min_seq: response.seq,
+        }),
+    )
+    .await
+    .expect("the stale read barrier should settle");
+    let error = result.expect_err("stale follower must not return a stale account view");
+    assert!(
+        error.message().contains("below min_seq"),
+        "unexpected stale-read result: {error:?}"
+    );
+    assert!(
+        matches!(
+            error.code(),
+            tonic::Code::Unavailable | tonic::Code::FailedPrecondition
+        ),
+        "unexpected stale-read status: {error:?}"
+    );
+
+    stale_api.shutdown().await;
+    harness.raft.shutdown().await.unwrap();
+    let _ = std::fs::remove_dir_all(&dir);
+    let _ = std::fs::remove_dir_all(&stale_root);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn await_pending_wakes_on_a_new_intent_and_times_out() {
     let dir = unique_dir();
     let harness = open(dir.clone()).await;

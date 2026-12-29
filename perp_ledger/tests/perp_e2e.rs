@@ -753,6 +753,99 @@ async fn wait_orders_wakes_on_perp_bind_and_cancel() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn stale_follower_cannot_serve_a_read_before_its_min_seq_barrier() {
+    use matchengine_perp_ledger::api::pb::OrderRequest;
+
+    let harness = open().await;
+    let mut client = LedgerApiClient::connect(format!("http://{}", harness.api.addr))
+        .await
+        .unwrap();
+    assert!(
+        submit(
+            &mut client,
+            PerpCommand::ConfigureInstrument { spec: spec() }
+        )
+        .await
+        .is_ok()
+    );
+    assert!(
+        submit(
+            &mut client,
+            PerpCommand::CreditCollateral {
+                transfer_id: 1,
+                user: 7,
+                asset: 2,
+                amount: Fixed::from_units(1_000),
+            },
+        )
+        .await
+        .is_ok()
+    );
+
+    // Copy the applied state at S - 1 commands into a separate state machine
+    // and serve it on its own API port, like a follower that has not applied
+    // the next command yet.
+    let mut snapshotter = harness.state_machine.clone();
+    snapshotter.build_snapshot().await.unwrap();
+    let stale_root = unique_dir();
+    let stale_snapshot_dir = stale_root.join("snapshot");
+    std::fs::create_dir_all(&stale_snapshot_dir).unwrap();
+    std::fs::copy(
+        harness.dir.join("snapshot").join("current.snap"),
+        stale_snapshot_dir.join("current.snap"),
+    )
+    .unwrap();
+    let stale_state = PerpStateMachine::open(&stale_snapshot_dir).unwrap();
+    let stale_seq = stale_state.seq().await;
+    let stale_api = api::spawn(harness.raft.clone(), stale_state).await.unwrap();
+
+    // Command S advances the leader; the stale follower is still at S - 1.
+    let placed = submit(&mut client, place(10, 7, OrderSide::Buy, 12)).await;
+    assert!(placed.is_ok(), "{:?}", placed.outcome);
+    let s = placed.seq;
+    assert_eq!(
+        stale_seq + 1,
+        s,
+        "command sequence must name its apply watermark"
+    );
+    assert_eq!(s, harness.state_machine.seq().await);
+
+    let mut order_id = Vec::new();
+    wire::encode_value(&10u128, &mut order_id).unwrap();
+    let mut stale_client = LedgerApiClient::connect(format!("http://{}", stale_api.addr))
+        .await
+        .unwrap();
+    let result = tokio::time::timeout(
+        Duration::from_secs(5),
+        stale_client.get_order(OrderRequest {
+            order_id: order_id.into(),
+            min_seq: s,
+            leader_only: false,
+        }),
+    )
+    .await
+    .expect("the stale read barrier should settle");
+    let error = result.expect_err("stale follower must not return a stale order view");
+    assert!(
+        error.message().contains("below min_seq"),
+        "unexpected stale-read result: {error:?}"
+    );
+    assert!(
+        matches!(
+            error.code(),
+            tonic::Code::Unavailable | tonic::Code::FailedPrecondition
+        ),
+        "unexpected stale-read status: {error:?}"
+    );
+
+    stale_api.shutdown().await;
+    harness.api.shutdown().await;
+    harness.raft.shutdown().await.unwrap();
+    let _ = std::fs::remove_dir_all(&harness.dir);
+    let _ = std::fs::remove_dir_all(&stale_root);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn backup_and_restore_preserve_the_perp_state_digest() {
     let harness = open().await;
     let mut client = LedgerApiClient::connect(format!("http://{}", harness.api.addr))

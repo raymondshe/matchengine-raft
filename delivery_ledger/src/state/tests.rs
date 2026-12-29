@@ -230,6 +230,41 @@ fn apply_fill(
 }
 
 #[test]
+fn apply_reports_post_apply_watermark_for_single_and_batch_commands() {
+    let mut state = DeliveryState::default();
+    let first = state.apply(&DeliveryCommand::CreditCollateral {
+        transfer_id: 1,
+        user: 7,
+        asset: 2,
+        amount: f("100"),
+    });
+    assert!(first.is_ok(), "{:?}", first.outcome);
+    assert_eq!(first.seq, 1);
+    assert_eq!(state.seq(), 1);
+
+    let batch = state.apply(&DeliveryCommand::Batch {
+        commands: vec![
+            DeliveryCommand::CreditCollateral {
+                transfer_id: 2,
+                user: 8,
+                asset: 2,
+                amount: f("200"),
+            },
+            DeliveryCommand::CreditCollateral {
+                transfer_id: 3,
+                user: 9,
+                asset: 2,
+                amount: f("300"),
+            },
+        ],
+    });
+    assert_eq!(batch.seq, 3);
+    assert_eq!(batch.batch[0].seq, 2);
+    assert_eq!(batch.batch[1].seq, 3);
+    assert_eq!(state.seq(), 3);
+}
+
+#[test]
 fn contract_lifecycle_status_gates_new_risk_and_allows_close_only_reductions() {
     let mut state = DeliveryState::default();
     let response = state.apply(&DeliveryCommand::ConfigureContract {

@@ -829,14 +829,17 @@ impl DeliveryState {
         }
         let outbox_key = (order_id, OutboxKind::Submit);
         let reduce_key = (user, contract, side);
+        // `apply` increments the sequence before applying each command, so the
+        // placement being rolled back will be indexed under the next sequence.
+        let next_seq = self.seq.saturating_add(1);
         Some(DeliveryPlacementUndo {
             order_id,
             hold_id,
             accounts,
             hold: self.holds.get(&hold_id).copied(),
             order: self.orders.get(&order_id).copied(),
-            order_created: (self.seq, order_id),
-            order_created_present: self.order_created.contains(&(self.seq, order_id)),
+            order_created: (next_seq, order_id),
+            order_created_present: self.order_created.contains(&(next_seq, order_id)),
             client_keys_key,
             client_key: existing_id,
             client_order_ids,
@@ -1850,8 +1853,8 @@ impl DeliveryState {
             };
         }
 
-        let seq = self.seq;
         self.seq = self.seq.saturating_add(1);
+        let seq = self.seq;
 
         if let DeliveryCommand::ClaimOutbox {
             worker,

@@ -1583,6 +1583,10 @@ fn batch_applies_each_command_with_its_own_response() {
     });
     assert_eq!(response.batch.len(), 2);
     assert!(response.batch.iter().all(PerpResponse::is_ok));
+    assert_eq!(response.batch[0].seq, 1);
+    assert_eq!(response.batch[1].seq, 2);
+    assert_eq!(response.seq, 2);
+    assert_eq!(state.seq(), 2);
     assert_eq!(state.available(7, 2), Fixed::from_units(100));
     assert_eq!(state.available(8, 2), Fixed::from_units(200));
     state.validate().unwrap();

@@ -1105,8 +1105,8 @@ impl LedgerState {
             };
         }
 
-        let seq = self.seq;
         self.seq = self.seq.saturating_add(1);
+        let seq = self.seq;
 
         if let LedgerCommand::ClaimOutbox {
             worker,
@@ -4137,6 +4137,20 @@ mod tests {
     }
 
     #[test]
+    fn single_command_reports_the_post_apply_watermark() {
+        let mut state = LedgerState::default();
+        let response = state.apply(&LedgerCommand::Deposit {
+            user: 7,
+            asset: QUOTE,
+            amount: Fixed::from_units(100),
+            external_ref: 1,
+        });
+        assert!(response.is_ok());
+        assert_eq!(response.seq, 1);
+        assert_eq!(state.seq(), 1);
+    }
+
+    #[test]
     fn batch_applies_each_command_with_its_own_sequence() {
         let mut state = LedgerState::default();
         let batch = LedgerCommand::Batch {
@@ -4170,9 +4184,9 @@ mod tests {
             LedgerOutcome::Batch { applied: 3 }
         ));
         assert_eq!(response.batch.len(), 3);
-        assert_eq!(response.batch[0].seq, 0);
-        assert_eq!(response.batch[1].seq, 1);
-        assert_eq!(response.batch[2].seq, 2);
+        assert_eq!(response.batch[0].seq, 1);
+        assert_eq!(response.batch[1].seq, 2);
+        assert_eq!(response.batch[2].seq, 3);
         assert!(response.batch[0].is_ok());
         assert!(response.batch[1].is_ok());
         assert_eq!(

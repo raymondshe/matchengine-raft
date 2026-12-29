@@ -1130,7 +1130,7 @@ async fn prefer_follower_reads_serve_local_state_without_the_leader() {
         },
     )
     .await;
-    let barrier = deposit.seq.saturating_add(1);
+    let barrier = deposit.seq;
     wait_for_account(&nodes, 21, 1, Fixed::from_units(7), Fixed::ZERO).await;
 
     let follower_index = nodes.iter().position(|node| node.id != leader).unwrap();

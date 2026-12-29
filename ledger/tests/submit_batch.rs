@@ -191,7 +191,7 @@ async fn concurrent_placements_coalesce_and_keep_their_own_response() {
     assert_eq!(order_ids, (1_000..1_000 + ORDERS).collect::<Vec<_>>());
     let mut seqs: Vec<u64> = intents.iter().map(|(_, seq)| *seq).collect();
     seqs.sort_unstable();
-    assert_eq!(seqs, (1..=ORDERS as u64).collect::<Vec<_>>());
+    assert_eq!(seqs, (2..=ORDERS as u64 + 1).collect::<Vec<_>>());
 
     let account = client.account_shared(21, 2).await.unwrap();
     assert_eq!(account.held, Fixed::from_units(ORDERS as i128 * 100));
@@ -251,9 +251,9 @@ async fn submit_batch_api_returns_one_response_per_command() {
     assert_eq!(responses.len(), deposits.len());
     for (index, response) in responses.iter().enumerate() {
         assert!(response.is_ok(), "{response}");
-        // The warm-up deposit consumed 0, so the batch consumes 1..=4 in
+        // The warm-up deposit consumed 1, so the batch consumes 2..=5 in
         // request order.
-        assert_eq!(response.seq, index as u64 + 1);
+        assert_eq!(response.seq, index as u64 + 2);
     }
 
     // One RPC, one coalesced `Batch` entry, four ordinary commands.
@@ -376,8 +376,8 @@ async fn many_payloads_apply_in_submission_order() {
         .unwrap();
 
     // One result per payload, in payload order. Each batch consumes one state
-    // sequence, so the wrapper reports the post-apply watermark (1, 2, 3) and
-    // the sub-response reports the sequence that command consumed (0, 1, 2).
+    // sequence, so both the wrapper and the single sub-command report the
+    // post-apply watermark (1, 2, 3).
     let mut watermarks = Vec::new();
     let mut consumed = Vec::new();
     while let Some(result) = stream.next().await {
@@ -387,7 +387,7 @@ async fn many_payloads_apply_in_submission_order() {
         consumed.push(write.response.batch[0].seq);
     }
     assert_eq!(watermarks, vec![1, 2, 3]);
-    assert_eq!(consumed, vec![0, 1, 2]);
+    assert_eq!(consumed, vec![1, 2, 3]);
 
     harness.raft.shutdown().await.unwrap();
     let _ = std::fs::remove_dir_all(dir);
